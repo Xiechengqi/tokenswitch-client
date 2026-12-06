@@ -10,6 +10,7 @@
     "project": {
       "unchecked": "Project 待檢查",
       "ready": "Project 已就緒",
+      "ready_without_project": "Gemini 已就緒，無需開通 Project",
       "setup_required": "Project 待開通",
       "validation_required": "需要 Google 驗證",
       "ineligible": "帳號不符合開通條件",

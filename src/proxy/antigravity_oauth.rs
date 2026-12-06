@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -15,20 +16,54 @@ use super::adapters::{gemini_action, AdapterRequest, GeminiRouteAction};
 use super::router::ProxyRoute;
 use super::{join_url, ProxyError};
 
+pub(crate) mod aicode;
+
+pub(crate) type AntigravityModels = Vec<(String, Option<String>)>;
+
+#[derive(Clone)]
+pub(crate) enum AntigravityRoute {
+    AICode(Arc<aicode::Grant>),
+    Project(String),
+    Projectless(Arc<AntigravityModels>),
+}
+
+impl std::fmt::Debug for AntigravityRoute {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::AICode(_) => "AntigravityRoute::AICode",
+            Self::Project(_) => "AntigravityRoute::Project",
+            Self::Projectless(_) => "AntigravityRoute::Projectless",
+        })
+    }
+}
+
+impl AntigravityRoute {
+    pub(crate) async fn models(
+        &self,
+        client: &reqwest::Client,
+        origin: &str,
+        bearer: &str,
+        timeout: Duration,
+    ) -> Result<AntigravityModels, ProxyError> {
+        match self {
+            Self::AICode(grant) => Ok(grant.models()),
+            Self::Project(project) => models(client, origin, bearer, Some(project), timeout).await,
+            Self::Projectless(catalog) => Ok(catalog.as_ref().clone()),
+        }
+    }
+}
+
 pub(crate) const MODELS_PATH: &str = "/v1internal:fetchAvailableModels";
 const LOAD_PROJECT_PATH: &str = "/v1internal:loadCodeAssist";
 const ONBOARD_PROJECT_PATH: &str = "/v1internal:onboardUser";
 const MAX_CONTROL_RESPONSE: usize = 2 * 1024 * 1024;
+const MAX_MODELS: usize = 512;
 
 pub(super) fn route_action(
     route: ProxyRoute,
     path: Option<&str>,
-    streaming: bool,
 ) -> Result<GeminiRouteAction, ProxyError> {
     match route {
-        ProxyRoute::ClaudeMessages if streaming => Ok(GeminiRouteAction::StreamGenerateContent),
-        ProxyRoute::ClaudeMessages => Ok(GeminiRouteAction::GenerateContent),
-        ProxyRoute::ClaudeCountTokens => Ok(GeminiRouteAction::CountTokens),
         ProxyRoute::Gemini => match path.and_then(gemini_action) {
             Some("generateContent") => Ok(GeminiRouteAction::GenerateContent),
             Some("streamGenerateContent") => Ok(GeminiRouteAction::StreamGenerateContent),
@@ -50,16 +85,20 @@ pub(super) fn endpoint(origin: &str, action: GeminiRouteAction) -> String {
     join_url(origin, path)
 }
 
-pub(super) fn wrap_request(
-    request: &mut AdapterRequest,
-    project: Option<&str>,
-) -> Result<(), ProxyError> {
-    let model = request
+fn request_model(request: &AdapterRequest) -> Result<&str, ProxyError> {
+    request
         .actual_model
         .as_deref()
         .or(request.model.as_deref())
         .and_then(native_model_id)
-        .ok_or_else(|| ProxyError::bad_request("Antigravity requires a model ID"))?;
+        .ok_or_else(|| ProxyError::bad_request("Antigravity requires a model ID"))
+}
+
+pub(super) fn wrap_request(
+    request: &mut AdapterRequest,
+    authorization: Option<&AntigravityRoute>,
+) -> Result<(), ProxyError> {
+    let model = request_model(request)?;
     let mut inner = serde_json::from_slice::<Value>(&request.body)
         .map_err(|_| ProxyError::bad_request("Antigravity request must be a JSON object"))?;
     let object = inner
@@ -84,17 +123,55 @@ pub(super) fn wrap_request(
         request.upstream_stream_requested = false;
         json!({ "request": inner })
     } else {
-        let project = project.ok_or_else(|| {
-            ProxyError::bad_gateway("Google did not provide an Antigravity project")
-        })?;
-        json!({
+        let mut body = json!({
             "model": model,
-            "project": project,
             "request": inner,
             "requestId": format!("agent-{:032x}", rand::random::<u128>()),
             "userAgent": "antigravity",
-            "requestType": "agent",
-        })
+        });
+        match authorization {
+            Some(AntigravityRoute::Project(project)) => {
+                body["project"] = json!(project);
+                body["requestType"] = json!("agent");
+            }
+            Some(AntigravityRoute::Projectless(catalog)) => {
+                if !catalog.iter().any(|(id, _)| id == model) {
+                    return Err(ProxyError::bad_request(
+                        "Model is unavailable for this Antigravity account without a Project",
+                    ));
+                }
+                if body
+                    .pointer("/request/tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| !tools.is_empty())
+                    || body
+                        .pointer("/request/contents")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|content| content.get("parts").and_then(Value::as_array))
+                        .flatten()
+                        .any(|part| {
+                            [
+                                "functionCall",
+                                "functionResponse",
+                                "function_call",
+                                "function_response",
+                            ]
+                            .iter()
+                            .any(|field| part.get(field).is_some())
+                        })
+                {
+                    body["requestType"] = json!("agent");
+                }
+            }
+            _ => {
+                return Err(ProxyError::bad_gateway(
+                    "missing Antigravity generation authorization",
+                ))
+            }
+        }
+        body
     };
     request.body = Bytes::from(
         serde_json::to_vec(&body)
@@ -176,16 +253,17 @@ pub(crate) async fn models(
     client: &reqwest::Client,
     origin: &str,
     bearer: &str,
-    project: &str,
+    project: Option<&str>,
     timeout: Duration,
 ) -> Result<Vec<(String, Option<String>)>, ProxyError> {
+    let body = project.map_or_else(|| json!({}), |project| json!({ "project": project }));
     let catalog = control_json(
         client,
         Method::POST,
         origin,
         MODELS_PATH,
         bearer,
-        Some(&json!({ "project": project })),
+        Some(&body),
         timeout,
     )
     .await
@@ -195,11 +273,17 @@ pub(crate) async fn models(
         .get("models")
         .and_then(Value::as_object)
         .ok_or_else(|| ProxyError::bad_gateway("invalid Antigravity model catalog"))?;
+    if rows.len() > MAX_MODELS {
+        return Err(ProxyError::bad_gateway(
+            "Antigravity model catalog exceeds its entry limit",
+        ));
+    }
     Ok(rows
         .iter()
         .filter_map(|(id, descriptor)| {
             let id = native_model_id(id)?;
-            if descriptor.get("isDeprecated").and_then(Value::as_bool) == Some(true)
+            if !descriptor.is_object()
+                || descriptor.get("isDeprecated").and_then(Value::as_bool) == Some(true)
                 || descriptor.get("available").and_then(Value::as_bool) == Some(false)
             {
                 return None;
@@ -207,6 +291,7 @@ pub(crate) async fn models(
             let label = descriptor
                 .get("displayName")
                 .and_then(Value::as_str)
+                .filter(|label| label.len() <= 256)
                 .map(str::to_string);
             Some((id.to_string(), label))
         })
@@ -321,7 +406,7 @@ pub(crate) struct ControlFailure {
 }
 
 impl ControlFailure {
-    fn unavailable(error: ProxyError) -> Self {
+    pub(crate) fn unavailable(error: ProxyError) -> Self {
         Self {
             error,
             status: ProjectStatus::Unavailable,
@@ -557,8 +642,11 @@ fn response_document(body: &[u8]) -> Result<Value, ProxyError> {
     unwrap_response(value)
 }
 
-pub(super) fn normalize_response(body: &[u8]) -> Result<Bytes, ProxyError> {
-    let document = response_document(body)?;
+pub(super) fn normalize_response(body: &[u8], aicode: bool) -> Result<Bytes, ProxyError> {
+    let mut document = response_document(body)?;
+    if aicode {
+        aicode::normalize_response(&mut document);
+    }
     serde_json::to_vec(&document)
         .map(Bytes::from)
         .map_err(|_| ProxyError::bad_gateway("could not encode Antigravity response"))

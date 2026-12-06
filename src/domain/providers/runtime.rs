@@ -149,12 +149,8 @@ pub fn build_provider_model_probe(
             "max_output_tokens"
         }] = json!(256);
     }
-    if provider_type == ProviderType::AntigravityOAuth {
-        match app {
-            AppKind::Claude => body["max_tokens"] = json!(256),
-            AppKind::Gemini => body["generationConfig"]["maxOutputTokens"] = json!(256),
-            AppKind::Codex => {}
-        }
+    if provider_type == ProviderType::AntigravityOAuth && app == AppKind::Gemini {
+        body["generationConfig"]["maxOutputTokens"] = json!(256);
     }
     ProviderModelProbe {
         api_type: api_type.to_string(),
@@ -1386,7 +1382,6 @@ fn runtime_test_model(
                 return None;
             }
             let default = match (stored.provider_type, stored.app) {
-                (ProviderType::AntigravityOAuth, AppKind::Claude) => "claude-sonnet-4-6",
                 (ProviderType::AntigravityOAuth, AppKind::Gemini) => "gemini-3.5-flash-medium",
                 (provider_type, _) if provider_type.is_buddy_oauth() => "auto",
                 (_, app) => defaults.test_models.for_app(app),
@@ -1675,7 +1670,11 @@ fn provider_account_id(stored: &StoredProvider) -> Option<&str> {
 
 pub(crate) fn managed_account_provider_type(stored: &StoredProvider) -> Option<ProviderType> {
     if let Some(profile_id) = stored.resource.profile_id.as_ref() {
-        if stored.provider_type == ProviderType::AntigravityOAuth && stored.retirement().is_some() {
+        if stored.provider_type == ProviderType::AntigravityOAuth
+            && stored
+                .retirement()
+                .is_some_and(|(_, reason)| reason == ProviderType::ANTIGRAVITY_RETIREMENT_REASON)
+        {
             return Some(ProviderType::AntigravityOAuth);
         }
         let profile = profile_by_id(profile_id.as_str())?;
@@ -2524,7 +2523,7 @@ mod tests {
             store
                 .providers
                 .iter()
-                .filter(|stored| !stored.provider_type.is_retired() && stored.supports_client_app())
+                .filter(|stored| stored.supports_client_app())
                 .count()
         );
         for profile in &provider_registry().profiles {
@@ -2537,20 +2536,18 @@ mod tests {
                 assert!(index.get(profile.app, &provider_id).is_none());
                 continue;
             }
-            if profile
-                .compatibility_provider_type
-                .is_some_and(ProviderType::is_retired)
-            {
+            let stored = store
+                .providers
+                .iter()
+                .find(|stored| stored.app == profile.app && stored.provider.id == provider_id)
+                .unwrap();
+            if let Some((_, reason)) = stored.retirement() {
                 assert!(index.get(profile.app, &provider_id).is_none());
-                let stored = store
-                    .providers
-                    .iter()
-                    .find(|stored| stored.app == profile.app && stored.provider.id == provider_id)
-                    .unwrap();
-                let plan = compile_runtime_plan(stored, &accounts);
                 assert_eq!(
-                    plan.unwrap_err().to_string(),
-                    stored.provider_type.retirement().unwrap().1
+                    compile_runtime_plan(stored, &accounts)
+                        .unwrap_err()
+                        .to_string(),
+                    reason
                 );
                 continue;
             }

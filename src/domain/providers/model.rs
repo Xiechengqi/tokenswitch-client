@@ -166,6 +166,8 @@ impl ProviderType {
     const ANTIGRAVITY_ONE_TIME_CODE_PROFILE_REVISION: u32 = 2;
     pub(crate) const ANTIGRAVITY_RETIREMENT_REASON: &'static str =
         "Antigravity OAuth is retired; existing records are read-only";
+    pub(crate) const ANTIGRAVITY_GEMINI_ONLY_REASON: &'static str =
+        "Antigravity OAuth is available on the Gemini API only";
 
     pub const fn retirement(self) -> Option<(Option<&'static str>, &'static str)> {
         match self {
@@ -184,8 +186,19 @@ impl ProviderType {
         self.retirement().is_some()
     }
 
+    pub(crate) fn app_retirement(
+        self,
+        app: AppKind,
+    ) -> Option<(Option<&'static str>, &'static str)> {
+        if self == Self::AntigravityOAuth && app != AppKind::Gemini {
+            return Some((None, Self::ANTIGRAVITY_GEMINI_ONLY_REASON));
+        }
+        self.retirement()
+    }
+
     pub(crate) fn stored_retirement(
         self,
+        app: AppKind,
         profile_schema_revision: Option<u32>,
     ) -> Option<(Option<&'static str>, &'static str)> {
         if self == Self::AntigravityOAuth
@@ -194,7 +207,7 @@ impl ProviderType {
         {
             return Some((None, Self::ANTIGRAVITY_RETIREMENT_REASON));
         }
-        self.retirement()
+        self.app_retirement(app)
     }
 
     pub(crate) const fn account_retirement(self) -> Option<(Option<&'static str>, &'static str)> {

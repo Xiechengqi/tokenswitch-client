@@ -167,7 +167,6 @@ pub fn ui_provider_types(app: AppKind) -> &'static [ProviderType] {
             ProviderType::Nvidia,
             ProviderType::DeepSeekApi,
             ProviderType::GrokOAuth,
-            ProviderType::AntigravityOAuth,
         ],
         AppKind::Codex => &[
             ProviderType::Codex,

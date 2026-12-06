@@ -80,21 +80,22 @@ use super::{
 impl StoredProvider {
     pub fn has_current_client_profile(&self) -> bool {
         if self.provider_type == ProviderType::AntigravityOAuth {
-            return self
-                .resource
-                .profile_id
-                .as_ref()
-                .and_then(|id| profile_by_id(id.as_str()))
-                .is_some_and(|profile| {
-                    profile.app == self.app
-                        && self.resource.profile_schema_revision
-                            == Some(profile.profile_schema_revision)
-                        && matches!(
-                            &profile.driver_binding,
-                            DriverBinding::Fixed { driver_id }
-                                if driver_id.as_str() == ProviderType::ANTIGRAVITY_OAUTH_DRIVER
-                        )
-                });
+            return self.app == AppKind::Gemini
+                && self
+                    .resource
+                    .profile_id
+                    .as_ref()
+                    .and_then(|id| profile_by_id(id.as_str()))
+                    .is_some_and(|profile| {
+                        profile.app == self.app
+                            && self.resource.profile_schema_revision
+                                == Some(profile.profile_schema_revision)
+                            && matches!(
+                                &profile.driver_binding,
+                                DriverBinding::Fixed { driver_id }
+                                    if driver_id.as_str() == ProviderType::ANTIGRAVITY_OAUTH_DRIVER
+                            )
+                    });
         }
         self.app != AppKind::Gemini
             || self
@@ -105,7 +106,7 @@ impl StoredProvider {
     }
 
     pub fn supports_client_app(&self) -> bool {
-        !self.provider_type.is_retired()
+        self.retirement().is_none()
             && self.has_current_client_profile()
             && (self.app != AppKind::Gemini || self.gemini_ingress().is_some())
     }

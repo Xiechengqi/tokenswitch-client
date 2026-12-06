@@ -19667,6 +19667,15 @@ impl ServerStateInner {
         let Some(share) = share else {
             return Ok(Err(SharePatchError::NotFound));
         };
+        let enabled = enabled_apps_from_share_support(&support);
+        if enabled.iter().any(|app| {
+            *app != AppKind::Gemini
+                && share.bound_provider_type(*app) == Some(ProviderType::AntigravityOAuth)
+        }) {
+            return Ok(Err(SharePatchError::Invalid(
+                ProviderType::ANTIGRAVITY_GEMINI_ONLY_REASON.into(),
+            )));
+        }
         let providers = self.providers.read().await.clone();
         let Some(bundle_id) = share_bundle_id(&providers, &share) else {
             if support.gemini
@@ -19693,7 +19702,6 @@ impl ServerStateInner {
                 .await;
         };
 
-        let enabled = enabled_apps_from_share_support(&support);
         if enabled.is_empty() {
             return Ok(Err(SharePatchError::Invalid(
                 "at least one bound app API must stay enabled".to_string(),
@@ -22983,11 +22991,22 @@ fn build_router_share_upsert_ops_with_policy<'a>(
         let unsupported = shares
             .iter()
             .filter_map(|share| {
-                let enabled = crate::domain::sharing::shares::share_enabled_apps(share);
+                let mut enabled = crate::domain::sharing::shares::share_enabled_apps(share);
+                let mut retired_antigravity = false;
+                enabled.retain(|app| {
+                    let retired = *app != AppKind::Gemini
+                        && share.bound_provider_type(*app) == Some(ProviderType::AntigravityOAuth);
+                    retired_antigravity |= retired;
+                    !retired
+                });
                 let only_gemini = enabled.len() == 1 && enabled.contains(&AppKind::Gemini);
-                let reason = if only_gemini
-                    && !share_gemini_provider(share, &providers)
-                        .is_some_and(StoredProvider::supports_client_app)
+                let reason = if retired_antigravity && enabled.is_empty() {
+                    ProviderType::ANTIGRAVITY_GEMINI_ONLY_REASON
+                } else if only_gemini
+                    && !share_gemini_provider(share, &providers).is_some_and(|provider| {
+                        provider.supports_client_app()
+                            && (!retired_antigravity || surface_enabled(&provider.provider))
+                    })
                 {
                     "GEMINI_PROVIDER_UNSUPPORTED"
                 } else if only_gemini && !gemini_ingress_supported {

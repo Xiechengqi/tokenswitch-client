@@ -3221,19 +3221,28 @@ pub(in crate::api) async fn fetch_provider_models_inner(
             .map(Duration::from_millis)
             .unwrap_or_else(|| execution.request_timeout());
         let client = state.http_client().await;
-        let project = state
-            .resolve_agy_project(execution, &accounts, bearer, timeout)
+        let authorization = state
+            .resolve_antigravity_route(execution, &accounts, bearer, timeout)
             .await
             .map_err(ApiError::proxy)?;
-        let models = proxy::antigravity_oauth::models(
-            &client,
-            &execution.plan.endpoint,
-            bearer,
-            &project,
-            timeout,
-        )
-        .await
-        .map_err(ApiError::proxy)?;
+        let (url, source) = if matches!(
+            authorization,
+            proxy::antigravity_oauth::AntigravityRoute::AICode(_)
+        ) {
+            (
+                format!(
+                    "{}/v1alpha:fetchConfig",
+                    proxy::antigravity_oauth::aicode::ORIGIN
+                ),
+                "antigravity_aicode_catalog",
+            )
+        } else {
+            (url, "antigravity_account_catalog")
+        };
+        let models = authorization
+            .models(&client, &execution.plan.endpoint, bearer, timeout)
+            .await
+            .map_err(ApiError::proxy)?;
         return Ok(ProviderModelsFetchResult {
             url,
             models: models
@@ -3245,7 +3254,7 @@ pub(in crate::api) async fn fetch_provider_models_inner(
                     display_name,
                 })
                 .collect(),
-            source: Some("antigravity_account_catalog".into()),
+            source: Some(source.into()),
             stale: Some(false),
             fetched_at_ms: Some(now_ms() as i64),
         });

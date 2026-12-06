@@ -881,6 +881,18 @@ fn share_bound_apps(share: &Share) -> BTreeSet<AppKind> {
     share.bindings.iter().map(|binding| binding.app).collect()
 }
 
+impl Share {
+    pub(crate) fn bound_provider_type(&self, app: AppKind) -> Option<ProviderType> {
+        if self.bindings.is_empty() && app == self.app {
+            return Some(self.provider_type);
+        }
+        self.bindings
+            .iter()
+            .find(|binding| binding.app == app)
+            .map(|binding| binding.provider_type)
+    }
+}
+
 pub fn share_enabled_apps(share: &Share) -> BTreeSet<AppKind> {
     let bound = share_bound_apps(share);
     match share.enabled_apps.as_ref() {

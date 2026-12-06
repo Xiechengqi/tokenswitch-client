@@ -8,6 +8,7 @@ use crate::domain::providers::model::ProviderType;
 
 pub const CALLBACK: &str = "https://antigravity.google/oauth-callback";
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+pub(crate) const AICODE_SCOPE: &str = "https://www.googleapis.com/auth/aicode";
 pub(super) const MISSING_REGISTRATION: &str = "This build lacks the Antigravity OAuth registration";
 const SCOPE: &str = "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode";
 
@@ -35,6 +36,18 @@ pub fn issued_to_this_client(account: &Account) -> bool {
             .and_then(|p| p.get("agyWebClientId"))
             .and_then(|id| id.as_str())
             == Some(client_id)
+}
+
+pub(crate) fn aicode_refresh_request(
+    account: &Account,
+) -> Result<super::oauth::OAuthHttpRequest, super::oauth::OAuthErrorClassification> {
+    let mut request = super::oauth::build_refresh_request_for_token_url(
+        ProviderType::AgyOAuth,
+        account,
+        TOKEN_URL,
+    )?;
+    request.body["scope"] = serde_json::json!(AICODE_SCOPE);
+    Ok(request)
 }
 
 pub(crate) fn validate_token_response(

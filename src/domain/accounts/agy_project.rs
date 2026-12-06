@@ -20,6 +20,7 @@ pub(crate) enum ProjectStatus {
     #[default]
     Unchecked,
     Ready,
+    ReadyWithoutProject,
     SetupRequired,
     ValidationRequired,
     Ineligible,

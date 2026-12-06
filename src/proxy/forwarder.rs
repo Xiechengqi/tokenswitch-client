@@ -3399,7 +3399,8 @@ async fn forward_with_attempt_inner(
                 &mut target_headers,
             )?;
             if execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER) {
-                let project = if adapter_request.is_gemini_count_tokens() {
+                use super::antigravity_oauth::AntigravityRoute;
+                let authorization = if adapter_request.is_gemini_count_tokens() {
                     None
                 } else {
                     let bearer = authorization_from_owned_headers(&target_headers)
@@ -3410,7 +3411,7 @@ async fn forward_with_attempt_inner(
                         })?;
                     Some(
                         state
-                            .resolve_agy_project(
+                            .resolve_antigravity_route(
                                 &execution,
                                 &accounts,
                                 bearer,
@@ -3419,7 +3420,23 @@ async fn forward_with_attempt_inner(
                             .await?,
                     )
                 };
-                super::antigravity_oauth::wrap_request(&mut adapter_request, project.as_deref())?;
+                if !matches!(authorization, Some(AntigravityRoute::Project(_))) {
+                    target_headers
+                        .retain(|(name, _)| !name.eq_ignore_ascii_case("x-goog-user-project"));
+                }
+                if let Some(AntigravityRoute::AICode(grant)) = authorization.as_ref() {
+                    url = grant.prepare_generation(&mut adapter_request)?;
+                    replace_or_push_owned_header(
+                        &mut target_headers,
+                        "authorization".into(),
+                        format!("Bearer {}", grant.bearer()),
+                    );
+                } else {
+                    super::antigravity_oauth::wrap_request(
+                        &mut adapter_request,
+                        authorization.as_ref(),
+                    )?;
+                }
                 replace_or_push_owned_header(
                     &mut target_headers,
                     "accept-encoding".into(),
@@ -3849,6 +3866,17 @@ async fn forward_with_attempt_inner(
             }
         };
         let provider_status = upstream.status();
+        if matches!(
+            provider_status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) && super::antigravity_oauth::aicode::is_generation(&url)
+        {
+            if let Some(bearer) = authorization_from_owned_headers(&target_headers)
+                .and_then(|value| value.strip_prefix("Bearer "))
+            {
+                state.invalidate_agy_aicode_token(bearer);
+            }
+        }
         let mut status = provider_status;
         if let Some(guard) = &value_attempt_guard {
             guard.mark_upstream_status(status.as_u16());
@@ -4743,7 +4771,11 @@ async fn forward_with_attempt_inner(
             } else if execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER) {
                 content_type = Some("text/event-stream".into());
                 response_headers.remove(CONTENT_LENGTH);
-                normalize_antigravity_stream(inner, attempt_context.request_memory())?
+                normalize_antigravity_stream(
+                    inner,
+                    attempt_context.request_memory(),
+                    super::antigravity_oauth::aicode::is_generation(&url),
+                )?
             } else {
                 inner.map_err(StreamReadError::Upstream).boxed()
             };
@@ -6775,7 +6807,10 @@ async fn forward_with_attempt_inner(
         let mut preserve_content_encoding = decoded.preserve_content_encoding;
         let mut bytes = decoded.body;
         if execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER) && status.is_success() {
-            bytes = match super::antigravity_oauth::normalize_response(&bytes) {
+            bytes = match super::antigravity_oauth::normalize_response(
+                &bytes,
+                super::antigravity_oauth::aicode::is_generation(&url),
+            ) {
                 Ok(body) => body,
                 Err(error) => {
                     record_provider_outcome(
@@ -31284,6 +31319,7 @@ fn normalize_bedrock_stream(
 fn normalize_antigravity_stream(
     inner: BoxStream<'static, Result<Bytes, reqwest::Error>>,
     memory: Option<&RequestMemoryBudget>,
+    aicode: bool,
 ) -> Result<BoxStream<'static, Result<Bytes, StreamReadError>>, ProxyError> {
     let decoder = super::sse_transport::SseEventDecoder::new(16 * 1024 * 1024);
     let memory = memory.cloned();
@@ -31297,7 +31333,7 @@ fn normalize_antigravity_stream(
         .transpose()?;
     Ok(stream::try_unfold(
         (inner, decoder, memory, reservation, false),
-        |(mut inner, mut decoder, memory, reservation, mut finished)| async move {
+        move |(mut inner, mut decoder, memory, reservation, mut finished)| async move {
             while !finished {
                 let chunk = inner.try_next().await.map_err(StreamReadError::Upstream)?;
                 finished = chunk.is_none();
@@ -31328,7 +31364,7 @@ fn normalize_antigravity_stream(
                         output.extend_from_slice(&event.data);
                     } else {
                         output.extend_from_slice(
-                            &super::antigravity_oauth::normalize_response(&event.data)
+                            &super::antigravity_oauth::normalize_response(&event.data, aicode)
                                 .map_err(StreamReadError::Normalization)?,
                         );
                     }

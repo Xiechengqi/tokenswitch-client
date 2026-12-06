@@ -104,7 +104,12 @@ test("first-class Server Profiles are committed additions, not candidates", () =
 
 test("every required Provider type/app pair has a creatable Profile or recipe", () => {
   const registry = contract("provider-registry.json");
-  assert.equal(requiredProviderProfilePairs().length, 43);
+  const requiredPairs = requiredProviderProfilePairs();
+  assert.equal(requiredPairs.length, 42);
+  assert.deepEqual(
+    requiredPairs.filter(({ providerType }) => providerType === "antigravity_oauth"),
+    [{ providerType: "antigravity_oauth", app: "gemini" }],
+  );
   assert.doesNotThrow(() => assertRequiredProviderCoverage(registry));
 
   const missing = structuredClone(registry);

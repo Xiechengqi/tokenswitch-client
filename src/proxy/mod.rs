@@ -563,8 +563,11 @@ impl ProxyError {
     pub fn error_code(&self) -> &'static str {
         let message = self.message_without_retry_metadata();
         if self.status == axum::http::StatusCode::GONE
-            && message
-                == crate::domain::providers::model::ProviderType::ANTIGRAVITY_RETIREMENT_REASON
+            && matches!(
+                message,
+                crate::domain::providers::model::ProviderType::ANTIGRAVITY_RETIREMENT_REASON
+                    | crate::domain::providers::model::ProviderType::ANTIGRAVITY_GEMINI_ONLY_REASON
+            )
         {
             return Self::ANTIGRAVITY_RETIRED_CODE;
         }

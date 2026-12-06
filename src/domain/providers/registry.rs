@@ -1899,7 +1899,15 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(required.len(), 43);
+        assert_eq!(required.len(), 42);
+        assert_eq!(
+            required
+                .iter()
+                .filter(|(provider, _, _)| *provider == ProviderType::AntigravityOAuth)
+                .map(|(_, app, _)| *app)
+                .collect::<Vec<_>>(),
+            [AppKind::Gemini]
+        );
 
         for (provider_type, app, account_type) in required {
             let profiles = provider_registry()
@@ -1989,7 +1997,7 @@ mod tests {
             }
             if profile
                 .compatibility_provider_type
-                .is_some_and(ProviderType::is_retired)
+                .is_some_and(|provider_type| provider_type.app_retirement(profile.app).is_some())
             {
                 assert_eq!(profile.visibility, ProfileVisibility::Hidden);
                 assert_eq!(profile.creation_policy, CreationPolicy::ExistingOnly);

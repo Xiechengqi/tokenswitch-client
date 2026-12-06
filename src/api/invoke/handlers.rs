@@ -1740,7 +1740,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share(
             "Create the Share before granting media and tools",
         ));
     }
-    let surfaces = providers
+    let mut surfaces = providers
         .providers
         .iter()
         .filter(|stored| {
@@ -1752,11 +1752,21 @@ pub(in crate::api) async fn web_save_provider_bundle_share(
     if surfaces.is_empty() {
         return Err(ApiError::not_found("Provider Bundle not found"));
     }
-    let bundle_name = surfaces[0].provider.name.clone();
     let bundle_keys = surfaces
         .iter()
         .map(|stored| (stored.app, stored.provider.id.clone()))
         .collect::<BTreeSet<_>>();
+    surfaces.retain(|stored| {
+        stored.provider_type != ProviderType::AntigravityOAuth || stored.supports_client_app()
+    });
+    let bundle_name = surfaces
+        .first()
+        .ok_or_else(|| {
+            provider_bundle_share_conflict(ProviderType::ANTIGRAVITY_GEMINI_ONLY_REASON)
+        })?
+        .provider
+        .name
+        .clone();
     let mut bindings = surfaces
         .iter()
         .map(|stored| ShareBinding {

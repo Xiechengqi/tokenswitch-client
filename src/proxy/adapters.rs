@@ -427,26 +427,20 @@ impl GenericForwardingAdapter {
         gemini_path: Option<&str>,
     ) -> Result<(), ProxyError> {
         if stored.provider_type == ProviderType::AntigravityOAuth {
-            let action = super::antigravity_oauth::route_action(
-                route,
-                gemini_path,
-                request.stream_requested,
-            )?;
+            let action = super::antigravity_oauth::route_action(route, gemini_path)?;
             request.gemini_action = Some(action);
             request.stream_requested = action == GeminiRouteAction::StreamGenerateContent;
             request.upstream_stream_requested = request.stream_requested;
-            if route == ProxyRoute::Gemini {
-                let model = gemini_model_from_path(gemini_path)
-                    .and_then(|model| {
-                        crate::domain::providers::gemini_ingress::native_model_id(&model)
-                            .map(str::to_string)
-                    })
-                    .ok_or_else(|| ProxyError::bad_request("invalid Antigravity model resource"))?;
-                request.requested_model = Some(model.clone());
-                request.model = Some(model.clone());
-                request.actual_model = Some(model);
-                request.actual_model_source = Some("route.model".into());
-            }
+            let model = gemini_model_from_path(gemini_path)
+                .and_then(|model| {
+                    crate::domain::providers::gemini_ingress::native_model_id(&model)
+                        .map(str::to_string)
+                })
+                .ok_or_else(|| ProxyError::bad_request("invalid Antigravity model resource"))?;
+            request.requested_model = Some(model.clone());
+            request.model = Some(model.clone());
+            request.actual_model = Some(model);
+            request.actual_model_source = Some("route.model".into());
             return Ok(());
         }
         if route == ProxyRoute::Gemini

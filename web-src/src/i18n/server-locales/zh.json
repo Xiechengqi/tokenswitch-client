@@ -10,6 +10,7 @@
     "project": {
       "unchecked": "Project 待检查",
       "ready": "Project 已就绪",
+      "ready_without_project": "Gemini 已就绪，无需开通 Project",
       "setup_required": "Project 待开通",
       "validation_required": "需要 Google 验证",
       "ineligible": "账号不符合开通条件",

@@ -178,7 +178,7 @@ Router 主调度 UTC 半小时槽，Server 本地 scheduler 兜底：同一 App/
 
 ### 4.5 Antigravity OAuth
 
-Antigravity OAuth 的第二版 Claude 和 Gemini Profile 使用 `special.antigravity_oauth` 驱动，绑定一个通过一次性码签发的 Agy 账号。Server 使用固定 Google Cloud Code 端点，从同一账号查询项目与模型。Router 按签名 Profile 与 Driver 验证 Gemini 条目。旧 Profile 版本保留账号、配置、Share 引用和历史账本。[推理与历史数据](../provider/antigravity-oauth.md#推理与历史数据)
+Antigravity OAuth 的 Gemini Profile 使用 `special.antigravity_oauth` 驱动，绑定通过一次性码签发的 Agy 账号。Client 按账号授权、资格和目录选择 AICode 或 Cloud Code，模型目录和生成使用相同选择。Router 按签名 Profile 与 Driver 验证 Gemini 条目。历史 Claude Profile 保留原配置、Share 引用和账本。[推理与历史数据](../provider/antigravity-oauth.md#推理与历史数据)
 
 供应商向导和认证中心共用一次性码表单。Server 完成 PKCE 换码后保存签发时的 Client ID，后续刷新和转发都使用绑定的账号及身份代际。[协议证据](../../PROTOCOL_EVIDENCE.md#2026-12-05--agy-hosted-authorization-code) · [认证与发行](../provider/antigravity-oauth.md)
 

@@ -1034,6 +1034,13 @@ fn classify_oauth_response(
     // Use structured Google error codes. Descriptions may echo request data.
     let mut error = classify_oauth_error(Some(status), code.unwrap_or_default());
     error.message = match code {
+        Some("invalid_scope") => {
+            error.kind = OAuthErrorKind::Unsupported;
+            error.retryable = false;
+            error.immediate_relogin = false;
+            error.refresh_token_may_have_rotated = false;
+            "Google did not grant the requested Antigravity OAuth scope".into()
+        }
         Some("invalid_client" | "unauthorized_client") => {
             error.kind = OAuthErrorKind::ProviderRejected;
             error.retryable = false;

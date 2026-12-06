@@ -27,7 +27,10 @@ pub(in crate::api) fn project_control_error(error: anyhow::Error) -> ApiError {
         Some(ProjectControlError::Unavailable) => {
             ApiError::service_unavailable_code("antigravity_project_unavailable", error.to_string())
         }
-        None => ApiError::internal(error),
+        None => match error.downcast::<crate::proxy::ProxyError>() {
+            Ok(error) => ApiError::proxy(error),
+            Err(error) => ApiError::internal(error),
+        },
     }
 }
 

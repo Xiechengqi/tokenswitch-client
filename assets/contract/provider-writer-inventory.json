@@ -13,7 +13,7 @@
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "1a6dd5198eefa4a14943d84b1b106ecdeb03725b92a5aff7406d6144016133c8"
+      "sha256": "5f7f8a47de05ab25904711ebfee3818fbdc35bdc0c59f37535c7e35269382cc7"
     },
     {
       "path": "src/api/types/providers.rs",
@@ -33,7 +33,7 @@
     },
     {
       "path": "src/domain/providers/store.rs",
-      "sha256": "0470b45827af49ce2c081921620b8f3b218c0336a2475588ab064082e68dde45"
+      "sha256": "672090537c0b7e6107314c02c506aed465c25d9b3c49f9175ee13f2f96ac6722"
     },
     {
       "path": "src/domain/providers/store_v2.rs",
@@ -49,7 +49,7 @@
     },
     {
       "path": "src/state.rs",
-      "sha256": "0109e50a901a3769fd389d4a62882f5ece9e60313870f96a974bfb1e13af5fdb"
+      "sha256": "3411ef21deb13dfb8049b8ba8df37b6463fbdebdb5050c04b5d2baea84df0bde"
     },
     {
       "path": "src/state/provider_bundle.rs",

@@ -88,7 +88,7 @@ pub struct StoredProvider {
 impl StoredProvider {
     pub(crate) fn retirement(&self) -> Option<(Option<&'static str>, &'static str)> {
         self.provider_type
-            .stored_retirement(self.resource.profile_schema_revision)
+            .stored_retirement(self.app, self.resource.profile_schema_revision)
     }
 }
 

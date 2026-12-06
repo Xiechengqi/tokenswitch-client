@@ -64,6 +64,7 @@ export interface DeepSeekAccountStatus {
 export type AntigravityProjectStatus =
   | "unchecked"
   | "ready"
+  | "ready_without_project"
   | "setup_required"
   | "validation_required"
   | "ineligible"

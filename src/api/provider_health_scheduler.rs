@@ -483,7 +483,10 @@ async fn probe_provider_and_record_locked(
         let result = failed_probe_result(
             provider,
             provider_test_model(provider.app, provider, None, Some(config)),
-            "Provider runtime plan is unavailable".to_string(),
+            provider
+                .retirement()
+                .map_or("Provider runtime plan is unavailable", |(_, reason)| reason)
+                .to_string(),
             "invalidConfig",
             None,
             0,

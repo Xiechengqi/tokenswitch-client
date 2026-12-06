@@ -19,14 +19,6 @@ export interface ServerProviderPreset {
 export const serverProviderPresets: Readonly<
   Record<string, ServerProviderPreset>
 > = {
-  "claude.antigravity_oauth": {
-    name: "Antigravity OAuth",
-    websiteUrl: "https://antigravity.google",
-    notes: "",
-    settingsConfig: { modelMapping: { mode: "single", upstreamModel: "claude-sonnet-4-6" } },
-    category: "official",
-    icon: "gemini",
-  },
   "gemini.antigravity_oauth": {
     name: "Antigravity OAuth",
     websiteUrl: "https://antigravity.google",

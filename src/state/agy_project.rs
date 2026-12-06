@@ -3,18 +3,27 @@ use crate::domain::accounts::agy_project::{
     ProjectAction, ProjectEligibility, ProjectOperation, ProjectRecord, ProjectStatus, ProjectView,
     PROFILE_KEY,
 };
-use crate::proxy::antigravity_oauth::{self, ControlFailure, OnboardResult, ProjectLookup};
+use crate::domain::accounts::{
+    agy,
+    oauth::{OAuthErrorKind, OAuthTokenResponse},
+};
+use crate::proxy::antigravity_oauth::{
+    self, aicode, AntigravityRoute, ControlFailure, OnboardResult, ProjectLookup,
+};
 use crate::proxy::{provider_ops::ProviderExecution, ProxyError};
+use axum::http::StatusCode;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+const AICODE_TIMEOUT: Duration = Duration::from_secs(5);
 const ONBOARD_TIMEOUT: Duration = Duration::from_secs(6);
 const POLL_INTERVAL: Duration = Duration::from_millis(750);
 const POLL_ATTEMPTS: usize = 3;
 const PROJECT_TTL: Duration = Duration::from_secs(300);
 const MAX_PROJECT_CACHE_ENTRIES: usize = 256;
 
-type ProjectCacheKey = (u64, u64, [u8; 32]);
-pub(super) type ProjectCache = Mutex<BTreeMap<ProjectCacheKey, (String, Instant)>>;
+type ProjectCacheKey = (u64, u64, u64, [u8; 32]);
+pub(super) type ProjectCache = Mutex<BTreeMap<ProjectCacheKey, (AntigravityRoute, Instant)>>;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ProjectControlError {
@@ -48,6 +57,36 @@ enum ProjectWrite {
     OperationReceipt,
 }
 
+async fn projectless_route(
+    client: &reqwest::Client,
+    bearer: &str,
+) -> Result<Option<AntigravityRoute>, ProxyError> {
+    match antigravity_oauth::models(
+        client,
+        ProviderType::ANTIGRAVITY_OAUTH_ORIGIN,
+        bearer,
+        None,
+        LOOKUP_TIMEOUT,
+    )
+    .await
+    {
+        Ok(models) if !models.is_empty() => {
+            Ok(Some(AntigravityRoute::Projectless(Arc::new(models))))
+        }
+        Ok(_) => Ok(None),
+        Err(error)
+            if matches!(
+                error.status,
+                StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Clone)]
 struct ProjectAccount {
     account: Account,
     incarnation: u64,
@@ -98,19 +137,20 @@ impl ProjectAccount {
         (
             self.incarnation,
             self.account.auth_identity_generation,
+            self.account.token_refresh_generation,
             Sha256::digest(bearer).into(),
         )
     }
 }
 
 impl ServerStateInner {
-    pub(crate) async fn resolve_agy_project(
-        &self,
+    pub(crate) async fn resolve_antigravity_route(
+        self: &Arc<Self>,
         execution: &ProviderExecution,
         accounts: &AccountStore,
         bearer: &str,
         timeout: Duration,
-    ) -> Result<String, ProxyError> {
+    ) -> Result<AntigravityRoute, ProxyError> {
         let Some((ProviderType::AgyOAuth, id, generation)) =
             execution.managed_account_identity_target()
         else {
@@ -123,43 +163,65 @@ impl ServerStateInner {
         if target.bearer().map_err(ProjectControlError::proxy_error)? != bearer {
             return Err(ProjectControlError::Conflict.proxy_error());
         }
-        self.ensure_project_read_allowed(&target).await?;
-        let deadline = Instant::now() + timeout.min(LOOKUP_TIMEOUT);
+        let deadline = Instant::now() + timeout.min(DISCOVERY_TIMEOUT);
         let _guard = timeout_at(
             deadline,
             self.agy_project_locks.lock(ProviderType::AgyOAuth, id),
         )
         .await
         .map_err(|_| ProjectControlError::Unavailable.proxy_error())?;
-        self.ensure_project_read_allowed(&target).await?;
+        let record = self.current_project_record(&target).await?;
         let key = target.cache_key(bearer);
-        if let Some(project) = self.agy_projects.lock().ok().and_then(|projects| {
+        if let Some(route) = self.agy_projects.lock().ok().and_then(|projects| {
             projects
                 .get(&key)
                 .filter(|(_, expires)| *expires > Instant::now())
-                .map(|(project, _)| project.clone())
+                .map(|(route, _)| route.clone())
         }) {
-            return Ok(project);
+            if !matches!(route, AntigravityRoute::AICode(_)) && record.operation.is_some() {
+                return Err(antigravity_oauth::project_error(record.view().status));
+            }
+            return Ok(route);
         }
         let client = self.http_client().await;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ProjectControlError::Unavailable.proxy_error());
-        }
-        let lookup = antigravity_oauth::lookup_project(&client, bearer, remaining)
+        if let Some((route, expires)) = self
+            .discover_aicode(&target, &client, deadline)
             .await
-            .map_err(|failure| failure.error)?;
-        self.ensure_project_read_allowed(&target).await?;
-        match lookup.eligibility {
-            ProjectEligibility::Ready(project) => {
-                self.cache_agy_project(key, &project);
-                Ok(project)
-            }
-            eligibility => Err(antigravity_oauth::project_error(eligibility.status())),
+            .map_err(|failure| failure.error)?
+        {
+            self.current_project_record(&target).await?;
+            self.cache_agy_route(key, route.clone(), expires);
+            return Ok(route);
         }
+        if record.operation.is_some() {
+            return Err(antigravity_oauth::project_error(record.view().status));
+        }
+        let lookup = timeout_at(
+            deadline,
+            antigravity_oauth::lookup_project(&client, bearer, LOOKUP_TIMEOUT),
+        )
+        .await
+        .map_err(|_| ProjectControlError::Unavailable.proxy_error())?
+        .map_err(|failure| failure.error)?;
+        let route = match lookup.eligibility {
+            ProjectEligibility::Ready(project) => AntigravityRoute::Project(project),
+            eligibility @ (ProjectEligibility::SetupRequired(_) | ProjectEligibility::Missing) => {
+                timeout_at(deadline, projectless_route(&client, bearer))
+                    .await
+                    .map_err(|_| ProjectControlError::Unavailable.proxy_error())??
+                    .ok_or_else(|| antigravity_oauth::project_error(eligibility.status()))?
+            }
+            eligibility => return Err(antigravity_oauth::project_error(eligibility.status())),
+        };
+        self.current_project_record(&target).await?;
+        self.cache_agy_route(key, route.clone(), Instant::now() + PROJECT_TTL);
+        Ok(route)
     }
 
-    async fn ensure_project_read_allowed(&self, target: &ProjectAccount) -> Result<(), ProxyError> {
+    async fn current_project_record(
+        &self,
+        target: &ProjectAccount,
+    ) -> Result<ProjectRecord, ProxyError> {
         if self.credential_persistence_degraded() || self.is_shutting_down() {
             return Err(ProjectControlError::Unavailable.proxy_error());
         }
@@ -173,21 +235,192 @@ impl ServerStateInner {
         {
             return Err(ProjectControlError::Conflict.proxy_error());
         }
-        let record = ProjectRecord::from_account(account);
-        if record.operation.is_some() {
-            return Err(antigravity_oauth::project_error(record.view().status));
-        }
-        Ok(())
+        Ok(ProjectRecord::from_account(account))
     }
 
-    fn cache_agy_project(&self, key: ProjectCacheKey, project: &str) {
+    fn cache_agy_route(&self, key: ProjectCacheKey, route: AntigravityRoute, expires: Instant) {
         if let Ok(mut projects) = self.agy_projects.lock() {
             let now = Instant::now();
             projects.retain(|_, (_, expires)| *expires > now);
             if projects.len() < MAX_PROJECT_CACHE_ENTRIES || projects.contains_key(&key) {
-                projects.insert(key, (project.into(), now + PROJECT_TTL));
+                projects.insert(key, (route, expires));
             }
         }
+    }
+
+    pub(crate) fn invalidate_agy_aicode_token(&self, rejected_bearer: &str) {
+        if let Ok(mut routes) = self.agy_projects.lock() {
+            routes.retain(|_, (route, _)| {
+                !matches!(route, AntigravityRoute::AICode(grant) if grant.bearer() == rejected_bearer)
+            });
+        }
+    }
+
+    async fn discover_aicode(
+        self: &Arc<Self>,
+        target: &ProjectAccount,
+        client: &reqwest::Client,
+        deadline: Instant,
+    ) -> Result<Option<(AntigravityRoute, Instant)>, ControlFailure> {
+        if !target.account.scopes.is_empty()
+            && !target
+                .account
+                .scopes
+                .iter()
+                .any(|scope| scope == agy::AICODE_SCOPE)
+        {
+            return Ok(None);
+        }
+        let state = self.clone();
+        let target = target.clone();
+        let client = client.clone();
+        // A scoped refresh can return a credential receipt after the caller disconnects.
+        tokio::spawn(async move {
+            state
+                .discover_aicode_owned(&target, &client, deadline)
+                .await
+        })
+        .await
+        .map_err(|_| ControlFailure::unavailable(ProjectControlError::Unavailable.proxy_error()))?
+    }
+
+    async fn discover_aicode_owned(
+        &self,
+        target: &ProjectAccount,
+        client: &reqwest::Client,
+        deadline: Instant,
+    ) -> Result<Option<(AntigravityRoute, Instant)>, ControlFailure> {
+        let deadline = deadline.min(Instant::now() + AICODE_TIMEOUT);
+        let unavailable =
+            || ControlFailure::unavailable(ProjectControlError::Unavailable.proxy_error());
+        let request = agy::aicode_refresh_request(&target.account).map_err(|_| {
+            ControlFailure::unavailable(ProjectControlError::ReauthorizationRequired.proxy_error())
+        })?;
+        // The same refresh credential backs both OAuth grants.
+        let refresh_guard = timeout_at(
+            deadline,
+            self.account_refresh_locks
+                .lock(ProviderType::AgyOAuth, &target.account.id),
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        self.current_project_record(target)
+            .await
+            .map_err(ControlFailure::unavailable)?;
+        let started = Instant::now();
+        let response = timeout_at(
+            deadline,
+            crate::clients::oauth::refresh::execute_oauth_json_request(
+                client,
+                ProviderType::AgyOAuth,
+                &request,
+                "Antigravity AICode token refresh",
+            ),
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) if error.kind == OAuthErrorKind::Unsupported => return Ok(None),
+            Err(error) => {
+                if error.immediate_relogin {
+                    self.require_agy_reauthorization(
+                        target,
+                        "Google rejected the Antigravity authorization grant",
+                    )
+                    .await
+                    .map_err(ControlFailure::unavailable)?;
+                }
+                let status = if error.immediate_relogin {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::from_u16(error.status_code).unwrap_or(StatusCode::BAD_GATEWAY)
+                };
+                return Err(ControlFailure::unavailable(ProxyError {
+                    status,
+                    message: error.message,
+                }));
+            }
+        };
+        if response
+            .get("refresh_token")
+            .or_else(|| response.get("refreshToken"))
+            .and_then(Value::as_str)
+            .is_some_and(|rotated| {
+                !rotated.is_empty() && target.account.refresh_token.as_deref() != Some(rotated)
+            })
+        {
+            // The scoped exchange has no receipt that authorizes replacing the broader grant.
+            self.require_agy_reauthorization(
+                target,
+                "Google rotated the refresh token during a scoped Antigravity grant",
+            )
+            .await
+            .map_err(ControlFailure::unavailable)?;
+            return Err(ControlFailure::unavailable(
+                ProjectControlError::ReauthorizationRequired.proxy_error(),
+            ));
+        }
+        let token: OAuthTokenResponse = serde_json::from_value(response).map_err(|_| {
+            ControlFailure::unavailable(ProxyError::bad_gateway(
+                "Invalid Antigravity AICode token response",
+            ))
+        })?;
+        drop(refresh_guard);
+        if !token
+            .scope
+            .as_deref()
+            .is_some_and(|scope| scope.split_whitespace().eq([agy::AICODE_SCOPE]))
+        {
+            return Ok(None);
+        }
+        agy::validate_token_response(&token, false)
+            .map_err(|message| ControlFailure::unavailable(ProxyError::bad_gateway(message)))?;
+        if target.account.access_token.as_deref() == Some(&token.access_token) {
+            return Err(ControlFailure::unavailable(ProxyError::bad_gateway(
+                "Google returned the original token for the scoped Antigravity AICode grant",
+            )));
+        }
+        let lifetime =
+            Duration::from_secs(token.expires_in.unwrap_or(0).saturating_sub(30).max(0) as u64)
+                .min(PROJECT_TTL);
+        let expires = started + lifetime;
+        let remaining = deadline
+            .min(expires)
+            .saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(unavailable());
+        }
+        let grant = aicode::discover(client, token.access_token, remaining).await?;
+        Ok(grant.map(|grant| (AntigravityRoute::AICode(Arc::new(grant)), expires)))
+    }
+
+    async fn require_agy_reauthorization(
+        &self,
+        target: &ProjectAccount,
+        message: &'static str,
+    ) -> Result<(), ProxyError> {
+        self.try_mutate_accounts_immediate(|store| {
+            let id = &target.account.id;
+            if store.account_incarnation(id) != Some(target.incarnation)
+                || !store
+                    .find_for_provider(ProviderType::AgyOAuth, Some(id))
+                    .is_some_and(|account| {
+                        target.matches(account, ProjectWrite::CredentialEvidence)
+                    })
+            {
+                return Err(ProjectControlError::Conflict.proxy_error());
+            }
+            store.mark_native_refresh_failure_with_relogin_hint(
+                id,
+                message.into(),
+                OAuthErrorKind::ProviderRejected,
+                true,
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|_| ProjectControlError::Unavailable.proxy_error())?
     }
 
     pub(crate) async fn manage_agy_project(
@@ -227,7 +460,7 @@ impl ServerStateInner {
             return Ok(record.view());
         }
         if let Ok(mut cache) = self.agy_projects.lock() {
-            cache.retain(|(incarnation, _, _), _| *incarnation != initial.incarnation);
+            cache.retain(|(incarnation, _, _, _), _| *incarnation != initial.incarnation);
         }
 
         let refresh = self
@@ -249,6 +482,29 @@ impl ServerStateInner {
         }
         let bearer = target.bearer()?;
         let client = self.http_client().await;
+        if record.operation.is_none() {
+            match self
+                .discover_aicode(&target, &client, Instant::now() + AICODE_TIMEOUT)
+                .await
+            {
+                Ok(Some((route, expires))) => {
+                    return self
+                        .confirm_projectless_route(&target, &mut record, route, expires)
+                        .await;
+                }
+                Ok(None) => {}
+                Err(failure) => {
+                    record.status = failure.status;
+                    return self
+                        .write_project_record(
+                            &target,
+                            &mut record,
+                            ProjectWrite::CredentialEvidence,
+                        )
+                        .await;
+                }
+            }
+        }
         let lookup = antigravity_oauth::lookup_project(&client, bearer, LOOKUP_TIMEOUT).await;
         record.status = match &lookup {
             Ok(result) => result.eligibility.status(),
@@ -277,6 +533,37 @@ impl ServerStateInner {
             return self
                 .confirm_project(&target, &client, &mut record, project)
                 .await;
+        }
+
+        if record.operation.is_none()
+            && matches!(
+                record.status,
+                ProjectStatus::SetupRequired | ProjectStatus::Missing
+            )
+        {
+            match projectless_route(&client, bearer).await {
+                Ok(Some(route)) => {
+                    return self
+                        .confirm_projectless_route(
+                            &target,
+                            &mut record,
+                            route,
+                            Instant::now() + PROJECT_TTL,
+                        )
+                        .await;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    record.status = ProjectStatus::Unavailable;
+                    self.write_project_record(
+                        &target,
+                        &mut record,
+                        ProjectWrite::CredentialEvidence,
+                    )
+                    .await?;
+                    return Err(error.into());
+                }
+            }
         }
 
         if record.operation.is_some() || action == ProjectAction::Check {
@@ -444,7 +731,7 @@ impl ServerStateInner {
             client,
             ProviderType::ANTIGRAVITY_OAUTH_ORIGIN,
             bearer,
-            project,
+            Some(project),
             LOOKUP_TIMEOUT,
         )
         .await;
@@ -453,8 +740,28 @@ impl ServerStateInner {
             .write_project_record(target, record, ProjectWrite::CredentialEvidence)
             .await?;
         if models.is_ok() {
-            self.cache_agy_project(target.cache_key(bearer), project);
+            self.cache_agy_route(
+                target.cache_key(bearer),
+                AntigravityRoute::Project(project.into()),
+                Instant::now() + PROJECT_TTL,
+            );
         }
+        Ok(view)
+    }
+
+    async fn confirm_projectless_route(
+        &self,
+        target: &ProjectAccount,
+        record: &mut ProjectRecord,
+        route: AntigravityRoute,
+        expires: Instant,
+    ) -> anyhow::Result<ProjectView> {
+        record.status = ProjectStatus::ReadyWithoutProject;
+        record.catalog_ready = Some(true);
+        let view = self
+            .write_project_record(target, record, ProjectWrite::CredentialEvidence)
+            .await?;
+        self.cache_agy_route(target.cache_key(target.bearer()?), route, expires);
         Ok(view)
     }
 

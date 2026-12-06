@@ -17,7 +17,7 @@
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "1a6dd5198eefa4a14943d84b1b106ecdeb03725b92a5aff7406d6144016133c8"
+      "sha256": "5f7f8a47de05ab25904711ebfee3818fbdc35bdc0c59f37535c7e35269382cc7"
     },
     {
       "path": "src/domain/providers/credentials.rs",
@@ -25,7 +25,7 @@
     },
     {
       "path": "src/domain/providers/model.rs",
-      "sha256": "a824f0c09c9990bf48919b20e3f3c40b1011c46de9b99c8d81d283c35da56441"
+      "sha256": "8ad61a1ecd230fb9565063fa769fa1565273554c5a6cbfc1dd117789b16efa67"
     },
     {
       "path": "src/domain/providers/model_routing.rs",
@@ -33,11 +33,11 @@
     },
     {
       "path": "src/domain/providers/runtime.rs",
-      "sha256": "40f4c2620d692e68adb38f3fc6aa33092783e2837b239d719a8a4daee85c68c0"
+      "sha256": "e0c366268d2e27418c010114b1c64729fb8145cb84a60588108323b45ba905c5"
     },
     {
       "path": "src/domain/providers/store.rs",
-      "sha256": "0470b45827af49ce2c081921620b8f3b218c0336a2475588ab064082e68dde45"
+      "sha256": "672090537c0b7e6107314c02c506aed465c25d9b3c49f9175ee13f2f96ac6722"
     }
   ],
   "entries": [

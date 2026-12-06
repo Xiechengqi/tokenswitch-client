@@ -1,6 +1,6 @@
 # Antigravity 网页一次性码与反代状态
 
-Antigravity OAuth 支持将一次性码授权的账号用于 Claude 和 Gemini。新建供应商时选择 **Antigravity OAuth**，在配置页生成 Google 授权链接并粘贴一次性码。已有账号可直接选择。[架构](../architecture/overview.md#45-antigravity-oauth)
+Antigravity OAuth 使用一次性码授权的账号提供 Gemini API。新建供应商时选择 **Antigravity OAuth**，在配置页生成 Google 授权链接并粘贴一次性码。已有账号可直接选择。历史 Claude 入口可在原记录中查阅。[架构](../architecture/overview.md#45-antigravity-oauth)
 
 ## 远程 Web 认证
 
@@ -10,7 +10,7 @@ Antigravity OAuth 支持将一次性码授权的账号用于 Claude 和 Gemini�
 
 ## Antigravity Project
 
-换码后，Client 查询当前 Google 账号的 Project 和开通资格。已有账号可在认证中心点击 **检查 Project**。Google 返回可开通的默认档位时，账号卡片会显示 **开通 Project**。需要验证时，用同一 Google 账号进入官方 Antigravity 完成提示的步骤，再检查 Project。
+换码后，Client 先检查 AICode 授权和模型目录。符合资格的账号可直接使用 Gemini。旧 Cloud Code 路径优先使用 Google 返回的 Project，也支持通过同账号的模型目录验证无 Project 请求。已有账号可在认证中心点击 **检查 Project**。旧路径需要 Project 且 Google 返回可开通的默认档位时，账号卡片会显示 **开通 Project**。需要验证时，用同一 Google 账号进入官方 Antigravity 完成提示的步骤，再检查 Project。
 
 开通会提交一次 Google 请求，并保存 Google 返回的操作回执。如果显示开通中或结果待确认，可点击 **检查 Project** 继续等待或查询结果。重启后 Client 会继续使用已保存的回执。Google 确认项目后，Client 再检查模型目录是否可用。
 
@@ -22,7 +22,8 @@ Antigravity OAuth 支持将一次性码授权的账号用于 Claude 和 Gemini�
 
 ## 推理与历史数据
 
-- 模型发现、模型测试和推理使用 Google 为绑定账号返回的 Antigravity Project。Project 就绪后，可在供应商条目测试 Claude 和 Gemini，也可在 Router 的 Share「连接」弹窗测试。Gemini Share 的签名目录使用 `gemini.antigravity_oauth` 与 `special.antigravity_oauth`。
+- 模型发现、模型测试和推理使用绑定账号选中的 Google 接口。账号就绪后，可在供应商条目或 Router 的 Share「连接」弹窗测试 Gemini。Gemini Share 的签名目录使用 `gemini.antigravity_oauth` 与 `special.antigravity_oauth`。
+- 已绑定 Gemini 的旧 Share 同步后只发布可用接口。仅有历史 Claude 绑定的 Share 会留在原记录中。若需继续共享，可在 Client 选择有效的 Gemini 绑定。
 - 历史供应商、Share 和本机授权记录供查阅，原标识及用量归属保留。需要恢复推理时，新建 Antigravity OAuth 供应商并绑定一次性码账号。
 - 需要清理时，先移除引用该供应商的 Share 绑定，再删除 Provider 或供应商组合，最后删除账号。管理接口 `GET /api/accounts` 提供脱敏账号，`GET /api/accounts/:id/delete-preview` 列出阻止删除的引用，`DELETE /api/accounts/:id` 执行显式删除。移除 Share 的最后一个绑定会删除该 Share。历史用量仍归属原 ID。
 

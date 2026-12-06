@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use crate::domain::codebuddy::CodeBuddySite;
 
 use super::credentials::{CredentialPatch, ProviderView};
-use super::model::{AppKind, CodexServiceTier, Provider, ProviderMeta};
+use super::model::{AppKind, CodexServiceTier, Provider, ProviderMeta, ProviderType};
 use super::model_routing::normalize_and_validate_provider_model_routing;
 use super::probe::{automatic_probe_app, profile_id_supports_probe};
 use super::registry::{
@@ -1035,7 +1035,21 @@ fn api_format_for_protocol(protocol: UpstreamProtocol) -> Option<&'static str> {
 }
 
 impl ProviderBundleView {
-    pub fn from_surface_views(surface_views: Vec<ProviderView>) -> anyhow::Result<Self> {
+    pub fn from_surface_views(mut surface_views: Vec<ProviderView>) -> anyhow::Result<Self> {
+        // Existing Share references can still point at a retired Claude sibling.
+        // An editable Antigravity Bundle uses the active Gemini row as its source.
+        if surface_views.iter().any(|view| {
+            view.provider_type == ProviderType::AntigravityOAuth
+                && view.app == AppKind::Gemini
+                && view
+                    .provider_type
+                    .stored_retirement(view.app, view.profile_schema_revision)
+                    .is_none()
+        }) {
+            surface_views.retain(|view| {
+                view.provider_type != ProviderType::AntigravityOAuth || view.app == AppKind::Gemini
+            });
+        }
         let first = surface_views
             .first()
             .context("Provider Bundle has no Surfaces")?;
@@ -1044,7 +1058,7 @@ impl ProviderBundleView {
             .to_string();
         let retired = first
             .provider_type
-            .stored_retirement(first.profile_schema_revision)
+            .stored_retirement(first.app, first.profile_schema_revision)
             .is_some();
         // The retained Gemini row can predate edits to the other interfaces.
         let first = if retired {

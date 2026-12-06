@@ -63,6 +63,7 @@ it("shows a copyable Google link and submits only the pasted code", async () => 
 
 it.each([
   { status: "setup_required", canOpen: true },
+  { status: "ready_without_project", canOpen: false },
   { status: "confirmation_pending", canOpen: false },
   { status: "provisioning", canOpen: false },
   { status: "ineligible", canOpen: false },

@@ -1202,7 +1202,7 @@ fn connect_info_for_share(
         let Some(binding) = share.bindings.iter().find(|binding| binding.app == *app) else {
             return false;
         };
-        !binding.provider_type.is_retired()
+        binding.provider_type.app_retirement(*app).is_none()
             && (*app != AppKind::Gemini
                 || (crate::domain::sharing::shares::share_app_api_enabled(share, *app)
                     && providers.providers.iter().any(|p| {

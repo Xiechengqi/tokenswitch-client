@@ -2,6 +2,7 @@ mod agy_oauth {
     use super::*;
     use axum::response::IntoResponse;
     use sha2::Digest;
+    use std::collections::BTreeSet;
     use tokenswitch_client::domain::accounts::agy;
 
     async fn client_invoke(app: &Router, command: &str, args: Value) -> Response {
@@ -54,7 +55,7 @@ mod agy_oauth {
         let upstream = Router::new()
             .route("/token", post(|axum::Form(form): axum::Form<BTreeMap<String, String>>| async move {
                 let token = if form["grant_type"] == "refresh_token" { "rotated-access" } else { "access-token" };
-                Json(json!({"access_token":token,"refresh_token":"refresh-token","expires_in":3600}))
+                Json(json!({"access_token":token,"refresh_token":"refresh-token","expires_in":3600,"scope":"openid"}))
             }))
             .route("/oauth2/v1/userinfo", get(|| async {
                 Json(json!({"id":"agy-verified","email":"agy-verified@example.org"}))
@@ -96,6 +97,9 @@ mod agy_oauth {
                     Json(json!({"name":"operations/open-project","done":false})).into_response()
                 }
                 "/v1internal:fetchAvailableModels" => {
+                    if body == json!({}) {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
                     assert_eq!(headers["authorization"], "Bearer rotated-access");
                     assert_eq!(body["project"], "authorized-project");
                     fixture.catalog_reads.fetch_add(1, Ordering::SeqCst);
@@ -147,7 +151,6 @@ mod agy_oauth {
                 "modelPolicy":"single", "upstreamModel":"fixture-model",
                 "managedAccount":{"accountId":account_id,"authIdentityGeneration":generation},
                 "surfaces":[
-                    {"app":"claude","profileId":"claude.antigravity_oauth","enabled":true},
                     {"app":"gemini","profileId":"gemini.antigravity_oauth","enabled":true}
                 ]
             })
@@ -165,8 +168,86 @@ mod agy_oauth {
         let (status, result) =
             custom_share_api(&app, &owner, Method::POST, path, bundle(id, generation)).await;
         assert_eq!(status, StatusCode::OK, "{result}");
-        assert_eq!(result["bundle"]["enabledApps"], json!(["claude", "gemini"]));
-        assert_eq!(result["bundle"]["testApp"], "claude");
+        assert_eq!(result["bundle"]["enabledApps"], json!(["gemini"]));
+        assert_eq!(result["bundle"]["testApp"], "gemini");
+        let mut claude_draft = bundle(id, generation);
+        claude_draft["id"] = json!("forbidden-claude");
+        claude_draft["surfaces"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"app":"claude","profileId":"claude.antigravity_oauth","enabled":true}));
+        let (status, _) = custom_share_api(&app, &owner, Method::POST, path, claude_draft).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let mut historical = state
+            .providers_snapshot()
+            .await
+            .providers
+            .into_iter()
+            .find(|stored| {
+                stored.app == AppKind::Gemini && stored.provider.id == "antigravity-code"
+            })
+            .unwrap();
+        historical.resource.profile_id = Some(
+            tokenswitch_client::domain::providers::registry::ProfileId::parse(
+                "claude.antigravity_oauth",
+            )
+            .unwrap(),
+        );
+        historical.resource.create_request_id = None;
+        state
+            .mutate_providers_immediate(move |providers| {
+                providers.upsert_with_resource(
+                    AppKind::Claude,
+                    historical.provider,
+                    historical.resource,
+                );
+            })
+            .await
+            .unwrap();
+        let (status, blocked) = custom_share_api(
+            &app,
+            &owner,
+            Method::POST,
+            "/web-api/invoke/model_test_provider",
+            json!({"appType":"claude","providerId":"antigravity-code"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{blocked}");
+        assert_eq!(blocked["success"], false, "{blocked}");
+        assert_eq!(
+            blocked["message"],
+            "Antigravity OAuth is available on the Gemini API only"
+        );
+        let (status, blocked) = custom_share_api(
+            &app,
+            &owner,
+            Method::POST,
+            "/api/providers/antigravity-code/fetch-models",
+            json!({"app":"claude"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "{blocked}");
+        let mut edit = bundle(id, generation);
+        edit["expectedRevision"] = result["bundle"]["revision"].clone();
+        edit["name"] = json!("Antigravity Gemini");
+        let (status, edited) = custom_share_api(
+            &app,
+            &owner,
+            Method::PATCH,
+            "/api/provider-bundles/antigravity-code",
+            edit,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{edited}");
+        assert_eq!(edited["bundle"]["enabledApps"], json!(["gemini"]));
+        assert!(state
+            .providers_snapshot()
+            .await
+            .providers
+            .iter()
+            .any(
+                |stored| stored.app == AppKind::Claude && stored.provider.id == "antigravity-code"
+            ));
         let open_path = "/web-api/invoke/auth_open_agy_project";
         let check_path = "/web-api/invoke/auth_check_agy_project";
         let project_request = json!({"accountId":id,"authIdentityGeneration":generation});
@@ -272,24 +353,19 @@ mod agy_oauth {
         }
         assert_eq!(fixture.submissions.load(Ordering::SeqCst), 1);
 
-        for (surface, test_model) in [
-            ("claude", "claude-sonnet-4-6"),
-            ("gemini", "gemini-3.5-flash-medium"),
-        ] {
-            let provider_id = &result["bundle"]["surfaces"][surface]["provider"]["id"];
-            assert!(provider_id.is_string(), "{result}");
-            let (status, report) = custom_share_api(
-                &app,
-                &owner,
-                Method::POST,
-                "/web-api/invoke/model_test_provider",
-                json!({"appType": surface, "providerId": provider_id}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{surface}: {report}");
-            assert_eq!(report["success"], true, "{surface}: {report}");
-            assert_eq!(report["modelUsed"], test_model);
-        }
+        let provider_id = &result["bundle"]["surfaces"]["gemini"]["provider"]["id"];
+        assert!(provider_id.is_string(), "{result}");
+        let (status, report) = custom_share_api(
+            &app,
+            &owner,
+            Method::POST,
+            "/web-api/invoke/model_test_provider",
+            json!({"appType": "gemini", "providerId": provider_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["success"], true, "{report}");
+        assert_eq!(report["modelUsed"], "gemini-3.5-flash-medium");
         let discovered = app
             .clone()
             .oneshot(json_request(
@@ -313,7 +389,7 @@ mod agy_oauth {
             }}),
         ).await;
         assert_eq!(status, StatusCode::OK, "{share}");
-        assert_eq!(share["bindings"].as_array().unwrap().len(), 2);
+        assert_eq!(share["bindings"].as_array().unwrap().len(), 1);
         let share_id = share["id"].as_str().unwrap();
         configure_share_router_identity(&state).await;
         // Replacing the Router configuration also rebuilds the HTTP client.
@@ -322,39 +398,78 @@ mod agy_oauth {
         let (status, persisted) =
             custom_share_api(&app, &owner, Method::GET, "/api/shares", Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{persisted}");
-        let persisted = serde_json::from_value(persisted["shares"][0].clone()).unwrap();
+        let mut persisted: tokenswitch_client::domain::sharing::shares::Share =
+            serde_json::from_value(persisted["shares"][0].clone()).unwrap();
+        persisted
+            .bindings
+            .push(tokenswitch_client::domain::sharing::shares::ShareBinding {
+                app: AppKind::Claude,
+                provider_id: "antigravity-code".into(),
+                provider_type: ProviderType::AntigravityOAuth,
+            });
+        persisted
+            .enabled_apps
+            .get_or_insert_with(|| BTreeSet::from([AppKind::Gemini]))
+            .insert(AppKind::Claude);
+        state
+            .mutate_shares_immediate(|store| {
+                let stored = store.shares.iter_mut().find(|s| s.id == share_id).unwrap();
+                *stored = persisted.clone();
+            })
+            .await
+            .unwrap();
+        let (status, connect) = custom_share_api(
+            &app,
+            &owner,
+            Method::GET,
+            &format!("/api/shares/{share_id}/connect-info"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{connect}");
+        let snippets = connect["snippets"].as_array().unwrap();
+        assert_eq!(snippets.len(), 1, "{connect}");
+        assert_eq!(snippets[0]["app"], "gemini");
         let runtime = tokenswitch_client::domain::sharing::router_contract::descriptor_for_share(
             &persisted,
             &state.providers_snapshot().await,
         );
         let runtime = serde_json::to_value(runtime).unwrap();
-        for (surface, api_type, model, response_mode) in [
-            ("claude", "anthropic", "claude-sonnet-4-6", "anthropic_sse"),
-            ("gemini", "gemini", "gemini-3.5-flash-medium", "gemini_sse"),
-        ] {
-            let probe = &runtime["appRuntimes"][surface]["modelProbe"];
-            assert_eq!(probe["apiType"], api_type, "{runtime}");
-            assert_eq!(probe["requestedModel"], model);
-            assert_eq!(probe["responseMode"], response_mode);
-            assert_eq!(probe["healthFingerprint"].as_str().unwrap().len(), 64);
-            let request = router_ingress_request(
-                json_request(
-                    Method::POST,
-                    probe["path"].as_str().unwrap(),
-                    probe["body"].clone(),
-                    None,
-                ),
-                Some(share_id),
-                surface,
-            )
-            .await;
-            let response = app.clone().oneshot(request).await.unwrap();
-            let status = response.status();
-            let body = to_bytes(response.into_body(), 32_768).await.unwrap();
-            let body = String::from_utf8_lossy(&body);
-            assert_eq!(status, StatusCode::OK, "{surface}: {body}");
-            assert!(body.contains("antigravity fixture"), "{surface}: {body}");
-        }
+        assert_eq!(runtime["support"]["claude"], false);
+        assert!(runtime["bindings"].get("claude").is_none());
+        assert!(runtime["appRuntimes"]["claude"].is_null());
+        let mut historical_only = persisted.clone();
+        historical_only.enabled_apps = Some(BTreeSet::from([AppKind::Claude]));
+        let retired = tokenswitch_client::domain::sharing::router_contract::descriptor_for_share(
+            &historical_only,
+            &state.providers_snapshot().await,
+        );
+        assert!(!retired.support.claude && !retired.support.gemini);
+        assert_eq!(
+            retired.bindings.get(&AppKind::Claude).unwrap(),
+            "antigravity-code"
+        );
+        assert!(retired.app_runtimes.claude.is_none());
+        let probe = &runtime["appRuntimes"]["gemini"]["modelProbe"];
+        assert_eq!(probe["apiType"], "gemini", "{runtime}");
+        assert_eq!(probe["requestedModel"], "gemini-3.5-flash-medium");
+        assert_eq!(probe["responseMode"], "gemini_sse");
+        assert_eq!(probe["healthFingerprint"].as_str().unwrap().len(), 64);
+        let request = router_ingress_request(
+            json_request(
+                Method::POST,
+                probe["path"].as_str().unwrap(),
+                probe["body"].clone(),
+                None,
+            ),
+            Some(share_id),
+            "gemini-probe",
+        )
+        .await;
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 32_768).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("antigravity fixture"));
 
         let request = router_ingress_request(
             json_request(Method::GET, "/v1beta/models", Value::Null, None),
@@ -368,17 +483,20 @@ mod agy_oauth {
         assert_eq!(status, StatusCode::OK, "{catalog}");
         assert_eq!(catalog["models"][0]["name"], "models/fixture-model");
 
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let request = router_ingress_request(
+                json_request(Method::POST, path, json!({"model":"fixture-model","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}), None),
+                Some(share_id),
+                path,
+            ).await;
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(
+                response.status().is_client_error(),
+                "{path}: {}",
+                response.status()
+            );
+        }
         for (path, body, text) in [
-            (
-                "/v1/messages",
-                json!({"model":"fixture-model","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}),
-                "antigravity fixture",
-            ),
-            (
-                "/v1/messages/count_tokens",
-                json!({"model":"fixture-model","messages":[{"role":"user","content":"hello"}]}),
-                "input_tokens",
-            ),
             (
                 "/v1beta/models/fixture-model:streamGenerateContent?alt=sse",
                 json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]}),
@@ -409,6 +527,204 @@ mod agy_oauth {
     }
 
     #[tokio::test]
+    async fn gemini_uses_account_catalogs_and_inference_without_a_project() {
+        if agy::client_id().is_none() {
+            return;
+        }
+        const AICODE_SCOPE: &str = "https://www.googleapis.com/auth/aicode";
+        for aicode in [true, false] {
+            let state = committed_test_state();
+            let app = app_router(state.clone());
+            let owner = setup_and_login(&app).await;
+            let scoped_exchanges = Arc::new(AtomicUsize::new(0));
+            let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let upstream = Router::new()
+                .route("/token", post({
+                    let scoped_exchanges = scoped_exchanges.clone();
+                    move |axum::Form(form): axum::Form<BTreeMap<String, String>>| async move {
+                        if form["grant_type"] == "refresh_token" {
+                            assert!(aicode);
+                            assert_eq!(form["scope"], AICODE_SCOPE);
+                            assert_eq!(form["refresh_token"], "account-refresh");
+                            scoped_exchanges.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({"access_token":"scoped-access","expires_in":3600,"scope":AICODE_SCOPE}))
+                        } else {
+                            assert_eq!(form["grant_type"], "authorization_code");
+                            let scope = if aicode { AICODE_SCOPE } else { "openid" };
+                            Json(json!({"access_token":"account-access","refresh_token":"account-refresh","expires_in":3600,"scope":scope}))
+                        }
+                    }
+                }))
+                .route("/oauth2/v1/userinfo", get(|| async { Json(json!({"id":"paid-gemini-fixture"})) }))
+                .fallback({
+                    let denied = denied.clone();
+                    move |method: Method, uri: axum::http::Uri, headers: HeaderMap, body: Bytes| async move {
+                        let path = uri.path();
+                        if aicode {
+                            assert_eq!(headers["host"], "aicode.googleapis.com");
+                            assert_eq!(headers["authorization"], "Bearer scoped-access");
+                        } else {
+                            assert_eq!(headers["authorization"], "Bearer account-access");
+                        }
+                        assert!(!headers.contains_key("x-goog-user-project"));
+                        match path {
+                            "/v1alpha:fetchLicenses" if aicode => {
+                                assert_eq!(method, Method::GET);
+                                if denied.load(Ordering::SeqCst) {
+                                    return (StatusCode::FORBIDDEN, Json(json!({
+                                        "error":{"code":7,"details":[{"reason":"INELIGIBLE_ACCOUNT"}]}
+                                    }))).into_response();
+                                }
+                                return Json(json!({"licenses":[{"userTier":"g1-pro-tier"}]})).into_response();
+                            }
+                            "/v1alpha:fetchConfig" if aicode => {
+                                assert_eq!(method, Method::GET);
+                                return Json(json!({
+                                    "availableModels":[{"modelId":"fixture-model","displayName":"Fixture"},{"modelId":"disabled"}],
+                                    "availableExperiences":[{"name":"fixture-experience","model":{"modelId":"fixture-model"}},
+                                        {"name":"disabled-experience","model":{"modelId":"disabled"},"surfaceConfig":{"disabled":true}}]
+                                })).into_response();
+                            }
+                            _ => {}
+                        }
+                        assert_eq!(method, Method::POST);
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert!(body.get("project").is_none(), "{body}");
+                        match path {
+                            "/v1internal:loadCodeAssist" if !aicode => return Json(json!({"allowedTiers":[{"id":"fixture-tier","isDefault":true}]})).into_response(),
+                            "/v1internal:fetchAvailableModels" if !aicode => {
+                                assert_eq!(body, json!({}));
+                                return Json(json!({"models":{"fixture-model":{}}})).into_response();
+                            }
+                            "/v1alpha:generateContent" | "/v1alpha:streamGenerateContent" if aicode => {
+                                assert!(body["contents"].is_array(), "{body}");
+                                assert!(body.get("request").is_none());
+                                assert_eq!(body["entitlement"]["userTier"], "g1-pro-tier");
+                                assert_eq!(body["aicode"]["experience"], "fixture-experience");
+                                assert!(body.get("model").is_none());
+                            }
+                            "/v1internal:generateContent" | "/v1internal:streamGenerateContent" if !aicode => {
+                                assert!(body["request"]["contents"].is_array());
+                                assert_eq!(body["model"], "fixture-model");
+                                assert!(body.get("requestType").is_none());
+                            }
+                            _ => panic!("unexpected Antigravity operation {path}"),
+                        }
+                        let body = json!({
+                            "candidates":[{"content":{"role":"model","parts":[{"text":"Gemini projectless fixture"}]},
+                                "finishReason":if aicode {json!(1)} else {json!("STOP")}}],
+                            "usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}
+                        });
+                        if path.ends_with(":streamGenerateContent") {
+                            assert_eq!(uri.query(), Some("alt=sse"));
+                            ([("content-type", "text/event-stream")], format!("data: {body}\n\n")).into_response()
+                        } else {
+                            Json(body).into_response()
+                        }
+                    }
+                });
+            let (proxy, tls, tunnel) = spawn_fixed_endpoint_tls_mock(upstream).await;
+            install_fixed_endpoint_test_client(&state, proxy).await;
+            let (status, session) = custom_share_api(
+                &app,
+                &owner,
+                Method::POST,
+                "/web-api/invoke/auth_start_login",
+                json!({"authProvider":"agy_oauth"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{session}");
+            let (status, account) = custom_share_api(&app, &owner, Method::POST,
+                "/web-api/invoke/auth_submit_oauth_code",
+                json!({"authProvider":"agy_oauth","deviceCode":session["device_code"],"code":"4/paid-gemini"})).await;
+            assert_eq!(status, StatusCode::OK, "{account}");
+            assert_eq!(
+                account["antigravityProject"]["status"],
+                "ready_without_project"
+            );
+            assert_eq!(account["antigravityProject"]["catalogReady"], true);
+            let (status, bundle) = custom_share_api(&app, &owner, Method::POST, "/api/provider-bundles",
+                json!({
+                    "id":"paid-gemini", "name":"Paid Gemini", "familyId":"family.antigravity_oauth",
+                    "modelPolicy":"single", "upstreamModel":"fixture-model",
+                    "managedAccount":{"accountId":account["id"],"authIdentityGeneration":account["authIdentityGeneration"]},
+                    "surfaces":[{"app":"gemini","profileId":"gemini.antigravity_oauth","enabled":true}]
+                })).await;
+            assert_eq!(status, StatusCode::OK, "{bundle}");
+            let (status, models) = custom_share_api(
+                &app,
+                &owner,
+                Method::POST,
+                "/api/providers/paid-gemini/fetch-models",
+                json!({"app":"gemini"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{models}");
+            assert_eq!(models["models"].as_array().unwrap().len(), 1);
+            assert_eq!(models["models"][0]["id"], "fixture-model");
+            let provider_id = &bundle["bundle"]["surfaces"]["gemini"]["provider"]["id"];
+            let (status, report) = custom_share_api(
+                &app,
+                &owner,
+                Method::POST,
+                "/web-api/invoke/model_test_provider",
+                json!({"appType":"gemini","providerId":provider_id}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{report}");
+            assert_eq!(report["success"], true, "{report}");
+            let (status, share) = custom_share_api(&app, &owner, Method::POST,
+                "/web-api/invoke/save_provider_bundle_share", json!({"params":{
+                    "bundleId":"paid-gemini","enabled":true,"subdomain":"fixture-gemini","freeAccess":true,
+                    "tokenLimit":500,"parallelLimit":3,"expiresAt":"2099-01-01T00:00:00Z"
+                }})).await;
+            assert_eq!(status, StatusCode::OK, "{share}");
+            configure_share_router_identity(&state).await;
+            install_fixed_endpoint_test_client(&state, proxy).await;
+            let share_id = share["id"].as_str().unwrap();
+            let req = router_ingress_request(
+                json_request(
+                    Method::POST,
+                    "/v1beta/models/fixture-model:streamGenerateContent?alt=sse",
+                    json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]}),
+                    None,
+                ),
+                Some(share_id),
+                "paid-gemini",
+            )
+            .await;
+            let response = app.clone().oneshot(req).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 32_768).await.unwrap();
+            let body = String::from_utf8_lossy(&bytes);
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains("Gemini projectless fixture"), "{body}");
+            assert!(body.contains("\"finishReason\":\"STOP\""), "{body}");
+            assert_eq!(scoped_exchanges.load(Ordering::SeqCst), usize::from(aicode));
+            assert_eq!(
+                state
+                    .find_account_by_id(account["id"].as_str().unwrap())
+                    .await
+                    .unwrap()
+                    .access_token
+                    .as_deref(),
+                Some("account-access")
+            );
+            if aicode {
+                denied.store(true, Ordering::SeqCst);
+                let (status, project) = custom_share_api(&app, &owner, Method::POST,
+                    "/web-api/invoke/auth_check_agy_project", json!({
+                        "accountId":account["id"],"authIdentityGeneration":account["authIdentityGeneration"]
+                    })).await;
+                assert_eq!(status, StatusCode::OK, "{project}");
+                assert_eq!(project["status"], "ineligible");
+            }
+            tls.abort();
+            tunnel.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn uncertain_project_submission_reconciles_after_restart_without_resubmitting() {
         if agy::client_id().is_none() {
             return;
@@ -420,7 +736,7 @@ mod agy_oauth {
         let grant_project = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let upstream = Router::new()
             .route("/token", post(|| async {
-                Json(json!({"access_token":"uncertain-access","refresh_token":"uncertain-refresh","expires_in":3600}))
+                Json(json!({"access_token":"uncertain-access","refresh_token":"uncertain-refresh","expires_in":3600,"scope":"openid"}))
             }))
             .route("/oauth2/v1/userinfo", get(|| async { Json(json!({"id":"uncertain-fixture"})) }))
             .fallback_service(post({
@@ -447,6 +763,9 @@ mod agy_oauth {
                             (StatusCode::TEMPORARY_REDIRECT, [("location", "/v1internal:onboardUser")]).into_response()
                         }
                         "/v1internal:fetchAvailableModels" => {
+                            if body == json!({}) {
+                                return StatusCode::BAD_REQUEST.into_response();
+                            }
                             assert_eq!(body["project"], "reconciled-project");
                             Json(json!({"models":{}})).into_response()
                         }
@@ -561,7 +880,7 @@ mod agy_oauth {
                 }
                 let result = match form.get("code").map(String::as_str) {
                     Some("4/missing-refresh") => json!({"access_token":"incomplete-access","expires_in":3600}),
-                    Some(_) => json!({"access_token":"local-access","refresh_token":"local-refresh","expires_in":3600}),
+                    Some(_) => json!({"access_token":"local-access","refresh_token":"local-refresh","expires_in":3600,"scope":"openid"}),
                     None if form["refresh_token"] == "local-refresh" => json!({"access_token":"local-renewed","refresh_token":"rotated-refresh","expires_in":3600}),
                     None => json!({"access_token":"local-renewed","expires_in":3600}),
                 };

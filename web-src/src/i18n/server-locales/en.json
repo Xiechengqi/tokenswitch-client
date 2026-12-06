@@ -10,6 +10,7 @@
     "project": {
       "unchecked": "Project not checked",
       "ready": "Project ready",
+      "ready_without_project": "Gemini ready without a Project",
       "setup_required": "Project setup required",
       "validation_required": "Google verification required",
       "ineligible": "Account ineligible for setup",

@@ -157,6 +157,7 @@ async fn spawn_fixed_endpoint_tls_mock(
                         | Some("api.githubcopilot.com:443")
                         | Some("oauth2.googleapis.com:443")
                         | Some("www.googleapis.com:443")
+                        | Some("aicode.googleapis.com:443")
                         | Some("daily-cloudcode-pa.googleapis.com:443")
                         | Some("cloudcode-pa.googleapis.com:443")
                 ) {

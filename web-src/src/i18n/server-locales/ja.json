@@ -10,6 +10,7 @@
     "project": {
       "unchecked": "プロジェクト未確認",
       "ready": "プロジェクト利用可能",
+      "ready_without_project": "プロジェクトなしで Gemini を利用可能",
       "setup_required": "プロジェクトの設定が必要",
       "validation_required": "Google の確認が必要",
       "ineligible": "アカウントは設定の対象外です",

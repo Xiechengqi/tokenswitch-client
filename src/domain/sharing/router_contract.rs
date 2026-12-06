@@ -1211,12 +1211,12 @@ pub fn descriptor_for_share_with_accounts_and_usage(
 ) -> ShareDescriptor {
     let mut bindings = BTreeMap::new();
     if share.bindings.is_empty() {
-        if !share.provider_type.is_retired() {
+        if share.provider_type.app_retirement(share.app).is_none() {
             bindings.insert(share.app, share.provider_id.clone());
         }
     } else {
         for binding in &share.bindings {
-            if !binding.provider_type.is_retired() {
+            if binding.provider_type.app_retirement(binding.app).is_none() {
                 bindings.insert(binding.app, binding.provider_id.clone());
             }
         }
@@ -1229,12 +1229,6 @@ pub fn descriptor_for_share_with_accounts_and_usage(
             .find(|p| p.app == *app && &p.provider.id == id)
             .map_or(*app != AppKind::Gemini, |p| p.supports_client_app())
     });
-    let primary_app = if bindings.contains_key(&share.app) {
-        share.app
-    } else {
-        bindings.keys().next().copied().unwrap_or(share.app)
-    };
-    let primary_id = bindings.get(&primary_app).cloned();
     let mut enabled_apps = crate::domain::sharing::shares::share_enabled_apps(share);
     enabled_apps.retain(|app| bindings.contains_key(app));
     for (app, provider_id) in &bindings {
@@ -1250,6 +1244,29 @@ pub fn descriptor_for_share_with_accounts_and_usage(
         }
     }
     let support = crate::domain::sharing::shares::support_from_enabled_apps(&enabled_apps);
+    // Keep the identity of a retired-only Share in authoritative control replies.
+    let historical_claude = if enabled_apps.is_empty()
+        && share.bound_provider_type(AppKind::Claude) == Some(ProviderType::AntigravityOAuth)
+    {
+        share
+            .bindings
+            .iter()
+            .find(|binding| binding.app == AppKind::Claude)
+            .map(|binding| &binding.provider_id)
+            .or_else(|| share.bindings.is_empty().then_some(&share.provider_id))
+    } else {
+        None
+    };
+    let primary_app = if historical_claude.is_some() {
+        AppKind::Claude
+    } else if bindings.contains_key(&share.app) {
+        share.app
+    } else {
+        bindings.keys().next().copied().unwrap_or(share.app)
+    };
+    let primary_id = historical_claude
+        .or_else(|| bindings.get(&primary_app))
+        .cloned();
 
     let mut app_runtimes = ShareAppRuntimes::default();
     let mut app_providers = ShareAppProviders::default();
@@ -1457,6 +1474,18 @@ pub fn descriptor_for_share_with_accounts_and_usage(
             }
         }
     }
+    if let Some(id) = historical_claude {
+        let provider_type = ProviderType::AntigravityOAuth.as_str();
+        bindings.insert(AppKind::Claude, id.clone());
+        primary_upstream = Some(ShareUpstreamProvider {
+            kind: provider_type.into(),
+            app: AppKind::Claude.as_str().into(),
+            provider_type: Some(provider_type.into()),
+            available: Some(false),
+            ..Default::default()
+        });
+    }
+
     ShareDescriptor {
         termination_archive_since_ms: None,
         contract_version: if share.grant_capabilities.is_some() {
