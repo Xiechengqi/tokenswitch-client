@@ -1,5 +1,9 @@
 # Protocol evidence policy
 
+## 2026-12-06 · Antigravity OAuth model testing
+
+Client uses the bound one-time-code account's inference path for Claude and Gemini model tests. The tests use the surface's configured probe model or the Antigravity model from its creation preset. The Share runtime publishes each enabled surface's credential-free request in the existing `modelProbe` format. The local TLS fixture exercises the Client test command and submits both published requests through signed Share ingress. Live Google inference remains pending. [Integration test](tests/api_contract/agy_oauth.rs) · [Provider coverage](docs/provider/coverage.md)
+
 ## 2026-12-05 Antigravity and Agy OAuth retirement
 
 The retirement covered both original Google subscription Drivers. The restored Antigravity OAuth Profile uses `special.antigravity_oauth` and a separately bound Agy hosted-code account. The historical Driver and account IDs identify the records created before this change. [Architecture](docs/architecture/overview.md#45-antigravity-oauth)

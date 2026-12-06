@@ -126,6 +126,25 @@ mod agy_oauth {
             custom_share_api(&app, &owner, Method::POST, path, bundle(id, generation)).await;
         assert_eq!(status, StatusCode::OK, "{result}");
         assert_eq!(result["bundle"]["enabledApps"], json!(["claude", "gemini"]));
+        assert_eq!(result["bundle"]["testApp"], "claude");
+        for (surface, test_model) in [
+            ("claude", "claude-sonnet-4-6"),
+            ("gemini", "gemini-3.5-flash-medium"),
+        ] {
+            let provider_id = &result["bundle"]["surfaces"][surface]["provider"]["id"];
+            assert!(provider_id.is_string(), "{result}");
+            let (status, report) = custom_share_api(
+                &app,
+                &owner,
+                Method::POST,
+                "/web-api/invoke/model_test_provider",
+                json!({"appType": surface, "providerId": provider_id}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{surface}: {report}");
+            assert_eq!(report["success"], true, "{surface}: {report}");
+            assert_eq!(report["modelUsed"], test_model);
+        }
         let discovered = app
             .clone()
             .oneshot(json_request(
@@ -154,6 +173,43 @@ mod agy_oauth {
         configure_share_router_identity(&state).await;
         // Replacing the Router configuration also rebuilds the HTTP client.
         install_fixed_endpoint_test_client(&state, proxy).await;
+
+        let (status, persisted) =
+            custom_share_api(&app, &owner, Method::GET, "/api/shares", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{persisted}");
+        let persisted = serde_json::from_value(persisted["shares"][0].clone()).unwrap();
+        let runtime = tokenswitch_client::domain::sharing::router_contract::descriptor_for_share(
+            &persisted,
+            &state.providers_snapshot().await,
+        );
+        let runtime = serde_json::to_value(runtime).unwrap();
+        for (surface, api_type, model, response_mode) in [
+            ("claude", "anthropic", "claude-sonnet-4-6", "anthropic_sse"),
+            ("gemini", "gemini", "gemini-3.5-flash-medium", "gemini_sse"),
+        ] {
+            let probe = &runtime["appRuntimes"][surface]["modelProbe"];
+            assert_eq!(probe["apiType"], api_type, "{runtime}");
+            assert_eq!(probe["requestedModel"], model);
+            assert_eq!(probe["responseMode"], response_mode);
+            assert_eq!(probe["healthFingerprint"].as_str().unwrap().len(), 64);
+            let request = router_ingress_request(
+                json_request(
+                    Method::POST,
+                    probe["path"].as_str().unwrap(),
+                    probe["body"].clone(),
+                    None,
+                ),
+                Some(share_id),
+                surface,
+            )
+            .await;
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 32_768).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::OK, "{surface}: {body}");
+            assert!(body.contains("antigravity fixture"), "{surface}: {body}");
+        }
 
         let request = router_ingress_request(
             json_request(Method::GET, "/v1beta/models", Value::Null, None),

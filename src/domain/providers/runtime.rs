@@ -149,6 +149,13 @@ pub fn build_provider_model_probe(
             "max_output_tokens"
         }] = json!(256);
     }
+    if provider_type == ProviderType::AntigravityOAuth {
+        match app {
+            AppKind::Claude => body["max_tokens"] = json!(256),
+            AppKind::Gemini => body["generationConfig"]["maxOutputTokens"] = json!(256),
+            AppKind::Codex => {}
+        }
+    }
     ProviderModelProbe {
         api_type: api_type.to_string(),
         requested_model,
@@ -1378,11 +1385,13 @@ fn runtime_test_model(
             ) {
                 return None;
             }
-            if stored.provider_type.is_buddy_oauth() {
-                Some("auto".to_string())
-            } else {
-                Some(defaults.test_models.for_app(stored.app).to_string())
-            }
+            let default = match (stored.provider_type, stored.app) {
+                (ProviderType::AntigravityOAuth, AppKind::Claude) => "claude-sonnet-4-6",
+                (ProviderType::AntigravityOAuth, AppKind::Gemini) => "gemini-3.5-flash-medium",
+                (provider_type, _) if provider_type.is_buddy_oauth() => "auto",
+                (_, app) => defaults.test_models.for_app(app),
+            };
+            Some(default.to_string())
         })?;
     if stored.app == AppKind::Codex && stored.provider_type == ProviderType::CodexOAuth {
         let model = model.trim();

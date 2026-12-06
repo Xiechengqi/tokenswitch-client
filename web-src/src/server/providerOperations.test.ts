@@ -39,6 +39,12 @@ describe("providerResourceSupportsOperation", () => {
     expect(providerResourceSupportsOperation(kiro, "connectivity")).toBe(true);
   });
 
+  it.each(["claude", "gemini"])("enables Antigravity model tests for %s", (app) => {
+    const antigravity = resource(`${app}.antigravity_oauth`);
+
+    expect(providerResourceSupportsOperation(antigravity, "test")).toBe(true);
+  });
+
   it("disables retired model tests for Cursor OAuth and API key profiles", () => {
     expect(
       providerResourceSupportsOperation(resource("claude.cursor_oauth"), "test"),
