@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 
 pub(crate) const ORIGIN: &str = "https://aicode.googleapis.com";
-const LICENSES_PATH: &str = "/v1alpha:fetchLicenses";
-const CONFIG_PATH: &str = "/v1alpha:fetchConfig";
+pub(super) const LICENSES_PATH: &str = "/v1alpha:fetchLicenses";
+pub(crate) const CONFIG_PATH: &str = "/v1alpha:fetchConfig";
 
 pub(crate) struct Grant {
     bearer: String,

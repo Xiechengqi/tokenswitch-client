@@ -1,7 +1,7 @@
 use super::*;
 use crate::domain::accounts::agy_project::{
-    ProjectAction, ProjectEligibility, ProjectOperation, ProjectRecord, ProjectStatus, ProjectView,
-    PROFILE_KEY,
+    ProjectAction, ProjectEligibility, ProjectOperation, ProjectOrigin, ProjectRecord,
+    ProjectStatus, ProjectView, PROFILE_KEY,
 };
 use crate::domain::accounts::{
     agy,
@@ -60,19 +60,13 @@ enum ProjectWrite {
 async fn projectless_route(
     client: &reqwest::Client,
     bearer: &str,
+    origin: ProjectOrigin,
 ) -> Result<Option<AntigravityRoute>, ProxyError> {
-    match antigravity_oauth::models(
-        client,
-        ProviderType::ANTIGRAVITY_OAUTH_ORIGIN,
-        bearer,
-        None,
-        LOOKUP_TIMEOUT,
-    )
-    .await
-    {
-        Ok(models) if !models.is_empty() => {
-            Ok(Some(AntigravityRoute::Projectless(Arc::new(models))))
-        }
+    match antigravity_oauth::models(client, origin.url(), bearer, None, LOOKUP_TIMEOUT).await {
+        Ok(models) if !models.is_empty() => Ok(Some(AntigravityRoute::Projectless {
+            origin,
+            catalog: Arc::new(models),
+        })),
         Ok(_) => Ok(None),
         Err(error)
             if matches!(
@@ -214,7 +208,7 @@ impl ServerStateInner {
                 } else {
                     eligibility.status()
                 };
-                timeout_at(deadline, projectless_route(&client, bearer))
+                timeout_at(deadline, projectless_route(&client, bearer, lookup.origin))
                     .await
                     .map_err(|_| ProjectControlError::Unavailable.proxy_error())??
                     .ok_or_else(|| antigravity_oauth::project_error(status))?
@@ -543,13 +537,15 @@ impl ServerStateInner {
                 .await;
         }
 
-        if record.operation.is_none()
-            && matches!(
-                record.status,
-                ProjectStatus::SetupRequired | ProjectStatus::Missing
-            )
+        if let (
+            None,
+            Ok(ProjectLookup {
+                origin,
+                eligibility: ProjectEligibility::SetupRequired(_) | ProjectEligibility::Missing,
+            }),
+        ) = (&record.operation, &lookup)
         {
-            match projectless_route(&client, bearer).await {
+            match projectless_route(&client, bearer, *origin).await {
                 Ok(Some(route)) => {
                     return self
                         .confirm_projectless_route(

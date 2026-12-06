@@ -24,7 +24,10 @@ pub(crate) type AntigravityModels = Vec<(String, Option<String>)>;
 pub(crate) enum AntigravityRoute {
     AICode(Arc<aicode::Grant>),
     Project(String),
-    Projectless(Arc<AntigravityModels>),
+    Projectless {
+        origin: ProjectOrigin,
+        catalog: Arc<AntigravityModels>,
+    },
 }
 
 impl std::fmt::Debug for AntigravityRoute {
@@ -32,7 +35,7 @@ impl std::fmt::Debug for AntigravityRoute {
         formatter.write_str(match self {
             Self::AICode(_) => "AntigravityRoute::AICode",
             Self::Project(_) => "AntigravityRoute::Project",
-            Self::Projectless(_) => "AntigravityRoute::Projectless",
+            Self::Projectless { .. } => "AntigravityRoute::Projectless",
         })
     }
 }
@@ -48,7 +51,7 @@ impl AntigravityRoute {
         match self {
             Self::AICode(grant) => Ok(grant.models()),
             Self::Project(project) => models(client, origin, bearer, Some(project), timeout).await,
-            Self::Projectless(catalog) => Ok(catalog.as_ref().clone()),
+            Self::Projectless { catalog, .. } => Ok(catalog.as_ref().clone()),
         }
     }
 }
@@ -134,7 +137,7 @@ pub(super) fn wrap_request(
                 body["project"] = json!(project);
                 body["requestType"] = json!("agent");
             }
-            Some(AntigravityRoute::Projectless(catalog)) => {
+            Some(AntigravityRoute::Projectless { catalog, .. }) => {
                 if !catalog.iter().any(|(id, _)| id == model) {
                     return Err(ProxyError::bad_request(
                         "Model is unavailable for this Antigravity account without a Project",
@@ -415,6 +418,19 @@ impl ControlFailure {
             retry_lookup: false,
         }
     }
+
+    fn with_response_context(mut self, operation: &str, http_status: Option<StatusCode>) -> Self {
+        let status = self.error.status.as_u16();
+        let detail = match http_status {
+            Some(http) if http == self.error.status => format!("HTTP {status}"),
+            Some(http) => format!("HTTP {}, mapped status {status}", http.as_u16()),
+            None => format!("mapped status {status}"),
+        };
+        self.error
+            .message
+            .push_str(&format!(" ({operation}, {detail})"));
+        self
+    }
 }
 
 async fn control_json(
@@ -463,7 +479,7 @@ async fn control_json(
         let value = body
             .ok()
             .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
-        return Err(google_failure(status, value.as_ref()));
+        return Err(google_control_failure(origin, path, status, value.as_ref()));
     }
     let body = body.map_err(|_| {
         ControlFailure::unavailable(ProxyError::bad_gateway(
@@ -472,9 +488,35 @@ async fn control_json(
     })?;
     let value = decode_document(&body).map_err(ControlFailure::unavailable)?;
     if embedded_error(&value).is_some() {
-        return Err(google_failure(status, Some(&value)));
+        return Err(google_control_failure(origin, path, status, Some(&value)));
     }
     Ok(value)
+}
+
+fn google_control_failure(
+    origin: &str,
+    path: &str,
+    status: StatusCode,
+    document: Option<&Value>,
+) -> ControlFailure {
+    let action = match path {
+        LOAD_PROJECT_PATH => "loadCodeAssist",
+        MODELS_PATH => "fetchAvailableModels",
+        ONBOARD_PROJECT_PATH => "onboardUser",
+        aicode::LICENSES_PATH => "fetchLicenses",
+        aicode::CONFIG_PATH => "fetchConfig",
+        _ => "Project confirmation",
+    };
+    let host = [
+        ProjectOrigin::Daily.url(),
+        ProjectOrigin::Production.url(),
+        aicode::ORIGIN,
+    ]
+    .into_iter()
+    .find(|known| *known == origin)
+    .and_then(|known| known.strip_prefix("https://"));
+    let operation = host.map_or_else(|| action.to_string(), |host| format!("{host} {action}"));
+    google_failure(status, document).with_response_context(&operation, Some(status))
 }
 
 fn upstream_error(status: StatusCode) -> ProxyError {
@@ -569,6 +611,13 @@ fn google_failure(http_status: StatusCode, document: Option<&Value>) -> ControlF
                 StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS
             )
     });
+    let mut error = classification
+        .map(project_error)
+        .unwrap_or_else(|| upstream_error(status));
+    if scope_denied {
+        error.message =
+            "Google reports that the Antigravity OAuth token lacks a required scope".into();
+    }
     ControlFailure {
         status: classification.unwrap_or(ProjectStatus::Unavailable),
         rejected: (http_status.is_success() || http_status.is_client_error())
@@ -581,9 +630,7 @@ fn google_failure(http_status: StatusCode, document: Option<&Value>) -> ControlF
                 .and_then(Value::as_bool)
                 == Some(true),
         retry_lookup,
-        error: classification
-            .map(project_error)
-            .unwrap_or_else(|| upstream_error(status)),
+        error,
     }
 }
 
@@ -637,7 +684,9 @@ fn unwrap_response(mut value: Value) -> Result<Value, ProxyError> {
 fn response_document(body: &[u8]) -> Result<Value, ProxyError> {
     let value = decode_document(body)?;
     if embedded_error(&value).is_some() {
-        return Err(google_failure(StatusCode::OK, Some(&value)).error);
+        return Err(google_failure(StatusCode::OK, Some(&value))
+            .with_response_context("Gemini response", None)
+            .error);
     }
     unwrap_response(value)
 }

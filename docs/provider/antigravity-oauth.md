@@ -16,6 +16,8 @@ Antigravity OAuth 使用一次性码授权的账号提供 Gemini API。新建供
 
 等待 Project 确认期间，如果绑定账号已有经过 Google 验证的无 Project 模型目录，仍可测试和调用目录中的 Gemini 模型。
 
+Cloud Code 的无 Project 模型目录和推理共用发现阶段选中的 Google 主机。Google 拒绝目录或资格请求时，模型测试结果会显示对应接口和 HTTP 状态。
+
 ## 发行与自建
 
 发布方在仓库 **Settings → Secrets and variables → Actions** 添加 `TOKENSWITCH_BUNDLED_AGY_CLIENT_ID` 和 `TOKENSWITCH_BUNDLED_AGY_CLIENT_SECRET`，填写支持固定回调的同一组 OAuth 注册。`latest` 和按提交发行都在 Rust 编译时读取这两项。拿到二进制或镜像的人可提取内置凭据。轮换凭据后需要重新构建发行包。

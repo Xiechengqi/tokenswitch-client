@@ -3432,6 +3432,12 @@ async fn forward_with_attempt_inner(
                         format!("Bearer {}", grant.bearer()),
                     );
                 } else {
+                    if let Some(AntigravityRoute::Projectless { origin, .. }) = &authorization {
+                        let action = adapter_request.gemini_action.ok_or_else(|| {
+                            ProxyError::bad_request("unsupported Antigravity Gemini action")
+                        })?;
+                        url = super::antigravity_oauth::endpoint(origin.url(), action);
+                    }
                     super::antigravity_oauth::wrap_request(
                         &mut adapter_request,
                         authorization.as_ref(),

@@ -565,6 +565,9 @@ mod agy_oauth {
                             assert_eq!(headers["authorization"], "Bearer scoped-access");
                         } else {
                             assert_eq!(headers["authorization"], "Bearer account-access");
+                            if headers["host"] != "daily-cloudcode-pa.googleapis.com" {
+                                return StatusCode::FORBIDDEN.into_response();
+                            }
                         }
                         assert!(!headers.contains_key("x-goog-user-project"));
                         match path {
@@ -662,6 +665,14 @@ mod agy_oauth {
             assert_eq!(status, StatusCode::OK, "{models}");
             assert_eq!(models["models"].as_array().unwrap().len(), 1);
             assert_eq!(models["models"][0]["id"], "fixture-model");
+            assert_eq!(
+                models["url"],
+                if aicode {
+                    "https://aicode.googleapis.com/v1alpha:fetchConfig"
+                } else {
+                    "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"
+                }
+            );
             let provider_id = &bundle["bundle"]["surfaces"]["gemini"]["provider"]["id"];
             let (status, report) = custom_share_api(
                 &app,
@@ -736,6 +747,7 @@ mod agy_oauth {
         let submissions = Arc::new(AtomicUsize::new(0));
         let grant_project = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let projectless_catalog = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let catalog_forbidden = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let catalog_reads = Arc::new(AtomicUsize::new(0));
         let upstream = Router::new()
             .route("/token", post(|axum::Form(form): axum::Form<BTreeMap<String, String>>| async move {
@@ -757,6 +769,7 @@ mod agy_oauth {
                 let submissions = submissions.clone();
                 let grant_project = grant_project.clone();
                 let projectless_catalog = projectless_catalog.clone();
+                let catalog_forbidden = catalog_forbidden.clone();
                 let catalog_reads = catalog_reads.clone();
                 move |uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
                     assert_eq!(headers["authorization"], "Bearer uncertain-access");
@@ -765,11 +778,10 @@ mod agy_oauth {
                             assert_eq!(headers["host"], "daily-cloudcode-pa.googleapis.com");
                             Json(json!({"projectId":"reconciled-project"})).into_response()
                         }
-                        "/v1internal:loadCodeAssist" if headers["host"] == "daily-cloudcode-pa.googleapis.com" => {
+                        "/v1internal:loadCodeAssist" if headers["host"] == "daily-cloudcode-pa.googleapis.com" && !projectless_catalog.load(Ordering::SeqCst) => {
                             StatusCode::SERVICE_UNAVAILABLE.into_response()
                         }
                         "/v1internal:loadCodeAssist" => {
-                            assert_eq!(headers["host"], "cloudcode-pa.googleapis.com");
                             Json(json!({"allowedTiers":[{"id":"fixture-tier","isDefault":true}]})).into_response()
                         }
                         "/v1internal:onboardUser" => {
@@ -780,7 +792,14 @@ mod agy_oauth {
                         }
                         "/v1internal:fetchAvailableModels" => {
                             if body == json!({}) {
+                                if catalog_forbidden.load(Ordering::SeqCst) {
+                                    assert_eq!(headers["host"], "cloudcode-pa.googleapis.com");
+                                    return (StatusCode::FORBIDDEN, Json(json!({
+                                        "error":{"code":403,"message":"fixture-private-account"}
+                                    }))).into_response();
+                                }
                                 if projectless_catalog.load(Ordering::SeqCst) {
+                                    assert_eq!(headers["host"], "daily-cloudcode-pa.googleapis.com");
                                     catalog_reads.fetch_add(1, Ordering::SeqCst);
                                     return Json(json!({"models":{"fixture-model":{}}})).into_response();
                                 }
@@ -791,7 +810,7 @@ mod agy_oauth {
                         }
                         "/v1internal:generateContent" | "/v1internal:streamGenerateContent" => {
                             assert!(projectless_catalog.load(Ordering::SeqCst));
-                            assert_eq!(headers["host"], "cloudcode-pa.googleapis.com");
+                            assert_eq!(headers["host"], "daily-cloudcode-pa.googleapis.com");
                             assert!(!headers.contains_key("x-goog-user-project"));
                             assert!(body.get("project").is_none(), "{body}");
                             assert_eq!(body["model"], "fixture-model");
@@ -870,19 +889,29 @@ mod agy_oauth {
             "{blocked}"
         );
 
+        let model_test = "/web-api/invoke/model_test_provider";
+        let model_input = json!({"appType":"gemini","providerId":"agy-pending"});
+        catalog_forbidden.store(true, Ordering::SeqCst);
+        let (status, denied_probe) =
+            custom_share_api(&app, &owner, Method::POST, model_test, model_input.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{denied_probe}");
+        assert_eq!(denied_probe["success"], false, "{denied_probe}");
+        assert_eq!(denied_probe["httpStatus"], 403, "{denied_probe}");
+        let message = denied_probe["message"].as_str().unwrap();
+        assert!(
+            message.contains("cloudcode-pa.googleapis.com fetchAvailableModels, HTTP 403"),
+            "{message}"
+        );
+        assert!(!message.contains("fixture-private-account"));
+        catalog_forbidden.store(false, Ordering::SeqCst);
+
         projectless_catalog.store(true, Ordering::SeqCst);
         let (status, models) =
             custom_share_api(&app, &owner, Method::POST, fetch, json!({"app":"gemini"})).await;
         assert_eq!(status, StatusCode::OK, "{models}");
         assert_eq!(models["models"][0]["id"], "fixture-model");
-        let (status, probe) = custom_share_api(
-            &app,
-            &owner,
-            Method::POST,
-            "/web-api/invoke/model_test_provider",
-            json!({"appType":"gemini","providerId":"agy-pending"}),
-        )
-        .await;
+        let (status, probe) =
+            custom_share_api(&app, &owner, Method::POST, model_test, model_input).await;
         assert_eq!(status, StatusCode::OK, "{probe}");
         assert_eq!(probe["success"], true, "{probe}");
         assert_eq!(catalog_reads.load(Ordering::SeqCst), 1);
