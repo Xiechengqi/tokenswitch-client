@@ -463,7 +463,25 @@
       "implemented": true,
       "feature": "accounts",
       "endpoint": "GET /api/accounts",
-      "notes": "Server-native Web compatibility command; Buddy displayName shares the safe auth_get_status projection."
+      "notes": "Server-native Web compatibility command. Buddy displayName and the Antigravity Project status share the safe auth_get_status projection."
+    },
+    {
+      "name": "auth_check_agy_project",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "accounts",
+      "endpoint": "POST /web-api/invoke/auth_check_agy_project",
+      "notes": "Checks the selected hosted-code account's existing Google Project, model catalog and any recorded operation. Requires its current account identity generation."
+    },
+    {
+      "name": "auth_open_agy_project",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "accounts",
+      "endpoint": "POST /web-api/invoke/auth_open_agy_project",
+      "notes": "Explicit admin action. Uses the default tier confirmed for the selected hosted-code account and resumes any persisted Google operation before considering a new submission."
     },
     {
       "name": "auth_logout",

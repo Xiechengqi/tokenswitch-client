@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { authApi } from "@/lib/api";
+import type { AntigravityProjectRequest } from "@/lib/api/auth";
 import type {
   ManagedAuthProvider,
   ManagedAuthAccount,
@@ -335,6 +336,13 @@ export function useManagedAuth(
     },
   });
 
+  const projectMutation = useMutation({
+    mutationFn: (request: AntigravityProjectRequest) => authApi.authManageAntigravityProject(request),
+    onMutate: () => setError(null),
+    onError: (failure) => setError(failure instanceof Error ? failure.message : String(failure)),
+    onSettled: () => invalidateManagedAccountViews(),
+  });
+
   const setDefaultAccountMutation = useMutation({
     mutationFn: (accountId: string) =>
       authApi.authSetDefaultAccount(authProvider, accountId),
@@ -538,6 +546,8 @@ export function useManagedAuth(
     isSettingDefaultAccount: setDefaultAccountMutation.isPending,
     isSettingWorkspace: setWorkspaceMutation.isPending,
     isSubmittingOauthCallback: submitOauthCallbackMutation.isPending,
+    manageAntigravityProject: projectMutation.mutate,
+    pendingProjectAccountId: projectMutation.isPending ? projectMutation.variables?.accountId : undefined,
     startAuth: startDefaultAuth,
     addAccount: startDefaultAuth,
     addAccountWithMode: startAuth,

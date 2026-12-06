@@ -61,6 +61,36 @@ export interface DeepSeekAccountStatus {
   accounts: DeepSeekAccount[];
 }
 
+export type AntigravityProjectStatus =
+  | "unchecked"
+  | "ready"
+  | "setup_required"
+  | "validation_required"
+  | "ineligible"
+  | "missing"
+  | "unavailable"
+  | "provisioning"
+  | "confirmation_pending";
+
+export interface AntigravityProjectView {
+  status: AntigravityProjectStatus;
+  checkedAtMs: number | null;
+  catalogReady: boolean | null;
+}
+
+export interface AntigravityProjectRequest {
+  accountId: string;
+  authIdentityGeneration: number;
+  action: "check" | "open";
+}
+
+export function authManageAntigravityProject({ accountId, authIdentityGeneration, action }: AntigravityProjectRequest) {
+  return invokeCommand<AntigravityProjectView>(
+    action === "open" ? "auth_open_agy_project" : "auth_check_agy_project",
+    { accountId, authIdentityGeneration },
+  );
+}
+
 export interface ManagedAuthAccount {
   id: string;
   provider: ManagedAuthProvider;
@@ -74,6 +104,7 @@ export interface ManagedAuthAccount {
   is_default: boolean;
   github_domain: string;
   requiresReauthorization?: boolean;
+  antigravityProject?: AntigravityProjectView;
   workspaces?: Array<{ id: string; name: string }>;
   selected_workspace_id?: string | null;
   qoder?: {

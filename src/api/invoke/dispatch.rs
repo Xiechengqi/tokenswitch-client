@@ -1193,6 +1193,14 @@ async fn web_invoke_dispatch(
                 .collect::<Vec<_>>();
             Ok(json!(mapped))
         }
+        "auth_check_agy_project" | "auth_open_agy_project" => {
+            use crate::domain::accounts::agy_project::ProjectAction;
+            let input: AgyProjectRequest = serde_json::from_value(args).map_err(ApiError::bad_request)?;
+            let action = if command == "auth_open_agy_project" { ProjectAction::Open } else { ProjectAction::Check };
+            let project = state.manage_agy_project(input.account_id, input.auth_identity_generation, action)
+                .await.map_err(project_control_error)?;
+            Ok(json!(project))
+        }
         "auth_get_checkin" | "auth_set_checkin_policy" | "auth_checkin" => {
             let id = web_arg_string(&args, "accountId")?;
             let mut input = args.clone();

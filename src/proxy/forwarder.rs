@@ -3408,15 +3408,15 @@ async fn forward_with_attempt_inner(
                         .ok_or_else(|| {
                             ProxyError::bad_request("Antigravity requires an OAuth access token")
                         })?;
-                    let client = state.http_client().await;
                     Some(
-                        super::antigravity_oauth::project(
-                            &client,
-                            &execution.plan.endpoint,
-                            bearer,
-                            execution.request_timeout(),
-                        )
-                        .await?,
+                        state
+                            .resolve_agy_project(
+                                &execution,
+                                &accounts,
+                                bearer,
+                                execution.request_timeout(),
+                            )
+                            .await?,
                     )
                 };
                 super::antigravity_oauth::wrap_request(&mut adapter_request, project.as_deref())?;

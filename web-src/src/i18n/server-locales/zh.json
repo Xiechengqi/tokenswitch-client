@@ -7,6 +7,21 @@
     "code": "一次性授权码",
     "add": "添加账号",
     "reauthorize": "请重新授权",
+    "project": {
+      "unchecked": "Project 待检查",
+      "ready": "Project 已就绪",
+      "setup_required": "Project 待开通",
+      "validation_required": "需要 Google 验证",
+      "ineligible": "账号不符合开通条件",
+      "missing": "Google 尚未返回 Project",
+      "unavailable": "Project 暂时无法查询",
+      "provisioning": "Project 开通中",
+      "confirmation_pending": "开通结果待确认",
+      "catalogUnavailable": "Project 已就绪，模型目录暂不可用",
+      "check": "检查 Project",
+      "open": "开通 Project",
+      "verify": "打开 Antigravity 验证"
+    },
     "description": "在 Google 完成授权后，将一次性码粘贴到这里。"
   },
   "providerRetirement": {

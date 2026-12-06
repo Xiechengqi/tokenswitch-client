@@ -1,24 +1,31 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
+import type { ManagedAuthAccount } from "@/lib/api/auth";
 import { AntigravityOAuthSection } from "./AntigravityOAuthSection";
 
 const google = new URL("https://accounts.google.com/o/oauth2/v2/auth");
 google.searchParams.set("redirect_uri", "https://antigravity.google/oauth-callback");
 const session = { device_code: "state", verification_uri: google.href };
 const auth = {
-  deviceCode: session,
-  accounts: [],
+  deviceCode: session as typeof session | undefined,
+  accounts: [] as Pick<ManagedAuthAccount, "id" | "email" | "authIdentityGeneration" | "antigravityProject">[],
   isPolling: true,
   submitOauthCallback: vi.fn().mockResolvedValue({ id: "account" }),
   addAccountWithMode: vi.fn(),
+  manageAntigravityProject: vi.fn(),
 };
 const copy = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 vi.mock("./hooks/useManagedAuth", () => ({ useManagedAuth: () => auth }));
 vi.mock("@/lib/clipboard", () => ({ copyText: copy }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => {
+  auth.deviceCode = session;
+  auth.accounts = [];
+  vi.clearAllMocks();
+  vi.restoreAllMocks();
+});
 
 it("shows a copyable Google link and submits only the pasted code", async () => {
   const open = vi.spyOn(window, "open").mockReturnValue(null);
@@ -50,6 +57,42 @@ it("shows a copyable Google link and submits only the pasted code", async () => 
     expect(open).not.toHaveBeenCalled();
   } finally {
     auth.deviceCode = session;
+    await act(async () => root.unmount());
+  }
+});
+
+it.each([
+  { status: "setup_required", canOpen: true },
+  { status: "confirmation_pending", canOpen: false },
+  { status: "provisioning", canOpen: false },
+  { status: "ineligible", canOpen: false },
+  { status: "validation_required", canOpen: false },
+] as const)("offers the appropriate Project actions for $status", async ({ status, canOpen }) => {
+  auth.deviceCode = undefined;
+  auth.accounts = [{
+    id: "agy:test-account",
+    email: "tester@example.org",
+    authIdentityGeneration: 7,
+    antigravityProject: { status, catalogReady: null, checkedAtMs: 100 },
+  }];
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<AntigravityOAuthSection />));
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(`agyCode.project.${status}`);
+    const buttons = Array.from(host.querySelectorAll("button"));
+    const open = buttons.find((button) => button.textContent === "agyCode.project.open");
+    expect(Boolean(open)).toBe(canOpen);
+    const validate = host.querySelector("a");
+    expect(validate?.href).toBe(status === "validation_required" ? "https://antigravity.google/" : undefined);
+    const check = buttons.find((button) => button.textContent === "agyCode.project.check");
+    await act(async () => (open ?? check)!.click());
+    expect(auth.manageAntigravityProject).toHaveBeenCalledExactlyOnceWith({
+      accountId: "agy:test-account",
+      authIdentityGeneration: 7,
+      action: canOpen ? "open" : "check",
+    });
+  } finally {
     await act(async () => root.unmount());
   }
 });

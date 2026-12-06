@@ -157,6 +157,7 @@ async fn spawn_fixed_endpoint_tls_mock(
                         | Some("api.githubcopilot.com:443")
                         | Some("oauth2.googleapis.com:443")
                         | Some("www.googleapis.com:443")
+                        | Some("daily-cloudcode-pa.googleapis.com:443")
                         | Some("cloudcode-pa.googleapis.com:443")
                 ) {
                     let _ = client
@@ -190,8 +191,7 @@ async fn install_fixed_endpoint_test_client(
     state: &ServerState,
     proxy_address: std::net::SocketAddr,
 ) {
-    *state.http_client.write().await = reqwest::Client::builder()
-        .no_proxy()
+    *state.http_client.write().await = tokenswitch_client::infra::http::direct_client_builder()
         .danger_accept_invalid_certs(true)
         .proxy(reqwest::Proxy::all(format!("http://{proxy_address}")).unwrap())
         .build()

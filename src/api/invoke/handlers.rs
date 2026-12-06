@@ -3357,6 +3357,9 @@ pub(in crate::api) fn map_managed_auth_account(
     });
     if account.provider_type == ProviderType::AgyOAuth {
         summary["requiresReauthorization"] = json!(!account_is_authenticated(account));
+        summary["antigravityProject"] = json!(
+            crate::domain::accounts::agy_project::ProjectRecord::from_account(account).view()
+        );
     }
     summary
 }

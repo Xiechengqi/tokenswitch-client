@@ -41,15 +41,36 @@ mod agy_oauth {
             .await
             .unwrap();
 
+        #[derive(Default)]
+        struct ProjectFixture {
+            submissions: AtomicUsize,
+            polls: AtomicUsize,
+            catalog_reads: AtomicUsize,
+            project: std::sync::Mutex<Option<&'static str>>,
+            submitted: tokio::sync::Notify,
+            release_receipt: tokio::sync::Notify,
+        }
+        let fixture = Arc::new(ProjectFixture::default());
         let upstream = Router::new()
-            .route("/token", post(|| async {
-                Json(json!({"access_token":"access-token","refresh_token":"refresh-token","expires_in":3600}))
+            .route("/token", post(|axum::Form(form): axum::Form<BTreeMap<String, String>>| async move {
+                let token = if form["grant_type"] == "refresh_token" { "rotated-access" } else { "access-token" };
+                Json(json!({"access_token":token,"refresh_token":"refresh-token","expires_in":3600}))
             }))
             .route("/oauth2/v1/userinfo", get(|| async {
                 Json(json!({"id":"agy-verified","email":"agy-verified@example.org"}))
             }))
-            .fallback_service(post(|uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
-            assert_eq!(headers["authorization"], "Bearer access-token");
+            .route("/v1internal/operations/open-project", get(|State(fixture): State<Arc<ProjectFixture>>, headers: HeaderMap| async move {
+                assert_eq!(headers["host"], "daily-cloudcode-pa.googleapis.com");
+                assert_eq!(headers["authorization"], "Bearer rotated-access");
+                assert_eq!(fixture.submissions.load(Ordering::SeqCst), 1);
+                fixture.polls.fetch_add(1, Ordering::SeqCst);
+                Json(if fixture.project.lock().unwrap().is_none() {
+                    json!({"done": false})
+                } else {
+                    json!({"done": true, "response": {"cloudaicompanionProject": {"id":"authorized-project"}}})
+                })
+            }))
+            .fallback_service(post(|State(fixture): State<Arc<ProjectFixture>>, uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
             let generation = json!({"response": {
                 "candidates": [{"content":{"role":"model","parts":[{"text":"antigravity fixture"}]},"finishReason":"STOP"}],
                 "usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":3,"totalTokenCount":11}
@@ -57,10 +78,27 @@ mod agy_oauth {
             match uri.path() {
                 "/v1internal:loadCodeAssist" => {
                     assert_eq!(body["metadata"]["ideType"], "ANTIGRAVITY");
-                    Json(json!({"cloudaicompanionProject":"authorized-project"})).into_response()
+                    assert_eq!(headers["host"], "daily-cloudcode-pa.googleapis.com");
+                    assert_eq!(body["mode"], "FULL_ELIGIBILITY_CHECK");
+                    assert!(matches!(headers["authorization"].to_str().unwrap(), "Bearer access-token" | "Bearer rotated-access"));
+                    Json(match *fixture.project.lock().unwrap() {
+                        None => json!({"allowedTiers":[{"id":"fixture-tier","isDefault":true}], "ineligibleTiers":[{"tierId":"other-tier","reasonCode":"DASHER_USER"}]}),
+                        Some(project) => json!({"cloudaicompanion_project":{"id":format!("projects/{project}")}}),
+                    }).into_response()
+                }
+                "/v1internal:onboardUser" => {
+                    assert_eq!(headers["host"], "daily-cloudcode-pa.googleapis.com");
+                    assert_eq!(headers["authorization"], "Bearer access-token");
+                    assert_eq!(body, json!({"tierId":"fixture-tier","metadata":{"ideType":"ANTIGRAVITY"}}));
+                    assert_eq!(fixture.submissions.fetch_add(1, Ordering::SeqCst), 0);
+                    fixture.submitted.notify_one();
+                    fixture.release_receipt.notified().await;
+                    Json(json!({"name":"operations/open-project","done":false})).into_response()
                 }
                 "/v1internal:fetchAvailableModels" => {
+                    assert_eq!(headers["authorization"], "Bearer rotated-access");
                     assert_eq!(body["project"], "authorized-project");
+                    fixture.catalog_reads.fetch_add(1, Ordering::SeqCst);
                     Json(json!({"models":{"fixture-model":{"displayName":"Fixture Model"}}})).into_response()
                 }
                 "/v1internal:countTokens" => {
@@ -81,7 +119,7 @@ mod agy_oauth {
                 }
                 path => panic!("unexpected Antigravity test path {path}"),
             }
-        }));
+        }).with_state(fixture.clone())).with_state(fixture.clone());
         let (proxy, tls, tunnel) = spawn_fixed_endpoint_tls_mock(upstream).await;
         install_fixed_endpoint_test_client(&state, proxy).await;
 
@@ -100,6 +138,8 @@ mod agy_oauth {
             json!({"authProvider":"agy_oauth", "deviceCode":session["device_code"], "code":"4/bundle-fixture"}),
         ).await;
         assert_eq!(status, StatusCode::OK, "{account}");
+        assert_eq!(account["antigravityProject"]["status"], "setup_required");
+        assert_eq!(fixture.submissions.load(Ordering::SeqCst), 0);
 
         let bundle = |account_id, generation| {
             json!({
@@ -127,6 +167,111 @@ mod agy_oauth {
         assert_eq!(status, StatusCode::OK, "{result}");
         assert_eq!(result["bundle"]["enabledApps"], json!(["claude", "gemini"]));
         assert_eq!(result["bundle"]["testApp"], "claude");
+        let open_path = "/web-api/invoke/auth_open_agy_project";
+        let check_path = "/web-api/invoke/auth_check_agy_project";
+        let project_request = json!({"accountId":id,"authIdentityGeneration":generation});
+        let unauthorized = app
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                open_path,
+                project_request.clone(),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let (status, _) = custom_share_api(
+            &app,
+            &owner,
+            Method::POST,
+            open_path,
+            json!({"accountId":id,"authIdentityGeneration":generation + 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        for (key, value) in [
+            ("tierId", "untrusted-tier"),
+            ("url", "https://other.example"),
+        ] {
+            let mut input = project_request.clone();
+            input[key] = json!(value);
+            let (status, _) = custom_share_api(&app, &owner, Method::POST, open_path, input).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(fixture.submissions.load(Ordering::SeqCst), 0);
+
+        let open = tokio::spawn({
+            let (app, owner, request) = (app.clone(), owner.clone(), project_request.clone());
+            async move { custom_share_api(&app, &owner, Method::POST, open_path, request).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), fixture.submitted.notified())
+            .await
+            .unwrap();
+        let duplicate = tokio::spawn({
+            let (app, owner, request) = (app.clone(), owner.clone(), project_request.clone());
+            async move { custom_share_api(&app, &owner, Method::POST, open_path, request).await }
+        });
+        let refresh = app
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                &format!("/api/accounts/{id}/refresh"),
+                Value::Null,
+                Some(&owner),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refresh.status(), StatusCode::OK);
+        fixture.release_receipt.notify_one();
+        for response in [open, duplicate] {
+            let (status, project) = response.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{project}");
+            assert_eq!(project["status"], "provisioning");
+            assert!(!project.to_string().contains("open-project"));
+        }
+        assert_eq!(fixture.submissions.load(Ordering::SeqCst), 1);
+        assert!(fixture.polls.load(Ordering::SeqCst) > 0);
+
+        *fixture.project.lock().unwrap() = Some("another-project");
+        let (status, project) = custom_share_api(
+            &app,
+            &owner,
+            Method::POST,
+            check_path,
+            project_request.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{project}");
+        assert_eq!(project["status"], "confirmation_pending");
+        assert_eq!(fixture.catalog_reads.load(Ordering::SeqCst), 0);
+        let (status, _) = custom_share_api(
+            &app,
+            &owner,
+            Method::POST,
+            "/api/providers/antigravity-code/fetch-models",
+            json!({"app":"gemini"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        *fixture.project.lock().unwrap() = Some("authorized-project");
+        let (status, project) =
+            custom_share_api(&app, &owner, Method::POST, check_path, project_request).await;
+        assert_eq!(status, StatusCode::OK, "{project}");
+        assert_eq!(project["status"], "ready");
+        assert_eq!(project["catalogReady"], true);
+        assert!(project["checkedAtMs"].is_i64());
+        for internal in [
+            "authorized-project",
+            "open-project",
+            "fixture-tier",
+            "rotated-access",
+        ] {
+            assert!(!project.to_string().contains(internal), "{project}");
+        }
+        assert_eq!(fixture.submissions.load(Ordering::SeqCst), 1);
+
         for (surface, test_model) in [
             ("claude", "claude-sonnet-4-6"),
             ("gemini", "gemini-3.5-flash-medium"),
@@ -264,6 +409,107 @@ mod agy_oauth {
     }
 
     #[tokio::test]
+    async fn uncertain_project_submission_reconciles_after_restart_without_resubmitting() {
+        if agy::client_id().is_none() {
+            return;
+        }
+        let state = committed_test_state();
+        let app = app_router(state.clone());
+        let owner = setup_and_login(&app).await;
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let grant_project = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let upstream = Router::new()
+            .route("/token", post(|| async {
+                Json(json!({"access_token":"uncertain-access","refresh_token":"uncertain-refresh","expires_in":3600}))
+            }))
+            .route("/oauth2/v1/userinfo", get(|| async { Json(json!({"id":"uncertain-fixture"})) }))
+            .fallback_service(post({
+                let submissions = submissions.clone();
+                let grant_project = grant_project.clone();
+                move |uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(headers["authorization"], "Bearer uncertain-access");
+                    match uri.path() {
+                        "/v1internal:loadCodeAssist" if grant_project.load(Ordering::SeqCst) => {
+                            assert_eq!(headers["host"], "daily-cloudcode-pa.googleapis.com");
+                            Json(json!({"projectId":"reconciled-project"})).into_response()
+                        }
+                        "/v1internal:loadCodeAssist" if headers["host"] == "daily-cloudcode-pa.googleapis.com" => {
+                            StatusCode::SERVICE_UNAVAILABLE.into_response()
+                        }
+                        "/v1internal:loadCodeAssist" => {
+                            assert_eq!(headers["host"], "cloudcode-pa.googleapis.com");
+                            Json(json!({"allowedTiers":[{"id":"fixture-tier","isDefault":true}]})).into_response()
+                        }
+                        "/v1internal:onboardUser" => {
+                            assert_eq!(headers["host"], "cloudcode-pa.googleapis.com");
+                            assert_eq!(body["tierId"], "fixture-tier");
+                            assert_eq!(submissions.fetch_add(1, Ordering::SeqCst), 0);
+                            (StatusCode::TEMPORARY_REDIRECT, [("location", "/v1internal:onboardUser")]).into_response()
+                        }
+                        "/v1internal:fetchAvailableModels" => {
+                            assert_eq!(body["project"], "reconciled-project");
+                            Json(json!({"models":{}})).into_response()
+                        }
+                        path => panic!("unexpected Antigravity test path {path}"),
+                    }
+                }
+            }));
+        let (proxy, tls, tunnel) = spawn_fixed_endpoint_tls_mock(upstream).await;
+        install_fixed_endpoint_test_client(&state, proxy).await;
+        let (status, session) = custom_share_api(
+            &app,
+            &owner,
+            Method::POST,
+            "/web-api/invoke/auth_start_login",
+            json!({"authProvider":"agy_oauth"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let (status, account) = custom_share_api(&app, &owner, Method::POST,
+            "/web-api/invoke/auth_submit_oauth_code",
+            json!({"authProvider":"agy_oauth","deviceCode":session["device_code"],"code":"4/uncertain-fixture"})).await;
+        assert_eq!(status, StatusCode::OK, "{account}");
+        let request = json!({"accountId":account["id"],"authIdentityGeneration":account["authIdentityGeneration"]});
+        let open = "/web-api/invoke/auth_open_agy_project";
+        let check = "/web-api/invoke/auth_check_agy_project";
+        let (status, project) =
+            custom_share_api(&app, &owner, Method::POST, open, request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{project}");
+        assert_eq!(project["status"], "confirmation_pending");
+
+        let config_dir = state.config_dir.clone();
+        tokenswitch_client::state::stop_client_tunnel(&state).await;
+        let stopped = Arc::downgrade(&state);
+        drop(app);
+        drop(state);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stopped.strong_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let restarted = load_test_state(Ipv4Addr::LOCALHOST.into(), config_dir);
+        install_fixed_endpoint_test_client(&restarted, proxy).await;
+        let app = app_router(restarted);
+        let owner = login_test_admin(&app).await;
+        for path in [check, open] {
+            let (status, project) =
+                custom_share_api(&app, &owner, Method::POST, path, request.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{project}");
+            assert_eq!(project["status"], "confirmation_pending");
+        }
+        grant_project.store(true, Ordering::SeqCst);
+        let (status, project) = custom_share_api(&app, &owner, Method::POST, check, request).await;
+        assert_eq!(status, StatusCode::OK, "{project}");
+        assert_eq!(project["status"], "ready");
+        assert_eq!(project["catalogReady"], false);
+        assert_eq!(submissions.load(Ordering::SeqCst), 1);
+        tls.abort();
+        tunnel.abort();
+    }
+
+    #[tokio::test]
     async fn signed_web_paste() {
         let state = test_state();
         let app = app_router(state.clone());
@@ -284,7 +530,9 @@ mod agy_oauth {
         let build_inputs = option_env!("TOKENSWITCH_BUNDLED_AGY_CLIENT_ID")
             .zip(option_env!("TOKENSWITCH_BUNDLED_AGY_CLIENT_SECRET"))
             .map(|(client_id, client_secret)| (client_id.trim(), client_secret.trim()))
-            .filter(|(client_id, client_secret)| !client_id.is_empty() && !client_secret.is_empty());
+            .filter(|(client_id, client_secret)| {
+                !client_id.is_empty() && !client_secret.is_empty()
+            });
         let Some((client_id, client_secret)) = build_inputs else {
             let response = client_invoke(
                 &app,

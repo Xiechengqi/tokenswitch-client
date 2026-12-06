@@ -1,6 +1,6 @@
 import { useId } from "react";
 import { useTranslation } from "react-i18next";
-import { Plus, RefreshCw, User, X } from "lucide-react";
+import { LoaderCircle, Plus, RefreshCw, User, X } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -47,34 +47,72 @@ export function AntigravityOAuthSection({ selectedAccountId, onAccountSelect }: 
           <ul className="space-y-1">
             {auth.accounts.map((account) => {
               const name = account.email || account.login || account.id;
+              const project = account.antigravityProject;
+              const projectBusy = auth.pendingProjectAccountId === account.id;
+              const manageProject = (action: "check" | "open") => auth.manageAntigravityProject({
+                accountId: account.id,
+                authIdentityGeneration: account.authIdentityGeneration,
+                action,
+              });
               return (
                 <li
-                  className="flex items-center justify-between gap-2 rounded-md border bg-muted/30 p-2"
+                  className="rounded-md border bg-muted/30 p-2"
                   key={account.id}
                 >
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
-                    <User className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <span className="min-w-0 truncate text-sm font-medium" title={name}>
-                      {name}
-                    </span>
-                    {account.requiresReauthorization && (
-                      <Badge variant="secondary" className="shrink-0 text-xs">
-                        {t("agyCode.reauthorize")}
-                      </Badge>
-                    )}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <User className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <span className="min-w-0 truncate text-sm font-medium" title={name}>
+                        {name}
+                      </span>
+                      {account.requiresReauthorization && (
+                        <Badge variant="secondary" className="shrink-0 text-xs">
+                          {t("agyCode.reauthorize")}
+                        </Badge>
+                      )}
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 shrink-0 text-muted-foreground hover:text-red-500"
+                      aria-label={removeAccountLabel}
+                      title={removeAccountLabel}
+                      disabled={auth.isRemovingAccount || projectBusy}
+                      onClick={() => auth.removeAccount(account.id)}
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </Button>
                   </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 shrink-0 text-muted-foreground hover:text-red-500"
-                    aria-label={removeAccountLabel}
-                    title={removeAccountLabel}
-                    disabled={auth.isRemovingAccount}
-                    onClick={() => auth.removeAccount(account.id)}
-                  >
-                    <X className="h-4 w-4" aria-hidden="true" />
-                  </Button>
+                  {project && !account.requiresReauthorization && (
+                    <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pl-7">
+                      <span role="status" className="text-xs text-muted-foreground">
+                        {projectBusy && <LoaderCircle className="mr-1 inline h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                        {t(project.status === "ready" && project.catalogReady === false
+                          ? "agyCode.project.catalogUnavailable"
+                          : `agyCode.project.${project.status}`)}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {project.status === "validation_required" && (
+                          <Button type="button" variant="link" size="sm" asChild>
+                            <a href="https://antigravity.google/" target="_blank" rel="noopener noreferrer">
+                              {t("agyCode.project.verify")}
+                            </a>
+                          </Button>
+                        )}
+                        <Button type="button" variant="ghost" size="sm" disabled={!!auth.pendingProjectAccountId}
+                          onClick={() => manageProject("check")}>
+                          {t("agyCode.project.check")}
+                        </Button>
+                        {project.status === "setup_required" && (
+                          <Button type="button" variant="outline" size="sm" disabled={!!auth.pendingProjectAccountId}
+                            onClick={() => manageProject("open")}>
+                            {t("agyCode.project.open")}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </li>
               );
             })}

@@ -7,6 +7,21 @@
     "code": "ワンタイム認証コード",
     "add": "アカウントを追加",
     "reauthorize": "再認証してください",
+    "project": {
+      "unchecked": "プロジェクト未確認",
+      "ready": "プロジェクト利用可能",
+      "setup_required": "プロジェクトの設定が必要",
+      "validation_required": "Google の確認が必要",
+      "ineligible": "アカウントは設定の対象外です",
+      "missing": "Google からプロジェクトが返されていません",
+      "unavailable": "プロジェクトを一時的に確認できません",
+      "provisioning": "プロジェクトを設定中",
+      "confirmation_pending": "プロジェクト設定の確認待ち",
+      "catalogUnavailable": "プロジェクト利用可能、モデル一覧は利用不可",
+      "check": "プロジェクトを確認",
+      "open": "プロジェクトを設定",
+      "verify": "Antigravity で確認"
+    },
     "description": "Google で認証した後、ワンタイムコードをここに貼り付けてください。"
   },
   "providerRetirement": {

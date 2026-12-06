@@ -11,6 +11,28 @@ pub(in crate::api) struct CheckinAccountRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in crate::api) struct AgyProjectRequest {
+    pub(in crate::api) account_id: String,
+    pub(in crate::api) auth_identity_generation: u64,
+}
+
+pub(in crate::api) fn project_control_error(error: anyhow::Error) -> ApiError {
+    use crate::state::ProjectControlError;
+    match error.downcast_ref::<ProjectControlError>() {
+        Some(ProjectControlError::NotFound) => ApiError::not_found(error.to_string()),
+        Some(ProjectControlError::Conflict) => ApiError::conflict(error.to_string()),
+        Some(ProjectControlError::ReauthorizationRequired) => {
+            ApiError::forbidden(error.to_string())
+        }
+        Some(ProjectControlError::Unavailable) => {
+            ApiError::service_unavailable_code("antigravity_project_unavailable", error.to_string())
+        }
+        None => ApiError::internal(error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(in crate::api) struct CheckinPolicyRequest {
     pub auth_identity_generation: u64,
     pub revision: u64,
@@ -3190,6 +3212,20 @@ pub(in crate::api) async fn execute_account_login_token_exchange(
         "{} OAuth token exchange completed and account was imported",
         finish.provider_type.as_str()
     );
+
+    drop(_workspace);
+    if account.provider_type == ProviderType::AgyOAuth {
+        if let Err(error) = state
+            .manage_agy_project(
+                account.id.clone(),
+                account.auth_identity_generation,
+                crate::domain::accounts::agy_project::ProjectAction::Check,
+            )
+            .await
+        {
+            tracing::debug!(%error, "Antigravity project check after authorization did not complete");
+        }
+    }
 
     Ok(AccountLoginAccountSummary::from_account(&account))
 }

@@ -7,6 +7,21 @@
     "code": "一次性授權碼",
     "add": "新增帳戶",
     "reauthorize": "請重新授權",
+    "project": {
+      "unchecked": "Project 待檢查",
+      "ready": "Project 已就緒",
+      "setup_required": "Project 待開通",
+      "validation_required": "需要 Google 驗證",
+      "ineligible": "帳號不符合開通條件",
+      "missing": "Google 尚未回傳 Project",
+      "unavailable": "Project 暫時無法查詢",
+      "provisioning": "Project 開通中",
+      "confirmation_pending": "開通結果待確認",
+      "catalogUnavailable": "Project 已就緒，模型目錄暫不可用",
+      "check": "檢查 Project",
+      "open": "開通 Project",
+      "verify": "開啟 Antigravity 驗證"
+    },
     "description": "在 Google 完成授權後，將一次性授權碼貼到這裡。"
   },
   "providerRetirement": {

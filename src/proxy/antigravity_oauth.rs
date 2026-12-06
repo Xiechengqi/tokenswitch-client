@@ -1,12 +1,13 @@
-use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use bytes::Bytes;
+use reqwest::Method;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
+use crate::domain::accounts::agy_project::{
+    self, ProjectEligibility, ProjectOrigin, ProjectStatus,
+};
 use crate::domain::providers::gemini_ingress::native_model_id;
 use crate::infra::http::read_response_body_limited;
 
@@ -16,12 +17,8 @@ use super::{join_url, ProxyError};
 
 pub(crate) const MODELS_PATH: &str = "/v1internal:fetchAvailableModels";
 const LOAD_PROJECT_PATH: &str = "/v1internal:loadCodeAssist";
-const PROJECT_TTL: Duration = Duration::from_secs(300);
-const MAX_PROJECT_CACHE_ENTRIES: usize = 256;
+const ONBOARD_PROJECT_PATH: &str = "/v1internal:onboardUser";
 const MAX_CONTROL_RESPONSE: usize = 2 * 1024 * 1024;
-
-type ProjectCache = BTreeMap<[u8; 32], (String, Instant)>;
-static PROJECTS: OnceLock<Mutex<ProjectCache>> = OnceLock::new();
 
 pub(super) fn route_action(
     route: ProxyRoute,
@@ -106,58 +103,73 @@ pub(super) fn wrap_request(
     Ok(())
 }
 
-pub(crate) async fn project(
+#[derive(Debug)]
+pub(crate) struct ProjectLookup {
+    pub(crate) origin: ProjectOrigin,
+    pub(crate) eligibility: ProjectEligibility,
+}
+
+pub(crate) async fn lookup_project(
     client: &reqwest::Client,
-    origin: &str,
     bearer: &str,
     timeout: Duration,
-) -> Result<String, ProxyError> {
-    let key: [u8; 32] = Sha256::new()
-        .chain_update(origin)
-        .chain_update([0])
-        .chain_update(bearer)
-        .finalize()
-        .into();
-    let cache = PROJECTS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Ok(entries) = cache.lock() {
-        if let Some((project, _)) = entries
-            .get(&key)
-            .filter(|(_, expires)| *expires > Instant::now())
-        {
-            return Ok(project.clone());
-        }
-    }
-    let value = control_request(
+) -> Result<ProjectLookup, ControlFailure> {
+    let started = Instant::now();
+    let body = json!({
+        "metadata": { "ideType": "ANTIGRAVITY" },
+        "mode": "FULL_ELIGIBILITY_CHECK",
+    });
+    let mut origin = ProjectOrigin::Daily;
+    let loaded = control_json(
         client,
-        origin,
+        Method::POST,
+        origin.url(),
         LOAD_PROJECT_PATH,
         bearer,
-        json!({ "metadata": { "ideType": "ANTIGRAVITY" } }),
-        timeout,
+        Some(&body),
+        timeout / 2,
     )
-    .await?;
-    let project = value
-        .get("cloudaicompanionProject")
-        .and_then(|project| {
-            project
-                .as_str()
-                .or_else(|| project.get("id").and_then(Value::as_str))
-        })
-        .map(str::trim)
-        .filter(|project| !project.is_empty() && *project != "default-cli-project")
-        .ok_or_else(|| ProxyError {
-            status: StatusCode::FORBIDDEN,
-            message: "Google did not grant this account an Antigravity project".into(),
-        })?
-        .to_string();
-    if let Ok(mut entries) = cache.lock() {
-        let now = Instant::now();
-        entries.retain(|_, (_, expires)| *expires > now);
-        if entries.len() < MAX_PROJECT_CACHE_ENTRIES {
-            entries.insert(key, (project.clone(), now + PROJECT_TTL));
+    .await;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let value = match loaded {
+        Err(error) if !remaining.is_zero() && error.retry_lookup => {
+            origin = ProjectOrigin::Production;
+            control_json(
+                client,
+                Method::POST,
+                origin.url(),
+                LOAD_PROJECT_PATH,
+                bearer,
+                Some(&body),
+                remaining,
+            )
+            .await
         }
+        result => result,
+    };
+    value.and_then(|value| {
+        let value = unwrap_response(value).map_err(ControlFailure::unavailable)?;
+        let eligibility = agy_project::assess(&value)
+            .map_err(|message| ControlFailure::unavailable(ProxyError::bad_gateway(message)))?;
+        Ok(ProjectLookup {
+            origin,
+            eligibility,
+        })
+    })
+}
+
+pub(crate) fn project_error(status: ProjectStatus) -> ProxyError {
+    let message = match status {
+        ProjectStatus::ValidationRequired => "Google requires Antigravity project validation. Open the official Antigravity app with this Google account to complete validation.",
+        ProjectStatus::Ineligible => "Google reports that the account or selected tier is ineligible for Antigravity.",
+        ProjectStatus::SetupRequired => "This Antigravity account is awaiting project setup. Open its Project from the Client authentication settings.",
+        ProjectStatus::Provisioning | ProjectStatus::ConfirmationPending => "Antigravity project setup is awaiting Google confirmation. Check its Project from the Client authentication settings.",
+        _ => "Google returned no usable Antigravity project. Sign in to the official Antigravity app with this Google account and complete its setup.",
+    };
+    ProxyError {
+        status: StatusCode::FORBIDDEN,
+        message: message.into(),
     }
-    Ok(project)
 }
 
 pub(crate) async fn models(
@@ -167,15 +179,18 @@ pub(crate) async fn models(
     project: &str,
     timeout: Duration,
 ) -> Result<Vec<(String, Option<String>)>, ProxyError> {
-    let catalog = control_request(
+    let catalog = control_json(
         client,
+        Method::POST,
         origin,
         MODELS_PATH,
         bearer,
-        json!({ "project": project }),
+        Some(&json!({ "project": project })),
         timeout,
     )
-    .await?;
+    .await
+    .map_err(|failure| failure.error)
+    .and_then(unwrap_response)?;
     let rows = catalog
         .get("models")
         .and_then(Value::as_object)
@@ -198,40 +213,183 @@ pub(crate) async fn models(
         .collect())
 }
 
-async fn control_request(
+#[derive(Debug)]
+pub(crate) enum OnboardResult {
+    Pending { name: String },
+    Complete(String),
+}
+
+pub(crate) async fn onboard_project(
     client: &reqwest::Client,
+    origin: ProjectOrigin,
+    bearer: &str,
+    tier_id: &str,
+    timeout: Duration,
+) -> Result<OnboardResult, ControlFailure> {
+    let value = control_json(
+        client,
+        Method::POST,
+        origin.url(),
+        ONBOARD_PROJECT_PATH,
+        bearer,
+        Some(&json!({ "tierId": tier_id, "metadata": { "ideType": "ANTIGRAVITY" } })),
+        timeout,
+    )
+    .await?;
+    onboard_result(&value, None)
+}
+
+pub(crate) async fn poll_project(
+    client: &reqwest::Client,
+    origin: ProjectOrigin,
+    bearer: &str,
+    name: &str,
+    timeout: Duration,
+) -> Result<OnboardResult, ControlFailure> {
+    let name = operation_name(name).ok_or_else(invalid_onboard_response)?;
+    let path = format!("/v1internal/{name}");
+    let value = control_json(
+        client,
+        Method::GET,
+        origin.url(),
+        &path,
+        bearer,
+        None,
+        timeout,
+    )
+    .await?;
+    if value
+        .get("name")
+        .is_some_and(|reported| reported.as_str().and_then(operation_name) != Some(name))
+    {
+        return Err(invalid_onboard_response());
+    }
+    onboard_result(&value, Some(name))
+}
+
+fn onboard_result(
+    value: &Value,
+    polled_name: Option<&str>,
+) -> Result<OnboardResult, ControlFailure> {
+    match value.get("done") {
+        Some(Value::Bool(true)) => agy_project::project_id(value.get("response").unwrap_or(value))
+            .ok()
+            .flatten()
+            .map(|id| OnboardResult::Complete(id.into()))
+            .ok_or_else(invalid_onboard_response),
+        Some(Value::Bool(false)) | None => value
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(operation_name)
+            .or(polled_name)
+            .map(|name| OnboardResult::Pending { name: name.into() })
+            .ok_or_else(invalid_onboard_response),
+        _ => Err(invalid_onboard_response()),
+    }
+}
+
+fn operation_name(name: &str) -> Option<&str> {
+    let name = name.strip_prefix('/').unwrap_or(name);
+    let name = name.strip_prefix("v1internal/").unwrap_or(name);
+    let id = name.strip_prefix("operations/")?;
+    (!id.is_empty()
+        && name.len() <= 512
+        && id.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:~".contains(&byte))
+        }))
+    .then_some(name)
+}
+
+fn invalid_onboard_response() -> ControlFailure {
+    ControlFailure::unavailable(ProxyError::bad_gateway(
+        "Google returned an invalid Antigravity onboarding operation",
+    ))
+}
+
+#[derive(Debug)]
+pub(crate) struct ControlFailure {
+    pub(crate) error: ProxyError,
+    pub(crate) status: ProjectStatus,
+    pub(crate) rejected: bool,
+    pub(crate) terminal: bool,
+    retry_lookup: bool,
+}
+
+impl ControlFailure {
+    fn unavailable(error: ProxyError) -> Self {
+        Self {
+            error,
+            status: ProjectStatus::Unavailable,
+            rejected: false,
+            terminal: false,
+            retry_lookup: false,
+        }
+    }
+}
+
+async fn control_json(
+    client: &reqwest::Client,
+    method: Method,
     origin: &str,
     path: &str,
     bearer: &str,
-    body: Value,
+    body: Option<&Value>,
     timeout: Duration,
-) -> Result<Value, ProxyError> {
-    let mut response = client
-        .post(join_url(origin, path))
+) -> Result<Value, ControlFailure> {
+    let request = client
+        .request(method, join_url(origin, path))
         .bearer_auth(bearer)
         .header(
             reqwest::header::USER_AGENT,
             concat!("tokenswitch-client/", env!("CARGO_PKG_VERSION")),
         )
-        .timeout(timeout)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|error| ProxyError {
-            status: if error.is_timeout() {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::BAD_GATEWAY
-            },
+        .timeout(timeout);
+    let request = if let Some(body) = body {
+        request.json(body)
+    } else {
+        request
+    };
+    let mut response = request.send().await.map_err(|error| {
+        let status = if error.is_timeout() {
+            StatusCode::GATEWAY_TIMEOUT
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        let mut failure = ControlFailure::unavailable(ProxyError {
+            status,
             message: "Antigravity control request failed".into(),
-        })?;
-    if !response.status().is_success() {
-        return Err(upstream_error(response.status()));
+        });
+        failure.retry_lookup = true;
+        failure
+    })?;
+    let status = response.status();
+    let limit = if status.is_success() {
+        MAX_CONTROL_RESPONSE
+    } else {
+        64 * 1024
+    };
+    let body = read_response_body_limited(&mut response, limit).await;
+    if !status.is_success() {
+        let value = body
+            .ok()
+            .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+        return Err(google_failure(status, value.as_ref()));
     }
-    let body = read_response_body_limited(&mut response, MAX_CONTROL_RESPONSE)
-        .await
-        .map_err(|_| ProxyError::bad_gateway("could not read Antigravity control response"))?;
-    response_document(&body)
+    let body = body.map_err(|_| {
+        ControlFailure::unavailable(ProxyError::bad_gateway(
+            "could not read Antigravity control response",
+        ))
+    })?;
+    let value = decode_document(&body).map_err(ControlFailure::unavailable)?;
+    if embedded_error(&value).is_some() {
+        return Err(google_failure(status, Some(&value)));
+    }
+    Ok(value)
 }
 
 fn upstream_error(status: StatusCode) -> ProxyError {
@@ -245,30 +403,135 @@ fn upstream_error(status: StatusCode) -> ProxyError {
     }
 }
 
-fn response_document(body: &[u8]) -> Result<Value, ProxyError> {
-    let mut value = serde_json::from_slice::<Value>(body)
+fn decode_document(body: &[u8]) -> Result<Value, ProxyError> {
+    let value = serde_json::from_slice::<Value>(body)
         .map_err(|_| ProxyError::bad_gateway("invalid Antigravity response JSON"))?;
-    let outer = value
-        .as_object_mut()
-        .ok_or_else(|| ProxyError::bad_gateway("Antigravity response must be an object"))?;
-    let response = outer.get("response").and_then(Value::as_object);
-    if let Some(error) = outer
+    if !value.is_object() {
+        return Err(ProxyError::bad_gateway(
+            "Antigravity response must be an object",
+        ));
+    }
+    Ok(value)
+}
+
+fn embedded_error(value: &Value) -> Option<&Value> {
+    value
         .get("error")
         .filter(|error| !error.is_null())
         .or_else(|| {
-            response
-                .and_then(|response| response.get("error"))
+            value
+                .pointer("/response/error")
                 .filter(|error| !error.is_null())
         })
+}
+
+fn google_failure(http_status: StatusCode, document: Option<&Value>) -> ControlFailure {
+    let rpc = document.and_then(embedded_error);
+    let mapped = rpc.and_then(rpc_status);
+    let reasons = || {
+        rpc.into_iter()
+            .flat_map(|rpc| {
+                std::iter::once(rpc).chain(
+                    rpc.get("details")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten(),
+                )
+            })
+            .filter_map(|detail| detail.get("reason").and_then(Value::as_str))
+    };
+    let scope_denied = reasons().any(|reason| reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT");
+    let protected_status = |status| {
+        matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        )
+    };
+    let status = if scope_denied {
+        StatusCode::FORBIDDEN
+    } else if let Some(mapped) =
+        mapped.filter(|status| protected_status(*status) && !protected_status(http_status))
     {
-        let status = error
-            .get("code")
-            .and_then(Value::as_u64)
-            .and_then(|code| u16::try_from(code).ok())
-            .and_then(|code| StatusCode::from_u16(code).ok())
-            .unwrap_or(StatusCode::BAD_GATEWAY);
-        return Err(upstream_error(status));
+        mapped
+    } else if http_status.is_client_error() {
+        http_status
+    } else {
+        mapped.unwrap_or(http_status)
+    };
+    let classification = reasons().find_map(|reason| match reason {
+        "VALIDATION_REQUIRED" => Some(ProjectStatus::ValidationRequired),
+        "INELIGIBLE_ACCOUNT"
+        | "UNSUPPORTED_LOCATION"
+        | "RESTRICTED_AGE"
+        | "RESTRICTED_NETWORK"
+        | "LICENSE_REQUIRED"
+        | "TOS_VIOLATION" => Some(ProjectStatus::Ineligible),
+        _ => None,
+    });
+    let retry_lookup = classification.is_none()
+        && !protected_status(status)
+        && ((status.is_server_error()
+            && (http_status.is_server_error()
+                || mapped.is_some_and(|status| status.is_server_error())))
+            || (matches!(
+                http_status,
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ) && rpc.is_none()));
+    let classification = classification.filter(|_| {
+        !scope_denied
+            && !matches!(
+                status,
+                StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS
+            )
+    });
+    ControlFailure {
+        status: classification.unwrap_or(ProjectStatus::Unavailable),
+        rejected: (http_status.is_success() || http_status.is_client_error())
+            && status.is_client_error()
+            && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT),
+        terminal: http_status.is_success()
+            && (mapped.is_some() || classification.is_some())
+            && document
+                .and_then(|value| value.get("done"))
+                .and_then(Value::as_bool)
+                == Some(true),
+        retry_lookup,
+        error: classification
+            .map(project_error)
+            .unwrap_or_else(|| upstream_error(status)),
     }
+}
+
+fn rpc_status(error: &Value) -> Option<StatusCode> {
+    let code = error.get("code").and_then(Value::as_u64).unwrap_or(0);
+    if (400..=599).contains(&code) {
+        return StatusCode::from_u16(code as u16).ok();
+    }
+    let name = error
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Some(match (code, name) {
+        (7, _) | (_, "PERMISSION_DENIED") => StatusCode::FORBIDDEN,
+        (16, _) | (_, "UNAUTHENTICATED") => StatusCode::UNAUTHORIZED,
+        (8, _) | (_, "RESOURCE_EXHAUSTED") => StatusCode::TOO_MANY_REQUESTS,
+        (3 | 9 | 11, _) | (_, "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE") => {
+            StatusCode::BAD_REQUEST
+        }
+        (5, _) | (_, "NOT_FOUND") => StatusCode::NOT_FOUND,
+        (6 | 10, _) | (_, "ALREADY_EXISTS" | "ABORTED") => StatusCode::CONFLICT,
+        (4, _) | (_, "DEADLINE_EXCEEDED") => StatusCode::GATEWAY_TIMEOUT,
+        (12, _) | (_, "UNIMPLEMENTED") => StatusCode::NOT_IMPLEMENTED,
+        (13, _) | (_, "INTERNAL") => StatusCode::INTERNAL_SERVER_ERROR,
+        (14, _) | (_, "UNAVAILABLE") => StatusCode::SERVICE_UNAVAILABLE,
+        _ => return None,
+    })
+}
+
+fn unwrap_response(mut value: Value) -> Result<Value, ProxyError> {
+    let outer = value
+        .as_object_mut()
+        .ok_or_else(|| ProxyError::bad_gateway("Antigravity response must be an object"))?;
     if let Some(response) = outer.remove("response") {
         let Value::Object(mut response) = response else {
             return Err(ProxyError::bad_gateway(
@@ -286,9 +549,156 @@ fn response_document(body: &[u8]) -> Result<Value, ProxyError> {
     }
 }
 
+fn response_document(body: &[u8]) -> Result<Value, ProxyError> {
+    let value = decode_document(body)?;
+    if embedded_error(&value).is_some() {
+        return Err(google_failure(StatusCode::OK, Some(&value)).error);
+    }
+    unwrap_response(value)
+}
+
 pub(super) fn normalize_response(body: &[u8]) -> Result<Bytes, ProxyError> {
     let document = response_document(body)?;
     serde_json::to_vec(&document)
         .map(Bytes::from)
         .map_err(|_| ProxyError::bad_gateway("could not encode Antigravity response"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_project_reads_the_google_project_in_supported_formats() {
+        for response in [
+            json!({"cloudaicompanionProject": "authorized-project"}),
+            json!({"cloudaicompanion_project": {"id": "projects/authorized-project"}}),
+            json!({"projectId": "authorized-project", "project": "projects/authorized-project"}),
+        ] {
+            assert_eq!(
+                agy_project::assess(&response).unwrap(),
+                ProjectEligibility::Ready("authorized-project".into())
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_project_requires_a_usable_grant() {
+        for response in [
+            json!({"cloudaicompanionProject": "projects/default-cli-project"}),
+            json!({"project": "projects/other/path"}),
+        ] {
+            assert_eq!(
+                agy_project::assess(&response).unwrap(),
+                ProjectEligibility::Missing
+            );
+        }
+
+        let validation = agy_project::assess(&json!({
+            "cloudaicompanionProject": "authorized-project",
+            "projectValidationError": {},
+        }))
+        .unwrap();
+        assert_eq!(validation, ProjectEligibility::ValidationRequired);
+
+        assert!(agy_project::assess(&json!({
+            "cloudaicompanionProject": "authorized-project",
+            "projectId": "second-project",
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn antigravity_project_only_offers_the_eligible_default_tier() {
+        let without_default =
+            json!({"currentTier":{"id":"fixture-tier"}, "allowedTiers":[{"id":"fixture-tier"}]});
+        assert_eq!(
+            agy_project::assess(&without_default).unwrap(),
+            ProjectEligibility::Missing
+        );
+
+        let mut eligible = json!({
+            "allowed_tiers": [{"id":"fixture-tier","is_default":true}],
+            "ineligible_tiers": [{"tier_id":"other-tier","reason_code":"VALIDATION_REQUIRED"}]
+        });
+        assert_eq!(
+            agy_project::assess(&eligible).unwrap(),
+            ProjectEligibility::SetupRequired("fixture-tier".into())
+        );
+        eligible["ineligible_tiers"][0]["tier_id"] = json!("FIXTURE-tier");
+        assert_eq!(
+            agy_project::assess(&eligible).unwrap(),
+            ProjectEligibility::ValidationRequired
+        );
+        eligible["ineligible_tiers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"reasonCode":"RESTRICTED_AGE"}));
+        assert_eq!(
+            agy_project::assess(&eligible).unwrap(),
+            ProjectEligibility::Ineligible
+        );
+
+        let ambiguous = json!({
+            "allowedTiers": [{"id":"fixture-tier","isDefault":true}],
+            "allowed_tiers": [{"id":"other-tier","is_default":true}]
+        });
+        assert!(agy_project::assess(&ambiguous).is_err());
+    }
+
+    #[test]
+    fn antigravity_rpc_denials_preserve_status_and_block_lookup_fallback() {
+        for (rpc, expected) in [
+            (json!({"code":7}), StatusCode::FORBIDDEN),
+            (json!({"code":16}), StatusCode::UNAUTHORIZED),
+            (
+                json!({"status":"RESOURCE_EXHAUSTED"}),
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                json!({"details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            for status in [
+                StatusCode::OK,
+                StatusCode::NOT_FOUND,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ] {
+                let failure = google_failure(status, Some(&json!({"response":{"error":rpc}})));
+                assert_eq!(failure.error.status, expected);
+                assert!(!failure.retry_lookup);
+                assert_eq!(failure.rejected, status != StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        assert!(google_failure(StatusCode::NOT_FOUND, None).retry_lookup);
+        assert!(google_failure(StatusCode::SERVICE_UNAVAILABLE, None).retry_lookup);
+        assert!(
+            !google_failure(StatusCode::NOT_FOUND, Some(&json!({"error":{"code":5}}))).retry_lookup
+        );
+        let failure = google_failure(
+            StatusCode::OK,
+            Some(&json!({
+                "done": true, "error": {"code":7, "details":[{"reason":"VALIDATION_REQUIRED"}]}
+            })),
+        );
+        assert_eq!(failure.status, ProjectStatus::ValidationRequired);
+        assert!(failure.terminal && failure.rejected);
+    }
+
+    #[test]
+    fn antigravity_onboarding_only_polls_named_operations_on_its_origin() {
+        for invalid in [
+            "https://elsewhere.test/operations/x",
+            "operations/../x",
+            "operations/x?y",
+            "operations/%2e%2e",
+        ] {
+            assert!(operation_name(invalid).is_none());
+        }
+        assert_eq!(
+            operation_name("/v1internal/operations/new-42"),
+            Some("operations/new-42")
+        );
+    }
 }

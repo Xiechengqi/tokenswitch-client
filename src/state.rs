@@ -157,8 +157,10 @@ use crate::logging::{
 
 mod account_checkin;
 mod account_reset;
+mod agy_project;
 pub use account_checkin::spawn_account_checkin;
 pub(crate) use account_checkin::CheckinControlError;
+pub(crate) use agy_project::ProjectControlError;
 mod background;
 mod codex_quota;
 mod grok_media_resident;
@@ -1116,6 +1118,8 @@ pub struct ServerStateInner {
     pub account_refresh_locks: AccountRefreshLocks,
     codex_banked_reset_locks: AccountRefreshLocks,
     buddy_checkin_locks: AccountRefreshLocks,
+    agy_project_locks: AccountRefreshLocks,
+    agy_projects: agy_project::ProjectCache,
     native_refresh_receipt_journal: Mutex<NativeRefreshReceiptJournal>,
     pub account_in_flight: Arc<AccountInFlightTracker>,
     pub share_in_flight: Arc<ShareInFlightTracker>,
@@ -7334,6 +7338,8 @@ impl ServerStateInner {
             account_refresh_locks: AccountRefreshLocks::default(),
             codex_banked_reset_locks: AccountRefreshLocks::default(),
             buddy_checkin_locks: AccountRefreshLocks::default(),
+            agy_project_locks: AccountRefreshLocks::default(),
+            agy_projects: agy_project::ProjectCache::default(),
             native_refresh_receipt_journal: Mutex::new(NativeRefreshReceiptJournal::default()),
             account_in_flight: Arc::new(AccountInFlightTracker::default()),
             share_in_flight: Arc::new(ShareInFlightTracker::default()),

@@ -7,6 +7,21 @@
     "code": "One-time authorization code",
     "add": "Add account",
     "reauthorize": "Sign in again",
+    "project": {
+      "unchecked": "Project not checked",
+      "ready": "Project ready",
+      "setup_required": "Project setup required",
+      "validation_required": "Google verification required",
+      "ineligible": "Account ineligible for setup",
+      "missing": "Google has not returned a Project",
+      "unavailable": "Project check temporarily unavailable",
+      "provisioning": "Project setup in progress",
+      "confirmation_pending": "Waiting to confirm Project setup",
+      "catalogUnavailable": "Project ready, model catalog unavailable",
+      "check": "Check Project",
+      "open": "Set up Project",
+      "verify": "Verify in Antigravity"
+    },
     "description": "Sign in with Google and paste the one-time code here."
   },
   "providerRetirement": {

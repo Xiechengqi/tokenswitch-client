@@ -3221,10 +3221,10 @@ pub(in crate::api) async fn fetch_provider_models_inner(
             .map(Duration::from_millis)
             .unwrap_or_else(|| execution.request_timeout());
         let client = state.http_client().await;
-        let project =
-            proxy::antigravity_oauth::project(&client, &execution.plan.endpoint, bearer, timeout)
-                .await
-                .map_err(ApiError::proxy)?;
+        let project = state
+            .resolve_agy_project(execution, &accounts, bearer, timeout)
+            .await
+            .map_err(ApiError::proxy)?;
         let models = proxy::antigravity_oauth::models(
             &client,
             &execution.plan.endpoint,
