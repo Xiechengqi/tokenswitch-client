@@ -729,19 +729,35 @@ mod agy_oauth {
         if agy::client_id().is_none() {
             return;
         }
+        const AICODE_SCOPE: &str = "https://www.googleapis.com/auth/aicode";
         let state = committed_test_state();
         let app = app_router(state.clone());
         let owner = setup_and_login(&app).await;
         let submissions = Arc::new(AtomicUsize::new(0));
         let grant_project = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let projectless_catalog = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let catalog_reads = Arc::new(AtomicUsize::new(0));
         let upstream = Router::new()
-            .route("/token", post(|| async {
-                Json(json!({"access_token":"uncertain-access","refresh_token":"uncertain-refresh","expires_in":3600,"scope":"openid"}))
+            .route("/token", post(|axum::Form(form): axum::Form<BTreeMap<String, String>>| async move {
+                if form["grant_type"] == "refresh_token" {
+                    assert_eq!(form["scope"], AICODE_SCOPE);
+                    assert_eq!(form["refresh_token"], "uncertain-refresh");
+                    Json(json!({"access_token":"scoped-access","expires_in":3600,"scope":AICODE_SCOPE}))
+                } else {
+                    Json(json!({"access_token":"uncertain-access","refresh_token":"uncertain-refresh","expires_in":3600,"scope":AICODE_SCOPE}))
+                }
+            }))
+            .route("/v1alpha:fetchLicenses", get(|headers: HeaderMap| async move {
+                assert_eq!(headers["host"], "aicode.googleapis.com");
+                assert_eq!(headers["authorization"], "Bearer scoped-access");
+                Json(json!({"licenses":[]}))
             }))
             .route("/oauth2/v1/userinfo", get(|| async { Json(json!({"id":"uncertain-fixture"})) }))
             .fallback_service(post({
                 let submissions = submissions.clone();
                 let grant_project = grant_project.clone();
+                let projectless_catalog = projectless_catalog.clone();
+                let catalog_reads = catalog_reads.clone();
                 move |uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
                     assert_eq!(headers["authorization"], "Bearer uncertain-access");
                     match uri.path() {
@@ -764,10 +780,29 @@ mod agy_oauth {
                         }
                         "/v1internal:fetchAvailableModels" => {
                             if body == json!({}) {
+                                if projectless_catalog.load(Ordering::SeqCst) {
+                                    catalog_reads.fetch_add(1, Ordering::SeqCst);
+                                    return Json(json!({"models":{"fixture-model":{}}})).into_response();
+                                }
                                 return StatusCode::BAD_REQUEST.into_response();
                             }
                             assert_eq!(body["project"], "reconciled-project");
                             Json(json!({"models":{}})).into_response()
+                        }
+                        "/v1internal:generateContent" | "/v1internal:streamGenerateContent" => {
+                            assert!(projectless_catalog.load(Ordering::SeqCst));
+                            assert_eq!(headers["host"], "cloudcode-pa.googleapis.com");
+                            assert!(!headers.contains_key("x-goog-user-project"));
+                            assert!(body.get("project").is_none(), "{body}");
+                            assert_eq!(body["model"], "fixture-model");
+                            let result = json!({"response":{
+                                "candidates":[{"content":{"role":"model","parts":[{"text":"running while Project is pending"}]},"finishReason":"STOP"}],
+                                "usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}
+                            }});
+                            if uri.path().ends_with(":streamGenerateContent") {
+                                return ([("content-type", "text/event-stream")], format!("data: {result}\n\n")).into_response();
+                            }
+                            Json(result).into_response()
                         }
                         path => panic!("unexpected Antigravity test path {path}"),
                     }
@@ -788,6 +823,14 @@ mod agy_oauth {
             "/web-api/invoke/auth_submit_oauth_code",
             json!({"authProvider":"agy_oauth","deviceCode":session["device_code"],"code":"4/uncertain-fixture"})).await;
         assert_eq!(status, StatusCode::OK, "{account}");
+        let (status, bundle) = custom_share_api(&app, &owner, Method::POST, "/api/provider-bundles",
+            json!({
+                "id":"agy-pending", "name":"Antigravity pending Project", "familyId":"family.antigravity_oauth",
+                "modelPolicy":"single", "upstreamModel":"fixture-model",
+                "managedAccount":{"accountId":account["id"],"authIdentityGeneration":account["authIdentityGeneration"]},
+                "surfaces":[{"app":"gemini","profileId":"gemini.antigravity_oauth","enabled":true}]
+            })).await;
+        assert_eq!(status, StatusCode::OK, "{bundle}");
         let request = json!({"accountId":account["id"],"authIdentityGeneration":account["authIdentityGeneration"]});
         let open = "/web-api/invoke/auth_open_agy_project";
         let check = "/web-api/invoke/auth_check_agy_project";
@@ -810,7 +853,7 @@ mod agy_oauth {
         .unwrap();
         let restarted = load_test_state(Ipv4Addr::LOCALHOST.into(), config_dir);
         install_fixed_endpoint_test_client(&restarted, proxy).await;
-        let app = app_router(restarted);
+        let app = app_router(restarted.clone());
         let owner = login_test_admin(&app).await;
         for path in [check, open] {
             let (status, project) =
@@ -818,6 +861,40 @@ mod agy_oauth {
             assert_eq!(status, StatusCode::OK, "{project}");
             assert_eq!(project["status"], "confirmation_pending");
         }
+        let fetch = "/api/providers/agy-pending/fetch-models";
+        let (status, blocked) =
+            custom_share_api(&app, &owner, Method::POST, fetch, json!({"app":"gemini"})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{blocked}");
+        assert!(
+            blocked.to_string().contains("awaiting Google confirmation"),
+            "{blocked}"
+        );
+
+        projectless_catalog.store(true, Ordering::SeqCst);
+        let (status, models) =
+            custom_share_api(&app, &owner, Method::POST, fetch, json!({"app":"gemini"})).await;
+        assert_eq!(status, StatusCode::OK, "{models}");
+        assert_eq!(models["models"][0]["id"], "fixture-model");
+        let (status, probe) = custom_share_api(
+            &app,
+            &owner,
+            Method::POST,
+            "/web-api/invoke/model_test_provider",
+            json!({"appType":"gemini","providerId":"agy-pending"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{probe}");
+        assert_eq!(probe["success"], true, "{probe}");
+        assert_eq!(catalog_reads.load(Ordering::SeqCst), 1);
+        let account = restarted
+            .find_account_by_id(account["id"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            account.profile.unwrap()["agyProjectState"]["operation"]["stage"],
+            "unconfirmed"
+        );
+
         grant_project.store(true, Ordering::SeqCst);
         let (status, project) = custom_share_api(&app, &owner, Method::POST, check, request).await;
         assert_eq!(status, StatusCode::OK, "{project}");

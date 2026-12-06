@@ -171,16 +171,17 @@ impl ServerStateInner {
         .await
         .map_err(|_| ProjectControlError::Unavailable.proxy_error())?;
         let record = self.current_project_record(&target).await?;
+        let project_pending = record.operation.is_some();
         let key = target.cache_key(bearer);
         if let Some(route) = self.agy_projects.lock().ok().and_then(|projects| {
             projects
                 .get(&key)
-                .filter(|(_, expires)| *expires > Instant::now())
+                .filter(|(route, expires)| {
+                    *expires > Instant::now()
+                        && (!project_pending || !matches!(route, AntigravityRoute::Project(_)))
+                })
                 .map(|(route, _)| route.clone())
         }) {
-            if !matches!(route, AntigravityRoute::AICode(_)) && record.operation.is_some() {
-                return Err(antigravity_oauth::project_error(record.view().status));
-            }
             return Ok(route);
         }
         let client = self.http_client().await;
@@ -193,9 +194,6 @@ impl ServerStateInner {
             self.cache_agy_route(key, route.clone(), expires);
             return Ok(route);
         }
-        if record.operation.is_some() {
-            return Err(antigravity_oauth::project_error(record.view().status));
-        }
         let lookup = timeout_at(
             deadline,
             antigravity_oauth::lookup_project(&client, bearer, LOOKUP_TIMEOUT),
@@ -204,12 +202,22 @@ impl ServerStateInner {
         .map_err(|_| ProjectControlError::Unavailable.proxy_error())?
         .map_err(|failure| failure.error)?;
         let route = match lookup.eligibility {
-            ProjectEligibility::Ready(project) => AntigravityRoute::Project(project),
-            eligibility @ (ProjectEligibility::SetupRequired(_) | ProjectEligibility::Missing) => {
+            ProjectEligibility::Ready(project) if !project_pending => {
+                AntigravityRoute::Project(project)
+            }
+            eligibility @ (ProjectEligibility::Ready(_)
+            | ProjectEligibility::SetupRequired(_)
+            | ProjectEligibility::Missing) => {
+                // A pending onboarding receipt only gates Project-scoped requests.
+                let status = if project_pending {
+                    record.view().status
+                } else {
+                    eligibility.status()
+                };
                 timeout_at(deadline, projectless_route(&client, bearer))
                     .await
                     .map_err(|_| ProjectControlError::Unavailable.proxy_error())??
-                    .ok_or_else(|| antigravity_oauth::project_error(eligibility.status()))?
+                    .ok_or_else(|| antigravity_oauth::project_error(status))?
             }
             eligibility => return Err(antigravity_oauth::project_error(eligibility.status())),
         };
