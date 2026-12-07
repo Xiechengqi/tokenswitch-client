@@ -1,6 +1,6 @@
 # Router 联调
 
-> 状态：**权威文档**。最后核对：2026-08-24。
+> 状态：**权威文档**。最后核对：2026-12-07。
 >
 > 协议与契约细节见 [`../architecture/router-contract.md`](../architecture/router-contract.md)；验收剧本见 [`../acceptance/router-share-acceptance.md`](../acceptance/router-share-acceptance.md)。
 >

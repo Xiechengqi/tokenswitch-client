@@ -35,8 +35,8 @@ as `blocked-inputs`; fixtures are not live acceptance.
    status all fail closed.
 5. Share Market grant/revoke pending edits apply once, acknowledge once, and
    preserve descriptor revision/fingerprint.
-6. Client Market host provisioning/cleanup remains independent of Gateway
-   observations and Share entitlements.
+6. Client Market online-Client lease provisioning/cleanup remains independent
+   of Gateway observations and Share entitlements.
 7. Retired `/v1/markets*`, `/v1/market/*`, and `/_market/proxy/*` routes return
    `410 Gone` and never fall through to a tunnel or UI handler.
 

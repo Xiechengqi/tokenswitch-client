@@ -27,8 +27,9 @@ instead.
 1. Stop tokenswitch-client on the source host and verify no process is writing the
    data directory.
 2. Archive or synchronize the complete directory, including hidden files,
-   permissions, `accounts.json`, `accounts.key`, `server.json`, `providers.json`,
-   Share/tunnel state, the complete `usage/` directory, logs, and backup snapshots.
+   permissions, `server-store.sqlite3` with its WAL/SHM files and
+   `server-store-migration.json` marker, `accounts.json`, `accounts.key`,
+   `server.json`, `providers.json`, Share/tunnel state, the complete `usage/` directory, logs, and backup snapshots.
 3. Verify the transfer with a checksum or an equivalent integrity check.
 4. Keep tokenswitch-client stopped on the target, place the directory at the
    resolved target path, and restore ownership to the target service user.

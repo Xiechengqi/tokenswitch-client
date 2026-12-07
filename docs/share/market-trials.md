@@ -1,6 +1,6 @@
 # 一次性 Share Market 试用（Contract v9）
 
-状态：权威实现说明；线格式以 Router 的 `PROTOCOL.md` 为准。真实部署／支付联调须单独验收。
+状态：权威实现说明；线格式以 Router 的 `docs/architecture/protocol.md` 为准。真实部署／支付联调须单独验收。
 
 Server 只处理绑定 Router 下发的 managed entitlement，不计算价格、余额或平台默认试用配置。Router 使用 `marketTrialV1` 显式协商 v9；普通未协商 descriptor 保持 v7，accountReset v8 能力独立。
 

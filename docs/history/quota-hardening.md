@@ -1,6 +1,8 @@
 # Share 额度加固与历史会话续做
 
-> 状态：权威；2026-11-18。本地实现与验证记录，真实供应商与部署仍 `live_pending`。线格式以 Router `PROTOCOL.md` 为准。
+> **归档文档 · 只读 · 不代表当前实现**
+>
+> 2026-11-18 的会话记录，测试计数只代表当时。现行规则见 [Share 价值额度](../share/value-quotas.md)。本地实现与验证记录，真实供应商与部署仍 `live_pending`。线格式以 Router `docs/architecture/protocol.md` 为准。
 
 ## 实现进度核对
 

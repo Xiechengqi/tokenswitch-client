@@ -2,7 +2,7 @@
 
 > 本文件是 tokenswitch-client 全部文档的**唯一索引**。新增文档必须在此登记并标注状态，否则 `scripts/static-checks.sh` 的文档检查会失败。
 >
-> 最后核对：2026-10-26。
+> 最后核对：2026-12-07。
 
 ## 状态标记
 
@@ -18,7 +18,7 @@
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
 | [overview.md](architecture/overview.md) | 权威 | 三角色拓扑、资金边界、两条链路、模块分层与强约束。**架构叙述的真值来源** |
-| [router-contract.md](architecture/router-contract.md) | 权威 | Server 侧 Router 协议：控制面、探针、IngressContext、Share v7 兼容与 v8–v12 独立能力协商 |
+| [router-contract.md](architecture/router-contract.md) | 权威 | Server 侧 Router 协议：控制面、探针、IngressContext、Share v7 兼容与 v8–v14 独立能力协商 |
 | [storage.md](architecture/storage.md) | 权威 | 数据目录、文件清单、凭据加密、用量存储、备份、写入锁序 |
 | [usage-accounting.md](architecture/usage-accounting.md) | 权威 | Usage token 计量口径 |
 | [startup-recovery.md](architecture/startup-recovery.md) | 权威 | 流式启动恢复、有界历史缓存、增量请求恢复与升级就绪判定 |
@@ -39,6 +39,8 @@
 
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
+| [protocol-evidence.md](provider/protocol-evidence.md) | 权威 | Provider 合同权威与外部协议证据边界；按日期追加的协议证据记录 |
+| [enhancement-plan.md](provider/enhancement-plan.md) | 计划 | 订阅账号反代与参考仓对比、当前增强计划及实施记录 |
 | [presentation.md](provider/presentation.md) | 权威 | 真实供应商身份、单一市场分类、同源图标资产与独立能力协商 |
 | [coverage.md](provider/coverage.md) | **生成** | 由 `scripts/audit/audit-provider-coverage.mjs` 生成，源为 `assets/contract/provider-coverage.json` |
 | [regression-matrix.md](provider/regression-matrix.md) | 权威 | Code Agent 回归矩阵的说明与判读口径；矩阵数据本身以同目录 `regression-matrix.json` 为准 |
@@ -61,13 +63,7 @@
 | [api-key-coding-plans.md](provider/api-key-coding-plans.md) | 权威 | 20 个 region × Surface typed API Key Plan、外部证据漂移门禁与 Ollama Cloud |
 | [web-session.md](provider/web-session.md) | 权威 | Grok/Perplexity Web Session 隐藏 typed Provider、独立 Cookie rail、严格终态、作用域隔离与 live-pending 门禁 |
 | [opencode-zen.md](provider/opencode-zen.md) | 权威 | OpenCode Zen 免 Key 免费车道：固定 Bearer public、铸造 session、三条推理路径与 live-pending 门禁 |
-| [proxy-comparison-plan-2026-11-27.md](provider/proxy-comparison-plan-2026-11-27.md) | 权威（研究快照，实施见总账 §24） | R6：OpenCode/Zen 与 15 个推荐参考仓的提交态对比、当前缺口、分阶段增强及验收条件 |
-| [proxy-provider-focus-plan-2026-11-27.md](provider/proxy-provider-focus-plan-2026-11-27.md) | 权威（研究快照，实施见总账 §24） | R6F：Claude、OpenAI/Codex、Grok、Antigravity/Agy、Buddy 的深入对比；四项静态确认缺口、条件协议研究与逐项验收计划 |
-| [proxy-implementation-review-2026-11-27.md](provider/proxy-implementation-review-2026-11-27.md) | 权威（本轮离线实施与 review 完成） | R6/R6F 21 项实施/条件退出、冻结源完整测试、验证方法与真实门禁 |
 | [cursor.md](provider/cursor.md) | 权威 | Cursor 退役与 Grok Build 迁移 |
-| [code-plan-delta-2026-08-23.md](provider/code-plan-delta-2026-08-23.md) | 权威 | 2026-08-23 Code Plan 协议增量、证据边界与 live 缺口 |
-| [code-plan-enhancement-2026-08-24.md](provider/code-plan-enhancement-2026-08-24.md) | 权威 | 七类低于 9 分 Code Plan 的参考、实施、拒绝项、不变量证明与 live gates |
-| [code-plan-implementation-2026-08-30.md](provider/code-plan-implementation-2026-08-30.md) | 权威 | 低分 Code Plan 的 15 个循环实施真值；Loop 13/14 为 CodeBuddy CN/Intl 与 Trae CN Solo，Loop 15 为 Qoder Global/CN wire 分项追平，包含代码落点、专项验收和整体 review gate |
 
 ## Share `docs/share/`
 
@@ -81,7 +77,6 @@
 | [quota-unit-conversions.md](share/quota-unit-conversions.md) | 权威 | 普通授权 Token / USD 即时切换、历史证据、签名预览、校准、原子回执与恢复 |
 | [extended-capabilities.md](share/extended-capabilities.md) | 权威 | v14 个人媒体与工具权限、Token 与美元计量、请求详情及升级恢复 |
 | [value-quotas.md](share/value-quotas.md) | 权威 | v10 双口径额度、有界预占与结果分类结算、作用域阻断与对账、生效规则、错误码、规范签名与 knownRevision、就绪诊断和 live_pending 门槛 |
-| [quota-hardening.md](share/quota-hardening.md) | 权威 | 额度错误证据、存储维护、同步容量、并发编辑与历史会话续做 review |
 | [universal-value-metering.md](share/universal-value-metering.md) | 权威 | 全供应商美元等值额度、统一准入与终结、传输及资源计量覆盖和验收边界 |
 
 ## 验收 `docs/acceptance/`
@@ -112,6 +107,14 @@
 | [token-market-decoupling-plan.md](history/token-market-decoupling-plan.md) | 旧 Token Market 解耦实施计划 |
 | [token-market-decoupling-review.md](history/token-market-decoupling-review.md) | 旧 Token Market 解耦 Review |
 | [server-pre-fix.md](history/server-pre-fix.md) | Server 前置修复记录 |
+| [provider-enhancement-ledger.md](history/provider-enhancement-ledger.md) | 2026-08 至 2026-12-01 反代增强总账（原根目录 `tokenswitch-client-enhance.md`） |
+| [proxy-comparison-plan-2026-11-27.md](history/proxy-comparison-plan-2026-11-27.md) | R6 成熟反代对比与增强计划（已关闭，跟踪见总账 §24） |
+| [proxy-provider-focus-plan-2026-11-27.md](history/proxy-provider-focus-plan-2026-11-27.md) | R6F 五类供应商深度对比（已关闭；Antigravity/Agy 轨道已退役） |
+| [proxy-implementation-review-2026-11-27.md](history/proxy-implementation-review-2026-11-27.md) | R6 / R6F 21 项实施与整体 review |
+| [code-plan-delta-2026-08-23.md](history/code-plan-delta-2026-08-23.md) | 2026-08-23 Code Plan 协议增量 |
+| [code-plan-enhancement-2026-08-24.md](history/code-plan-enhancement-2026-08-24.md) | 2026-08-24 七类低分 Code Plan 追踪（全部完成） |
+| [code-plan-implementation-2026-08-30.md](history/code-plan-implementation-2026-08-30.md) | 2026-08-30 低分 Code Plan 实施循环 |
+| [quota-hardening.md](history/quota-hardening.md) | 2026-11-18 额度加固实现与 review 记录 |
 
 ## 其他
 
@@ -120,33 +123,50 @@
 | [provider-fixtures/](provider-fixtures/) | 数据 | Provider 固定装置目录，由 `scripts/release-readiness.sh` 的 secret audit 遍历 |
 | `remaining-work-index.md` | — | **本地-only 工作索引，已 gitignore，不提交**；仓库中不存在该文件属正常 |
 
-## 仓库根目录文档
+## 第三方声明 `docs/legal/`
+
+| 文档 | 状态 | 说明 |
+| --- | --- | --- |
+| [third-party-notices.md](legal/third-party-notices.md) | 权威 | 第三方代码、资产许可证与归属；`SOURCE_PROVENANCE.json` 的 `notice` 字段指向此处 |
+
+## 仓库根目录
+
+根目录只放 `README.md` 和 `AGENTS.md`，其他文档一律放进 `docs/` 的分类目录。`scripts/audit/audit-docs-index.mjs` 会拒绝根目录中的其他 Markdown 文件。
 
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
 | [../README.md](../README.md) | 权威 | 产品定位、能力矩阵、快速入口 |
 | [../AGENTS.md](../AGENTS.md) | 权威 | 开发约定：产品边界、依赖方向、状态写入、UI 独立性、验证清单 |
-| [../PROTOCOL_EVIDENCE.md](../PROTOCOL_EVIDENCE.md) | 权威 | Provider 合同权威与外部协议证据边界 |
-| [../tokenswitch-client-enhance.md](../tokenswitch-client-enhance.md) | 计划 / 历史记录 | 反代增强总账；§23 为 R6/R6F 研究快照，§24 为逐类实施及最终离线 review，旧回执仅代表各自快照 |
-| [../THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | 权威 | 第三方代码、资产许可证与归属 |
 
 ## 外部真值来源
 
 | 主题 | 位置 |
 | --- | --- |
-| Router 内部架构与术语表 | `tokenswitch-router/ARCHITECTURE.md`（§0 术语表为词汇标准） |
-| Router ↔ Server 协议线格式 | `tokenswitch-router/PROTOCOL.md`（12 节） |
-| Market 资金模型（平台钱包、充值与 Provider 收益自动到账） | `tokenswitch-router/docs/market-platform-wallet-implementation.md`、`tokenswitch-router/docs/market-earnings-automatic-credit.md` |
-| Router UI 测试计划 | `tokenswitch-router/UI_TEST_PLAN.md` |
+| Router 内部架构与术语表 | `tokenswitch-router/docs/architecture/overview.md`（§0 术语表为词汇标准） |
+| Router ↔ Server 协议线格式 | `tokenswitch-router/docs/architecture/protocol.md` |
+| Market 资金模型（平台钱包、充值与 Provider 收益自动到账） | `tokenswitch-router/docs/wallet/market-platform-wallet-implementation.md`、`tokenswitch-router/docs/wallet/market-earnings-automatic-credit.md` |
+| Router UI 测试计划 | `tokenswitch-router/docs/ui/ui-test-plan.md` |
+| Router 文档索引 | `tokenswitch-router/docs/README.md` |
 | 系统级文档站 | `tokenswitch-docsify` → https://docs.tokenswitch.org |
 | Provider 产品范围与身份 | `assets/contract/server-provider-requirements.json` 与 `assets/contract/provider-registry.json` |
 
 ## 旧路径映射
 
-2026-08-20 的文档重组把散落在根目录与 `docs/` 平铺层的文件收进分类子目录。外部引用旧路径时按下表更新：
+2026-08-20 的文档重组把散落在根目录与 `docs/` 平铺层的文件收进分类子目录；2026-12-07 又把根目录剩余文档移入 `docs/`。外部引用旧路径时按下表更新：
 
 | 旧路径 | 新路径 |
 | --- | --- |
+| `PROTOCOL_EVIDENCE.md` | `docs/provider/protocol-evidence.md` |
+| `THIRD_PARTY_NOTICES.md` | `docs/legal/third-party-notices.md` |
+| `client-enhance.md` | `docs/provider/enhancement-plan.md` |
+| `tokenswitch-client-enhance.md` | `docs/history/provider-enhancement-ledger.md` |
+| `docs/provider/proxy-comparison-plan-2026-11-27.md` | `docs/history/proxy-comparison-plan-2026-11-27.md` |
+| `docs/provider/proxy-provider-focus-plan-2026-11-27.md` | `docs/history/proxy-provider-focus-plan-2026-11-27.md` |
+| `docs/provider/proxy-implementation-review-2026-11-27.md` | `docs/history/proxy-implementation-review-2026-11-27.md` |
+| `docs/provider/code-plan-delta-2026-08-23.md` | `docs/history/code-plan-delta-2026-08-23.md` |
+| `docs/provider/code-plan-enhancement-2026-08-24.md` | `docs/history/code-plan-enhancement-2026-08-24.md` |
+| `docs/provider/code-plan-implementation-2026-08-30.md` | `docs/history/code-plan-implementation-2026-08-30.md` |
+| `docs/share/quota-hardening.md` | `docs/history/quota-hardening.md` |
 | `docs/usage-token-accounting.md` | `docs/architecture/usage-accounting.md` |
 | `docs/deployment.md` | `docs/guide/deployment.md` |
 | `docs/server-data-migration.md` | `docs/guide/data-migration.md` |

@@ -90,7 +90,7 @@ CLI 元数据行/块（须含 `cc_version` 与 `cc_entrypoint`），并规范逐
 Claude Code 身份句。CN 同账号对照证实保留该 billing 元数据仍会被上游拒绝；其他指令、
 正文、工具数据、非开头或不符合元数据格式的同名文本保持。不因 11128 刷新或重试。
 完整合同见 [CodeBuddy §5.6](codebuddy-oauth.md)，
-目录/最小对照证据见 `PROTOCOL_EVIDENCE.md`。
+目录/最小对照证据见 `docs/provider/protocol-evidence.md`。
 
 2026-11-17 新增 DeepSeek Harness 自述指纹的窄范围兼容：经 WorkBuddy OAuth 的 OpenAI
 Chat 请求若携带 `powered by / built on …`、`DeepSeek Harness Web GUI` 描述、`@` 文件引用
@@ -112,7 +112,7 @@ Chat 请求若携带 `powered by / built on …`、`DeepSeek Harness Web GUI` �
 “CodeBuddy 个人体验版” / “版本基础用量”，未知码不猜名称。金额和期限只用上游证据；Server Web 现采用最近积分失效提示，
 周期重置独立保留在明细中。归一后的数据沿既有配额快照同步给 Router，不新增 Router 侧码表。
 真实只读对照确认同一 Intl 账号可取回 `Bonus Pack` / `Free Plan Subscription` 和各自
-期限；这不等同于完整反代调用或远程部署验收，详见 `PROTOCOL_EVIDENCE.md`。
+期限；这不等同于完整反代调用或远程部署验收，详见 `docs/provider/protocol-evidence.md`。
 
 
 ## 中国站个人账号每日签到
@@ -144,7 +144,7 @@ Chat 请求若携带 `powered by / built on …`、`DeepSeek Harness Web GUI` �
 今日活跃或连登。该样本不足以证明这些路径可可靠自动获取积分。
 因此撤除此前新增的研究预检实现，仅保留研究结论作为不接入依据；
 这不是断言上游永远无法实现，也不构成国内签到奖励真实到账的新增验收。
-证据记录见根目录 PROTOCOL_EVIDENCE.md 的积分获取范围收敛条目。
+证据记录见docs/provider/protocol-evidence.md 的积分获取范围收敛条目。
 
 
 ## 2026-11-06 单账号反代兼容增量
@@ -155,9 +155,9 @@ Chat 请求若携带 `powered by / built on …`、`DeepSeek Harness Web GUI` �
 
 实时目录保留有界排除原因：`upstream_disabled`、`not_enabled_for_generation_identity`、`not_reviewed_by_server`；未出现模型为 `not_authorized_in_bound_catalog`。这些原因用于生成拒绝，管理发现的已授权模型 raw 附三类排除数量；不公开被排除模型清单，不保留未受审 payload，不改变准入。全未受审目录仍按既有合同拒绝，空授权不回填静态模型。
 
-推理档位选择与字段编码分离，继续使用实时目录默认档位及现有顶层 `reasoning_effort`。新版本、字段分支及模型仍需独立协议/真实回执，不凭外部实现自动启用。外部提交及暂不启用项见 `PROTOCOL_EVIDENCE.md`。
+推理档位选择与字段编码分离，继续使用实时目录默认档位及现有顶层 `reasoning_effort`。新版本、字段分支及模型仍需独立协议/真实回执，不凭外部实现自动启用。外部提交及暂不启用项见 `docs/provider/protocol-evidence.md`。
 
-Responses 工具桥接支持 namespace 内混合 function/custom：custom 使用字符串 input 参数封装，历史、tool_choice 与流式/非流式回包保留类型、名称和 namespace。非法子类型和身份碰撞仍拒绝；此桥接不提供上游原生 grammar 约束保证。2026-11-06 修复的本地验证及真实验收边界见 `PROTOCOL_EVIDENCE.md` 的 namespace 内 custom 工具条目。
+Responses 工具桥接支持 namespace 内混合 function/custom：custom 使用字符串 input 参数封装，历史、tool_choice 与流式/非流式回包保留类型、名称和 namespace。非法子类型和身份碰撞仍拒绝；此桥接不提供上游原生 grammar 约束保证。2026-11-06 修复的本地验证及真实验收边界见 `docs/provider/protocol-evidence.md` 的 namespace 内 custom 工具条目。
 
 
 ## R5 BD-01 产品、站点与平台证据（2026-11-10）
@@ -175,6 +175,6 @@ Responses 工具桥接支持 namespace 内混合 function/custom：custom 使用
 
 发送前沿用快照原本的 8 分钟 fresh TTL，相同内容刷新不延长旧请求 TTL；transient-only stale 保持原最多 24 小时的显式准备路径。失败管理刷新仅将 cache 标 stale，不凭空制造新的撤权事实。TTL 自然流逝不追溯取消已准入响应；已知权威换代则通过现有 currentness/失败结算结束，保留已观察 usage，不补成功、不重发。
 
-双产品×双站点×三 App 的生产准备/native-send 反例旧实现各发出 1 次旧生成，修复后均为零；最新默认值重新准备后可正常发送。6 项本轮回归及 260 项 Buddy 回归、2207 项后端审计和严格 all-target Clippy 通过；这组新反例不冒充完整 Router ingress 验证或厂商接受性。范围与摘要见 [R6 证据](../../assets/contract/r6-buddy.json) 和[增强总账 §24](../../tokenswitch-client-enhance.md#enhance-r6-implementation-20261127)。
+双产品×双站点×三 App 的生产准备/native-send 反例旧实现各发出 1 次旧生成，修复后均为零；最新默认值重新准备后可正常发送。6 项本轮回归及 260 项 Buddy 回归、2207 项后端审计和严格 all-target Clippy 通过；这组新反例不冒充完整 Router ingress 验证或厂商接受性。范围与摘要见 [R6 证据](../../assets/contract/r6-buddy.json) 和[增强总账 §24](../history/provider-enhancement-ledger.md#enhance-r6-implementation-20261127)。
 
 身份差分 BD-02 保留受审 CLI 2.142.0：Hub CLI 2.168.2 与 cli2api CLI 2.176.0 对 conversation-request/root 的关系有冲突，缺独立同版本/产品/站点的接受证据，未组合升级请求头。默认推理仍始终使用绑定目录的默认值，不从会话头推断历史存储、缓存或延迟收益；不扩展产品/站点/账号权限。

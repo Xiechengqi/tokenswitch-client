@@ -1,12 +1,16 @@
 # 五类供应商反代深度对比与增强计划 R6F
 
-> 当前实施跟踪：[增强总账 §24](../../tokenswitch-client-enhance.md#enhance-r6-implementation-20261127)。用户已授权逐类实施；下方“未实施”和 planned 均记录原研究交付时点，当前进度与验证结果以总账为准。
+> **归档文档 · 只读 · 不代表当前实现**
+>
+> R6F 计划，11 项已关闭；其中 Antigravity/Agy 轨道已随 6dc4860 退役。当前计划见 [Provider 增强计划](../provider/enhancement-plan.md)。
+
+> 当前实施跟踪：[增强总账 §24](provider-enhancement-ledger.md#enhance-r6-implementation-20261127)。用户已授权逐类实施；下方“未实施”和 planned 均记录原研究交付时点，当前进度与验证结果以总账为准。
 
 > 状态：**研究计划，全部 planned，未实施**。日期：2026-11-27。承接 [R6 总体研究](proxy-comparison-plan-2026-11-27.md)，聚焦 Claude、OpenAI/Codex、Grok、Antigravity/Agy、CodeBuddy/WorkBuddy。
 >
 > 目标基线：`11bfa2f134db1afc9e6da4626cbf6e693a82dc6a`。开始本次聚焦研究时，工作区已有上一轮三个计划文档的修改，均保留。本次仅追加研究文档和入口，不修改代码、测试、Registry、协议证据或生成资产；不运行参考项目、不访问真实上游、不部署、不 commit/push。
 >
-> 下文 `confirmed_code_gap` 表示已沿当前代码定位的边界缺口，**本次没有执行产品失败用例**；例子是后续应实现的独立合成反例。`conditional_protocol_gap` 表示适用通道、版本或厂商语义仍须取证。既有 fixture/真实回执不计为本次执行成绩。当前实现权威仍为 [架构总览](../architecture/overview.md)、Rust Provider Registry、[覆盖表](coverage.md) 和 [协议证据](../../PROTOCOL_EVIDENCE.md)。
+> 下文 `confirmed_code_gap` 表示已沿当前代码定位的边界缺口，**本次没有执行产品失败用例**；例子是后续应实现的独立合成反例。`conditional_protocol_gap` 表示适用通道、版本或厂商语义仍须取证。既有 fixture/真实回执不计为本次执行成绩。当前实现权威仍为 [架构总览](../architecture/overview.md)、Rust Provider Registry、[覆盖表](../provider/coverage.md) 和 [协议证据](../provider/protocol-evidence.md)。
 
 ## 1. 聚焦结论与建议顺序
 
@@ -62,8 +66,8 @@
 | 能力 | Server 当前实现 | 对比判断 |
 | --- | --- | --- |
 | 原生/第三方识别、beta、工具别名、严格 schema、forced tool choice | [claude_oauth.rs](../../src/proxy/claude_oauth.rs) `:200–365`、`:767`，及 [claude_compat.rs](../../src/proxy/claude_compat.rs) | 已覆盖。原生历史也经过窄范围空白 thinking 修复；最终 CCH 在所有正文改写之后计算 |
-| 签名历史与 Thread | [Thread profile](../../src/proxy/claude_thread_profile.rs) 及 [Claude 合同](claude-oauth.md) | 已有绑定/模型/调用者/会话隔离与受限持久化，不应另建通用会话数据库 |
-| unsigned blank thinking | [协议证据](../../PROTOCOL_EVIDENCE.md) 的 2026-11-24 条目 | 已实施，保留签名和业务 JSON 不透明性；不是本轮缺口 |
+| 签名历史与 Thread | [Thread profile](../../src/proxy/claude_thread_profile.rs) 及 [Claude 合同](../provider/claude-oauth.md) | 已有绑定/模型/调用者/会话隔离与受限持久化，不应另建通用会话数据库 |
+| unsigned blank thinking | [协议证据](../provider/protocol-evidence.md) 的 2026-11-24 条目 | 已实施，保留签名和业务 JSON 不透明性；不是本轮缺口 |
 | Advisor 支持 | `claude_oauth.rs:2430` 精确识别 `advisor_20260301`，`:4533`、`:4641` 有 beta/CountTokens 测试 | 不能称完全不支持 Advisor；待研究的是返回历史的凭据归属及重新绑定行为 |
 | 未知流事件 | [anthropic_semantics.rs](../../src/proxy/anthropic_semantics.rs) `:368` 在 message_start 后作为 Business | 前向兼容与提交边界取舍。未取得合法新控制事件样本，暂不立“未知事件必须忽略”的修复项 |
 
@@ -131,7 +135,7 @@ grok2api 的 `responses_reasoning_recovery.go:315` 仅在已识别的 `input[]`�
 
 R6F-GR-01 先限制清洗位置和类型，再审查合法 opaque reasoning/compaction 的保留规则。当前对密文长度、base64url、entropy 的启发式也不能单独作为“厂商密文非法”的证据；真实格式变化归条件证据，不借窄修复增加解码/重签或大范围删历史。
 
-以下能力已存在：精确身份目录、reasoning 菜单/默认及显式支持 false、空目录/304/stale 不扩权、受限 reasoning proof 恢复、媒体任务所有权和 Web/CLI 分界。位置见 [grok_models.rs](../../src/clients/oauth/grok_models.rs) `:48` / `:569`、[Grok 合同](grok-oauth.md)。不能再列“缺少动态模型/推理能力”为待办。
+以下能力已存在：精确身份目录、reasoning 菜单/默认及显式支持 false、空目录/304/stale 不扩权、受限 reasoning proof 恢复、媒体任务所有权和 Web/CLI 分界。位置见 [grok_models.rs](../../src/clients/oauth/grok_models.rs) `:48` / `:569`、[Grok 合同](../provider/grok-oauth.md)。不能再列“缺少动态模型/推理能力”为待办。
 
 另外两项需要补证：
 
@@ -144,7 +148,7 @@ R6F-GR-01 先限制清洗位置和类型，再审查合法 opaque reasoning/comp
 
 CLIProxyAPI 的 `antigravity_claude_response.go` 在 `:111` 为 missing/blank response ID 生成唯一 ID；`5d2835c30` 另改工具 fallback，`36c176545` 处理零参数与空对象，args-only continuation 保存当前工具身份。Manager 的 pipeline/terminal 拆分可供职责设计参考，但其自动修复、继续生成、内容清洗及换号策略不适合直接迁入。
 
-Server 已有原生签名配对/隔离、明确 ID 跨分片、schema 有界投影、grounding、缓存 input 排除、独立 countTokens/TOS 门禁和双 rail 目录身份。见 [Antigravity 合同](antigravity-oauth.md)。`cpaUsageMetadata` 是 CLIProxyAPI `helps/usage_helpers.go:4114` 起自己产生的中间字段，不是已确认厂商字段；目标不识别它不构成缺口。
+Server 已有原生签名配对/隔离、明确 ID 跨分片、schema 有界投影、grounding、缓存 input 排除、独立 countTokens/TOS 门禁和双 rail 目录身份。见 [Antigravity 合同](../provider/antigravity-oauth.md)。`cpaUsageMetadata` 是 CLIProxyAPI `helps/usage_helpers.go:4114` 起自己产生的中间字段，不是已确认厂商字段；目标不识别它不构成缺口。
 
 **响应 ID：**[stream_transforms.rs](../../src/proxy/stream_transforms.rs) `GeminiAnthropicState::ensure_message_start:2058` 缺失时固定用 `gemini`；空字符串不触发回退。[transforms.rs](../../src/proxy/transforms.rs) `gemini_response_to_anthropic:2194` 的正常/blocked 分支同样固定，非流分支还未同流式一样读取 snake_case ID。grounding 合成 server tool 在 `:2267` 缺 ID 时固定 `gemini_search`。正式 adapter `:1508` 的 unwrap 只合并 wrapper 字段，不会补唯一 ID，随后进入上述转换。
 
@@ -189,7 +193,7 @@ Hub `wb_identity.py:472` 自述的观察是上游**不靠 conversation ID 存历
 
 ## 4. 可执行增强卡片
 
-所有条目当前均 `planned`；以下是后续实施的完成条件，不是本次已执行测试。实施前重新核对目标 HEAD、[协议证据](../../PROTOCOL_EVIDENCE.md) 与 coverage 生成源；不手改生成文件。先写能在原正式路径失败的有意义用例，再窄修复。现有 state 域方法、锁序、单绑定恢复预算、计量/取消/内存所有权保持。
+所有条目当前均 `planned`；以下是后续实施的完成条件，不是本次已执行测试。实施前重新核对目标 HEAD、[协议证据](../provider/protocol-evidence.md) 与 coverage 生成源；不手改生成文件。先写能在原正式路径失败的有意义用例，再窄修复。现有 state 域方法、锁序、单绑定恢复预算、计量/取消/内存所有权保持。
 
 ### R6F-GR-01 · P1 · confirmed_code_gap
 

@@ -1,8 +1,8 @@
 # Router 契约（Server 侧视角）
 
-> 状态：**权威文档（Server 侧）**。线格式、字段定义与 Router 内部行为以 `tokenswitch-router/PROTOCOL.md` 为准；本文只描述 Server 实现了什么、在哪里实现、以及 Server 侧的判定规则。
+> 状态：**权威文档（Server 侧）**。线格式、字段定义与 Router 内部行为以 `tokenswitch-router/docs/architecture/protocol.md` 为准；本文只描述 Server 实现了什么、在哪里实现、以及 Server 侧的判定规则。
 >
-> 最后核对：2026-11-04。
+> 最后核对：2026-12-07。
 
 ## 1. 实现位置
 
@@ -23,7 +23,7 @@
 
 ## 2. 身份
 
-Server 持有两类 Ed25519 身份（详见 `PROTOCOL.md §2`）：一类用于 installation 注册与控制面签名，一类用于隧道/入口链路。私钥与 `control_secret` 存放在 `server.json`，`tokenswitch-client config print` 的脱敏摘要**不得**打印二者。
+Server 持有两类 Ed25519 身份（详见 Router `docs/architecture/protocol.md §2`）：一类用于 installation 注册与控制面签名，一类用于隧道/入口链路。私钥与 `control_secret` 存放在 `server.json`，`tokenswitch-client config print` 的脱敏摘要**不得**打印二者。
 
 ### Client Web 嵌入登录
 
@@ -33,7 +33,7 @@ Server 持有两类 Ed25519 身份（详见 `PROTOCOL.md §2`）：一类用于 
 
 Client Web 在嵌入窗口中根据 `routerOrigin` 与父窗口协商一次性登录票据。握手严格校验 origin、窗口对象与随机 nonce，向 Client Host 的 Router 交换端点换取仅保存在内存的窗口凭据。普通 API 和终端 SSE／输入使用 `x-tokenswitch-client-web-session`；Router 校验父 Session、当前 owner、Host revision 和市场租约后，通过现有签名 IngressContext 注入身份。Server 不保存窗口凭据，仍按既有 Router 委托身份执行管理权限。退出清除窗口凭据并请求 Router 撤销，父页面退出也会触发退出。旧版 Router 或握手失败时进入原登录页。
 
-完整线格式与市场终端权限见 Router `PROTOCOL.md` §3.3。两端 Web 升级后启用，Server 的本地身份设置继续走已有 `require_local_server_owner_session`。
+完整线格式与市场终端权限见 Router `docs/architecture/protocol.md` §3.3。两端 Web 升级后启用，Server 的本地身份设置继续走已有 `require_local_server_owner_session`。
 
 ## 3. Router → Server 控制面
 
@@ -51,7 +51,7 @@ Router 主动调用 Server 的 `/_ctl/*` 端点：
 | `/_ctl/client-subdomain-adoption/abort` | `ABORT_CLIENT_SUBDOMAIN_ADOPTION_PATH` | 子域接管：回滚 |
 | `/_ctl/logs/tail` | `CLIENT_LOG_TAIL_PATH` | 拉取客户端日志尾部 |
 
-鉴权为 `control_secret` HMAC + 时间戳 + nonce，三者缺一不可。常量定义在 `src/api/mod.rs:141-146`，与 Router 侧必须同步修改。
+鉴权为 `control_secret` HMAC + 时间戳 + nonce，三者缺一不可。常量定义在 `src/api/mod.rs:143-150`，与 Router 侧必须同步修改。
 
 ## 4. `/_share-router/*` 探针
 
@@ -88,9 +88,9 @@ Server 侧校验（`src/clients/router/ingress.rs`）：
 
 Router 通过**未签名**头 `x-tokenswitch-ingress-body-limit` 声明其上限；Server 的生效值为 `min(本地 requestBodyLimits, Router 声明)`。本地值存于 `server.json` 的 `requestBodyLimits`。
 
-## 7. Share 契约 v7 兼容与 v8–v12 协商
+## 7. Share 契约 v7 兼容与 v8–v14 协商
 
-Server 普通未协商 descriptor 保持 Share Contract v7；accountReset 及其只读投影须显式协商后写 v8，一次性市场试用须 `marketTrialV1`＋reader≥9 后写 v9，USD 等值配额须 `usdEquivalentQuotaV1`＋reader≥10 后写 v10。Router 滚动升级可读 v2..v12，Share Market 最低版本仍 v5。`cacheCreationTtlV1` 为独立日志能力。各版本在 v2 的统一 Share 访问边界上逐步追加：
+Server 普通未协商 descriptor 保持 Share Contract v7；accountReset 及其只读投影须显式协商后写 v8，一次性市场试用须 `marketTrialV1`＋reader≥9 后写 v9，USD 等值配额须 `usdEquivalentQuotaV1`＋reader≥10 后写 v10。v11/v12 分别须 `resourceValueQuotaV2` / `quotaUnitConversionV1`，v13/v14 须 `shareCapabilityPolicyV1` / `shareGrantCapabilitiesV1` 且 reader 达到对应版本。Router 滚动升级可读 v2..v14，Share Market 最低版本仍 v5。`cacheCreationTtlV1` 为独立日志能力。各版本在 v2 的统一 Share 访问边界上逐步追加：
 
 - v2：`freeAccess`（默认 `false`，即私有）、`userGrants`、`tokenLimit`、`parallelLimit`。
 - v4：不含凭据的 Provider 运行时探针描述 `appRuntimes.*.modelProbe` / `appProviders.*.modelProbe`。它包含 Server 权威测试模型、wire model、结构化请求、响应完成模式、payload revision 和 health fingerprint。Router 的 Curl、端到端测试、半小时定时探针不得另行维护硬编码模型或请求模板。
@@ -100,10 +100,14 @@ Server 普通未协商 descriptor 保持 Share Contract v7；accountReset 及其
 - v8：`accountReset`、`accountQuotaCycle/accountResetCapability/accountUsageBaseline`和usageWatermark。heartbeat须同时声明shareContractVersion≥8与accountResetV1；Server能力缓存绑定Router URL/installation且300秒失效。普通v7省略新嵌套字段，市场合同不新增动态周期。
 - v9：一次性市场试用 `marketEntitlements` 与 managed operation 的 phase、scope、原始 Token allowance／本次剩余 cap。转发前持久化请求阶段，累计修订不能倒退或复活预算；正式额度不接收试用迟到用量。使用量变化不提升静态 generation，但持续进行完整 descriptor 同步。已有 v9 状态而 Router 不再声明能力时明确拒绝降级发布，不伪装成 v7。见 [市场试用](../share/market-trials.md)。
 - v10：普通 grant 的 `policy.valueQuota` 与 `tokenLimit` 互斥，Server-owned `valueMetering/pendingValueQuota` 定义 epoch、保留的计量起点、冻结价目和安全排期。动态金额不进入 descriptor 指纹，走独立带 ACK 的签名水位；能力丢失不降级为不限额，只隔离金额 Share 同步。执行快照 fetch／ack 均为 installation 签名 POST，不是公开 GET。Share Market managed upsert 也可携带 `valueQuota`（任意市场阶段，ledger scope 包含 entitlement、从首次 USD 应用起计量、不排期、不可人工校准），新试用可携带成对 `trialValueAllowanceUsdMicros/trialValueLimitUsdMicros`，累计 `trialValueUsedPicos` 与 Token 共用 usageRevision。Server 在金额预览 `checks[]` 中以常驻 ready 的 `market_seat_quota`／`market_trial_value` 声明席位／美元试用能力；试用在周期准入同一事务内附加合同和 scope 的累计／在途检查。详见 [双口径额度](../share/value-quotas.md)。
+- v11：`resourceValueQuotaV2`，资源价目与显式资源策略。
+- v12：`quotaUnitConversionV1`，Server-owned `quotaConversionId`、签名即时转换、独立历史准备与永久回执；转换后的 Token binding 保留，旧 reader 能力丢失时隔离相关 Share。见 [即时单位转换](../share/quota-unit-conversions.md)。
+- v13：`shareCapabilityPolicyV1`，独立扩展能力策略（`share-operations-v1` 目录）。
+- v14：`shareGrantCapabilitiesV1`，按 grant 的扩展能力授权。
 
 账号周期动态视图不进入静态fingerprint/configRevision/generation；当前复用完整descriptor同步/ACK，Notify及30秒周期持续重放，并非独立精确quota水位ACK。Router按stream、source/epoch、cycle顺序/修订与usage水位合并，允许合法下降修正，不用历史max复活旧周期；恢复换stream全量握手并退休旧流。详情和运维限制见[账号重置周期](../share/account-reset.md)。
 
-Router 的 quota 解析拒绝未知字段，因此契约扩展必须先升级 Router，再升级写出新字段的 Server。Share 控制面线格式及严格性规则以 `tokenswitch-router/PROTOCOL.md` §§7、12 为准。
+Router 的 quota 解析拒绝未知字段，因此契约扩展必须先升级 Router，再升级写出新字段的 Server。Share 控制面线格式及严格性规则以 `tokenswitch-router/docs/architecture/protocol.md` §§7、12 为准。
 
 以下 v1 字段**已退役，且对 camelCase 与 snake_case 两种写法都 fail-closed**（`src/domain/sharing/retired_fields.rs`）：
 `acl`、`forSale`/`for_sale`、`officialPricePercent`、`forSaleOfficialPricePercentByApp`、`sharedWithEmails`、`marketAccessMode`、`accessByApp`、`appSettings`。
@@ -148,5 +152,3 @@ Router 上的独立 Token Market 接口 `/v1/markets*`、`/v1/market/*`、`/_mar
 - 验收剧本：[`../acceptance/router-share-acceptance.md`](../acceptance/router-share-acceptance.md)
 - 上层总览：[`overview.md`](overview.md)
 
-- v11：`resourceValueQuotaV2`，资源价目与显式资源策略。
-- v12：`quotaUnitConversionV1`，Server-owned `quotaConversionId`、签名即时转换、独立历史准备与永久回执；转换后的 Token binding 保留，旧 reader 能力丢失时隔离相关 Share。见 [即时单位转换](../share/quota-unit-conversions.md)。

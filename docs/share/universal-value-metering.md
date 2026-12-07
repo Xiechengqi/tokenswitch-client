@@ -6,15 +6,15 @@
 
 ## 支持与就绪
 
-Provider Registry 是运行时权威：40 families、93 Profiles、29 Drivers，Custom HTTP 展开 101 个 Profile/Driver 组合。所有支持转发的组合均提供美元额度选项，API Key、OAuth、Coding Plan、Web Session、Legacy 不作为身份白名单。
+Provider Registry 是运行时权威：40 families、93 Profiles、30 Drivers，共 93 个 Profile/Driver 组合（含 Custom HTTP 按策略展开的组合）。所有支持转发的组合均提供美元额度选项，API Key、OAuth、Coding Plan、Web Session、Legacy 不作为身份白名单。
 
-`value_metering_strategy` 声明 Driver 生命周期责任。`scripts/audit/audit-value-metering.mjs` 从 Registry 生成 `assets/contract/value-metering-coverage.json`，约束策略和关键钩子。它是静态覆盖清单，不能证明 101 对已在真实上游执行通过；表中的 transport 是现有入口分类，legacy 以最终解析的 Driver 为准。
+`value_metering_strategy` 声明 Driver 生命周期责任。`scripts/audit/audit-value-metering.mjs` 从 Registry 生成 `assets/contract/value-metering-coverage.json`，约束策略和关键钩子。它是静态覆盖清单，不能证明 93 对已在真实上游执行通过；表中的 transport 是现有入口分类，legacy 以最终解析的 Driver 为准。
 
 单用户、批量、市场席位和美元试用共用规则。`$` 可选择并保留草稿，保存与准入检查存储、Router 协商、已激活价目、模型映射及操作资源价格。已支持、配置是否就绪、本次用量精度分别诊断。模型、资源或档位缺价只影响相关操作，不将整类 Provider 标为不支持：Market 席位拒绝，普通授权按显式 unpricedUsage=zero/reject 处理；zero 仅对缺价维度记带原因的 $0（[§3.1](value-quotas.md#31-未定价用量普通授权-0)）。
 
 ## 生成与结算
 
-每次实际生成先确定最终执行模型、档位和资源计划，再在 committed SQLite IMMEDIATE 事务中持久准入。HTTP/SSE、原生与跨协议入口、各专用 Driver、WebSocket 的 response.create、HTTP fallback、内部摘要及 Cursor 内部生成都使用同一金额账本。免费模型目录、countTokens 等辅助操作不产生金额 attempt，继续执行身份与授权检查。
+每次实际生成先确定最终执行模型、档位和资源计划，再在 committed SQLite IMMEDIATE 事务中持久准入。HTTP/SSE、原生与跨协议入口、各专用 Driver、WebSocket 的 response.create、HTTP fallback 和内部摘要都使用同一金额账本。免费模型目录、countTokens 等辅助操作不产生金额 attempt，继续执行身份与授权检查。
 
 每次新生成具有独立 attempt；认证刷新和连接恢复分别处理。重附着已有响应不新计生成，HTTP 降级或重放产生新生成时重新准入。重试前同步结算上一 attempt，已有 usage 先写回，不能清空后再结算。内部摘要有独立 request ID、父请求关系与市场 receipt，不重复增加用户请求计数。
 
@@ -88,4 +88,4 @@ WebSocket 每次生成重新读取当前策略并记录独立事实，Token 模�
 2026-11-17：核心 schema8 / v13 将执行权限与额度单位分离。部分缺价按维度结算，response ID 不代表资源零量，严格缺价不可豁免，异常执行隔离与永久设置回执见 [独立扩展能力](extended-capabilities.md)。
 
 
-2026-11-18 账本与同步补强：第一方错误必须由实际 HTTPS 域名与完整标准错误体证明，不能只按 Profile／状态码免计量；图片／文档输入估算、部分缺价、自然窗口边界、schema9 无损归档与批量水位见 [额度加固](quota-hardening.md)。旧 capabilityPolicy、转换回执与金融证据永久保留。
+2026-11-18 账本与同步补强：第一方错误必须由实际 HTTPS 域名与完整标准错误体证明，不能只按 Profile／状态码免计量；图片／文档输入估算、部分缺价、自然窗口边界、schema9 无损归档与批量水位见 [额度加固](../history/quota-hardening.md)。旧 capabilityPolicy、转换回执与金融证据永久保留。

@@ -55,7 +55,7 @@ Kimi refresh 使用固定 token endpoint、client ID、Kimi CLI User-Agent 和�
 - `kimi-for-coding`、`kimi`、`kimi-code` 以及登记的 Claude 风格 aliases 映射为 wire model `kimi-for-coding`。
 - `kimi-for-coding-highspeed` 使用同名上游模型。只有账号目录列出这个 ID 时，Share 才展示高速档。
 - `kimi-k3` 和 `k3` 映射为 wire model `k3`。
-- Kimi Profile 默认使用配置的固定模型，显式切换到透传后按上述别名解析，未知 ID 返回 400。没有 Profile 的旧记录可从本地配置推导固定模型。[模型策略](../../src/domain/providers/model_routing.rs#L85)
+- Kimi Profile 默认使用配置的固定模型，显式切换到透传后按上述别名解析，未知 ID 返回 400。没有 Profile 的旧记录可从本地配置推导固定模型。[模型策略](../../src/domain/providers/model_routing.rs#L109)
 - 管理端 `POST /api/providers/:id/fetch-models` 主动读取绑定账号的 `/coding/v1/models`，返回已适配的上游 ID、显示名和原始模型描述。签名 Share 的 `GET /v1/models` 从同一份目录按实际模型展开公开别名。两端使用相同的取数时间。管理端的再次拉取可以在五分钟有效期内更新 Share 目录。
 - 回执显式还有下一页时，管理端返回 502。Share 的来源为 `kimi_models_incomplete`，已有完整目录时携带其原始时间和 `stale=true`。首次发现未完时返回空选项与未知时间。固定模型只公布能解析到该目标的别名。
 - Share 目录的 `upstreamDefaultReasoningEffort` 来自该模型行，`defaultReasoningEffort` 表示本地省略 effort 的策略。K3 的本地值为 `max`。单次实际发包值见请求记录的 `effective_reasoning_effort`。已知输入模态取模型声明与当前适配器支持范围的交集。

@@ -20,7 +20,7 @@
         "src/proxy/copilot_model_map.rs"
       ],
       "technicalInput": false,
-      "notice": "THIRD_PARTY_NOTICES.md",
+      "notice": "docs/legal/third-party-notices.md",
       "reviewBoundary": {
         "sources": [
           "src/proxy/cache_injector.rs",
@@ -41,7 +41,7 @@
         "web-src public provider and product icon assets"
       ],
       "technicalInput": false,
-      "notice": "THIRD_PARTY_NOTICES.md"
+      "notice": "docs/legal/third-party-notices.md"
     },
     {
       "id": "buddy-product-icons",
@@ -55,7 +55,7 @@
         "web-src/src/icons/extracted/codebuddy.svg"
       ],
       "technicalInput": false,
-      "notice": "THIRD_PARTY_NOTICES.md",
+      "notice": "docs/legal/third-party-notices.md",
       "assets": [
         {
           "path": "web-src/src/icons/extracted/workbuddy.svg",

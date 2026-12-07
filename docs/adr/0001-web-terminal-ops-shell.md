@@ -27,7 +27,7 @@
 
 | 区域 | 路径 |
 |---|---|
-| 后端模块 | `src/api/terminal/`（history/options/protocol/session/manager/handlers） |
+| 后端模块 | `src/api/terminal/`（history/options/protocol/session/manager；HTTP handler 在 `mod.rs`） |
 | 路由 | `GET /web-api/terminal/stream`、`POST /web-api/terminal/input`、`POST /web-api/terminal/resize`、`POST /web-api/terminal/session/end` |
 | 状态 | `ServerState.terminal: OpsTerminalManager` |
 | 开关 | `ServerConfig.enable_web_terminal` + `TOKENSWITCH_ENABLE_WEB_TERMINAL` |

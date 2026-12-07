@@ -1,6 +1,6 @@
 # Share Market 最终撤权与消费回执
 
-状态：权威，Server 侧实现。线格式以 Router `PROTOCOL.md §7.1` 为准，业务规则在 Router `docs/share-market-immediate-termination.md`。Server **不**计算租金返还、退租补偿、佣金或钱包余额。
+状态：权威，Server 侧实现。线格式以 Router `docs/architecture/protocol.md §7.1` 为准，业务规则在 Router `docs/share-market/share-market-immediate-termination.md`。Server **不**计算租金返还、退租补偿、佣金或钱包余额。
 
 ## 协商与存储
 

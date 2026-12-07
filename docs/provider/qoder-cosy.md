@@ -28,7 +28,7 @@ CN 的 catalog、quota、auth-status 与 generation 都必须发送非空规范�
 
 ## 动态模型目录与 capability
 
-管理员 `POST /api/providers/:id/fetch-models` 与签名 Share `GET /v1/models` 使用同一绑定的 COSY 目录。管理响应的 `id` 是站点公开名称，`upstreamModel` 是其实际路由键，两者可以分别为 `glm-5.3` 和 `gmodel`。响应带有 `qoder_live_model_catalog` 和目录原始取数时间。有效期内复用已有目录。管理响应只展示可执行的模型，Share 的 `catalogEntries` 另保留场景观测。三种凭据分别走原有的按账号刷新或 PAT 换票路径。[管理发现](../../src/api/providers.rs#L4207) · [三种凭据回归](../../src/api/mod.rs#L6325)
+管理员 `POST /api/providers/:id/fetch-models` 与签名 Share `GET /v1/models` 使用同一绑定的 COSY 目录。管理响应的 `id` 是站点公开名称，`upstreamModel` 是其实际路由键，两者可以分别为 `glm-5.3` 和 `gmodel`。响应带有 `qoder_live_model_catalog` 和目录原始取数时间。有效期内复用已有目录。管理响应只展示可执行的模型，Share 的 `catalogEntries` 另保留场景观测。三种凭据分别走原有的按账号刷新或 PAT 换票路径。[管理发现](../../src/api/providers.rs#L3656) · [三种凭据回归](../../src/api/mod.rs#L5937)
 
 COSY model list 是当前绑定账号的权威 entitlement。成功空目录保持为空，不与 Provider 配置、静态 alias 或其他账号目录合并。目录条目必须是 object，包含非空且无首尾空白的原样 key；`enable` 若存在必须是 boolean。坏结构、超限响应、缺失字段和身份 scope 漂移均失败关闭。未知厂商 key 保持大小写原样，只有已审 alias 的匹配不区分 ASCII 大小写。
 

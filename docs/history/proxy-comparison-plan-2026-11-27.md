@@ -1,12 +1,16 @@
 # 成熟反代源码对比与增强计划 R6
 
-> 当前实施跟踪：[增强总账 §24](../../tokenswitch-client-enhance.md#enhance-r6-implementation-20261127)。用户已授权逐类实施；下方“未实施”和 planned 均记录原研究交付时点，当前进度与验证结果以总账为准。
+> **归档文档 · 只读 · 不代表当前实现**
+>
+> R6 研究交付时的对比与计划，10 项已在实施 review 中关闭。当前计划见 [Provider 增强计划](../provider/enhancement-plan.md)。
+
+> 当前实施跟踪：[增强总账 §24](provider-enhancement-ledger.md#enhance-r6-implementation-20261127)。用户已授权逐类实施；下方“未实施”和 planned 均记录原研究交付时点，当前进度与验证结果以总账为准。
 
 > 状态：**研究计划，未实施**。研究日期：2026-11-27。本轮仅修改计划文档，不修改产品代码、契约、生成资产或测试；不发起真实上游请求、不部署、不提交或推送。
 >
 > 目标基线：`11bfa2f134db1afc9e6da4626cbf6e693a82dc6a`，研究开始时工作区干净。本文中的源码位置、行为和缺口均指该基线；既有测试及真实验收记录属于历史证据，不是本轮执行结果。
 >
-> 本文是下一轮工作的依据，不取代 [架构总览](../architecture/overview.md)、Rust Provider Registry、[Provider 覆盖表](coverage.md) 或 [协议证据](../../PROTOCOL_EVIDENCE.md)。历史 R5 及其实施记录保留在 [增强总账](../../tokenswitch-client-enhance.md) §21～22。
+> 本文是下一轮工作的依据，不取代 [架构总览](../architecture/overview.md)、Rust Provider Registry、[Provider 覆盖表](../provider/coverage.md) 或 [协议证据](../provider/protocol-evidence.md)。历史 R5 及其实施记录保留在 [增强总账](provider-enhancement-ledger.md) §21～22。
 
 > 五类专项补充：[Claude / OpenAI / Grok / Antigravity / Buddy 深度对比 R6F](proxy-provider-focus-plan-2026-11-27.md)。同一目标基线继续追踪后，新增 Grok 递归清洗、Codex 最终握手与缓存身份、Buddy 目录世代、Gemini→Claude 响应 ID 四项静态确认缺口，以及六项条件协议研究和一项回归补证；均未实施。本文原十项编号保留，五类的具体边界和优先级以 R6F 补充为准。
 
@@ -78,9 +82,9 @@
 | Qoder | Hub `qoder_proxy.py:3860` 读取 `thinking_config`，`:3915` 按实际菜单规范化，`:7297` 构造 COSY；cli2api `internal/providers/qoder/direct.go:528` 使用独立 parameters 映射 | [runtime](../../src/proxy/qoder_runtime.rs)、[parameters](../../src/proxy/qoder_runtime/parameters.rs) 保留严格 chat 权限、签名、工具、目录代次和作用域。thinking 仍为 site/key 受审表，上下文与参考新版字段存在差异；先补版本/rail 证据，见 R6-QD-01。参数改写诊断见 R6-OBS-01 |
 | CodeBuddy / WorkBuddy | Hub `wb_identity.py:472` 区分身份，`wb_accounts.py:2312` 锁内刷新并保存；cli2api `internal/providers/workbuddy/{catalog,mapping,client}.go` 读取模型档位；switch `official_usage.rs:403` 连续时间扫描绕过 3000 条截断 | [buddy_wire](../../src/proxy/buddy_wire.rs)、[reasoning 策略](../../src/proxy/codebuddy_runtime/reasoning.rs)、[OAuth/usage](../../src/clients/oauth/codebuddy.rs)：已实现双产品/双站点隔离、默认档位、轮换持久化、动态目录及官方扫描。**始终使用绑定目录默认推理是当前明确产品策略**，有 requested/effective 记录；参考尊重调用方档位不直接迁入。Hub 图片/视频属于候选产品扩展，不自动加入 |
 | Trae | Hub `trae_proxy.py:139` 选择 SOLO function，`:6185` 校验内联图片，`:6399` 逐行读取，`:6429` 读取同帧 usage | [Trae](../../src/proxy/trae.rs)、[runtime](../../src/proxy/trae_runtime.rs) 已有三 rail、四入口、实时流/非流、工具往返和预算。SOLO 仍固定 function、拒绝图片、只认具名事件；这是本轮最大的兼容研究增量，见 R6-TR-01～04 |
-| Copilot / Kimi / Ollama / 静态 Provider | OmniRoute `open-sse/executors/ghe-copilot.ts:28` 区分 api/proxy host；CLIProxyAPI Kimi executor；Ollama `openai/openai.go:544` 映射 effort | [Copilot 合同](copilot.md) 及 [账号域](../../src/domain/accounts/copilot.rs) 已有精确目录端点、发送前重核及默认不改正文；[Kimi schema](../../src/proxy/kimi/tool_schema.rs) 已有本地引用展开/资源边界；[Ollama](../../src/proxy/ollama.rs) 已有 effort 与终态合同。未发现需重新实施 R5 的依据 |
+| Copilot / Kimi / Ollama / 静态 Provider | OmniRoute `open-sse/executors/ghe-copilot.ts:28` 区分 api/proxy host；CLIProxyAPI Kimi executor；Ollama `openai/openai.go:544` 映射 effort | [Copilot 合同](../provider/copilot.md) 及 [账号域](../../src/domain/accounts/copilot.rs) 已有精确目录端点、发送前重核及默认不改正文；[Kimi schema](../../src/proxy/kimi/tool_schema.rs) 已有本地引用展开/资源边界；[Ollama](../../src/proxy/ollama.rs) 已有 effort 与终态合同。未发现需重新实施 R5 的依据 |
 
-额外边界：当前 [Gemini CLI 合同](gemini-cli.md) 已明确退役旧 `gemini_cli`，保留只读识别，CLI 方向转为显式 Agy。R5 GM-01 只是历史证据，本计划不恢复旧登录、onboarding 或推理路径。SQLite、启动流式恢复及已有父内存账本也不再作为“缺失功能”。
+额外边界：当前 [Gemini CLI 合同](../provider/gemini-cli.md) 已明确退役旧 `gemini_cli`，保留只读识别，CLI 方向转为显式 Agy。R5 GM-01 只是历史证据，本计划不恢复旧登录、onboarding 或推理路径。SQLite、启动流式恢复及已有父内存账本也不再作为“缺失功能”。
 
 ## 4. 可执行增强条目
 
@@ -182,7 +186,7 @@ OpenCode `packages/ai/AGENTS.md` 与 provider 测试采用 recording/replay 分�
 两个具体弱点：
 
 - Trae 既有 fixture 主要按 Server 已假定的具名事件构造，推荐 Hub 却使用另一种返回方言。测试数量不解决样本独立性，R6-TR-02 是必须先补的反例。
-- [conformance 数据](../../assets/contract/provider-conformance-evidence.json) 目前只有 driver × forward/test/discovery 的粗粒度层次，Zen 全为 fixture_verified/live_pending；[Zen 文档](opencode-zen.md) 和 [协议证据](../../PROTOCOL_EVIDENCE.md) 已记录特定模型、Bun profile、客户端版本及隔离 Router Share 的真实成功。粗门禁保持 pending 有其合理性，但无法机器化表达“部分操作已验、其余未验”。不能直接把整个 Zen driver 升级为 live_verified。
+- [conformance 数据](../../assets/contract/provider-conformance-evidence.json) 目前只有 driver × forward/test/discovery 的粗粒度层次，Zen 全为 fixture_verified/live_pending；[Zen 文档](../provider/opencode-zen.md) 和 [协议证据](../provider/protocol-evidence.md) 已记录特定模型、Bun profile、客户端版本及隔离 Router Share 的真实成功。粗门禁保持 pending 有其合理性，但无法机器化表达“部分操作已验、其余未验”。不能直接把整个 Zen driver 升级为 live_verified。
 
 计划增加可选的细粒度证明视图：provider/rail、profile/transport、模型、入口与 stream、客户端版本、功能、生成次数、源/二进制摘要、验证日期和适用 scope。复用现有 receipt 规则，公开部分只保存无敏感字段的摘要/结论；真实原始凭据和请求仍留私有。旧文字回执缺必需输入时只作为 historical evidence，不补造 receipt。
 
@@ -237,7 +241,7 @@ TR-02 与 QD-01 研究无结果时，可继续完成独立的 A/B 项；不把�
 ### 6.1 每个实施条目的共同约束
 
 1. 先核对当时主仓 HEAD 与并行修改，只重查受影响差异；本章不是长期有效的源码快照。
-2. 在改 Provider wire 或能力前核对/更新 `PROTOCOL_EVIDENCE.md` 和 `docs/provider/coverage.md` 的生成源；不得手改生成文件、哈希或绕过现有 evidence gate。
+2. 在改 Provider wire 或能力前核对/更新 `docs/provider/protocol-evidence.md` 和 `docs/provider/coverage.md` 的生成源；不得手改生成文件、哈希或绕过现有 evidence gate。
 3. 状态写入经 state 域方法，保持锁序；保持 Registry 身份/Profile/driver 权威。外仓只在明确研究中读，不成为 CI 的隐含目录依赖。
 4. 每个正式路径反例至少核对：最终上游 payload、未发送/已发送边界、首语义、终态/EOF、取消、attempt 次数、token/USD 分项和最后 owner 释放。结构性变更再覆盖撤权/refresh 身份代次。
 5. 本地验证通过与真实账号可用分开记录；没有真实输入不能将 gate 升为 `live_verified`，不顺带部署或执行 UI 自动化。

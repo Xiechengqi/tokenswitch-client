@@ -21,7 +21,7 @@ const retiredBrand = new RegExp(["c", "c[-_. ]?", "switch"].join(""), "i");
 // allowed file, fails the audit.
 const allowedLineCounts = new Map([
   // Upstream attribution and provenance enforcement.
-  ["THIRD_PARTY_NOTICES.md", 1],
+  ["docs/legal/third-party-notices.md", 1],
   ["SOURCE_PROVENANCE.json", 2],
   ["scripts/audit/audit-source-provenance.mjs", 1],
   // Immutable reference-delta ledgers: legacy v1 fields and observations are

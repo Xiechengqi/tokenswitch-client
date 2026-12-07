@@ -34,7 +34,7 @@ SQLite schema 6 的 `quota_metering_facts` 独立于报表保留期，按 reques
 
 Router 迁移 112 保存 Server 转换回执镜像；同步控制回复和异步 edit ACK 均携带 `quotaConversions` 与 `valueQuotaStatuses`，旧空字段省略以保留旧签名。Router 事务内保存 descriptor、完整回执批次、当前窗口投影及 applied edit。旧策略的延迟回执只归档，不覆盖新窗口。owner 可读取 edit 回执恢复响应丢失；Server 回执查询同时限定当前 Router / installation / Share。
 
-控制面接口和字段以相邻 Router 仓库 `PROTOCOL.md §13.5` 为权威。Server Web 命令为 `prepare_share_quota_history`、`get_share_quota_conversion`；签名控制面为 `/_ctl/prepare_quota_history`、`/_ctl/quota_conversion_receipt`。缺协议能力、陈旧凭据、缺历史 / 在途证据、恢复 fence、批次冲突均为 `QUOTA_CONVERSION_*` 类型化 409，保留原策略与草稿。
+控制面接口和字段以相邻 Router 仓库 `docs/architecture/protocol.md §13.5` 为权威。Server Web 命令为 `prepare_share_quota_history`、`get_share_quota_conversion`；签名控制面为 `/_ctl/prepare_quota_history`、`/_ctl/quota_conversion_receipt`。缺协议能力、陈旧凭据、缺历史 / 在途证据、恢复 fence、批次冲突均为 `QUOTA_CONVERSION_*` 类型化 409，保留原策略与草稿。
 
 已有 `pendingValueQuota` 不因升级提前激活；后台继续按原 effectiveFrom 激活。用户主动替换旧排期时走本协议。能力丢失时隔离带转换 marker 的 Share，同批无关 Share 可继续同步，禁止向旧 reader 静默降级。
 

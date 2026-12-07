@@ -1,6 +1,6 @@
 # Client 身份恢复与市场离线下架
 
-状态：**权威**。2026-11-27。线格式以 Router `PROTOCOL.md` 为准。
+状态：**权威**。2026-11-27。线格式以 Router `docs/architecture/protocol.md` 为准。
 
 ## 身份恢复
 
@@ -36,7 +36,7 @@ Router 状态和诊断接口的 `connectivity` 区分 `setup_required`、`config
 
 2026-11-27 的 sgptokenswitch 实例在持久身份迁移之前就丢失了原 Router runtime：当前本地 ID `f08cb9e8-b1e8-447c-9e0d-aff0f19da839`，但 `r0pu9iwq81` 仍属于原 ID `d5920f1b-c59f-4dc4-bc2c-f432037edc16`。两份受信 Router 旧备份的完整公钥与当前 Server 一致。直接运行 Server 无法替代 Router 端的显式历史修复；重新初始化同样不能解决域名归属冲突。
 
-Router 原恢复实现存在公钥唯一索引下的写入顺序 bug，已改为共享预检计划、必需 `expectedPlanHash`、先删除临时 runtime 再完整重建原 runtime，并同事务提交锚点、别名和审计。只读准备工具、备份哈希、现场参数和后续步骤见 Router `docs/client-identity-recovery-and-offline-unlisting.md`。该工具不访问 Server SQLite，不导出私钥或供应商凭据。远程 Python SQLite 版本无法解析较新 Server schema 时，不得据此判断数据库损坏或清空存储。
+Router 原恢复实现存在公钥唯一索引下的写入顺序 bug，已改为共享预检计划、必需 `expectedPlanHash`、先删除临时 runtime 再完整重建原 runtime，并同事务提交锚点、别名和审计。只读准备工具、备份哈希、现场参数和后续步骤见 Router `docs/client-market/client-identity-recovery-and-offline-unlisting.md`。该工具不访问 Server SQLite，不导出私钥或供应商凭据。远程 Python SQLite 版本无法解析较新 Server schema 时，不得据此判断数据库损坏或清空存储。
 
 本次未执行生产身份应用，也未部署或启动 Server。后续 Router 显式恢复成功后，正常注册或设置页“重新检查”可接受 `previousInstallationIds` 证明并恢复原域名、有效 Share 和本地账号；不需要 init、删除配置目录或重建供应商账号。
 

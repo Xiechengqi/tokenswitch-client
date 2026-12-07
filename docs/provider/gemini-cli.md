@@ -8,4 +8,4 @@
 
 普通 Gemini API Key 和显式配置的 Gemini Native Custom HTTP 继续支持 Gemini 生成、流式响应和 `countTokens`。
 
-`assets/contract/r5-gemini-cli.json` 及 PROTOCOL_EVIDENCE.md 的 GM-01 条目是历史冻结证据，不代表当前支持面，也不改写为 Agy 的真实验收结果。
+`assets/contract/r5-gemini-cli.json` 及 docs/provider/protocol-evidence.md 的 GM-01 条目是历史冻结证据，不代表当前支持面，也不改写为 Agy 的真实验收结果。

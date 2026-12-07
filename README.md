@@ -6,7 +6,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/Rust-async-000000?style=flat-square&logo=rust">
   <img alt="Apps" src="https://img.shields.io/badge/Claude%20%2F%20Codex%20%2F%20Gemini-proxy-2563eb?style=flat-square">
   <img alt="Runtime" src="https://img.shields.io/badge/runtime-binary%20%2B%20web-16a34a?style=flat-square">
-  <img alt="Storage" src="https://img.shields.io/badge/storage-JSON-0f766e?style=flat-square">
+  <img alt="Storage" src="https://img.shields.io/badge/storage-SQLite%20%2B%20JSON-0f766e?style=flat-square">
 </p>
 
 <p align="center">
@@ -15,9 +15,9 @@
   Router <a href="https://github.com/Xiechengqi/tokenswitch-router"><strong>tokenswitch-router</strong></a>
 </p>
 
-`tokenswitch-client` 是独立维护的 server 产品，不是桌面仓库的运行模式或整仓 fork。当前产品需求、API、运行时契约和 Web UI 均由本仓库维护，构建与运行不读取外部源码。历史改编工作的来源和 MIT 归属见 [`SOURCE_PROVENANCE.json`](SOURCE_PROVENANCE.json) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+`tokenswitch-client` 是独立维护的 server 产品，不是桌面仓库的运行模式或整仓 fork。当前产品需求、API、运行时契约和 Web UI 均由本仓库维护，构建与运行不读取外部源码。历史改编工作的来源和 MIT 归属见 [`SOURCE_PROVENANCE.json`](SOURCE_PROVENANCE.json) 与 [`docs/legal/third-party-notices.md`](docs/legal/third-party-notices.md)。
 
-当前仓库只维护 server 运行路径：HTTP API、静态 Web UI、本地 JSON store、反代转发、router/share tunnel 和真实验收脚本。不迁移 Tauri window/tray/updater/deeplink、Claude Desktop profile 写入、MCP、skills、session manager 和桌面安装资产。
+当前仓库只维护 server 运行路径：HTTP API、静态 Web UI、本地 SQLite 权威库与 JSON 配置、反代转发、router/share tunnel 和真实验收脚本。不迁移 Tauri window/tray/updater/deeplink、Claude Desktop profile 写入、MCP、skills、session manager 和桌面安装资产。
 
 ## 在系统中的位置
 
@@ -64,13 +64,13 @@ Claude / Codex / Gemini client
 | --- | --- | --- | --- |
 | **Claude Code** | `POST /v1/messages` | ✅ Native | Anthropic Messages 原生转发；支持 Claude/Codex/Gemini/OpenRouter 等跨协议 adapter |
 | **Codex CLI** | `POST /v1/responses`、`GET /v1/responses` (WebSocket)、`POST /v1/chat/completions`、`POST /v1/images/generations`、`POST /v1/images/edits` | ✅ Native | Responses/Chat 互转；Device + CLI OAuth；Images/Responses Cloudflare 心跳与持久化 capability URL；有界 WS cache 与提交前 HTTP/SSE fallback |
-| **Gemini 格式 API** | `POST /v1beta/*` | ✅ Native | Gemini Generative API 与 `GET /v1beta/models`；Agy CLI 客户端的真实接受性仍待独立验收 |
+| **Gemini 格式 API** | `POST /v1beta/*` | ✅ Native | Gemini Generative API 与 `GET /v1beta/models`；仅 Google Gemini API Key、Antigravity OAuth 和 Custom HTTP 绑定提供该入口；Agy CLI 客户端的真实接受性仍待独立验收 |
 | **OpenAI-compatible** | `GET /v1/models`、`GET /models` | ✅ Native | 模型列表与 OpenAI-compatible 探测 |
 | **Grok Build** | Claude / Codex | ✅ Native | Grok OAuth 账号目录、固定模型或透传、Composer Fast 工具续轮 |
-| **GitHub Copilot** | 作为 Claude/Codex/Gemini 上游桥 | 🧪 Experimental | token exchange、model/quota 与三 Surface bridge 已 fixture-verified，github.com/GHES 待真实验收 |
+| **GitHub Copilot** | 作为 Claude/Codex 上游桥 | 🧪 Experimental | token exchange、model/quota 与 Claude/Codex bridge 已 fixture-verified，github.com/GHES 待真实验收 |
 | **Kiro** | 作为 Claude/Codex 上游桥 | 🧪 Experimental | CodeWhisperer、profile/region、model/quota、EventStream 已 fixture-verified，待真实验收 |
-| **DeepSeek Account** | 作为 Claude 上游桥 | ⚠️ Planned | 账密协议桥与 PoW 已接线；Codex/Gemini 路径仍为 skeleton |
-| **Qoder / COSY** | 作为 Claude/Codex/Gemini 上游桥（非 IDE MITM） | 🧪 Experimental | Global/CN、Device/PAT、COSY 签名与三协议 bridge 已 fixture-verified，真实验收待完成 |
+| **DeepSeek Account** | 作为 Claude 上游桥 | ⚠️ Planned | bearer-only 导入、session 与 PoW 已接线；只注册 Claude Surface |
+| **Qoder / COSY** | 作为 Claude/Codex 上游桥（非 IDE MITM） | 🧪 Experimental | Global/CN、Device/PAT、COSY 签名与 Claude/Codex bridge 已 fixture-verified，真实验收待完成 |
 | **Cline / OpenCode / Trae / Windsurf / Zed** | — | ❌ 不支持 | server 产品边界不覆盖这些 IDE 专属 MITM 或插件生态 |
 
 能力分级：`✅ Native` = 静态 adapter contract 已覆盖且属主线验收对象；`🧪 Experimental` = 完整合同已接线但仍缺对应真实账号/区域验收；`⚠️ Planned` = 转发/签名仅部分接线；`⚠️ Fallback` = skeleton 或 manual import 路径；`❌` = 未实现。详见 [`docs/provider/regression-matrix.md`](docs/provider/regression-matrix.md)。
@@ -83,19 +83,20 @@ Claude / Codex / Gemini client
 | --- | :---: | :---: | :---: | --- |
 | Claude API / Auth / OAuth | ✅ | — | — | Native |
 | Codex / OpenAI OAuth | ✅ | ✅ | — | Native |
-| Gemini API Key | ✅ | ✅ | ✅ | Native |
-| OpenRouter / Ollama / Nvidia / DeepSeek API | ✅ | ✅ | ✅ | Native |
+| Gemini API Key | — | — | ✅ | Native |
+| OpenRouter / Ollama / Nvidia / DeepSeek API | ✅ | ✅ | — | Native |
 | Grok OAuth / Grok Build | ✅ | ✅ | — | 旧 Cursor OAuth / SDK Key 可在供应商列表查看迁移预览 |
-| AWS Bedrock | ⚠️ | ⚠️ | ⚠️ | Planned（SigV4 合同已生成） |
-| GitHub Copilot | 🧪 | 🧪 | 🧪 | Experimental（三 Surface fixture-verified，live-unverified） |
+| AWS Bedrock | ⚠️ | — | — | Planned（SigV4 合同已生成） |
+| GitHub Copilot | 🧪 | 🧪 | — | Experimental（Claude/Codex fixture-verified，live-unverified） |
 | Kiro OAuth | 🧪 | 🧪 | — | Experimental（Claude/Codex fixture-verified，live-unverified） |
 | DeepSeek Account | ⚠️ | — | — | Planned（仅 Claude） |
-| Kimi Code | ✅ | ✅ | ✅ | Native contract（固定账号，live-unverified） |
-| Qoder OAuth | 🧪 | 🧪 | 🧪 | Experimental（固定账号与三 Surface contract，live-unverified） |
+| Kimi Code | ✅ | ✅ | — | Native contract（固定账号，live-unverified） |
+| Qoder OAuth | 🧪 | 🧪 | — | Experimental（固定账号与 Claude/Codex contract，live-unverified） |
+| Antigravity OAuth | — | — | 🧪 | Experimental（一次性码授权的 Agy 账号，live-unverified） |
 
 完整 provider 类型与 preset 覆盖见 [`docs/provider/coverage.md`](docs/provider/coverage.md)；运行时矩阵可通过 `GET /api/provider-matrix` 获取。
 
-Antigravity OAuth 提供 Claude 和 Gemini 入口。添加供应商时可使用 Google 官方网页的一次性码授权，或选择已通过该流程绑定的账号。旧 `gemini_cli`、Agy 本机回调和 IDE / Hub 本机回调保留历史数据。[Antigravity OAuth](docs/provider/antigravity-oauth.md)
+Antigravity OAuth 只提供 Gemini 入口；历史 Claude 绑定保留原记录和用量归属，不再转发。添加供应商时可使用 Google 官方网页的一次性码授权，或选择已通过该流程绑定的账号。旧 `gemini_cli`、Agy 本机回调和 IDE / Hub 本机回调保留历史数据。[Antigravity OAuth](docs/provider/antigravity-oauth.md)
 
 ## 快速开始
 
@@ -164,4 +165,4 @@ Router Share URL 下的反代入口：`POST /v1/messages`、`POST /v1/chat/compl
 - [快速开始](docs/guide/getting-started.md) · [配置参考](docs/guide/configuration.md) · [部署](docs/guide/deployment.md)
 - [Provider 覆盖](docs/provider/coverage.md) · [回归矩阵](docs/provider/regression-matrix.md)
 - [Share 访问策略](docs/share/access-policy.md)
-- [协议证据策略](PROTOCOL_EVIDENCE.md) · [第三方声明](THIRD_PARTY_NOTICES.md) · [开发约定](AGENTS.md)
+- [协议证据策略](docs/provider/protocol-evidence.md) · [第三方声明](docs/legal/third-party-notices.md) · [开发约定](AGENTS.md)

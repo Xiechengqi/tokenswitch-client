@@ -1,6 +1,6 @@
 # 快速开始
 
-> 状态：**权威文档**。最后核对：2026-08-20。
+> 状态：**权威文档**。最后核对：2026-12-07。
 >
 > 架构背景见 [`../architecture/overview.md`](../architecture/overview.md)；配置项清单见 [`configuration.md`](configuration.md)。
 
@@ -68,7 +68,7 @@ scripts/bootstrap/server-init-local.sh
 
 ## 4. 常用命令
 
-配置和诊断命令只读取本地配置与 JSON store，不启动 HTTP、router 注册、tunnel 或后台监听器：
+配置和诊断命令只读取本地配置与数据目录，不启动 HTTP、router 注册、tunnel 或后台监听器：
 
 ```bash
 cargo run -- config path

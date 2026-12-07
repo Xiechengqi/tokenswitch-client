@@ -1,6 +1,6 @@
 # Share Token／USD 等值双口径额度
 
-> 状态：权威实现文档；本地／夹具验证，不是生产验收证明。真实 Provider/App 转发面保持 `live_pending`。最后核对：2026-11-18。当前全供应商与资源扩展见 [统一计量规范](universal-value-metering.md)，单位即时切换以 [转换规范](quota-unit-conversions.md) 为准。当前账本与同步加固见 [实施与 review](quota-hardening.md)，该文单独列出实际本地验证结果。
+> 状态：权威实现文档；本地／夹具验证，不是生产验收证明。真实 Provider/App 转发面保持 `live_pending`。最后核对：2026-12-07（Server `0e7703b`）。当前全供应商与资源扩展见 [统一计量规范](universal-value-metering.md)，单位即时切换以 [转换规范](quota-unit-conversions.md) 为准。当前账本与同步加固见 [实施与 review](../history/quota-hardening.md)，该文单独列出实际本地验证结果。
 
 ## 1. 含义与启用条件
 
@@ -11,7 +11,7 @@
 1. Router reader ≥10 且 heartbeat 显式声明 `usdEquivalentQuotaV1`，能力与 Router URL、installation 绑定，缓存有效期 300 秒。
 2. 本地 SQLite authority 已经 `committed`；shadow 安装只能沿用 Token。
 3. Router 从模型价格（LiteLLM 派生价 + 模型价格表中的管理员定价）自动派生并发布执行价目；Server 通过签名请求取得、校验、持久化，并收到匹配 ACK 后激活。
-4. Share 已启用绑定须是 Registry 支持转发且具有统一计量生命周期策略的 Profile/Driver；凭据类别和 Coding Plan 不构成美元额度白名单。当前 Registry 为 40 families、93 Profiles、29 Drivers，Custom HTTP 展开 101 对。文本使用 v10/v1；已有媒体、音频内容及内置付费工具使用显式选择的 v11/v2 资源策略，按具体操作检查价格。重试的每次新生成独立准入，未知执行不能视为免费。
+4. Share 已启用绑定须是 Registry 支持转发且具有统一计量生命周期策略的 Profile/Driver；凭据类别和 Coding Plan 不构成美元额度白名单。当前 Registry 为 40 families、93 Profiles、30 Drivers，共 93 个 Profile/Driver 组合（`assets/contract/value-metering-coverage.json`）。文本使用 v10/v1；已有媒体、音频内容及内置付费工具使用显式选择的 v11/v2 资源策略，按具体操作检查价格。重试的每次新生成独立准入，未知执行不能视为免费。
 5. 已启用且通过上述能力检查的 Single 绑定，其实际 upstream model 应在当前 active 快照中具备 standard tier 价格。预览输出 `model_price_coverage`（模型／App／修订／排期时间）。普通授权缺价不阻断：该检查为 `ready:true, state:"unpriced"` 并保留 `reasonCode`，用量按 §3.1 记 $0；Share Market 席位仍为 `ready:false`，保存时再次检查；只在排期快照有价时提示等待生效（`tariff_not_effective`）。没有已确认价目仍阻断。Passthrough 输出 `scope=request_time`，不承诺所有调用方模型均有价，每次准入仍核实实际模型和 tier。后台保存已有授权不因该覆盖检查中断，也不清空历史。
 
 灰度部署还必须独立核对每个启用转发面 7 个自然日、至少 100 条真实完成文本请求。缺样本的面维持 Token；本地单测通过不等于 `live_verified`。
@@ -90,7 +90,7 @@ Router 声明 `valueQuotaUnpricedV1` 后，`ValueQuotaStatus` 才附带 `unprice
 
 ## 4. 价目和双端协议
 
-线格式权威为 Router `PROTOCOL.md §13`。执行价目纯函数在 `domain/usage/value_pricing.rs`；Server 不运行时抓取 LiteLLM，也不读取 Router 钱包。快照 schema v1 最多 4 MiB／10,000 模型，规范 SHA-256。协议黄金向量在 `tests/fixtures/share-value-pricing-v1.json`。
+线格式权威为 Router `docs/architecture/protocol.md §13`。执行价目纯函数在 `domain/usage/value_pricing.rs`；Server 不运行时抓取 LiteLLM，也不读取 Router 钱包。快照 schema v1 最多 4 MiB／10,000 模型，规范 SHA-256。协议黄金向量在 `tests/fixtures/share-value-pricing-v1.json`。
 
 Server→Router 使用通用 installation Ed25519 envelope，金额端点的 payload 一律以**规范 JSON** 签名并发送：递归按字节序排序所有对象键（`clients/router/client.rs::canonical_json_value`）。本仓启用了 serde_json `preserve_order`，否则嵌套 `status` 会按字段顺序签名而被 Router 的排序重序列化验签拒绝。双端共享向量 `tests/fixtures/share-value-signed-payload-v1.json`。
 
@@ -106,7 +106,7 @@ Server→Router 使用通用 installation Ed25519 envelope，金额端点的 pay
 
 - **旧 Router 兼容**：本变更之前构建的 Router 对任何非空 fetch payload 回 400（“fetch payload must be empty”）。Server 收到携带 `knownRevision` 的请求被 400 拒绝时立即用 `{}` 重试，并在内存中按 Router URL 记住“不支持 knownRevision”；进程重启或 Router heartbeat 能力声明 `valuePricingKnownRevisionV1` 时清除。
 - **未来生效的价目**：Router 最新 revision 尚未到 `effectiveFrom` 时，Server 收到即校验、存储并 ACK，在 `meta` 记录排期（`value_tariff_pending:*`，不改 schema）。独立本地任务每秒激活到期排期，准入 IMMEDIATE 事务再次检查并原子选择修订，**不再等待 heartbeat**；断连／重启仍可激活。期间旧 active revision 继续用于准入，`knownRevision` 发送已排期 revision，Router 回 unchanged，不再每次重下最多 4 MiB 的快照。已有 attempt 重放沿用冻结修订；更新且已生效的 revision 会直接激活并清除排期。
-- **激活证据独立于 ACK**：协商 `valuePricingActivationV1` 后，heartbeat 后用签名 `share_value_pricing_active` 上报 `{revision,storageSchema:3}`。失败只等待下一轮重报，不阻断水位。Router 对本 installation ACK、生效时间、签名时间和 180 秒新鲜度独立校验；只收到 ACK／旧 Server 未发 active 回执时不显示“已激活”。Router-first 部署；旧 Router 不声明能力时不调用 active 端点。本地元数据激活不依赖此回执成功。
+- **激活证据独立于 ACK**：协商 `valuePricingActivationV1` 后，heartbeat 后用签名 `share_value_pricing_active` 上报 `{revision,storageSchema:6}`。失败只等待下一轮重报，不阻断水位。Router 对本 installation ACK、生效时间、签名时间和 180 秒新鲜度独立校验；只收到 ACK／旧 Server 未发 active 回执时不显示“已激活”。Router-first 部署；旧 Router 不声明能力时不调用 active 端点。本地元数据激活不依赖此回执成功。
 - **ACK 丢失恢复**：Router 若在 descriptor 同步时发现金额授权绑定的价目 revision 未被本 installation ACK（如 Router DB 恢复／installation 清理），返回 409 `value_pricing_ack_missing`、`details.revisions`。Server 对其中本地已安装的 revision 重发与正常流程相同的签名 ACK，然后**只重试一次** descriptor 同步；本地未安装的 revision 记 warn、授权保持原样。再次失败交回调用方正常的重试节奏（不会热循环）。
 
 动态水位与静态 descriptor 分离，只同步生效或排期中的金额授权。协商 `valueQuotaWatermarkBatchV1` 后按最多 64 项且 payload 最多 192 KiB 分批（控制入口 256 KiB），用量提交或守卫结算后由 5 秒合并任务推送；心跳负责保活与维护。每轮网络预算 5 秒，游标公平轮转；单项失败、遗漏、重复 ACK 或 ACK 未持久化只重试对应投影。无法取得同步锁时，推送重新排队，心跳不等待网络锁。
@@ -230,7 +230,7 @@ Router 用户编辑弹窗和 Server 原生 Bundle 用户编辑器在 USD 模式�
 - 检查历史授权（含撤销）、保留用量汇总、原始请求、精确 Token 记录和 USD attempt／checkpoint／gap／adjustment；任何既有历史、恢复 fence、市场托管、非即时策略或变化的窗口均拒绝初始化。不能删除再添加来清零，也不能混合同用户 Token 和 USD 补录。合法历史只能走独立校准。
 - `targetPicos` 为非负规范整数字符串，上限 $1,000,000,000；不经浮点计算、不从旧 Token 推算，也不触碰钱包／市场钱款。批次上限 500，全成或全败；初始化校验／冲突返回 400／409，存储不可用 503，不返回笼统 500。
 
-协议权威仍为 Router `PROTOCOL.md §13.3`。本功能只扩展已验证文本配额管理，不扩大 Provider 支持面、不改变执行费率或真实上游验收状态。两端前端及承载 Share 的 Server 应配套更新；无新增 schema 迁移。
+协议权威仍为 Router `docs/architecture/protocol.md §13.3`。本功能只扩展已验证文本配额管理，不扩大 Provider 支持面、不改变执行费率或真实上游验收状态。两端前端及承载 Share 的 Server 应配套更新；无新增 schema 迁移。
 
 ### 13.1 本轮验证与 review
 
@@ -289,7 +289,7 @@ Review 后未发现尚未解决的阻断性代码问题。过滤套件有重叠�
 
 ## 16. 单位即时切换（2026-11-11）
 
-普通授权当前采用 schema 6 / Share v12，详见 [转换规范](quota-unit-conversions.md)。本节及 §2–§3 的新语义取代历史验证记录中的“取消 shadow”与“新增转换自动排下期”规则；历史测试数字不代表本轮执行。
+普通授权单位转换使用 schema 6 引入的事实表与 Share v12，详见 [转换规范](quota-unit-conversions.md)。本节及 §2–§3 的新语义取代历史验证记录中的“取消 shadow”与“新增转换自动排下期”规则；历史测试数字不代表本轮执行。
 
 
 2026-11-17 独立能力增量：Token/USD/无限额均受 Share 操作权限控制；切换额度单位不改变操作集合，也不重置历史用量。部分缺价仅标记缺价维度，已知费用继续记账；资源原生量不伪造 Token。核心 schema8 增加能力/续接/异常证据与永久能力设置回执，详见 [独立扩展能力](extended-capabilities.md)。本轮已实际执行本地回归与组件/浏览器验证，原文历史仅编译记录不代表本轮验证范围；真实验收仍 live_pending。

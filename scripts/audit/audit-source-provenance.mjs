@@ -10,7 +10,7 @@ const repoRoot = path.resolve(
 );
 const allowedAttributionFiles = new Set([
   "SOURCE_PROVENANCE.json",
-  "THIRD_PARTY_NOTICES.md",
+  "docs/legal/third-party-notices.md",
 ]);
 const ignoredDirectories = new Set([
   ".git",
@@ -102,7 +102,7 @@ export function auditSourceProvenance(root = repoRoot) {
   }
 
   const provenancePath = path.join(root, "SOURCE_PROVENANCE.json");
-  const noticePath = path.join(root, "THIRD_PARTY_NOTICES.md");
+  const noticePath = path.join(root, "docs/legal/third-party-notices.md");
   const licensePath = path.join(root, "LICENSE");
   for (const requiredPath of [provenancePath, noticePath, licensePath]) {
     if (!fs.existsSync(requiredPath)) {
@@ -131,7 +131,7 @@ export function auditSourceProvenance(root = repoRoot) {
     if (historical.technicalInput !== false) {
       violations.push("SOURCE_PROVENANCE.json: historical source must not be a technical input");
     }
-    if (historical.notice !== "THIRD_PARTY_NOTICES.md") {
+    if (historical.notice !== "docs/legal/third-party-notices.md") {
       violations.push("SOURCE_PROVENANCE.json: historical source notice is not local");
     }
     for (const sourcePath of historical.reviewBoundary?.sources ?? []) {

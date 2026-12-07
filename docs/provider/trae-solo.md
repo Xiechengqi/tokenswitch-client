@@ -130,7 +130,7 @@ SOLO 和 raw 共用以下语义：
 
 ## 9. 官网 OAuth 失败修复与整体 review（2026-11-07）
 
-直接根因是官网在查询登录状态前，对 `auth_callback_url` 执行 `^http://127\.0\.0\.1:(\d+)/authorize$` 白名单校验。原 Server 生成的 localhost、API 路径及预置 flow/capability query 均不符合要求，国内 SOLO 与 raw 入口因此在官网直接显示连接失败。官网仍有 legacy token 分支，缺少 PKCE 不能单独解释这个立即失败。官网脚本摘要、只读参考快照与采纳范围见 `PROTOCOL_EVIDENCE.md` 的 Trae 证据节。
+直接根因是官网在查询登录状态前，对 `auth_callback_url` 执行 `^http://127\.0\.0\.1:(\d+)/authorize$` 白名单校验。原 Server 生成的 localhost、API 路径及预置 flow/capability query 均不符合要求，国内 SOLO 与 raw 入口因此在官网直接显示连接失败。官网仍有 legacy token 分支，缺少 PKCE 不能单独解释这个立即失败。官网脚本摘要、只读参考快照与采纳范围见 `docs/provider/protocol-evidence.md` 的 Trae 证据节。
 
 本次按第 2 节修正三通道浏览器链接，并实现服务端 PKCE 授权码兑换、设备公钥注册、精确 state/回调地址/principal/ProviderType/TTL 绑定和远程手动粘贴。旧授权链接不可复用；需部署新版本后从控制台重新发起登录。现有账号保持原签发 client 兼容；国内续期不增加缺少证据的 Intl proof 字段。
 

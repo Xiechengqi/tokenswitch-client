@@ -1,8 +1,8 @@
 # 架构总览
 
-> 状态：**权威文档**。本文件是 tokenswitch-client 架构叙述的唯一真值来源，Router 侧对应文档为 `tokenswitch-router/ARCHITECTURE.md`，系统文档站对应 `tokenswitch-docsify`。三者出现冲突时，涉及 Server 内部结构的以本文为准，涉及 Router 内部结构与协议线格式的以 Router 仓库 `PROTOCOL.md` 为准。
+> 状态：**权威文档**。本文件是 tokenswitch-client 架构叙述的唯一真值来源，Router 侧对应文档为 `tokenswitch-router/docs/architecture/overview.md`，系统文档站对应 `tokenswitch-docsify`。三者出现冲突时，涉及 Server 内部结构的以本文为准，涉及 Router 内部结构与协议线格式的以 Router 仓库 `docs/architecture/protocol.md` 为准。
 >
-> 最后核对：2026-10-25（Server `312d127`，Router `3a489ab`）。
+> 最后核对：2026-12-07（Server `6206c2c`）。
 
 ## 1. 系统角色
 
@@ -16,20 +16,20 @@ Token 路由交易系统由**三个角色**构成，运行时只有**两个进�
 | --- | --- | --- | --- |
 | Client | `tokenswitch-client` | 本仓库 | 持有 Provider 账号与凭据，执行反代转发，向 Router 注册并维护隧道，管理 Share 与用量 |
 | Router | `tokenswitch-router` | `/data/projects/tokenswitch-router` | 公网入口、签名校验、IngressContext 注入、SSH 反向隧道终结、区域调度 |
-| Client / Share Market | `tokenswitch-router`（内置） | 同上 | Share Market（拼车位挂牌、租用与授权下发）、Client Market（主机供给、开通与租约），以及两者共用的准入与资金 |
+| Client / Share Market | `tokenswitch-router`（内置） | 同上 | Share Market（拼车位挂牌、租用与授权下发）、Client Market（在线 Client 出租、开通与租约），以及两者共用的准入与资金 |
 
 > Router 同时承担 Router 与 Client/Share Market 两个角色，二者在同一进程内实现，不是独立服务。
 
 以下组件已下线，**不得**被描述为当前运行时组成：
 
 - 旧 Token Market 集成。Router 上 `/v1/markets*`、`/v1/market/*`、`/_market/proxy/*` 一律返回 `410 Gone`。
-- 任何 Tauri 桌面端或外部 Provider 仓库。Server 的 Provider 产品范围由本仓库 requirements/Registry 决定，证据边界见 [`PROTOCOL_EVIDENCE.md`](../../PROTOCOL_EVIDENCE.md)。
+- 任何 Tauri 桌面端或外部 Provider 仓库。Server 的 Provider 产品范围由本仓库 requirements/Registry 决定，证据边界见 [`docs/provider/protocol-evidence.md`](../provider/protocol-evidence.md)。
 
 ### 1.1 资金边界
 
 Server 不参与资金计费：不保存余额、应付账单或结算。所有 Share 生成持久记录不含正文的用量事实，Token 模式缺价不阻断；Share v10 显式协商后可保存 Router 已确认的冻结价目，用于普通 Share 的纯 USD API 标价等值配额，不代表钱包消费或 Provider 成本，详见 [双口径额度](../share/value-quotas.md)。Share Market 与 Client Market 的付费发布、报价和购买均使用 Router 的平台余额；Router 的 `disabled` / `shadow` / `enabled` 财务模式只控制新的官方渠道充值，不切换到旧的 Provider 资金轨道。`shadow` 只允许 Owner 测试充值；开放或重新开放普通用户充值须通过当前渠道及账本验收门槛。关闭充值或退回影子测试不影响既有余额的消费、转账、已发起订单的核对或成熟收益的结算，也不会恢复旧资金写入口。
 
-Provider 的净收益完成七天沉淀后由 Router 自动计入其平台余额，可用于消费或按 Router 的规则流转；外部提现、提现地址和手动「收益转入余额」均已退役。对 Server 而言，Share Market 的租用、恢复和欠费暂停体现为 Router 经 pending Share edit 下发的 `managedGrant` `upsert`（授予/恢复）与 `revoke`（回收/暂停）；Server 落库为 `manager=routerShareMarket` 的授权并据此执行访问与限额。Client Market 通过租约状态、租户路由与工作区授权控制访问，installation 反向隧道继续承载状态核对与清理。当前资金契约以 `tokenswitch-router/docs/market-platform-wallet-implementation.md` 开头的现行说明和 `tokenswitch-router/docs/market-earnings-automatic-credit.md` 为准，不能把前者保留的旧提现规划当作当前实现。
+Provider 的净收益完成七天沉淀后由 Router 自动计入其平台余额，可用于消费或按 Router 的规则流转；外部提现、提现地址和手动「收益转入余额」均已退役。对 Server 而言，Share Market 的租用、恢复和欠费暂停体现为 Router 经 pending Share edit 下发的 `managedGrant` `upsert`（授予/恢复）与 `revoke`（回收/暂停）；Server 落库为 `manager=routerShareMarket` 的授权并据此执行访问与限额。Client Market 通过租约状态、租户路由与工作区授权控制访问，installation 反向隧道继续承载状态核对与清理。当前资金契约以 `tokenswitch-router/docs/wallet/market-platform-wallet-implementation.md` 开头的现行说明和 `tokenswitch-router/docs/wallet/market-earnings-automatic-credit.md` 为准，不能把前者保留的旧提现规划当作当前实现。
 
 ## 2. 两条链路
 
@@ -71,32 +71,30 @@ Client 身份恢复与市场离线下架遵循 [专项契约](client-identity-re
 
 | 模块 | `.rs` 数 | 职责 |
 | --- | --- | --- |
-| `api/` | 46 | HTTP 路由、控制面、Web UI 资产、终端会话、请求/响应类型 |
-| `proxy/` | 111 | 推理转发热路径：协议适配、流式改写、重试与降级、用量计量 |
-| `domain/` | 61 | 业务模型与不变量：providers / accounts / sharing / usage / router / settings |
-| `clients/` | 38 | 出站客户端：OAuth 设备流与刷新、Router 客户端、隧道、DeepSeek PoW |
-| `repository/` | 5 | providers / accounts / shares / usage 的 SQLite 事务型权威库与 JSON→SQLite 迁移边界 |
-| `state/` | 2 | 从 `state.rs` 拆出的后台调度器与 in-flight 准入跟踪 |
-| `infra/` | 8 | 基础设施：存储、凭据加解密、HTTP 客户端、备份、时间、公网 IP、网络身份 |
+| `api/` | 60 | HTTP 路由、控制面、Web UI 资产、终端会话、请求/响应类型 |
+| `proxy/` | 203 | 推理转发热路径：协议适配、流式改写、重试与降级、用量计量 |
+| `domain/` | 89 | 业务模型与不变量：providers / accounts / sharing / usage / router / settings |
+| `clients/` | 44 | 出站客户端：OAuth 设备流与刷新、Router 客户端、隧道、DeepSeek PoW |
+| `repository/` | 27 | providers / accounts / shares / usage 的 SQLite 事务型权威库与 JSON→SQLite 迁移边界 |
+| `state/` | 23 | 从 `state.rs` 拆出的后台调度器、in-flight 准入跟踪与账号/额度等状态编排 |
+| `infra/` | 11 | 基础设施：存储、凭据加解密、HTTP 客户端、备份、时间、公网 IP、网络身份 |
 | `logging/` | 4 | 日志初始化、审计、捕获缓冲 |
-| `self_update/` | 4 | 版本探测、升级、重启 |
-| 顶层 `.rs` | 14 | `state.rs`、`admin.rs`、`setup.rs`、`cli.rs`、`metrics.rs`、`client_tunnel_provision.rs`、`provider_identity.rs` 等 |
+| `self_update/` | 5 | 版本探测、升级、重启 |
+| 顶层 `.rs` | 15 | `state.rs`、`admin.rs`、`setup.rs`、`cli.rs`、`metrics.rs`、`client_tunnel_provision.rs`、`market_lease.rs`、`provider_identity.rs` 等 |
 
-顶层文件（共约 40.3k 行）中 `state.rs` 单文件约 33.8k 行，仍是全仓最大的单点；其余依次为 `client_tunnel_provision.rs`（约 1.4k）、`admin.rs`（约 1.3k）、`metrics.rs`（约 1.0k）、`setup.rs`（约 0.8k）。
+顶层文件（共约 46.8k 行）中 `state.rs` 单文件约 38.9k 行，仍是全仓最大的单点；其余依次为 `client_tunnel_provision.rs`（约 1.4k）、`admin.rs`（约 1.2k）、`metrics.rs`（约 1.1k）、`market_lease.rs`（约 0.9k）、`setup.rs`（约 0.8k）。
 
 ### 3.1 api/
 
-- 平铺模块：`accounts` `providers` `shares` `router` `usage` `settings` `events` `backup` `self_update` `session` `logs` `models` `debug` `error` `request_audit` `provider_health_scheduler` `subscription_quota`。
-- 子目录：`control/`（Router 控制面与 `/_share-router/*` 探针）、`invoke/`（`/web-api/invoke/*` 兼容派发）、`web/`（内嵌资产、运行时上下文、覆盖率视图）、`terminal/`（运维终端会话）、`types/`（对外类型）。
+- 平铺模块：`accounts` `providers` `shares` `router` `usage` `settings` `events` `backup` `self_update` `session` `logs` `models` `debug` `error` `request_audit` `provider_health_scheduler` `subscription_quota` `market_workspace` `server_store`。
+- 子目录：`control/`（Router 控制面与 `/_share-router/*` 探针）、`providers/`（Provider 模型目录）、`invoke/`（`/web-api/invoke/*` 兼容派发）、`web/`（内嵌资产、运行时上下文、覆盖率视图）、`terminal/`（运维终端会话）、`types/`（对外类型）。
 - 路由定义集中在 `app_router()`，是接口的唯一权威来源。
 
 ### 3.2 proxy/
 
-平铺文件按供应商与关注点划分，主要有 `forwarder.rs`（转发主循环）、`adapters.rs`/`transforms.rs`/`stream_transforms.rs`（协议改写）、`streaming.rs`、`retry_policy.rs`、`request_governance.rs`、`usage.rs`，以及供应商专属的 `claude_oauth.rs` `codex_models.rs` `codex_request_policy.rs` `copilot_model_map.rs` `copilot_optimizer.rs` `grok.rs` `kimi.rs`/`kimi_runtime.rs` `kiro.rs` `qoder.rs`/`qoder_runtime.rs` `deepseek.rs` 等；子目录 `cursor/`（Agent 协议桥接）、`kiro/`、`deepseek/`、`providers/`、`execution/`、`forwarder/`、`codex_instructions/`。
+平铺文件按供应商与关注点划分，主要有 `forwarder.rs`（转发主循环）、`adapters.rs`/`transforms.rs`/`stream_transforms.rs`（协议改写）、`streaming.rs`、`retry_policy.rs`、`request_governance.rs`、`usage.rs`，以及供应商专属的 `claude_oauth.rs` `codex_models.rs` `codex_request_policy.rs` `copilot_model_map.rs` `copilot_optimizer.rs` `grok.rs` `kimi.rs`/`kimi_runtime.rs` `kiro.rs` `qoder.rs`/`qoder_runtime.rs` `deepseek.rs` 等；子目录 `providers/`、`execution/`、`forwarder/`、`antigravity_oauth/`、`kiro/`、`deepseek/`、`qoder/`、`trae/`、`codebuddy/`、`opencode_zen/`、`web_session/`、`codex_instructions/` 等。
 
-Cursor 的 live h2 session 与 completed Responses context 是两个独立状态域。`session.rs` 仅保存可续传的 h2 writer/tool-call 映射，并对相同 Running conversation 返回冲突；`response_state.rs` 仅保存有界、规范化、无凭据的 input/output items，用于 `previous_response_id` 新开 run。该短期 continuation context 也适用于 `store=false`，但只存在于进程内且不形成可查询的 Responses 资源。二者都按 Provider、rail、runtime、credential identity、Share/user 等维度 fencing，不能互相降级或跨 scope 查找。
-
-`tool_schema.rs`/`tool_resolver.rs` 在客户端边界校验声明工具；required/named 请求由 `agent_driver.rs` 在业务输出提交前缓冲，最多三次同绑定 semantic attempt。它不执行工具，也不引入 Provider/账号选择或跨 rail fallback。
+Cursor 已于 `0141d00` 退役，`proxy/cursor/` 及其 h2 session、Responses continuation 和 Agent tool driver 一并删除；旧 Cursor 记录只读保留，迁移到 Grok Build。`proxy/tool_schema.rs` 现只修复 Codex Responses 拒绝的 JSON Schema 子集，不放宽有效约束。
 
 ### 3.3 domain/
 
@@ -180,7 +178,7 @@ Router 主调度 UTC 半小时槽，Server 本地 scheduler 兜底：同一 App/
 
 Antigravity OAuth 的 Gemini Profile 使用 `special.antigravity_oauth` 驱动，绑定通过一次性码签发的 Agy 账号。Client 按账号授权、资格和目录选择 AICode 或 Cloud Code，模型目录和生成使用相同选择。Router 按签名 Profile 与 Driver 验证 Gemini 条目。历史 Claude Profile 保留原配置、Share 引用和账本。[推理与历史数据](../provider/antigravity-oauth.md#推理与历史数据)
 
-供应商向导和认证中心共用一次性码表单。Server 完成 PKCE 换码后保存签发时的 Client ID，后续刷新和转发都使用绑定的账号及身份代际。[协议证据](../../PROTOCOL_EVIDENCE.md#2026-12-05--agy-hosted-authorization-code) · [认证与发行](../provider/antigravity-oauth.md)
+供应商向导和认证中心共用一次性码表单。Server 完成 PKCE 换码后保存签发时的 Client ID，后续刷新和转发都使用绑定的账号及身份代际。[协议证据](../provider/protocol-evidence.md#2026-12-05--agy-hosted-authorization-code) · [认证与发行](../provider/antigravity-oauth.md)
 
 ## 5. 相关文档
 
@@ -196,7 +194,7 @@ WorkBuddy 中国站个人账号可选每日签到由账号控制面持有，默�
 
 ### R5 公共计时和驻留所有权
 
-统一 `TimingSlot` 在 Registry 已解析的执行 driver 边界准入全部 28 个 ProviderType；两个隐藏网页 driver 分别使用固定 `grok_web_session` / `perplexity_web_session`，共 30 个有限标签。一次 request 的 Provider/surface 固定，既有恢复各自开始 attempt。首语义排除 role-only、空 delta、keepalive/usage；HTTP 只记 body handoff。DeepSeek completion 的 headers 等待不包含 session 创建与 PoW；网页完整缓冲后才观察语义，未改成 token 流式。没有单请求预算的 driver 只附生命周期 token，实际传输及响应 Bytes 的 clone/slice 延续最后 owner；既有预算回调保留。
+统一 `TimingSlot` 在 Registry 已解析的执行 driver 边界准入全部 29 个 ProviderType；两个隐藏网页 driver 分别使用固定 `grok_web_session` / `perplexity_web_session`，共 31 个有限标签。一次 request 的 Provider/surface 固定，既有恢复各自开始 attempt。首语义排除 role-only、空 delta、keepalive/usage；HTTP 只记 body handoff。DeepSeek completion 的 headers 等待不包含 session 创建与 PoW；网页完整缓冲后才观察语义，未改成 token 流式。没有单请求预算的 driver 只附生命周期 token，实际传输及响应 Bytes 的 clone/slice 延续最后 owner；既有预算回调保留。
 
 DeepSeek session 与 Trae catalog 使用共享不可变 payload，索引、payload 和 64 个独立活动 single-flight 都接进程父账本。DeepSeek 保留 256条/30分钟；Trae 保留128条、32 MiB缓存、8分钟fresh/24小时stale，超本类缓存上限时可返回仍计费的当前结果而不发布。替换、淘汰、失效与缓存析构不提前释放仍被调用方持有的对象；容量错误为503，不能触发登录失效或跨scope恢复。
 
@@ -218,4 +216,4 @@ DeepSeek session 与 Trae catalog 使用共享不可变 payload，索引、paylo
 | `/web-api/market/upgrade-policy` 与受控运维命令 | 租户在本租约目录保存自动升级策略，可重启、升级和回滚至支持独占管理的版本。操作回执按租约保存。 |
 | 静态 Web、版本、健康与登录引导 | 可以启动页面和认证流程。其余管理请求按默认拒绝处理。 |
 
-owner 的操作系统 root 权限仍能直接读盘。买家在结账时确认该边界。控制台密码只保存在 installation 中。Router 确认交还后 owner 使用原密码重新认证。控制消息、报价和退租线格式见 Router 的 PROTOCOL.md。
+owner 的操作系统 root 权限仍能直接读盘。买家在结账时确认该边界。控制台密码只保存在 installation 中。Router 确认交还后 owner 使用原密码重新认证。控制消息、报价和退租线格式见 Router 的 docs/architecture/protocol.md。

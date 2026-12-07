@@ -44,7 +44,7 @@ Chat 向 Messages 或 Responses 转换时，跨增量的工具名和参数先完
 
 连接命令默认立即加载普通工具。需要 Claude 本地 `ToolSearch` 时可移除 `ENABLE_TOOL_SEARCH=false`。Server 验证搜索调用、`tool_reference` 与当前工具声明的配对，再转发已选工具及结果。搜索和工具执行由客户端完成。托管搜索与原生签名显示仍按各自的能力校验返回明确错误。
 
-2026-11-19 使用 Claude Code 2.1.327，经隔离 Router Share 隧道和模拟 Zen 上游通过 8 项验收，覆盖 HY4 与 DeepSeek 的固定模型、透传、普通工具和延迟工具。另用固定 US 出口向真实 Zen 发起的两个模型请求均返回 HTTP 429 `free_usage_limit`，真实生成继续记为 `live_pending`。测试版本与细节见根目录 `PROTOCOL_EVIDENCE.md`。
+2026-11-19 使用 Claude Code 2.1.327，经隔离 Router Share 隧道和模拟 Zen 上游通过 8 项验收，覆盖 HY4 与 DeepSeek 的固定模型、透传、普通工具和延迟工具。另用固定 US 出口向真实 Zen 发起的两个模型请求均返回 HTTP 429 `free_usage_limit`，真实生成继续记为 `live_pending`。测试版本与细节见根目录 `docs/provider/protocol-evidence.md`。
 
 ## 专用出站传输
 
@@ -82,17 +82,17 @@ Chat 必须有合法 finish_reason 与 `[DONE]`；HY4 已确认会在完整用�
 
 ## 证据与验证
 
-参考身份和逐文件 SHA-256 见根 `PROTOCOL_EVIDENCE.md`，只读参考 `zen-gate` HEAD `58fa1b7`。外部仓库不参与构建、测试、发布或运行。
+参考身份和逐文件 SHA-256 见`docs/provider/protocol-evidence.md`，只读参考 `zen-gate` HEAD `58fa1b7`。外部仓库不参与构建、测试、发布或运行。
 
 本仓回归覆盖协议矩阵、工具往返、逐字节分片、错误/终态、缓存恢复与冷启动并发退避；forwarder loopback 验证增量交付、未读取响应取消、续写拼接/用量及限流无重放。完整验证与 review 结果由实施回执记录，离线通过不代表厂商真实通过。
 
 2026-11-18 本轮真实验收使用固定请求规范及 Bun 传输的完整 Server 二进制（SHA-256 `825386de4666283687c97007aabad4a6f8324eb62e311b46fd0eedeecc82c235`）。每个节点均通过 `hy4-flash-free` / `deepseek-v4.1-flash-free` × Claude/Codex × 流/非流的 8 项管理 HTTP 模型检测，合计 24/24；HY4 经签名 Share 入口完成 Chat/Responses/Messages 的工具调用与结果回传，每节点 3 组，合计 9/9。Share 验证使用独立临时身份和签名，不能冒称实际公网 Router 端到端验收。US 另通过显式认证 CONNECT 代理验证自动下载与推理，三节点均启用 IPv4 约束。临时服务和配置已清理，既有 Server 进程未被本轮验收重启；MY 的独立进程核对说明见根证据。本轮未替换生产二进制。该结果不扩展为 arm64/musl、其他免费模型、媒体或可选控制参数的实测证明。
 
-2026-11-18 的整体 review 与验证快照：Rust 库 4574 通过 / 0 失败 / 5 忽略、API 契约 139/139、两个独立集成目标各 1/1；Zen 相关回归 66/66，另两项固定 Bun 进程测试显式运行 2/2 通过。完整静态检查通过，包含严格 Clippy、全部 src/include 格式、Node 审计 2205/2205 与 smoke 脚本回归 13/13、Web 类型检查及 61 文件 / 451 项测试。最终 check/build、本地 10 步 HTTP smoke、生成契约与文档索引通过；源码及传输资产摘要与真实验收版本一致。离线 readiness 的 failures=0，仍因未提供全产品真实输入及部署验收而为 `blocked_inputs`。完整命令、忽略项和验收边界见根 `PROTOCOL_EVIDENCE.md` 的 CLI request/transport rejection repair 条目。
+2026-11-18 的整体 review 与验证快照：Rust 库 4574 通过 / 0 失败 / 5 忽略、API 契约 139/139、两个独立集成目标各 1/1；Zen 相关回归 66/66，另两项固定 Bun 进程测试显式运行 2/2 通过。完整静态检查通过，包含严格 Clippy、全部 src/include 格式、Node 审计 2205/2205 与 smoke 脚本回归 13/13、Web 类型检查及 61 文件 / 451 项测试。最终 check/build、本地 10 步 HTTP smoke、生成契约与文档索引通过；源码及传输资产摘要与真实验收版本一致。离线 readiness 的 failures=0，仍因未提供全产品真实输入及部署验收而为 `blocked_inputs`。完整命令、忽略项和验收边界见`docs/provider/protocol-evidence.md` 的 CLI request/transport rejection repair 条目。
 
 2026-11-18 的整体 review 修正了无凭据 Profile 的创建与运行时准入、Responses 终态后数据校验、慢下游对空闲超时的影响、分片事件解析前的内存预留，以及续写准入失败时的 attempt 编号。SQLite loopback 同时核对一条公开日志的汇总用量与两个独立 USD attempt，防止最后一个 attempt 重复计入首段。Chat 错误帧按公共协议携带错误后以 `[DONE]` 结束；该分隔符本身不是成功证据，成功还须有效终态、干净 EOF 和完成日志。
 
-2026-11-17 最终验证：Zen 相关 28/28、API 集成 138/138、Node 审计 2205/2205；严格 Clippy、check、build、完整格式检查与本地 HTTP smoke 通过。全量 Rust library 为 4479 passed / 2 failed / 3 ignored，两项为既有额度基线失败，完整套件未全绿；具体名称与最终源码摘要见 `PROTOCOL_EVIDENCE.md` 的 Zen 条目。离线 readiness 为 blocked_inputs，真实目录/推理及 Router/Share 验收继续 live_pending。
+2026-11-17 最终验证：Zen 相关 28/28、API 集成 138/138、Node 审计 2205/2205；严格 Clippy、check、build、完整格式检查与本地 HTTP smoke 通过。全量 Rust library 为 4479 passed / 2 failed / 3 ignored，两项为既有额度基线失败，完整套件未全绿；具体名称与最终源码摘要见 `docs/provider/protocol-evidence.md` 的 Zen 条目。离线 readiness 为 blocked_inputs，真实目录/推理及 Router/Share 验收继续 live_pending。
 
 2026-11-20 工具准入修复完成整体 review：Rust 库 4607/4607、API 契约 139/139、两个独立集成测试各 1/1，默认保留 5 项 opt-in 忽略；其中两项固定 Bun 测试另行显式执行 2/2 通过。严格 Clippy、全量格式与 check、Node 审计 2205/2205、smoke 脚本测试 13/13、Web 测试 448/448 和 10 步本地 HTTP smoke 全部通过。实际 Router Share 的负向回归验证同一 profile 连续 3 次 429 后，其他 profile 仍可成功，且上游拒绝仅发生一次。离线 readiness 的 failures=0，缺全产品真实输入和生产部署验收时仍为 `blocked_inputs`，不替代上述定向真实 Zen 验收。生产更新后应通过一次正式模型检测确认恢复，并核对 Router 的最新健康结果。
 
@@ -112,7 +112,7 @@ OpenCode 图标取自官方 `https://opencode.ai/favicon.svg` 的图形，内联
 
 全局与 Claude/Codex 按应用固定策略使用同一目录。读取、刷新、失败、下架和晚到结果不改写用户输入，不自动选择第一项，不自动保存。目录失败可保留手动模型并保存；实际调用仍必须通过后端准入。`requiresExplicitUpstreamModel` 表示该 Profile 没有静态默认模型，固定策略需显式填入模型；旧 chat-free 配置保留原值并提示，不自动替换。
 
-2026-11-18 动态模型选择实施与整体 review 已完成。发布隔离树的 Rust 源码和重新构建的 Web 资产与已通过全量验证的冻结树一致：Zen 专项 35/35、库 4521 通过 / 0 失败 / 3 忽略、API 契约 139/139、两个独立集成目标各 1/1；完整静态检查、check/build 与本地 HTTP smoke 通过。本次另行复测 Web 类型检查、414/414 测试和生产构建，均通过。具体摘要、命令及真实验收边界见根 PROTOCOL_EVIDENCE.md 的动态模型选择条目。
+2026-11-18 动态模型选择实施与整体 review 已完成。发布隔离树的 Rust 源码和重新构建的 Web 资产与已通过全量验证的冻结树一致：Zen 专项 35/35、库 4521 通过 / 0 失败 / 3 忽略、API 契约 139/139、两个独立集成目标各 1/1；完整静态检查、check/build 与本地 HTTP smoke 通过。本次另行复测 Web 类型检查、414/414 测试和生产构建，均通过。具体摘要、命令及真实验收边界见根 docs/provider/protocol-evidence.md 的动态模型选择条目。
 
 ## 逐模型能力、控制参数与检测
 
@@ -132,7 +132,7 @@ Registry 已开放正式 test/connectivity。固定模型策略是检测模型�
 
 2026-11-18 真实公开通道观察：最终 debug 二进制使用独立临时配置，通过完整管理员 HTTP 检测入口调用 `deepseek-v4.1-flash-free`，上游返回 429；随后的 Codex 检测命中同一模型的本地冷却，没有重复生成请求。默认启动的服务保持正常，生产配置未修改。该结果仅验证真实拒绝及冷却路径，成功生成、可选控制参数和 Router/Share 的真实验收仍为 live_pending。
 
-2026-11-18 本轮实施及整体 review 已完成：合入后的 Rust 库 4566 通过 / 0 失败 / 3 项既有可选忽略，API 集成 139/139、独立集成 2/2；Zen 名称/模块匹配的 58 项回归通过。Node 审计与 smoke 脚本测试 2218/2218，Web 60 文件 / 429 项测试、类型检查与生产构建通过。严格 Clippy、完整格式检查、check/build、10 步本地 HTTP smoke、生成清单和文档索引均通过。review 同时修正免密钥运行时鉴权、受约束请求的续写条件和 debug 检测入口栈溢出；没有遗留本轮实现阻断项。源码摘要、二进制身份及离线 readiness 的真实输入边界见根 PROTOCOL_EVIDENCE.md 最新 Zen 条目。
+2026-11-18 本轮实施及整体 review 已完成：合入后的 Rust 库 4566 通过 / 0 失败 / 3 项既有可选忽略，API 集成 139/139、独立集成 2/2；Zen 名称/模块匹配的 58 项回归通过。Node 审计与 smoke 脚本测试 2218/2218，Web 60 文件 / 429 项测试、类型检查与生产构建通过。严格 Clippy、完整格式检查、check/build、10 步本地 HTTP smoke、生成清单和文档索引均通过。review 同时修正免密钥运行时鉴权、受约束请求的续写条件和 debug 检测入口栈溢出；没有遗留本轮实现阻断项。源码摘要、二进制身份及离线 readiness 的真实输入边界见根 docs/provider/protocol-evidence.md 最新 Zen 条目。
 
 提交前已纳入主分支 `907a178` 的分享 UI 更新并重建 Web 产物：类型检查、60 文件 / 436 项测试、生产构建和更新后嵌入资源的 cargo check 全部通过。Rust 源码与上述全量验证摘要一致；此前 429 项 Web 测试记录对应更新前的 UI 快照。
 

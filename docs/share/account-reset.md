@@ -2,7 +2,7 @@
 
 状态：本期实施、整体review及离线功能验收已完成；完整发布门禁仍为 `not-ready`（见末节）。未部署，所有供应商真实验收均为 `live_pending`。
 
-依据 `/tmp/tokenswitch-client-account-reset-implementation-plan.md` 实施。本文描述实际实现、证据及保守边界，不把规划建议或上游假设当成已验证协议。线格式权威为 Router `PROTOCOL.md`。
+本文描述实际实现、证据及保守边界，不把规划建议或上游假设当成已验证协议。线格式权威为 Router `docs/architecture/protocol.md`。
 
 | 交付状态 | 本轮结果 |
 | --- | --- |
@@ -71,7 +71,7 @@ streamIncarnation 区分恢复后的同步流；cycleSequence/cycleId 标识新�
 | Codex OAuth | 主动WHAM、HTTP/WS被动、公共公告、durable兑换编排；仅明确604800秒共享窗，短窗/review/additional不混用；合法绝对优先，缺失才相对秒回退 |
 | Claude OAuth | 主动usage及同身份被动头；仅共享seven_day，不随five_hour/Opus/Sonnet/Fable重置 |
 | Kiro / Amazon Q | 条件接入，principal/region及两个rail隔离；主AGENTIC_REQUEST订阅base，trial/bonus不触发；只有next reset不倒推月起点 |
-| Cursor OAuth | 条件接入Dashboard的included plan真实billingCycleStart/End；导入snapshot不能自动跟随 |
+| Cursor OAuth | 已于2026-12-03退役，由Grok Build取代；分类仍为conditional（included plan billingCycle），不再新增绑定 |
 | Copilot | 条件接入live internal-user有限premium allowance；沿用paid/free UTC日期解析；unlimited/缺reset/snapshot拒绝，不猜30天 |
 | Kimi OAuth / API Key | 条件接入，两个rail分源；usage/seven_day归同一shared weekly，模型桶不触发 |
 | GLM/Zhipu CN/Global | 条件接入；明确TOKENS_LIMIT/CREDIT_LIMIT和weekly unit/number；缺单位/多主桶拒绝，区域分源 |
@@ -79,9 +79,10 @@ streamIncarnation 区分恢复后的同步流；cycleSequence/cycleId 标识新�
 | Volcengine | 条件接入AFPWeekly.ResetTime毫秒与Coding QuotaUsage weekly.ResetTimestamp秒；单位正反例，禁止最长/最晚启发式 |
 | Grok OAuth | conditional未开放；billing/task/media字段不足以证明共享主桶，不借Console SSO rail结论 |
 | Qoder | conditional未开放；expiresAt/nextResetAt/9999不独自证明个人/组织主桶，尚未新增status双源采集 |
-| Antigravity / AGY / Gemini CLI | conditional未开放；当前返回multiple_quota_scopes，尚未新增summary RPC/模型范围绑定，不选任意模型边界 |
+| Antigravity / AGY | unsupported（profile_unsupported）；Antigravity仅保留Gemini入口，不选任意模型边界 |
+| Gemini CLI | 已退役；分类保留conditional（multiple_quota_scopes），不再新增绑定 |
 | CodeBuddy / Trae | conditional未开放；包到期/换序/频率恢复不触发，待证明稳定可续主桶 |
-| Ollama Cloud / Cursor API Key / DeepSeek Account | unsupported；activity/快照/余额不证明周期，不构造虚假Account |
+| Ollama Cloud / Cursor API Key（已退役） / DeepSeek Account | unsupported；activity/快照/余额不证明周期，不构造虚假Account |
 | 普通Claude/Claude Auth/Codex/Gemini/OpenRouter/Bedrock/Nvidia/DeepSeek API | unsupported；按量/API key不套OAuth周期；typed Coding Plan按Family另判 |
 | Bailian / Xiaomi MiMo typed Plan | unsupported；现有unavailable adapter，不用模型可用性/余额猜周期 |
 
@@ -101,7 +102,7 @@ Codex WS当前只接受WHAM风格明确周窗，不声称覆盖全部真实WS sc
 
 ## Router、API和两端UI
 
-Router reader v2..v8，市场最低v5不变。Server普通未协商payload保持v7，显式accountResetV1后才发v8字段。能力缓存绑定Router URL/installation、300秒过期；能力丢失不静默降级。
+Router reader v2..v14（账号周期最低v8），市场最低v5不变。Server普通未协商payload保持v7，显式accountResetV1后才发v8字段。能力缓存绑定Router URL/installation、300秒过期；能力丢失不静默降级。
 
 动态投影不纳入静态fingerprint/configRevision/generation。此版复用完整descriptor持久同步和ACK：Notify主动唤醒+30秒重放；不是独立dynamic envelope，也没有精确usageWatermark ACK。按stream→source/epoch→cycleSequence→cycleRevision/usageWatermark合并，合法校正可以下降，旧周期不靠max复活。新stream全量descriptor作为恢复握手，Share级retired stream落盘，删除/新增用户也不能复活旧流。
 
@@ -246,12 +247,6 @@ quota跨域gate为 `workspace → share_quota_mutations → usage_persistence.ga
 
 离线release-readiness已经执行，退出码1、decision=not-ready，不能写成发布通过。`RUN_TESTS=0`只表示该脚本没有重复执行测试；本期功能测试结果另行记录。真实输入缺失和未部署也分别保留，不归并为功能实现失败或虚构真实通过。
 
-跨仓库Token Market审计仍有3处当前Router已提交基线与旧规则不一致：
-
-- `frontend/components/i18n/locale-provider.tsx`的`/v1/market/config`被旧规则判为已下线接口。
-- `src/market_fx.rs`保留同一配置端点，同样被旧规则命中。
-- 审计仍要求`src/market_billing.rs`，而Router当前HEAD已删除该文件。
-
-以上均已核对Router HEAD，不是本期账号周期改动引入；没有回退市场改动、放宽这3条规则或将它们改名为live_pending。账号周期所需的审计版本断言已同步为Server普通v7/显式v8扩展、Router v8 reader。市场审计基线需在独立任务中对齐，完整发布门禁通过前不声称release-ready。
+账号周期所需的审计版本断言为Server普通v7/显式v8扩展、Router v8 reader。当时另有3处旧Token Market审计规则与Router基线不一致；Token Market已退役，这些规则不再适用。完整发布门禁通过前不声称release-ready。
 
 本地证据目录为`/tmp/tokenswitch-account-reset-verify.bQ9Mx0`，包含隔离smoke输出、offline-readiness.json、static-checks.log和Server前端构建。目录不含真实供应商输入；smoke日志含仅用于该临时目录的dummy登录令牌，不作为公开附件或提交材料。Server发布流程会从web-src重新构建资源，本轮没有覆盖已跟踪web-dist；Router未执行完整Next构建、浏览器或部署验收。

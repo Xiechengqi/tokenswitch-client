@@ -1,10 +1,10 @@
-# Share 访问策略与 Contract v2
+# Share 访问策略
 
 > 状态：Server + Router 代码、迁移和本地测试已完成；真实 Router / OAuth / Share Market grant E2E 仍需独立输入与验收。
 >
 > 适用仓库：`tokenswitch-client`（Client）与 `tokenswitch-router`（Router）。
 >
-> 更新：2026-08-18。
+> 最后核对：2026-12-07（Server `0e7703b`）。
 
 ## 1. 最终访问模型
 
@@ -21,9 +21,9 @@
 
 Router Share Market 创建的 `manager=routerShareMarket` grant 由 Router 独占管理。普通 Share 编辑只能原样保留这些 grant；前端只读，Server 和 Router 后端均拒绝 Owner 伪造、修改或删除。
 
-## 2. 活跃协议：Share Contract v2
+## 2. 访问字段与 Contract 版本
 
-Server 和 Router 的 Share descriptor 固定使用 `contractVersion=2`。正式访问字段只有：
+Contract v2 确立了当前访问模型。Router reader 接受 v2..v14（Share Market 最低 v5）；Server 未协商时发送 v7，按 Router 声明的能力提升到 v8（账号周期）、v9（市场试用）、v10..v12（USD 等值额度与单位转换）、v13..v14（扩展能力权限）。各版本只追加字段，访问字段始终只有：
 
 - `freeAccess`：公开免费开关；
 - `userGrants`：Owner、人工 ShareTo 与 Router Share Market grant；
@@ -42,7 +42,7 @@ accessByApp / access_by_app
 appSettings / app_settings
 ```
 
-Server 的 Share 导入和 invoke 边界对 camelCase、snake_case 两套退休字段都 fail-closed；Router 不接受带未知字段的 Contract v2 descriptor。它们不会被静默忽略，也不会继续作为兼容投影输出。
+Server 的 Share 导入和 invoke 边界对 camelCase、snake_case 两套退休字段都 fail-closed；Router 不接受带未知字段的 descriptor。它们不会被静默忽略，也不会继续作为兼容投影输出。
 
 ## 3. 一次性持久化迁移
 
@@ -98,16 +98,16 @@ Share Market 自身的免费/付费 listing、seat、subscription、grant/revoke
 - 人工 ShareTo 只通过“添加授权用户”创建，并在同一处配置个人配额；
 - Share 卡片显示“私有 / 公开免费”，授权摘要只从活动 `userGrants` 派生；
 - Router Share Market grant 显示来源标记且只读。
-- 用户周期用量的官方额度重置场景、`userUsageEdits` 保存协议和重基线公式见 [`share-user-usage-rebase.md`](user-usage-rebase.md)。
+- 用户周期用量的官方额度重置场景、`userUsageEdits` 保存协议和重基线公式见 [用户周期用量重基线](user-usage-rebase.md)。
 
 ## 7. 回滚与验收
 
-Contract v2 是明确的收口边界，不承诺回滚到仍依赖 v1 sale/ACL 字段的旧二进制。若必须回滚，必须恢复与旧二进制配套的完整备份并单独演练，不能依靠 Router frozen compatibility 列恢复旧授权语义。
+Contract v2 是访问模型的收口边界，不承诺回滚到仍依赖 v1 sale/ACL 字段的旧二进制。若必须回滚，必须恢复与旧二进制配套的完整备份并单独演练，不能依靠 Router frozen compatibility 列恢复旧授权语义。
 
 本地门禁覆盖：
 
 - v1 Free/Yes 的一次性迁移与退休字段物理清理；
-- Contract v2 未知字段、REST/invoke 退休字段拒绝；
+- descriptor 未知字段、REST/invoke 退休字段拒绝；
 - Free/listing/subscription 双向 DB 阻断；
 - canonical grants 覆盖陈旧旧列，旧列永不授予访问；
 - 私有未知用户拒绝、公开免费已登录用户允许、匿名拒绝；

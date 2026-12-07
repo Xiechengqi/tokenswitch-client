@@ -1,6 +1,6 @@
 # 供应商展示身份与跨产品图标
 
-> 状态：权威。线格式以 Router `PROTOCOL.md` 的 `providerIdentityV1` 为准。
+> 状态：权威。线格式以 Router `docs/architecture/protocol.md` 的 `providerIdentityV1` 为准。
 
 ## 权威与边界
 

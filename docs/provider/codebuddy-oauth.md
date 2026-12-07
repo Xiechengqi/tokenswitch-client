@@ -9,7 +9,7 @@ paid/free 查询补齐受审国际商品码，优先采用官方明细名称和�
 才使用受审的友好回退。未知码、未知能力、期限与金额不推测，不扩张模型准入。真实只读对照
 覆盖 WorkBuddy Intl 的目录与套餐，不代表 CodeBuddy 的新增真实接受性证据。
 详见 [WorkBuddy 兼容合同](workbuddy-oauth.md#2026-11-04-国际站目录与套餐兼容) 与
-`PROTOCOL_EVIDENCE.md`。
+`docs/provider/protocol-evidence.md`。
 
 > **状态：本地实现完成，`fixture_verified / live_pending`。** 当前实现包含 `codebuddy_oauth` ProviderType、双站点账号域模型、OAuth/refresh、三 Surface driver、严格流终态、同账号恢复、目录、额度、管理 API 与 Web 入口。本文是这些本地实现的权威合同；后文保留的“新增/实现时”措辞记录设计落点，不表示对应代码仍缺失。仓库尚无 Intl/CN 两站真实订阅的脱敏 receipt，因此不得写成 `live_verified` 或发布级真站兼容。
 >
@@ -53,7 +53,7 @@ CodeBuddy / WorkBuddy 的供应商 Bundle 可选 `buddyLoginSite` 只保存新�
 
 新增**一个** `ProviderType::CodeBuddyOAuth`（wire 值 `codebuddy_oauth`），站点是**账号身份的一部分**，不是 ProviderType 的分裂维度。
 
-这与仓库既有惯例一致：`src/domain/providers/model.rs` 的 23 个变体全部按 **credential scheme** 分裂（`claude_auth`/`claude_oauth`、`cursor_oauth`/`cursor_apikey`、`deepseek_account`/`deepseek_api`），**没有任何一个按 region 分裂**。国内/国际两站共用同一套 OAuth 凭据机制，拆成两个 ProviderType 会在契约、注册表、UI、覆盖率矩阵上产生一整套无意义的重复。
+这与设计时的仓库惯例一致：当时 `src/domain/providers/model.rs` 的 23 个变体全部按 **credential scheme** 分裂（`claude_auth`/`claude_oauth`、`cursor_oauth`/`cursor_apikey`、`deepseek_account`/`deepseek_api`），**没有任何一个按 region 分裂**。国内/国际两站共用同一套 OAuth 凭据机制，拆成两个 ProviderType 会在契约、注册表、UI、覆盖率矩阵上产生一整套无意义的重复。
 
 直接同构参照是 `qoder_cosy`：单一 ProviderType，站点由 `QoderSite { Global, Cn }` 承载于账号 Profile（`src/domain/qoder.rs:327`）。
 
@@ -333,7 +333,7 @@ POST {endpoint}/v2/chat/completions
 - 两类 Buddy Driver revision 4 统一使用 Registry 的 `buddy_upstream_default_v1`。Claude、Codex Chat/Responses、Gemini 的流/非流入口均忽略客户端请求级 effort、预算及开关，包括 none / thinking.disabled；合法控制之间冲突不再报菜单错误，结构/类型非法仍本地 400。未知短字符串档位也忽略，日志只记 unrecognized。转换前清理已知控制位置，保留历史思考内容、工具数据/参数、结构化输出、max_tokens 和其他设置；不改其他供应商。
 - 最终模型按精确绑定目录的有效 `reasoning.defaultEffort` → 非空旧 `reasoning.effort` → 唯一允许档位确定默认，并显式发送顶层 `reasoning_effort`。max / xhigh 保持独立；不取多档菜单第一项、不猜档位。明确无推理能力时省略参数；未知能力或多档无默认时固定模型生成前 502，auto 按既有权限、CLI 顺序、图片/工具约束跳过此候选，客户端 effort 不参与筛选。畸形或矛盾目录失效；不换固定模型、账号或站点。
 - 策略版本进入运行指纹，动态默认值不固化进 Provider 配置。管理 API/模型选择器展示只读默认及非推理/未知状态，auto 使用最终所选模型的默认；Web 不提供手填档位或开关。现有 requested/effective 日志记录客户端意图和实际档位，结构化运行日志记录 defaultEffort / effort / soleEffort / no_reasoning 来源及 stale 标记，不记正文。Server 测试模型复用此策略，保持既有严格终态及探针专用 length 判断。
-- 2026-11-04 WorkBuddy CN 最小对照中，Kimi 完全省略/显式 medium 的 reasoning tokens 为 1/4，DeepSeek 完全省略/显式 high 为 0/29，四次均正常完成。这不能证明省略等于目录默认，也不代表双产品双站完整验收；因此显式发送目录默认，不采纳纯省略策略或未经相应站点/模型验证的额外出站字段。详见 `PROTOCOL_EVIDENCE.md`。
+- 2026-11-04 WorkBuddy CN 最小对照中，Kimi 完全省略/显式 medium 的 reasoning tokens 为 1/4，DeepSeek 完全省略/显式 high 为 0/29，四次均正常完成。这不能证明省略等于目录默认，也不代表双产品双站完整验收；因此显式发送目录默认，不采纳纯省略策略或未经相应站点/模型验证的额外出站字段。详见 `docs/provider/protocol-evidence.md`。
 - OpenAI named `tool_choice` 会先确认目标函数存在，再把 `tools` 缩减到该函数并映射为上游支持的 `"required"`；缺失/未知函数或畸形类型在发网前失败。
 - `tools: null`/`[]` 会与失去依附的 `tool_choice` 一起删除；`tool_choice: none` 同步删除 tools，`auto`/`required` 仅在非空 tools 存在时保留。named function 继续执行名字格式和声明存在性校验，不能借清理降级为 auto。
 - `stream_options.include_usage=true` 是末帧 usage 的来源；实现若需用量统计必须带上。
@@ -443,7 +443,7 @@ developer/AGENTS、工具声明或多轮历史，成功不等于完整 CLI 会�
 11128 在 HTTP、SSE 及已提交流错误中按精确绑定产品标注 CodeBuddy/WorkBuddy，并提示
 通道兼容性及连接测试范围；继续返回客户端错误，不刷新、重试或更换账号/模型/站点。
 本地双产品/双站夹具与真实 WorkBuddy CN 候选请求分开记录，部署及其他组合保持待验收。
-详见 `PROTOCOL_EVIDENCE.md`。
+详见 `docs/provider/protocol-evidence.md`。
 
 ## 6. 模型目录
 
@@ -888,7 +888,7 @@ WorkBuddy 已作为独立产品接入，见 [WorkBuddy 合同](workbuddy-oauth.m
 
 ### 2026-11-02 既有 Buddy 能力补强
 
-本轮只借鉴 magpie 固定版本及其 WorkBuddy 插件的参数、Schema、错误和套餐处理证据（版本、哈希见 `PROTOCOL_EVIDENCE.md`），不引入新的认证方式、上游协议或模型。产品策略拥有独立 `BuddyClientIdentity`，OAuth、刷新、目录、账单与推理复用同一受审 UA；身份版本、修订、通道、平台和 origin 纳入缓存身份摘要。两个产品仍使用 CLI 2.142.0，WorkBuddy 原生登录与 CLI 推理联合接受性保持 `live_pending`。显式 agents 只采用当前 `cli` 通道；缺失 agents 保持旧 schema 兼容，空通道仍为权威空目录，重复活动通道拒绝，其他 Agent 的模型不会并入。
+本轮只借鉴 magpie 固定版本及其 WorkBuddy 插件的参数、Schema、错误和套餐处理证据（版本、哈希见 `docs/provider/protocol-evidence.md`），不引入新的认证方式、上游协议或模型。产品策略拥有独立 `BuddyClientIdentity`，OAuth、刷新、目录、账单与推理复用同一受审 UA；身份版本、修订、通道、平台和 origin 纳入缓存身份摘要。两个产品仍使用 CLI 2.142.0，WorkBuddy 原生登录与 CLI 推理联合接受性保持 `live_pending`。显式 agents 只采用当前 `cli` 通道；缺失 agents 保持旧 schema 兼容，空通道仍为权威空目录，重复活动通道拒绝，其他 Agent 的模型不会并入。
 
 输出字段 `max_completion_tokens` 归一到 `max_tokens`，保留显式值；两个字段相同则合并、冲突则拒绝，不补默认值或自动增加上限。未知业务码保留实际 HTTP 4xx/5xx；HTTP 200 / SSE 的未知业务错误仍失败关闭。错误文字只有明确英文 reset-at 或中文“将在…重置”且带完整显式偏移与结束标点，才提取重置时间；支持 UTC 正负偏移、`+0800`、`+08:00`、`Z`，保留原有 24 小时等待上限、响应头优先和一次输出前同账号 401 恢复。
 
@@ -961,9 +961,9 @@ Router 私有账号卡片第二行复用既有 `accountLabel`，与 Server 的 O
 
 实时目录保留有界排除原因：`upstream_disabled`、`not_enabled_for_generation_identity`、`not_reviewed_by_server`；未出现模型为 `not_authorized_in_bound_catalog`。这些原因用于生成拒绝，管理发现的已授权模型 raw 附三类排除数量；不公开被排除模型清单，不保留未受审 payload，不改变准入。全未受审目录仍按既有合同拒绝，空授权不回填静态模型。
 
-推理档位选择与字段编码分离，继续使用实时目录默认档位及现有顶层 `reasoning_effort`。新版本、字段分支及模型仍需独立协议/真实回执，不凭外部实现自动启用。外部提交及暂不启用项见 `PROTOCOL_EVIDENCE.md`。
+推理档位选择与字段编码分离，继续使用实时目录默认档位及现有顶层 `reasoning_effort`。新版本、字段分支及模型仍需独立协议/真实回执，不凭外部实现自动启用。外部提交及暂不启用项见 `docs/provider/protocol-evidence.md`。
 
-Responses 工具桥接支持 namespace 内混合 function/custom：custom 使用字符串 input 参数封装，历史、tool_choice 与流式/非流式回包保留类型、名称和 namespace。非法子类型和身份碰撞仍拒绝；此桥接不提供上游原生 grammar 约束保证。2026-11-06 修复的本地验证及真实验收边界见 `PROTOCOL_EVIDENCE.md` 的 namespace 内 custom 工具条目。
+Responses 工具桥接支持 namespace 内混合 function/custom：custom 使用字符串 input 参数封装，历史、tool_choice 与流式/非流式回包保留类型、名称和 namespace。非法子类型和身份碰撞仍拒绝；此桥接不提供上游原生 grammar 约束保证。2026-11-06 修复的本地验证及真实验收边界见 `docs/provider/protocol-evidence.md` 的 namespace 内 custom 工具条目。
 
 ### 5.12 工具参数执行边界
 

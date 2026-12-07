@@ -1,6 +1,10 @@
 # R6 / R6F 实施与整体 review
 
-> 状态：本轮 21 项离线实施、条件研究与整体 review 完成。以下验证绑定明确的完整源快照；真实厂商接受性保持 `live_pending`。实施入口与逐类记录见 [增强总账 §24](../../tokenswitch-client-enhance.md#enhance-r6-implementation-20261127)。
+> **归档文档 · 只读 · 不代表当前实现**
+>
+> R6 / R6F 共 21 项的实施 review，后续 R7 见增强总账 §25–26。当前计划见 [Provider 增强计划](../provider/enhancement-plan.md)。
+
+> 状态：本轮 21 项离线实施、条件研究与整体 review 完成。以下验证绑定明确的完整源快照；真实厂商接受性保持 `live_pending`。实施入口与逐类记录见 [增强总账 §24](provider-enhancement-ledger.md#enhance-r6-implementation-20261127)。
 
 范围是 [R6 十项](proxy-comparison-plan-2026-11-27.md) 与 [R6F 十一项](proxy-provider-focus-plan-2026-11-27.md)。保持原计划允许的条件研究退出，不把缺少独立协议依据的能力标为已开放。既有 R5 不重做；并行主仓改动保留，本回执验证的是下述隔离快照，不能扩大到其后新增的 Client 健康同步修改。
 

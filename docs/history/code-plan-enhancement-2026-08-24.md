@@ -1,5 +1,9 @@
 # Code Plan enhancement traceability (2026-08-24)
 
+> **归档文档 · 只读 · 不代表当前实现**
+>
+> 七类能力的追踪表，全部标为完成。当前计划见 [Provider 增强计划](../provider/enhancement-plan.md)。
+
 本页追踪 `/data/projects/proxy/proxy.md` 中 `tokenswitch-client` 评分低于 9、且不属于“其他 IDE Plan”的七类能力。分数是源码与证据密度评分，不是在线压测；本轮完成本地实现后，没有真实订阅 receipt 的项目仍保持原分和 `live_pending`，不得因 fixture 通过而升级为 live-verified。
 
 ## 不变量与验收边界

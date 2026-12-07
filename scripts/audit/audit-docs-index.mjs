@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Docs hygiene audit:
-//   1. every markdown link inside docs/, README.md, AGENTS.md and PROTOCOL_EVIDENCE.md
-//      resolves to a file that exists;
-//   2. every content doc under docs/ is registered in the docs/README.md index;
-//   3. every docs/history/*.md carries the archived banner.
+//   1. the repository root holds no markdown besides README.md and agent instruction files;
+//   2. every in-repo markdown link inside docs/, README.md and AGENTS.md resolves to a file that
+//      exists. docs/history/ is frozen and may cite code that has since been deleted;
+//   3. every doc under docs/ is registered in the docs/README.md index;
+//   4. every docs/history/*.md carries the archived banner.
 // Run: node scripts/audit/audit-docs-index.mjs
 
 import fs from "node:fs";
@@ -14,11 +15,21 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../
 const docsDir = path.join(repoRoot, "docs");
 const indexPath = path.join(docsDir, "README.md");
 
-// Local-only (gitignored) or data directories that are intentionally not indexed as docs.
+const ROOT_MARKDOWN = new Set(["README.md", "AGENTS.md", "CLAUDE.md"]);
+// remaining-work-index.md is a local-only (gitignored) work list; provider-fixtures is data.
 const UNINDEXED = new Set(["docs/README.md", "docs/remaining-work-index.md"]);
 const UNSCANNED_DIRS = new Set(["docs/provider-fixtures"]);
+const ARCHIVE_BANNER = "归档文档 · 只读 · 不代表当前实现";
 
 const failures = [];
+
+// --- 1. root stays clean ------------------------------------------------------
+const rootDocs = [];
+for (const entry of fs.readdirSync(repoRoot, { withFileTypes: true })) {
+  if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
+  if (ROOT_MARKDOWN.has(entry.name)) rootDocs.push(entry.name);
+  else failures.push(`${entry.name}: documents live under docs/, not the repository root`);
+}
 
 function walk(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -35,33 +46,29 @@ function walk(dir, out = []) {
 }
 
 const docFiles = fs.existsSync(docsDir) ? walk(docsDir).sort() : [];
-const rootDocs = ["README.md", "AGENTS.md", "PROTOCOL_EVIDENCE.md", "THIRD_PARTY_NOTICES.md"].filter((rel) =>
-  fs.existsSync(path.join(repoRoot, rel)),
-);
 
-// --- 1. link resolution -------------------------------------------------------
-const LINK_RE = /\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+// --- 2. link resolution -------------------------------------------------------
+const LINK_RE = /\[[^\]]*\]\(<?([^)\s>]+)>?(?:\s+"[^"]*")?\)/g;
 let linkCount = 0;
 
-for (const rel of [...docFiles, ...rootDocs]) {
+const linkChecked = [...docFiles.filter((rel) => !rel.startsWith("docs/history/")), ...rootDocs.filter((name) => name !== "CLAUDE.md")];
+for (const rel of linkChecked) {
   const text = fs.readFileSync(path.join(repoRoot, rel), "utf8");
   for (const match of text.matchAll(LINK_RE)) {
     const raw = match[1];
-    if (/^(https?:|mailto:|#)/.test(raw)) continue;
-    const target = raw.split("#")[0];
+    if (/^([a-z]+:|#|\/)/i.test(raw)) continue;
+    const target = decodeURI(raw.split("#")[0]);
     if (!target) continue;
-    if (!/\.(md|json|jsonl|sh|mjs|rs|toml|service|ts|tsx)$/.test(target) && !target.endsWith("/")) {
-      continue;
-    }
-    linkCount += 1;
     const resolved = path.resolve(path.dirname(path.join(repoRoot, rel)), target);
+    if (path.relative(repoRoot, resolved).startsWith("..")) continue;
+    linkCount += 1;
     if (!fs.existsSync(resolved)) {
       failures.push(`${rel}: broken link -> ${raw}`);
     }
   }
 }
 
-// --- 2. index completeness ----------------------------------------------------
+// --- 3. index completeness ----------------------------------------------------
 if (!fs.existsSync(indexPath)) {
   failures.push("docs/README.md is missing; it is the required docs index");
 } else {
@@ -75,10 +82,10 @@ if (!fs.existsSync(indexPath)) {
   }
 }
 
-// --- 3. archive banners -------------------------------------------------------
+// --- 4. archive banners -------------------------------------------------------
 for (const rel of docFiles.filter((f) => f.startsWith("docs/history/"))) {
   const text = fs.readFileSync(path.join(repoRoot, rel), "utf8");
-  if (!text.includes("归档文档 · 只读 · 不代表当前实现")) {
+  if (!text.includes(ARCHIVE_BANNER)) {
     failures.push(`${rel}: missing the archived banner required for docs/history/`);
   }
 }

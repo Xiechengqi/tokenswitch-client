@@ -230,12 +230,12 @@ Responses JSON、SSE、WebSocket 和 WS→HTTP fallback 共享下游提交边界
 配置目录包含：
 
 - `server.json`
-- `providers.json`
-- `accounts.json`
+- `server-store.sqlite3`（providers/accounts/shares/usage 的权威库）与 `server-store-migration.json`
 - `accounts.key`
-- `shares.json`
-- `usage/`（manifest、最近 32 天请求明细、按日 journal 和长期 rollup）
 - `tunnels.json`
+- 首次 SQLite 迁移前的 `providers.json`、`accounts.json`、`shares.json`、`usage/`（提交后移入只读 `migration-backups/`）
+
+完整清单见 [`../architecture/storage.md`](../architecture/storage.md)。
 
 这些文件使用原子写入方式保存。`accounts.json` 中的账号 token 以及 S2 `providers.json` 中的 Provider credential slot 共用一个根密钥，但通过 HKDF 派生为不同用途的密钥。根密钥默认保存在 `accounts.key`；也可以用 `TOKENSWITCH_CLIENT_ACCOUNTS_ENCRYPTION_KEY` 提供 32 字节 base64 密钥，环境变量优先于文件。备份时直接备份整个 config dir，不能只备份 JSON 而漏掉匹配的 `accounts.key` 或部署环境密钥。
 

@@ -25,7 +25,7 @@ Antigravity OAuth 只提供 Gemini API，绑定通过官方网页一次性码授
 
 外部仓库只能在一次明确的协议研究中作为只读证据，不能成为构建、测试、发布、运行时或日常同步输入。根据证据调整 Server 前，必须更新或核对：
 
-- `PROTOCOL_EVIDENCE.md`
+- `docs/provider/protocol-evidence.md`
 - `docs/provider/coverage.md`
 
 ## 状态写入
@@ -51,11 +51,12 @@ Server Web UI 以本仓库的产品需求、Server API 和 `assets/contract/web-
 `docs/README.md` 是全部文档的唯一索引。新增或移动 `docs/` 下的文档时必须同步：
 
 - 在 `docs/README.md` 中登记，并标注状态（权威 / 生成 / 历史 / 数据）。
+- 仓库根目录只放 `README.md` 和 `AGENTS.md`，其他文档放进 `docs/` 的分类目录。
 - 归档件放进 `docs/history/`，开头必须带只读横幅（`归档文档 · 只读 · 不代表当前实现`）。
 - 生成类文档不得手工编辑，改动源在生成脚本或 `assets/contract/`。
 - 移动文件后更新引用它的脚本、`.env.example` 和其他文档；`node scripts/audit/audit-docs-index.mjs`（已并入 `scripts/static-checks.sh`）会校验链接可解析、索引完整和归档横幅存在。
 
-架构叙述的真值来源是 `docs/architecture/overview.md`；协议线格式以 `tokenswitch-router/PROTOCOL.md` 为准；系统级文档站在 `tokenswitch-docsify`。
+架构叙述的真值来源是 `docs/architecture/overview.md`；协议线格式以 `tokenswitch-router/docs/architecture/protocol.md` 为准；系统级文档站在 `tokenswitch-docsify`。
 
 ## 管理员密码修改
 

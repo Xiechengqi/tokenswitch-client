@@ -1,5 +1,9 @@
 # Code Plan delta (2026-08-23)
 
+> **归档文档 · 只读 · 不代表当前实现**
+>
+> 2026-08-23 的增量记录，已被 08-24 与 08-30 两轮取代。当前计划见 [Provider 增强计划](../provider/enhancement-plan.md)。
+
 本页记录 2026-08-23 的 Provider/协议增量。它只描述本仓库已实现并由本地 contract/fixture 覆盖的能力；没有真实订阅凭据的项目一律保持 `live_pending`。
 
 ## 不变量

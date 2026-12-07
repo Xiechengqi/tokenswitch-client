@@ -143,7 +143,7 @@ function assertCodeBuddyEvidenceFreeze(registry) {
     throw new Error("unable to extract CodeBuddy client version");
   }
   for (const relativePath of [
-    "PROTOCOL_EVIDENCE.md",
+    "docs/provider/protocol-evidence.md",
     "docs/provider/codebuddy-oauth.md",
   ]) {
     const document = fs.readFileSync(path.join(repoRoot, relativePath), "utf8");

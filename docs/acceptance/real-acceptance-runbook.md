@@ -178,44 +178,34 @@ credential.
 | `CLAUDE_OAUTH_TEST_ACCOUNT` | Claude OAuth 测试账号 | 记录脱敏 email |
 | `CLAUDE_OAUTH_MAX_5X_TEST_ACCOUNT` | Claude Max 5x OAuth 专项账号；缺失时 5x 等级验收必须记录为 blocked-inputs | 只记录脱敏 email 和计划显示名 |
 | `CLAUDE_OAUTH_MAX_20X_TEST_ACCOUNT` | Claude Max 20x OAuth 专项账号；缺失时 20x 等级验收必须记录为 blocked-inputs | 只记录脱敏 email 和计划显示名 |
-| `GEMINI_OAUTH_TEST_ACCOUNT` | Gemini OAuth/CLI 测试账号 | 记录脱敏 email |
 | `GROK_OAUTH_TEST_ACCOUNT` | Grok/xAI OAuth 测试账号 | 记录脱敏 email |
 | `TOKENSWITCH_GROK_REAL_OPERATION` | 单次 Grok receipt operation：`inference`、`media` 或 `remote_compaction` | 可完整记录 |
 | `TOKENSWITCH_GROK_<OP>_{PROVIDER,SHARE}_ID` | operation 固定的 Grok Provider/Share；`<OP>` 为 `INFERENCE`、`MEDIA` 或 `COMPACTION` | receipt 只记录 binding digest |
 | `TOKENSWITCH_GROK_<OP>_MODEL` | 当前 fresh catalog 中的精确模型 | 可完整记录 |
 | `TOKENSWITCH_GROK_SIGNED_USER` / `TOKENSWITCH_GROK_SESSION_ID` / `TOKENSWITCH_GROK_TURN_INDEX` | 固定签名用户、session 与 canonical u64 turn scope | receipt 只记录用户/session digest 和 turn |
 | `GROK_INFERENCE_REAL_RECEIPT_FILE` / `GROK_MEDIA_REAL_RECEIPT_FILE` / `GROK_REMOTE_COMPACTION_REAL_RECEIPT_FILE` | 对应 operation 的私有 receipt 仓库外绝对路径，真实模式权限必须为 `0600` | 只记录路径类别，不提交文件 |
-| `TOKENSWITCH_ANTIGRAVITY_REAL_RAIL` | 单次 Antigravity 验收 rail：`antigravity_oauth` 或 `agy_oauth` | 可完整记录 |
-| `ANTIGRAVITY_OAUTH_TEST_ACCOUNT` | `antigravity_oauth` 测试账号 selector | receipt 只记录绑定摘要 |
-| `AGY_OAUTH_TEST_ACCOUNT` | `agy_oauth` 测试账号 selector；不得复用 Antigravity Account | receipt 只记录绑定摘要 |
-| `TOKENSWITCH_{ANTIGRAVITY,AGY}_OAUTH_SHARE_ID` | 当前 rail 的显式 Share ID | receipt 只记录 scope digest |
-| `TOKENSWITCH_{ANTIGRAVITY,AGY}_OAUTH_{CLAUDE,GEMINI}_PROVIDER_ID` | 两个 Surface 的显式 Provider ID；必须固定同一 rail/Account generation | receipt 只记录 binding digest |
-| `TOKENSWITCH_{ANTIGRAVITY,AGY}_OAUTH_{CLAUDE,GEMINI}_MODEL` | 当前 fresh catalog 中的精确模型 | 可完整记录 |
-| `ANTIGRAVITY_OAUTH_REAL_RECEIPT_FILE` / `AGY_OAUTH_REAL_RECEIPT_FILE` | 对应 rail 的私有 receipt 仓库外绝对路径 | 只记录路径类别，不提交文件 |
 | `TOKENSWITCH_QODER_REAL_RAIL` | 单次 Qoder 验收 rail：`global_oauth`、`global_pat` 或 `cn_oauth` | 可完整记录 |
 | `QODER_REAL_RECEIPT_FILE` | 本次 Qoder 脱敏 receipt 的仓库外绝对路径；文件必须尚不存在 | 只记录路径类别，不提交文件 |
 | `QODER_GLOBAL_OAUTH_TEST_ACCOUNT` | Qoder Global Device OAuth Account ID 或唯一 selector | receipt 只记录稳定摘要 |
 | `QODER_GLOBAL_PAT_TEST_ACCOUNT` | Qoder Global PAT Account ID 或唯一 selector | receipt 只记录稳定摘要 |
 | `QODER_CN_OAUTH_TEST_ACCOUNT` | Qoder CN Device OAuth Account ID 或唯一 selector | receipt 只记录稳定摘要 |
-| `TOKENSWITCH_QODER_<RAIL>_{CLAUDE,CODEX,GEMINI}_PROVIDER_ID` | 对应 rail 的三个显式 Provider ID；必须固定同一 Account generation | receipt 只记录整体 binding 摘要 |
-| `TOKENSWITCH_QODER_<RAIL>_SHARE_ID` | 对应 rail 的显式 Share；必须同时固定三个 Surface Provider | receipt 只记录 identity/binding digest 与 revision |
-| `TOKENSWITCH_QODER_<RAIL>_MODEL` | 可选的三 Surface 共同 live catalog 模型；缺省时取目录交集 | 可完整记录 |
+| `TOKENSWITCH_QODER_<RAIL>_{CLAUDE,CODEX}_PROVIDER_ID` | 对应 rail 的两个显式 Provider ID；必须固定同一 Account generation | receipt 只记录整体 binding 摘要 |
+| `TOKENSWITCH_QODER_<RAIL>_SHARE_ID` | 对应 rail 的显式 Share；必须同时固定两个 Surface Provider | receipt 只记录 identity/binding digest 与 revision |
+| `TOKENSWITCH_QODER_<RAIL>_MODEL` | 可选的两 Surface 共同 live catalog 模型；缺省时取目录交集 | 可完整记录 |
 | `CODEX_OAUTH_REFRESH_TOKEN_FIXTURE` | Codex OAuth 手动导入 refresh token fixture | 不记录明文 |
 | `CLAUDE_OAUTH_REFRESH_TOKEN_FIXTURE` | Claude OAuth 手动导入 refresh token fixture | 不记录明文 |
-| `GEMINI_OAUTH_REFRESH_TOKEN_FIXTURE` | Gemini OAuth/CLI 手动导入 refresh token fixture | 不记录明文 |
 | `GROK_OAUTH_REFRESH_TOKEN_FIXTURE` | Grok OAuth 手动导入 refresh token fixture | 不记录明文 |
 | `GROK_OAUTH_AUTH_JSON_FIXTURE` | 显式粘贴的 Grok auth.json fixture | 不记录内容或路径中的账号信息 |
 | `GROK_OAUTH_CALLBACK_URL` | Grok 固定 loopback callback，默认 `http://127.0.0.1:56121/callback` | 可完整记录 |
 | `TOKENSWITCH_GROK_MODEL` | Grok normal-path probe 模型，默认 `grok-4.6` | 可完整记录；不能关闭 live gate |
 | `TOKENSWITCH_GROK_MEDIA_SMOKE` | `1` 时在 probe 中额外运行短图片生成 | 可完整记录；不能替代 media receipt |
-| `ANTIGRAVITY_OAUTH_REFRESH_TOKEN_FIXTURE` | Antigravity/Agy OAuth 手动导入 refresh token fixture | 不记录明文 |
+| `ANTIGRAVITY_OAUTH_REFRESH_TOKEN_FIXTURE` | Antigravity OAuth（仅 Gemini）手动导入 refresh token fixture | 不记录明文 |
 | `GITHUB_COPILOT_TEST_ACCOUNT` | GitHub Copilot device flow 测试账号 | 记录脱敏 email/账号名 |
 | `GITHUB_COPILOT_GITHUB_DOMAIN` | GitHub 或 GHES 域名，默认 `github.com` | 可完整记录 |
 | `GITHUB_COPILOT_TOKEN_FIXTURE` | Copilot/GitHub 已导入 token fixture | 不记录明文 |
 | `TOKENSWITCH_COPILOT_CLAUDE_PROVIDER_ID` | 显式绑定待测 Copilot Account 的 Claude Provider ID | 只记录是否存在 |
 | `TOKENSWITCH_COPILOT_CODEX_PROVIDER_ID` | 显式绑定同一 Copilot Account 的 Codex Provider ID | 只记录是否存在 |
-| `TOKENSWITCH_COPILOT_GEMINI_PROVIDER_ID` | 显式绑定同一 Copilot Account 的 Gemini Provider ID | 只记录是否存在 |
-| `TOKENSWITCH_COPILOT_MODEL` | 可选的三 Surface 共同 entitlement model；缺省时从三份动态目录交集选择 | 可完整记录 |
+| `TOKENSWITCH_COPILOT_MODEL` | 可选的两 Surface 共同 entitlement model；缺省时从两份动态目录交集选择 | 可完整记录 |
 | `DEEPSEEK_WEB_ACCESS_TOKEN_FIXTURE` | DeepSeek Web import-only bearer fixture；只可用于授权的真实验收环境 | 不记录明文、长度、prefix 或 digest |
 | `TOKENSWITCH_DEEPSEEK_PROVIDER_ID` | 显式绑定待测 `deepseek_account` Account 的 Claude Provider ID | 只记录是否存在 |
 | `TOKENSWITCH_DEEPSEEK_MODEL` | DeepSeek Web reviewed 低成本验收模型，默认 `deepseek-v4-flash` | 可完整记录 |
@@ -339,11 +329,11 @@ Kiro auth kind × region 专项补充：
 
 Qoder 三条单账号 rail 专项补充：
 
-1. Global Device OAuth、Global PAT、CN Device OAuth 必须分三次独立运行，`TOKENSWITCH_QODER_REAL_RAIL` 分别设为 `global_oauth`、`global_pat`、`cn_oauth`。每次只配置该 rail 的 Account selector、Share 和 Claude/Codex/Gemini 三个 Provider ID；三个 Provider 必须为 `special.qoder_cosy` / `ready`，固定同一 `qoder_cosy` Account 和同一 `authIdentityGeneration`，Share 必须显式固定这三项绑定。另一账号、另一 rail、另一 site、Share 与 decoy Provider 不得参与。
+1. Global Device OAuth、Global PAT、CN Device OAuth 必须分三次独立运行，`TOKENSWITCH_QODER_REAL_RAIL` 分别设为 `global_oauth`、`global_pat`、`cn_oauth`。每次只配置该 rail 的 Account selector、Share 和 Claude/Codex 两个 Provider ID；两个 Provider 必须为 `special.qoder_cosy` / `ready`，固定同一 `qoder_cosy` Account 和同一 `authIdentityGeneration`，Share 必须显式固定这三项绑定。另一账号、另一 rail、另一 site、Share 与 decoy Provider 不得参与。
 2. OAuth Account 必须只有 access + refresh token presence，PAT Account 必须只有 PAT presence；Global/CN 由稳定 Account ID site 前缀及 Provider binding 双重核对。脚本只读取 `has*`、generation 和状态字段，不读取或输出 credential、profile、raw OAuth body、callback URL或 refresh error 原文。
-3. 三个 Surface 分别调用带显式 `app` + `providerId` 的 `/v1/models`，只接受 `source=qoder_live_model_catalog`、`stale=false`、有效 `fetchedAtMs` 和非空目录。显式 model 必须同时存在于三份目录；未指定时只从交集选择，成功空目录不能用静态目录、另一个 Account 或另一个 site 补齐。
+3. 两个 Surface 分别调用带显式 `app` + `providerId` 的 `/v1/models`，只接受 `source=qoder_live_model_catalog`、`stale=false`、有效 `fetchedAtMs` 和非空目录。显式 model 必须同时存在于两份目录；未指定时只从交集选择，成功空目录不能用静态目录、另一个 Account 或另一个 site 补齐。
 4. Quota 只刷新本次选中的 Account，必须返回 `qoderQuota.availability=available|exhausted|unknown` 的诚实投影。它是本次 receipt 的观测字段，不授权账号选择、权重、跨账号 fallback 或跨站恢复。
-5. 用同一 Share URL 对 Claude Messages、Codex Responses、Gemini generateContent 分别执行 non-stream 与 stream 短请求。每条 stream 必须读到上游 EOF 后恰有一个协议终态；缺终态、重复终态、终态后业务数据、坏 JSON 或提交后认证错误均失败，不能改用其他 Provider/Account/site。
+5. 用同一 Share URL 对 Claude Messages、Codex Responses 分别执行 non-stream 与 stream 短请求。每条 stream 必须读到上游 EOF 后恰有一个协议终态；缺终态、重复终态、终态后业务数据、坏 JSON 或提交后认证错误均失败，不能改用其他 Provider/Account/site。
 6. `QODER_REAL_RECEIPT_FILE` 必须是仓库外、父目录已存在、目标文件尚不存在的绝对路径。schema-v2 receipt 绑定完整 target commit、harness revision、site/rail、exact model、Account auth/token generation、三个 Surface Provider revision/runtime digest、Share revision/binding digest、三份 fresh catalog snapshot 与六个请求 body hash；另保存 quota、Surface/terminal、恢复决策、敏感扫描和三个 decoy 计数。禁止保存 token、PAT、prompt、callback、raw request/response/body 或可逆 Account/Provider/Share ID。
 7. 缺 `RUN_REAL=1`、Server/Share 鉴权、Account selector、Share、任一 Provider ID 或 receipt path 时，脚本以成功退出码输出 `verificationState=blocked_inputs`、`liveState=live_pending`，不发网络请求且绝不输出 `live_verified`。三个 rail 的 receipt 缺一不可互相代替；当前 happy-path harness 未执行的 login/rotation、权威空目录与受控两段 401 仍写 `not_observed`，所以真实运行也只可写 `partial_live_verified/live_pending`。
 8. 本地运行 `node --test scripts/audit/qoder-real.test.mjs` 会以 loopback mock 分别覆盖三条 rail、binding fail-closed、blocked inputs 与泄漏扫描；其 receipt 固定为 `contract_verified/live_pending`，只证明 harness 合同。真实 Device Flow/PAT、refresh rotation、catalog、quota、三 Surface 与故障注入 receipt 未齐前，Registry/文档继续保持 `fixture_verified` / `live_pending`。
@@ -359,12 +349,12 @@ CodeBuddy Intl/CN 双站私有 receipt 专项补充：
 7. 缺 `RUN_REAL=1`、Server/Share 鉴权、任一站点专属输入时，脚本成功退出并只输出 `blocked_inputs/live_pending`，不发网络请求。`TOKENSWITCH_CODEBUDDY_HARNESS_MODE=fixture` 只接受 `contract_verified/live_pending`；真实模式仅在 16 项检查全部为 `pass` 时接受 `live_verified/live_verified`。一站 receipt 不得提升另一站，也不自动启用 CB-N4、企业或多模态。
 8. 执行示例：`RUN_REAL=1 node scripts/smoke/codebuddy-real-receipt.mjs --site intl`。本地运行 `node --test scripts/audit/codebuddy-real-receipt.test.mjs` 只验证双站隔离、binding/scope fail-closed 与脱敏，不构成厂商实测；当前两站 receipt 均为 `null/live_pending`。
 
-GitHub Copilot 单账号三 Surface 专项补充：
+GitHub Copilot 单账号双 Surface 专项补充：
 
-1. 建立 Claude、Codex、Gemini 三个 `github_copilot` Provider，分别填入三个 `TOKENSWITCH_COPILOT_*_PROVIDER_ID`；三者必须显式绑定 `GITHUB_COPILOT_TEST_ACCOUNT` 选中的同一个 Account 和相同 `authIdentityGeneration`，runtime 均为 `special.copilot` / `ready`。不得从 active account、模型名或 quota 选择另一个账号。
+1. 建立 Claude、Codex 两个 `github_copilot` Provider，分别填入两个 `TOKENSWITCH_COPILOT_*_PROVIDER_ID`；二者必须显式绑定 `GITHUB_COPILOT_TEST_ACCOUNT` 选中的同一个 Account 和相同 `authIdentityGeneration`，runtime 均为 `special.copilot` / `ready`。不得从 active account、模型名或 quota 选择另一个账号。
 2. 运行 `node scripts/smoke/copilot-real.mjs`。脚本通过管理 API 对每个 Provider 分别执行 `fetch-models`，要求 fresh、非空且来自 `copilot_models_api` 或同身份 fresh account cache；每个模型 raw metadata 必须携带 GitHub domain、受信 HTTPS API origin、picker/policy、endpoint、limits，以及 tools/vision/reasoning capability。成功空目录仍是权威 entitlement，只是本项真实验收会因无法选出共同模型而失败，不能静态补模型。
-3. 三份目录必须存在共同 entitled model；显式 `TOKENSWITCH_COPILOT_MODEL` 时三者都必须包含它。随后只刷新原绑定 Account 的 premium quota，并分别在同一 Share URL 完成 Claude Messages、Codex Responses、Gemini generateContent 的非流/流、强制 function tool、usage 和唯一终态。任一 Surface 失败都不得用另一 Provider、Account 或模型静默代偿。
-4. 对 github.com 与每个支持的 GHES 域分别保存脱敏 receipt：Account 只保存脱敏 selector/稳定摘要，Provider ID 只记录存在性；保存 domain、API origin、model、catalog source/fetchedAt、quota tier 和六个推理检查状态，不保存 GitHub/Copilot token、raw catalog/quota/body。缺任一真实输入时脚本只输出 `[SKIP]` 并写 `blocked_inputs`，不得标记 `live_verified`。
+3. 两份目录必须存在共同 entitled model；显式 `TOKENSWITCH_COPILOT_MODEL` 时二者都必须包含它。随后只刷新原绑定 Account 的 premium quota，并分别在同一 Share URL 完成 Claude Messages、Codex Responses 的非流/流、强制 function tool、usage 和唯一终态。任一 Surface 失败都不得用另一 Provider、Account 或模型静默代偿。
+4. 对 github.com 与每个支持的 GHES 域分别保存脱敏 receipt：Account 只保存脱敏 selector/稳定摘要，Provider ID 只记录存在性；保存 domain、API origin、model、catalog source/fetchedAt、quota tier 和 Claude/Codex 推理检查状态，不保存 GitHub/Copilot token、raw catalog/quota/body。缺任一真实输入时脚本只输出 `[SKIP]` 并写 `blocked_inputs`，不得标记 `live_verified`。
 5. 本地回归运行 `node --test scripts/audit/copilot-real.test.mjs`；mock PASS 只证明 harness 合同，不是 Copilot 真实通过。401 验收仍只能在下游提交前强刷原 Account 一次并重放一次；第二次 401、403、domain/origin/binding/generation 漂移必须失败关闭。
 
 Amazon Q Developer 单账号双 Surface 专项补充：
@@ -433,7 +423,7 @@ Claude OAuth 专项补充：
 26. `max_5x_plan` 与 `max_20x_plan` 都强制调用 `quota?refresh=true&force=true`，要求分别得到 `claude_max_5x` / `claude_max_20x`、`stale=false`、`conflict=false` 且 observedAt 在 freshness window 内。`fable_5_1` / `fable_5_2` 分别要求对应的精确模型及独立 receipt，使用 fresh Max 20x projection 的明确测试账号；这不是对其他套餐 entitlement 的否定。上述计划项和 `oauth_inference` 只接受明确为 `refreshable_oauth` 且有 refresh token 的账号；`opus_5_5` 不无条件套用这道门槛。20x 本地 fixture 与 5x 同形解析规则都不能代替厂商证据；实时证据冲突、缓存计划、通用 Max 或模型 fallback 一律失败关闭。
 27. receipt 只允许保存 operation、当前提交、harness revision、UTC 时间、精确 model、检查结果、脱敏 body hash、generation/revision、canonical plan projection、恢复决策、decoy 请求计数和 secret scan 结果。不得保存 Account/email、Authorization/Cookie/token、CAQS/opaque reasoning、prompt、原始 header、完整 profile/bootstrap/roles/usage/body 或错误正文。fixture harness 只能得到 `contract_verified/live_pending`；缺少任一输入时 readiness 必须为 `blocked_inputs`，不得写 `live_verified`。
 
-Grok 的 inference/media/remote-compaction 三个 receipt 和 normal-path probe、Kiro 的八个 auth-kind/region receipt、Amazon Q 的真实输入都作为彼此独立的 external gate 接入环境检查：缺失时不阻断本地 release readiness，也绝不能宣称真实通过。Copilot/Kiro/Bedrock 的真实验收变量继续由 AB7 gate 管理；Amazon Q 虽也在 AB7 展示，但其 gate、Account、token、Provider 与 Kiro 完全独立。所有变量齐备都只代表可以开始真实验收；non-stream、stream、usage、错误路径全绿前，不得提升 native capability。Router 内建 Share Market entitlement 的真实验收属于 Router/Share 集成边界，server 只验证 pending share edit 的签名、幂等应用、只读 managed grant 和 ack；详见 [`router-market-acceptance.md`](router-share-acceptance.md)。
+Grok 的 inference/media/remote-compaction 三个 receipt 和 normal-path probe、Kiro 的八个 auth-kind/region receipt、Amazon Q 的真实输入都作为彼此独立的 external gate 接入环境检查：缺失时不阻断本地 release readiness，也绝不能宣称真实通过。Copilot/Kiro/Bedrock 的真实验收变量继续由 AB7 gate 管理；Amazon Q 虽也在 AB7 展示，但其 gate、Account、token、Provider 与 Kiro 完全独立。所有变量齐备都只代表可以开始真实验收；non-stream、stream、usage、错误路径全绿前，不得提升 native capability。Router 内建 Share Market entitlement 的真实验收属于 Router/Share 集成边界，server 只验证 pending share edit 的签名、幂等应用、只读 managed grant 和 ack；详见 [`router-share-acceptance.md`](router-share-acceptance.md)。
 
 ## 脱敏 Evidence
 

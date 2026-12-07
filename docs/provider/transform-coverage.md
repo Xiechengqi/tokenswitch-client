@@ -26,7 +26,7 @@ audit rather than trusting this line; it is a dated observation, not a contract.
 | Stream-wide timestamp freeze | Covered | `canonicalizer_freezes_first_valid_created`, `canonicalizer_fallback_is_stable_across_all_chunk_kinds` |
 | SSE framing and byte preservation | Covered | `canonicalizer_handles_every_split_and_line_ending`, `canonicalizer_preserves_untouched_events_byte_for_byte` |
 | Non-stream success normalization | Covered | `normalizes_nonstream_chat_created_without_touching_errors` |
-| Cursor dedicated Chat emitter | Covered | `chat_chunks_share_writer_created_timestamp` |
+| Cursor dedicated Chat emitter | Not applicable | Retired with Cursor OAuth/SDK Key in `0141d00`; legacy records are read-only. |
 | Real Grok OAuth/Grok CLI | Live pending | `scripts/smoke/grok-oauth-real.mjs`; no live success is claimed without private inputs |
 
 ## First Batch Covered
@@ -56,9 +56,9 @@ audit rather than trusting this line; it is a dated observation, not a contract.
 | Area | Status | Server evidence |
 | --- | --- | --- |
 | Anthropic/OpenAI/Gemini stop & finish reason fixtures | Covered | `anthropic_response_maps_*`, `anthropic_stream_*`, `openai_chat_stream_*` |
-| SSE line buffer across chunk boundaries | Covered | `sse_line_buffer_*`, `deepseek_stream_fixture_emits_claude_sse_across_chunk_boundaries` |
+| SSE line buffer across chunk boundaries | Covered | `sse_line_buffer_*` |
 | DeepSeek Account Claude protocol bridge | Covered | `proxy/deepseek.rs`, `forward_claude_deepseek`, `clients/deepseek/client.rs` mock upstream test |
-| Bedrock converse tool_use + inferenceConfig | Covered | `bedrock_converse_body_maps_tool_use_and_inference_config_from_anthropic` |
+| Bedrock converse tool_use + inferenceConfig | Covered | `bedrock_converse_body_maps_all_anthropic_tool_choices`, `bedrock_converse_plan_maps_anthropic_messages_without_enabling_adapter` |
 
 ## Claude cache usage hardening
 

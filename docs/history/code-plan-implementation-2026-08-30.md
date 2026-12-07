@@ -1,5 +1,9 @@
 # Code Plan low-score implementation loop (2026-08-30)
 
+> **归档文档 · 只读 · 不代表当前实现**
+>
+> 低分 Code Plan 实施循环；Gemini CLI、Antigravity/Agy 与 Cursor 行此后已退役。当前计划见 [Provider 增强计划](../provider/enhancement-plan.md)。
+
 本页是 `/data/projects/proxy/cli2api/proxy.md` 新一轮评分表的实施真值。范围是循环启动时 `tokenswitch-client` 分数低于 9 的全部 Code Plan，唯一排除项是“其他 IDE / CLI 订阅”。每一项按“最高分参考源码 → Server 差距 → 可落地设计 → 代码/合同 → 专项测试 → live gate”闭环；本地 fixture 通过不冒充真实订阅验收。表中“起始分”保留进入循环时的分数，避免已完成增强后项目从范围中消失。
 
 ## 共同不变量
@@ -440,7 +444,7 @@
 - [x] 在 `src/clients/oauth/qoder.rs` 增加 Global/CN loopback HTTP lifecycle fixture：device poll pending/success、userinfo/auth-status、完整 refresh header/body、rotation receipt-before-identity、identity/site drift fail closed、terminal与瞬时错误分类；Global PAT 保持独立 exchange rail，任何 fixture 的 decoy endpoint 请求数为零。
 - [x] 新增 `scripts/smoke/qoder-real.mjs` 与离线 mock contract test；harness 分 `global_oauth`、`global_pat`、`cn_oauth` 三条 rail，逐 rail 校验显式 Provider→Account generation/site/credentialRail 绑定、fresh catalog、quota、Claude/Codex/Gemini non-stream/stream/tool/usage/唯一终态及零 decoy 请求。
 - [x] harness receipt 只记录 commit、site、rail、Provider/Account 脱敏摘要、path/header schema digest、model/catalog/quota 摘要、terminal、auth/token generation 与 decoy request count；缺真实账号、Router/Share 或授权输入时输出 `blocked_inputs/live_pending`，不创建 success receipt。
-- [x] 同步 `.env.example`、`docs/acceptance/real-acceptance-runbook.md`、`docs/provider/qoder-cosy.md`、`PROTOCOL_EVIDENCE.md` 与生成 coverage；Global OAuth、Global PAT、CN OAuth 三份 receipt 独立关闭，任何一条不得借另一条状态。
+- [x] 同步 `.env.example`、`docs/acceptance/real-acceptance-runbook.md`、`docs/provider/qoder-cosy.md`、`docs/provider/protocol-evidence.md` 与生成 coverage；Global OAuth、Global PAT、CN OAuth 三份 receipt 独立关闭，任何一条不得借另一条状态。
 
 ### Loop P5：Qoder wire 证据加固
 
@@ -451,7 +455,7 @@
 3. **站点化 machine identity。** 在 domain 中提供一个权威 validator：Global 只接受恰好 36 位小写 hex，CN 只接受 RFC 4122 variant 的 UUID v4。`QoderAccountProfile::validate()` 与 `QoderCosySession::new*()` 都消费它，确保导入、持久化读取和发网前边界一致；修正 lifecycle/quota/domain fixture 中的伪 machine ID，新增空值、错站、长度、大小写、UUID version/variant 回归。
 4. **验证事实单源。** oracle 增加 `verification` 元数据（Rust 专项 56、Node mutation 8、real-harness fixture 7）；provider coverage 生成器读取该元数据生成 Qoder 文案，删除手写 “Forty-eight”。oracle audit 对这些值做精确断言，生成源与生成文档不再能各自保留同一个旧数字而假绿。
 5. **负向 drift matrix。** Node mutation 需覆盖 coherent projection mutation、accepted reason、actual/signature path、header set、encoding/signature vector、verification count；Rust 覆盖完整 body 额外字段和两站 machine identity。所有 fixture 仍不含 credential、真实 UID、prompt/raw response，live state 固定 `live_pending`。
-6. **文档与边界。** 更新 `PROTOCOL_EVIDENCE.md`、`qoder-cosy.md` 与生成 coverage，明确完整 snapshot 只提高离线 wire 可信度；Global OAuth、Global PAT、CN OAuth 没有仓库外 0600 receipt 时不得提升为 `live_verified`。
+6. **文档与边界。** 更新 `docs/provider/protocol-evidence.md`、`qoder-cosy.md` 与生成 coverage，明确完整 snapshot 只提高离线 wire 可信度；Global OAuth、Global PAT、CN OAuth 没有仓库外 0600 receipt 时不得提升为 `live_verified`。
 
 完成清单：
 
@@ -464,7 +468,7 @@
 ### Loop P6：合同收敛与最终 review
 
 - [x] Registry operation/conformance 只在代码路径和 fixture 同时可达后提升；Provider coverage、Phase-0、Server Provider 合同、Web family/preset/managed-account 入口与 docs index 同步。
-- [x] 更新 `PROTOCOL_EVIDENCE.md`、CodeBuddy/Qoder Provider 文档、生成 coverage 与真实验收 runbook；fixture 不得写成 live。
+- [x] 更新 `docs/provider/protocol-evidence.md`、CodeBuddy/Qoder Provider 文档、生成 coverage 与真实验收 runbook；fixture 不得写成 live。
 - [x] Trae 专项全绿，证明 CodeBuddy 共用控制面/合同改动没有破坏相邻 rail。
 - [x] 运行 fmt/check、CodeBuddy/Qoder/Trae 专项、全量 Rust/contract/Web/audit/smoke/offline readiness，并进行账号池/fallback 禁止项搜索与源码 review。
 - [x] 本地门禁全部通过，标记 local/fixture complete；三条 Qoder rail、两站 CodeBuddy 与 Trae CN Solo 缺真实 receipt，继续保留 `live_pending`。
