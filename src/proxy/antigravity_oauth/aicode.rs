@@ -104,6 +104,7 @@ pub(in crate::proxy) fn is_generation(url: &str) -> bool {
 pub(crate) enum Discovery<T> {
     Granted(T),
     Unavailable(UnavailableGrant),
+    CloudCode(ProjectLookup, UnavailableGrant),
 }
 
 pub(crate) enum UnavailableGrant {
@@ -113,6 +114,7 @@ pub(crate) enum UnavailableGrant {
     LicenseEndpointUnavailable,
     NoPaidLicense,
     UnrecognizedLicense,
+    CloudPaidTierMissing,
     CatalogEndpointUnavailable,
     EmptyCatalog,
 }
@@ -134,6 +136,9 @@ impl UnavailableGrant {
             Self::UnrecognizedLicense => {
                 "Client could not read a usable tier from the AICode license response."
             }
+            Self::CloudPaidTierMissing => {
+                "Google's AICode configuration uses the Cloud Code paid tier, which was unavailable for this authorization."
+            }
             Self::CatalogEndpointUnavailable => {
                 "The AICode catalog endpoint is unavailable for this authorization."
             }
@@ -145,10 +150,48 @@ impl UnavailableGrant {
 pub(crate) async fn discover(
     client: &reqwest::Client,
     bearer: String,
+    cloud_bearer: &str,
     timeout: Duration,
 ) -> Result<Discovery<Grant>, ControlFailure> {
     let started = Instant::now();
-    let Some(licenses) = get(client, &bearer, LICENSES_PATH, timeout / 2).await? else {
+    let Some(config) = get(client, &bearer, CONFIG_PATH, timeout / 2).await? else {
+        return Ok(Discovery::Unavailable(
+            UnavailableGrant::CatalogEndpointUnavailable,
+        ));
+    };
+    let cloud_paid_tier = uses_cloud_paid_tier(&config)?;
+    let models = model_catalog(&config, cloud_paid_tier)?;
+    if models.is_empty() {
+        return Ok(Discovery::Unavailable(UnavailableGrant::EmptyCatalog));
+    }
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(invalid_config("Antigravity AICode discovery timed out"));
+    }
+    if cloud_paid_tier {
+        let lookup = lookup_project(client, cloud_bearer, remaining).await?;
+        if !matches!(
+            lookup.eligibility,
+            ProjectEligibility::Ineligible | ProjectEligibility::ValidationRequired
+        ) {
+            match lookup.paid_tier {
+                PaidTier::Granted(tier) => {
+                    return Ok(Discovery::Granted(Grant {
+                        bearer,
+                        tier,
+                        models,
+                    }))
+                }
+                PaidTier::Denied(status) => return Err(ControlFailure::project_denial(status)),
+                PaidTier::Unavailable => {}
+            }
+        }
+        return Ok(Discovery::CloudCode(
+            lookup,
+            UnavailableGrant::CloudPaidTierMissing,
+        ));
+    }
+    let Some(licenses) = get(client, &bearer, LICENSES_PATH, remaining).await? else {
         return Ok(Discovery::Unavailable(
             UnavailableGrant::LicenseEndpointUnavailable,
         ));
@@ -185,24 +228,95 @@ pub(crate) async fn discover(
             "Google returned conflicting Antigravity AICode licenses",
         ));
     }
-    let remaining = timeout.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return Err(invalid_config("Antigravity AICode discovery timed out"));
-    }
-    let Some(config) = get(client, &bearer, CONFIG_PATH, remaining).await? else {
-        return Ok(Discovery::Unavailable(
-            UnavailableGrant::CatalogEndpointUnavailable,
-        ));
-    };
-    let models = model_catalog(&config)?;
-    if models.is_empty() {
-        return Ok(Discovery::Unavailable(UnavailableGrant::EmptyCatalog));
-    }
     Ok(Discovery::Granted(Grant {
         bearer,
         tier: tier.to_owned(),
         models,
     }))
+}
+
+fn config_field<'a>(
+    document: &'a Value,
+    camel: &str,
+    snake: &str,
+) -> Result<Option<&'a Value>, ControlFailure> {
+    let camel = document.get(camel).filter(|value| !value.is_null());
+    let snake = document.get(snake).filter(|value| !value.is_null());
+    if matches!((camel, snake), (Some(first), Some(second)) if first != second) {
+        return Err(invalid_config(
+            "Google returned conflicting Antigravity configuration fields",
+        ));
+    }
+    Ok(camel.or(snake))
+}
+
+fn uses_cloud_paid_tier(config: &Value) -> Result<bool, ControlFailure> {
+    const INFERENCE_MIGRATION: &str = "enable-inference-traffic-migration";
+    const JETSKI: &str = "use-aicode-jetski-endpoint";
+    const PREPROD: &str = "use-aicode-preprod-endpoint";
+    const FETCH_LICENSES: &str = "use-aicode-fetch-licenses";
+    let Some(experiments) = config_field(config, "experimentConfig", "experiment_config")? else {
+        return Ok(false);
+    };
+    let Some(flags) = config_field(experiments, "experimentFlags", "experiment_flags")? else {
+        return Ok(false);
+    };
+    let invalid_flag = || invalid_config("invalid Antigravity AICode routing flag");
+    let mut routing = BTreeMap::new();
+    for entry in flags.as_array().ok_or_else(invalid_flag)? {
+        let Some(name @ (INFERENCE_MIGRATION | JETSKI | PREPROD | FETCH_LICENSES)) =
+            entry.get("name").and_then(Value::as_str).map(str::trim)
+        else {
+            continue;
+        };
+        let value = match (
+            config_field(entry, "boolValue", "bool_value")?,
+            config_field(entry, "stringValue", "string_value")?,
+        ) {
+            (Some(value), None) => value.as_bool(),
+            (None, Some(value)) => match value.as_str().map(str::trim) {
+                Some("true") => Some(true),
+                Some("false") => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+        .ok_or_else(invalid_flag)?;
+        if routing
+            .insert(name, value)
+            .is_some_and(|previous| previous != value)
+        {
+            return Err(invalid_config(
+                "Google returned conflicting Antigravity AICode routing flags",
+            ));
+        }
+    }
+    let enabled = |flag| routing.get(flag) == Some(&true);
+    Ok((enabled(INFERENCE_MIGRATION) || enabled(JETSKI))
+        && !enabled(PREPROD)
+        && !enabled(FETCH_LICENSES))
+}
+
+fn agent_experiences(config: &Value) -> Result<BTreeSet<&str>, ControlFailure> {
+    let Some(surface) = config_field(config, "agySurfaceConfig", "agy_surface_config")? else {
+        return Ok(BTreeSet::new());
+    };
+    let Some(group) = config_field(surface, "agentExperiences", "agent_experiences")? else {
+        return Ok(BTreeSet::new());
+    };
+    let mut allowed = BTreeSet::new();
+    if let Some(names) = config_field(group, "experienceNames", "experience_names")? {
+        let names = names
+            .as_array()
+            .ok_or_else(|| invalid_config("invalid Antigravity AICode agent experiences"))?;
+        allowed.extend(names.iter().filter_map(Value::as_str));
+    }
+    if let Some(name) =
+        config_field(group, "defaultExperience", "default_experience")?.and_then(Value::as_str)
+    {
+        allowed.insert(name);
+    }
+    Ok(allowed)
 }
 
 async fn get(
@@ -231,18 +345,18 @@ async fn get(
     }
 }
 
-fn model_catalog(config: &Value) -> Result<BTreeMap<String, Model>, ControlFailure> {
+fn model_catalog(
+    config: &Value,
+    agent_only: bool,
+) -> Result<BTreeMap<String, Model>, ControlFailure> {
+    let allowed = agent_only.then(|| agent_experiences(config)).transpose()?;
     let mut models = BTreeMap::<String, Model>::new();
     let mut excluded = BTreeSet::new();
     for (camel, snake, experiences) in [
         ("availableModels", "available_models", false),
         ("availableExperiences", "available_experiences", true),
     ] {
-        let Some(rows) = config
-            .get(camel)
-            .or_else(|| config.get(snake))
-            .filter(|value| !value.is_null())
-        else {
+        let Some(rows) = config_field(config, camel, snake)? else {
             continue;
         };
         let rows = rows
@@ -270,12 +384,9 @@ fn model_catalog(config: &Value) -> Result<BTreeMap<String, Model>, ControlFailu
                     .or_else(|| entry.get("surface_config"))
                     .unwrap_or(&Value::Null),
             ]
-            .iter()
-            .any(|value| {
-                ["disabled", "unavailable"]
-                    .iter()
-                    .any(|field| value.get(field).and_then(Value::as_bool) == Some(true))
-            }) {
+            .into_iter()
+            .any(model_unavailable)
+            {
                 excluded.insert(id.to_owned());
                 continue;
             }
@@ -285,8 +396,26 @@ fn model_catalog(config: &Value) -> Result<BTreeMap<String, Model>, ControlFailu
                 }) else {
                     continue;
                 };
+                if let Some(allowed) = &allowed {
+                    let surface = config_field(entry, "surfaceConfig", "surface_config")?;
+                    let Some(surface) = surface else { continue };
+                    let model_enum =
+                        config_field(surface, "clientModelEnumName", "client_model_enum_name")?
+                            .or(config_field(
+                                entry,
+                                "clientModelEnumName",
+                                "client_model_enum_name",
+                            )?)
+                            .and_then(Value::as_str);
+                    if !allowed.contains(name) || !model_enum.is_some_and(valid_model_enum) {
+                        continue;
+                    }
+                }
                 Some(name.to_owned())
             } else {
+                if agent_only {
+                    continue;
+                }
                 None
             };
             let model_entry = models.entry(id.to_owned()).or_default();
@@ -310,6 +439,58 @@ fn model_catalog(config: &Value) -> Result<BTreeMap<String, Model>, ControlFailu
         ));
     }
     Ok(models)
+}
+
+fn model_unavailable(value: &Value) -> bool {
+    [
+        "disabled",
+        "unavailable",
+        "isInternal",
+        "is_internal",
+        "internal",
+        "internalOnly",
+        "internal_only",
+    ]
+    .iter()
+    .any(|key| {
+        value
+            .get(key)
+            .is_some_and(|flag| !flag.is_null() && flag.as_bool() != Some(false))
+    }) || [
+        "authorized",
+        "available",
+        "enabled",
+        "isEnabled",
+        "is_enabled",
+        "public",
+        "isPublic",
+        "is_public",
+    ]
+    .iter()
+    .any(|key| {
+        value
+            .get(key)
+            .is_some_and(|flag| !flag.is_null() && flag.as_bool() != Some(true))
+    }) || value
+        .get("visibility")
+        .and_then(Value::as_str)
+        .is_some_and(|visibility| {
+            let visibility = visibility.trim();
+            !visibility.is_empty()
+                && !visibility.eq_ignore_ascii_case("PUBLIC")
+                && !visibility.eq_ignore_ascii_case("AUTHORIZED")
+        })
+}
+
+fn valid_model_enum(value: &str) -> bool {
+    value != "MODEL_UNSPECIFIED"
+        && value.strip_prefix("MODEL_").is_some_and(|name| {
+            !name.is_empty()
+                && name.len() <= 128
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+        })
 }
 
 fn invalid_config(message: &'static str) -> ControlFailure {

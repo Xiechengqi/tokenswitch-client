@@ -1,6 +1,6 @@
 use super::*;
 use crate::domain::accounts::agy_project::{
-    ProjectAction, ProjectEligibility, ProjectOperation, ProjectOrigin, ProjectRecord,
+    PaidTier, ProjectAction, ProjectEligibility, ProjectOperation, ProjectOrigin, ProjectRecord,
     ProjectStatus, ProjectView, PROFILE_KEY,
 };
 use crate::domain::accounts::{
@@ -62,7 +62,7 @@ async fn projectless_route(
     client: &reqwest::Client,
     bearer: &str,
     origin: ProjectOrigin,
-) -> Result<Option<AntigravityRoute>, ProxyError> {
+) -> Result<Option<AntigravityRoute>, ControlFailure> {
     match antigravity_oauth::models(client, origin.url(), bearer, None, LOOKUP_TIMEOUT).await {
         Ok(models) if !models.is_empty() => Ok(Some(AntigravityRoute::Projectless {
             origin,
@@ -71,7 +71,7 @@ async fn projectless_route(
         Ok(_) => Ok(None),
         Err(error)
             if matches!(
-                error.status,
+                error.error.status,
                 StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
             ) =>
         {
@@ -180,7 +180,7 @@ impl ServerStateInner {
             return Ok(route);
         }
         let client = self.http_client().await;
-        let aicode_unavailable = match self
+        let (aicode_unavailable, cloud_lookup) = match self
             .discover_aicode(&target, &client, deadline)
             .await
             .map_err(|failure| failure.error)?
@@ -190,15 +190,19 @@ impl ServerStateInner {
                 self.cache_agy_route(key, route.clone(), expires);
                 return Ok(route);
             }
-            Discovery::Unavailable(reason) => reason,
+            Discovery::Unavailable(reason) => (reason, None),
+            Discovery::CloudCode(lookup, reason) => (reason, Some(lookup)),
         };
-        let lookup = timeout_at(
-            deadline,
-            antigravity_oauth::lookup_project(&client, bearer, LOOKUP_TIMEOUT),
-        )
-        .await
-        .map_err(|_| ProjectControlError::Unavailable.proxy_error())?
-        .map_err(|failure| failure.error)?;
+        let lookup = match cloud_lookup {
+            Some(lookup) => lookup,
+            None => timeout_at(
+                deadline,
+                antigravity_oauth::lookup_project(&client, bearer, LOOKUP_TIMEOUT),
+            )
+            .await
+            .map_err(|_| ProjectControlError::Unavailable.proxy_error())?
+            .map_err(|failure| failure.error)?,
+        };
         let route = match lookup.eligibility {
             ProjectEligibility::Ready(project)
                 if !project_pending
@@ -241,6 +245,7 @@ impl ServerStateInner {
                     eligibility.status()
                 };
                 catalog
+                    .map_err(|failure| failure.error)
                     .and_then(|route| route.ok_or_else(|| antigravity_oauth::project_error(status)))
                     .map_err(|mut error| {
                         if error.status == StatusCode::FORBIDDEN {
@@ -250,6 +255,9 @@ impl ServerStateInner {
                                 _ => "Google returned no usable Cloud Code Project.",
                             };
                             error.message.push_str(&format!(" {} {project}", aicode_unavailable.message()));
+                            if let PaidTier::Granted(tier) = &lookup.paid_tier {
+                                error.message.push_str(&format!(" Google confirmed Cloud Code paid tier {tier}."));
+                            }
                         }
                         error
                     })?
@@ -440,12 +448,16 @@ impl ServerStateInner {
         if remaining.is_zero() {
             return Err(unavailable());
         }
+        let cloud_bearer = target
+            .bearer()
+            .map_err(|error| ControlFailure::unavailable(error.proxy_error()))?;
         Ok(
-            match aicode::discover(client, token.access_token, remaining).await? {
+            match aicode::discover(client, token.access_token, cloud_bearer, remaining).await? {
                 Discovery::Granted(grant) => {
                     Discovery::Granted((AntigravityRoute::AICode(Arc::new(grant)), expires))
                 }
                 Discovery::Unavailable(reason) => Discovery::Unavailable(reason),
+                Discovery::CloudCode(lookup, reason) => Discovery::CloudCode(lookup, reason),
             },
         )
     }
@@ -537,7 +549,7 @@ impl ServerStateInner {
         }
         let bearer = target.bearer()?;
         let client = self.http_client().await;
-        if record.operation.is_none() {
+        let cloud_lookup = if record.operation.is_none() {
             match self
                 .discover_aicode(&target, &client, Instant::now() + AICODE_TIMEOUT)
                 .await
@@ -547,7 +559,8 @@ impl ServerStateInner {
                         .confirm_projectless_route(&target, &mut record, route, expires)
                         .await;
                 }
-                Ok(Discovery::Unavailable(_)) => {}
+                Ok(Discovery::Unavailable(_)) => None,
+                Ok(Discovery::CloudCode(lookup, _)) => Some(lookup),
                 Err(failure) => {
                     record.status = failure.status;
                     return self
@@ -559,8 +572,13 @@ impl ServerStateInner {
                         .await;
                 }
             }
-        }
-        let lookup = antigravity_oauth::lookup_project(&client, bearer, LOOKUP_TIMEOUT).await;
+        } else {
+            None
+        };
+        let lookup = match cloud_lookup {
+            Some(lookup) => Ok(lookup),
+            None => antigravity_oauth::lookup_project(&client, bearer, LOOKUP_TIMEOUT).await,
+        };
         record.status = match &lookup {
             Ok(result) => result.eligibility.status(),
             Err(failure) => failure.status,
@@ -583,6 +601,7 @@ impl ServerStateInner {
         if let Ok(ProjectLookup {
             eligibility: ProjectEligibility::Ready(project),
             origin,
+            ..
         }) = &lookup
         {
             return self
@@ -595,6 +614,7 @@ impl ServerStateInner {
             Ok(ProjectLookup {
                 origin,
                 eligibility: ProjectEligibility::SetupRequired(_) | ProjectEligibility::Missing,
+                ..
             }),
         ) = (&record.operation, &lookup)
         {
@@ -610,15 +630,21 @@ impl ServerStateInner {
                         .await;
                 }
                 Ok(None) => {}
-                Err(error) => {
-                    record.status = ProjectStatus::Unavailable;
+                Err(failure)
+                    if record.status == ProjectStatus::SetupRequired
+                        && failure.is_unclassified_forbidden() =>
+                {
+                    record.catalog_ready = Some(false);
+                }
+                Err(failure) => {
+                    record.status = failure.status;
                     self.write_project_record(
                         &target,
                         &mut record,
                         ProjectWrite::CredentialEvidence,
                     )
                     .await?;
-                    return Err(error.into());
+                    return Err(failure.error.into());
                 }
             }
         }
@@ -631,6 +657,7 @@ impl ServerStateInner {
         let Ok(ProjectLookup {
             origin,
             eligibility: ProjectEligibility::SetupRequired(tier),
+            ..
         }) = lookup
         else {
             return self
@@ -752,6 +779,7 @@ impl ServerStateInner {
             Ok(ProjectLookup {
                 eligibility: ProjectEligibility::Ready(project),
                 origin,
+                ..
             }) => {
                 self.confirm_project(&current, client, record, origin, &project)
                     .await

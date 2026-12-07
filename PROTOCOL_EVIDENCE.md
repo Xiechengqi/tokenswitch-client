@@ -1,5 +1,11 @@
 # Protocol evidence policy
 
+## 2026-12-07 · Antigravity Pro entitlement and Project setup
+
+CLIProxyAPI checks the AICode configuration before choosing the tier source. With production AICode selected and license fetching disabled, inference uses Google’s explicit `loadCodeAssist.paidTier.id`. Client follows that choice for recognized consumer paid tiers and models assigned to enabled agent experiences in the scoped catalog. Required license checks, Google eligibility denials, and the account’s scoped token still govern access. Antigravity-Manager also treats `paidTier` as the authoritative paid subscription field. [License selection test](https://github.com/router-for-me/CLIProxyAPI/blob/c5e4a6d61331dc9f5fde088a11f76b75a49db96b/sdk/cliproxy/antigravity_models_dynamic_registration_test.go#L329) · [Paid entitlement](https://github.com/router-for-me/CLIProxyAPI/blob/c5e4a6d61331dc9f5fde088a11f76b75a49db96b/internal/runtime/executor/antigravity_executor_auth.go#L1787) · [Antigravity-Manager tier source](https://github.com/lbjlaq/Antigravity-Manager/blob/c6e10444c953dd1cebc0e28cc05dea3333288f52/src-tauri/src/modules/quota.rs#L379)
+
+An eligible Cloud Code account can check Project status and explicitly request Google onboarding after a bare 403 from its Project-free catalog. Tests cover the bound hosted-code account, the configuration-selected paid-tier source, signed Gemini requests, and retention of the Project eligibility result. [Client contracts](tests/api_contract/agy_oauth.rs)
+
 ## 2026-12-07 · Antigravity model-test authorization evidence
 
 CLIProxyAPI retains the outcome of the scoped token, license and configuration checks separately. The Client now reports why AICode was unavailable and what Cloud Code reported about Project eligibility when the Project-free model test ends in a permission denial. An empty or explicitly free license list and a license response with unrecognized tier fields produce distinct diagnostics. The restart fixture covers both and verifies that private upstream fields stay out of the result. [Reference license outcomes](https://github.com/router-for-me/CLIProxyAPI/blob/c5e4a6d61331dc9f5fde088a11f76b75a49db96b/sdk/cliproxy/antigravity_models.go#L2461) · [Client contracts](tests/api_contract/agy_oauth.rs)

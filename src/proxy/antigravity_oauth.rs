@@ -7,7 +7,7 @@ use reqwest::Method;
 use serde_json::{json, Value};
 
 use crate::domain::accounts::agy_project::{
-    self, ProjectEligibility, ProjectOrigin, ProjectStatus,
+    self, PaidTier, ProjectEligibility, ProjectOrigin, ProjectStatus,
 };
 use crate::domain::providers::gemini_ingress::native_model_id;
 use crate::infra::http::read_response_body_limited;
@@ -59,9 +59,9 @@ impl AntigravityRoute {
     ) -> Result<AntigravityModels, ProxyError> {
         match self {
             Self::AICode(grant) => Ok(grant.models()),
-            Self::Project { origin, id } => {
-                models(client, origin.url(), bearer, Some(id), timeout).await
-            }
+            Self::Project { origin, id } => models(client, origin.url(), bearer, Some(id), timeout)
+                .await
+                .map_err(|failure| failure.error),
             Self::Projectless { catalog, .. } => Ok(catalog.as_ref().clone()),
         }
     }
@@ -198,6 +198,7 @@ pub(super) fn wrap_request(
 pub(crate) struct ProjectLookup {
     pub(crate) origin: ProjectOrigin,
     pub(crate) eligibility: ProjectEligibility,
+    pub(crate) paid_tier: PaidTier,
 }
 
 pub(crate) async fn lookup_project(
@@ -242,9 +243,17 @@ pub(crate) async fn lookup_project(
         let value = unwrap_response(value).map_err(ControlFailure::unavailable)?;
         let eligibility = agy_project::assess(&value)
             .map_err(|message| ControlFailure::unavailable(ProxyError::bad_gateway(message)))?;
+        let paid_tier = match eligibility {
+            ProjectEligibility::Ineligible | ProjectEligibility::ValidationRequired => {
+                PaidTier::Denied(eligibility.status())
+            }
+            _ => agy_project::paid_tier(&value)
+                .map_err(|message| ControlFailure::unavailable(ProxyError::bad_gateway(message)))?,
+        };
         Ok(ProjectLookup {
             origin,
             eligibility,
+            paid_tier,
         })
     })
 }
@@ -269,7 +278,7 @@ pub(crate) async fn models(
     bearer: &str,
     project: Option<&str>,
     timeout: Duration,
-) -> Result<Vec<(String, Option<String>)>, ProxyError> {
+) -> Result<AntigravityModels, ControlFailure> {
     let body = project.map_or_else(|| json!({}), |project| json!({ "project": project }));
     let catalog = control_json(
         client,
@@ -280,17 +289,20 @@ pub(crate) async fn models(
         Some(&body),
         timeout,
     )
-    .await
-    .map_err(|failure| failure.error)
-    .and_then(unwrap_response)?;
+    .await?;
+    let catalog = unwrap_response(catalog).map_err(ControlFailure::unavailable)?;
     let rows = catalog
         .get("models")
         .and_then(Value::as_object)
-        .ok_or_else(|| ProxyError::bad_gateway("invalid Antigravity model catalog"))?;
+        .ok_or_else(|| {
+            ControlFailure::unavailable(ProxyError::bad_gateway(
+                "invalid Antigravity model catalog",
+            ))
+        })?;
     if rows.len() > MAX_MODELS {
-        return Err(ProxyError::bad_gateway(
+        return Err(ControlFailure::unavailable(ProxyError::bad_gateway(
             "Antigravity model catalog exceeds its entry limit",
-        ));
+        )));
     }
     Ok(rows
         .iter()
@@ -421,6 +433,20 @@ pub(crate) struct ControlFailure {
 }
 
 impl ControlFailure {
+    fn project_denial(status: ProjectStatus) -> Self {
+        Self {
+            status,
+            rejected: true,
+            ..Self::unavailable(project_error(status))
+        }
+    }
+
+    pub(crate) fn is_unclassified_forbidden(&self) -> bool {
+        self.error.status == StatusCode::FORBIDDEN
+            && self.status == ProjectStatus::Unavailable
+            && self.reason.is_none()
+    }
+
     pub(crate) fn unavailable(error: ProxyError) -> Self {
         Self {
             error,

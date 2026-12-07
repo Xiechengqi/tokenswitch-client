@@ -176,6 +176,32 @@ pub(crate) fn project_id(value: &Value) -> Result<Option<&str>, &'static str> {
     Ok(project)
 }
 
+#[derive(Debug)]
+pub(crate) enum PaidTier {
+    Granted(String),
+    Denied(ProjectStatus),
+    Unavailable,
+}
+
+pub(crate) fn paid_tier(value: &Value) -> Result<PaidTier, &'static str> {
+    let mut ids = ["paidTier", "paid_tier"]
+        .into_iter()
+        .filter_map(|key| value.get(key)?.get("id")?.as_str().map(str::trim));
+    let tier = ids.next();
+    if ids.any(|id| Some(id) != tier) {
+        return Err("Google returned inconsistent Antigravity paid tiers");
+    }
+    let Some(tier) =
+        tier.filter(|id| matches!(*id, "g1-plus-tier" | "g1-pro-tier" | "g1-ultra-tier"))
+    else {
+        return Ok(PaidTier::Unavailable);
+    };
+    Ok(match tier_denial(value, Some(tier))? {
+        Some(denial) => PaidTier::Denied(denial.status()),
+        None => PaidTier::Granted(tier.into()),
+    })
+}
+
 pub(crate) fn assess(value: &Value) -> Result<ProjectEligibility, &'static str> {
     if ["projectValidationError", "project_validation_error"]
         .into_iter()
@@ -199,6 +225,20 @@ pub(crate) fn assess(value: &Value) -> Result<ProjectEligibility, &'static str> 
     } else {
         default_tier.or(active_tier)
     };
+    if let Some(denial) = tier_denial(value, selected)? {
+        return Ok(denial);
+    }
+    Ok(match (project, default_tier) {
+        (Some(id), _) => ProjectEligibility::Ready(id.to_string()),
+        (None, Some(tier)) => ProjectEligibility::SetupRequired(tier.to_string()),
+        (None, None) => ProjectEligibility::Missing,
+    })
+}
+
+fn tier_denial(
+    value: &Value,
+    selected: Option<&str>,
+) -> Result<Option<ProjectEligibility>, &'static str> {
     let mut validation_required = false;
     for key in ["ineligibleTiers", "ineligible_tiers"] {
         let Some(denials) = value.get(key).filter(|entry| !entry.is_null()) else {
@@ -233,19 +273,12 @@ pub(crate) fn assess(value: &Value) -> Result<ProjectEligibility, &'static str> 
                 continue;
             }
             if reason != Some("VALIDATION_REQUIRED") {
-                return Ok(ProjectEligibility::Ineligible);
+                return Ok(Some(ProjectEligibility::Ineligible));
             }
             validation_required = true;
         }
     }
-    if validation_required {
-        return Ok(ProjectEligibility::ValidationRequired);
-    }
-    Ok(match (project, default_tier) {
-        (Some(id), _) => ProjectEligibility::Ready(id.to_string()),
-        (None, Some(tier)) => ProjectEligibility::SetupRequired(tier.to_string()),
-        (None, None) => ProjectEligibility::Missing,
-    })
+    Ok(validation_required.then_some(ProjectEligibility::ValidationRequired))
 }
 
 fn denial_field<'a>(
