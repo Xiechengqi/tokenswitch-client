@@ -170,14 +170,14 @@ describe("isOpenAiCliOAuthOriginAllowed", () => {
     );
   });
 
-  it("submits the Agy code with the session ID and OAuth state", async () => {
-    await authSubmitOauthCode("agy_oauth", "oauth-state", "4/once", "oauth-session");
+  it("submits the Devin code with the session ID and OAuth state", async () => {
+    await authSubmitOauthCode("devin_oauth", "oauth-state", "devin-code", "oauth-session");
 
     expect(runtimeMocks.invokeCommand).toHaveBeenCalledWith("auth_submit_oauth_code", {
-      authProvider: "agy_oauth",
+      authProvider: "devin_oauth",
       sessionId: "oauth-session",
       state: "oauth-state",
-      code: "4/once",
+      code: "devin-code",
     });
   });
 

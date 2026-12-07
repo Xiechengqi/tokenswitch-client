@@ -320,6 +320,15 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn antigravity_retired() -> Self {
+        let mut error = Self::new(
+            StatusCode::GONE,
+            crate::domain::providers::model::ProviderType::ANTIGRAVITY_RETIREMENT_REASON,
+        );
+        error.code = Some(crate::proxy::ProxyError::ANTIGRAVITY_RETIRED_CODE);
+        error
+    }
+
     pub(crate) fn bad_request(error: impl std::fmt::Display) -> Self {
         Self::new(StatusCode::BAD_REQUEST, error.to_string())
     }

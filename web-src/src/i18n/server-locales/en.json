@@ -11,32 +11,6 @@
     "reauthorize": "Authorize again",
     "invalidLink": "Devin authorization link is invalid."
   },
-  "agyCode": {
-    "generate": "Generate Google sign-in link",
-    "regenerate": "Generate a new link",
-    "invalidLink": "Invalid Google sign-in link.",
-    "copyFailed": "Copy failed. Select the link to copy it.",
-    "code": "One-time authorization code",
-    "add": "Add account",
-    "authorized": "Authorized",
-    "reauthorize": "Sign in again",
-    "project": {
-      "unchecked": "Gemini availability unchecked",
-      "ready": "Gemini models ready",
-      "ready_without_project": "Gemini models ready",
-      "setup_required": "Gemini models unavailable",
-      "validation_required": "Google verification required",
-      "ineligible": "Google denied Antigravity access",
-      "missing": "Gemini models unavailable",
-      "unavailable": "Gemini models unavailable",
-      "provisioning": "Project setup in progress",
-      "confirmation_pending": "Waiting to confirm Project setup",
-      "catalogUnavailable": "Gemini model catalog unavailable",
-      "check": "Check model availability",
-      "verify": "Verify in Antigravity"
-    },
-    "description": "Sign in with Google and paste the one-time code here."
-  },
   "providerRetirement": {
     "status": "Provider retired",
     "details": "Historical records",

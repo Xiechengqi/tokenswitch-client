@@ -1740,7 +1740,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share(
             "Create the Share before granting media and tools",
         ));
     }
-    let mut surfaces = providers
+    let surfaces = providers
         .providers
         .iter()
         .filter(|stored| {
@@ -1752,21 +1752,11 @@ pub(in crate::api) async fn web_save_provider_bundle_share(
     if surfaces.is_empty() {
         return Err(ApiError::not_found("Provider Bundle not found"));
     }
+    let bundle_name = surfaces[0].provider.name.clone();
     let bundle_keys = surfaces
         .iter()
         .map(|stored| (stored.app, stored.provider.id.clone()))
         .collect::<BTreeSet<_>>();
-    surfaces.retain(|stored| {
-        stored.provider_type != ProviderType::AntigravityOAuth || stored.supports_client_app()
-    });
-    let bundle_name = surfaces
-        .first()
-        .ok_or_else(|| {
-            provider_bundle_share_conflict(ProviderType::ANTIGRAVITY_GEMINI_ONLY_REASON)
-        })?
-        .provider
-        .name
-        .clone();
     let mut bindings = surfaces
         .iter()
         .map(|stored| ShareBinding {
@@ -3016,13 +3006,12 @@ pub(in crate::api) fn web_parse_auth_provider_type(value: &str) -> Result<Provid
         "grok_oauth" => Ok(ProviderType::GrokOAuth),
         "kimi_code" => Ok(ProviderType::KimiCode),
         "claude_oauth" => Ok(ProviderType::ClaudeOAuth),
-        "antigravity_oauth" => Ok(ProviderType::AntigravityOAuth),
+        "antigravity_oauth" | "agy_oauth" => Err(ApiError::antigravity_retired()),
         "cursor_oauth" => Ok(ProviderType::CursorOAuth),
         "kiro_oauth" => Ok(ProviderType::KiroOAuth),
         "amazon_q" | "amazon-q" | "amazon_q_oauth" | "amazon-q-oauth" => {
             Ok(ProviderType::AmazonQOAuth)
         }
-        "agy_oauth" => Ok(ProviderType::AgyOAuth),
         other => web_parse_provider_type(other),
     }
 }
@@ -3061,12 +3050,7 @@ pub(in crate::api) fn account_is_authenticated(account: &Account) -> bool {
     if account.provider_type == ProviderType::DevinOAuth {
         return crate::domain::devin::account_session(account).is_some();
     }
-    if account.provider_type == ProviderType::AgyOAuth {
-        return crate::domain::accounts::agy::issued_to_this_client(account)
-            && !account.needs_relogin
-            && crate::clients::oauth::refresh::account_has_refresh_token(account);
-    }
-    if account.provider_type.account_retirement().is_some() {
+    if account.provider_type.is_retired() {
         return false;
     }
     account
@@ -3369,13 +3353,8 @@ pub(in crate::api) fn map_managed_auth_account(
             "kind": expiry_kind,
         }
     });
-    if matches!(
-        account.provider_type,
-        ProviderType::AgyOAuth | ProviderType::DevinOAuth
-    ) {
-        summary["requiresReauthorization"] = json!(!account_is_authenticated(account));
-    }
     if account.provider_type == ProviderType::DevinOAuth {
+        summary["requiresReauthorization"] = json!(!account_is_authenticated(account));
         summary["displayName"] = account
             .profile
             .as_ref()
@@ -3383,11 +3362,6 @@ pub(in crate::api) fn map_managed_auth_account(
             .filter(|value| !value.trim().is_empty())
             .map(|value| json!(value))
             .unwrap_or(Value::Null);
-    }
-    if account.provider_type == ProviderType::AgyOAuth {
-        summary["antigravityProject"] = json!(
-            crate::domain::accounts::agy_project::ProjectRecord::from_account(account).view()
-        );
     }
     summary
 }
@@ -3477,7 +3451,7 @@ pub(in crate::api) fn map_managed_auth_browser_login(
         login.state.clone()
     };
     json!({
-        "flow": if login.provider_type == ProviderType::AgyOAuth { "web_paste" } else if cli_prefix { "cli_manual" } else { "browser" },
+        "flow": if cli_prefix { "cli_manual" } else { "browser" },
         "session_id": login.session_id,
         "provider": provider_label,
         "device_code": device_code,
@@ -3521,28 +3495,6 @@ pub(in crate::api) async fn web_managed_auth_start_login(
     let provider_label = managed_auth_provider_label(provider_type);
     let oauth_flow_mode = web_optional_string_any(args, &["oauthFlowMode", "oauth_flow_mode"]);
     let oauth_flow_mode_ref = oauth_flow_mode.as_deref();
-    if provider_type == ProviderType::AgyOAuth {
-        if oauth_flow_mode_ref.is_some_and(|mode| mode != "web_paste") {
-            return Err(ApiError::bad_request("Antigravity supports only web_paste"));
-        }
-        let response = start_account_login(
-            State(state),
-            headers,
-            Json(StartAccountLoginRequest {
-                provider_type,
-                redirect_uri: web_optional_string_any(args, &["redirectUri", "redirect_uri"]),
-            }),
-        )
-        .await?
-        .0;
-        return Ok(map_managed_auth_browser_login(
-            provider_label,
-            &response.login,
-            false,
-            300,
-            0,
-        ));
-    }
     if provider_type == ProviderType::CodexOAuth
         && managed_auth_is_cli_oauth_flow(oauth_flow_mode_ref)
     {

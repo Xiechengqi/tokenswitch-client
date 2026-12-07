@@ -79,7 +79,7 @@ streamIncarnation 区分恢复后的同步流；cycleSequence/cycleId 标识新�
 | Volcengine | 条件接入AFPWeekly.ResetTime毫秒与Coding QuotaUsage weekly.ResetTimestamp秒；单位正反例，禁止最长/最晚启发式 |
 | Grok OAuth | conditional未开放；billing/task/media字段不足以证明共享主桶，不借Console SSO rail结论 |
 | Qoder | conditional未开放；expiresAt/nextResetAt/9999不独自证明个人/组织主桶，尚未新增status双源采集 |
-| Antigravity / AGY | unsupported（profile_unsupported）；Antigravity仅保留Gemini入口，不选任意模型边界 |
+| Antigravity / AGY | 已退役，历史记录保留 `profile_unsupported` 分类 |
 | Gemini CLI | 已退役；分类保留conditional（multiple_quota_scopes），不再新增绑定 |
 | CodeBuddy / Trae | conditional未开放；包到期/换序/频率恢复不触发，待证明稳定可续主桶 |
 | Ollama Cloud / Cursor API Key（已退役） / DeepSeek Account | unsupported；activity/快照/余额不证明周期，不构造虚假Account |

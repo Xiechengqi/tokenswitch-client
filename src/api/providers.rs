@@ -1154,21 +1154,6 @@ pub(in crate::api) async fn test_provider_inner(
                 provider_test_model(stored.app, stored, None, None)
             }
         });
-    let model = match (
-        execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER),
-        &execution.plan.model_policy,
-    ) {
-        (
-            true,
-            crate::domain::providers::runtime::RuntimeModelPolicy::Single { upstream_model },
-        ) => {
-            let model = upstream_model.trim();
-            crate::domain::providers::gemini_ingress::native_model_id(model)
-                .unwrap_or(model)
-                .to_string()
-        }
-        _ => model,
-    };
     let gemini_path = default_gemini_test_path(stored.app, &model, requested_stream);
     let grok_reconciliation_before = grok_reconciliation_snapshot(state, &execution).await;
     if let Err(error) =
@@ -1313,10 +1298,7 @@ pub(in crate::api) async fn test_provider_inner(
         }
     }
 
-    if execution.driver_is("special.opencode_zen")
-        || execution.driver_is("special.devin_oauth")
-        || execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER)
-    {
+    if execution.driver_is("special.opencode_zen") || execution.driver_is("special.devin_oauth") {
         return Box::pin(test_forwarded_provider_inner(
             state,
             execution,
@@ -1665,7 +1647,6 @@ async fn test_forwarded_provider_inner(
         .capability(stored.app, stored.provider_type);
     let network = query.network.unwrap_or(false);
     let provider_name = match execution.plan.driver_id.as_str() {
-        ProviderType::ANTIGRAVITY_OAUTH_DRIVER => "Antigravity OAuth",
         "special.devin_oauth" => "Devin OAuth",
         _ => "OpenCode Zen",
     };
@@ -3255,89 +3236,6 @@ pub(in crate::api) async fn fetch_provider_models_inner(
             source: Some(catalog.source.into()),
             stale: Some(catalog.observed_at_ms.is_none()),
             fetched_at_ms: catalog.observed_at_ms,
-        });
-    }
-    if execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER) {
-        ensure_provider_outbound_allowed(state, execution).await?;
-        let Some((ProviderType::AgyOAuth, account_id, generation)) =
-            execution.managed_account_identity_target()
-        else {
-            return Err(ApiError::bad_request(
-                "Antigravity requires a bound one-time code account",
-            ));
-        };
-        state
-            .refresh_managed_account_if_needed_for_generation(
-                ProviderType::AgyOAuth,
-                account_id,
-                generation,
-            )
-            .await
-            .map_err(map_managed_account_refresh_error)?;
-        let accounts = state
-            .accounts_snapshot_if_credentials_persisted()
-            .await
-            .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "managed account credentials are waiting for durable persistence",
-                )
-            })?;
-        let auth = execution
-            .materialize_auth(&accounts)
-            .map_err(ApiError::proxy)?;
-        let mut headers = Vec::new();
-        let mut url = proxy::join_url(
-            &execution.plan.endpoint,
-            proxy::antigravity_oauth::MODELS_PATH,
-        );
-        execution
-            .apply_auth(&mut headers, &mut url, &auth)
-            .map_err(ApiError::proxy)?;
-        let bearer = headers
-            .iter()
-            .find_map(|(name, value)| {
-                name.eq_ignore_ascii_case("authorization")
-                    .then(|| value.strip_prefix("Bearer "))
-                    .flatten()
-            })
-            .ok_or_else(|| ApiError::unauthorized("Antigravity requires an OAuth access token"))?;
-        let timeout = timeout_ms
-            .filter(|ms| *ms > 0)
-            .map(Duration::from_millis)
-            .unwrap_or_else(|| execution.request_timeout());
-        let authorization = state
-            .resolve_antigravity_route(execution, &accounts, bearer, timeout)
-            .await
-            .map_err(ApiError::proxy)?;
-        let (url, source) = match authorization.cloud_code_origin() {
-            None => (
-                proxy::join_url(
-                    proxy::antigravity_oauth::aicode::ORIGIN,
-                    proxy::antigravity_oauth::aicode::CONFIG_PATH,
-                ),
-                "antigravity_aicode_catalog",
-            ),
-            Some(origin) => (
-                proxy::join_url(origin.url(), proxy::antigravity_oauth::MODELS_PATH),
-                "antigravity_account_catalog",
-            ),
-        };
-        let models = authorization.models();
-        return Ok(ProviderModelsFetchResult {
-            url,
-            models: models
-                .into_iter()
-                .map(|(id, display_name)| FetchedProviderModel {
-                    raw: serde_json::json!({ "id": id }),
-                    upstream_model: id.clone(),
-                    id,
-                    display_name,
-                })
-                .collect(),
-            source: Some(source.into()),
-            stale: Some(false),
-            fetched_at_ms: Some(now_ms() as i64),
         });
     }
     if stored.provider_type.is_buddy_oauth()

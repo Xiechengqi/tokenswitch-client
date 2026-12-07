@@ -683,7 +683,9 @@ const writerSourcePaths = Object.freeze([
   "src/domain/providers/store_v2.rs",
   "src/infra/backup.rs",
   "src/infra/credentials.rs",
+  "src/repository/server_sqlite.rs",
   "src/state.rs",
+  "src/state/antigravity_retirement.rs",
   "src/state/provider_bundle.rs",
 ]);
 
@@ -892,6 +894,20 @@ function buildWriterInventory() {
         ],
       ),
       writer(
+        "antigravity-retirement",
+        "src/state/antigravity_retirement.rs::migrate",
+        "removes retired Share bindings before deleting unreferenced Provider and Account records; background cleanup uses existing writers after settlement completes",
+        "retain the retirement migration and Router delete outbox",
+        "complete",
+        "closed",
+        "deleting a Provider before its Share references or resealing redacted credential sentinels can break startup",
+        [
+          "src/state/antigravity_retirement.rs::migrate",
+          "src/state/antigravity_retirement.rs::finish_antigravity_retirement",
+          "src/state.rs::commit_provider_change_under_reference_guard",
+        ],
+      ),
+      writer(
         "model-discovery-merge",
         "src/api/providers.rs::fetch_provider_models",
         "returns discovery observations without writing; merge=true is rejected and users must explicitly save a selected model through the typed Provider command",
@@ -960,6 +976,7 @@ function buildWriterInventory() {
         [
           "src/infra/backup.rs::restore_backup_with_validator",
           "src/state.rs::validate_server_backup_restore_stage",
+          "src/repository/server_sqlite.rs::validate_backup_pair_with_reference_validation",
           "src/state.rs::restore_backup_command",
           "src/state.rs::s2_backup_restore_validates_key_and_runtime_before_live_replacement",
         ],
@@ -1337,6 +1354,7 @@ export function validatePhase0Contracts(contracts) {
     "invoke-add-update",
     "save-on-load",
     "universal-startup-migration",
+    "antigravity-retirement",
     "model-discovery-merge",
     "invoke-sort",
     "bundle-upsert",

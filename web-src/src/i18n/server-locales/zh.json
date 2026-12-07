@@ -11,32 +11,6 @@
     "reauthorize": "重新授权",
     "invalidLink": "Devin 授权链接无效。"
   },
-  "agyCode": {
-    "generate": "生成 Google 授权链接",
-    "regenerate": "重新生成授权链接",
-    "invalidLink": "Google 授权链接无效。",
-    "copyFailed": "复制失败，请选中链接复制。",
-    "code": "一次性授权码",
-    "add": "添加账号",
-    "authorized": "已授权",
-    "reauthorize": "请重新授权",
-    "project": {
-      "unchecked": "Gemini 可用性待检查",
-      "ready": "Gemini 模型已就绪",
-      "ready_without_project": "Gemini 模型已就绪",
-      "setup_required": "暂无法使用 Gemini 模型",
-      "validation_required": "需要 Google 验证",
-      "ineligible": "Google 拒绝此账号访问 Antigravity",
-      "missing": "暂无法使用 Gemini 模型",
-      "unavailable": "暂无法使用 Gemini 模型",
-      "provisioning": "Project 开通中",
-      "confirmation_pending": "开通结果待确认",
-      "catalogUnavailable": "Gemini 模型目录暂不可用",
-      "check": "检查模型可用性",
-      "verify": "打开 Antigravity 验证"
-    },
-    "description": "在 Google 完成授权后，将一次性码粘贴到这里。"
-  },
   "providerRetirement": {
     "status": "供应商已退役",
     "details": "历史记录",

@@ -157,10 +157,9 @@ use crate::logging::{
 
 mod account_checkin;
 mod account_reset;
-mod agy_project;
 pub use account_checkin::spawn_account_checkin;
 pub(crate) use account_checkin::CheckinControlError;
-pub(crate) use agy_project::ProjectControlError;
+mod antigravity_retirement;
 mod background;
 mod codex_quota;
 mod grok_media_resident;
@@ -1120,8 +1119,6 @@ pub struct ServerStateInner {
     pub account_refresh_locks: AccountRefreshLocks,
     codex_banked_reset_locks: AccountRefreshLocks,
     buddy_checkin_locks: AccountRefreshLocks,
-    agy_project_locks: AccountRefreshLocks,
-    agy_projects: agy_project::ProjectCache,
     native_refresh_receipt_journal: Mutex<NativeRefreshReceiptJournal>,
     pub account_in_flight: Arc<AccountInFlightTracker>,
     pub share_in_flight: Arc<ShareInFlightTracker>,
@@ -3258,6 +3255,10 @@ fn recover_pending_native_refresh_journals(
                 path.display()
             );
         }
+        if expected.provider_type.is_retired_antigravity() {
+            recovered_paths.push(path);
+            continue;
+        }
         let Some(live) = candidate
             .accounts
             .iter()
@@ -3346,11 +3347,12 @@ fn remove_superseded_native_refresh_journals(
                 path.display()
             );
         }
-        let remains_pending = accounts
-            .accounts
-            .iter()
-            .find(|account| account.id == expected.id)
-            .is_some_and(|account| native_refresh_snapshot_matches(account, expected));
+        let remains_pending = !expected.provider_type.is_retired_antigravity()
+            && accounts
+                .accounts
+                .iter()
+                .find(|account| account.id == expected.id)
+                .is_some_and(|account| native_refresh_snapshot_matches(account, expected));
         if !remains_pending {
             remove_native_refresh_recovery_journal(&path)?;
         }
@@ -3750,19 +3752,29 @@ fn validate_server_backup_restore_stage(
         crate::domain::health::ProviderHealthStore::load_or_default(stage_dir)
             .context("validate staged provider-health.json")?;
     }
-    let staged_shares = validates_subscription_references
+    let mut staged_shares = validates_subscription_references
         .then(|| ShareStore::load_or_default(stage_dir).context("validate staged shares.json"))
         .transpose()?;
-    if let (Some(providers), Some(accounts), Some(shares)) = (
-        staged_providers.as_ref(),
-        staged_accounts.as_ref(),
-        staged_shares.as_ref(),
-    ) {
+    let validate_references = |providers: &ProviderStore,
+                               accounts: &AccountStore,
+                               shares: &mut ShareStore| {
+        antigravity_retirement::retire_share_bindings(&effective_config, providers, shares, |_| {
+            false
+        })
+        .context("project Antigravity retirement on staged Shares")?;
         crate::domain::sharing::subscription_identity::validate_subscription_reference_graph(
             providers, accounts, shares,
         )
+        .map(|_| ())
         .map_err(|error| anyhow::anyhow!("[{}] {error}", error.code()))
-        .context("validate staged subscription reference graph")?;
+        .context("validate staged subscription reference graph")
+    };
+    if let (Some(providers), Some(accounts), Some(shares)) = (
+        staged_providers.as_ref(),
+        staged_accounts.as_ref(),
+        staged_shares.as_mut(),
+    ) {
+        validate_references(providers, accounts, shares)?;
     }
     if includes("tunnels.json") {
         crate::clients::router::tunnel::validate_tunnel_store(stage_dir)
@@ -3775,8 +3787,11 @@ fn validate_server_backup_restore_stage(
             includes_sqlite && includes_sqlite_marker,
             "SQLite backup must contain both database and migration marker"
         );
-        crate::repository::server_sqlite::validate_backup_pair(stage_dir)
-            .context("validate staged Server SQLite backup")?;
+        crate::repository::server_sqlite::validate_backup_pair_with_reference_validation(
+            stage_dir,
+            validate_references,
+        )
+        .context("validate staged Server SQLite backup")?;
     }
     Ok(())
 }
@@ -4243,7 +4258,7 @@ fn provider_bundle_views_from_store(
         // A retired provider preview includes every stored interface, including
         // a Gemini sibling that was removed from the active family earlier.
         if !is_explicit_bundle_surface(&stored.provider)
-            || (!stored.has_current_client_profile() && stored.retirement().is_none())
+            || (!stored.has_current_client_profile() && !stored.provider_type.is_retired())
         {
             continue;
         }
@@ -4483,7 +4498,7 @@ fn apply_provider_write_drafts_with_binding_mode(
                 });
             }
         }
-        if let Some((_, reason)) = existing.as_ref().and_then(StoredProvider::retirement) {
+        if let Some((_, reason)) = existing.as_ref().and_then(|s| s.provider_type.retirement()) {
             return Err(ProviderCommandError::Invalid(reason.to_string()));
         }
         merge_provider_credentials(
@@ -4533,7 +4548,7 @@ fn apply_provider_write_drafts_with_binding_mode(
             provider_type_id: provider_type.as_str().to_string(),
             resource: resource.clone(),
         };
-        if let Some((_, reason)) = candidate.retirement() {
+        if let Some((_, reason)) = candidate.provider_type.retirement() {
             return Err(ProviderCommandError::Invalid(reason.to_string()));
         }
         if !candidate.supports_client_app() {
@@ -4740,20 +4755,11 @@ fn validate_managed_provider_binding(
             account_provider_type.as_str(),
         )));
     }
-    if account_provider_type == ProviderType::AgyOAuth
-        && !crate::domain::accounts::agy::issued_to_this_client(account)
-    {
-        return Err(ProviderCommandError::Invalid(
-            "Antigravity requires an account authorized with a one-time code".to_string(),
-        ));
-    }
     let binding_unchanged = existing.and_then(provider_account_id) == Some(account_id);
     let expected_generation = if binding_unchanged {
         provider_auth_identity_generation(candidate)
             .or_else(|| existing.and_then(provider_auth_identity_generation))
             .unwrap_or(account.auth_identity_generation)
-    } else if account_provider_type == ProviderType::AgyOAuth {
-        provider_auth_identity_generation(candidate).unwrap_or(account.auth_identity_generation)
     } else {
         account.auth_identity_generation
     };
@@ -7015,10 +7021,6 @@ impl ServerStateInner {
         let reasoning_root_key = crate::infra::credentials::load_or_create_root_key(&config_dir)
             .context("resolve proxy reasoning bridge root key")?;
         crate::proxy::reasoning_bridge::initialize(&reasoning_root_key.key)?;
-        providers.set_runtime_defaults(config.provider_runtime_defaults());
-        providers
-            .rebuild_runtime_index(&accounts)
-            .context("compile Provider runtime index")?;
         let mut usage = match authoritative.as_mut() {
             Some(stores) => std::mem::take(&mut stores.usage),
             None => UsageStore::load_or_default(&config_dir)?,
@@ -7048,6 +7050,18 @@ impl ServerStateInner {
                 legacy_share_load.store
             }
         };
+        antigravity_retirement::migrate(
+            &config_dir,
+            &config,
+            &mut providers,
+            &mut accounts,
+            &mut shares,
+            |_| false,
+        )?;
+        providers.set_runtime_defaults(config.provider_runtime_defaults());
+        providers
+            .rebuild_runtime_index(&accounts)
+            .context("compile Provider runtime index")?;
         let quota_restored =
             account_reset::apply_restore_quota_fence(&config_dir, &mut shares, &mut usage)?;
         if quota_restored {
@@ -7402,8 +7416,6 @@ impl ServerStateInner {
             account_refresh_locks: AccountRefreshLocks::default(),
             codex_banked_reset_locks: AccountRefreshLocks::default(),
             buddy_checkin_locks: AccountRefreshLocks::default(),
-            agy_project_locks: AccountRefreshLocks::default(),
-            agy_projects: agy_project::ProjectCache::default(),
             native_refresh_receipt_journal: Mutex::new(NativeRefreshReceiptJournal::default()),
             account_in_flight: Arc::new(AccountInFlightTracker::default()),
             share_in_flight: Arc::new(ShareInFlightTracker::default()),
@@ -8542,6 +8554,7 @@ impl ServerStateInner {
 
     pub async fn reload_persistent_stores(&self) -> anyhow::Result<()> {
         let _references = self.reference_mutations.lock().await;
+        let _lifecycle = self.share_lifecycle.lock().await;
         let _provider_commit = self.provider_commits.lock().await;
         let _workspace_transaction = self.codex_workspace_rebind_transactions.lock().await;
         let _quota = self.share_quota_mutations.lock().await;
@@ -8586,14 +8599,10 @@ impl ServerStateInner {
             Some(stores) => std::mem::take(&mut stores.providers),
             None => ProviderStore::load_runtime_or_default(&self.config_dir)?,
         };
-        let accounts = match authoritative.as_mut() {
+        let mut accounts = match authoritative.as_mut() {
             Some(stores) => std::mem::take(&mut stores.accounts),
             None => AccountStore::load_or_default(&self.config_dir)?,
         };
-        providers.set_runtime_defaults(config.provider_runtime_defaults());
-        providers
-            .rebuild_runtime_index(&accounts)
-            .context("compile Provider runtime index")?;
         let mut usage = match authoritative.as_mut() {
             Some(stores) => std::mem::take(&mut stores.usage),
             None => UsageStore::load_or_default(&self.config_dir)?,
@@ -8622,6 +8631,18 @@ impl ServerStateInner {
                 legacy_share_load.store
             }
         };
+        antigravity_retirement::migrate(
+            &self.config_dir,
+            &config,
+            &mut providers,
+            &mut accounts,
+            &mut shares,
+            |id| self.share_in_flight.has_in_flight(id),
+        )?;
+        providers.set_runtime_defaults(config.provider_runtime_defaults());
+        providers
+            .rebuild_runtime_index(&accounts)
+            .context("compile Provider runtime index")?;
         let (preserved_client_state, rebased_client_share_subdomains) =
             reconcile_client_subdomain_adoption_on_reload(
                 &current_config,
@@ -8719,6 +8740,7 @@ impl ServerStateInner {
     ) -> anyhow::Result<crate::infra::backup::BackupRestoreResult> {
         let _backup_operation = self.backup_operations.lock().await;
         let _references = self.reference_mutations.lock().await;
+        let _lifecycle = self.share_lifecycle.lock().await;
         let _provider_commit = self.provider_commits.lock().await;
         let _workspace_transaction = self.codex_workspace_rebind_transactions.lock().await;
         let _quota = self.share_quota_mutations.lock().await;
@@ -10103,7 +10125,9 @@ impl ServerStateInner {
         store
             .list(app)
             .iter()
-            .filter(|stored| stored.has_current_client_profile() || stored.retirement().is_some())
+            .filter(|stored| {
+                stored.has_current_client_profile() || stored.provider_type.is_retired()
+            })
             .map(|stored| {
                 ProviderView::from_stored_with_order_and_runtime(
                     stored,
@@ -20007,15 +20031,6 @@ impl ServerStateInner {
         let Some(share) = share else {
             return Ok(Err(SharePatchError::NotFound));
         };
-        let enabled = enabled_apps_from_share_support(&support);
-        if enabled.iter().any(|app| {
-            *app != AppKind::Gemini
-                && share.bound_provider_type(*app) == Some(ProviderType::AntigravityOAuth)
-        }) {
-            return Ok(Err(SharePatchError::Invalid(
-                ProviderType::ANTIGRAVITY_GEMINI_ONLY_REASON.into(),
-            )));
-        }
         let providers = self.providers.read().await.clone();
         let Some(bundle_id) = share_bundle_id(&providers, &share) else {
             if support.gemini
@@ -20042,6 +20057,7 @@ impl ServerStateInner {
                 .await;
         };
 
+        let enabled = enabled_apps_from_share_support(&support);
         if enabled.is_empty() {
             return Ok(Err(SharePatchError::Invalid(
                 "at least one bound app API must stay enabled".to_string(),
@@ -23326,27 +23342,24 @@ fn build_router_share_upsert_ops_with_policy<'a>(
             .filter(|share| share_ids.contains(&share.id))
             .cloned()
             .collect::<Vec<_>>();
-        // Capability loss must isolate managed v9 Shares without blocking
-        // unrelated ordinary Shares in the same synchronization batch.
+        // The Router requires an enabled API in an upsert. Leave Shares
+        // awaiting retirement or reconfiguration out of the update batch.
         let unsupported = shares
             .iter()
             .filter_map(|share| {
-                let mut enabled = crate::domain::sharing::shares::share_enabled_apps(share);
-                let mut retired_antigravity = false;
-                enabled.retain(|app| {
-                    let retired = *app != AppKind::Gemini
-                        && share.bound_provider_type(*app) == Some(ProviderType::AntigravityOAuth);
-                    retired_antigravity |= retired;
-                    !retired
-                });
+                let enabled = crate::domain::sharing::shares::share_enabled_apps(share);
                 let only_gemini = enabled.len() == 1 && enabled.contains(&AppKind::Gemini);
-                let reason = if retired_antigravity && enabled.is_empty() {
-                    ProviderType::ANTIGRAVITY_GEMINI_ONLY_REASON
+                let reason = if enabled.is_empty() {
+                    "SHARE_APP_API_DISABLED"
+                } else if enabled.iter().all(|app| {
+                    share
+                        .bound_provider_type(*app)
+                        .is_some_and(ProviderType::is_retired_antigravity)
+                }) {
+                    crate::proxy::ProxyError::ANTIGRAVITY_RETIRED_CODE
                 } else if only_gemini
-                    && !share_gemini_provider(share, &providers).is_some_and(|provider| {
-                        provider.supports_client_app()
-                            && (!retired_antigravity || surface_enabled(&provider.provider))
-                    })
+                    && !share_gemini_provider(share, &providers)
+                        .is_some_and(StoredProvider::supports_client_app)
                 {
                     "GEMINI_PROVIDER_UNSUPPORTED"
                 } else if only_gemini && !gemini_ingress_supported {
@@ -24790,6 +24803,49 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn antigravity_retirement_does_not_block_other_share_descriptors() {
+        let state = test_state();
+        configure_registered_test_router(&state, "http://127.0.0.1:9", "retirement").await;
+        create_router_shares(&state, "retirement", 3).await;
+        state
+            .mutate_shares_immediate(|store| {
+                let retired = &mut store.shares[0];
+                retired.app = AppKind::Gemini;
+                retired.provider_type = ProviderType::AntigravityOAuth;
+                retired.bindings[0].app = retired.app;
+                retired.bindings[0].provider_type = retired.provider_type;
+                store.shares[1].enabled_apps = Some(BTreeSet::new());
+            })
+            .await
+            .unwrap();
+
+        let ids = (0..3).map(|index| format!("retirement{index}")).collect();
+        let ops = build_router_share_upsert_ops(&state, &ids).await.unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].share.as_ref().unwrap().share_id, "retirement2");
+        state
+            .mutate_shares(|store| {
+                assert_eq!(
+                    store
+                        .get("retirement0")
+                        .unwrap()
+                        .router_last_sync_error
+                        .as_deref(),
+                    Some(crate::proxy::ProxyError::ANTIGRAVITY_RETIRED_CODE),
+                );
+                assert_eq!(
+                    store
+                        .get("retirement1")
+                        .unwrap()
+                        .router_last_sync_error
+                        .as_deref(),
+                    Some("SHARE_APP_API_DISABLED"),
+                );
+            })
+            .await;
     }
 
     fn router_share_usage_log(request_id: &str, share_id: &str) -> UsageLog {

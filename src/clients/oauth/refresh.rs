@@ -205,8 +205,6 @@ pub fn account_has_refresh_token(account: &Account) -> bool {
 
 pub fn account_needs_native_refresh(account: &Account, now_ms: i64) -> bool {
     !account.needs_relogin
-        && (account.provider_type != ProviderType::AgyOAuth
-            || crate::domain::accounts::agy::issued_to_this_client(account))
         && provider_native_refresh_available(account.provider_type)
         && account_has_refresh_token(account)
         && (account
@@ -496,11 +494,7 @@ where
             }
         };
         if !response.status.is_success() {
-            let classified = classify_oauth_response(
-                account.provider_type,
-                response.status.as_u16(),
-                &response.body,
-            );
+            let classified = classify_oauth_error(Some(response.status.as_u16()), &response.body);
             let failure = AccountRefreshFailure::from_classification(
                 Some(response.status.as_u16()),
                 classified,
@@ -522,19 +516,10 @@ where
         })?;
         let token_response: OAuthTokenResponse =
             serde_json::from_value(raw.clone()).map_err(|error| {
-                if account.provider_type == ProviderType::AgyOAuth {
-                    return AccountRefreshFailure::outcome_unknown(
-                        "Google returned invalid Antigravity refresh fields",
-                    );
-                }
                 AccountRefreshFailure::outcome_unknown(format!(
                     "OAuth refresh response is missing token fields: {error}"
                 ))
             })?;
-        if account.provider_type == ProviderType::AgyOAuth {
-            crate::domain::accounts::agy::validate_token_response(&token_response, false)
-                .map_err(AccountRefreshFailure::outcome_unknown)?;
-        }
         let receipt = refresh_update_from_token_response(
             account.provider_type,
             &token_response,
@@ -990,13 +975,6 @@ pub async fn execute_oauth_token_request(
     context: impl Into<String>,
 ) -> Result<(OAuthTokenResponse, serde_json::Value), AccountRefreshFailure> {
     let context = context.into();
-    if provider_type == ProviderType::AgyOAuth
-        && request.url != crate::domain::accounts::agy::TOKEN_URL
-    {
-        return Err(AccountRefreshFailure::bad_request(
-            "Invalid Antigravity token endpoint",
-        ));
-    }
     crate::domain::accounts::oauth::ensure_oauth_available(provider_type)
         .map_err(|e| AccountRefreshFailure::bad_request(e.to_string()))?;
     let requests = oauth_token_request_fallbacks(provider_type, request);
@@ -1021,45 +999,6 @@ pub async fn execute_oauth_token_request(
     }))
 }
 
-fn classify_oauth_response(
-    provider_type: ProviderType,
-    status: u16,
-    body: &str,
-) -> OAuthErrorClassification {
-    if provider_type != ProviderType::AgyOAuth {
-        return classify_oauth_error(Some(status), body);
-    }
-    let response = serde_json::from_str::<serde_json::Value>(body).ok();
-    let code = response.as_ref().and_then(|value| value["error"].as_str());
-    // Use structured Google error codes. Descriptions may echo request data.
-    let mut error = classify_oauth_error(Some(status), code.unwrap_or_default());
-    error.message = match code {
-        Some("invalid_scope") => {
-            error.kind = OAuthErrorKind::Unsupported;
-            error.retryable = false;
-            error.immediate_relogin = false;
-            error.refresh_token_may_have_rotated = false;
-            "Google did not grant the requested Antigravity OAuth scope".into()
-        }
-        Some("invalid_client" | "unauthorized_client") => {
-            error.kind = OAuthErrorKind::ProviderRejected;
-            error.retryable = false;
-            error.immediate_relogin = false;
-            error.refresh_token_may_have_rotated = false;
-            "Google rejected the built-in Antigravity OAuth registration".into()
-        }
-        Some("invalid_grant") => {
-            error.immediate_relogin = true;
-            "Google rejected the Antigravity authorization grant".into()
-        }
-        _ => format!(
-            "Google rejected the Antigravity OAuth request ({:?})",
-            error.kind
-        ),
-    };
-    error
-}
-
 pub async fn execute_oauth_json_request(
     http: &reqwest::Client,
     provider_type: ProviderType,
@@ -1071,8 +1010,7 @@ pub async fn execute_oauth_json_request(
         .await
         .map_err(|error| AccountRefreshFailure::request_failed(context.clone(), error))?;
     if !response.status.is_success() {
-        let classified =
-            classify_oauth_response(provider_type, response.status.as_u16(), &response.body);
+        let classified = classify_oauth_error(Some(response.status.as_u16()), &response.body);
         return Err(AccountRefreshFailure::from_classification(
             Some(response.status.as_u16()),
             classified,
@@ -1098,8 +1036,7 @@ async fn execute_single_oauth_token_request(
         .await
         .map_err(|error| AccountRefreshFailure::request_failed(context.to_string(), error))?;
     if !response.status.is_success() {
-        let classified =
-            classify_oauth_response(provider_type, response.status.as_u16(), &response.body);
+        let classified = classify_oauth_error(Some(response.status.as_u16()), &response.body);
         return Err(AccountRefreshFailure::from_classification(
             Some(response.status.as_u16()),
             classified,
@@ -1113,20 +1050,11 @@ async fn execute_single_oauth_token_request(
     })?;
     let token_response: OAuthTokenResponse =
         serde_json::from_value(raw.clone()).map_err(|error| {
-            if provider_type == ProviderType::AgyOAuth {
-                return AccountRefreshFailure::parse(
-                    "Google returned invalid Antigravity token fields",
-                );
-            }
             AccountRefreshFailure::parse(format!(
                 "{context} response is missing token fields for {}: {error}",
                 provider_type.as_str()
             ))
         })?;
-    if provider_type == ProviderType::AgyOAuth {
-        crate::domain::accounts::agy::validate_token_response(&token_response, true)
-            .map_err(AccountRefreshFailure::parse)?;
-    }
     Ok((token_response, raw))
 }
 

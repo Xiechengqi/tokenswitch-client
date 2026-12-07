@@ -1591,12 +1591,20 @@ impl ShareStore {
         accounts: &AccountStore,
         root_key: &[u8; 32],
     ) -> Vec<ShareIntegrityOutcome> {
+        self.repair_integrity_for_shares(providers, accounts, root_key, None)
+    }
+
+    pub(crate) fn repair_integrity_for_shares(
+        &mut self,
+        providers: &ProviderStore,
+        accounts: &AccountStore,
+        root_key: &[u8; 32],
+        share_ids: Option<&BTreeSet<String>>,
+    ) -> Vec<ShareIntegrityOutcome> {
         let mut outcomes = Vec::new();
-        for share in self
-            .shares
-            .iter_mut()
-            .filter(|share| share.status != "deleted")
-        {
+        for share in self.shares.iter_mut().filter(|share| {
+            share.status != "deleted" && share_ids.is_none_or(|ids| ids.contains(&share.id))
+        }) {
             let mut repaired = false;
             if share.bindings.is_empty() {
                 let primary_exists = providers.providers.iter().any(|stored| {
@@ -4749,6 +4757,15 @@ fn apply_managed_grant_operation(
 
     match operation.action {
         ShareManagedGrantAction::Upsert => {
+            if share_enabled_apps(share).iter().all(|app| {
+                share
+                    .bound_provider_type(*app)
+                    .is_some_and(ProviderType::is_retired_antigravity)
+            }) {
+                return Err(SharePatchError::Invalid(
+                    "Share has no enabled API available for Market grants".into(),
+                ));
+            }
             let mut policy = operation.policy.clone().ok_or_else(|| {
                 SharePatchError::Invalid("managed grant upsert requires policy".to_string())
             })?;
@@ -6024,6 +6041,51 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn antigravity_retirement_blocks_new_market_grants_and_accepts_revocation() {
+        let mut store = ShareStore::default();
+        let original = store.upsert(codex_share_input("retired-market")).unwrap();
+        let existing = managed_operation(
+            "original-grant",
+            "existing-entitlement",
+            original.config_revision,
+            ShareManagedGrantAction::Upsert,
+            "existing@example.com",
+        );
+        let revision = apply_managed(&mut store, &original.id, existing)
+            .unwrap()
+            .config_revision;
+        let share = &mut store.shares[0];
+        share.app = AppKind::Gemini;
+        share.provider_type = ProviderType::AntigravityOAuth;
+        share.bindings[0].app = share.app;
+        share.bindings[0].provider_type = share.provider_type;
+
+        let mut new_grant = managed_operation(
+            "new-grant",
+            "new-entitlement",
+            revision,
+            ShareManagedGrantAction::Upsert,
+            "new@example.com",
+        );
+        new_grant.share_sequence = 2;
+        let error = apply_managed(&mut store, &original.id, new_grant).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Share has no enabled API available"));
+
+        let mut revoke = managed_operation(
+            "revoke-grant",
+            "existing-entitlement",
+            revision,
+            ShareManagedGrantAction::Revoke,
+            "existing@example.com",
+        );
+        revoke.share_sequence = 2;
+        let revoked = apply_managed(&mut store, &original.id, revoke).unwrap();
+        assert!(!revoked.user_grants["existing@example.com"].active);
     }
 
     #[test]

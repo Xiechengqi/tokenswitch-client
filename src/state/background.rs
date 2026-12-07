@@ -1058,6 +1058,9 @@ pub fn spawn_value_quota_sweeper(state: ServerState) {
 }
 
 pub(super) async fn run_periodic_share_sync_retry_once(state: &ServerState) {
+    if let Err(error) = state.finish_antigravity_retirement().await {
+        tracing::warn!(%error, "Antigravity retirement cleanup remains pending");
+    }
     let config = state.config_snapshot().await;
     if !config.has_registered_router_identity() {
         return;

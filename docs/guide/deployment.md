@@ -168,14 +168,6 @@ docker run -d --name tokenswitch-client \
   tokenswitch-client
 ```
 
-自建镜像需要 Agy 网页登录时，在构建环境中提供 `TOKENSWITCH_BUNDLED_AGY_CLIENT_ID` 和 `TOKENSWITCH_BUNDLED_AGY_CLIENT_SECRET`，由 BuildKit 转交给 Cargo。构建阶段重新执行，确保使用本次提供的凭据。
-
-```bash
-docker buildx build --load --no-cache-filter builder -t tokenswitch-client \
-  --secret id=agy_client_id,env=TOKENSWITCH_BUNDLED_AGY_CLIENT_ID \
-  --secret id=agy_client_secret,env=TOKENSWITCH_BUNDLED_AGY_CLIENT_SECRET .
-```
-
 容器健康检查应访问宿主暴露的 `/health`，或在编排系统里配置 HTTP healthcheck：
 
 ```yaml

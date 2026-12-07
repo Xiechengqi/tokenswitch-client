@@ -11,32 +11,6 @@
     "reauthorize": "重新授權",
     "invalidLink": "Devin 授權連結無效。"
   },
-  "agyCode": {
-    "generate": "產生 Google 授權連結",
-    "regenerate": "重新產生授權連結",
-    "invalidLink": "Google 授權連結無效。",
-    "copyFailed": "複製失敗，請選取連結複製。",
-    "code": "一次性授權碼",
-    "add": "新增帳戶",
-    "authorized": "已授權",
-    "reauthorize": "請重新授權",
-    "project": {
-      "unchecked": "Gemini 可用性待檢查",
-      "ready": "Gemini 模型已就緒",
-      "ready_without_project": "Gemini 模型已就緒",
-      "setup_required": "暫時無法使用 Gemini 模型",
-      "validation_required": "需要 Google 驗證",
-      "ineligible": "Google 拒絕此帳號存取 Antigravity",
-      "missing": "暫時無法使用 Gemini 模型",
-      "unavailable": "暫時無法使用 Gemini 模型",
-      "provisioning": "Project 開通中",
-      "confirmation_pending": "開通結果待確認",
-      "catalogUnavailable": "Gemini 模型目錄暫時無法使用",
-      "check": "檢查模型可用性",
-      "verify": "開啟 Antigravity 驗證"
-    },
-    "description": "在 Google 完成授權後，將一次性授權碼貼到這裡。"
-  },
   "providerRetirement": {
     "status": "供應商已退役",
     "details": "歷史紀錄",

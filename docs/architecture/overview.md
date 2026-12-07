@@ -92,7 +92,7 @@ Client 身份恢复与市场离线下架遵循 [专项契约](client-identity-re
 
 ### 3.2 proxy/
 
-平铺文件按供应商与关注点划分，主要有 `forwarder.rs`（转发主循环）、`adapters.rs`/`transforms.rs`/`stream_transforms.rs`（协议改写）、`streaming.rs`、`retry_policy.rs`、`request_governance.rs`、`usage.rs`，以及供应商专属的 `claude_oauth.rs` `codex_models.rs` `codex_request_policy.rs` `copilot_model_map.rs` `copilot_optimizer.rs` `grok.rs` `kimi.rs`/`kimi_runtime.rs` `kiro.rs` `qoder.rs`/`qoder_runtime.rs` `deepseek.rs` 等；子目录 `providers/`、`execution/`、`forwarder/`、`antigravity_oauth/`、`kiro/`、`deepseek/`、`qoder/`、`trae/`、`codebuddy/`、`opencode_zen/`、`web_session/`、`codex_instructions/` 等。
+平铺文件按供应商与关注点划分，主要有 `forwarder.rs`（转发主循环）、`adapters.rs`/`transforms.rs`/`stream_transforms.rs`（协议改写）、`streaming.rs`、`retry_policy.rs`、`request_governance.rs`、`usage.rs`，以及供应商专属的 `claude_oauth.rs` `codex_models.rs` `codex_request_policy.rs` `copilot_model_map.rs` `copilot_optimizer.rs` `grok.rs` `kimi.rs`/`kimi_runtime.rs` `kiro.rs` `qoder.rs`/`qoder_runtime.rs` `deepseek.rs` 等；子目录 `providers/`、`execution/`、`forwarder/`、`kiro/`、`deepseek/`、`qoder/`、`trae/`、`codebuddy/`、`opencode_zen/`、`web_session/`、`codex_instructions/` 等。
 
 Cursor 已于 `0141d00` 退役，`proxy/cursor/` 及其 h2 session、Responses continuation 和 Agent tool driver 一并删除；旧 Cursor 记录只读保留，迁移到 Grok Build。`proxy/tool_schema.rs` 现只修复 Codex Responses 拒绝的 JSON Schema 子集，不放宽有效约束。
 
@@ -174,11 +174,9 @@ Router 主调度 UTC 半小时槽，Server 本地 scheduler 兜底：同一 App/
 
 检查结果、调度资格和隧道连通性是独立信号。Share runtime 保留真实的 Healthy／Degraded／Unhealthy 观测；即使首个瞬态失败仍暂时允许调度，HTTP 429 也不能显示为成功。Router 以当前代表 App 和当前配置的固定周期证据统一卡片颜色：检查异常先黄，最近三次全失败红，证据缺失或过期灰，恢复需逐步排出最近失败；不据此改动 Server 的瞬态容错或市场资金结算。
 
-### 4.5 Antigravity OAuth
+### 4.5 Antigravity OAuth 退役
 
-Antigravity OAuth 的 Gemini Profile 使用 `special.antigravity_oauth` 驱动，绑定通过一次性码签发的 Agy 账号。Client 按账号授权、资格和目录选择 AICode 或 Cloud Code，模型目录和生成使用相同选择。Router 按签名 Profile 与 Driver 验证 Gemini 条目。历史 Claude Profile 保留原配置、Share 引用和账本。[推理与历史数据](../provider/antigravity-oauth.md#推理与历史数据)
-
-供应商向导和认证中心共用一次性码表单。Server 完成 PKCE 换码后保存签发时的 Client ID，后续刷新和转发都使用绑定的账号及身份代际。[协议证据](../provider/protocol-evidence.md#2026-12-05--agy-hosted-authorization-code) · [认证与发行](../provider/antigravity-oauth.md)
+Server 对历史 Antigravity 类型保留退役响应。启动与备份恢复先清理 Share 引用，再清理供应商及账号凭据。多绑定 Share 保留可用接口并通过既有 descriptor 同步。单绑定 Share 通过已持久化的删除操作通知 Router。有 Market 权益或终止确认待处理的记录继续由现有结算路径管理，清理任务等待这些引用解除。[迁移与历史数据](../provider/antigravity-oauth.md)
 
 ## 5. 相关文档
 
@@ -198,7 +196,7 @@ WorkBuddy 中国站个人账号可选每日签到由账号控制面持有，默�
 
 DeepSeek session 与 Trae catalog 使用共享不可变 payload，索引、payload 和 64 个独立活动 single-flight 都接进程父账本。DeepSeek 保留 256条/30分钟；Trae 保留128条、32 MiB缓存、8分钟fresh/24小时stale，超本类缓存上限时可返回仍计费的当前结果而不发布。替换、淘汰、失效与缓存析构不提前释放仍被调用方持有的对象；容量错误为503，不能触发登录失效或跨scope恢复。
 
-网页 runtime 在发网前为每个配置scope预留受限 session/auth 槽（最多1024 scope，session id≤512字节）；401/403失效标记不因TTL、容量或降低父限额而消失，仅凭据/配置scope代际变化或删除收回。无生产task写入。旧八类与Kimi/Copilot既有预算不重建；Gemini持久Account投影与Antigravity短期API复制不冒称独立长期缓存。上述为逻辑估算和所有权边界，不是RSS全覆盖或性能收益；合同见 `assets/contract/r5-shared-core.json`，真实operation仍live_pending。
+网页 runtime 在发网前为每个配置scope预留受限 session/auth 槽（最多1024 scope，session id≤512字节）；401/403失效标记不因TTL、容量或降低父限额而消失，仅凭据/配置scope代际变化或删除收回。无生产task写入。旧八类与Kimi/Copilot既有预算不重建。上述为逻辑估算和所有权边界，不是RSS全覆盖或性能收益；合同见 `assets/contract/r5-shared-core.json`，真实operation仍live_pending。
 
 ## 在线 Client 租约的管理接口审计
 

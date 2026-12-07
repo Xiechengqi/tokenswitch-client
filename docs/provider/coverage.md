@@ -38,7 +38,7 @@ Account manager inventory (`accounts/managers.rs::account_provider_types`): 24 s
 | `trae_raw_chat_intl` | claude, codex | server_extension | yes |
 | `cursor_oauth` |  | legacy_reader | yes |
 | `cursor_apikey` |  | legacy_reader | yes |
-| `antigravity_oauth` | gemini | core | yes |
+| `antigravity_oauth` |  | legacy_reader | yes |
 | `agy_oauth` |  | legacy_reader | yes |
 | `ollama_cloud` | claude, codex | core | yes |
 | `aws_bedrock` | claude | server_extension | yes |
@@ -137,7 +137,7 @@ Account manager inventory (`accounts/managers.rs::account_provider_types`): 24 s
 
 - `/api/accounts/capabilities` is the account-control-plane truth. In addition to the backward-compatible `supportsRefresh`, `supportsQuota`, and `supportsRefreshPlan` fields, it publishes `managerKind`, `refreshCapability`, `quotaCapability`, `supportsCachedQuota`, `supportsLiveQuotaRefresh`, `credentialOwnership`, `inferenceBindingSupported`, `deprecatedForInference`, and `migrationTarget`. The Web UI fails closed when this matrix is unavailable or a Provider type is absent.
 - The serialized proxy `AdapterCapability.supportsOAuthRefresh` field is a legacy adapter-transform flag and remains `false`; protocol adapters do not own credentials or perform refresh. Managed Account refresh truth comes only from `/api/accounts/capabilities` and the same-account execution/recovery path above, so the legacy flag must not be used to infer whether Copilot or another Account type can refresh.
-- OAuth and import-only managed types (`claude_oauth`, `codex_oauth`, `grok_oauth`, `kimi_code`, `qoder_cosy`, `github_copilot`, `deepseek_account`, and `kiro_oauth`) keep credentials in `accounts.json`. Historical Google subscription rows remain read-only. Agy account enrollment through its hosted code page and refresh require an OAuth registration supplied at build time. A managed Provider binds one compatible Account identity; the initial request and every retry stay on exactly that binding and cannot select from a pool, rotate to another Account, or escape to another Provider.
+- OAuth and import-only managed types (`claude_oauth`, `codex_oauth`, `grok_oauth`, `kimi_code`, `qoder_cosy`, `github_copilot`, `deepseek_account`, and `kiro_oauth`) keep credentials in `accounts.json`. Retired Antigravity types are recognized for migration and historical records. A managed Provider binds one compatible Account identity; the initial request and every retry stay on exactly that binding and cannot select from a pool, rotate to another Account, or escape to another Provider.
 - Static API Key/AWS types (`ollama_cloud`, `aws_bedrock`, `nvidia`, and `deepseek_api`) are Provider-owned credentials. Their legacy Account rows are metadata/quota compatibility only, report `inferenceBindingSupported=false`, and have `migrationTarget=provider`; the Provider editor must not offer those rows as inference bindings. Direct `claude`, `claude_auth`, `codex`, `gemini`, and `openrouter` credentials are likewise Provider-owned rather than Account-managed.
 - Recovery never changes identity. Where a managed OAuth driver has an implemented refresh path, the first eligible 401 before downstream commit may force-refresh the same bound Account once and replay once. A protocol-specific API-key exchange/re-resolution, when implemented, is constrained to the same Provider credential. A second 401, an ambiguous write/body failure, or any post-commit failure is terminal; none of these paths authorize cross-account or cross-Provider scheduling.
 
@@ -187,7 +187,7 @@ Account manager inventory (`accounts/managers.rs::account_provider_types`): 24 s
 - Local client, state, API, query, and rendering contracts cover methods/headers, body bounds, redirect refusal, error privacy, partial/stale merge, Bundle singleflight, post-commit warmup, deletion/rotation fences, in-flight old-generation discard, session authorization, response redaction, revision scope, and zero-value display. The generated coding-plan manifest independently checks these source tokens and fixture names. `cargo test ollama_cloud_live_account_usage_from_env -- --ignored` is an optional real-account smoke requiring `OLLAMA_API_KEY`; a missing environment input is not live evidence.
 
 - R5 KM-01/CORE-02 adds actual-owner process reservations for Kimi replay, Kimi/Copilot catalog snapshots and singleflight guards/waiters; optional replay retention may be refused without auth recovery or cooldown. R5 KM-02 scopes bounded local JSON Pointer normalization to Kimi Chat function schemas, preserving conjunctive constraints and rejecting cycles/remote refs/overflow rather than weakening them. Claude native schema and exact authenticated model authorization remain separate; assets/contract/r5-kimi-code.json records source and local policy with live_pending acceptance.
-- Antigravity OAuth serves the Gemini API with an explicitly bound hosted-code account. The normal Cloud Code lookup acquires the Project from Google and verifies the model catalog on the same origin. The catalog, model probe, and inference share the discovered route, including authorized Project-free and AICode routes. The authentication center shows authorization and Gemini availability, and checks saved Project operations by reading Google. The signed Share publishes a Gemini model probe. Historical Claude, IDE / Hub, Agy and Gemini CLI bindings retain their account and Share references.
+- Antigravity OAuth is retired. Startup and backup restore remove active Antigravity bindings and credentials after existing Share references and Market settlement have cleared.
 
 ### OAuth Share identity, binding, and recovery
 
@@ -429,7 +429,7 @@ Signed discovery intersects a complete bound-account catalog with the configured
 
 ### USD-equivalent metering
 
-All Registry-supported forwarding bindings share USD admission and settlement, independently of API key, OAuth, Coding Plan or Web Session credentials. The generated [metering inventory](../../assets/contract/value-metering-coverage.json) declares 41 families, 95 Profiles, 31 Drivers and 95 expanded Profile/Driver pairs. It verifies lifecycle ownership and hooks. Resolved legacy runtimes use their actual Driver.
+All Registry-supported forwarding bindings share USD admission and settlement, independently of API key, OAuth, Coding Plan or Web Session credentials. The generated [metering inventory](../../assets/contract/value-metering-coverage.json) declares 41 families, 95 Profiles, 30 Drivers and 93 expanded Profile/Driver pairs. It verifies lifecycle ownership and hooks. Resolved legacy runtimes use their actual Driver.
 
 Text uses the v10/v1 contract. Existing media, hosted tools and audio payloads require the explicit v11/v2 resource policy and a priced execution model/dimension. Missing model identities, resource prices or trustworthy usage are diagnosed separately from Provider eligibility. See [universal USD metering](../share/universal-value-metering.md) for evidence precision, retry/cancellation and rollout boundaries. All pairs remain live_pending.
 

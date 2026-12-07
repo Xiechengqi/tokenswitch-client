@@ -1,8 +1,8 @@
 # tokenswitch-client 订阅账号反代对比与增强计划
 
-## 2026-12-07 · Antigravity 仅保留 Gemini
+## 2026-12-07 · Antigravity OAuth 退役
 
-2026-12-05 起 Antigravity IDE 与 Agy CLI 的推理退役，下文涉及这两种类型的增强、回归和验收条目均为退役前的记录，源码链接固定在退役前提交 `8aef7c25`。2026-12-06 起只恢复了 Antigravity OAuth 的 Gemini 入口：供应商绑定网页一次性码授权的 Agy 账号，按 AICode、Cloud Code Project 或无 Project 路径发包，模型目录排除禁用、不可用、内部和未授权的行。Agy CLI 供应商、Antigravity 的 Claude 入口和旧 IDE 账号只有读兼容。工具签名回放、`CONTINUATION` 续段、`retrieveUserQuota` 额度解析、Compact 和目录思考档位没有随推理恢复，相关条目不再是待办。[当前说明](antigravity-oauth.md) · [推理路由](../../src/proxy/antigravity_oauth.rs) · [目录过滤](../../src/proxy/antigravity_oauth/aicode.rs) · [Gemini 动作](../../src/domain/providers/gemini_ingress.rs#L49)
+Antigravity OAuth 和 Agy OAuth 已退役。下文涉及 Antigravity 或 Agy 的协议、回归、增强计划及验收项均为历史记录。Gemini 客户端 API 可用 Google Gemini API Key 与 Custom HTTP。[当前说明](antigravity-oauth.md) · [此前的推理路由](https://github.com/Xiechengqi/tokenswitch-client/blob/9158eb42d7a75350e8e06563cd94fb1e13427a24/src/proxy/antigravity_oauth.rs)
 
 ## 2026-12-03 · Cursor 退役与 Grok Build
 
@@ -16,7 +16,7 @@ Grok 普通 Share 目录按固定模型与透传策略展示。管理员保存�
 
 2026-12-02 按供应商目录的 `AGENTS.md` 复核了 20 个去重参考仓，并逐项对照 TokenSwitch Client 的本地实现。基线为 `7149228e5efb`，当前实施结果位于工作树。[各目录首选仓与提交](#参考快照与基线验证)
 
-账号管理清单有 22 类，含 15 类原生 OAuth、1 类 DeepSeek 导入账号、5 类静态凭据兼容记录和 1 类退役的 Gemini CLI。按实际驱动另核对了公开 Key、Custom、10 种产品与地区组合的 Coding Plan、Zen 和隐藏 Web。产品合同列出 29 个 ProviderType 和 42 个 App/ProviderType 组合，其中 17 个为核心组合、25 个为 Server 扩展。注册表另有 93 个 Profile。Gemini 对外入口限定为 Antigravity OAuth（仅 Gemini）、Google Gemini API Key 和 Custom。[Gemini 入口](../../src/domain/providers/gemini_ingress.rs#L24) · [账号清单](../../src/domain/accounts/managers.rs#L1052) · [产品合同](../../assets/contract/server-provider-requirements.json) · [逐类对照与下一项验收](#各账号类型的后续验收)
+账号管理清单包含原生 OAuth、导入账号、静态凭据与历史类型。按实际驱动另核对了公开 Key、Custom、10 种产品与地区组合的 Coding Plan、Zen 和隐藏 Web。产品合同列出 30 个 ProviderType 和 43 个 App/ProviderType 组合，其中 16 个为核心组合、27 个为 Server 扩展。[Gemini 入口](../../src/domain/providers/gemini_ingress.rs#L24) · [账号清单](../../src/domain/accounts/managers.rs#L1052) · [产品合同](../../assets/contract/server-provider-requirements.json) · [逐类对照与下一项验收](#各账号类型的后续验收)
 
 ### 本轮落地与剩余验收
 

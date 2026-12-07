@@ -49,7 +49,6 @@ pub struct PasswordLoginResponse {
 pub struct WebPrincipal {
     pub user_email: String,
     pub role: String,
-    pub(crate) session_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,12 +201,10 @@ impl WebAuthStore {
                 continue;
             }
             session.last_used_at = now.to_rfc3339();
-            let session_id = session.id.clone();
             self.persist(&sessions)?;
             return Ok(Some(WebPrincipal {
                 user_email: LOCAL_ADMIN_EMAIL.to_string(),
                 role: "admin".to_string(),
-                session_id,
             }));
         }
         Ok(None)

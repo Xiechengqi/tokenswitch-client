@@ -1612,18 +1612,14 @@ fn validate_operation_contract(
 ) -> anyhow::Result<()> {
     if driver.operations.forward == OperationSupport::Unsupported {
         let mut bound = profiles.iter().filter(|p| matches!(&p.driver_binding, DriverBinding::Fixed { driver_id } if driver_id == &driver.driver_id)).peekable();
-        let valid = if bound.peek().is_none() {
-            // Keep the retired Driver ID reserved for historical Antigravity bindings.
-            driver.driver_id.as_str() == "special.antigravity"
-        } else {
-            bound.all(|p| {
+        if bound.peek().is_none()
+            || !bound.all(|p| {
                 p.visibility == ProfileVisibility::Hidden
                     && p.creation_policy == CreationPolicy::ExistingOnly
                     && p.compatibility_provider_type
                         .is_some_and(ProviderType::is_retired)
             })
-        };
-        if !valid {
+        {
             bail!(
                 "driver {} cannot omit forward support for an active profile",
                 driver.driver_id
@@ -1889,29 +1885,16 @@ mod tests {
         let mut required = Vec::new();
         for item in requirements["providerTypes"].as_array().unwrap() {
             let provider_type: ProviderType = serde_json::from_value(item["id"].clone()).unwrap();
-            let account_type =
-                serde_json::from_value::<Option<ProviderType>>(item["accountProviderType"].clone())
-                    .unwrap()
-                    .unwrap_or(provider_type);
             for app in item["apps"].as_array().unwrap() {
                 required.push((
                     provider_type,
                     serde_json::from_value::<AppKind>(app.clone()).unwrap(),
-                    account_type,
                 ));
             }
         }
-        assert_eq!(required.len(), 44);
-        assert_eq!(
-            required
-                .iter()
-                .filter(|(provider, _, _)| *provider == ProviderType::AntigravityOAuth)
-                .map(|(_, app, _)| *app)
-                .collect::<Vec<_>>(),
-            [AppKind::Gemini]
-        );
+        assert_eq!(required.len(), 43);
 
-        for (provider_type, app, account_type) in required {
+        for (provider_type, app) in required {
             let profiles = provider_registry()
                 .profiles
                 .iter()
@@ -1943,7 +1926,7 @@ mod tests {
                 } = &profile.credential_policy
                 {
                     assert_eq!(
-                        *account_provider_type, account_type,
+                        *account_provider_type, provider_type,
                         "{}",
                         profile.profile_id
                     );
@@ -1999,7 +1982,7 @@ mod tests {
             }
             if profile
                 .compatibility_provider_type
-                .is_some_and(|provider_type| provider_type.app_retirement(profile.app).is_some())
+                .is_some_and(ProviderType::is_retired)
             {
                 assert_eq!(profile.visibility, ProfileVisibility::Hidden);
                 assert_eq!(profile.creation_policy, CreationPolicy::ExistingOnly);

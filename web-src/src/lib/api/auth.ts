@@ -2,7 +2,6 @@ import { invokeCommand } from "@/lib/runtime";
 import { isTenantHost } from "@/lib/embeddedAuth";
 
 export type ManagedAuthProvider =
-  | "agy_oauth"
   | "github_copilot"
   | "codex_oauth"
   | "grok_oauth"
@@ -62,37 +61,6 @@ export interface DeepSeekAccountStatus {
   accounts: DeepSeekAccount[];
 }
 
-export type AntigravityProjectStatus =
-  | "unchecked"
-  | "ready"
-  | "ready_without_project"
-  | "setup_required"
-  | "validation_required"
-  | "ineligible"
-  | "missing"
-  | "unavailable"
-  | "provisioning"
-  | "confirmation_pending";
-
-export interface AntigravityProjectView {
-  status: AntigravityProjectStatus;
-  checkedAtMs: number | null;
-  catalogReady: boolean | null;
-}
-
-export interface AntigravityProjectRequest {
-  accountId: string;
-  authIdentityGeneration: number;
-  action: "check" | "open";
-}
-
-export function authManageAntigravityProject({ accountId, authIdentityGeneration, action }: AntigravityProjectRequest) {
-  return invokeCommand<AntigravityProjectView>(
-    action === "open" ? "auth_open_agy_project" : "auth_check_agy_project",
-    { accountId, authIdentityGeneration },
-  );
-}
-
 export interface ManagedAuthAccount {
   id: string;
   provider: ManagedAuthProvider;
@@ -101,12 +69,11 @@ export interface ManagedAuthAccount {
   email?: string | null;
   displayName?: string | null;
   subscriptionLevel?: string | null;
+  requiresReauthorization?: boolean;
   avatar_url: string | null;
   authenticated_at: number;
   is_default: boolean;
   github_domain: string;
-  requiresReauthorization?: boolean;
-  antigravityProject?: AntigravityProjectView;
   workspaces?: Array<{ id: string; name: string }>;
   selected_workspace_id?: string | null;
   qoder?: {
@@ -203,7 +170,6 @@ export interface ImportQoderPatResponse {
  * 维持原来的"web 模式禁用"行为。
  */
 const WEB_PASTE_CAPABLE_PROVIDERS = new Set<ManagedAuthProvider>([
-  "agy_oauth",
   "claude_oauth",
   "grok_oauth",
 ]);
@@ -376,8 +342,7 @@ export async function authStartLogin(
 }
 
 /**
- * Completes a hosted authorization-code flow. The legacy deviceCode field
- * carries the OAuth state. New Agy sessions also send their session ID.
+ * Completes a hosted authorization-code flow with its OAuth state and session ID.
  */
 export async function authSubmitOauthCode(
   authProvider: ManagedAuthProvider,

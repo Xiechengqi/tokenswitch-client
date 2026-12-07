@@ -199,7 +199,6 @@ credential.
 | `GROK_OAUTH_CALLBACK_URL` | Grok 固定 loopback callback，默认 `http://127.0.0.1:56121/callback` | 可完整记录 |
 | `TOKENSWITCH_GROK_MODEL` | Grok normal-path probe 模型，默认 `grok-4.6` | 可完整记录；不能关闭 live gate |
 | `TOKENSWITCH_GROK_MEDIA_SMOKE` | `1` 时在 probe 中额外运行短图片生成 | 可完整记录；不能替代 media receipt |
-| `ANTIGRAVITY_OAUTH_REFRESH_TOKEN_FIXTURE` | Antigravity OAuth（仅 Gemini）手动导入 refresh token fixture | 不记录明文 |
 | `GITHUB_COPILOT_TEST_ACCOUNT` | GitHub Copilot device flow 测试账号 | 记录脱敏 email/账号名 |
 | `GITHUB_COPILOT_GITHUB_DOMAIN` | GitHub 或 GHES 域名，默认 `github.com` | 可完整记录 |
 | `GITHUB_COPILOT_TOKEN_FIXTURE` | Copilot/GitHub 已导入 token fixture | 不记录明文 |
@@ -289,13 +288,11 @@ TOKENSWITCH_CODEX_REAL_OPERATION=ws_prewarm node scripts/smoke/codex-real-receip
 23. 对同一账号建立两个 Share 和两个模型。普通 model-capacity/未知 Codex 429 只让当前 `(Share,runtime,model)` 冷却五分钟，另一个 Share/模型仍可用；`usage_limit_reached` 或明确耗尽 window 只冷却固定账号，不切换账号、Provider 或模型。随后开启 previous-response cache：HTTP JSON 聚合、任意 chunk 切分 SSE、text/binary WS 和 WS→HTTP fallback 的 completed 均可续接 function/custom/shell/MCP call/output；message、reasoning/encrypted content、image/web-search 不得进入缓存，server item id 必须删除，重复 `(type,call_id)` 不注入。更换 Share、签名用户、runtime、workspace、账号代际或 response id 均 miss；缺 principal、TTL 到期、failed/incomplete/error、超 8 MiB、超 200 items 均不写入。普通 continuation miss 保持既有上游清洗行为；只有 `previous_response_id` 加当前未配对 tool output 的必需上下文 miss 返回精确 409，body 必须含 `type=invalid_request_error`、`code=response_context_unavailable`、`param=previous_response_id`，当前已有完整 call/output pairing 时不得误报。
 24. 上述 Share 策略保存、Bundle Share 保存和 Router descriptor 同步均检查 camelCase/snake_case 兼容、默认值、10..10080 reset lead 校验、revision/fingerprint 变化和重启持久化。账号中心 active account 改变不得影响 Referral 的 Provider 身份或任一 Share 的 credits/reset/cooldown/cache namespace。
 
-### Agy 网页一次性码专项
+### Antigravity OAuth 退役验证
 
-1. 使用全新 Client 数据目录，从发行包启动 Server。在本地管理页以及 Router 的签名 Client 控制台，确认认证中心各显示一个 Antigravity 入口。
-2. 生成授权链接。确认 Google 同意页在用户点选后打开，回调为 `https://antigravity.google/oauth-callback`。把官方网页显示的授权码粘回原管理页。提交成功后核对账号身份。提交同一完成会话应返回同一个账号。
-3. 重启 Client 确认账号读取成功。用原账号执行 token 刷新，可在本地管理 API 调用 `POST /api/accounts/:id/refresh` 或观察后台提前刷新。撤销 Google 授权后，认证中心应提示重新授权。
-4. 用含历史 `gemini_cli`、`agy_oauth` 和 `antigravity_oauth` 记录的数据目录验证旧账号和 Share 可查，原 ID 与用量归属稳定。调用已退役的模型绑定应在访问上游前失败。
-5. 回执记录发行提交、架构、授权入口、首绑、重启和刷新结果，用脱敏 ID 关联同一账号。授权码、verifier、客户端密钥和 token 同时通过响应、日志和回执的泄漏检查。真实 Google 的同意、换码与刷新在完成上述步骤前保留 `live_pending`。本地 TLS fixture 覆盖协议合同。
+1. 用全新 Client 数据目录启动发行包。认证中心和供应商向导移除了 Antigravity OAuth，旧登录和 Project 请求返回退役错误。
+2. 用文件存储与 SQLite 的旧数据验证升级。多绑定 Share 保留可用接口，只有 Antigravity 的 Share 通过已持久化的删除操作通知 Router。对仍有 Market 租赁或终止回执的 Share，检查清理等待原有结算确认。
+3. 验证重启及恢复旧备份后仍执行退役。历史用量、订单和结算继续使用原标识。使用现有 Google Gemini API Key 与 Custom Provider 验证模型目录及生成。
 
 Grok OAuth 单账号专项补充：
 

@@ -4,7 +4,6 @@ import { Github, Sparkles } from "lucide-react";
 import { ClaudeIcon, CodexIcon, DeepSeekIcon } from "@/components/BrandIcons";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { AmazonQOAuthSection } from "@/components/providers/forms/AmazonQOAuthSection";
-import { AntigravityOAuthSection } from "@/components/providers/forms/AntigravityOAuthSection";
 import { ClaudeOAuthSection } from "@/components/providers/forms/ClaudeOAuthSection";
 import { CodeBuddyOAuthSection } from "@/components/providers/forms/CodeBuddyOAuthSection";
 import { CodexOAuthSection } from "@/components/providers/forms/CodexOAuthSection";
@@ -21,7 +20,7 @@ import type { CodeBuddySite } from "@/lib/api/auth";
 import type { BuddyProviderType } from "@/lib/api/providers";
 
 interface AuthCenterProviderEntry {
-  providerType: ManagedAccountSectionProviderType | "agy_oauth";
+  providerType: ManagedAccountSectionProviderType;
   value: string;
   icon: ReactNode;
   title: string;
@@ -72,14 +71,6 @@ export function getAuthCenterProviders(
       title: "Grok OAuth",
       description: t("settings.authCenter.grokOauthDescription"),
       content: <GrokOAuthSection showLoggedInAccounts />,
-    },
-    {
-      providerType: "agy_oauth",
-      value: "antigravity",
-      icon: <ProviderIcon icon="gemini" name="Antigravity" size={24} />,
-      title: "Antigravity",
-      description: t("agyCode.description"),
-      content: <AntigravityOAuthSection />,
     },
     {
       providerType: "kiro_oauth",

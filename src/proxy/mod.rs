@@ -5,7 +5,6 @@ pub mod adapters;
 mod anthropic_cache_control;
 mod anthropic_dateline;
 mod anthropic_semantics;
-pub(crate) mod antigravity_oauth;
 mod bedrock;
 mod buddy_schema;
 mod buddy_wire;
@@ -189,31 +188,14 @@ impl ProxyError {
     pub(crate) fn retired_provider(
         provider_type: crate::domain::providers::model::ProviderType,
     ) -> Option<Self> {
-        provider_type
-            .retirement()
-            .map(|(_, reason)| Self::retirement_error(provider_type, reason))
-    }
-
-    pub(crate) fn retired_stored_provider(
-        stored: &crate::domain::providers::store::StoredProvider,
-    ) -> Option<Self> {
-        stored
-            .retirement()
-            .map(|(_, reason)| Self::retirement_error(stored.provider_type, reason))
-    }
-
-    fn retirement_error(
-        provider_type: crate::domain::providers::model::ProviderType,
-        reason: &str,
-    ) -> Self {
-        Self {
+        provider_type.retirement().map(|(_, reason)| Self {
             status: if provider_type == crate::domain::providers::model::ProviderType::GeminiCli {
                 axum::http::StatusCode::BAD_REQUEST
             } else {
                 axum::http::StatusCode::GONE
             },
             message: reason.to_owned(),
-        }
+        })
     }
 
     const TOOL_JSON_INVALID_PREFIX: &'static str = "[TOOL_JSON_INVALID] ";
@@ -564,11 +546,8 @@ impl ProxyError {
     pub fn error_code(&self) -> &'static str {
         let message = self.message_without_retry_metadata();
         if self.status == axum::http::StatusCode::GONE
-            && matches!(
-                message,
-                crate::domain::providers::model::ProviderType::ANTIGRAVITY_RETIREMENT_REASON
-                    | crate::domain::providers::model::ProviderType::ANTIGRAVITY_GEMINI_ONLY_REASON
-            )
+            && message
+                == crate::domain::providers::model::ProviderType::ANTIGRAVITY_RETIREMENT_REASON
         {
             return Self::ANTIGRAVITY_RETIRED_CODE;
         }

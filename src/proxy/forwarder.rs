@@ -2474,7 +2474,6 @@ fn request_memory_enabled_for_provider(app: AppKind, provider_type: Option<Provi
                     provider_type,
                     ProviderType::CursorOAuth
                         | ProviderType::CursorApiKey
-                        | ProviderType::AntigravityOAuth
                         | ProviderType::GrokOAuth
                         | ProviderType::KiroOAuth
                         | ProviderType::AmazonQOAuth
@@ -3364,9 +3363,7 @@ async fn forward_with_attempt_inner(
                     replace_or_push_header(&mut target_headers, name, value);
                 }
             }
-            if route == ProxyRoute::ClaudeCountTokens
-                && !execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER)
-            {
+            if route == ProxyRoute::ClaudeCountTokens {
                 super::claude_oauth::normalize_count_tokens_body(&mut adapter_request.body)?;
                 adapter_request.stream_requested = false;
                 adapter_request.upstream_stream_requested = false;
@@ -3399,9 +3396,7 @@ async fn forward_with_attempt_inner(
             let materialized_auth = execution.materialize_auth(&accounts)?;
             execution.apply_auth(&mut target_headers, &mut url, &materialized_auth)?;
             apply_account_header_overrides(&mut target_headers, &stored, &accounts)?;
-            if route == ProxyRoute::ClaudeCountTokens
-                && !execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER)
-            {
+            if route == ProxyRoute::ClaudeCountTokens {
                 replace_or_push_owned_header(
                     &mut target_headers,
                     "anthropic-beta".to_string(),
@@ -3415,58 +3410,6 @@ async fn forward_with_attempt_inner(
                 &mut url,
                 &mut target_headers,
             )?;
-            if execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER) {
-                use super::antigravity_oauth::AntigravityRoute;
-                let authorization = if adapter_request.is_gemini_count_tokens() {
-                    None
-                } else {
-                    let bearer = authorization_from_owned_headers(&target_headers)
-                        .and_then(|value| value.strip_prefix("Bearer "))
-                        .filter(|value| !value.is_empty())
-                        .ok_or_else(|| {
-                            ProxyError::bad_request("Antigravity requires an OAuth access token")
-                        })?;
-                    Some(
-                        state
-                            .resolve_antigravity_route(
-                                &execution,
-                                &accounts,
-                                bearer,
-                                execution.request_timeout(),
-                            )
-                            .await?,
-                    )
-                };
-                target_headers
-                    .retain(|(name, _)| !name.eq_ignore_ascii_case("x-goog-user-project"));
-                if let Some(AntigravityRoute::AICode(grant)) = authorization.as_ref() {
-                    url = grant.prepare_generation(&mut adapter_request)?;
-                    replace_or_push_owned_header(
-                        &mut target_headers,
-                        "authorization".into(),
-                        format!("Bearer {}", grant.bearer()),
-                    );
-                } else {
-                    if let Some(origin) = authorization
-                        .as_ref()
-                        .and_then(AntigravityRoute::cloud_code_origin)
-                    {
-                        let action = adapter_request.gemini_action.ok_or_else(|| {
-                            ProxyError::bad_request("unsupported Antigravity Gemini action")
-                        })?;
-                        url = super::antigravity_oauth::endpoint(origin.url(), action);
-                    }
-                    super::antigravity_oauth::wrap_request(
-                        &mut adapter_request,
-                        authorization.as_ref(),
-                    )?;
-                }
-                replace_or_push_owned_header(
-                    &mut target_headers,
-                    "accept-encoding".into(),
-                    "identity".into(),
-                );
-            }
             if execution.driver_is("oauth.openai_codex") {
                 if let Some(scope) = codex_metadata_scope(&execution, &accounts) {
                     let (body, body_decision) =
@@ -3890,17 +3833,6 @@ async fn forward_with_attempt_inner(
             }
         };
         let provider_status = upstream.status();
-        if matches!(
-            provider_status,
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        ) && super::antigravity_oauth::aicode::is_generation(&url)
-        {
-            if let Some(bearer) = authorization_from_owned_headers(&target_headers)
-                .and_then(|value| value.strip_prefix("Bearer "))
-            {
-                state.invalidate_agy_aicode_token(bearer);
-            }
-        }
         let mut status = provider_status;
         if let Some(guard) = &value_attempt_guard {
             guard.mark_upstream_status(status.as_u16());
@@ -4791,14 +4723,6 @@ async fn forward_with_attempt_inner(
                         .unwrap_or("bedrock")
                         .to_string(),
                     attempt_context.request_memory(),
-                )?
-            } else if execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER) {
-                content_type = Some("text/event-stream".into());
-                response_headers.remove(CONTENT_LENGTH);
-                normalize_antigravity_stream(
-                    inner,
-                    attempt_context.request_memory(),
-                    super::antigravity_oauth::aicode::is_generation(&url),
                 )?
             } else {
                 inner.map_err(StreamReadError::Upstream).boxed()
@@ -6830,25 +6754,6 @@ async fn forward_with_attempt_inner(
         );
         let mut preserve_content_encoding = decoded.preserve_content_encoding;
         let mut bytes = decoded.body;
-        if execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER) && status.is_success() {
-            bytes = match super::antigravity_oauth::normalize_response(
-                &bytes,
-                super::antigravity_oauth::aicode::is_generation(&url),
-            ) {
-                Ok(body) => body,
-                Err(error) => {
-                    record_provider_outcome(
-                        &state,
-                        &stored,
-                        provider_outcome_from_status(error.status.as_u16()),
-                    )
-                    .await;
-                    return Err(error);
-                }
-            };
-            preserve_content_encoding = false;
-            content_type = Some("application/json".into());
-        }
         let next_body_retry_stage = if route == ProxyRoute::ClaudeMessages
             && execution.driver_is("oauth.claude_messages")
         {
@@ -31341,86 +31246,6 @@ fn normalize_bedrock_stream(
     .boxed())
 }
 
-fn normalize_antigravity_stream(
-    inner: BoxStream<'static, Result<Bytes, reqwest::Error>>,
-    memory: Option<&RequestMemoryBudget>,
-    aicode: bool,
-) -> Result<BoxStream<'static, Result<Bytes, StreamReadError>>, ProxyError> {
-    let decoder = super::sse_transport::SseEventDecoder::new(16 * 1024 * 1024);
-    let memory = memory.cloned();
-    let reservation = memory
-        .as_ref()
-        .map(|budget| {
-            budget
-                .reserve(RequestMemoryComponent::StreamRetainedState, 0)
-                .map_err(|error| error.into_proxy_error())
-        })
-        .transpose()?;
-    Ok(stream::try_unfold(
-        (inner, decoder, memory, reservation, false),
-        move |(mut inner, mut decoder, memory, reservation, mut finished)| async move {
-            while !finished {
-                let chunk = inner.try_next().await.map_err(StreamReadError::Upstream)?;
-                finished = chunk.is_none();
-                if let Some(reservation) = reservation.as_ref() {
-                    reservation
-                        .resize(
-                            decoder.retained_bytes().saturating_add(
-                                chunk
-                                    .as_ref()
-                                    .map_or(0, |chunk| chunk.len().saturating_mul(3)),
-                            ),
-                        )
-                        .map_err(|error| {
-                            StreamReadError::Normalization(error.into_proxy_error())
-                        })?;
-                }
-                let events = match chunk {
-                    Some(chunk) => decoder.push(&chunk),
-                    None => decoder.finish(),
-                }
-                .map_err(|error| {
-                    StreamReadError::Normalization(ProxyError::bad_gateway(error.to_string()))
-                })?;
-                let mut output = Vec::new();
-                for event in events.into_iter().filter(|event| event.has_data) {
-                    output.extend_from_slice(b"data: ");
-                    if event.data == b"[DONE]" {
-                        output.extend_from_slice(&event.data);
-                    } else {
-                        output.extend_from_slice(
-                            &super::antigravity_oauth::normalize_response(&event.data, aicode)
-                                .map_err(StreamReadError::Normalization)?,
-                        );
-                    }
-                    output.extend_from_slice(b"\n\n");
-                }
-                if let Some(reservation) = reservation.as_ref() {
-                    reservation
-                        .resize(decoder.retained_bytes())
-                        .map_err(|error| {
-                            StreamReadError::Normalization(error.into_proxy_error())
-                        })?;
-                }
-                if !output.is_empty() {
-                    let output = retain_request_bytes(
-                        Bytes::from(output),
-                        memory.as_ref(),
-                        RequestMemoryComponent::NormalizedEvent,
-                    )
-                    .map_err(StreamReadError::Normalization)?;
-                    return Ok(Some((
-                        output,
-                        (inner, decoder, memory, reservation, finished),
-                    )));
-                }
-            }
-            Ok(None)
-        },
-    )
-    .boxed())
-}
-
 struct StreamForwardState {
     inner: BoxStream<'static, Result<Bytes, StreamReadError>>,
     stored: StoredProvider,
@@ -33705,7 +33530,7 @@ fn select_share_provider<'a>(
         .ok_or_else(|| {
             ProxyError::not_found(format!("enabled Share provider not found: {provider_id}"))
         })?;
-    if let Some(error) = ProxyError::retired_stored_provider(stored) {
+    if let Some(error) = ProxyError::retired_provider(stored.provider_type) {
         return Err(error);
     }
     Ok((
@@ -36833,12 +36658,10 @@ mod tests {
     #[test]
     fn request_memory_scope_excludes_retired_google_providers() {
         assert!(request_memory_enabled_for_provider(AppKind::Codex, None));
-        for app in [AppKind::Claude, AppKind::Gemini] {
-            assert!(request_memory_enabled_for_provider(
-                app,
-                Some(ProviderType::AntigravityOAuth)
-            ));
-        }
+        assert!(!request_memory_enabled_for_provider(
+            AppKind::Claude,
+            Some(ProviderType::AntigravityOAuth)
+        ));
         assert!(!request_memory_enabled_for_provider(
             AppKind::Gemini,
             Some(ProviderType::AgyOAuth)

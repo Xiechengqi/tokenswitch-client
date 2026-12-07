@@ -51,7 +51,7 @@
 | [regression-matrix.json](provider/regression-matrix.json) | 数据 | 矩阵**真值来源**；`MATRIX_PATH` 默认值，被 `scripts/smoke/code-agent-matrix-summary.mjs`、`scripts/smoke/code-agent-regression.sh`、`scripts/static-checks.sh` 与 `scripts/release-readiness.sh` 消费 |
 | [transform-coverage.md](provider/transform-coverage.md) | 权威 | 跨协议 transform 覆盖 |
 | [claude-oauth.md](provider/claude-oauth.md) | 权威 | Claude OAuth 单账号反代 |
-| [antigravity-oauth.md](provider/antigravity-oauth.md) | 权威 | Agy 网页一次性码、发行凭据与推理驱动退役 |
+| [antigravity-oauth.md](provider/antigravity-oauth.md) | 权威 | Antigravity OAuth 退役、Share 迁移与历史数据 |
 | [codex-oauth.md](provider/codex-oauth.md) | 权威 | Codex OAuth 单账号反代 |
 | [grok-oauth.md](provider/grok-oauth.md) | 权威 | Grok OAuth 单账号反代 |
 | [kiro-prompt-cache.md](provider/kiro-prompt-cache.md) | 权威 | Kiro Prompt Caching 语义、usage 来源与 SQLite 持久化边界 |

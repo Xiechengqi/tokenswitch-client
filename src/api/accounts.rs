@@ -11,31 +11,6 @@ pub(in crate::api) struct CheckinAccountRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(in crate::api) struct AgyProjectRequest {
-    pub(in crate::api) account_id: String,
-    pub(in crate::api) auth_identity_generation: u64,
-}
-
-pub(in crate::api) fn project_control_error(error: anyhow::Error) -> ApiError {
-    use crate::state::ProjectControlError;
-    match error.downcast_ref::<ProjectControlError>() {
-        Some(ProjectControlError::NotFound) => ApiError::not_found(error.to_string()),
-        Some(ProjectControlError::Conflict) => ApiError::conflict(error.to_string()),
-        Some(ProjectControlError::ReauthorizationRequired) => {
-            ApiError::forbidden(error.to_string())
-        }
-        Some(ProjectControlError::Unavailable) => {
-            ApiError::service_unavailable_code("antigravity_project_unavailable", error.to_string())
-        }
-        None => match error.downcast::<crate::proxy::ProxyError>() {
-            Ok(error) => ApiError::proxy(error),
-            Err(error) => ApiError::internal(error),
-        },
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(in crate::api) struct CheckinPolicyRequest {
     pub auth_identity_generation: u64,
     pub revision: u64,
@@ -370,13 +345,15 @@ pub(in crate::api) async fn start_account_login(
     Json(input): Json<StartAccountLoginRequest>,
 ) -> Result<Json<StartAccountLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
+    if input.provider_type.is_retired_antigravity() {
+        return Err(ApiError::antigravity_retired());
+    }
     crate::domain::accounts::oauth::ensure_oauth_available(input.provider_type)
         .map_err(ApiError::bad_request)?;
     if input.provider_type == ProviderType::CodexOAuth {
         crate::api::invoke::handlers::require_secure_manual_cli_origin(&state, &headers).await?;
     }
     let redirect_uri = match input.provider_type {
-        ProviderType::AgyOAuth => input.redirect_uri,
         ProviderType::CodexOAuth => {
             Some(crate::domain::accounts::oauth::CODEX_CLI_REDIRECT_URI.to_string())
         }
@@ -387,7 +364,7 @@ pub(in crate::api) async fn start_account_login(
             .redirect_uri
             .or_else(|| Some(default_account_login_redirect_uri(&state))),
     };
-    let principal_id = principal.oauth_login_binding_id(input.provider_type, &state, &headers);
+    let principal_id = principal.oauth_binding_id();
     let managed_auth_operation = state.lock_managed_auth_operations().await;
     let login = state
         .mutate_oauth_logins(|store| {
@@ -410,19 +387,23 @@ pub(in crate::api) async fn cancel_account_login(
     Json(input): Json<CancelAccountLoginRequest>,
 ) -> Result<Json<CancelAccountLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
-    let binding_id = |kind| principal.oauth_login_binding_id(kind, &state, &headers);
+    let principal_id = principal.oauth_binding_id();
     let managed_auth_operation = state.lock_managed_auth_operations().await;
     let login = state
         .mutate_oauth_logins(|store| {
             let session_id = input.session_id.as_deref();
             let oauth_state = input.state.as_deref();
             let now = now_ms() as i64;
-            let kind =
-                store.provider_type_for_principal(session_id, oauth_state, binding_id, now)?;
+            let kind = store.provider_type_for_principal(
+                session_id,
+                oauth_state,
+                |_| principal_id.clone(),
+                now,
+            )?;
             store.cancel_for_principal_with_expected_provider(
                 session_id,
                 oauth_state,
-                &binding_id(kind),
+                &principal_id,
                 input.expected_provider_type.unwrap_or(kind),
                 now,
             )
@@ -1012,14 +993,14 @@ pub(in crate::api) async fn finish_account_login(
     Json(input): Json<FinishAccountLoginRequest>,
 ) -> Result<Json<FinishAccountLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
-    let binding_id = |kind| principal.oauth_login_binding_id(kind, &state, &headers);
+    let principal_id = principal.oauth_binding_id();
     let managed_auth_operation = state.lock_managed_auth_operations().await;
     let provider_type = state
         .mutate_oauth_logins(|store| {
             store.provider_type_for_principal(
                 input.session_id.as_deref(),
                 input.state.as_deref(),
-                binding_id,
+                |_| principal_id.clone(),
                 now_ms() as i64,
             )
         })
@@ -1029,7 +1010,6 @@ pub(in crate::api) async fn finish_account_login(
     if provider_type == ProviderType::CodexOAuth {
         crate::api::invoke::handlers::require_secure_manual_cli_origin(&state, &headers).await?;
     }
-    let principal_id = binding_id(provider_type);
     let managed_auth_operation = state.lock_managed_auth_operations().await;
     let mut finish = state
         .mutate_oauth_logins(|store| match input.expected_provider_type {
@@ -1068,16 +1048,13 @@ pub(in crate::api) async fn finish_account_login(
                 .ok_or_else(|| ApiError::not_found("completed oauth account not found"))?;
             Some(AccountLoginAccountSummary::from_account(&account))
         } else {
-            let owner = Some((principal_id.as_str(), &headers));
             Some(
-                execute_account_login_token_exchange(&state, &mut finish, owner)
-                    .await
-                    .map_err(|mut error| {
-                        if provider_type == ProviderType::AgyOAuth {
-                            error.code = Some("agy_login_restart_required");
-                        }
-                        error
-                    })?,
+                execute_account_login_token_exchange(
+                    &state,
+                    &mut finish,
+                    Some(principal_id.as_str()),
+                )
+                .await?,
             )
         }
     } else {
@@ -3009,8 +2986,11 @@ pub(in crate::api) async fn import_qoder_pat(
 pub(in crate::api) async fn execute_account_login_token_exchange(
     state: &ServerState,
     finish: &mut OAuthLoginFinish,
-    owner: Option<(&str, &HeaderMap)>,
+    owner: Option<&str>,
 ) -> Result<AccountLoginAccountSummary, ApiError> {
+    if finish.provider_type.is_retired_antigravity() {
+        return Err(ApiError::antigravity_retired());
+    }
     crate::domain::accounts::oauth::ensure_oauth_available(finish.provider_type)
         .map_err(ApiError::bad_request)?;
     let request = finish
@@ -3133,43 +3113,12 @@ pub(in crate::api) async fn execute_account_login_token_exchange(
         apply_verified_grok_identity(&mut input, verified);
     }
 
-    // Serialize the Agy commit with workspace transitions and recheck the
-    // authenticated owner after the upstream round trips.
-    let agy_owner = if finish.provider_type == ProviderType::AgyOAuth {
-        Some(owner.ok_or_else(|| {
-            ApiError::forbidden("Antigravity login requires an active administrator session")
-        })?)
-    } else {
-        None
-    };
-    let _workspace = if agy_owner.is_some() {
-        Some(state.market_workspace.commands.lock().await)
-    } else {
-        None
-    };
     let managed_auth_operation = state.lock_managed_auth_operations().await;
-    if let Some((binding, headers)) = agy_owner {
-        let still_authorized =
-            require_web_admin_session(state, headers)
-                .await
-                .is_ok_and(|principal| {
-                    principal.oauth_login_binding_id(ProviderType::AgyOAuth, state, headers)
-                        == binding
-                });
-        if !still_authorized {
-            state
-                .mutate_oauth_logins(|store| store.mark_exchange_failed(&finish.session_id))
-                .await;
-            return Err(ApiError::forbidden(
-                "Antigravity authorization session is no longer active",
-            ));
-        }
-    }
     state
         .mutate_oauth_logins(|store| {
             store.ensure_exchange_commit_allowed(
                 &finish.session_id,
-                owner.map(|(binding, _)| binding),
+                owner,
                 finish.provider_type,
                 now_ms() as i64,
             )
@@ -3216,20 +3165,6 @@ pub(in crate::api) async fn execute_account_login_token_exchange(
         finish.provider_type.as_str()
     );
 
-    drop(_workspace);
-    if account.provider_type == ProviderType::AgyOAuth {
-        if let Err(error) = state
-            .manage_agy_project(
-                account.id.clone(),
-                account.auth_identity_generation,
-                crate::domain::accounts::agy_project::ProjectAction::Check,
-            )
-            .await
-        {
-            tracing::debug!(%error, "Antigravity project check after authorization did not complete");
-        }
-    }
-
     Ok(AccountLoginAccountSummary::from_account(&account))
 }
 
@@ -3238,9 +3173,13 @@ async fn verify_and_mark_managed_account_input(
     input: &mut UpsertAccountInput,
     replace_account_record_id: bool,
 ) -> Result<(), ApiError> {
-    if let Some((_, reason)) = input.provider_type.account_retirement() {
-        return Err(ApiError::bad_request(reason));
+    if input.provider_type.is_retired_antigravity() {
+        return Err(ApiError::antigravity_retired());
     }
+    input
+        .provider_type
+        .ensure_active()
+        .map_err(ApiError::bad_request)?;
     match input.provider_type {
         ProviderType::DevinOAuth => {
             return Err(ApiError::bad_request(
@@ -3396,10 +3335,7 @@ pub(in crate::api) async fn execute_account_login_profile_request(
         );
     }
 
-    if !matches!(
-        provider_type,
-        ProviderType::GeminiCli | ProviderType::AgyOAuth
-    ) {
+    if provider_type != ProviderType::GeminiCli {
         return Ok(None);
     }
     let Some(request) = build_profile_request(provider_type, access_token) else {
@@ -3476,7 +3412,7 @@ pub(in crate::api) async fn delete_account(
                 .cancel_managed_auth_for_principal_under_operation_guard(
                     &managed_auth_operation,
                     provider_type,
-                    &principal.oauth_login_binding_id(provider_type, &state, &headers),
+                    &principal.oauth_binding_id(),
                     now_ms() as i64,
                 )
                 .await;
@@ -3553,12 +3489,8 @@ pub(in crate::api) async fn refresh_account(
         .find_account_by_id(&id)
         .await
         .ok_or_else(|| ApiError::not_found("account not found"))?;
-    if existing.provider_type == ProviderType::AgyOAuth
-        && !crate::domain::accounts::agy::issued_to_this_client(&existing)
-    {
-        return Err(ApiError::bad_request(
-            "Antigravity account requires a new web authorization",
-        ));
+    if existing.provider_type.is_retired_antigravity() {
+        return Err(ApiError::antigravity_retired());
     }
 
     if existing.provider_type == ProviderType::GitHubCopilot {
@@ -3821,7 +3753,7 @@ pub(in crate::api) async fn account_quota(
         }));
     }
 
-    if let Some((_, reason)) = existing.provider_type.account_retirement() {
+    if let Some((_, reason)) = existing.provider_type.retirement() {
         return Err(ApiError::new(StatusCode::GONE, reason));
     }
     let force = query.force.unwrap_or(false);

@@ -72,7 +72,6 @@ export function resolveManagedAccountCapabilityState(
 export function accountCapabilitySupportsAuthCenter(
   capability: AccountManagerCapability | undefined,
 ): boolean {
-  if (capability?.providerType === "agy_oauth") return capability.supportsStartLogin;
   return Boolean(
     accountCapabilitySupportsManagedBinding(capability) &&
     (capability?.supportsStartLogin || capability?.supportsImport),

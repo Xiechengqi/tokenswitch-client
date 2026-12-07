@@ -66,7 +66,9 @@ assert(
 );
 assert(
   repository.includes("validate_authoritative_graph") &&
-    repository.includes("subscription_reference_graph_errors") &&
+    repository.includes("validate_subscription_reference_graph") &&
+    repository.includes("validate_references(&providers, &accounts, &mut shares)") &&
+    state.includes("validate_backup_pair_with_reference_validation") &&
     repository.includes("validate_share_revision_transition"),
   "staged restore graph validation or Share revision CAS is incomplete",
 );

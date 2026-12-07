@@ -2,7 +2,6 @@
 // Extracted from src/api/mod.rs as part of R3.6/R3.7.
 
 include!("api_contract/antigravity_retirement.rs");
-include!("api_contract/agy_oauth.rs");
 include!("api_contract/buddy_login_site.rs");
 include!("api_contract/workbuddy_checkin.rs");
 include!("api_contract/opencode_zen.rs");
@@ -157,9 +156,6 @@ async fn spawn_fixed_endpoint_tls_mock(
                         | Some("api.githubcopilot.com:443")
                         | Some("oauth2.googleapis.com:443")
                         | Some("www.googleapis.com:443")
-                        | Some("aicode.googleapis.com:443")
-                        | Some("daily-cloudcode-pa.googleapis.com:443")
-                        | Some("cloudcode-pa.googleapis.com:443")
                 ) {
                     let _ = client
                         .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
@@ -192,7 +188,8 @@ async fn install_fixed_endpoint_test_client(
     state: &ServerState,
     proxy_address: std::net::SocketAddr,
 ) {
-    *state.http_client.write().await = tokenswitch_client::infra::http::direct_client_builder()
+    *state.http_client.write().await = reqwest::Client::builder()
+        .no_proxy()
         .danger_accept_invalid_certs(true)
         .proxy(reqwest::Proxy::all(format!("http://{proxy_address}")).unwrap())
         .build()
@@ -10858,7 +10855,6 @@ async fn every_create_allowed_provider_profile_has_a_working_creation_bridge() {
     };
 
     let state = test_state();
-    let agy_client_id = tokenswitch_client::domain::accounts::agy::client_id();
     let mut managed_types = provider_registry()
         .profiles
         .iter()
@@ -10874,14 +10870,10 @@ async fn every_create_allowed_provider_profile_has_a_working_creation_bridge() {
     state
         .mutate_accounts_immediate(move |accounts| {
             for provider_type in managed_types {
-                let mut account = test_account_input(
+                accounts.upsert(test_account_input(
                     &format!("profile-account-{}", provider_type.as_str()),
                     provider_type,
-                );
-                if provider_type == ProviderType::AgyOAuth {
-                    account.profile = agy_client_id.map(|id| json!({"agyWebClientId": id}));
-                }
-                accounts.upsert(account);
+                ));
             }
         })
         .await
@@ -10962,17 +10954,6 @@ async fn every_create_allowed_provider_profile_has_a_working_creation_bridge() {
             .unwrap();
         let status = response.status();
         let body = json_body(response).await;
-        if agy_client_id.is_none()
-            && matches!(
-                &profile.credential_policy,
-                CredentialPolicy::ManagedAccount {
-                    account_provider_type: ProviderType::AgyOAuth,
-                }
-            )
-        {
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-            continue;
-        }
         assert_eq!(
             status,
             StatusCode::OK,

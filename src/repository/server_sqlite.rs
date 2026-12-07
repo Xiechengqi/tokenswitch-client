@@ -348,6 +348,25 @@ pub(crate) fn upgrade_schema(config_dir: &Path) -> anyhow::Result<()> {
 }
 
 pub(crate) fn validate_backup_pair(stage_dir: &Path) -> anyhow::Result<()> {
+    validate_backup_pair_with_reference_validation(stage_dir, |providers, accounts, shares| {
+        crate::domain::sharing::subscription_identity::validate_subscription_reference_graph(
+            providers, accounts, shares,
+        )
+        .map(|_| ())
+        .map_err(|error| {
+            anyhow::anyhow!("staged SQLite subscription reference graph is invalid: {error}")
+        })
+    })
+}
+
+pub(crate) fn validate_backup_pair_with_reference_validation(
+    stage_dir: &Path,
+    validate_references: impl FnOnce(
+        &ProviderStore,
+        &AccountStore,
+        &mut ShareStore,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let marker =
         read_marker(stage_dir)?.context("SQLite backup is missing its migration marker")?;
     let database = database_path(stage_dir);
@@ -431,14 +450,22 @@ pub(crate) fn validate_backup_pair(stage_dir: &Path) -> anyhow::Result<()> {
         }
     }
     drop(statement);
-    validate_authoritative_graph(&connection, stage_dir)?;
+    validate_authoritative_graph(&connection, stage_dir, validate_references)?;
     Ok(())
 }
 
 /// Rebuild the three reference-bearing stores from the encrypted rollback
 /// payloads and validate their semantic graph. Materialization happens outside
 /// the staged backup so validation is read-only with respect to restore input.
-fn validate_authoritative_graph(connection: &Connection, key_dir: &Path) -> anyhow::Result<()> {
+fn validate_authoritative_graph(
+    connection: &Connection,
+    key_dir: &Path,
+    validate_references: impl FnOnce(
+        &ProviderStore,
+        &AccountStore,
+        &mut ShareStore,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let suffix: [u8; 8] = rand::random();
     let temporary = std::env::temp_dir().join(format!(
         "tokenswitch-client-store-validate-{}-{}",
@@ -469,7 +496,7 @@ fn validate_authoritative_graph(connection: &Connection, key_dir: &Path) -> anyh
             &crate::domain::accounts::store::accounts_path(&temporary),
         )
         .context("load Accounts while validating SQLite graph")?;
-        let shares = ShareStore::load_or_default(&temporary)
+        let mut shares = ShareStore::load_or_default(&temporary)
             .context("load Shares while validating SQLite graph")?;
 
         for (table, expected) in [
@@ -494,16 +521,7 @@ fn validate_authoritative_graph(connection: &Connection, key_dir: &Path) -> anyh
             account_key_hash(connection)? == expected_account_key_hash(&accounts),
             "staged SQLite Account rollback payload does not match normalized rows"
         );
-        if let Some(error) =
-            crate::domain::sharing::subscription_identity::subscription_reference_graph_errors(
-                &providers, &accounts, &shares,
-            )
-            .into_iter()
-            .next()
-        {
-            anyhow::bail!("staged SQLite subscription reference graph is invalid: {error}");
-        }
-        Ok(())
+        validate_references(&providers, &accounts, &mut shares)
     })();
     let cleanup = fs::remove_dir_all(&temporary);
     if result.is_ok() {

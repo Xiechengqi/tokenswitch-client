@@ -163,21 +163,21 @@ pub enum ProviderType {
 }
 
 impl ProviderType {
-    pub(crate) const ANTIGRAVITY_OAUTH_DRIVER: &'static str = "special.antigravity_oauth";
-    pub(crate) const ANTIGRAVITY_OAUTH_ORIGIN: &'static str = "https://cloudcode-pa.googleapis.com";
-    const ANTIGRAVITY_ONE_TIME_CODE_PROFILE_REVISION: u32 = 2;
     pub(crate) const ANTIGRAVITY_RETIREMENT_REASON: &'static str =
         "Antigravity OAuth is retired; existing records are read-only";
-    pub(crate) const ANTIGRAVITY_GEMINI_ONLY_REASON: &'static str =
-        "Antigravity OAuth is available on the Gemini API only";
 
     pub const fn retirement(self) -> Option<(Option<&'static str>, &'static str)> {
         match self {
             Self::GeminiCli => Some((None, "gemini_cli is retired")),
-            Self::AgyOAuth => Some((None, Self::ANTIGRAVITY_RETIREMENT_REASON)),
+            Self::AntigravityOAuth | Self::AgyOAuth => Some((None, Self::ANTIGRAVITY_RETIREMENT_REASON)),
             Self::CursorOAuth | Self::CursorApiKey => Some((Some("grok_oauth"), "Cursor is retired; select a separately authorized Grok Build OAuth account and model")),
             _ => None,
         }
+    }
+
+    /// Antigravity identifiers are still decoded for upgrades and historical records.
+    pub(crate) const fn is_retired_antigravity(self) -> bool {
+        matches!(self, Self::AntigravityOAuth | Self::AgyOAuth)
     }
 
     pub const fn is_retired_cursor(self) -> bool {
@@ -186,40 +186,6 @@ impl ProviderType {
 
     pub const fn is_retired(self) -> bool {
         self.retirement().is_some()
-    }
-
-    pub(crate) fn app_retirement(
-        self,
-        app: AppKind,
-    ) -> Option<(Option<&'static str>, &'static str)> {
-        if self == Self::DevinOAuth && app == AppKind::Gemini {
-            return Some((None, "Devin OAuth supports Claude and Codex"));
-        }
-        if self == Self::AntigravityOAuth && app != AppKind::Gemini {
-            return Some((None, Self::ANTIGRAVITY_GEMINI_ONLY_REASON));
-        }
-        self.retirement()
-    }
-
-    pub(crate) fn stored_retirement(
-        self,
-        app: AppKind,
-        profile_schema_revision: Option<u32>,
-    ) -> Option<(Option<&'static str>, &'static str)> {
-        if self == Self::AntigravityOAuth
-            && profile_schema_revision.unwrap_or_default()
-                < Self::ANTIGRAVITY_ONE_TIME_CODE_PROFILE_REVISION
-        {
-            return Some((None, Self::ANTIGRAVITY_RETIREMENT_REASON));
-        }
-        self.app_retirement(app)
-    }
-
-    pub(crate) const fn account_retirement(self) -> Option<(Option<&'static str>, &'static str)> {
-        match self {
-            Self::AntigravityOAuth => Some((None, Self::ANTIGRAVITY_RETIREMENT_REASON)),
-            _ => self.retirement(),
-        }
     }
 
     pub fn ensure_active(self) -> anyhow::Result<()> {

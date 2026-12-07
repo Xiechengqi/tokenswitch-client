@@ -1,7 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { authApi } from "@/lib/api";
-import type { AntigravityProjectRequest } from "@/lib/api/auth";
 import type {
   ManagedAuthProvider,
   ManagedAuthAccount,
@@ -11,7 +10,6 @@ import type {
   CodeBuddySite,
 } from "@/lib/api";
 import { oauthQuotaRootKey } from "@/lib/query/oauthQuotaKeys";
-import { HttpResponseError } from "@/lib/runtime";
 
 type PollingState = "idle" | "polling" | "success" | "error";
 
@@ -249,7 +247,7 @@ export function useManagedAuth(
         throw new Error("OAuth session is not active.");
       }
       if (polledAccount) return polledAccount;
-      if (authProvider === "agy_oauth" || authProvider === "devin_oauth") {
+      if (authProvider === "devin_oauth") {
         return authApi.authSubmitOauthCode(
           authProvider,
           params.deviceCode,
@@ -278,8 +276,7 @@ export function useManagedAuth(
     onError: (e, params) => {
       if (!isCurrentOperation(params.operationGeneration)) return;
       setError(e instanceof Error ? e.message : String(e));
-      if (authProvider === "devin_oauth" ||
-          (e instanceof HttpResponseError && e.code === "agy_login_restart_required")) {
+      if (authProvider === "devin_oauth") {
         retireOperation(params.operationGeneration);
         stopPolling();
         setDeviceCode(null);
@@ -335,13 +332,6 @@ export function useManagedAuth(
       console.error("[ManagedAuth] Failed to remove account:", e);
       setError(e instanceof Error ? e.message : String(e));
     },
-  });
-
-  const projectMutation = useMutation({
-    mutationFn: (request: AntigravityProjectRequest) => authApi.authManageAntigravityProject(request),
-    onMutate: () => setError(null),
-    onError: (failure) => setError(failure instanceof Error ? failure.message : String(failure)),
-    onSettled: () => invalidateManagedAccountViews(),
   });
 
   const setDefaultAccountMutation = useMutation({
@@ -547,8 +537,6 @@ export function useManagedAuth(
     isSettingDefaultAccount: setDefaultAccountMutation.isPending,
     isSettingWorkspace: setWorkspaceMutation.isPending,
     isSubmittingOauthCallback: submitOauthCallbackMutation.isPending,
-    manageAntigravityProject: projectMutation.mutate,
-    pendingProjectAccountId: projectMutation.isPending ? projectMutation.variables?.accountId : undefined,
     startAuth: startDefaultAuth,
     addAccount: startDefaultAuth,
     addAccountWithMode: startAuth,

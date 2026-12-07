@@ -354,7 +354,7 @@ fn validate_share_provider_reference(
         .iter()
         .find(|stored| stored.app == app && stored.provider.id == provider_id)
         .ok_or_else(|| ApiError::not_found("share Provider not found"))?;
-    if let Some((_, reason)) = stored.retirement() {
+    if let Some((_, reason)) = stored.provider_type.retirement() {
         return Err(ApiError::new(StatusCode::GONE, reason));
     }
     if !stored.supports_client_app() {
@@ -1202,7 +1202,7 @@ fn connect_info_for_share(
         let Some(binding) = share.bindings.iter().find(|binding| binding.app == *app) else {
             return false;
         };
-        binding.provider_type.app_retirement(*app).is_none()
+        !binding.provider_type.is_retired()
             && (*app != AppKind::Gemini
                 || (crate::domain::sharing::shares::share_app_api_enabled(share, *app)
                     && providers.providers.iter().any(|p| {

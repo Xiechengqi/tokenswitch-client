@@ -3,7 +3,7 @@
   "authority": "tokenswitch-client-product-requirements",
   "providerTypeSource": {
     "path": "src/domain/providers/model.rs",
-    "sha256": "6fc9c436304365077e88dd27ac86a8f3c739d5899f2786af7f25e37e9236238c"
+    "sha256": "cd49b2cb04f13ab6c047ebdd24e411ab028b81b6769599a7c9d5280a134ae12b"
   },
   "providerTypes": [
     { "variant": "Claude", "id": "claude", "label": "Anthropic official / API key", "apps": ["claude"], "coverageClass": "core" },
@@ -29,7 +29,7 @@
     { "variant": "TraeIntl", "id": "trae_raw_chat_intl", "label": "Trae Intl raw_chat", "apps": ["claude", "codex"], "coverageClass": "server_extension" },
     { "variant": "CursorOAuth", "id": "cursor_oauth", "label": "Retired Cursor OAuth (legacy reader only)", "apps": [], "coverageClass": "legacy_reader" },
     { "variant": "CursorApiKey", "id": "cursor_apikey", "label": "Retired Cursor API key (legacy reader only)", "apps": [], "coverageClass": "legacy_reader" },
-    { "variant": "AntigravityOAuth", "id": "antigravity_oauth", "label": "Antigravity OAuth", "apps": ["gemini"], "coverageClass": "core", "accountProviderType": "agy_oauth" },
+    { "variant": "AntigravityOAuth", "id": "antigravity_oauth", "label": "Retired Antigravity OAuth", "apps": [], "coverageClass": "legacy_reader" },
     { "variant": "AgyOAuth", "id": "agy_oauth", "label": "Retired Antigravity CLI / agy", "apps": [], "coverageClass": "legacy_reader" },
     { "variant": "OllamaCloud", "id": "ollama_cloud", "label": "Ollama API key", "apps": ["claude", "codex"], "coverageClass": "core" },
     { "variant": "AwsBedrock", "id": "aws_bedrock", "label": "AWS Bedrock compatibility schema", "apps": ["claude"], "coverageClass": "server_extension" },

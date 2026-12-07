@@ -838,9 +838,28 @@
   {
     "name": "family.antigravity_oauth",
     "bindings": {
+      "claude": "fixture-provider",
       "gemini": "fixture-provider"
     },
     "appProviders": {
+      "claude": [
+        {
+          "id": "fixture-provider",
+          "name": "Antigravity OAuth",
+          "app": "claude",
+          "bundleId": "fixture-private-bundle",
+          "providerIdentity": {
+            "schemaVersion": 1,
+            "familyId": "family.antigravity_oauth",
+            "category": "antigravity",
+            "displayName": "Antigravity OAuth",
+            "icon": "gemini",
+            "iconColor": "#00A67E",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
+            "revision": 7
+          }
+        }
+      ],
       "gemini": [
         {
           "id": "fixture-provider",
