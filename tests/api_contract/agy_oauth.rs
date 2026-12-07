@@ -767,10 +767,15 @@ mod agy_oauth {
                     Json(json!({"access_token":"uncertain-access","refresh_token":"uncertain-refresh","expires_in":3600,"scope":AICODE_SCOPE}))
                 }
             }))
-            .route("/v1alpha:fetchLicenses", get(|headers: HeaderMap| async move {
+            .route("/v1alpha:fetchLicenses", get(move |headers: HeaderMap| async move {
                 assert_eq!(headers["host"], "aicode.googleapis.com");
                 assert_eq!(headers["authorization"], "Bearer scoped-access");
-                Json(json!({"licenses":[]}))
+                let licenses = if authorize_without_project {
+                    json!([{"tierDisplayName":"fixture-private-tier"}])
+                } else {
+                    json!([])
+                };
+                Json(json!({"licenses":licenses}))
             }))
             .route("/oauth2/v1/userinfo", get(|| async { Json(json!({"id":"uncertain-fixture"})) }))
             .fallback_service(post({
@@ -920,6 +925,17 @@ mod agy_oauth {
             "{message}"
         );
         assert!(!message.contains("fixture-private-account"));
+        assert!(!message.contains("fixture-private-tier"));
+        let aicode = if authorize_without_project {
+            "Client could not read a usable tier from the AICode license response."
+        } else {
+            "Google returned no paid AICode license for this account."
+        };
+        assert!(message.contains(aicode), "{message}");
+        assert!(
+            message.contains("Google reported eligibility for Project setup."),
+            "{message}"
+        );
         catalog_forbidden.store(false, Ordering::SeqCst);
 
         projectless_catalog.store(authorize_without_project, Ordering::SeqCst);

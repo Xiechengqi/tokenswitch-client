@@ -1,5 +1,9 @@
 # Protocol evidence policy
 
+## 2026-12-07 · Antigravity model-test authorization evidence
+
+CLIProxyAPI retains the outcome of the scoped token, license and configuration checks separately. The Client now reports why AICode was unavailable and what Cloud Code reported about Project eligibility when the Project-free model test ends in a permission denial. An empty or explicitly free license list and a license response with unrecognized tier fields produce distinct diagnostics. The restart fixture covers both and verifies that private upstream fields stay out of the result. [Reference license outcomes](https://github.com/router-for-me/CLIProxyAPI/blob/c5e4a6d61331dc9f5fde088a11f76b75a49db96b/sdk/cliproxy/antigravity_models.go#L2461) · [Client contracts](tests/api_contract/agy_oauth.rs)
+
 ## 2026-12-07 · Antigravity Project reconciliation and Google denials
 
 Antigravity-Manager includes the Project returned by Google in its Daily model catalog request when a Project is available. Client now reconciles a saved `Unconfirmed` receipt when a fresh eligibility check for the same credential returns a usable Project. Catalog and generation use the origin of that lookup. A named operation or a saved expected Project still goes through its existing confirmation path. [Reference catalog](https://github.com/lbjlaq/Antigravity-Manager/blob/c6e10444c953dd1cebc0e28cc05dea3333288f52/src-tauri/src/modules/quota.rs#L520) · [Client reconciliation](src/state/agy_project.rs)

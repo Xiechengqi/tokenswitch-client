@@ -101,37 +101,84 @@ pub(in crate::proxy) fn is_generation(url: &str) -> bool {
         .is_some_and(|path| path.starts_with("/v1alpha:"))
 }
 
+pub(crate) enum Discovery<T> {
+    Granted(T),
+    Unavailable(UnavailableGrant),
+}
+
+pub(crate) enum UnavailableGrant {
+    AccountScopeMissing,
+    ScopedExchangeRejected,
+    ScopedTokenMissing,
+    LicenseEndpointUnavailable,
+    NoPaidLicense,
+    UnrecognizedLicense,
+    CatalogEndpointUnavailable,
+    EmptyCatalog,
+}
+
+impl UnavailableGrant {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::AccountScopeMissing => "The account authorization lacks the AICode scope.",
+            Self::ScopedExchangeRejected => {
+                "The scoped AICode token exchange is unavailable for this authorization."
+            }
+            Self::ScopedTokenMissing => {
+                "Google returned no token with the requested single AICode scope."
+            }
+            Self::LicenseEndpointUnavailable => {
+                "The AICode license endpoint is unavailable for this authorization."
+            }
+            Self::NoPaidLicense => "Google returned no paid AICode license for this account.",
+            Self::UnrecognizedLicense => {
+                "Client could not read a usable tier from the AICode license response."
+            }
+            Self::CatalogEndpointUnavailable => {
+                "The AICode catalog endpoint is unavailable for this authorization."
+            }
+            Self::EmptyCatalog => "Client found no supported models in Google's AICode catalog.",
+        }
+    }
+}
+
 pub(crate) async fn discover(
     client: &reqwest::Client,
     bearer: String,
     timeout: Duration,
-) -> Result<Option<Grant>, ControlFailure> {
+) -> Result<Discovery<Grant>, ControlFailure> {
     let started = Instant::now();
     let Some(licenses) = get(client, &bearer, LICENSES_PATH, timeout / 2).await? else {
-        return Ok(None);
+        return Ok(Discovery::Unavailable(
+            UnavailableGrant::LicenseEndpointUnavailable,
+        ));
     };
     let licenses = licenses
         .get("licenses")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid_config("invalid Antigravity AICode license response"))?;
-    let mut tiers = licenses
-        .iter()
-        .filter_map(|entry| {
-            entry
-                .get("userTier")
-                .or_else(|| entry.get("user_tier"))
-                .and_then(Value::as_str)
-        })
-        .filter(|tier| {
-            !tier.is_empty()
-                && tier.len() <= 64
-                && !tier.eq_ignore_ascii_case("free-tier")
-                && tier
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        });
+    let mut unrecognized = false;
+    let mut tiers = licenses.iter().filter_map(|entry| {
+        let tier = entry
+            .get("userTier")
+            .or_else(|| entry.get("user_tier"))
+            .and_then(Value::as_str)
+            .filter(|tier| {
+                !tier.is_empty()
+                    && tier.len() <= 64
+                    && tier
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            });
+        unrecognized |= tier.is_none();
+        tier.filter(|tier| !tier.eq_ignore_ascii_case("free-tier"))
+    });
     let Some(tier) = tiers.next() else {
-        return Ok(None);
+        return Ok(Discovery::Unavailable(if unrecognized {
+            UnavailableGrant::UnrecognizedLicense
+        } else {
+            UnavailableGrant::NoPaidLicense
+        }));
     };
     if tiers.any(|other| tier != other) {
         return Err(invalid_config(
@@ -143,10 +190,15 @@ pub(crate) async fn discover(
         return Err(invalid_config("Antigravity AICode discovery timed out"));
     }
     let Some(config) = get(client, &bearer, CONFIG_PATH, remaining).await? else {
-        return Ok(None);
+        return Ok(Discovery::Unavailable(
+            UnavailableGrant::CatalogEndpointUnavailable,
+        ));
     };
     let models = model_catalog(&config)?;
-    Ok((!models.is_empty()).then(|| Grant {
+    if models.is_empty() {
+        return Ok(Discovery::Unavailable(UnavailableGrant::EmptyCatalog));
+    }
+    Ok(Discovery::Granted(Grant {
         bearer,
         tier: tier.to_owned(),
         models,

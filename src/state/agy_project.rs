@@ -7,6 +7,7 @@ use crate::domain::accounts::{
     agy,
     oauth::{OAuthErrorKind, OAuthTokenResponse},
 };
+use crate::proxy::antigravity_oauth::aicode::{Discovery, UnavailableGrant};
 use crate::proxy::antigravity_oauth::{
     self, aicode, AntigravityRoute, ControlFailure, OnboardResult, ProjectLookup,
 };
@@ -179,15 +180,18 @@ impl ServerStateInner {
             return Ok(route);
         }
         let client = self.http_client().await;
-        if let Some((route, expires)) = self
+        let aicode_unavailable = match self
             .discover_aicode(&target, &client, deadline)
             .await
             .map_err(|failure| failure.error)?
         {
-            self.current_project_record(&target).await?;
-            self.cache_agy_route(key, route.clone(), expires);
-            return Ok(route);
-        }
+            Discovery::Granted((route, expires)) => {
+                self.current_project_record(&target).await?;
+                self.cache_agy_route(key, route.clone(), expires);
+                return Ok(route);
+            }
+            Discovery::Unavailable(reason) => reason,
+        };
         let lookup = timeout_at(
             deadline,
             antigravity_oauth::lookup_project(&client, bearer, LOOKUP_TIMEOUT),
@@ -227,16 +231,28 @@ impl ServerStateInner {
             eligibility @ (ProjectEligibility::Ready(_)
             | ProjectEligibility::SetupRequired(_)
             | ProjectEligibility::Missing) => {
-                // A pending onboarding receipt only gates Project-scoped requests.
+                let catalog =
+                    timeout_at(deadline, projectless_route(&client, bearer, lookup.origin))
+                        .await
+                        .map_err(|_| ProjectControlError::Unavailable.proxy_error())?;
                 let status = if project_pending {
                     record.view().status
                 } else {
                     eligibility.status()
                 };
-                timeout_at(deadline, projectless_route(&client, bearer, lookup.origin))
-                    .await
-                    .map_err(|_| ProjectControlError::Unavailable.proxy_error())??
-                    .ok_or_else(|| antigravity_oauth::project_error(status))?
+                catalog
+                    .and_then(|route| route.ok_or_else(|| antigravity_oauth::project_error(status)))
+                    .map_err(|mut error| {
+                        if error.status == StatusCode::FORBIDDEN {
+                            let project = match eligibility {
+                                ProjectEligibility::Ready(_) => "Google reported a Project while its setup is still being verified.",
+                                ProjectEligibility::SetupRequired(_) => "Google reported eligibility for Project setup.",
+                                _ => "Google returned no usable Cloud Code Project.",
+                            };
+                            error.message.push_str(&format!(" {} {project}", aicode_unavailable.message()));
+                        }
+                        error
+                    })?
             }
             eligibility => return Err(antigravity_oauth::project_error(eligibility.status())),
         };
@@ -288,7 +304,7 @@ impl ServerStateInner {
         target: &ProjectAccount,
         client: &reqwest::Client,
         deadline: Instant,
-    ) -> Result<Option<(AntigravityRoute, Instant)>, ControlFailure> {
+    ) -> Result<Discovery<(AntigravityRoute, Instant)>, ControlFailure> {
         if !target.account.scopes.is_empty()
             && !target
                 .account
@@ -296,7 +312,9 @@ impl ServerStateInner {
                 .iter()
                 .any(|scope| scope == agy::AICODE_SCOPE)
         {
-            return Ok(None);
+            return Ok(Discovery::Unavailable(
+                UnavailableGrant::AccountScopeMissing,
+            ));
         }
         let state = self.clone();
         let target = target.clone();
@@ -316,7 +334,7 @@ impl ServerStateInner {
         target: &ProjectAccount,
         client: &reqwest::Client,
         deadline: Instant,
-    ) -> Result<Option<(AntigravityRoute, Instant)>, ControlFailure> {
+    ) -> Result<Discovery<(AntigravityRoute, Instant)>, ControlFailure> {
         let deadline = deadline.min(Instant::now() + AICODE_TIMEOUT);
         let unavailable =
             || ControlFailure::unavailable(ProjectControlError::Unavailable.proxy_error());
@@ -348,7 +366,11 @@ impl ServerStateInner {
         .map_err(|_| unavailable())?;
         let response = match response {
             Ok(response) => response,
-            Err(error) if error.kind == OAuthErrorKind::Unsupported => return Ok(None),
+            Err(error) if error.kind == OAuthErrorKind::Unsupported => {
+                return Ok(Discovery::Unavailable(
+                    UnavailableGrant::ScopedExchangeRejected,
+                ));
+            }
             Err(error) => {
                 if error.immediate_relogin {
                     self.require_agy_reauthorization(
@@ -399,7 +421,7 @@ impl ServerStateInner {
             .as_deref()
             .is_some_and(|scope| scope.split_whitespace().eq([agy::AICODE_SCOPE]))
         {
-            return Ok(None);
+            return Ok(Discovery::Unavailable(UnavailableGrant::ScopedTokenMissing));
         }
         agy::validate_token_response(&token, false)
             .map_err(|message| ControlFailure::unavailable(ProxyError::bad_gateway(message)))?;
@@ -418,8 +440,14 @@ impl ServerStateInner {
         if remaining.is_zero() {
             return Err(unavailable());
         }
-        let grant = aicode::discover(client, token.access_token, remaining).await?;
-        Ok(grant.map(|grant| (AntigravityRoute::AICode(Arc::new(grant)), expires)))
+        Ok(
+            match aicode::discover(client, token.access_token, remaining).await? {
+                Discovery::Granted(grant) => {
+                    Discovery::Granted((AntigravityRoute::AICode(Arc::new(grant)), expires))
+                }
+                Discovery::Unavailable(reason) => Discovery::Unavailable(reason),
+            },
+        )
     }
 
     async fn require_agy_reauthorization(
@@ -514,12 +542,12 @@ impl ServerStateInner {
                 .discover_aicode(&target, &client, Instant::now() + AICODE_TIMEOUT)
                 .await
             {
-                Ok(Some((route, expires))) => {
+                Ok(Discovery::Granted((route, expires))) => {
                     return self
                         .confirm_projectless_route(&target, &mut record, route, expires)
                         .await;
                 }
-                Ok(None) => {}
+                Ok(Discovery::Unavailable(_)) => {}
                 Err(failure) => {
                     record.status = failure.status;
                     return self
