@@ -1072,12 +1072,6 @@ impl AccountStore {
             antigravity_access_generations: BTreeMap::new(),
         };
 
-        if account.provider_type == ProviderType::AgyOAuth {
-            if let Some(profile) = account.profile.as_mut().and_then(Value::as_object_mut) {
-                profile.remove(super::agy_project::PROFILE_KEY);
-            }
-        }
-
         if let Some(existing) = self.accounts.iter_mut().find(|item| item.id == account.id) {
             self.account_incarnations
                 .entry(account.id.clone())
@@ -1144,15 +1138,6 @@ impl AccountStore {
                 }
             }
             advance_account_generations(&previous, &mut account, &mut self.codex_quota_owner_ids);
-            if account.provider_type == ProviderType::AgyOAuth
-                && previous.auth_identity_generation == account.auth_identity_generation
-                && super::agy::issued_to_this_client(&previous)
-                && super::agy::issued_to_this_client(&account)
-            {
-                if let Some(profile) = account.profile.as_mut() {
-                    super::agy_project::preserve_record(previous.profile.as_ref(), profile);
-                }
-            }
             *existing = account.clone();
         } else {
             initialize_account_generations(&mut account);
@@ -1510,15 +1495,6 @@ impl AccountStore {
         }
         if let Some(mut value) = update.profile {
             match account.provider_type {
-                ProviderType::AgyOAuth if value.is_object() => {
-                    if let Some(registration) = account
-                        .profile
-                        .as_ref()
-                        .and_then(|p| p.get("agyWebClientId"))
-                    {
-                        value["agyWebClientId"] = registration.clone();
-                    }
-                }
                 ProviderType::CodexOAuth => {
                     preserve_codex_profile_state(account.profile.as_ref(), &mut value)
                 }
@@ -1583,17 +1559,6 @@ impl AccountStore {
         }
         account.last_refresh_error = update.last_refresh_error;
         advance_account_generations(&previous, account, &mut self.codex_quota_owner_ids);
-        if account.provider_type == ProviderType::AgyOAuth {
-            let prior_profile = (previous.auth_identity_generation
-                == account.auth_identity_generation
-                && super::agy::issued_to_this_client(&previous)
-                && super::agy::issued_to_this_client(account))
-            .then_some(previous.profile.as_ref())
-            .flatten();
-            if let Some(profile) = account.profile.as_mut() {
-                super::agy_project::preserve_record(prior_profile, profile);
-            }
-        }
         record_observation_drafts(account, update.capability_observations);
         let account = account.clone();
         if account.provider_type == ProviderType::ClaudeOAuth {

@@ -80,7 +80,6 @@ for (const driver of evidence.drivers ?? []) {
 
 for (const required of [
   "special.antigravity",
-  "special.antigravity_oauth",
   "oauth.claude_messages",
   "oauth.openai_codex",
   "special.cursor",

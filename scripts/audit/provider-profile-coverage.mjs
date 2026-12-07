@@ -101,7 +101,6 @@ export function assertRequiredProviderCoverage(registry) {
 
   const seen = new Set();
   for (const { providerType, app } of requiredProviderProfilePairs()) {
-    const accountProvider = requirements.providerTypes.find((entry) => entry.id === providerType)?.accountProviderType ?? providerType;
     const key = `${app}:${providerType}`;
     if (seen.has(key)) {
       throw new Error(
@@ -129,10 +128,10 @@ export function assertRequiredProviderCoverage(registry) {
     for (const profile of profiles) {
       if (
         profile.credentialPolicy?.mode === "managed_account" &&
-        profile.credentialPolicy.accountProviderType !== accountProvider
+        profile.credentialPolicy.accountProviderType !== providerType
       ) {
         throw new Error(
-          `Managed Provider Profile ${profile.profileId} binds ${profile.credentialPolicy.accountProviderType}, expected ${accountProvider}`,
+          `Managed Provider Profile ${profile.profileId} binds ${profile.credentialPolicy.accountProviderType}, expected ${providerType}`,
         );
       }
     }

@@ -82,9 +82,13 @@ for _ in $(seq 1 20); do
 let raw = "";
 process.stdin.on("data", (chunk) => raw += chunk);
 process.stdin.on("end", () => {
-  const capability = JSON.parse(raw).capabilities.find((entry) => entry.providerType === "agy_oauth");
-  if (!capability?.supportsStartLogin || !capability.supportsRefresh || capability.inferenceBindingSupported !== true) {
-    throw new Error("release asset did not advertise Antigravity one-time code login, token refresh, and inference binding");
+  const capabilities = JSON.parse(raw).capabilities;
+  for (const type of ["antigravity_oauth", "agy_oauth"]) {
+    const capability = capabilities.find((entry) => entry.providerType === type);
+    if (capability && (capability.supportsStartLogin || capability.supportsRefresh ||
+        capability.supportsImport || capability.inferenceBindingSupported)) {
+      throw new Error("release asset still exposes Antigravity OAuth");
+    }
   }
 });
 '

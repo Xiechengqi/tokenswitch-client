@@ -10,7 +10,6 @@ import type {
   ProviderRuntimePlan,
 } from "@/lib/api/providers";
 import type { CodeBuddySite } from "@/lib/api/auth";
-import { serverProviderPresets } from "@/server/directProviderPresets";
 import {
   customPolicyForProfile,
   customAuthSchemesForProtocol,
@@ -166,10 +165,7 @@ export function bundleProbeModel(
   const policy = draft.modelPolicyScope === "per_app" ? surface : draft;
   const fixedModel = buddy && policy?.modelPolicy === "single"
     ? policy.upstreamModel.trim() || undefined : undefined;
-  const antigravityDefault = providerType === "antigravity_oauth" && surface
-    ? readUpstreamModel(serverProviderPresets[surface.profileId]?.settingsConfig ?? {})
-    : undefined;
-  const defaultModel = buddy ? "auto" : traeRaw ? undefined : antigravityDefault ?? globalDefault;
+  const defaultModel = buddy ? "auto" : traeRaw ? undefined : globalDefault;
   const inheritedModel = fixedModel || draft.testModel.trim() || defaultModel;
   return {
     fixedModel,

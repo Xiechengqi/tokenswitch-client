@@ -13,6 +13,13 @@ pub(in crate::api) async fn web_invoke_compat(
     } else {
         serde_json::from_slice(&body).map_err(ApiError::bad_request)?
     };
+    if matches!(
+        command.as_str(),
+        "auth_check_agy_project" | "auth_open_agy_project"
+    ) {
+        require_session(&state, &headers).await?;
+        return Err(ApiError::antigravity_retired());
+    }
     let command_def = web_runtime::command(&command)
         .ok_or_else(|| ApiError::web_invoke_unknown(command.clone()))?;
     if command_def.support == WebRuntimeCommandSupport::Excluded {
@@ -1193,14 +1200,6 @@ async fn web_invoke_dispatch(
                 .collect::<Vec<_>>();
             Ok(json!(mapped))
         }
-        "auth_check_agy_project" | "auth_open_agy_project" => {
-            use crate::domain::accounts::agy_project::ProjectAction;
-            let input: AgyProjectRequest = serde_json::from_value(args).map_err(ApiError::bad_request)?;
-            let action = if command == "auth_open_agy_project" { ProjectAction::Open } else { ProjectAction::Check };
-            let project = state.manage_agy_project(input.account_id, input.auth_identity_generation, action)
-                .await.map_err(project_control_error)?;
-            Ok(json!(project))
-        }
         "auth_get_checkin" | "auth_set_checkin_policy" | "auth_checkin" => {
             let id = web_arg_string(&args, "accountId")?;
             let mut input = args.clone();
@@ -1387,11 +1386,8 @@ async fn web_invoke_dispatch(
                     .then(|| web_optional_string_any(&args, &["deviceCode", "device_code"]))
                     .flatten()
             });
-            let callback_input = if provider_type == ProviderType::AgyOAuth {
-                web_optional_string_any(&args, &["code"])
-            } else {
-                web_optional_string_any(&args, &["callbackUrl", "callback_url", "code"])
-            };
+            let callback_input =
+                web_optional_string_any(&args, &["callbackUrl", "callback_url", "code"]);
             let (session_id, state_arg, code) = if provider_type == ProviderType::CodexOAuth {
                 require_secure_manual_cli_origin(state, headers).await?;
                 let callback_input = callback_input.ok_or_else(|| {

@@ -12,7 +12,6 @@ import {
   authPollForAccount,
   authStartLogin,
   authSubmitOauthCallback,
-  authSubmitOauthCode,
   deepseekAccountAdd,
   importQoderPat,
   isOpenAiCliOAuthOriginAllowed,
@@ -168,17 +167,6 @@ describe("isOpenAiCliOAuthOriginAllowed", () => {
           "http://127.0.0.1:15721/authorize?code=x",
       },
     );
-  });
-
-  it("submits the Agy code with the session ID and OAuth state", async () => {
-    await authSubmitOauthCode("agy_oauth", "oauth-state", "4/once", "oauth-session");
-
-    expect(runtimeMocks.invokeCommand).toHaveBeenCalledWith("auth_submit_oauth_code", {
-      authProvider: "agy_oauth",
-      sessionId: "oauth-session",
-      state: "oauth-state",
-      code: "4/once",
-    });
   });
 
   it("imports Qoder PAT through the dedicated secret-bearing command", async () => {

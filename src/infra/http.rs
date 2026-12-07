@@ -402,18 +402,6 @@ fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
         let Some(origin) = attempt.previous().first() else {
             return attempt.follow();
         };
-        if origin.host_str() == Some("aicode.googleapis.com") {
-            return attempt.stop();
-        }
-        // Onboarding submits once. Polling stays on the operation named by that response.
-        if matches!(
-            origin.host_str(),
-            Some("daily-cloudcode-pa.googleapis.com" | "cloudcode-pa.googleapis.com")
-        ) && (origin.path() == "/v1internal:onboardUser"
-            || origin.path().starts_with("/v1internal/operations/"))
-        {
-            return attempt.stop();
-        }
         if same_origin(origin, attempt.url()) {
             attempt.follow()
         } else {

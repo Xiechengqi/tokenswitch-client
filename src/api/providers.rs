@@ -1154,21 +1154,6 @@ pub(in crate::api) async fn test_provider_inner(
                 provider_test_model(stored.app, stored, None, None)
             }
         });
-    let model = match (
-        execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER),
-        &execution.plan.model_policy,
-    ) {
-        (
-            true,
-            crate::domain::providers::runtime::RuntimeModelPolicy::Single { upstream_model },
-        ) => {
-            let model = upstream_model.trim();
-            crate::domain::providers::gemini_ingress::native_model_id(model)
-                .unwrap_or(model)
-                .to_string()
-        }
-        _ => model,
-    };
     let gemini_path = default_gemini_test_path(stored.app, &model, requested_stream);
     let grok_reconciliation_before = grok_reconciliation_snapshot(state, &execution).await;
     if let Err(error) =
@@ -1313,15 +1298,12 @@ pub(in crate::api) async fn test_provider_inner(
         }
     }
 
-    if execution.driver_is("special.opencode_zen")
-        || execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER)
-    {
-        return Box::pin(test_forwarded_provider_inner(
+    if execution.driver_is("special.opencode_zen") {
+        return Box::pin(test_zen_provider_inner(
             state,
             execution,
             query,
             route,
-            gemini_path,
             model,
             requested_stream,
         ))
@@ -1642,20 +1624,19 @@ pub(in crate::api) async fn test_provider_inner(
     })
 }
 
-struct ProbeTaskAbortGuard(tokio::task::AbortHandle);
+struct ZenProbeTaskAbortGuard(tokio::task::AbortHandle);
 
-impl Drop for ProbeTaskAbortGuard {
+impl Drop for ZenProbeTaskAbortGuard {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
-async fn test_forwarded_provider_inner(
+async fn test_zen_provider_inner(
     state: &ServerState,
     execution: proxy::provider_ops::ProviderExecution,
     query: &TestProviderQuery,
     route: proxy::ProxyRoute,
-    gemini_path: Option<String>,
     model: String,
     stream: bool,
 ) -> Result<TestProviderResponse, ApiError> {
@@ -1663,11 +1644,6 @@ async fn test_forwarded_provider_inner(
     let capability = proxy::adapters::adapter_for(stored.app, stored.provider_type)
         .capability(stored.app, stored.provider_type);
     let network = query.network.unwrap_or(false);
-    let provider_name = if execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER) {
-        "Antigravity OAuth"
-    } else {
-        "OpenCode Zen"
-    };
     let mut report = TestProviderResponse {
         ok: false,
         outcome: ProviderOperationOutcome::InvalidConfig,
@@ -1679,7 +1655,7 @@ async fn test_forwarded_provider_inner(
         provider_revision: stored.resource.revision,
         adapter: capability.adapter,
         support: capability.support,
-        endpoint: redact_provider_endpoint(&execution.plan.endpoint),
+        endpoint: proxy::opencode_zen::ORIGIN.to_string(),
         model: model.clone(),
         stream,
         header_names: Vec::new(),
@@ -1699,7 +1675,8 @@ async fn test_forwarded_provider_inner(
     if !network {
         report.ok = true;
         report.outcome = ProviderOperationOutcome::Success;
-        report.message = format!("{provider_name} configuration is ready for a model probe");
+        report.message =
+            "OpenCode Zen configuration is ready; no catalog or generation request was sent".into();
         return Ok(report);
     }
     ensure_provider_outbound_allowed(state, &execution).await?;
@@ -1711,7 +1688,6 @@ async fn test_forwarded_provider_inner(
         stream,
         "",
     );
-    let output_token_limit = probe.body.get("max_output_tokens").and_then(Value::as_u64);
     let timeout = query
         .timeout_ms
         .filter(|n| *n > 0)
@@ -1728,13 +1704,13 @@ async fn test_forwarded_provider_inner(
             state.clone(),
             route,
             execution,
-            gemini_path,
+            None,
             headers,
             Bytes::from(probe.body_json()),
         ));
-        let _forward_owner = ProbeTaskAbortGuard(forwarding.abort_handle());
+        let _forward_owner = ZenProbeTaskAbortGuard(forwarding.abort_handle());
         let response = (&mut forwarding).await.map_err(|_| {
-            proxy::ProxyError::bad_gateway("Provider probe forwarding task failed")
+            proxy::ProxyError::bad_gateway("OpenCode Zen probe forwarding task failed")
         })??;
         let status = response.status().as_u16();
         let mut draining = tokio::spawn(async move {
@@ -1744,13 +1720,13 @@ async fn test_forwarded_provider_inner(
             )
             .await
         });
-        let _body_owner = ProbeTaskAbortGuard(draining.abort_handle());
+        let _body_owner = ZenProbeTaskAbortGuard(draining.abort_handle());
         let body = (&mut draining)
             .await
-            .map_err(|_| proxy::ProxyError::bad_gateway("Provider probe response task failed"))?
+            .map_err(|_| proxy::ProxyError::bad_gateway("OpenCode Zen probe response task failed"))?
             .map_err(|_| {
                 proxy::ProxyError::bad_gateway(
-                    "Provider probe response exceeded its bound or could not be read",
+                    "OpenCode Zen probe response exceeded its bound or could not be read",
                 )
             })?;
         Ok::<_, proxy::ProxyError>((status, body))
@@ -1760,7 +1736,7 @@ async fn test_forwarded_provider_inner(
         Err(_) => {
             report.outcome = ProviderOperationOutcome::Timeout;
             report.message =
-                format!("{provider_name} probe deadline exceeded before the complete response");
+                "OpenCode Zen probe deadline exceeded before the complete response".into();
         }
         Ok(Err(error)) => {
             report.retry_after_seconds = error.retry_after_seconds();
@@ -1774,29 +1750,24 @@ async fn test_forwarded_provider_inner(
         }
         Ok(Ok((status, body))) => {
             report.network_status_code = Some(status);
-            if !(200..300).contains(&status) {
-                report.message = redact_provider_test_error(&String::from_utf8_lossy(&body));
-                report.outcome = provider_test_outcome(true, Some(status), Some(&report.message));
+            let complete = if stream {
+                buddy_probe_stream_completed(stored.app, &body, Some(256))
             } else {
-                let complete = if stream {
-                    forwarded_probe_stream_completed(stored.app, &body, output_token_limit)
-                } else {
-                    serde_json::from_slice::<Value>(&body).is_ok()
-                };
-                report.network_stream_completed = stream.then_some(complete);
-                report.ok = complete;
-                (report.outcome, report.message) = if complete {
-                    (
-                        ProviderOperationOutcome::Success,
-                        format!("{provider_name} model probe completed"),
-                    )
-                } else {
-                    (
-                        ProviderOperationOutcome::Protocol,
-                        format!("{provider_name} probe did not return a valid complete response"),
-                    )
-                };
+                !body.is_empty() && serde_json::from_slice::<Value>(&body).is_ok()
+            };
+            report.network_stream_completed = stream.then_some(complete);
+            report.ok = (200..300).contains(&status) && complete;
+            report.outcome = if report.ok {
+                ProviderOperationOutcome::Success
+            } else {
+                ProviderOperationOutcome::Protocol
+            };
+            report.message = if report.ok {
+                "OpenCode Zen formal generation path and complete response verified"
+            } else {
+                "OpenCode Zen probe did not return a valid complete response"
             }
+            .into();
         }
     }
     report.network_latency_ms = Some(started.elapsed().as_millis());
@@ -2078,7 +2049,7 @@ async fn test_codebuddy_provider_inner(
         Ok(Ok(Ok(body))) => body,
     };
     let stream_completed = requested_stream
-        .then(|| forwarded_probe_stream_completed(stored.app, &body, output_token_limit));
+        .then(|| buddy_probe_stream_completed(stored.app, &body, output_token_limit));
     let network_error = if !(200..=299).contains(&status) {
         Some(redact_provider_test_error(&String::from_utf8_lossy(&body)))
     } else if body.is_empty() {
@@ -3186,89 +3157,6 @@ pub(in crate::api) async fn fetch_provider_models_inner(
     execution
         .ensure_operation_supported(proxy::provider_ops::ProviderOperation::Discovery)
         .map_err(ApiError::proxy)?;
-    if execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER) {
-        ensure_provider_outbound_allowed(state, execution).await?;
-        let Some((ProviderType::AgyOAuth, account_id, generation)) =
-            execution.managed_account_identity_target()
-        else {
-            return Err(ApiError::bad_request(
-                "Antigravity requires a bound one-time code account",
-            ));
-        };
-        state
-            .refresh_managed_account_if_needed_for_generation(
-                ProviderType::AgyOAuth,
-                account_id,
-                generation,
-            )
-            .await
-            .map_err(map_managed_account_refresh_error)?;
-        let accounts = state
-            .accounts_snapshot_if_credentials_persisted()
-            .await
-            .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "managed account credentials are waiting for durable persistence",
-                )
-            })?;
-        let auth = execution
-            .materialize_auth(&accounts)
-            .map_err(ApiError::proxy)?;
-        let mut headers = Vec::new();
-        let mut url = proxy::join_url(
-            &execution.plan.endpoint,
-            proxy::antigravity_oauth::MODELS_PATH,
-        );
-        execution
-            .apply_auth(&mut headers, &mut url, &auth)
-            .map_err(ApiError::proxy)?;
-        let bearer = headers
-            .iter()
-            .find_map(|(name, value)| {
-                name.eq_ignore_ascii_case("authorization")
-                    .then(|| value.strip_prefix("Bearer "))
-                    .flatten()
-            })
-            .ok_or_else(|| ApiError::unauthorized("Antigravity requires an OAuth access token"))?;
-        let timeout = timeout_ms
-            .filter(|ms| *ms > 0)
-            .map(Duration::from_millis)
-            .unwrap_or_else(|| execution.request_timeout());
-        let authorization = state
-            .resolve_antigravity_route(execution, &accounts, bearer, timeout)
-            .await
-            .map_err(ApiError::proxy)?;
-        let (url, source) = match authorization.cloud_code_origin() {
-            None => (
-                proxy::join_url(
-                    proxy::antigravity_oauth::aicode::ORIGIN,
-                    proxy::antigravity_oauth::aicode::CONFIG_PATH,
-                ),
-                "antigravity_aicode_catalog",
-            ),
-            Some(origin) => (
-                proxy::join_url(origin.url(), proxy::antigravity_oauth::MODELS_PATH),
-                "antigravity_account_catalog",
-            ),
-        };
-        let models = authorization.models();
-        return Ok(ProviderModelsFetchResult {
-            url,
-            models: models
-                .into_iter()
-                .map(|(id, display_name)| FetchedProviderModel {
-                    raw: serde_json::json!({ "id": id }),
-                    upstream_model: id.clone(),
-                    id,
-                    display_name,
-                })
-                .collect(),
-            source: Some(source.into()),
-            stale: Some(false),
-            fetched_at_ms: Some(now_ms() as i64),
-        });
-    }
     if stored.provider_type.is_buddy_oauth()
         || (execution.driver_is("special.codebuddy_oauth")
             || execution.driver_is("special.workbuddy_oauth"))
@@ -5242,10 +5130,11 @@ pub(in crate::api) fn provider_test_stream_completed(app: AppKind, body: &str) -
     }
 }
 
-/// Check the downstream event structure. The probe's output cap can end
-/// generation before a natural stop, so a matching metered terminal also
-/// counts as completion.
-fn forwarded_probe_stream_completed(
+/// Buddy's bridge emits native downstream terminals. Marker text in an error
+/// or generated content is never evidence that the stream completed. The
+/// probe's deliberate output cap can end generation before a natural stop;
+/// accepting it here does not change partial terminals on the inference wire.
+fn buddy_probe_stream_completed(
     app: AppKind,
     body: &[u8],
     output_token_limit: Option<u64>,
@@ -6186,37 +6075,25 @@ mod tests {
             ),
         ] {
             let success = format!("data: {terminal}\n\n");
-            assert!(forwarded_probe_stream_completed(
-                app,
-                success.as_bytes(),
-                None
-            ));
+            assert!(buddy_probe_stream_completed(app, success.as_bytes(), None));
             for failure in [
                 json!({"error":{"message":"truncated before [DONE]; missing response.completed / message_stop / finishReason"}}),
                 json!({"type":"response.incomplete","response":{"status":"incomplete"}}),
             ] {
                 let failed = format!("data: {failure}\n\n{success}data: [DONE]\n\n");
-                assert!(!forwarded_probe_stream_completed(
-                    app,
-                    failed.as_bytes(),
-                    None
-                ));
+                assert!(!buddy_probe_stream_completed(app, failed.as_bytes(), None));
             }
             let content = format!(
                 "data: {}\n\n",
                 json!({"delta":{"content":terminal.to_string()}})
             );
-            assert!(!forwarded_probe_stream_completed(
-                app,
-                content.as_bytes(),
-                None
-            ));
-            assert!(!forwarded_probe_stream_completed(
+            assert!(!buddy_probe_stream_completed(app, content.as_bytes(), None));
+            assert!(!buddy_probe_stream_completed(
                 app,
                 b"data: [DONE]\n\n",
                 None
             ));
-            assert!(!forwarded_probe_stream_completed(
+            assert!(!buddy_probe_stream_completed(
                 app,
                 b"data: {invalid}\n\n",
                 None
@@ -6231,24 +6108,20 @@ mod tests {
             "usage":{"output_tokens":1}
         }});
         let body = format!("event: response.incomplete\ndata: {limited}\n\ndata: [DONE]\n\n");
-        assert!(forwarded_probe_stream_completed(
+        assert!(buddy_probe_stream_completed(
             AppKind::Codex,
             body.as_bytes(),
             Some(1)
         ));
         for cap in [None, Some(0), Some(2)] {
-            assert!(!forwarded_probe_stream_completed(
+            assert!(!buddy_probe_stream_completed(
                 AppKind::Codex,
                 body.as_bytes(),
                 cap
             ));
         }
         for app in [AppKind::Claude, AppKind::Gemini] {
-            assert!(!forwarded_probe_stream_completed(
-                app,
-                body.as_bytes(),
-                Some(1)
-            ));
+            assert!(!buddy_probe_stream_completed(app, body.as_bytes(), Some(1)));
         }
         for (path, value) in [
             ("/type", json!("response.completed")),
@@ -6268,7 +6141,7 @@ mod tests {
             *invalid.pointer_mut(path).unwrap() = value;
             let invalid_body = format!("data: {invalid}\n\n");
             assert!(
-                !forwarded_probe_stream_completed(AppKind::Codex, invalid_body.as_bytes(), Some(1)),
+                !buddy_probe_stream_completed(AppKind::Codex, invalid_body.as_bytes(), Some(1)),
                 "{invalid}"
             );
         }
@@ -6280,7 +6153,7 @@ mod tests {
                 invalid["response"]["error"] = json!({"message":"actual failure"});
             }
             let invalid_body = format!("data: {invalid}\n\n");
-            assert!(!forwarded_probe_stream_completed(
+            assert!(!buddy_probe_stream_completed(
                 AppKind::Codex,
                 invalid_body.as_bytes(),
                 Some(1)
@@ -6298,7 +6171,7 @@ mod tests {
         ] {
             let failed = format!("{prefix}data: {limited}\n\n{suffix}");
             assert!(
-                !forwarded_probe_stream_completed(AppKind::Codex, failed.as_bytes(), Some(1)),
+                !buddy_probe_stream_completed(AppKind::Codex, failed.as_bytes(), Some(1)),
                 "{failed}"
             );
         }

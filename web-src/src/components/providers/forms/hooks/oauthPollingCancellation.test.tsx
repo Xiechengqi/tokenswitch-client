@@ -3,7 +3,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react-dom/test-utils";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { HttpResponseError } from "@/lib/runtime";
 
 import { useClaudeOauth } from "./useClaudeOauth";
 import { useManagedAuth } from "./useManagedAuth";
@@ -14,7 +13,6 @@ const apiMocks = vi.hoisted(() => ({
   authPollForAccount: vi.fn(),
   authCancelLogin: vi.fn(),
   authSubmitOauthCallback: vi.fn(),
-  authSubmitOauthCode: vi.fn(),
   authLogout: vi.fn(),
   authRemoveAccount: vi.fn(),
   authSetDefaultAccount: vi.fn(),
@@ -85,37 +83,6 @@ afterEach(async () => {
 });
 
 describe("OAuth polling cancellation", () => {
-  it("retires an Agy code after the server consumes its authorization session", async () => {
-    apiMocks.authStartLogin.mockResolvedValue({
-      ...deviceLogin,
-      flow: "web_paste",
-      session_id: "agy-session",
-      device_code: "agy-state",
-    });
-    apiMocks.authSubmitOauthCode.mockRejectedValueOnce(new HttpResponseError(
-      "Google did not complete authorization",
-      400,
-      { code: "agy_login_restart_required" },
-    ));
-    let auth!: ReturnType<typeof useManagedAuth>;
-    function Harness() {
-      auth = useManagedAuth("agy_oauth");
-      return null;
-    }
-    await act(async () => root.render(
-      <QueryClientProvider client={queryClient}>
-        <Harness />
-      </QueryClientProvider>,
-    ));
-    await act(async () => auth.addAccountWithMode("web_paste"));
-    await act(async () => {
-      await expect(auth.submitOauthCallback("4/once")).rejects.toThrow("Google did not complete authorization");
-    });
-    expect(apiMocks.authSubmitOauthCode).toHaveBeenCalledWith("agy_oauth", "agy-state", "4/once", "agy-session");
-    expect(apiMocks.authPollForAccount).not.toHaveBeenCalled();
-    expect(auth.deviceCode).toBeNull();
-    expect(auth.pollingState).toBe("error");
-  });
 
   async function startTraeLogin() {
     let latest!: ReturnType<typeof useManagedAuth>;

@@ -1,35 +1,15 @@
-# Antigravity 网页一次性码与反代状态
+# Antigravity OAuth 退役
 
-Antigravity OAuth 使用一次性码授权的账号提供 Gemini API。新建供应商时选择 **Antigravity OAuth**，在配置页生成 Google 授权链接并粘贴一次性码。已有账号可直接选择。历史 Claude 入口可在原记录中查阅。[架构](../architecture/overview.md#45-antigravity-oauth)
+Antigravity OAuth 和 Agy OAuth 已退役。Gemini API 可使用 Google Gemini API Key 或明确配置的 Custom HTTP 绑定。[供应商覆盖](coverage.md)
 
-## 远程 Web 认证
+## 升级与备份恢复
 
-打开本地或 Router Client 的管理 Web，在 **设置 → 认证中心 → Antigravity** 生成授权链接。点击或复制链接，在浏览器完成 Google 授权后，把官方网页显示的一次性码粘回原管理页，点击 **添加账号**。Server 使用 PKCE 换码，查到 Google 账号身份并取得可刷新的凭据后加密保存。五分钟内可提交授权码。换码失败后可重新生成链接。
+Client 启动或恢复备份时先清理 Share 对 Antigravity 的引用。混合 Share 保留原 ID 和其他供应商绑定。如果剩余接口均已关闭，Share 进入暂停状态，管理员可重新配置。仅含退役绑定的 Share 通过现有删除队列同步到 Router。存在进行中的请求、活跃 Market 租赁或待确认的终止回执时，Client 保留相关记录，待引用解除后继续清理。
 
-授权与换码固定使用 `https://antigravity.google/oauth-callback`，管理页接收授权码本身。只有 Server 发往 Google token 端点的换码和刷新请求携带 Client Secret。账号保存签发时的 Client ID。若后续版本更换 Client ID，使用旧注册的账号需要重新授权。[真实验收步骤](../acceptance/real-acceptance-runbook.md#agy-网页一次性码专项)
+Router 的描述同步要求至少一个启用的接口。暂存结算或等待重新配置的 Share 可能仍显示上一次发布的卡片。Client 会拒绝旧 Antigravity 请求以及无可用接口的 Share 新增 Market 授权。混合 Share 启用其他接口后会发布更新。
 
-## Antigravity Project
+引用解除后，Client 移除对应供应商和账号凭据。历史用量及结算继续通过原 ID 查询。旧登录、换码和 Project 请求返回 HTTP 410 `tokenswitch_antigravity_oauth_retired`。
 
-换码后，Client 先检查 AICode 授权和模型目录。符合资格的账号可直接使用 Gemini。旧 Cloud Code 路径优先使用 Google 返回的 Project，也支持通过同账号的模型目录验证无 Project 请求。已有账号可在认证中心点击 **检查 Project**。旧路径需要 Project 且 Google 返回可开通的默认档位时，账号卡片会显示 **开通 Project**。需要验证时，用同一 Google 账号进入官方 Antigravity 完成提示的步骤，再检查 Project。
+## 退役依据
 
-开通会提交一次 Google 请求，并保存 Google 返回的操作回执。如果显示开通中或结果待确认，可点击 **检查 Project** 继续等待或查询结果。重启后 Client 会继续使用已保存的回执。Google 确认项目后，Client 再检查模型目录是否可用。
-
-等待 Project 确认期间，如果绑定账号已有经过 Google 验证的无 Project 模型目录，仍可测试和调用目录中的 Gemini 模型。
-
-Cloud Code 的无 Project 模型目录和推理共用发现阶段选中的 Google 主机。Google 拒绝目录或资格请求时，模型测试结果会显示对应接口和 HTTP 状态。
-
-## 发行与自建
-
-发布方在仓库 **Settings → Secrets and variables → Actions** 添加 `TOKENSWITCH_BUNDLED_AGY_CLIENT_ID` 和 `TOKENSWITCH_BUNDLED_AGY_CLIENT_SECRET`，填写支持固定回调的同一组 OAuth 注册。`latest` 和按提交发行都在 Rust 编译时读取这两项。拿到二进制或镜像的人可提取内置凭据。轮换凭据后需要重新构建发行包。
-
-本地 Cargo 构建可以在编译环境中提供同名变量。缺少任一项时，Server 会在生成 Agy 授权链接前提示本次构建缺少 OAuth 注册。[Docker 构建](../guide/deployment.md#docker)
-
-## 推理与历史数据
-
-- 模型发现、模型测试和推理使用绑定账号选中的 Google 接口。账号就绪后，可在供应商条目或 Router 的 Share「连接」弹窗测试 Gemini。Gemini Share 的签名目录使用 `gemini.antigravity_oauth` 与 `special.antigravity_oauth`。
-- 已绑定 Gemini 的旧 Share 同步后只发布可用接口。仅有历史 Claude 绑定的 Share 会留在原记录中。若需继续共享，可在 Client 选择有效的 Gemini 绑定。
-- 历史供应商、Share 和本机授权记录供查阅，原标识及用量归属保留。需要恢复推理时，新建 Antigravity OAuth 供应商并绑定一次性码账号。
-- 需要清理时，先移除引用该供应商的 Share 绑定，再删除 Provider 或供应商组合，最后删除账号。管理接口 `GET /api/accounts` 提供脱敏账号，`GET /api/accounts/:id/delete-preview` 列出阻止删除的引用，`DELETE /api/accounts/:id` 执行显式删除。移除 Share 的最后一个绑定会删除该 Share。历史用量仍归属原 ID。
-
-
-退役前的协议、授权流程、参考项目及 R4–R6 记录保存在固定提交。[退役前实现说明](https://github.com/Xiechengqi/tokenswitch-client/blob/8aef7c25e69cceeb803778f6bf34ab8098a3c63e/docs/provider/antigravity-oauth.md) · [退役前协议证据](https://github.com/Xiechengqi/tokenswitch-client/blob/8aef7c25e69cceeb803778f6bf34ab8098a3c63e/PROTOCOL_EVIDENCE.md)
+同机对照使用同一个 Google 账号和 OAuth Client ID。Client 刷新后仍拥有全部申请的 scope，Google 模型目录继续返回 HTTP 403。完整资格查询对 `free-tier` 返回 `UNSUPPORTED_CLIENT`。Google 将个人 Antigravity 权益限定在官方运行时内，并限制裸模型反代及共享个人权益。[实测证据](protocol-evidence.md#2026-12-07--same-account-antigravity-eligibility-comparison) · [Antigravity 条款](https://antigravity.google/terms/)

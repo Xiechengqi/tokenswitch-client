@@ -64,7 +64,7 @@ Claude / Codex / Gemini client
 | --- | --- | --- | --- |
 | **Claude Code** | `POST /v1/messages` | ✅ Native | Anthropic Messages 原生转发；支持 Claude/Codex/Gemini/OpenRouter 等跨协议 adapter |
 | **Codex CLI** | `POST /v1/responses`、`GET /v1/responses` (WebSocket)、`POST /v1/chat/completions`、`POST /v1/images/generations`、`POST /v1/images/edits` | ✅ Native | Responses/Chat 互转；Device + CLI OAuth；Images/Responses Cloudflare 心跳与持久化 capability URL；有界 WS cache 与提交前 HTTP/SSE fallback |
-| **Gemini 格式 API** | `POST /v1beta/*` | ✅ Native | Gemini Generative API 与 `GET /v1beta/models`；仅 Google Gemini API Key、Antigravity OAuth 和 Custom HTTP 绑定提供该入口；Agy CLI 客户端的真实接受性仍待独立验收 |
+| **Gemini 格式 API** | `POST /v1beta/*` | ✅ Native | Gemini Generative API 与 `GET /v1beta/models`；仅 Google Gemini API Key 和 Custom HTTP 绑定提供该入口；Agy CLI 客户端的真实接受性仍待独立验收 |
 | **OpenAI-compatible** | `GET /v1/models`、`GET /models` | ✅ Native | 模型列表与 OpenAI-compatible 探测 |
 | **Grok Build** | Claude / Codex | ✅ Native | Grok OAuth 账号目录、固定模型或透传、Composer Fast 工具续轮 |
 | **GitHub Copilot** | 作为 Claude/Codex 上游桥 | 🧪 Experimental | token exchange、model/quota 与 Claude/Codex bridge 已 fixture-verified，github.com/GHES 待真实验收 |
@@ -92,11 +92,10 @@ Claude / Codex / Gemini client
 | DeepSeek Account | ⚠️ | — | — | Planned（仅 Claude） |
 | Kimi Code | ✅ | ✅ | — | Native contract（固定账号，live-unverified） |
 | Qoder OAuth | 🧪 | 🧪 | — | Experimental（固定账号与 Claude/Codex contract，live-unverified） |
-| Antigravity OAuth | — | — | 🧪 | Experimental（一次性码授权的 Agy 账号，live-unverified） |
 
 完整 provider 类型与 preset 覆盖见 [`docs/provider/coverage.md`](docs/provider/coverage.md)；运行时矩阵可通过 `GET /api/provider-matrix` 获取。
 
-Antigravity OAuth 只提供 Gemini 入口；历史 Claude 绑定保留原记录和用量归属，不再转发。添加供应商时可使用 Google 官方网页的一次性码授权，或选择已通过该流程绑定的账号。旧 `gemini_cli`、Agy 本机回调和 IDE / Hub 本机回调保留历史数据。[Antigravity OAuth](docs/provider/antigravity-oauth.md)
+Antigravity OAuth 已退役。升级会清理旧供应商及可移除的 Share 绑定，保留历史用量和结算。[Antigravity 退役](docs/provider/antigravity-oauth.md)
 
 ## 快速开始
 

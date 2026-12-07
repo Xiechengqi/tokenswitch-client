@@ -2,9 +2,7 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /app
 COPY . .
-RUN --mount=type=secret,id=agy_client_id,env=TOKENSWITCH_BUNDLED_AGY_CLIENT_ID \
-    --mount=type=secret,id=agy_client_secret,env=TOKENSWITCH_BUNDLED_AGY_CLIENT_SECRET \
-    cargo build --release --locked
+RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 RUN apt-get update \

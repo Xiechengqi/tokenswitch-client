@@ -109,9 +109,9 @@ describe("account capability normalization", () => {
 });
 
 describe("account capability selectors", () => {
-  it("shows Antigravity authentication only when this Server can start the hosted code flow", () => {
+  it("hides the retired Antigravity entry even on an older Server", () => {
     const authOnly = capability({ providerType: "agy_oauth", inferenceBindingSupported: false, deprecatedForInference: true, supportsImport: false, supportsStartLogin: true });
-    expect(accountCapabilitySupportsAuthCenter(authOnly)).toBe(true);
+    expect(accountCapabilitySupportsAuthCenter(authOnly)).toBe(false);
     expect(accountCapabilitySupportsManagedBinding(authOnly)).toBe(false);
     expect(accountCapabilitySupportsAuthCenter({ ...authOnly, supportsStartLogin: false })).toBe(false);
   });

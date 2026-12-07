@@ -198,11 +198,9 @@ export function AuthCenterPanel({
   }
 
   const canShowAccountProvider = (providerType: string) =>
-    serverMode
-      ? accountCapabilitySupportsAuthCenter(
-          findAccountCapability(capabilityQuery.data, providerType),
-        )
-      : providerType !== "agy_oauth";
+    !serverMode || accountCapabilitySupportsAuthCenter(
+      findAccountCapability(capabilityQuery.data, providerType),
+    );
   const showQuotaRefreshSettings =
     !serverMode || hasLiveQuotaRefreshCapability(capabilityQuery.data);
 

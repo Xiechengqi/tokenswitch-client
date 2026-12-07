@@ -525,7 +525,7 @@ impl AccountManager for AccountProviderDriver {
 
     fn start_login(&self, provider_type: ProviderType) -> Result<LoginStart, AccountManagerError> {
         self.ensure_provider_type(provider_type)?;
-        if let Some((_, reason)) = provider_type.account_retirement() {
+        if let Some((_, reason)) = provider_type.retirement() {
             return Err(AccountManagerError::Unsupported(reason));
         }
         Err(AccountManagerError::Unsupported(match provider_type {
@@ -563,11 +563,10 @@ impl AccountManager for AccountProviderDriver {
         store: &mut AccountStore,
         input: UpsertAccountInput,
     ) -> Result<Account, AccountManagerError> {
-        if let Some((_, reason)) = input.provider_type.account_retirement() {
-            return Err(AccountManagerError::CredentialUnavailable(
-                reason.to_string(),
-            ));
-        }
+        input
+            .provider_type
+            .ensure_active()
+            .map_err(|error| AccountManagerError::CredentialUnavailable(error.to_string()))?;
         self.persist_login(store, input)
     }
 
@@ -579,7 +578,8 @@ impl AccountManager for AccountProviderDriver {
         now_ms: i64,
     ) -> Result<AccountCredential, AccountManagerError> {
         self.ensure_provider_type(provider_type)?;
-        super::oauth::ensure_oauth_available(provider_type)
+        provider_type
+            .ensure_active()
             .map_err(|error| AccountManagerError::CredentialUnavailable(error.to_string()))?;
         let account = store
             .find_for_provider(provider_type, account_id)
@@ -587,18 +587,7 @@ impl AccountManager for AccountProviderDriver {
                 AccountManagerError::NotFound(account_id.unwrap_or("<default>").into())
             })?;
 
-        if provider_type == ProviderType::AgyOAuth
-            && (account_id.is_none() || !super::agy::issued_to_this_client(account))
-        {
-            return Err(AccountManagerError::CredentialUnavailable(
-                "bind an Antigravity account authorized with a one-time code".to_string(),
-            ));
-        }
-        if let Some(api_key) = account
-            .api_key
-            .as_ref()
-            .filter(|value| provider_type != ProviderType::AgyOAuth && !value.is_empty())
-        {
+        if let Some(api_key) = account.api_key.as_ref().filter(|value| !value.is_empty()) {
             return Ok(AccountCredential {
                 account_id: account.id.clone(),
                 provider_type: account.provider_type,
@@ -655,11 +644,9 @@ impl AccountManager for AccountProviderDriver {
         account_id: &str,
         now_ms: i64,
     ) -> Result<Account, AccountManagerError> {
-        if let Some((_, reason)) = self.provider_type.account_retirement() {
-            return Err(AccountManagerError::CredentialUnavailable(
-                reason.to_string(),
-            ));
-        }
+        self.provider_type
+            .ensure_active()
+            .map_err(|error| AccountManagerError::CredentialUnavailable(error.to_string()))?;
         let account = store
             .accounts
             .iter()
@@ -723,8 +710,7 @@ pub fn manager_registration_for(provider_type: ProviderType) -> AccountManagerRe
 
 fn account_manager_kind_for(provider_type: ProviderType) -> AccountManagerKind {
     match provider_type {
-        ProviderType::AgyOAuth
-        | ProviderType::ClaudeOAuth
+        ProviderType::ClaudeOAuth
         | ProviderType::CodexOAuth
         | ProviderType::GrokOAuth
         | ProviderType::GitHubCopilot
@@ -739,6 +725,7 @@ fn account_manager_kind_for(provider_type: ProviderType) -> AccountManagerKind {
         | ProviderType::TraeIntl
         | ProviderType::CursorOAuth => AccountManagerKind::NativeOAuth,
         ProviderType::AntigravityOAuth
+        | ProviderType::AgyOAuth
         | ProviderType::GeminiCli
         | ProviderType::DeepSeekAccount => AccountManagerKind::ImportOnly,
         ProviderType::Claude
@@ -1083,8 +1070,7 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
     let refresh_capability = oauth_spec
         .map(|spec| spec.refresh_capability)
         .unwrap_or(OAuthRefreshCapability::Unavailable);
-    let retirement = provider_type.account_retirement();
-    let quota_capability = if retirement.is_some() {
+    let quota_capability = if provider_type.is_retired() {
         OAuthQuotaCapability::CachedOnly
     } else {
         oauth_spec.map_or(OAuthQuotaCapability::Unavailable, |spec| {
@@ -1097,22 +1083,17 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
     let supports_cached_quota = !matches!(quota_capability, OAuthQuotaCapability::Unavailable);
     let supports_live_quota_refresh = matches!(quota_capability, OAuthQuotaCapability::LiveRefresh);
     let credential_ownership = account_credential_ownership(provider_type);
-    let inference_binding_supported = if provider_type == ProviderType::AgyOAuth {
-        supports_start_login
-    } else {
-        retirement.is_none()
-            && matches!(
-                credential_ownership,
-                AccountCredentialOwnership::ManagedAccount
-            )
-    };
+    let inference_binding_supported = !provider_type.is_retired()
+        && matches!(
+            credential_ownership,
+            AccountCredentialOwnership::ManagedAccount
+        );
     let manager_kind = account_manager_kind_for(provider_type);
-    let deprecated_for_inference = !inference_binding_supported
-        && (retirement.is_some()
-            || matches!(
-                credential_ownership,
-                AccountCredentialOwnership::MetadataOnly
-            ));
+    let deprecated_for_inference = provider_type.is_retired()
+        || matches!(
+            credential_ownership,
+            AccountCredentialOwnership::MetadataOnly
+        );
     let native_oauth_planned = matches!(
         provider_type,
         ProviderType::ClaudeOAuth
@@ -1142,9 +1123,7 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
         },
         manager_kind,
         support: AccountManagerSupport::ManualTokenStore,
-        status: if provider_type == ProviderType::AgyOAuth && supports_start_login {
-            "native_login_refresh"
-        } else if retirement.is_some() {
+        status: if provider_type.is_retired() {
             "retired"
         } else if deprecated_for_inference {
             "metadata_only"
@@ -1159,9 +1138,7 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
         } else {
             "manual_api_key_available"
         },
-        blocking_reason: if provider_type == ProviderType::AgyOAuth {
-            (!supports_start_login).then_some(super::agy::MISSING_REGISTRATION)
-        } else if let Some((_, reason)) = retirement {
+        blocking_reason: if let Some((_, reason)) = provider_type.retirement() {
             Some(reason)
         } else if deprecated_for_inference {
             Some(
@@ -1190,12 +1167,12 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
         inference_binding_supported,
         credential_ownership,
         deprecated_for_inference,
-        migration_target: if let Some((target, _)) = retirement {
+        migration_target: if let Some((target, _)) = provider_type.retirement() {
             target
         } else {
             deprecated_for_inference.then_some("provider")
         },
-        supports_import: retirement.is_none(),
+        supports_import: !provider_type.is_retired(),
         supports_delete: true,
         server_native_stage: oauth_spec.map(|spec| spec.stage),
         profile_strategy: oauth_spec.map(|spec| spec.profile_strategy),
@@ -1209,7 +1186,6 @@ pub(crate) fn account_credential_ownership(
 ) -> AccountCredentialOwnership {
     match provider_type {
         ProviderType::ClaudeOAuth
-        | ProviderType::AgyOAuth
         | ProviderType::CodexOAuth
         | ProviderType::GrokOAuth
         | ProviderType::GitHubCopilot
@@ -1224,6 +1200,7 @@ pub(crate) fn account_credential_ownership(
         | ProviderType::TraeRaw
         | ProviderType::TraeIntl => AccountCredentialOwnership::ManagedAccount,
         ProviderType::AntigravityOAuth
+        | ProviderType::AgyOAuth
         | ProviderType::CursorOAuth
         | ProviderType::GeminiCli
         | ProviderType::CursorApiKey
@@ -1261,8 +1238,8 @@ fn login_flows_for(provider_type: ProviderType) -> Vec<AccountLoginFlowCapabilit
     if provider_login_request_shape_available(provider_type) {
         flows.push(AccountLoginFlowCapability {
             kind: AccountLoginFlowKind::BrowserOAuth,
-            supports_callback: provider_type != ProviderType::AgyOAuth,
-            supports_poll: provider_type != ProviderType::AgyOAuth,
+            supports_callback: true,
+            supports_poll: true,
             supports_cancel: true,
         });
     }
@@ -1915,8 +1892,7 @@ mod tests {
         ];
 
         assert_eq!(cases.map(|(kind, ..)| kind), account_provider_types());
-        let agy_configured = crate::domain::accounts::agy::client_id().is_some();
-        let antigravity_accounts = [
+        let historical_only = [
             (
                 ProviderType::AntigravityOAuth,
                 OAuthRefreshCapability::Unavailable,
@@ -1925,17 +1901,13 @@ mod tests {
             ),
             (
                 ProviderType::AgyOAuth,
-                if agy_configured {
-                    OAuthRefreshCapability::OAuthRequest
-                } else {
-                    OAuthRefreshCapability::Unavailable
-                },
+                OAuthRefreshCapability::Unavailable,
                 OAuthQuotaCapability::CachedOnly,
-                agy_configured,
+                false,
             ),
         ];
         for (provider_type, refresh, quota, binding_supported) in
-            cases.into_iter().chain(antigravity_accounts)
+            cases.into_iter().chain(historical_only)
         {
             let capability = capability_for(provider_type);
             assert_eq!(capability.refresh_capability, refresh, "{provider_type:?}");
@@ -1963,7 +1935,7 @@ mod tests {
             assert_eq!(capability.inference_binding_supported, binding_supported);
             assert_eq!(
                 capability.credential_ownership,
-                if binding_supported || provider_type == ProviderType::AgyOAuth {
+                if binding_supported {
                     AccountCredentialOwnership::ManagedAccount
                 } else {
                     AccountCredentialOwnership::MetadataOnly
@@ -1972,7 +1944,7 @@ mod tests {
             assert_eq!(capability.deprecated_for_inference, !binding_supported);
             assert_eq!(
                 capability.migration_target,
-                if let Some((target, _)) = provider_type.account_retirement() {
+                if let Some((target, _)) = provider_type.retirement() {
                     target
                 } else {
                     (!binding_supported).then_some("provider")
@@ -1981,10 +1953,10 @@ mod tests {
         }
 
         let agy = capability_for(ProviderType::AgyOAuth);
-        assert_eq!(agy.supports_start_login, agy_configured);
+        assert!(!agy.supports_start_login);
         assert_eq!(
             agy.blocking_reason,
-            (!agy_configured).then_some(crate::domain::accounts::agy::MISSING_REGISTRATION)
+            Some(ProviderType::ANTIGRAVITY_RETIREMENT_REASON)
         );
 
         let kiro = serde_json::to_value(capability_for(ProviderType::KiroOAuth)).unwrap();
@@ -2013,21 +1985,21 @@ mod tests {
         assert_eq!(codex.manager, "native_oauth_account");
         assert!(registrations.iter().any(|item| {
             item.provider_type == ProviderType::AgyOAuth
-                && item.kind == AccountManagerKind::NativeOAuth
+                && item.kind == AccountManagerKind::ImportOnly
         }));
         assert_eq!(
             registrations
                 .iter()
                 .filter(|item| item.kind == AccountManagerKind::NativeOAuth)
                 .count(),
-            15
+            14
         );
         assert_eq!(
             registrations
                 .iter()
                 .filter(|item| item.kind == AccountManagerKind::ImportOnly)
                 .count(),
-            2
+            3
         );
         assert_eq!(
             registrations

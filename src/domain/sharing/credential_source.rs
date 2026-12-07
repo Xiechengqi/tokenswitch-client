@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use crate::domain::accounts::store::AccountStore;
 use crate::domain::providers::bundle::surface_enabled;
 use crate::domain::providers::credentials::split_provider_credentials;
-use crate::domain::providers::model::{AppKind, ProviderType};
+use crate::domain::providers::model::AppKind;
 use crate::domain::providers::registry::{
     family_for_profile, profile_by_id, CredentialPolicy, CredentialSourceScope,
 };
@@ -459,20 +459,12 @@ pub fn capacity_pool_id_for_share(
     share: &Share,
     root_key: &[u8; 32],
 ) -> Result<String, ShareCredentialSourceError> {
-    // Historical-only Shares keep their original pool across startup, restore and re-indexing.
-    // New bindings still go through capacity_pool_id_for_bindings and require an active surface.
-    if (1..=3).contains(&share.bindings.len())
-        && share.bindings.iter().all(|binding| {
-            binding.provider_type == ProviderType::AgyOAuth
-                || (binding.provider_type == ProviderType::AntigravityOAuth
-                    && providers
-                        .providers
-                        .iter()
-                        .find(|stored| {
-                            stored.app == binding.app && stored.provider.id == binding.provider_id
-                        })
-                        .is_none_or(|stored| stored.retirement().is_some()))
-        })
+    // Shares retained for settlement keep their original capacity identity until
+    // retirement removes the old bindings.
+    if share
+        .bindings
+        .iter()
+        .any(|binding| binding.provider_type.is_retired_antigravity())
     {
         return Ok(share.capacity_pool_id.clone());
     }

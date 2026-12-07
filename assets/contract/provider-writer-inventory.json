@@ -9,11 +9,11 @@
     },
     {
       "path": "src/api/invoke/dispatch.rs",
-      "sha256": "b8753a6f5d88dfd6a72974d87c4fd3fcaf4a4deb72fa5f93f9b3ca03adb9ab83"
+      "sha256": "af3c4928a2bf5651583124f36a89eebce8cca6adc054e71d21cc256eb166f743"
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "4645ba626ee0ef97483735bfbddf8eec8df0e80065cce08d805ba53e464faee6"
+      "sha256": "f712752b2f3cb32d06675f1a93447e6dc32451552488396619e530a0b3195f51"
     },
     {
       "path": "src/api/types/providers.rs",
@@ -21,7 +21,7 @@
     },
     {
       "path": "src/domain/providers/credentials.rs",
-      "sha256": "a5201c103f1aa32c8013826f77565fab9b577299779b69a819ba5dd8a89190e3"
+      "sha256": "818710e96035f78a8282ba06d413e7fd2328786be8618c75ba1859cf2f8cea63"
     },
     {
       "path": "src/domain/providers/migrate.rs",
@@ -33,7 +33,7 @@
     },
     {
       "path": "src/domain/providers/store.rs",
-      "sha256": "672090537c0b7e6107314c02c506aed465c25d9b3c49f9175ee13f2f96ac6722"
+      "sha256": "9b5d44175f6b7dab17ed2b9c1a3e1c542d8c392885696b98035bd459f8a83fe1"
     },
     {
       "path": "src/domain/providers/store_v2.rs",
@@ -48,8 +48,16 @@
       "sha256": "4cd38b2320795b102780d39e6222866140f82c83ec504e3e4a429db7a6dd6303"
     },
     {
+      "path": "src/repository/server_sqlite.rs",
+      "sha256": "b3daf4d12e0e9c5db035a3ed90b22403597a412fbe0e910b99f1778257c367e1"
+    },
+    {
       "path": "src/state.rs",
-      "sha256": "3411ef21deb13dfb8049b8ba8df37b6463fbdebdb5050c04b5d2baea84df0bde"
+      "sha256": "0d898f6a844e016ea9ef679cf7cde7c66d1a9dc9d78fca27752a9b988fb687c3"
+    },
+    {
+      "path": "src/state/antigravity_retirement.rs",
+      "sha256": "6c13581d919165aa8eececbf2a2103edd7870c7d5a842d7bcd26578526b22499"
     },
     {
       "path": "src/state/provider_bundle.rs",
@@ -229,6 +237,20 @@
       ]
     },
     {
+      "id": "antigravity-retirement",
+      "source": "src/state/antigravity_retirement.rs::migrate",
+      "currentBehavior": "removes retired Share bindings before deleting unreferenced Provider and Account records; background cleanup uses existing writers after settlement completes",
+      "targetCommand": "retain the retirement migration and Router delete outbox",
+      "closePhase": "complete",
+      "closureStatus": "closed",
+      "risk": "deleting a Provider before its Share references or resealing redacted credential sentinels can break startup",
+      "evidence": [
+        "src/state/antigravity_retirement.rs::migrate",
+        "src/state/antigravity_retirement.rs::finish_antigravity_retirement",
+        "src/state.rs::commit_provider_change_under_reference_guard"
+      ]
+    },
+    {
       "id": "model-discovery-merge",
       "source": "src/api/providers.rs::fetch_provider_models",
       "currentBehavior": "returns discovery observations without writing; merge=true is rejected and users must explicitly save a selected model through the typed Provider command",
@@ -297,6 +319,7 @@
       "evidence": [
         "src/infra/backup.rs::restore_backup_with_validator",
         "src/state.rs::validate_server_backup_restore_stage",
+        "src/repository/server_sqlite.rs::validate_backup_pair_with_reference_validation",
         "src/state.rs::restore_backup_command",
         "src/state.rs::s2_backup_restore_validates_key_and_runtime_before_live_replacement"
       ]

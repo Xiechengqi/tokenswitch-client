@@ -174,7 +174,6 @@ pub(super) fn provider_supports_claude_count_tokens(provider: &StoredProvider) -
                 | ProviderType::ClaudeOAuth
                 | ProviderType::KiroOAuth
                 | ProviderType::KimiCode
-                | ProviderType::AntigravityOAuth
         )
 }
 

@@ -1721,7 +1721,6 @@ function ActiveProviderBundleEditor({
       accountsQuery.data?.filter(
         (account) =>
           managedProviderType &&
-          (managedProviderType !== "agy_oauth" || !account.requiresReauthorization) &&
           normalizeManagedAuthProvider(account.provider) ===
             normalizeManagedAuthProvider(managedProviderType),
       ) ?? [],
@@ -2515,18 +2514,15 @@ function ActiveProviderBundleEditor({
                       onBuddyLoginSiteChange={(buddyLoginSite) => {
                         setDraft((current) => ({ ...current, buddyLoginSite }));
                       }}
-                      onAccountSelect={(accountId, authIdentityGeneration) => {
+                      onAccountSelect={(accountId) => {
                         const account = accounts.find(
                           (item) => item.id === accountId,
                         );
-                        setDraft((current) => {
-                          if (current.familyId !== family.familyId) return current;
-                          return {
-                            ...current,
-                            accountId: accountId ?? "",
-                            accountGeneration: authIdentityGeneration ?? account?.authIdentityGeneration,
-                          };
-                        });
+                        setDraft((current) => ({
+                          ...current,
+                          accountId: accountId ?? "",
+                          accountGeneration: account?.authIdentityGeneration,
+                        }));
                       }}
                     />
                     {matchesBundleValidationIssue(validation, "account") &&

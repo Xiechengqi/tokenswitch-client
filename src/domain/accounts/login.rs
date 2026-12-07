@@ -128,7 +128,6 @@ pub enum OAuthLoginError {
     AlreadyConsumed,
     Cancelled,
     InvalidTransition,
-    InvalidWebCodeInput(&'static str),
     RequestShape(String),
 }
 
@@ -152,7 +151,6 @@ impl std::fmt::Display for OAuthLoginError {
                 formatter.write_str("oauth login session is not ready for this transition")
             }
             Self::RequestShape(message) => formatter.write_str(message),
-            Self::InvalidWebCodeInput(message) => formatter.write_str(message),
         }
     }
 }
@@ -187,22 +185,6 @@ impl OAuthLoginStore {
         now_ms: i64,
     ) -> Result<OAuthLoginStart, OAuthLoginError> {
         self.cleanup_expired(now_ms);
-        let redirect_uri = if provider_type == ProviderType::AgyOAuth {
-            if principal_id.is_none() {
-                return Err(OAuthLoginError::PrincipalMismatch);
-            }
-            if redirect_uri
-                .as_deref()
-                .is_some_and(|uri| uri != super::agy::CALLBACK)
-            {
-                return Err(OAuthLoginError::InvalidWebCodeInput(
-                    "Antigravity requires its official HTTPS code page",
-                ));
-            }
-            Some(super::agy::CALLBACK.to_string())
-        } else {
-            redirect_uri
-        };
         if !provider_login_request_shape_available(provider_type) {
             return Err(OAuthLoginError::Unsupported(format!(
                 "{} browser login request shape is not available",
@@ -249,11 +231,7 @@ impl OAuthLoginStore {
 
         Ok(OAuthLoginStart {
             provider_type,
-            method: if provider_type == ProviderType::AgyOAuth {
-                "web_paste"
-            } else {
-                "browser_oauth_request_shape"
-            },
+            method: "browser_oauth_request_shape",
             session_id,
             state,
             authorize_url,
@@ -395,10 +373,6 @@ impl OAuthLoginStore {
         if expected_provider_type.is_some_and(|expected| expected != session.provider_type) {
             return Err(OAuthLoginError::ProviderMismatch);
         }
-        if session.provider_type == ProviderType::AgyOAuth && state != Some(session.state.as_str())
-        {
-            return Err(OAuthLoginError::StateMismatch);
-        }
         if session.status == OAuthLoginStatus::TokenExchanged {
             return Ok(OAuthLoginFinish {
                 provider_type: session.provider_type,
@@ -436,22 +410,7 @@ impl OAuthLoginStore {
         }
 
         let code = code.map(str::trim).filter(|value| !value.is_empty());
-        if session.provider_type == ProviderType::AgyOAuth {
-            if !execute_token_exchange {
-                return Err(OAuthLoginError::InvalidTransition);
-            }
-            let code = code.ok_or(OAuthLoginError::MissingCode)?;
-            if code.len() > 4096
-                || code.chars().any(|c| c.is_whitespace() || c.is_control())
-                || code.contains("://")
-                || code.starts_with("code=")
-                || code.contains(['?', '&', '#'])
-            {
-                return Err(OAuthLoginError::InvalidWebCodeInput(
-                    "Paste only the Antigravity authorization code",
-                ));
-            }
-        } else if let Some(code) = code {
+        if let Some(code) = code {
             session.authorization_code = Some(code.to_string());
         }
 
@@ -592,12 +551,7 @@ impl OAuthLoginStore {
     pub fn mark_exchange_failed(&mut self, session_id: &str) {
         if let Some(session) = self.sessions.get_mut(session_id) {
             if session.status == OAuthLoginStatus::TokenExchangeStarted {
-                if session.provider_type == ProviderType::AgyOAuth {
-                    session.status = OAuthLoginStatus::Cancelled;
-                    clear_session_secrets(session);
-                } else {
-                    session.status = OAuthLoginStatus::TokenRequestPreviewed;
-                }
+                session.status = OAuthLoginStatus::TokenRequestPreviewed;
             }
         }
     }
@@ -845,11 +799,10 @@ impl OAuthLoginStore {
     fn cleanup_expired(&mut self, now_ms: i64) {
         self.sessions.retain(|_, session| {
             if session.expires_at_ms <= now_ms
-                && (matches!(
+                && matches!(
                     session.status,
                     OAuthLoginStatus::Pending | OAuthLoginStatus::TokenRequestPreviewed
-                ) || (session.provider_type == ProviderType::AgyOAuth
-                    && session.status == OAuthLoginStatus::TokenExchangeStarted))
+                )
             {
                 session.status = OAuthLoginStatus::Expired;
                 clear_session_secrets(session);
@@ -878,11 +831,6 @@ fn ensure_principal(
     session: &OAuthLoginSession,
     access: OAuthLoginAccess<'_>,
 ) -> Result<(), OAuthLoginError> {
-    if session.provider_type == ProviderType::AgyOAuth
-        && !matches!(access, OAuthLoginAccess::Principal(_))
-    {
-        return Err(OAuthLoginError::PrincipalMismatch);
-    }
     let Some(expected) = session.principal_id.as_deref() else {
         return Ok(());
     };

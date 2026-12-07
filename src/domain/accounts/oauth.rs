@@ -555,24 +555,11 @@ pub fn oauth_quota_auth_provider_label(provider_type: ProviderType) -> &'static 
 }
 
 pub(crate) fn ensure_oauth_available(kind: ProviderType) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        kind != ProviderType::AntigravityOAuth,
-        "Antigravity OAuth requires the Antigravity one-time code account"
-    );
-    if kind == ProviderType::AgyOAuth {
-        anyhow::ensure!(
-            super::agy::client_id().is_some(),
-            super::agy::MISSING_REGISTRATION
-        );
-        Ok(())
-    } else {
-        kind.ensure_active()
-    }
+    kind.ensure_active()
 }
 
 pub fn oauth_provider_spec(provider_type: ProviderType) -> Option<OAuthProviderSpec> {
     match provider_type {
-        ProviderType::AgyOAuth => super::agy::spec(),
         ProviderType::CodexOAuth => Some(OAuthProviderSpec {
             provider_type,
             stage: OAuthSupportStage::NativeRefreshProfile,
@@ -843,7 +830,6 @@ pub fn oauth_provider_spec(provider_type: ProviderType) -> Option<OAuthProviderS
 
 pub fn oauth_specs() -> Vec<OAuthProviderSpec> {
     [
-        ProviderType::AgyOAuth,
         ProviderType::CodexOAuth,
         ProviderType::ClaudeOAuth,
         ProviderType::GeminiCli,
@@ -879,11 +865,10 @@ pub fn provider_login_request_shape_available(provider_type: ProviderType) -> bo
 }
 
 pub fn provider_token_exchange_available(provider_type: ProviderType) -> bool {
-    match provider_type {
-        ProviderType::AgyOAuth => super::agy::client_id().is_some(),
-        ProviderType::CodexOAuth | ProviderType::ClaudeOAuth | ProviderType::GrokOAuth => true,
-        _ => false,
-    }
+    matches!(
+        provider_type,
+        ProviderType::CodexOAuth | ProviderType::ClaudeOAuth | ProviderType::GrokOAuth
+    )
 }
 
 pub fn build_authorize_url(
@@ -892,9 +877,6 @@ pub fn build_authorize_url(
     code_challenge: Option<&str>,
     state: &str,
 ) -> Result<String, OAuthErrorClassification> {
-    if provider_type == ProviderType::AgyOAuth && redirect_uri != Some(super::agy::CALLBACK) {
-        return Err(unsupported_login(provider_type));
-    }
     let spec = oauth_provider_spec(provider_type).ok_or_else(|| unsupported(provider_type))?;
     let authorize_url = spec
         .authorize_url
@@ -928,10 +910,6 @@ pub fn build_authorize_url(
                 ("state", state.to_string()),
             ];
             match provider_type {
-                ProviderType::AgyOAuth => {
-                    params.push(("access_type", "offline".to_string()));
-                    params.push(("prompt", "consent".to_string()));
-                }
                 ProviderType::CodexOAuth => {
                     params.push(("id_token_add_organizations", "true".to_string()));
                     params.push(("codex_cli_simplified_flow", "true".to_string()));
@@ -981,9 +959,6 @@ pub fn build_authorization_code_request(
     code_verifier: Option<&str>,
     state: &str,
 ) -> Result<OAuthHttpRequest, OAuthErrorClassification> {
-    if provider_type == ProviderType::AgyOAuth && redirect_uri != super::agy::CALLBACK {
-        return Err(unsupported_login(provider_type));
-    }
     let spec = oauth_provider_spec(provider_type).ok_or_else(|| unsupported(provider_type))?;
     if !matches!(
         spec.authorize_flow,
@@ -1014,16 +989,8 @@ pub fn build_authorization_code_request(
             .ok_or_else(|| unsupported(provider_type))?
     };
     validate_oauth_endpoint_url(provider_type, token_url)?;
-    let (client_id, client_secret) = if provider_type == ProviderType::AgyOAuth {
-        let (client_id, client_secret) = super::agy::registration()
-            .ok_or_else(|| missing_credential(super::agy::MISSING_REGISTRATION))?;
-        (client_id.to_owned(), Some(client_secret.to_owned()))
-    } else {
-        (
-            resolve_spec_client_id(&spec)?,
-            resolve_spec_client_secret(&spec),
-        )
-    };
+    let client_id = resolve_spec_client_id(&spec)?;
+    let client_secret = resolve_spec_client_secret(&spec);
 
     let mut headers = vec![
         (
@@ -1103,21 +1070,8 @@ pub fn build_refresh_request_for_token_url(
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| missing_credential("refresh token is required"))?;
-    let (client_id, client_secret) = if provider_type == ProviderType::AgyOAuth {
-        if token_url != super::agy::TOKEN_URL || !super::agy::issued_to_this_client(account) {
-            return Err(missing_credential(
-                "Antigravity account requires a new web authorization",
-            ));
-        }
-        let (client_id, client_secret) = super::agy::registration()
-            .ok_or_else(|| missing_credential(super::agy::MISSING_REGISTRATION))?;
-        (Some(client_id.to_owned()), Some(client_secret.to_owned()))
-    } else {
-        (
-            resolve_client_id(&spec, account)?,
-            resolve_client_secret(&spec, account)?,
-        )
-    };
+    let client_id = resolve_client_id(&spec, account)?;
+    let client_secret = resolve_client_secret(&spec, account)?;
 
     let mut headers = vec![(
         "Content-Type".to_string(),
@@ -1208,7 +1162,7 @@ pub fn refresh_update_from_token_response(
     // Identity for these providers is established separately from token parsing.
     let verified_identity_required = matches!(
         provider_type,
-        ProviderType::AgyOAuth | ProviderType::CodexOAuth | ProviderType::GrokOAuth
+        ProviderType::CodexOAuth | ProviderType::GrokOAuth
     );
     let mut identity = if verified_identity_required {
         OAuthIdentity::default()
@@ -1233,7 +1187,7 @@ pub fn refresh_update_from_token_response(
         token_type: response.token_type.clone(),
         scopes: response.scope.as_deref().map(split_scopes),
         profile: profile_value(provider_type, &identity, &raw),
-        raw: (provider_type != ProviderType::AgyOAuth).then_some(raw),
+        raw: Some(raw),
         subscription_level: identity.plan_type.clone(),
         quota_percent,
         quota,
@@ -1543,19 +1497,6 @@ fn upsert_input_from_login_response_inner(
     let claude_access_only =
         claude_credential_capability == Some(ClaudeCredentialCapability::AccessOnlySetupToken);
     let identity = match provider_type {
-        ProviderType::AgyOAuth => {
-            let profile = profile_raw
-                .as_ref()
-                .ok_or_else(|| missing_credential("Google userinfo is required"))?;
-            let subject = string_at(profile, &["/id", "/sub"])
-                .ok_or_else(|| missing_credential("Google userinfo is missing its account ID"))?;
-            OAuthIdentity {
-                account_id: Some(format!("agy:{subject}")),
-                subject: Some(subject),
-                email: string_at(profile, &["/email"]),
-                ..Default::default()
-            }
-        }
         ProviderType::CodexOAuth => verified_identity.cloned().ok_or_else(|| {
             missing_credential("codex_oauth account import requires verified OpenAI identity")
         })?,
@@ -1647,11 +1588,6 @@ fn upsert_input_from_login_response_inner(
     update.profile =
         login_profile_value(provider_type, &identity, &token_raw, profile_raw.as_ref())
             .or(update.profile);
-    if provider_type == ProviderType::AgyOAuth {
-        let client_id = super::agy::client_id()
-            .ok_or_else(|| missing_credential(super::agy::MISSING_REGISTRATION))?;
-        update.profile.get_or_insert_with(|| json!({}))["agyWebClientId"] = json!(client_id);
-    }
     if let Some(capability) = claude_credential_capability {
         set_claude_credential_capability(&mut update.profile, capability);
     }
@@ -1661,8 +1597,7 @@ fn upsert_input_from_login_response_inner(
             Some(canonical_grok_claims(&identity)),
         );
     }
-    update.raw =
-        (provider_type != ProviderType::AgyOAuth).then(|| login_raw_value(token_raw, profile_raw));
+    update.raw = Some(login_raw_value(token_raw, profile_raw));
 
     Ok(UpsertAccountInput {
         id: Some(account_id),
@@ -3432,17 +3367,15 @@ mod tests {
     }
 
     #[test]
-    fn historical_google_grants_cannot_be_refreshed_with_the_bundled_client() {
+    fn retired_antigravity_accounts_have_no_oauth_operations() {
         for kind in [ProviderType::AgyOAuth, ProviderType::AntigravityOAuth] {
             let account =
                 account_with_raw(kind, json!({"clientId":"fixture","clientSecret":"fixture"}));
-            let enabled =
-                kind == ProviderType::AgyOAuth && super::super::agy::client_id().is_some();
-            assert_eq!(oauth_provider_spec(kind).is_some(), enabled);
-            assert_eq!(provider_login_request_shape_available(kind), enabled);
-            assert_eq!(provider_token_exchange_available(kind), enabled);
+            assert!(oauth_provider_spec(kind).is_none());
+            assert!(!provider_login_request_shape_available(kind));
+            assert!(!provider_token_exchange_available(kind));
             assert!(build_refresh_request(kind, &account).is_err());
-            assert_eq!(build_profile_request(kind, "token").is_some(), enabled);
+            assert!(build_profile_request(kind, "token").is_none());
         }
     }
 

@@ -1,7 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { authApi } from "@/lib/api";
-import type { AntigravityProjectRequest } from "@/lib/api/auth";
 import type {
   ManagedAuthProvider,
   ManagedAuthAccount,
@@ -11,7 +10,6 @@ import type {
   CodeBuddySite,
 } from "@/lib/api";
 import { oauthQuotaRootKey } from "@/lib/query/oauthQuotaKeys";
-import { HttpResponseError } from "@/lib/runtime";
 
 type PollingState = "idle" | "polling" | "success" | "error";
 
@@ -27,7 +25,6 @@ interface ManagedAuthStartParams {
 interface ManagedAuthCallbackParams {
   operationGeneration: number;
   deviceCode: string;
-  sessionId?: string | null;
   callbackUrl: string;
   inFlightPoll: Promise<ManagedAuthAccount | null> | null;
 }
@@ -249,14 +246,6 @@ export function useManagedAuth(
         throw new Error("OAuth session is not active.");
       }
       if (polledAccount) return polledAccount;
-      if (authProvider === "agy_oauth") {
-        return authApi.authSubmitOauthCode(
-          authProvider,
-          params.deviceCode,
-          params.callbackUrl,
-          params.sessionId,
-        );
-      }
       return authApi.authSubmitOauthCallback(
         authProvider,
         params.deviceCode,
@@ -278,13 +267,6 @@ export function useManagedAuth(
     onError: (e, params) => {
       if (!isCurrentOperation(params.operationGeneration)) return;
       setError(e instanceof Error ? e.message : String(e));
-      if (e instanceof HttpResponseError && e.code === "agy_login_restart_required") {
-        retireOperation(params.operationGeneration);
-        stopPolling();
-        setDeviceCode(null);
-        setPollingState("error");
-        return;
-      }
       resumePollingRef.current?.();
     },
   });
@@ -334,13 +316,6 @@ export function useManagedAuth(
       console.error("[ManagedAuth] Failed to remove account:", e);
       setError(e instanceof Error ? e.message : String(e));
     },
-  });
-
-  const projectMutation = useMutation({
-    mutationFn: (request: AntigravityProjectRequest) => authApi.authManageAntigravityProject(request),
-    onMutate: () => setError(null),
-    onError: (failure) => setError(failure instanceof Error ? failure.message : String(failure)),
-    onSettled: () => invalidateManagedAccountViews(),
   });
 
   const setDefaultAccountMutation = useMutation({
@@ -446,12 +421,11 @@ export function useManagedAuth(
       return submitOauthCallbackMutation.mutateAsync({
         operationGeneration: operationGenerationRef.current,
         deviceCode: activeDeviceCode,
-        sessionId: deviceCode?.session_id,
         callbackUrl,
         inFlightPoll: pollRequestRef.current,
       });
     },
-    [deviceCode?.device_code, deviceCode?.session_id, submitOauthCallbackMutation],
+    [deviceCode?.device_code, submitOauthCallbackMutation],
   );
 
   const logout = useCallback(() => {
@@ -546,8 +520,6 @@ export function useManagedAuth(
     isSettingDefaultAccount: setDefaultAccountMutation.isPending,
     isSettingWorkspace: setWorkspaceMutation.isPending,
     isSubmittingOauthCallback: submitOauthCallbackMutation.isPending,
-    manageAntigravityProject: projectMutation.mutate,
-    pendingProjectAccountId: projectMutation.isPending ? projectMutation.variables?.accountId : undefined,
     startAuth: startDefaultAuth,
     addAccount: startDefaultAuth,
     addAccountWithMode: startAuth,

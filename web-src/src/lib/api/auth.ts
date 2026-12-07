@@ -2,7 +2,6 @@ import { invokeCommand } from "@/lib/runtime";
 import { isTenantHost } from "@/lib/embeddedAuth";
 
 export type ManagedAuthProvider =
-  | "agy_oauth"
   | "github_copilot"
   | "codex_oauth"
   | "grok_oauth"
@@ -61,37 +60,6 @@ export interface DeepSeekAccountStatus {
   accounts: DeepSeekAccount[];
 }
 
-export type AntigravityProjectStatus =
-  | "unchecked"
-  | "ready"
-  | "ready_without_project"
-  | "setup_required"
-  | "validation_required"
-  | "ineligible"
-  | "missing"
-  | "unavailable"
-  | "provisioning"
-  | "confirmation_pending";
-
-export interface AntigravityProjectView {
-  status: AntigravityProjectStatus;
-  checkedAtMs: number | null;
-  catalogReady: boolean | null;
-}
-
-export interface AntigravityProjectRequest {
-  accountId: string;
-  authIdentityGeneration: number;
-  action: "check" | "open";
-}
-
-export function authManageAntigravityProject({ accountId, authIdentityGeneration, action }: AntigravityProjectRequest) {
-  return invokeCommand<AntigravityProjectView>(
-    action === "open" ? "auth_open_agy_project" : "auth_check_agy_project",
-    { accountId, authIdentityGeneration },
-  );
-}
-
 export interface ManagedAuthAccount {
   id: string;
   provider: ManagedAuthProvider;
@@ -104,8 +72,6 @@ export interface ManagedAuthAccount {
   authenticated_at: number;
   is_default: boolean;
   github_domain: string;
-  requiresReauthorization?: boolean;
-  antigravityProject?: AntigravityProjectView;
   workspaces?: Array<{ id: string; name: string }>;
   selected_workspace_id?: string | null;
   qoder?: {
@@ -202,7 +168,6 @@ export interface ImportQoderPatResponse {
  * 维持原来的"web 模式禁用"行为。
  */
 const WEB_PASTE_CAPABLE_PROVIDERS = new Set<ManagedAuthProvider>([
-  "agy_oauth",
   "claude_oauth",
   "grok_oauth",
 ]);
@@ -382,11 +347,10 @@ export async function authSubmitOauthCode(
   authProvider: ManagedAuthProvider,
   deviceCode: string,
   code: string,
-  sessionId?: string | null,
 ): Promise<ManagedAuthAccount> {
   return invokeCommand<ManagedAuthAccount>("auth_submit_oauth_code", {
     authProvider,
-    ...(sessionId ? { sessionId, state: deviceCode } : { deviceCode }),
+    deviceCode,
     code,
   });
 }

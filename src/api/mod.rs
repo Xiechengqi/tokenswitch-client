@@ -1555,7 +1555,7 @@ pub(super) async fn validate_router_share_surface(
         .providers
         .iter()
         .find(|p| p.app == app && p.provider.id == provider_id);
-    if let Some(error) = stored.and_then(proxy::ProxyError::retired_stored_provider) {
+    if let Some(error) = stored.and_then(|p| proxy::ProxyError::retired_provider(p.provider_type)) {
         return Err(error);
     }
     let provider_enabled = stored.is_some_and(|p| {
@@ -1619,8 +1619,7 @@ async fn proxy_models_in_store(
             && provider_id == Some(p.provider.id.as_str())
             && (p.provider_type == ProviderType::GitHubCopilot
                 || p.gemini_ingress()
-                    .is_some_and(|binding| binding.driver_id == "http.gemini_native")
-                || p.provider_type == ProviderType::AntigravityOAuth)
+                    .is_some_and(|binding| binding.driver_id == "http.gemini_native"))
     }) {
         return models::discovered_share_models(state, providers, provider)
             .await
@@ -6751,8 +6750,7 @@ fn oauth_login_api_error(error: OAuthLoginError) -> ApiError {
             ApiError::not_implemented(message)
         }
         OAuthLoginError::PrincipalMismatch => ApiError::forbidden(error.to_string()),
-        error @ (OAuthLoginError::InvalidWebCodeInput(_)
-        | OAuthLoginError::MissingCode
+        error @ (OAuthLoginError::MissingCode
         | OAuthLoginError::StateMismatch
         | OAuthLoginError::ProviderMismatch) => ApiError::bad_request(error),
         error @ (OAuthLoginError::Expired
