@@ -35,6 +35,7 @@ pub enum AccountLoginFlowKind {
     BrowserOAuth,
     DeviceCode,
     CliManualCallback,
+    ManualAuthorizationCode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -732,6 +733,7 @@ fn account_manager_kind_for(provider_type: ProviderType) -> AccountManagerKind {
         | ProviderType::AmazonQOAuth
         | ProviderType::KimiCode
         | ProviderType::QoderCosy
+        | ProviderType::DevinOAuth
         | ProviderType::CodeBuddyOAuth
         | ProviderType::WorkBuddyOAuth
         | ProviderType::TraeSolo
@@ -760,6 +762,10 @@ fn validate_required_account_credential(
 ) -> Result<(), AccountManagerError> {
     if input.provider_type == ProviderType::DeepSeekAccount {
         validate_deepseek_account_input(input)?;
+    }
+    if input.provider_type == ProviderType::DevinOAuth {
+        crate::domain::devin::validate_account_input(input)
+            .map_err(AccountManagerError::CredentialUnavailable)?;
     }
     if input.provider_type == ProviderType::QoderCosy {
         validate_qoder_account_input(input)?;
@@ -1049,7 +1055,7 @@ pub fn account_import_templates() -> Vec<AccountImportTemplate> {
         .collect()
 }
 
-fn account_provider_types() -> [ProviderType; 21] {
+fn account_provider_types() -> [ProviderType; 22] {
     [
         ProviderType::ClaudeOAuth,
         ProviderType::CodexOAuth,
@@ -1061,6 +1067,7 @@ fn account_provider_types() -> [ProviderType; 21] {
         ProviderType::AmazonQOAuth,
         ProviderType::KimiCode,
         ProviderType::QoderCosy,
+        ProviderType::DevinOAuth,
         ProviderType::CodeBuddyOAuth,
         ProviderType::WorkBuddyOAuth,
         ProviderType::TraeSolo,
@@ -1218,6 +1225,7 @@ pub(crate) fn account_credential_ownership(
         | ProviderType::AmazonQOAuth
         | ProviderType::KimiCode
         | ProviderType::QoderCosy
+        | ProviderType::DevinOAuth
         | ProviderType::CodeBuddyOAuth
         | ProviderType::WorkBuddyOAuth
         | ProviderType::TraeSolo
@@ -1242,6 +1250,14 @@ pub(crate) fn account_credential_ownership(
 
 fn login_flows_for(provider_type: ProviderType) -> Vec<AccountLoginFlowCapability> {
     let mut flows = Vec::new();
+    if provider_type == ProviderType::DevinOAuth {
+        flows.push(AccountLoginFlowCapability {
+            kind: AccountLoginFlowKind::ManualAuthorizationCode,
+            supports_callback: false,
+            supports_poll: false,
+            supports_cancel: true,
+        });
+    }
     if provider_type.is_buddy_oauth() {
         flows.push(AccountLoginFlowCapability {
             kind: AccountLoginFlowKind::BrowserOAuth,
@@ -1843,6 +1859,12 @@ mod tests {
             (
                 ProviderType::QoderCosy,
                 OAuthRefreshCapability::ProviderDynamic,
+                OAuthQuotaCapability::LiveRefresh,
+                true,
+            ),
+            (
+                ProviderType::DevinOAuth,
+                OAuthRefreshCapability::Unavailable,
                 OAuthQuotaCapability::LiveRefresh,
                 true,
             ),

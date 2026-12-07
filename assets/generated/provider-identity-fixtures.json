@@ -18,7 +18,7 @@
             "displayName": "Claude OAuth",
             "icon": "claude",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -45,7 +45,7 @@
             "displayName": "Anthropic API Key",
             "icon": "claude",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -73,7 +73,7 @@
             "displayName": "OpenAI OAuth",
             "icon": "openai",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -91,7 +91,7 @@
             "displayName": "OpenAI OAuth",
             "icon": "openai",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -119,7 +119,7 @@
             "displayName": "Google OAuth",
             "icon": "gemini",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -137,7 +137,7 @@
             "displayName": "Google OAuth",
             "icon": "gemini",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -165,7 +165,7 @@
             "displayName": "Grok / Grok Build (OAuth)",
             "icon": "grok",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -183,7 +183,7 @@
             "displayName": "Grok / Grok Build (OAuth)",
             "icon": "grok",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -211,7 +211,7 @@
             "displayName": "Kimi OAuth",
             "icon": "kimi",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -229,13 +229,59 @@
             "displayName": "Kimi OAuth",
             "icon": "kimi",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
       ]
     },
     "expectedCategory": "kimi"
+  },
+  {
+    "name": "family.devin_oauth",
+    "bindings": {
+      "claude": "fixture-provider",
+      "codex": "fixture-provider"
+    },
+    "appProviders": {
+      "claude": [
+        {
+          "id": "fixture-provider",
+          "name": "Devin OAuth",
+          "app": "claude",
+          "bundleId": "fixture-private-bundle",
+          "providerIdentity": {
+            "schemaVersion": 1,
+            "familyId": "family.devin_oauth",
+            "category": "devin",
+            "displayName": "Devin OAuth",
+            "icon": "custom",
+            "iconColor": "#00A67E",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
+            "revision": 7
+          }
+        }
+      ],
+      "codex": [
+        {
+          "id": "fixture-provider",
+          "name": "Devin OAuth",
+          "app": "codex",
+          "bundleId": "fixture-private-bundle",
+          "providerIdentity": {
+            "schemaVersion": 1,
+            "familyId": "family.devin_oauth",
+            "category": "devin",
+            "displayName": "Devin OAuth",
+            "icon": "custom",
+            "iconColor": "#00A67E",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
+            "revision": 7
+          }
+        }
+      ]
+    },
+    "expectedCategory": "devin"
   },
   {
     "name": "family.qoder_cosy",
@@ -257,7 +303,7 @@
             "displayName": "Qoder OAuth",
             "icon": "qoder",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -275,7 +321,7 @@
             "displayName": "Qoder OAuth",
             "icon": "qoder",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -303,7 +349,7 @@
             "displayName": "CodeBuddy",
             "icon": "codebuddy",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -321,7 +367,7 @@
             "displayName": "CodeBuddy",
             "icon": "codebuddy",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -349,7 +395,7 @@
             "displayName": "WorkBuddy",
             "icon": "workbuddy",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -367,7 +413,7 @@
             "displayName": "WorkBuddy",
             "icon": "workbuddy",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -395,7 +441,7 @@
             "displayName": "OpenCode Zen",
             "icon": "opencode",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -413,7 +459,7 @@
             "displayName": "OpenCode Zen",
             "icon": "opencode",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -441,7 +487,7 @@
             "displayName": "Trae CN Solo",
             "icon": "custom",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -459,7 +505,7 @@
             "displayName": "Trae CN Solo",
             "icon": "custom",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -487,7 +533,7 @@
             "displayName": "Trae CN raw_chat",
             "icon": "custom",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -505,7 +551,7 @@
             "displayName": "Trae CN raw_chat",
             "icon": "custom",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -533,7 +579,7 @@
             "displayName": "Trae Intl raw_chat",
             "icon": "custom",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -551,7 +597,7 @@
             "displayName": "Trae Intl raw_chat",
             "icon": "custom",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -579,7 +625,7 @@
             "displayName": "Kiro OAuth",
             "icon": "kiro",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -597,7 +643,7 @@
             "displayName": "Kiro OAuth",
             "icon": "kiro",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -625,7 +671,7 @@
             "displayName": "Amazon Q Developer",
             "icon": "aws",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -643,7 +689,7 @@
             "displayName": "Amazon Q Developer",
             "icon": "aws",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -671,7 +717,7 @@
             "displayName": "Ollama API Key",
             "icon": "ollama",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -689,7 +735,7 @@
             "displayName": "Ollama API Key",
             "icon": "ollama",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -717,7 +763,7 @@
             "displayName": "Cursor OAuth",
             "icon": "cursor",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -735,7 +781,7 @@
             "displayName": "Cursor OAuth",
             "icon": "cursor",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -763,7 +809,7 @@
             "displayName": "Cursor API Key",
             "icon": "cursor",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -781,7 +827,7 @@
             "displayName": "Cursor API Key",
             "icon": "cursor",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -808,7 +854,7 @@
             "displayName": "Antigravity OAuth",
             "icon": "gemini",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -836,7 +882,7 @@
             "displayName": "Antigravity",
             "icon": "gemini",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -854,7 +900,7 @@
             "displayName": "Antigravity",
             "icon": "gemini",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -882,7 +928,7 @@
             "displayName": "GitHub Copilot",
             "icon": "githubcopilot",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -900,7 +946,7 @@
             "displayName": "GitHub Copilot",
             "icon": "githubcopilot",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -927,7 +973,7 @@
             "displayName": "DeepSeek Official",
             "icon": "deepseek",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -954,7 +1000,7 @@
             "displayName": "AWS Bedrock AK/SK",
             "icon": "aws",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -981,7 +1027,7 @@
             "displayName": "AWS Bedrock API Key",
             "icon": "aws",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1009,7 +1055,7 @@
             "displayName": "OpenRouter",
             "icon": "openrouter",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1027,7 +1073,7 @@
             "displayName": "OpenRouter",
             "icon": "openrouter",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1055,7 +1101,7 @@
             "displayName": "NVIDIA",
             "icon": "nvidia",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1073,7 +1119,7 @@
             "displayName": "NVIDIA",
             "icon": "nvidia",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1101,7 +1147,7 @@
             "displayName": "DeepSeek API",
             "icon": "deepseek",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1119,7 +1165,7 @@
             "displayName": "DeepSeek API",
             "icon": "deepseek",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1146,7 +1192,7 @@
             "displayName": "OpenAI API Key",
             "icon": "openai",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1173,7 +1219,7 @@
             "displayName": "Google Gemini API Key",
             "icon": "gemini",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1201,7 +1247,7 @@
             "displayName": "Kimi API Key",
             "icon": "kimi",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1219,7 +1265,7 @@
             "displayName": "Kimi API Key",
             "icon": "kimi",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1247,7 +1293,7 @@
             "displayName": "Zhipu (China)",
             "icon": "zhipu",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1265,7 +1311,7 @@
             "displayName": "Zhipu (China)",
             "icon": "zhipu",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1293,7 +1339,7 @@
             "displayName": "Zhipu (Global)",
             "icon": "zhipu",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1311,7 +1357,7 @@
             "displayName": "Zhipu (Global)",
             "icon": "zhipu",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1339,7 +1385,7 @@
             "displayName": "Bailian",
             "icon": "bailian",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1357,7 +1403,7 @@
             "displayName": "Bailian",
             "icon": "bailian",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1385,7 +1431,7 @@
             "displayName": "Bailian",
             "icon": "bailian",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1403,7 +1449,7 @@
             "displayName": "Bailian",
             "icon": "bailian",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1431,7 +1477,7 @@
             "displayName": "MiniMax (China)",
             "icon": "minimax",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1449,7 +1495,7 @@
             "displayName": "MiniMax (China)",
             "icon": "minimax",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1477,7 +1523,7 @@
             "displayName": "MiniMax (Global)",
             "icon": "minimax",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1495,7 +1541,7 @@
             "displayName": "MiniMax (Global)",
             "icon": "minimax",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1523,7 +1569,7 @@
             "displayName": "Volcengine",
             "icon": "bytedance",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1541,7 +1587,7 @@
             "displayName": "Volcengine",
             "icon": "bytedance",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1569,7 +1615,7 @@
             "displayName": "Xiaomi MiMo (China)",
             "icon": "xiaomimimo",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1587,7 +1633,7 @@
             "displayName": "Xiaomi MiMo (China)",
             "icon": "xiaomimimo",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1615,7 +1661,7 @@
             "displayName": "Xiaomi MiMo (Singapore)",
             "icon": "xiaomimimo",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1633,7 +1679,7 @@
             "displayName": "Xiaomi MiMo (Singapore)",
             "icon": "xiaomimimo",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1662,7 +1708,7 @@
             "displayName": "Custom",
             "icon": "custom",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1680,7 +1726,7 @@
             "displayName": "Custom",
             "icon": "custom",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }
@@ -1698,7 +1744,7 @@
             "displayName": "Custom",
             "icon": "custom",
             "iconColor": "#00A67E",
-            "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae",
+            "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa",
             "revision": 7
           }
         }

@@ -29,6 +29,7 @@ mod copilot_model_map;
 mod copilot_optimizer;
 pub(crate) mod deepseek;
 pub(crate) mod deepseek_runtime;
+mod devin;
 mod downstream_keepalive;
 mod execution;
 mod forwarder;

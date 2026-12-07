@@ -3046,6 +3046,7 @@ pub(in crate::api) fn managed_auth_provider_label(provider_type: ProviderType) -
         ProviderType::KiroOAuth => "kiro_oauth",
         ProviderType::AmazonQOAuth => "amazon_q_oauth",
         ProviderType::QoderCosy => "qoder_cosy",
+        ProviderType::DevinOAuth => "devin_oauth",
         ProviderType::CodeBuddyOAuth => "codebuddy_oauth",
         ProviderType::WorkBuddyOAuth => "workbuddy_oauth",
         ProviderType::TraeSolo | ProviderType::TraeRaw | ProviderType::TraeIntl => {
@@ -3057,6 +3058,9 @@ pub(in crate::api) fn managed_auth_provider_label(provider_type: ProviderType) -
 }
 
 pub(in crate::api) fn account_is_authenticated(account: &Account) -> bool {
+    if account.provider_type == ProviderType::DevinOAuth {
+        return crate::domain::devin::account_session(account).is_some();
+    }
     if account.provider_type == ProviderType::AgyOAuth {
         return crate::domain::accounts::agy::issued_to_this_client(account)
             && !account.needs_relogin
@@ -3365,8 +3369,22 @@ pub(in crate::api) fn map_managed_auth_account(
             "kind": expiry_kind,
         }
     });
-    if account.provider_type == ProviderType::AgyOAuth {
+    if matches!(
+        account.provider_type,
+        ProviderType::AgyOAuth | ProviderType::DevinOAuth
+    ) {
         summary["requiresReauthorization"] = json!(!account_is_authenticated(account));
+    }
+    if account.provider_type == ProviderType::DevinOAuth {
+        summary["displayName"] = account
+            .profile
+            .as_ref()
+            .and_then(|profile| profile["displayName"].as_str())
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| json!(value))
+            .unwrap_or(Value::Null);
+    }
+    if account.provider_type == ProviderType::AgyOAuth {
         summary["antigravityProject"] = json!(
             crate::domain::accounts::agy_project::ProjectRecord::from_account(account).view()
         );
@@ -3612,6 +3630,14 @@ pub(in crate::api) async fn web_managed_auth_start_login(
                 response.device.expires_in,
                 response.device.interval,
             ))
+        }
+        ProviderType::DevinOAuth => {
+            super::super::devin::start_login(
+                &state,
+                &headers,
+                web_optional_string_any(args, &["accountId", "account_id"]).as_deref(),
+            )
+            .await
         }
         ProviderType::QoderCosy => {
             let site = crate::domain::qoder::QoderSite::parse(
@@ -4028,6 +4054,9 @@ pub(in crate::api) async fn web_managed_auth_cancel_login(
         .await?
         .0;
         return Ok(json!(response));
+    }
+    if provider_type == ProviderType::DevinOAuth {
+        return super::super::devin::cancel_login(&state, &headers, &device_code).await;
     }
     if provider_type == ProviderType::QoderCosy {
         let response = cancel_qoder_device_login(

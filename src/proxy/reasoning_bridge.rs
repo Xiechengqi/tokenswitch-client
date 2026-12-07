@@ -3,6 +3,10 @@ use std::sync::{OnceLock, RwLock};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use chacha20poly1305::{
+    aead::{Aead, Payload},
+    KeyInit, XChaCha20Poly1305, XNonce,
+};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
@@ -232,6 +236,91 @@ fn anthropic_block_is_signed(block: &Value) -> bool {
     }
 }
 
+const DEVIN_PAYLOAD_PREFIX: &str = "devin:v1:";
+
+fn devin_payload_cipher(key: &[u8; 32]) -> Option<XChaCha20Poly1305> {
+    let mut derived = zeroize::Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(None, key)
+        .expand(b"tokenswitch-client/devin-payload/v1", derived.as_mut())
+        .ok()?;
+    Some(XChaCha20Poly1305::new((&*derived).into()))
+}
+
+pub(super) fn seal_devin_payload(scope: &str, kind: &str, value: Value) -> Option<String> {
+    let plain = zeroize::Zeroizing::new(serde_json::to_vec(&value).ok()?);
+    if plain.len() > MAX_ENVELOPE_BYTES {
+        return None;
+    }
+    let aad = format!("{DEVIN_PAYLOAD_PREFIX}{scope}:{kind}");
+    let mut nonce = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let cipher = devin_payload_cipher(&bridge_keys().current())?;
+    let encrypted = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plain.as_ref(),
+                aad: aad.as_bytes(),
+            },
+        )
+        .ok()?;
+    let mut payload = nonce.to_vec();
+    payload.extend(encrypted);
+    Some(format!(
+        "{DEVIN_PAYLOAD_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(payload)
+    ))
+}
+
+pub(super) fn open_devin_payload(payload: &str, scope: &str, kind: &str) -> Option<Value> {
+    let encoded = payload.strip_prefix(DEVIN_PAYLOAD_PREFIX)?;
+    if encoded.len() > (MAX_ENVELOPE_BYTES + 40).div_ceil(3) * 4 {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    let (nonce, encrypted) = decoded.split_at_checked(24)?;
+    let aad = format!("{DEVIN_PAYLOAD_PREFIX}{scope}:{kind}");
+    for key in bridge_keys().verification_keys() {
+        let cipher = devin_payload_cipher(&key)?;
+        if let Ok(plain) = cipher.decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: encrypted,
+                aad: aad.as_bytes(),
+            },
+        ) {
+            let plain = zeroize::Zeroizing::new(plain);
+            return serde_json::from_slice(plain.as_ref()).ok();
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn devin_payload_can_only_replay_with_the_same_scope_and_kind() {
+    let payload = seal_devin_payload("test-binding", "compaction", json!("summary")).unwrap();
+    assert_eq!(
+        open_devin_payload(&payload, "test-binding", "compaction"),
+        Some(json!("summary"))
+    );
+    assert!(open_devin_payload(&payload, "other-binding", "compaction").is_none());
+    assert!(open_devin_payload(&payload, "test-binding", "thinking").is_none());
+    let mut corrupted = payload.into_bytes();
+    let offset = DEVIN_PAYLOAD_PREFIX.len() + 37;
+    corrupted[offset] = if corrupted[offset] == b'A' {
+        b'B'
+    } else {
+        b'A'
+    };
+    assert!(open_devin_payload(
+        std::str::from_utf8(&corrupted).unwrap(),
+        "test-binding",
+        "compaction",
+    )
+    .is_none());
+}
+
 fn encode_envelope(kind: EnvelopeKind, value: &Value) -> Option<String> {
     let payload = serde_json::to_vec(&ReasoningEnvelope {
         version: 1,
@@ -243,7 +332,7 @@ fn encode_envelope(kind: EnvelopeKind, value: &Value) -> Option<String> {
         crate::metrics::record_reasoning_bridge("encode", "too_large");
         return None;
     }
-    let mut mac = Hmac::<Sha256>::new_from_slice(&bridge_keys().current()).ok()?;
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&bridge_keys().current()).ok()?;
     mac.update(ENVELOPE_PREFIX.as_bytes());
     mac.update(&payload);
     let tag = mac.finalize().into_bytes();
@@ -268,7 +357,7 @@ fn decode_envelope(encoded: &str, expected_kind: EnvelopeKind) -> Option<Value> 
         return None;
     }
     if !bridge_keys().verification_keys().iter().any(|key| {
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(key) else {
+        let Ok(mut mac) = <Hmac<Sha256> as Mac>::new_from_slice(key) else {
             return false;
         };
         mac.update(ENVELOPE_PREFIX.as_bytes());

@@ -376,6 +376,9 @@ fn account_credential_status(account: &Account) -> &'static str {
     if !account_has_credentials(account) {
         return "not_found";
     }
+    if account.provider_type == ProviderType::DevinOAuth && account.needs_relogin {
+        return "expired";
+    }
     // GitHub Copilot stores the expiry of its exchanged data-plane token in
     // `expiresAt`. The durable credential used for quota and a new exchange is
     // the GitHub OAuth token, so an expired sub-token is not an expired account.

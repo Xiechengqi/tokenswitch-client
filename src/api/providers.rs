@@ -1314,6 +1314,7 @@ pub(in crate::api) async fn test_provider_inner(
     }
 
     if execution.driver_is("special.opencode_zen")
+        || execution.driver_is("special.devin_oauth")
         || execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER)
     {
         return Box::pin(test_forwarded_provider_inner(
@@ -1663,10 +1664,10 @@ async fn test_forwarded_provider_inner(
     let capability = proxy::adapters::adapter_for(stored.app, stored.provider_type)
         .capability(stored.app, stored.provider_type);
     let network = query.network.unwrap_or(false);
-    let provider_name = if execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER) {
-        "Antigravity OAuth"
-    } else {
-        "OpenCode Zen"
+    let provider_name = match execution.plan.driver_id.as_str() {
+        ProviderType::ANTIGRAVITY_OAUTH_DRIVER => "Antigravity OAuth",
+        "special.devin_oauth" => "Devin OAuth",
+        _ => "OpenCode Zen",
     };
     let mut report = TestProviderResponse {
         ok: false,
@@ -3186,6 +3187,76 @@ pub(in crate::api) async fn fetch_provider_models_inner(
     execution
         .ensure_operation_supported(proxy::provider_ops::ProviderOperation::Discovery)
         .map_err(ApiError::proxy)?;
+    if execution.driver_is("special.devin_oauth") {
+        let Some((ProviderType::DevinOAuth, account_id, generation)) =
+            execution.managed_account_identity_target()
+        else {
+            return Err(ApiError::bad_request(
+                "Devin model discovery requires one bound Account",
+            ));
+        };
+        let timeout = timeout_ms
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| execution.request_timeout());
+        let runtime = state
+            .prepare_devin_account(account_id, generation, timeout)
+            .await
+            .map_err(ApiError::proxy)?;
+        if !state
+            .provider_runtime_plan(stored.app, &stored.provider.id)
+            .await
+            .is_some_and(|current| {
+                current.provider_revision == execution.plan.provider_revision
+                    && current.runtime_fingerprint == execution.plan.runtime_fingerprint
+            })
+            || !state.devin_account_is_current(&runtime.version).await
+        {
+            return Err(ApiError::conflict(
+                "Devin binding changed during model discovery",
+            ));
+        }
+        let catalog = &runtime.catalog;
+        let auto = catalog
+            .resolve("auto")
+            .ok()
+            .map(|(model, _)| model.id.as_str());
+        let models = catalog.models().map(|model| {
+            let efforts = model.reasoning_efforts();
+            let variants = efforts.iter().filter_map(|effort| model.uid(Some(effort)).ok()).collect::<Vec<_>>();
+            FetchedProviderModel {
+                id: model.id.clone(),
+                upstream_model: model.id.clone(),
+                display_name: Some(model.label.clone()),
+                raw: json!({
+                    "id":model.id,
+                    "modelUid":model.uid(None).ok(),
+                    "modelVariants":variants,
+                    "default":auto == Some(model.id.as_str()),
+                    "capabilities":{
+                        "supportsImages":model.images,
+                        "maxTokens":model.context_window,
+                        "maxOutputTokens":crate::domain::devin::catalog::DEFAULT_OUTPUT_LIMIT.min(
+                            model.context_window.unwrap_or(crate::domain::devin::catalog::DEFAULT_OUTPUT_LIMIT),
+                        ),
+                        "tools":true,
+                        "reasoningEfforts":efforts,
+                    }
+                }),
+            }
+        }).collect();
+        return Ok(ProviderModelsFetchResult {
+            url: format!(
+                "{}{}",
+                crate::domain::devin::RPC_ORIGIN,
+                crate::domain::devin::CATALOG_PATH
+            ),
+            models,
+            source: Some(catalog.source.into()),
+            stale: Some(catalog.observed_at_ms.is_none()),
+            fetched_at_ms: catalog.observed_at_ms,
+        });
+    }
     if execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER) {
         ensure_provider_outbound_allowed(state, execution).await?;
         let Some((ProviderType::AgyOAuth, account_id, generation)) =
@@ -4813,6 +4884,7 @@ fn s1_provider_for_profile(
         "codex.kiro_oauth" => ("Kiro OAuth", json!({})),
         "claude.kimi_code" | "codex.kimi_code" | "gemini.kimi_code" => ("Kimi OAuth", json!({})),
         "claude.opencode_zen" | "codex.opencode_zen" => ("OpenCode Zen", json!({})),
+        "claude.devin_oauth" | "codex.devin_oauth" => (profile.label.as_str(), json!({})),
         "claude.qoder_cosy" | "codex.qoder_cosy" | "gemini.qoder_cosy" => {
             ("Qoder OAuth", json!({}))
         }
@@ -5047,6 +5119,12 @@ pub(in crate::api) fn provider_test_model(
     override_model: Option<&str>,
     defaults: Option<&crate::domain::providers::runtime::ProviderHealthCheckConfig>,
 ) -> String {
+    if stored.provider_type == ProviderType::DevinOAuth {
+        return override_model
+            .filter(|model| !model.trim().is_empty())
+            .unwrap_or("auto")
+            .into();
+    }
     if matches!(
         stored.provider_type,
         ProviderType::TraeRaw | ProviderType::TraeIntl

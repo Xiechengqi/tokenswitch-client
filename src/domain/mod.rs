@@ -4,6 +4,7 @@ pub mod claude_cli;
 pub mod claude_identity;
 pub mod claude_models;
 pub mod codebuddy;
+pub mod devin;
 pub mod grok_cli;
 pub mod health;
 pub mod kimi_cli;

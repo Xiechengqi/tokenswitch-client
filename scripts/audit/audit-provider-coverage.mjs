@@ -216,7 +216,7 @@ function toMarkdown(coverage) {
     "Native Gemini and generic HTTP model discovery share a 16-page, 8 MiB cumulative limit and one deadline. Gemini List/Get advertise the supported actions declared for each model. Fixed Custom native actions and embedded model resources use the compiled target.",
   );
   lines.push("");
-  lines.push("Account manager inventory (`accounts/managers.rs::account_provider_types`): 23 stored types include 20 active types: 15 native OAuth, DeepSeek import-only and four static-credential compatibility types. The three reader-only types are Gemini CLI, Cursor OAuth and Cursor SDK Key. Zen is MetadataOnly in the ownership helper but is outside this 23-type account inventory; its public/free Provider rail has no OAuth Account. Profile/Driver support and Provider-owned static credentials must be assessed separately from Account counts.");
+  lines.push("Account manager inventory (`accounts/managers.rs::account_provider_types`): 24 stored types include 21 active types: 16 native OAuth, DeepSeek import-only and four static-credential compatibility types. The three reader-only types are Gemini CLI, Cursor OAuth and Cursor SDK Key. Zen is MetadataOnly in the ownership helper but is outside this 24-type account inventory; its public/free Provider rail has no OAuth Account. Profile/Driver support and Provider-owned static credentials must be assessed separately from Account counts.");
   lines.push("");
   lines.push("## Provider Types");
   lines.push("");
@@ -496,6 +496,12 @@ function serverEvidenceNotes(qoderVerification) {
     "- K3 effort normalizes to `low`/`high`/`max` with default `max`; thinking keeps all signed blocks. Replay is bounded and scoped by App, Provider revision/runtime, Account auth and token generations, Share, hashed signed user, session, and model family. CAS writes/deletes revalidate binding and both credential generations; 400/422 deletes only an applied replay, streaming commits at `message_stop` rather than waiting for EOF, and hit/miss/rejection/expiry metrics carry no tenant labels.",
     "- The historical R5 snapshot recorded 37 offline Kimi contract tests across three App surfaces, discovery, canonical signature/placeholder/parallel-tool replay, same-account single-401 recovery, and Provider/Account/credential-generation drift. Current R7 execution evidence is recorded in enhancement plan §26.3. Real device login, refresh, catalog, stream/tools/images, quota, error recovery, and entitlement acceptance remain external gates. See `docs/provider/kimi-code.md`.",
     "- R7 source controls are Kimi-owned and validated before generic bridges: malformed or conflicting effort/container/output-limit controls reject before network; equal reviewed K3 aliases merge while non-K3 values remain distinct. Positive exact thinking budgets reject explicitly, zero disables. Canonical controls survive all declared source formats; schema/business literals remain opaque. Existing requested/effective diagnostics distinguish source intent from final prepared Kimi wire. Native Responses and the .ai site retain reviewed_gated_no_wire_delta research exits pending independent matching account/device/model evidence; neither endpoint fallback nor site inference is enabled.",
+    "",
+    "### `devin_oauth` (Devin OAuth)",
+    "",
+    "- Claude and Codex Profiles share one explicitly bound Devin Account. Admins can authorize with the hosted CLI code flow or import a verified CLI session. Account state records the observed daily and weekly quota windows.",
+    "- The Driver reads the bound account's model configs and uses Connect protobuf for generation. The versioned Server catalog fallback is marked stale. Text, function tools, supported image inputs, reasoning signatures, Responses continuation and compaction use the Server's client protocol bridges. Claude token counting is a local estimate.",
+    "- Repository fixtures cover the protocol and signed Share entry points. Real Devin acceptance is `live_pending`.",
     "",
     "### `qoder_cosy` (Qoder OAuth)",
     "",

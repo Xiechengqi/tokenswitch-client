@@ -18,6 +18,7 @@ import { DeepSeekAccountSection } from "./DeepSeekAccountSection";
 import { GrokOAuthSection } from "./GrokOAuthSection";
 import { KiroOAuthSection } from "./KiroOAuthSection";
 import { KimiOAuthSection } from "./KimiOAuthSection";
+import { DevinOAuthSection } from "./DevinOAuthSection";
 import { QoderOAuthSection } from "./QoderOAuthSection";
 import { TraeOAuthSection } from "./TraeOAuthSection";
 
@@ -32,6 +33,7 @@ export const MANAGED_ACCOUNT_SECTION_PROVIDER_TYPES = [
   "amazon_q_oauth",
   "kimi_code",
   "qoder_cosy",
+  "devin_oauth",
   "agy_oauth",
   "codebuddy_oauth",
   "workbuddy_oauth",
@@ -163,6 +165,8 @@ export function ManagedAccountSection({
       return <AmazonQOAuthSection {...common} />;
     case "kimi_code":
       return <KimiOAuthSection {...common} />;
+    case "devin_oauth":
+      return <DevinOAuthSection {...common} />;
     case "qoder_cosy":
       return <QoderOAuthSection {...common} />;
     case "workbuddy_oauth":

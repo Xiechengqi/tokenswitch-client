@@ -824,6 +824,12 @@ fn adapter_capability(
 
 fn adapter_profile(app: AppKind, provider_type: ProviderType) -> AdapterProfile {
     let (adapter, support) = match (app, provider_type) {
+        (AppKind::Claude | AppKind::Codex, ProviderType::DevinOAuth) => {
+            ("devin_connect", AdapterSupport::Native)
+        }
+        (AppKind::Gemini, ProviderType::DevinOAuth) => {
+            ("devin_connect", AdapterSupport::Unsupported)
+        }
         (AppKind::Claude | AppKind::Gemini, ProviderType::AntigravityOAuth) => {
             ("antigravity_oauth", AdapterSupport::Native)
         }
@@ -1015,6 +1021,9 @@ fn native_format(app: AppKind) -> &'static str {
 }
 
 fn requires_transform(app: AppKind, provider_type: ProviderType) -> bool {
+    if provider_type == ProviderType::DevinOAuth {
+        return matches!(app, AppKind::Claude | AppKind::Codex);
+    }
     match app {
         AppKind::Claude => matches!(
             provider_type,
@@ -1081,6 +1090,9 @@ fn requires_transform(app: AppKind, provider_type: ProviderType) -> bool {
 }
 
 fn supports_stream_usage(app: AppKind, provider_type: ProviderType) -> bool {
+    if provider_type == ProviderType::DevinOAuth {
+        return matches!(app, AppKind::Claude | AppKind::Codex);
+    }
     matches!(
         (app, provider_type),
         (
@@ -1155,6 +1167,9 @@ fn supports_stream_usage(app: AppKind, provider_type: ProviderType) -> bool {
 }
 
 fn supports_model_list(app: AppKind, provider_type: ProviderType) -> bool {
+    if provider_type == ProviderType::DevinOAuth {
+        return matches!(app, AppKind::Claude | AppKind::Codex);
+    }
     matches!(
         (app, provider_type),
         (
@@ -1226,6 +1241,7 @@ fn header_app_for(app: AppKind, provider_type: ProviderType) -> AppKind {
         | ProviderType::GrokOAuth => AppKind::Codex,
         ProviderType::KimiCode
         | ProviderType::QoderCosy
+        | ProviderType::DevinOAuth
         | ProviderType::CodeBuddyOAuth
         | ProviderType::WorkBuddyOAuth
         | ProviderType::TraeSolo
@@ -1792,6 +1808,9 @@ pub(super) fn upstream_format_for_route(
     route: Option<ProxyRoute>,
     body: &[u8],
 ) -> Option<UpstreamFormat> {
+    if stored.provider_type == ProviderType::DevinOAuth {
+        return Some(UpstreamFormat::OpenAiChat);
+    }
     if stored.provider_type == ProviderType::AntigravityOAuth {
         return Some(UpstreamFormat::GeminiNative);
     }

@@ -1,4 +1,16 @@
 {
+  "devinOauth": {
+    "description": "Devin CLI のサブスクリプションを Claude Code または Codex で使用します。",
+    "start": "Devin を認証",
+    "restart": "認証をやり直す",
+    "open": "Devin の認証ページを開く",
+    "code": "Devin のワンタイムコード",
+    "complete": "アカウントを接続",
+    "import": "セッショントークンをインポート",
+    "session": "Devin CLI セッショントークン",
+    "reauthorize": "再認証",
+    "invalidLink": "Devin の認証リンクが無効です。"
+  },
   "agyCode": {
     "generate": "Google 認証リンクを生成",
     "regenerate": "認証リンクを再生成",

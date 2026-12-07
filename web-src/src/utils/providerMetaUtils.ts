@@ -153,6 +153,7 @@ export function canTestProvider(
 }
 
 export type ProviderQuotaSource =
+  | "devin_oauth"
   | "copilot"
   | "codex_oauth"
   | "grok_oauth"
@@ -175,6 +176,9 @@ export function getProviderQuotaSource(
     return "copilot";
   }
 
+  if (provider.meta?.providerType === PROVIDER_TYPES.DEVIN_OAUTH) {
+    return "devin_oauth";
+  }
   if (provider.meta?.providerType === PROVIDER_TYPES.KIMI_CODE) {
     return "kimi_code";
   }

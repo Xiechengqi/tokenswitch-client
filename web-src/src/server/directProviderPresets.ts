@@ -136,6 +136,17 @@ export const serverProviderPresets: Readonly<
     "icon": "kimi",
     "iconColor": "#111827"
   },
+  "claude.devin_oauth": {
+    "name": "Devin OAuth",
+    "websiteUrl": "https://devin.ai/cli",
+    "notes": "",
+    "settingsConfig": {
+      "env": { "ANTHROPIC_MODEL": "auto" },
+      "modelMapping": { "mode": "passthrough" }
+    },
+    "category": "official",
+    "icon": "custom"
+  },
   "claude.qoder_cosy": {
     "name": "Qoder OAuth",
     "websiteUrl": "https://qoder.com",
@@ -575,6 +586,17 @@ export const serverProviderPresets: Readonly<
     "category": "official",
     "icon": "kimi",
     "iconColor": "#111827"
+  },
+  "codex.devin_oauth": {
+    "name": "Devin OAuth",
+    "websiteUrl": "https://devin.ai/cli",
+    "notes": "",
+    "settingsConfig": {
+      "env": { "OPENAI_MODEL": "auto" },
+      "modelMapping": { "mode": "passthrough" }
+    },
+    "category": "official",
+    "icon": "custom"
   },
   "codex.qoder_cosy": {
     "name": "Qoder OAuth",

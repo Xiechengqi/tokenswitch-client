@@ -1,0 +1,681 @@
+use prost::Message;
+use std::sync::{Arc, Mutex};
+
+use crate::domain::devin::{self, wire};
+
+#[derive(Default)]
+struct DevinFixture {
+    requests: Mutex<Vec<wire::ChatRequest>>,
+    unavailable: std::sync::atomic::AtomicBool,
+}
+
+fn connect_frame(flag: u8, protobuf: &[u8]) -> Bytes {
+    let mut response = Vec::with_capacity(5 + protobuf.len());
+    response.push(flag);
+    response.extend((protobuf.len() as u32).to_be_bytes());
+    response.extend_from_slice(protobuf);
+    Bytes::from(response)
+}
+
+fn text_frame(text: &'static [u8]) -> Bytes {
+    connect_frame(
+        0,
+        &wire::ChatFrame {
+            text: vec![Bytes::from_static(text)],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    )
+}
+
+async fn install_devin_fixture(state: &ServerState, origin: &str) -> String {
+    let account_id = devin::account_id("devin-user", "devin-org");
+    let input = serde_json::from_value(json!({
+        "id":account_id,
+        "providerType":"devin_oauth",
+        "accessToken":"devin-session-token$fixture",
+        "profile":{"userId":"devin-user","organizationId":"devin-org",
+            "sub":account_id,"deviceFingerprint":"a".repeat(732)},
+        "raw":{"testDevinRpcOrigin":origin},
+    }))
+    .unwrap();
+    state
+        .mutate_accounts_immediate(|accounts| accounts.upsert(input))
+        .await
+        .unwrap();
+    for app in [AppKind::Claude, AppKind::Codex] {
+        let provider_id = format!("devin-{}", app.as_str());
+        let stored_id = provider_id.clone();
+        let bound_id = account_id.clone();
+        state
+            .mutate_providers_immediate(move |providers| {
+                providers.upsert_with_resource(
+                    app,
+                    serde_json::from_value(json!({
+                        "id":stored_id,
+                        "name":"Devin fixture",
+                        "settingsConfig":{},
+                        "meta":{
+                            "providerType":"devin_oauth",
+                            "authBinding":{"source":"managed_account","authProvider":"devin_oauth",
+                                "accountId":bound_id,"authIdentityGeneration":1}
+                        }
+                    }))
+                    .unwrap(),
+                    crate::domain::providers::store::ProviderResourceMetadata {
+                        profile_id: Some(
+                            ProfileId::parse(format!("{}.devin_oauth", app.as_str())).unwrap(),
+                        ),
+                        profile_schema_revision: Some(1),
+                        revision: 1,
+                        ..Default::default()
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        configure_test_share_binding(
+            state,
+            &format!("share-devin-{}", app.as_str()),
+            app,
+            provider_id,
+            ProviderType::DevinOAuth,
+        )
+        .await;
+    }
+    account_id
+}
+
+async fn serve_devin_fixture() -> (String, Arc<DevinFixture>, tokio::task::JoinHandle<()>) {
+    let observations = Arc::new(DevinFixture::default());
+    let shared = observations.clone();
+    let routes = Router::new()
+        .route(devin::CATALOG_PATH, post(|headers: HeaderMap, body: Bytes| async move {
+            assert_eq!(headers["authorization"], "Basic devin-session-token$fixture-devin-session-token$fixture");
+            assert_eq!(headers["content-type"], "application/proto");
+            let metadata = wire::MetadataRequest::decode(body).unwrap().metadata;
+            assert_eq!(metadata.fingerprint, "a".repeat(732));
+            // repeated field 1, containing label(1), multimodal(5), and UID(22).
+            Bytes::from_static(b"\x0a\x15\x0a\x05SWE-2\x28\x01\xb2\x01\x09swe-2-low\x0a\x16\x0a\x05SWE-2\x28\x01\xb2\x01\x0aswe-2-high")
+        }))
+        .route(devin::STATUS_PATH, post(|headers: HeaderMap| async move {
+            assert!(headers["authorization"].to_str().unwrap().contains("$fixture"));
+            // Day 50%, week 0%, both windows present.
+            Bytes::from_static(b"\x0a\x06\x6a\x04\x70\x32\x78\x00")
+        }))
+        .route(devin::CHAT_PATH, post(move |headers: HeaderMap, body: Bytes| {
+            let shared = shared.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Basic devin-session-token$fixture-devin-session-token$fixture");
+                assert_eq!(headers["content-type"], "application/connect+proto");
+                assert_eq!(body[0], 0);
+                assert_eq!(u32::from_be_bytes(body[1..5].try_into().unwrap()) as usize, body.len()-5);
+                let decoded = wire::ChatRequest::decode(body.slice(5..)).unwrap();
+                assert_eq!(decoded.metadata.session_token, "devin-session-token$fixture");
+                assert_eq!(decoded.model_uid, "swe-2-high");
+                let control = decoded.prompts.last().and_then(|prompt| prompt.text.as_deref()).unwrap_or_default().to_owned();
+                let patch = decoded.tools.iter().any(|tool| tool.name.contains("apply_patch"))
+                    && !decoded.prompts.iter().any(|prompt| prompt.source == 4);
+                shared.requests.lock().unwrap().push(decoded);
+                if control == "retry" && !shared.unavailable.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                if control == "unauthorized" {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                let mut frames = Vec::new();
+                if patch {
+                    frames.push(text_frame(b"Preparing a change."));
+                    let call = wire::ChatFrame {
+                        calls: vec![wire::ToolDelta { id:"devin/call".into(), name:"tokenswitch_apply_patch".into(),
+                            arguments:Bytes::from_static(br#"{"operation":{"type":"create_file","path":"example.txt","diff":"+example"}}"#),
+                            ..Default::default()
+                        }],
+                        stop: 10,
+                        ..Default::default()
+                    };
+                    frames.push(connect_frame(0, &call.encode_to_vec()));
+                } else if control == "signed-thinking" {
+                    frames.push(connect_frame(0, &wire::ChatFrame {
+                        thinking: vec![Bytes::from_static(b"Reviewing the request.")],
+                        ..Default::default()
+                    }.encode_to_vec()));
+                    frames.push(text_frame(b"hello"));
+                    frames.push(connect_frame(0, &wire::ChatFrame {
+                        signature: vec![Bytes::from_static(b"fixture-signature")],
+                        signature_type: "anthropic".into(),
+                        stop: 2,
+                        ..Default::default()
+                    }.encode_to_vec()));
+                } else if control == "partial-tool" {
+                    frames.push(connect_frame(0, &wire::ChatFrame {
+                        calls: vec![wire::ToolDelta { id:"partial".into(), name:"write_note".into(),
+                            arguments:Bytes::from_static(br#"{"note":"#),
+                            ..Default::default()
+                        }],
+                        stop: 3,
+                        ..Default::default()
+                    }.encode_to_vec()));
+                } else {
+                    frames.push(text_frame(b"hello \xe4\xbd"));
+                    frames.push(text_frame(b"\xa0"));
+                    if control != "truncate" {
+                        frames.push(connect_frame(0, &wire::ChatFrame {
+                            stop: 2,
+                            usage: vec![wire::WireUsage { prompt:vec![5],completion:Some(2),
+                                cache_read:Some(3), cache_write:vec![1], ..Default::default() }],
+                            ..Default::default()
+                        }.encode_to_vec()));
+                    }
+                }
+                if control == "trailer-error" {
+                    frames.push(connect_frame(2, br#"{"error":{"code":"resource_exhausted","message":"quota"}}"#));
+                } else if control != "truncate" {
+                    frames.push(connect_frame(2, b"{}"));
+                }
+                if control == "trailing-data" {
+                    frames.push(text_frame(b"invalid trailing text"));
+                }
+                let chunks = frames.into_iter().flat_map(|bytes| {
+                    let first = bytes.slice(..3);
+                    let second = bytes.slice(3..);
+                    [Ok::<_, std::convert::Infallible>(first), Ok(second)]
+                }).collect::<Vec<_>>();
+                Response::builder().header("content-type", "application/connect+proto")
+                    .body(Body::from_stream(futures_util::stream::iter(chunks))).unwrap()
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    (origin, observations, server)
+}
+
+async fn call_devin(
+    state: &ServerState,
+    app: AppKind,
+    path: &str,
+    body: Value,
+    status: StatusCode,
+) -> String {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let share_id = format!("share-devin-{}", app.as_str());
+    let req = router_ingress_request(req, "devin-test", Some(&share_id)).await;
+    let response = app_router(state.clone()).oneshot(req).await.unwrap();
+    let actual = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert_eq!(actual, status, "{text}");
+    text
+}
+
+fn devin_events(body: &str) -> Vec<Value> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|line| *line != "[DONE]")
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn devin_signed_shares_use_account_catalog_and_generate_on_each_surface() {
+    let state = catalog_test_state("devin-surfaces");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    let account = install_devin_fixture(&state, &origin).await;
+    configure_test_router(&state).await;
+    let listing = signed_catalog_get(
+        &state,
+        "share-devin-codex",
+        "/v1/models?app=codex",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(listing["source"], "devin_cli_model_configs");
+    let row = listing["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "devin/swe-2")
+        .unwrap();
+    assert_eq!(row["reasoningEfforts"], json!(["low", "high"]));
+    assert!(!listing.to_string().contains("$fixture"));
+    for (app, path, input) in [
+        (
+            AppKind::Claude,
+            "/v1/messages",
+            json!({"messages":[{"role":"user","content":"ping"}],"max_tokens":32}),
+        ),
+        (
+            AppKind::Codex,
+            "/v1/responses",
+            json!({"input":"ping","max_output_tokens":32}),
+        ),
+        (
+            AppKind::Codex,
+            "/v1/chat/completions",
+            json!({"messages":[{"role":"user","content":"ping"}],"max_tokens":32}),
+        ),
+    ] {
+        for streamed in [false, true] {
+            let mut input = input.clone();
+            input["model"] = json!("devin/swe-2");
+            input["stream"] = json!(streamed);
+            let body = call_devin(&state, app, path, input, StatusCode::OK).await;
+            if streamed {
+                let events = devin_events(&body);
+                match path {
+                    "/v1/messages" => assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| event["type"] == "message_stop")
+                            .count(),
+                        1,
+                        "{body}"
+                    ),
+                    "/v1/responses" => assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| event["type"] == "response.completed")
+                            .count(),
+                        1,
+                        "{body}"
+                    ),
+                    _ => assert_eq!(body.matches("data: [DONE]").count(), 1, "{body}"),
+                }
+                assert!(body.contains("你"), "{body}");
+            } else {
+                assert!(body.contains("hello 你"), "{body}");
+                let value: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(
+                    value["usage"]["output_tokens"]
+                        .as_u64()
+                        .or_else(|| value["usage"]["completion_tokens"].as_u64()),
+                    Some(2)
+                );
+            }
+        }
+    }
+    let account = state.find_account_by_id(&account).await.unwrap();
+    let quota = crate::clients::oauth::quota::refresh_account_quota(
+        &state.http_client().await,
+        &account,
+        crate::infra::time::now_ms() as i64,
+        true,
+        60_000,
+        3_000,
+    )
+    .await
+    .unwrap();
+    let crate::clients::oauth::quota::QuotaRefreshResult::Updated { update, .. } = quota else {
+        panic!("missing quota update")
+    };
+    assert_eq!(update.quota.unwrap().tiers[1].utilization, Some(1.0));
+    assert_eq!(upstream.requests.lock().unwrap().len(), 6);
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_responses_can_replay_one_binding_and_compact() {
+    let state = catalog_test_state("devin-replay");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    let account_id = install_devin_fixture(&state, &origin).await;
+    configure_test_router(&state).await;
+    let first = call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({"model":"devin/swe-2","input":"first","stream":false}),
+        StatusCode::OK,
+    )
+    .await;
+    let first: Value = serde_json::from_str(&first).unwrap();
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({"model":"devin/swe-2","previous_response_id":first["id"],"input":"second"}),
+        StatusCode::OK,
+    )
+    .await;
+    {
+        let requests = upstream.requests.lock().unwrap();
+        let prompts = &requests[1].prompts;
+        assert_eq!(prompts.len(), 3);
+        assert_eq!(prompts[0].text.as_deref(), Some("first"));
+        assert_eq!(prompts[1].text.as_deref(), Some("hello 你"));
+    }
+    let compacted = call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses/compact",
+        json!({"model":"devin/swe-2","input":"some conversation"}),
+        StatusCode::OK,
+    )
+    .await;
+    let compacted: Value = serde_json::from_str(&compacted).unwrap();
+    assert_eq!(compacted["object"], "response.compaction");
+    let capsule = &compacted["output"][0];
+    assert_eq!(capsule["type"], "compaction");
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({"model":"devin/swe-2","input":[capsule,{"role":"user","content":"continue"}]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(upstream.requests.lock().unwrap().last().unwrap().prompts[0]
+        .text
+        .as_deref()
+        .unwrap()
+        .contains("hello 你"));
+    state
+        .mutate_accounts_immediate(|store| {
+            let account = store
+                .accounts
+                .iter_mut()
+                .find(|entry| entry.id == account_id)
+                .unwrap();
+            account.token_refresh_generation += 1;
+        })
+        .await
+        .unwrap();
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({
+            "model":"devin/swe-2","previous_response_id":first["id"],"input":"stale continuation"
+        }),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(upstream.requests.lock().unwrap().len(), 4);
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_trailer_failure_never_retries_after_stream_output_or_marks_success() {
+    let state = catalog_test_state("devin-errors");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    let id = install_devin_fixture(&state, &origin).await;
+    configure_test_router(&state).await;
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({"model":"devin/swe-2","input":"retry"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(upstream.requests.lock().unwrap().len(), 2);
+    for command in ["truncate", "trailing-data"] {
+        let body = call_devin(
+            &state,
+            AppKind::Codex,
+            "/v1/responses",
+            json!({"model":"devin/swe-2","input":command,"stream":true}),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(body.matches("event: response.failed").count(), 1, "{body}");
+        assert!(!body.contains("response.completed"), "{body}");
+    }
+    let body = call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({"model":"devin/swe-2","input":"trailer-error","stream":true}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(body.matches("event: response.failed").count(), 1, "{body}");
+    assert!(!body.contains("response.completed"), "{body}");
+    assert_eq!(upstream.requests.lock().unwrap().len(), 5);
+    assert!(state
+        .find_account_by_id(&id)
+        .await
+        .unwrap()
+        .rate_limited_until
+        .is_some());
+    state
+        .mutate_accounts_immediate(|store| {
+            store
+                .accounts
+                .iter_mut()
+                .find(|account| account.id == id)
+                .unwrap()
+                .rate_limited_until = None;
+        })
+        .await
+        .unwrap();
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({"model":"devin/swe-2","input":"unauthorized"}),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    assert!(state.find_account_by_id(&id).await.unwrap().needs_relogin);
+    assert_eq!(upstream.requests.lock().unwrap().len(), 6);
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_signed_reasoning_preserves_claude_block_order_and_original_history() {
+    let state = catalog_test_state("devin-signed-thinking");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    configure_test_router(&state).await;
+    let body = call_devin(
+        &state,
+        AppKind::Claude,
+        "/v1/messages",
+        json!({
+            "model":"devin/swe-2","max_tokens":64,"stream":true,
+            "messages":[{"role":"user","content":"signed-thinking"}]
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let events = devin_events(&body);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["content_block"]["type"] == "thinking")
+            .count(),
+        1
+    );
+    let signature_index = events
+        .iter()
+        .position(|event| event["delta"]["type"] == "signature_delta")
+        .unwrap();
+    let signature_event = &events[signature_index];
+    assert_eq!(events[signature_index + 1]["type"], "content_block_stop");
+    assert_eq!(
+        events[signature_index + 1]["index"],
+        signature_event["index"]
+    );
+    assert_eq!(events[signature_index + 2]["content_block"]["type"], "text");
+    call_devin(&state, AppKind::Claude, "/v1/messages", json!({
+        "model":"devin/swe-2","max_tokens":64,
+        "messages":[
+            {"role":"user","content":"signed-thinking"},
+            {"role":"assistant","content":[
+                {"type":"thinking","thinking":"Reviewing the request.","signature":signature_event["delta"]["signature"]},
+                {"type":"text","text":"hello"}
+            ]},
+            {"role":"user","content":"continue"}
+        ]
+    }), StatusCode::OK).await;
+    assert!(upstream.requests.lock().unwrap()[1]
+        .prompts
+        .iter()
+        .any(|prompt| {
+            prompt.signature == b"fixture-signature" && prompt.signature_type == "anthropic"
+        }));
+
+    let response = call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({
+            "model":"devin/swe-2","input":"signed-thinking"
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let mut response: Value = serde_json::from_str(&response).unwrap();
+    let mut reasoning = response["output"][0].take();
+    reasoning["summary"] = json!([{"type":"summary_text","text":"client-supplied summary"}]);
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({
+            "model":"devin/swe-2","input":[reasoning,{"role":"user","content":"continue"}]
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(upstream.requests.lock().unwrap()[3]
+        .prompts
+        .iter()
+        .any(|prompt| {
+            prompt.thinking == "Reviewing the request." && prompt.signature == b"fixture-signature"
+        }));
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_incomplete_tools_are_omitted_from_chat_and_responses() {
+    let state = catalog_test_state("devin-partial-tool");
+    let (origin, _, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    configure_test_router(&state).await;
+    let chat = call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/chat/completions",
+        json!({
+            "model":"devin/swe-2","messages":[{"role":"user","content":"partial-tool"}],
+            "tools":[{"type":"function","function":{"name":"write_note"}}]
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let chat: Value = serde_json::from_str(&chat).unwrap();
+    assert_eq!(chat["choices"][0]["finish_reason"], "length");
+    assert!(chat["choices"][0]["message"].get("tool_calls").is_none());
+
+    let responses = call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({
+            "model":"devin/swe-2","input":"partial-tool","stream":true,
+            "tools":[{"type":"function","name":"write_note"}]
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let events = devin_events(&responses);
+    assert!(events
+        .iter()
+        .all(|event| event["type"] != "response.output_item.added"));
+    let incomplete = events
+        .iter()
+        .find(|event| event["type"] == "response.incomplete")
+        .unwrap();
+    assert_eq!(incomplete["response"]["output"], json!([]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_authorization_is_admin_bound_single_use_and_replaceable() {
+    let state = catalog_test_state("devin-oauth-flow");
+    let first = crate::clients::oauth::devin::DevinAuthorization::new_manual();
+    let id = first.state().to_owned();
+    state
+        .start_devin_login("owner-one".into(), first, None, 1_000)
+        .await;
+    assert!(state
+        .take_devin_authorization("owner-two", &id, 1_001)
+        .await
+        .is_none());
+    assert!(state
+        .take_devin_authorization("owner-one", &id, 1_001)
+        .await
+        .is_some());
+    assert!(state
+        .take_devin_authorization("owner-one", &id, 1_001)
+        .await
+        .is_none());
+    let next = crate::clients::oauth::devin::DevinAuthorization::new_manual();
+    let next_id = next.state().to_owned();
+    state
+        .start_devin_login("owner-one".into(), next, None, 1_002)
+        .await;
+    assert!(state
+        .close_devin_login("owner-one", &id, 1_003)
+        .await
+        .is_none());
+    assert!(state
+        .take_devin_authorization("owner-one", &next_id, 301_002)
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn devin_apply_patch_round_trips_through_builtin_responses_tools() {
+    let state = catalog_test_state("devin-apply-patch");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    configure_test_router(&state).await;
+    let body = call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({
+            "model":"devin/swe-2","input":"plan a fixture change",
+            "tools":[{"type":"apply_patch"}],"stream":true,
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let events = devin_events(&body);
+    let terminal = events
+        .iter()
+        .find(|event| event["type"] == "response.completed")
+        .unwrap();
+    let response = &terminal["response"];
+    let patch = response["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "apply_patch_call")
+        .unwrap();
+    assert_eq!(patch["operation"]["path"], "example.txt");
+    call_devin(&state, AppKind::Codex, "/v1/responses", json!({
+        "model":"devin/swe-2","previous_response_id":response["id"],"tools":[{"type":"apply_patch"}],
+        "input":[{"type":"apply_patch_call_output","call_id":patch["call_id"],"status":"completed","output":"done"}]
+    }), StatusCode::OK).await;
+    let requests = upstream.requests.lock().unwrap();
+    assert!(requests[1]
+        .prompts
+        .iter()
+        .any(|p| p.source == 4 && p.result_id == "devin/call"));
+    assert!(requests[1]
+        .prompts
+        .iter()
+        .any(|p| p.calls.iter().any(|call| call.id == "devin/call")));
+    server.abort();
+}

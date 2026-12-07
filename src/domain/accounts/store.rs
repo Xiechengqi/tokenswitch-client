@@ -467,6 +467,25 @@ pub fn active_account_usage_block(account: &Account, now_ms: i64) -> Option<Acco
         return None;
     }
     let evidence_deadline = quota_evidence_deadline(account, now_ms)?;
+    if account.provider_type == ProviderType::DevinOAuth {
+        let until = quota
+            .tiers
+            .iter()
+            .filter(|tier| {
+                matches!(tier.name.as_str(), "daily" | "weekly")
+                    && tier.source.as_deref() == Some("devin_user_status")
+                    && quota_tier_is_exhausted(tier)
+            })
+            .filter_map(|tier| tier.resets_at)
+            .filter(|reset| *reset > now_ms)
+            .min()?;
+        return Some(AccountUsageBlock {
+            kind: AccountUsageBlockKind::QuotaExhausted,
+            reason: "upstream reported that a Devin quota window is exhausted",
+            scope: "devin_account",
+            until_ms: until.min(evidence_deadline),
+        });
+    }
     let extra = quota.extra_usage.as_ref()?;
     let (reason, scope) = match account.provider_type {
         ProviderType::CodexOAuth
@@ -1543,9 +1562,11 @@ impl AccountStore {
         if let Some(value) = update.entitlement_status {
             account.entitlement_status = Some(value);
         }
-        let qoder_quota_snapshot =
-            account.provider_type == ProviderType::QoderCosy && update.quota.is_some();
-        if qoder_quota_snapshot
+        let account_quota_snapshot = matches!(
+            account.provider_type,
+            ProviderType::QoderCosy | ProviderType::DevinOAuth
+        ) && update.quota.is_some();
+        if account_quota_snapshot
             || (matches!(
                 account.provider_type,
                 ProviderType::ClaudeOAuth
@@ -1575,7 +1596,7 @@ impl AccountStore {
             account.rate_limited_until = None;
         }
         if let Some(value) = update.rate_limited_until {
-            account.rate_limited_until = Some(if qoder_quota_snapshot {
+            account.rate_limited_until = Some(if account_quota_snapshot {
                 account.rate_limited_until.unwrap_or(value).max(value)
             } else {
                 value

@@ -1375,6 +1375,7 @@ pub(super) fn account_quota_refresh_candidate(accounts: &AccountStore, account: 
         | ProviderType::AmazonQOAuth
         | ProviderType::GrokOAuth
         | ProviderType::QoderCosy
+        | ProviderType::DevinOAuth
         | ProviderType::CodeBuddyOAuth
         | ProviderType::WorkBuddyOAuth
         | ProviderType::KimiCode
@@ -1696,7 +1697,11 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
                 );
             }
             let account = match state
-                .commit_account_quota_refresh_update(&active_account, update)
+                .commit_account_quota_refresh_failure(
+                    &active_account,
+                    update,
+                    error.upstream_status,
+                )
                 .await
             {
                 Ok(Ok(account)) => account,

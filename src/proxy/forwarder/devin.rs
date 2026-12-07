@@ -1,0 +1,726 @@
+use super::*;
+use sha2::{Digest, Sha256};
+
+use crate::domain::devin as protocol;
+use crate::domain::providers::runtime::RuntimeModelPolicy;
+use crate::state::{DevinAccountVersion, PreparedDevinAccount};
+
+use crate::proxy::devin::{request, response::DevinResponse, transport};
+use crate::proxy::stream_transforms::StreamEventTransformer;
+
+pub(super) struct DevinForwardOptions {
+    pub state: ServerState,
+    pub execution: ProviderExecution,
+    pub stored: StoredProvider,
+    pub route: ProxyRoute,
+    pub body: Bytes,
+    pub request_context: UsageLogContext,
+    pub account_in_flight_guard: Option<AccountInFlightGuard>,
+    pub share_invocation_guard: Option<ShareInFlightGuard>,
+    pub memory: Option<RequestMemoryBudget>,
+    pub started: Instant,
+}
+
+pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Response, ProxyError> {
+    let inspected = transport::reserve(
+        options.memory.as_ref(),
+        RequestMemoryComponent::NormalizedBody,
+        super::super::request_memory::json_parse_working_bytes(&options.body),
+    )?;
+    let source: Value = serde_json::from_slice(&options.body)
+        .map_err(|_| ProxyError::bad_request("invalid Devin JSON request"))?;
+    let (kind, account_id, generation) = options
+        .execution
+        .managed_account_identity_target()
+        .filter(|(kind, _, _)| *kind == ProviderType::DevinOAuth)
+        .ok_or_else(|| ProxyError::bad_request("Devin requires one explicitly bound Account"))?;
+    if options.route == ProxyRoute::ClaudeCountTokens {
+        if !source.get("messages").is_some_and(Value::is_array) {
+            return Err(ProxyError::bad_request(
+                "Devin count_tokens requires messages",
+            ));
+        }
+        options
+            .state
+            .find_account_for_provider(kind, account_id)
+            .await
+            .filter(|account| account.auth_identity_generation == generation)
+            .and_then(|account| protocol::account_session(&account))
+            .ok_or_else(|| ProxyError::unauthorized("Devin Account requires authorization"))?;
+        let mut response = axum::Json(json!({
+            "input_tokens": options.body.len().div_ceil(4),
+        }))
+        .into_response();
+        response.headers_mut().insert(
+            "x-tokenswitch-token-count",
+            HeaderValue::from_static("estimated"),
+        );
+        return Ok(response);
+    }
+    let account = options
+        .state
+        .prepare_devin_account(account_id, generation, options.execution.request_timeout())
+        .await?;
+    let scope = binding_scope(&options, &account);
+    let continuation = continuation_scope(&options, &account, &scope).await;
+    let mut input = request::normalize(&source, options.route)?;
+    let history_memory = expand_history(
+        &options.state,
+        options.memory.as_ref(),
+        continuation.as_ref(),
+        &mut input,
+    )?;
+    let input_model = input["model"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("auto");
+    let requested = source["model"].as_str().unwrap_or("auto").to_owned();
+    let model = match &options.execution.plan.model_policy {
+        RuntimeModelPolicy::Passthrough => adapters::configured_model_aliases(
+            &options.stored.provider.settings_config,
+            options.stored.app,
+            ProviderType::DevinOAuth,
+        )
+        .into_iter()
+        .find_map(|(alias, target)| (alias == input_model).then_some(target))
+        .unwrap_or_else(|| input_model.into()),
+        RuntimeModelPolicy::Single { upstream_model } => upstream_model.clone(),
+    };
+    let prepared_memory = transport::reserve(
+        options.memory.as_ref(),
+        RequestMemoryComponent::NormalizedBody,
+        super::super::request_memory::retained_json_bytes(&input).saturating_mul(3),
+    )?;
+    let mut prepared = request::prepare(input, &source, options.route, &account, &model, &scope)?;
+    let actual_uid = prepared.wire.model_uid.clone();
+    let stream = prepared.stream;
+    let compact = prepared.compact;
+    let include_usage = prepared.include_usage;
+    let model_metadata =
+        routed_model_metadata(&requested, &actual_uid, None, "devin_model_catalog");
+    let wire = transport::encode(&prepared.wire, options.memory.as_ref())?;
+    let replay_history = if continuation.is_some() {
+        std::mem::take(&mut prepared.history)
+    } else {
+        Vec::new()
+    };
+    let replay_memory = transport::reserve(
+        options.memory.as_ref(),
+        RequestMemoryComponent::ReasoningReplay,
+        replay_history
+            .iter()
+            .map(super::super::request_memory::retained_json_bytes)
+            .sum(),
+    )?;
+    // One network attempt may be repeated before any downstream output. Every attempt uses
+    // the same prepared request and exact Account version.
+    let tool_context = prepared.tool_context.clone();
+    let output_params = (
+        prepared.model.clone(),
+        prepared.compact,
+        prepared.output_tools,
+        prepared.tool_context,
+    );
+    drop((
+        source,
+        prepared.wire,
+        inspected,
+        history_memory,
+        prepared_memory,
+    ));
+    let mut attempt = 0;
+    let mut context = options.request_context.clone();
+    context.is_streaming = stream;
+    let (mut running, first) = loop {
+        attempt += 1;
+        context.attempt_count = Some(attempt);
+        if let Err(error) = ensure_current(&options, &account.version).await {
+            return Err(error);
+        }
+        let client = options.state.http_client().await;
+        let start = transport::send(
+            &client,
+            &account,
+            wire.clone(),
+            options.execution.request_timeout(),
+            options.memory.clone(),
+        )
+        .await;
+        let attempt_result = async {
+            let upstream = start?;
+            let mut running = Running {
+                upstream,
+                output: DevinResponse::new(
+                    output_params.0.clone(),
+                    output_params.1,
+                    options.route == ProxyRoute::ClaudeMessages,
+                    output_params.2.clone(),
+                    output_params.3.clone(),
+                    scope.clone(),
+                ),
+                retained: transport::reserve(
+                    options.memory.as_ref(),
+                    RequestMemoryComponent::StreamRetainedState,
+                    0,
+                )?,
+            };
+            let first = tokio::time::timeout(options.execution.request_timeout(), running.next())
+                .await
+                .map_err(|_| ProxyError {
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    message: "Devin did not send a complete response event before the deadline"
+                        .into(),
+                })??;
+            Ok::<_, ProxyError>((running, first))
+        }
+        .await;
+        match attempt_result {
+            Ok(result) => break result,
+            Err(error) if attempt == 1 && retryable_before_output(&error) => {}
+            Err(error) => {
+                handle_upstream_failure(&options.state, &account.version, &error).await;
+                settle(
+                    &options,
+                    &context,
+                    model_metadata,
+                    error.status,
+                    TokenUsage::default(),
+                )
+                .await;
+                return Err(error);
+            }
+        }
+    };
+    if let Err(error) = ensure_current(&options, &account.version).await {
+        settle(
+            &options,
+            &context,
+            model_metadata,
+            error.status,
+            TokenUsage::default(),
+        )
+        .await;
+        return Err(error);
+    }
+    let replay = Replay {
+        scope: continuation,
+        history: replay_history,
+        _memory: replay_memory,
+    };
+    if !stream {
+        let final_result = tokio::time::timeout(options.execution.request_timeout(), async {
+            let mut next = first;
+            loop {
+                match next {
+                    Batch::Terminal { response, .. } => break Ok(response),
+                    Batch::Events(_) => next = running.next().await?,
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(ProxyError {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                message: "Devin response did not finish before the deadline".into(),
+            })
+        });
+        let usage = usage_from_json_with_semantics(
+            &running.output.observed_usage(),
+            InputTokenSemantics::Inclusive,
+        );
+        let result = async {
+            let mut response = final_result?;
+            ensure_current(&options, &account.version).await?;
+            if compact && options.route == ProxyRoute::CodexResponsesCompact {
+                response["object"] = json!("response.compaction");
+            }
+            let mapped = match options.route {
+                ProxyRoute::ClaudeMessages => Some(
+                    transforms::openai_responses_response_to_anthropic(&response)
+                        .map_err(ProxyError::bad_gateway)?,
+                ),
+                ProxyRoute::CodexChatCompletions => {
+                    if response["status"] == "incomplete" {
+                        response["output_text"] = json!("");
+                    }
+                    Some(
+                        transforms::openai_responses_response_to_chat(&response)
+                            .map_err(ProxyError::bad_gateway)?,
+                    )
+                }
+                _ => None,
+            };
+            let output = mapped.as_ref().unwrap_or(&response);
+            let encoded_len = serialized_json_bytes(output);
+            let memory = transport::reserve(
+                options.memory.as_ref(),
+                RequestMemoryComponent::NormalizedEvent,
+                encoded_len,
+            )?;
+            let bytes = Bytes::from(serde_json::to_vec(output).map_err(ProxyError::bad_gateway)?);
+            let bytes = if let Some(memory) = memory {
+                memory.retain_bytes(bytes)
+            } else {
+                bytes
+            };
+            remember_response(&options.state, replay, &response);
+            let mut response = Response::new(Body::from(bytes));
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            Ok::<_, ProxyError>(response)
+        }
+        .await;
+        if let Err(error) = &result {
+            handle_upstream_failure(&options.state, &account.version, error).await;
+        }
+        let status = result
+            .as_ref()
+            .map(Response::status)
+            .unwrap_or_else(|error| error.status);
+        settle(&options, &context, model_metadata, status, usage).await;
+        return result;
+    }
+
+    let first_token_ms = options.started.elapsed().as_millis();
+    context.stream_status = Some("in_progress".into());
+    let request_id = log_usage(
+        &options.state,
+        &options.stored,
+        200,
+        first_token_ms,
+        model_metadata,
+        TokenUsage::default(),
+        context.clone(),
+    )
+    .await;
+    let guard = ShareStreamInterruptGuard {
+        armed: true,
+        state: options.state.clone(),
+        stored: options.stored.clone(),
+        request_id,
+        status_code: 200,
+        share_id: context.share_id.clone(),
+        user_email: context.user_email.clone(),
+        quota_started_at_ms: context.started_at_ms,
+        started: options.started,
+        first_token_ms: Some(first_token_ms),
+        usage: StreamUsageAccumulator::new(InputTokenSemantics::Inclusive),
+    };
+    Ok(stream_response(
+        options,
+        account.version,
+        running,
+        first,
+        replay,
+        tool_context,
+        include_usage,
+        guard,
+    ))
+}
+
+fn retryable_before_output(error: &ProxyError) -> bool {
+    matches!(
+        error.client_message(),
+        "proxy upstream request failed: Devin upstream connection failed"
+            | "Devin upstream is unavailable"
+    )
+}
+
+async fn ensure_current(
+    options: &DevinForwardOptions,
+    version: &DevinAccountVersion,
+) -> Result<(), ProxyError> {
+    revalidate_execution_before_account_lease(
+        &options.state,
+        &options.execution,
+        options.request_context.share_id.as_deref(),
+        options.stored.app,
+    )
+    .await?;
+    if !options.state.devin_account_is_current(version).await {
+        return Err(ProxyError::conflict(
+            "Devin Account changed during the request",
+        ));
+    }
+    Ok(())
+}
+
+async fn settle(
+    options: &DevinForwardOptions,
+    context: &UsageLogContext,
+    model: UsageModelMetadata,
+    status: StatusCode,
+    usage: TokenUsage,
+) {
+    log_usage(
+        &options.state,
+        &options.stored,
+        status.as_u16(),
+        options.started.elapsed().as_millis(),
+        model,
+        usage,
+        context.clone(),
+    )
+    .await;
+    record_share_invocation_result(
+        &options.state,
+        context.share_id.as_deref(),
+        context.user_email.as_deref(),
+        context.started_at_ms,
+        usage,
+    )
+    .await;
+    record_provider_outcome(
+        &options.state,
+        &options.stored,
+        provider_outcome_from_status(status.as_u16()),
+    )
+    .await;
+}
+
+async fn handle_upstream_failure(
+    state: &ServerState,
+    version: &DevinAccountVersion,
+    error: &ProxyError,
+) {
+    if error.status == StatusCode::UNAUTHORIZED {
+        if let Err(error) = state.reject_devin_account_session(version).await {
+            tracing::warn!(%error, "could not persist Devin reauthorization state");
+        }
+    } else if error.status == StatusCode::TOO_MANY_REQUESTS {
+        let seconds = error.retry_after_seconds().unwrap_or(15);
+        state.limit_devin_account(version, seconds).await;
+    }
+}
+
+struct Running {
+    upstream: transport::DevinStream,
+    output: DevinResponse,
+    retained: Option<RequestMemoryReservation>,
+}
+
+enum Batch {
+    Events(Vec<Value>),
+    Terminal { response: Value, events: Vec<Value> },
+}
+
+impl Running {
+    async fn next(&mut self) -> Result<Batch, ProxyError> {
+        loop {
+            match self.upstream.next().await? {
+                Some((frame, _memory)) => {
+                    transport::resize(
+                        self.retained.as_ref(),
+                        self.output.growth_estimate(&frame)?,
+                    )?;
+                    let events = self.output.push(frame)?;
+                    if !events.is_empty() {
+                        return Ok(Batch::Events(events));
+                    }
+                }
+                None => {
+                    transport::resize(
+                        self.retained.as_ref(),
+                        self.output
+                            .retained_estimate()
+                            .saturating_mul(4)
+                            .saturating_add(64 * 1024),
+                    )?;
+                    let (response, events) = self.output.finish()?;
+                    return Ok(Batch::Terminal { response, events });
+                }
+            }
+        }
+    }
+}
+
+struct Replay {
+    scope: Option<PreviousResponseCacheScope>,
+    history: Vec<Value>,
+    _memory: Option<RequestMemoryReservation>,
+}
+
+fn binding_scope(options: &DevinForwardOptions, account: &PreparedDevinAccount) -> String {
+    let request = &options.request_context;
+    let plan = &options.execution.plan;
+    let id = json!([
+        plan.runtime_fingerprint,
+        account.version.id,
+        account.version.incarnation,
+        account.version.auth_generation,
+        account.version.token_generation,
+        hex::encode(Sha256::digest(account.fingerprint.as_bytes())),
+        request.share_id,
+        request
+            .user_email
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase),
+    ]);
+    hex::encode(Sha256::digest(id.to_string().as_bytes()))
+}
+
+async fn continuation_scope(
+    options: &DevinForwardOptions,
+    account: &PreparedDevinAccount,
+    binding_scope: &str,
+) -> Option<PreviousResponseCacheScope> {
+    if !matches!(
+        options.route,
+        ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact
+    ) {
+        return None;
+    }
+    let share_id = options.request_context.share_id.as_deref()?;
+    let principal = options
+        .request_context
+        .user_email
+        .as_deref()?
+        .trim()
+        .to_ascii_lowercase();
+    if principal.is_empty() || principal.len() > 320 {
+        return None;
+    }
+    let enabled = options
+        .state
+        .shares
+        .read()
+        .await
+        .get(share_id)
+        .is_some_and(|share| share.enabled && share.previous_response_cache_enabled);
+    if !enabled {
+        return None;
+    }
+    Some(PreviousResponseCacheScope {
+        share_id: share_id.into(),
+        principal,
+        provider_id: options.stored.provider.id.clone(),
+        provider_revision: options.execution.plan.provider_revision,
+        runtime_fingerprint: options.execution.plan.runtime_fingerprint.clone(),
+        account_id: account.version.id.clone(),
+        account_incarnation: account.version.incarnation,
+        auth_identity_generation: account.version.auth_generation,
+        token_refresh_generation: account.version.token_generation,
+        credential_fingerprint: Sha256::digest(binding_scope.as_bytes()).into(),
+        workspace_id: "devin".into(),
+    })
+}
+
+fn expand_history(
+    state: &ServerState,
+    budget: Option<&RequestMemoryBudget>,
+    scope: Option<&PreviousResponseCacheScope>,
+    input: &mut Value,
+) -> Result<Option<RequestMemoryReservation>, ProxyError> {
+    let Some(previous) = input
+        .get("previous_response_id")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let previous = previous
+        .as_str()
+        .filter(|id| id.starts_with("resp_") && id.len() <= 512)
+        .ok_or_else(|| ProxyError::bad_request("invalid Devin previous_response_id"))?;
+    let scope = scope.ok_or_else(ProxyError::response_context_unavailable)?;
+    let cached = state
+        .previous_response_context_lookup_with(
+            scope,
+            previous,
+            crate::infra::time::now_ms() as i64,
+            |items| {
+                let bytes = items
+                    .iter()
+                    .map(super::super::request_memory::retained_json_bytes)
+                    .sum::<usize>();
+                let memory = transport::reserve(
+                    budget,
+                    RequestMemoryComponent::ReasoningReplay,
+                    bytes.saturating_mul(2),
+                )?;
+                Ok::<_, ProxyError>((items.to_vec(), memory))
+            },
+        )
+        .items
+        .transpose()?;
+    let Some((mut history, memory)) = cached else {
+        state.record_previous_response_context_unavailable();
+        return Err(ProxyError::response_context_unavailable());
+    };
+    history.extend(request::input_items(input["input"].take())?);
+    input["input"] = json!(history);
+    Ok(memory)
+}
+
+fn remember_response(state: &ServerState, replay: Replay, response: &Value) {
+    let Some(scope) = replay.scope else { return };
+    if response["status"] != "completed" {
+        return;
+    }
+    let Some(id) = response["id"].as_str() else {
+        return;
+    };
+    let mut history = replay.history;
+    if let Some(items) = response["output"].as_array() {
+        if items.iter().any(|item| item["type"] == "compaction") {
+            history.clear();
+        }
+        history.extend(items.iter().cloned());
+    }
+    state.cache_previous_response_context(scope, id, history, crate::infra::time::now_ms() as i64);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_response(
+    options: DevinForwardOptions,
+    version: DevinAccountVersion,
+    mut running: Running,
+    first: Batch,
+    replay: Replay,
+    tool_context: transforms::ResponsesToolContext,
+    include_usage: bool,
+    mut guard: ShareStreamInterruptGuard,
+) -> Response {
+    let route = options.route;
+    let mut transformer = StreamEventTransformer::new_with_formats(
+        &options.stored,
+        route,
+        tool_context,
+        include_usage,
+        Some(UpstreamFormat::OpenAiResponses),
+    );
+    let body = async_stream::stream! {
+        let options = options;
+        let mut seen = Vec::new();
+        let mut pending = Some(first);
+        let mut replay = Some(replay);
+        let mut sequence = 0;
+        let mut identity = super::super::response_semantics::DeliveredResponseIdentity::default();
+        let mut started = false;
+        let result: Result<(), ProxyError> = loop {
+            let next = match pending.take() {
+                Some(batch) => Ok(batch),
+                None => running.next().await,
+            };
+            guard.usage.observe_json(&running.output.observed_usage());
+            let (output, events) = match next {
+                Ok(Batch::Events(events)) => (None, events),
+                Ok(Batch::Terminal { response, events }) => (Some(response), events),
+                Err(error) => break Err(error),
+            };
+            if !started {
+                seen.extend(running.output.start());
+                started = true;
+            }
+            seen.extend(events);
+            if output.is_some() {
+                if let Err(error) = ensure_current(&options, &version).await {
+                    break Err(error);
+                }
+            } else if !options.state.devin_account_is_current(&version).await {
+                break Err(ProxyError::conflict("Devin Account changed during the request"));
+            }
+            let mut encoded = String::new();
+            for mut event in seen.drain(..) {
+                event["sequence_number"] = json!(sequence);
+                sequence += 1;
+                if let Some(kind) = event["type"].as_str() {
+                    encoded.push_str("event: ");
+                    encoded.push_str(kind);
+                    encoded.push('\n');
+                }
+                encoded.push_str("data: ");
+                encoded.push_str(&event.to_string());
+                encoded.push_str("\n\n");
+            }
+            let transformed = transformer.push(Bytes::from(encoded));
+            let mut bytes = match transformed {
+                Ok(bytes) => bytes,
+                Err(error) => break Err(error),
+            };
+            if let Some(output) = output {
+                match transformer.finish() {
+                    Ok(tail) if !tail.is_empty() => {
+                        let mut combined = bytes.to_vec();
+                        combined.extend_from_slice(&tail);
+                        bytes = Bytes::from(combined);
+                    }
+                    Ok(_) => {}
+                    Err(error) => break Err(error),
+                }
+                let bytes = match retain_event(options.memory.as_ref(), bytes) {
+                    Ok(bytes) => bytes,
+                    Err(error) => break Err(error),
+                };
+                if let Some(replay) = replay.take() {
+                    remember_response(&options.state, replay, &output);
+                }
+                finish_stream(&mut guard, 200, "completed").await;
+                if !bytes.is_empty() { yield Ok::<Bytes, std::io::Error>(bytes); }
+                break Ok(());
+            }
+            let bytes = match retain_event(options.memory.as_ref(), bytes) {
+                Ok(bytes) => bytes,
+                Err(error) => break Err(error),
+            };
+            if !bytes.is_empty() {
+                identity.observe(&bytes);
+                yield Ok::<Bytes, std::io::Error>(bytes);
+            }
+        };
+        if let Err(error) = result {
+            handle_upstream_failure(&options.state, &version, &error).await;
+            finish_stream(&mut guard, error.status.as_u16(), "failed").await;
+            if let Some(bytes) = stream_terminal_error_with_identity(route, error.client_message(), error.status.as_u16(), &identity) {
+                yield Ok::<Bytes, std::io::Error>(bytes);
+            }
+        }
+        // Both leases are owned by the body until its terminal result or cancellation.
+        drop((options.account_in_flight_guard, options.share_invocation_guard));
+    };
+    let mut response = Response::new(Body::from_stream(body));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    response
+}
+
+fn retain_event(budget: Option<&RequestMemoryBudget>, bytes: Bytes) -> Result<Bytes, ProxyError> {
+    let memory = transport::reserve(budget, RequestMemoryComponent::NormalizedEvent, bytes.len())?;
+    Ok(match memory {
+        Some(memory) => memory.retain_bytes(bytes),
+        None => bytes,
+    })
+}
+
+async fn finish_stream(guard: &mut ShareStreamInterruptGuard, status: u16, stream_status: &str) {
+    guard.disarm();
+    let usage = std::mem::take(&mut guard.usage).finish_with_status();
+    let tokens = usage.usage;
+    update_stream_usage_result(
+        &guard.state,
+        &guard.stored,
+        &guard.request_id,
+        status,
+        guard.started.elapsed().as_millis(),
+        guard.first_token_ms,
+        usage,
+        Some(stream_status),
+    )
+    .await;
+    record_share_invocation_result(
+        &guard.state,
+        guard.share_id.as_deref(),
+        guard.user_email.as_deref(),
+        guard.quota_started_at_ms,
+        tokens,
+    )
+    .await;
+    record_provider_outcome(
+        &guard.state,
+        &guard.stored,
+        provider_outcome_from_status(status),
+    )
+    .await;
+}

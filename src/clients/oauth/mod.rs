@@ -7,6 +7,7 @@ pub(crate) mod codex_referrals;
 pub(crate) mod codex_reset_credits;
 pub mod copilot_device;
 pub mod copilot_models;
+pub mod devin;
 pub mod grok_device;
 pub mod grok_jwks;
 pub mod grok_models;

@@ -77,7 +77,7 @@ test("Provider registry matches the shared runtime inventory expectations", () =
 test("first-class Server Profiles are committed additions, not candidates", () => {
   const compatibility = contract("provider-legacy-compatibility.json");
   const registry = contract("provider-registry.json");
-  assert.equal(compatibility.firstClassProfileAdditions.length, 52);
+  assert.equal(compatibility.firstClassProfileAdditions.length, 54);
   assert.deepEqual(compatibility.customRecipeAdditions, [
     "claude.anthropic_bearer_relay",
   ]);
@@ -105,7 +105,7 @@ test("first-class Server Profiles are committed additions, not candidates", () =
 test("every required Provider type/app pair has a creatable Profile or recipe", () => {
   const registry = contract("provider-registry.json");
   const requiredPairs = requiredProviderProfilePairs();
-  assert.equal(requiredPairs.length, 42);
+  assert.equal(requiredPairs.length, 44);
   assert.deepEqual(
     requiredPairs.filter(({ providerType }) => providerType === "antigravity_oauth"),
     [{ providerType: "antigravity_oauth", app: "gemini" }],
@@ -134,7 +134,7 @@ test("every required Provider type/app pair has a creatable Profile or recipe", 
 test("requirements reject omitted and duplicate Provider types", () => {
   const omitted = contracts();
   omitted.requirements.providerTypes.pop();
-  assert.throws(() => validate(omitted), /must contain 29 types/);
+  assert.throws(() => validate(omitted), /must contain 30 types/);
 
   const duplicate = contracts();
   duplicate.requirements.providerTypes[1].id =

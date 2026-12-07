@@ -128,6 +128,8 @@ pub enum ProviderType {
     KimiCode,
     #[serde(rename = "qoder_cosy")]
     QoderCosy,
+    #[serde(rename = "devin_oauth")]
+    DevinOAuth,
     #[serde(rename = "codebuddy_oauth")]
     CodeBuddyOAuth,
     #[serde(rename = "workbuddy_oauth")]
@@ -190,6 +192,9 @@ impl ProviderType {
         self,
         app: AppKind,
     ) -> Option<(Option<&'static str>, &'static str)> {
+        if self == Self::DevinOAuth && app == AppKind::Gemini {
+            return Some((None, "Devin OAuth supports Claude and Codex"));
+        }
         if self == Self::AntigravityOAuth && app != AppKind::Gemini {
             return Some((None, Self::ANTIGRAVITY_GEMINI_ONLY_REASON));
         }
@@ -265,6 +270,7 @@ impl ProviderType {
             Self::AmazonQOAuth => "amazon_q_oauth",
             Self::KimiCode => "kimi_code",
             Self::QoderCosy => "qoder_cosy",
+            Self::DevinOAuth => "devin_oauth",
             Self::CodeBuddyOAuth => "codebuddy_oauth",
             Self::WorkBuddyOAuth => "workbuddy_oauth",
             Self::OpenCodeZen => "opencode_zen",
@@ -426,6 +432,9 @@ pub fn classify_provider_response(app: AppKind, provider: &Provider) -> Provider
 }
 
 fn classify_claude_provider(provider: &Provider) -> ProviderType {
+    if provider_type(provider) == Some("devin_oauth") {
+        return ProviderType::DevinOAuth;
+    }
     match provider_type(provider) {
         Some("antigravity_oauth") => return ProviderType::AntigravityOAuth,
         Some("agy_oauth") => return ProviderType::AgyOAuth,
@@ -515,6 +524,7 @@ fn classify_codex_provider(provider: &Provider) -> ProviderType {
         Some("grok_oauth") => ProviderType::GrokOAuth,
         Some("kimi_code") => ProviderType::KimiCode,
         Some("qoder_cosy") => ProviderType::QoderCosy,
+        Some("devin_oauth") => ProviderType::DevinOAuth,
         Some("codebuddy_oauth") => ProviderType::CodeBuddyOAuth,
         Some("workbuddy_oauth") => ProviderType::WorkBuddyOAuth,
         Some("opencode_zen") => ProviderType::OpenCodeZen,
@@ -545,6 +555,7 @@ fn classify_codex_provider(provider: &Provider) -> ProviderType {
 
 fn classify_gemini_provider(provider: &Provider) -> ProviderType {
     match provider_type(provider) {
+        Some("devin_oauth") => return ProviderType::DevinOAuth,
         Some("claude") => return ProviderType::Claude,
         Some("claude_auth") => return ProviderType::ClaudeAuth,
         Some("claude_oauth") => return ProviderType::ClaudeOAuth,

@@ -1353,9 +1353,26 @@ async fn web_invoke_dispatch(
             .await?;
             Ok(json!({ "ok": response.ok, "account": account }))
         }
+        "devin_import_session" => {
+            let id = devin::import_session(
+                state,
+                headers,
+                &web_arg_string_any(&args, &["sessionToken"])?,
+                web_optional_string_any(&args, &["accountId"]).as_deref(),
+            ).await?;
+            web_managed_auth_account_by_id(state, &id, "devin_oauth").await
+        }
         "auth_submit_oauth_code" => {
             let provider_type = web_auth_provider_type(&args)?;
             let provider_label = managed_auth_provider_label(provider_type);
+            if provider_type == ProviderType::DevinOAuth {
+                let id = devin::complete_login(
+                    state, headers,
+                    &web_arg_string_any(&args, &["deviceCode", "state"])?,
+                    &web_arg_string_any(&args, &["code"])?,
+                ).await?;
+                return web_managed_auth_account_by_id(state, &id, provider_label).await;
+            }
             if provider_type.is_trae() {
                 let callback_url = web_arg_string_any(
                     &args,

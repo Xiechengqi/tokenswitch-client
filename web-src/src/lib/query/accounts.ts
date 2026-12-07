@@ -119,6 +119,7 @@ function quotaQueryRoot(providerType: string): string | null {
     case "kiro_oauth":
     case "amazon_q_oauth":
     case "qoder_cosy":
+    case "devin_oauth":
     case "codebuddy_oauth":
     case "workbuddy_oauth":
       return resolveOauthQuotaQueryRoot(providerType);

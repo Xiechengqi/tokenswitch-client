@@ -25,6 +25,10 @@
       "en": "Qoder",
       "zh": "Qoder"
     },
+    "devin": {
+      "en": "Devin",
+      "zh": "Devin"
+    },
     "codebuddy": {
       "en": "CodeBuddy",
       "zh": "CodeBuddy"
@@ -138,6 +142,10 @@
     "family.kimi_code": {
       "category": "kimi",
       "icon": "kimi"
+    },
+    "family.devin_oauth": {
+      "category": "devin",
+      "icon": "custom"
     },
     "family.qoder_cosy": {
       "category": "qoder",
@@ -710,5 +718,5 @@
       "sha256": "a4813730fcfa95f5c97821b451c1e04a9e5f3626b895ebfd63bd30f146629f2e"
     }
   },
-  "catalogVersion": "b631f3bb0044e4b5076ed0d244af1911c40d9a0c4ed80f1db1ac0e53df5481ae"
+  "catalogVersion": "38f88dcae3d599ecc6433db8aa6311e978771be6fdc1638f5c4bef2229cf20aa"
 }

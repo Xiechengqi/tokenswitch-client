@@ -3895,3 +3895,19 @@ DeepSeek 34、Ollama 36/1 ignored、Antigravity 166、Gemini 192、Claude 370、
 ## Gemini 客户端接口的供应商范围
 
 创建、Share 目录与请求执行共用四个 Profile。Antigravity IDE、Agy CLI 和 Google Gemini API Key 各有固定 Driver，Custom 使用显式选定的 Google、Anthropic Messages、OpenAI Chat 或 Responses 上游。两端通过 `geminiIngressV1` 同步 Profile 与 Driver。历史转换夹具描述各协议的报文行为，当前可调用范围以注册表的 Family Surface 和签名绑定为准。Qoder、GitHub Copilot、CodeBuddy、WorkBuddy 的当前账号验收覆盖 Claude 和 Codex。Qoder 使用 receipt v3 / harness 3，Buddy 使用 receipt v3 / harness 4。
+
+## Devin CLI OAuth 协议基线
+
+只读参考 `CLIProxyAPI@c5e4a6d61331dc9f5fde088a11f76b75a49db96b`。`internal/auth/devin/devin_auth.go` 描述手动 PKCE 授权页、S256 challenge、`cli_pkce_marker=1`、JSON 换码及 Bearer 身份查询。Server 协议客户端要求身份响应包含 user ID，以便后续控制面用稳定身份绑定账号。令牌失效需要重新授权，`DevinExecutor.Refresh` 的源码只提供账号状态更新的证据。
+
+`internal/auth/devin/user_status.go` 描述一元 Connect protobuf 配额查询，认证使用 `Basic <session>-<session>`，请求 metadata 字段 31 为设备指纹。日、周剩余额度分别为 plan status 字段 14 和 15，重置时间为字段 17 和 18。Server 解码保留缺失值与明确的零值；观察结果与账号凭据分开处理。
+
+Server 注册了 `claude.devin_oauth` 和 `codex.devin_oauth` 两个 Profile，共用 `special.devin_oauth`，每个 Provider 显式绑定一个 Account。Web 使用授权中心的 Devin 一次性码流程，也可导入已有 CLI 会话。在换码和会话导入后通过 `/v3/self` 核对身份，按用户与组织保存 Account。配额读取独立更新日周窗口。上游拒绝现有会话时，已绑定的 Account 显示重新授权，重新授权流程核对原账号和凭据版本。
+
+`cmd/fetch_devin_models/main.go` 提供 `GetCliModelConfigs` 的一元协议证据。Server 用当前绑定账号读取并短时缓存响应，仅暴露目录中出现的模型和推理档位。上游返回的空目录直接保留。连接故障或服务端暂时错误时可返回已标注来源的内置 SWE-2 条目，真实模型权限由上游生成结果确认。模型目录、Provider 测试和 Share 请求都从同一绑定读取。
+
+`internal/runtime/executor/helps/devin_wire.go` 提供 `GetChatMessage` 请求、二进制帧、工具增量、停止原因与用量的协议证据。数据面经 Server 自有转换接入 Messages、Responses、Chat Completions 以及 Responses compaction。客户端执行完整校验后的工具调用。流式成功终态依赖 Connect 尾帧、完整的 HTTP 响应体和仍然有效的账号版本。Claude 思考块等待迟到的签名，之后才发送后续文本。加密续接载荷保存原始思考正文与签名，Responses 续接限定在当前签名 Share、调用人、Provider 和账号版本范围内。Claude `count_tokens` 返回本地估算并附带标记。
+
+本地 Devin 回归覆盖已签名的三类推理请求、UTF-8 增量、工具调用和工具结果、签名回放、压缩续接、配额读取，以及上游截断、限流和凭据失效。正式构建的本地 smoke 核对了两个 Profile、管理员权限、PKCE URL、授权替换和取消。
+
+真实 Devin 账号的换码、订阅额度、模型权限、生成与扩展语义仍为 `live_pending`。离线验收使用 Server 的签名 Share 与本地 Connect 上游，不依赖外部参考仓库。

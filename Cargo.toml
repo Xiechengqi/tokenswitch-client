@@ -66,6 +66,7 @@ zstd = "0.13"
 zeroize = { version = "1", features = ["derive"] }
 zip = { version = "=2.4.2", default-features = false, features = ["deflate-flate2", "flate2"] }
 portable-pty = "0.8"
+prost = "0.14"
 
 [dev-dependencies]
 http-body-util = "0.1"

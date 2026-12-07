@@ -124,6 +124,7 @@ pub fn all_provider_types() -> &'static [ProviderType] {
         ProviderType::AmazonQOAuth,
         ProviderType::KimiCode,
         ProviderType::QoderCosy,
+        ProviderType::DevinOAuth,
         ProviderType::CodeBuddyOAuth,
         ProviderType::WorkBuddyOAuth,
         ProviderType::OpenCodeZen,
@@ -156,6 +157,7 @@ pub fn ui_provider_types(app: AppKind) -> &'static [ProviderType] {
             ProviderType::AmazonQOAuth,
             ProviderType::KimiCode,
             ProviderType::QoderCosy,
+            ProviderType::DevinOAuth,
             ProviderType::CodeBuddyOAuth,
             ProviderType::WorkBuddyOAuth,
             ProviderType::OpenCodeZen,
@@ -179,6 +181,7 @@ pub fn ui_provider_types(app: AppKind) -> &'static [ProviderType] {
             ProviderType::GrokOAuth,
             ProviderType::KimiCode,
             ProviderType::QoderCosy,
+            ProviderType::DevinOAuth,
             ProviderType::CodeBuddyOAuth,
             ProviderType::WorkBuddyOAuth,
             ProviderType::OpenCodeZen,
@@ -260,6 +263,7 @@ fn provider_api_key_url(provider_type: ProviderType) -> Option<&'static str> {
         | ProviderType::AmazonQOAuth
         | ProviderType::KimiCode
         | ProviderType::QoderCosy
+        | ProviderType::DevinOAuth
         | ProviderType::CodeBuddyOAuth
         | ProviderType::WorkBuddyOAuth
         | ProviderType::TraeSolo
@@ -289,6 +293,7 @@ fn provider_website_url(provider_type: ProviderType) -> Option<&'static str> {
         ProviderType::AmazonQOAuth => Some("https://aws.amazon.com/q/developer/"),
         ProviderType::KimiCode => Some("https://kimi.com"),
         ProviderType::QoderCosy => Some("https://qoder.com"),
+        ProviderType::DevinOAuth => Some("https://devin.ai/cli"),
         ProviderType::CodeBuddyOAuth => Some("https://www.codebuddy.ai"),
         ProviderType::WorkBuddyOAuth => Some("https://www.workbuddy.ai"),
         ProviderType::OpenCodeZen => Some("https://opencode.ai"),
@@ -320,6 +325,7 @@ fn provider_label(provider_type: ProviderType) -> &'static str {
         ProviderType::AmazonQOAuth => "Amazon Q Developer",
         ProviderType::KimiCode => "Kimi OAuth",
         ProviderType::QoderCosy => "Qoder OAuth",
+        ProviderType::DevinOAuth => "Devin OAuth",
         ProviderType::CodeBuddyOAuth => "CodeBuddy",
         ProviderType::WorkBuddyOAuth => "WorkBuddy",
         ProviderType::OpenCodeZen => "OpenCode Zen",
@@ -429,6 +435,13 @@ fn provider_defaults(provider_type: ProviderType) -> ProviderDefaults {
             api_format: "openai_chat",
             model: "kimi-for-coding",
             key: "OPENAI_API_KEY",
+            aws_region: None,
+        },
+        ProviderType::DevinOAuth => ProviderDefaults {
+            base_url: crate::domain::devin::RPC_ORIGIN,
+            api_format: "openai_chat",
+            model: "auto",
+            key: "ANTHROPIC_AUTH_TOKEN",
             aws_region: None,
         },
         ProviderType::QoderCosy => ProviderDefaults {
@@ -563,6 +576,7 @@ fn provider_template_env(provider_type: ProviderType) -> &'static [&'static str]
         | ProviderType::AmazonQOAuth => &["ANTHROPIC_AUTH_TOKEN"],
         ProviderType::KimiCode => &["OPENAI_BASE_URL"],
         ProviderType::QoderCosy
+        | ProviderType::DevinOAuth
         | ProviderType::CodeBuddyOAuth
         | ProviderType::WorkBuddyOAuth
         | ProviderType::OpenCodeZen
@@ -608,6 +622,7 @@ fn credential_mode(provider_type: ProviderType) -> &'static str {
         | ProviderType::AmazonQOAuth
         | ProviderType::KimiCode
         | ProviderType::QoderCosy
+        | ProviderType::DevinOAuth
         | ProviderType::CodeBuddyOAuth
         | ProviderType::WorkBuddyOAuth
         | ProviderType::TraeSolo
@@ -633,6 +648,7 @@ fn account_supported(provider_type: ProviderType) -> bool {
             | ProviderType::AmazonQOAuth
             | ProviderType::KimiCode
             | ProviderType::QoderCosy
+            | ProviderType::DevinOAuth
             | ProviderType::CodeBuddyOAuth
             | ProviderType::WorkBuddyOAuth
             | ProviderType::TraeSolo
@@ -665,6 +681,7 @@ fn managed_account_recommended(provider_type: ProviderType) -> bool {
             | ProviderType::AmazonQOAuth
             | ProviderType::KimiCode
             | ProviderType::QoderCosy
+            | ProviderType::DevinOAuth
             | ProviderType::CodeBuddyOAuth
             | ProviderType::WorkBuddyOAuth
             | ProviderType::TraeSolo
@@ -700,6 +717,9 @@ fn provider_note(app: AppKind, provider_type: ProviderType, ui_visible: bool) ->
         }
         (_, ProviderType::KimiCode) => {
             "Kimi Code device OAuth, same-account refresh, official CLI identity, native Claude Messages/count_tokens, and Codex/Gemini Chat bridging are server-native; real-account acceptance remains external"
+        }
+        (_, ProviderType::DevinOAuth) => {
+            "Devin CLI OAuth uses one bound account and the Connect protobuf generation API"
         }
         (_, ProviderType::QoderCosy) => {
             "Qoder COSY uses one explicitly bound managed account and a site-frozen signed driver; real-account acceptance remains external"

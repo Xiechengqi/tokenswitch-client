@@ -249,7 +249,7 @@ export function useManagedAuth(
         throw new Error("OAuth session is not active.");
       }
       if (polledAccount) return polledAccount;
-      if (authProvider === "agy_oauth") {
+      if (authProvider === "agy_oauth" || authProvider === "devin_oauth") {
         return authApi.authSubmitOauthCode(
           authProvider,
           params.deviceCode,
@@ -278,7 +278,8 @@ export function useManagedAuth(
     onError: (e, params) => {
       if (!isCurrentOperation(params.operationGeneration)) return;
       setError(e instanceof Error ? e.message : String(e));
-      if (e instanceof HttpResponseError && e.code === "agy_login_restart_required") {
+      if (authProvider === "devin_oauth" ||
+          (e instanceof HttpResponseError && e.code === "agy_login_restart_required")) {
         retireOperation(params.operationGeneration);
         stopPolling();
         setDeviceCode(null);

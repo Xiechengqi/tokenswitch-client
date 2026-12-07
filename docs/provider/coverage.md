@@ -9,7 +9,7 @@ Server ProviderType source: `src/domain/providers/model.rs`
 Gemini client requests require Google Gemini API Key or an explicit Custom HTTP binding. All other Gemini client Profiles are retired. Model names and upstream wire formats do not grant an ingress. The Server-owned requirements and Rust Provider Registry are authoritative. Legacy preset fixtures exist only for S1 data and older Web clients during the published compatibility window.
 Native Gemini and generic HTTP model discovery share a 16-page, 8 MiB cumulative limit and one deadline. Gemini List/Get advertise the supported actions declared for each model. Fixed Custom native actions and embedded model resources use the compiled target.
 
-Account manager inventory (`accounts/managers.rs::account_provider_types`): 23 stored types include 20 active types: 15 native OAuth, DeepSeek import-only and four static-credential compatibility types. The three reader-only types are Gemini CLI, Cursor OAuth and Cursor SDK Key. Zen is MetadataOnly in the ownership helper but is outside this 23-type account inventory; its public/free Provider rail has no OAuth Account. Profile/Driver support and Provider-owned static credentials must be assessed separately from Account counts.
+Account manager inventory (`accounts/managers.rs::account_provider_types`): 24 stored types include 21 active types: 16 native OAuth, DeepSeek import-only and four static-credential compatibility types. The three reader-only types are Gemini CLI, Cursor OAuth and Cursor SDK Key. Zen is MetadataOnly in the ownership helper but is outside this 24-type account inventory; its public/free Provider rail has no OAuth Account. Profile/Driver support and Provider-owned static credentials must be assessed separately from Account counts.
 
 ## Provider Types
 
@@ -29,6 +29,7 @@ Account manager inventory (`accounts/managers.rs::account_provider_types`): 23 s
 | `amazon_q_oauth` | claude, codex | server_extension | yes |
 | `kimi_code` | claude, codex | server_extension | yes |
 | `qoder_cosy` | claude, codex | server_extension | yes |
+| `devin_oauth` | claude, codex | server_extension | yes |
 | `codebuddy_oauth` | claude, codex | server_extension | yes |
 | `workbuddy_oauth` | claude, codex | server_extension | yes |
 | `opencode_zen` | claude, codex | server_extension | yes |
@@ -142,7 +143,7 @@ Account manager inventory (`accounts/managers.rs::account_provider_types`): 23 s
 
 ### Provider-owned API-key Coding Plans
 
-- The Registry contains 93 Profiles, including 20 typed `codingPlan` Profiles across Claude and Codex. Each contract fixes origin, upstream protocol, credential slot/auth scheme, route, reviewed model catalog, quota adapter, cache-token semantics, stream terminal, error envelope, and same-credential retry policy. These are Provider-owned credentials and never participate in Account pooling, rotation, quota selection, or cross-Provider fallback.
+- The Registry contains 95 Profiles, including 20 typed `codingPlan` Profiles across Claude and Codex. Each contract fixes origin, upstream protocol, credential slot/auth scheme, route, reviewed model catalog, quota adapter, cache-token semantics, stream terminal, error envelope, and same-credential retry policy. These are Provider-owned credentials and never participate in Account pooling, rotation, quota selection, or cross-Provider fallback.
 - `assets/contract/coding-plan-source-baseline.json` pins the reviewed OmniRoute and 9router commits plus every evidence-file SHA-256. `scripts/audit/audit-coding-plan-registry.mjs` derives a checked-in manifest and fails on any unreviewed Family, missing Claude/Codex surface, non-HTTPS/fixed route, credential-policy mismatch, model/quota/terminal drift, retry expansion, or stale generated output. `--check-sources` additionally verifies the available external repositories byte-for-byte. The manifest exposes region, maturity, `fixture_verified`/`live_pending`, model modality/context, and quota provenance; tools remain `not_inferred_without_explicit_model_evidence`.
 - Alibaba Coding Plan is split into China and Global/Singapore Families. Claude uses `x-api-key` against `/apps/anthropic/v1/messages`; Codex uses Bearer against `/v1/chat/completions`. Both regions have fixed DashScope Coding origins and reviewed catalogs. No stable official quota endpoint was evidenced, so the quota adapter is explicitly `unavailable` rather than inferred from console cookies or a different Alibaba Token Plan.
 - Within the Provider-owned Zhipu Coding Plan, `glm-5.3` is advertised only by the China and Global Codex Profiles. The reviewed 9router live receipt covers the OpenAI-compatible Coding endpoint and `reasoning_content`; it does not establish an Anthropic Messages rail, so the two Claude Profiles deliberately stop at their separately evidenced catalogs. Qoder independently maps a same-named model under the separate Qoder entitlement and never supplies Zhipu credentials.
@@ -331,6 +332,12 @@ Server-owned capability independently implemented from Kimi protocol evidence in
 - K3 effort normalizes to `low`/`high`/`max` with default `max`; thinking keeps all signed blocks. Replay is bounded and scoped by App, Provider revision/runtime, Account auth and token generations, Share, hashed signed user, session, and model family. CAS writes/deletes revalidate binding and both credential generations; 400/422 deletes only an applied replay, streaming commits at `message_stop` rather than waiting for EOF, and hit/miss/rejection/expiry metrics carry no tenant labels.
 - The historical R5 snapshot recorded 37 offline Kimi contract tests across three App surfaces, discovery, canonical signature/placeholder/parallel-tool replay, same-account single-401 recovery, and Provider/Account/credential-generation drift. Current R7 execution evidence is recorded in enhancement plan §26.3. Real device login, refresh, catalog, stream/tools/images, quota, error recovery, and entitlement acceptance remain external gates. See `docs/provider/kimi-code.md`.
 - R7 source controls are Kimi-owned and validated before generic bridges: malformed or conflicting effort/container/output-limit controls reject before network; equal reviewed K3 aliases merge while non-K3 values remain distinct. Positive exact thinking budgets reject explicitly, zero disables. Canonical controls survive all declared source formats; schema/business literals remain opaque. Existing requested/effective diagnostics distinguish source intent from final prepared Kimi wire. Native Responses and the .ai site retain reviewed_gated_no_wire_delta research exits pending independent matching account/device/model evidence; neither endpoint fallback nor site inference is enabled.
+
+### `devin_oauth` (Devin OAuth)
+
+- Claude and Codex Profiles share one explicitly bound Devin Account. Admins can authorize with the hosted CLI code flow or import a verified CLI session. Account state records the observed daily and weekly quota windows.
+- The Driver reads the bound account's model configs and uses Connect protobuf for generation. The versioned Server catalog fallback is marked stale. Text, function tools, supported image inputs, reasoning signatures, Responses continuation and compaction use the Server's client protocol bridges. Claude token counting is a local estimate.
+- Repository fixtures cover the protocol and signed Share entry points. Real Devin acceptance is `live_pending`.
 
 ### `qoder_cosy` (Qoder OAuth)
 

@@ -241,6 +241,64 @@ pub async fn refresh_account_quota(
         ProviderType::KimiCode => {
             refresh_kimi_quota(http, account, now_ms, success_cooldown_ms, request_timeout).await?
         }
+        ProviderType::DevinOAuth => {
+            use crate::clients::oauth::devin::{self, DevinAuthError};
+            use crate::domain::devin::{account_fingerprint, account_session};
+            let session = account_session(account).ok_or_else(|| {
+                QuotaRefreshFailure::bad_request("Devin Account requires authorization")
+            })?;
+            let fingerprint = account_fingerprint(account).ok_or_else(|| {
+                QuotaRefreshFailure::bad_request("Devin Account is missing device metadata")
+            })?;
+            let client = devin::DevinAuthClient::new().map_err(|error| {
+                QuotaRefreshFailure::parse(account.provider_type, error, now_ms)
+            })?;
+            #[cfg(test)]
+            let client = client.fixture_rpc_origin(
+                account
+                    .raw
+                    .as_ref()
+                    .and_then(|raw| raw.get("testDevinRpcOrigin"))
+                    .and_then(Value::as_str),
+            );
+            let status =
+                tokio::time::timeout(request_timeout, client.user_status(&session, fingerprint))
+                    .await
+                    .map_err(|_| {
+                        QuotaRefreshFailure::parse(
+                            account.provider_type,
+                            "status deadline exceeded",
+                            now_ms,
+                        )
+                    })?
+                    .map_err(|error| match error {
+                        DevinAuthError::Status(status) => QuotaRefreshFailure::upstream(
+                            account.provider_type,
+                            status,
+                            "Devin rejected the status request".into(),
+                            None,
+                            now_ms,
+                        ),
+                        error => QuotaRefreshFailure::parse(account.provider_type, error, now_ms),
+                    })?;
+            if status
+                .user_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .is_some_and(|id| {
+                    account
+                        .profile
+                        .as_ref()
+                        .and_then(|profile| profile["userId"].as_str())
+                        != Some(id)
+                })
+            {
+                return Err(QuotaRefreshFailure::bad_request(
+                    "Devin status returned a different user",
+                ));
+            }
+            devin::quota_update(status, now_ms, success_cooldown_ms)
+        }
         ProviderType::QoderCosy => {
             refresh_qoder_quota(http, account, now_ms, success_cooldown_ms, request_timeout).await?
         }

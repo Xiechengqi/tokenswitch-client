@@ -14,6 +14,7 @@ import { GrokOAuthSection } from "@/components/providers/forms/GrokOAuthSection"
 import { KiroOAuthSection } from "@/components/providers/forms/KiroOAuthSection";
 import { KimiOAuthSection } from "@/components/providers/forms/KimiOAuthSection";
 import { TraeOAuthSection } from "@/components/providers/forms/TraeOAuthSection";
+import { DevinOAuthSection } from "@/components/providers/forms/DevinOAuthSection";
 import { QoderOAuthSection } from "@/components/providers/forms/QoderOAuthSection";
 import type { ManagedAccountSectionProviderType } from "@/components/providers/forms/ManagedAccountSection";
 import type { CodeBuddySite } from "@/lib/api/auth";
@@ -103,6 +104,14 @@ export function getAuthCenterProviders(
       title: "Kimi OAuth",
       description: t("kimiOauth.description"),
       content: <KimiOAuthSection showLoggedInAccounts />,
+    },
+    {
+      providerType: "devin_oauth",
+      value: "devin",
+      icon: <ProviderIcon icon="custom" name="Devin" size={24} />,
+      title: "Devin OAuth",
+      description: t("devinOauth.description"),
+      content: <DevinOAuthSection showLoggedInAccounts />,
     },
     {
       providerType: "qoder_cosy",

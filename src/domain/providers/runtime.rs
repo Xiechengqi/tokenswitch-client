@@ -1590,6 +1590,7 @@ fn default_base_url(provider_type: ProviderType) -> Option<&'static str> {
         ProviderType::AmazonQOAuth => Some("https://q.us-east-1.amazonaws.com"),
         ProviderType::KimiCode => Some("https://api.kimi.com/coding/v1"),
         ProviderType::QoderCosy => Some("https://api1.qoder.sh"),
+        ProviderType::DevinOAuth => Some(crate::domain::devin::RPC_ORIGIN),
         ProviderType::CodeBuddyOAuth => Some("https://www.codebuddy.ai"),
         ProviderType::WorkBuddyOAuth => Some("https://www.workbuddy.ai"),
         ProviderType::TraeSolo | ProviderType::TraeRaw => Some("https://trae-api-cn.mchost.guru"),
@@ -1612,6 +1613,7 @@ fn managed_oauth_endpoint_is_fixed(provider_type: ProviderType) -> bool {
             | ProviderType::GrokOAuth
             | ProviderType::KimiCode
             | ProviderType::QoderCosy
+            | ProviderType::DevinOAuth
             | ProviderType::CodeBuddyOAuth
             | ProviderType::WorkBuddyOAuth
             | ProviderType::TraeSolo
@@ -1788,6 +1790,7 @@ fn legacy_driver_id(stored: &StoredProvider) -> anyhow::Result<DriverId> {
         ProviderType::AmazonQOAuth => "special.amazon_q",
         ProviderType::KimiCode => "oauth.kimi_code",
         ProviderType::QoderCosy => "special.qoder_cosy",
+        ProviderType::DevinOAuth => "special.devin_oauth",
         ProviderType::CodeBuddyOAuth => "special.codebuddy_oauth",
         ProviderType::WorkBuddyOAuth => "special.workbuddy_oauth",
         ProviderType::TraeSolo => "special.trae_solo",

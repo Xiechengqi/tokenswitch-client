@@ -13,6 +13,7 @@ export type ManagedAuthProvider =
   | "amazon_q_oauth"
   | "kimi_code"
   | "qoder_cosy"
+  | "devin_oauth"
   | "codebuddy_oauth"
   | "workbuddy_oauth"
   | "trae_solo"
@@ -389,6 +390,10 @@ export async function authSubmitOauthCode(
     ...(sessionId ? { sessionId, state: deviceCode } : { deviceCode }),
     code,
   });
+}
+
+export function authImportDevinSession(sessionToken: string): Promise<ManagedAuthAccount> {
+  return invokeCommand("devin_import_session", { sessionToken });
 }
 
 export async function authSubmitOauthCallback(

@@ -9,7 +9,7 @@ import { SubscriptionQuotaView } from "@/components/SubscriptionQuotaFooter";
 import { refreshOauthQuotaAndReload } from "@/lib/query/oauthQuotaSnapshot";
 
 interface ManagedOauthQuotaFooterProps {
-  authProvider: typeof PROVIDER_TYPES.GROK_OAUTH | typeof PROVIDER_TYPES.KIMI_CODE;
+  authProvider: typeof PROVIDER_TYPES.GROK_OAUTH | typeof PROVIDER_TYPES.KIMI_CODE | typeof PROVIDER_TYPES.DEVIN_OAUTH;
   meta?: ProviderMeta;
   appId?: AppId;
   providerId?: string;

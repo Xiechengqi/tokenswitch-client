@@ -71,7 +71,7 @@ function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
   if (quotaSource === "codex_oauth") {
     return <CodexOauthQuotaFooter meta={provider.meta} inline />;
   }
-  if (quotaSource === "grok_oauth" || quotaSource === "kimi_code") {
+  if (quotaSource === "grok_oauth" || quotaSource === "kimi_code" || quotaSource === "devin_oauth") {
     return <ManagedOauthQuotaFooter authProvider={quotaSource} meta={provider.meta} inline />;
   }
   if (quotaSource === "claude_oauth") {

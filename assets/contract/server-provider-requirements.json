@@ -3,7 +3,7 @@
   "authority": "tokenswitch-client-product-requirements",
   "providerTypeSource": {
     "path": "src/domain/providers/model.rs",
-    "sha256": "8ad61a1ecd230fb9565063fa769fa1565273554c5a6cbfc1dd117789b16efa67"
+    "sha256": "6fc9c436304365077e88dd27ac86a8f3c739d5899f2786af7f25e37e9236238c"
   },
   "providerTypes": [
     { "variant": "Claude", "id": "claude", "label": "Anthropic official / API key", "apps": ["claude"], "coverageClass": "core" },
@@ -20,6 +20,7 @@
     { "variant": "AmazonQOAuth", "id": "amazon_q_oauth", "label": "Amazon Q Developer", "apps": ["claude", "codex"], "coverageClass": "server_extension" },
     { "variant": "KimiCode", "id": "kimi_code", "label": "Kimi OAuth", "apps": ["claude", "codex"], "coverageClass": "server_extension" },
     { "variant": "QoderCosy", "id": "qoder_cosy", "label": "Qoder OAuth", "apps": ["claude", "codex"], "coverageClass": "server_extension" },
+    { "variant": "DevinOAuth", "id": "devin_oauth", "label": "Devin OAuth", "apps": ["claude", "codex"], "coverageClass": "server_extension" },
     { "variant": "CodeBuddyOAuth", "id": "codebuddy_oauth", "label": "CodeBuddy OAuth", "apps": ["claude", "codex"], "coverageClass": "server_extension" },
     { "variant": "WorkBuddyOAuth", "id": "workbuddy_oauth", "label": "WorkBuddy OAuth", "apps": ["claude", "codex"], "coverageClass": "server_extension" },
     { "variant": "OpenCodeZen", "id": "opencode_zen", "label": "OpenCode Zen free lane", "apps": ["claude", "codex"], "coverageClass": "server_extension" },

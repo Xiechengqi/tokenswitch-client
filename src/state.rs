@@ -1103,6 +1103,8 @@ pub struct ServerStateInner {
     qoder_device_flows: RwLock<QoderDeviceFlowStore>,
     codebuddy_login_flows: RwLock<CodeBuddyLoginFlowStore>,
     trae_login_flows: RwLock<TraeLoginFlowStore>,
+    devin_login_flows: AsyncMutex<BTreeMap<String, DevinLoginFlow>>,
+    devin_catalogs: AsyncMutex<BTreeMap<DevinAccountVersion, DevinCatalogEntry>>,
     codex_device_flows: RwLock<CodexDeviceFlowStore>,
     device_flow_principals: RwLock<DeviceFlowPrincipalStore>,
     pub(crate) kimi_model_catalogs: crate::proxy::kimi_runtime::KimiModelCatalogCache,
@@ -1251,6 +1253,60 @@ impl RouterRegistrationFlight {
                 })?;
         }
     }
+}
+
+const DEVIN_LOGIN_TTL_MS: i64 = 5 * 60_000;
+const DEVIN_CATALOG_TTL_MS: i64 = 5 * 60_000;
+
+#[derive(Debug)]
+struct DevinLoginFlow {
+    id: String,
+    authorization: Option<crate::clients::oauth::devin::DevinAuthorization>,
+    expected: Option<DevinAccountVersion>,
+    expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialOrd, Ord, PartialEq, Eq)]
+pub(crate) struct DevinAccountVersion {
+    pub id: String,
+    pub incarnation: u64,
+    pub auth_generation: u64,
+    pub token_generation: u64,
+}
+
+impl DevinAccountVersion {
+    pub(crate) fn new(account: &Account, incarnation: u64) -> Self {
+        Self {
+            id: account.id.clone(),
+            incarnation,
+            auth_generation: account.auth_identity_generation,
+            token_generation: account.token_refresh_generation,
+        }
+    }
+
+    fn matches(&self, store: &AccountStore) -> bool {
+        store.account_incarnation(&self.id) == Some(self.incarnation)
+            && store
+                .find_for_provider(ProviderType::DevinOAuth, Some(&self.id))
+                .is_some_and(|account| {
+                    account.auth_identity_generation == self.auth_generation
+                        && account.token_refresh_generation == self.token_generation
+                })
+    }
+}
+
+#[derive(Debug)]
+struct DevinCatalogEntry {
+    catalog: Arc<crate::domain::devin::catalog::DevinCatalog>,
+    expires_at_ms: i64,
+}
+
+pub(crate) struct PreparedDevinAccount {
+    pub version: DevinAccountVersion,
+    pub session: crate::domain::devin::DevinSession,
+    pub fingerprint: String,
+    pub catalog: Arc<crate::domain::devin::catalog::DevinCatalog>,
+    pub rpc_origin: String,
 }
 
 pub type ServerState = Arc<ServerStateInner>;
@@ -6731,7 +6787,11 @@ impl ServerStateInner {
                 update.quota_next_refresh_at = Some(next_refresh_at);
                 update.last_refresh_error = Some(diagnostic.clone());
                 let updated = self
-                    .commit_account_quota_refresh_update(&active_account, update)
+                    .commit_account_quota_refresh_failure(
+                        &active_account,
+                        update,
+                        error.upstream_status,
+                    )
                     .await?
                     .map_err(|_| {
                         anyhow::anyhow!("{} quota failure became stale", provider_type.as_str())
@@ -6838,6 +6898,7 @@ impl ServerStateInner {
                         &active_account,
                         update,
                         Some(incarnation),
+                        false,
                     )
                     .await?
                     .map_err(|_| anyhow::anyhow!("Codex quota response became stale"))?;
@@ -6863,6 +6924,7 @@ impl ServerStateInner {
                         &active_account,
                         update,
                         Some(incarnation),
+                        false,
                     )
                     .await?
                     .map_err(|_| anyhow::anyhow!("Codex quota failure became stale"))?;
@@ -7321,6 +7383,8 @@ impl ServerStateInner {
             qoder_device_flows: RwLock::new(QoderDeviceFlowStore::default()),
             codebuddy_login_flows: RwLock::new(CodeBuddyLoginFlowStore::default()),
             trae_login_flows: RwLock::new(TraeLoginFlowStore::default()),
+            devin_login_flows: AsyncMutex::default(),
+            devin_catalogs: AsyncMutex::default(),
             codex_device_flows: RwLock::new(CodexDeviceFlowStore::default()),
             device_flow_principals: RwLock::new(DeviceFlowPrincipalStore::default()),
             kimi_model_catalogs: crate::proxy::kimi_runtime::KimiModelCatalogCache::default(),
@@ -14249,7 +14313,19 @@ impl ServerStateInner {
         expected: &Account,
         update: AccountRefreshUpdate,
     ) -> anyhow::Result<Result<Account, AccountQuotaCommitSkip>> {
-        self.commit_account_quota_refresh_with_incarnation(expected, update, None)
+        self.commit_account_quota_refresh_with_incarnation(expected, update, None, false)
+            .await
+    }
+
+    pub(crate) async fn commit_account_quota_refresh_failure(
+        self: &Arc<Self>,
+        expected: &Account,
+        update: AccountRefreshUpdate,
+        upstream_status: Option<u16>,
+    ) -> anyhow::Result<Result<Account, AccountQuotaCommitSkip>> {
+        let needs_relogin =
+            expected.provider_type == ProviderType::DevinOAuth && upstream_status == Some(401);
+        self.commit_account_quota_refresh_with_incarnation(expected, update, None, needs_relogin)
             .await
     }
 
@@ -14258,6 +14334,7 @@ impl ServerStateInner {
         expected: &Account,
         update: AccountRefreshUpdate,
         incarnation: Option<u64>,
+        needs_relogin: bool,
     ) -> anyhow::Result<Result<Account, AccountQuotaCommitSkip>> {
         let expected = expected.clone();
         self.try_mutate_accounts_immediate(move |accounts| {
@@ -14273,6 +14350,15 @@ impl ServerStateInner {
                 || !quota_refresh_snapshot_matches(&current, &expected)
             {
                 return Err(AccountQuotaCommitSkip::Stale(Box::new(current)));
+            }
+            if needs_relogin {
+                // This observation is tied to the exact credential snapshot above.
+                accounts.mark_native_refresh_failure_with_relogin_hint(
+                    &expected.id,
+                    "Devin session was rejected; authorize the account again".into(),
+                    crate::domain::accounts::oauth::OAuthErrorKind::ExpiredToken,
+                    true,
+                );
             }
             let resources_refreshed =
                 expected.provider_type == ProviderType::WorkBuddyOAuth && update.quota.is_some();
@@ -15709,6 +15795,260 @@ impl ServerStateInner {
 
     pub async fn cancel_codebuddy_login_flow(&self, flow_id: &str) -> bool {
         self.codebuddy_login_flows.write().await.cancel(flow_id)
+    }
+
+    pub(crate) async fn start_devin_login(
+        &self,
+        principal: String,
+        authorization: crate::clients::oauth::devin::DevinAuthorization,
+        expected: Option<DevinAccountVersion>,
+        now_ms: i64,
+    ) {
+        let mut flows = self.devin_login_flows.lock().await;
+        flows.retain(|_, flow| flow.expires_at_ms > now_ms);
+        if flows.len() >= 64 && !flows.contains_key(&principal) {
+            if let Some(evict) = flows
+                .iter()
+                .min_by_key(|(_, flow)| flow.expires_at_ms)
+                .map(|(key, _)| key.clone())
+            {
+                flows.remove(&evict);
+            }
+        }
+        flows.insert(
+            principal,
+            DevinLoginFlow {
+                id: authorization.state().to_owned(),
+                authorization: Some(authorization),
+                expected,
+                expires_at_ms: now_ms.saturating_add(DEVIN_LOGIN_TTL_MS),
+            },
+        );
+    }
+
+    pub(crate) async fn take_devin_authorization(
+        &self,
+        principal: &str,
+        flow_id: &str,
+        now_ms: i64,
+    ) -> Option<crate::clients::oauth::devin::DevinAuthorization> {
+        let mut flows = self.devin_login_flows.lock().await;
+        let flow = flows.get_mut(principal)?;
+        if flow.id != flow_id || flow.expires_at_ms <= now_ms {
+            return None;
+        }
+        flow.authorization.take()
+    }
+
+    pub(crate) async fn close_devin_login(
+        &self,
+        principal: &str,
+        flow_id: &str,
+        now_ms: i64,
+    ) -> Option<Option<DevinAccountVersion>> {
+        let mut flows = self.devin_login_flows.lock().await;
+        let flow = flows.get(principal)?;
+        if flow.id != flow_id {
+            return None;
+        }
+        let flow = flows.remove(principal)?;
+        (flow.expires_at_ms > now_ms).then_some(flow.expected)
+    }
+
+    pub(crate) async fn devin_account_is_current(&self, version: &DevinAccountVersion) -> bool {
+        if self.credential_persistence_degraded() {
+            return false;
+        }
+        let accounts = self.accounts.read().await;
+        version.matches(&accounts)
+            && accounts
+                .find_for_provider(ProviderType::DevinOAuth, Some(&version.id))
+                .is_some_and(|account| !account.needs_relogin)
+    }
+
+    pub(crate) async fn reject_devin_account_session(
+        &self,
+        version: &DevinAccountVersion,
+    ) -> anyhow::Result<()> {
+        self.mutate_accounts_immediate(|store| {
+            if version.matches(store) {
+                if let Some(account) = store
+                    .accounts
+                    .iter_mut()
+                    .find(|account| account.id == version.id)
+                {
+                    account.needs_relogin = true;
+                    account.last_refresh_error =
+                        Some("Devin session was rejected; authorize the account again".into());
+                }
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn limit_devin_account(&self, version: &DevinAccountVersion, seconds: u64) {
+        let now = crate::infra::time::now_ms() as i64;
+        let until = now.saturating_add(seconds.clamp(1, 3600) as i64 * 1000);
+        if let Err(error) = self
+            .mutate_accounts_immediate(|store| {
+                if version.matches(store) {
+                    if let Some(account) = store
+                        .accounts
+                        .iter_mut()
+                        .find(|account| account.id == version.id)
+                    {
+                        account.rate_limited_until =
+                            Some(account.rate_limited_until.unwrap_or(0).max(until));
+                    }
+                }
+            })
+            .await
+        {
+            tracing::warn!(%error, "could not persist Devin rate limit");
+        }
+    }
+
+    pub(crate) async fn prepare_devin_account(
+        &self,
+        account_id: &str,
+        expected_generation: u64,
+        timeout: Duration,
+    ) -> Result<PreparedDevinAccount, crate::proxy::ProxyError> {
+        use crate::clients::oauth::devin::{DevinAuthClient, DevinAuthError};
+        use crate::domain::devin::{self, catalog::DevinCatalog};
+        use crate::proxy::ProxyError;
+        use http::StatusCode;
+
+        if self.credential_persistence_degraded() {
+            return Err(ProxyError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "Account storage is unavailable".into(),
+            });
+        }
+        let (account, incarnation) = self
+            .find_account_for_provider_with_incarnation(ProviderType::DevinOAuth, account_id)
+            .await
+            .filter(|(account, _)| account.auth_identity_generation == expected_generation)
+            .ok_or_else(|| ProxyError::conflict("Devin Account binding changed"))?;
+        let version = DevinAccountVersion::new(&account, incarnation);
+        let session = devin::account_session(&account).ok_or_else(|| ProxyError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "Devin Account requires authorization".into(),
+        })?;
+        let now = crate::infra::time::now_ms() as i64;
+        if let Some(until) = account.rate_limited_until.filter(|until| *until > now) {
+            return Err(ProxyError::rate_limited(
+                "Devin Account is cooling down after an upstream limit",
+                (until.saturating_sub(now) as u64).div_ceil(1000),
+            ));
+        }
+        let fingerprint = devin::account_fingerprint(&account)
+            .ok_or_else(|| ProxyError::bad_request("Devin Account has invalid device metadata"))?
+            .to_owned();
+        #[cfg(test)]
+        let rpc_origin = account
+            .raw
+            .as_ref()
+            .and_then(|value| value.get("testDevinRpcOrigin"))
+            .and_then(Value::as_str)
+            .unwrap_or(devin::RPC_ORIGIN)
+            .to_owned();
+        #[cfg(not(test))]
+        let rpc_origin = devin::RPC_ORIGIN.to_owned();
+        let lock = self
+            .account_refresh_locks
+            .lock(ProviderType::DevinOAuth, account_id);
+        let guard = tokio::time::timeout(timeout, lock)
+            .await
+            .map_err(|_| ProxyError {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                message: "Devin model catalog is busy".into(),
+            })?;
+        if !self.devin_account_is_current(&version).await {
+            return Err(ProxyError::conflict("Devin Account binding changed"));
+        }
+        let now = crate::infra::time::now_ms() as i64;
+        let cached = self
+            .devin_catalogs
+            .lock()
+            .await
+            .get(&version)
+            .filter(|entry| entry.expires_at_ms > now)
+            .map(|entry| entry.catalog.clone());
+        let catalog = if let Some(cached) = cached {
+            cached
+        } else {
+            let client = DevinAuthClient::new().map_err(ProxyError::bad_gateway)?;
+            #[cfg(test)]
+            let client = client.fixture_rpc_origin(Some(&rpc_origin));
+            let deadline =
+                tokio::time::timeout(timeout, client.models(&session, &fingerprint)).await;
+            let (catalog, ttl) = match deadline {
+                Ok(Ok(catalog)) => (catalog, DEVIN_CATALOG_TTL_MS),
+                Ok(Err(DevinAuthError::Status(StatusCode::UNAUTHORIZED))) => {
+                    // Apply only to the observed generation so a concurrent login cannot be invalidated.
+                    drop(guard);
+                    self.reject_devin_account_session(&version)
+                        .await
+                        .map_err(ProxyError::bad_gateway)?;
+                    return Err(ProxyError {
+                        status: StatusCode::UNAUTHORIZED,
+                        message: "Devin session was rejected; authorize the account again".into(),
+                    });
+                }
+                Ok(Err(DevinAuthError::Status(StatusCode::TOO_MANY_REQUESTS))) => {
+                    drop(guard);
+                    self.limit_devin_account(&version, 15).await;
+                    return Err(ProxyError::rate_limited(
+                        "Devin limited model discovery",
+                        15,
+                    ));
+                }
+                Ok(Err(DevinAuthError::Status(StatusCode::FORBIDDEN))) => {
+                    return Err(ProxyError {
+                        status: StatusCode::FORBIDDEN,
+                        message: "Devin denied model discovery".into(),
+                    });
+                }
+                Ok(Err(DevinAuthError::Transport)) | Err(_) => (DevinCatalog::fallback(), 15_000),
+                Ok(Err(DevinAuthError::Status(status))) if status.is_server_error() => {
+                    (DevinCatalog::fallback(), 15_000)
+                }
+                Ok(Err(error)) => return Err(ProxyError::bad_gateway(error)),
+            };
+            if !self.devin_account_is_current(&version).await {
+                return Err(ProxyError::conflict("Devin Account binding changed"));
+            }
+            let catalog = Arc::new(catalog);
+            let now = crate::infra::time::now_ms() as i64;
+            let mut cache = self.devin_catalogs.lock().await;
+            cache.retain(|key, entry| key.id != version.id && entry.expires_at_ms > now);
+            if cache.len() >= 32 {
+                if let Some(evict) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at_ms)
+                    .map(|(key, _)| key.clone())
+                {
+                    cache.remove(&evict);
+                }
+            }
+            cache.insert(
+                version.clone(),
+                DevinCatalogEntry {
+                    catalog: catalog.clone(),
+                    expires_at_ms: now.saturating_add(ttl),
+                },
+            );
+            catalog
+        };
+        drop(guard);
+        Ok(PreparedDevinAccount {
+            version,
+            session,
+            fingerprint,
+            catalog,
+            rpc_origin,
+        })
     }
 
     pub async fn insert_trae_login_flow(

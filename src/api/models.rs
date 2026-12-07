@@ -281,6 +281,58 @@ fn visible_catalog_rows<'a>(
     execution: &ProviderExecution,
     models: &'a [FetchedProviderModel],
 ) -> BTreeMap<String, &'a FetchedProviderModel> {
+    if execution.driver_is("special.devin_oauth") {
+        let find = |selector: &str| {
+            models.iter().find(|model| {
+                let selector = selector.strip_prefix("devin/").unwrap_or(selector);
+                (selector == "auto" && model.raw["default"] == true)
+                    || model
+                        .id
+                        .strip_prefix("devin/")
+                        .is_some_and(|id| id.eq_ignore_ascii_case(selector))
+                    || model.raw["modelVariants"]
+                        .as_array()
+                        .is_some_and(|variants| {
+                            variants.iter().any(|variant| {
+                                variant
+                                    .as_str()
+                                    .is_some_and(|id| id.eq_ignore_ascii_case(selector))
+                            })
+                        })
+            })
+        };
+        let aliases = crate::proxy::adapters::configured_model_aliases(
+            &execution.stored.provider.settings_config,
+            execution.stored.app,
+            execution.stored.provider_type,
+        );
+        return match &execution.plan.model_policy {
+            RuntimeModelPolicy::Passthrough => {
+                let mut rows: BTreeMap<_, _> = models
+                    .iter()
+                    .map(|model| (model.id.clone(), model))
+                    .collect();
+                for (alias, target) in aliases {
+                    if let Some(row) = find(&target) {
+                        rows.insert(alias, row);
+                    }
+                }
+                rows
+            }
+            RuntimeModelPolicy::Single { upstream_model } => {
+                let Some(row) = find(upstream_model) else {
+                    return BTreeMap::new();
+                };
+                let mut rows = BTreeMap::from([(row.id.clone(), row)]);
+                for (alias, target) in aliases {
+                    if find(&target).is_some_and(|model| model.id == row.id) {
+                        rows.insert(alias, row);
+                    }
+                }
+                rows
+            }
+        };
+    }
     let RuntimeModelPolicy::Single { upstream_model } = &execution.plan.model_policy else {
         return models
             .iter()

@@ -1,4 +1,16 @@
 {
+  "devinOauth": {
+    "description": "将 Devin CLI 订阅用于 Claude Code 或 Codex。",
+    "start": "授权 Devin",
+    "restart": "重新发起授权",
+    "open": "打开 Devin 授权页",
+    "code": "Devin 一次性授权码",
+    "complete": "连接账号",
+    "import": "导入会话令牌",
+    "session": "Devin CLI 会话令牌",
+    "reauthorize": "重新授权",
+    "invalidLink": "Devin 授权链接无效。"
+  },
   "agyCode": {
     "generate": "生成 Google 授权链接",
     "regenerate": "重新生成授权链接",

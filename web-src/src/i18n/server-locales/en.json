@@ -1,4 +1,16 @@
 {
+  "devinOauth": {
+    "description": "Use a Devin CLI subscription with Claude Code or Codex.",
+    "start": "Authorize Devin",
+    "restart": "Start a new authorization",
+    "open": "Open Devin authorization",
+    "code": "One-time code from Devin",
+    "complete": "Connect account",
+    "import": "Import session token",
+    "session": "Devin CLI session token",
+    "reauthorize": "Authorize again",
+    "invalidLink": "Devin authorization link is invalid."
+  },
   "agyCode": {
     "generate": "Generate Google sign-in link",
     "regenerate": "Generate a new link",

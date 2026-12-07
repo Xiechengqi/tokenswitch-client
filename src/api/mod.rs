@@ -8,6 +8,7 @@ pub(in crate::api) mod accounts;
 pub(in crate::api) mod backup;
 pub(crate) mod control;
 pub(in crate::api) mod debug;
+mod devin;
 pub(crate) mod error;
 pub(in crate::api) mod events;
 pub(crate) mod invoke;
@@ -1617,9 +1618,12 @@ async fn proxy_models_in_store(
     if let Some(provider) = providers.providers.iter().find(|p| {
         app == Some(p.app)
             && provider_id == Some(p.provider.id.as_str())
-            && (p.provider_type == ProviderType::GitHubCopilot
-                || p.gemini_ingress()
-                    .is_some_and(|binding| binding.driver_id == "http.gemini_native")
+            && (matches!(
+                p.provider_type,
+                ProviderType::GitHubCopilot | ProviderType::DevinOAuth
+            ) || p
+                .gemini_ingress()
+                .is_some_and(|binding| binding.driver_id == "http.gemini_native")
                 || p.provider_type == ProviderType::AntigravityOAuth)
     }) {
         return models::discovered_share_models(state, providers, provider)
@@ -6313,6 +6317,7 @@ mod grok_catalog_provider_tests {
         );
         server.abort();
     }
+    include!("devin_tests.rs");
     include!("buddy_catalog_tests.rs");
     include!("gemini_bound_catalog_tests.rs");
     include!("zen_catalog_tests.rs");

@@ -1644,11 +1644,12 @@ fn validate_operation_contract(
     Ok(())
 }
 
-const REVIEWED_FIRST_CLASS_PROFILE_ADDITIONS: [&str; 56] = [
+const REVIEWED_FIRST_CLASS_PROFILE_ADDITIONS: [&str; 58] = [
     "claude.anthropic_api_key",
     "claude.google_oauth",
     "claude.kimi_code",
     "claude.qoder_cosy",
+    "claude.devin_oauth",
     "claude.codebuddy_oauth",
     "claude.workbuddy_oauth",
     "claude.trae_solo",
@@ -1658,6 +1659,7 @@ const REVIEWED_FIRST_CLASS_PROFILE_ADDITIONS: [&str; 56] = [
     "codex.kiro_oauth",
     "codex.kimi_code",
     "codex.qoder_cosy",
+    "codex.devin_oauth",
     "codex.codebuddy_oauth",
     "codex.workbuddy_oauth",
     "codex.trae_solo",
@@ -1737,8 +1739,8 @@ mod tests {
         let registry = provider_registry();
         validate_registry(registry).unwrap();
 
-        assert_eq!(registry.families.len(), 40);
-        assert_eq!(registry.profiles.len(), 93);
+        assert_eq!(registry.families.len(), 41);
+        assert_eq!(registry.profiles.len(), 95);
         assert_eq!(registry.legacy_preset_mappings.len(), 31);
         assert_eq!(registry.custom_recipes.len(), 1);
         assert_eq!(
@@ -1899,7 +1901,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(required.len(), 42);
+        assert_eq!(required.len(), 44);
         assert_eq!(
             required
                 .iter()

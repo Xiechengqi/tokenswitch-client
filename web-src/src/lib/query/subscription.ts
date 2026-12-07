@@ -207,7 +207,7 @@ export function useCodexOauthQuota(
 
 export function useManagedOauthQuota(
   meta: ProviderMeta | undefined,
-  authProvider: typeof PROVIDER_TYPES.GROK_OAUTH | typeof PROVIDER_TYPES.KIMI_CODE,
+  authProvider: typeof PROVIDER_TYPES.GROK_OAUTH | typeof PROVIDER_TYPES.KIMI_CODE | typeof PROVIDER_TYPES.DEVIN_OAUTH,
   options: UseManagedOauthQuotaOptions = {},
 ) {
   const { enabled = true } = options;

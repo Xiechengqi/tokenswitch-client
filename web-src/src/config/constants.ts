@@ -14,6 +14,7 @@ export const PROVIDER_TYPES = {
   WORKBUDDY_OAUTH: "workbuddy_oauth",
   OPENCODE_ZEN: "opencode_zen",
   KIMI_CODE: "kimi_code",
+  DEVIN_OAUTH: "devin_oauth",
   DEEPSEEK_ACCOUNT: "deepseek_account",
   OLLAMA_CLOUD: "ollama_cloud",
 } as const;

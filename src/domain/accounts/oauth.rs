@@ -22,6 +22,7 @@ const TOKEN_REFRESH_BUFFER_MS: i64 = 180_000;
 #[serde(rename_all = "snake_case")]
 pub enum OAuthSupportStage {
     NativeRefreshProfile,
+    NativeSessionProfile,
     FixtureReadyNativeDisabled,
     RequestShapeOnly,
     ManualImportOnly,
@@ -742,6 +743,26 @@ pub fn oauth_provider_spec(provider_type: ProviderType) -> Option<OAuthProviderS
             refresh_capability: OAuthRefreshCapability::ProviderDynamic,
             quota_capability: OAuthQuotaCapability::LiveRefresh,
         }),
+        ProviderType::DevinOAuth => Some(OAuthProviderSpec {
+            provider_type,
+            stage: OAuthSupportStage::NativeSessionProfile,
+            authorize_url: Some(crate::domain::devin::AUTHORIZE_URL),
+            authorize_flow: OAuthAuthorizeFlow::AuthorizationCodePkce,
+            authorize_scope: None,
+            token_urls: &[crate::domain::devin::TOKEN_URL],
+            token_body_format: OAuthRequestBodyFormat::Json,
+            client_id: None,
+            client_id_env: None,
+            client_secret: None,
+            client_secret_env: None,
+            refresh_scope: None,
+            user_agent: None,
+            profile_url: Some(crate::domain::devin::PROFILE_URL),
+            profile_strategy: OAuthProfileStrategy::UserInfoEndpoint,
+            quota_strategy: OAuthQuotaStrategy::ProviderSpecific,
+            refresh_capability: OAuthRefreshCapability::Unavailable,
+            quota_capability: OAuthQuotaCapability::LiveRefresh,
+        }),
         ProviderType::QoderCosy => Some(OAuthProviderSpec {
             provider_type,
             stage: OAuthSupportStage::NativeRefreshProfile,
@@ -854,6 +875,7 @@ pub fn oauth_specs() -> Vec<OAuthProviderSpec> {
         ProviderType::AmazonQOAuth,
         ProviderType::KimiCode,
         ProviderType::QoderCosy,
+        ProviderType::DevinOAuth,
         ProviderType::CodeBuddyOAuth,
         ProviderType::WorkBuddyOAuth,
         ProviderType::TraeSolo,
@@ -872,10 +894,11 @@ pub fn oauth_specs() -> Vec<OAuthProviderSpec> {
 }
 
 pub fn provider_login_request_shape_available(provider_type: ProviderType) -> bool {
-    oauth_provider_spec(provider_type).is_some_and(|spec| {
-        spec.authorize_url.is_some()
-            && !matches!(spec.authorize_flow, OAuthAuthorizeFlow::Unsupported)
-    })
+    provider_type != ProviderType::DevinOAuth
+        && oauth_provider_spec(provider_type).is_some_and(|spec| {
+            spec.authorize_url.is_some()
+                && !matches!(spec.authorize_flow, OAuthAuthorizeFlow::Unsupported)
+        })
 }
 
 pub fn provider_token_exchange_available(provider_type: ProviderType) -> bool {

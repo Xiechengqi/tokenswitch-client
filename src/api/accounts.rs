@@ -3242,6 +3242,11 @@ async fn verify_and_mark_managed_account_input(
         return Err(ApiError::bad_request(reason));
     }
     match input.provider_type {
+        ProviderType::DevinOAuth => {
+            return Err(ApiError::bad_request(
+                "Use the Devin authorization or session import flow",
+            ));
+        }
         ProviderType::CodexOAuth => {
             crate::domain::accounts::store::clear_codex_workspace_provenance(&mut input.profile);
             let access_token = input
@@ -4020,7 +4025,11 @@ pub(in crate::api) async fn account_quota(
             update.quota_next_refresh_at = next_refresh_at;
             update.last_refresh_error = Some(error.message.clone());
             let updated = state
-                .commit_account_quota_refresh_update(&active_account, update)
+                .commit_account_quota_refresh_failure(
+                    &active_account,
+                    update,
+                    error.upstream_status,
+                )
                 .await
                 .map_err(map_account_write_error)?
                 .map_err(map_quota_commit_skip)?;

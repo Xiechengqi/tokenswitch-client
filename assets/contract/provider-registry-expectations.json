@@ -2,14 +2,14 @@
   "format": "tokenswitch-provider-registry-expectations",
   "schemaVersion": 1,
   "counts": {
-    "families": 40,
-    "profiles": 93,
+    "families": 41,
+    "profiles": 95,
     "legacyPresetMappings": 31,
-    "drivers": 30
+    "drivers": 31
   },
   "firstClassProfiles": {
-    "claude": 39,
-    "codex": 32,
+    "claude": 40,
+    "codex": 33,
     "gemini": 16
   },
   "requiredProfileIds": [
@@ -19,6 +19,8 @@
     "codex.grok_web_session",
     "claude.perplexity_web_session",
     "codex.perplexity_web_session",
+    "claude.devin_oauth",
+    "codex.devin_oauth",
     "claude.codebuddy_oauth",
     "claude.workbuddy_oauth",
     "codex.codebuddy_oauth",
@@ -42,6 +44,7 @@
     "special.amazon_q",
     "special.grok_web_session",
     "special.perplexity_web_session",
+    "special.devin_oauth",
     "special.codebuddy_oauth",
     "special.workbuddy_oauth",
     "special.trae_solo",
@@ -51,6 +54,7 @@
   ],
   "requiredFamilyIds": [
     "family.amazon_q_oauth",
+    "family.devin_oauth",
     "family.codebuddy_oauth",
     "family.workbuddy_oauth",
     "family.trae_solo",

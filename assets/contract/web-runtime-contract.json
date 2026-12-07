@@ -588,6 +588,14 @@
       "notes": "Returns ManagedAuthDeviceCodeResponse for Copilot/Kiro/Kimi/Qoder device flow and browser OAuth providers; Qoder preserves Global/CN site and flow state."
     },
     {
+      "name": "devin_import_session",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "accounts",
+      "notes": "Verifies an existing Devin CLI session with the issuing service before saving an Account."
+    },
+    {
       "name": "auth_submit_oauth_code",
       "workspaceAccess": "tenant",
       "support": "native",

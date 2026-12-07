@@ -1,3 +1,4 @@
+mod devin;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -2481,6 +2482,7 @@ fn request_memory_enabled_for_provider(app: AppKind, provider_type: Option<Provi
                         | ProviderType::TraeRaw
                         | ProviderType::TraeIntl
                         | ProviderType::QoderCosy
+                        | ProviderType::DevinOAuth
                         | ProviderType::CodeBuddyOAuth
                         | ProviderType::WorkBuddyOAuth
                         | ProviderType::OpenCodeZen
@@ -2839,6 +2841,21 @@ async fn forward_with_attempt_inner(
                 started,
                 request_memory: attempt_context.request_memory().cloned(),
                 timing: attempt_context.timing.clone(),
+            }))
+            .await;
+        }
+        if execution.driver_is("special.devin_oauth") {
+            return Box::pin(devin::forward_devin(devin::DevinForwardOptions {
+                state,
+                execution,
+                stored,
+                route,
+                body,
+                request_context,
+                account_in_flight_guard,
+                share_invocation_guard,
+                memory: attempt_context.request_memory().cloned(),
+                started,
             }))
             .await;
         }
@@ -29126,6 +29143,7 @@ fn auth_header_app_for(app: AppKind, provider_type: ProviderType) -> AppKind {
         | ProviderType::GrokOAuth => AppKind::Codex,
         ProviderType::KimiCode
         | ProviderType::QoderCosy
+        | ProviderType::DevinOAuth
         | ProviderType::CodeBuddyOAuth
         | ProviderType::WorkBuddyOAuth
         | ProviderType::TraeSolo
