@@ -13,6 +13,10 @@
 | **历史** | 已归档，只作过程与决策证据保留；**不得**据此判断当前实现 |
 | **数据** | 不是叙述性文档，是脚本消费的固定装置或样本 |
 
+## 非文档目录
+
+`.ai-bridge/` 是 agent handoff 工作区，不是产品文档，不参与本索引。其中的计划、状态和问题清单可能过期；稳定决策必须迁入 `docs/adr/` 或对应权威文档。
+
 ## 架构 `docs/architecture/`
 
 | 文档 | 状态 | 说明 |
@@ -144,7 +148,7 @@
 | --- | --- |
 | Router 内部架构与术语表 | `tokenswitch-router/docs/architecture/overview.md`（§0 术语表为词汇标准） |
 | Router ↔ Server 协议线格式 | `tokenswitch-router/docs/architecture/protocol.md` |
-| Market 资金模型（平台钱包、充值与 Provider 收益自动到账） | `tokenswitch-router/docs/wallet/market-platform-wallet-implementation.md`、`tokenswitch-router/docs/wallet/market-earnings-automatic-credit.md` |
+| Market 资金模型（平台钱包、充值与 Provider 收益自动到账） | `tokenswitch-router/docs/wallet/market-platform-wallet.md`、`tokenswitch-router/docs/wallet/market-earnings-automatic-credit.md` |
 | Router UI 测试计划 | `tokenswitch-router/docs/ui/ui-test-plan.md` |
 | Router 文档索引 | `tokenswitch-router/docs/README.md` |
 | 系统级文档站 | `tokenswitch-docsify` → https://docs.tokenswitch.org |
