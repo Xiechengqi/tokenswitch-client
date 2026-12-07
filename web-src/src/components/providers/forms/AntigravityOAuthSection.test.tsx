@@ -62,36 +62,38 @@ it("shows a copyable Google link and submits only the pasted code", async () => 
 });
 
 it.each([
-  { status: "setup_required", canOpen: true },
-  { status: "ready_without_project", canOpen: false },
-  { status: "confirmation_pending", canOpen: false },
-  { status: "provisioning", canOpen: false },
-  { status: "ineligible", canOpen: false },
-  { status: "validation_required", canOpen: false },
-] as const)("offers the appropriate Project actions for $status", async ({ status, canOpen }) => {
+  { status: "setup_required", catalogReady: false, label: "unavailable" },
+  { status: "ready_without_project", catalogReady: true, label: "ready" },
+  { status: "ready", catalogReady: null, label: "unchecked" },
+  { status: "confirmation_pending", catalogReady: false, label: "confirmation_pending" },
+  { status: "provisioning", catalogReady: true, label: "ready" },
+  { status: "ineligible", catalogReady: false, label: "ineligible" },
+  { status: "validation_required", catalogReady: false, label: "validation_required" },
+] as const)("shows account authorization and model availability for $status", async ({ status, catalogReady, label }) => {
   auth.deviceCode = undefined;
   auth.accounts = [{
     id: "agy:test-account",
     email: "tester@example.org",
     authIdentityGeneration: 7,
-    antigravityProject: { status, catalogReady: null, checkedAtMs: 100 },
+    antigravityProject: { status, catalogReady, checkedAtMs: 100 },
   }];
   const host = document.createElement("div");
   const root = createRoot(host);
   try {
     await act(async () => root.render(<AntigravityOAuthSection />));
-    expect(host.querySelector('[role="status"]')?.textContent).toBe(`agyCode.project.${status}`);
+    expect(host.textContent).toContain("agyCode.authorized");
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(`agyCode.project.${label}`);
     const buttons = Array.from(host.querySelectorAll("button"));
     const open = buttons.find((button) => button.textContent === "agyCode.project.open");
-    expect(Boolean(open)).toBe(canOpen);
+    expect(open).toBeUndefined();
     const validate = host.querySelector("a");
     expect(validate?.href).toBe(status === "validation_required" ? "https://antigravity.google/" : undefined);
     const check = buttons.find((button) => button.textContent === "agyCode.project.check");
-    await act(async () => (open ?? check)!.click());
+    await act(async () => check!.click());
     expect(auth.manageAntigravityProject).toHaveBeenCalledExactlyOnceWith({
       accountId: "agy:test-account",
       authIdentityGeneration: 7,
-      action: canOpen ? "open" : "check",
+      action: "check",
     });
   } finally {
     await act(async () => root.unmount());

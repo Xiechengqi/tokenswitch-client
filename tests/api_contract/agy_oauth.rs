@@ -45,6 +45,7 @@ mod agy_oauth {
         #[derive(Default)]
         struct ProjectFixture {
             submissions: AtomicUsize,
+            eligibility_checks: AtomicUsize,
             polls: AtomicUsize,
             catalog_reads: AtomicUsize,
             project: std::sync::Mutex<Option<&'static str>>,
@@ -80,7 +81,12 @@ mod agy_oauth {
                 "/v1internal:loadCodeAssist" => {
                     assert_eq!(body["metadata"]["ideType"], "ANTIGRAVITY");
                     assert_eq!(headers["host"], "daily-cloudcode-pa.googleapis.com");
-                    assert_eq!(body["mode"], "FULL_ELIGIBILITY_CHECK");
+                    if body.get("mode").is_some() {
+                        assert_eq!(body["mode"], "FULL_ELIGIBILITY_CHECK");
+                        fixture.eligibility_checks.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        assert_eq!(body, json!({"metadata":{"ideType":"ANTIGRAVITY"}}));
+                    }
                     assert!(matches!(headers["authorization"].to_str().unwrap(), "Bearer access-token" | "Bearer rotated-access"));
                     Json(match *fixture.project.lock().unwrap() {
                         None => json!({"allowedTiers":[{"id":"fixture-tier","isDefault":true}], "ineligibleTiers":[{"tierId":"other-tier","reasonCode":"DASHER_USER"}]}),
@@ -144,8 +150,10 @@ mod agy_oauth {
             json!({"authProvider":"agy_oauth", "deviceCode":session["device_code"], "code":"4/bundle-fixture"}),
         ).await;
         assert_eq!(status, StatusCode::OK, "{account}");
-        assert_eq!(account["antigravityProject"]["status"], "setup_required");
+        assert_eq!(account["antigravityProject"]["status"], "unavailable");
+        assert_eq!(account["antigravityProject"]["catalogReady"], false);
         assert_eq!(fixture.submissions.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.eligibility_checks.load(Ordering::SeqCst), 0);
 
         let bundle = |account_id, generation| {
             json!({
@@ -293,8 +301,9 @@ mod agy_oauth {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{project}");
-        assert_eq!(project["status"], "setup_required");
+        assert_eq!(project["status"], "unavailable");
         assert_eq!(project["catalogReady"], false);
+        assert_eq!(fixture.eligibility_checks.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.submissions.load(Ordering::SeqCst), 0);
 
         let open = tokio::spawn({
@@ -327,6 +336,7 @@ mod agy_oauth {
             assert!(!project.to_string().contains("open-project"));
         }
         assert_eq!(fixture.submissions.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.eligibility_checks.load(Ordering::SeqCst), 1);
         assert!(fixture.polls.load(Ordering::SeqCst) > 0);
 
         *fixture.project.lock().unwrap() = Some("another-project");
@@ -380,7 +390,7 @@ mod agy_oauth {
         .await;
         assert_eq!(status, StatusCode::OK, "{report}");
         assert_eq!(report["success"], true, "{report}");
-        assert_eq!(report["modelUsed"], "gemini-3.5-flash-medium");
+        assert_eq!(report["modelUsed"], "fixture-model");
         let discovered = app
             .clone()
             .oneshot(json_request(
@@ -542,18 +552,25 @@ mod agy_oauth {
     }
 
     #[tokio::test]
-    async fn gemini_uses_account_catalogs_and_inference_without_a_project() {
+    async fn gemini_uses_the_bound_account_catalog_and_inference_route() {
         if agy::client_id().is_none() {
             return;
         }
         const AICODE_SCOPE: &str = "https://www.googleapis.com/auth/aicode";
-        for (aicode, cloud_tier) in [(true, false), (true, true), (false, false)] {
+        for (aicode, cloud_tier, with_project) in [
+            (false, false, true),
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+        ] {
             let state = committed_test_state();
             let app = app_router(state.clone());
             let owner = setup_and_login(&app).await;
             let scoped_exchanges = Arc::new(AtomicUsize::new(0));
             let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let paid_tier_visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let aicode_unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let catalog_reads = Arc::new(AtomicUsize::new(0));
             let upstream = Router::new()
                 .route("/token", post({
                     let scoped_exchanges = scoped_exchanges.clone();
@@ -566,7 +583,7 @@ mod agy_oauth {
                             Json(json!({"access_token":"scoped-access","expires_in":3600,"scope":AICODE_SCOPE}))
                         } else {
                             assert_eq!(form["grant_type"], "authorization_code");
-                            let scope = if aicode { AICODE_SCOPE } else { "openid" };
+                            let scope = if aicode || with_project { AICODE_SCOPE } else { "openid" };
                             Json(json!({"access_token":"account-access","refresh_token":"account-refresh","expires_in":3600,"scope":scope}))
                         }
                     }
@@ -575,6 +592,8 @@ mod agy_oauth {
                 .fallback({
                     let denied = denied.clone();
                     let paid_tier_visible = paid_tier_visible.clone();
+                    let aicode_unavailable = aicode_unavailable.clone();
+                    let catalog_reads = catalog_reads.clone();
                     move |method: Method, uri: axum::http::Uri, headers: HeaderMap, body: Bytes| async move {
                         let path = uri.path();
                         if path.starts_with("/v1alpha:") {
@@ -601,6 +620,9 @@ mod agy_oauth {
                             }
                             "/v1alpha:fetchConfig" if aicode => {
                                 assert_eq!(method, Method::GET);
+                                if aicode_unavailable.load(Ordering::SeqCst) {
+                                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                                }
                                 let mut config = json!({
                                     "experimentConfig": {"experimentFlags": [
                                         {"name":"enable-inference-traffic-migration","boolValue":true},
@@ -624,11 +646,17 @@ mod agy_oauth {
                         }
                         assert_eq!(method, Method::POST);
                         let body: Value = serde_json::from_slice(&body).unwrap();
-                        assert!(body.get("project").is_none(), "{body}");
                         match path {
-                            "/v1internal:loadCodeAssist" if !aicode || cloud_tier => {
-                                if denied.load(Ordering::SeqCst) {
-                                    assert!(cloud_tier);
+                            "/v1internal:loadCodeAssist" => {
+                                assert_eq!(body, json!({"metadata":{"ideType":"ANTIGRAVITY"}}));
+                                if with_project {
+                                    return Json(json!({
+                                        "cloudaicompanionProject":"fixture-project",
+                                        "currentTier":{"id":"free-tier"},
+                                        "paidTier":{"id":"g1-pro-tier"}
+                                    })).into_response();
+                                }
+                                if cloud_tier && denied.load(Ordering::SeqCst) {
                                     return Json(json!({
                                         "allowedTiers":[{"id":"free-tier","isDefault":true}],
                                         "paidTier":{"id":"g1-pro-tier"},
@@ -644,12 +672,17 @@ mod agy_oauth {
                                 }
                                 return Json(reply).into_response();
                             }
-                            "/v1internal:fetchAvailableModels" if cloud_tier => {
-                                assert!(!paid_tier_visible.load(Ordering::SeqCst));
+                            "/v1internal:fetchAvailableModels" if aicode => {
+                                assert_eq!(body, json!({}));
                                 return StatusCode::FORBIDDEN.into_response();
                             }
-                            "/v1internal:fetchAvailableModels" if !aicode => {
-                                assert_eq!(body, json!({}));
+                            "/v1internal:fetchAvailableModels" => {
+                                if with_project {
+                                    assert_eq!(body, json!({"project":"fixture-project"}));
+                                } else {
+                                    assert_eq!(body, json!({}));
+                                }
+                                catalog_reads.fetch_add(1, Ordering::SeqCst);
                                 return Json(json!({"models":{"fixture-model":{}}})).into_response();
                             }
                             "/v1alpha:generateContent" | "/v1alpha:streamGenerateContent" if aicode => {
@@ -663,7 +696,13 @@ mod agy_oauth {
                             "/v1internal:generateContent" | "/v1internal:streamGenerateContent" if !aicode => {
                                 assert!(body["request"]["contents"].is_array());
                                 assert_eq!(body["model"], "fixture-model");
-                                assert!(body.get("requestType").is_none());
+                                if with_project {
+                                    assert_eq!(body["project"], "fixture-project");
+                                    assert_eq!(body["requestType"], "agent");
+                                } else {
+                                    assert!(body.get("project").is_none());
+                                    assert!(body.get("requestType").is_none());
+                                }
                             }
                             _ => panic!("unexpected Antigravity operation {path}"),
                         }
@@ -697,7 +736,11 @@ mod agy_oauth {
             assert_eq!(status, StatusCode::OK, "{account}");
             assert_eq!(
                 account["antigravityProject"]["status"],
-                "ready_without_project"
+                if with_project {
+                    "ready"
+                } else {
+                    "ready_without_project"
+                }
             );
             assert_eq!(account["antigravityProject"]["catalogReady"], true);
             let (status, bundle) = custom_share_api(&app, &owner, Method::POST, "/api/provider-bundles",
@@ -738,6 +781,7 @@ mod agy_oauth {
             .await;
             assert_eq!(status, StatusCode::OK, "{report}");
             assert_eq!(report["success"], true, "{report}");
+            assert_eq!(report["modelUsed"], "fixture-model");
             let (status, share) = custom_share_api(&app, &owner, Method::POST,
                 "/web-api/invoke/save_provider_bundle_share", json!({"params":{
                     "bundleId":"paid-gemini","enabled":true,"subdomain":"fixture-gemini","freeAccess":true,
@@ -747,7 +791,7 @@ mod agy_oauth {
             configure_share_router_identity(&state).await;
             install_fixed_endpoint_test_client(&state, proxy).await;
             let share_id = share["id"].as_str().unwrap();
-            let req = router_ingress_request(
+            let mut req = router_ingress_request(
                 json_request(
                     Method::POST,
                     "/v1beta/models/fixture-model:streamGenerateContent?alt=sse",
@@ -758,6 +802,8 @@ mod agy_oauth {
                 "paid-gemini",
             )
             .await;
+            req.headers_mut()
+                .insert("x-goog-user-project", "untrusted-project".parse().unwrap());
             let response = app.clone().oneshot(req).await.unwrap();
             let status = response.status();
             let bytes = to_bytes(response.into_body(), 32_768).await.unwrap();
@@ -766,6 +812,7 @@ mod agy_oauth {
             assert!(body.contains("Gemini projectless fixture"), "{body}");
             assert!(body.contains("\"finishReason\":\"STOP\""), "{body}");
             assert_eq!(scoped_exchanges.load(Ordering::SeqCst), usize::from(aicode));
+            assert_eq!(catalog_reads.load(Ordering::SeqCst), usize::from(!aicode));
             assert_eq!(
                 state
                     .find_account_by_id(account["id"].as_str().unwrap())
@@ -782,7 +829,7 @@ mod agy_oauth {
                         "accountId":account["id"],"authIdentityGeneration":account["authIdentityGeneration"]
                     })).await;
                 assert_eq!(status, StatusCode::OK, "{project}");
-                assert_eq!(project["status"], "setup_required");
+                assert_eq!(project["status"], "unavailable");
                 let (status, report) = custom_share_api(
                     &app,
                     &owner,
@@ -797,6 +844,22 @@ mod agy_oauth {
                     .as_str()
                     .unwrap()
                     .contains("uses the Cloud Code paid tier"));
+                aicode_unavailable.store(true, Ordering::SeqCst);
+                let (status, report) = custom_share_api(
+                    &app,
+                    &owner,
+                    Method::POST,
+                    "/web-api/invoke/model_test_provider",
+                    json!({"appType":"gemini","providerId":provider_id}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{report}");
+                assert_eq!(report["httpStatus"], 403, "{report}");
+                assert!(report["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("daily-cloudcode-pa.googleapis.com fetchAvailableModels, HTTP 403"));
+                aicode_unavailable.store(false, Ordering::SeqCst);
             }
             if aicode {
                 denied.store(true, Ordering::SeqCst);
@@ -1009,16 +1072,7 @@ mod agy_oauth {
         );
         assert!(!message.contains("fixture-private-account"));
         assert!(!message.contains("fixture-private-tier"));
-        let aicode = if authorize_without_project {
-            "Client could not read a usable tier from the AICode license response."
-        } else {
-            "Google returned no paid AICode license for this account."
-        };
-        assert!(message.contains(aicode), "{message}");
-        assert!(
-            message.contains("Google reported eligibility for Project setup."),
-            "{message}"
-        );
+        assert!(!message.contains("Project setup"), "{message}");
         catalog_forbidden.store(false, Ordering::SeqCst);
 
         projectless_catalog.store(authorize_without_project, Ordering::SeqCst);

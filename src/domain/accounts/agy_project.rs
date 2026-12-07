@@ -110,6 +110,7 @@ impl ProjectRecord {
                 ProjectStatus::ConfirmationPending
             }
             Some(ProjectOperation::Polling { .. }) => ProjectStatus::Provisioning,
+            None if self.status == ProjectStatus::SetupRequired => ProjectStatus::Unavailable,
             None => self.status,
         };
         ProjectView {
@@ -123,7 +124,7 @@ impl ProjectRecord {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ProjectEligibility {
     Ready(String),
-    SetupRequired(String),
+    EligibleForSetup(String),
     ValidationRequired,
     Ineligible,
     Missing,
@@ -133,10 +134,9 @@ impl ProjectEligibility {
     pub(crate) fn status(&self) -> ProjectStatus {
         match self {
             Self::Ready(_) => ProjectStatus::Ready,
-            Self::SetupRequired(_) => ProjectStatus::SetupRequired,
             Self::ValidationRequired => ProjectStatus::ValidationRequired,
             Self::Ineligible => ProjectStatus::Ineligible,
-            Self::Missing => ProjectStatus::Missing,
+            Self::EligibleForSetup(_) | Self::Missing => ProjectStatus::Missing,
         }
     }
 }
@@ -230,7 +230,7 @@ pub(crate) fn assess(value: &Value) -> Result<ProjectEligibility, &'static str> 
     }
     Ok(match (project, default_tier) {
         (Some(id), _) => ProjectEligibility::Ready(id.to_string()),
-        (None, Some(tier)) => ProjectEligibility::SetupRequired(tier.to_string()),
+        (None, Some(tier)) => ProjectEligibility::EligibleForSetup(tier.to_string()),
         (None, None) => ProjectEligibility::Missing,
     })
 }

@@ -9,7 +9,7 @@ use crate::domain::accounts::{
 };
 use crate::proxy::antigravity_oauth::aicode::{Discovery, UnavailableGrant};
 use crate::proxy::antigravity_oauth::{
-    self, aicode, AntigravityRoute, ControlFailure, OnboardResult, ProjectLookup,
+    self, aicode, AntigravityRoute, ControlFailure, OnboardResult, ProjectLookup, ProjectLookupMode,
 };
 use crate::proxy::{provider_ops::ProviderExecution, ProxyError};
 use axum::http::StatusCode;
@@ -30,7 +30,7 @@ pub(super) type ProjectCache = Mutex<BTreeMap<ProjectCacheKey, (AntigravityRoute
 pub(crate) enum ProjectControlError {
     #[error("Antigravity account not found")]
     NotFound,
-    #[error("Antigravity account credentials changed; check the Project again")]
+    #[error("Antigravity account credentials changed; check model availability again")]
     Conflict,
     #[error("Antigravity Project management requires the current one-time-code authorization")]
     ReauthorizationRequired,
@@ -58,27 +58,36 @@ enum ProjectWrite {
     OperationReceipt,
 }
 
-async fn projectless_route(
+async fn cloud_code_route(
     client: &reqwest::Client,
     bearer: &str,
     origin: ProjectOrigin,
-) -> Result<Option<AntigravityRoute>, ControlFailure> {
-    match antigravity_oauth::models(client, origin.url(), bearer, None, LOOKUP_TIMEOUT).await {
-        Ok(models) if !models.is_empty() => Ok(Some(AntigravityRoute::Projectless {
-            origin,
-            catalog: Arc::new(models),
-        })),
-        Ok(_) => Ok(None),
-        Err(error)
-            if matches!(
-                error.error.status,
-                StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
+    project: Option<&str>,
+    timeout: Duration,
+) -> Result<AntigravityRoute, ControlFailure> {
+    if timeout.is_zero() {
+        return Err(ControlFailure::unavailable(
+            ProjectControlError::Unavailable.proxy_error(),
+        ));
     }
+    let models = antigravity_oauth::models(client, origin.url(), bearer, project, timeout).await?;
+    if models.is_empty() {
+        return Err(ControlFailure::unavailable(ProxyError::bad_gateway(
+            format!(
+                "Google returned no available Antigravity models ({} fetchAvailableModels)",
+                origin.url().trim_start_matches("https://")
+            ),
+        )));
+    }
+    let catalog = Arc::new(models);
+    Ok(match project {
+        Some(id) => AntigravityRoute::Project {
+            origin,
+            id: id.into(),
+            catalog,
+        },
+        None => AntigravityRoute::Projectless { origin, catalog },
+    })
 }
 
 #[derive(Clone)]
@@ -180,93 +189,91 @@ impl ServerStateInner {
             return Ok(route);
         }
         let client = self.http_client().await;
-        let (aicode_unavailable, cloud_lookup) = match self
-            .discover_aicode(&target, &client, deadline)
+        let lookup = antigravity_oauth::lookup_project(
+            &client,
+            bearer,
+            ProjectLookupMode::Discovery,
+            LOOKUP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
+        let (route, expires) = self
+            .discover_antigravity_route(&target, &client, &record, lookup, deadline)
             .await
-            .map_err(|failure| failure.error)?
-        {
-            Discovery::Granted((route, expires)) => {
-                self.current_project_record(&target).await?;
-                self.cache_agy_route(key, route.clone(), expires);
-                return Ok(route);
-            }
-            Discovery::Unavailable(reason) => (reason, None),
-            Discovery::CloudCode(lookup, reason) => (reason, Some(lookup)),
-        };
-        let lookup = match cloud_lookup {
-            Some(lookup) => lookup,
-            None => timeout_at(
-                deadline,
-                antigravity_oauth::lookup_project(&client, bearer, LOOKUP_TIMEOUT),
-            )
+            .map_err(|failure| failure.error)?;
+        self.confirm_discovered_route(&target, &mut record, &route, expires)
             .await
-            .map_err(|_| ProjectControlError::Unavailable.proxy_error())?
-            .map_err(|failure| failure.error)?,
-        };
-        let route = match lookup.eligibility {
-            ProjectEligibility::Ready(project)
-                if !project_pending
-                    || matches!(record.operation, Some(ProjectOperation::Unconfirmed)) =>
-            {
-                if project_pending {
-                    // With no named operation or expected Project left to verify, a fresh
-                    // eligible lookup is sufficient to reconcile the receipt without resubmitting.
-                    record.status = ProjectStatus::Ready;
-                    record.operation = None;
-                    record.catalog_ready = None;
-                    self.write_project_record(
-                        &target,
-                        &mut record,
-                        ProjectWrite::CredentialEvidence,
-                    )
-                    .await
-                    .map_err(|error| {
-                        error.downcast::<ProjectControlError>().map_or_else(
-                            |_| ProjectControlError::Unavailable.proxy_error(),
-                            ProjectControlError::proxy_error,
-                        )
-                    })?;
-                }
-                AntigravityRoute::Project {
-                    origin: lookup.origin,
-                    id: project,
-                }
-            }
-            eligibility @ (ProjectEligibility::Ready(_)
-            | ProjectEligibility::SetupRequired(_)
-            | ProjectEligibility::Missing) => {
-                let catalog =
-                    timeout_at(deadline, projectless_route(&client, bearer, lookup.origin))
-                        .await
-                        .map_err(|_| ProjectControlError::Unavailable.proxy_error())?;
-                let status = if project_pending {
-                    record.view().status
-                } else {
-                    eligibility.status()
-                };
-                catalog
-                    .map_err(|failure| failure.error)
-                    .and_then(|route| route.ok_or_else(|| antigravity_oauth::project_error(status)))
-                    .map_err(|mut error| {
-                        if error.status == StatusCode::FORBIDDEN {
-                            let project = match eligibility {
-                                ProjectEligibility::Ready(_) => "Google reported a Project while its setup is still being verified.",
-                                ProjectEligibility::SetupRequired(_) => "Google reported eligibility for Project setup.",
-                                _ => "Google returned no usable Cloud Code Project.",
-                            };
-                            error.message.push_str(&format!(" {} {project}", aicode_unavailable.message()));
-                            if let PaidTier::Granted(tier) = &lookup.paid_tier {
-                                error.message.push_str(&format!(" Google confirmed Cloud Code paid tier {tier}."));
-                            }
-                        }
-                        error
-                    })?
-            }
-            eligibility => return Err(antigravity_oauth::project_error(eligibility.status())),
-        };
-        self.current_project_record(&target).await?;
-        self.cache_agy_route(key, route.clone(), Instant::now() + PROJECT_TTL);
+            .map_err(|error| {
+                error.downcast::<ProjectControlError>().map_or_else(
+                    |_| ProjectControlError::Unavailable.proxy_error(),
+                    ProjectControlError::proxy_error,
+                )
+            })?;
         Ok(route)
+    }
+
+    async fn discover_antigravity_route(
+        self: &Arc<Self>,
+        target: &ProjectAccount,
+        client: &reqwest::Client,
+        record: &ProjectRecord,
+        lookup: Result<ProjectLookup, ControlFailure>,
+        deadline: Instant,
+    ) -> Result<(AntigravityRoute, Instant), ControlFailure> {
+        let bearer = target
+            .bearer()
+            .map_err(|error| ControlFailure::unavailable(error.proxy_error()))?;
+        let (mut cloud_failure, paid_tier) = match lookup {
+            Ok(lookup) => {
+                let project = match &lookup.eligibility {
+                    ProjectEligibility::Ready(project) => match &record.operation {
+                        None | Some(ProjectOperation::Unconfirmed) => Some(project.as_str()),
+                        Some(ProjectOperation::Verifying { project_id })
+                            if project_id == project =>
+                        {
+                            Some(project.as_str())
+                        }
+                        Some(_) => None,
+                    },
+                    ProjectEligibility::Missing | ProjectEligibility::EligibleForSetup(_) => None,
+                    denial => return Err(ControlFailure::project_denial(denial.status())),
+                };
+                let timeout =
+                    LOOKUP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+                match cloud_code_route(client, bearer, lookup.origin, project, timeout).await {
+                    Ok(route) => return Ok((route, Instant::now() + PROJECT_TTL)),
+                    Err(failure) => (failure, lookup.paid_tier),
+                }
+            }
+            Err(failure) => (failure, PaidTier::Unavailable),
+        };
+        if cloud_failure.allows_alternate_route() && Instant::now() < deadline {
+            match self
+                .discover_aicode(target, client, paid_tier, deadline)
+                .await
+            {
+                Ok(Discovery::Granted(route)) => return Ok(route),
+                Ok(Discovery::Unavailable(reason)) => {
+                    if cloud_failure.error.status == StatusCode::FORBIDDEN {
+                        cloud_failure.error.message.push(' ');
+                        cloud_failure.error.message.push_str(reason.message());
+                    }
+                }
+                Err(failure) if !failure.allows_alternate_route() => return Err(failure),
+                Err(_) => cloud_failure
+                    .error
+                    .message
+                    .push_str(" The AICode authorization check could not complete."),
+            }
+        }
+        if record.operation.is_some()
+            && matches!(
+                cloud_failure.error.status,
+                StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
+            )
+        {
+            return Err(ControlFailure::project_denial(record.view().status));
+        }
+        Err(cloud_failure)
     }
 
     async fn current_project_record(
@@ -311,6 +318,7 @@ impl ServerStateInner {
         self: &Arc<Self>,
         target: &ProjectAccount,
         client: &reqwest::Client,
+        paid_tier: PaidTier,
         deadline: Instant,
     ) -> Result<Discovery<(AntigravityRoute, Instant)>, ControlFailure> {
         if !target.account.scopes.is_empty()
@@ -330,7 +338,7 @@ impl ServerStateInner {
         // A scoped refresh can return a credential receipt after the caller disconnects.
         tokio::spawn(async move {
             state
-                .discover_aicode_owned(&target, &client, deadline)
+                .discover_aicode_owned(&target, &client, paid_tier, deadline)
                 .await
         })
         .await
@@ -341,6 +349,7 @@ impl ServerStateInner {
         &self,
         target: &ProjectAccount,
         client: &reqwest::Client,
+        paid_tier: PaidTier,
         deadline: Instant,
     ) -> Result<Discovery<(AntigravityRoute, Instant)>, ControlFailure> {
         let deadline = deadline.min(Instant::now() + AICODE_TIMEOUT);
@@ -448,16 +457,12 @@ impl ServerStateInner {
         if remaining.is_zero() {
             return Err(unavailable());
         }
-        let cloud_bearer = target
-            .bearer()
-            .map_err(|error| ControlFailure::unavailable(error.proxy_error()))?;
         Ok(
-            match aicode::discover(client, token.access_token, cloud_bearer, remaining).await? {
+            match aicode::discover(client, token.access_token, paid_tier, remaining).await? {
                 Discovery::Granted(grant) => {
                     Discovery::Granted((AntigravityRoute::AICode(Arc::new(grant)), expires))
                 }
                 Discovery::Unavailable(reason) => Discovery::Unavailable(reason),
-                Discovery::CloudCode(lookup, reason) => Discovery::CloudCode(lookup, reason),
             },
         )
     }
@@ -520,10 +525,7 @@ impl ServerStateInner {
         self.ensure_project_control_available()?;
         let before_refresh = self.reload_project_account(&initial).await?;
         let mut record = ProjectRecord::from_account(&before_refresh.account);
-        if record != ProjectRecord::from_account(&initial.account)
-            && (action == ProjectAction::Check
-                || record.view().status != ProjectStatus::SetupRequired)
-        {
+        if record != ProjectRecord::from_account(&initial.account) {
             return Ok(record.view());
         }
         if let Ok(mut cache) = self.agy_projects.lock() {
@@ -549,46 +551,7 @@ impl ServerStateInner {
         }
         let bearer = target.bearer()?;
         let client = self.http_client().await;
-        let cloud_lookup = if record.operation.is_none() {
-            match self
-                .discover_aicode(&target, &client, Instant::now() + AICODE_TIMEOUT)
-                .await
-            {
-                Ok(Discovery::Granted((route, expires))) => {
-                    return self
-                        .confirm_projectless_route(&target, &mut record, route, expires)
-                        .await;
-                }
-                Ok(Discovery::Unavailable(_)) => None,
-                Ok(Discovery::CloudCode(lookup, _)) => Some(lookup),
-                Err(failure) => {
-                    record.status = failure.status;
-                    return self
-                        .write_project_record(
-                            &target,
-                            &mut record,
-                            ProjectWrite::CredentialEvidence,
-                        )
-                        .await;
-                }
-            }
-        } else {
-            None
-        };
-        let lookup = match cloud_lookup {
-            Some(lookup) => Ok(lookup),
-            None => antigravity_oauth::lookup_project(&client, bearer, LOOKUP_TIMEOUT).await,
-        };
-        record.status = match &lookup {
-            Ok(result) => result.eligibility.status(),
-            Err(failure) => failure.status,
-        };
-        if matches!(record.operation, Some(ProjectOperation::Polling { .. }))
-            && matches!(
-                record.status,
-                ProjectStatus::Ready | ProjectStatus::Missing | ProjectStatus::SetupRequired
-            )
-        {
+        if matches!(record.operation, Some(ProjectOperation::Polling { .. })) {
             return self
                 .poll_project_operation(
                     &target,
@@ -598,71 +561,77 @@ impl ServerStateInner {
                 )
                 .await;
         }
-        if let Ok(ProjectLookup {
-            eligibility: ProjectEligibility::Ready(project),
-            origin,
-            ..
-        }) = &lookup
-        {
-            return self
-                .confirm_project(&target, &client, &mut record, *origin, project)
-                .await;
-        }
 
-        if let (
-            None,
+        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        let lookup = antigravity_oauth::lookup_project(
+            &client,
+            bearer,
+            ProjectLookupMode::Discovery,
+            LOOKUP_TIMEOUT,
+        )
+        .await;
+        let missing_project = matches!(
+            &lookup,
             Ok(ProjectLookup {
-                origin,
-                eligibility: ProjectEligibility::SetupRequired(_) | ProjectEligibility::Missing,
+                eligibility: ProjectEligibility::Missing | ProjectEligibility::EligibleForSetup(_),
                 ..
-            }),
-        ) = (&record.operation, &lookup)
+            })
+        );
+        let failure = match self
+            .discover_antigravity_route(&target, &client, &record, lookup, deadline)
+            .await
         {
-            match projectless_route(&client, bearer, *origin).await {
-                Ok(Some(route)) => {
-                    return self
-                        .confirm_projectless_route(
-                            &target,
-                            &mut record,
-                            route,
-                            Instant::now() + PROJECT_TTL,
-                        )
-                        .await;
-                }
-                Ok(None) => {}
-                Err(failure)
-                    if record.status == ProjectStatus::SetupRequired
-                        && failure.is_unclassified_forbidden() =>
-                {
-                    record.catalog_ready = Some(false);
-                }
-                Err(failure) => {
-                    record.status = failure.status;
-                    self.write_project_record(
-                        &target,
-                        &mut record,
-                        ProjectWrite::CredentialEvidence,
-                    )
-                    .await?;
-                    return Err(failure.error.into());
-                }
+            Ok((route, expires)) => {
+                return self
+                    .confirm_discovered_route(&target, &mut record, &route, expires)
+                    .await;
             }
+            Err(failure) => failure,
+        };
+        record.status = failure.status;
+        record.catalog_ready = Some(false);
+
+        if action == ProjectAction::Check
+            || record.operation.is_some()
+            || !missing_project
+            || !failure.allows_project_setup_check()
+        {
+            return self
+                .write_project_record(&target, &mut record, ProjectWrite::CredentialEvidence)
+                .await;
         }
 
-        if record.operation.is_some() || action == ProjectAction::Check {
-            return self
-                .write_project_record(&target, &mut record, ProjectWrite::CredentialEvidence)
-                .await;
-        }
-        let Ok(ProjectLookup {
-            origin,
-            eligibility: ProjectEligibility::SetupRequired(tier),
-            ..
-        }) = lookup
-        else {
-            return self
-                .write_project_record(&target, &mut record, ProjectWrite::CredentialEvidence)
-                .await;
+        let (origin, tier) = match antigravity_oauth::lookup_project(
+            &client,
+            bearer,
+            ProjectLookupMode::Eligibility,
+            LOOKUP_TIMEOUT,
+        )
+        .await
+        {
+            Ok(ProjectLookup {
+                eligibility: ProjectEligibility::EligibleForSetup(tier),
+                origin,
+                ..
+            }) => (origin, tier),
+            Ok(ProjectLookup {
+                eligibility: ProjectEligibility::Ready(project),
+                origin,
+                ..
+            }) => {
+                return self
+                    .confirm_project(&target, &client, &mut record, origin, &project)
+                    .await;
+            }
+            result => {
+                record.status = match result {
+                    Ok(lookup) => lookup.eligibility.status(),
+                    Err(failure) => failure.status,
+                };
+                return self
+                    .write_project_record(&target, &mut record, ProjectWrite::CredentialEvidence)
+                    .await;
+            }
         };
 
         // An unknown POST outcome stays recorded so a later check can reconcile it without sending another POST.
@@ -775,7 +744,14 @@ impl ServerStateInner {
             .await?;
         self.ensure_project_control_available()?;
         let current = self.reload_project_account(target).await?;
-        match antigravity_oauth::lookup_project(client, current.bearer()?, LOOKUP_TIMEOUT).await {
+        match antigravity_oauth::lookup_project(
+            client,
+            current.bearer()?,
+            ProjectLookupMode::Discovery,
+            LOOKUP_TIMEOUT,
+        )
+        .await
+        {
             Ok(ProjectLookup {
                 eligibility: ProjectEligibility::Ready(project),
                 origin,
@@ -810,42 +786,52 @@ impl ServerStateInner {
                 .write_project_record(target, record, ProjectWrite::CredentialEvidence)
                 .await;
         }
-        record.status = ProjectStatus::Ready;
         record.operation = None;
-        let bearer = target.bearer()?;
-        let catalog =
-            antigravity_oauth::models(client, origin.url(), bearer, Some(project), LOOKUP_TIMEOUT)
-                .await;
-        record.catalog_ready = Some(catalog.as_ref().is_ok_and(|models| !models.is_empty()));
-        let view = self
-            .write_project_record(target, record, ProjectWrite::CredentialEvidence)
-            .await?;
-        if catalog.is_ok() {
-            self.cache_agy_route(
-                target.cache_key(bearer),
-                AntigravityRoute::Project {
-                    origin,
-                    id: project.into(),
-                },
-                Instant::now() + PROJECT_TTL,
-            );
+        match cloud_code_route(
+            client,
+            target.bearer()?,
+            origin,
+            Some(project),
+            LOOKUP_TIMEOUT,
+        )
+        .await
+        {
+            Ok(route) => {
+                self.confirm_discovered_route(target, record, &route, Instant::now() + PROJECT_TTL)
+                    .await
+            }
+            Err(failure) => {
+                record.status = if failure.status == ProjectStatus::Unavailable {
+                    ProjectStatus::Ready
+                } else {
+                    failure.status
+                };
+                record.catalog_ready = Some(false);
+                self.write_project_record(target, record, ProjectWrite::CredentialEvidence)
+                    .await
+            }
         }
-        Ok(view)
     }
 
-    async fn confirm_projectless_route(
+    async fn confirm_discovered_route(
         &self,
         target: &ProjectAccount,
         record: &mut ProjectRecord,
-        route: AntigravityRoute,
+        route: &AntigravityRoute,
         expires: Instant,
     ) -> anyhow::Result<ProjectView> {
-        record.status = ProjectStatus::ReadyWithoutProject;
+        record.status = match route {
+            AntigravityRoute::Project { .. } => {
+                record.operation = None;
+                ProjectStatus::Ready
+            }
+            _ => ProjectStatus::ReadyWithoutProject,
+        };
         record.catalog_ready = Some(true);
         let view = self
             .write_project_record(target, record, ProjectWrite::CredentialEvidence)
             .await?;
-        self.cache_agy_route(target.cache_key(target.bearer()?), route, expires);
+        self.cache_agy_route(target.cache_key(target.bearer()?), route.clone(), expires);
         Ok(view)
     }
 

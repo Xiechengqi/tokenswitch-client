@@ -104,7 +104,6 @@ pub(in crate::proxy) fn is_generation(url: &str) -> bool {
 pub(crate) enum Discovery<T> {
     Granted(T),
     Unavailable(UnavailableGrant),
-    CloudCode(ProjectLookup, UnavailableGrant),
 }
 
 pub(crate) enum UnavailableGrant {
@@ -132,7 +131,7 @@ impl UnavailableGrant {
             Self::LicenseEndpointUnavailable => {
                 "The AICode license endpoint is unavailable for this authorization."
             }
-            Self::NoPaidLicense => "Google returned no paid AICode license for this account.",
+            Self::NoPaidLicense => "The AICode license check returned no paid license for this authorization.",
             Self::UnrecognizedLicense => {
                 "Client could not read a usable tier from the AICode license response."
             }
@@ -150,7 +149,7 @@ impl UnavailableGrant {
 pub(crate) async fn discover(
     client: &reqwest::Client,
     bearer: String,
-    cloud_bearer: &str,
+    paid_tier: PaidTier,
     timeout: Duration,
 ) -> Result<Discovery<Grant>, ControlFailure> {
     let started = Instant::now();
@@ -169,27 +168,17 @@ pub(crate) async fn discover(
         return Err(invalid_config("Antigravity AICode discovery timed out"));
     }
     if cloud_paid_tier {
-        let lookup = lookup_project(client, cloud_bearer, remaining).await?;
-        if !matches!(
-            lookup.eligibility,
-            ProjectEligibility::Ineligible | ProjectEligibility::ValidationRequired
-        ) {
-            match lookup.paid_tier {
-                PaidTier::Granted(tier) => {
-                    return Ok(Discovery::Granted(Grant {
-                        bearer,
-                        tier,
-                        models,
-                    }))
-                }
-                PaidTier::Denied(status) => return Err(ControlFailure::project_denial(status)),
-                PaidTier::Unavailable => {}
-            }
-        }
-        return Ok(Discovery::CloudCode(
-            lookup,
-            UnavailableGrant::CloudPaidTierMissing,
-        ));
+        return match paid_tier {
+            PaidTier::Granted(tier) => Ok(Discovery::Granted(Grant {
+                bearer,
+                tier,
+                models,
+            })),
+            PaidTier::Denied(status) => Err(ControlFailure::project_denial(status)),
+            PaidTier::Unavailable => Ok(Discovery::Unavailable(
+                UnavailableGrant::CloudPaidTierMissing,
+            )),
+        };
     }
     let Some(licenses) = get(client, &bearer, LICENSES_PATH, remaining).await? else {
         return Ok(Discovery::Unavailable(

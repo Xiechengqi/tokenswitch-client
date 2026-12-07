@@ -26,6 +26,7 @@ pub(crate) enum AntigravityRoute {
     Project {
         origin: ProjectOrigin,
         id: String,
+        catalog: Arc<AntigravityModels>,
     },
     Projectless {
         origin: ProjectOrigin,
@@ -51,18 +52,12 @@ impl AntigravityRoute {
         }
     }
 
-    pub(crate) async fn models(
-        &self,
-        client: &reqwest::Client,
-        bearer: &str,
-        timeout: Duration,
-    ) -> Result<AntigravityModels, ProxyError> {
+    pub(crate) fn models(&self) -> AntigravityModels {
         match self {
-            Self::AICode(grant) => Ok(grant.models()),
-            Self::Project { origin, id } => models(client, origin.url(), bearer, Some(id), timeout)
-                .await
-                .map_err(|failure| failure.error),
-            Self::Projectless { catalog, .. } => Ok(catalog.as_ref().clone()),
+            Self::AICode(grant) => grant.models(),
+            Self::Project { catalog, .. } | Self::Projectless { catalog, .. } => {
+                catalog.as_ref().clone()
+            }
         }
     }
 }
@@ -201,16 +196,29 @@ pub(crate) struct ProjectLookup {
     pub(crate) paid_tier: PaidTier,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectLookupMode {
+    Discovery,
+    Eligibility,
+}
+
 pub(crate) async fn lookup_project(
     client: &reqwest::Client,
     bearer: &str,
+    mode: ProjectLookupMode,
     timeout: Duration,
 ) -> Result<ProjectLookup, ControlFailure> {
+    if timeout.is_zero() {
+        return Err(ControlFailure::unavailable(ProxyError {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            message: "Antigravity discovery timed out".into(),
+        }));
+    }
     let started = Instant::now();
-    let body = json!({
-        "metadata": { "ideType": "ANTIGRAVITY" },
-        "mode": "FULL_ELIGIBILITY_CHECK",
-    });
+    let mut body = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
+    if mode == ProjectLookupMode::Eligibility {
+        body["mode"] = json!("FULL_ELIGIBILITY_CHECK");
+    }
     let mut origin = ProjectOrigin::Daily;
     let loaded = control_json(
         client,
@@ -262,9 +270,8 @@ pub(crate) fn project_error(status: ProjectStatus) -> ProxyError {
     let message = match status {
         ProjectStatus::ValidationRequired => "Google requires Antigravity project validation. Open the official Antigravity app with this Google account to complete validation.",
         ProjectStatus::Ineligible => "Google reports that the account or selected tier is ineligible for Antigravity.",
-        ProjectStatus::SetupRequired => "This Antigravity account is awaiting project setup. Open its Project from the Client authentication settings.",
         ProjectStatus::Provisioning | ProjectStatus::ConfirmationPending => "Antigravity project setup is awaiting Google confirmation. Check its Project from the Client authentication settings.",
-        _ => "Google returned no usable Antigravity project. Sign in to the official Antigravity app with this Google account and complete its setup.",
+        _ => "Google has not confirmed an available Antigravity model route for this authorization.",
     };
     ProxyError {
         status: StatusCode::FORBIDDEN,
@@ -433,7 +440,7 @@ pub(crate) struct ControlFailure {
 }
 
 impl ControlFailure {
-    fn project_denial(status: ProjectStatus) -> Self {
+    pub(crate) fn project_denial(status: ProjectStatus) -> Self {
         Self {
             status,
             rejected: true,
@@ -441,10 +448,25 @@ impl ControlFailure {
         }
     }
 
-    pub(crate) fn is_unclassified_forbidden(&self) -> bool {
-        self.error.status == StatusCode::FORBIDDEN
-            && self.status == ProjectStatus::Unavailable
+    pub(crate) fn allows_alternate_route(&self) -> bool {
+        self.status == ProjectStatus::Unavailable
+            && !matches!(
+                self.error.status,
+                StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS
+            )
+            && matches!(self.reason, None | Some("ACCESS_TOKEN_SCOPE_INSUFFICIENT"))
+    }
+
+    pub(crate) fn allows_project_setup_check(&self) -> bool {
+        self.status == ProjectStatus::Unavailable
             && self.reason.is_none()
+            && matches!(
+                self.error.status,
+                StatusCode::FORBIDDEN
+                    | StatusCode::BAD_REQUEST
+                    | StatusCode::UNPROCESSABLE_ENTITY
+                    | StatusCode::NOT_FOUND
+            )
     }
 
     pub(crate) fn unavailable(error: ProxyError) -> Self {
@@ -837,7 +859,7 @@ mod tests {
         });
         assert_eq!(
             agy_project::assess(&eligible).unwrap(),
-            ProjectEligibility::SetupRequired("fixture-tier".into())
+            ProjectEligibility::EligibleForSetup("fixture-tier".into())
         );
         eligible["ineligible_tiers"][0]["tier_id"] = json!("FIXTURE-tier");
         assert_eq!(

@@ -1154,6 +1154,21 @@ pub(in crate::api) async fn test_provider_inner(
                 provider_test_model(stored.app, stored, None, None)
             }
         });
+    let model = match (
+        execution.driver_is(ProviderType::ANTIGRAVITY_OAUTH_DRIVER),
+        &execution.plan.model_policy,
+    ) {
+        (
+            true,
+            crate::domain::providers::runtime::RuntimeModelPolicy::Single { upstream_model },
+        ) => {
+            let model = upstream_model.trim();
+            crate::domain::providers::gemini_ingress::native_model_id(model)
+                .unwrap_or(model)
+                .to_string()
+        }
+        _ => model,
+    };
     let gemini_path = default_gemini_test_path(stored.app, &model, requested_stream);
     let grok_reconciliation_before = grok_reconciliation_snapshot(state, &execution).await;
     if let Err(error) =
@@ -3220,7 +3235,6 @@ pub(in crate::api) async fn fetch_provider_models_inner(
             .filter(|ms| *ms > 0)
             .map(Duration::from_millis)
             .unwrap_or_else(|| execution.request_timeout());
-        let client = state.http_client().await;
         let authorization = state
             .resolve_antigravity_route(execution, &accounts, bearer, timeout)
             .await
@@ -3238,10 +3252,7 @@ pub(in crate::api) async fn fetch_provider_models_inner(
                 "antigravity_account_catalog",
             ),
         };
-        let models = authorization
-            .models(&client, bearer, timeout)
-            .await
-            .map_err(ApiError::proxy)?;
+        let models = authorization.models();
         return Ok(ProviderModelsFetchResult {
             url,
             models: models

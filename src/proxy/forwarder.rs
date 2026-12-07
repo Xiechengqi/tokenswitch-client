@@ -3420,10 +3420,8 @@ async fn forward_with_attempt_inner(
                             .await?,
                     )
                 };
-                if !matches!(authorization, Some(AntigravityRoute::Project { .. })) {
-                    target_headers
-                        .retain(|(name, _)| !name.eq_ignore_ascii_case("x-goog-user-project"));
-                }
+                target_headers
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case("x-goog-user-project"));
                 if let Some(AntigravityRoute::AICode(grant)) = authorization.as_ref() {
                     url = grant.prepare_generation(&mut adapter_request)?;
                     replace_or_push_owned_header(

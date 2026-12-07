@@ -49,10 +49,18 @@ export function AntigravityOAuthSection({ selectedAccountId, onAccountSelect }: 
               const name = account.email || account.login || account.id;
               const project = account.antigravityProject;
               const projectBusy = auth.pendingProjectAccountId === account.id;
-              const manageProject = (action: "check" | "open") => auth.manageAntigravityProject({
+              let projectStatus = project?.status;
+              if (project?.catalogReady) {
+                projectStatus = "ready";
+              } else if (projectStatus === "setup_required") {
+                projectStatus = "unavailable";
+              } else if (projectStatus === "ready" && project?.catalogReady == null) {
+                projectStatus = "unchecked";
+              }
+              const checkAvailability = () => auth.manageAntigravityProject({
                 accountId: account.id,
                 authIdentityGeneration: account.authIdentityGeneration,
-                action,
+                action: "check",
               });
               return (
                 <li
@@ -65,11 +73,9 @@ export function AntigravityOAuthSection({ selectedAccountId, onAccountSelect }: 
                       <span className="min-w-0 truncate text-sm font-medium" title={name}>
                         {name}
                       </span>
-                      {account.requiresReauthorization && (
-                        <Badge variant="secondary" className="shrink-0 text-xs">
-                          {t("agyCode.reauthorize")}
-                        </Badge>
-                      )}
+                      <Badge variant="secondary" className="shrink-0 text-xs">
+                        {t(account.requiresReauthorization ? "agyCode.reauthorize" : "agyCode.authorized")}
+                      </Badge>
                     </div>
                     <Button
                       type="button"
@@ -84,16 +90,16 @@ export function AntigravityOAuthSection({ selectedAccountId, onAccountSelect }: 
                       <X className="h-4 w-4" aria-hidden="true" />
                     </Button>
                   </div>
-                  {project && !account.requiresReauthorization && (
+                  {projectStatus && !account.requiresReauthorization && (
                     <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pl-7">
                       <span role="status" className="text-xs text-muted-foreground">
                         {projectBusy && <LoaderCircle className="mr-1 inline h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-                        {t(project.status === "ready" && project.catalogReady === false
+                        {t(projectStatus === "ready" && project?.catalogReady === false
                           ? "agyCode.project.catalogUnavailable"
-                          : `agyCode.project.${project.status}`)}
+                          : `agyCode.project.${projectStatus}`)}
                       </span>
                       <div className="flex flex-wrap items-center gap-1">
-                        {project.status === "validation_required" && (
+                        {projectStatus === "validation_required" && (
                           <Button type="button" variant="link" size="sm" asChild>
                             <a href="https://antigravity.google/" target="_blank" rel="noopener noreferrer">
                               {t("agyCode.project.verify")}
@@ -101,15 +107,9 @@ export function AntigravityOAuthSection({ selectedAccountId, onAccountSelect }: 
                           </Button>
                         )}
                         <Button type="button" variant="ghost" size="sm" disabled={!!auth.pendingProjectAccountId}
-                          onClick={() => manageProject("check")}>
+                          onClick={checkAvailability}>
                           {t("agyCode.project.check")}
                         </Button>
-                        {project.status === "setup_required" && (
-                          <Button type="button" variant="outline" size="sm" disabled={!!auth.pendingProjectAccountId}
-                            onClick={() => manageProject("open")}>
-                            {t("agyCode.project.open")}
-                          </Button>
-                        )}
                       </div>
                     </div>
                   )}
