@@ -141,34 +141,43 @@ impl ProjectEligibility {
     }
 }
 
+const PROJECT_ID_FIELDS: [&str; 4] = [
+    "cloudaicompanionProject",
+    "cloudaicompanion_project",
+    "projectId",
+    "project",
+];
+
+pub(crate) fn has_reported_project(value: &Value) -> bool {
+    PROJECT_ID_FIELDS
+        .into_iter()
+        .filter_map(|key| value.get(key))
+        .any(|field| !field.is_null() && field.as_str().is_none_or(|id| !id.trim().is_empty()))
+}
+
 pub(crate) fn project_id(value: &Value) -> Result<Option<&str>, &'static str> {
-    let mut projects = [
-        "cloudaicompanionProject",
-        "cloudaicompanion_project",
-        "projectId",
-        "project",
-    ]
-    .into_iter()
-    .filter_map(|key| value.get(key))
-    .filter_map(|field| {
-        field
-            .as_str()
-            .or_else(|| field.get("id").and_then(Value::as_str))
-    })
-    .map(str::trim)
-    .map(|id| id.strip_prefix("projects/").unwrap_or(id))
-    .filter(|id| {
-        (6..=30).contains(&id.len())
-            && id.as_bytes()[0].is_ascii_lowercase()
-            && !id.ends_with('-')
-            && id
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-            && !matches!(
-                *id,
-                "default-cli-project" | "outside-of-project" | "agy-sobi-project"
-            )
-    });
+    let mut projects = PROJECT_ID_FIELDS
+        .into_iter()
+        .filter_map(|key| value.get(key))
+        .filter_map(|field| {
+            field
+                .as_str()
+                .or_else(|| field.get("id").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .map(|id| id.strip_prefix("projects/").unwrap_or(id))
+        .filter(|id| {
+            (6..=30).contains(&id.len())
+                && id.as_bytes()[0].is_ascii_lowercase()
+                && !id.ends_with('-')
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                && !matches!(
+                    *id,
+                    "default-cli-project" | "outside-of-project" | "agy-sobi-project"
+                )
+        });
     let project = projects.next();
     if projects.any(|other| Some(other) != project) {
         return Err("Google returned inconsistent Antigravity projects");
