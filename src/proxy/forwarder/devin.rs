@@ -1,8 +1,13 @@
 use super::*;
+use prost::Message;
 use sha2::{Digest, Sha256};
 
 use crate::domain::devin as protocol;
 use crate::domain::providers::runtime::RuntimeModelPolicy;
+use crate::domain::usage::value_pricing::{
+    resource_request_plan, supports_value_text_runtime, ResourceUsageObserver, RiskEstimate,
+    IMAGE_INPUT_ESTIMATE,
+};
 use crate::state::{DevinAccountVersion, PreparedDevinAccount};
 
 use crate::proxy::devin::{request, response::DevinResponse, transport};
@@ -99,6 +104,16 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
     let model_metadata =
         routed_model_metadata(&requested, &actual_uid, None, "devin_model_catalog");
     let wire = transport::encode(&prepared.wire, options.memory.as_ref())?;
+    let estimate = request_risk(&prepared.wire, wire.len());
+    let mut resource_plan = resource_request_plan(&source, options.request_context.operation);
+    resource_plan.binding_fingerprint = Some(
+        crate::domain::sharing::capability_intent::binding_fingerprint(&options.execution.plan),
+    );
+    let verified_surface = supports_value_text_runtime(
+        options.execution.plan.profile_id.as_str(),
+        options.execution.plan.driver_id.as_str(),
+        options.execution.plan.coding_plan.is_some(),
+    );
     let replay_history = if continuation.is_some() {
         std::mem::take(&mut prepared.history)
     } else {
@@ -131,12 +146,25 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
     let mut attempt = 0;
     let mut context = options.request_context.clone();
     context.is_streaming = stream;
-    let (mut running, first) = loop {
+    // Devin has no service-tier control on the wire. Price the exact catalog UID.
+    context.effective_service_tier = None;
+    let (mut running, first, value_attempt) = loop {
         attempt += 1;
         context.attempt_count = Some(attempt);
-        if let Err(error) = ensure_current(&options, &account.version).await {
-            return Err(error);
-        }
+        ensure_current(&options, &account.version).await?;
+        let mut value_attempt = options
+            .state
+            .admit_share_value_request(
+                &context,
+                &actual_uid,
+                Some("standard"),
+                estimate,
+                verified_surface,
+                Some(resource_plan.clone()),
+            )
+            .await
+            .map_err(value_quota_proxy_error)?;
+        ensure_current(&options, &account.version).await?;
         let client = options.state.http_client().await;
         let start = transport::send(
             &client,
@@ -144,6 +172,7 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
             wire.clone(),
             options.execution.request_timeout(),
             options.memory.clone(),
+            value_attempt.as_ref(),
         )
         .await;
         let attempt_result = async {
@@ -175,9 +204,21 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
         }
         .await;
         match attempt_result {
-            Ok(result) => break result,
-            Err(error) if attempt == 1 && retryable_before_output(&error) => {}
+            Ok((running, first)) => break (running, first, value_attempt),
+            Err(error) if attempt == 1 && retryable_before_output(&error) => {
+                settle_value_attempt_before_retry(&mut value_attempt).await;
+            }
             Err(error) => {
+                context.failure_kind = match (&value_attempt, error.status) {
+                    (Some(attempt), StatusCode::UNAUTHORIZED) if attempt.proves_no_usage() => {
+                        Some("upstream_auth_rejected".into())
+                    }
+                    (Some(attempt), _) if attempt.proves_no_usage() => {
+                        Some("request_not_sent".into())
+                    }
+                    (Some(_), StatusCode::UNAUTHORIZED) => Some("upstream_outcome_unknown".into()),
+                    _ => None,
+                };
                 handle_upstream_failure(&options.state, &account.version, &error).await;
                 settle(
                     &options,
@@ -231,6 +272,9 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
         let result = async {
             let mut response = final_result?;
             ensure_current(&options, &account.version).await?;
+            let mut resources = ResourceUsageObserver::default();
+            resources.observe(&response);
+            context.value_resources = resources.usage();
             if compact && options.route == ProxyRoute::CodexResponsesCompact {
                 response["object"] = json!("response.compaction");
             }
@@ -272,6 +316,9 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
         }
         .await;
         if let Err(error) = &result {
+            if error.status == StatusCode::UNAUTHORIZED {
+                context.failure_kind = Some("upstream_outcome_unknown".into());
+            }
             handle_upstream_failure(&options.state, &account.version, error).await;
         }
         let status = result
@@ -307,7 +354,7 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
         first_token_ms: Some(first_token_ms),
         usage: StreamUsageAccumulator::new(InputTokenSemantics::Inclusive),
     };
-    Ok(stream_response(
+    let response = stream_response(
         options,
         account.version,
         running,
@@ -316,7 +363,26 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
         tool_context,
         include_usage,
         guard,
+    );
+    Ok(super::super::value_metering::response(
+        response,
+        value_attempt,
     ))
+}
+
+fn request_risk(wire: &protocol::wire::ChatRequest, framed_bytes: usize) -> RiskEstimate {
+    let (image_bytes, image_count) = wire
+        .prompts
+        .iter()
+        .flat_map(|prompt| &prompt.images)
+        .fold((0, 0), |(bytes, count), image| {
+            (bytes + image.base64_data.len(), count + 1)
+        });
+    let text_bytes = framed_bytes.saturating_sub(wire.metadata.encoded_len() + image_bytes);
+    RiskEstimate {
+        input_tokens: (text_bytes as u64).div_ceil(3) + image_count * IMAGE_INPUT_ESTIMATE,
+        output_tokens: wire.completion.max_tokens,
+    }
 }
 
 fn retryable_before_output(error: &ProxyError) -> bool {
@@ -610,6 +676,7 @@ fn stream_response(
                 Err(error) => break Err(error),
             };
             if !started {
+                guard.usage.observe_json(&json!({"id": running.output.id}));
                 seen.extend(running.output.start());
                 started = true;
             }
@@ -623,6 +690,10 @@ fn stream_response(
             }
             let mut encoded = String::new();
             for mut event in seen.drain(..) {
+                // Response snapshots contain the client model label and usage defaults.
+                if event.get("response").is_none() {
+                    guard.usage.observe_json(&event);
+                }
                 event["sequence_number"] = json!(sequence);
                 sequence += 1;
                 if let Some(kind) = event["type"].as_str() {
@@ -698,11 +769,17 @@ async fn finish_stream(guard: &mut ShareStreamInterruptGuard, status: u16, strea
     guard.disarm();
     let usage = std::mem::take(&mut guard.usage).finish_with_status();
     let tokens = usage.usage;
+    // A Connect auth trailer arrived after HTTP accepted the stream.
+    let log_status = if status == 401 {
+        guard.status_code
+    } else {
+        status
+    };
     update_stream_usage_result(
         &guard.state,
         &guard.stored,
         &guard.request_id,
-        status,
+        log_status,
         guard.started.elapsed().as_millis(),
         guard.first_token_ms,
         usage,

@@ -125,16 +125,21 @@ impl Usage {
         Ok(())
     }
 
-    fn json(&self) -> Value {
-        let cached = self.cached.or(self.metric_cached).unwrap_or(0);
-        let cache_write = self.cache_write.unwrap_or(0);
-        let prompt = self.prompt.or(self.metric_input).unwrap_or(0);
-        let completion = self.completion.or(self.metric_output).unwrap_or(0);
-        let input = prompt.saturating_add(cached).saturating_add(cache_write);
+    fn json(&self, zero_defaults: bool) -> Value {
+        let fill = |value: Option<u64>| value.or(zero_defaults.then_some(0));
+        let cached = fill(self.cached.or(self.metric_cached));
+        let cache_write = fill(self.cache_write);
+        let prompt = fill(self.prompt.or(self.metric_input));
+        let completion = fill(self.completion.or(self.metric_output));
+        let input = prompt.map(|prompt| {
+            prompt
+                .saturating_add(cached.unwrap_or(0))
+                .saturating_add(cache_write.unwrap_or(0))
+        });
         json!({
             "input_tokens": input,
             "output_tokens": completion,
-            "total_tokens": input.saturating_add(completion),
+            "total_tokens": input.zip(completion).map(|(input, output)| input.saturating_add(output)),
             "input_tokens_details": {"cached_tokens":cached, "cache_write_tokens":cache_write},
             "output_tokens_details": {"reasoning_tokens":0}
         })
@@ -169,7 +174,7 @@ impl DevinResponse {
     }
 
     pub fn observed_usage(&self) -> Value {
-        self.usage.json()
+        self.usage.json(false)
     }
 
     pub fn retained_estimate(&self) -> usize {
@@ -451,7 +456,7 @@ impl DevinResponse {
         }
         let mut response = self.base(status);
         response["output"] = json!(output);
-        response["usage"] = self.usage.json();
+        response["usage"] = self.usage.json(true);
         if let Some(reason) = incomplete_reason {
             response["incomplete_details"] = json!({"reason":reason});
         }

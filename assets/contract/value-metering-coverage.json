@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "authority": "assets/contract/provider-registry.json",
   "counts": {
-    "families": 40,
-    "profiles": 93,
-    "drivers": 30,
-    "pairs": 93
+    "families": 41,
+    "profiles": 95,
+    "drivers": 31,
+    "pairs": 95
   },
   "pairs": [
     {
@@ -64,6 +64,16 @@
       "profileId": "claude.kimi_code",
       "driverId": "oauth.kimi_code",
       "strategy": "http",
+      "transports": [
+        "http",
+        "sse"
+      ],
+      "acceptance": "live_pending"
+    },
+    {
+      "profileId": "claude.devin_oauth",
+      "driverId": "special.devin_oauth",
+      "strategy": "devin",
       "transports": [
         "http",
         "sse"
@@ -316,6 +326,16 @@
       "profileId": "codex.kimi_code",
       "driverId": "oauth.kimi_code",
       "strategy": "http",
+      "transports": [
+        "http",
+        "sse"
+      ],
+      "acceptance": "live_pending"
+    },
+    {
+      "profileId": "codex.devin_oauth",
+      "driverId": "special.devin_oauth",
+      "strategy": "devin",
       "transports": [
         "http",
         "sse"

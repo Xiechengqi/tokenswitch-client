@@ -8,7 +8,7 @@ use prost::Message;
 use serde::Deserialize;
 
 use crate::domain::devin::{self, wire};
-use crate::state::PreparedDevinAccount;
+use crate::state::{PreparedDevinAccount, ValueAttemptGuard};
 
 use super::super::request_memory::{
     RequestMemoryBudget, RequestMemoryComponent, RequestMemoryReservation,
@@ -25,9 +25,13 @@ pub(in crate::proxy) async fn send(
     body: Bytes,
     idle_timeout: Duration,
     memory: Option<RequestMemoryBudget>,
+    attempt: Option<&ValueAttemptGuard>,
 ) -> Result<DevinStream, ProxyError> {
     let trace = super::random_id().replace('-', "");
     let span = super::random_id().replace('-', "");
+    if let Some(attempt) = attempt {
+        attempt.mark_sent();
+    }
     let response = tokio::time::timeout(
         idle_timeout,
         client
@@ -48,12 +52,18 @@ pub(in crate::proxy) async fn send(
     .map_err(|_| timeout_error())?
     .map_err(|error| {
         ProxyError::bad_gateway(if error.is_connect() {
+            if let Some(attempt) = attempt {
+                attempt.mark_not_sent();
+            }
             "Devin upstream connection failed"
         } else {
             "Devin could not start the upstream request"
         })
     })?;
     let status = response.status();
+    if let Some(attempt) = attempt {
+        attempt.mark_upstream_status(status.as_u16());
+    }
     if status != StatusCode::OK {
         let retry_after = response
             .headers()

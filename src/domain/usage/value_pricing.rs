@@ -101,6 +101,7 @@ pub fn value_metering_strategy(driver: &str) -> Option<&'static str> {
         | "http.gemini_native"
         | "special.antigravity_oauth"
         | "special.opencode_zen" => Some("http"),
+        "special.devin_oauth" => Some("devin"),
         "special.qoder_cosy" => Some("qoder"),
         "special.codebuddy_oauth" | "special.workbuddy_oauth" => Some("buddy"),
         "special.trae_solo" | "special.trae_raw_chat" | "special.trae_raw_chat_intl" => {

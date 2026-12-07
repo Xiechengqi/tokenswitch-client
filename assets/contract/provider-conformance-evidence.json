@@ -281,7 +281,7 @@
         "source": {
           "kind": "historical_document",
           "path": "docs/provider/opencode-zen.md",
-          "sha256": "959269bc2bee7358d879ae50894850570c42919ed68480dba348739d00a18aa9",
+          "sha256": "b7fd6db1f776158e40165b46f7646c51eb67535c6ff274872a11079a1003f3e4",
           "anchor": "2026-11-20 使用实际 Codex CLI 0.170.0"
         },
         "receipt": null
@@ -315,7 +315,7 @@
         "source": {
           "kind": "historical_document",
           "path": "docs/provider/opencode-zen.md",
-          "sha256": "959269bc2bee7358d879ae50894850570c42919ed68480dba348739d00a18aa9",
+          "sha256": "b7fd6db1f776158e40165b46f7646c51eb67535c6ff274872a11079a1003f3e4",
           "anchor": "每个节点均通过 `hy4-flash-free` / `deepseek-v4.1-flash-free`"
         },
         "receipt": null
@@ -349,7 +349,7 @@
         "source": {
           "kind": "historical_document",
           "path": "docs/provider/opencode-zen.md",
-          "sha256": "959269bc2bee7358d879ae50894850570c42919ed68480dba348739d00a18aa9",
+          "sha256": "b7fd6db1f776158e40165b46f7646c51eb67535c6ff274872a11079a1003f3e4",
           "anchor": "每个节点均通过 `hy4-flash-free` / `deepseek-v4.1-flash-free`"
         },
         "receipt": null
@@ -383,7 +383,7 @@
         "source": {
           "kind": "historical_document",
           "path": "docs/provider/opencode-zen.md",
-          "sha256": "959269bc2bee7358d879ae50894850570c42919ed68480dba348739d00a18aa9",
+          "sha256": "b7fd6db1f776158e40165b46f7646c51eb67535c6ff274872a11079a1003f3e4",
           "anchor": "每个节点均通过 `hy4-flash-free` / `deepseek-v4.1-flash-free`"
         },
         "receipt": null
@@ -417,7 +417,7 @@
         "source": {
           "kind": "historical_document",
           "path": "docs/provider/opencode-zen.md",
-          "sha256": "959269bc2bee7358d879ae50894850570c42919ed68480dba348739d00a18aa9",
+          "sha256": "b7fd6db1f776158e40165b46f7646c51eb67535c6ff274872a11079a1003f3e4",
           "anchor": "每个节点均通过 `hy4-flash-free` / `deepseek-v4.1-flash-free`"
         },
         "receipt": null
@@ -451,7 +451,7 @@
         "source": {
           "kind": "historical_document",
           "path": "docs/provider/opencode-zen.md",
-          "sha256": "959269bc2bee7358d879ae50894850570c42919ed68480dba348739d00a18aa9",
+          "sha256": "b7fd6db1f776158e40165b46f7646c51eb67535c6ff274872a11079a1003f3e4",
           "anchor": "每个节点均通过 `hy4-flash-free` / `deepseek-v4.1-flash-free`"
         },
         "receipt": null
@@ -485,7 +485,7 @@
         "source": {
           "kind": "historical_document",
           "path": "docs/provider/opencode-zen.md",
-          "sha256": "959269bc2bee7358d879ae50894850570c42919ed68480dba348739d00a18aa9",
+          "sha256": "b7fd6db1f776158e40165b46f7646c51eb67535c6ff274872a11079a1003f3e4",
           "anchor": "每个节点均通过 `hy4-flash-free` / `deepseek-v4.1-flash-free`"
         },
         "receipt": null
@@ -519,7 +519,7 @@
         "source": {
           "kind": "historical_document",
           "path": "docs/provider/opencode-zen.md",
-          "sha256": "959269bc2bee7358d879ae50894850570c42919ed68480dba348739d00a18aa9",
+          "sha256": "b7fd6db1f776158e40165b46f7646c51eb67535c6ff274872a11079a1003f3e4",
           "anchor": "每个节点均通过 `hy4-flash-free` / `deepseek-v4.1-flash-free`"
         },
         "receipt": null
@@ -553,7 +553,7 @@
         "source": {
           "kind": "historical_document",
           "path": "docs/provider/opencode-zen.md",
-          "sha256": "959269bc2bee7358d879ae50894850570c42919ed68480dba348739d00a18aa9",
+          "sha256": "b7fd6db1f776158e40165b46f7646c51eb67535c6ff274872a11079a1003f3e4",
           "anchor": "每个节点均通过 `hy4-flash-free` / `deepseek-v4.1-flash-free`"
         },
         "receipt": null

@@ -41,6 +41,13 @@ for (const helper of ["send_qoder_generation", "send_trae_generation"]) {
   assert(source.includes("attempt.mark_sent()"), helper + " must own its actual send marker");
 }
 assert(read("src/proxy/web_session.rs").includes("attempt.mark_sent()"), "Web Session preparation must not mark generation sent");
+const devin = read("src/proxy/forwarder/devin.rs").replace(/\s+/g, "").replace(/,\)/g, ")");
+const devinAdmission = devin.indexOf(".admit_share_value_request(");
+assert(forwarder.includes("devin::forward_devin("), "Devin must use its metered forwarder");
+assert(devinAdmission >= 0 && devinAdmission < devin.indexOf("transport::send("), "Devin admission must precede generation IO");
+assert(devin.includes("settle_value_attempt_before_retry(&mutvalue_attempt)"), "Devin must settle each attempt before retrying");
+assert(devin.includes("value_metering::response(response,value_attempt)"), "Devin streams must retain the attempt guard");
+assert(read("src/proxy/devin/transport.rs").includes("attempt.mark_sent()"), "Devin transport must mark generation sent");
 for (const needle of ["admit_generation(", "value_async_tasks", "observe_task_in_tx"]) {
   assert((forwarder + read("src/repository/server_sqlite/value_quota.rs")).includes(needle), needle);
 }

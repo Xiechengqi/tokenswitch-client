@@ -337,6 +337,7 @@ Server-owned capability independently implemented from Kimi protocol evidence in
 
 - Claude and Codex Profiles share one explicitly bound Devin Account. Admins can authorize with the hosted CLI code flow or import a verified CLI session. Account state records the observed daily and weekly quota windows.
 - The Driver reads the bound account's model configs and uses Connect protobuf for generation. The versioned Server catalog fallback is marked stale. Text, function tools, supported image inputs, reasoning signatures, Responses continuation and compaction use the Server's client protocol bridges. Claude token counting is a local estimate.
+- Each generation attempt uses the shared USD quota ledger with the selected upstream model UID. Connect usage retains missing counters as missing for settlement.
 - Repository fixtures cover the protocol and signed Share entry points. Real Devin acceptance is `live_pending`.
 
 ### `qoder_cosy` (Qoder OAuth)
@@ -428,7 +429,7 @@ Signed discovery intersects a complete bound-account catalog with the configured
 
 ### USD-equivalent metering
 
-All Registry-supported forwarding bindings share USD admission and settlement, independently of API key, OAuth, Coding Plan or Web Session credentials. The generated [metering inventory](../../assets/contract/value-metering-coverage.json) declares 40 families, 93 Profiles, 29 Drivers and 101 expanded Profile/Driver pairs. It checks lifecycle ownership and hooks; it is not live execution evidence. Resolved legacy runtimes use their actual Driver.
+All Registry-supported forwarding bindings share USD admission and settlement, independently of API key, OAuth, Coding Plan or Web Session credentials. The generated [metering inventory](../../assets/contract/value-metering-coverage.json) declares 41 families, 95 Profiles, 31 Drivers and 95 expanded Profile/Driver pairs. It verifies lifecycle ownership and hooks. Resolved legacy runtimes use their actual Driver.
 
 Text uses the v10/v1 contract. Existing media, hosted tools and audio payloads require the explicit v11/v2 resource policy and a priced execution model/dimension. Missing model identities, resource prices or trustworthy usage are diagnosed separately from Provider eligibility. See [universal USD metering](../share/universal-value-metering.md) for evidence precision, retry/cancellation and rollout boundaries. All pairs remain live_pending.
 

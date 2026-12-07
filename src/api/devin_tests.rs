@@ -29,6 +29,13 @@ fn text_frame(text: &'static [u8]) -> Bytes {
 }
 
 async fn install_devin_fixture(state: &ServerState, origin: &str) -> String {
+    configure_test_router(state).await;
+    let mut config = state.config_snapshot().await;
+    config.router.url = Some("http://127.0.0.1:9".into());
+    config.owner.email = Some("owner@example.com".into());
+    state.replace_config(config).await.unwrap();
+    crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+
     let account_id = devin::account_id("devin-user", "devin-org");
     let input = serde_json::from_value(json!({
         "id":account_id,
@@ -225,11 +232,135 @@ fn devin_events(body: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn devin_signed_usd_requests_settle_the_selected_uid_and_enforce_the_limit() {
+    use crate::clients::router::client::RouterShareCapabilities;
+    use crate::domain::usage::value_pricing::{
+        PricingSnapshot, UnpricedUsage, ValueQuota, TARIFF_POLICY,
+    };
+    use crate::repository::server_sqlite::value_quota as ledger;
+
+    let state = catalog_test_state("devin-usd");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let config = state.config_snapshot().await;
+    state
+        .record_router_quota_capability(
+            &config,
+            RouterShareCapabilities {
+                share_contract_version: 12,
+                capabilities: vec![
+                    "usdEquivalentQuotaV1".into(),
+                    "quotaUnitConversionV1".into(),
+                ],
+            },
+        )
+        .await;
+
+    let scope = ledger::Scope {
+        router_url: config.router_api_base().unwrap().into(),
+        installation_id: TEST_INSTALLATION_ID.into(),
+        share_id: "share-devin-codex".into(),
+        email: "owner@example.com".into(),
+        entitlement_id: None,
+    };
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/share-value-pricing-v1.json"
+    ))
+    .unwrap();
+    let mut pricing: PricingSnapshot = serde_json::from_value(fixture["snapshot"].clone()).unwrap();
+    pricing
+        .exact_aliases
+        .insert("swe-2-high".into(), "text-model".into());
+    let revision = pricing.revision().unwrap();
+    let now = crate::infra::time::now_ms() as i64;
+    ledger::install_snapshot(&state.config_dir, &scope, &revision, &pricing, now).unwrap();
+    ledger::activate_snapshot(&state.config_dir, &scope, &revision).unwrap();
+    let share = state
+        .shares
+        .read()
+        .await
+        .get(&scope.share_id)
+        .unwrap()
+        .clone();
+    let grant = &share.user_grants[&scope.email];
+    let mut policy = grant.policy.clone();
+    policy.value_quota = Some(ValueQuota {
+        limit_usd_micros: "60".into(),
+        tariff_policy_id: TARIFF_POLICY.into(),
+        unpriced_usage: UnpricedUsage::Reject,
+    });
+    let preview = state
+        .preview_share_value_quota(
+            &share.id,
+            share.config_revision,
+            [(scope.email.clone(), policy.clone())].into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview["ready"], true, "{preview}");
+    let patch = serde_json::from_value(json!({
+        "editContext": {
+            "operationId": "devin-usd-fixture",
+            "expectedConfigRevision": share.config_revision
+        },
+        "userGrantEdits": {
+            (&scope.email): {"expectedRevision": grant.revision, "policy": policy}
+        },
+        "userQuotaConversions": {
+            (&scope.email): {"credential": preview["rows"][0]["conversionCredential"]}
+        }
+    }))
+    .unwrap();
+    state
+        .apply_share_settings_patch_immediate(&share.id, patch)
+        .await
+        .unwrap()
+        .unwrap();
+
+    for stream in [false, true] {
+        call_devin(
+            &state,
+            AppKind::Codex,
+            "/v1/responses",
+            json!({
+                "model":"auto","input":"metered generation","max_output_tokens":32,"stream":stream
+            }),
+            StatusCode::OK,
+        )
+        .await;
+    }
+    let breakdown = state
+        .value_quota_breakdown(&scope.share_id, &scope.email)
+        .await
+        .unwrap();
+    assert_eq!(breakdown["rows"][0]["model"], "swe-2-high", "{breakdown}");
+    assert_eq!(breakdown["rows"][0]["attempts"], 2, "{breakdown}");
+    assert_eq!(
+        breakdown["status"]["observedPicos"], "103800000",
+        "{breakdown}"
+    );
+    assert_eq!(breakdown["status"]["pendingRiskPicos"], "0", "{breakdown}");
+
+    let error = call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({
+            "model":"auto","input":"exhausted generation","max_output_tokens":32
+        }),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert!(error.contains("value_quota_exhausted"), "{error}");
+    assert_eq!(upstream.requests.lock().unwrap().len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
 async fn devin_signed_shares_use_account_catalog_and_generate_on_each_surface() {
     let state = catalog_test_state("devin-surfaces");
     let (origin, upstream, server) = serve_devin_fixture().await;
     let account = install_devin_fixture(&state, &origin).await;
-    configure_test_router(&state).await;
     let listing = signed_catalog_get(
         &state,
         "share-devin-codex",
@@ -326,7 +457,6 @@ async fn devin_responses_can_replay_one_binding_and_compact() {
     let state = catalog_test_state("devin-replay");
     let (origin, upstream, server) = serve_devin_fixture().await;
     let account_id = install_devin_fixture(&state, &origin).await;
-    configure_test_router(&state).await;
     let first = call_devin(
         &state,
         AppKind::Codex,
@@ -406,7 +536,6 @@ async fn devin_trailer_failure_never_retries_after_stream_output_or_marks_succes
     let state = catalog_test_state("devin-errors");
     let (origin, upstream, server) = serve_devin_fixture().await;
     let id = install_devin_fixture(&state, &origin).await;
-    configure_test_router(&state).await;
     call_devin(
         &state,
         AppKind::Codex,
@@ -474,7 +603,6 @@ async fn devin_signed_reasoning_preserves_claude_block_order_and_original_histor
     let state = catalog_test_state("devin-signed-thinking");
     let (origin, upstream, server) = serve_devin_fixture().await;
     install_devin_fixture(&state, &origin).await;
-    configure_test_router(&state).await;
     let body = call_devin(
         &state,
         AppKind::Claude,
@@ -560,7 +688,6 @@ async fn devin_incomplete_tools_are_omitted_from_chat_and_responses() {
     let state = catalog_test_state("devin-partial-tool");
     let (origin, _, server) = serve_devin_fixture().await;
     install_devin_fixture(&state, &origin).await;
-    configure_test_router(&state).await;
     let chat = call_devin(
         &state,
         AppKind::Codex,
@@ -639,7 +766,6 @@ async fn devin_apply_patch_round_trips_through_builtin_responses_tools() {
     let state = catalog_test_state("devin-apply-patch");
     let (origin, upstream, server) = serve_devin_fixture().await;
     install_devin_fixture(&state, &origin).await;
-    configure_test_router(&state).await;
     let body = call_devin(
         &state,
         AppKind::Codex,
