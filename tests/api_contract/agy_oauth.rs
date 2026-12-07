@@ -568,6 +568,7 @@ mod agy_oauth {
             let owner = setup_and_login(&app).await;
             let scoped_exchanges = Arc::new(AtomicUsize::new(0));
             let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let project_catalog_denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let paid_tier_visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let aicode_unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let catalog_reads = Arc::new(AtomicUsize::new(0));
@@ -591,6 +592,7 @@ mod agy_oauth {
                 .route("/oauth2/v1/userinfo", get(|| async { Json(json!({"id":"paid-gemini-fixture"})) }))
                 .fallback({
                     let denied = denied.clone();
+                    let project_catalog_denied = project_catalog_denied.clone();
                     let paid_tier_visible = paid_tier_visible.clone();
                     let aicode_unavailable = aicode_unavailable.clone();
                     let catalog_reads = catalog_reads.clone();
@@ -679,6 +681,11 @@ mod agy_oauth {
                             "/v1internal:fetchAvailableModels" => {
                                 if with_project {
                                     assert_eq!(body, json!({"project":"fixture-project"}));
+                                    if project_catalog_denied.load(Ordering::SeqCst) {
+                                        return (StatusCode::FORBIDDEN, Json(json!({
+                                            "error": {"code": 403, "message": "fixture-project", "details": [{"reason":"SERVICE_DISABLED"}]}
+                                        }))).into_response();
+                                    }
                                 } else {
                                     assert_eq!(body, json!({}));
                                 }
@@ -844,6 +851,13 @@ mod agy_oauth {
                     .as_str()
                     .unwrap()
                     .contains("uses the Cloud Code paid tier"));
+                assert!(report["message"].as_str().unwrap().contains(
+                    "The Cloud Code lookup returned no Project. The catalog request omitted Project."
+                ));
+                assert!(report["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("The Cloud Code lookup returned no recognized paid tier."));
                 aicode_unavailable.store(true, Ordering::SeqCst);
                 let (status, report) = custom_share_api(
                     &app,
@@ -869,6 +883,36 @@ mod agy_oauth {
                     })).await;
                 assert_eq!(status, StatusCode::OK, "{project}");
                 assert_eq!(project["status"], "ineligible");
+            }
+            if with_project {
+                project_catalog_denied.store(true, Ordering::SeqCst);
+                let (status, project) = custom_share_api(&app, &owner, Method::POST,
+                    "/web-api/invoke/auth_check_agy_project", json!({
+                        "accountId":account["id"],"authIdentityGeneration":account["authIdentityGeneration"]
+                    })).await;
+                assert_eq!(status, StatusCode::OK, "{project}");
+                assert_eq!(project["status"], "unavailable");
+                let (status, report) = custom_share_api(
+                    &app,
+                    &owner,
+                    Method::POST,
+                    "/web-api/invoke/model_test_provider",
+                    json!({"appType":"gemini","providerId":provider_id}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{report}");
+                assert_eq!(report["httpStatus"], 403, "{report}");
+                let message = report["message"].as_str().unwrap();
+                assert!(message.contains("SERVICE_DISABLED"), "{message}");
+                assert!(
+                    message.contains("The catalog request used the Project assigned by Google."),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("The Cloud Code lookup confirmed paid tier g1-pro-tier."),
+                    "{message}"
+                );
+                assert!(!message.contains("fixture-project"), "{message}");
             }
             tls.abort();
             tunnel.abort();

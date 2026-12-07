@@ -241,7 +241,15 @@ impl ServerStateInner {
                     LOOKUP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
                 match cloud_code_route(client, bearer, lookup.origin, project, timeout).await {
                     Ok(route) => return Ok((route, Instant::now() + PROJECT_TTL)),
-                    Err(failure) => (failure, lookup.paid_tier),
+                    Err(mut failure) => {
+                        if failure.error.status == StatusCode::FORBIDDEN {
+                            lookup.append_catalog_denial_context(
+                                &mut failure.error.message,
+                                project.is_some(),
+                            );
+                        }
+                        (failure, lookup.paid_tier)
+                    }
                 }
             }
             Err(failure) => (failure, PaidTier::Unavailable),

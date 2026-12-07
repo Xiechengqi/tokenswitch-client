@@ -194,6 +194,33 @@ pub(crate) struct ProjectLookup {
     pub(crate) origin: ProjectOrigin,
     pub(crate) eligibility: ProjectEligibility,
     pub(crate) paid_tier: PaidTier,
+    project_reported: bool,
+}
+
+impl ProjectLookup {
+    pub(crate) fn append_catalog_denial_context(&self, message: &mut String, used_project: bool) {
+        let project_context = if used_project {
+            " The catalog request used the Project assigned by Google."
+        } else if matches!(self.eligibility, ProjectEligibility::Ready(_)) {
+            " The catalog request omitted the Google-assigned Project while a saved operation was pending."
+        } else if self.project_reported {
+            " Google returned a Project field without a supported identifier. The catalog request omitted Project."
+        } else {
+            " The Cloud Code lookup returned no Project. The catalog request omitted Project."
+        };
+        message.push_str(project_context);
+        match &self.paid_tier {
+            PaidTier::Granted(tier) => {
+                message.push_str(&format!(
+                    " The Cloud Code lookup confirmed paid tier {tier}."
+                ));
+            }
+            PaidTier::Denied(_) => message.push_str(" Google denied the Cloud Code paid tier."),
+            PaidTier::Unavailable => {
+                message.push_str(" The Cloud Code lookup returned no recognized paid tier.");
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,6 +289,7 @@ pub(crate) async fn lookup_project(
             origin,
             eligibility,
             paid_tier,
+            project_reported: agy_project::has_reported_project(&value),
         })
     })
 }
