@@ -164,7 +164,7 @@ impl ServerStateInner {
         )
         .await
         .map_err(|_| ProjectControlError::Unavailable.proxy_error())?;
-        let record = self.current_project_record(&target).await?;
+        let mut record = self.current_project_record(&target).await?;
         let project_pending = record.operation.is_some();
         let key = target.cache_key(bearer);
         if let Some(route) = self.agy_projects.lock().ok().and_then(|projects| {
@@ -172,7 +172,7 @@ impl ServerStateInner {
                 .get(&key)
                 .filter(|(route, expires)| {
                     *expires > Instant::now()
-                        && (!project_pending || !matches!(route, AntigravityRoute::Project(_)))
+                        && (!project_pending || !matches!(route, AntigravityRoute::Project { .. }))
                 })
                 .map(|(route, _)| route.clone())
         }) {
@@ -196,8 +196,33 @@ impl ServerStateInner {
         .map_err(|_| ProjectControlError::Unavailable.proxy_error())?
         .map_err(|failure| failure.error)?;
         let route = match lookup.eligibility {
-            ProjectEligibility::Ready(project) if !project_pending => {
-                AntigravityRoute::Project(project)
+            ProjectEligibility::Ready(project)
+                if !project_pending
+                    || matches!(record.operation, Some(ProjectOperation::Unconfirmed)) =>
+            {
+                if project_pending {
+                    // With no named operation or expected Project left to verify, a fresh
+                    // eligible lookup is sufficient to reconcile the receipt without resubmitting.
+                    record.status = ProjectStatus::Ready;
+                    record.operation = None;
+                    record.catalog_ready = None;
+                    self.write_project_record(
+                        &target,
+                        &mut record,
+                        ProjectWrite::CredentialEvidence,
+                    )
+                    .await
+                    .map_err(|error| {
+                        error.downcast::<ProjectControlError>().map_or_else(
+                            |_| ProjectControlError::Unavailable.proxy_error(),
+                            ProjectControlError::proxy_error,
+                        )
+                    })?;
+                }
+                AntigravityRoute::Project {
+                    origin: lookup.origin,
+                    id: project,
+                }
             }
             eligibility @ (ProjectEligibility::Ready(_)
             | ProjectEligibility::SetupRequired(_)
@@ -529,11 +554,11 @@ impl ServerStateInner {
         }
         if let Ok(ProjectLookup {
             eligibility: ProjectEligibility::Ready(project),
-            ..
+            origin,
         }) = &lookup
         {
             return self
-                .confirm_project(&target, &client, &mut record, project)
+                .confirm_project(&target, &client, &mut record, *origin, project)
                 .await;
         }
 
@@ -698,9 +723,9 @@ impl ServerStateInner {
         match antigravity_oauth::lookup_project(client, current.bearer()?, LOOKUP_TIMEOUT).await {
             Ok(ProjectLookup {
                 eligibility: ProjectEligibility::Ready(project),
-                ..
+                origin,
             }) => {
-                self.confirm_project(&current, client, record, &project)
+                self.confirm_project(&current, client, record, origin, &project)
                     .await
             }
             result => {
@@ -719,6 +744,7 @@ impl ServerStateInner {
         target: &ProjectAccount,
         client: &reqwest::Client,
         record: &mut ProjectRecord,
+        origin: ProjectOrigin,
         project: &str,
     ) -> anyhow::Result<ProjectView> {
         if matches!(&record.operation, Some(ProjectOperation::Verifying { project_id }) if project_id != project)
@@ -731,22 +757,20 @@ impl ServerStateInner {
         record.status = ProjectStatus::Ready;
         record.operation = None;
         let bearer = target.bearer()?;
-        let models = antigravity_oauth::models(
-            client,
-            ProviderType::ANTIGRAVITY_OAUTH_ORIGIN,
-            bearer,
-            Some(project),
-            LOOKUP_TIMEOUT,
-        )
-        .await;
-        record.catalog_ready = Some(models.as_ref().is_ok_and(|models| !models.is_empty()));
+        let catalog =
+            antigravity_oauth::models(client, origin.url(), bearer, Some(project), LOOKUP_TIMEOUT)
+                .await;
+        record.catalog_ready = Some(catalog.as_ref().is_ok_and(|models| !models.is_empty()));
         let view = self
             .write_project_record(target, record, ProjectWrite::CredentialEvidence)
             .await?;
-        if models.is_ok() {
+        if catalog.is_ok() {
             self.cache_agy_route(
                 target.cache_key(bearer),
-                AntigravityRoute::Project(project.into()),
+                AntigravityRoute::Project {
+                    origin,
+                    id: project.into(),
+                },
                 Instant::now() + PROJECT_TTL,
             );
         }

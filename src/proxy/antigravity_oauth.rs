@@ -23,7 +23,10 @@ pub(crate) type AntigravityModels = Vec<(String, Option<String>)>;
 #[derive(Clone)]
 pub(crate) enum AntigravityRoute {
     AICode(Arc<aicode::Grant>),
-    Project(String),
+    Project {
+        origin: ProjectOrigin,
+        id: String,
+    },
     Projectless {
         origin: ProjectOrigin,
         catalog: Arc<AntigravityModels>,
@@ -34,23 +37,31 @@ impl std::fmt::Debug for AntigravityRoute {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::AICode(_) => "AntigravityRoute::AICode",
-            Self::Project(_) => "AntigravityRoute::Project",
+            Self::Project { .. } => "AntigravityRoute::Project",
             Self::Projectless { .. } => "AntigravityRoute::Projectless",
         })
     }
 }
 
 impl AntigravityRoute {
+    pub(crate) fn cloud_code_origin(&self) -> Option<ProjectOrigin> {
+        match self {
+            Self::Project { origin, .. } | Self::Projectless { origin, .. } => Some(*origin),
+            Self::AICode(_) => None,
+        }
+    }
+
     pub(crate) async fn models(
         &self,
         client: &reqwest::Client,
-        origin: &str,
         bearer: &str,
         timeout: Duration,
     ) -> Result<AntigravityModels, ProxyError> {
         match self {
             Self::AICode(grant) => Ok(grant.models()),
-            Self::Project(project) => models(client, origin, bearer, Some(project), timeout).await,
+            Self::Project { origin, id } => {
+                models(client, origin.url(), bearer, Some(id), timeout).await
+            }
             Self::Projectless { catalog, .. } => Ok(catalog.as_ref().clone()),
         }
     }
@@ -133,8 +144,8 @@ pub(super) fn wrap_request(
             "userAgent": "antigravity",
         });
         match authorization {
-            Some(AntigravityRoute::Project(project)) => {
-                body["project"] = json!(project);
+            Some(AntigravityRoute::Project { id, .. }) => {
+                body["project"] = json!(id);
                 body["requestType"] = json!("agent");
             }
             Some(AntigravityRoute::Projectless { catalog, .. }) => {
@@ -405,6 +416,7 @@ pub(crate) struct ControlFailure {
     pub(crate) status: ProjectStatus,
     pub(crate) rejected: bool,
     pub(crate) terminal: bool,
+    reason: Option<&'static str>,
     retry_lookup: bool,
 }
 
@@ -415,17 +427,21 @@ impl ControlFailure {
             status: ProjectStatus::Unavailable,
             rejected: false,
             terminal: false,
+            reason: None,
             retry_lookup: false,
         }
     }
 
     fn with_response_context(mut self, operation: &str, http_status: Option<StatusCode>) -> Self {
         let status = self.error.status.as_u16();
-        let detail = match http_status {
+        let mut detail = match http_status {
             Some(http) if http == self.error.status => format!("HTTP {status}"),
             Some(http) => format!("HTTP {}, mapped status {status}", http.as_u16()),
             None => format!("mapped status {status}"),
         };
+        if let Some(reason) = self.reason {
+            detail.push_str(&format!(", {reason}"));
+        }
         self.error
             .message
             .push_str(&format!(" ({operation}, {detail})"));
@@ -585,17 +601,21 @@ fn google_failure(http_status: StatusCode, document: Option<&Value>) -> ControlF
     } else {
         mapped.unwrap_or(http_status)
     };
-    let classification = reasons().find_map(|reason| match reason {
-        "VALIDATION_REQUIRED" => Some(ProjectStatus::ValidationRequired),
-        "INELIGIBLE_ACCOUNT"
-        | "UNSUPPORTED_LOCATION"
-        | "RESTRICTED_AGE"
-        | "RESTRICTED_NETWORK"
-        | "LICENSE_REQUIRED"
-        | "TOS_VIOLATION" => Some(ProjectStatus::Ineligible),
-        _ => None,
-    });
-    let retry_lookup = classification.is_none()
+    // Keep response diagnostics to recognized Google reasons. The RPC message and metadata
+    // can contain account identifiers or links bound to a particular sign-in.
+    let reason = reasons()
+        .filter_map(|reason| {
+            GOOGLE_ACCESS_REASONS
+                .iter()
+                .find(|(known, _)| *known == reason)
+        })
+        .max_by_key(|(_, status)| match status {
+            Some(ProjectStatus::Ineligible) => 2,
+            Some(ProjectStatus::ValidationRequired) => 1,
+            _ => 0,
+        });
+    let classification = reason.and_then(|(_, status)| *status);
+    let retry_lookup = reason.is_none()
         && !protected_status(status)
         && ((status.is_server_error()
             && (http_status.is_server_error()
@@ -629,10 +649,41 @@ fn google_failure(http_status: StatusCode, document: Option<&Value>) -> ControlF
                 .and_then(|value| value.get("done"))
                 .and_then(Value::as_bool)
                 == Some(true),
+        reason: reason.map(|(name, _)| *name),
         retry_lookup,
         error,
     }
 }
+
+const GOOGLE_ACCESS_REASONS: &[(&str, Option<ProjectStatus>)] = {
+    use ProjectStatus::{Ineligible, ValidationRequired};
+    &[
+        ("VALIDATION_REQUIRED", Some(ValidationRequired)),
+        ("AI_POLICY_REQUIRED", None),
+        ("INELIGIBLE_ACCOUNT", Some(Ineligible)),
+        ("ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER", Some(Ineligible)),
+        ("LOCATION_NOT_ELIGIBLE", Some(Ineligible)),
+        ("UNSUPPORTED_LOCATION", Some(Ineligible)),
+        ("RESTRICTED_AGE", Some(Ineligible)),
+        ("RESTRICTED_NETWORK", Some(Ineligible)),
+        ("LICENSE_REQUIRED", Some(Ineligible)),
+        ("GEMINI_ENTERPRISE_LICENSE_REQUIRED", Some(Ineligible)),
+        ("GEMINI_ENTERPRISE_LICENSE_NOT_VALID", Some(Ineligible)),
+        ("ACCOUNT_SUSPENDED", Some(Ineligible)),
+        ("ACCOUNT_DISABLED", Some(Ineligible)),
+        ("USER_DISABLED", Some(Ineligible)),
+        ("TOS_VIOLATION", Some(Ineligible)),
+        ("ACCESS_TOKEN_SCOPE_INSUFFICIENT", None),
+        ("ACCESS_TOKEN_EXPIRED", None),
+        ("AUTH_FAILED", None),
+        ("BILLING_DISABLED", None),
+        ("CONSUMER_INVALID", None),
+        ("SERVICE_DISABLED", None),
+        ("SERVICE_SUSPENDED", None),
+        ("UNSUPPORTED_CLIENT", None),
+        ("USER_PROJECT_DENIED", None),
+    ]
+};
 
 fn rpc_status(error: &Value) -> Option<StatusCode> {
     let code = error.get("code").and_then(Value::as_u64).unwrap_or(0);
@@ -821,6 +872,24 @@ mod tests {
         );
         assert_eq!(failure.status, ProjectStatus::ValidationRequired);
         assert!(failure.terminal && failure.rejected);
+
+        let failure = google_control_failure(
+            ProjectOrigin::Daily.url(),
+            MODELS_PATH,
+            StatusCode::FORBIDDEN,
+            Some(&json!({"error": {
+                "status":"PERMISSION_DENIED", "message":"private account identifier",
+                "details":[{"reason":"LOCATION_NOT_ELIGIBLE", "metadata":{"account":"private"}},
+                           {"reason":"ARBITRARY_PRIVATE_VALUE"}]
+            }})),
+        );
+        assert!(!failure.retry_lookup);
+        assert_eq!(failure.status, ProjectStatus::Ineligible);
+        assert!(failure.error.message.ends_with(
+            "(daily-cloudcode-pa.googleapis.com fetchAvailableModels, HTTP 403, LOCATION_NOT_ELIGIBLE)"
+        ));
+        assert!(!failure.error.message.contains("private"));
+        assert!(!failure.error.message.contains("ARBITRARY_PRIVATE_VALUE"));
     }
 
     #[test]

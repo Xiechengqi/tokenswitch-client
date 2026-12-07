@@ -100,6 +100,7 @@ mod agy_oauth {
                     if body == json!({}) {
                         return StatusCode::BAD_REQUEST.into_response();
                     }
+                    assert_eq!(headers["host"], "daily-cloudcode-pa.googleapis.com");
                     assert_eq!(headers["authorization"], "Bearer rotated-access");
                     assert_eq!(body["project"], "authorized-project");
                     fixture.catalog_reads.fetch_add(1, Ordering::SeqCst);
@@ -111,6 +112,7 @@ mod agy_oauth {
                     Json(json!({"totalTokens": 8})).into_response()
                 }
                 "/v1internal:generateContent" | "/v1internal:streamGenerateContent" => {
+                    assert_eq!(headers["host"], "daily-cloudcode-pa.googleapis.com");
                     assert_eq!(body["project"], "authorized-project");
                     assert_eq!(body["model"], "fixture-model");
                     assert!(body["request"]["contents"].is_array());
@@ -737,6 +739,12 @@ mod agy_oauth {
 
     #[tokio::test]
     async fn uncertain_project_submission_reconciles_after_restart_without_resubmitting() {
+        for authorize_without_project in [false, true] {
+            check_uncertain_project_submission(authorize_without_project).await;
+        }
+    }
+
+    async fn check_uncertain_project_submission(authorize_without_project: bool) {
         if agy::client_id().is_none() {
             return;
         }
@@ -795,7 +803,9 @@ mod agy_oauth {
                                 if catalog_forbidden.load(Ordering::SeqCst) {
                                     assert_eq!(headers["host"], "cloudcode-pa.googleapis.com");
                                     return (StatusCode::FORBIDDEN, Json(json!({
-                                        "error":{"code":403,"message":"fixture-private-account"}
+                                        "error":{"code":403,"message":"fixture-private-account",
+                                            "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo",
+                                                        "reason":"SERVICE_DISABLED"}]}
                                     }))).into_response();
                                 }
                                 if projectless_catalog.load(Ordering::SeqCst) {
@@ -806,13 +816,18 @@ mod agy_oauth {
                                 return StatusCode::BAD_REQUEST.into_response();
                             }
                             assert_eq!(body["project"], "reconciled-project");
-                            Json(json!({"models":{}})).into_response()
+                            assert_eq!(headers["host"], "daily-cloudcode-pa.googleapis.com");
+                            Json(json!({"models":{"fixture-model":{}}})).into_response()
                         }
                         "/v1internal:generateContent" | "/v1internal:streamGenerateContent" => {
-                            assert!(projectless_catalog.load(Ordering::SeqCst));
                             assert_eq!(headers["host"], "daily-cloudcode-pa.googleapis.com");
                             assert!(!headers.contains_key("x-goog-user-project"));
-                            assert!(body.get("project").is_none(), "{body}");
+                            if projectless_catalog.load(Ordering::SeqCst) {
+                                assert!(body.get("project").is_none(), "{body}");
+                            } else {
+                                assert!(grant_project.load(Ordering::SeqCst));
+                                assert_eq!(body["project"], "reconciled-project");
+                            }
                             assert_eq!(body["model"], "fixture-model");
                             let result = json!({"response":{
                                 "candidates":[{"content":{"role":"model","parts":[{"text":"running while Project is pending"}]},"finishReason":"STOP"}],
@@ -899,13 +914,16 @@ mod agy_oauth {
         assert_eq!(denied_probe["httpStatus"], 403, "{denied_probe}");
         let message = denied_probe["message"].as_str().unwrap();
         assert!(
-            message.contains("cloudcode-pa.googleapis.com fetchAvailableModels, HTTP 403"),
+            message.contains(
+                "cloudcode-pa.googleapis.com fetchAvailableModels, HTTP 403, SERVICE_DISABLED"
+            ),
             "{message}"
         );
         assert!(!message.contains("fixture-private-account"));
         catalog_forbidden.store(false, Ordering::SeqCst);
 
-        projectless_catalog.store(true, Ordering::SeqCst);
+        projectless_catalog.store(authorize_without_project, Ordering::SeqCst);
+        grant_project.store(!authorize_without_project, Ordering::SeqCst);
         let (status, models) =
             custom_share_api(&app, &owner, Method::POST, fetch, json!({"app":"gemini"})).await;
         assert_eq!(status, StatusCode::OK, "{models}");
@@ -914,21 +932,28 @@ mod agy_oauth {
             custom_share_api(&app, &owner, Method::POST, model_test, model_input).await;
         assert_eq!(status, StatusCode::OK, "{probe}");
         assert_eq!(probe["success"], true, "{probe}");
-        assert_eq!(catalog_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            catalog_reads.load(Ordering::SeqCst),
+            usize::from(authorize_without_project)
+        );
         let account = restarted
             .find_account_by_id(account["id"].as_str().unwrap())
             .await
             .unwrap();
-        assert_eq!(
-            account.profile.unwrap()["agyProjectState"]["operation"]["stage"],
-            "unconfirmed"
-        );
+        let profile = account.profile.unwrap();
+        let record = &profile["agyProjectState"];
+        if authorize_without_project {
+            assert_eq!(record["operation"]["stage"], "unconfirmed");
+        } else {
+            assert!(record["operation"].is_null(), "{record}");
+            assert_eq!(record["status"], "ready");
+        }
 
         grant_project.store(true, Ordering::SeqCst);
         let (status, project) = custom_share_api(&app, &owner, Method::POST, check, request).await;
         assert_eq!(status, StatusCode::OK, "{project}");
         assert_eq!(project["status"], "ready");
-        assert_eq!(project["catalogReady"], false);
+        assert_eq!(project["catalogReady"], true);
         assert_eq!(submissions.load(Ordering::SeqCst), 1);
         tls.abort();
         tunnel.abort();

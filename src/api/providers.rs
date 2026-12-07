@@ -3225,24 +3225,21 @@ pub(in crate::api) async fn fetch_provider_models_inner(
             .resolve_antigravity_route(execution, &accounts, bearer, timeout)
             .await
             .map_err(ApiError::proxy)?;
-        let (url, source) = match &authorization {
-            proxy::antigravity_oauth::AntigravityRoute::AICode(_) => (
+        let (url, source) = match authorization.cloud_code_origin() {
+            None => (
                 proxy::join_url(
                     proxy::antigravity_oauth::aicode::ORIGIN,
                     proxy::antigravity_oauth::aicode::CONFIG_PATH,
                 ),
                 "antigravity_aicode_catalog",
             ),
-            proxy::antigravity_oauth::AntigravityRoute::Projectless { origin, .. } => (
+            Some(origin) => (
                 proxy::join_url(origin.url(), proxy::antigravity_oauth::MODELS_PATH),
                 "antigravity_account_catalog",
             ),
-            proxy::antigravity_oauth::AntigravityRoute::Project(_) => {
-                (url, "antigravity_account_catalog")
-            }
         };
         let models = authorization
-            .models(&client, &execution.plan.endpoint, bearer, timeout)
+            .models(&client, bearer, timeout)
             .await
             .map_err(ApiError::proxy)?;
         return Ok(ProviderModelsFetchResult {

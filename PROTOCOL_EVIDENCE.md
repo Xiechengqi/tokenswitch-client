@@ -1,5 +1,11 @@
 # Protocol evidence policy
 
+## 2026-12-07 · Antigravity Project reconciliation and Google denials
+
+Antigravity-Manager includes the Project returned by Google in its Daily model catalog request when a Project is available. Client now reconciles a saved `Unconfirmed` receipt when a fresh eligibility check for the same credential returns a usable Project. Catalog and generation use the origin of that lookup. A named operation or a saved expected Project still goes through its existing confirmation path. [Reference catalog](https://github.com/lbjlaq/Antigravity-Manager/blob/c6e10444c953dd1cebc0e28cc05dea3333288f52/src-tauri/src/modules/quota.rs#L520) · [Client reconciliation](src/state/agy_project.rs)
+
+CLIProxyAPI distinguishes structured Google authorization denials from unavailable endpoints. Client exposes recognized error reasons alongside the host, operation and status. A recognized authorization denial ends endpoint discovery. Raw error text and metadata stay private. The restart fixture covers both account-authorized Project-free requests and a newly confirmed Project, including a redacted service-disabled denial. [Reference classification](https://github.com/router-for-me/CLIProxyAPI/blob/c5e4a6d61331dc9f5fde088a11f76b75a49db96b/internal/auth/antigravity/auth.go#L487) · [Client contracts](tests/api_contract/agy_oauth.rs)
+
 ## 2026-12-06 · Antigravity Gemini API and AICode
 
 CLIProxyAPI uses a narrowly scoped grant, a license probe, AICode catalog data, and a flat generation body on `aicode.googleapis.com/v1alpha`. Its synthetic regression omits the Cloud Code Project. AntigravityManager's Cloud Code regression emits a Gemini request without a Project after a model catalog is available to the account. The Server implementation chooses an account-scoped AICode catalog or the Cloud Code catalog and shares that decision across discovery, model tests, and signed Share inference. The Cloud Code Project remains an opt-in operation for eligible accounts. [AICode route](https://github.com/router-for-me/CLIProxyAPI/blob/c5e4a6d61331dc9f5fde088a11f76b75a49db96b/internal/runtime/executor/antigravity_aicode_routing_test.go#L188) · [Cloud Code request](https://github.com/Draculabo/AntigravityManager/blob/e227b80184172edf07a6b8bba0f54841576c8412/src/modules/proxy-gateway/antigravity/AntigravityRequestBuilder.ts#L274)

@@ -165,6 +165,7 @@ async fn get(
             .map_err(ControlFailure::unavailable),
         Err(error)
             if error.status == ProjectStatus::Unavailable
+                && error.retry_lookup
                 && matches!(
                     error.error.status,
                     StatusCode::NOT_FOUND

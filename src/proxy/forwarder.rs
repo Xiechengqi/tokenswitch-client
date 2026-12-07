@@ -3420,7 +3420,7 @@ async fn forward_with_attempt_inner(
                             .await?,
                     )
                 };
-                if !matches!(authorization, Some(AntigravityRoute::Project(_))) {
+                if !matches!(authorization, Some(AntigravityRoute::Project { .. })) {
                     target_headers
                         .retain(|(name, _)| !name.eq_ignore_ascii_case("x-goog-user-project"));
                 }
@@ -3432,7 +3432,10 @@ async fn forward_with_attempt_inner(
                         format!("Bearer {}", grant.bearer()),
                     );
                 } else {
-                    if let Some(AntigravityRoute::Projectless { origin, .. }) = &authorization {
+                    if let Some(origin) = authorization
+                        .as_ref()
+                        .and_then(AntigravityRoute::cloud_code_origin)
+                    {
                         let action = adapter_request.gemini_action.ok_or_else(|| {
                             ProxyError::bad_request("unsupported Antigravity Gemini action")
                         })?;
