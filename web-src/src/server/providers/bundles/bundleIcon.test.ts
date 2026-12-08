@@ -38,3 +38,9 @@ it("replaces the old Zen placeholder while preserving custom choices", () => {
   expect(getIcon("opencode")).toContain("currentColor");
   expect(searchIcons("OpenCode")).toContain("opencode");
 });
+
+it("uses the Devin logo for the original placeholder and keeps explicit brand choices", () => {
+  expect(resolveBundleIcon("family.devin_oauth", "custom")).toBe("devin");
+  expect(resolveBundleIcon("family.devin_oauth", "grok")).toBe("grok");
+  expect(getIcon("devin")).toContain('viewBox="0 0 425 425"');
+});

@@ -50,7 +50,7 @@ pub fn manual_observations_for_share(
         return Vec::new();
     };
     let fingerprint = plan.health_fingerprint();
-    let Some(model) = plan.test_model.as_deref() else {
+    let Some(model) = plan.health_probe_model() else {
         return Vec::new();
     };
     let now = now_ms();

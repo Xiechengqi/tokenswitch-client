@@ -1296,6 +1296,7 @@ impl DevinAccountVersion {
 struct DevinCatalogEntry {
     catalog: Arc<crate::domain::devin::catalog::DevinCatalog>,
     expires_at_ms: i64,
+    fetched_at: tokio::time::Instant,
 }
 
 pub(crate) struct PreparedDevinAccount {
@@ -15937,12 +15938,14 @@ impl ServerStateInner {
         account_id: &str,
         expected_generation: u64,
         timeout: Duration,
+        force_catalog_refresh: bool,
     ) -> Result<PreparedDevinAccount, crate::proxy::ProxyError> {
         use crate::clients::oauth::devin::{DevinAuthClient, DevinAuthError};
         use crate::domain::devin::{self, catalog::DevinCatalog};
         use crate::proxy::ProxyError;
         use http::StatusCode;
 
+        let catalog_requested_at = tokio::time::Instant::now();
         if self.credential_persistence_degraded() {
             return Err(ProxyError {
                 status: StatusCode::SERVICE_UNAVAILABLE,
@@ -15997,7 +16000,10 @@ impl ServerStateInner {
             .lock()
             .await
             .get(&version)
-            .filter(|entry| entry.expires_at_ms > now)
+            .filter(|entry| {
+                entry.expires_at_ms > now
+                    && (!force_catalog_refresh || entry.fetched_at >= catalog_requested_at)
+            })
             .map(|entry| entry.catalog.clone());
         let catalog = if let Some(cached) = cached {
             cached
@@ -16029,6 +16035,7 @@ impl ServerStateInner {
                     ));
                 }
                 Ok(Err(DevinAuthError::Status(StatusCode::FORBIDDEN))) => {
+                    self.devin_catalogs.lock().await.remove(&version);
                     return Err(ProxyError {
                         status: StatusCode::FORBIDDEN,
                         message: "Devin denied model discovery".into(),
@@ -16046,23 +16053,30 @@ impl ServerStateInner {
             let catalog = Arc::new(catalog);
             let now = crate::infra::time::now_ms() as i64;
             let mut cache = self.devin_catalogs.lock().await;
-            cache.retain(|key, entry| key.id != version.id && entry.expires_at_ms > now);
-            if cache.len() >= 32 {
-                if let Some(evict) = cache
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.expires_at_ms)
-                    .map(|(key, _)| key.clone())
-                {
-                    cache.remove(&evict);
+            let keep_live_catalog = catalog.observed_at_ms.is_none()
+                && cache.get(&version).is_some_and(|entry| {
+                    entry.expires_at_ms > now && entry.catalog.observed_at_ms.is_some()
+                });
+            if !keep_live_catalog {
+                cache.retain(|key, entry| key.id != version.id && entry.expires_at_ms > now);
+                if cache.len() >= 32 {
+                    if let Some(evict) = cache
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.expires_at_ms)
+                        .map(|(key, _)| key.clone())
+                    {
+                        cache.remove(&evict);
+                    }
                 }
+                cache.insert(
+                    version.clone(),
+                    DevinCatalogEntry {
+                        catalog: catalog.clone(),
+                        expires_at_ms: now.saturating_add(ttl),
+                        fetched_at: tokio::time::Instant::now(),
+                    },
+                );
             }
-            cache.insert(
-                version.clone(),
-                DevinCatalogEntry {
-                    catalog: catalog.clone(),
-                    expires_at_ms: now.saturating_add(ttl),
-                },
-            );
             catalog
         };
         drop(guard);

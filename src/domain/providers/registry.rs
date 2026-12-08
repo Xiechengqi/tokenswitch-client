@@ -235,6 +235,8 @@ pub struct ProfileSpec {
     pub allowed_model_policies: Vec<ModelPolicyKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_upstream_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_test_model: Option<String>,
     /// Dynamic catalogs require an explicit selection instead of a static default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_explicit_upstream_model: bool,
@@ -1367,6 +1369,16 @@ fn validate_profile_contract(
     if profile.default_upstream_model.is_some() && default_upstream_model.is_none() {
         bail!(
             "profile {} declares an empty default upstream model",
+            profile.profile_id
+        );
+    }
+    if profile
+        .default_test_model
+        .as_deref()
+        .is_some_and(|model| model.is_empty() || model != model.trim() || model.len() > 256)
+    {
+        bail!(
+            "profile {} has an invalid default test model",
             profile.profile_id
         );
     }

@@ -1,5 +1,17 @@
 {
   "devinOauth": {
+    "models": {
+      "choose": "Choose a Devin model",
+      "search": "Search model names or UIDs",
+      "refresh": "Refresh model catalog",
+      "noMatch": "No matching models.",
+      "selectAccount": "Select a Devin account to load its models.",
+      "loading": "Loading Devin models…",
+      "failed": "Could not load the catalog. {{message}}",
+      "unavailable": "The live catalog is unavailable. You can enter a model UID.",
+      "empty": "This account returned an empty catalog.",
+      "updated": "Account catalog updated at {{time}}."
+    },
     "description": "Use a Devin CLI subscription with Claude Code or Codex.",
     "start": "Authorize Devin",
     "restart": "Start a new authorization",

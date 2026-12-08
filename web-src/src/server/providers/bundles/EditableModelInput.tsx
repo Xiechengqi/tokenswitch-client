@@ -11,6 +11,7 @@ export interface ModelInputProps {
   "aria-label"?: string;
   placeholder?: string;
   className?: string;
+  disabled?: boolean;
 }
 
 export interface ModelOption {
@@ -24,7 +25,7 @@ export interface ModelOption {
 
 /** Discovery is advisory: only typing or an explicit selection changes the draft. */
 export function EditableModelInput({ options, ready, isFetching, refresh, labels, children, controls,
-  value, onValueChange, className, ...input }: ModelInputProps & {
+  value, onValueChange, className, disabled, ...input }: ModelInputProps & {
   options: ModelOption[];
   ready: boolean;
   isFetching: boolean;
@@ -39,10 +40,10 @@ export function EditableModelInput({ options, ready, isFetching, refresh, labels
   const matches = options.filter((m) => `${m.id} ${m.name}`.toLowerCase().includes(needle));
   return <div className="min-w-0 flex-1 basis-56 space-y-1.5">
     <div className="flex items-center gap-1.5">
-      <Input {...input} className={className} value={value} onChange={(event) => onValueChange(event.target.value)} />
+        <Input {...input} className={className} disabled={disabled} value={value} onChange={(event) => onValueChange(event.target.value)} />
       <Popover open={open} onOpenChange={(next) => { setOpen(next); if (!next) setSearch(""); }}>
         <PopoverTrigger asChild>
-          <Button type="button" variant="outline" size="sm" disabled={!ready} aria-label={labels.choose}>
+          <Button type="button" variant="outline" size="sm" disabled={disabled || !ready} aria-label={labels.choose}>
             {isFetching ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <ChevronDown className="h-4 w-4" />}
           </Button>
         </PopoverTrigger>
@@ -72,7 +73,7 @@ export function EditableModelInput({ options, ready, isFetching, refresh, labels
           </div>
         </PopoverContent>
       </Popover>
-      <Button type="button" variant="ghost" size="sm" disabled={!ready || isFetching} aria-label={labels.refresh} onClick={() => void refresh()}>
+      <Button type="button" variant="ghost" size="sm" disabled={disabled || !ready || isFetching} aria-label={labels.refresh} onClick={() => void refresh()}>
         <RefreshCw className="h-4 w-4" />
       </Button>
     </div>

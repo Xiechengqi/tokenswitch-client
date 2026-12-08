@@ -249,6 +249,7 @@ async fn zen_formal_probe_regression() {
             &execution.stored,
             &config,
             "tokenswitch-manual",
+            crate::api::provider_health_scheduler::ProviderProbeTarget::TestModel,
         )
         .await
         .unwrap();

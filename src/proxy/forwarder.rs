@@ -899,6 +899,7 @@ struct ForwardAttemptContext {
     grok_session_id: Option<String>,
     grok_reasoning_recovery_attempted: bool,
     provider_binding_pinned: bool,
+    provider_test: bool,
     retry_audit: Option<ForwardRetryAudit>,
     pending_capacity_retry_delay: Option<Duration>,
     skip_capacity_retry_delay: bool,
@@ -935,6 +936,7 @@ impl Default for ForwardAttemptContext {
             grok_session_id: None,
             grok_reasoning_recovery_attempted: false,
             provider_binding_pinned: false,
+            provider_test: false,
             retry_audit: None,
             pending_capacity_retry_delay: None,
             skip_capacity_retry_delay: false,
@@ -1429,6 +1431,7 @@ pub(crate) async fn forward_provider_test(
     let attempt_context = ForwardAttemptContext {
         execution: Some(execution),
         provider_binding_pinned: true,
+        provider_test: true,
         ..ForwardAttemptContext::default()
     };
     Box::pin(forward_with_attempt(
@@ -2851,6 +2854,7 @@ async fn forward_with_attempt_inner(
                 route,
                 body,
                 request_context,
+                provider_test: attempt_context.provider_test,
                 account_in_flight_guard,
                 share_invocation_guard,
                 memory: attempt_context.request_memory().cloned(),

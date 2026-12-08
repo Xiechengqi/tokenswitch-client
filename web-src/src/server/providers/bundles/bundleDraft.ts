@@ -159,14 +159,16 @@ export function bundleProbeModel(
   globalDefault?: string,
 ): { fixedModel?: string; defaultModel?: string; inheritedModel?: string; effectiveModel?: string } {
   const surface = draft.surfaces.find((item) => item.app === app);
-  const providerType = surface && profileById(surface.profileId)?.compatibilityProviderType;
+  const profile = surface && profileById(surface.profileId);
+  const providerType = profile?.compatibilityProviderType;
   const buddy = providerType === "workbuddy_oauth" || providerType === "codebuddy_oauth";
   const traeRaw = providerType === "trae_raw_chat" || providerType === "trae_raw_chat_intl";
   const policy = draft.modelPolicyScope === "per_app" ? surface : draft;
   const fixedModel = buddy && policy?.modelPolicy === "single"
     ? policy.upstreamModel.trim() || undefined : undefined;
-  const defaultModel = buddy ? "auto" : traeRaw ? undefined : globalDefault;
-  const inheritedModel = fixedModel || draft.testModel.trim() || defaultModel;
+  const defaultModel = profile?.defaultTestModel ?? (buddy ? "auto" : traeRaw ? undefined : globalDefault);
+  const testOverride = providerType !== "devin_oauth" || app === draft.testApp ? draft.testModel.trim() : "";
+  const inheritedModel = fixedModel || testOverride || defaultModel;
   return {
     fixedModel,
     defaultModel,
@@ -539,7 +541,9 @@ function surfaceFromResource(
   const upstreamModel =
     runtime?.modelPolicy.mode === "single"
       ? runtime.modelPolicy.upstreamModel
-      : (readUpstreamModel(settings) ?? profile.defaultUpstreamModel ?? "");
+      : profile.compatibilityProviderType === "devin_oauth" && modelPolicy === "passthrough"
+        ? profile.defaultUpstreamModel ?? ""
+        : readUpstreamModel(settings) ?? profile.defaultUpstreamModel ?? "";
   return {
     app,
     enabled,
@@ -642,6 +646,7 @@ export function createProviderBundleDraft(
   const sourcePreset = createDraftForProfile(sourceProfile);
   const model = initialBundleModel(family, surfaces);
   const testApp = defaultBundleTestApp(family, surfaces);
+  const testProfile = surfaces.find((surface) => surface.app === testApp)?.profileId;
   const secrets = Object.fromEntries(
     credentialSlotsForFamily(family).map(({ pointer }) => [
       pointer,
@@ -670,7 +675,7 @@ export function createProviderBundleDraft(
     modelPolicy: model.policy,
     upstreamModel: model.upstreamModel,
     testApp,
-    testModel: "",
+    testModel: (testProfile && profileById(testProfile)?.defaultTestModel) || "",
     surfaceTestModels: { claude: "", codex: "", gemini: "" },
     transport: {
       timeoutSeconds: "",

@@ -38,6 +38,7 @@ import {
   type BuddyModelCatalogControl,
 } from "./BuddyModelSelector";
 import type { SavedModelScope } from "@/lib/api/providers";
+import { useDevinModelCatalog, type DevinModelCatalogControl } from "./DevinModelSelector";
 import { UpstreamModelInput } from "./UpstreamModelInput";
 import { useZenModelCatalog, type ZenModelCatalogControl } from "./ZenModelSelector";
 import { resolveBundleIcon } from "./bundleIcon";
@@ -402,6 +403,7 @@ function CardGapStatus({ gap }: { gap: BundleGap | null }) {
  */
 function SurfaceModelRow({
   catalog,
+  devinCatalog,
   zenCatalog,
   savedScope,
   surface,
@@ -409,6 +411,7 @@ function SurfaceModelRow({
   onChange,
 }: {
   catalog?: BuddyModelCatalogControl;
+  devinCatalog?: DevinModelCatalogControl;
   zenCatalog?: ZenModelCatalogControl;
   savedScope?: SavedModelScope | null;
   surface: BundleSurfaceEditorDraft;
@@ -473,6 +476,7 @@ function SurfaceModelRow({
           {surface.modelPolicy === "single" ? (
             <UpstreamModelInput
               catalog={catalog}
+              devinCatalog={devinCatalog}
               zenCatalog={zenCatalog}
               savedScope={savedScope}
               id={bundleValidationFieldId({
@@ -1584,6 +1588,7 @@ function ActiveProviderBundleEditor({
   const [createStep, setCreateStep] = useState<CreateStep>(
     persisted ? "supply" : "family",
   );
+  const showSupplyStep = persisted || createStep === "supply";
   const [highestCreateStep, setHighestCreateStep] = useState<CreateStep>(
     persisted ? "share" : "family",
   );
@@ -1725,6 +1730,16 @@ function ActiveProviderBundleEditor({
             normalizeManagedAuthProvider(managedProviderType),
       ) ?? [],
     [accountsQuery.data, managedProviderType],
+  );
+  const devinAccount = accounts.find((account) => account.id === draft.accountId);
+  const devinCatalog = useDevinModelCatalog(
+    managedProviderType === "devin_oauth",
+    draft.accountId,
+    !accountsQuery.data || devinAccount?.authIdentityGeneration === draft.accountGeneration
+      ? draft.accountGeneration : undefined,
+    showSupplyStep && (openCards.diagnostics || (openCards.model && (draft.modelPolicyScope === "global"
+      ? draft.modelPolicy === "single"
+      : draft.surfaces.some((surface) => surface.modelPolicy === "single")))),
   );
   const commonEndpointEditable =
     family.endpointScope === "bundle" &&
@@ -2182,7 +2197,6 @@ function ActiveProviderBundleEditor({
 
   const shareUrl = existingShare?.tunnelUrl ?? existingShare?.subdomain;
   const showFamilyStep = !persisted && createStep === "family";
-  const showSupplyStep = persisted || createStep === "supply";
   const showShareStep = persisted || createStep === "share";
   const showSurfaceTabs =
     draft.surfaces.length > 1 || family.endpointScope === "surface";
@@ -2936,6 +2950,7 @@ function ActiveProviderBundleEditor({
                       {draft.modelPolicy === "single" ? (
                         <UpstreamModelInput
                           catalog={buddyCatalog}
+                          devinCatalog={devinCatalog}
                           zenCatalog={zenCatalog}
                           savedScope={savedModelScope(globalCatalogApp)}
                           id={bundleValidationFieldId({
@@ -2977,6 +2992,7 @@ function ActiveProviderBundleEditor({
                         {fixedModelSurfaces.map((surface) => (
                           <SurfaceModelRow
                             catalog={buddyCatalog}
+                            devinCatalog={devinCatalog}
                             zenCatalog={zenCatalog}
                             savedScope={savedModelScope(surface.app)}
                             key={surface.app}
@@ -2995,6 +3011,7 @@ function ActiveProviderBundleEditor({
                     {draft.surfaces.map((surface) => (
                       <SurfaceModelRow
                         catalog={buddyCatalog}
+                        devinCatalog={devinCatalog}
                         zenCatalog={zenCatalog}
                         savedScope={savedModelScope(surface.app)}
                         key={surface.app}
@@ -3104,16 +3121,17 @@ function ActiveProviderBundleEditor({
                       defaultValue: "供应商默认测试模型",
                     })}
                   </Label>
-                  <Input
+                  <UpstreamModelInput
                     id="provider-bundle-test-model"
+                    devinCatalog={devinCatalog}
                     disabled={!automaticProbeApp || Boolean(probeModel.fixedModel)}
                     value={probeModel.fixedModel ?? draft.testModel}
                     placeholder={probeModel.defaultModel}
                     className="focus:placeholder:text-transparent"
-                    onChange={(event) =>
+                    onValueChange={(value) =>
                       setDraft((current) => ({
                         ...current,
-                        testModel: event.target.value,
+                        testModel: value,
                       }))
                     }
                   />
@@ -3163,20 +3181,21 @@ function ActiveProviderBundleEditor({
                             <AppLogo app={app} size={14} />
                             {APP_LABELS[app]}
                           </Label>
-                          <Input
+                          <UpstreamModelInput
                             id={`provider-bundle-${app}-test-model`}
+                            devinCatalog={devinCatalog}
                             disabled={Boolean(bundleProbeModel(draft, app).fixedModel)}
                             value={bundleProbeModel(draft, app).fixedModel ?? draft.surfaceTestModels[app]}
                             placeholder={
                               bundleProbeModel(draft, app, healthCheckConfig?.testModels[app]).inheritedModel
                             }
                             className="focus:placeholder:text-transparent"
-                            onChange={(event) =>
+                            onValueChange={(value) =>
                               setDraft((current) => ({
                                 ...current,
                                 surfaceTestModels: {
                                   ...current.surfaceTestModels,
-                                  [app]: event.target.value,
+                                  [app]: value,
                                 },
                               }))
                             }

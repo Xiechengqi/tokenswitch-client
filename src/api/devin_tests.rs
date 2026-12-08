@@ -1,12 +1,18 @@
 use prost::Message;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::domain::devin::{self, wire};
+
+const DEVIN_SWE_21_FIXTURE: &[u8] = b"\x0a\x19\x0a\x07SWE-2.1\x28\x01\xb2\x01\x0bswe-2-1-low\x0a\x19\x0a\x07SWE-2.1\x28\x01\xb2\x01\x0bswe-2-1-max";
 
 #[derive(Default)]
 struct DevinFixture {
     requests: Mutex<Vec<wire::ChatRequest>>,
     unavailable: std::sync::atomic::AtomicBool,
+    catalog: Mutex<Bytes>,
+    catalog_requests: AtomicUsize,
+    catalog_unavailable: AtomicBool,
 }
 
 fn connect_frame(flag: u8, protobuf: &[u8]) -> Bytes {
@@ -29,6 +35,19 @@ fn text_frame(text: &'static [u8]) -> Bytes {
 }
 
 async fn install_devin_fixture(state: &ServerState, origin: &str) -> String {
+    install_devin_fixture_with_settings(
+        state,
+        origin,
+        json!({"modelMapping":{"mode":"passthrough"}}),
+    )
+    .await
+}
+
+async fn install_devin_fixture_with_settings(
+    state: &ServerState,
+    origin: &str,
+    settings: Value,
+) -> String {
     configure_test_router(state).await;
     let mut config = state.config_snapshot().await;
     config.router.url = Some("http://127.0.0.1:9".into());
@@ -54,6 +73,7 @@ async fn install_devin_fixture(state: &ServerState, origin: &str) -> String {
         let provider_id = format!("devin-{}", app.as_str());
         let stored_id = provider_id.clone();
         let bound_id = account_id.clone();
+        let settings = settings.clone();
         state
             .mutate_providers_immediate(move |providers| {
                 providers.upsert_with_resource(
@@ -61,7 +81,7 @@ async fn install_devin_fixture(state: &ServerState, origin: &str) -> String {
                     serde_json::from_value(json!({
                         "id":stored_id,
                         "name":"Devin fixture",
-                        "settingsConfig":{},
+                        "settingsConfig":settings,
                         "meta":{
                             "providerType":"devin_oauth",
                             "authBinding":{"source":"managed_account","authProvider":"devin_oauth",
@@ -94,16 +114,37 @@ async fn install_devin_fixture(state: &ServerState, origin: &str) -> String {
 }
 
 async fn serve_devin_fixture() -> (String, Arc<DevinFixture>, tokio::task::JoinHandle<()>) {
-    let observations = Arc::new(DevinFixture::default());
+    // Repeated field 1, containing label(1), multimodal(5), and UID(22).
+    serve_devin_fixture_with_catalog(
+        b"\x0a\x15\x0a\x05SWE-2\x28\x01\xb2\x01\x09swe-2-low\x0a\x16\x0a\x05SWE-2\x28\x01\xb2\x01\x0aswe-2-high",
+        &["swe-2-high"],
+    ).await
+}
+
+async fn serve_devin_fixture_with_catalog(
+    catalog: &'static [u8],
+    expected_uids: &'static [&'static str],
+) -> (String, Arc<DevinFixture>, tokio::task::JoinHandle<()>) {
+    let observations = Arc::new(DevinFixture {
+        catalog: Mutex::new(Bytes::from_static(catalog)),
+        ..Default::default()
+    });
+    let shared_catalog = observations.clone();
     let shared = observations.clone();
     let routes = Router::new()
-        .route(devin::CATALOG_PATH, post(|headers: HeaderMap, body: Bytes| async move {
-            assert_eq!(headers["authorization"], "Basic devin-session-token$fixture-devin-session-token$fixture");
-            assert_eq!(headers["content-type"], "application/proto");
-            let metadata = wire::MetadataRequest::decode(body).unwrap().metadata;
-            assert_eq!(metadata.fingerprint, "a".repeat(732));
-            // repeated field 1, containing label(1), multimodal(5), and UID(22).
-            Bytes::from_static(b"\x0a\x15\x0a\x05SWE-2\x28\x01\xb2\x01\x09swe-2-low\x0a\x16\x0a\x05SWE-2\x28\x01\xb2\x01\x0aswe-2-high")
+        .route(devin::CATALOG_PATH, post(move |headers: HeaderMap, body: Bytes| {
+            let shared = shared_catalog.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Basic devin-session-token$fixture-devin-session-token$fixture");
+                assert_eq!(headers["content-type"], "application/proto");
+                let metadata = wire::MetadataRequest::decode(body).unwrap().metadata;
+                assert_eq!(metadata.fingerprint, "a".repeat(732));
+                shared.catalog_requests.fetch_add(1, Ordering::Relaxed);
+                if shared.catalog_unavailable.load(Ordering::Relaxed) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                shared.catalog.lock().unwrap().clone().into_response()
+            }
         }))
         .route(devin::STATUS_PATH, post(|headers: HeaderMap| async move {
             assert!(headers["authorization"].to_str().unwrap().contains("$fixture"));
@@ -119,7 +160,7 @@ async fn serve_devin_fixture() -> (String, Arc<DevinFixture>, tokio::task::JoinH
                 assert_eq!(u32::from_be_bytes(body[1..5].try_into().unwrap()) as usize, body.len()-5);
                 let decoded = wire::ChatRequest::decode(body.slice(5..)).unwrap();
                 assert_eq!(decoded.metadata.session_token, "devin-session-token$fixture");
-                assert_eq!(decoded.model_uid, "swe-2-high");
+                assert!(expected_uids.contains(&decoded.model_uid.as_str()), "{}", decoded.model_uid);
                 let control = decoded.prompts.last().and_then(|prompt| prompt.text.as_deref()).unwrap_or_default().to_owned();
                 let patch = decoded.tools.iter().any(|tool| tool.name.contains("apply_patch"))
                     && !decoded.prompts.iter().any(|prompt| prompt.source == 4);
@@ -229,6 +270,149 @@ fn devin_events(body: &str) -> Vec<Value> {
         .filter(|line| *line != "[DONE]")
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+#[tokio::test]
+async fn devin_model_picker_refresh_reads_exact_uids_for_the_selected_account() {
+    let state = catalog_test_state("devin-model-picker");
+    let (origin, upstream, server) =
+        serve_devin_fixture_with_catalog(DEVIN_SWE_21_FIXTURE, &[]).await;
+    let account_id = install_devin_fixture(&state, &origin).await;
+    state
+        .push_session(Session {
+            token: "catalog-admin".into(),
+        })
+        .await;
+    let request = |generation, force_refresh, authenticated| {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/web-api/invoke/fetch_devin_account_models")
+            .header("content-type", "application/json");
+        if authenticated {
+            request = request.header("authorization", "Bearer catalog-admin");
+        }
+        request
+            .body(Body::from(
+                json!({
+                    "accountId": account_id,
+                    "authIdentityGeneration": generation,
+                    "forceRefresh": force_refresh,
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+    request_json(&state, request(1, false, false), StatusCode::UNAUTHORIZED).await;
+    request_json(&state, request(2, true, true), StatusCode::CONFLICT).await;
+    for _ in 0..2 {
+        let value = request_json(&state, request(1, false, true), StatusCode::OK).await;
+        assert_eq!(
+            value["models"],
+            json!([
+                {"id":"swe-2-1-low","displayName":"SWE-2.1","effort":"low"},
+                {"id":"swe-2-1-max","displayName":"SWE-2.1","effort":"max"},
+            ])
+        );
+        assert_eq!(value["source"], devin::catalog::LIVE_SOURCE);
+        assert_eq!(value["stale"], false);
+        assert!(!value.to_string().contains("$fixture"));
+    }
+    assert_eq!(upstream.catalog_requests.load(Ordering::Relaxed), 1);
+    upstream.catalog_unavailable.store(true, Ordering::Relaxed);
+    let fallback = request_json(&state, request(1, true, true), StatusCode::OK).await;
+    assert_eq!(fallback["source"], devin::catalog::STATIC_SOURCE);
+    assert_eq!(fallback["stale"], true);
+    let still_live = request_json(&state, request(1, false, true), StatusCode::OK).await;
+    assert_eq!(still_live["source"], devin::catalog::LIVE_SOURCE);
+    assert_eq!(still_live["models"][1]["id"], "swe-2-1-max");
+    upstream.catalog_unavailable.store(false, Ordering::Relaxed);
+    *upstream.catalog.lock().unwrap() = Bytes::new();
+    let empty = request_json(&state, request(1, true, true), StatusCode::OK).await;
+    assert_eq!(empty["models"], json!([]));
+    assert_eq!(empty["stale"], false);
+    assert_eq!(upstream.catalog_requests.load(Ordering::Relaxed), 3);
+    assert!(upstream.requests.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_default_models_route_admin_tests_and_share_probes_to_their_own_uids() {
+    use crate::api::provider_health_scheduler::{probe_provider_and_record, ProviderProbeTarget};
+    use crate::domain::providers::runtime::{ProviderHealthCheckConfig, RuntimeModelPolicy};
+
+    let state = catalog_test_state("devin-default-models");
+    let (origin, upstream, server) =
+        serve_devin_fixture_with_catalog(DEVIN_SWE_21_FIXTURE, &["swe-2-1-low", "swe-2-1-max"])
+            .await;
+    install_devin_fixture_with_settings(&state, &origin, json!({})).await;
+    for (app, path, body) in [
+        (
+            AppKind::Claude,
+            "/v1/messages",
+            json!({
+                "model":"swe-2-1-low", "messages":[{"role":"user","content":"ping"}], "max_tokens":32
+            }),
+        ),
+        (
+            AppKind::Codex,
+            "/v1/responses",
+            json!({
+                "model":"swe-2-1-low", "input":"ping", "max_output_tokens":32
+            }),
+        ),
+    ] {
+        let provider_id = format!("devin-{}", app.as_str());
+        let plan = state
+            .provider_runtime_plan(app, &provider_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.model_policy,
+            RuntimeModelPolicy::Single {
+                upstream_model: "swe-2-1-max".into()
+            }
+        );
+        assert_eq!(plan.test_model.as_deref(), Some("swe-2-1-low"));
+        let stored = crate::api::providers::resolve_provider_by_key(&state, app, &provider_id)
+            .await
+            .unwrap();
+        let config = ProviderHealthCheckConfig::default();
+        let manual = probe_provider_and_record(
+            &state,
+            &stored,
+            &config,
+            "tokenswitch-manual",
+            ProviderProbeTarget::TestModel,
+        )
+        .await
+        .unwrap();
+        assert!(manual.result.success, "{:?}", manual.result);
+        assert_eq!(manual.result.model_used, "swe-2-1-low");
+        assert!(manual.snapshot.is_none());
+        let health = probe_provider_and_record(
+            &state,
+            &stored,
+            &config,
+            "tokenswitch-scheduled",
+            ProviderProbeTarget::ShareRoute,
+        )
+        .await
+        .unwrap();
+        assert!(health.result.success, "{:?}", health.result);
+        assert_eq!(health.result.model_used, "swe-2-1-max");
+        assert!(health.snapshot.is_some());
+        call_devin(&state, app, path, body, StatusCode::OK).await;
+    }
+    let requests = upstream.requests.lock().unwrap();
+    let models: Vec<_> = requests
+        .iter()
+        .map(|request| request.model_uid.as_str())
+        .collect();
+    assert_eq!(
+        models,
+        ["swe-2-1-low", "swe-2-1-max", "swe-2-1-max"].repeat(2)
+    );
+    server.abort();
 }
 
 #[tokio::test]

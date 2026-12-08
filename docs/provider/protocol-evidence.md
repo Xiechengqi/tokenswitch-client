@@ -3914,6 +3914,8 @@ Server 注册了 `claude.devin_oauth` 和 `codex.devin_oauth` 两个 Profile，�
 
 `cmd/fetch_devin_models/main.go` 提供 `GetCliModelConfigs` 的一元协议证据。Server 用当前绑定账号读取并短时缓存响应，仅暴露目录中出现的模型和推理档位。上游返回的空目录直接保留。连接故障或服务端暂时错误时可返回已标注来源的内置 SWE-2 条目，真实模型权限由上游生成结果确认。模型目录、Provider 测试和 Share 请求都从同一绑定读取。
 
+供应商编辑页从同一账号目录获取原始模型 UID，可按名称和档位选择，也可手动输入。查询以账号和授权世代隔离，共用 Server 的五分钟缓存，并支持显式刷新。临时刷新故障时保留仍有效的实时缓存供转发使用。Claude 和 Codex 的全局固定模型默认 `swe-2-1-max`，Provider 连通性探测默认 `swe-2-1-low`。固定 Share 的健康探测采用实际固定路由，Client 的独立测试结果只有匹配该路由时才用于 Share 健康判断。两端展示目录使用同一 Devin SVG 图形。
+
 `internal/runtime/executor/helps/devin_wire.go` 提供 `GetChatMessage` 请求、二进制帧、工具增量、停止原因与用量的协议证据。数据面经 Server 自有转换接入 Messages、Responses、Chat Completions 以及 Responses compaction。客户端执行完整校验后的工具调用。流式成功终态依赖 Connect 尾帧、完整的 HTTP 响应体和仍然有效的账号版本。Claude 思考块等待迟到的签名，之后才发送后续文本。加密续接载荷保存原始思考正文与签名，Responses 续接限定在当前签名 Share、调用人、Provider 和账号版本范围内。Claude `count_tokens` 返回本地估算并附带标记。
 
 本地 Devin 回归覆盖已签名的三类推理请求、UTF-8 增量、工具调用和工具结果、签名回放、压缩续接、配额读取，以及上游截断、限流和凭据失效。正式构建的本地 smoke 核对了两个 Profile、管理员权限、PKCE URL、授权替换和取消。

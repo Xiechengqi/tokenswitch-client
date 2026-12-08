@@ -99,7 +99,7 @@ export function getAuthCenterProviders(
     {
       providerType: "devin_oauth",
       value: "devin",
-      icon: <ProviderIcon icon="custom" name="Devin" size={24} />,
+      icon: <ProviderIcon icon="devin" name="Devin" size={24} />,
       title: "Devin OAuth",
       description: t("devinOauth.description"),
       content: <DevinOAuthSection showLoggedInAccounts />,

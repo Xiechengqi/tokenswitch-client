@@ -132,12 +132,9 @@ export const serverProviderPresets: Readonly<
     "name": "Devin OAuth",
     "websiteUrl": "https://devin.ai/cli",
     "notes": "",
-    "settingsConfig": {
-      "env": { "ANTHROPIC_MODEL": "auto" },
-      "modelMapping": { "mode": "passthrough" }
-    },
+    "settingsConfig": {},
     "category": "official",
-    "icon": "custom"
+    "icon": "devin"
   },
   "claude.qoder_cosy": {
     "name": "Qoder OAuth",
@@ -583,12 +580,9 @@ export const serverProviderPresets: Readonly<
     "name": "Devin OAuth",
     "websiteUrl": "https://devin.ai/cli",
     "notes": "",
-    "settingsConfig": {
-      "env": { "OPENAI_MODEL": "auto" },
-      "modelMapping": { "mode": "passthrough" }
-    },
+    "settingsConfig": {},
     "category": "official",
-    "icon": "custom"
+    "icon": "devin"
   },
   "codex.qoder_cosy": {
     "name": "Qoder OAuth",

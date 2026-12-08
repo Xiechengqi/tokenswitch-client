@@ -83,6 +83,7 @@ export interface ProviderRegistryProfile {
   modelPolicy: ProviderModelPolicy;
   allowedModelPolicies?: ProviderModelPolicy[];
   defaultUpstreamModel?: string;
+  defaultTestModel?: string;
   requiresExplicitUpstreamModel?: boolean;
   visibility: "visible" | "hidden";
   creationPolicy: "create_allowed" | "existing_only";

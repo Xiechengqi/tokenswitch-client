@@ -180,6 +180,18 @@ impl DevinCatalog {
 }
 
 impl DevinModel {
+    pub fn exact_uids(&self) -> impl Iterator<Item = (&str, Option<&'static str>)> {
+        let separate_default = !self.variants.values().any(|uid| uid == &self.default_uid);
+        separate_default
+            .then_some((self.default_uid.as_str(), None))
+            .into_iter()
+            .chain(EFFORTS.into_iter().filter_map(|effort| {
+                self.variants
+                    .get(effort)
+                    .map(|uid| (uid.as_str(), Some(effort)))
+            }))
+    }
+
     pub fn reasoning_efforts(&self) -> Vec<String> {
         EFFORTS
             .iter()

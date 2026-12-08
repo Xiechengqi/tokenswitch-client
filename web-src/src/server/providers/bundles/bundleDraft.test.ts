@@ -31,6 +31,18 @@ import {
 } from "./bundleDraft";
 import { createDraftForSelectedFamily } from "./bundleDefaults";
 
+it("uses independent Devin defaults for global fixed routing and the selected test app", () => {
+  const draft = createProviderBundleDraft(familyById("family.devin_oauth")!);
+  expect(toProviderBundleWriteDraft(draft)).toMatchObject({
+    modelPolicyScope: "global", modelPolicy: "single", upstreamModel: "swe-2-1-max", testModel: "swe-2-1-low",
+  });
+  expect(draft.surfaces.map(({ upstreamModel }) => upstreamModel)).toEqual(["swe-2-1-max", "swe-2-1-max"]);
+  draft.testModel = "custom-test";
+  const other = draft.testApp === "claude" ? "codex" : "claude";
+  expect(bundleProbeModel(draft, draft.testApp, "server-default").effectiveModel).toBe("custom-test");
+  expect(bundleProbeModel(draft, other, "server-default").effectiveModel).toBe("swe-2-1-low");
+});
+
 describe("Buddy probe model selection", () => {
   it("follows single upstream models and keeps passthrough overrides without global GPT defaults", () => {
     for (const product of ["workbuddy_oauth", "codebuddy_oauth"]) {

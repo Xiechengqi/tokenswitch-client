@@ -38,7 +38,7 @@
     "family.google_oauth": { "category": "google", "icon": "gemini" },
     "family.grok_oauth": { "category": "xai", "icon": "grok" },
     "family.kimi_code": { "category": "kimi", "icon": "kimi" },
-    "family.devin_oauth": { "category": "devin", "icon": "custom" },
+    "family.devin_oauth": { "category": "devin", "icon": "devin" },
     "family.qoder_cosy": { "category": "qoder", "icon": "qoder" },
     "family.codebuddy_oauth": { "category": "codebuddy", "icon": "codebuddy" },
     "family.workbuddy_oauth": { "category": "workbuddy", "icon": "workbuddy" },

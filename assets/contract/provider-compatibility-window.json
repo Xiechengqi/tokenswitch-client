@@ -17,7 +17,7 @@
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "c5e1391bbfa6ada7e760dc69ac3faaa489cd1505557662d76377e7e8c1b3a940"
+      "sha256": "2114d73bcd65b6daa66aba100b71488bf31f892ae5ce5e8848c20ef9ed231410"
     },
     {
       "path": "src/domain/providers/credentials.rs",
@@ -33,7 +33,7 @@
     },
     {
       "path": "src/domain/providers/runtime.rs",
-      "sha256": "6a9fbb36ab024d80ea0e1634077ed46117a9d6df73e93d839fb50b5af81602c4"
+      "sha256": "11b1a237d66f6a13697109875b3aefc4adb6ea5272aa5b37bcbdb027ea62b3c0"
     },
     {
       "path": "src/domain/providers/store.rs",

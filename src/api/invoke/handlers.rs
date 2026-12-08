@@ -326,6 +326,50 @@ pub(in crate::api) async fn web_fetch_saved_provider_models(
     )
 }
 
+pub(in crate::api) async fn web_fetch_devin_account_models(
+    state: &ServerState,
+    args: &Value,
+) -> Result<Value, ApiError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Request {
+        account_id: String,
+        auth_identity_generation: u64,
+        #[serde(default)]
+        force_refresh: bool,
+    }
+    let input: Request = serde_json::from_value(args.clone()).map_err(ApiError::bad_request)?;
+    let runtime = state
+        .prepare_devin_account(
+            &input.account_id,
+            input.auth_identity_generation,
+            std::time::Duration::from_secs(15),
+            input.force_refresh,
+        )
+        .await
+        .map_err(ApiError::proxy)?;
+    if !state.devin_account_is_current(&runtime.version).await {
+        return Err(ApiError::conflict("Devin Account binding changed"));
+    }
+    let catalog = &runtime.catalog;
+    let models: Vec<_> = catalog
+        .models()
+        .flat_map(|model| {
+            model.exact_uids().map(
+                move |(uid, effort)| json!({"id":uid,"displayName":model.label,"effort":effort}),
+            )
+        })
+        .collect();
+    Ok(json!({
+        "accountId": input.account_id,
+        "authIdentityGeneration": input.auth_identity_generation,
+        "models": models,
+        "source": catalog.source,
+        "stale": catalog.observed_at_ms.is_none(),
+        "fetchedAtMs": catalog.observed_at_ms,
+    }))
+}
+
 pub(in crate::api) async fn web_fetch_buddy_account_models(
     state: &ServerState,
     args: &Value,

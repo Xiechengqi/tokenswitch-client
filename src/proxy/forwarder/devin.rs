@@ -20,6 +20,7 @@ pub(super) struct DevinForwardOptions {
     pub route: ProxyRoute,
     pub body: Bytes,
     pub request_context: UsageLogContext,
+    pub provider_test: bool,
     pub account_in_flight_guard: Option<AccountInFlightGuard>,
     pub share_invocation_guard: Option<ShareInFlightGuard>,
     pub memory: Option<RequestMemoryBudget>,
@@ -64,7 +65,12 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
     }
     let account = options
         .state
-        .prepare_devin_account(account_id, generation, options.execution.request_timeout())
+        .prepare_devin_account(
+            account_id,
+            generation,
+            options.execution.request_timeout(),
+            false,
+        )
         .await?;
     let scope = binding_scope(&options, &account);
     let continuation = continuation_scope(&options, &account, &scope).await;
@@ -80,8 +86,9 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("auto");
     let requested = source["model"].as_str().unwrap_or("auto").to_owned();
-    let model = match &options.execution.plan.model_policy {
-        RuntimeModelPolicy::Passthrough => adapters::configured_model_aliases(
+    let model = match (&options.execution.plan.model_policy, options.provider_test) {
+        (_, true) => input_model.into(),
+        (RuntimeModelPolicy::Passthrough, false) => adapters::configured_model_aliases(
             &options.stored.provider.settings_config,
             options.stored.app,
             ProviderType::DevinOAuth,
@@ -89,7 +96,7 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
         .into_iter()
         .find_map(|(alias, target)| (alias == input_model).then_some(target))
         .unwrap_or_else(|| input_model.into()),
-        RuntimeModelPolicy::Single { upstream_model } => upstream_model.clone(),
+        (RuntimeModelPolicy::Single { upstream_model }, false) => upstream_model.clone(),
     };
     let prepared_memory = transport::reserve(
         options.memory.as_ref(),

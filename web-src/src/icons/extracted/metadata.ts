@@ -6,6 +6,7 @@ export interface IconMetadata {
 
 export const iconMetadata: Record<string, IconMetadata> = {
   opencode: { name: "opencode", displayName: "OpenCode", defaultColor: "currentColor" },
+  devin: { name: "devin", displayName: "Devin", defaultColor: "currentColor" },
   custom: {
     name: "custom",
     displayName: "Custom Provider",

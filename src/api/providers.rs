@@ -3181,7 +3181,7 @@ pub(in crate::api) async fn fetch_provider_models_inner(
             .map(Duration::from_millis)
             .unwrap_or_else(|| execution.request_timeout());
         let runtime = state
-            .prepare_devin_account(account_id, generation, timeout)
+            .prepare_devin_account(account_id, generation, timeout, false)
             .await
             .map_err(ApiError::proxy)?;
         if !state
@@ -5019,9 +5019,19 @@ pub(in crate::api) fn provider_test_model(
 ) -> String {
     if stored.provider_type == ProviderType::DevinOAuth {
         return override_model
-            .filter(|model| !model.trim().is_empty())
-            .unwrap_or("auto")
-            .into();
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let defaults =
+                    crate::domain::providers::runtime::ProviderRuntimeDefaults::default();
+                crate::domain::providers::runtime::runtime_test_model(
+                    stored,
+                    stored.resource.profile_id.is_some(),
+                    &defaults,
+                )
+            })
+            .unwrap_or_else(|| "auto".into());
     }
     if matches!(
         stored.provider_type,

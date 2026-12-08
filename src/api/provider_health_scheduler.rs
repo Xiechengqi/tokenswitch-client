@@ -75,6 +75,12 @@ pub(crate) struct RecordedProviderProbe {
     pub(crate) snapshot: Option<ProviderHealthSnapshot>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ProviderProbeTarget {
+    TestModel,
+    ShareRoute,
+}
+
 #[derive(Debug, Clone)]
 struct HealthTarget {
     provider: StoredProvider,
@@ -289,9 +295,12 @@ async fn process_initial_health_target(
     }
     if let Some(block) = quota_block_for_provider(&target.provider, Some(&accounts)) {
         let active_shares = current_active_shares_for_provider(state, &target.provider).await;
-        let model = plan.test_model.clone().unwrap_or_else(|| {
-            provider_test_model(target.provider.app, &target.provider, None, Some(config))
-        });
+        let model = plan
+            .health_probe_model()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                provider_test_model(target.provider.app, &target.provider, None, Some(config))
+            });
         let health_fingerprint = plan.health_fingerprint();
         let mut refreshes = Vec::with_capacity(active_shares.len());
         for share in &active_shares {
@@ -313,8 +322,14 @@ async fn process_initial_health_target(
         return Ok(None);
     }
 
-    let probe =
-        probe_provider_and_record_locked(state, &target.provider, config, SCHEDULED_SOURCE).await?;
+    let probe = probe_provider_and_record_locked(
+        state,
+        &target.provider,
+        config,
+        SCHEDULED_SOURCE,
+        ProviderProbeTarget::ShareRoute,
+    )
+    .await?;
     if probe.probe_support == ProviderProbeSupport::Unsupported {
         tracing::debug!(
             app = target.provider.app.as_str(),
@@ -436,8 +451,14 @@ async fn confirm_health_target(
     if quota_block_for_provider(&current, Some(&accounts)).is_some() {
         return Ok(());
     }
-    let confirmation =
-        probe_provider_and_record_locked(state, &current, config, CONFIRMATION_SOURCE).await?;
+    let confirmation = probe_provider_and_record_locked(
+        state,
+        &current,
+        config,
+        CONFIRMATION_SOURCE,
+        ProviderProbeTarget::ShareRoute,
+    )
+    .await?;
     drop(probe_guard);
     if let Some(snapshot) = confirmation
         .snapshot
@@ -463,11 +484,12 @@ pub(crate) async fn probe_provider_and_record(
     provider: &StoredProvider,
     config: &ProviderHealthCheckConfig,
     source: &str,
+    target: ProviderProbeTarget,
 ) -> anyhow::Result<RecordedProviderProbe> {
     let _probe = state
         .lock_provider_health_probe(provider.app, &provider.provider.id)
         .await;
-    probe_provider_and_record_locked(state, provider, config, source).await
+    probe_provider_and_record_locked(state, provider, config, source, target).await
 }
 
 async fn probe_provider_and_record_locked(
@@ -475,6 +497,7 @@ async fn probe_provider_and_record_locked(
     provider: &StoredProvider,
     config: &ProviderHealthCheckConfig,
     source: &str,
+    target: ProviderProbeTarget,
 ) -> anyhow::Result<RecordedProviderProbe> {
     let Some(plan) = state
         .provider_runtime_plan(provider.app, &provider.provider.id)
@@ -496,10 +519,12 @@ async fn probe_provider_and_record_locked(
         });
     };
     let support = provider_probe_support(&plan);
-    let model = plan
-        .test_model
-        .clone()
-        .unwrap_or_else(|| provider_test_model(provider.app, provider, None, Some(config)));
+    let model = match target {
+        ProviderProbeTarget::TestModel => plan.test_model.as_deref(),
+        ProviderProbeTarget::ShareRoute => plan.health_probe_model(),
+    }
+    .map(str::to_owned)
+    .unwrap_or_else(|| provider_test_model(provider.app, provider, None, Some(config)));
     if support == ProviderProbeSupport::Unsupported {
         return Ok(RecordedProviderProbe {
             result: failed_probe_result(
@@ -526,12 +551,16 @@ async fn probe_provider_and_record_locked(
     let health_fingerprint = plan.health_fingerprint();
     let (result, runtime_fingerprint) =
         run_probe_with_retries(state, provider, &query, config, &model, &health_fingerprint).await;
-    if !probe_matches_target_generation(
-        provider.resource.revision,
-        &health_fingerprint,
-        &result,
-        &runtime_fingerprint,
-    ) {
+    if plan
+        .health_probe_model()
+        .is_some_and(|route| route != model)
+        || !probe_matches_target_generation(
+            provider.resource.revision,
+            &health_fingerprint,
+            &result,
+            &runtime_fingerprint,
+        )
+    {
         return Ok(RecordedProviderProbe {
             result,
             probe_support: support,
@@ -607,7 +636,7 @@ pub(crate) async fn record_provider_test_response(
     };
     if plan.health_fingerprint() != expected_health_fingerprint
         || response.runtime_fingerprint != plan.runtime_fingerprint
-        || plan.test_model.as_deref() != Some(result.model_used.as_str())
+        || plan.health_probe_model() != Some(result.model_used.as_str())
     {
         return Ok(None);
     }
@@ -676,7 +705,14 @@ pub(crate) async fn check_share_binding(
         .await;
     }
 
-    let probe = probe_provider_and_record(state, provider, config, source).await?;
+    let probe = probe_provider_and_record(
+        state,
+        provider,
+        config,
+        source,
+        ProviderProbeTarget::ShareRoute,
+    )
+    .await?;
     if let Some(snapshot) = probe
         .snapshot
         .as_ref()
@@ -805,8 +841,7 @@ async fn check_share_binding_group(
         "Provider runtime no longer supports model testing"
     );
     let requested_model = plan
-        .test_model
-        .as_deref()
+        .health_probe_model()
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .ok_or_else(|| anyhow::anyhow!("Provider test model is unavailable for Router batch"))?;
@@ -918,7 +953,14 @@ async fn check_share_binding_group(
         return Ok(output);
     }
 
-    let probe = probe_provider_and_record_locked(state, &provider, config, source).await?;
+    let probe = probe_provider_and_record_locked(
+        state,
+        &provider,
+        config,
+        source,
+        ProviderProbeTarget::ShareRoute,
+    )
+    .await?;
     let Some(snapshot) = probe
         .snapshot
         .as_ref()
@@ -1447,7 +1489,8 @@ async fn record_quota_block(
         .await;
     let model = runtime_plan
         .as_ref()
-        .and_then(|plan| plan.test_model.clone())
+        .and_then(|plan| plan.health_probe_model())
+        .map(str::to_owned)
         .unwrap_or_else(|| provider_test_model(provider.app, provider, None, Some(config)));
     let health_fingerprint = runtime_plan.map(|plan| plan.health_fingerprint());
     record_quota_block_with_identity(

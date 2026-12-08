@@ -1,5 +1,17 @@
 {
   "devinOauth": {
+    "models": {
+      "choose": "选择 Devin 模型",
+      "search": "搜索模型名称或 UID",
+      "refresh": "刷新模型目录",
+      "noMatch": "没有匹配的模型。",
+      "selectAccount": "请选择 Devin 账号以读取模型。",
+      "loading": "正在读取 Devin 模型…",
+      "failed": "目录读取失败。{{message}}",
+      "unavailable": "实时目录暂不可用，可手动输入模型 UID。",
+      "empty": "当前账号返回了空目录。",
+      "updated": "账号目录更新于 {{time}}。"
+    },
     "description": "将 Devin CLI 订阅用于 Claude Code 或 Codex。",
     "start": "授权 Devin",
     "restart": "重新发起授权",

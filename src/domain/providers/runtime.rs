@@ -539,10 +539,19 @@ pub struct ProviderRuntimePlan {
 }
 
 impl ProviderRuntimePlan {
+    pub fn health_probe_model(&self) -> Option<&str> {
+        match (&self.model_policy, self.driver_id.as_str()) {
+            (RuntimeModelPolicy::Single { upstream_model }, "special.devin_oauth") => {
+                Some(upstream_model)
+            }
+            _ => self.test_model.as_deref(),
+        }
+    }
+
     pub fn health_fingerprint(&self) -> String {
         runtime_fingerprint(&json!({
             "runtimeFingerprint": self.runtime_fingerprint,
-            "testModel": self.test_model,
+            "testModel": self.health_probe_model(),
             "probePolicyFingerprint": self.probe_policy_fingerprint,
         }))
         .expect("Provider health fingerprint input is serializable")
@@ -1312,7 +1321,7 @@ pub fn validate_custom_user_agent(value: &str) -> anyhow::Result<String> {
     Ok(value.to_string())
 }
 
-fn runtime_test_model(
+pub(crate) fn runtime_test_model(
     stored: &StoredProvider,
     profiled: bool,
     defaults: &ProviderRuntimeDefaults,
@@ -1363,13 +1372,23 @@ fn runtime_test_model(
                 .flatten()
         })
         .or_else(|| {
+            stored
+                .resource
+                .profile_id
+                .as_ref()
+                .and_then(|id| profile_by_id(id.as_str()))
+                .and_then(|profile| profile.default_test_model.clone())
+        })
+        .or_else(|| {
             if matches!(
                 stored.provider_type,
                 ProviderType::TraeRaw | ProviderType::TraeIntl | ProviderType::OpenCodeZen
             ) {
                 return None;
             }
-            if stored.provider_type.is_buddy_oauth() {
+            if stored.provider_type.is_buddy_oauth()
+                || stored.provider_type == ProviderType::DevinOAuth
+            {
                 Some("auto".to_string())
             } else {
                 Some(defaults.test_models.for_app(stored.app).to_string())

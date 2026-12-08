@@ -75,7 +75,12 @@ pub fn provider_identity(provider: &StoredProvider) -> Option<ProviderIdentity> 
         display_name: provider.provider.name.clone(),
         icon: Some(
             extra_string("icon")
-                .filter(|icon| !(family.family_id == "family.opencode_zen" && icon == "custom"))
+                .filter(|icon| {
+                    !(matches!(
+                        family.family_id.as_str(),
+                        "family.opencode_zen" | "family.devin_oauth"
+                    ) && icon == "custom")
+                })
                 .unwrap_or_else(|| presentation.icon.clone()),
         ),
         icon_color: extra_string("iconColor"),

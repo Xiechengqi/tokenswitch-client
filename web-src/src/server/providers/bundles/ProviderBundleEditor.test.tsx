@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   upsertBundle: vi.fn(), getBundle: vi.fn(), shareSave: vi.fn(), toastError: vi.fn(), onSaved: vi.fn(),
   validateBundleDraft: vi.fn(), previewGrant: vi.fn(), preflight: vi.fn(),
   shares: [] as ShareRecord[],
-  fetchBuddyAccountModels: vi.fn(), getBundles: vi.fn(), getBundleDeletePreview: vi.fn(),
+  fetchBuddyAccountModels: vi.fn(), fetchDevinAccountModels: vi.fn(), getBundles: vi.fn(), getBundleDeletePreview: vi.fn(),
   accounts: [] as ManagedAuthAccount[],
 }));
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: vi.fn() } }));
@@ -27,6 +27,7 @@ vi.mock("@/lib/api/providers", () => ({ providersApi: {
   getBundleDeletePreview: mocks.getBundleDeletePreview,
   validateBundleDraft: mocks.validateBundleDraft,
   fetchBuddyAccountModels: mocks.fetchBuddyAccountModels,
+  fetchDevinAccountModels: mocks.fetchDevinAccountModels,
   getRequestDefaults: async () => ({ requestTimeoutSeconds: 300, streamFirstByteTimeoutSeconds: 120, streamIdleTimeoutSeconds: 300 }),
   getHealthCheckConfig: async () => ({ timeoutSeconds: 30, maxRetries: 0, degradedThresholdSeconds: 10, testModels: { claude: "test", codex: "test", gemini: "test" } }),
 } }));
@@ -329,6 +330,70 @@ describe("Provider Bundle editor save stages", () => {
       } finally {
         await act(async () => root.unmount()); client.clear(); container.remove();
       }
+    }
+  });
+
+  it("shares the bound Devin catalog between editable routing and test fields", async () => {
+    mocks.accounts = [{
+      id: "devin-connected", provider: "devin_oauth", authIdentityGeneration: 1,
+      login: "devin-user", email: null, displayName: "Devin", avatar_url: null,
+      authenticated_at: 1, is_default: true, github_domain: "",
+      subscriptionExpiry: { capability: "automatic", rule: null, ruleNextExpiresAt: null, automaticExpiresAt: null,
+        legacyManualExpiresAt: null, manualExpiresAt: null, effectiveExpiresAt: null, source: null, kind: null },
+    }];
+    mocks.fetchDevinAccountModels.mockImplementation(async (identity, force) => ({
+      ...identity, stale: false, source: "devin_cli_model_configs", fetchedAtMs: Date.now(),
+      models: force ? [] : [
+        { id: "swe-2-1-low", displayName: "SWE-2.1", effort: "low" },
+        { id: "swe-2-1-max", displayName: "SWE-2.1", effort: "max" },
+      ],
+    }));
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["managed-auth-status", "devin_oauth"], { accounts: mocks.accounts, authenticated: true, default_account_id: "devin-connected" });
+    client.setQueryData(["account-capabilities"], [{ providerType: "devin_oauth", inferenceBindingSupported: true, credentialOwnership: "managed_account" }]);
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}>
+        <ProviderBundleEditor initialFamilyId="family.devin_oauth" onSaved={mocks.onSaved} onCancel={() => {}} />
+      </QueryClientProvider>));
+      expect(mocks.fetchDevinAccountModels).not.toHaveBeenCalled();
+      const next = [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent === i18n.t("common.next"))!;
+      await act(async () => next.click());
+      await act(async () => container.querySelector<HTMLButtonElement>("#bundle-card-diagnostics")!.click());
+      const upstream = container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel")!;
+      const probe = container.querySelector<HTMLInputElement>("#provider-bundle-test-model")!;
+      expect(upstream.value).toBe("swe-2-1-max");
+      expect(probe.value).toBe("swe-2-1-low");
+      expect(probe.disabled).toBe(false);
+      expect(mocks.fetchDevinAccountModels).toHaveBeenCalledTimes(1);
+      expect(mocks.fetchDevinAccountModels).toHaveBeenCalledWith(
+        { accountId: "devin-connected", authIdentityGeneration: 1 }, false, expect.any(AbortSignal),
+      );
+      const choose = probe.parentElement!.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("devinOauth.models.choose")}"]`)!;
+      await act(async () => choose.click());
+      const max = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+        .find((option) => option.textContent?.includes("swe-2-1-max"))!;
+      await act(async () => max.click());
+      expect(probe.value).toBe("swe-2-1-max");
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(upstream, "custom-uid");
+        upstream.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      const refresh = upstream.parentElement!.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("devinOauth.models.refresh")}"]`)!;
+      await act(async () => refresh.click());
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(mocks.fetchDevinAccountModels.mock.lastCall?.[1]).toBe(true);
+      expect(container.textContent).toContain(i18n.t("devinOauth.models.empty"));
+      expect(upstream.value).toBe("custom-uid");
+      expect(probe.value).toBe("swe-2-1-max");
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+      container.remove();
     }
   });
 

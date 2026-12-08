@@ -54,6 +54,15 @@ interface SavedProviderModels {
   models: Array<{ id: string; upstreamModel: string; displayName?: string | null }>;
 }
 
+export interface DevinAccountModels {
+  accountId: string;
+  authIdentityGeneration: number;
+  models: Array<{ id: string; displayName: string; effort: string | null }>;
+  source: string;
+  stale: boolean;
+  fetchedAtMs: number | null;
+}
+
 export interface BuddyAccountModels {
   providerType: BuddyProviderType;
   accountId: string;
@@ -508,6 +517,19 @@ export const providersApi = {
   },
   async fetchZenModels(forceRefresh = false, signal?: AbortSignal): Promise<ZenModelCatalog> {
     return invokeCommand<ZenModelCatalog>("fetch_opencode_zen_models", { forceRefresh }, { cache: "no-store", signal });
+  },
+  async fetchDevinAccountModels(
+    identity: { accountId: string; authIdentityGeneration: number },
+    forceRefresh = false,
+    signal?: AbortSignal,
+  ): Promise<DevinAccountModels> {
+    const catalog = await invokeCommand<DevinAccountModels>(
+      "fetch_devin_account_models", { ...identity, forceRefresh }, { cache: "no-store", signal },
+    );
+    if (catalog.accountId !== identity.accountId || catalog.authIdentityGeneration !== identity.authIdentityGeneration) {
+      throw new Error("Devin account changed during model discovery");
+    }
+    return catalog;
   },
   async fetchBuddyAccountModels(
     identity: { providerType: BuddyProviderType; accountId: string; authIdentityGeneration: number },

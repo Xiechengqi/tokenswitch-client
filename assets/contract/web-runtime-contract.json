@@ -1110,6 +1110,14 @@
       "notes": "Discover models for an existing Grok, Qoder, or Kimi binding at its expected provider revision and runtime fingerprint."
     },
     {
+      "name": "fetch_devin_account_models",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "accounts",
+      "notes": "Authenticated Devin account catalog for saved and unsaved Provider forms. Returns exact upstream UIDs and catalog freshness for the selected account generation."
+    },
+    {
       "name": "fetch_buddy_account_models",
       "workspaceAccess": "tenant",
       "support": "native",

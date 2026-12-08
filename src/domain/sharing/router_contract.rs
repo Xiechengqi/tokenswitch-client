@@ -1838,7 +1838,7 @@ fn provider_model_probe(
     if health::provider_probe_support(plan) != health::ProviderProbeSupport::Supported {
         return None;
     }
-    let test_model = plan.test_model.as_deref()?.trim();
+    let test_model = plan.health_probe_model()?.trim();
     if test_model.is_empty() {
         return None;
     }

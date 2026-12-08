@@ -1,5 +1,17 @@
 {
   "devinOauth": {
+    "models": {
+      "choose": "Devin モデルを選択",
+      "search": "モデル名または UID を検索",
+      "refresh": "モデル一覧を更新",
+      "noMatch": "該当するモデルがありません。",
+      "selectAccount": "モデルを取得する Devin アカウントを選択してください。",
+      "loading": "Devin モデルを取得中…",
+      "failed": "モデル一覧を取得できませんでした。{{message}}",
+      "unavailable": "最新の一覧を取得できません。モデル UID を手入力できます。",
+      "empty": "このアカウントから返されたモデル一覧は空です。",
+      "updated": "アカウントのモデル一覧を {{time}} に更新しました。"
+    },
     "description": "Devin CLI のサブスクリプションを Claude Code または Codex で使用します。",
     "start": "Devin を認証",
     "restart": "認証をやり直す",

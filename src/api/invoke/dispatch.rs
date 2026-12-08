@@ -1768,6 +1768,7 @@ async fn web_invoke_dispatch(
                 &stored,
                 &config,
                 "tokenswitch-manual",
+                crate::api::provider_health_scheduler::ProviderProbeTarget::TestModel,
             )
             .await
             .map_err(ApiError::internal)?;
@@ -1816,6 +1817,7 @@ async fn web_invoke_dispatch(
                     &stored,
                     &config,
                     "tokenswitch-manual",
+                    crate::api::provider_health_scheduler::ProviderProbeTarget::TestModel,
                 )
                 .await
                 .map_err(ApiError::internal)?;
@@ -1840,6 +1842,7 @@ async fn web_invoke_dispatch(
             Ok(json!(results))
         }
         "fetch_saved_provider_models" => web_fetch_saved_provider_models(state, &args).await,
+        "fetch_devin_account_models" => web_fetch_devin_account_models(state, &args).await,
         "fetch_buddy_account_models" => web_fetch_buddy_account_models(state, &args).await,
         "fetch_opencode_zen_models" => web_fetch_opencode_zen_models(state, &args).await,
         "fetch_models_for_config" => web_fetch_models_for_config(state, &args).await,
