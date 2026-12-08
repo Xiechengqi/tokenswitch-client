@@ -161,6 +161,7 @@ async fn serve_devin_fixture_with_catalog(
                 let decoded = wire::ChatRequest::decode(body.slice(5..)).unwrap();
                 assert_eq!(decoded.metadata.session_token, "devin-session-token$fixture");
                 assert!(expected_uids.contains(&decoded.model_uid.as_str()), "{}", decoded.model_uid);
+                let token_limit = decoded.completion.max_tokens;
                 let control = decoded.prompts.last().and_then(|prompt| prompt.text.as_deref()).unwrap_or_default().to_owned();
                 let patch = decoded.tools.iter().any(|tool| tool.name.contains("apply_patch"))
                     && !decoded.prompts.iter().any(|prompt| prompt.source == 4);
@@ -205,12 +206,18 @@ async fn serve_devin_fixture_with_catalog(
                         ..Default::default()
                     }.encode_to_vec()));
                 } else {
-                    frames.push(text_frame(b"hello \xe4\xbd"));
-                    frames.push(text_frame(b"\xa0"));
+                    let (stop, output_tokens) = if token_limit == 1 {
+                        frames.push(text_frame(b"h"));
+                        (3, 1)
+                    } else {
+                        frames.push(text_frame(b"hello \xe4\xbd"));
+                        frames.push(text_frame(b"\xa0"));
+                        (2, 2)
+                    };
                     if control != "truncate" {
                         frames.push(connect_frame(0, &wire::ChatFrame {
-                            stop: 2,
-                            usage: vec![wire::WireUsage { prompt:vec![5],completion:Some(2),
+                            stop,
+                            usage: vec![wire::WireUsage { prompt:vec![5],completion:Some(output_tokens),
                                 cache_read:Some(3), cache_write:vec![1], ..Default::default() }],
                             ..Default::default()
                         }.encode_to_vec()));
@@ -357,7 +364,7 @@ async fn devin_default_models_route_admin_tests_and_share_probes_to_their_own_ui
             AppKind::Codex,
             "/v1/responses",
             json!({
-                "model":"swe-2-1-low", "input":"ping", "max_output_tokens":32
+                "model":"swe-2-1-low", "input":"ping", "max_output_tokens":1, "stream":true
             }),
         ),
     ] {
@@ -401,16 +408,33 @@ async fn devin_default_models_route_admin_tests_and_share_probes_to_their_own_ui
         assert!(health.result.success, "{:?}", health.result);
         assert_eq!(health.result.model_used, "swe-2-1-max");
         assert!(health.snapshot.is_some());
-        call_devin(&state, app, path, body, StatusCode::OK).await;
+        let body = call_devin(&state, app, path, body, StatusCode::OK).await;
+        if app == AppKind::Codex {
+            let events = devin_events(&body);
+            let terminal = events.last().unwrap();
+            assert_eq!(terminal["type"], "response.incomplete", "{body}");
+            assert_eq!(
+                terminal["response"]["incomplete_details"]["reason"],
+                "max_output_tokens"
+            );
+            assert_eq!(terminal["response"]["usage"]["output_tokens"], 1);
+        }
     }
     let requests = upstream.requests.lock().unwrap();
-    let models: Vec<_> = requests
+    let models_and_limits: Vec<_> = requests
         .iter()
-        .map(|request| request.model_uid.as_str())
+        .map(|request| (request.model_uid.as_str(), request.completion.max_tokens))
         .collect();
     assert_eq!(
-        models,
-        ["swe-2-1-low", "swe-2-1-max", "swe-2-1-max"].repeat(2)
+        models_and_limits,
+        [
+            ("swe-2-1-low", 1),
+            ("swe-2-1-max", 1),
+            ("swe-2-1-max", 32),
+            ("swe-2-1-low", 1),
+            ("swe-2-1-max", 1),
+            ("swe-2-1-max", 1),
+        ]
     );
     server.abort();
 }

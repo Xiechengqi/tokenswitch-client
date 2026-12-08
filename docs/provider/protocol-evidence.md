@@ -3921,3 +3921,11 @@ Server 注册了 `claude.devin_oauth` 和 `codex.devin_oauth` 两个 Profile，�
 本地 Devin 回归覆盖已签名的三类推理请求、UTF-8 增量、工具调用和工具结果、签名回放、压缩续接、配额读取，以及上游截断、限流和凭据失效。正式构建的本地 smoke 核对了两个 Profile、管理员权限、PKCE URL、授权替换和取消。
 
 真实 Devin 账号的换码、订阅额度、模型权限、生成与扩展语义仍为 `live_pending`。离线验收使用 Server 的签名 Share 与本地 Connect 上游，不依赖外部参考仓库。
+
+### Devin HTTP/2 流结束（2026-12-08）
+
+线上 Client `13d9f7c` 的自动健康检查在 03:30 和 04:00 UTC 收到 HTTP 200，随后记录 `streamIncomplete`。同一绑定账号的八次 HTTP/2 诊断中，`reqwest::Response::chunk()` 都在合法 Connect trailer 后返回 `Some(Bytes::new())`，再返回 `None`。六次 1 token 请求产生 `stop=3`，两次 128 token 请求自然结束并产生 `stop=2`。旧 Client 将尾部空块判为 502，并在已开始的 Responses SSE 中发送 `response.failed`。
+
+Client 在同一空闲截止点内跳过 HTTP body 的空块，并在验证 Connect trailer 后等到干净 EOF 才确认结束。实际尾部数据和读取错误仍走 502，空闲超时走 504。固定路由的 Codex 探针在 `swe-2-1-max` 上验证 1 token 的 `response.incomplete`，独立连通性探针使用 `swe-2-1-low`。
+
+回环 Hyper HTTP/2 夹具确认 `reqwest` 在 trailer 后实际收到空 DATA。旧实现复现 502，修复后包括该用例在内的 21 项 Devin 专项回归通过。传输测试覆盖直接 EOF、空块后的 EOF、分片帧、非空尾数据、读失败、持续空块导致的超时、错误 trailer 与截断。签名 Share 和探针夹具验证自然结束与达到输出上限的 Responses SSE 终态。修复制品的线上健康周期验收为 `live_pending`。

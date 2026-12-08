@@ -245,10 +245,20 @@ impl DevinStream {
     }
 
     async fn read_chunk(&mut self) -> Result<Option<Bytes>, ProxyError> {
-        tokio::time::timeout(self.idle_timeout, self.response.chunk())
-            .await
-            .map_err(|_| timeout_error())?
-            .map_err(|_| ProxyError::bad_gateway("Devin stream read failed"))
+        let deadline = tokio::time::Instant::now() + self.idle_timeout;
+        loop {
+            let chunk = tokio::time::timeout_at(deadline, self.response.chunk())
+                .await
+                .map_err(|_| timeout_error())?
+                .map_err(|_| ProxyError::bad_gateway("Devin stream read failed"))?;
+            if chunk.as_ref().is_none_or(|bytes| !bytes.is_empty()) {
+                return Ok(chunk);
+            }
+            // A ready empty DATA frame can win against the timeout without advancing the stream.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timeout_error());
+            }
+        }
     }
 }
 
@@ -354,4 +364,207 @@ pub(in crate::proxy) fn resize(
             .map_err(|error| error.into_proxy_error())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::future::ready;
+    use std::sync::Mutex;
+
+    use futures_util::{stream, StreamExt};
+    use http_body::{Body, Frame};
+    use http_body_util::{Full, StreamBody};
+    use hyper::server::conn::http2;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    const TRAILER: Bytes = Bytes::from_static(b"\x02\0\0\0\x02{}");
+
+    async fn http2_response<B>(body: B) -> reqwest::Response
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let body = Mutex::new(Some(body));
+            let service = service_fn(move |_| {
+                let body = body.lock().unwrap().take().unwrap();
+                ready(Ok::<_, Infallible>(hyper::Response::new(body)))
+            });
+            let _ = http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(socket), service)
+                .await;
+        });
+        let response = crate::infra::http::direct_client_builder()
+            .http2_prior_knowledge()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
+        response
+    }
+
+    fn chunks(data: Vec<Bytes>) -> impl Body<Data = Bytes, Error = Infallible> + Send {
+        StreamBody::new(stream::iter(
+            data.into_iter().map(|data| Ok(Frame::data(data))),
+        ))
+    }
+
+    fn connect_frame(flag: u8, payload: &[u8]) -> Bytes {
+        let mut frame = BytesMut::with_capacity(HEADER_LEN + payload.len());
+        frame.extend_from_slice(&[flag]);
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame.freeze()
+    }
+
+    fn devin_stream(response: reqwest::Response) -> DevinStream {
+        DevinStream {
+            response,
+            idle_timeout: Duration::from_secs(2),
+            memory: None,
+            chunk: Bytes::new(),
+            chunk_memory: None,
+            ended: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn devin_connect_trailer_allows_empty_http2_data_before_eof() {
+        // A streaming Hyper body sends an empty DATA frame to finish HTTP/2.
+        let mut raw = http2_response(chunks(vec![TRAILER])).await;
+        assert_eq!(raw.chunk().await.unwrap(), Some(TRAILER));
+        assert_eq!(raw.chunk().await.unwrap(), Some(Bytes::new()));
+        assert_eq!(raw.chunk().await.unwrap(), None);
+
+        for response in [
+            http2_response(Full::new(TRAILER)).await,
+            http2_response(chunks(vec![TRAILER])).await,
+            http2_response(chunks(vec![TRAILER, Bytes::new(), Bytes::new()])).await,
+        ] {
+            let mut stream = devin_stream(response);
+            assert!(stream.next().await.unwrap().is_none());
+            assert!(stream.ended);
+        }
+    }
+
+    #[tokio::test]
+    async fn devin_connect_reads_split_frames_across_empty_http2_data() {
+        let text = Bytes::from_static(b"hello");
+        let frame = connect_frame(
+            0,
+            &wire::ChatFrame {
+                text: vec![text.clone()],
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        let response = http2_response(chunks(vec![
+            frame.slice(..3),
+            Bytes::new(),
+            frame.slice(3..6),
+            Bytes::new(),
+            frame.slice(6..),
+            TRAILER,
+        ]))
+        .await;
+        let mut stream = devin_stream(response);
+        let (frame, _) = stream.next().await.unwrap().unwrap();
+        assert_eq!(frame.text, [text]);
+        assert!(stream.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn devin_connect_rejects_nonempty_data_after_trailer() {
+        let mut combined = BytesMut::from(TRAILER.as_ref());
+        combined.extend_from_slice(b"junk");
+        for data in [
+            vec![combined.freeze()],
+            vec![TRAILER, Bytes::new(), Bytes::from_static(b"junk")],
+        ] {
+            let mut stream = devin_stream(http2_response(chunks(data)).await);
+            let error = stream.next().await.err().unwrap();
+            assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+            assert!(
+                error
+                    .message
+                    .ends_with("Devin emitted data after its Connect trailer"),
+                "{error:?}"
+            );
+            assert!(!stream.ended);
+        }
+    }
+
+    #[tokio::test]
+    async fn devin_connect_rejects_http2_read_failure_after_empty_data() {
+        let (reset, allow_reset) = tokio::sync::oneshot::channel();
+        let frames = stream::iter([Ok(Frame::data(TRAILER)), Ok(Frame::data(Bytes::new()))]).chain(
+            stream::once(async move {
+                allow_reset.await.unwrap();
+                Err(std::io::Error::other("fixture stream reset"))
+            }),
+        );
+        let mut stream = devin_stream(http2_response(StreamBody::new(frames)).await);
+        // Let the trailer reach the client before the server resets the HTTP/2 stream.
+        stream.chunk = stream.response.chunk().await.unwrap().unwrap();
+        assert_eq!(stream.chunk, TRAILER);
+        let mut read = std::pin::pin!(stream.next());
+        assert!(futures_util::poll!(read.as_mut()).is_pending());
+        reset.send(()).unwrap();
+        let error = read.await.err().unwrap();
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        assert!(
+            error.message.ends_with("Devin stream read failed"),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn devin_empty_http2_data_does_not_extend_idle_timeout() {
+        let empty_frames = stream::unfold(10, |remaining| async move {
+            if remaining == 0 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            Some((Ok(Frame::data(Bytes::new())), remaining - 1))
+        });
+        let frames = stream::iter([Ok::<_, Infallible>(Frame::data(TRAILER))]).chain(empty_frames);
+        let mut stream = devin_stream(http2_response(StreamBody::new(frames)).await);
+        stream.idle_timeout = Duration::from_millis(120);
+        let error = stream.next().await.err().unwrap();
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(!stream.ended);
+    }
+
+    #[tokio::test]
+    async fn devin_connect_requires_a_valid_success_trailer() {
+        for (body, status) in [
+            (connect_frame(2, b"{"), StatusCode::BAD_GATEWAY),
+            (
+                connect_frame(2, br#"{"error":{"code":"unauthenticated"}}"#),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                connect_frame(2, br#"{"error":{"code":"resource_exhausted"}}"#),
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (TRAILER.slice(..6), StatusCode::BAD_GATEWAY),
+        ] {
+            let mut stream = devin_stream(http2_response(Full::new(body)).await);
+            let error = stream.next().await.err().unwrap();
+            assert_eq!(error.status, status);
+            assert!(!stream.ended);
+        }
+    }
 }
