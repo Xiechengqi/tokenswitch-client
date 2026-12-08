@@ -184,6 +184,17 @@ async fn serve_devin_fixture_with_catalog(
                         ..Default::default()
                     };
                     frames.push(connect_frame(0, &call.encode_to_vec()));
+                } else if control == "task-output" {
+                    frames.push(connect_frame(0, &wire::ChatFrame {
+                        calls: vec![wire::ToolDelta {
+                            id: "devin/task-output".into(),
+                            name: "TaskOutput".into(),
+                            arguments: Bytes::from_static(br#"{"task_id":"fixture-task"}"#),
+                            ..Default::default()
+                        }],
+                        stop: 10,
+                        ..Default::default()
+                    }.encode_to_vec()));
                 } else if control == "signed-thinking" {
                     frames.push(connect_frame(0, &wire::ChatFrame {
                         thinking: vec![Bytes::from_static(b"Reviewing the request.")],
@@ -1011,5 +1022,96 @@ async fn devin_apply_patch_round_trips_through_builtin_responses_tools() {
         .prompts
         .iter()
         .any(|p| p.calls.iter().any(|call| call.id == "devin/call")));
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_task_output_round_trips_with_compatible_description() {
+    let state = catalog_test_state("devin-task-output");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let description = "Retrieves task output. Takes a task_id parameter identifying the task.";
+    let parameters = json!({
+        "type":"object",
+        "properties":{
+            "task_id":{"type":"string"},
+            "block":{"type":"boolean"},
+            "timeout":{"type":"number"},
+        },
+        "required":["task_id"],
+        "additionalProperties":false,
+    });
+    let tools = json!([
+        {"type":"function","name":"TaskOutput","description":description,"parameters":parameters},
+        {"type":"function","name":"inspect_task","description":description,"parameters":parameters},
+    ]);
+    let user_item = json!({"role":"user","content":"task-output"});
+    let body = call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({"model":"devin/swe-2","input":[user_item],"tools":tools,"store":false,"stream":true}),
+        StatusCode::OK,
+    )
+    .await;
+    let events = devin_events(&body);
+    let terminal = events
+        .iter()
+        .find(|event| event["type"] == "response.completed")
+        .unwrap();
+    let call = terminal["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .unwrap();
+    assert_eq!(call["name"], "TaskOutput");
+    let args: Value = serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args, json!({"task_id":"fixture-task"}));
+    assert!(events.iter().any(
+        |event| event["type"] == "response.function_call_arguments.done"
+            && event["arguments"] == call["arguments"]
+    ));
+
+    let follow_up = call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({
+            "model":"devin/swe-2","tools":tools,"store":false,"stream":true,
+            "input":[user_item,call,{"type":"function_call_output","call_id":call["call_id"],"output":"fixture output"}],
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(devin_events(&follow_up)
+        .iter()
+        .any(|event| event["type"] == "response.completed"));
+
+    let requests = upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        let [task_output, other] = request.tools.as_slice() else {
+            panic!("expected both declared tools");
+        };
+        assert_eq!(task_output.name, "TaskOutput");
+        assert_eq!(
+            task_output.description,
+            "Retrieves task output. Takes a taskId parameter identifying the task."
+        );
+        let wire_schema: Value = serde_json::from_slice(&task_output.parameters).unwrap();
+        assert_eq!(wire_schema, parameters);
+        assert_eq!(other.name, "inspect_task");
+        assert_eq!(other.description, description);
+    }
+    let prompts = &requests[1].prompts;
+    assert!(prompts.iter().flat_map(|prompt| &prompt.calls).any(|call| {
+        call.id == "devin/task-output"
+            && call.name == "TaskOutput"
+            && serde_json::from_str::<Value>(&call.arguments).unwrap() == args
+    }));
+    assert!(prompts.iter().any(|prompt| prompt.source == 4
+        && prompt.result_id == "devin/task-output"
+        && prompt.text.as_deref() == Some("fixture output")));
     server.abort();
 }

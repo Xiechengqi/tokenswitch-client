@@ -500,9 +500,19 @@ fn tool_definitions(
                     "duplicate or excessive Devin tool definitions",
                 ));
             }
+            let description = function["description"].as_str().unwrap_or_default();
+            // Devin rejects the snake_case spelling in this TaskOutput description.
+            let description = if name == "TaskOutput" {
+                description.replace(
+                    "Takes a task_id parameter identifying the task",
+                    "Takes a taskId parameter identifying the task",
+                )
+            } else {
+                description.to_owned()
+            };
             definitions.push(wire::Tool {
                 name: name.into(),
-                description: function["description"].as_str().unwrap_or_default().into(),
+                description,
                 parameters: function
                     .get("parameters")
                     .filter(|value| value.is_object())

@@ -3929,3 +3929,9 @@ Server 注册了 `claude.devin_oauth` 和 `codex.devin_oauth` 两个 Profile，�
 Client 在同一空闲截止点内跳过 HTTP body 的空块，并在验证 Connect trailer 后等到干净 EOF 才确认结束。实际尾部数据和读取错误仍走 502，空闲超时走 504。固定路由的 Codex 探针在 `swe-2-1-max` 上验证 1 token 的 `response.incomplete`，独立连通性探针使用 `swe-2-1-low`。
 
 回环 Hyper HTTP/2 夹具确认 `reqwest` 在 trailer 后实际收到空 DATA。旧实现复现 502，修复后包括该用例在内的 21 项 Devin 专项回归通过。传输测试覆盖直接 EOF、空块后的 EOF、分片帧、非空尾数据、读失败、持续空块导致的超时、错误 trailer 与截断。签名 Share 和探针夹具验证自然结束与达到输出上限的 Responses SSE 终态。修复制品的线上健康周期验收为 `live_pending`。
+
+### Devin `TaskOutput` 工具描述（2026-12-08）
+
+在同一 Share、账号和 `swe-2-1-max` 上，Alma 的 13 工具请求及单独声明原始 `TaskOutput` 的请求均返回 403。保留全部工具，仅将 `Takes a task_id parameter identifying the task` 中的 `task_id` 改为 `taskId` 后，Responses 流以 HTTP 200 和 `response.completed` 结束。只读参考 `CLIProxyAPI@c5e4a6d61331dc9f5fde088a11f76b75a49db96b` 的 `internal/runtime/executor/helps/devin_wire.go`。
+
+Client 在 Devin 工具编码阶段对 `TaskOutput` 的这句描述做转换，参数按客户端声明的 JSON Schema 编码。通过已部署 Client 发送等效描述时，真实 Devin 按 schema 返回了 `task_id`。以同一个 `call_id` 回传模拟任务结果后，第二轮以 `response.completed` 结束并返回结果标记。两轮的入口请求 ID 分别为 `27b87083-737b-4a3a-b50c-b22e19e8b40f` 和 `be93c6a4-72c2-40ea-84a5-d3ac5be41826`。
