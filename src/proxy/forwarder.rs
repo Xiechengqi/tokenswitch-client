@@ -34123,7 +34123,9 @@ fn count_tokens_metric_outcome(status: StatusCode) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_support::{send_fixture_request, signed_share_post};
+    use crate::test_support::{
+        record_share_router_capabilities, send_fixture_request, signed_share_post,
+    };
 
     include!("forwarder/trae_r6_tests.rs");
     include!("forwarder/opencode_zen_tests.rs");

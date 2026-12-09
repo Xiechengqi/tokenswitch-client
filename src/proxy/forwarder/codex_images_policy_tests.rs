@@ -529,7 +529,7 @@ async fn codex_hosted_image_share(name: &str, endpoint: String, auto_inject: boo
     crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
     let (state, execution) = codex_bridge_test_context_with_state(state, name, endpoint).await;
     if auto_inject {
-        crate::test_support::record_share_router_capabilities(
+        record_share_router_capabilities(
             &state,
             14,
             &[
