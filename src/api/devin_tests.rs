@@ -679,7 +679,11 @@ async fn devin_signed_usd_requests_settle_the_selected_uid_and_enforce_the_limit
             AppKind::Codex,
             "/v1/responses",
             json!({
-                "model":"auto","input":"metered generation","max_output_tokens":32,"stream":stream
+                "model":"auto","input":"metered generation","max_output_tokens":32,"stream":stream,
+                "tool_choice":"auto","tools":[
+                    {"type":"function","name":"read_fixture","parameters":{"type":"object"}},
+                    {"type":"web_search","external_web_access":false}
+                ]
             }),
             StatusCode::OK,
         )
@@ -1321,6 +1325,107 @@ async fn devin_inline_tools_obey_resets_selection_and_local_execution() {
     assert_eq!(requests[4].tools[0].description, "Inline description");
     assert_eq!(requests[5].tools.len(), 2);
     assert_eq!(requests[5].tools[1].name, "discovered_fixture");
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_codex_fallback_accepts_client_tools_with_default_cached_search() {
+    let state = catalog_test_state("devin-codex-fallback-search");
+    let (origin, upstream, server) =
+        serve_devin_fixture_with_catalog(DEVIN_SWE_21_FIXTURE, &["swe-2-1-max"]).await;
+    install_devin_fixture_with_settings(&state, &origin, json!({})).await;
+    let command_parameters = json!({
+        "type":"object","properties":{"cmd":{"type":"string"},"tty":{"type":"boolean"}},
+        "required":["cmd"]
+    });
+    let stdin_parameters = json!({
+        "type":"object","properties":{"session_id":{"type":"number"},"chars":{"type":"string"}},
+        "required":["session_id"]
+    });
+    let request = json!({
+        "model":"gpt-6.1-sol",
+        "input":[
+            {"type":"additional_tools","role":"developer","tools":[
+                {"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}
+            ]},
+            {"role":"user","content":"fixture"}
+        ],
+        "stream":true,
+        "tool_choice":"auto",
+        "tools":[
+            {"type":"function","name":"exec_command","parameters":command_parameters,
+             "description":"Runs a command in a PTY, returning output or a session ID for ongoing interaction."},
+            {"type":"function","name":"write_stdin","parameters":stdin_parameters,
+             "description":"Writes characters to an existing unified exec session and returns recent output."},
+            {"type":"web_search","external_web_access":false}
+        ]
+    });
+    let response = call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        request.clone(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        devin_events(&response).last().unwrap()["type"],
+        "response.completed"
+    );
+
+    for denied in [
+        ("/tool_choice", json!("required")),
+        ("/tool_choice", json!({"type":"web_search"})),
+        ("/tools/2/external_web_access", json!(true)),
+        (
+            "/tools/2",
+            json!({"type":"web_search","external_web_access":false,
+            "filters":{"allowed_domains":["example.test"]}}),
+        ),
+        (
+            "/tools",
+            json!([{"type":"web_search","external_web_access":false}]),
+        ),
+    ] {
+        let mut body = request.clone();
+        *body.pointer_mut(denied.0).unwrap() = denied.1;
+        call_devin(
+            &state,
+            AppKind::Codex,
+            "/v1/responses",
+            body,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let requests = upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.model_uid, "swe-2-1-max");
+    assert_eq!(
+        request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["exec_command", "write_stdin", "functions__exec"]
+    );
+    assert_eq!(
+        request.tools[0].description,
+        "Run a command in the local Codex shell. Returns its output or a session ID for further interaction."
+    );
+    assert_eq!(
+        request.tools[1].description,
+        "Send input to an active Codex shell session. Use an empty string to poll for output."
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.tools[0].parameters).unwrap(),
+        command_parameters
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&request.tools[1].parameters).unwrap(),
+        stdin_parameters
+    );
     server.abort();
 }
 

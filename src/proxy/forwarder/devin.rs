@@ -75,6 +75,13 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
     let scope = binding_scope(&options, &account);
     let continuation = continuation_scope(&options, &account, &scope).await;
     let mut input = request::normalize(&source, options.route)?;
+    let mut resource_plan = resource_request_plan(
+        match options.route {
+            ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact => &input,
+            _ => &source,
+        },
+        options.request_context.operation,
+    );
     let history_memory = expand_history(
         &options.state,
         options.memory.as_ref(),
@@ -112,7 +119,6 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
         routed_model_metadata(&requested, &actual_uid, None, "devin_model_catalog");
     let wire = transport::encode(&prepared.wire, options.memory.as_ref())?;
     let estimate = request_risk(&prepared.wire, wire.len());
-    let mut resource_plan = resource_request_plan(&source, options.request_context.operation);
     resource_plan.binding_fingerprint = Some(
         crate::domain::sharing::capability_intent::binding_fingerprint(&options.execution.plan),
     );

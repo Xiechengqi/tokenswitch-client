@@ -3949,3 +3949,11 @@ Codex 0.169.0 的自动标题曾因附带的权限升级说明收到 Devin 内�
 0.175.0 在模型目录请求追加 `client_version` 并解码 `models`。该查询原先进入 `codex_oauth` 专用分支，Devin Share 返回 400。Client 先校验签名 Share 和实际 Provider 绑定，再从现有可见 Devin 目录生成 Codex manifest。授权目录的明确模型 ID 与别名提供显示数据。 [Codex 模型目录解码](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/codex-api/src/endpoint/models.rs#L70-L90)
 
 本地使用发布版 Codex CLI 0.175.0 验证了 Client 与 Router 生成的版本化目录。CLI 从模拟的 Responses 流收到保留命名空间的工具调用后读取测试文件，并在下一次请求中回传结果。Client 的签名 Share 回归覆盖 Devin 工具转发、服务端历史续接和请求拒绝。
+
+### Codex 模型目录回退的可选缓存搜索（2026-12-09）
+
+恢复旧会话时，Codex CLI 0.175.0 将当前目录里缺失的 `gpt-6.1-sol` 标记为未知模型，并使用回退配置。Router 的请求快照 `17cbcdfe-e794-4b20-85f8-0f38ca34f7a2` 记录 Devin Share 返回 HTTP 400。本地发布版 CLI 在相同目录缺失条件下使用标准 Responses，把 `{"type":"web_search","external_web_access":false}` 和本地工具一同放入顶层 `tools`，工具选择为 `auto`。关闭网页搜索后，该声明从请求消失。 [Codex 0.175.0 搜索声明](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/tools/hosted_spec.rs#L19-L47)
+
+Client 在 Codex Responses 转换前从混合工具列表中移除自动选择下的默认缓存搜索声明，并使用转换后的请求计算资源用量。本地工具和历史声明照常转发。带其他搜索配置、必须执行工具或仅声明搜索的请求仍经过 Devin 的客户端工具校验。
+
+线上对照中，移除默认搜索后请求到达 `swe-2-1-max`，原始 `exec_command` 和 `write_stdin` 描述分别触发请求级 MCP 配置 403。保持本地工具集、工具名和参数 schema，为这两条原始描述提供简明的接口说明后，同一 Share 返回 HTTP 200，入口请求 ID 为 `6df77f61-1cf0-4cb7-a49a-cb70d282cb4c`。Client 在 Devin 工具编码阶段对已确认的描述做转换。 [CLIProxyAPI 的 Devin 工具描述证据](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/translator/common/devin_tools.go#L24-L65)

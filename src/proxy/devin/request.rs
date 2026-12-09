@@ -48,7 +48,11 @@ pub(in crate::proxy) fn normalize(source: &Value, route: ProxyRoute) -> Result<V
             transforms::anthropic_to_openai_responses_with_instructions(source)
         }
         ProxyRoute::CodexChatCompletions => transforms::openai_chat_to_responses(source),
-        ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact => Ok(source.clone()),
+        ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact => {
+            let mut body = source.clone();
+            omit_optional_cached_web_search(&mut body);
+            Ok(body)
+        }
         _ => return Err(ProxyError::bad_request("unsupported Devin route")),
     }
     .map_err(|error| ProxyError::bad_request(error.to_string()))?;
@@ -79,6 +83,27 @@ pub(in crate::proxy) fn normalize(source: &Value, route: ProxyRoute) -> Result<V
         }
     }
     Ok(result)
+}
+
+fn omit_optional_cached_web_search(body: &mut Value) {
+    if !body
+        .get("tool_choice")
+        .is_none_or(|choice| choice == "auto")
+    {
+        return;
+    }
+    let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
+    };
+    // Codex fallback metadata advertises the default cached search alongside its client tools.
+    let default_cached_search = |tool: &Value| {
+        tool.as_object().is_some_and(|fields| fields.len() == 2)
+            && tool["type"] == "web_search"
+            && tool["external_web_access"] == false
+    };
+    if tools.iter().any(|tool| !default_cached_search(tool)) {
+        tools.retain(|tool| !default_cached_search(tool));
+    }
 }
 
 pub(in crate::proxy) fn prepare(
@@ -537,13 +562,23 @@ fn tool_definitions(
                  Continue an existing command with tools.write_stdin({session_id, chars: \"\"}). \
                  All calls use the active Codex sandbox and approval settings."
                     .into()
-            } else if name == "TaskOutput" {
-                description.replace(
-                    "Takes a task_id parameter identifying the task",
-                    "Takes a taskId parameter identifying the task",
-                )
             } else {
-                description.to_owned()
+                match (name, description) {
+                    (
+                        "exec_command",
+                        "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
+                        | "Runs a command in a bash shell, returning output or a session ID for ongoing interaction.",
+                    ) => "Run a command in the local Codex shell. Returns its output or a session ID for further interaction.".into(),
+                    (
+                        "write_stdin",
+                        "Writes characters to an existing unified exec session and returns recent output.",
+                    ) => "Send input to an active Codex shell session. Use an empty string to poll for output.".into(),
+                    ("TaskOutput", _) => description.replace(
+                        "Takes a task_id parameter identifying the task",
+                        "Takes a taskId parameter identifying the task",
+                    ),
+                    _ => description.to_owned(),
+                }
             };
             definitions.push(wire::Tool {
                 name: name.into(),
