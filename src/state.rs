@@ -50,7 +50,7 @@ use crate::clients::oauth::quota::{
 };
 use crate::clients::oauth::refresh::{
     account_has_refresh_token, account_needs_native_refresh,
-    execute_native_account_refresh_with_receipt_hook as execute_native_account_refresh_client,
+    execute_native_account_refresh_with_hooks as execute_native_account_refresh_client,
     provider_native_refresh_available, record_refresh_flight_failure,
     validate_native_account_refresh_receipt, AccountRefreshFailure,
 };
@@ -162,6 +162,7 @@ pub(crate) use account_checkin::CheckinControlError;
 mod antigravity_retirement;
 mod background;
 mod codex_quota;
+mod codex_refresh_claim;
 mod grok_media_resident;
 mod in_flight;
 mod provider_bundle;
@@ -2908,6 +2909,7 @@ pub fn backup_targets(config_dir: &Path) -> Vec<PathBuf> {
         crate::domain::providers::store::providers_path(config_dir),
         crate::domain::accounts::store::accounts_path(config_dir),
         crate::domain::accounts::store::accounts_key_path(config_dir),
+        codex_refresh_claim::directory(config_dir),
         crate::domain::usage::store::usage_directory(config_dir),
         crate::domain::health::provider_health_path(config_dir),
         crate::domain::sharing::shares::shares_path(config_dir),
@@ -11556,15 +11558,42 @@ impl ServerStateInner {
             return result;
         }
 
-        let result = execute_native_account_refresh_client(
+        let mut claim = None;
+        let mut has_receipt = false;
+        let mut claim_before_send = || {
+            claim = Some(codex_refresh_claim::claim(&self.config_dir, account)?);
+            Ok(())
+        };
+        let mut result = execute_native_account_refresh_client(
             http,
             account,
             now_ms,
             quota_refresh_interval_ms,
             refresh_guard,
-            |update| self.remember_native_refresh_pending_receipt(account, update),
+            (account.provider_type == ProviderType::CodexOAuth).then_some(
+                &mut claim_before_send as crate::clients::oauth::refresh::RefreshSendHook<'_>,
+            ),
+            |update| {
+                self.remember_native_refresh_pending_receipt(account, update)?;
+                has_receipt = true;
+                Ok(())
+            },
         )
         .await;
+        if let (Some(path), Err(error)) = (&claim, &mut result) {
+            if error.endpoint_fallback_safe {
+                if let Err(release_error) = codex_refresh_claim::release_unsent(path) {
+                    *error = AccountRefreshFailure::outcome_unknown(format!(
+                        "could not release unsent Codex refresh claim: {release_error}"
+                    ));
+                }
+            } else if !has_receipt && !error.immediate_relogin {
+                error.retryable = false;
+                error.immediate_relogin = true;
+                error.outcome_unknown = true;
+            }
+            record_refresh_flight_failure(refresh_guard, account, &result);
+        }
         if let Err(error) = &result {
             if let Err(handling_error) =
                 self.handle_native_refresh_receipt_validation_failure(account, error)
@@ -15024,6 +15053,78 @@ impl ServerStateInner {
             save_accounts_debounced(self);
         }
         account
+    }
+
+    pub(crate) async fn record_codex_image_observation(
+        &self,
+        scope: crate::domain::providers::share_operations::CodexImageScope,
+        observation: AccountCapabilityObservationState,
+    ) -> anyhow::Result<bool> {
+        use crate::domain::accounts::capability_evidence::{
+            observation_key, record_observation_drafts,
+        };
+        use crate::domain::providers::share_operations::{
+            CODEX_IMAGE_CAPABILITY, CODEX_IMAGE_EVIDENCE_TTL_MS,
+        };
+        let now = now_ms_i64();
+        let key = observation_key(CODEX_IMAGE_CAPABILITY, &scope.dimension);
+        let recently_recorded = |account: &Account| {
+            account
+                .capability_observations
+                .get(&key)
+                .is_some_and(|entry| {
+                    entry.auth_identity_generation == account.auth_identity_generation
+                        && entry.state == observation
+                        && entry.expires_at_ms.saturating_sub(now) > CODEX_IMAGE_EVIDENCE_TTL_MS / 2
+                })
+        };
+        if self
+            .accounts
+            .read()
+            .await
+            .accounts
+            .iter()
+            .any(|a| scope.matches(a) && recently_recorded(a))
+        {
+            return Ok(false);
+        }
+        self.mutate_accounts_immediate(move |accounts| {
+            let Some(account) = accounts.accounts.iter_mut().find(|a| scope.matches(a)) else {
+                return false;
+            };
+            if recently_recorded(account) {
+                return false;
+            }
+            let generation = account.auth_identity_generation;
+            account.capability_observations.retain(|_, entry| {
+                entry.capability != CODEX_IMAGE_CAPABILITY
+                    || (entry.expires_at_ms > now && entry.auth_identity_generation == generation)
+            });
+            let mut codex_keys: Vec<_> = account
+                .capability_observations
+                .iter()
+                .filter(|(_, entry)| entry.capability == CODEX_IMAGE_CAPABILITY)
+                .map(|(key, entry)| (entry.observed_at_ms, key.clone()))
+                .collect();
+            codex_keys.sort_unstable();
+            let excess = codex_keys.len().saturating_sub(31);
+            for (_, key) in codex_keys.into_iter().take(excess) {
+                account.capability_observations.remove(&key);
+            }
+            record_observation_drafts(
+                account,
+                [AccountCapabilityObservationDraft::new(
+                    CODEX_IMAGE_CAPABILITY,
+                    &scope.dimension,
+                    observation,
+                    "codex_image_operation",
+                    None,
+                    now,
+                    now.saturating_add(CODEX_IMAGE_EVIDENCE_TTL_MS),
+                )],
+            ) > 0
+        })
+        .await
     }
 
     pub async fn record_grok_capability_evidence(
@@ -32584,6 +32685,77 @@ mod tests {
         ));
 
         drop(state);
+        fs::remove_dir_all(config_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_refresh_claim_fences_a_lost_receipt_after_restart() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let state = test_state();
+        let config_dir = state.config_dir.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = axum::Router::new().route(
+            "/token",
+            axum::routing::post(move || async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                // The exchange could already have rotated the grant. There is no
+                // usable token receipt for the next owner to validate.
+                r#"{"access_token":"#
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let input = serde_json::from_value(json!({
+            "id":"codex-claimed-account", "providerType":"codex_oauth",
+            "accessToken":"fixture-old-access", "refreshToken":"fixture-possibly-rotated",
+            "raw":{"testOAuthTokenUrl":token_url}, "expiresAt":1
+        }))
+        .unwrap();
+        state
+            .mutate_accounts_immediate(move |accounts| accounts.upsert(input))
+            .await
+            .unwrap();
+
+        async fn exchange(state: &ServerState) -> AccountRefreshFailure {
+            let account = state
+                .find_account_by_id("codex-claimed-account")
+                .await
+                .unwrap();
+            let mut lock = state
+                .account_refresh_locks
+                .lock(account.provider_type, &account.id)
+                .await;
+            state
+                .execute_native_account_refresh_with_recovery(
+                    &state.http_client().await,
+                    &account,
+                    now_ms_i64(),
+                    60_000,
+                    &mut lock,
+                )
+                .await
+                .unwrap_err()
+        }
+
+        assert!(exchange(&state).await.outcome_unknown);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::read_dir(codex_refresh_claim::directory(&config_dir))
+                .unwrap()
+                .count(),
+            1
+        );
+        drop(state);
+
+        let restarted = test_state_at(config_dir.clone());
+        let failure = exchange(&restarted).await;
+        assert!(failure.outcome_unknown && failure.immediate_relogin);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(restarted);
+        server.abort();
         fs::remove_dir_all(config_dir).unwrap();
     }
 

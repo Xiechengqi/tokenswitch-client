@@ -4,3 +4,88 @@ pub(crate) fn deepseek_hash_v1(data: &[u8]) -> [u8; 32] {
 
 #[cfg(target_os = "linux")]
 mod codex_server_probe;
+
+pub(crate) fn signed_share_post(
+    secret: &str,
+    installation: &str,
+    share: &str,
+    subdomain: &str,
+    email: &str,
+    path: &str,
+    body: &[u8],
+) -> axum::http::HeaderMap {
+    use crate::clients::router::ingress;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let context = ingress::IngressContext {
+        signature_version: ingress::CURRENT_SIGNATURE_VERSION,
+        protocol_epoch: ingress::PROTOCOL_EPOCH.into(),
+        router_id: "router.test".into(),
+        route_id: format!("share:{share}"),
+        installation_id: installation.into(),
+        target_lane_id: installation.into(),
+        public_host: format!("{subdomain}--client.router.test"),
+        share_id: Some(share.into()),
+        request_id: format!("codex-image-{:032x}", rand::random::<u128>()),
+        user_email: Some(email.into()),
+        user_role: None,
+        user_country: None,
+        is_health_check: false,
+        method: "POST".into(),
+        path_and_query: path.into(),
+        body_sha256: ingress::body_sha256_hex(body),
+        issued_at_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&context).unwrap());
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(b"tokenswitch-router-ingress-v2\n");
+    mac.update(ingress::PROTOCOL_EPOCH.as_bytes());
+    mac.update(b"\n");
+    mac.update(encoded.as_bytes());
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(ingress::INGRESS_CONTEXT_HEADER, encoded.parse().unwrap());
+    headers.insert(
+        ingress::INGRESS_SIGNATURE_HEADER,
+        URL_SAFE_NO_PAD
+            .encode(mac.finalize().into_bytes())
+            .parse()
+            .unwrap(),
+    );
+    headers.insert("content-type", "application/json".parse().unwrap());
+    headers
+}
+
+pub(crate) async fn send_fixture_request(
+    state: &crate::state::ServerState,
+    request: axum::http::Request<axum::body::Body>,
+) -> axum::response::Response {
+    use tower::ServiceExt;
+
+    crate::api::app_router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap()
+}
+
+pub(crate) async fn record_share_router_capabilities(
+    state: &crate::state::ServerState,
+    share_contract_version: u16,
+    capabilities: &[&str],
+) {
+    let config = state.config_snapshot().await;
+    state
+        .record_router_quota_capability(
+            &config,
+            crate::clients::router::client::RouterShareCapabilities {
+                share_contract_version,
+                capabilities: capabilities
+                    .iter()
+                    .map(|capability| (*capability).to_string())
+                    .collect(),
+            },
+        )
+        .await;
+}

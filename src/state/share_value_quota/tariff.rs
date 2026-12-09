@@ -32,7 +32,7 @@ impl ServerStateInner {
             Err(_) => return Ok(Vec::new()),
         };
         let mut checks = Vec::new();
-        for binding in enabled_bindings(share) {
+        for binding in enabled_bindings(share, providers) {
             let Some(plan) = providers.runtime_plan(binding.app, &binding.provider_id) else {
                 continue;
             };

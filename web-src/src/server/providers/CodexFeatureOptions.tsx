@@ -6,6 +6,7 @@ import { FeatureToggleList, FeatureToggleRow } from "./FeatureToggleRow";
 export interface CodexFeatureOptionValues {
   codexServiceTier: "standard" | "priority" | "ultrafast";
   codexImageGenerationEnabled: boolean;
+  codexChatImageAutoInject: boolean;
   codexImageResponsesModel?: string;
   codexImageTransport?: "responses" | "images";
   codexWebsocketEnabled: boolean;
@@ -73,6 +74,15 @@ export function CodexFeatureOptions({
           onCheckedChange={(enabled) => onChange(option.key, enabled)}
         />
       ))}
+      {values.codexImageGenerationEnabled ? (
+        <FeatureToggleRow
+          id={`${idPrefix}-chat-image-auto-inject`}
+          label={t("codexOauth.chatImageAutoInject")}
+          description={t("codexOauth.chatImageAutoInjectDescription")}
+          checked={values.codexChatImageAutoInject}
+          onCheckedChange={(enabled) => onChange("codexChatImageAutoInject", enabled)}
+        />
+      ) : null}
       {values.codexImageGenerationEnabled ? (
         <div className="space-y-2 px-3 py-2">
           <label htmlFor={`${idPrefix}-image-transport`} className="block text-sm">

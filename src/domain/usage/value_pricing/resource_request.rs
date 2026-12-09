@@ -197,12 +197,7 @@ pub fn resource_request_plan(body: &Value, operation: InferenceOperation) -> Res
         }
         _ => {}
     }
-    for tool in body
-        .get("tools")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for tool in crate::domain::sharing::capability_intent::declared_tools(body) {
         if let Some(resource) = tool_resource(tool) {
             plan.requires_v2 = true;
             if !plan
@@ -649,6 +644,19 @@ mod tests {
         assert!(plan.requires_v2);
         assert_eq!(plan.quantities["tool.web_search"], 8);
         assert_eq!(plan.quantities["audio.output_token"], AUDIO_TOKEN_BOUND);
+
+        let plan = resource_request_plan(
+            &json!({"input":[{"type":"additional_tools","tools":[{
+                "type":"image_generation","action":"generate","size":"1024x1024"
+            }]}]}),
+            InferenceOperation::Responses,
+        );
+        assert!(plan.requires_v2);
+        assert_eq!(plan.quantities["image.output/1024x1024"], TOOL_CALL_BOUND);
+        assert_eq!(
+            plan.operations,
+            vec![crate::domain::sharing::capabilities::ShareOperation::ImageGenerate]
+        );
     }
     #[test]
     fn resource_evidence_is_duplicate_safe() {

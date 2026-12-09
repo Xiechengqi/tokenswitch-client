@@ -47,6 +47,21 @@ pub fn grant_binding_fingerprint(
     ))
 }
 
+fn additional_tool_groups(body: &Value) -> impl Iterator<Item = &Value> {
+    body.get("input")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+}
+
+pub(crate) fn declared_tools(body: &Value) -> impl Iterator<Item = &Value> {
+    std::iter::once(body)
+        .chain(additional_tool_groups(body))
+        .filter_map(|group| group.get("tools").and_then(Value::as_array))
+        .flatten()
+}
+
 pub fn operations(body: &Value, operation: InferenceOperation) -> Vec<Op> {
     let mut out = BTreeSet::new();
     match operation {
@@ -90,12 +105,7 @@ pub fn operations(body: &Value, operation: InferenceOperation) -> Vec<Op> {
     if body.get("audio").is_some_and(Value::is_object) {
         out.insert(Op::AudioGenerate);
     }
-    for tool in body
-        .get("tools")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for tool in declared_tools(body) {
         let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
         if matches!(kind, "namespace" | "allowed_tools") {
             out.extend(operations(tool, InferenceOperation::Unknown));
@@ -206,6 +216,9 @@ pub fn operations(body: &Value, operation: InferenceOperation) -> Vec<Op> {
 /// Unknown hosted tool types cannot acquire permission merely by passing through
 /// a newer upstream schema. Known client-executed tools remain unrestricted.
 pub fn invalid_control(body: &Value) -> Option<&'static str> {
+    if let Some(reason) = additional_tool_groups(body).find_map(invalid_control) {
+        return Some(reason);
+    }
     for path in [
         "/modalities",
         "/generationConfig/responseModalities",

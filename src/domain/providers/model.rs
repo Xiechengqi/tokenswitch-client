@@ -316,6 +316,8 @@ pub struct ProviderMeta {
     #[serde(default)]
     pub codex_image_generation_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_chat_image_auto_inject: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_image_responses_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_image_transport: Option<CodexImageTransport>,

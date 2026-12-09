@@ -1534,7 +1534,10 @@ fn transform_response_for_downstream(
             transforms::anthropic_response_to_openai_chat(&input)
         }
         (UpstreamFormat::OpenAiResponses, UpstreamFormat::OpenAiChat) => {
-            transforms::openai_responses_response_to_chat(&input)
+            transforms::openai_responses_response_to_chat_with_hosted_images(
+                &input,
+                stored.provider_type == ProviderType::CodexOAuth,
+            )
         }
         (UpstreamFormat::OpenAiChat, UpstreamFormat::OpenAiResponses) => {
             transforms::chat_response_to_responses(

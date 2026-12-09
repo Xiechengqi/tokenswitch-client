@@ -1588,6 +1588,13 @@ fn claude_structured_output_instruction(format: &Value) -> Option<String> {
 }
 
 pub fn openai_chat_to_responses(input: &Value) -> Result<Value, TransformError> {
+    openai_chat_to_responses_with_hosted_images(input, false)
+}
+
+fn openai_chat_to_responses_with_hosted_images(
+    input: &Value,
+    hosted_images: bool,
+) -> Result<Value, TransformError> {
     let messages = input
         .get("messages")
         .and_then(Value::as_array)
@@ -1633,7 +1640,7 @@ pub fn openai_chat_to_responses(input: &Value) -> Result<Value, TransformError> 
     } else if let Some(effort) = input.get("reasoning_effort") {
         output.insert("reasoning".to_string(), json!({"effort": effort.clone()}));
     }
-    if let Some(tools) = openai_chat_tools_to_responses(input.get("tools")) {
+    if let Some(tools) = openai_chat_tools_to_responses(input.get("tools"), hosted_images) {
         output.insert("tools".to_string(), tools);
     }
     if let Some(tool_choice) = input.get("tool_choice") {
@@ -1657,7 +1664,7 @@ pub fn openai_chat_to_responses(input: &Value) -> Result<Value, TransformError> 
 pub fn openai_chat_to_codex_oauth_responses(input: &Value) -> Result<Value, TransformError> {
     let mut bounded = input.clone();
     normalize_codex_oauth_chat_call_ids(&mut bounded);
-    openai_chat_to_responses(&bounded)
+    openai_chat_to_responses_with_hosted_images(&bounded, true)
 }
 
 fn normalize_codex_oauth_chat_call_ids(input: &mut Value) {
@@ -2104,10 +2111,20 @@ pub fn openai_responses_response_to_anthropic(input: &Value) -> Result<Value, Tr
 }
 
 pub fn openai_responses_response_to_chat(input: &Value) -> Result<Value, TransformError> {
+    openai_responses_response_to_chat_with_hosted_images(input, false)
+}
+
+pub(super) fn openai_responses_response_to_chat_with_hosted_images(
+    input: &Value,
+    hosted_images: bool,
+) -> Result<Value, TransformError> {
     super::responses_phase::observe_items(input, "output", "chat", "response");
     let mut text = Vec::new();
     let mut tool_calls = Vec::new();
     let mut reasoning = Vec::new();
+    let mut images = Vec::new();
+    let mut image_bytes = 0usize;
+    let mut image_ids = BTreeSet::new();
     if let Some(output) = input.get("output").and_then(Value::as_array) {
         for item in output {
             match item.get("type").and_then(Value::as_str) {
@@ -2148,6 +2165,37 @@ pub fn openai_responses_response_to_chat(input: &Value) -> Result<Value, Transfo
                         reasoning.push(summary);
                     }
                 }
+                Some("image_generation_call") if hosted_images => {
+                    if let Some(base64) = super::codex_hosted_images::completed_result(item) {
+                        if item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .is_some_and(|id| !image_ids.insert(id))
+                        {
+                            continue;
+                        }
+                        let mime = super::codex_hosted_images::image_mime(
+                            base64,
+                            item.get("output_format").and_then(Value::as_str),
+                        )
+                        .map_err(|error| TransformError::new(error.message))?;
+                        image_bytes = image_bytes.saturating_add(base64.len());
+                        if images.len() >= super::remote_image::MAX_IMAGES_PER_REQUEST
+                            || image_bytes
+                                > super::codex_hosted_images::MAX_ENCODED_IMAGE_OUTPUT_BYTES
+                        {
+                            return Err(TransformError::new(
+                                "Codex hosted image output limit exceeded",
+                            ));
+                        }
+                        images.push(super::codex_hosted_images::chat_image(
+                            images.len(),
+                            mime,
+                            base64,
+                        ));
+                    }
+                }
                 _ => {}
             }
         }
@@ -2157,7 +2205,7 @@ pub fn openai_responses_response_to_chat(input: &Value) -> Result<Value, Transfo
             text.push(output_text.to_string());
         }
     }
-    if text.is_empty() && tool_calls.is_empty() && reasoning.is_empty() {
+    if text.is_empty() && tool_calls.is_empty() && reasoning.is_empty() && images.is_empty() {
         return Err(TransformError::new("openai responses output is empty"));
     }
 
@@ -2167,6 +2215,9 @@ pub fn openai_responses_response_to_chat(input: &Value) -> Result<Value, Transfo
     message.insert("content".to_string(), Value::String(text.join("")));
     if has_tool_calls {
         message.insert("tool_calls".to_string(), Value::Array(tool_calls));
+    }
+    if !images.is_empty() {
+        message.insert("images".to_string(), Value::Array(images));
     }
     if !reasoning.is_empty() {
         message.insert(
@@ -4211,11 +4262,17 @@ pub(super) fn openai_chat_legacy_tool_delta(payload: &Value) -> Option<Value> {
     }))
 }
 
-fn openai_chat_tools_to_responses(tools: Option<&Value>) -> Option<Value> {
+fn openai_chat_tools_to_responses(tools: Option<&Value>, hosted_images: bool) -> Option<Value> {
     let tools = tools?.as_array()?;
     let response_tools = tools
         .iter()
-        .filter_map(openai_chat_tool_to_response_tool)
+        .filter_map(|tool| {
+            if hosted_images && super::codex_hosted_images::is_tool(tool) {
+                Some(tool.clone())
+            } else {
+                openai_chat_tool_to_response_tool(tool)
+            }
+        })
         .collect::<Vec<_>>();
     (!response_tools.is_empty()).then_some(Value::Array(response_tools))
 }

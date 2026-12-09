@@ -40,16 +40,18 @@ struct GrantProposal {
 fn eligible_bindings<'a>(
     share: &'a Share,
     user: &'a ShareUserPolicy,
+    providers: &'a ProviderStore,
 ) -> impl Iterator<Item = &'a ShareBinding> {
     let enabled = share_enabled_apps(share);
     share.bindings.iter().filter(move |binding| {
         enabled.contains(&binding.app)
             && (user.allowed_apps.is_empty() || user.allowed_apps.contains(&binding.app))
+            && !providers.surface_is_disabled(binding.app, &binding.provider_id)
     })
 }
 
 fn bindings_unavailable(share: &Share, user: &ShareUserPolicy, providers: &ProviderStore) -> bool {
-    eligible_bindings(share, user).any(|binding| {
+    eligible_bindings(share, user, providers).any(|binding| {
         providers
             .runtime_plan(binding.app, &binding.provider_id)
             .is_none_or(|runtime| {
@@ -66,7 +68,7 @@ fn available_bindings(
     op: ShareOperation,
 ) -> Vec<OperationBinding> {
     let now = now_ms() as i64;
-    eligible_bindings(share, user)
+    eligible_bindings(share, user, providers)
         .filter_map(|binding| {
             let runtime = providers.runtime_plan(binding.app, &binding.provider_id)?;
             if !implemented(&runtime, op)
@@ -525,8 +527,10 @@ pub(super) fn validate_grant_transition(
                 );
                 anyhow::ensure!(
                     !bindings_unavailable(share, &grant.policy, providers)
-                        && eligible_bindings(share, &grant.policy).any(|b| app_name(b.app)
-                            == binding.app
+                        && eligible_bindings(share, &grant.policy, providers).any(|b| app_name(
+                            b.app
+                        ) == binding
+                            .app
                             && providers
                                 .runtime_plan(b.app, &b.provider_id)
                                 .is_some_and(|p| implemented(&p, *operation)
@@ -589,15 +593,16 @@ pub(crate) fn migrate_grant_capabilities(
                         .into_iter()
                         .flatten()
                     {
-                        let active = eligible_bindings(share, &grant.policy).find_map(|b| {
-                            if app_name(b.app) != binding.app {
-                                return None;
-                            }
-                            let runtime = providers.runtime_plan(b.app, &b.provider_id)?;
-                            (provider_enabled(&runtime, *operation)
-                                && binding_fingerprint(&runtime) == binding.fingerprint)
-                                .then(|| grant_binding_fingerprint(share, b.app, &runtime))
-                        });
+                        let active =
+                            eligible_bindings(share, &grant.policy, providers).find_map(|b| {
+                                if app_name(b.app) != binding.app {
+                                    return None;
+                                }
+                                let runtime = providers.runtime_plan(b.app, &b.provider_id)?;
+                                (provider_enabled(&runtime, *operation)
+                                    && binding_fingerprint(&runtime) == binding.fingerprint)
+                                    .then(|| grant_binding_fingerprint(share, b.app, &runtime))
+                            });
                         let Some(new_fingerprint) = active else {
                             continue;
                         };

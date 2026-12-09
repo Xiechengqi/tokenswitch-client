@@ -3,7 +3,7 @@
   "authority": "tokenswitch-client-product-requirements",
   "providerTypeSource": {
     "path": "src/domain/providers/model.rs",
-    "sha256": "cd49b2cb04f13ab6c047ebdd24e411ab028b81b6769599a7c9d5280a134ae12b"
+    "sha256": "970e057c8b7a1ca165e3495073350fcc3df0b52686698def2bd5e37b34eed66b"
   },
   "providerTypes": [
     { "variant": "Claude", "id": "claude", "label": "Anthropic official / API key", "apps": ["claude"], "coverageClass": "core" },

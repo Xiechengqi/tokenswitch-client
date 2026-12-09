@@ -4,7 +4,7 @@
   "optionSchemas": [
     {"optionSchemaId":"oauth.claude.v1","fields":[]},
     {"optionSchemaId":"http.anthropic.v1","fields":["apiKeyField","customUserAgent"]},
-    {"optionSchemaId":"oauth.openai_codex.v1","fields":["codexFastMode","codexServiceTier","codexImageGenerationEnabled","codexImageResponsesModel","codexImageTransport","codexWebsocketEnabled","codexResponsesKeepaliveIntervalMs","codexRoutingHintEnabled"]},
+    {"optionSchemaId":"oauth.openai_codex.v1","fields":["codexFastMode","codexServiceTier","codexImageGenerationEnabled","codexChatImageAutoInject","codexImageResponsesModel","codexImageTransport","codexWebsocketEnabled","codexResponsesKeepaliveIntervalMs","codexRoutingHintEnabled"]},
     {"optionSchemaId":"oauth.grok.v1","fields":["grokImageGenerationEnabled","grokImageEditEnabled","grokVideoGenerationEnabled"]},
     {"optionSchemaId":"oauth.kimi_code.v1","fields":[]},
     {"optionSchemaId":"special.devin_oauth.v1","fields":[]},

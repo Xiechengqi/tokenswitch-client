@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const ROOT_KEY_FILE_NAME: &str = "accounts.key";
+pub(crate) const CODEX_REFRESH_CLAIMS_DIR: &str = "codex-refresh-claims";
 pub const ROOT_KEY_ENV: &str = "TOKENSWITCH_CLIENT_ACCOUNTS_ENCRYPTION_KEY";
 const PROVIDER_KEY_INFO: &[u8] = b"tokenswitch-client/provider-credentials/v1";
 const ACCOUNT_KEY_INFO: &[u8] = b"tokenswitch-client/account-credentials/v2";

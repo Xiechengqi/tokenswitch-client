@@ -127,6 +127,7 @@ export type ProviderDriverOptionField =
   | "codexFastMode"
   | "codexServiceTier"
   | "codexImageGenerationEnabled"
+  | "codexChatImageAutoInject"
   | "codexImageResponsesModel"
   | "codexImageTransport"
   | "grokImageGenerationEnabled"

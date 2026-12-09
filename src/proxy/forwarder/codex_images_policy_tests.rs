@@ -509,3 +509,413 @@ fn codex_images_policy_direct_json_requires_eof_and_one_document() {
     parser.push(json.as_bytes()).unwrap();
     assert!(parser.push(b"{}").is_err());
 }
+
+async fn codex_hosted_image_share(name: &str, endpoint: String, auto_inject: bool) -> ServerState {
+    use crate::domain::sharing::capabilities::{
+        OperationBinding, ShareCapabilityPolicy, ShareOperation,
+    };
+
+    let state = forwarder_test_state(name);
+    let mut config = state.config_snapshot().await;
+    config.router.domain = Some("router.test".into());
+    config.router.url = Some("http://127.0.0.1:9".into());
+    config.router.identity = Some(crate::domain::settings::config::RouterIdentity {
+        installation_id: "codex-image-fixture".into(),
+        public_key: "fixture".into(),
+        private_key: "fixture".into(),
+        control_secret: Some("codex-image-fixture-control".into()),
+    });
+    state.replace_config(config.clone()).await.unwrap();
+    crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+    let (state, execution) = codex_bridge_test_context_with_state(state, name, endpoint).await;
+    if auto_inject {
+        crate::test_support::record_share_router_capabilities(
+            &state,
+            14,
+            &[
+                "usdEquivalentQuotaV1",
+                "resourceValueQuotaV2",
+                "shareGrantCapabilitiesV1",
+            ],
+        )
+        .await;
+        install_codex_hosted_image_tariff(&state, &config);
+    }
+
+    let mut provider = execution.stored.provider.clone();
+    let provider_id = provider.id.clone();
+    let meta = provider.meta.as_mut().unwrap();
+    meta.codex_chat_image_auto_inject = Some(auto_inject);
+    meta.codex_image_generation_enabled = Some(true);
+    let config_dir = state.config_dir.clone();
+    state
+        .try_mutate_providers_immediate(move |providers| {
+            providers.upsert(AppKind::Codex, provider);
+            providers.promote_to_s2(&config_dir)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .override_provider_runtime_endpoint_for_test(
+            AppKind::Codex,
+            &provider_id,
+            execution.plan.endpoint.clone(),
+        )
+        .await
+        .unwrap();
+    let plan = state
+        .providers_snapshot()
+        .await
+        .runtime_plan(AppKind::Codex, &provider_id)
+        .unwrap();
+    let share = serde_json::from_value(json!({
+        "id":"hosted-image-share", "app":"codex", "ownerEmail":"image-owner@example.test",
+        "providerId":execution.stored.provider.id, "providerType":"codex_oauth",
+        "enabled":true, "status":"active", "autoStart":true, "freeAccess":false,
+        "tunnelSubdomain":"hosted-image", "previousResponseCacheEnabled":false,
+        "bindings":[{"app":"codex","providerId":execution.stored.provider.id,"providerType":"codex_oauth"}]
+    })).unwrap();
+    state
+        .mutate_shares_immediate(move |shares| {
+            shares.upsert(share).unwrap();
+            let share = shares
+                .shares
+                .iter_mut()
+                .find(|s| s.id == "hosted-image-share")
+                .unwrap();
+            let allowed_operations = if auto_inject {
+                vec![ShareOperation::ImageGenerate]
+            } else {
+                vec![ShareOperation::ImageGenerate, ShareOperation::ImageEdit]
+            };
+            let fingerprint = crate::domain::sharing::capability_intent::grant_binding_fingerprint(
+                share,
+                AppKind::Codex,
+                &plan,
+            );
+            let operation_bindings = allowed_operations
+                .iter()
+                .map(|op| {
+                    (
+                        *op,
+                        vec![OperationBinding {
+                            app: "codex".into(),
+                            fingerprint: fingerprint.clone(),
+                        }],
+                    )
+                })
+                .collect();
+            let grant = share
+                .user_grants
+                .get_mut("image-owner@example.test")
+                .unwrap();
+            if auto_inject {
+                grant.policy.value_quota = Some(
+                    serde_json::from_value(json!({
+                        "limitUsdMicros":"100000000","tariffPolicyId":"api-equivalent-v2"
+                    }))
+                    .unwrap(),
+                );
+            }
+            grant.policy.allowed_operations = Some(allowed_operations.clone());
+            share.grant_capabilities = Some(BTreeMap::from([(
+                grant.email.clone(),
+                ShareCapabilityPolicy {
+                    allowed_operations,
+                    operation_bindings,
+                    ..Default::default()
+                },
+            )]));
+        })
+        .await
+        .unwrap();
+    state
+}
+
+async fn codex_hosted_image_request(
+    state: &ServerState,
+    path: &str,
+    body: Value,
+    lite: bool,
+) -> Response {
+    let body = serde_json::to_vec(&body).unwrap();
+    let mut request = axum::http::Request::post(path);
+    request.headers_mut().unwrap().extend(signed_share_post(
+        "codex-image-fixture-control",
+        "codex-image-fixture",
+        "hosted-image-share",
+        "hosted-image",
+        "image-owner@example.test",
+        path,
+        &body,
+    ));
+    if lite {
+        request = request.header(CODEX_RESPONSES_LITE_HEADER, "true");
+    }
+    send_fixture_request(state, request.body(Body::from(body)).unwrap()).await
+}
+
+#[tokio::test]
+async fn codex_hosted_image_chat_delivers_streamed_and_buffered_outputs() {
+    let partial = json!({
+        "type":"response.image_generation_call.partial_image","item_id":"image-1",
+        "output_index":0,"partial_image_b64":CODEX_IMAGES_POLICY_PNG,"output_format":"png"
+    });
+    let item = json!({
+        "type":"response.output_item.done","output_index":0,
+        "item":{"id":"image-1","type":"image_generation_call","status":"completed",
+            "result":CODEX_IMAGES_POLICY_PNG,"output_format":"png"}
+    });
+    let created = json!({"type":"response.created","response":{"id":"resp_coded_image","model":"gpt-6.2-sol","status":"in_progress"}});
+    let sse = format!(
+        "data: {created}\n\ndata: {partial}\n\ndata: {item}\n\n{}",
+        codex_images_policy_response()
+    );
+    let upstream = codex_images_policy_upstream(StatusCode::OK, sse).await;
+    let state =
+        codex_hosted_image_share("hosted-chat-bridge", upstream.endpoint.clone(), false).await;
+
+    for stream in [false, true] {
+        let response = codex_hosted_image_request(
+            &state,
+            "/v1/chat/completions",
+            json!({
+                "model":"gpt-6.2-sol","messages":[{"role":"user","content":"draw a blue circle"}],
+                "tools":[{"type":"image_generation","output_format":"png"}],
+                "tool_choice":{"type":"image_generation"},"stream":stream
+            }),
+            false,
+        )
+        .await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        if stream {
+            let data = String::from_utf8_lossy(&body);
+            assert_eq!(data.matches("data:image/png;base64,").count(), 1, "{data}");
+            assert!(data.contains("\"images\""), "{data}");
+            assert_eq!(data.matches("data: [DONE]").count(), 1, "{data}");
+        } else {
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                value["choices"][0]["message"]["images"][0]["image_url"]["url"],
+                format!("data:image/png;base64,{CODEX_IMAGES_POLICY_PNG}")
+            );
+            assert_eq!(value["choices"][0]["finish_reason"], "stop");
+            assert_eq!(value["usage"]["total_tokens"], 8);
+        }
+        let usage = state.usage.read().await;
+        let log = usage.logs.last().unwrap();
+        assert_eq!(
+            log.value_resources.as_ref().unwrap().quantities["image.output"],
+            1
+        );
+    }
+    let requests = upstream.captures.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(
+        |request| request.body["tools"][0]["type"] == "image_generation"
+            && request.body["tool_choice"]["type"] == "image_generation"
+    ));
+    upstream.task.abort();
+}
+
+#[tokio::test]
+async fn codex_hosted_image_forced_lite_is_rejected_before_generation() {
+    let upstream =
+        codex_images_policy_upstream(StatusCode::OK, codex_images_policy_response()).await;
+    let state =
+        codex_hosted_image_share("hosted-lite-refusal", upstream.endpoint.clone(), false).await;
+    let response = codex_hosted_image_request(&state, "/v1/responses", json!({
+        "model":"gpt-6.2-astra","input":[{"type":"additional_tools","tools":[{"type":"image_generation"}]}],
+        "tool_choice":"required", "stream":true
+    }), true).await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("/v1/images/generations"));
+    assert!(upstream.captures.lock().unwrap().is_empty());
+    upstream.task.abort();
+}
+
+#[tokio::test]
+async fn codex_hosted_image_forced_lite_websocket_returns_error_without_sending_create() {
+    use std::sync::atomic::Ordering;
+
+    let upstream = spawn_test_codex_upstream(TestCodexWebSocketBehavior::Complete).await;
+    let (state, execution) = codex_bridge_test_context(
+        "hosted-lite-websocket",
+        format!("http://{}", upstream.address),
+    )
+    .await;
+    let (address, bridge) = spawn_test_responses_bridge(
+        state.clone(),
+        execution.clone(),
+        format!("ws://{}/ws", upstream.address),
+        None,
+        "hosted-lite-websocket",
+    )
+    .await;
+    let mut body = json!({
+        "model":"gpt-6.2-astra","input":"draw a circle",
+        "client_metadata":{(CODEX_RESPONSES_LITE_WS_METADATA):"true"},
+        "tools":[{"type":"image_generation"}],"tool_choice":"required"
+    });
+    let fallback = prepare_codex_http_fallback_target(
+        &state,
+        &execution,
+        &body,
+        None,
+        None,
+        &super::super::codex_request_policy::extract_intent(&body),
+    )
+    .await;
+    let Err(error) = fallback else {
+        panic!("Lite fallback accepted a forced image tool");
+    };
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert!(error.message.contains("/v1/images/generations"));
+
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/bridge"))
+        .await
+        .unwrap();
+    body["type"] = json!("response.create");
+    socket
+        .send(TungsteniteMessage::Text(body.to_string()))
+        .await
+        .unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let event: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+    assert_eq!(event["error"]["type"], "invalid_request_error");
+    assert!(event["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("/v1/images/generations"));
+    assert_eq!(upstream.websocket_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(upstream.http_requests.load(Ordering::SeqCst), 0);
+    socket.close(None).await.unwrap();
+    bridge.abort();
+    upstream.server.abort();
+}
+
+#[tokio::test]
+async fn codex_hosted_image_permission_refusal_is_scoped_to_the_current_credential() {
+    let upstream = codex_images_policy_upstream(StatusCode::FORBIDDEN,
+        json!({"error":{"code":"permission_denied","param":"image_generation","message":"Workspace cannot generate images"}}).to_string()).await;
+    let state =
+        codex_hosted_image_share("hosted-image-entitlement", upstream.endpoint.clone(), false)
+            .await;
+    let request = json!({
+        "model":"gpt-6.2-sol","messages":[{"role":"user","content":"draw"}],
+        "tools":[{"type":"image_generation"}],"tool_choice":{"type":"image_generation"}
+    });
+    for _ in 0..2 {
+        let response =
+            codex_hosted_image_request(&state, "/v1/chat/completions", request.clone(), false)
+                .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+    }
+    assert_eq!(upstream.captures.lock().unwrap().len(), 1);
+
+    let mut other_model = request.clone();
+    other_model["model"] = json!("gpt-6.2-astra");
+    let response =
+        codex_hosted_image_request(&state, "/v1/chat/completions", other_model, false).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(upstream.captures.lock().unwrap().len(), 2);
+
+    state
+        .mutate_accounts_immediate(|accounts| {
+            let account = accounts
+                .accounts
+                .iter_mut()
+                .find(|account| account.id == "hosted-image-entitlement-account")
+                .unwrap();
+            account.token_refresh_generation += 1;
+        })
+        .await
+        .unwrap();
+    let response = codex_hosted_image_request(&state, "/v1/chat/completions", request, false).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(upstream.captures.lock().unwrap().len(), 3);
+    upstream.task.abort();
+}
+
+fn install_codex_hosted_image_tariff(
+    state: &ServerState,
+    config: &crate::domain::settings::config::ServerConfig,
+) {
+    use crate::domain::usage::value_pricing::PricingSnapshot;
+    use crate::repository::server_sqlite::value_quota as ledger;
+
+    let scope = ledger::Scope {
+        router_url: config.router_api_base().unwrap().into(),
+        installation_id: "codex-image-fixture".into(),
+        share_id: "hosted-image-share".into(),
+        email: "image-owner@example.test".into(),
+        entitlement_id: None,
+    };
+    let snapshot: PricingSnapshot = serde_json::from_value(json!({
+        "schemaVersion":2,"tariffPolicyId":"api-equivalent-v2","currency":"USD","exactAliases":{},
+        "models":{"gpt-6.2-sol":{"contextInputBasis":"rawInput","longContextThreshold":null,
+            "longContextInclusive":false,
+            "rates":{"standard/base":{"input":"1000000","output":"1000000","cacheRead":null,
+                "cacheWrite5m":null,"cacheWrite1h":null,"cacheWritePolicy":"unavailable"}},
+            "resources":{"image.output":"1000000000"}}}
+    }))
+    .unwrap();
+    let revision = snapshot.revision().unwrap();
+    ledger::install_snapshot(&state.config_dir, &scope, &revision, &snapshot, 1).unwrap();
+    ledger::activate_snapshot(&state.config_dir, &scope, &revision).unwrap();
+}
+
+#[tokio::test]
+async fn codex_hosted_image_auto_injection_uses_fresh_evidence_and_share_tariff() {
+    let upstream =
+        codex_images_policy_upstream(StatusCode::OK, codex_images_policy_response()).await;
+    let state =
+        codex_hosted_image_share("hosted-autoinject", upstream.endpoint.clone(), true).await;
+
+    let request = json!({
+        "model":"gpt-6.2-sol","messages":[{"role":"user","content":"draw a circle"}],"stream":false
+    });
+    let mut explicit = request.clone();
+    explicit["tools"] =
+        json!([{"type":"image_generation","action":"generate","output_format":"png"}]);
+    for body in [explicit, request] {
+        let response =
+            codex_hosted_image_request(&state, "/v1/chat/completions", body, false).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["choices"][0]["message"]["images"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    let captures = upstream.captures.lock().unwrap();
+    assert_eq!(captures.len(), 2);
+    assert_eq!(
+        captures[1].body["tools"],
+        json!([{"type":"image_generation","action":"generate","output_format":"png"}])
+    );
+    upstream.task.abort();
+}

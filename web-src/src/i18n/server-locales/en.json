@@ -251,6 +251,8 @@
     "fastModeDescription": "Force the priority service tier only for models that explicitly support it. This can reduce latency but may consume ChatGPT quota faster.",
     "imageGeneration": "Image generation API",
     "imageGenerationDescription": "Expose the OpenAI-compatible /v1/images/generations endpoint through the ChatGPT Codex backend.",
+    "chatImageAutoInject": "Automatic image generation in chat",
+    "chatImageAutoInjectDescription": "Allow supported Chat Completions clients to receive generated images. The bound account, Share, model, and tariff must support image generation.",
     "imageTransport": "Image generation method",
     "imageTransportResponses": "Compatible generation (default)",
     "imageTransportImages": "Direct generation (experimental)",

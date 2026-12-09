@@ -549,9 +549,17 @@ fn validate_backup_file_name(value: &str) -> anyhow::Result<()> {
     let normal_components = components
         .iter()
         .all(|component| matches!(component, Component::Normal(_)));
+    let codex_refresh_claim = matches!(
+        components.as_slice(),
+        [Component::Normal(dir), Component::Normal(digest)]
+            if *dir == crate::infra::credentials::CODEX_REFRESH_CLAIMS_DIR
+                && digest.to_str().is_some_and(|digest| digest.len() == 64
+                    && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    );
     let allowed_nested_path = components.len() <= 1
         || matches!(components.first(), Some(Component::Normal(value)) if *value == "usage")
-        || is_legacy_token_market_archive_path(path);
+        || is_legacy_token_market_archive_path(path)
+        || codex_refresh_claim;
     let valid = !value.is_empty()
         && !value.contains('\\')
         && !path.is_absolute()
@@ -560,7 +568,8 @@ fn validate_backup_file_name(value: &str) -> anyhow::Result<()> {
         && (value.ends_with(".json")
             || value.ends_with(".jsonl")
             || value == "accounts.key"
-            || value == "server-store.sqlite3");
+            || value == "server-store.sqlite3"
+            || codex_refresh_claim);
     if !valid {
         bail!("invalid backup file name");
     }
@@ -626,6 +635,25 @@ mod tests {
         let content = fs::read_to_string(config_path).unwrap();
         assert!(content.contains("before@example.com"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn backup_restore_keeps_newer_codex_refresh_claims() {
+        let config = std::env::temp_dir().join(generate_backup_id());
+        let claims = config.join(crate::infra::credentials::CODEX_REFRESH_CLAIMS_DIR);
+        fs::create_dir_all(&claims).unwrap();
+        let original = claims.join("a".repeat(64));
+        fs::write(&original, b"1\n").unwrap();
+        let backup = create_backup(&config, std::slice::from_ref(&claims), None, 3).unwrap();
+        assert_eq!(backup.files.len(), 1);
+
+        let newer = claims.join("b".repeat(64));
+        fs::write(&newer, b"1\n").unwrap();
+        fs::remove_file(&original).unwrap();
+        restore_backup(&config, &backup.id).unwrap();
+        assert!(original.is_file());
+        assert!(newer.is_file());
+        fs::remove_dir_all(config).unwrap();
     }
 
     #[test]

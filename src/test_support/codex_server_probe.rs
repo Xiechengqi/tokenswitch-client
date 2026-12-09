@@ -827,8 +827,7 @@ async fn codex_server_loopback_measurement() {
     assert!((3..=1000).contains(&count));
     let samples = Samples::default();
     metrics::set_global_recorder(samples.clone()).unwrap();
-    let client = reqwest::Client::builder()
-        .no_proxy()
+    let client = crate::infra::http::direct_client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();

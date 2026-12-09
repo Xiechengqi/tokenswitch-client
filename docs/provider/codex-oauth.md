@@ -243,6 +243,14 @@ Cloudflare 524 是否消失、Worker 是否实际 flush 小 chunk、订阅账号
 
 `/metrics` 暴露 capability insert/hit/miss/expiry/corruption/eviction、当前条目与字节数，以及 Responses/Images/Grok 图片传输的首字节、心跳次数和最大静默时间。共享目录下的 size gauge 是各进程最近一次扫描到的 store 快照，不是跨副本聚合值。
 
+### Chat 生图与账号权限
+
+Codex OAuth 的 Chat Completions 兼容入口接受显式 `image_generation` 声明。流通过 `choices[].delta.images` 发送预览和最终图，普通 JSON 通过 `choices[].message.images` 返回最终图。这两种扩展字段需要客户端支持。流按输出项稳定编号，预览与最终图相同时只发送一次图片数据，完成计数由上游结果和 usage 决定。
+
+Provider 的 `codexChatImageAutoInject` 默认关闭。开启后，标准 Chat 请求只有在现有图片开关、Share 生图权限、已启用的 USD 额度计价和该模型的近期账号证据齐备时才会自动声明 `action=generate` 的图片工具。遇到限制性的工具选择、续接或显式推理等级，沿用客户端声明。权限证据按 workspace、凭证代次、模型、操作和传输隔离，30 分钟后过期。缺少证据的显式请求由上游判断，套餐标签仅供展示。最终请求中的图片工具，包括原生 Responses 的 `additional_tools`，在发送前统一校验权限和额度。
+
+最终使用 Responses Lite 或管理员设为始终移除图片工具时，强制生图会返回请求级错误，并提示专用 Images 入口。原生 WebSocket、HTTP 和 WS→HTTP fallback 都在发出生成请求前检查强制选择。
+
 ## WebSocket 与 HTTP Fallback
 
 Codex Responses WebSocket 会有界保留闲置的上游物理 WS，供后续下游连接复用；这是连接缓存，与供应商账号池无关。默认最多 64 条、闲置 5 分钟、寿命 55 分钟；`TOKENSWITCH_CODEX_WS_CACHE_MAX_CONNECTIONS=0` 禁止留存。
@@ -306,6 +314,10 @@ OAuth refresh 在账号单飞锁内完成，并在发布新 token 前持久化�
 - 新 Codex OAuth 数据面、quota、models、alpha search 和 Provider test 不再出站。
 - 旧的成功重试不能清除更新一代持久化失败。
 - `refresh_token_reused` 立即隔离账号；不会通过切换账号继续请求。
+
+Server 在发送 Codex refresh POST 前，以 grant 摘要在当前数据目录原子登记。只有已确认连接未建立时才释放登记。响应丢失、超时、重启或落盘结果不明时，登记继续约束同一 grant。已有加密回执优先恢复，并校验主体和授权代次。回执无法恢复时，重新登录取得新的 grant。
+
+本机配置备份包含 `codex-refresh-claims`，恢复时合并登记，保留当前目录内更新的消费记录。独立数据目录和仅包含凭证的导入使用各自已有的登记记录。
 
 五项私有 receipt 的 `recordedAt` 都必须在最终接受时仍处于 24 小时窗口（未来时钟偏差最多五分钟）。validator 在内容校验时和末次 Account/Provider/Share 绑定复核后各检查一次；复核期间过期即拒绝该 operation。此规则不自动开启 Images 或 WS prewarm，也不改变生产 Codex wire 或 receipt schema v1/revision 1；末次快照不是跨 API 原子事务。
 

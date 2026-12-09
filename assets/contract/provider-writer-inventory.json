@@ -33,7 +33,7 @@
     },
     {
       "path": "src/domain/providers/store.rs",
-      "sha256": "9b5d44175f6b7dab17ed2b9c1a3e1c542d8c392885696b98035bd459f8a83fe1"
+      "sha256": "12cb25a84b78bdd2cf836790b7e96b89cc323f56e6a71d277f20d9f1f65214a0"
     },
     {
       "path": "src/domain/providers/store_v2.rs",
@@ -41,11 +41,11 @@
     },
     {
       "path": "src/infra/backup.rs",
-      "sha256": "2004d93a62932a9dbd2582548fa3577f8e355f71f4eb7eade9f802ede9f6555a"
+      "sha256": "5943a9b9c6645ac5bca1f9ca5fd0a026c94a515bfb9b0f3afca74c3c884e9f53"
     },
     {
       "path": "src/infra/credentials.rs",
-      "sha256": "4cd38b2320795b102780d39e6222866140f82c83ec504e3e4a429db7a6dd6303"
+      "sha256": "152f249b2deb7ad59d658f644ae61efaca747a66f95cb32ec91cff78433dba56"
     },
     {
       "path": "src/repository/server_sqlite.rs",
@@ -53,7 +53,7 @@
     },
     {
       "path": "src/state.rs",
-      "sha256": "d21ba4ef0064f07b54194b07cc8b9e9115e562ae9ddb298b79706b35d53979ff"
+      "sha256": "ee2cd178db9b9ac66c7879cf2f2032797127d9c35ff822e7b18169a9aa36bb3a"
     },
     {
       "path": "src/state/antigravity_retirement.rs",

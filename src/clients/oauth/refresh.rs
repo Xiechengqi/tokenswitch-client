@@ -215,6 +215,7 @@ pub fn account_needs_native_refresh(account: &Account, now_ms: i64) -> bool {
             || crate::domain::codebuddy::codebuddy_session_refresh_due(account, now_ms))
 }
 
+#[cfg(test)]
 pub async fn execute_native_account_refresh(
     http: &reqwest::Client,
     account: &Account,
@@ -233,12 +234,40 @@ pub async fn execute_native_account_refresh(
     .await
 }
 
+#[cfg(test)]
 pub async fn execute_native_account_refresh_with_receipt_hook<F>(
     http: &reqwest::Client,
     account: &Account,
     now_ms: i64,
     quota_refresh_interval_ms: i64,
     refresh_guard: &mut AccountRefreshGuard,
+    receipt_hook: F,
+) -> Result<AccountRefreshUpdate, AccountRefreshFailure>
+where
+    F: FnMut(&AccountRefreshUpdate) -> Result<(), AccountRefreshFailure>,
+{
+    execute_native_account_refresh_with_hooks(
+        http,
+        account,
+        now_ms,
+        quota_refresh_interval_ms,
+        refresh_guard,
+        None,
+        receipt_hook,
+    )
+    .await
+}
+
+pub(crate) type RefreshSendHook<'a> =
+    &'a mut (dyn FnMut() -> Result<(), AccountRefreshFailure> + Send);
+
+pub(crate) async fn execute_native_account_refresh_with_hooks<F>(
+    http: &reqwest::Client,
+    account: &Account,
+    now_ms: i64,
+    quota_refresh_interval_ms: i64,
+    refresh_guard: &mut AccountRefreshGuard,
+    before_send: Option<RefreshSendHook<'_>>,
     mut receipt_hook: F,
 ) -> Result<AccountRefreshUpdate, AccountRefreshFailure>
 where
@@ -276,6 +305,7 @@ where
             now_ms,
             quota_refresh_interval_ms,
             Some(&token_urls),
+            before_send,
             &mut receipt_hook,
         )
         .await;
@@ -288,6 +318,7 @@ where
         now_ms,
         quota_refresh_interval_ms,
         None,
+        before_send,
         &mut receipt_hook,
     )
     .await;
@@ -332,6 +363,7 @@ async fn execute_native_account_refresh_with_token_urls(
         now_ms,
         quota_refresh_interval_ms,
         token_urls,
+        None,
         &mut |_| Ok(()),
     )
     .await
@@ -343,6 +375,7 @@ async fn execute_native_account_refresh_with_token_urls_and_receipt_hook<F>(
     now_ms: i64,
     quota_refresh_interval_ms: i64,
     token_urls: Option<&[&str]>,
+    before_send: Option<RefreshSendHook<'_>>,
     receipt_hook: &mut F,
 ) -> Result<AccountRefreshUpdate, AccountRefreshFailure>
 where
@@ -355,6 +388,7 @@ where
             now_ms,
             quota_refresh_interval_ms,
             token_urls,
+            before_send,
             receipt_hook,
         )
         .await;
@@ -370,6 +404,7 @@ where
         now_ms,
         quota_refresh_interval_ms,
         token_urls,
+        before_send,
         receipt_hook,
     )
     .await;
@@ -388,6 +423,7 @@ async fn execute_native_account_refresh_inner<F>(
     now_ms: i64,
     quota_refresh_interval_ms: i64,
     token_urls: Option<&[&str]>,
+    before_send: Option<RefreshSendHook<'_>>,
     receipt_hook: &mut F,
 ) -> Result<AccountRefreshUpdate, AccountRefreshFailure>
 where
@@ -471,6 +507,25 @@ where
             .collect(),
     };
 
+    // A transport retry or redirect must not resubmit a claimed, rotating grant.
+    let guarded_client = before_send
+        .is_some()
+        .then(|| {
+            crate::infra::http::outbound_client_builder()?
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(OAUTH_REQUEST_TIMEOUT)
+                .build()
+                .map_err(Into::into)
+        })
+        .transpose()
+        .map_err(|error: anyhow::Error| {
+            AccountRefreshFailure::bad_gateway(format!(
+                "prepare Codex refresh HTTP client: {error}"
+            ))
+        })?;
+    let refresh_http = guarded_client.as_ref().unwrap_or(http);
+    let mut before_send = before_send;
     let mut last_error = None;
     for token_url in &effective_token_urls {
         let request =
@@ -478,14 +533,18 @@ where
                 .map_err(|error| {
                     AccountRefreshFailure::from_classification(None, error, "OAuth refresh request")
                 })?;
-        let response = match execute_oauth_request(http, &request).await {
+        if let Some(claim) = before_send.take() {
+            claim()?;
+        }
+        let response = match execute_oauth_request(refresh_http, &request).await {
             Ok(response) => response,
             Err(error) => {
                 let failure = AccountRefreshFailure::request_failed(
                     format!("OAuth refresh request failed at {token_url}"),
                     error,
                 );
-                let try_fallback = oauth_endpoint_fallback_allowed(&failure);
+                let try_fallback =
+                    guarded_client.is_none() && oauth_endpoint_fallback_allowed(&failure);
                 last_error = Some(failure);
                 if try_fallback {
                     continue;
@@ -501,7 +560,8 @@ where
                 format!("OAuth refresh failed at {token_url}"),
             )
             .with_retry_after(response.retry_after_ms());
-            let try_fallback = oauth_endpoint_fallback_allowed(&failure);
+            let try_fallback =
+                guarded_client.is_none() && oauth_endpoint_fallback_allowed(&failure);
             last_error = Some(failure);
             if try_fallback {
                 continue;

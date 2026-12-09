@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::domain::providers::{model::ProviderType, store::StoredProvider};
 
@@ -180,9 +181,13 @@ impl StreamEventTransformer {
                     downstream_include_usage,
                 ))),
             ),
-            (Some(UpstreamFormat::OpenAiResponses), UpstreamFormat::OpenAiChat) => Some(
-                StreamBridgeState::ResponsesChat(ResponsesChatState::new(downstream_include_usage)),
-            ),
+            (Some(UpstreamFormat::OpenAiResponses), UpstreamFormat::OpenAiChat) => {
+                let mut state = ResponsesChatState::new(downstream_include_usage);
+                if stored.provider_type == ProviderType::CodexOAuth {
+                    state.images = Some(Vec::new());
+                }
+                Some(StreamBridgeState::ResponsesChat(state))
+            }
             (Some(UpstreamFormat::AnthropicMessages), UpstreamFormat::OpenAiChat) => Some(
                 StreamBridgeState::AnthropicChat(Box::new(AnthropicChatState::new(
                     responses_tool_context.clone(),
@@ -541,7 +546,7 @@ impl StreamBridgeState {
                 frames
             }
             Self::GeminiOpenAi(state) => return state.transform(input),
-            Self::ResponsesChat(state) => state.transform(input),
+            Self::ResponsesChat(state) => return state.transform_with_hosted_images(input),
             Self::AnthropicChat(state) => state.transform(input),
             Self::ChatResponses(state) => state.transform(input),
             Self::AnthropicResponses(state) => state.transform(input),
@@ -4284,6 +4289,7 @@ struct ResponsesChatState {
     message_phases: super::responses_phase::MessagePhases,
     emitted_reasoning_items: BTreeSet<String>,
     emitted_annotations: BTreeSet<String>,
+    images: Option<Vec<ResponsesChatImageState>>,
     include_usage: bool,
     completed: bool,
 }
@@ -4302,6 +4308,7 @@ impl Default for ResponsesChatState {
             message_phases: Default::default(),
             emitted_reasoning_items: BTreeSet::new(),
             emitted_annotations: BTreeSet::new(),
+            images: None,
             include_usage: true,
             completed: false,
         }
@@ -4320,6 +4327,14 @@ struct ResponsesChatToolState {
     custom: bool,
     added: bool,
     done: bool,
+}
+
+#[derive(Debug, Default)]
+struct ResponsesChatImageState {
+    item_id: Option<String>,
+    output_index: Option<i64>,
+    last_digest: Option<[u8; 32]>,
+    finished: bool,
 }
 
 impl ResponsesChatState {
@@ -4364,6 +4379,14 @@ impl ResponsesChatState {
             .saturating_add(string_set_bytes(&self.emitted_text_items))
             .saturating_add(string_set_bytes(&self.emitted_reasoning_items))
             .saturating_add(string_set_bytes(&self.emitted_annotations))
+            .saturating_add(self.images.as_ref().map_or(0, |images| {
+                images.capacity() * std::mem::size_of::<ResponsesChatImageState>()
+                    + images
+                        .iter()
+                        .filter_map(|image| image.item_id.as_ref())
+                        .map(String::capacity)
+                        .sum::<usize>()
+            }))
     }
 
     fn new(include_usage: bool) -> Self {
@@ -4371,6 +4394,145 @@ impl ResponsesChatState {
             include_usage,
             ..Self::default()
         }
+    }
+
+    fn transform_with_hosted_images(
+        &mut self,
+        input: &Value,
+    ) -> Result<Vec<StreamFrame>, ProxyError> {
+        use super::codex_hosted_images as images;
+
+        if self.images.is_none() || self.completed {
+            return Ok(self.transform(input));
+        }
+        match input.get("type").and_then(Value::as_str) {
+            Some("response.image_generation_call.partial_image") => {
+                self.image_frame(input, None, response_output_index(input))
+            }
+            Some("response.output_item.done")
+                if input.get("item").is_some_and(images::is_result) =>
+            {
+                self.image_frame(input, input.get("item"), response_output_index(input))
+            }
+            Some("response.completed" | "response.incomplete") => {
+                self.capture_response_identity(input);
+                let response = input.get("response").unwrap_or(input);
+                let mut frames = Vec::new();
+                let mut total = 0usize;
+                for (index, item) in response
+                    .get("output")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(_, item)| images::is_result(item))
+                {
+                    total =
+                        total.saturating_add(images::completed_result(item).map_or(0, str::len));
+                    if total > images::MAX_ENCODED_IMAGE_OUTPUT_BYTES {
+                        return Err(ProxyError::bad_gateway(
+                            "Codex hosted image output limit exceeded",
+                        ));
+                    }
+                    frames.extend(self.image_frame(input, Some(item), Some(index as i64))?);
+                }
+                if input["type"] == "response.completed"
+                    && self
+                        .images
+                        .as_ref()
+                        .is_some_and(|images| images.iter().any(|image| !image.finished))
+                {
+                    return Err(ProxyError::bad_gateway(
+                        "Codex hosted image preview did not receive a final image",
+                    ));
+                }
+                frames.extend(self.complete(input));
+                Ok(frames)
+            }
+            _ => Ok(self.transform(input)),
+        }
+    }
+
+    fn image_frame(
+        &mut self,
+        event: &Value,
+        item: Option<&Value>,
+        output_index: Option<i64>,
+    ) -> Result<Vec<StreamFrame>, ProxyError> {
+        use super::codex_hosted_images as images;
+
+        let (base64, format) = if let Some(item) = item {
+            (images::completed_result(item), item.get("output_format"))
+        } else {
+            (
+                event.get("partial_image_b64").and_then(Value::as_str),
+                event.get("output_format"),
+            )
+        };
+        let Some(base64) = base64.filter(|value| !value.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let id = item
+            .and_then(|item| item.get("id"))
+            .or_else(|| event.get("item_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 200);
+        if id.is_none() && output_index.is_none() {
+            return Ok(Vec::new());
+        }
+        let states = self.images.as_mut().expect("hosted images are enabled");
+        let position = id
+            .and_then(|id| {
+                states
+                    .iter()
+                    .position(|state| state.item_id.as_deref() == Some(id))
+            })
+            .or_else(|| {
+                let index = output_index?;
+                let mut candidates = states
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, state)| state.output_index == Some(index));
+                let (position, state) = candidates.next()?;
+                (candidates.next().is_none() && (state.item_id.is_none() || id.is_none()))
+                    .then_some(position)
+            });
+        let index = match position {
+            Some(index) => index,
+            None if states.len() < super::remote_image::MAX_IMAGES_PER_REQUEST => {
+                states.push(ResponsesChatImageState::default());
+                states.len() - 1
+            }
+            None => {
+                return Err(ProxyError::bad_gateway(
+                    "Codex hosted image output limit exceeded",
+                ))
+            }
+        };
+        let state = &mut states[index];
+        if state.finished {
+            return Ok(Vec::new());
+        }
+        let mime = images::image_mime(base64, format.and_then(Value::as_str))?;
+        let digest = Sha256::digest(base64.as_bytes()).into();
+        if let Some(id) = id.filter(|_| state.item_id.is_none()) {
+            state.item_id = Some(id.to_owned());
+        }
+        state.output_index = state.output_index.or(output_index);
+        state.finished = item.is_some();
+        if state.last_digest.replace(digest) == Some(digest) {
+            return Ok(Vec::new());
+        }
+        let mut frames = self.ensure_role_chunk();
+        frames.push(chat_stream_chunk(
+            &self.response_id,
+            &self.model,
+            self.created,
+            json!({"images":[images::chat_image(index, mime, base64)]}),
+            Value::Null,
+            None,
+        ));
+        Ok(frames)
     }
 
     fn transform(&mut self, input: &Value) -> Vec<StreamFrame> {
@@ -4828,6 +4990,9 @@ impl ResponsesChatState {
         let mut frames = self.ensure_role_chunk();
         if let Some(output) = response.get("output").and_then(Value::as_array) {
             for (index, item) in output.iter().enumerate() {
+                if self.images.is_some() && super::codex_hosted_images::is_result(item) {
+                    continue;
+                }
                 frames.extend(self.output_item_done(&json!({
                     "output_index": index,
                     "item": item

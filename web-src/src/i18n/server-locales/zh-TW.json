@@ -251,6 +251,8 @@
     "fastModeDescription": "僅對明確支援的模型強制使用 priority 服務層，可能降低延遲，但也可能更快消耗 ChatGPT 額度。",
     "imageGeneration": "圖片生成介面",
     "imageGenerationDescription": "透過 ChatGPT Codex 後端開放 OpenAI 相容的 /v1/images/generations 介面。",
+    "chatImageAutoInject": "聊天自動生圖",
+    "chatImageAutoInjectDescription": "允許相容的 Chat Completions 用戶端接收模型生成的圖片。綁定帳號、分享、模型及計價均需支援生圖。",
     "imageTransport": "生圖方式",
     "imageTransportResponses": "相容生圖（預設）",
     "imageTransportImages": "直接生圖（實驗）",

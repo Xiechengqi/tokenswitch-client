@@ -47,6 +47,7 @@ export interface ProviderMeta {
   codexFastMode?: boolean;
     codexServiceTier?: "standard" | "priority" | "ultrafast";
   codexImageGenerationEnabled?: boolean;
+  codexChatImageAutoInject?: boolean;
   codexImageResponsesModel?: string;
   codexImageTransport?: "responses" | "images";
   grokImageGenerationEnabled?: boolean;

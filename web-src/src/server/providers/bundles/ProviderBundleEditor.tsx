@@ -2270,6 +2270,7 @@ function ActiveProviderBundleEditor({
   const enabledFeatureCount = [
     "codexFastMode",
     "codexImageGenerationEnabled",
+    "codexChatImageAutoInject",
     "codexWebsocketEnabled",
     "grokImageGenerationEnabled",
     "grokImageEditEnabled",
@@ -3281,6 +3282,9 @@ function ActiveProviderBundleEditor({
                           (surface) =>
                             surface.driverOptions
                               .codexImageGenerationEnabled === true,
+                        ),
+                        codexChatImageAutoInject: draft.surfaces.some(
+                          (surface) => surface.driverOptions.codexChatImageAutoInject === true,
                         ),
                         codexImageResponsesModel: draft.surfaces.find(
                           (surface) => surface.driverOptions.codexImageResponsesModel,

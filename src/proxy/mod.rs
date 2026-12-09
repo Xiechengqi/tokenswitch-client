@@ -19,6 +19,7 @@ pub(crate) mod claude_thread_profile;
 pub(crate) mod codebuddy;
 pub(crate) mod codebuddy_runtime;
 mod codex_compaction;
+mod codex_hosted_images;
 mod codex_http;
 mod codex_metadata;
 pub(crate) mod codex_models;

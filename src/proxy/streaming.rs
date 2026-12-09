@@ -58,6 +58,7 @@ pub struct StreamUsageAccumulator {
     response_model: ResponseModelEvidence,
     streamed_text_bytes: u64,
     resources: crate::domain::usage::value_pricing::ResourceUsageObserver,
+    codex_image_output_observed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +70,7 @@ pub struct StreamUsageResult {
     /// UTF-8 bytes of generated text deltas (text, thinking, tool arguments).
     pub streamed_text_bytes: u64,
     pub resources: Option<crate::domain::usage::value_pricing::ResourceUsage>,
+    pub(super) codex_image_output_observed: bool,
 }
 
 #[derive(Debug)]
@@ -476,6 +478,7 @@ impl StreamUsageAccumulator {
             gemini_output_counts: Default::default(),
             streamed_text_bytes: 0,
             resources: Default::default(),
+            codex_image_output_observed: false,
         }
     }
 
@@ -530,6 +533,7 @@ impl StreamUsageAccumulator {
             response_model: self.response_model.clone(),
             streamed_text_bytes: self.streamed_text_bytes,
             resources: self.resources.usage(),
+            codex_image_output_observed: self.codex_image_output_observed,
         }
     }
 
@@ -538,6 +542,7 @@ impl StreamUsageAccumulator {
     /// counters a second time when both representations saw the same frame.
     pub fn replace_observation(&mut self, observed: StreamUsageResult) {
         self.resources.replace_usage(observed.resources);
+        self.codex_image_output_observed = observed.codex_image_output_observed;
         self.usage = observed.usage;
         self.response_model = observed.response_model;
         self.streamed_text_bytes = observed.streamed_text_bytes;
@@ -560,6 +565,7 @@ impl StreamUsageAccumulator {
 
     pub fn observe_json(&mut self, value: &Value) {
         self.resources.observe(value);
+        self.codex_image_output_observed |= super::codex_hosted_images::observed_output(value);
         self.streamed_text_bytes = self
             .streamed_text_bytes
             .saturating_add(generated_text_bytes(value));
@@ -587,6 +593,7 @@ impl StreamUsageAccumulator {
             response_model: self.response_model,
             streamed_text_bytes: self.streamed_text_bytes,
             resources: self.resources.usage(),
+            codex_image_output_observed: self.codex_image_output_observed,
         }
     }
 

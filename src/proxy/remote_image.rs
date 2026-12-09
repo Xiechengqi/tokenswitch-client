@@ -469,7 +469,7 @@ fn validate_resolved_addresses(host: &str, addresses: &[SocketAddr]) -> Result<(
     Ok(())
 }
 
-fn detect_image_mime(data: &[u8]) -> Option<&'static str> {
+pub(super) fn detect_image_mime(data: &[u8]) -> Option<&'static str> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if data.starts_with(b"\xff\xd8\xff") {

@@ -265,6 +265,13 @@ impl ProviderStore {
         self.runtime_index.get(app, provider_id)
     }
 
+    pub(crate) fn surface_is_disabled(&self, app: AppKind, provider_id: &str) -> bool {
+        self.providers
+            .iter()
+            .find(|stored| stored.app == app && stored.provider.id == provider_id)
+            .is_some_and(|stored| !super::bundle::surface_enabled(&stored.provider))
+    }
+
     pub fn save(&self, config_dir: &Path) -> anyhow::Result<()> {
         fs::create_dir_all(config_dir)
             .with_context(|| format!("create config dir {}", config_dir.display()))?;

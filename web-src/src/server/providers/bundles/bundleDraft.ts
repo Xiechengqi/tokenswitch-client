@@ -105,6 +105,7 @@ export interface BundleSurfaceEditorDraft {
     codexFastMode?: boolean;
     codexServiceTier?: "standard" | "priority" | "ultrafast";
     codexImageGenerationEnabled?: boolean;
+    codexChatImageAutoInject?: boolean;
     codexImageResponsesModel?: string;
     codexImageTransport?: "responses" | "images";
     grokImageGenerationEnabled?: boolean;
@@ -566,6 +567,9 @@ function surfaceFromResource(
       codexImageGenerationEnabled:
         booleanOption(runtimeOptions.codexImageGenerationEnabled) ??
         configuredMeta.codexImageGenerationEnabled,
+      codexChatImageAutoInject:
+        booleanOption(runtimeOptions.codexChatImageAutoInject) ??
+        configuredMeta.codexChatImageAutoInject,
       codexImageResponsesModel:
         stringOption(runtimeOptions.codexImageResponsesModel) ?? configuredMeta.codexImageResponsesModel,
       codexImageTransport: (["responses", "images"] as const).find(
@@ -1008,6 +1012,9 @@ function typedDriverOptions(surface: BundleSurfaceEditorDraft) {
       : undefined,
     codexImageGenerationEnabled: fields.has("codexImageGenerationEnabled")
       ? surface.driverOptions.codexImageGenerationEnabled
+      : undefined,
+    codexChatImageAutoInject: fields.has("codexChatImageAutoInject")
+      ? surface.driverOptions.codexChatImageAutoInject
       : undefined,
     codexImageResponsesModel: fields.has("codexImageResponsesModel")
       ? surface.driverOptions.codexImageResponsesModel?.trim() || undefined

@@ -802,6 +802,20 @@ impl ProviderExecution {
         let explicit_compact = route == ProxyRoute::CodexResponsesCompact;
         let body_signal =
             super::forwarder::codex_responses_body_has_compaction_trigger(&request.body);
+        let image_tool_strip_policy = self
+            .stored
+            .provider
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.codex_image_tool_strip_policy)
+            .unwrap_or(CodexImageToolStripPolicy::Never);
+        super::codex_hosted_images::validate_bytes(
+            &request.body,
+            responses_lite,
+            explicit_compact
+                || body_signal
+                || image_tool_strip_policy == CodexImageToolStripPolicy::Always,
+        )?;
         if explicit_compact {
             request.body =
                 super::forwarder::normalize_codex_oauth_compact_body_bytes(&request.body)?;
@@ -815,13 +829,6 @@ impl ProviderExecution {
             request.stream_requested = false;
             request.upstream_stream_requested = true;
         } else {
-            let image_tool_strip_policy = self
-                .stored
-                .provider
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.codex_image_tool_strip_policy)
-                .unwrap_or(CodexImageToolStripPolicy::Never);
             request.body = super::forwarder::normalize_codex_oauth_responses_body_bytes(
                 &request.body,
                 prompt_cache_key,

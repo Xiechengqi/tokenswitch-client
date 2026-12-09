@@ -1222,6 +1222,10 @@ fn runtime_driver_options(
                 .map(|value| json!(value)),
         ),
         (
+            "codexChatImageAutoInject",
+            meta.codex_chat_image_auto_inject.map(|value| json!(value)),
+        ),
+        (
             "grokImageGenerationEnabled",
             meta.grok_image_generation_enabled.map(|value| json!(value)),
         ),

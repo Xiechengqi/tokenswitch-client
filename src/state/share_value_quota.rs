@@ -123,17 +123,18 @@ fn window(grant: &ShareUserGrant, now: i64) -> anyhow::Result<ledger::Window> {
 /// Provider Bundle surface without credentials) serves no request, so it
 /// neither proves nor blocks USD metering; every request still checks its
 /// own runtime in the forwarder.
-fn enabled_bindings(
-    share: &Share,
-) -> impl Iterator<Item = &crate::domain::sharing::shares::ShareBinding> {
-    share
-        .bindings
-        .iter()
-        .filter(|binding| crate::domain::sharing::shares::share_app_api_enabled(share, binding.app))
+fn enabled_bindings<'a>(
+    share: &'a Share,
+    providers: &'a ProviderStore,
+) -> impl Iterator<Item = &'a crate::domain::sharing::shares::ShareBinding> {
+    share.bindings.iter().filter(|binding| {
+        crate::domain::sharing::shares::share_app_api_enabled(share, binding.app)
+            && !providers.surface_is_disabled(binding.app, &binding.provider_id)
+    })
 }
 fn verified_text_bindings(share: &Share, providers: &ProviderStore) -> bool {
-    enabled_bindings(share).next().is_some()
-        && enabled_bindings(share).all(|binding| {
+    enabled_bindings(share, providers).next().is_some()
+        && enabled_bindings(share, providers).all(|binding| {
             providers
                 .runtime_plan(binding.app, &binding.provider_id)
                 .is_some_and(|plan| {
@@ -938,7 +939,7 @@ impl ServerStateInner {
             Some(server_sqlite::AuthorityState::ShadowVerified) => "shadow_verified",
             None => "unavailable",
         };
-        let surfaces = enabled_bindings(&share)
+        let surfaces = enabled_bindings(&share, &providers)
             .map(|binding| {
                 let plan = providers.runtime_plan(binding.app, &binding.provider_id);
                 let ready = plan.as_ref().is_some_and(|plan| {
@@ -2166,6 +2167,87 @@ impl ServerStateInner {
         self.admit_share_value_request(context, model, tier, estimate, verified, None)
             .await
     }
+    /// Optional hosted images use the same current grant and capability checks
+    /// as admission. This preview cannot reserve or spend quota.
+    pub(crate) async fn codex_chat_image_priced(
+        &self,
+        context: &UsageLogContext,
+        model: &str,
+        plan: &crate::domain::usage::value_pricing::ResourcePlan,
+    ) -> bool {
+        let (Some(share_id), Some(email)) = (&context.share_id, &context.user_email) else {
+            return false;
+        };
+        if context.is_health_check {
+            return false;
+        }
+        let config = self.config_snapshot().await;
+        let scope = {
+            let providers = self.providers.read().await;
+            let accounts = self.accounts.read().await;
+            let shares = self.shares.read().await;
+            let Some(share) = shares.get(share_id) else {
+                return false;
+            };
+            let Some(grant) = share
+                .user_grants
+                .get(&email.to_ascii_lowercase())
+                .filter(|grant| {
+                    grant.active
+                        && grant.policy.value_quota.is_some()
+                        && grant.value_metering.is_some()
+                })
+            else {
+                return false;
+            };
+            if (share.grant_capabilities.is_none() && share.capability_policy.is_none())
+                || self
+                    .check_share_capabilities(
+                        share,
+                        context,
+                        model,
+                        Some(plan),
+                        ShareCapabilityRuntime {
+                            providers: &providers,
+                            accounts: &accounts,
+                        },
+                        &config,
+                    )
+                    .is_err()
+            {
+                return false;
+            }
+            grant_scope(&config, share_id, email, grant)
+        };
+        let Ok(scope) = scope else {
+            return false;
+        };
+        let config_dir = self.config_dir.clone();
+        let model = model.to_owned();
+        let quantities = plan.quantities.clone();
+        let tier = crate::domain::usage::value_pricing::canonical_service_tier(
+            context.effective_service_tier.as_deref(),
+        )
+        .unwrap_or("standard");
+        tokio::task::spawn_blocking(move || {
+            let Ok(Some((_revision, snapshot))) = ledger::capability_snapshot(&config_dir, &scope)
+            else {
+                return false;
+            };
+            snapshot.schema_version == 2
+                && snapshot.model(&model).is_ok_and(|price| {
+                    price.supports_tier(tier)
+                        && crate::domain::usage::value_pricing::price_resources(
+                            &price.resources,
+                            &quantities,
+                        )
+                        .is_ok()
+                })
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// Re-read current authorization and persist unit-independent admission
     /// under the short Share commit gate, before upstream generation I/O.
     pub(crate) async fn admit_share_value_request(

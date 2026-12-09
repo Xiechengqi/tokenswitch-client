@@ -1,7 +1,111 @@
 //! Executable Share operations derive from the compiled Registry runtime contract.
 use super::{registry::UpstreamProtocol, runtime::ProviderRuntimePlan};
 use crate::domain::sharing::capabilities::ShareOperation;
+use serde_json::json;
 use serde_json::Value;
+
+use super::runtime::RuntimeAuthRef;
+use crate::domain::accounts::capability_evidence::{self, AccountCapabilityObservationState};
+use crate::domain::accounts::store::{effective_codex_workspace_id, Account, AccountStore};
+
+pub(crate) const CODEX_IMAGE_CAPABILITY: &str = "codex_image_access";
+pub(crate) const CODEX_IMAGE_EVIDENCE_TTL_MS: i64 = 30 * 60 * 1000;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CodexImageOperation {
+    HostedHttp,
+    HostedWebSocket,
+    ResponsesGeneration,
+    ResponsesEdit,
+    DirectGeneration,
+    DirectEdit,
+}
+
+#[derive(Clone)]
+pub(crate) struct CodexImageScope {
+    pub account_id: String,
+    auth_generation: u64,
+    token_generation: u64,
+    workspace: String,
+    plan: Option<String>,
+    pub dimension: String,
+}
+
+impl CodexImageScope {
+    pub(crate) fn new(
+        runtime: &ProviderRuntimePlan,
+        accounts: &AccountStore,
+        operation: CodexImageOperation,
+        models: &[&str],
+    ) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+
+        let RuntimeAuthRef::ManagedAccount {
+            account_id,
+            expected_provider_type,
+            auth_identity_generation,
+        } = &runtime.auth_ref
+        else {
+            return None;
+        };
+        if *expected_provider_type != crate::domain::providers::model::ProviderType::CodexOAuth {
+            return None;
+        }
+        let account = accounts.find_for_provider(*expected_provider_type, Some(account_id))?;
+        if account.auth_identity_generation != *auth_identity_generation {
+            return None;
+        }
+        let workspace = effective_codex_workspace_id(account)?;
+        let dimension = hex::encode(Sha256::digest(
+            json!([
+                format!("{operation:?}"),
+                models,
+                workspace,
+                account.token_refresh_generation,
+                account.subscription_level,
+            ])
+            .to_string(),
+        ));
+        Some(Self {
+            account_id: account_id.clone(),
+            auth_generation: account.auth_identity_generation,
+            token_generation: account.token_refresh_generation,
+            workspace,
+            plan: account.subscription_level.clone(),
+            dimension,
+        })
+    }
+
+    pub(crate) fn matches(&self, account: &Account) -> bool {
+        account.provider_type == crate::domain::providers::model::ProviderType::CodexOAuth
+            && account.id == self.account_id
+            && account.auth_identity_generation == self.auth_generation
+            && account.token_refresh_generation == self.token_generation
+            && account.subscription_level == self.plan
+            && effective_codex_workspace_id(account).as_deref() == Some(self.workspace.as_str())
+    }
+
+    pub(crate) fn observed(
+        &self,
+        accounts: &AccountStore,
+        now: i64,
+    ) -> Option<AccountCapabilityObservationState> {
+        let account = accounts.find_for_provider(
+            crate::domain::providers::model::ProviderType::CodexOAuth,
+            Some(&self.account_id),
+        )?;
+        self.matches(account)
+            .then(|| {
+                capability_evidence::fresh_observation_state(
+                    account,
+                    CODEX_IMAGE_CAPABILITY,
+                    &self.dimension,
+                    now,
+                )
+            })
+            .flatten()
+    }
+}
 /// Driver/transport implementation capabilities, not a Provider-name whitelist.
 /// This describes controllable request intent, not successful upstream live verification.
 pub fn driver_implements(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool {
@@ -86,7 +190,6 @@ pub fn observed_account_state(
     op: ShareOperation,
     now: i64,
 ) -> Option<crate::domain::accounts::capability_evidence::AccountCapabilityObservationState> {
-    use super::runtime::RuntimeAuthRef;
     use crate::domain::accounts::capability_evidence as evidence;
     let RuntimeAuthRef::ManagedAccount {
         account_id,

@@ -238,6 +238,8 @@ pub struct ProviderDriverOptionsWriteDraft {
     pub codex_service_tier: Option<CodexServiceTier>,
     #[serde(default)]
     pub codex_image_generation_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_chat_image_auto_inject: Option<bool>,
     #[serde(default)]
     pub codex_image_responses_model: Option<String>,
     #[serde(default)]
@@ -470,6 +472,7 @@ impl ProviderBundleWriteDraft {
             codex_fast_mode: surface.driver_options.codex_fast_mode,
             codex_service_tier: surface.driver_options.codex_service_tier,
             codex_image_generation_enabled: surface.driver_options.codex_image_generation_enabled,
+            codex_chat_image_auto_inject: surface.driver_options.codex_chat_image_auto_inject,
             codex_image_responses_model: super::model::normalize_codex_image_responses_model(
                 surface
                     .driver_options
@@ -877,6 +880,9 @@ impl ProviderDriverOptionsWriteDraft {
         }
         if self.codex_image_generation_enabled.is_some() {
             fields.insert("codexImageGenerationEnabled");
+        }
+        if self.codex_chat_image_auto_inject.is_some() {
+            fields.insert("codexChatImageAutoInject");
         }
         if self.codex_image_responses_model.is_some() {
             fields.insert("codexImageResponsesModel");
