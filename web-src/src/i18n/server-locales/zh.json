@@ -618,6 +618,8 @@
     "rebindConfirm": "确认并保存",
     "rebindShares": "关联分享：{{count}} 个。保存后，新请求将使用新配置。",
     "shareSaveFailed": "供应商已保存，但分享设置保存失败：{{error}}。可保留当前页面重试。",
+    "shareRouterRejected": "已保存到本机，但尚未同步到 Router，Router 仍按上一版本对外服务：{{error}}",
+    "shareMarketBlocksFree": "已保存到本机，但这个分享在 Router 上仍有挂售或租约，Router 拒绝改成公开免费，仍按上一版本对外服务。请先下架挂售并等待租约结束，或改回原来的访问方式。",
     "saveUncertainReadBack": "保存结果尚未确认，已回查服务端配置。当前填写内容已保留，请核对最新配置后重试。保存 / 回读：{{diagnostics}}。",
     "saveUncertain": "无法确认保存结果，且未能读取最新配置。当前填写内容已保留，请核对服务端状态后重试。保存 / 回读：{{diagnostics}}。",
     "saveConflict": "配置或预览已发生变化，请刷新核对后重新保存：{{error}}",

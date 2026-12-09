@@ -618,6 +618,8 @@
     "rebindConfirm": "Confirm and save",
     "rebindShares": "Affected shares: {{count}}. New requests will use the new configuration after saving.",
     "shareSaveFailed": "Provider saved, but share settings could not be saved: {{error}}. Keep this page open to retry.",
+    "shareRouterRejected": "Saved on this device, but not yet synced to the Router, which still serves the previous version: {{error}}",
+    "shareMarketBlocksFree": "Saved on this device, but this share still has a Share Market listing or rental on the Router, so the Router refused to make it public and free and still serves the previous version. Withdraw the listing and wait for rentals to end, or switch back to the previous access mode.",
     "saveUncertainReadBack": "The save result is unconfirmed. Server configuration was read back and your draft preserved. Review the latest configuration before retrying. Save / read-back: {{diagnostics}}.",
     "saveUncertain": "The save result and latest configuration could not be confirmed. Your draft is preserved. Check the server state before retrying. Save / read-back: {{diagnostics}}.",
     "saveConflict": "The configuration or preview has changed. Reload, review, and save again: {{error}}",

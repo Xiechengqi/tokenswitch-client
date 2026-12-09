@@ -20123,6 +20123,14 @@ impl ServerStateInner {
             return Ok(Err(SharePatchError::Invalid("share is busy".to_string())));
         }
 
+        // The Provider write below is not part of the Share commit. Validate the
+        // patch first, so a rejected Share save leaves the Provider untouched.
+        if let Err(error) = self
+            .preview_share_settings_patch(share_id, patch.clone(), missing_bindings.clone())
+            .await?
+        {
+            return Ok(Err(error));
+        }
         if let Err(error) = self
             .try_mutate_providers_immediate_if_changed({
                 let bundle_id = bundle_id.clone();
@@ -20156,6 +20164,30 @@ impl ServerStateInner {
                 )
             },
         )
+        .await
+    }
+
+    /// Applies a settings patch to a copy of the Share store and discards it.
+    async fn preview_share_settings_patch(
+        &self,
+        share_id: &str,
+        patch: crate::domain::sharing::router_contract::ShareSettingsPatch,
+        bindings: Vec<ShareBinding>,
+    ) -> anyhow::Result<Result<(), SharePatchError>> {
+        let mut candidate = self.shares.read().await.clone();
+        let share_id = share_id.to_string();
+        let applied_at_ms = crate::infra::time::now_ms() as i64;
+        self.query_usage(move |usage| {
+            Ok(candidate
+                .apply_settings_patch_with_bindings_and_usage(
+                    &share_id,
+                    patch,
+                    &bindings,
+                    usage,
+                    applied_at_ms,
+                )
+                .map(|_| ()))
+        })
         .await
     }
 

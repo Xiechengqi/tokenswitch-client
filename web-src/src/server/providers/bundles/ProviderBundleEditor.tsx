@@ -2143,9 +2143,25 @@ function ActiveProviderBundleEditor({
         queryClient.invalidateQueries({ queryKey: shareKeys.list() }),
         queryClient.invalidateQueries({ queryKey: managedAccountKeys.all }),
       ]);
-      toast.success(
-        t("providerBundle.saved", { defaultValue: "供应商已保存" }),
-      );
+      // The Client saves locally first; a Router rejection (for example a
+      // public free Share that still has a Market listing) must not read as
+      // success, because the Router keeps serving the previous version.
+      const routerError =
+        savedShare && savedShare.routerSyncedRevision < savedShare.configRevision
+          ? savedShare.routerLastSyncError
+          : null;
+      if (routerError) {
+        toast.warning(
+          routerError.includes("Share Market listing or subscription")
+            ? t("providerBundle.shareMarketBlocksFree")
+            : t("providerBundle.shareRouterRejected", { error: routerError }),
+          { duration: 15_000 },
+        );
+      } else {
+        toast.success(
+          t("providerBundle.saved", { defaultValue: "供应商已保存" }),
+        );
+      }
       onSaved(saved);
     } catch (error) {
       setRebindConfirmation(null);
