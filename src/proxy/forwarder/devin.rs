@@ -1,6 +1,7 @@
 use super::*;
 use prost::Message;
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::domain::devin as protocol;
 use crate::domain::providers::runtime::RuntimeModelPolicy;
@@ -27,7 +28,10 @@ pub(super) struct DevinForwardOptions {
     pub started: Instant,
 }
 
-pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Response, ProxyError> {
+pub(super) async fn forward_devin(
+    options: DevinForwardOptions,
+    headers: &HeaderMap,
+) -> Result<Response, ProxyError> {
     let inspected = transport::reserve(
         options.memory.as_ref(),
         RequestMemoryComponent::NormalizedBody,
@@ -82,7 +86,7 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
         },
         options.request_context.operation,
     );
-    let history_memory = expand_history(
+    let (replayed_session, history_memory) = expand_history(
         &options.state,
         options.memory.as_ref(),
         continuation.as_ref(),
@@ -110,7 +114,21 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
         RequestMemoryComponent::NormalizedBody,
         super::super::request_memory::retained_json_bytes(&input).saturating_mul(3),
     )?;
-    let mut prepared = request::prepare(input, &source, options.route, &account, &model, &scope)?;
+    let session_id = upstream_session_id(headers, &source, &scope, replayed_session);
+    let mut prepared = request::prepare(
+        input,
+        &source,
+        options.route,
+        &account,
+        &model,
+        &scope,
+        || {
+            (
+                session_id,
+                options.state.next_devin_session_turn(session_id),
+            )
+        },
+    )?;
     let actual_uid = prepared.wire.model_uid.clone();
     let stream = prepared.stream;
     let compact = prepared.compact;
@@ -261,6 +279,7 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
     }
     let replay = Replay {
         scope: continuation,
+        session_id,
         history: replay_history,
         _memory: replay_memory,
     };
@@ -519,6 +538,7 @@ impl Running {
 
 struct Replay {
     scope: Option<PreviousResponseCacheScope>,
+    session_id: Uuid,
     history: Vec<Value>,
     _memory: Option<RequestMemoryReservation>,
 }
@@ -541,6 +561,105 @@ fn binding_scope(options: &DevinForwardOptions, account: &PreparedDevinAccount) 
             .map(str::to_ascii_lowercase),
     ]);
     hex::encode(Sha256::digest(id.to_string().as_bytes()))
+}
+
+fn upstream_session_id(
+    headers: &HeaderMap,
+    source: &Value,
+    scope: &str,
+    replayed: Option<Uuid>,
+) -> Uuid {
+    let body_id = |path: &str| {
+        source
+            .pointer(path)
+            .and_then(Value::as_str)
+            .and_then(validated_session_id)
+    };
+    let header_id = |name: &str| {
+        headers
+            .get(name)?
+            .to_str()
+            .ok()
+            .and_then(validated_session_id)
+    };
+    let explicit = [
+        "/session_id",
+        "/sessionId",
+        "/conversation_id",
+        "/conversation/id",
+        "/conversation",
+        "/thread_id",
+        "/metadata/session_id",
+        "/metadata/sessionId",
+    ]
+    .into_iter()
+    .find_map(body_id)
+    .or_else(|| {
+        [
+            "x-tokenswitch-session-id",
+            "thread-id",
+            "thread_id",
+            "x-thread-id",
+            "x-conversation-id",
+            "x-claude-code-session-id",
+            "claude-code-session-id",
+        ]
+        .into_iter()
+        .find_map(header_id)
+    })
+    .or_else(|| {
+        let metadata = headers.get("x-codex-turn-metadata")?.as_bytes();
+        if metadata.len() > 4096 {
+            return None;
+        }
+        let turn: Value = serde_json::from_slice(metadata).ok()?;
+        ["thread_id", "session_id"]
+            .into_iter()
+            .find_map(|key| turn.get(key)?.as_str().and_then(validated_session_id))
+    })
+    .or_else(|| {
+        [
+            "session-id",
+            "session_id",
+            "x-codex-session-id",
+            "x-session-id",
+            "x-client-session-id",
+        ]
+        .into_iter()
+        .find_map(header_id)
+    })
+    .or_else(|| {
+        source
+            .pointer("/metadata/user_id")?
+            .as_str()
+            .and_then(parse_session_from_user_id)
+    })
+    .or_else(|| {
+        let window = header_id("x-codex-window-id")?;
+        match window.rsplit_once(':') {
+            Some((id, index)) if index.parse::<u64>().is_ok() => validated_session_id(id),
+            _ => Some(window),
+        }
+    });
+    let scoped = |id: String| {
+        let id = Uuid::try_parse(&id)
+            .map(|uuid| uuid.to_string())
+            .unwrap_or(id);
+        Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!("tokenswitch:devin:session:v1:{scope}:{id}").as_bytes(),
+        )
+    };
+    // A verified continuation identifies its conversation more precisely than a cache hint.
+    explicit
+        .map(scoped)
+        .or(replayed)
+        .or_else(|| {
+            body_id("/prompt_cache_key")
+                .or_else(|| header_id("x-session-affinity"))
+                .map(scoped)
+        })
+        .unwrap_or_else(Uuid::new_v4)
 }
 
 async fn continuation_scope(
@@ -594,45 +713,42 @@ fn expand_history(
     budget: Option<&RequestMemoryBudget>,
     scope: Option<&PreviousResponseCacheScope>,
     input: &mut Value,
-) -> Result<Option<RequestMemoryReservation>, ProxyError> {
+) -> Result<(Option<Uuid>, Option<RequestMemoryReservation>), ProxyError> {
     let Some(previous) = input
         .get("previous_response_id")
         .filter(|value| !value.is_null())
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let previous = previous
         .as_str()
         .filter(|id| id.starts_with("resp_") && id.len() <= 512)
         .ok_or_else(|| ProxyError::bad_request("invalid Devin previous_response_id"))?;
     let scope = scope.ok_or_else(ProxyError::response_context_unavailable)?;
-    let cached = state
-        .previous_response_context_lookup_with(
-            scope,
-            previous,
-            crate::infra::time::now_ms() as i64,
-            |items| {
-                let bytes = items
-                    .iter()
-                    .map(super::super::request_memory::retained_json_bytes)
-                    .sum::<usize>();
-                let memory = transport::reserve(
-                    budget,
-                    RequestMemoryComponent::ReasoningReplay,
-                    bytes.saturating_mul(2),
-                )?;
-                Ok::<_, ProxyError>((items.to_vec(), memory))
-            },
-        )
-        .items
-        .transpose()?;
-    let Some((mut history, memory)) = cached else {
+    let cached = state.previous_response_context_lookup_with(
+        scope,
+        previous,
+        crate::infra::time::now_ms() as i64,
+        |items| {
+            let bytes = items
+                .iter()
+                .map(super::super::request_memory::retained_json_bytes)
+                .sum::<usize>();
+            let memory = transport::reserve(
+                budget,
+                RequestMemoryComponent::ReasoningReplay,
+                bytes.saturating_mul(2),
+            )?;
+            Ok::<_, ProxyError>((items.to_vec(), memory))
+        },
+    );
+    let Some((mut history, memory)) = cached.items.transpose()? else {
         state.record_previous_response_context_unavailable();
         return Err(ProxyError::response_context_unavailable());
     };
     history.extend(request::input_items(input["input"].take())?);
     input["input"] = json!(history);
-    Ok(memory)
+    Ok((cached.upstream_session_id, memory))
 }
 
 fn remember_response(state: &ServerState, replay: Replay, response: &Value) {
@@ -650,7 +766,13 @@ fn remember_response(state: &ServerState, replay: Replay, response: &Value) {
         }
         history.extend(items.iter().cloned());
     }
-    state.cache_previous_response_context(scope, id, history, crate::infra::time::now_ms() as i64);
+    state.cache_previous_response_context_with_session(
+        scope,
+        id,
+        history,
+        Some(replay.session_id),
+        crate::infra::time::now_ms() as i64,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -820,4 +942,64 @@ async fn finish_stream(guard: &mut ShareStreamInterruptGuard, status: u16, strea
         provider_outcome_from_status(status),
     )
     .await;
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn devin_session_aliases_preserve_namespaces_and_prefer_verified_history_over_cache_hints() {
+        let resolve = |header: Option<(&str, &str)>, body, replay| {
+            let mut headers = HeaderMap::new();
+            if let Some((name, value)) = header {
+                headers.insert(
+                    axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            upstream_session_id(&headers, &body, "binding", replay)
+        };
+        let explicit = resolve(None, json!({"session_id":"conv:a"}), None);
+        let previous = Uuid::new_v4();
+        for (header, body) in [
+            (None, json!({"conversation_id":"conv:a"})),
+            (None, json!({"conversation":{"id":"conv:a"}})),
+            (None, json!({"metadata":{"sessionId":"conv:a"}})),
+            (Some(("x-codex-window-id", "conv:a:3")), json!({})),
+            (
+                Some((
+                    "x-codex-turn-metadata",
+                    r#"{"thread_id":"conv:a","turn_id":"turn-3"}"#,
+                )),
+                json!({}),
+            ),
+            (
+                Some(("x-session-id", "conv:a")),
+                json!({"session_id":"invalid id"}),
+            ),
+        ] {
+            assert_eq!(resolve(header, body, Some(previous)), explicit);
+        }
+        assert_ne!(
+            resolve(None, json!({"session_id":"conv:b"}), None),
+            explicit
+        );
+        assert_eq!(
+            resolve(None, json!({"prompt_cache_key":"conv:a"}), None),
+            explicit
+        );
+        assert_eq!(
+            resolve(None, json!({"prompt_cache_key":"conv:a"}), Some(previous)),
+            previous
+        );
+        assert_eq!(
+            resolve(
+                None,
+                json!({"sessionId":explicit.to_string().to_uppercase()}),
+                None
+            ),
+            resolve(None, json!({"session_id":explicit.to_string()}), None)
+        );
+    }
 }

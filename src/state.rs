@@ -1106,6 +1106,7 @@ pub struct ServerStateInner {
     trae_login_flows: RwLock<TraeLoginFlowStore>,
     devin_login_flows: AsyncMutex<BTreeMap<String, DevinLoginFlow>>,
     devin_catalogs: AsyncMutex<BTreeMap<DevinAccountVersion, DevinCatalogEntry>>,
+    devin_session_turns: Mutex<hashlink::LruCache<uuid::Uuid, u32>>,
     codex_device_flows: RwLock<CodexDeviceFlowStore>,
     device_flow_principals: RwLock<DeviceFlowPrincipalStore>,
     pub(crate) kimi_model_catalogs: crate::proxy::kimi_runtime::KimiModelCatalogCache,
@@ -6394,11 +6395,22 @@ impl ServerStateInner {
         items: Vec<Value>,
         now_ms: i64,
     ) -> bool {
+        self.cache_previous_response_context_with_session(scope, response_id, items, None, now_ms)
+    }
+
+    pub(crate) fn cache_previous_response_context_with_session(
+        &self,
+        scope: PreviousResponseCacheScope,
+        response_id: &str,
+        items: Vec<Value>,
+        session_id: Option<uuid::Uuid>,
+        now_ms: i64,
+    ) -> bool {
         let mut cache = self
             .previous_response_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let inserted = cache.insert(scope, response_id, items, now_ms);
+        let inserted = cache.insert_with_session(scope, response_id, items, session_id, now_ms);
         crate::metrics::set_previous_response_cache_stats(&cache.stats());
         inserted
     }
@@ -7404,6 +7416,7 @@ impl ServerStateInner {
             trae_login_flows: RwLock::new(TraeLoginFlowStore::default()),
             devin_login_flows: AsyncMutex::default(),
             devin_catalogs: AsyncMutex::default(),
+            devin_session_turns: Mutex::new(hashlink::LruCache::new(5_000)),
             codex_device_flows: RwLock::new(CodexDeviceFlowStore::default()),
             device_flow_principals: RwLock::new(DeviceFlowPrincipalStore::default()),
             kimi_model_catalogs: crate::proxy::kimi_runtime::KimiModelCatalogCache::default(),
@@ -15984,6 +15997,16 @@ impl ServerStateInner {
         }
         let flow = flows.remove(principal)?;
         (flow.expires_at_ms > now_ms).then_some(flow.expected)
+    }
+
+    pub(crate) fn next_devin_session_turn(&self, session_id: uuid::Uuid) -> u32 {
+        let mut turns = self
+            .devin_session_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let turn = turns.peek(&session_id).copied().unwrap_or(0);
+        turns.insert(session_id, turn.saturating_add(1));
+        turn
     }
 
     pub(crate) async fn devin_account_is_current(&self, version: &DevinAccountVersion) -> bool {

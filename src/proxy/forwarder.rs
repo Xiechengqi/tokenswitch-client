@@ -2864,19 +2864,22 @@ async fn forward_with_attempt_inner(
             .await;
         }
         if execution.driver_is("special.devin_oauth") {
-            return Box::pin(devin::forward_devin(devin::DevinForwardOptions {
-                state,
-                execution,
-                stored,
-                route,
-                body,
-                request_context,
-                provider_test: attempt_context.provider_test,
-                account_in_flight_guard,
-                share_invocation_guard,
-                memory: attempt_context.request_memory().cloned(),
-                started,
-            }))
+            return Box::pin(devin::forward_devin(
+                devin::DevinForwardOptions {
+                    state,
+                    execution,
+                    stored,
+                    route,
+                    body,
+                    request_context,
+                    provider_test: attempt_context.provider_test,
+                    account_in_flight_guard,
+                    share_invocation_guard,
+                    memory: attempt_context.request_memory().cloned(),
+                    started,
+                },
+                &headers,
+            ))
             .await;
         }
         if super::web_session::is_web_session_driver(execution.plan.driver_id.as_str()) {

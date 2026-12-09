@@ -113,6 +113,7 @@ pub(in crate::proxy) fn prepare(
     account: &PreparedDevinAccount,
     requested_model: &str,
     scope: &str,
+    start_session_turn: impl FnOnce() -> (uuid::Uuid, u32),
 ) -> Result<PreparedRequest, ProxyError> {
     let stream = source["stream"].as_bool().unwrap_or(false);
     let compact = route == ProxyRoute::CodexResponsesCompact
@@ -234,14 +235,18 @@ pub(in crate::proxy) fn prepare(
         }
         system.push_str("Make at most one tool call per turn. Wait for its result before choosing another tool call.");
     }
-    let session_id = random_id();
-    let boundary = if prompts.last().is_some_and(|prompt| prompt.source == 1) {
+    let temperature = number_control(&base_chat, "temperature", 2.0)?.unwrap_or(1.0);
+    let top_p = number_control(&base_chat, "top_p", 1.0)?.unwrap_or(f64::from(0.95_f32));
+    let (session_id, turn) = start_session_turn();
+    let mut tail = prompts.iter().rev();
+    let boundary = if tail.next().is_some_and(|prompt| prompt.source == 1)
+        && (turn == 0 || tail.next().is_none_or(|prompt| prompt.source != 1))
+    {
         14
     } else {
         0
     };
-    let temperature = number_control(&base_chat, "temperature", 2.0)?.unwrap_or(1.0);
-    let top_p = number_control(&base_chat, "top_p", 1.0)?.unwrap_or(f64::from(0.95_f32));
+    let session_id = session_id.to_string();
     Ok(PreparedRequest {
         model,
         stream,
@@ -266,7 +271,7 @@ pub(in crate::proxy) fn prepare(
             tools: definitions,
             session: wire::Session {
                 id: session_id.clone(),
-                turn: 0,
+                turn,
                 mode: 4,
                 boundary,
             },

@@ -4,6 +4,7 @@ use crate::infra::resident_memory::{
     process_resident_memory, retained_json_bytes, ResidentMemoryBudget, ResidentMemoryReservation,
 };
 use serde_json::Value;
+use uuid::Uuid;
 
 const CACHE_TTL_MS: i64 = 10 * 60 * 1_000;
 const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -38,6 +39,7 @@ struct PreviousResponseCacheKey {
 #[derive(Debug)]
 struct PreviousResponseCacheEntry {
     items: Vec<Value>,
+    upstream_session_id: Option<Uuid>,
     bytes: usize,
     expires_at_ms: i64,
     access_sequence: u64,
@@ -90,6 +92,7 @@ pub struct PreviousResponseCacheStats {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreviousResponseCacheLookup<T = Vec<Value>> {
     pub items: Option<T>,
+    pub upstream_session_id: Option<Uuid>,
     pub unavailable_reason: Option<PreviousResponseUnavailableReason>,
 }
 
@@ -155,6 +158,7 @@ impl PreviousResponseCache {
             self.stats.misses = self.stats.misses.saturating_add(1);
             return PreviousResponseCacheLookup {
                 items: None,
+                upstream_session_id: None,
                 unavailable_reason: None,
             };
         };
@@ -164,6 +168,7 @@ impl PreviousResponseCache {
             self.stats.hits = self.stats.hits.saturating_add(1);
             return PreviousResponseCacheLookup {
                 items: Some(prepare(&entry.items)),
+                upstream_session_id: entry.upstream_session_id,
                 unavailable_reason: None,
             };
         }
@@ -174,6 +179,7 @@ impl PreviousResponseCache {
         });
         PreviousResponseCacheLookup {
             items: None,
+            upstream_session_id: None,
             unavailable_reason,
         }
     }
@@ -183,6 +189,17 @@ impl PreviousResponseCache {
         scope: PreviousResponseCacheScope,
         response_id: &str,
         items: Vec<Value>,
+        now_ms: i64,
+    ) -> bool {
+        self.insert_with_session(scope, response_id, items, None, now_ms)
+    }
+
+    pub fn insert_with_session(
+        &mut self,
+        scope: PreviousResponseCacheScope,
+        response_id: &str,
+        items: Vec<Value>,
+        upstream_session_id: Option<Uuid>,
         now_ms: i64,
     ) -> bool {
         self.cleanup(now_ms);
@@ -277,6 +294,7 @@ impl PreviousResponseCache {
             key,
             PreviousResponseCacheEntry {
                 items,
+                upstream_session_id,
                 bytes,
                 expires_at_ms: now_ms.saturating_add(CACHE_TTL_MS),
                 access_sequence: self.access_sequence,

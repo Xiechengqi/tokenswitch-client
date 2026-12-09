@@ -3974,4 +3974,10 @@ Codex CLI 0.175.0 在 Responses Lite 请求中发送 `parallel_tool_calls=false`
 
 Client 按调用方的串行设置向 Devin 传达每轮一个调用，并按 wire ID 组装工具参数。省略 ID 的增量接在最近一次显式寻址的调用上。串行响应只向客户端交付首个调用，续接历史只收录已交付的调用，Devin 收到真实工具结果后再选择下一步。并行响应按首次出现的顺序交付调用。两种模式都限制每个上游响应最多 128 个不同调用 ID。 [CLIProxyAPI 流式工具增量组装](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor.go#L864-L910)
 
+### Devin 上游会话与轮次（2026-12-09）
+
+CLIProxyAPI 优先取调用方的会话标识。已有 UUID 可直接用于 Devin，其他会话字符串确定性映射为 UUID，缺少标识时才生成随机值。`GetChatMessage` 的字段 15.1 和 16 分别携带会话 UUID 和 cascade UUID。字段 15.2 从零递增，字段 15.4 标记用户轮次边界。Codex CLI 0.175.0 会同时发送 `session-id` 和 `thread-id`。 [CLIProxyAPI 会话解析](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor.go#L3348-L3386) [Devin 轮次与边界](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/helps/devin_wire.go#L477-L512) [Codex 请求头](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/codex-api/src/requests/headers.rs#L27-L35)
+
+Client 按 Provider 运行配置、账号授权版本、设备指纹、Share 和签名调用人隔离，将显式会话标识映射为上游 UUID。Codex 子线程可用自己的 `thread-id`。仅靠 `previous_response_id` 续接时，Client 从已校验的历史缓存取回原 UUID。缺少这两类标识时可沿用 `prompt_cache_key` 或 `x-session-affinity`，再回退为新的 UUID。进程内为最近 5,000 个会话保留轮次计数，同次转发重试复用相同的编码请求。真实提示缓存读写量以 Devin 返回的用量帧为准。
+
 本地用发布版 Codex CLI 0.175.0 访问修复后的签名 Share，并让 Connect 测试上游在第一轮固定返回两条读文件调用。CLI 第一轮只读取左侧文件，回传文件内容后才执行第二轮的右侧文件读取。第三轮校验了两个工具结果及原始调用 ID，CLI 收到最终回答。回归测试同时覆盖客户端重传历史和 `previous_response_id` 续接。

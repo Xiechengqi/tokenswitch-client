@@ -330,14 +330,44 @@ async fn call_devin(
     body: Value,
     status: StatusCode,
 ) -> String {
-    let req = Request::builder()
+    call_devin_as(
+        state,
+        &format!("share-devin-{}", app.as_str()),
+        "owner@example.com",
+        path,
+        &[],
+        body,
+        status,
+    )
+    .await
+}
+
+async fn call_devin_as(
+    state: &ServerState,
+    share_id: &str,
+    user: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Value,
+    status: StatusCode,
+) -> String {
+    let mut req = Request::builder()
         .method(Method::POST)
         .uri(path)
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let share_id = format!("share-devin-{}", app.as_str());
-    let req = router_ingress_request(req, "devin-test", Some(&share_id)).await;
+        .header("content-type", "application/json");
+    for &(name, value) in headers {
+        req = req.header(name, value);
+    }
+    let req = signed_catalog_request(
+        req.body(Body::from(body.to_string())).unwrap(),
+        &unique_test_ingress_request_id("devin-test"),
+        Some(share_id),
+        crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+        chrono::Utc::now().timestamp_millis(),
+        "share--client.router.test",
+        user,
+    )
+    .await;
     let response = app_router(state.clone()).oneshot(req).await.unwrap();
     let actual = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
@@ -788,17 +818,18 @@ async fn devin_signed_shares_use_account_catalog_and_generate_on_each_surface() 
         (
             AppKind::Claude,
             "/v1/messages",
-            json!({"messages":[{"role":"user","content":"ping"}],"max_tokens":32}),
+            json!({"messages":[{"role":"user","content":"ping"}],"max_tokens":32,
+                "metadata":{"user_id":"user_fixture_account__session_claude-thread"}}),
         ),
         (
             AppKind::Codex,
             "/v1/responses",
-            json!({"input":"ping","max_output_tokens":32}),
+            json!({"input":"ping","max_output_tokens":32,"prompt_cache_key":"responses-thread"}),
         ),
         (
             AppKind::Codex,
             "/v1/chat/completions",
-            json!({"messages":[{"role":"user","content":"ping"}],"max_tokens":32}),
+            json!({"messages":[{"role":"user","content":"ping"}],"max_tokens":32,"conversation_id":"chat-thread"}),
         ),
     ] {
         for streamed in [false, true] {
@@ -855,7 +886,150 @@ async fn devin_signed_shares_use_account_catalog_and_generate_on_each_surface() 
         panic!("missing quota update")
     };
     assert_eq!(update.quota.unwrap().tiers[1].utilization, Some(1.0));
-    assert_eq!(upstream.requests.lock().unwrap().len(), 6);
+    let requests = upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    for pair in requests.chunks_exact(2) {
+        assert_eq!(pair[0].session.id, pair[1].cascade_id);
+        assert_eq!((pair[0].session.turn, pair[1].session.turn), (0, 1));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_scopes_the_upstream_session_to_the_conversation_and_signed_binding() {
+    const SHARE: &str = "share-devin-codex";
+    const OTHER_SHARE: &str = "share-devin-second";
+    const OWNER: &str = "owner@example.com";
+    const THREAD: &str = "8176cf8a-feff-44c1-8e3e-b10f6d737ae1";
+    let state = catalog_test_state("devin-session-identity");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    let account_id = install_devin_fixture(&state, &origin).await;
+    state
+        .mutate_shares_immediate(|store| {
+            let share = store
+                .shares
+                .iter_mut()
+                .find(|share| share.id == SHARE)
+                .unwrap();
+            share.free_access = true;
+            share.previous_response_cache_enabled = false;
+        })
+        .await
+        .unwrap();
+
+    let send = |share, user, headers, mut body: Value| {
+        let upstream = &upstream;
+        let state = &state;
+        body["model"] = json!("devin/swe-2");
+        if body["input"].is_null() {
+            body["input"] = json!("ping");
+        }
+        async move {
+            call_devin_as(
+                state,
+                share,
+                user,
+                "/v1/responses",
+                headers,
+                body,
+                StatusCode::OK,
+            )
+            .await;
+            let requests = upstream.requests.lock().unwrap();
+            let request = requests.last().unwrap();
+            assert_eq!(request.session.id, request.cascade_id);
+            (
+                uuid::Uuid::parse_str(&request.session.id).unwrap(),
+                request.session.turn,
+            )
+        }
+    };
+    let (first, turn) = send(
+        SHARE,
+        OWNER,
+        &[
+            ("session-id", "parent"),
+            ("thread-id", THREAD),
+            ("x-client-request-id", "request-1"),
+        ],
+        json!({"prompt_cache_key":"shared-prefix"}),
+    )
+    .await;
+    assert_eq!(turn, 0);
+    assert_ne!(first.to_string(), THREAD);
+    let next = send(
+        SHARE,
+        OWNER,
+        &[("x-client-request-id", "request-2")],
+        json!({"sessionId":THREAD, "prompt_cache_key":"different-prefix", "stream":true,
+            "input":[{"role":"user","content":"one"},{"role":"user","content":"two"}]}),
+    )
+    .await;
+    assert_eq!(next, (first, 1));
+    assert_eq!(upstream.requests.lock().unwrap()[1].session.boundary, 0);
+
+    let other_thread = send(
+        SHARE,
+        OWNER,
+        &[("session-id", "parent"), ("thread-id", "child")],
+        json!({"prompt_cache_key":"shared-prefix"}),
+    )
+    .await;
+    let other_user = send(
+        SHARE,
+        "reader@example.com",
+        &[],
+        json!({"session_id":THREAD}),
+    )
+    .await;
+    for (id, turn) in [other_thread, other_user] {
+        assert_ne!(id, first);
+        assert_eq!(turn, 0);
+    }
+    let request_only = &[("x-client-request-id", "request-without-session")][..];
+    let (anonymous, _) = send(SHARE, OWNER, request_only, json!({})).await;
+    let (fresh, turn) = send(
+        SHARE,
+        OWNER,
+        request_only,
+        json!({"session_id":"invalid id"}),
+    )
+    .await;
+    assert_ne!(anonymous, fresh);
+    assert_eq!(turn, 0);
+
+    state
+        .mutate_accounts_immediate(move |store| {
+            store
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == account_id)
+                .unwrap()
+                .token_refresh_generation += 1;
+        })
+        .await
+        .unwrap();
+    let (rotated, turn) = send(SHARE, OWNER, &[], json!({"session_id":THREAD})).await;
+    assert_ne!(rotated, first);
+    assert_eq!(turn, 0);
+    // A Provider can publish one Share at a time. Rebind it to isolate the Share dimension.
+    assert!(state
+        .delete_share_immediate(SHARE)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_some());
+    configure_test_share_binding(
+        &state,
+        OTHER_SHARE,
+        AppKind::Codex,
+        "devin-codex".into(),
+        ProviderType::DevinOAuth,
+    )
+    .await;
+    let (rebound, turn) = send(OTHER_SHARE, OWNER, &[], json!({"session_id":THREAD})).await;
+    assert_ne!(rebound, rotated);
+    assert_eq!(turn, 0);
     server.abort();
 }
 
@@ -873,16 +1047,28 @@ async fn devin_responses_can_replay_one_binding_and_compact() {
     )
     .await;
     let first: Value = serde_json::from_str(&first).unwrap();
-    call_devin(
+    let second = call_devin(
         &state,
         AppKind::Codex,
         "/v1/responses",
-        json!({"model":"devin/swe-2","previous_response_id":first["id"],"input":"second"}),
+        json!({"model":"devin/swe-2","previous_response_id":first["id"],"input":"second",
+            "prompt_cache_key":"cache-hint-only"}),
         StatusCode::OK,
     )
     .await;
+    let second: Value = serde_json::from_str(&second).unwrap();
+    call_devin(
+        &state, AppKind::Codex, "/v1/responses",
+        json!({"model":"devin/swe-2","previous_response_id":second["id"],"input":"third","stream":true}),
+        StatusCode::OK,
+    ).await;
     {
         let requests = upstream.requests.lock().unwrap();
+        for (turn, request) in requests.iter().enumerate() {
+            assert_eq!(request.session.id, requests[0].session.id);
+            assert_eq!(request.cascade_id, requests[0].session.id);
+            assert_eq!(request.session.turn, turn as u32);
+        }
         let prompts = &requests[1].prompts;
         assert_eq!(prompts.len(), 3);
         assert_eq!(prompts[0].text.as_deref(), Some("first"));
@@ -892,7 +1078,7 @@ async fn devin_responses_can_replay_one_binding_and_compact() {
         &state,
         AppKind::Codex,
         "/v1/responses/compact",
-        json!({"model":"devin/swe-2","input":"some conversation"}),
+        json!({"model":"devin/swe-2","session_id":"compact-thread","input":"some conversation"}),
         StatusCode::OK,
     )
     .await;
@@ -904,7 +1090,7 @@ async fn devin_responses_can_replay_one_binding_and_compact() {
         &state,
         AppKind::Codex,
         "/v1/responses",
-        json!({"model":"devin/swe-2","input":[capsule,{"role":"user","content":"continue"}]}),
+        json!({"model":"devin/swe-2","session_id":"compact-thread","input":[capsule,{"role":"user","content":"continue"}]}),
         StatusCode::OK,
     )
     .await;
@@ -934,7 +1120,11 @@ async fn devin_responses_can_replay_one_binding_and_compact() {
         StatusCode::CONFLICT,
     )
     .await;
-    assert_eq!(upstream.requests.lock().unwrap().len(), 4);
+    let requests = upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[3].session.id, requests[4].cascade_id);
+    assert_ne!(requests[3].session.id, requests[0].session.id);
+    assert_eq!((requests[3].session.turn, requests[4].session.turn), (0, 1));
     server.abort();
 }
 
@@ -951,7 +1141,12 @@ async fn devin_trailer_failure_never_retries_after_stream_output_or_marks_succes
         StatusCode::OK,
     )
     .await;
-    assert_eq!(upstream.requests.lock().unwrap().len(), 2);
+    {
+        let requests = upstream.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].encode_to_vec(), requests[1].encode_to_vec());
+        assert_eq!(requests[1].session.turn, 0);
+    }
     for command in ["truncate", "trailing-data"] {
         let body = call_devin(
             &state,
