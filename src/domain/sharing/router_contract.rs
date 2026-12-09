@@ -773,6 +773,8 @@ pub struct ShareUpstreamQuota {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_period_end: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_period_end_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub availability: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_until: Option<String>,
@@ -2075,6 +2077,7 @@ fn upstream_quota_from_account(account: &Account, share: &Share) -> Option<Share
             activity_cost: None,
             queried_at: None,
             subscription_period_end,
+            plan_period_end_at: None,
             availability: Some(availability),
             blocked_until,
             blocked_reason,
@@ -2115,6 +2118,7 @@ fn upstream_quota_from_account(account: &Account, share: &Share) -> Option<Share
         activity_cost: None,
         queried_at: projected_quota_queried_at(&quota, account.quota_refreshed_at),
         subscription_period_end,
+        plan_period_end_at: crate::domain::devin::plan_period_end_at(account).map(str::to_owned),
         availability: Some(availability),
         blocked_until,
         blocked_reason,

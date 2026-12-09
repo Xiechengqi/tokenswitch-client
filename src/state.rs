@@ -1011,6 +1011,7 @@ struct NegotiatedShareCapabilities {
     provider_identity: bool,
     gemini_ingress: bool,
     buddy_quota_presentation: bool,
+    devin_plan_period: bool,
     resource_value_quotas: bool,
     quota_unit_conversion: bool,
     unpriced_fields: bool,
@@ -2288,6 +2289,7 @@ fn ollama_cloud_share_projection(
             activity_cost,
             queried_at,
             subscription_period_end: None,
+            plan_period_end_at: None,
             availability: None,
             blocked_until: None,
             blocked_reason: None,
@@ -13115,17 +13117,20 @@ impl ServerStateInner {
             );
         let buddy_quota_changed = crate::domain::accounts::buddy_quota::buddy_quota_visual(before)
             != crate::domain::accounts::buddy_quota::buddy_quota_visual(after);
+        let devin_plan_period_changed = crate::domain::devin::plan_period_end_at(before)
+            != crate::domain::devin::plan_period_end_at(after);
+        let quota_presentation_changed = buddy_quota_changed || devin_plan_period_changed;
         if !expiry_changed
             && !usage_block_changed
             && !quota_visual_changed
             && !banked_reset_changed
-            && !buddy_quota_changed
+            && !quota_presentation_changed
         {
             return Ok(false);
         }
 
         self.save_accounts().await?;
-        let mode = if buddy_quota_changed && !expiry_changed && !usage_block_changed {
+        let mode = if quota_presentation_changed && !expiry_changed && !usage_block_changed {
             AccountShareMetadataRefresh::QuotaPresentation
         } else {
             AccountShareMetadataRefresh::Runtime
@@ -19428,6 +19433,7 @@ impl ServerStateInner {
                             .iter()
                             .any(|c| c == "geminiIngressV1"),
                         buddy_quota_presentation: capability.buddy_quota_presentation(),
+                        devin_plan_period: capability.devin_plan_period(),
                         resource_value_quotas: capability.resource_value_quotas(),
                         quota_unit_conversion: capability.quota_unit_conversion(),
                         unpriced_fields: capability.value_quota_unpriced(),
@@ -19451,7 +19457,7 @@ impl ServerStateInner {
             let changed = previous.as_ref().map(|(base, id, _, c)| (base, id, *c))
                 != value.as_ref().map(|(base, id, _, c)| (base, id, *c))
                 || previous.as_ref().is_some_and(|(_, _, at, c)| {
-                    (c.buddy_quota_presentation || c.gemini_ingress)
+                    (c.buddy_quota_presentation || c.devin_plan_period || c.gemini_ingress)
                         && at.elapsed() >= Duration::from_secs(300)
                 });
             *previous = value;
@@ -19534,26 +19540,25 @@ impl ServerStateInner {
             descriptor,
             self.router_supports_provider_identity().await,
         );
-        project_buddy_quota_capability(
-            descriptor,
-            self.router_supports_buddy_quota_presentation().await,
-        );
+        let (buddy, devin) = self.router_quota_presentation_capabilities().await;
+        project_share_quota_capabilities(descriptor, buddy, devin);
     }
 
-    pub(crate) async fn router_supports_buddy_quota_presentation(&self) -> bool {
+    async fn router_quota_presentation_capabilities(&self) -> (bool, bool) {
         let config = self.config_snapshot().await;
         self.router_quota_capability
             .read()
             .await
             .as_ref()
-            .is_some_and(|(base, id, at, c)| {
-                c.buddy_quota_presentation
-                    && at.elapsed() < Duration::from_secs(300)
+            .filter(|(base, id, at, _)| {
+                at.elapsed() < Duration::from_secs(300)
                     && config.router_api_base() == Some(base.as_str())
                     && config
                         .registered_router_identity()
                         .is_some_and(|identity| identity.installation_id == *id)
             })
+            .map(|(_, _, _, c)| (c.buddy_quota_presentation, c.devin_plan_period))
+            .unwrap_or_default()
     }
 
     pub async fn router_supports_market_trials(&self) -> bool {
@@ -21822,15 +21827,24 @@ fn project_provider_identity_capability(descriptor: &mut ShareDescriptor, suppor
     }
 }
 
-fn project_buddy_quota_capability(descriptor: &mut ShareDescriptor, supported: bool) {
-    if supported {
+fn project_share_quota_capabilities(
+    descriptor: &mut ShareDescriptor,
+    buddy_supported: bool,
+    devin_supported: bool,
+) {
+    if buddy_supported && devin_supported {
         return;
     }
     let strip = |quota: &mut Option<ShareUpstreamQuota>| {
         if let Some(quota) = quota {
-            quota.provider_usage = None;
-            for tier in &mut quota.tiers {
-                tier.expires_at = None;
+            if !buddy_supported {
+                quota.provider_usage = None;
+                for tier in &mut quota.tiers {
+                    tier.expires_at = None;
+                }
+            }
+            if !devin_supported {
+                quota.plan_period_end_at = None;
             }
         }
     };
@@ -23341,7 +23355,8 @@ fn build_router_share_upsert_ops_with_policy<'a>(
         let conversions_supported = state.quota_conversion_router_negotiated().await;
         let provider_identity_supported = state.router_supports_provider_identity().await;
         let gemini_ingress_supported = state.router_supports_gemini_ingress().await;
-        let buddy_quota_supported = state.router_supports_buddy_quota_presentation().await;
+        let (buddy_quota_supported, devin_plan_period_supported) =
+            state.router_quota_presentation_capabilities().await;
         let termination_archive_since_ms = if state.router_supports_share_termination().await {
             crate::repository::server_sqlite::market_termination::archive_since(&state.config_dir)?
         } else {
@@ -23461,7 +23476,11 @@ fn build_router_share_upsert_ops_with_policy<'a>(
                             provider_identity_supported,
                         );
                         project_gemini_ingress(&mut descriptor, gemini_ingress_supported);
-                        project_buddy_quota_capability(&mut descriptor, buddy_quota_supported);
+                        project_share_quota_capabilities(
+                            &mut descriptor,
+                            buddy_quota_supported,
+                            devin_plan_period_supported,
+                        );
                         let fingerprint = static_descriptor_fingerprint(&descriptor, &providers)?;
                         // v8 read-only capabilities also describe ordinary users, so
                         // a ready source can offer an explicit migration. These
@@ -24354,15 +24373,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buddy_quota_capability_is_explicit_scoped_expires_and_requests_backfill() {
+    async fn buddy_and_devin_quota_capabilities_are_scoped_expire_and_request_backfill() {
         let state = test_state();
-        configure_registered_test_router(&state, "http://127.0.0.1:9", "buddy-install").await;
+        configure_registered_test_router(&state, "http://127.0.0.1:9", "quota-install").await;
         let config = state.config_snapshot().await;
-        assert!(!state.router_supports_buddy_quota_presentation().await);
+        assert_eq!(
+            state.router_quota_presentation_capabilities().await,
+            (false, false)
+        );
         for (version, capabilities, supported) in [
-            (10, vec![], false),
-            (6, vec!["buddyQuotaPresentationV1".into()], false),
-            (7, vec!["buddyQuotaPresentationV1".into()], true),
+            (10, vec![], (false, false)),
+            (
+                6,
+                vec![
+                    "buddyQuotaPresentationV1".into(),
+                    "devinPlanPeriodV1".into(),
+                ],
+                (false, false),
+            ),
+            (7, vec!["buddyQuotaPresentationV1".into()], (true, false)),
+            (7, vec!["devinPlanPeriodV1".into()], (false, true)),
         ] {
             state
                 .record_router_quota_capability(
@@ -24374,7 +24404,7 @@ mod tests {
                 )
                 .await;
             assert_eq!(
-                state.router_supports_buddy_quota_presentation().await,
+                state.router_quota_presentation_capabilities().await,
                 supported
             );
         }
@@ -24388,13 +24418,16 @@ mod tests {
             .as_mut()
             .unwrap()
             .2 -= Duration::from_secs(301);
-        assert!(!state.router_supports_buddy_quota_presentation().await);
+        assert_eq!(
+            state.router_quota_presentation_capabilities().await,
+            (false, false)
+        );
         state
             .record_router_quota_capability(
                 &config,
                 client::RouterShareCapabilities {
                     share_contract_version: 7,
-                    capabilities: vec!["buddyQuotaPresentationV1".into()],
+                    capabilities: vec!["devinPlanPeriodV1".into()],
                 },
             )
             .await;
@@ -24421,7 +24454,10 @@ mod tests {
             .router_provider_identity_sync_pending
             .swap(false, AtomicOrdering::AcqRel));
         configure_registered_test_router(&state, "http://127.0.0.1:8", "other-install").await;
-        assert!(!state.router_supports_buddy_quota_presentation().await);
+        assert_eq!(
+            state.router_quota_presentation_capabilities().await,
+            (false, false)
+        );
     }
 
     #[tokio::test]
@@ -24518,11 +24554,12 @@ mod tests {
     }
 
     #[test]
-    fn buddy_quota_capability_strips_all_projections_for_strict_old_peers() {
-        let quota: ShareUpstreamQuota = serde_json::from_str(include_str!(
+    fn buddy_and_devin_quota_capabilities_strip_projections_for_strict_old_peers() {
+        let mut quota: ShareUpstreamQuota = serde_json::from_str(include_str!(
             "../tests/fixtures/buddy-quota-presentation-v1.json"
         ))
         .unwrap();
+        quota.plan_period_end_at = Some("2035-03-01T00:00:00Z".into());
         let runtime = ShareUpstreamProvider {
             quota: Some(quota.clone()),
             ..Default::default()
@@ -24548,10 +24585,22 @@ mod tests {
         let original = serde_json::to_value(&descriptor).unwrap();
         let static_before =
             static_descriptor_fingerprint(&descriptor, &ProviderStore::default()).unwrap();
-        project_buddy_quota_capability(&mut descriptor, true);
+        project_share_quota_capabilities(&mut descriptor, true, true);
         assert_eq!(serde_json::to_value(&descriptor).unwrap(), original);
-        project_buddy_quota_capability(&mut descriptor, false);
+        let mut buddy_only = descriptor.clone();
+        project_share_quota_capabilities(&mut buddy_only, true, false);
+        let buddy_wire = serde_json::to_string(&buddy_only).unwrap();
+        assert!(buddy_wire.contains("providerUsage"));
+        assert!(!buddy_wire.contains("planPeriodEndAt"));
+
+        project_share_quota_capabilities(&mut descriptor, false, true);
+        let devin_wire = serde_json::to_string(&descriptor).unwrap();
+        assert!(!devin_wire.contains("providerUsage"));
+        assert_eq!(devin_wire.matches("planPeriodEndAt").count(), 7);
+
+        project_share_quota_capabilities(&mut descriptor, false, false);
         let wire = serde_json::to_string(&descriptor).unwrap();
+        assert!(!wire.contains("planPeriodEndAt"));
         assert!(!wire.contains("providerUsage"));
         assert!(!wire.contains("2035-02-01"));
         assert!(wire.contains("CodeBuddy个人体验版"));

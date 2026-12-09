@@ -364,6 +364,13 @@ async fn devin_quota_refresh_replaces_the_displayed_plan_period() {
     let state = catalog_test_state("devin-plan-period");
     let (origin, upstream, server) = serve_devin_fixture().await;
     let account_id = install_devin_fixture(&state, &origin).await;
+    let shares = state.shares.read().await;
+    let share_revisions = [AppKind::Claude, AppKind::Codex].map(|app| {
+        let id = format!("share-devin-{}", app.as_str());
+        let revision = shares.get(&id).unwrap().config_revision;
+        (app, id, revision)
+    });
+    drop(shares);
     state
         .push_session(Session {
             token: "quota-admin".into(),
@@ -426,6 +433,22 @@ async fn devin_quota_refresh_replaces_the_displayed_plan_period() {
             assert_eq!(quota["subscription"]["periodStartAt"].as_str(), start);
             assert_eq!(quota["subscription"]["periodEndAt"].as_str(), end);
             assert!(quota["subscription"]["expiresAt"].is_null());
+        }
+        let shares = state.shares.read().await;
+        for (app, id, revision) in &share_revisions {
+            let share = shares.get(id).unwrap();
+            assert_eq!(share.config_revision, *revision);
+            let snapshot = share.runtime_snapshot.as_ref().unwrap();
+            for provider in [
+                &snapshot["upstreamProvider"],
+                &snapshot["appRuntimes"][app.as_str()],
+                &snapshot["appProviders"][app.as_str()][0],
+            ] {
+                assert_eq!(provider["quota"]["plan"], "Pro");
+                assert_eq!(provider["quota"]["planPeriodEndAt"].as_str(), end);
+                assert!(provider["quota"].get("subscriptionPeriodEnd").is_none());
+                assert!(provider.get("subscriptionExpiresAt").is_none());
+            }
         }
     }
     server.abort();

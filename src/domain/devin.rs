@@ -68,6 +68,20 @@ pub(crate) fn account_session(account: &Account) -> Option<DevinSession> {
     DevinSession::parse(account.access_token.as_deref()?)
 }
 
+pub(crate) fn plan_period_end_at(account: &Account) -> Option<&str> {
+    if account.provider_type != ProviderType::DevinOAuth || account.needs_relogin {
+        return None;
+    }
+    let quota = account.quota.as_ref().filter(|quota| quota.success)?;
+    let end = quota
+        .extra_usage
+        .as_ref()?
+        .pointer("/subscription/periodEndAt")?
+        .as_str()?;
+    chrono::DateTime::parse_from_rfc3339(end).ok()?;
+    Some(end)
+}
+
 pub(crate) fn account_id(user_id: &str, org_id: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(b"tokenswitch:devin:account:v1\0");

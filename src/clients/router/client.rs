@@ -990,6 +990,10 @@ impl RouterShareCapabilities {
                 .iter()
                 .any(|c| c == "buddyQuotaPresentationV1")
     }
+    pub fn devin_plan_period(&self) -> bool {
+        self.share_contract_version >= 7
+            && self.capabilities.iter().any(|c| c == "devinPlanPeriodV1")
+    }
     pub fn share_termination(&self) -> bool {
         self.capabilities.iter().any(|c| c == "shareTerminationV1")
     }
