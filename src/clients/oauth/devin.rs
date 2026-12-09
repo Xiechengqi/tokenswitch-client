@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chrono::SecondsFormat;
 use prost::Message;
 use rand::{rngs::OsRng, RngCore};
 use reqwest::{header::HeaderValue, redirect::Policy, RequestBuilder, StatusCode};
@@ -300,8 +301,22 @@ pub(crate) fn quota_update(
 ) -> AccountRefreshUpdate {
     let mut tiers = Vec::new();
     let mut level = None;
+    let mut extra_usage = None;
     if let Some(plan) = status.plan_status {
         level = plan.plan.and_then(|p| p.name);
+        let period_start = plan
+            .plan_start
+            .and_then(status::DevinPlanTimestamp::into_utc);
+        let period_end = plan
+            .plan_end
+            .and_then(status::DevinPlanTimestamp::into_utc)
+            .filter(|end| period_start.is_none_or(|start| start < *end));
+        if period_start.is_some() || period_end.is_some() {
+            extra_usage = Some(json!({"subscription": {
+                "periodStartAt": period_start.map(|time| time.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+                "periodEndAt": period_end.map(|time| time.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+            }}));
+        }
         for (name, remaining, reset) in [
             ("daily", plan.daily_remaining_percent, plan.daily_reset_unix),
             (
@@ -337,6 +352,7 @@ pub(crate) fn quota_update(
         quota: Some(AccountQuota {
             success: true,
             tiers,
+            extra_usage,
             ..Default::default()
         }),
         quota_refreshed_at: Some(now_ms),

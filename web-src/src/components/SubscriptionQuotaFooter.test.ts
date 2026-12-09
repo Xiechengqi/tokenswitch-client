@@ -91,6 +91,38 @@ describe("SubscriptionQuotaFooter summaries", () => {
     expect(quota.bankedReset).toBeUndefined();
   });
 
+  it("shows the Devin plan countdown in days and hours beside both quota windows", () => {
+    const now = Date.parse("2026-12-08T01:00:00Z");
+    const quota: SubscriptionQuota = {
+      tool: "devin_oauth",
+      credentialStatus: "valid",
+      credentialMessage: "Pro",
+      subscription: {
+        periodStartAt: "2026-11-20T05:00:00Z",
+        periodEndAt: "2026-12-20T05:00:00Z",
+      },
+      success: true,
+      tiers: [
+        { name: "daily", used: 0, limit: 100, unit: "percent", utilization: 0, resetsAt: "2026-12-08T05:50:00Z" },
+        { name: "weekly", used: 0, limit: 100, unit: "percent", utilization: 0, resetsAt: "2026-12-13T05:00:00Z" },
+      ],
+      extraUsage: null,
+      error: null,
+      queriedAt: now,
+    };
+
+    expect(formatQuotaSummary(quota, quota.tiers, undefined, now)).toBe(
+      "Pro · expire in 12d4h · daily 0/100 percent 0% 4h50m · weekly 0/100 percent 0% 5d4h",
+    );
+    expect(formatQuotaSummary(quota, [], undefined, Date.parse("2026-12-19T05:00:00Z")))
+      .toBe("Pro · expire in 1d0h");
+    expect(formatQuotaSummary(quota, [], undefined, Date.parse("2026-12-20T00:00:00Z")))
+      .toBe("Pro · expire in 0d5h");
+    expect(formatQuotaSummary(quota, [], undefined, Date.parse("2026-12-20T05:00:00Z")))
+      .toBe("Pro");
+    expect(formatQuotaSummary({ ...quota, subscription: null }, [], undefined, now)).toBe("Pro");
+  });
+
   it("includes the Claude Fable model-family pool beside the shared windows", () => {
     const now = Date.parse("2026-09-03T00:00:00Z");
     const quota: SubscriptionQuota = {

@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use prost::Message;
 
 pub(super) const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
@@ -26,6 +27,10 @@ pub struct DevinUserStatus {
 pub struct DevinPlanStatus {
     #[prost(message, optional, tag = "1")]
     pub plan: Option<DevinPlan>,
+    #[prost(message, optional, tag = "2")]
+    pub(super) plan_start: Option<DevinPlanTimestamp>,
+    #[prost(message, optional, tag = "3")]
+    pub(super) plan_end: Option<DevinPlanTimestamp>,
     #[prost(uint64, optional, tag = "14")]
     pub daily_remaining_percent: Option<u64>,
     #[prost(uint64, optional, tag = "15")]
@@ -34,6 +39,26 @@ pub struct DevinPlanStatus {
     pub daily_reset_unix: Option<i64>,
     #[prost(int64, optional, tag = "18")]
     pub weekly_reset_unix: Option<i64>,
+}
+
+#[derive(Message)]
+pub(super) struct DevinPlanTimestamp {
+    #[prost(int64, tag = "1")]
+    seconds: i64,
+    #[prost(int32, tag = "2")]
+    nanos: i32,
+}
+
+impl DevinPlanTimestamp {
+    pub(super) fn into_utc(self) -> Option<DateTime<Utc>> {
+        // Positive protobuf Timestamp values end at 9999-12-31T23:59:59Z.
+        if !(1..=253_402_300_799).contains(&self.seconds)
+            || !(0..1_000_000_000).contains(&self.nanos)
+        {
+            return None;
+        }
+        DateTime::from_timestamp(self.seconds, self.nanos as u32)
+    }
 }
 
 #[derive(Message)]
@@ -72,5 +97,18 @@ mod tests {
         assert_eq!(plan.weekly_remaining_percent, None);
         assert!(decode_response(&[0x0a, 0x04, 0x6a, 0x02, 0x70, 0x65]).is_err());
         assert!(decode_response(&[0x0a, 0x04, 0x6a]).is_err());
+    }
+
+    #[test]
+    fn invalid_plan_timestamps_are_unavailable() {
+        for (seconds, nanos) in [
+            (0, 0),
+            (-1, 0),
+            (253_402_300_800, 0),
+            (1_800_000_000, -1),
+            (1_800_000_000, 1_000_000_000),
+        ] {
+            assert!(DevinPlanTimestamp { seconds, nanos }.into_utc().is_none());
+        }
     }
 }

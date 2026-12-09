@@ -425,6 +425,17 @@ export function formatCompactTier(
   return [label, amount, utilization, countdown].filter(Boolean).join(" ");
 }
 
+function formatDevinPlanCountdown(quota: SubscriptionQuota, nowMs: number): string | null {
+  const periodEndAt = quota.subscription?.periodEndAt;
+  if (!quota.success || !periodEndAt) return null;
+
+  const remainingMs = Date.parse(periodEndAt) - nowMs;
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return null;
+
+  const hours = Math.floor(remainingMs / (60 * 60 * 1000));
+  return `expire in ${Math.floor(hours / 24)}d${hours % 24}h`;
+}
+
 export function formatQuotaSummary(
   quota: SubscriptionQuota,
   tiers: QuotaTier[],
@@ -438,11 +449,12 @@ export function formatQuotaSummary(
     resolvedPlanLabel && quota.subscription?.planStale
       ? `${resolvedPlanLabel} ${t ? t("subscription.planCached") : "(cached)"}`
       : resolvedPlanLabel;
+  const expirySummary = quota.tool === "devin_oauth"
+    ? formatDevinPlanCountdown(quota, nowMs)
+    : quota.subscription && formatSubscriptionExpirySummary(quota.subscription, t, nowMs);
   const segments = [
     planLabel,
-    quota.subscription
-      ? formatSubscriptionExpirySummary(quota.subscription, t, nowMs)
-      : null,
+    expirySummary,
     ...tiers.map((tier) => formatCompactTier(tier, t, nowMs, quota.tool === "kimi_code" ? 2 : 0)),
     ...unobservedTiers.map((tier) => formatUnobservedQuotaTier(tier, t)),
     formatBankedResetSummary(quota.bankedReset, t, nowMs),
@@ -533,6 +545,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
     if (
       !displayQueriedAt &&
       !quota?.subscription?.expiresAt &&
+      !quota?.subscription?.periodEndAt &&
       !quota?.tiers?.some((tier) => tier.resetsAt || tier.expiresAt) &&
       !quota?.nextRefreshAt
     ) {
@@ -544,6 +557,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
     displayQueriedAt,
     quota?.nextRefreshAt,
     quota?.subscription?.expiresAt,
+    quota?.subscription?.periodEndAt,
     quota?.tiers,
   ]);
 
@@ -737,6 +751,10 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
     summaryUnobservedTiers.some((tier) => tier.name === "seven_day_fable")
     ? t("subscription.fablePoolHelp")
     : undefined;
+  const { periodStartAt, periodEndAt } = quota.subscription ?? {};
+  const planPeriodHelp = quota.tool === "devin_oauth" && periodStartAt && periodEndAt
+    ? `${new Date(periodStartAt).toLocaleString()} – ${new Date(periodEndAt).toLocaleString()}`
+    : undefined;
   if (tiers.length === 0 && unobservedTiers.length === 0 && !summaryText)
     return null;
 
@@ -785,7 +803,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
         {/* 第二行：plan · expire · tiers */}
         <div
           className="min-w-0 max-w-full text-right text-[10px] font-medium text-gray-700 dark:text-gray-200 break-words"
-          title={fablePoolHelp}
+          title={planPeriodHelp ?? fablePoolHelp}
         >
           {summaryText}
         </div>
@@ -824,7 +842,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
       {summaryText && (
         <div
           className="mb-2 text-xs font-medium text-gray-700 dark:text-gray-200 break-words"
-          title={fablePoolHelp}
+          title={planPeriodHelp ?? fablePoolHelp}
         >
           {summaryText}
         </div>

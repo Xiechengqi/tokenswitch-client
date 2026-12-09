@@ -11,6 +11,7 @@ struct DevinFixture {
     requests: Mutex<Vec<wire::ChatRequest>>,
     unavailable: std::sync::atomic::AtomicBool,
     catalog: Mutex<Bytes>,
+    status: Mutex<Bytes>,
     catalog_requests: AtomicUsize,
     catalog_unavailable: AtomicBool,
 }
@@ -127,9 +128,12 @@ async fn serve_devin_fixture_with_catalog(
 ) -> (String, Arc<DevinFixture>, tokio::task::JoinHandle<()>) {
     let observations = Arc::new(DevinFixture {
         catalog: Mutex::new(Bytes::from_static(catalog)),
+        // Day 50%, week 0%, both windows present.
+        status: Mutex::new(Bytes::from_static(b"\x0a\x06\x6a\x04\x70\x32\x78\x00")),
         ..Default::default()
     });
     let shared_catalog = observations.clone();
+    let shared_status = observations.clone();
     let shared = observations.clone();
     let routes = Router::new()
         .route(devin::CATALOG_PATH, post(move |headers: HeaderMap, body: Bytes| {
@@ -146,10 +150,12 @@ async fn serve_devin_fixture_with_catalog(
                 shared.catalog.lock().unwrap().clone().into_response()
             }
         }))
-        .route(devin::STATUS_PATH, post(|headers: HeaderMap| async move {
-            assert!(headers["authorization"].to_str().unwrap().contains("$fixture"));
-            // Day 50%, week 0%, both windows present.
-            Bytes::from_static(b"\x0a\x06\x6a\x04\x70\x32\x78\x00")
+        .route(devin::STATUS_PATH, post(move |headers: HeaderMap| {
+            let shared = shared_status.clone();
+            async move {
+                assert!(headers["authorization"].to_str().unwrap().contains("$fixture"));
+                shared.status.lock().unwrap().clone()
+            }
         }))
         .route(devin::CHAT_PATH, post(move |headers: HeaderMap, body: Bytes| {
             let shared = shared.clone();
@@ -350,6 +356,78 @@ async fn devin_model_picker_refresh_reads_exact_uids_for_the_selected_account() 
     assert_eq!(empty["stale"], false);
     assert_eq!(upstream.catalog_requests.load(Ordering::Relaxed), 3);
     assert!(upstream.requests.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_quota_refresh_replaces_the_displayed_plan_period() {
+    let state = catalog_test_state("devin-plan-period");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    let account_id = install_devin_fixture(&state, &origin).await;
+    state
+        .push_session(Session {
+            token: "quota-admin".into(),
+        })
+        .await;
+    let request = |command| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/web-api/invoke/{command}"))
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer quota-admin")
+            .body(Body::from(
+                json!({
+                    "accountId": account_id,
+                    "authProvider": "devin_oauth",
+                    "authIdentityGeneration": 1,
+                    "force": true,
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+
+    // Status response with Pro, two plan timestamps, and two full quota windows.
+    let first_period = b"\x0a\x1d\x6a\x1b\x0a\x05\x12\x03Pro\
+        \x12\x06\x08\x80\x9c\xb8\xd8\x06\x1a\x06\x08\x80\xd9\xdb\xd9\x06\x70\x64\x78\x64";
+    let renewed_period = b"\x0a\x1d\x6a\x1b\x0a\x05\x12\x03Pro\
+        \x12\x06\x08\x80\xd9\xdb\xd9\x06\x1a\x06\x08\x80\x96\xff\xda\x06\x70\x64\x78\x64";
+    let inverted_period = b"\x0a\x1d\x6a\x1b\x0a\x05\x12\x03Pro\
+        \x12\x06\x08\x80\xd9\xdb\xd9\x06\x1a\x06\x08\x80\x9c\xb8\xd8\x06\x70\x64\x78\x64";
+    let missing_period = b"\x0a\x0d\x6a\x0b\x0a\x05\x12\x03Pro\x70\x64\x78\x64";
+
+    for (fixture, start, end) in [
+        (
+            first_period.as_slice(),
+            Some("2026-12-01T00:00:00Z"),
+            Some("2027-01-01T00:00:00Z"),
+        ),
+        (
+            renewed_period.as_slice(),
+            Some("2027-01-01T00:00:00Z"),
+            Some("2027-02-01T00:00:00Z"),
+        ),
+        (
+            inverted_period.as_slice(),
+            Some("2027-01-01T00:00:00Z"),
+            None,
+        ),
+        (missing_period.as_slice(), None, None),
+    ] {
+        *upstream.status.lock().unwrap() = Bytes::from_static(fixture);
+        let refreshed = request_json(&state, request("refresh_oauth_quota"), StatusCode::OK).await;
+        let cached = request_json(&state, request("get_cached_oauth_quota"), StatusCode::OK).await;
+        for response in [refreshed, cached] {
+            let quota = &response["quota"];
+            assert_eq!(quota["success"], true);
+            assert_eq!(quota["credentialMessage"], "Pro");
+            assert_eq!(quota["tiers"][0]["utilization"].as_f64(), Some(0.0));
+            assert_eq!(quota["tiers"][1]["utilization"].as_f64(), Some(0.0));
+            assert_eq!(quota["subscription"]["periodStartAt"].as_str(), start);
+            assert_eq!(quota["subscription"]["periodEndAt"].as_str(), end);
+            assert!(quota["subscription"]["expiresAt"].is_null());
+        }
+    }
     server.abort();
 }
 

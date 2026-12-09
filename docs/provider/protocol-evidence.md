@@ -3910,6 +3910,10 @@ DeepSeek 34、Ollama 36/1 ignored、Antigravity 166、Gemini 192、Claude 370、
 
 `internal/auth/devin/user_status.go` 描述一元 Connect protobuf 配额查询，认证使用 `Basic <session>-<session>`，请求 metadata 字段 31 为设备指纹。日、周剩余额度分别为 plan status 字段 14 和 15，重置时间为字段 17 和 18。Server 解码保留缺失值与明确的零值；观察结果与账号凭据分开处理。
 
+CLIProxyAPI 从 `PlanStatus` 字段 2、3 读取当前计划周期的起止时间。2026-12-09 核对 Share 绑定的用户与组织后，经该 Client 的网络出口调用 `GetUserStatus`，真实 Pro 账号返回 HTTP 200。两个时间戳相隔 31 天，同一响应还包含日、周额度及各自的重置时间。
+
+Client 在账号额度刷新时保存有效的周期日期。订阅信息按本期结束时间显示 `expire in 12d4h` 形式的倒计时，悬停可查看完整起止日期。该日期用于 Client 展示，Share 仍使用统一的订阅到期时间。
+
 Server 注册了 `claude.devin_oauth` 和 `codex.devin_oauth` 两个 Profile，共用 `special.devin_oauth`，每个 Provider 显式绑定一个 Account。Web 使用授权中心的 Devin 一次性码流程，也可导入已有 CLI 会话。在换码和会话导入后通过 `/v3/self` 核对身份，按用户与组织保存 Account。配额读取独立更新日周窗口。上游拒绝现有会话时，已绑定的 Account 显示重新授权，重新授权流程核对原账号和凭据版本。
 
 `cmd/fetch_devin_models/main.go` 提供 `GetCliModelConfigs` 的一元协议证据。Server 用当前绑定账号读取并短时缓存响应，仅暴露目录中出现的模型和推理档位。上游返回的空目录直接保留。连接故障或服务端暂时错误时可返回已标注来源的内置 SWE-2 条目，真实模型权限由上游生成结果确认。模型目录、Provider 测试和 Share 请求都从同一绑定读取。

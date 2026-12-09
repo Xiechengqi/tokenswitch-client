@@ -63,6 +63,8 @@ export interface SubscriptionInfo {
   planSource?: string | null;
   planStale?: boolean | null;
   planObservedAt?: number | null;
+  periodStartAt?: string | null;
+  periodEndAt?: string | null;
   expiresAt?: string | null;
   expiresSource?: string | null;
   expiresKind?: SubscriptionExpiresKind | null;
