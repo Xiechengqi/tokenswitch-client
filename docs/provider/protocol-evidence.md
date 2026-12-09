@@ -3939,3 +3939,13 @@ Client 在同一空闲截止点内跳过 HTTP body 的空块，并在验证 Conn
 在同一 Share、账号和 `swe-2-1-max` 上，Alma 的 13 工具请求及单独声明原始 `TaskOutput` 的请求均返回 403。保留全部工具，仅将 `Takes a task_id parameter identifying the task` 中的 `task_id` 改为 `taskId` 后，Responses 流以 HTTP 200 和 `response.completed` 结束。只读参考 `CLIProxyAPI@c5e4a6d61331dc9f5fde088a11f76b75a49db96b` 的 `internal/runtime/executor/helps/devin_wire.go`。
 
 Client 在 Devin 工具编码阶段对 `TaskOutput` 的这句描述做转换，参数按客户端声明的 JSON Schema 编码。通过已部署 Client 发送等效描述时，真实 Devin 按 schema 返回了 `task_id`。以同一个 `call_id` 回传模拟任务结果后，第二轮以 `response.completed` 结束并返回结果标记。两轮的入口请求 ID 分别为 `27b87083-737b-4a3a-b50c-b22e19e8b40f` 和 `be93c6a4-72c2-40ea-84a5-d3ac5be41826`。
+
+### Codex CLI 经 Devin Share 的工具、拒绝与目录（2026-12-09）
+
+Codex CLI 0.175.0 在 Responses Lite 中通过 `input[].additional_tools` 声明工具。旧 Client 在转换工具清单前拆出 `input`，真实 Devin 响应以 HTTP 200 结束，只产生了文本。把声明转成顶层工具后，完整的 Codex `functions.exec` 描述触发 Connect `permission_denied`，上游报 MCP 配置错误。对照保留完整工具集、命名空间和调用 schema，为 `functions.exec` 提供简要的运行时接口说明。相同 Share 上的真实 CLI 随后读出测试文件并发出下一次请求。Client 在拆出历史前保留有效声明，回程使用原始工具身份。协议形状参考 Codex 0.175.0，工具声明合并和请求拒绝参考 CLIProxyAPI 的 Responses 转换和错误分类。 [Codex 请求编码](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/client.rs#L1287-L1301) [CLIProxyAPI 工具声明](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/util/responses_tools.go#L85-L140) [CLIProxyAPI Connect 拒绝测试](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor_test.go#L4823-L4859)
+
+Codex 0.169.0 的自动标题曾因附带的权限升级说明收到 Devin 内容策略拒绝。0.170.0 将标题线程的审批策略设为 `Never`，0.175.0 的标题请求通过同一 Share 成功完成。Client 将内容策略和工具配置拒绝映射到独立错误码与 `request` scope。Router 用这些已验证的响应信号区分请求拒绝与路由故障。 [Codex 标题线程](https://github.com/openai/codex/blob/rust-v0.170.0/codex-rs/tui/src/temporary_structured_request.rs#L65-L70)
+
+0.175.0 在模型目录请求追加 `client_version` 并解码 `models`。该查询原先进入 `codex_oauth` 专用分支，Devin Share 返回 400。Client 先校验签名 Share 和实际 Provider 绑定，再从现有可见 Devin 目录生成 Codex manifest。授权目录的明确模型 ID 与别名提供显示数据。 [Codex 模型目录解码](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/codex-api/src/endpoint/models.rs#L70-L90)
+
+本地使用发布版 Codex CLI 0.175.0 验证了 Client 与 Router 生成的版本化目录。CLI 从模拟的 Responses 流收到保留命名空间的工具调用后读取测试文件，并在下一次请求中回传结果。Client 的签名 Share 回归覆盖 Devin 工具转发、服务端历史续接和请求拒绝。

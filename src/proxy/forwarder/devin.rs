@@ -217,6 +217,9 @@ pub(super) async fn forward_devin(options: DevinForwardOptions) -> Result<Respon
             }
             Err(error) => {
                 context.failure_kind = match (&value_attempt, error.status) {
+                    _ if error.devin_request_rejection().is_some() => {
+                        Some(error.error_code().into())
+                    }
                     (Some(attempt), StatusCode::UNAUTHORIZED) if attempt.proves_no_usage() => {
                         Some("upstream_auth_rejected".into())
                     }
@@ -750,7 +753,11 @@ fn stream_response(
         if let Err(error) = result {
             handle_upstream_failure(&options.state, &version, &error).await;
             finish_stream(&mut guard, error.status.as_u16(), "failed").await;
-            if let Some(bytes) = stream_terminal_error_with_identity(route, error.client_message(), error.status.as_u16(), &identity) {
+            let message = error.devin_request_rejection().map_or_else(
+                || error.client_message(),
+                |rejection| rejection.marker(),
+            );
+            if let Some(bytes) = stream_terminal_error_with_identity(route, message, error.status.as_u16(), &identity) {
                 yield Ok::<Bytes, std::io::Error>(bytes);
             }
         }

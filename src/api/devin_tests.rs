@@ -171,12 +171,25 @@ async fn serve_devin_fixture_with_catalog(
                 let control = decoded.prompts.last().and_then(|prompt| prompt.text.as_deref()).unwrap_or_default().to_owned();
                 let patch = decoded.tools.iter().any(|tool| tool.name.contains("apply_patch"))
                     && !decoded.prompts.iter().any(|prompt| prompt.source == 4);
+                let codex_exec = decoded.tools.iter().any(|tool| tool.name == "functions__exec");
                 shared.requests.lock().unwrap().push(decoded);
                 if control == "retry" && !shared.unavailable.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 if control == "unauthorized" {
                     return StatusCode::UNAUTHORIZED.into_response();
+                }
+                if control == "tool-configuration" {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"code":"permission_denied","message":"Unable to process request due to an MCP configuration issue. fixture-upstream-details"})),
+                    ).into_response();
+                }
+                if control == "model-forbidden" {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"code":"permission_denied","message":"This account cannot use the requested model"})),
+                    ).into_response();
                 }
                 let mut frames = Vec::new();
                 if patch {
@@ -190,6 +203,27 @@ async fn serve_devin_fixture_with_catalog(
                         ..Default::default()
                     };
                     frames.push(connect_frame(0, &call.encode_to_vec()));
+                } else if control == "read the fixture" && codex_exec {
+                    frames.push(connect_frame(0, &wire::ChatFrame {
+                        calls: vec![wire::ToolDelta {
+                            id: "devin/read-fixture".into(),
+                            name: "functions__exec".into(),
+                            arguments: Bytes::from_static(br#"{"input":"text((await tools.exec_command({cmd:'cat probe.txt'})).output)"}"#),
+                            ..Default::default()
+                        }],
+                        stop: 10,
+                        ..Default::default()
+                    }.encode_to_vec()));
+                } else if control == "content-policy-after-output" {
+                    frames.push(text_frame(b"partial answer"));
+                } else if control == "fixture file contents" {
+                    frames.push(connect_frame(0, &wire::ChatFrame {
+                        text: vec![Bytes::from_static(b"fixture file contents")],
+                        stop: 2,
+                        ..Default::default()
+                    }.encode_to_vec()));
+                } else if control == "content-policy" {
+                    // The upstream returns a Connect error without any inference frames.
                 } else if control == "task-output" {
                     frames.push(connect_frame(0, &wire::ChatFrame {
                         calls: vec![wire::ToolDelta {
@@ -242,6 +276,8 @@ async fn serve_devin_fixture_with_catalog(
                 }
                 if control == "trailer-error" {
                     frames.push(connect_frame(2, br#"{"error":{"code":"resource_exhausted","message":"quota"}}"#));
+                } else if matches!(control.as_str(), "content-policy" | "content-policy-after-output") {
+                    frames.push(connect_frame(2, br#"{"error":{"code":"permission_denied","message":"Your request was blocked by our content policy. fixture-upstream-details"}}"#));
                 } else if control != "truncate" {
                     frames.push(connect_frame(2, b"{}"));
                 }
@@ -697,6 +733,29 @@ async fn devin_signed_shares_use_account_catalog_and_generate_on_each_surface() 
         .unwrap();
     assert_eq!(row["reasoningEfforts"], json!(["low", "high"]));
     assert!(!listing.to_string().contains("$fixture"));
+    let manifest = signed_catalog_get(
+        &state,
+        "share-devin-codex",
+        "/v1/models?client_version=0.175.0&expectedProviderId=devin-codex",
+        StatusCode::OK,
+    )
+    .await;
+    assert!(manifest.get("data").is_none());
+    let model = &manifest["models"][0];
+    assert_eq!(model["slug"], "devin/swe-2");
+    assert_eq!(model["shell_type"], "shell_command");
+    assert_eq!(model["use_responses_lite"], true);
+    assert_eq!(model["tool_mode"], "code_mode_only");
+    assert_eq!(model["default_reasoning_level"], "low");
+    assert_eq!(model["input_modalities"], json!(["text", "image"]));
+    assert!(!manifest.to_string().contains("$fixture"));
+    signed_catalog_get(
+        &state,
+        "share-devin-codex",
+        "/v1/models?client_version=0.175.0&expectedProviderId=other-provider",
+        StatusCode::CONFLICT,
+    )
+    .await;
     for (app, path, input) in [
         (
             AppKind::Claude,
@@ -1079,6 +1138,269 @@ async fn devin_authorization_is_admin_bound_single_use_and_replaceable() {
         .take_devin_authorization("owner-one", &next_id, 301_002)
         .await
         .is_none());
+}
+
+#[tokio::test]
+async fn devin_responses_lite_exec_round_trips_with_and_without_server_replay() {
+    let state = catalog_test_state("devin-responses-lite");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let declarations = json!({
+        "type":"additional_tools", "role":"developer",
+        "tools":[{"type":"namespace","name":"functions","tools":[
+            {"type":"custom","name":"exec","description":"Original Codex tool reference"},
+            {"type":"function","name":"wait","description":"Wait for an active tool call","parameters":{"type":"object"}}
+        ]}]
+    });
+    let user = json!({"role":"user","content":"read the fixture"});
+    for store in [false, true] {
+        let first = call_devin(
+            &state,
+            AppKind::Codex,
+            "/v1/responses",
+            json!({
+                "model":"devin/swe-2","input":[declarations,user],
+                "parallel_tool_calls":false,"stream":true,"store":store
+            }),
+            StatusCode::OK,
+        )
+        .await;
+        let events = devin_events(&first);
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["type"], "response.completed");
+        let call = &terminal["response"]["output"][0];
+        assert_eq!(call["type"], "custom_tool_call");
+        assert_eq!(call["name"], "exec");
+        assert_eq!(call["namespace"], "functions");
+        assert!(call["input"].as_str().unwrap().contains("cat probe.txt"));
+        let output = json!({
+            "type":"custom_tool_call_output","call_id":call["call_id"],"output":"fixture file contents"
+        });
+        let input = if store {
+            json!({"input":[output],"previous_response_id":terminal["response"]["id"]})
+        } else {
+            json!({"input":[declarations,user,call,output],"store":false})
+        };
+        let mut input = input;
+        input["model"] = json!("devin/swe-2");
+        input["stream"] = json!(true);
+        let next = call_devin(
+            &state,
+            AppKind::Codex,
+            "/v1/responses",
+            input,
+            StatusCode::OK,
+        )
+        .await;
+        let events = devin_events(&next);
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["type"], "response.completed");
+        assert_eq!(
+            terminal["response"]["output"][0]["content"][0]["text"],
+            "fixture file contents"
+        );
+    }
+    for (index, request) in upstream.requests.lock().unwrap().iter().enumerate() {
+        let [exec, wait] = request.tools.as_slice() else {
+            panic!("expected the inline tools on each upstream request");
+        };
+        assert_eq!(exec.name, "functions__exec");
+        assert!(exec.description.contains("Codex's tool runtime"));
+        assert!(!exec.description.contains("Original Codex tool reference"));
+        let schema: Value = serde_json::from_slice(&exec.parameters).unwrap();
+        assert_eq!(schema["properties"]["input"]["type"], "string");
+        assert_eq!(wait.name, "functions__wait");
+        assert_eq!(wait.description, "Wait for an active tool call");
+        if index % 2 == 1 {
+            assert!(request
+                .prompts
+                .iter()
+                .flat_map(|prompt| &prompt.calls)
+                .any(|call| { call.name == "functions__exec" && call.id == "devin/read-fixture" }));
+            assert!(request.prompts.iter().any(|prompt| prompt.source == 4
+                && prompt.result_id == "devin/read-fixture"
+                && prompt.text.as_deref() == Some("fixture file contents")));
+        }
+    }
+    assert_eq!(upstream.requests.lock().unwrap().len(), 4);
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_inline_tools_obey_resets_selection_and_local_execution() {
+    let state = catalog_test_state("devin-inline-tool-policy");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let input = json!([
+        {"type":"additional_tools","role":"developer","tools":[
+            {"type":"function","name":"read_fixture","description":"Inline description","parameters":{"type":"object"}},
+            {"type":"function","name":"list_fixtures","parameters":{"type":"object"}}
+        ]},
+        {"role":"user","content":"fixture"}
+    ]);
+    for controls in [
+        json!({"tools":[]}),
+        json!({"tools":null}),
+        json!({"tool_choice":"none"}),
+    ] {
+        let mut body = json!({"model":"devin/swe-2","input":input});
+        body.as_object_mut()
+            .unwrap()
+            .extend(controls.as_object().unwrap().clone());
+        call_devin(
+            &state,
+            AppKind::Codex,
+            "/v1/responses",
+            body,
+            StatusCode::OK,
+        )
+        .await;
+    }
+    let mut selected = input.clone();
+    selected[1]["content"] = json!("read the fixture");
+    let body = json!({
+        "model":"devin/swe-2","input":selected,
+        "tools":[{"type":"function","name":"read_fixture","description":"Top-level description","parameters":{"type":"object"}}],
+        "tool_choice":"auto"
+    });
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        body,
+        StatusCode::OK,
+    )
+    .await;
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({
+            "model":"devin/swe-2","input":input,
+            "tools":[{"type":"function","name":"deferred_fixture","defer_loading":true,"parameters":{"type":"object"}}]
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let hosted = json!({"model":"devin/swe-2","input":[
+        {"type":"additional_tools","role":"developer","tools":[{"type":"tool_search","execution":"server"}]},
+        {"role":"user","content":"fixture"}
+    ]});
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        hosted,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    for (execution, status) in [
+        ("client", StatusCode::OK),
+        ("server", StatusCode::BAD_REQUEST),
+    ] {
+        call_devin(
+            &state,
+            AppKind::Codex,
+            "/v1/responses",
+            json!({"model":"devin/swe-2","tools":[{"type":"tool_search","execution":"client"}],"input":[
+                {"type":"tool_search_call","call_id":"search_fixture","execution":execution,"arguments":{"query":"fixture"}},
+                {"type":"tool_search_output","call_id":"search_fixture","execution":execution,"status":"completed",
+                 "tools":[{"type":"function","name":"discovered_fixture","parameters":{"type":"object"}}]},
+                {"role":"user","content":"fixture"}
+            ]}),
+            status,
+        )
+        .await;
+    }
+    let requests = upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    assert!(requests[..3].iter().all(|r| r.tools.is_empty()));
+    assert_eq!(requests[3].tools.len(), 2);
+    assert_eq!(requests[3].tools[0].description, "Top-level description");
+    assert_eq!(requests[4].tools.len(), 2);
+    assert_eq!(requests[4].tools[0].description, "Inline description");
+    assert_eq!(requests[5].tools.len(), 2);
+    assert_eq!(requests[5].tools[1].name, "discovered_fixture");
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_request_rejections_have_a_stable_scope_in_http_and_sse() {
+    let state = catalog_test_state("devin-request-rejections");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    let account = install_devin_fixture(&state, &origin).await;
+    for (input, code, scope) in [
+        (
+            "content-policy",
+            "tokenswitch_devin_content_policy_blocked",
+            Some("request"),
+        ),
+        (
+            "tool-configuration",
+            "tokenswitch_devin_tool_configuration_rejected",
+            Some("request"),
+        ),
+        ("model-forbidden", "tokenswitch_forbidden", None),
+    ] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/responses")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"model":"devin/swe-2","input":input,"stream":true}).to_string(),
+            ))
+            .unwrap();
+        let request =
+            router_ingress_request(request, "devin-test", Some("share-devin-codex")).await;
+        let response = app_router(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers()["x-tokenswitch-error-code"], code);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-tokenswitch-error-scope")
+                .and_then(|v| v.to_str().ok()),
+            scope
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["error"]["code"], code);
+        assert_eq!(response["error"]["details"]["retryable"], false);
+        assert!(!response.to_string().contains("fixture-upstream-details"));
+    }
+    let body = call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({"model":"devin/swe-2","input":"content-policy-after-output","stream":true}),
+        StatusCode::OK,
+    )
+    .await;
+    let events = devin_events(&body);
+    assert!(events
+        .iter()
+        .any(|event| event["type"] == "response.output_text.delta"));
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "response.failed");
+    assert_eq!(
+        terminal["response"]["error"]["code"],
+        "tokenswitch_devin_content_policy_blocked"
+    );
+    assert_eq!(terminal["response"]["error"]["scope"], "request");
+    assert_eq!(terminal["response"]["error"]["retryable"], false);
+    assert!(!body.contains("fixture-upstream-details"));
+    assert_eq!(upstream.requests.lock().unwrap().len(), 4);
+    assert!(
+        !state
+            .accounts_snapshot()
+            .await
+            .find_for_provider(ProviderType::DevinOAuth, Some(&account))
+            .unwrap()
+            .needs_relogin
+    );
+    server.abort();
 }
 
 #[tokio::test]

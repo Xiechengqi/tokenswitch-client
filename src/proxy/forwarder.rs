@@ -1482,22 +1482,31 @@ async fn select_codex_oauth_surface_execution(
     headers: &HeaderMap,
 ) -> Result<ProviderExecution, ProxyError> {
     let request_context = request_context_from_headers(headers);
+    let share_id = request_context.share_id.as_deref().ok_or_else(|| {
+        ProxyError::bad_request("Codex auxiliary requests require a Router Share binding")
+    })?;
+    let execution = select_codex_share_execution(state, share_id).await?;
+    ensure_codex_oauth_surface(&execution)?;
+    Ok(execution)
+}
+
+async fn select_codex_share_execution(
+    state: &ServerState,
+    share_id: &str,
+) -> Result<ProviderExecution, ProxyError> {
     let accounts = state.accounts_snapshot().await;
     let providers = state.providers.read().await;
-    let execution = if let Some(share_id) = request_context.share_id.as_deref() {
-        let shares = state.shares.read().await.clone();
-        select_share_execution(&providers, &shares, &accounts, AppKind::Codex, share_id)?.0
-    } else {
-        return Err(ProxyError::bad_request(
-            "Codex auxiliary requests require a Router Share binding",
-        ));
-    };
+    let shares = state.shares.read().await;
+    Ok(select_share_execution(&providers, &shares, &accounts, AppKind::Codex, share_id)?.0)
+}
+
+fn ensure_codex_oauth_surface(execution: &ProviderExecution) -> Result<(), ProxyError> {
     if !execution.driver_is("oauth.openai_codex") {
         return Err(ProxyError::bad_request(
             "this endpoint requires a codex_oauth Provider Surface",
         ));
     }
-    Ok(execution)
+    Ok(())
 }
 
 async fn materialize_codex_auth_context(
@@ -1682,35 +1691,41 @@ fn build_codex_models_request(
         .timeout(Duration::from_secs(15)))
 }
 
-pub async fn forward_codex_models_manifest(
+pub(crate) async fn bind_codex_models_manifest(
+    state: &ServerState,
+    headers: &HeaderMap,
+    expected_share_id: Option<&str>,
+    expected_provider_id: Option<&str>,
+) -> Result<(ProviderExecution, ShareInFlightGuard), ProxyError> {
+    let request_context = request_context_from_headers(headers);
+    let share_id = request_context.share_id.as_deref().ok_or_else(|| {
+        ProxyError::bad_request("Codex auxiliary requests require a Router Share binding")
+    })?;
+    let (_, guard) = validate_and_acquire_share_invocation_value_operation(
+        state,
+        share_id,
+        AppKind::Codex,
+        request_context.user_email.as_deref(),
+    )
+    .await?;
+    let execution = select_codex_share_execution(state, share_id).await?;
+    ensure_codex_manifest_binding(
+        expected_share_id,
+        expected_provider_id,
+        Some(share_id),
+        &execution.stored.provider.id,
+    )?;
+    Ok((execution, guard))
+}
+
+pub(crate) async fn forward_codex_models_manifest(
     state: ServerState,
     headers: HeaderMap,
     client_version: Option<String>,
-    expected_share_id: Option<String>,
-    expected_provider_id: Option<String>,
+    execution: ProviderExecution,
 ) -> Result<Response, ProxyError> {
+    ensure_codex_oauth_surface(&execution)?;
     let request_context = request_context_from_headers(&headers);
-    let _share_invocation_guard = if let Some(share_id) = request_context.share_id.as_deref() {
-        Some(
-            validate_and_acquire_share_invocation_value_operation(
-                &state,
-                share_id,
-                AppKind::Codex,
-                request_context.user_email.as_deref(),
-            )
-            .await?
-            .1,
-        )
-    } else {
-        None
-    };
-    let execution = select_codex_oauth_surface_execution(&state, &headers).await?;
-    ensure_codex_manifest_binding(
-        expected_share_id.as_deref(),
-        expected_provider_id.as_deref(),
-        request_context.share_id.as_deref(),
-        &execution.stored.provider.id,
-    )?;
     let mut audit_attempt = ForwardAttemptContext::default();
     audit_forward_attempt(
         &state,
@@ -27609,7 +27624,7 @@ fn ensure_execution_matches_share_binding(
     Ok(())
 }
 
-async fn revalidate_execution_before_account_lease(
+pub(crate) async fn revalidate_execution_before_account_lease(
     state: &ServerState,
     execution: &ProviderExecution,
     share_id: Option<&str>,
@@ -33719,7 +33734,15 @@ fn stream_terminal_error_with_identity(
     status_code: u16,
     identity: &super::response_semantics::DeliveredResponseIdentity,
 ) -> Option<Bytes> {
-    let (error_code, message) = stream_error_code_and_message(message);
+    let devin_rejection = if status_code == StatusCode::FORBIDDEN.as_u16() {
+        super::devin::RequestRejection::from_marker(message)
+    } else {
+        None
+    };
+    let (error_code, message) = devin_rejection.map_or_else(
+        || stream_error_code_and_message(message),
+        |rejection| (rejection.code(), rejection.client_message()),
+    );
     let mut error = json!({
         "type": "upstream_error",
         "code": error_code,
@@ -33731,6 +33754,11 @@ fn stream_terminal_error_with_identity(
         "TOOL_JSON_INVALID" | "TOOL_JSON_INCOMPLETE" | "TOOL_JSON_LIMIT"
     ) {
         error["type"] = json!("upstream_tool_json_error");
+        error["retryable"] = json!(false);
+    }
+    if devin_rejection.is_some() {
+        error["type"] = json!("permission_error");
+        error["scope"] = json!("request");
         error["retryable"] = json!(false);
     }
     match route {

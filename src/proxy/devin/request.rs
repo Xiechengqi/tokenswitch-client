@@ -52,28 +52,11 @@ pub(in crate::proxy) fn normalize(source: &Value, route: ProxyRoute) -> Result<V
         _ => return Err(ProxyError::bad_request("unsupported Devin route")),
     }
     .map_err(|error| ProxyError::bad_request(error.to_string()))?;
-    if let Some(tools) = result.get("tools") {
-        let tools = tools
-            .as_array()
-            .ok_or_else(|| ProxyError::bad_request("Devin tools must be an array"))?;
-        if tools.iter().any(|tool| {
-            !tool.is_string()
-                && !matches!(
-                    tool["type"].as_str(),
-                    None | Some(
-                        "function"
-                            | "custom"
-                            | "namespace"
-                            | "apply_patch"
-                            | "local_shell"
-                            | "tool_search"
-                    )
-                )
-        }) {
-            return Err(ProxyError::bad_request(
-                "Devin supports tools executed by the client",
-            ));
-        }
+    if result
+        .get("tools")
+        .is_some_and(|tools| !tools.is_null() && !tools.is_array())
+    {
+        return Err(ProxyError::bad_request("Devin tools must be an array"));
     }
     for field in [
         "reasoning_effort",
@@ -116,15 +99,58 @@ pub(in crate::proxy) fn prepare(
     let (model, uid, images, max_tokens) =
         model_for_request(&account.catalog, &input, requested_model)?;
     let history = input_items(input["input"].take())?;
+    let hosted_tool_search = history.iter().any(|item| {
+        matches!(
+            item["type"].as_str(),
+            Some("tool_search_call" | "tool_search_output")
+        ) && item
+            .get("execution")
+            .is_some_and(|execution| execution != "client")
+    });
     input["input"] = json!(history);
+    if hosted_tool_search
+        || transforms::response_tools_from_request(&input)
+            .into_iter()
+            .any(|tool| match tool["type"].as_str() {
+                Some("tool_search") => tool["execution"] != "client",
+                None
+                | Some("function" | "custom" | "namespace" | "apply_patch" | "local_shell") => {
+                    false
+                }
+                _ => true,
+            })
+    {
+        return Err(ProxyError::bad_request(
+            "Devin supports tools executed by the client",
+        ));
+    }
     let output_tool_context = transforms::responses_tool_context(&input);
     // Reuse the existing Responses conversion for namespace, custom and built-in client tools.
     let mut lowered = input;
     transforms::normalize_grok_responses_tool_compatibility(&mut lowered)
         .map_err(|error| ProxyError::bad_request(error.to_string()))?;
+    if let Some(object) = lowered.as_object_mut() {
+        // Normalization already applied explicit resets. An empty list produced by
+        // dropping deferred tools must not hide declarations that are already available.
+        if object
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            object.remove("tools");
+        }
+    }
     let wire_tools = transforms::responses_tool_context(&lowered);
+    // Responses Lite declarations are part of the input that is split out for replay.
+    let declarations: Vec<_> = transforms::response_tools_from_request(&lowered)
+        .into_iter()
+        .cloned()
+        .collect();
     let lowered_history = input_items(lowered["input"].take())?;
     lowered["input"] = json!([]);
+    if !declarations.is_empty() {
+        lowered["tools"] = Value::Array(declarations);
+    }
     let base_chat = transforms::openai_responses_to_chat_with_context(
         &lowered,
         transforms::ReasoningEffortMode::Passthrough,
@@ -173,7 +199,7 @@ pub(in crate::proxy) fn prepare(
         }));
     }
     let (system, prompts) = prompts(messages, images)?;
-    let (definitions, output_tools) = tool_definitions(&base_chat, compact)?;
+    let (definitions, output_tools) = tool_definitions(&base_chat, &output_tool_context, compact)?;
     let session_id = random_id();
     let boundary = if prompts.last().is_some_and(|prompt| prompt.source == 1) {
         14
@@ -473,6 +499,7 @@ fn content(value: &Value, accepts_images: bool) -> Result<(String, Vec<wire::Ima
 
 fn tool_definitions(
     chat: &Value,
+    context: &ResponsesToolContext,
     compact: bool,
 ) -> Result<(Vec<wire::Tool>, OutputTools), ProxyError> {
     let choice = &chat["tool_choice"];
@@ -501,8 +528,16 @@ fn tool_definitions(
                 ));
             }
             let description = function["description"].as_str().unwrap_or_default();
-            // Devin rejects the snake_case spelling in this TaskOutput description.
-            let description = if name == "TaskOutput" {
+            let description = if context.matches_namespaced_custom_tool(name, "functions", "exec") {
+                // Describe the client runtime without its embedded tool reference, which
+                // Devin rejects as an MCP configuration error.
+                "Provide JavaScript source in the input string. Code runs in Codex's tool runtime. \
+                 For example, const result = await tools.exec_command({cmd: \"pwd\"}); \
+                 text(result.output); \
+                 Continue an existing command with tools.write_stdin({session_id, chars: \"\"}). \
+                 All calls use the active Codex sandbox and approval settings."
+                    .into()
+            } else if name == "TaskOutput" {
                 description.replace(
                     "Takes a task_id parameter identifying the task",
                     "Takes a taskId parameter identifying the task",

@@ -9,7 +9,7 @@ use crate::proxy::provider_ops::ProviderExecution;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 use crate::domain::providers::model::{AppKind, ProviderType};
@@ -102,7 +102,15 @@ pub(super) async fn discovered_share_models(
 ) -> Result<OpenAiModelsResponse, ApiError> {
     let execution = ProviderExecution::from_store_for_operation(store, provider.clone())
         .map_err(ApiError::proxy)?;
-    let catalog = super::providers::fetch_provider_models_inner(state, &execution, None).await?;
+    discovered_share_models_for_execution(state, &execution).await
+}
+
+pub(super) async fn discovered_share_models_for_execution(
+    state: &ServerState,
+    execution: &ProviderExecution,
+) -> Result<OpenAiModelsResponse, ApiError> {
+    let provider = &execution.stored;
+    let catalog = super::providers::fetch_provider_models_inner(state, execution, None).await?;
     if !state
         .provider_runtime_plan(provider.app, &provider.provider.id)
         .await
@@ -115,7 +123,7 @@ pub(super) async fn discovered_share_models(
             "Provider binding changed during model discovery",
         ));
     }
-    let selected = visible_catalog_rows(&execution, &catalog.models);
+    let selected = visible_catalog_rows(execution, &catalog.models);
     let owner = model_owner(provider);
     let native = execution.driver_is("http.gemini_native");
     let data = selected
@@ -168,6 +176,50 @@ pub(super) async fn discovered_share_models(
         claude_code: None,
         codex_cli: None,
     })
+}
+
+pub(super) fn devin_codex_models_manifest(catalog: OpenAiModelsResponse) -> Value {
+    let models: Vec<_> = catalog
+        .data
+        .into_iter()
+        .map(|model| {
+            let efforts: Vec<_> = model
+                .reasoning_efforts
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|effort| {
+                    matches!(effort.as_str(), "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+                })
+                .collect();
+            let default_effort = efforts
+                .iter()
+                .find(|effort| effort.as_str() == "low")
+                .or_else(|| efforts.first());
+            let supported_efforts: Vec<_> = efforts
+                .iter()
+                .map(|effort| json!({"effort": effort, "description": effort}))
+                .collect();
+            json!({
+                "slug": model.id,
+                "display_name": model.id,
+                "base_instructions": "You are a coding assistant. Use the available tools to inspect the repository and complete the user's task.",
+                "default_reasoning_level": default_effort,
+                "supported_reasoning_levels": supported_efforts,
+                "shell_type": "shell_command",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 0,
+                "support_verbosity": false,
+                "truncation_policy": {"mode": "tokens", "limit": 10000},
+                "context_window": model.context_window.and_then(|size| i64::try_from(size).ok()),
+                "experimental_supported_tools": [],
+                "input_modalities": model.input_modalities.unwrap_or_else(|| vec!["text".into()]),
+                "use_responses_lite": true,
+                "tool_mode": "code_mode_only"
+            })
+        })
+        .collect();
+    json!({"models": models})
 }
 
 pub(super) fn buddy_share_models(

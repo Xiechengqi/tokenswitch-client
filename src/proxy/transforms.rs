@@ -98,6 +98,19 @@ impl ResponsesToolContext {
             .is_some_and(|spec| spec.kind == ResponsesToolKind::Custom)
     }
 
+    pub(super) fn matches_namespaced_custom_tool(
+        &self,
+        chat_name: &str,
+        namespace: &str,
+        name: &str,
+    ) -> bool {
+        self.chat_name_to_spec.get(chat_name).is_some_and(|spec| {
+            spec.kind == ResponsesToolKind::Custom
+                && spec.namespace.as_deref() == Some(namespace)
+                && spec.name == name
+        })
+    }
+
     pub(super) fn tool_kind(&self, name: &str) -> Option<ResponsesToolKind> {
         self.chat_name_to_spec.get(name).map(|spec| spec.kind)
     }

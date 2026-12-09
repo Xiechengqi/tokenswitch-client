@@ -14,10 +14,24 @@ use super::super::request_memory::{
     RequestMemoryBudget, RequestMemoryComponent, RequestMemoryReservation,
 };
 use super::super::ProxyError;
+use super::RequestRejection;
 
 const HEADER_LEN: usize = 5;
 const MAX_WIRE_FRAME: usize = 16 * 1024 * 1024;
 const MAX_DECODED_FRAME: usize = 64 * 1024 * 1024;
+const MAX_CONNECT_ERROR_BYTES: usize = 64 * 1024;
+
+#[derive(Deserialize)]
+struct ConnectError {
+    code: String,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct Trailer {
+    error: Option<ConnectError>,
+}
 
 pub(in crate::proxy) async fn send(
     client: &reqwest::Client,
@@ -32,8 +46,9 @@ pub(in crate::proxy) async fn send(
     if let Some(attempt) = attempt {
         attempt.mark_sent();
     }
-    let response = tokio::time::timeout(
-        idle_timeout,
+    let deadline = tokio::time::Instant::now() + idle_timeout;
+    let mut response = tokio::time::timeout_at(
+        deadline,
         client
             .post(format!("{}{}", account.rpc_origin, devin::CHAT_PATH))
             .header(
@@ -70,6 +85,16 @@ pub(in crate::proxy) async fn send(
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok());
+        if status == StatusCode::FORBIDDEN {
+            if let Ok(Some(rejection)) = tokio::time::timeout_at(
+                deadline,
+                read_forbidden_response(&mut response, memory.as_ref()),
+            )
+            .await
+            {
+                return Err(ProxyError::devin_request_rejected(rejection));
+            }
+        }
         return Err(status_error(status, retry_after));
     }
     if !response
@@ -95,6 +120,39 @@ pub(in crate::proxy) async fn send(
         chunk_memory: None,
         ended: false,
     })
+}
+
+async fn read_forbidden_response(
+    response: &mut reqwest::Response,
+    memory: Option<&RequestMemoryBudget>,
+) -> Option<RequestRejection> {
+    if !response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .is_some_and(|mime| {
+            mime.eq_ignore_ascii_case("application/json")
+                || mime.eq_ignore_ascii_case("application/connect+json")
+        })
+    {
+        return None;
+    }
+    let _reservation = reserve(
+        memory,
+        RequestMemoryComponent::TransportPending,
+        MAX_CONNECT_ERROR_BYTES,
+    )
+    .ok()?;
+    let body = crate::infra::http::read_response_body_limited(response, MAX_CONNECT_ERROR_BYTES)
+        .await
+        .ok()?;
+    // Unary Connect errors can appear directly or under an error field.
+    let error = serde_json::from_slice::<ConnectError>(&body)
+        .ok()
+        .or_else(|| serde_json::from_slice::<Trailer>(&body).ok()?.error)?;
+    RequestRejection::from_upstream(&error.code, &error.message)
 }
 
 pub(in crate::proxy) fn encode(
@@ -263,20 +321,10 @@ impl DevinStream {
 }
 
 fn validate_trailer(payload: &[u8]) -> Result<(), ProxyError> {
-    #[derive(Deserialize)]
-    struct Trailer {
-        error: Option<ConnectError>,
-    }
-    #[derive(Deserialize)]
-    struct ConnectError {
-        code: String,
-        #[serde(default)]
-        message: String,
-    }
     if payload.is_empty() {
         return Ok(());
     }
-    if payload.len() > 64 * 1024 {
+    if payload.len() > MAX_CONNECT_ERROR_BYTES {
         return Err(ProxyError::bad_gateway(
             "Devin Connect trailer exceeded its size limit",
         ));
@@ -305,6 +353,11 @@ fn validate_trailer(payload: &[u8]) -> Result<(), ProxyError> {
         "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_GATEWAY,
     };
+    if status == StatusCode::FORBIDDEN {
+        if let Some(rejection) = RequestRejection::from_upstream(&error.code, &error.message) {
+            return Err(ProxyError::devin_request_rejected(rejection));
+        }
+    }
     Err(status_error(status, None))
 }
 

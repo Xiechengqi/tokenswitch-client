@@ -88,12 +88,15 @@ use serde_json::Value;
 
 pub use forwarder::forward;
 pub use forwarder::forward_codex_alpha_search;
-pub use forwarder::forward_codex_models_manifest;
 pub use forwarder::forward_codex_responses_ws;
 pub use forwarder::forward_grok_media;
 pub(crate) use forwarder::forward_grok_media_provider_test;
 pub(crate) use forwarder::forward_provider_test;
 pub(crate) use forwarder::refresh_codex_model_capabilities;
+pub(crate) use forwarder::{
+    bind_codex_models_manifest, forward_codex_models_manifest,
+    revalidate_execution_before_account_lease,
+};
 
 pub(crate) fn grok_fixed_api_base_url() -> &'static str {
     grok::default_base_url()
@@ -184,6 +187,20 @@ impl std::error::Error for ProxyError {}
 impl ProxyError {
     pub(crate) const ANTIGRAVITY_RETIRED_CODE: &'static str =
         "tokenswitch_antigravity_oauth_retired";
+
+    fn devin_request_rejected(rejection: devin::RequestRejection) -> Self {
+        Self {
+            status: axum::http::StatusCode::FORBIDDEN,
+            message: rejection.marker().into(),
+        }
+    }
+
+    fn devin_request_rejection(&self) -> Option<devin::RequestRejection> {
+        if self.status != axum::http::StatusCode::FORBIDDEN {
+            return None;
+        }
+        devin::RequestRejection::from_marker(&self.message)
+    }
 
     pub(crate) fn retired_provider(
         provider_type: crate::domain::providers::model::ProviderType,
@@ -453,6 +470,9 @@ impl ProxyError {
     }
 
     pub fn client_message(&self) -> &str {
+        if let Some(rejection) = self.devin_request_rejection() {
+            return rejection.client_message();
+        }
         let message = self
             .concurrency_metadata_and_message()
             .map(|(_, message)| message)
@@ -505,6 +525,9 @@ impl ProxyError {
     }
 
     pub fn error_scope(&self) -> Option<&'static str> {
+        if self.devin_request_rejection().is_some() {
+            return Some("request");
+        }
         self.concurrency_metadata()
             .map(|metadata| metadata.scope.as_str())
             .or_else(|| {
@@ -544,6 +567,9 @@ impl ProxyError {
     }
 
     pub fn error_code(&self) -> &'static str {
+        if let Some(rejection) = self.devin_request_rejection() {
+            return rejection.code();
+        }
         let message = self.message_without_retry_metadata();
         if self.status == axum::http::StatusCode::GONE
             && message

@@ -257,6 +257,11 @@ pub fn invalid_control(body: &Value) -> Option<&'static str> {
                 return Some("invalid tool");
             };
             let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "tool_search"
+                && tool.get("execution").and_then(Value::as_str) == Some("client")
+            {
+                continue;
+            }
             if kind == "namespace" {
                 if let Some(reason) = invalid_control(raw_tool) {
                     return Some(reason);

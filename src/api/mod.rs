@@ -2344,22 +2344,23 @@ async fn proxy_models_or_manifest(
     headers: HeaderMap,
     Query(query): Query<ModelsDispatchQuery>,
 ) -> Result<Response, InferenceApiError> {
-    let request_id = inference_request_id(&headers);
     if query.app.is_none_or(|app| app == AppKind::Codex)
         && query
             .client_version
             .as_deref()
             .is_some_and(|version| !version.trim().is_empty())
     {
-        return proxy::forward_codex_models_manifest(
+        return serve_codex_models_manifest(
             state,
             headers,
-            query.client_version,
-            query.expected_share_id,
-            query.expected_provider_id,
+            CodexModelsManifestQuery {
+                client_version: query.client_version,
+                expected_share_id: query.expected_share_id,
+                expected_provider_id: query.expected_provider_id,
+            },
+            true,
         )
-        .await
-        .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error));
+        .await;
     }
 
     Ok(proxy_models(
@@ -2389,16 +2390,56 @@ async fn proxy_codex_models_manifest(
     headers: HeaderMap,
     Query(query): Query<CodexModelsManifestQuery>,
 ) -> Result<Response, InferenceApiError> {
+    serve_codex_models_manifest(state, headers, query, false).await
+}
+
+async fn serve_codex_models_manifest(
+    state: ServerState,
+    headers: HeaderMap,
+    query: CodexModelsManifestQuery,
+    allow_devin_catalog: bool,
+) -> Result<Response, InferenceApiError> {
     let request_id = inference_request_id(&headers);
-    proxy::forward_codex_models_manifest(
-        state,
-        headers,
-        query.client_version,
-        query.expected_share_id,
-        query.expected_provider_id,
+    let surface = InferenceSurface::OpenAi;
+    let (execution, _share_guard) = proxy::bind_codex_models_manifest(
+        &state,
+        &headers,
+        query.expected_share_id.as_deref(),
+        query.expected_provider_id.as_deref(),
     )
     .await
-    .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error))
+    .map_err(|error| InferenceApiError::proxy(surface, request_id.clone(), error))?;
+    if allow_devin_catalog && execution.driver_is("special.devin_oauth") {
+        let catalog = models::discovered_share_models_for_execution(&state, &execution)
+            .await
+            .map_err(|error| InferenceApiError::api(surface, request_id.clone(), error))?;
+        if catalog.stale == Some(true) {
+            return Err(InferenceApiError::proxy(
+                surface,
+                request_id,
+                proxy::ProxyError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: "Devin model catalog is temporarily unavailable".into(),
+                },
+            ));
+        }
+        let share_id = headers
+            .get("x-tokenswitch-share-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim);
+        proxy::revalidate_execution_before_account_lease(
+            &state,
+            &execution,
+            share_id,
+            AppKind::Codex,
+        )
+        .await
+        .map_err(|error| InferenceApiError::proxy(surface, request_id, error))?;
+        return Ok(Json(models::devin_codex_models_manifest(catalog)).into_response());
+    }
+    proxy::forward_codex_models_manifest(state, headers, query.client_version, execution)
+        .await
+        .map_err(|error| InferenceApiError::proxy(surface, request_id, error))
 }
 
 async fn proxy_codex_alpha_search(
