@@ -12,6 +12,7 @@ use super::request::{encode_tool_id, OutputTools};
 
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_ITEMS: usize = 512;
+const MAX_TOOL_CALLS: usize = 128;
 
 pub(in crate::proxy) struct DevinResponse {
     pub id: String,
@@ -19,6 +20,7 @@ pub(in crate::proxy) struct DevinResponse {
     created_at: i64,
     items: Vec<Item>,
     calls: BTreeMap<String, usize>,
+    active_call: Option<usize>,
     first_staged_item: Option<usize>,
     stop: u64,
     usage: Usage,
@@ -161,6 +163,7 @@ impl DevinResponse {
             created_at: (crate::infra::time::now_ms() / 1_000) as i64,
             items: Vec::new(),
             calls: BTreeMap::new(),
+            active_call: None,
             first_staged_item: None,
             stop: 0,
             usage: Usage::default(),
@@ -336,19 +339,21 @@ impl DevinResponse {
 
     fn tool_delta(&mut self, call: wire::ToolDelta) -> Result<(), ProxyError> {
         let index = if call.id.is_empty() {
-            if self.calls.len() == 1 {
-                *self.calls.values().next().expect("one tool call")
-            } else {
-                return Err(ProxyError::bad_gateway(
-                    "Devin tool delta has an ambiguous ID",
-                ));
-            }
+            // On the Devin wire an untagged chunk continues the last addressed call.
+            self.active_call.ok_or_else(|| {
+                ProxyError::bad_gateway("Devin tool delta has no preceding call ID")
+            })?
         } else if let Some(index) = self.calls.get(&call.id) {
             *index
         } else {
-            if self.calls.len() >= self.output_tools.max_calls || call.id.len() > 256 {
+            if call.id.len() > 256 {
                 return Err(ProxyError::bad_gateway(
-                    "Devin exceeded the allowed tool calls",
+                    "Devin tool call ID exceeds 256 bytes",
+                ));
+            }
+            if self.calls.len() >= MAX_TOOL_CALLS {
+                return Err(ProxyError::bad_gateway(
+                    "Devin returned more than 128 tool calls in one response",
                 ));
             }
             let index = self.next_index()?;
@@ -363,6 +368,7 @@ impl DevinResponse {
             });
             index
         };
+        self.active_call = Some(index);
         let Item::Tool {
             name,
             arguments,
@@ -445,9 +451,15 @@ impl DevinResponse {
             events.push(json!({"type":"response.output_item.done","output_index":0,"item":item}));
             output.push(item);
         } else {
+            let mut emitted_tool = false;
             for (index, item) in self.items.iter().enumerate() {
-                if status != "completed" && matches!(item, Item::Tool { .. }) {
-                    continue;
+                if matches!(item, Item::Tool { .. }) {
+                    // Only published calls enter replay. A serial caller returns the first
+                    // result before Devin can select its next action.
+                    if status != "completed" || (self.output_tools.single_call && emitted_tool) {
+                        continue;
+                    }
+                    emitted_tool = true;
                 }
                 let staged = self.first_staged_item.is_some_and(|first| index >= first);
                 let item = self.finish_item(item, output.len(), staged, status, &mut events)?;
@@ -625,5 +637,51 @@ impl DevinResponse {
 
     fn item_id(&self, index: usize, prefix: &str) -> String {
         format!("{prefix}_{}_{index}", &self.id[5..])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devin_wire_limits_count_distinct_ids_in_both_tool_modes() {
+        for single_call in [false, true] {
+            let mut response = DevinResponse::new(
+                "devin/swe-2".into(),
+                false,
+                false,
+                OutputTools {
+                    names: ["read".to_owned()].into(),
+                    required: false,
+                    single_call,
+                },
+                ResponsesToolContext::default(),
+                "test".into(),
+            );
+            let delta = |id: String| wire::ToolDelta {
+                id,
+                name: "read".into(),
+                ..Default::default()
+            };
+            assert!(response.tool_delta(delta(String::new())).is_err());
+            let long_id = "a".repeat(256);
+            assert!(response
+                .tool_delta(delta(format!("{long_id}a")))
+                .unwrap_err()
+                .to_string()
+                .contains("256 bytes"));
+            response.tool_delta(delta(long_id.clone())).unwrap();
+            for id in 1..MAX_TOOL_CALLS {
+                response.tool_delta(delta(id.to_string())).unwrap();
+            }
+            response.tool_delta(delta(long_id)).unwrap();
+            response.tool_delta(delta(String::new())).unwrap();
+            assert!(response
+                .tool_delta(delta("one-more".into()))
+                .unwrap_err()
+                .to_string()
+                .contains("128 tool calls"));
+        }
     }
 }

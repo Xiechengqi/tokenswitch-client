@@ -34,7 +34,7 @@ pub(in crate::proxy) struct PreparedRequest {
 pub(in crate::proxy) struct OutputTools {
     pub names: BTreeSet<String>,
     pub required: bool,
-    pub max_calls: usize,
+    pub single_call: bool,
 }
 
 pub(in crate::proxy) fn normalize(source: &Value, route: ProxyRoute) -> Result<Value, ProxyError> {
@@ -150,6 +150,8 @@ pub(in crate::proxy) fn prepare(
         ));
     }
     let output_tool_context = transforms::responses_tool_context(&input);
+    // Grok's tool-search lowering sets its own parallel policy. Devin follows the caller's.
+    let single_call = input["parallel_tool_calls"] == false;
     // Reuse the existing Responses conversion for namespace, custom and built-in client tools.
     let mut lowered = input;
     transforms::normalize_grok_responses_tool_compatibility(&mut lowered)
@@ -223,8 +225,15 @@ pub(in crate::proxy) fn prepare(
             "content":"Summarize the conversation for the assistant that will continue it. Preserve user goals, constraints, decisions, files, code identifiers, tool results, and unresolved work. Output only the summary."
         }));
     }
-    let (system, prompts) = prompts(messages, images)?;
-    let (definitions, output_tools) = tool_definitions(&base_chat, &output_tool_context, compact)?;
+    let (mut system, prompts) = prompts(messages, images)?;
+    let (definitions, output_tools) =
+        tool_definitions(&base_chat, &output_tool_context, compact, single_call)?;
+    if single_call && !definitions.is_empty() {
+        if !system.is_empty() {
+            system.push_str("\n\n");
+        }
+        system.push_str("Make at most one tool call per turn. Wait for its result before choosing another tool call.");
+    }
     let session_id = random_id();
     let boundary = if prompts.last().is_some_and(|prompt| prompt.source == 1) {
         14
@@ -526,15 +535,11 @@ fn tool_definitions(
     chat: &Value,
     context: &ResponsesToolContext,
     compact: bool,
+    single_call: bool,
 ) -> Result<(Vec<wire::Tool>, OutputTools), ProxyError> {
     let choice = &chat["tool_choice"];
     let selected = choice.pointer("/function/name").and_then(Value::as_str);
     let required = !compact && (selected.is_some() || choice == "required");
-    let max_calls = if chat["parallel_tool_calls"] == false {
-        1
-    } else {
-        128
-    };
     let mut names = BTreeSet::new();
     let mut definitions = Vec::new();
     if !compact && choice != "none" {
@@ -599,7 +604,7 @@ fn tool_definitions(
         OutputTools {
             names,
             required,
-            max_calls,
+            single_call,
         },
     ))
 }

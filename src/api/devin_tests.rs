@@ -214,6 +214,30 @@ async fn serve_devin_fixture_with_catalog(
                         stop: 10,
                         ..Default::default()
                     }.encode_to_vec()));
+                } else if matches!(control.as_str(), "read both fixtures" | "left fixture result") && codex_exec {
+                    frames.push(connect_frame(0, &wire::ChatFrame {
+                        thinking: vec![Bytes::from_static(b"Looking up the fixtures.")],
+                        signature: vec![Bytes::from_static(b"fixture-signature")],
+                        signature_type: "anthropic".into(), ..Default::default()
+                    }.encode_to_vec()));
+                    let mut calls = Vec::new();
+                    if control == "read both fixtures" {
+                        calls.push(wire::ToolDelta {
+                            id: "devin/left".into(), name: "functions__exec".into(),
+                            arguments: Bytes::from_static(br#"{"input":"left"}"#), ..Default::default()
+                        });
+                    }
+                    calls.push(wire::ToolDelta {
+                        id: "devin/right".into(), name: "functions__exec".into(),
+                        arguments: Bytes::from_static(br#"{"input":"#), ..Default::default()
+                    });
+                    frames.push(connect_frame(0, &wire::ChatFrame { calls, ..Default::default() }.encode_to_vec()));
+                    frames.push(connect_frame(0, &wire::ChatFrame {
+                        calls: vec![wire::ToolDelta {
+                            arguments: Bytes::from_static(br#""right"}"#), ..Default::default()
+                        }],
+                        stop: 10, ..Default::default()
+                    }.encode_to_vec()));
                 } else if control == "content-policy-after-output" {
                     frames.push(text_frame(b"partial answer"));
                 } else if control == "fixture file contents" {
@@ -1227,6 +1251,124 @@ async fn devin_responses_lite_exec_round_trips_with_and_without_server_replay() 
         }
     }
     assert_eq!(upstream.requests.lock().unwrap().len(), 4);
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_serial_tool_calls_continue_one_at_a_time_and_parallel_calls_keep_their_ids() {
+    let state = catalog_test_state("devin-tool-call-batch");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let declarations = json!({"type":"additional_tools","role":"developer","tools":[
+        {"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]},
+        {"type":"tool_search","execution":"client"}
+    ]});
+    let history = vec![
+        declarations,
+        json!({"role":"user","content":"read both fixtures"}),
+    ];
+    let route = "/v1/responses";
+    for store in [false, true] {
+        let mut body = json!({
+            "model":"devin/swe-2","instructions":"Fixture instructions.","input":history,
+            "parallel_tool_calls":false,"stream":true,"store":store
+        });
+        for (expected, result) in [
+            ("left", "left fixture result"),
+            ("right", "fixture file contents"),
+        ] {
+            let events = devin_events(
+                &call_devin(&state, AppKind::Codex, route, body.clone(), StatusCode::OK).await,
+            );
+            let terminal = events.last().unwrap();
+            assert_eq!(terminal["type"], "response.completed", "{terminal}");
+            let published = terminal["response"]["output"].as_array().unwrap();
+            let [reasoning, call] = published.as_slice() else {
+                panic!("expected signed reasoning and one tool call: {published:?}");
+            };
+            assert!(reasoning["encrypted_content"].is_string());
+            assert_eq!(call["type"], "custom_tool_call");
+            assert_eq!(call["namespace"], "functions");
+            assert_eq!(call["name"], "exec");
+            assert_eq!(call["input"], expected);
+            let done: Vec<_> = events
+                .iter()
+                .filter(|e| {
+                    e["type"] == "response.output_item.done"
+                        && e["item"]["type"] == "custom_tool_call"
+                })
+                .collect();
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0]["item"], *call);
+            assert_eq!(done[0]["output_index"], 1);
+            let output =
+                json!({"type":"custom_tool_call_output","call_id":call["call_id"],"output":result});
+            if store {
+                body["previous_response_id"] = terminal["response"]["id"].clone();
+                body["input"] = json!([output]);
+            } else {
+                body["input"].as_array_mut().unwrap().extend([
+                    reasoning.clone(),
+                    call.clone(),
+                    output,
+                ]);
+            }
+        }
+        body["stream"] = json!(false);
+        let final_response: Value = serde_json::from_str(
+            &call_devin(&state, AppKind::Codex, route, body, StatusCode::OK).await,
+        )
+        .unwrap();
+        assert_eq!(
+            final_response["output"][0]["content"][0]["text"],
+            "fixture file contents"
+        );
+        let requests = upstream.requests.lock().unwrap();
+        let second = &requests[requests.len() - 2];
+        assert!(second.system.starts_with("Fixture instructions.\n\n"));
+        assert!(second.system.contains("at most one tool call per turn"));
+        assert!(second
+            .prompts
+            .iter()
+            .any(|p| p.signature == b"fixture-signature"));
+        let calls: Vec<_> = second
+            .prompts
+            .iter()
+            .flat_map(|p| &p.calls)
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(calls, ["devin/left"]);
+        let last = requests.last().unwrap();
+        let results: Vec<_> = last
+            .prompts
+            .iter()
+            .filter(|p| p.source == 4)
+            .map(|p| p.result_id.as_str())
+            .collect();
+        assert_eq!(results, ["devin/left", "devin/right"]);
+    }
+    for parallel in [Some(true), None] {
+        let mut body = json!({"model":"devin/swe-2","instructions":"Fixture instructions.","input":history,"stream":true});
+        if let Some(parallel) = parallel {
+            body["parallel_tool_calls"] = json!(parallel);
+        }
+        let events =
+            devin_events(&call_devin(&state, AppKind::Codex, route, body, StatusCode::OK).await);
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["type"], "response.completed", "{terminal}");
+        let output = terminal["response"]["output"].as_array().unwrap();
+        let [reasoning, left, right] = output.as_slice() else {
+            panic!("expected signed reasoning and both calls: {output:?}");
+        };
+        assert!(reasoning["encrypted_content"].is_string());
+        assert_eq!(left["input"], "left");
+        assert_eq!(right["input"], "right");
+        assert_ne!(left["call_id"], right["call_id"]);
+        assert_eq!(
+            upstream.requests.lock().unwrap().last().unwrap().system,
+            "Fixture instructions."
+        );
+    }
     server.abort();
 }
 

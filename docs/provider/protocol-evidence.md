@@ -3957,3 +3957,11 @@ Codex 0.169.0 的自动标题曾因附带的权限升级说明收到 Devin 内�
 Client 在 Codex Responses 转换前从混合工具列表中移除自动选择下的默认缓存搜索声明，并使用转换后的请求计算资源用量。本地工具和历史声明照常转发。带其他搜索配置、必须执行工具或仅声明搜索的请求仍经过 Devin 的客户端工具校验。
 
 线上对照中，移除默认搜索后请求到达 `swe-2-1-max`，原始 `exec_command` 和 `write_stdin` 描述分别触发请求级 MCP 配置 403。保持本地工具集、工具名和参数 schema，为这两条原始描述提供简明的接口说明后，同一 Share 返回 HTTP 200，入口请求 ID 为 `6df77f61-1cf0-4cb7-a49a-cb70d282cb4c`。Client 在 Devin 工具编码阶段对已确认的描述做转换。 [CLIProxyAPI 的 Devin 工具描述证据](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/translator/common/devin_tools.go#L24-L65)
+
+### Codex Responses Lite 的串行工具调用（2026-12-09）
+
+Codex CLI 0.175.0 在 Responses Lite 请求中发送 `parallel_tool_calls=false`。Client `8b04006` 把此值用作 Devin 响应解析器的单 ID 上限。12 月 9 日 13:03–13:05 UTC，Codex 回传第一条 `functions.exec` 的结果后，Router 连续六次记录 HTTP 200、流状态 `failed`，最后一次的 Share 请求 ID 为 `08a82033-af3b-4eca-84f3-169130810ec4`。在同一 Share 重放该轮历史，串行请求复现相同错误，允许并行的请求完整返回四个独立的 `exec` 调用。两次响应头的 `x-tokenswitch-ingress-request-id` 分别为 `0f135bec-7955-4e8d-ac98-7da4b5cb8b25` 和 `b5b1ec1c-c0fd-400e-b25c-c1699d81fa30`。在线上旧版的串行请求中加入单调用指令后，同一历史返回一个 `exec` 和 `response.completed`。另一组双查询按第一条调用、第二条调用、最终文本完成三轮。 [Codex 请求编码](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/client.rs#L1391) [OpenAI 并行调用约定](https://developers.openai.com/api/docs/guides/function-calling#parallel-function-calling)
+
+Client 按调用方的串行设置向 Devin 传达每轮一个调用，并按 wire ID 组装工具参数。省略 ID 的增量接在最近一次显式寻址的调用上。串行响应只向客户端交付首个调用，续接历史只收录已交付的调用，Devin 收到真实工具结果后再选择下一步。并行响应按首次出现的顺序交付调用。两种模式都限制每个上游响应最多 128 个不同调用 ID。 [CLIProxyAPI 流式工具增量组装](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor.go#L864-L910)
+
+本地用发布版 Codex CLI 0.175.0 访问修复后的签名 Share，并让 Connect 测试上游在第一轮固定返回两条读文件调用。CLI 第一轮只读取左侧文件，回传文件内容后才执行第二轮的右侧文件读取。第三轮校验了两个工具结果及原始调用 ID，CLI 收到最终回答。回归测试同时覆盖客户端重传历史和 `previous_response_id` 续接。
