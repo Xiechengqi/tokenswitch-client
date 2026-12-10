@@ -257,6 +257,19 @@ fn apply_bundle_candidate(
         })
         .cloned()
         .collect::<Vec<_>>();
+    if draft.request_filter_version != Some(1)
+        && existing.iter().any(|stored| {
+            crate::domain::providers::model_routing::configured_request_filter(
+                &stored.provider.settings_config,
+            )
+            .map_or(true, |filter| filter.is_some())
+        })
+    {
+        return Err(ProviderCommandError::Conflict {
+            code: "provider_request_filter_editor_upgrade_required",
+            message: "Refresh the Provider editor to update this filtered Bundle".into(),
+        });
+    }
     let actual_revision = existing
         .iter()
         .map(|stored| stored.resource.revision)

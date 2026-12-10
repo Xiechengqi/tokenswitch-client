@@ -517,7 +517,37 @@ impl ProxyError {
             .map(|(metadata, _)| metadata)
     }
 
+    const REQUEST_MODEL_REJECTION: &'static str =
+        "The Provider does not accept this requested model";
+
+    pub(crate) fn check_requested_model(
+        policy: &crate::domain::providers::runtime::RuntimeModelPolicy,
+        model: Option<&str>,
+    ) -> Result<(), Self> {
+        let Some(filter) = policy.request_filter() else {
+            return Ok(());
+        };
+        let model = model
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                Self::bad_request("A request model is required by the Provider model filter")
+            })?;
+        if !filter.allows(model) {
+            return Err(Self {
+                status: axum::http::StatusCode::FORBIDDEN,
+                message: Self::REQUEST_MODEL_REJECTION.into(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn error_scope(&self) -> Option<&'static str> {
+        if self.status == axum::http::StatusCode::FORBIDDEN
+            && self.message == Self::REQUEST_MODEL_REJECTION
+        {
+            return Some("provider");
+        }
         if let Some(rejection) = self.devin_rejection() {
             return rejection.scope();
         }
@@ -560,6 +590,11 @@ impl ProxyError {
     }
 
     pub fn error_code(&self) -> &'static str {
+        if self.status == axum::http::StatusCode::FORBIDDEN
+            && self.message == Self::REQUEST_MODEL_REJECTION
+        {
+            return "provider_requested_model_filtered";
+        }
         if let Some(rejection) = self.devin_rejection() {
             return rejection.code();
         }

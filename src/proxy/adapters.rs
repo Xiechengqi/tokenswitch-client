@@ -713,7 +713,7 @@ pub(super) fn apply_fixed_gemini_resource(
     })?))
 }
 
-fn gemini_model_from_path(gemini_path: Option<&str>) -> Option<String> {
+pub(super) fn gemini_model_from_path(gemini_path: Option<&str>) -> Option<String> {
     let path = gemini_path?.trim().trim_start_matches('/');
     let path = path.split('?').next().unwrap_or(path);
     let path = path

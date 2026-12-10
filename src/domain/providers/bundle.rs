@@ -158,6 +158,8 @@ pub struct ProviderBundleRebindPreview {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderBundleWriteDraft {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_filter_version: Option<u8>,
     pub id: String,
     pub family_id: String,
     pub name: String,
@@ -176,6 +178,12 @@ pub struct ProviderBundleWriteDraft {
     pub model_policy_scope: ModelPolicyScope,
     #[serde(default)]
     pub model_policy: Option<ModelPolicyKind>,
+    #[serde(
+        default,
+        deserialize_with = "super::request_filter::optional_filter",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub request_filter: Option<super::request_filter::RequestModelFilter>,
     #[serde(default)]
     pub upstream_model: Option<String>,
     /// Legacy wire field. Automatic selection is derived from enabled Surfaces.
@@ -268,6 +276,12 @@ pub struct ProviderBundleSurfaceWriteDraft {
     pub profile_id: ProfileId,
     #[serde(default)]
     pub model_policy: Option<ModelPolicyKind>,
+    #[serde(
+        default,
+        deserialize_with = "super::request_filter::optional_filter",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub request_filter: Option<super::request_filter::RequestModelFilter>,
     #[serde(default)]
     pub upstream_model: Option<String>,
     #[serde(default)]
@@ -586,6 +600,9 @@ impl ProviderBundleWriteDraft {
                 let policy = self
                     .model_policy
                     .context("global Provider Bundle requires a model policy")?;
+                if self.request_filter.is_some() && policy != ModelPolicyKind::Passthrough {
+                    bail!("requestFilter requires passthrough mode")
+                }
                 validate_model_policy_fields(
                     policy,
                     self.upstream_model.as_deref(),
@@ -593,6 +610,7 @@ impl ProviderBundleWriteDraft {
                 )?;
                 if self.surfaces.iter().any(|surface| {
                     surface.model_policy.is_some()
+                        || surface.request_filter.is_some()
                         || normalized_optional_string(surface.upstream_model.as_deref()).is_some()
                 }) {
                     bail!("global Provider Bundle cannot define Surface model policies");
@@ -614,6 +632,7 @@ impl ProviderBundleWriteDraft {
             }
             ModelPolicyScope::PerApp => {
                 if self.model_policy.is_some()
+                    || self.request_filter.is_some()
                     || normalized_optional_string(self.upstream_model.as_deref()).is_some()
                 {
                     bail!("per-app Provider Bundle cannot define a global model policy");
@@ -627,6 +646,12 @@ impl ProviderBundleWriteDraft {
                 for surface in &self.surfaces {
                     let profile = profile_by_id(surface.profile_id.as_str())
                         .expect("Provider family profile is registry-validated");
+                    if surface.request_filter.is_some()
+                        && surface.model_policy.unwrap_or(profile.model_policy)
+                            != ModelPolicyKind::Passthrough
+                    {
+                        bail!("Surface requestFilter requires passthrough mode")
+                    }
                     if profile_has_configurable_model_policy(profile) {
                         let policy = surface.model_policy.with_context(|| {
                             format!(
@@ -782,7 +807,15 @@ impl ProviderBundleWriteDraft {
             }
         };
         Ok(match policy {
-            ModelPolicyKind::Passthrough => json!({"mode": "passthrough"}),
+            ModelPolicyKind::Passthrough => {
+                let filter = match self.model_policy_scope {
+                    ModelPolicyScope::Global => &self.request_filter,
+                    ModelPolicyScope::PerApp => &surface.request_filter,
+                };
+                serde_json::to_value(super::runtime::RuntimeModelPolicy::Passthrough {
+                    request_filter: filter.clone(),
+                })?
+            }
             ModelPolicyKind::Single => json!({
                 "mode": "single",
                 "upstreamModel": upstream_model.map(str::trim).unwrap_or_default(),
@@ -811,6 +844,7 @@ fn family_configurable_model_profile_count(family: &ProviderFamilySpec) -> usize
             let profile = profile_by_id(surface.profile_id.as_str())
                 .expect("Provider family profile is registry-validated");
             profile_has_configurable_model_policy(profile)
+                || profile.allows_model_policy(ModelPolicyKind::Passthrough)
         })
         .count()
 }
@@ -1431,6 +1465,7 @@ mod tests {
             enabled: true,
             profile_id: ProfileId::parse(profile_id).unwrap(),
             model_policy: None,
+            request_filter: None,
             upstream_model: None,
             endpoint: None,
             driver_options: ProviderDriverOptionsWriteDraft::default(),
@@ -1442,6 +1477,7 @@ mod tests {
 
     fn grok_bundle() -> ProviderBundleWriteDraft {
         ProviderBundleWriteDraft {
+            request_filter_version: Some(1),
             id: "grok-bundle".to_string(),
             family_id: "family.grok_oauth".to_string(),
             name: "Grok Bundle".to_string(),
@@ -1452,6 +1488,7 @@ mod tests {
             buddy_login_site: None,
             model_policy_scope: ModelPolicyScope::Global,
             model_policy: Some(ModelPolicyKind::Single),
+            request_filter: None,
             upstream_model: Some("grok-4.6".to_string()),
             test_app: AppKind::Claude,
             test_model: None,
@@ -1479,6 +1516,7 @@ mod tests {
         let mut codex = grok_surface(AppKind::Codex, "codex.openai_oauth");
         codex.model_policy = Some(ModelPolicyKind::Passthrough);
         ProviderBundleWriteDraft {
+            request_filter_version: Some(1),
             id: "openai-oauth-bundle".to_string(),
             family_id: "family.openai_oauth".to_string(),
             name: "OpenAI OAuth".to_string(),
@@ -1489,6 +1527,7 @@ mod tests {
             buddy_login_site: None,
             model_policy_scope: ModelPolicyScope::PerApp,
             model_policy: None,
+            request_filter: None,
             upstream_model: None,
             test_app: AppKind::Codex,
             test_model: None,
@@ -1557,6 +1596,47 @@ mod tests {
             assert_eq!(
                 draft.provider_for_surface(surface).unwrap().extra[TEST_APP_FIELD],
                 "codex"
+            );
+        }
+    }
+
+    #[test]
+    fn request_filter_is_materialized_at_the_selected_scope() {
+        let mut draft = grok_bundle();
+        let rule = serde_json::from_value::<super::super::request_filter::RequestModelFilter>(
+            json!({"mode":"allowlist","models":["Alias","Alias"]}),
+        )
+        .unwrap();
+        draft.model_policy = Some(ModelPolicyKind::Passthrough);
+        draft.upstream_model = None;
+        draft.request_filter = Some(rule.clone());
+        draft.validate().unwrap();
+        for surface in &draft.surfaces {
+            assert_eq!(
+                draft.provider_for_surface(surface).unwrap().settings_config["modelMapping"],
+                json!({"mode":"passthrough","requestFilter":{"mode":"allowlist","models":["Alias"]}})
+            );
+        }
+        draft.model_policy_scope = ModelPolicyScope::PerApp;
+        assert!(draft.validate().is_err());
+        draft.request_filter = None;
+        draft.model_policy = None;
+        for surface in &mut draft.surfaces {
+            surface.model_policy = Some(ModelPolicyKind::Passthrough);
+            if surface.app == AppKind::Codex {
+                surface.request_filter = Some(rule.clone());
+            }
+        }
+        draft.validate().unwrap();
+        for surface in &draft.surfaces {
+            assert_eq!(
+                draft
+                    .provider_for_surface(surface)
+                    .unwrap()
+                    .settings_config
+                    .pointer("/modelMapping/requestFilter")
+                    .is_some(),
+                surface.app == AppKind::Codex
             );
         }
     }

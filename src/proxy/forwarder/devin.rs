@@ -99,7 +99,7 @@ pub(super) async fn forward_devin(
     let requested = source["model"].as_str().unwrap_or("auto").to_owned();
     let model = match (&options.execution.plan.model_policy, options.provider_test) {
         (_, true) => input_model.into(),
-        (RuntimeModelPolicy::Passthrough, false) => adapters::configured_model_aliases(
+        (RuntimeModelPolicy::Passthrough { .. }, false) => adapters::configured_model_aliases(
             &options.stored.provider.settings_config,
             options.stored.app,
             ProviderType::DevinOAuth,

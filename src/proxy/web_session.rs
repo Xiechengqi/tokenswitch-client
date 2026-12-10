@@ -608,7 +608,7 @@ fn resolve_model(
             upstream_model.clone(),
             (upstream_model != requested_model).then(|| "provider_single_model".to_string()),
         ),
-        RuntimeModelPolicy::Passthrough => (requested_model.to_string(), None),
+        RuntimeModelPolicy::Passthrough { .. } => (requested_model.to_string(), None),
     };
     let models = match kind {
         WebSessionKind::Grok => GROK_MODELS,

@@ -22,7 +22,15 @@ async fn set_catalog_policy(state: &ServerState, provider: &str, fixed: Option<&
         .unwrap();
 }
 
+fn catalog_allowlist(allowed: &[&str]) -> Value {
+    json!({"mode":"passthrough","requestFilter":{"mode":"allowlist","models":allowed}})
+}
+
 async fn custom_catalog_state(origin: &str) -> ServerState {
+    custom_catalog_with_policy(origin, json!({"mode":"single","upstreamModel":"text-a"})).await
+}
+
+async fn custom_catalog_with_policy(origin: &str, policy: Value) -> ServerState {
     use crate::domain::providers::credentials::ProviderWriteDraft;
     let state = catalog_test_state("codex-http-share");
     configure_test_router(&state).await;
@@ -30,7 +38,7 @@ async fn custom_catalog_state(origin: &str) -> ServerState {
     let stored = state.upsert_provider_draft_command(ProviderWriteDraft {
         app:AppKind::Codex, provider:Provider {
             id:"custom-menu".into(), name:"Custom catalog".into(),
-            settings_config:json!({"auth":{},"env":{"OPENAI_BASE_URL":format!("{origin}/v1")},"modelMapping":{"mode":"single","upstreamModel":"text-a"},
+            settings_config:json!({"auth":{},"env":{"OPENAI_BASE_URL":format!("{origin}/v1")},"modelMapping":policy,
                 "models":[{"id":"text-a","contextWindow":32768},{"id":"private-config"},{"id":"opaque-vector","type":"embedding"},{"id":"disabled","enabled":false}]}),
             meta:None,category:None,extra:Default::default() },
         profile_id:Some(ProfileId::parse("codex.custom_http").unwrap()),
@@ -164,6 +172,13 @@ async fn codex_share_catalog_tracks_policy_pagination_and_real_responses_target(
     let generated = request_json(&state, signed, StatusCode::OK).await;
     assert_eq!(generated["status"], "completed");
     assert_eq!(*posts.lock().unwrap(), ["text-b"]);
+    let filtered = custom_catalog_with_policy(&origin, catalog_allowlist(&["text-b"])).await;
+    assert_eq!(
+        menu_slugs(
+            &signed_catalog_get(&filtered, "catalog-share", SHARE_MENU_PATH, StatusCode::OK).await
+        ),
+        ["text-b"]
+    );
     mode.store(2, Ordering::SeqCst);
     let fallback =
         signed_catalog_get(&state, "catalog-share", SHARE_MENU_PATH, StatusCode::OK).await;
@@ -338,7 +353,7 @@ async fn codex_share_catalog_native_preserves_rows_scopes_and_conditional_respon
         }
     }));
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-    for id in ["alpha", "beta"] {
+    for id in ["alpha", "beta", "filtered"] {
         state.mutate_accounts_immediate(move |accounts| accounts.upsert(serde_json::from_value(json!({
             "id":id,"providerType":"codex_oauth","accessToken":format!("token-{id}"),"tokenType":"Bearer",
             "profile":{"verifiedOpenAiClaims":{"subject":format!("sub-{id}"),"chatgpt_account_id":id},"codexWorkspaceProvenance":{"workspaceId":id,"source":"fixture"}}
@@ -346,8 +361,13 @@ async fn codex_share_catalog_native_preserves_rows_scopes_and_conditional_respon
         let provider = format!("native-{id}");
         let url = url.clone();
         let native_id = provider.clone();
+        let policy = if id == "filtered" {
+            catalog_allowlist(&["shared"])
+        } else {
+            json!({"mode":"passthrough"})
+        };
         state.mutate_providers_immediate(move |store| store.upsert_with_resource(AppKind::Codex,
-            serde_json::from_value(json!({"id":native_id,"name":native_id,"settingsConfig":{"testCodexModelsUrl":url,"modelMapping":{"mode":"passthrough"}},
+            serde_json::from_value(json!({"id":native_id,"name":native_id,"settingsConfig":{"testCodexModelsUrl":url,"modelMapping":policy},
                 "meta":{"providerType":"codex_oauth","authBinding":{"source":"managed_account","authProvider":"codex_oauth","accountId":id,"authIdentityGeneration":1}}})).unwrap(),
             crate::domain::providers::store::ProviderResourceMetadata{profile_id:Some(ProfileId::parse("codex.openai_oauth").unwrap()),profile_schema_revision:Some(1),revision:1,..Default::default()}
         )).await.unwrap();
@@ -414,6 +434,15 @@ async fn codex_share_catalog_native_preserves_rows_scopes_and_conditional_respon
         payload["models"],
         json!([{"slug":"shared","visibility":"hide","new_capability":"preserved"}])
     );
+    let filtered = conditional_menu(&state, "filtered", Some("\"upstream\"")).await;
+    assert_eq!(filtered.status(), StatusCode::OK);
+    let filtered: Value = serde_json::from_slice(
+        &axum::body::to_bytes(filtered.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(filtered["models"], payload["models"]);
     set_catalog_policy(&state, "native-alpha", Some("private-beta")).await;
     assert!(menu_slugs(
         &signed_catalog_get(&state, "alpha", SHARE_MENU_PATH, StatusCode::OK).await

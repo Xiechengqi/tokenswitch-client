@@ -54,7 +54,7 @@ pub(super) fn finalize_request(
 ) -> Result<(), ProxyError> {
     let candidate = match &plan.model_policy {
         RuntimeModelPolicy::Single { upstream_model } => upstream_model.as_str(),
-        RuntimeModelPolicy::Passthrough => request
+        RuntimeModelPolicy::Passthrough { .. } => request
             .actual_model
             .as_deref()
             .or(request.model.as_deref())
@@ -117,7 +117,7 @@ pub(crate) fn catalog_aliases<'a>(
     policy: &RuntimeModelPolicy,
 ) -> impl Iterator<Item = (&'static str, &'a super::kimi_runtime::KimiCatalogModel)> {
     let fixed = match policy {
-        RuntimeModelPolicy::Passthrough => None,
+        RuntimeModelPolicy::Passthrough { .. } => None,
         RuntimeModelPolicy::Single { upstream_model } => {
             Some(wire_model(&upstream_model.trim().to_ascii_lowercase()))
         }
@@ -550,7 +550,13 @@ mod tests {
             responses_tool_context: Default::default(),
             claude_tool_name_map: Default::default(),
         };
-        finalize_request(&plan(RuntimeModelPolicy::Passthrough), &mut request).unwrap();
+        finalize_request(
+            &plan(RuntimeModelPolicy::Passthrough {
+                request_filter: None,
+            }),
+            &mut request,
+        )
+        .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&request.body).unwrap()["model"],
             json!(KIMI_DEFAULT_MODEL)
@@ -558,11 +564,23 @@ mod tests {
 
         request.model = Some("unknown".to_string());
         request.actual_model = Some("unknown".to_string());
-        assert!(finalize_request(&plan(RuntimeModelPolicy::Passthrough), &mut request).is_err());
+        assert!(finalize_request(
+            &plan(RuntimeModelPolicy::Passthrough {
+                request_filter: None
+            }),
+            &mut request
+        )
+        .is_err());
 
         request.model = Some("kimi-k3".to_string());
         request.actual_model = Some("kimi-k3".to_string());
-        finalize_request(&plan(RuntimeModelPolicy::Passthrough), &mut request).unwrap();
+        finalize_request(
+            &plan(RuntimeModelPolicy::Passthrough {
+                request_filter: None,
+            }),
+            &mut request,
+        )
+        .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&request.body).unwrap()["model"],
             json!("k3")
@@ -599,7 +617,13 @@ mod tests {
             claude_tool_name_map: Default::default(),
         };
 
-        finalize_request(&plan(RuntimeModelPolicy::Passthrough), &mut request).unwrap();
+        finalize_request(
+            &plan(RuntimeModelPolicy::Passthrough {
+                request_filter: None,
+            }),
+            &mut request,
+        )
+        .unwrap();
         let body = serde_json::from_slice::<Value>(&request.body).unwrap();
         assert_eq!(body["max_completion_tokens"], json!(4096));
         assert!(body.get("max_tokens").is_none());
@@ -670,7 +694,13 @@ mod tests {
             responses_tool_context: Default::default(),
             claude_tool_name_map: Default::default(),
         };
-        finalize_request(&plan(RuntimeModelPolicy::Passthrough), &mut request).unwrap();
+        finalize_request(
+            &plan(RuntimeModelPolicy::Passthrough {
+                request_filter: None,
+            }),
+            &mut request,
+        )
+        .unwrap();
         let body = serde_json::from_slice::<Value>(&request.body).unwrap();
         assert_eq!(body["thinking"]["effort"], json!("max"));
 
@@ -678,8 +708,13 @@ mod tests {
             Bytes::from_static(br#"{"model":"k3","reasoning_effort":"ultra","messages":[]}"#);
         request.model = Some("k3".to_string());
         request.actual_model = Some("k3".to_string());
-        let error =
-            finalize_request(&plan(RuntimeModelPolicy::Passthrough), &mut request).unwrap_err();
+        let error = finalize_request(
+            &plan(RuntimeModelPolicy::Passthrough {
+                request_filter: None,
+            }),
+            &mut request,
+        )
+        .unwrap_err();
         assert_eq!(error.status, reqwest::StatusCode::BAD_REQUEST);
         assert!(error.message.contains("low, high, or max"));
     }
@@ -713,7 +748,12 @@ mod tests {
             responses_tool_context: Default::default(),
             claude_tool_name_map: Default::default(),
         };
-        let claude_plan = plan_for(AppKind::Claude, RuntimeModelPolicy::Passthrough);
+        let claude_plan = plan_for(
+            AppKind::Claude,
+            RuntimeModelPolicy::Passthrough {
+                request_filter: None,
+            },
+        );
         finalize_request(&claude_plan, &mut request).unwrap();
         let body = serde_json::from_slice::<Value>(&request.body).unwrap();
         assert_eq!(body["thinking"], json!({"type":"enabled","vendor":"keep"}));

@@ -40,6 +40,7 @@ import {
 import type { SavedModelScope } from "@/lib/api/providers";
 import { useOAuthModelMenu, type OAuthModelInputCatalog } from "./OAuthModelSelector";
 import { useDevinModelCatalog, type DevinModelCatalogControl } from "./DevinModelSelector";
+import { RequestModelFilterEditor } from "./RequestModelFilterEditor";
 import { UpstreamModelInput } from "./UpstreamModelInput";
 import { useZenModelCatalog, type ZenModelCatalogControl } from "./ZenModelSelector";
 import { resolveBundleIcon } from "./bundleIcon";
@@ -144,6 +145,7 @@ import {
   bundleProbeModel,
   BUNDLE_TEST_APP_ORDER,
   changeModelPolicyScope,
+  excludedProbeModel,
   defaultUpstreamModelForFamily,
   duplicateProviderBundleDraft,
   editProviderBundleDraft,
@@ -218,7 +220,7 @@ interface ProviderBundleEditorProps {
   onCreateGrok?: () => void;
   bundle?: ProviderBundleView;
   duplicate?: boolean;
-  initialSection?: "share";
+  initialSection?: "share" | "model";
   onCancel: () => void;
   onSaved: (bundle: ProviderBundleView) => void;
   onOpenShareSettings?: () => void;
@@ -405,6 +407,8 @@ function CardGapStatus({ gap }: { gap: BundleGap | null }) {
  * Profile-fixed Surfaces in global scope, so the two read as the same kind of thing.
  */
 function SurfaceModelRow({
+  requestCandidates,
+  savedScopes,
   catalog,
   devinCatalog,
   zenCatalog,
@@ -413,6 +417,8 @@ function SurfaceModelRow({
   validation,
   onChange,
 }: {
+  requestCandidates?: string[];
+  savedScopes?: SavedModelScope[];
   catalog?: BuddyModelCatalogControl;
   devinCatalog?: DevinModelCatalogControl;
   zenCatalog?: ZenModelCatalogControl;
@@ -525,6 +531,9 @@ function SurfaceModelRow({
           </span>
         </div>
       )}
+      {requestCandidates && surface.modelPolicy === "passthrough" &&
+        <div className="sm:col-start-2"><RequestModelFilterEditor candidates={requestCandidates} savedScopes={savedScopes}
+          value={surface.requestFilter} onChange={(requestFilter) => onChange({ ...surface, requestFilter })} /></div>}
     </div>
   );
 }
@@ -1629,6 +1638,7 @@ function ActiveProviderBundleEditor({
     useState<ProviderRequestDefaults | null>(null);
   const [healthCheckConfig, setHealthCheckConfig] =
     useState<ProviderHealthCheckConfig | null>(null);
+  const [mergeApp, setMergeApp] = useState<CoreProviderApp>();
   const [modelScopeConfirmOpen, setModelScopeConfirmOpen] = useState(false);
   // The three cards that always hold a decision start open; the rest are opt-in, so a
   // fresh provider is a short page instead of six equally loud blocks of whitespace.
@@ -1695,8 +1705,8 @@ function ActiveProviderBundleEditor({
     managedProviderType != null && !["devin_oauth", "codebuddy_oauth", "workbuddy_oauth",
       "deepseek_account", "gemini_cli", "antigravity_oauth", "agy_oauth", "cursor_oauth"].includes(managedProviderType);
   const savedBindingDraft = useMemo(
-    () => usesSharedOAuthMenu && persisted && bundle ? editProviderBundleDraft(bundle) : undefined,
-    [usesSharedOAuthMenu, persisted, bundle],
+    () => persisted && bundle ? editProviderBundleDraft(bundle) : undefined,
+    [persisted, bundle],
   );
   function savedModelScope(app: CoreProviderApp): SavedModelScope | null {
     const saved = savedBindingDraft;
@@ -1704,22 +1714,24 @@ function ActiveProviderBundleEditor({
     const binding = resource?.provider.meta?.authBinding;
     if (!saved || !resource?.runtime || !bundle?.enabledApps.includes(app) ||
       saved.id !== draft.id || saved.expectedRevision !== draft.expectedRevision ||
-      saved.endpoint !== draft.endpoint || binding?.accountId !== draft.accountId ||
-      binding?.authIdentityGeneration !== draft.accountGeneration) return null;
+      saved.endpoint !== draft.endpoint || saved.awsRegion !== draft.awsRegion ||
+      (binding?.accountId ?? "") !== draft.accountId ||
+      binding?.authIdentityGeneration !== draft.accountGeneration ||
+      Object.values(draft.secrets).some((secret) => secret.clear || secret.value)) return null;
     const original = saved.surfaces.find((surface) => surface.app === app);
     const current = draft.surfaces.find((surface) => surface.app === app);
     if (!current?.enabled || !original || current.endpoint !== original.endpoint ||
-      current.profileId !== original.profileId ||
-      stableStringify(original.headers) !== stableStringify(current.headers) ||
+      current.profileId !== original.profileId || current.secret.clear || current.secret.value ||
+      current.headers.some((header) => !header.configured || header.removed ||
+        header.value || header.name !== header.originalName) ||
+      stableStringify(original.customBinding) !== stableStringify(current.customBinding) ||
       stableStringify(original.driverOptions) !== stableStringify(current.driverOptions)) return null;
     return {
       app, providerId: resource.provider.id, providerRevision: resource.revision,
       runtimeFingerprint: resource.runtime.runtimeFingerprint,
     };
   }
-  const fixedFieldsOpen = openCards.model && (draft.modelPolicyScope === "global"
-    ? draft.modelPolicy === "single"
-    : draft.surfaces.some((surface) => surface.enabled && surface.modelPolicy === "single"));
+  const fixedFieldsOpen = openCards.model;
   const testFieldsOpen = openCards.diagnostics && enabledTestApps.some((app) => !bundleProbeModel(draft, app).fixedModel);
   const catalogAccount = accountsQuery.data?.find((account) =>
     account.id === draft.accountId && managedProviderType &&
@@ -1746,8 +1758,7 @@ function ActiveProviderBundleEditor({
   );
   const zenCatalog = useZenModelCatalog(
     family.familyId,
-    draft.modelPolicyScope === "global" ? draft.modelPolicy === "single"
-      : draft.surfaces.some((surface) => surface.modelPolicy === "single"),
+    showSupplyStep && (fixedFieldsOpen || testFieldsOpen),
   );
   const accounts = useMemo(
     () =>
@@ -1763,6 +1774,17 @@ function ActiveProviderBundleEditor({
     managedProviderType === "devin_oauth", draft.accountId, catalogGeneration,
     showSupplyStep && (fixedFieldsOpen || testFieldsOpen),
   );
+  function requestCandidates(apps: CoreProviderApp[]) {
+    return [...(buddyCatalog.data?.models ?? []), ...(devinCatalog.data?.models ?? []),
+      ...(zenCatalog.data?.models ?? []),
+      ...apps.flatMap((app) => oauthModelMenu.data?.apps[app]?.request ?? []),
+      ...(oauthModelMenu.data?.suggestions ?? [])].map((row) => row.id);
+  }
+  function requestSavedScopes(apps: CoreProviderApp[]) {
+    return usesSharedOAuthMenu || buddyCatalog.supported || devinCatalog.supported || zenCatalog.supported ? []
+      : apps.map(savedModelScope).filter((scope): scope is SavedModelScope => Boolean(scope));
+  }
+  const requestApps = draft.surfaces.filter((surface) => modelPoliciesForSurface(surface).includes("passthrough")).map((surface) => surface.app);
   const commonEndpointEditable =
     family.endpointScope === "bundle" &&
     family.surfaces.some((surface) => {
@@ -1916,6 +1938,11 @@ function ActiveProviderBundleEditor({
   }, [existingShare?.id, existingShare?.configRevision]);
 
   useEffect(() => {
+    if (initialSection === "model") {
+      setCardOpen("model", true);
+      const frame = requestAnimationFrame(() => document.getElementById("bundle-card-model")?.scrollIntoView?.({block: "start"}));
+      return () => cancelAnimationFrame(frame);
+    }
     if (initialSection !== "share") return;
     const frame = requestAnimationFrame(() => {
       shareSectionRef.current?.scrollIntoView?.({
@@ -2905,6 +2932,7 @@ function ActiveProviderBundleEditor({
                           draft.modelPolicyScope === "per_app" &&
                           perAppModelPoliciesDiffer(draft)
                         ) {
+                          setMergeApp(undefined);
                           setModelScopeConfirmOpen(true);
                           return;
                         }
@@ -3040,6 +3068,9 @@ function ActiveProviderBundleEditor({
                         />
                       ) : <BuddyReasoningNotice catalog={buddyCatalog} />}
                     </div>
+                    {draft.modelPolicy === "passthrough" && <RequestModelFilterEditor
+                      candidates={requestCandidates(requestApps)} savedScopes={requestSavedScopes(requestApps)}
+                      value={draft.requestFilter} onChange={(requestFilter) => setDraft((current) => ({ ...current, requestFilter }))} />}
                     {fixedModelSurfaces.length ? (
                       <div className="rounded-md border px-3">
                         {fixedModelSurfaces.map((surface) => (
@@ -3062,7 +3093,7 @@ function ActiveProviderBundleEditor({
                      them, instead of one model field buried in each Surface tab. */
                   <div className="rounded-md border px-3">
                     {draft.surfaces.map((surface) => (
-                      <SurfaceModelRow
+                      <SurfaceModelRow requestCandidates={requestCandidates([surface.app])} savedScopes={requestSavedScopes([surface.app])}
                         catalog={buddyCatalog}
                         devinCatalog={devinCatalog}
                         zenCatalog={zenCatalog}
@@ -3078,6 +3109,22 @@ function ActiveProviderBundleEditor({
               </div>
             </ConfigCard>
 
+            {draft.surfaces.map(({ app }) => {
+              const blocked = excludedProbeModel(draft, app, healthCheckConfig?.testModels[app]);
+              if (!blocked) return null;
+              const policy = draft.modelPolicyScope === "global" ? draft : draft.surfaces.find((s) => s.app === app);
+              const allowed = policy?.requestFilter?.mode === "allowlist" ? policy.requestFilter.models[0] : undefined;
+              return <div key={app} className="flex flex-wrap items-center gap-2 text-sm text-amber-700">
+                {t("providerBundle.probeExcluded", { app:APP_LABELS[app], model:blocked })}
+                {allowed ? <Button type="button" size="sm" variant="outline" onClick={() => setDraft((current) => ({
+                  ...current, surfaceTestModels:{...current.surfaceTestModels,[app]:allowed}
+                }))}>{t("providerBundle.probeUse",{model:allowed})}</Button> :
+                  <Button type="button" size="sm" variant="outline" onClick={() => {
+                    setCardOpen("diagnostics",true);
+                    requestAnimationFrame(() => document.getElementById("bundle-card-diagnostics")?.scrollIntoView?.({block:"start"}));
+                  }}>{t("providerBundle.testModel")}</Button>}
+              </div>;
+            })}
             {showSurfaceTabs || family.endpointScope === "surface" ? (
               <ConfigCard
                 id="bundle-card-surfaces"
@@ -3525,12 +3572,20 @@ function ActiveProviderBundleEditor({
         isOpen={modelScopeConfirmOpen}
         title={t("providerBundle.modelScopeMergeTitle")}
         message={t("providerBundle.modelScopeMergeMessage")}
+        confirmDisabled={!mergeApp}
+        options={<fieldset className="grid gap-2 px-6">{draft.surfaces.map((surface) =>
+          <label key={surface.app} className="flex items-start gap-2 break-all text-sm">
+            <input type="radio" name="merge-model-policy" checked={surface.app === mergeApp} onChange={() => setMergeApp(surface.app)} />
+            {APP_LABELS[surface.app]} · {surface.modelPolicy === "single" ? surface.upstreamModel :
+              [t("providerBundle.modelPassthrough"), t("providerBundle.filter_" + (surface.requestFilter?.mode ?? "off")),
+                surface.requestFilter?.models.join(", ")].filter(Boolean).join(" · ")}
+          </label>)}</fieldset>}
         confirmText={t("providerBundle.modelScopeMergeConfirm")}
         cancelText={t("common.cancel")}
         variant="info"
         zIndex="top"
         onConfirm={() => {
-          setDraft((current) => changeModelPolicyScope(current, "global"));
+          setDraft((current) => changeModelPolicyScope(current, "global", mergeApp));
           setModelScopeConfirmOpen(false);
         }}
         onCancel={() => setModelScopeConfirmOpen(false)}

@@ -1107,7 +1107,7 @@
       "support": "native",
       "implemented": true,
       "feature": "providers",
-      "notes": "Discover models for an existing Grok, Qoder, or Kimi binding at its expected provider revision and runtime fingerprint."
+      "notes": "Read model IDs from a saved Provider that supports discovery, including IDs outside its current request filter. Validate the expected revision and runtime fingerprint before and after reading the catalog."
     },
     {
       "name": "fetch_oauth_model_menu",

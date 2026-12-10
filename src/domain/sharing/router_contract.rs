@@ -1839,14 +1839,18 @@ fn provider_model_probe(
     if test_model.is_empty() {
         return None;
     }
-    Some(build_provider_model_probe(
+    let probe = build_provider_model_probe(
         provider.app,
         provider.provider_type,
         test_model,
         PROVIDER_MODEL_PROBE_PROMPT,
         true,
         plan.health_fingerprint(),
-    ))
+    );
+    plan.model_policy
+        .request_filter()
+        .is_none_or(|f| f.allows(&probe.wire_model))
+        .then_some(probe)
 }
 
 fn provider_availability(

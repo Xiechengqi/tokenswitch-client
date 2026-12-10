@@ -86,7 +86,7 @@ impl InferenceApiError {
                 .unwrap_or_else(|| api_error_type(error.status)),
             retryable: error.retryable.unwrap_or(false),
             retry_after_seconds: error.retry_after_seconds,
-            scope: None,
+            scope: (error.code == Some("provider_requested_model_filtered")).then_some("provider"),
             current: None,
             limit: None,
             request_id,
@@ -136,6 +136,9 @@ impl InferenceApiError {
                     details.insert("retryAt".to_string(), Value::String(retry_at.to_string()));
                 }
             }
+        }
+        if self.code == "provider_requested_model_filtered" {
+            details.insert("upstreamSent".into(), Value::Bool(false));
         }
         if let Some(current) = self.current {
             details.insert("current".to_string(), Value::from(current));
@@ -190,6 +193,9 @@ impl InferenceApiError {
                     "retryable".to_string(),
                     Value::String(self.retryable.to_string()),
                 );
+                if self.code == "provider_requested_model_filtered" {
+                    metadata.insert("upstreamSent".into(), Value::String("false".into()));
+                }
                 if let Some(scope) = self.scope {
                     metadata.insert("scope".to_string(), Value::String(scope.to_string()));
                 }
@@ -226,6 +232,11 @@ impl InferenceApiError {
 impl IntoResponse for InferenceApiError {
     fn into_response(self) -> Response {
         let mut response = (self.status, Json(self.body())).into_response();
+        if self.code == "provider_requested_model_filtered" {
+            response
+                .headers_mut()
+                .insert("x-tokenswitch-upstream-sent", HeaderValue::from_static("0"));
+        }
         response.headers_mut().insert(
             "x-tokenswitch-error-code",
             HeaderValue::from_static(self.code),
@@ -460,6 +471,25 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn provider_write(error: anyhow::Error) -> Self {
+        if let Some(rejection) =
+            error.downcast_ref::<crate::clients::router::client::RouterCodedRejection>()
+        {
+            let code = match rejection.code.as_str() {
+                "share_market_contract_settings_protected" => {
+                    Some("share_market_contract_settings_protected")
+                }
+                "share_model_filter_sync_pending" => Some("share_model_filter_sync_pending"),
+                _ => None,
+            };
+            if let Some(code) = code {
+                return Self::conflict_code(code, rejection.message.clone())
+                    .with_details(rejection.details.clone());
+            }
+        }
+        Self::internal(error)
+    }
+
     pub(crate) fn account_quota_preview(error: anyhow::Error) -> Self {
         if let Some(conflict) = error.downcast_ref::<crate::state::QuotaPreviewConflict>() {
             return Self::conflict_code(
@@ -481,6 +511,12 @@ impl ApiError {
             || error.to_string() == "price_unavailable"
         {
             return Self::value_quota(error);
+        }
+        if error.to_string() == "SHARE_PROVIDER_MODEL_FILTER_ROUTER_UPGRADE_REQUIRED" {
+            return Self::conflict_code(
+                "SHARE_PROVIDER_MODEL_FILTER_ROUTER_UPGRADE_REQUIRED",
+                "Upgrade the Router to publish Provider request model filters",
+            );
         }
         if error.to_string() == "ACCOUNT_RESET_ROUTER_UPGRADE_REQUIRED" {
             return Self::conflict_code(

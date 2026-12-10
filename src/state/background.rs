@@ -797,10 +797,19 @@ pub(super) async fn run_installation_heartbeat_once(
     .await
     {
         Ok(capabilities) => {
+            let pending_filters = capabilities
+                .capabilities
+                .iter()
+                .any(|name| name == "shareProviderModelFilterPendingV1");
             let report_tariff_activation = capabilities.value_pricing_activation();
             state
                 .record_router_quota_capability(&config, capabilities)
                 .await;
+            if pending_filters {
+                if let Err(error) = state.reconcile_model_filters(&config).await {
+                    tracing::warn!(%error, "Provider model filter publication pending");
+                }
+            }
             *consecutive_failures = 0;
             *last_failure_warning = None;
             record_installation_heartbeat_success(state).await;

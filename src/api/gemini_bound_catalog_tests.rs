@@ -190,7 +190,15 @@ async fn signed_fixed_gemini_model_controls_all_native_actions_and_ledger() {
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
-        let req = router_ingress_request(req, "fixed-gemini", Some("native-share")).await;
+        let request_id = unique_test_ingress_request_id("fixed-gemini");
+        let req = router_ingress_request_with_version_at(
+            req,
+            &request_id,
+            Some("native-share"),
+            crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await;
         let response = app_router(state.clone()).oneshot(req).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 8192)
@@ -226,8 +234,32 @@ async fn signed_fixed_gemini_model_controls_all_native_actions_and_ledger() {
                 assert!(sent.get("stream").is_none());
             }
         }
-        let logs = state.usage_snapshot().await;
-        let log = logs.logs.last().unwrap();
+        if action == "countTokens" {
+            let log = state
+                .query_usage(move |usage| usage.find_request(&request_id))
+                .await
+                .unwrap();
+            assert!(
+                log.is_none(),
+                "token counting should not create an inference record"
+            );
+            continue;
+        }
+        let log = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let id = request_id.clone();
+                if let Some(log) = state
+                    .query_usage(move |usage| usage.find_request(&id))
+                    .await
+                    .unwrap()
+                {
+                    break log;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the completed Gemini request should publish its own usage record");
         assert_eq!(log.share_id.as_deref(), Some("native-share"));
         assert_eq!(log.requested_model.as_deref(), Some("green"));
         assert_eq!(log.actual_model.as_deref(), Some("blue+1"));

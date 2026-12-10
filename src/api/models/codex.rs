@@ -131,10 +131,10 @@ pub(in crate::api) async fn codex_share_manifest(
         .ok_or_else(|| ApiError::bad_request("This Provider Surface has no Codex CLI catalog"))?;
     let fixed = match &execution.plan.model_policy {
         RuntimeModelPolicy::Single { upstream_model } => Some(upstream_model.trim()),
-        RuntimeModelPolicy::Passthrough => None,
+        RuntimeModelPolicy::Passthrough { .. } => None,
     };
     let devin = execution.driver_is("special.devin_oauth");
-    let (entries, source) =
+    let (mut entries, source) =
         if proxy::web_session::is_web_session_driver(execution.plan.driver_id.as_str()) {
             // The reviewed Web Session transport rejects Codex's ordinary tool definitions.
             (
@@ -225,6 +225,9 @@ pub(in crate::api) async fn codex_share_manifest(
             };
             (entries, catalog.source)
         };
+    if let Some(filter) = execution.plan.model_policy.request_filter() {
+        entries.retain(|id, _| filter.allows(id));
+    }
     encode_manifest(entries, devin, source.as_deref())
 }
 

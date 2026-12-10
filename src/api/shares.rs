@@ -120,6 +120,18 @@ pub(in crate::api) async fn import_shares(
             .map(|id| (id.clone(), shares.get(id).cloned()))
             .collect::<BTreeMap<_, _>>()
     };
+    state
+        .reserve_share_filter_bindings(
+            &config,
+            input
+                .shares
+                .iter()
+                .map(|s| (bases[&s.id].as_ref(), s))
+                .collect::<Vec<_>>(),
+            &providers,
+        )
+        .await
+        .map_err(ApiError::provider_write)?;
     let mut consents = Vec::new();
     let mut reserved_ids = Vec::new();
     for (id, index) in incoming {
@@ -315,6 +327,10 @@ pub(in crate::api) async fn upsert_share(
             .map_err(map_share_patch_error)?;
         (previous, staged)
     };
+    state
+        .reserve_share_filter_bindings(&config, [(previous.as_ref(), &staged)], &providers)
+        .await
+        .map_err(ApiError::provider_write)?;
     let consent = if previous.is_none()
         && input.id.is_some()
         && staged.free_access

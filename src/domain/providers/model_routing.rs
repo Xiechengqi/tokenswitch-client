@@ -55,6 +55,44 @@ pub struct ModelRoutingValidationError {
     message: String,
 }
 
+pub fn configured_request_filter(
+    settings: &Value,
+) -> anyhow::Result<Option<super::request_filter::RequestModelFilter>> {
+    let Some(mapping) = settings
+        .get("modelMapping")
+        .or_else(|| settings.get("model_mapping"))
+    else {
+        return Ok(None);
+    };
+    let Some(value) = mapping.get("requestFilter").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        mapping.get("mode").and_then(Value::as_str) == Some("passthrough"),
+        "requestFilter requires passthrough mode"
+    );
+    let filter: super::request_filter::RequestModelFilter = serde_json::from_value(value.clone())?;
+    Ok((!filter.models.is_empty()).then_some(filter))
+}
+
+fn passthrough_mapping(provider: &Provider) -> Value {
+    let settings = &provider.settings_config;
+    let mut mapping = json!({"mode": "passthrough"});
+    if let Some(filter) = settings
+        .get("modelMapping")
+        .or_else(|| settings.get("model_mapping"))
+        .and_then(|m| m.get("requestFilter"))
+    {
+        // Preserve malformed stored input for the runtime validator to diagnose.
+        match configured_request_filter(settings) {
+            Ok(Some(f)) => mapping["requestFilter"] = json!(f),
+            Err(_) => mapping["requestFilter"] = filter.clone(),
+            Ok(None) => {}
+        }
+    }
+    mapping
+}
+
 pub fn policy_from_settings(settings: &Value) -> Option<ModelRoutingPolicy> {
     let mapping = settings
         .get("modelMapping")
@@ -111,6 +149,13 @@ pub fn normalize_provider_model_routing(
     provider: &mut Provider,
     profile: Option<&ProfileSpec>,
 ) -> ModelRoutingNormalization {
+    if configured_request_filter(&provider.settings_config).is_err() {
+        return ModelRoutingNormalization {
+            changed: false,
+            required: true,
+            resolved: false,
+        };
+    }
     if let Some(profile) = profile {
         return normalize_profile_model_routing(app, provider, profile);
     }
@@ -124,8 +169,13 @@ pub fn normalize_provider_model_routing(
     }
 
     let before = provider.settings_config.clone();
-    if is_native_model_provider(app, provider) {
-        set_model_mapping(provider, json!({"mode": "passthrough"}));
+    if is_native_model_provider(app, provider)
+        || configured_request_filter(&provider.settings_config)
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        set_model_mapping(provider, passthrough_mapping(provider));
         return ModelRoutingNormalization {
             changed: provider.settings_config != before,
             required: true,
@@ -170,6 +220,11 @@ pub fn normalize_and_validate_provider_model_routing(
     provider: &mut Provider,
     profile: Option<&ProfileSpec>,
 ) -> Result<ModelRoutingNormalization, ModelRoutingValidationError> {
+    configured_request_filter(&provider.settings_config).map_err(|e| {
+        ModelRoutingValidationError {
+            message: e.to_string(),
+        }
+    })?;
     if let Some(profile) = profile {
         validate_configured_profile_policy(provider, profile)?;
     }
@@ -209,7 +264,7 @@ fn normalize_profile_model_routing(
 
     match mode {
         ModelRoutingMode::Passthrough => {
-            set_model_mapping(provider, json!({"mode": "passthrough"}));
+            set_model_mapping(provider, passthrough_mapping(provider));
             ModelRoutingNormalization {
                 changed: provider.settings_config != before,
                 required: true,
@@ -522,6 +577,31 @@ mod tests {
             }),
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn request_model_filter_preserves_legacy_passthrough_and_invalid_restore_is_closed() {
+        let mut legacy = provider(
+            Some("codex"),
+            json!({"model":"inferred-fixed","modelMapping":{"mode":"passthrough",
+            "requestFilter":{"mode":"allowlist","models":["Allowed"]}}}),
+        );
+        assert!(
+            normalize_and_validate_provider_model_routing(AppKind::Codex, &mut legacy, None)
+                .is_ok()
+        );
+        assert!(configured_request_filter(&legacy.settings_config)
+            .unwrap()
+            .unwrap()
+            .allows("Allowed"));
+        legacy.settings_config["modelMapping"]["requestFilter"]["models"] = json!([]);
+        let previous = legacy.settings_config.clone();
+        assert!(!normalize_provider_model_routing(AppKind::Codex, &mut legacy, None).resolved);
+        assert!(
+            normalize_and_validate_provider_model_routing(AppKind::Codex, &mut legacy, None)
+                .is_err()
+        );
+        assert_eq!(legacy.settings_config, previous);
     }
 
     #[test]

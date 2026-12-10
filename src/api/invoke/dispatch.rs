@@ -348,7 +348,7 @@ async fn web_invoke_dispatch(
             let changed = state
                 .update_provider_bundle_order_command(updates)
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             Ok(json!(changed))
         }
@@ -358,7 +358,7 @@ async fn web_invoke_dispatch(
             let bundle = state
                 .upsert_provider_bundle_command(draft)
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             Ok(json!(bundle))
         }
@@ -375,7 +375,7 @@ async fn web_invoke_dispatch(
             let deleted = state
                 .delete_provider_bundle_command(id, expected_revision)
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             Ok(json!(deleted))
         }
@@ -399,7 +399,7 @@ async fn web_invoke_dispatch(
             let credential = state
                 .reveal_provider_credential_command(&key, &slot)
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             Ok(json!(credential))
         }
@@ -434,7 +434,7 @@ async fn web_invoke_dispatch(
                     command == "refresh_coding_plan_quota",
                 )
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             Ok(json!(snapshot))
         }
@@ -450,7 +450,7 @@ async fn web_invoke_dispatch(
                     command == "refresh_provider_account_usage",
                 )
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             Ok(json!(snapshot))
         }
@@ -483,7 +483,7 @@ async fn web_invoke_dispatch(
                     },
                 )
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             Ok(json!(
                 crate::domain::providers::credentials::ProviderView::from_stored(&stored)
@@ -508,7 +508,7 @@ async fn web_invoke_dispatch(
                             account_id,
                         )
                         .await
-                        .map_err(ApiError::internal)?
+                        .map_err(ApiError::provider_write)?
                         .map_err(map_provider_command_error)?,
                     None,
                 ),
@@ -524,7 +524,7 @@ async fn web_invoke_dispatch(
                             preview_token,
                         )
                         .await
-                        .map_err(ApiError::internal)?
+                        .map_err(ApiError::provider_write)?
                         .map_err(map_provider_command_error)?;
                     (
                         preview,
@@ -558,7 +558,7 @@ async fn web_invoke_dispatch(
                             credential_patches,
                         )
                         .await
-                        .map_err(ApiError::internal)?
+                        .map_err(ApiError::provider_write)?
                         .map_err(map_provider_command_error)?,
                     None,
                 ),
@@ -574,7 +574,7 @@ async fn web_invoke_dispatch(
                             preview_token,
                         )
                         .await
-                        .map_err(ApiError::internal)?
+                        .map_err(ApiError::provider_write)?
                         .map_err(map_provider_command_error)?;
                     (
                         preview,
@@ -611,7 +611,7 @@ async fn web_invoke_dispatch(
                             client_request_id,
                         )
                         .await
-                        .map_err(ApiError::internal)?
+                        .map_err(ApiError::provider_write)?
                         .map_err(map_provider_command_error)?,
                     None,
                 ),
@@ -629,7 +629,7 @@ async fn web_invoke_dispatch(
                             preview_token,
                         )
                         .await
-                        .map_err(ApiError::internal)?
+                        .map_err(ApiError::provider_write)?
                         .map_err(map_provider_command_error)?;
                     (
                         preview,
@@ -647,7 +647,7 @@ async fn web_invoke_dispatch(
             let preview = state
                 .preview_provider_account_binding_migration_command()
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             Ok(json!({"ok": true, "preview": preview, "applied": 0}))
         }
@@ -657,7 +657,7 @@ async fn web_invoke_dispatch(
             let (preview, applied) = state
                 .apply_provider_account_binding_migration_command(preview_token)
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             Ok(json!({"ok": true, "preview": preview, "applied": applied}))
         }
@@ -685,7 +685,7 @@ async fn web_invoke_dispatch(
             let deleted = state
                 .delete_provider_command(app, id, expected_revision)
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             Ok(json!(deleted))
         }
@@ -921,7 +921,7 @@ async fn web_invoke_dispatch(
             require_provider_write_contract(state, headers)?;
             let request = serde_json::from_value(args).map_err(ApiError::bad_request)?;
             let validation = state.validate_provider_bundle_draft(request).await
-                .map_err(ApiError::internal)?.map_err(map_provider_command_error)?;
+                .map_err(ApiError::provider_write)?.map_err(map_provider_command_error)?;
             Ok(json!(validation))
         }
         "get_provider_bundle_share_preflight" => {

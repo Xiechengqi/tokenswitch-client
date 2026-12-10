@@ -9,11 +9,11 @@
     },
     {
       "path": "src/api/invoke/dispatch.rs",
-      "sha256": "264243a003f9cfd964c7635916ec900774c63033a747902c2bd685f7016f6223"
+      "sha256": "5d5c2094ce3fdff6fd2e5b1a2aa1c5aa914e7d838be9711ce4c697842d7e0090"
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "5eb454a751c82af55483d71e57305baa9a77acc76902efd707d3248ba2f7b9d6"
+      "sha256": "bb4ce0c855a102359a65681ca04283e556c0bbade7163a476420fe510f74ca6c"
     },
     {
       "path": "src/api/types/providers.rs",
@@ -53,7 +53,7 @@
     },
     {
       "path": "src/state.rs",
-      "sha256": "65f686f28862e4e064e7f604c4112147659b065aa92ab7f22a43d7fc150a127a"
+      "sha256": "3543816794d2b7c485db07ffb27a764c33b4a7b4916d996877047a390b64b8b4"
     },
     {
       "path": "src/state/antigravity_retirement.rs",
@@ -61,7 +61,7 @@
     },
     {
       "path": "src/state/provider_bundle.rs",
-      "sha256": "25edc4edbf35f479956ac271e2e4a4c6530c1cd51c687fa1c5cbe3fcfa1a64d9"
+      "sha256": "2c3f91c40cddce99977c6b891aac1e65d97cb66bf1fee036ff539a43f4d8865c"
     }
   ],
   "entries": [

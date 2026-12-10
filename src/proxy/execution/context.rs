@@ -602,7 +602,9 @@ mod tests {
                     expected_provider_type: ProviderType::CodexOAuth,
                     auth_identity_generation: auth_generation,
                 },
-                model_policy: RuntimeModelPolicy::Passthrough,
+                model_policy: RuntimeModelPolicy::Passthrough {
+                    request_filter: None,
+                },
                 coding_plan: None,
                 reasoning_policy: None,
                 test_model: None,

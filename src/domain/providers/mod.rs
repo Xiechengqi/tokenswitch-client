@@ -12,6 +12,7 @@ pub mod ollama_cloud;
 pub mod presentation;
 pub mod probe;
 pub mod registry;
+pub mod request_filter;
 pub mod runtime;
 pub mod static_auth;
 pub mod storage_migration;

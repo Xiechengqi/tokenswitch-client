@@ -2345,6 +2345,47 @@ async fn write_share_save_intent(
     bail!("{context}: {status}: {body}");
 }
 
+pub(crate) async fn model_filter_intents(
+    http: &reqwest::Client,
+    config: &ServerConfig,
+    payload: serde_json::Value,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    let base = config
+        .router_api_base()
+        .context("Router API is not configured")?
+        .trim_end_matches('/');
+    let identity = config
+        .registered_router_identity()
+        .context("Router installation is not registered")?;
+    let timestamp_ms = now_ms();
+    let nonce = nonce();
+    let signature = sign_payload(
+        identity,
+        "share_provider_model_filter_v1",
+        &payload,
+        timestamp_ms,
+        &nonce,
+    )?;
+    let response = http.post(format!("{base}/v1/shares/model-filter-intents")).json(&serde_json::json!({
+        "installationId": identity.installation_id, "payload":payload, "timestampMs":timestamp_ms, "nonce":nonce, "signature":signature
+    })).timeout(ROUTER_CONTROL_PLANE_SYNC_TIMEOUT).send().await?;
+    let status = response.status();
+    let body = response.text().await?;
+    if !status.is_success() {
+        if let Some(rejection) =
+            RouterCodedRejection::from_response("Router model filter", status, &body)
+        {
+            return Err(rejection.into());
+        }
+        bail!("Router model filter: {status}: {body}");
+    }
+    #[derive(Deserialize)]
+    struct Confirmation {
+        receipts: std::collections::BTreeMap<String, String>,
+    }
+    Ok(serde_json::from_str::<Confirmation>(&body)?.receipts)
+}
+
 pub async fn push_share_ops(
     http: &reqwest::Client,
     config: &ServerConfig,

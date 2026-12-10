@@ -134,7 +134,9 @@ mod tests {
             outbound_identity_policy: policy,
             reasoning_policy: None,
             auth_ref: RuntimeAuthRef::Missing,
-            model_policy: RuntimeModelPolicy::Passthrough,
+            model_policy: RuntimeModelPolicy::Passthrough {
+                request_filter: None,
+            },
             coding_plan: None,
             test_model: None,
             probe_policy_fingerprint: "fixture".to_string(),

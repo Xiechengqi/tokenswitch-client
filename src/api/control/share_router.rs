@@ -85,6 +85,10 @@ pub(crate) async fn share_router_runtime(
     let providers = state.providers.read().await.clone();
     let accounts = state.accounts.read().await.clone();
     let share = resolve_share_for_internal_request(&state, query.share_id.as_deref()).await?;
+    state
+        .check_model_filter_support(&share, &providers)
+        .await
+        .map_err(|e| ApiError::conflict(e.to_string()))?;
     let mut descriptor = state
         .describe_share(&share, &providers, &accounts)
         .await
@@ -309,7 +313,9 @@ async fn share_router_model_health_batch_inner(
             let actual_model =
                 model_health_actual_model(Some(&item.model_policy), &item.model_probe);
             let policy_mode = Some(match &item.model_policy {
-                crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough => "passthrough",
+                crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough { .. } => {
+                    "passthrough"
+                }
                 crate::domain::providers::runtime::RuntimeModelPolicy::Single { .. } => "single",
             });
             let status = if item.check.quota_blocked {
@@ -708,7 +714,12 @@ mod tests {
             "fingerprint",
         );
         assert_eq!(
-            model_health_actual_model(Some(&RuntimeModelPolicy::Passthrough), &claude),
+            model_health_actual_model(
+                Some(&RuntimeModelPolicy::Passthrough {
+                    request_filter: None
+                }),
+                &claude
+            ),
             "claude-sonnet@2026-08-24"
         );
 
@@ -721,7 +732,12 @@ mod tests {
             "fingerprint",
         );
         assert_eq!(
-            model_health_actual_model(Some(&RuntimeModelPolicy::Passthrough), &codex),
+            model_health_actual_model(
+                Some(&RuntimeModelPolicy::Passthrough {
+                    request_filter: None
+                }),
+                &codex
+            ),
             "gpt-test"
         );
         assert_eq!(

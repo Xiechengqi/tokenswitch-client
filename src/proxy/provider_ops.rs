@@ -698,7 +698,7 @@ impl ProviderExecution {
             .or_else(|| request_model(&request.body))
             .or_else(|| request.model.clone());
         match &self.plan.model_policy {
-            RuntimeModelPolicy::Passthrough => {
+            RuntimeModelPolicy::Passthrough { .. } => {
                 if request.requested_model.is_none() {
                     request.requested_model = requested.clone();
                 }
@@ -1471,7 +1471,9 @@ mod tests {
                 outbound_identity_policy:
                     crate::domain::providers::registry::OutboundIdentityPolicy::CustomOverride,
                 auth_ref,
-                model_policy: RuntimeModelPolicy::Passthrough,
+                model_policy: RuntimeModelPolicy::Passthrough {
+                    request_filter: None,
+                },
                 coding_plan: None,
                 reasoning_policy: None,
                 test_model: None,

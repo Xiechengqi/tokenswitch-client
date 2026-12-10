@@ -288,7 +288,7 @@ pub(crate) struct ZenCliConnections {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ZenCliModel {
-    id: String,
+    pub(crate) id: String,
     display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u64>,
@@ -313,7 +313,7 @@ impl ZenModelCatalogView {
         use crate::domain::providers::runtime::RuntimeModelPolicy;
         let fixed = match policy {
             RuntimeModelPolicy::Single { upstream_model } => Some(upstream_model.as_str()),
-            RuntimeModelPolicy::Passthrough => None,
+            RuntimeModelPolicy::Passthrough { .. } => None,
         };
         let models = self
             .models
@@ -931,8 +931,12 @@ mod tests {
         .unwrap();
         let mut catalog = snapshot.view();
         catalog.stale = false;
-        let passthrough =
-            catalog.cli_connections(AppKind::Claude, &RuntimeModelPolicy::Passthrough);
+        let passthrough = catalog.cli_connections(
+            AppKind::Claude,
+            &RuntimeModelPolicy::Passthrough {
+                request_filter: None,
+            },
+        );
         assert!(!passthrough.fixed);
         assert_eq!(passthrough.models.len(), 1);
         assert_eq!(passthrough.models[0].max_output_tokens, Some(25000));
@@ -953,7 +957,12 @@ mod tests {
         );
         catalog.stale = true;
         assert!(catalog
-            .cli_connections(AppKind::Codex, &RuntimeModelPolicy::Passthrough)
+            .cli_connections(
+                AppKind::Codex,
+                &RuntimeModelPolicy::Passthrough {
+                    request_filter: None
+                }
+            )
             .models
             .is_empty());
     }

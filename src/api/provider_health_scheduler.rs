@@ -540,6 +540,30 @@ async fn probe_provider_and_record_locked(
         });
     }
 
+    if let Some(filter) = plan.model_policy.request_filter() {
+        let probe = build_provider_model_probe(
+            provider.app,
+            provider.provider_type,
+            &model,
+            PROVIDER_MODEL_PROBE_PROMPT,
+            true,
+            "",
+        );
+        if !filter.allows(&probe.wire_model) {
+            return Ok(RecordedProviderProbe {
+                result: failed_probe_result(
+                    provider,
+                    model,
+                    "Choose a test model admitted by the Provider request filter".into(),
+                    "invalidConfig",
+                    None,
+                    0,
+                ),
+                probe_support: support,
+                snapshot: None,
+            });
+        }
+    }
     let query = TestProviderQuery {
         app: provider.app,
         network: Some(true),
@@ -859,6 +883,12 @@ async fn check_share_binding_group(
         PROVIDER_MODEL_PROBE_PROMPT,
         true,
         expected_health_fingerprint.clone(),
+    );
+    anyhow::ensure!(
+        plan.model_policy
+            .request_filter()
+            .is_none_or(|f| f.allows(&model_probe.wire_model)),
+        "Choose a test model admitted by the Provider request filter"
     );
     let model_policy = plan.model_policy.clone();
     let mut output = Vec::with_capacity(group.len());

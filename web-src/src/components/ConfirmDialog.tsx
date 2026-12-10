@@ -16,6 +16,7 @@ interface ConfirmDialogProps {
   isOpen: boolean;
   title: string;
   message: string;
+  options?: React.ReactNode;
   /** 完整展示的关键文本（如邮箱），避免在 message 里被截断 */
   highlight?: string;
   confirmText?: string;
@@ -34,6 +35,7 @@ export function ConfirmDialog({
   isOpen,
   title,
   message,
+  options,
   highlight,
   confirmText,
   cancelText,
@@ -94,6 +96,7 @@ export function ConfirmDialog({
             {message}
           </DialogDescription>
         </DialogHeader>
+        {options}
         {highlight ? (
           <p className="break-all px-6 text-sm font-medium leading-relaxed text-foreground">
             {highlight}

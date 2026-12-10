@@ -85,6 +85,7 @@ export interface OAuthModelMenu {
   apps: Partial<Record<CoreProviderApp, {
     fixed: OAuthModelMenuItem[] | null;
     test: OAuthModelMenuItem[] | null;
+    request?: OAuthModelMenuItem[] | null;
     diagnostic: OAuthModelMenuItem[];
   }>>;
 }
@@ -136,6 +137,11 @@ export type ProviderAuthScheme =
   | "aws_sig_v4"
   | "custom_header"
   | "query";
+
+export interface RequestModelFilter {
+  mode: "allowlist" | "denylist";
+  models: string[];
+}
 
 export type ProviderModelPolicy = "passthrough" | "single";
 export type ProviderModelPolicyScope = "global" | "per_app";
@@ -249,7 +255,7 @@ export interface ProviderRuntimePlan {
   reasoningPolicy?: "buddy_upstream_default_v1";
   authRef: unknown;
   modelPolicy:
-    | { mode: "passthrough" }
+    | { mode: "passthrough"; requestFilter?: RequestModelFilter }
     | { mode: "single"; upstreamModel: string };
   codingPlan?: ProviderRuntimeCodingPlan;
   testModel?: string;
@@ -436,6 +442,7 @@ export interface ProviderBundleSurfaceWriteDraft {
   enabled: boolean;
   profileId: string;
   modelPolicy?: ProviderModelPolicy;
+  requestFilter?: RequestModelFilter;
   upstreamModel?: string;
   endpoint?: string;
   driverOptions?: {
@@ -461,6 +468,7 @@ export interface ProviderBundleSurfaceWriteDraft {
 }
 
 export interface ProviderBundleWriteDraft {
+  requestFilterVersion?: 1;
   id: string;
   familyId: string;
   name: string;
@@ -471,6 +479,7 @@ export interface ProviderBundleWriteDraft {
   buddyLoginSite?: CodeBuddySite;
   modelPolicyScope: ProviderModelPolicyScope;
   modelPolicy?: ProviderModelPolicy;
+  requestFilter?: RequestModelFilter;
   upstreamModel?: string;
   testApp: CoreProviderApp;
   testModel?: string;

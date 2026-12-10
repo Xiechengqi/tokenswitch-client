@@ -7,6 +7,12 @@ pub fn binding_fingerprint(
     plan: &crate::domain::providers::runtime::ProviderRuntimePlan,
 ) -> String {
     use sha2::{Digest, Sha256};
+    let approval_policy = match &plan.model_policy {
+        crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough { .. } => {
+            serde_json::json!({"mode":"passthrough"})
+        }
+        policy => serde_json::json!(policy),
+    };
     // RuntimeAuthRef has identity/generation references, never OAuth tokens.
     hex::encode(Sha256::digest(
         serde_json::to_vec(&serde_json::json!([
@@ -18,7 +24,7 @@ pub fn binding_fingerprint(
             plan.upstream_protocol,
             plan.coding_plan,
             plan.auth_ref,
-            plan.model_policy,
+            approval_policy,
             plan.media_policy,
             plan.driver_options,
             plan.endpoint,

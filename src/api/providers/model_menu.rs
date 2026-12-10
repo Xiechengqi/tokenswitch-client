@@ -50,6 +50,7 @@ struct MenuRequest {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SurfaceCatalog<'a> {
+    request: Option<Vec<&'a ModelMenuItem>>,
     fixed: Option<Vec<&'a ModelMenuItem>>,
     test: Option<Vec<&'a ModelMenuItem>>,
     diagnostic: Vec<&'a ModelMenuItem>,
@@ -57,6 +58,7 @@ struct SurfaceCatalog<'a> {
 
 struct MenuSurface {
     profile_id: &'static str,
+    request: bool,
     fixed: bool,
     test: bool,
 }
@@ -117,6 +119,7 @@ fn active_menu_surfaces(
             s.app,
             MenuSurface {
                 profile_id: profile.profile_id.as_str(),
+                request: profile.allows_model_policy(ModelPolicyKind::Passthrough),
                 fixed: profile.allows_model_policy(ModelPolicyKind::Single),
                 test: driver.operations.test == OperationSupport::Supported,
             },
@@ -272,6 +275,7 @@ pub(in crate::api) async fn web_fetch_oauth_model_menu(
         apps.insert(
             app,
             SurfaceCatalog {
+                request: spec.request.then(selectable),
                 fixed: spec.fixed.then(selectable),
                 test: spec.test.then(selectable),
                 diagnostic: items

@@ -145,7 +145,7 @@ pub fn manual_observations_for_share(
                 requested_model: model.into(),
                 actual_model: match &plan.model_policy {
                     RuntimeModelPolicy::Single { upstream_model } => upstream_model.clone(),
-                    RuntimeModelPolicy::Passthrough => {
+                    RuntimeModelPolicy::Passthrough { .. } => {
                         crate::domain::providers::runtime::build_provider_model_probe(
                             provider.app,
                             provider.provider_type,

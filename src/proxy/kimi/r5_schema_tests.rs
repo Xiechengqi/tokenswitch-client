@@ -146,7 +146,12 @@ fn r5_kimi_schema_runs_after_real_chat_responses_and_gemini_bridges() {
                 .transform_request_for_route(Bytes::from(body.to_string()), &stored, route, path)
                 .unwrap();
             finalize_request(
-                &super::tests::plan_for(app, RuntimeModelPolicy::Passthrough),
+                &super::tests::plan_for(
+                    app,
+                    RuntimeModelPolicy::Passthrough {
+                        request_filter: None,
+                    },
+                ),
                 &mut request,
             )
             .unwrap();

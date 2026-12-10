@@ -22,7 +22,7 @@ pub(in crate::api) async fn validate_provider_bundle_draft(
     let result = state
         .validate_provider_bundle_draft(input)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
 }
@@ -199,7 +199,7 @@ pub(in crate::api) async fn create_provider_bundle(
     let bundle = state
         .upsert_provider_bundle_command(input)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     Ok(Json(ProviderBundleResponse { ok: true, bundle }))
 }
@@ -228,7 +228,7 @@ pub(in crate::api) async fn update_provider_bundle_order(
     let changed = state
         .update_provider_bundle_order_command(input.updates)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     Ok(Json(UpdateProviderBundleOrderResponse {
         ok: true,
@@ -257,7 +257,7 @@ pub(in crate::api) async fn update_provider_bundle(
     let bundle = state
         .upsert_provider_bundle_command(input)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     Ok(Json(ProviderBundleResponse { ok: true, bundle }))
 }
@@ -290,7 +290,7 @@ pub(in crate::api) async fn rebind_custom_provider_bundle_action(
             state
                 .preview_rebind_custom_provider_bundle_command(input.bundle)
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?,
             None,
         ),
@@ -299,7 +299,7 @@ pub(in crate::api) async fn rebind_custom_provider_bundle_action(
             let preview = state
                 .apply_rebind_custom_provider_bundle_command(input.bundle, token)
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             let bundle = Some(preview.target.clone());
             (preview, bundle)
@@ -324,7 +324,7 @@ pub(in crate::api) async fn delete_provider_bundle(
     let deleted = state
         .delete_provider_bundle_command(id, query.expected_revision)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     Ok(Json(DeleteProviderBundleResponse { ok: true, deleted }))
 }
@@ -377,7 +377,7 @@ pub(in crate::api) async fn create_provider(
             credential_patches: input.credential_patches,
         })
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     Ok(Json(CreateProviderResponse {
         ok: true,
@@ -426,7 +426,7 @@ pub(in crate::api) async fn update_provider(
             credential_patches: input.credential_patches,
         })
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     Ok(Json(CreateProviderResponse {
         ok: true,
@@ -445,7 +445,7 @@ pub(in crate::api) async fn delete_provider(
     let deleted = state
         .delete_provider_command(query.app, id, query.expected_revision)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     Ok(Json(DeleteProviderResponse { ok: true, deleted }))
 }
@@ -504,7 +504,7 @@ pub(in crate::api) async fn import_providers(
         ProviderImportMode::Preview => state
             .preview_provider_import_command(providers)
             .await
-            .map_err(ApiError::internal)?
+            .map_err(ApiError::provider_write)?
             .map_err(map_provider_command_error)?,
         ProviderImportMode::Apply => {
             let preview_token = input.preview_token.ok_or_else(|| {
@@ -513,7 +513,7 @@ pub(in crate::api) async fn import_providers(
             state
                 .apply_provider_import_command(providers, preview_token)
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?
         }
     };
@@ -550,7 +550,7 @@ pub(in crate::api) async fn adopt_provider_profile(
                     input.account_id,
                 )
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?,
             None,
         ),
@@ -566,7 +566,7 @@ pub(in crate::api) async fn adopt_provider_profile(
                     token,
                 )
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             (
                 preview,
@@ -603,7 +603,7 @@ pub(in crate::api) async fn rebind_custom_provider(
                     input.credential_patches,
                 )
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?,
             None,
         ),
@@ -619,7 +619,7 @@ pub(in crate::api) async fn rebind_custom_provider(
                     token,
                 )
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             (
                 preview,
@@ -658,7 +658,7 @@ pub(in crate::api) async fn clone_provider_as_custom(
                     input.client_request_id,
                 )
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?,
             None,
         ),
@@ -676,7 +676,7 @@ pub(in crate::api) async fn clone_provider_as_custom(
                     token,
                 )
                 .await
-                .map_err(ApiError::internal)?
+                .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
             (
                 preview,
@@ -700,7 +700,7 @@ pub(in crate::api) async fn preview_provider_account_binding_migration(
     let preview = state
         .preview_provider_account_binding_migration_command()
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     Ok(Json(ProviderAccountBindingMigrationResponse {
         ok: true,
@@ -719,7 +719,7 @@ pub(in crate::api) async fn apply_provider_account_binding_migration(
     let (preview, applied) = state
         .apply_provider_account_binding_migration_command(input.preview_token)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     Ok(Json(ProviderAccountBindingMigrationResponse {
         ok: true,
@@ -812,7 +812,7 @@ async fn ollama_cloud_snapshot_response(
     let snapshot = state
         .ollama_cloud_snapshot(provider_key, force_refresh)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
@@ -838,7 +838,7 @@ async fn coding_plan_quota_response(
     let snapshot = state
         .coding_plan_quota_snapshot(provider_key, force_refresh)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     Ok(Json(CodingPlanQuotaResponse { ok: true, snapshot }))
 }
@@ -1155,6 +1155,21 @@ pub(in crate::api) async fn test_provider_inner(
                 provider_test_model(stored.app, stored, None, None)
             }
         });
+    if execution.plan.model_policy.request_filter().is_some() {
+        let probe = crate::domain::providers::runtime::build_provider_model_probe(
+            stored.app,
+            stored.provider_type,
+            &model,
+            test_prompt,
+            requested_stream,
+            "",
+        );
+        proxy::ProxyError::check_requested_model(
+            &execution.plan.model_policy,
+            Some(&probe.wire_model),
+        )
+        .map_err(ApiError::proxy)?;
+    }
     let gemini_path = default_gemini_test_path(stored.app, &model, requested_stream);
     let grok_reconciliation_before = grok_reconciliation_snapshot(state, &execution).await;
     if let Err(error) =
@@ -4891,7 +4906,7 @@ pub(in crate::api) async fn create_provider_from_preset(
             credential_patches: input.credential_patches,
         })
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;
     Ok(Json(CreateProviderResponse {
         ok: true,

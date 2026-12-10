@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useMemo,
   useState,
   type ComponentProps,
@@ -64,7 +65,7 @@ interface ProviderBundlesPageProps {
 
 type BundleEditorRequest =
   | { mode: "create"; familyId?: string }
-  | { mode: "edit"; bundle: ProviderBundleView; initialSection?: "share" }
+  | { mode: "edit"; bundle: ProviderBundleView; initialSection?: "share" | "model" }
   | { mode: "duplicate"; bundle: ProviderBundleView };
 
 function SortableProviderBundleCard(
@@ -116,6 +117,17 @@ export function ProviderBundlesPage({
     bundle: ProviderBundleView;
     share: ShareRecord;
   } | null>(null);
+  useEffect(() => {
+    if (!bundlesQuery.data) return;
+    const url = new URL(window.location.href);
+    const id = url.searchParams.get("editBundle");
+    if (!id) return;
+    const bundle = bundlesQuery.data.find((item) => item.id === id);
+    if (!bundle) return;
+    setEditing({ mode: "edit", bundle, initialSection: "model" });
+    url.searchParams.delete("editBundle");
+    window.history.replaceState(window.history.state, "", url);
+  }, [bundlesQuery.data]);
   const bundles = bundlesQuery.data ?? [];
   const sensors = useSensors(
     useSensor(PointerSensor, {

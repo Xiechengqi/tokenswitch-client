@@ -1603,6 +1603,57 @@ async fn proxy_models_in_store(
     app: Option<AppKind>,
     provider_id: Option<&str>,
 ) -> Result<Json<OpenAiModelsResponse>, ApiError> {
+    let plan = app
+        .zip(provider_id)
+        .and_then(|(app, id)| providers.runtime_plan(app, id));
+    // Legacy Providers may have local discovery data without a compiled plan.
+    if plan.is_none() {
+        if let Some(stored) = providers
+            .providers
+            .iter()
+            .find(|p| Some(p.app) == app && Some(p.provider.id.as_str()) == provider_id)
+        {
+            if !matches!(
+                crate::domain::providers::model_routing::configured_request_filter(
+                    &stored.provider.settings_config
+                ),
+                Ok(None)
+            ) {
+                return Err(ApiError::conflict(
+                    "The bound Provider model policy cannot be loaded",
+                ));
+            }
+        }
+    }
+    let mut catalog = unfiltered_models_in_store(state, providers, app, provider_id).await?;
+    if let Some(filter) = plan.as_ref().and_then(|p| p.model_policy.request_filter()) {
+        let allows = |id: &str| {
+            filter.allows(if app == Some(AppKind::Gemini) {
+                id.strip_prefix("models/").unwrap_or(id)
+            } else {
+                id
+            })
+        };
+        catalog.data.retain(|row| allows(&row.id));
+        if let Some(cli) = &mut catalog.claude_code {
+            cli.models.retain(|row| allows(&row.id));
+        }
+        if let Some(cli) = &mut catalog.codex_cli {
+            cli.models.retain(|row| allows(&row.id));
+        }
+        if let Some(rows) = &mut catalog.catalog_entries {
+            rows.retain(|row| allows(&row.model_key));
+        }
+    }
+    Ok(catalog)
+}
+
+async fn unfiltered_models_in_store(
+    state: &ServerState,
+    providers: &ProviderStore,
+    app: Option<AppKind>,
+    provider_id: Option<&str>,
+) -> Result<Json<OpenAiModelsResponse>, ApiError> {
     if app == Some(AppKind::Gemini)
         && !providers.providers.iter().any(|stored| {
             stored.app == AppKind::Gemini
@@ -1841,7 +1892,7 @@ async fn proxy_models_in_store(
             crate::domain::providers::runtime::RuntimeModelPolicy::Single { upstream_model } => {
                 Some(crate::domain::providers::model_routing::normalize_grok_model(upstream_model))
             }
-            crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough => None,
+            crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough { .. } => None,
         };
         for id in &catalog.models {
             if fixed.as_ref().is_some_and(|model| model != id)
@@ -2440,8 +2491,12 @@ async fn serve_codex_models_manifest(
             .revalidate(&state, &execution)
             .await
             .map_err(|error| InferenceApiError::proxy(surface, request_id.clone(), error))?;
-        return proxy::codex_models::projected_manifest_response(manifest, &headers)
-            .map_err(|error| InferenceApiError::proxy(surface, request_id, error));
+        return proxy::codex_models::projected_manifest_response(
+            manifest,
+            execution.plan.model_policy.request_filter(),
+            &headers,
+        )
+        .map_err(|error| InferenceApiError::proxy(surface, request_id, error));
     }
     proxy::forward_codex_models_manifest(state, headers, query.client_version, execution, access)
         .await
@@ -2465,14 +2520,29 @@ async fn proxy_responses_input_tokens(
     body: Bytes,
 ) -> Result<Response, InferenceApiError> {
     let request_id = inference_request_id(&headers);
-    let (_provider_id, _share_guard) =
+    let (provider_id, _share_guard) =
         validate_router_share_surface(&state, &headers, AppKind::Codex)
             .await
             .map_err(|error| {
                 InferenceApiError::proxy(InferenceSurface::OpenAi, request_id.clone(), error)
             })?;
-    responses_input_tokens_response(&headers, body, state.request_body_limits.default_bytes)
-        .map_err(|error| InferenceApiError::api(InferenceSurface::OpenAi, request_id, error))
+    let plan = state
+        .provider_runtime_plan(AppKind::Codex, &provider_id)
+        .await
+        .ok_or_else(|| {
+            InferenceApiError::proxy(
+                InferenceSurface::OpenAi,
+                request_id.clone(),
+                proxy::ProxyError::conflict("The bound Provider runtime is unavailable"),
+            )
+        })?;
+    responses_input_tokens_with_policy(
+        &headers,
+        body,
+        state.request_body_limits.default_bytes,
+        Some(&plan.model_policy),
+    )
+    .map_err(|error| InferenceApiError::api(InferenceSurface::OpenAi, request_id, error))
 }
 
 /// Estimates input tokens for `/v1/responses/input_tokens`.
@@ -2481,15 +2551,32 @@ async fn proxy_responses_input_tokens(
 /// endpoint tracks the Router-driven ceiling instead of a private constant. Wire bytes were
 /// already bounded by the ingress gate and the route's `DefaultBodyLimit`; this check only
 /// backstops post-decompression growth.
+#[cfg(test)]
 fn responses_input_tokens_response(
     headers: &HeaderMap,
     body: Bytes,
     decoded_limit: usize,
 ) -> Result<Response, ApiError> {
+    responses_input_tokens_with_policy(headers, body, decoded_limit, None)
+}
+
+fn responses_input_tokens_with_policy(
+    headers: &HeaderMap,
+    body: Bytes,
+    decoded_limit: usize,
+    policy: Option<&crate::domain::providers::runtime::RuntimeModelPolicy>,
+) -> Result<Response, ApiError> {
     let body = crate::proxy::decode_request_body_for_proxy_with_limit(headers, body, decoded_limit)
         .map_err(ApiError::proxy)?;
     let request = serde_json::from_slice::<Value>(&body)
         .map_err(|error| ApiError::bad_request(format!("invalid token count JSON: {error}")))?;
+    if let Some(policy) = policy {
+        proxy::ProxyError::check_requested_model(
+            policy,
+            request.get("model").and_then(Value::as_str),
+        )
+        .map_err(ApiError::proxy)?;
+    }
     let input_tokens = crate::proxy::responses_estimate::estimate_responses_input_tokens(&request)
         .map_err(ApiError::bad_request)?;
     let mut response = Json(json!({
@@ -5256,7 +5343,9 @@ mod grok_catalog_provider_tests {
             .unwrap();
         assert!(matches!(
             plan.model_policy,
-            crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough
+            crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough {
+                request_filter: None
+            }
         ));
         state
             .push_session(Session {
@@ -6384,6 +6473,185 @@ mod grok_catalog_provider_tests {
     include!("buddy_catalog_tests.rs");
     include!("gemini_bound_catalog_tests.rs");
     include!("codex_share_catalog_tests.rs");
+
+    #[tokio::test]
+    async fn request_model_filter_older_editor_cannot_clear_a_saved_bundle_rule() {
+        let state = catalog_test_state("filter-editor-version");
+        crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+        let mut draft = json!({"id":"filtered-editor","familyId":"family.custom_http","name":"Filtered","modelPolicy":"passthrough",
+            "requestFilterVersion":1,"requestFilter":{"mode":"denylist","models":["legacy"]},
+            "surfaces":[{"app":"claude","enabled":false,"profileId":"claude.custom_http","customBinding":{"upstreamProtocol":"anthropic_messages","authScheme":"bearer"}},
+                {"app":"gemini","enabled":false,"profileId":"gemini.custom_http","customBinding":{"upstreamProtocol":"gemini_native","authScheme":"api_key"}},
+                {"app":"codex","enabled":true,"profileId":"codex.custom_http","endpoint":"http://127.0.0.1:9/v1","customBinding":{"upstreamProtocol":"open_ai_responses","authScheme":"bearer"},
+                 "credentialPatches":{"/settingsConfig/apiKey":{"action":"replace","value":"filter-fixture"}}}]});
+        let created = state
+            .upsert_provider_bundle_command(serde_json::from_value(draft.clone()).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        draft["expectedRevision"] = json!(created.revision);
+        let fields = draft.as_object_mut().unwrap();
+        fields.remove("requestFilterVersion");
+        fields.remove("requestFilter");
+        let failure = state
+            .upsert_provider_bundle_command(serde_json::from_value(draft.clone()).unwrap())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            failure,
+            crate::domain::providers::credentials::ProviderCommandError::Conflict {
+                code: "provider_request_filter_editor_upgrade_required",
+                ..
+            }
+        ));
+        draft["requestFilterVersion"] = json!(1);
+        let cleared = state
+            .upsert_provider_bundle_command(serde_json::from_value(draft).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cleared.revision > created.revision);
+    }
+
+    #[tokio::test]
+    async fn request_model_filter_signed_gemini_uses_the_resource_id_and_checks_each_embedding() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let upstream = Router::new().route("/v1beta/models",get(|| async {
+                Json(json!({"models":[{"name":"models/Allowed","supportedGenerationMethods":["embedContent"]},{"name":"models/Other","supportedGenerationMethods":["embedContent"]}]}))
+            })).fallback(move || {let counted = counted.clone(); async move {counted.fetch_add(1,Ordering::SeqCst); StatusCode::IM_A_TEAPOT}});
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        let state = catalog_test_state("filtered-gemini");
+        crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+        configure_test_router(&state).await;
+        let staged = state.upsert_provider_draft_command(crate::domain::providers::credentials::ProviderWriteDraft {
+            app:AppKind::Gemini,provider:Provider{id:"filter-gemini".into(),name:"Filtered Gemini".into(),
+                settings_config:json!({"env":{"GOOGLE_GEMINI_BASE_URL":origin},"modelMapping":catalog_allowlist(&["Allowed"])}),
+                meta:None,category:None,extra:Default::default()},profile_id:Some(ProfileId::parse("gemini.custom_http").unwrap()),
+            custom_binding:Some(serde_json::from_value(json!({"upstreamProtocol":"gemini_native","authScheme":"api_key"})).unwrap()),
+            expected_revision:None,client_request_id:None,credential_patches:std::collections::BTreeMap::from([
+                ("/settingsConfig/apiKey".into(),CredentialPatch::Replace{value:"filter-fixture-key".into()})]),
+        }).await.unwrap().unwrap();
+        let plan = state
+            .provider_runtime_plan(AppKind::Gemini, &staged.provider.id)
+            .await
+            .unwrap();
+        let mut scope = json!({
+            "app": "gemini",
+            "providerId": staged.provider.id,
+            "providerRevision": plan.provider_revision,
+            "runtimeFingerprint": plan.runtime_fingerprint,
+        });
+        let admin_menu = web_fetch_saved_provider_models(&state, &scope)
+            .await
+            .unwrap();
+        let ids: Vec<_> = admin_menu["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["Allowed", "Other"]);
+        scope["runtimeFingerprint"] = json!("stale");
+        assert_eq!(
+            web_fetch_saved_provider_models(&state, &scope)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
+        );
+        configure_test_share_binding(
+            &state,
+            "gemini-filter",
+            AppKind::Gemini,
+            staged.provider.id,
+            staged.provider_type,
+        )
+        .await;
+        let menu =
+            signed_catalog_get(&state, "gemini-filter", "/v1beta/models", StatusCode::OK).await;
+        let models = menu["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["name"], "models/Allowed");
+        let request=Request::builder().method("POST").uri("/v1beta/models/Allowed:batchEmbedContents").header("content-type","application/json")
+            .body(Body::from(json!({"requests":[{"model":"models/Other","content":{"parts":[{"text":"hello"}]}}]}).to_string())).unwrap();
+        let signed = router_ingress_request(request, "filtered-batch", Some("gemini-filter")).await;
+        let response = request_json(&state, signed, StatusCode::FORBIDDEN).await;
+        assert_eq!(
+            response["error"]["details"][0]["metadata"]["upstreamSent"],
+            "false"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn request_model_filter_signed_inference_and_token_count_reject_before_usage() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let upstream = Router::new().fallback(move || {
+                let count = count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::IM_A_TEAPOT
+                }
+            });
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        let state = custom_catalog_with_policy(&origin, catalog_allowlist(&["text-a"])).await;
+        for path in ["/v1/responses", "/v1/responses/input_tokens"] {
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"model":"Text-A","input":"hello"}).to_string(),
+                ))
+                .unwrap();
+            let signed =
+                router_ingress_request(request, "filter-before-upstream", Some("catalog-share"))
+                    .await;
+            let response = app_router(state.clone()).oneshot(signed).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(response.headers()["x-tokenswitch-upstream-sent"], "0");
+            assert_eq!(response.headers()["x-tokenswitch-error-scope"], "provider");
+            let value: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(value["error"]["code"], "provider_requested_model_filtered");
+            assert_eq!(value["error"]["details"]["upstreamSent"], false);
+        }
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/responses/input_tokens")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"model":"text-a","input":"hello"}).to_string(),
+            ))
+            .unwrap();
+        let signed = router_ingress_request(request, "allowed-count", Some("catalog-share")).await;
+        assert_eq!(
+            request_json(&state, signed, StatusCode::OK).await["estimated"],
+            true
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let shares = state.shares.read().await;
+        let share = shares.get("catalog-share").unwrap();
+        assert_eq!((share.requests_count, share.tokens_used), (0, 0));
+        server.abort();
+    }
+
     include!("zen_catalog_tests.rs");
     include!("client_recovery_tests.rs");
 }

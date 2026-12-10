@@ -301,14 +301,6 @@ pub(in crate::api) async fn web_fetch_saved_provider_models(
     let scope: Scope = serde_json::from_value(args.clone()).map_err(ApiError::bad_request)?;
     let execution =
         providers::resolve_provider_execution_by_key(state, scope.app, &scope.provider_id).await?;
-    if !matches!(
-        execution.stored.provider_type,
-        ProviderType::GrokOAuth | ProviderType::KimiCode | ProviderType::QoderCosy
-    ) {
-        return Err(ApiError::bad_request(
-            "This provider has no saved-account model picker",
-        ));
-    }
     // The compiled fingerprint includes the managed account ID and identity
     // generation, or the static credential generation for the SDK key.
     let matches = |plan: &crate::domain::providers::runtime::ProviderRuntimePlan| {

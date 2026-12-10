@@ -1891,12 +1891,14 @@ pub(crate) async fn forward_codex_models_manifest(
         acquire_account_in_flight(&state, &execution.stored, &accounts, &snapshot)?;
     let endpoint = codex_models_manifest_url(&execution);
     let version = codex_models_client_version(client_version.as_deref());
-    let fixed = match &execution.plan.model_policy {
-        RuntimeModelPolicy::Single { upstream_model } => Some(upstream_model.trim()),
-        RuntimeModelPolicy::Passthrough => None,
-    };
+    let project = !matches!(
+        &execution.plan.model_policy,
+        crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough {
+            request_filter: None
+        }
+    );
     let mut request_headers = headers.clone();
-    if fixed.is_some() {
+    if project {
         request_headers.remove("if-none-match");
     }
     loop {
@@ -1961,7 +1963,7 @@ pub(crate) async fn forward_codex_models_manifest(
             )?
         };
         access.revalidate(&state, &execution).await?;
-        if fixed.is_some()
+        if project
             && (status == StatusCode::NOT_MODIFIED
                 || (status.is_success() && decoded.preserve_content_encoding))
         {
@@ -1976,10 +1978,21 @@ pub(crate) async fn forward_codex_models_manifest(
                 &decoded.body,
             );
         }
-        if let Some(target) = fixed.filter(|_| status.is_success()) {
-            let manifest = super::codex_models::filter_manifest(&decoded.body, |id| id == target)?;
+        if project && status.is_success() {
+            let manifest =
+                super::codex_models::filter_manifest(&decoded.body, |id| {
+                    match &execution.plan.model_policy {
+                        RuntimeModelPolicy::Single { upstream_model } => {
+                            id == upstream_model.trim()
+                        }
+                        RuntimeModelPolicy::Passthrough { request_filter } => request_filter
+                            .as_ref()
+                            .is_none_or(|filter| filter.allows(id)),
+                    }
+                })?;
             return super::codex_models::projected_manifest_response(
                 serde_json::to_vec(&manifest).map_err(ProxyError::bad_gateway)?,
+                execution.plan.model_policy.request_filter(),
                 &headers,
             );
         }
@@ -2091,6 +2104,10 @@ pub async fn forward_codex_alpha_search(
         &execution.runtime_stored_view(),
         &audit_attempt,
     );
+    ProxyError::check_requested_model(
+        &execution.plan.model_policy,
+        codex_model_from_body(&body).as_deref(),
+    )?;
     let body = apply_codex_alpha_search_policy(&body, &execution)?;
     let final_model = codex_model_from_body(&body);
     ensure_share_model_available(
@@ -2739,6 +2756,43 @@ async fn forward_with_attempt(
     }
 }
 
+fn check_inference_request_model(
+    policy: &RuntimeModelPolicy,
+    route: ProxyRoute,
+    path: Option<&str>,
+    body: &[u8],
+) -> Result<(), ProxyError> {
+    if policy.request_filter().is_none() {
+        return Ok(());
+    }
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|_| ProxyError::bad_request("Invalid request JSON"))?;
+    if route != ProxyRoute::Gemini {
+        return ProxyError::check_requested_model(
+            policy,
+            value.get("model").and_then(Value::as_str),
+        );
+    }
+    let model = adapters::gemini_model_from_path(path);
+    ProxyError::check_requested_model(policy, model.as_deref())?;
+    // Inspect only protocol-defined model selectors, never user content.
+    let nested = value
+        .get("requests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .chain(value.get("generateContentRequest"))
+        .chain(value.get("generate_content_request"))
+        .chain(std::iter::once(&value));
+    for selector in nested.filter_map(|item| item.get("model")) {
+        let id = selector
+            .as_str()
+            .and_then(crate::domain::providers::gemini_ingress::native_model_id);
+        ProxyError::check_requested_model(policy, id)?;
+    }
+    Ok(())
+}
+
 async fn forward_with_attempt_inner(
     state: ServerState,
     route: ProxyRoute,
@@ -2818,9 +2872,6 @@ async fn forward_with_attempt_inner(
                 return Err(error);
             }
             request_context.share_name = Some(invocation.share_name);
-            if route != ProxyRoute::Gemini {
-                begin_share_quota_usage(&state, app, &mut request_context).await?;
-            }
             Some(guard)
         } else {
             None
@@ -2861,9 +2912,15 @@ async fn forward_with_attempt_inner(
         };
         if route == ProxyRoute::Gemini {
             validate_gemini_action(&execution.stored, gemini_path.as_deref())?;
-            if share_invocation_guard.is_some() {
-                begin_share_quota_usage(&state, app, &mut request_context).await?;
-            }
+        }
+        check_inference_request_model(
+            &execution.plan.model_policy,
+            route,
+            gemini_path.as_deref(),
+            &body,
+        )?;
+        if share_invocation_guard.is_some() {
+            begin_share_quota_usage(&state, app, &mut request_context).await?;
         }
         // USD enforcement is distinct from durable unit-independent evidence.
         let value_enforced = if let Some(share_id) = request_context.share_id.as_deref() {
@@ -7715,7 +7772,7 @@ pub async fn forward_codex_responses_ws(
         crate::domain::providers::runtime::RuntimeModelPolicy::Single { upstream_model } => {
             Some(upstream_model.clone())
         }
-        crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough => None,
+        crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough { .. } => None,
     };
     let request_timeout = execution.request_timeout();
     let first_byte_timeout = execution.stream_first_byte_timeout();
@@ -8553,7 +8610,6 @@ pub async fn forward_grok_media(
         )
         .await?;
         request_context.share_name = Some(share_name);
-        begin_share_quota_usage(&state, AppKind::Codex, &mut request_context).await?;
         Some(guard)
     } else {
         None
@@ -8640,7 +8696,6 @@ pub async fn forward_images_generations(
         )
         .await?;
         request_context.share_name = Some(share_name);
-        begin_share_quota_usage(&state, AppKind::Codex, &mut request_context).await?;
         Some(guard)
     } else {
         None
@@ -8751,7 +8806,6 @@ pub async fn forward_images_edits(
         )
         .await?;
         request_context.share_name = Some(share_name);
-        begin_share_quota_usage(&state, AppKind::Codex, &mut request_context).await?;
         Some(guard)
     } else {
         None
@@ -8995,6 +9049,61 @@ async fn forward_grok_media_with_execution_inner(
         ensure_grok_media_task_binding(&execution, binding)?;
         request_context.parent_request_id = binding.creation_request_id.clone();
     }
+    let normalized_preflight_bytes = if upstream_path.contains("/images/edits") {
+        body.len().saturating_mul(2).saturating_add(64 * 1024)
+    } else {
+        body.len()
+    };
+    if let Err(error) = request_memory.reserve_normalized(normalized_preflight_bytes) {
+        record_grok_media_memory_exhaustion(
+            &state,
+            &stored,
+            share_id.as_deref(),
+            user_email.as_deref(),
+            started,
+            &request_context,
+            UsageModelMetadata::default(),
+            &error,
+        )
+        .await;
+        return Err(error);
+    }
+    let (body, content_type) = if upstream_path.contains("/images/edits") {
+        (
+            super::grok::image_edit_body(&headers, body)?,
+            "application/json".to_string(),
+        )
+    } else {
+        (
+            body,
+            copy_header(&headers, CONTENT_TYPE)
+                .map(str::to_string)
+                .unwrap_or_else(|| "application/json".to_string()),
+        )
+    };
+    if let Err(error) = request_memory.resize_normalized(body.len()) {
+        record_grok_media_memory_exhaustion(
+            &state,
+            &stored,
+            share_id.as_deref(),
+            user_email.as_deref(),
+            started,
+            &request_context,
+            grok_media_usage_model(&body),
+            &error,
+        )
+        .await;
+        return Err(error);
+    }
+    if method == Method::POST && execution.plan.model_policy.request_filter().is_some() {
+        ProxyError::check_requested_model(
+            &execution.plan.model_policy,
+            codex_model_from_body(&body).as_deref(),
+        )?;
+    }
+    if share_invocation_guard.is_some() {
+        begin_share_quota_usage(&state, AppKind::Codex, &mut request_context).await?;
+    }
     if method == Method::POST && upstream_path == "/videos/generations" {
         super::grok::validate_video_generation_body(&body)?;
     }
@@ -9063,52 +9172,6 @@ async fn forward_grok_media_with_execution_inner(
                 grok_tenant_scope_parts(share_id.as_deref(), user_email.as_deref(), &stored);
             super::grok::namespace_session_id(tenant_scope.as_deref(), &session_id)
         });
-    let normalized_preflight_bytes = if upstream_path.contains("/images/edits") {
-        body.len().saturating_mul(2).saturating_add(64 * 1024)
-    } else {
-        body.len()
-    };
-    if let Err(error) = request_memory.reserve_normalized(normalized_preflight_bytes) {
-        record_grok_media_memory_exhaustion(
-            &state,
-            &stored,
-            share_id.as_deref(),
-            user_email.as_deref(),
-            started,
-            &request_context,
-            UsageModelMetadata::default(),
-            &error,
-        )
-        .await;
-        return Err(error);
-    }
-    let (body, content_type) = if upstream_path.contains("/images/edits") {
-        (
-            super::grok::image_edit_body(&headers, body)?,
-            "application/json".to_string(),
-        )
-    } else {
-        (
-            body,
-            copy_header(&headers, CONTENT_TYPE)
-                .map(str::to_string)
-                .unwrap_or_else(|| "application/json".to_string()),
-        )
-    };
-    if let Err(error) = request_memory.resize_normalized(body.len()) {
-        record_grok_media_memory_exhaustion(
-            &state,
-            &stored,
-            share_id.as_deref(),
-            user_email.as_deref(),
-            started,
-            &request_context,
-            grok_media_usage_model(&body),
-            &error,
-        )
-        .await;
-        return Err(error);
-    }
     let media_model = grok_media_usage_model(&body);
     let http_client = state.http_client().await;
     let mut upstream = loop {
@@ -10305,6 +10368,13 @@ async fn forward_codex_images_request(
     account_in_flight_guard: Option<AccountInFlightGuard>,
     share_invocation_guard: Option<ShareInFlightGuard>,
 ) -> Result<Response, ProxyError> {
+    ProxyError::check_requested_model(
+        &execution.plan.model_policy,
+        Some(&prepared.requested_model),
+    )?;
+    if share_invocation_guard.is_some() {
+        begin_share_quota_usage(&state, AppKind::Codex, &mut request_context).await?;
+    }
     let mut value_attempt;
     request_context.request_kind = RequestKind::Image;
     request_context.operation = match prepared.operation {
@@ -14260,6 +14330,14 @@ async fn bridge_responses_websocket_inner(
                                     .flatten()
                             });
                         let raw_starts_response = original_response_body.is_some();
+                        if let Err(error) = check_websocket_model_admission(
+                            state, &execution, &message, original_response_body.as_ref(), codex_session_model.as_deref(),
+                        ).await {
+                            downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await
+                                .map_err(|e| ProxyError::bad_gateway(e.to_string()))?;
+                            if error.status == StatusCode::CONFLICT { return Err(error); }
+                            continue;
+                        }
                         if matches!(mode, ResponsesWebsocketMode::Codex) && raw_starts_response {
                             let mismatch = pool_key.as_deref().zip(
                                 original_response_body.as_ref().and_then(previous_response_id_from_value)
@@ -19891,16 +19969,58 @@ fn codex_websocket_session_update_model(message: &TungsteniteMessage) -> Option<
         TungsteniteMessage::Binary(bytes) => bytes.as_slice(),
         _ => return None,
     };
-    let value = serde_json::from_slice::<Value>(bytes).ok()?;
-    if value.get("type").and_then(Value::as_str) != Some("session.update") {
-        return None;
+    request_session_update_model(bytes)
+}
+
+async fn check_websocket_model_admission(
+    state: &ServerState,
+    execution: &ProviderExecution,
+    message: &AxumWsMessage,
+    request: Option<&Value>,
+    inherited: Option<&str>,
+) -> Result<(), ProxyError> {
+    let session = match (request, message) {
+        (None, AxumWsMessage::Text(text)) => websocket_session_model_selector(text.as_bytes()),
+        (None, AxumWsMessage::Binary(bytes)) => websocket_session_model_selector(bytes),
+        _ => None,
+    };
+    if request.is_none() && session.is_none() {
+        return Ok(());
     }
-    value
-        .pointer("/session/model")
-        .and_then(Value::as_str)
+    let current = state
+        .providers
+        .read()
+        .await
+        .runtime_plan(execution.stored.app, &execution.stored.provider.id);
+    if current
+        .as_ref()
+        .is_none_or(|p| p.runtime_fingerprint != execution.plan.runtime_fingerprint)
+    {
+        return Err(ProxyError::conflict(
+            "WebSocket Provider policy changed; reconnect",
+        ));
+    }
+    let model = request
+        .and_then(|r| r.get("model"))
+        .or(session.as_ref())
+        .map_or(inherited, Value::as_str);
+    ProxyError::check_requested_model(&execution.plan.model_policy, model)
+}
+
+fn request_session_update_model(bytes: &[u8]) -> Option<String> {
+    websocket_session_model_selector(bytes)?
+        .as_str()
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(str::to_string)
+}
+
+fn websocket_session_model_selector(bytes: &[u8]) -> Option<Value> {
+    let mut value = serde_json::from_slice::<Value>(bytes).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("session.update") {
+        return None;
+    }
+    value.pointer_mut("/session/model").map(Value::take)
 }
 
 fn classify_responses_websocket_message(
@@ -20710,6 +20830,9 @@ fn websocket_proxy_error_body(error: &ProxyError) -> String {
         "type": "error",
         "error": {"message": error.client_message(), "type": error.error_type(), "code": error.error_code()}
     });
+    if error.error_code() == "provider_requested_model_filtered" {
+        value["error"]["details"] = json!({"scope":"provider","upstreamSent":false});
+    }
     if let Some(seconds) = error.retry_after_seconds() {
         value["headers"] = json!({"Retry-After": seconds.to_string()});
     }
@@ -48878,6 +49001,112 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         assert!(placeholder.starts_with("/workspace/"));
         assert_eq!(entry["latest_git_commit_hash"].as_str().unwrap().len(), 40);
         assert_eq!(entry["has_changes"], true);
+    }
+
+    #[tokio::test]
+    async fn request_model_filter_websocket_rejects_frames_before_opening_an_upstream_socket() {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = upstream.local_addr().unwrap();
+        let (state, mut execution) =
+            codex_bridge_test_context("filtered-frame", format!("http://{origin}")).await;
+        let policy = serde_json::from_value(
+            json!({"mode":"passthrough","requestFilter":{"mode":"denylist","models":["Blocked"]}}),
+        )
+        .unwrap();
+        let mut store = state.providers_snapshot().await;
+        Arc::make_mut(&mut execution.plan).model_policy = policy;
+        Arc::make_mut(&mut store.runtime_index).insert_plan_for_test((*execution.plan).clone());
+        state.replace_provider_store_for_test(store).await;
+        let (bridge, server) = spawn_test_responses_bridge(
+            state,
+            execution,
+            format!("ws://{origin}"),
+            None,
+            "filtered-frame",
+        )
+        .await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{bridge}/bridge"))
+            .await
+            .unwrap();
+        for frame in [
+            json!({"type":"session.update","session":{"model":"Blocked"}}),
+            json!({"type":"response.create","response":{"model":"Blocked","input":"hello"}}),
+        ] {
+            socket
+                .send(TungsteniteMessage::Text(frame.to_string()))
+                .await
+                .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(3), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let error: Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+            assert_eq!(error["error"]["code"], "provider_requested_model_filtered");
+            assert_eq!(error["error"]["details"]["upstreamSent"], false);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), upstream.accept())
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn request_model_filter_checks_gemini_path_nested_selectors_and_websocket_events() {
+        let policy: RuntimeModelPolicy = serde_json::from_value(
+            json!({"mode":"passthrough","requestFilter":{"mode":"allowlist","models":["Allowed"]}}),
+        )
+        .unwrap();
+        let check = |path: &str, body: Value| {
+            check_inference_request_model(
+                &policy,
+                ProxyRoute::Gemini,
+                Some(path),
+                body.to_string().as_bytes(),
+            )
+        };
+        assert!(check(
+            "models/Allowed:batchEmbedContents",
+            json!({"requests":[{"model":"models/Allowed"}]})
+        )
+        .is_ok());
+        for (path, body) in [
+            ("models/allowed:countTokens", json!({})),
+            (
+                "models/Allowed:countTokens",
+                json!({"generateContentRequest":{"model":"models/Other"}}),
+            ),
+            (
+                "models/Allowed:batchEmbedContents",
+                json!({"requests":[{"model":"models/Other"}]}),
+            ),
+        ] {
+            assert_eq!(
+                check(path, body).unwrap_err().error_code(),
+                "provider_requested_model_filtered"
+            );
+        }
+        let inherited = request_session_update_model(
+            br#"{"type":"session.update","session":{"model":"Other"}}"#,
+        );
+        let frame = AxumWsMessage::Text(
+            json!({"type":"response.create","response":{"input":"hello"}}).to_string(),
+        );
+        let body = axum_responses_websocket_http_body(&frame).unwrap().unwrap();
+        let rejected = ProxyError::check_requested_model(
+            &policy,
+            body.get("model")
+                .and_then(Value::as_str)
+                .or(inherited.as_deref()),
+        )
+        .unwrap_err();
+        let event: Value = serde_json::from_str(&websocket_proxy_error_body(&rejected)).unwrap();
+        assert_eq!(
+            event["error"]["details"],
+            json!({"scope":"provider","upstreamSent":false})
+        );
     }
 
     #[test]

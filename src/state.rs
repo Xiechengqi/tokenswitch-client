@@ -164,6 +164,7 @@ mod codex_quota;
 mod codex_refresh_claim;
 mod grok_media_resident;
 mod in_flight;
+mod model_filters;
 mod provider_bundle;
 pub(crate) mod provider_model_menu;
 mod share_capability;
@@ -1012,6 +1013,7 @@ struct NegotiatedShareCapabilities {
     provider_identity: bool,
     gemini_ingress: bool,
     configured_support: bool,
+    model_filter: bool,
     free_access_intent: bool,
     subdomain_intent: bool,
     buddy_quota_presentation: bool,
@@ -3645,10 +3647,20 @@ fn apply_codex_workspace_rebind_transaction(config_dir: &Path) -> anyhow::Result
     Ok(true)
 }
 
+#[cfg(test)]
 fn validate_server_backup_restore_stage(
     config_dir: &Path,
     stage_dir: &Path,
     manifest: &crate::infra::backup::BackupManifest,
+) -> anyhow::Result<()> {
+    validate_restore_stage_with_model_policy(config_dir, stage_dir, manifest, |_, _, _| Ok(()))
+}
+
+fn validate_restore_stage_with_model_policy(
+    config_dir: &Path,
+    stage_dir: &Path,
+    manifest: &crate::infra::backup::BackupManifest,
+    preflight: impl FnOnce(&ProviderStore, &AccountStore, &ShareStore) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let includes = |name: &str| manifest.files.iter().any(|file| file.file_name == name);
     anyhow::ensure!(
@@ -3803,11 +3815,23 @@ fn validate_server_backup_restore_stage(
             includes_sqlite && includes_sqlite_marker,
             "SQLite backup must contain both database and migration marker"
         );
-        crate::repository::server_sqlite::validate_backup_pair_with_reference_validation(
+        return crate::repository::server_sqlite::validate_backup_pair_with_reference_validation(
             stage_dir,
-            validate_references,
+            |providers, accounts, shares| {
+                validate_references(providers, accounts, shares)?;
+                preflight(providers, accounts, shares)
+            },
         )
-        .context("validate staged Server SQLite backup")?;
+        .context("validate staged Server SQLite backup");
+    }
+    if !crate::repository::server_sqlite::is_committed(config_dir)? {
+        if let (Some(p), Some(a), Some(s)) = (
+            staged_providers.as_ref(),
+            staged_accounts.as_ref(),
+            staged_shares.as_ref(),
+        ) {
+            preflight(p, a, s)?;
+        }
     }
     Ok(())
 }
@@ -4435,6 +4459,36 @@ fn apply_provider_write_drafts(
     drafts: Vec<ProviderWriteDraft>,
     accounts: &AccountStore,
 ) -> Result<(Vec<StoredProvider>, bool), ProviderCommandError> {
+    for draft in &drafts {
+        if let Some(old) = store
+            .providers
+            .iter()
+            .find(|p| p.app == draft.app && p.provider.id == draft.provider.id)
+        {
+            let old_filter = crate::domain::providers::model_routing::configured_request_filter(
+                &old.provider.settings_config,
+            )
+            .map_err(|e| ProviderCommandError::Invalid(e.to_string()))?;
+            if old_filter.is_some()
+                && draft
+                    .provider
+                    .settings_config
+                    .pointer("/modelMapping/requestFilter")
+                    .is_none()
+                && draft
+                    .provider
+                    .settings_config
+                    .pointer("/model_mapping/requestFilter")
+                    .is_none()
+            {
+                return Err(ProviderCommandError::Conflict {
+                    code: "provider_request_filter_editor_upgrade_required",
+                    message: "Supply requestFilter explicitly when editing a filtered Provider"
+                        .into(),
+                });
+            }
+        }
+    }
     apply_provider_write_drafts_with_binding_mode(
         store,
         drafts,
@@ -8701,7 +8755,7 @@ impl ServerStateInner {
     }
 
     async fn restore_backup_owned(
-        &self,
+        self: &Arc<Self>,
         backup_id: String,
     ) -> anyhow::Result<crate::infra::backup::BackupRestoreResult> {
         let _backup_operation = self.backup_operations.lock().await;
@@ -8731,6 +8785,12 @@ impl ServerStateInner {
         }
         let workspace_only = self.market_workspace.boot_lease.is_some();
         let config_dir = self.config_dir.clone();
+        let state = self.clone();
+        let before = self.providers.read().await.clone();
+        let existing = self.shares.read().await.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let preflight_rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rejected = preflight_rejected.clone();
         let restore_result = tokio::task::spawn_blocking(move || {
             crate::infra::backup::restore_backup_with_validator(
                 &config_dir,
@@ -8744,7 +8804,22 @@ impl ServerStateInner {
                                 .all(|f| crate::market_lease::portable_name(&f.file_name)),
                         "backup contains installation-owned files"
                     );
-                    validate_server_backup_restore_stage(&config_dir, stage_dir, manifest)?;
+                    validate_restore_stage_with_model_policy(
+                        &config_dir,
+                        stage_dir,
+                        manifest,
+                        |next, accounts, shares| {
+                            let mut next = next.clone();
+                            next.rebuild_runtime_index(accounts)?;
+                            let checked = runtime.block_on(state.reserve_restored_filter_changes(
+                                &existing, &before, shares, &next,
+                            ));
+                            if checked.is_err() {
+                                rejected.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            checked
+                        },
+                    )?;
                     crate::repository::server_sqlite::value_quota::write_restore_fence(
                         &config_dir,
                     )?;
@@ -8756,6 +8831,10 @@ impl ServerStateInner {
         .context("backup restore task panicked")?;
         let result = match restore_result {
             Ok(result) => result,
+            // A rejected model-policy preflight exits before the backup replaces any files.
+            Err(error) if preflight_rejected.load(std::sync::atomic::Ordering::Relaxed) => {
+                return Err(error)
+            }
             Err(error) => {
                 // Some files may already have been replaced. Never continue
                 // admitting finite account quotas against the old in-memory
@@ -11020,6 +11099,8 @@ impl ServerStateInner {
             }
         }
 
+        self.reserve_provider_filter_changes(&shares, &current, &candidate)
+            .await?;
         let config_dir = self.config_dir.clone();
         let persisted_candidate = candidate.clone();
         let persist_result = tokio::task::spawn_blocking(move || {
@@ -19470,6 +19551,10 @@ impl ServerStateInner {
                             .capabilities
                             .iter()
                             .any(|c| c == "geminiIngressV1"),
+                        model_filter: capability
+                            .capabilities
+                            .iter()
+                            .any(|c| c == "shareProviderModelFilterV1"),
                         configured_support: capability
                             .capabilities
                             .iter()
@@ -21963,6 +22048,7 @@ pub(crate) async fn authoritative_share_descriptor(
             .get(share_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("share not found"))?;
+        state.check_model_filter_support(&share, &providers).await?;
         let expected_config_revision = share.config_revision;
         let descriptor = state.describe_share(&share, &providers, &accounts).await?;
         let mut descriptor = client::canonicalize_share_descriptor(&config, descriptor)?;
@@ -23507,6 +23593,7 @@ fn build_router_share_upsert_ops_with_policy<'a>(
         let provider_identity_supported = state.router_supports_provider_identity().await;
         let gemini_ingress_supported = state.router_supports_gemini_ingress().await;
         let configured_support_supported = state.router_supports_configured_support().await;
+        let filter_supported = state.router_supports_model_filter().await;
         let (buddy_quota_supported, devin_plan_period_supported) =
             state.router_quota_presentation_capabilities().await;
         let termination_archive_since_ms = if state.router_supports_share_termination().await {
@@ -23530,7 +23617,11 @@ fn build_router_share_upsert_ops_with_policy<'a>(
             .filter_map(|share| {
                 let enabled = crate::domain::sharing::shares::share_enabled_apps(share);
                 let only_gemini = enabled.len() == 1 && enabled.contains(&AppKind::Gemini);
-                let reason = if enabled.is_empty() {
+                let reason = if !filter_supported
+                    && model_filters::share_has_filter(share, &providers)
+                {
+                    "SHARE_PROVIDER_MODEL_FILTER_ROUTER_UPGRADE_REQUIRED"
+                } else if enabled.is_empty() {
                     "SHARE_APP_API_DISABLED"
                 } else if enabled.iter().all(|app| {
                     share
@@ -24473,6 +24564,7 @@ async fn issue_share_tunnel_lease(
     if !share.enabled || share.status != "active" {
         anyhow::bail!("share is not active");
     }
+    state.check_model_filter_support(&share, &providers).await?;
     let descriptor = state.describe_share(&share, &providers, &accounts).await?;
     let mut descriptor = descriptor;
     state
@@ -30879,7 +30971,9 @@ mod tests {
                 .await
                 .unwrap()
                 .model_policy,
-            crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough
+            crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough {
+                request_filter: None
+            }
         ));
     }
 

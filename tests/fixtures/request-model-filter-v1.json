@@ -1,0 +1,120 @@
+[
+  {
+    "filter": {
+      "mode": "allowlist",
+      "models": [
+        " a ",
+        "a",
+        "models/b"
+      ]
+    },
+    "decisions": {
+      "a": true,
+      "A": false,
+      "b": false,
+      "models/b": true,
+      "auto": false
+    }
+  },
+  {
+    "filter": {
+      "mode": "denylist",
+      "models": [
+        "A"
+      ]
+    },
+    "decisions": {
+      "A": false,
+      "a": true,
+      "new-model": true
+    }
+  },
+  {
+    "filter": {
+      "mode": "allowlist",
+      "models": []
+    },
+    "invalid": true
+  },
+  {
+    "filter": {
+      "mode": "denylist",
+      "models": [
+        "*"
+      ]
+    },
+    "invalid": true
+  },
+  {
+    "filter": {
+      "mode": "denylist",
+      "models": []
+    },
+    "decisions": {
+      "a": true
+    }
+  },
+  {
+    "filter": {
+      "mode": "allowlist",
+      "models": [
+        "a",
+        " a ",
+        "A",
+        "x/1"
+      ]
+    },
+    "decisions": {
+      "a": true,
+      "A": true,
+      "x/1": true,
+      "x/2": false
+    }
+  },
+  {
+    "filter": {
+      "mode": "none",
+      "models": [
+        "a"
+      ]
+    },
+    "invalid": true
+  },
+  {
+    "filter": {
+      "mode": "allowlist",
+      "models": [
+        "a"
+      ],
+      "extra": 1
+    },
+    "invalid": true
+  },
+  {
+    "filter": {
+      "mode": "allowlist",
+      "models": [
+        "x\nz"
+      ]
+    },
+    "invalid": true
+  },
+  {
+    "filter": {
+      "mode": "allowlist",
+      "models": [
+        " "
+      ]
+    },
+    "invalid": true
+  },
+  {
+    "filter": {
+      "mode": "denylist",
+      "models": [
+        "界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界"
+      ]
+    },
+    "invalid": true
+  }
+]

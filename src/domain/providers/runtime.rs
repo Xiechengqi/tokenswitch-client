@@ -439,11 +439,32 @@ pub enum RuntimeConfigurationState {
 #[serde(
     tag = "mode",
     rename_all = "snake_case",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum RuntimeModelPolicy {
-    Passthrough,
-    Single { upstream_model: String },
+    Passthrough {
+        #[serde(
+            default,
+            deserialize_with = "crate::domain::providers::request_filter::optional_filter",
+            skip_serializing_if = "Option::is_none"
+        )]
+        request_filter: Option<crate::domain::providers::request_filter::RequestModelFilter>,
+    },
+    Single {
+        upstream_model: String,
+    },
+}
+
+impl RuntimeModelPolicy {
+    pub fn request_filter(
+        &self,
+    ) -> Option<&crate::domain::providers::request_filter::RequestModelFilter> {
+        match self {
+            Self::Passthrough { request_filter } => request_filter.as_ref(),
+            Self::Single { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1179,8 +1200,14 @@ fn runtime_model_policy(
         }
         None => configured_kind.unwrap_or(ModelPolicyKind::Passthrough),
     };
+    let request_filter =
+        super::model_routing::configured_request_filter(&stored.provider.settings_config)?;
+    anyhow::ensure!(
+        request_filter.is_none() || kind == ModelPolicyKind::Passthrough,
+        "requestFilter requires passthrough mode"
+    );
     match kind {
-        ModelPolicyKind::Passthrough => Ok(RuntimeModelPolicy::Passthrough),
+        ModelPolicyKind::Passthrough => Ok(RuntimeModelPolicy::Passthrough { request_filter }),
         ModelPolicyKind::Single => runtime_single_model(&stored.provider.settings_config)
             .or_else(|| profile.and_then(|profile| profile.default_upstream_model.clone()))
             .map(|upstream_model| RuntimeModelPolicy::Single { upstream_model })
@@ -1461,7 +1488,7 @@ pub fn zen_fixed_test_model(stored: &StoredProvider) -> Option<String> {
         .and_then(|id| profile_by_id(id.as_str()));
     match runtime_model_policy(stored, profile).ok()? {
         RuntimeModelPolicy::Single { upstream_model } => Some(upstream_model),
-        RuntimeModelPolicy::Passthrough => None,
+        RuntimeModelPolicy::Passthrough { .. } => None,
     }
 }
 
@@ -1479,7 +1506,7 @@ pub fn buddy_fixed_test_model(stored: &StoredProvider) -> Option<String> {
         .and_then(|id| profile_by_id(id.as_str()));
     match runtime_model_policy(stored, profile).ok()? {
         RuntimeModelPolicy::Single { upstream_model } => Some(upstream_model),
-        RuntimeModelPolicy::Passthrough => None,
+        RuntimeModelPolicy::Passthrough { .. } => None,
     }
 }
 
@@ -2622,7 +2649,9 @@ mod tests {
 
             assert_eq!(
                 plan.model_policy,
-                RuntimeModelPolicy::Passthrough,
+                RuntimeModelPolicy::Passthrough {
+                    request_filter: None
+                },
                 "{}",
                 profile.profile_id
             );
@@ -2816,7 +2845,12 @@ mod tests {
         assert_eq!(plan.driver_id.as_str(), "http.anthropic_messages");
         assert_eq!(plan.upstream_protocol, UpstreamProtocol::AnthropicMessages);
         assert_eq!(plan.endpoint, "https://relay.example.test/v1");
-        assert_eq!(plan.model_policy, RuntimeModelPolicy::Passthrough);
+        assert_eq!(
+            plan.model_policy,
+            RuntimeModelPolicy::Passthrough {
+                request_filter: None
+            }
+        );
         assert_eq!(plan.configuration_state, RuntimeConfigurationState::Ready);
         assert_eq!(
             plan.auth_ref,
@@ -2859,7 +2893,12 @@ mod tests {
 
         let plan = compile_runtime_plan(&stored, &accounts).unwrap();
 
-        assert_eq!(plan.model_policy, RuntimeModelPolicy::Passthrough);
+        assert_eq!(
+            plan.model_policy,
+            RuntimeModelPolicy::Passthrough {
+                request_filter: None
+            }
+        );
         assert_eq!(plan.configuration_state, RuntimeConfigurationState::Ready);
         assert_ne!(plan.runtime_fingerprint, single.runtime_fingerprint);
     }

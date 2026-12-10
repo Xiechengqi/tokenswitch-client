@@ -17,7 +17,8 @@ const mocks = vi.hoisted(() => ({
   toastSuccess: vi.fn(), toastWarning: vi.fn(),
   validateBundleDraft: vi.fn(), previewGrant: vi.fn(), preflight: vi.fn(),
   shares: [] as ShareRecord[],
-  fetchBuddyAccountModels: vi.fn(), fetchDevinAccountModels: vi.fn(), getBundles: vi.fn(), getBundleDeletePreview: vi.fn(),
+  fetchBuddyAccountModels: vi.fn(), fetchDevinAccountModels: vi.fn(), fetchSavedModels: vi.fn(),
+  getBundles: vi.fn(), getBundleDeletePreview: vi.fn(),
   accounts: [] as ManagedAuthAccount[],
 }));
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: mocks.toastSuccess, warning: mocks.toastWarning } }));
@@ -29,6 +30,7 @@ vi.mock("@/lib/api/providers", () => ({ providersApi: {
   validateBundleDraft: mocks.validateBundleDraft,
   fetchBuddyAccountModels: mocks.fetchBuddyAccountModels,
   fetchDevinAccountModels: mocks.fetchDevinAccountModels,
+  fetchSavedModels: mocks.fetchSavedModels,
   getRequestDefaults: async () => ({ requestTimeoutSeconds: 300, streamFirstByteTimeoutSeconds: 120, streamIdleTimeoutSeconds: 300 }),
   getHealthCheckConfig: async () => ({ timeoutSeconds: 30, maxRetries: 0, degradedThresholdSeconds: 10, testModels: { claude: "test", codex: "test", gemini: "test" } }),
 } }));
@@ -88,12 +90,128 @@ beforeEach(() => {
   mocks.shares = [];
   mocks.preflight.mockResolvedValue({canShare:true});
   mocks.validateBundleDraft.mockResolvedValue({ requiresRebind: false });
+  mocks.fetchSavedModels.mockResolvedValue({ models: [] });
   mocks.fetchBuddyAccountModels.mockImplementation(async (identity) => ({
     ...identity, models: [{ id: "hy3", upstreamModel: "hy3" }], source: "fixture", stale: false, fetchedAtMs: 1,
   }));
 });
 
 describe("Provider Bundle editor save stages", () => {
+  it("keeps independent filters on cancel and applies the explicitly selected App when merging", async () => {
+    const bundle = fixture();
+    bundle.modelPolicyScope = "per_app";
+    for (const surface of Object.values(bundle.surfaces)) {
+      if (!surface) continue;
+      surface.provider.settingsConfig.modelMapping = {
+        mode: "passthrough",
+        requestFilter: { mode: surface.app === "codex" ? "denylist" : "allowlist", models: [`${surface.app}-only`] },
+      };
+    }
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2, modelPolicyScope: "global" });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const findButton = (parent: Element, key: string) => Array.from(parent.querySelectorAll("button"))
+      .find((button) => button.textContent === i18n.t(key))!;
+    const openMerge = async () => {
+      const tab = findButton(container, "providerBundle.modelScopeGlobal");
+      await act(async () => tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
+      return document.querySelector<HTMLElement>('[role="dialog"]')!;
+    };
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}>
+        <ProviderBundleEditor bundle={bundle} onSaved={mocks.onSaved} onCancel={() => {}} />
+      </QueryClientProvider>));
+      const dialog = await openMerge();
+      expect(findButton(dialog, "providerBundle.modelScopeMergeConfirm").disabled).toBe(true);
+      await act(async () => findButton(dialog, "common.cancel").click());
+      expect(container.querySelectorAll("select:has(option[value=allowlist])")).toHaveLength(3);
+      const reopened = await openMerge();
+      const codex = Array.from(reopened.querySelectorAll("label"))
+        .find((label) => label.textContent?.includes("codex-only"))!;
+      await act(async () => codex.querySelector("input")!.click());
+      await act(async () => findButton(reopened, "providerBundle.modelScopeMergeConfirm").click());
+      const filters = container.querySelectorAll<HTMLSelectElement>("select:has(option[value=allowlist])");
+      expect(filters).toHaveLength(1);
+      expect(filters[0].value).toBe("denylist");
+      await act(async () => saveButton().click());
+      expect(mocks.upsertBundle).toHaveBeenCalledWith(expect.objectContaining({
+        modelPolicyScope: "global", requestFilter: { mode: "denylist", models: ["codex-only"] },
+      }));
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+      container.remove();
+    }
+  });
+
+  it("opens the linked Bundle and saves the selected passthrough filter with the typed model ID", async () => {
+    const bundle = fixture();
+    for (const resource of Object.values(bundle.surfaces)) {
+      if (resource) resource.provider.settingsConfig.modelMapping = {
+        mode: "passthrough", requestFilter: { mode: "denylist", models: ["Alpha"] },
+      };
+    }
+    const codex = bundle.surfaces.codex!;
+    codex.credentialSlots.push("/settingsConfig/extraHeaders/X-Project");
+    codex.runtime = {
+      providerKey: { app: "codex", providerId: bundle.id }, providerRevision: codex.revision,
+      profileId: codex.profileId!, profileSchemaRevision: 1,
+      driverId: "http.openai_responses", driverContractRevision: 1,
+      endpoint: "https://example.invalid/v1", upstreamProtocol: "open_ai_responses",
+      outboundIdentityPolicy: {}, authRef: {}, driverOptions: {}, configurationState: "ready",
+      modelPolicy: { mode: "passthrough", requestFilter: { mode: "denylist", models: ["Alpha"] } },
+      probePolicyFingerprint: "probe", runtimeFingerprint: "saved-codex",
+      transportPolicy: { timeoutMs: 5_000, redirectPolicy: "same_origin", directConnection: true },
+    };
+    mocks.fetchSavedModels.mockResolvedValue({ models: [{ id: "menu-id", upstreamModel: "wire-alias" }] });
+    mocks.getBundles.mockResolvedValue([bundle]);
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const previousUrl = window.location.href;
+    try {
+      window.history.replaceState(null, "", "?view=providers&editBundle=custom-editor");
+      await act(async () => root.render(
+        <QueryClientProvider client={client}><ProviderBundlesPage /></QueryClientProvider>,
+      ));
+      const mode = await vi.waitFor(() => {
+        const select = container.querySelector<HTMLSelectElement>("select:has(option[value=allowlist])");
+        expect(select?.value).toBe("denylist");
+        return select!;
+      });
+      expect(window.location.search).toBe("?view=providers");
+      await vi.waitFor(() => expect(container.querySelector('datalist option[value="menu-id"]')).not.toBeNull());
+      expect(container.querySelector('datalist option[value="wire-alias"]')).toBeNull();
+      expect(mocks.fetchSavedModels).toHaveBeenCalledWith({
+        app: "codex", providerId: bundle.id, providerRevision: codex.revision, runtimeFingerprint: "saved-codex",
+      }, expect.anything());
+      await act(async () => {
+        mode.value = "allowlist";
+        mode.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await act(async () => {
+        const input = Array.from(container.querySelectorAll<HTMLInputElement>("input[list]"))
+          .find((item) => item.getAttribute("aria-label") === i18n.t("providerBundle.requestModelId"))!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, " model-B ");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => saveButton().click());
+      expect(mocks.upsertBundle).toHaveBeenCalledWith(expect.objectContaining({
+        id: bundle.id, modelPolicyScope: "global", modelPolicy: "passthrough", requestFilterVersion: 1,
+        requestFilter: { mode: "allowlist", models: ["Alpha", "model-B"] },
+      }));
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+      window.history.replaceState(null, "", previousUrl);
+      container.remove();
+    }
+  });
+
   it.each(["family.cursor_oauth", "family.cursor_api_key"])(
     "opens a read-only %s migration preview and starts a separately bound Grok draft",
     async (familyId) => {

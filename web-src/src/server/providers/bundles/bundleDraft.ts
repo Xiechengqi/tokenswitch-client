@@ -6,6 +6,7 @@ import type {
   ProviderCredentialPatches,
   ProviderCustomBinding,
   ProviderModelPolicyScope,
+  RequestModelFilter,
   ProviderResource,
   ProviderRuntimePlan,
 } from "@/lib/api/providers";
@@ -92,11 +93,17 @@ export interface BundleHeaderDraft {
   removed: boolean;
 }
 
+// Keep uncommitted input in the draft so a direct save includes the last ID.
+export interface DraftRequestModelFilter extends RequestModelFilter {
+  input?: string;
+}
+
 export interface BundleSurfaceEditorDraft {
   app: CoreProviderApp;
   enabled: boolean;
   profileId: string;
   modelPolicy: ProviderModelPolicy;
+  requestFilter?: DraftRequestModelFilter;
   upstreamModel: string;
   endpoint: string;
   driverOptions: {
@@ -141,6 +148,7 @@ export interface ProviderBundleEditorDraft {
   awsRegion: string;
   modelPolicyScope: ProviderModelPolicyScope;
   modelPolicy: ProviderModelPolicy;
+  requestFilter?: DraftRequestModelFilter;
   upstreamModel: string;
   testApp: CoreProviderApp;
   testModel: string;
@@ -180,6 +188,20 @@ export function bundleProbeModel(
     inheritedModel,
     effectiveModel: fixedModel || draft.surfaceTestModels[app]?.trim() || inheritedModel,
   };
+}
+
+export function excludedProbeModel(draft: ProviderBundleEditorDraft, app: CoreProviderApp, globalDefault?: string): string | undefined {
+  const surface = draft.surfaces.find((item) => item.app === app);
+  if (!surface?.enabled) return;
+  const policy = draft.modelPolicyScope === "global" ? draft : surface;
+  const rule = policy.modelPolicy === "passthrough" && policy.requestFilter;
+  if (!rule) return;
+  const model = bundleProbeModel(draft, app, globalDefault).effectiveModel;
+  if (!model) return;
+  const provider = profileById(surface.profileId)?.compatibilityProviderType ?? "";
+  const exact = ["devin_oauth","qoder_cosy","trae_raw_chat","trae_raw_chat_intl"].includes(provider);
+  const wire = app === "codex" && !exact ? model.replace(/[@#].+$/, "") : model;
+  return rule.models.includes(wire) === (rule.mode === "allowlist") ? undefined : wire;
 }
 
 export function resolvePersistedCodexControlTarget(
@@ -409,7 +431,10 @@ function defaultsToPerAppModelPolicy(family: ProviderFamilySpec): boolean {
 export function supportsPerAppModelPolicy(family: ProviderFamilySpec): boolean {
   return (
     requiresPerAppModelPolicy(family) ||
-    configurableModelSurfaceCount(family) >= 2
+    family.surfaces.filter(({ profileId }) => {
+      const profile = profileById(profileId);
+      return profile && modelPoliciesForProfile(profile).includes("passthrough");
+    }).length >= 2
   );
 }
 
@@ -452,7 +477,7 @@ export function defaultUpstreamModelForFamily(
 function initialBundleModel(
   family: ProviderFamilySpec,
   surfaces: BundleSurfaceEditorDraft[],
-): { policy: ProviderModelPolicy; upstreamModel: string } {
+): { policy: ProviderModelPolicy; upstreamModel: string; requestFilter?: RequestModelFilter } {
   const source = modelControlSurface(family, surfaces);
   const allowedPolicies = modelPoliciesForFamily(family);
   return {
@@ -460,6 +485,7 @@ function initialBundleModel(
       ? source.modelPolicy
       : (allowedPolicies[0] ?? source.modelPolicy),
     upstreamModel: source.upstreamModel,
+    requestFilter: source.requestFilter,
   };
 }
 
@@ -491,6 +517,17 @@ function configuredSlot(
 ): string | undefined {
   const suffix = canonical.slice(canonical.lastIndexOf("/"));
   return slots.find((slot) => slot === canonical || slot.endsWith(suffix));
+}
+
+function storedRequestFilter(mapping: unknown): RequestModelFilter | undefined {
+  if (!mapping || typeof mapping !== "object" || !("requestFilter" in mapping)) return;
+  const filter = mapping.requestFilter;
+  if (!filter || typeof filter !== "object" || !("mode" in filter) || !("models" in filter)) return;
+  const { mode, models } = filter;
+  if ((mode === "allowlist" || mode === "denylist") && Array.isArray(models) &&
+      models.every((id): id is string => typeof id === "string")) {
+    return normalizeRequestFilter({ mode, models });
+  }
 }
 
 function surfaceFromResource(
@@ -543,6 +580,9 @@ function surfaceFromResource(
   const endpoint = runtime?.endpoint ?? readEndpoint(settings, app);
   const modelPolicy =
     runtime?.modelPolicy.mode ?? readModelPolicy(settings, profile);
+  const requestFilter = runtime
+    ? (runtime.modelPolicy.mode === "passthrough" ? runtime.modelPolicy.requestFilter : undefined)
+    : (modelPolicy === "passthrough" ? storedRequestFilter(settings.modelMapping) : undefined);
   const upstreamModel =
     runtime?.modelPolicy.mode === "single"
       ? runtime.modelPolicy.upstreamModel
@@ -554,6 +594,7 @@ function surfaceFromResource(
     enabled,
     profileId,
     modelPolicy,
+    requestFilter,
     upstreamModel,
     endpoint,
     driverOptions: {
@@ -681,6 +722,7 @@ export function createProviderBundleDraft(
       ? "per_app"
       : "global",
     modelPolicy: model.policy,
+    requestFilter: model.requestFilter,
     upstreamModel: model.upstreamModel,
     testApp,
     testModel: (testProfile && profileById(testProfile)?.defaultTestModel) || "",
@@ -756,6 +798,7 @@ export function editProviderBundleDraft(
       ? "per_app"
       : bundle.modelPolicyScope,
     modelPolicy: model.policy,
+    requestFilter: model.requestFilter,
     upstreamModel: model.upstreamModel,
     testApp: defaultBundleTestApp(family, surfaces),
     testModel: bundle.testApp === defaultBundleTestApp(family, surfaces) ? bundle.testModel ?? "" : "",
@@ -845,30 +888,45 @@ export function updateSurfaceModel(
   return { ...surface, modelPolicy: policy, upstreamModel };
 }
 
+export function normalizeRequestFilter(filter?: DraftRequestModelFilter): RequestModelFilter | undefined {
+  if (!filter) return undefined;
+  const ids = filter.input?.trim() ? [...filter.models, filter.input] : filter.models;
+  if (filter.mode === "denylist" && !ids.length) return undefined;
+  return { mode: filter.mode, models: [...new Set(ids.map((id) => id.trim()))].sort() };
+}
+
+export function validRequestModelId(id: string): boolean {
+  return Boolean(id.trim()) && new TextEncoder().encode(id.trim()).length <= 256 &&
+    !Array.from(id.trim()).some((char) => char === "*" || char.charCodeAt(0) < 32 ||
+      (char.charCodeAt(0) >= 127 && char.charCodeAt(0) <= 159));
+}
+
 export function changeModelPolicyScope(
   draft: ProviderBundleEditorDraft,
   scope: ProviderModelPolicyScope,
+  sourceApp?: CoreProviderApp,
 ): ProviderBundleEditorDraft {
   const family = familyById(draft.familyId);
   const nextScope =
     family && requiresPerAppModelPolicy(family) ? "per_app" : scope;
   if (nextScope === draft.modelPolicyScope) return draft;
   if (nextScope === "global") {
-    return { ...draft, modelPolicyScope: nextScope };
+    const source = draft.surfaces.find((surface) => surface.app === sourceApp) ?? draft.surfaces[0];
+    return { ...draft, modelPolicyScope: nextScope, modelPolicy: source.modelPolicy,
+      upstreamModel: source.upstreamModel, requestFilter: source.requestFilter };
   }
   return {
     ...draft,
     modelPolicyScope: nextScope,
     surfaces: draft.surfaces.map((surface) => {
       const profile = profileById(surface.profileId);
-      if (!profile || !profileHasConfigurableModelPolicy(profile))
-        return surface;
+      if (!profile) return surface;
       const allowed = modelPoliciesForProfile(profile);
       const policy = allowed.includes(draft.modelPolicy)
         ? draft.modelPolicy
         : (allowed[0] ?? surface.modelPolicy);
       return updateSurfaceModel(
-        surface,
+        { ...surface, requestFilter: policy === "passthrough" ? draft.requestFilter : undefined },
         policy,
         policy === "single"
           ? draft.upstreamModel.trim() ||
@@ -884,15 +942,9 @@ export function changeModelPolicyScope(
 export function perAppModelPoliciesDiffer(
   draft: ProviderBundleEditorDraft,
 ): boolean {
-  const signatures = draft.surfaces.flatMap((surface) => {
-    const profile = profileById(surface.profileId);
-    if (!profile || !profileHasConfigurableModelPolicy(profile)) return [];
-    return [
-      surface.modelPolicy === "single"
-        ? `single:${surface.upstreamModel.trim()}`
-        : "passthrough",
-    ];
-  });
+  const signatures = draft.surfaces.map((surface) => surface.modelPolicy === "single"
+    ? JSON.stringify(["single", surface.upstreamModel.trim()])
+    : JSON.stringify(["passthrough", normalizeRequestFilter(surface.requestFilter)]));
   return new Set(signatures).size > 1;
 }
 
@@ -1068,6 +1120,8 @@ function surfaceWriteDraft(
     app: surface.app,
     enabled: surface.enabled,
     profileId: surface.profileId,
+    requestFilter: draft.modelPolicyScope === "per_app" && surface.modelPolicy === "passthrough"
+      ? normalizeRequestFilter(surface.requestFilter) : undefined,
     modelPolicy:
       draft.modelPolicyScope === "per_app" &&
       profileHasConfigurableModelPolicy(profile)
@@ -1273,6 +1327,13 @@ export function validateProviderBundleDraftIssue(
       "This Provider requires independent App model policies",
     );
   }
+  const policies = draft.modelPolicyScope === "global" ? [draft] : draft.surfaces;
+  for (const policy of policies) {
+    const filter = policy.modelPolicy === "passthrough" && normalizeRequestFilter(policy.requestFilter);
+    if (filter && (!filter.models.length || filter.models.length > 100 || !filter.models.every(validRequestModelId))) {
+      return issue("requestFilterInvalid", "modelPolicy", "Enter 1–100 exact request model IDs", "app" in policy ? policy.app : undefined);
+    }
+  }
   if (draft.modelPolicyScope === "global") {
     const allowedModelPolicies = modelPoliciesForFamily(family);
     if (!allowedModelPolicies.includes(draft.modelPolicy)) {
@@ -1465,6 +1526,9 @@ export function toProviderBundleWriteDraft(
     icon: draft.icon,
     iconColor: draft.iconColor,
     buddyLoginSite: draft.buddyLoginSite,
+    requestFilterVersion: 1,
+    requestFilter: draft.modelPolicyScope === "global" && draft.modelPolicy === "passthrough"
+      ? normalizeRequestFilter(draft.requestFilter) : undefined,
     modelPolicyScope: draft.modelPolicyScope,
     modelPolicy:
       draft.modelPolicyScope === "global" ? draft.modelPolicy : undefined,

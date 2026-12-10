@@ -197,7 +197,7 @@ pub(super) fn buddy_share_models(
             .filter(|cap| cap.upstream_default_reasoning_effort().is_ok())
     };
     match &execution.plan.model_policy {
-        RuntimeModelPolicy::Passthrough => {
+        RuntimeModelPolicy::Passthrough { .. } => {
             for id in &catalog.enabled_models {
                 if let Some(cap) = routable(id) {
                     visible.insert(id.clone(), Some(cap));
@@ -318,7 +318,7 @@ fn visible_catalog_rows<'a>(
             execution.stored.provider_type,
         );
         return match &execution.plan.model_policy {
-            RuntimeModelPolicy::Passthrough => {
+            RuntimeModelPolicy::Passthrough { .. } => {
                 let mut rows: BTreeMap<_, _> = models
                     .iter()
                     .map(|model| (model.id.clone(), model))

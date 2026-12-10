@@ -7,6 +7,7 @@ import type {
 } from "@/lib/api/providers";
 import { customAuthSchemesForProtocol, familyById, profileById, providerRegistry } from "@/server/providerRegistry";
 import {
+  normalizeRequestFilter,
   automaticBundleProbeApp,
   bundleProbeModel,
   changeModelPolicyScope,
@@ -1209,4 +1210,30 @@ it("Zen supports global and per-App fixed models without credentials", () => {
   const perApp = changeModelPolicyScope(fixed, "per_app");
   expect(perApp.modelPolicyScope).toBe("per_app");
   expect(toProviderBundleWriteDraft(perApp).surfaces.every(surface => surface.modelPolicy === "single" && surface.upstreamModel === "chat-free")).toBe(true);
+});
+
+it("copies global filters to every independent surface and explicitly merges the selected policy", () => {
+  const family = familyById("family.grok_oauth")!;
+  const global = updateBundleModel(createProviderBundleDraft(family),"passthrough","");
+  global.requestFilter = {mode:"allowlist",models:["m","A","m"]};
+  const perApp = changeModelPolicyScope(global,"per_app");
+  expect(perApp.surfaces.every((s) => s.requestFilter?.mode === "allowlist")).toBe(true);
+  expect(perAppModelPoliciesDiffer(perApp)).toBe(false);
+  perApp.surfaces[1].requestFilter = {mode:"denylist",models:["mine"]};
+  expect(perAppModelPoliciesDiffer(perApp)).toBe(true);
+  const independent = toProviderBundleWriteDraft(perApp);
+  expect(independent.requestFilter).toBeUndefined();
+  expect(independent.surfaces[0].requestFilter?.models).toEqual(["A","m"]);
+  const merged = changeModelPolicyScope(perApp,"global",perApp.surfaces[1].app);
+  expect(toProviderBundleWriteDraft(merged).requestFilter).toEqual({mode:"denylist",models:["mine"]});
+  merged.requestFilter = {mode:"denylist",models:[]};
+  expect(toProviderBundleWriteDraft(merged).requestFilter).toBeUndefined();
+  expect(toProviderBundleWriteDraft(merged).requestFilterVersion).toBe(1);
+});
+
+it("saves a pending exact request ID and never serializes editor input", () => {
+  expect(normalizeRequestFilter({ mode: "allowlist", models: ["B"], input: " A " })).toEqual({
+    mode: "allowlist", models: ["A", "B"],
+  });
+  expect(normalizeRequestFilter({ mode: "denylist", models: [], input: " " })).toBeUndefined();
 });

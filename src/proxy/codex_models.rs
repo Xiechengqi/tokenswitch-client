@@ -754,6 +754,7 @@ pub(crate) fn filter_manifest(
 
 pub(crate) fn projected_manifest_response(
     body: Vec<u8>,
+    policy: Option<&crate::domain::providers::request_filter::RequestModelFilter>,
     headers: &axum::http::HeaderMap,
 ) -> Result<axum::response::Response, super::ProxyError> {
     use axum::{
@@ -762,7 +763,13 @@ pub(crate) fn projected_manifest_response(
         response::Response,
     };
     use sha2::{Digest, Sha256};
-    let etag = format!(r#""ts-{}""#, hex::encode(Sha256::digest(&body)));
+    let mut digest = Sha256::new();
+    if let Some(filter) = policy {
+        digest.update(serde_json::to_vec(filter).map_err(super::ProxyError::bad_gateway)?);
+        digest.update([0]);
+    }
+    digest.update(&body);
+    let etag = format!(r#""ts-{}""#, hex::encode(digest.finalize()));
     let unchanged = headers
         .get_all(header::IF_NONE_MATCH)
         .iter()

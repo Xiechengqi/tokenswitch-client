@@ -80,7 +80,7 @@ impl ServerStateInner {
                     }
                     checks.push(check);
                 }
-                RuntimeModelPolicy::Passthrough => {
+                RuntimeModelPolicy::Passthrough { .. } => {
                     // Caller-chosen models cannot be enumerated safely. Each
                     // request still proves its exact execution model and tier.
                     checks.push(
