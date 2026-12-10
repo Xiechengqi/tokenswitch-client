@@ -801,16 +801,13 @@ async fn spawn_codebuddy_upstream(
 }
 
 fn codebuddy_test_state(name: &str) -> ServerState {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    let id = uuid::Uuid::new_v4();
     crate::state::ServerStateInner::load(
         crate::cli::Cli {
             host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port: 0,
             config_dir: Some(
-                std::env::temp_dir().join(format!("tokenswitch-client-codebuddy-{name}-{nanos}")),
+                std::env::temp_dir().join(format!("tokenswitch-client-codebuddy-{name}-{id}")),
             ),
             web_dist_dir: None,
             log_level: "warn".to_string(),
