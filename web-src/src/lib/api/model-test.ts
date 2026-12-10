@@ -19,6 +19,7 @@ export interface StreamCheckResult {
   retryAfterSeconds?: number;
   /** 实际探测使用的模型名（用于错误消息中提示哪个模型未找到） */
   modelUsed?: string;
+  configuredModel?: string | null;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;

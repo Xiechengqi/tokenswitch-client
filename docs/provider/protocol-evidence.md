@@ -3981,3 +3981,12 @@ CLIProxyAPI 优先取调用方的会话标识。已有 UUID 可直接用于 Devi
 Client 按 Provider 运行配置、账号授权版本、设备指纹、Share 和签名调用人隔离，将显式会话标识映射为上游 UUID。Codex 子线程可用自己的 `thread-id`。仅靠 `previous_response_id` 续接时，Client 从已校验的历史缓存取回原 UUID。缺少这两类标识时可沿用 `prompt_cache_key` 或 `x-session-affinity`，再回退为新的 UUID。进程内为最近 5,000 个会话保留轮次计数，同次转发重试复用相同的编码请求。真实提示缓存读写量以 Devin 返回的用量帧为准。
 
 本地用发布版 Codex CLI 0.175.0 访问修复后的签名 Share，并让 Connect 测试上游在第一轮固定返回两条读文件调用。CLI 第一轮只读取左侧文件，回传文件内容后才执行第二轮的右侧文件读取。第三轮校验了两个工具结果及原始调用 ID，CLI 收到最终回答。回归测试同时覆盖客户端重传历史和 `previous_response_id` 续接。
+
+
+## 2026-12-10 · 订阅 OAuth 编辑器模型目录
+
+管理目录覆盖 14 个活跃订阅 OAuth 类型。目录作用域包括产品、账号实例、授权及 token 代次、上游身份和适用版本。保存态额外检查 Provider revision 和 runtime fingerprint。控制面读取使用独立菜单投影，Share 仍使用签名入口和已有账号授权。访问目录可刷新同一账号的凭据，生成由现有测试按钮和健康调度触发。[供应商逐项证据与交付范围](oauth-model-discovery-plan.md) · [管理命令](../../assets/contract/web-runtime-contract.json)
+
+Codex 共用 manifest GET 构造和有界读包，仅用同工作区与客户端版本的 ETag。Claude OAuth 查询保留内置候选来源和单独开关。Kiro 以同账号的 profile 与区域读完整分页。Trae 国际分组目录属于诊断数据，只有同绑定和 App 成功探测过的聊天模型才可选。测试和目录样本均可在本仓离线运行，真实订阅账户的访问权限仍待回执。[Codex 与 Claude 目录](../../src/api/providers/model_menu.rs) · [Kiro 分页](../../src/clients/oauth/kiro_runtime.rs) · [Trae 国际参考目录](../../src/clients/oauth/trae.rs)
+
+Qoder、Kiro、Amazon Q 和 Copilot 的模型探测经原生转发器，要求有效文本、协议成功终态和实际出站模型。固定绑定的调度探测以固定模型为目标，Codex 请求修饰、Qoder alias 与真实 key、Devin 独立手动测试仍按各自合同处理。[探测判定](../../src/api/providers.rs) · [Provider 运行计划](../../src/domain/providers/runtime.rs)

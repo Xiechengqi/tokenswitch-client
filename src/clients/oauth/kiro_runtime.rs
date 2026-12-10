@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ const IDE_METADATA_URL: &str =
 const MODEL_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
 const STALE_MODEL_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_MODEL_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MODEL_CATALOG_PAGES: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct KiroModelCatalog {
@@ -125,6 +126,8 @@ struct IdeMetadata {
 struct AvailableModelsResponse {
     #[serde(alias = "availableModels")]
     models: Vec<AvailableModel>,
+    #[serde(default)]
+    next_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -185,10 +188,11 @@ enum ModelDiscoveryFailureKind {
 }
 
 #[derive(Debug)]
-struct ModelDiscoveryFailure {
+pub(crate) struct ModelDiscoveryFailure {
     kind: ModelDiscoveryFailureKind,
-    message: String,
-    status: Option<reqwest::StatusCode>,
+    pub(crate) message: String,
+    pub(crate) status: Option<reqwest::StatusCode>,
+    pub(crate) later_page_failure: bool,
     profile_arn_compatibility_error: bool,
 }
 
@@ -198,6 +202,7 @@ impl ModelDiscoveryFailure {
             kind: ModelDiscoveryFailureKind::Transient,
             message: message.into(),
             status: None,
+            later_page_failure: false,
             profile_arn_compatibility_error: false,
         }
     }
@@ -207,6 +212,7 @@ impl ModelDiscoveryFailure {
             kind: ModelDiscoveryFailureKind::Unavailable,
             message: message.into(),
             status: None,
+            later_page_failure: false,
             profile_arn_compatibility_error: false,
         }
     }
@@ -216,6 +222,7 @@ impl ModelDiscoveryFailure {
             kind: ModelDiscoveryFailureKind::Transient,
             message: message.into(),
             status: Some(status),
+            later_page_failure: false,
             profile_arn_compatibility_error: false,
         }
     }
@@ -225,6 +232,7 @@ impl ModelDiscoveryFailure {
             kind: ModelDiscoveryFailureKind::Unavailable,
             message: message.into(),
             status: Some(status),
+            later_page_failure: false,
             profile_arn_compatibility_error: false,
         }
     }
@@ -520,6 +528,29 @@ async fn fetch_models(
     endpoint_override: Option<&str>,
     request_timeout: Duration,
 ) -> Result<Vec<KiroModelDescriptor>, ModelDiscoveryFailure> {
+    tokio::time::timeout(
+        request_timeout,
+        fetch_models_with_profile_fallback(
+            http,
+            account,
+            identity,
+            access_token,
+            endpoint_override,
+            request_timeout,
+        ),
+    )
+    .await
+    .map_err(|_| ModelDiscoveryFailure::transient("model discovery timed out"))?
+}
+
+async fn fetch_models_with_profile_fallback(
+    http: &reqwest::Client,
+    account: &Account,
+    identity: &crate::domain::providers::kiro::KiroRuntimeIdentity,
+    access_token: &str,
+    endpoint_override: Option<&str>,
+    request_timeout: Duration,
+) -> Result<Vec<KiroModelDescriptor>, ModelDiscoveryFailure> {
     let machine_id = account_string(account, &["/machineId", "/machine_id"])
         .unwrap_or_else(|| account.id.clone());
     if let Some(endpoint) = endpoint_override {
@@ -585,7 +616,8 @@ async fn fetch_models(
                     last_failure = Some(error);
                 }
                 Err(error) => {
-                    let retry_region = error.status == Some(reqwest::StatusCode::FORBIDDEN);
+                    let retry_region = error.status == Some(reqwest::StatusCode::FORBIDDEN)
+                        && !error.later_page_failure;
                     last_failure = Some(error);
                     if !retry_region {
                         return Err(last_failure.expect("failure was set"));
@@ -597,6 +629,45 @@ async fn fetch_models(
     Err(last_failure.unwrap_or_else(|| {
         ModelDiscoveryFailure::transient("no Kiro discovery endpoint candidates")
     }))
+}
+
+pub(crate) async fn fetch_account_models(
+    http: &reqwest::Client,
+    account: &Account,
+    timeout: Duration,
+) -> Result<Vec<KiroModelDescriptor>, ModelDiscoveryFailure> {
+    use crate::domain::providers::kiro::{
+        operational_runtime_identity_from_account, KiroApiDomain,
+    };
+    let identity = operational_runtime_identity_from_account(account)
+        .map_err(|_| ModelDiscoveryFailure::unavailable("Kiro account identity is unavailable"))?;
+    let token = account
+        .access_token
+        .as_deref()
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| {
+            ModelDiscoveryFailure::unavailable_with_status(
+                "Kiro access token is unavailable",
+                reqwest::StatusCode::UNAUTHORIZED,
+            )
+        })?;
+    let domain = KiroApiDomain::configured()
+        .map_err(|_| ModelDiscoveryFailure::unavailable("invalid Kiro API domain"))?;
+    let endpoint = (domain == KiroApiDomain::Kiro).then(|| {
+        format!(
+            "https://{}/ListAvailableModels?origin=AI_EDITOR",
+            domain.management_host(&identity.runtime_region)
+        )
+    });
+    fetch_models(
+        http,
+        account,
+        &identity,
+        token,
+        endpoint.as_deref(),
+        timeout,
+    )
+    .await
 }
 
 pub(crate) async fn fetch_models_for_api_key(
@@ -632,6 +703,22 @@ async fn fetch_models_request(
     token_type: Option<&str>,
     request_timeout: Duration,
 ) -> Result<Vec<KiroModelDescriptor>, ModelDiscoveryFailure> {
+    tokio::time::timeout(
+        request_timeout,
+        read_models_pages(http, url, host, access_token, machine_id, token_type),
+    )
+    .await
+    .map_err(|_| ModelDiscoveryFailure::transient("model discovery timed out"))?
+}
+
+async fn read_models_pages(
+    http: &reqwest::Client,
+    url: &str,
+    host: &str,
+    access_token: &str,
+    machine_id: &str,
+    token_type: Option<&str>,
+) -> Result<Vec<KiroModelDescriptor>, ModelDiscoveryFailure> {
     let mut request = http
         .get(url)
         .header(
@@ -650,96 +737,118 @@ async fn fetch_models_request(
     if let Some(token_type) = token_type {
         request = request.header("tokentype", token_type);
     }
-    let response = tokio::time::timeout(request_timeout, request.send())
-        .await
-        .map_err(|_| ModelDiscoveryFailure::transient("model discovery timed out"))?
-        .map_err(|error| {
-            let kind = if error.is_timeout() {
-                "timeout"
-            } else if error.is_connect() {
-                "connect"
-            } else if error.is_request() {
-                "request"
-            } else if error.is_body() {
-                "body"
-            } else {
-                "transport"
-            };
-            ModelDiscoveryFailure::transient(format!("model discovery transport failed ({kind})"))
+    let mut models = BTreeMap::<String, KiroModelDescriptor>::new();
+    let mut remaining = MAX_MODEL_CATALOG_BYTES;
+    let mut seen = BTreeSet::new();
+    let mut cursor: Option<String> = None;
+    for page in 0..MAX_MODEL_CATALOG_PAGES {
+        let mut next = request.try_clone().expect("Kiro catalog GET has no body");
+        if let Some(token) = &cursor {
+            next = next.query(&[("nextToken", token)]);
+        }
+        let mut response = next.send().await.map_err(|_| ModelDiscoveryFailure {
+            later_page_failure: page > 0,
+            ..ModelDiscoveryFailure::transient("Kiro model catalog transport failed")
         })?;
-    let status = response.status();
-    let payload = response.bytes().await.map_err(|error| {
-        ModelDiscoveryFailure::transient(format!("model discovery response body failed: {error}"))
-    })?;
-    if payload.len() > MAX_MODEL_CATALOG_BYTES {
-        return Err(ModelDiscoveryFailure::unavailable(format!(
-            "model discovery response exceeded {MAX_MODEL_CATALOG_BYTES} bytes"
-        )));
-    }
-    if !status.is_success() {
-        let message = format!("model discovery returned {status}");
-        let failure = if status.is_server_error()
-            || matches!(
-                status,
-                reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
-            ) {
-            ModelDiscoveryFailure::transient_with_status(message, status)
-        } else {
-            ModelDiscoveryFailure::unavailable_with_status(message, status)
+        let status = response.status();
+        let bytes = crate::infra::http::read_response_body_limited(&mut response, remaining)
+            .await
+            .map_err(|error| match error {
+                crate::infra::http::BoundedResponseBodyError::TooLarge { .. } => {
+                    ModelDiscoveryFailure::unavailable("incomplete Kiro catalog: byte limit")
+                }
+                _ => ModelDiscoveryFailure::transient("incomplete Kiro catalog: body read failed"),
+            })?;
+        remaining -= bytes.len();
+        if !status.is_success() {
+            let message = format!("Kiro catalog page returned {status}");
+            let failure = if status.is_server_error()
+                || matches!(
+                    status,
+                    reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+                ) {
+                ModelDiscoveryFailure::transient_with_status(message, status)
+            } else {
+                ModelDiscoveryFailure::unavailable_with_status(message, status)
+            };
+            return Err(ModelDiscoveryFailure {
+                later_page_failure: page > 0,
+                ..failure.with_profile_arn_compatibility_error(
+                    page == 0 && profile_arn_compatibility_error(status, &bytes),
+                )
+            });
+        }
+        let payload: AvailableModelsResponse = serde_json::from_slice(&bytes).map_err(|_| {
+            ModelDiscoveryFailure::unavailable("incomplete Kiro catalog: invalid models page")
+        })?;
+        if payload
+            .models
+            .iter()
+            .any(|row| !valid_model_id(row.model_id.trim()))
+        {
+            return Err(ModelDiscoveryFailure::unavailable(
+                "incomplete Kiro catalog: invalid model ID",
+            ));
+        }
+        for descriptor in model_descriptors(payload.models) {
+            let key = descriptor.model_id.to_ascii_lowercase();
+            if let Some(existing) = models.get_mut(&key) {
+                if existing != &descriptor && page > 0 {
+                    return Err(ModelDiscoveryFailure::unavailable(
+                        "incomplete Kiro catalog: conflicting model descriptors",
+                    ));
+                }
+                merge_descriptor(existing, &descriptor);
+            } else {
+                models.insert(key, descriptor);
+            }
+        }
+        let Some(token) = payload.next_token.filter(|token| !token.is_empty()) else {
+            return Ok(models.into_values().collect());
         };
-        return Err(
-            failure.with_profile_arn_compatibility_error(profile_arn_compatibility_error(
-                status, &payload,
-            )),
-        );
+        if token.len() > 4096 || !seen.insert(token.clone()) {
+            return Err(ModelDiscoveryFailure::unavailable(
+                "incomplete Kiro catalog: invalid continuation token",
+            ));
+        }
+        cursor = Some(token);
     }
-    let payload = serde_json::from_slice::<AvailableModelsResponse>(&payload).map_err(|_| {
-        ModelDiscoveryFailure::unavailable(
-            "model discovery response did not satisfy the models contract",
-        )
-    })?;
-    let models = payload
-        .models
-        .into_iter()
-        .filter_map(|model| {
-            let model_id = model.model_id.trim().to_string();
-            valid_model_id(&model_id).then(|| KiroModelDescriptor {
-                model_id,
-                display_name: clean_optional(model.model_name),
-                supported_input_types: model.supported_input_types.map(|types| {
-                    let mut types: Vec<_> = types
-                        .iter()
-                        .map(|v| v.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    types.sort_unstable();
-                    types.dedup();
-                    types
-                }),
-                description: clean_optional(model.description),
-                max_input_tokens: valid_token_limit(
-                    model
-                        .token_limits
-                        .as_ref()
-                        .and_then(|limits| limits.max_input_tokens),
-                ),
-                max_output_tokens: valid_token_limit(
-                    model
-                        .token_limits
-                        .as_ref()
-                        .and_then(|limits| limits.max_output_tokens),
-                ),
-            })
+    Err(ModelDiscoveryFailure::unavailable(
+        "incomplete Kiro catalog: page limit",
+    ))
+}
+
+fn model_descriptors(models: Vec<AvailableModel>) -> impl Iterator<Item = KiroModelDescriptor> {
+    models.into_iter().filter_map(|model| {
+        let model_id = model.model_id.trim().to_string();
+        valid_model_id(&model_id).then(|| KiroModelDescriptor {
+            model_id,
+            display_name: clean_optional(model.model_name),
+            supported_input_types: model.supported_input_types.map(|types| {
+                let mut types: Vec<_> = types
+                    .iter()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                types.sort_unstable();
+                types.dedup();
+                types
+            }),
+            description: clean_optional(model.description),
+            max_input_tokens: valid_token_limit(
+                model
+                    .token_limits
+                    .as_ref()
+                    .and_then(|limits| limits.max_input_tokens),
+            ),
+            max_output_tokens: valid_token_limit(
+                model
+                    .token_limits
+                    .as_ref()
+                    .and_then(|limits| limits.max_output_tokens),
+            ),
         })
-        .collect::<Vec<_>>();
-    let mut by_id = BTreeMap::<String, KiroModelDescriptor>::new();
-    for descriptor in models {
-        by_id
-            .entry(descriptor.model_id.to_ascii_lowercase())
-            .and_modify(|existing| merge_descriptor(existing, &descriptor))
-            .or_insert(descriptor);
-    }
-    Ok(by_id.into_values().collect())
+    })
 }
 
 fn profile_arn_compatibility_error(status: reqwest::StatusCode, body: &[u8]) -> bool {
@@ -883,6 +992,82 @@ mod tests {
 
     const WIRE_PROTOCOL_JSON: &str =
         include_str!("../../../assets/contract/kiro-wire-protocol.json");
+
+    #[tokio::test]
+    async fn kiro_model_menu_paginates_and_rejects_repeated_tokens_and_failed_pages() {
+        use axum::{
+            extract::Query, http::StatusCode, response::IntoResponse, routing::get, Json, Router,
+        };
+        let app =
+            Router::new().route(
+                "/models",
+                get(
+                    |headers: axum::http::HeaderMap,
+                     Query(query): Query<BTreeMap<String, String>>| async move {
+                        assert_eq!(headers["authorization"], "Bearer fixture");
+                        assert_eq!(query["profileArn"], "profile-fixture");
+                        match (
+                            query.get("nextToken").map(String::as_str),
+                            query["case"].as_str(),
+                        ) {
+                            (None, _) => {
+                                Json(json!({"models":[{"modelId":"model-one"}],"nextToken":"p+/="}))
+                                    .into_response()
+                            }
+                            (Some("p+/="), "repeat") => {
+                                Json(json!({"models":[{"modelId":"model-two"}],"nextToken":"p+/="}))
+                                    .into_response()
+                            }
+                            (Some("p+/="), "deny") => StatusCode::FORBIDDEN.into_response(),
+                            (Some("p+/="), _) => {
+                                Json(json!({"models":[{"modelId":"model-two"}]})).into_response()
+                            }
+                            _ => panic!("wrong cursor"),
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let fetch = |sample| {
+            let url = format!(
+                "http://{addr}/models?origin=AI_EDITOR&profileArn=profile-fixture&case={sample}"
+            );
+            let client = &client;
+            async move {
+                fetch_models_request(
+                    client,
+                    &url,
+                    "q.us-east-1.amazonaws.com",
+                    "fixture",
+                    "machine",
+                    None,
+                    Duration::from_secs(2),
+                )
+                .await
+            }
+        };
+        let models = fetch("complete").await.unwrap();
+        assert_eq!(
+            models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["model-one", "model-two"]
+        );
+        assert!(fetch("repeat")
+            .await
+            .unwrap_err()
+            .message
+            .contains("continuation"));
+        let denied = fetch("deny").await.unwrap_err();
+        assert_eq!(denied.status, Some(StatusCode::FORBIDDEN));
+        assert!(denied.later_page_failure);
+        assert!(!denied.profile_arn_compatibility_error);
+        task.abort();
+    }
 
     #[test]
     fn static_catalog_is_sorted_and_unique() {

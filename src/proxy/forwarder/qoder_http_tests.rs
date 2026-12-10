@@ -1404,6 +1404,14 @@ fn qoder_http_fixture_covers_all_credential_rails_and_client_surfaces() {
                     .await
                     .unwrap();
                     assert_eq!(response.status(), StatusCode::OK, "{name}");
+                    assert_eq!(
+                        response
+                            .extensions()
+                            .get::<super::ProviderTestActualModel>()
+                            .map(|model| model.0.as_str()),
+                        Some(MODEL_KEY),
+                        "{name}",
+                    );
                     let body = String::from_utf8(collect(response).await).unwrap();
                     if stream_requested {
                         assert!(body.contains("ready"), "{name}: {body}");

@@ -26,9 +26,11 @@ export function SavedUpstreamModelInput({ scope, ...input }: ModelInputProps & {
       {!scope ? t("savedModels.saveBinding") : query.isFetching ? t("buddyModels.loading")
         : query.error ? t("buddyModels.failed", { message: query.error.message })
         : catalog && <>
-          {t(catalog.stale ? "buddyModels.stale" : "buddyModels.updated", { time: new Date(catalog.fetchedAtMs).toLocaleString() })}
+          {catalog.fetchedAtMs != null
+            ? t(catalog.stale ? "buddyModels.stale" : "buddyModels.updated", { time: new Date(catalog.fetchedAtMs).toLocaleString() })
+            : t("oauthModelMenu.unavailable")}
           {" "}{t("savedModels.source", { source: catalog.source })}
-          {!catalog.models.length && <span className="block">{t("savedModels.empty")}</span>}
+          {catalog.fetchedAtMs != null && !catalog.models.length && <span className="block">{t("savedModels.empty")}</span>}
         </>}
     </div>
   </EditableModelInput>;

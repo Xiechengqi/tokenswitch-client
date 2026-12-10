@@ -49,9 +49,44 @@ export interface SavedModelScope {
 interface SavedProviderModels {
   scope: SavedModelScope;
   source: string;
-  fetchedAtMs: number;
+  fetchedAtMs: number | null;
   stale: boolean;
   models: Array<{ id: string; upstreamModel: string; displayName?: string | null }>;
+}
+
+export interface OAuthModelMenuScope {
+  familyId: string;
+  accountId: string;
+  authIdentityGeneration: number;
+  saved: SavedModelScope[];
+}
+
+export interface OAuthModelMenuItem {
+  id: string;
+  upstreamModel: string;
+  displayName: string | null;
+  note: "directory_only" | "not_selectable" | "plan_unverified" | null;
+  upstreamDefault: boolean;
+}
+
+export interface OAuthModelMenu {
+  scope: OAuthModelMenuScope;
+  status: "ready" | "empty" | "stale" | "diagnostic" | "suggestions" |
+    "auth_failed" | "rate_limited" | "incomplete" | "unavailable" | "unsupported";
+  source: string | null;
+  fetchedAtMs: number | null;
+  suggestions: OAuthModelMenuItem[];
+  suggestionCatalog?: {
+    source: string;
+    wireProfileId: string;
+    claudeCodeVersion: string;
+    fetchedAtMs: number;
+  } | null;
+  apps: Partial<Record<CoreProviderApp, {
+    fixed: OAuthModelMenuItem[] | null;
+    test: OAuthModelMenuItem[] | null;
+    diagnostic: OAuthModelMenuItem[];
+  }>>;
 }
 
 export interface DevinAccountModels {
@@ -506,6 +541,22 @@ export type ProviderCredentialPatch =
 export type ProviderCredentialPatches = Record<string, ProviderCredentialPatch>;
 
 export const providersApi = {
+  async fetchOAuthModelMenu(scope: OAuthModelMenuScope, forceRefresh = false, signal?: AbortSignal): Promise<OAuthModelMenu> {
+    const result = await invokeCommand<OAuthModelMenu>("fetch_oauth_model_menu",
+      { scope, forceRefresh }, { cache: "no-store", signal });
+    const echo = result.scope;
+    if (echo.familyId !== scope.familyId || echo.accountId !== scope.accountId
+      || echo.authIdentityGeneration !== scope.authIdentityGeneration
+      || echo.saved.length !== scope.saved.length
+      || echo.saved.some((saved, index) => {
+        const sent = scope.saved[index];
+        return saved.app !== sent.app || saved.providerId !== sent.providerId
+          || saved.providerRevision !== sent.providerRevision || saved.runtimeFingerprint !== sent.runtimeFingerprint;
+      })) {
+      throw new Error("Model catalog binding changed");
+    }
+    return result;
+  },
   async fetchSavedModels(scope: SavedModelScope, signal?: AbortSignal): Promise<SavedProviderModels> {
     const result = await invokeCommand<SavedProviderModels>("fetch_saved_provider_models",
       { ...scope }, { cache: "no-store", signal });

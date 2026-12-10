@@ -163,12 +163,16 @@ export function bundleProbeModel(
   const profile = surface && profileById(surface.profileId);
   const providerType = profile?.compatibilityProviderType;
   const buddy = providerType === "workbuddy_oauth" || providerType === "codebuddy_oauth";
-  const traeRaw = providerType === "trae_raw_chat" || providerType === "trae_raw_chat_intl";
+  const explicitTestModel = providerType != null && [
+    "trae_raw_chat", "trae_raw_chat_intl", "kiro_oauth", "amazon_q_oauth", "github_copilot", "opencode_zen",
+  ].includes(providerType);
   const policy = draft.modelPolicyScope === "per_app" ? surface : draft;
-  const fixedModel = buddy && policy?.modelPolicy === "single"
+  const followsFixed = profile?.credentialPolicy.mode === "managed_account" && providerType !== "devin_oauth"
+    || providerType === "opencode_zen";
+  const fixedModel = followsFixed && policy?.modelPolicy === "single"
     ? policy.upstreamModel.trim() || undefined : undefined;
-  const defaultModel = profile?.defaultTestModel ?? (buddy ? "auto" : traeRaw ? undefined : globalDefault);
-  const testOverride = providerType !== "devin_oauth" || app === draft.testApp ? draft.testModel.trim() : "";
+  const defaultModel = profile?.defaultTestModel ?? (buddy ? "auto" : explicitTestModel ? undefined : globalDefault);
+  const testOverride = app === draft.testApp ? draft.testModel.trim() : "";
   const inheritedModel = fixedModel || testOverride || defaultModel;
   return {
     fixedModel,

@@ -73,7 +73,12 @@ pub fn build_provider_model_probe(
     health_fingerprint: impl Into<String>,
 ) -> ProviderModelProbe {
     let requested_model = requested_model.trim().to_string();
-    let (wire_model, reasoning_effort) = if app == AppKind::Codex {
+    let exact_id = provider_type.is_trae()
+        || matches!(
+            provider_type,
+            ProviderType::QoderCosy | ProviderType::DevinOAuth
+        );
+    let (wire_model, reasoning_effort) = if app == AppKind::Codex && !exact_id {
         split_probe_model_modifier(&requested_model)
     } else {
         (requested_model.clone(), None)
@@ -148,6 +153,19 @@ pub fn build_provider_model_probe(
         } else {
             "max_output_tokens"
         }] = json!(256);
+    }
+    if matches!(
+        provider_type,
+        ProviderType::KiroOAuth
+            | ProviderType::AmazonQOAuth
+            | ProviderType::GitHubCopilot
+            | ProviderType::QoderCosy
+    ) {
+        match app {
+            AppKind::Claude => body["max_tokens"] = json!(16),
+            AppKind::Codex => body["max_output_tokens"] = json!(32),
+            AppKind::Gemini => {}
+        }
     }
     ProviderModelProbe {
         api_type: api_type.to_string(),
@@ -540,11 +558,21 @@ pub struct ProviderRuntimePlan {
 
 impl ProviderRuntimePlan {
     pub fn health_probe_model(&self) -> Option<&str> {
-        match (&self.model_policy, self.driver_id.as_str()) {
-            (RuntimeModelPolicy::Single { upstream_model }, "special.devin_oauth") => {
-                Some(upstream_model)
+        if let RuntimeModelPolicy::Single { upstream_model } = &self.model_policy {
+            if matches!(&self.auth_ref, RuntimeAuthRef::ManagedAccount {expected_provider_type, ..}
+                if !expected_provider_type.is_retired() && *expected_provider_type != ProviderType::DeepSeekAccount)
+            {
+                return Some(upstream_model);
             }
-            _ => self.test_model.as_deref(),
+        }
+        self.test_model.as_deref()
+    }
+
+    pub fn manual_probe_model(&self) -> Option<&str> {
+        if self.driver_id.as_str() == "special.devin_oauth" {
+            self.test_model.as_deref()
+        } else {
+            self.health_probe_model()
         }
     }
 
@@ -1384,10 +1412,7 @@ pub(crate) fn runtime_test_model(
                 .and_then(|profile| profile.default_test_model.clone())
         })
         .or_else(|| {
-            if matches!(
-                stored.provider_type,
-                ProviderType::TraeRaw | ProviderType::TraeIntl | ProviderType::OpenCodeZen
-            ) {
+            if requires_explicit_probe_model(stored.provider_type) {
                 return None;
             }
             if stored.provider_type.is_buddy_oauth()
@@ -1408,6 +1433,18 @@ pub(crate) fn runtime_test_model(
     } else {
         Some(model)
     }
+}
+
+pub(crate) fn requires_explicit_probe_model(provider_type: ProviderType) -> bool {
+    matches!(
+        provider_type,
+        ProviderType::TraeRaw
+            | ProviderType::TraeIntl
+            | ProviderType::OpenCodeZen
+            | ProviderType::KiroOAuth
+            | ProviderType::AmazonQOAuth
+            | ProviderType::GitHubCopilot
+    )
 }
 
 /// Zen has no static fallback model. A fixed policy is the probe authority;

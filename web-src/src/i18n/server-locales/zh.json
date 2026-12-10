@@ -569,6 +569,26 @@
       "title": "放弃未保存的更改？"
     }
   },
+  "oauthModelMenu": {
+    "ready": "账号模型目录",
+    "empty": "该账号返回的模型目录为空。",
+    "stale": "上次获取的目录",
+    "diagnostic": "参考目录",
+    "suggestions": "内置模型建议",
+    "auth_failed": "请重新授权后读取账号模型目录。",
+    "rate_limited": "模型目录请求已被限流。",
+    "incomplete": "上游模型目录未完整返回。",
+    "unavailable": "暂时无法读取账号模型目录。",
+    "unsupported": "此来源暂未开放账号模型目录。",
+    "noCandidate": "目录中没有适用于所选接口的模型。",
+    "keepCurrent": "已填写的模型仍可手动编辑。",
+    "directoryOnly": "仅目录可见",
+    "builtin": "内置建议",
+    "entitlementUnverified": "账号调用权限待验证",
+    "planUnverified": "套餐权限待确认",
+    "upstreamDefault": "上游默认",
+    "connectivityOnly": "仅支持地址连通性检查"
+  },
   "savedModels": {
     "saveBinding": "保存账号或凭据绑定后即可读取模型。",
     "source": "目录来源：{{source}}",
@@ -1750,6 +1770,7 @@
     }
   },
   "streamCheck": {
+    "testedModel": "本次测试模型：{{model}}",
     "checkParams": "检查参数",
     "codexOauthTokenInvalidated": "{{providerName}} OAuth token 已被服务端废止",
     "codexOauthTokenInvalidatedHint": "tokenswitch 已尝试刷新 token 后重试，但 OpenAI 仍然拒绝。请重新执行 OpenAI OAuth 登录。",

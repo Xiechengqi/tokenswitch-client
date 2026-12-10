@@ -520,7 +520,7 @@ async fn probe_provider_and_record_locked(
     };
     let support = provider_probe_support(&plan);
     let model = match target {
-        ProviderProbeTarget::TestModel => plan.test_model.as_deref(),
+        ProviderProbeTarget::TestModel => plan.manual_probe_model(),
         ProviderProbeTarget::ShareRoute => plan.health_probe_model(),
     }
     .map(str::to_owned)
@@ -636,7 +636,13 @@ pub(crate) async fn record_provider_test_response(
     };
     if plan.health_fingerprint() != expected_health_fingerprint
         || response.runtime_fingerprint != plan.runtime_fingerprint
-        || plan.health_probe_model() != Some(result.model_used.as_str())
+        || plan.health_probe_model()
+            != Some(
+                response
+                    .configured_model
+                    .as_deref()
+                    .unwrap_or(&response.model),
+            )
     {
         return Ok(None);
     }
@@ -1141,6 +1147,7 @@ fn existing_cycle_result_from_usage(
             },
             response_time_ms: snapshot.latency_ms,
             http_status: snapshot.status_code,
+            configured_model: None,
             model_used: snapshot
                 .model
                 .clone()
@@ -1177,6 +1184,7 @@ fn existing_cycle_result_from_usage(
         },
         response_time_ms: Some(log.duration_ms.min(u128::from(u64::MAX)) as u64),
         http_status: Some(log.status_code),
+        configured_model: None,
         model_used: log
             .requested_model
             .clone()
@@ -1218,6 +1226,7 @@ fn exact_cycle_result_from_log(
         },
         response_time_ms: Some(log.duration_ms.min(u128::from(u64::MAX)) as u64),
         http_status: evidence.http_status,
+        configured_model: None,
         model_used: log
             .requested_model
             .clone()
@@ -1453,6 +1462,7 @@ fn failed_probe_result(
         message,
         response_time_ms: None,
         http_status: status,
+        configured_model: None,
         model_used: model,
         tested_at: chrono::Utc::now().timestamp(),
         retry_count,
@@ -1524,6 +1534,7 @@ async fn record_quota_block_with_identity(
         message: quota_block_message(block),
         response_time_ms: Some(0),
         http_status: Some(429),
+        configured_model: None,
         model_used: model,
         tested_at: chrono::Utc::now().timestamp(),
         retry_count: 0,

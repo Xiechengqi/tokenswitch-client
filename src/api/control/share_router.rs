@@ -745,6 +745,7 @@ mod tests {
                 message: "missing credential".to_string(),
                 response_time_ms: None,
                 http_status: None,
+                configured_model: None,
                 model_used: "gpt-test".to_string(),
                 tested_at: 1,
                 retry_count: 0,

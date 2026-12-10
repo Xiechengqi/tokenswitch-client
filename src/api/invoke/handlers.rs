@@ -215,7 +215,18 @@ pub(in crate::api) fn map_provider_test_to_stream_check_result(
         },
         response_time_ms: latency,
         http_status: response.network_status_code,
-        model_used: response.model.clone(),
+        model_used: response
+            .actual_model
+            .as_ref()
+            .unwrap_or(&response.model)
+            .clone(),
+        configured_model: response.configured_model.clone().or_else(|| {
+            response
+                .actual_model
+                .as_ref()
+                .filter(|actual| *actual != &response.model)
+                .map(|_| response.model.clone())
+        }),
         tested_at: chrono::Utc::now().timestamp(),
         retry_count: 0,
         error_category: provider_test_error_category(response),

@@ -1,5 +1,6 @@
 pub(in crate::api) mod gemini_catalog;
 pub(in crate::api) mod http_catalog;
+pub(in crate::api) mod model_menu;
 
 use super::*;
 use crate::domain::providers::registry::ProviderKey;
@@ -1146,7 +1147,7 @@ pub(in crate::api) async fn test_provider_inner(
                 .filter(|model| !model.is_empty())
                 .map(str::to_string)
         })
-        .or_else(|| execution.plan.test_model.clone())
+        .or_else(|| execution.plan.manual_probe_model().map(str::to_owned))
         .unwrap_or_else(|| {
             if execution.driver_is("special.opencode_zen") {
                 String::new()
@@ -1172,6 +1173,8 @@ pub(in crate::api) async fn test_provider_inner(
                 adapter: capability.adapter,
                 support: capability.support,
                 endpoint: redact_provider_endpoint(&execution.plan.endpoint),
+                configured_model: None,
+                actual_model: None,
                 model,
                 stream: requested_stream,
                 header_names: Vec::new(),
@@ -1210,6 +1213,8 @@ pub(in crate::api) async fn test_provider_inner(
             adapter: capability.adapter,
             support: capability.support,
             endpoint: redact_provider_endpoint(&execution.plan.endpoint),
+            configured_model: None,
+            actual_model: None,
             model,
             stream: requested_stream,
             header_names: Vec::new(),
@@ -1273,6 +1278,8 @@ pub(in crate::api) async fn test_provider_inner(
                 adapter: capability.adapter,
                 support: capability.support,
                 endpoint: redact_provider_endpoint(&execution.plan.endpoint),
+                configured_model: None,
+                actual_model: None,
                 model,
                 stream: requested_stream,
                 header_names: Vec::new(),
@@ -1298,7 +1305,15 @@ pub(in crate::api) async fn test_provider_inner(
         }
     }
 
-    if execution.driver_is("special.opencode_zen") || execution.driver_is("special.devin_oauth") {
+    if matches!(
+        execution.plan.driver_id.as_str(),
+        "special.opencode_zen"
+            | "special.devin_oauth"
+            | "special.qoder_cosy"
+            | "special.kiro"
+            | "special.amazon_q"
+            | "special.copilot"
+    ) {
         return Box::pin(test_forwarded_provider_inner(
             state,
             execution,
@@ -1378,6 +1393,8 @@ pub(in crate::api) async fn test_provider_inner(
                     adapter: capability.adapter,
                     support: capability.support,
                     endpoint: redact_provider_endpoint(&execution.plan.endpoint),
+                    configured_model: None,
+                    actual_model: None,
                     model,
                     stream: requested_stream,
                     header_names: Vec::new(),
@@ -1479,6 +1496,10 @@ pub(in crate::api) async fn test_provider_inner(
         (adapter_request, endpoint, target_headers)
     };
     let stream = adapter_request.upstream_stream_requested || requested_stream;
+    let actual_model = adapter_request
+        .actual_model
+        .clone()
+        .or_else(|| adapter_request.model.clone());
     let mut network_status_code = None;
     let mut network_latency_ms = None;
     let mut network_error = None;
@@ -1608,6 +1629,12 @@ pub(in crate::api) async fn test_provider_inner(
         adapter: capability.adapter,
         support: capability.support,
         endpoint: redact_provider_endpoint(&endpoint),
+        configured_model: None,
+        actual_model: query
+            .network
+            .unwrap_or(false)
+            .then_some(actual_model)
+            .flatten(),
         model,
         stream,
         header_names: target_headers
@@ -1648,8 +1675,16 @@ async fn test_forwarded_provider_inner(
     let network = query.network.unwrap_or(false);
     let provider_name = match execution.plan.driver_id.as_str() {
         "special.devin_oauth" => "Devin OAuth",
+        "special.qoder_cosy" => "Qoder COSY",
+        "special.kiro" => "Kiro",
+        "special.amazon_q" => "Amazon Q",
+        "special.copilot" => "GitHub Copilot",
         _ => "OpenCode Zen",
     };
+    let strict_text_probe = matches!(
+        execution.plan.driver_id.as_str(),
+        "special.qoder_cosy" | "special.kiro" | "special.amazon_q" | "special.copilot"
+    );
     let mut report = TestProviderResponse {
         ok: false,
         outcome: ProviderOperationOutcome::InvalidConfig,
@@ -1662,6 +1697,8 @@ async fn test_forwarded_provider_inner(
         adapter: capability.adapter,
         support: capability.support,
         endpoint: redact_provider_endpoint(&execution.plan.endpoint),
+        configured_model: None,
+        actual_model: None,
         model: model.clone(),
         stream,
         header_names: Vec::new(),
@@ -1675,7 +1712,11 @@ async fn test_forwarded_provider_inner(
         message: String::new(),
     };
     if model.trim().is_empty() {
-        report.message="OpenCode Zen requires an explicit test model or a fixed upstream model; select a current free model".into();
+        report.message = if execution.driver_is("special.opencode_zen") {
+            "OpenCode Zen requires an explicit test model or a fixed upstream model; select a current free model".into()
+        } else {
+            format!("{provider_name} requires a test model")
+        };
         return Ok(report);
     }
     if !network {
@@ -1719,6 +1760,10 @@ async fn test_forwarded_provider_inner(
             proxy::ProxyError::bad_gateway("Provider probe forwarding task failed")
         })??;
         let status = response.status().as_u16();
+        let actual_model = response
+            .extensions()
+            .get::<proxy::ProviderTestActualModel>()
+            .map(|model| model.0.clone());
         let mut draining = tokio::spawn(async move {
             axum::body::to_bytes(
                 response.into_body(),
@@ -1735,7 +1780,7 @@ async fn test_forwarded_provider_inner(
                     "Provider probe response exceeded its bound or could not be read",
                 )
             })?;
-        Ok::<_, proxy::ProxyError>((status, body))
+        Ok::<_, proxy::ProxyError>((status, body, actual_model))
     };
     report.network_checked = true;
     match tokio::time::timeout(timeout, call).await {
@@ -1754,13 +1799,17 @@ async fn test_forwarded_provider_inner(
             report.network_status_code = Some(error.status.as_u16());
             report.message = redact_provider_test_error(error.client_message());
         }
-        Ok(Ok((status, body))) => {
+        Ok(Ok((status, body, actual_model))) => {
             report.network_status_code = Some(status);
+            report.actual_model = actual_model;
             if !(200..300).contains(&status) {
                 report.message = redact_provider_test_error(&String::from_utf8_lossy(&body));
                 report.outcome = provider_test_outcome(true, Some(status), Some(&report.message));
             } else {
-                let complete = if stream {
+                let complete = if strict_text_probe {
+                    report.actual_model.is_some()
+                        && strict_text_probe_completed(stored.app, &body, stream)
+                } else if stream {
                     forwarded_probe_stream_completed(stored.app, &body, output_token_limit)
                 } else {
                     serde_json::from_slice::<Value>(&body).is_ok()
@@ -1829,6 +1878,8 @@ async fn test_codebuddy_provider_inner(
             "[managed CodeBuddy runtime]"
         }
         .to_string(),
+        configured_model: None,
+        actual_model: None,
         model: model.to_string(),
         stream: requested_stream,
         header_names: Vec::new(),
@@ -1995,11 +2046,12 @@ async fn test_codebuddy_provider_inner(
         }
         Ok(Ok(Ok(response))) => response,
     };
-    let model = response
+    let configured_model = model.clone();
+    let actual_model = response
         .extensions()
         .get::<crate::proxy::codebuddy_runtime::BuddyResolvedModel>()
-        .map(|resolved| resolved.0.clone())
-        .unwrap_or(model);
+        .map(|resolved| resolved.0.clone());
+    let model = actual_model.as_deref().unwrap_or(&model);
     let status = response.status().as_u16();
     let mut body_task = tokio::spawn(async move {
         axum::body::to_bytes(
@@ -2014,7 +2066,7 @@ async fn test_codebuddy_provider_inner(
             let message =
                 "CodeBuddy Provider test timed out while draining the response".to_string();
             return Ok(base_response(
-                &model,
+                model,
                 false,
                 ProviderOperationOutcome::Timeout,
                 true,
@@ -2030,7 +2082,7 @@ async fn test_codebuddy_provider_inner(
                 "CodeBuddy Provider test response task failed before completion: {error}"
             ));
             return Ok(base_response(
-                &model,
+                model,
                 false,
                 ProviderOperationOutcome::Protocol,
                 true,
@@ -2046,7 +2098,7 @@ async fn test_codebuddy_provider_inner(
                 "CodeBuddy Provider test response could not be read: {error}"
             ));
             return Ok(base_response(
-                &model,
+                model,
                 false,
                 ProviderOperationOutcome::Protocol,
                 true,
@@ -2079,8 +2131,8 @@ async fn test_codebuddy_provider_inner(
         "CodeBuddy live catalog, strict terminal response, and bound Account generation call completed"
             .to_string()
     });
-    Ok(base_response(
-        &model,
+    let mut report = base_response(
+        model,
         ok,
         outcome,
         true,
@@ -2089,7 +2141,10 @@ async fn test_codebuddy_provider_inner(
         stream_completed,
         network_error,
         message,
-    ))
+    );
+    report.configured_model = (model != configured_model).then_some(configured_model);
+    report.actual_model = actual_model;
+    Ok(report)
 }
 
 async fn test_trae_provider_inner(
@@ -2124,6 +2179,8 @@ async fn test_trae_provider_inner(
         adapter: capability.adapter,
         support: capability.support,
         endpoint: endpoint.clone(),
+        configured_model: None,
+        actual_model: None,
         model: model.clone(),
         stream: requested_stream,
         header_names: Vec::new(),
@@ -2136,8 +2193,11 @@ async fn test_trae_provider_inner(
         reconciliation: None,
         message,
     };
-    let Some((ProviderType::TraeSolo | ProviderType::TraeRaw | ProviderType::TraeIntl, _, _)) =
-        execution.managed_account_identity_target()
+    let Some((
+        provider_type @ (ProviderType::TraeSolo | ProviderType::TraeRaw | ProviderType::TraeIntl),
+        account_id,
+        generation,
+    )) = execution.managed_account_identity_target()
     else {
         return Ok(base_response(
             false,
@@ -2180,6 +2240,18 @@ async fn test_trae_provider_inner(
         }
     }
     ensure_provider_outbound_allowed(state, &execution).await?;
+    let intl_probe = provider_type == ProviderType::TraeIntl;
+    let menu_key = if intl_probe {
+        state
+            .find_account_for_provider_with_incarnation(provider_type, account_id)
+            .await
+            .filter(|(account, _)| account.auth_identity_generation == generation)
+            .map(|(account, incarnation)| {
+                crate::state::provider_model_menu::model_menu_cache_key(&account, incarnation, "")
+            })
+    } else {
+        None
+    };
     let body = provider_test_body(
         stored.app,
         &stored,
@@ -2204,7 +2276,9 @@ async fn test_trae_provider_inner(
         HeaderMap::new(),
         Bytes::from(body),
     ));
-    let response = tokio::time::timeout(timeout, &mut forward_task).await;
+    let _forward_owner = ProbeTaskAbortGuard(forward_task.abort_handle());
+    let deadline = tokio::time::Instant::now() + timeout;
+    let response = tokio::time::timeout_at(deadline, &mut forward_task).await;
     let response = match response {
         Err(_) => {
             forward_task.abort();
@@ -2252,6 +2326,10 @@ async fn test_trae_provider_inner(
         Ok(Ok(Ok(response))) => response,
     };
     let status = response.status().as_u16();
+    let actual_model = response
+        .extensions()
+        .get::<proxy::ProviderTestActualModel>()
+        .map(|model| model.0.clone());
     // Streaming proxy bodies carry the complete decoder/transformer state
     // machine. Drain that body on its own cancellable task as well, so the
     // Provider Test control-plane future does not stack the body poll chain
@@ -2263,7 +2341,8 @@ async fn test_trae_provider_inner(
         )
         .await
     });
-    let body = match tokio::time::timeout(timeout, &mut body_task).await {
+    let _body_owner = ProbeTaskAbortGuard(body_task.abort_handle());
+    let body = match tokio::time::timeout_at(deadline, &mut body_task).await {
         Err(_) => {
             body_task.abort();
             let message = "Trae Provider test timed out while draining the response".to_string();
@@ -2316,6 +2395,11 @@ async fn test_trae_provider_inner(
         Some(redact_provider_test_error(&String::from_utf8_lossy(&body)))
     } else if body.is_empty() {
         Some("Trae Provider test returned an empty downstream response".to_string())
+    } else if intl_probe
+        && (actual_model.as_deref() != Some(model.as_str())
+            || !strict_text_probe_completed(stored.app, &body, requested_stream))
+    {
+        Some("Trae raw model probe did not complete with text on the requested model".to_string())
     } else if stream_completed == Some(false) {
         Some(
             "Trae Provider test stream ended without a successful downstream completion marker"
@@ -2327,10 +2411,29 @@ async fn test_trae_provider_inner(
     let outcome = provider_test_outcome(true, Some(status), network_error.as_deref());
     let ok = outcome == ProviderOperationOutcome::Success;
     let message = network_error.clone().unwrap_or_else(|| {
-        "Trae Solo model detail, strict terminal stream, and bound Account generation call completed"
-            .to_string()
+        if provider_type == ProviderType::TraeSolo {
+            "Trae Solo model detail and bound Account generation completed".into()
+        } else {
+            "Trae raw bound Account generation completed".into()
+        }
     });
-    Ok(base_response(
+    if ok {
+        if let Some(key) = menu_key {
+            let current = state
+                .find_account_for_provider_with_incarnation(provider_type, account_id)
+                .await;
+            if current.is_some_and(|(account, incarnation)| {
+                crate::state::provider_model_menu::model_menu_cache_key(&account, incarnation, "")
+                    == key
+            }) {
+                state
+                    .provider_model_menus
+                    .record_trae_test_proof(&key, stored.app, &model)
+                    .await;
+            }
+        }
+    }
+    let mut report = base_response(
         ok,
         outcome,
         true,
@@ -2339,7 +2442,9 @@ async fn test_trae_provider_inner(
         stream_completed,
         network_error,
         message,
-    ))
+    );
+    report.actual_model = actual_model;
+    Ok(report)
 }
 
 async fn test_deepseek_provider_inner(
@@ -2738,6 +2843,8 @@ fn deepseek_provider_test_response(
         adapter: capability.adapter,
         support: capability.support,
         endpoint: redact_provider_endpoint(&execution.plan.endpoint),
+        configured_model: None,
+        actual_model: None,
         model: model.to_string(),
         stream,
         header_names: vec![
@@ -3168,6 +3275,13 @@ pub(in crate::api) async fn fetch_provider_models_inner(
     execution
         .ensure_operation_supported(proxy::provider_ops::ProviderOperation::Discovery)
         .map_err(ApiError::proxy)?;
+    if execution.driver_is("oauth.openai_codex") {
+        let timeout = timeout_ms
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| execution.request_timeout());
+        return model_menu::codex_saved_models(state, execution, timeout).await;
+    }
     if execution.driver_is("special.devin_oauth") {
         let Some((ProviderType::DevinOAuth, account_id, generation)) =
             execution.managed_account_identity_target()
@@ -5033,32 +5147,6 @@ pub(in crate::api) fn provider_test_model(
             })
             .unwrap_or_else(|| "auto".into());
     }
-    if matches!(
-        stored.provider_type,
-        ProviderType::TraeRaw | ProviderType::TraeIntl
-    ) {
-        return override_model
-            .or_else(|| {
-                stored
-                    .provider
-                    .settings_config
-                    .get("testModel")
-                    .and_then(Value::as_str)
-            })
-            .or_else(|| {
-                (crate::domain::providers::bundle::bundle_test_app(&stored.provider)
-                    .ok()
-                    .flatten()
-                    == Some(app))
-                .then(|| {
-                    crate::domain::providers::bundle::bundle_test_model_override(&stored.provider)
-                })
-                .flatten()
-            })
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_string();
-    }
     let mut defaults = defaults.cloned().unwrap_or_default();
     if stored.provider_type.is_buddy_oauth() {
         if let Some(model) = crate::domain::providers::runtime::buddy_fixed_test_model(stored) {
@@ -5068,35 +5156,32 @@ pub(in crate::api) fn provider_test_model(
         defaults.test_models.codex = "auto".to_string();
         defaults.test_models.gemini = "auto".to_string();
     }
-    if crate::domain::providers::bundle::is_explicit_bundle_surface(&stored.provider) {
-        let resolved = override_model
+    if crate::domain::providers::bundle::is_explicit_bundle_surface(&stored.provider)
+        || crate::domain::providers::runtime::requires_explicit_probe_model(stored.provider_type)
+    {
+        let configured = override_model
             .map(str::trim)
             .filter(|model| !model.is_empty())
             .map(str::to_string)
-            .or_else(|| {
-                stored
-                    .provider
-                    .settings_config
-                    .get("testModel")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|model| !model.is_empty())
-                    .map(str::to_string)
-            })
-            .or_else(|| {
-                crate::domain::providers::bundle::bundle_test_model_override(&stored.provider)
-                    .map(str::to_string)
-            })
-            .unwrap_or(match app {
-                AppKind::Claude => defaults.test_models.claude,
-                AppKind::Codex => defaults.test_models.codex,
-                AppKind::Gemini => defaults.test_models.gemini,
+            .map(|model| {
+                if stored.provider_type == ProviderType::CodexOAuth && app == AppKind::Codex {
+                    normalize_codex_oauth_test_model(&model)
+                } else {
+                    model
+                }
             });
-        return if stored.provider_type == ProviderType::CodexOAuth && app == AppKind::Codex {
-            normalize_codex_oauth_test_model(&resolved)
-        } else {
-            resolved
-        };
+        return configured
+            .or_else(|| {
+                crate::domain::providers::runtime::runtime_test_model(
+                    stored,
+                    stored.resource.profile_id.is_some(),
+                    &crate::domain::providers::runtime::ProviderRuntimeDefaults {
+                        test_models: defaults.test_models,
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap_or_default();
     }
     let resolved = override_model
         .map(str::trim)
@@ -5314,6 +5399,102 @@ fn forwarded_probe_stream_completed(
         };
     }
     completed
+}
+
+fn strict_text_probe_completed(app: AppKind, body: &[u8], stream: bool) -> bool {
+    fn has_text(value: &Value) -> bool {
+        value.as_str().is_some_and(|text| !text.trim().is_empty())
+    }
+
+    fn response_text(value: &Value) -> bool {
+        value["output"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["type"] == "message"
+                    && item["content"].as_array().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .any(|part| part["type"] == "output_text" && has_text(&part["text"]))
+                    })
+            })
+        })
+    }
+
+    if !stream {
+        return serde_json::from_slice::<Value>(body).is_ok_and(|value| {
+            value["error"].is_null()
+                && match app {
+                    AppKind::Claude => {
+                        value["type"] == "message"
+                            && value["content"].as_array().is_some_and(|content| {
+                                content
+                                    .iter()
+                                    .any(|part| part["type"] == "text" && has_text(&part["text"]))
+                            })
+                    }
+                    AppKind::Codex => value["status"] == "completed" && response_text(&value),
+                    AppKind::Gemini => false,
+                }
+        });
+    }
+
+    let mut decoder = proxy::SseEventDecoder::new(PROVIDER_TEST_RESPONSE_BODY_LIMIT_BYTES);
+    let Ok(events) = decoder.push(body) else {
+        return false;
+    };
+    let Ok(tail) = decoder.finish() else {
+        return false;
+    };
+    let mut text = false;
+    let mut completed = false;
+    for event in events.into_iter().chain(tail) {
+        if matches!(
+            event.event.as_deref(),
+            Some("error" | "response.failed" | "response.incomplete")
+        ) {
+            return false;
+        }
+        if !event.has_data || event.data == b"[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&event.data) else {
+            return false;
+        };
+        let kind = value["type"].as_str();
+        if !value["error"].is_null()
+            || !value["response"]["error"].is_null()
+            || matches!(
+                kind,
+                Some("error" | "response.failed" | "response.incomplete")
+            )
+        {
+            return false;
+        }
+        if completed && kind != Some("ping") {
+            return false;
+        }
+        match (app, kind) {
+            (AppKind::Claude, Some("content_block_start")) => {
+                text |= value["content_block"]["type"] == "text"
+                    && has_text(&value["content_block"]["text"]);
+            }
+            (AppKind::Claude, Some("content_block_delta")) => {
+                text |= value["delta"]["type"] == "text_delta" && has_text(&value["delta"]["text"]);
+            }
+            (AppKind::Claude, Some("message_stop")) => completed = true,
+            (AppKind::Codex, Some("response.output_text.delta")) => {
+                text |= has_text(&value["delta"])
+            }
+            (AppKind::Codex, Some("response.completed")) => {
+                if value["response"]["status"] != "completed" {
+                    return false;
+                }
+                completed = true;
+                text |= response_text(&value["response"]);
+            }
+            _ => {}
+        }
+    }
+    text && completed
 }
 
 pub(in crate::api) fn redact_provider_test_error(value: &str) -> String {
@@ -6478,6 +6659,140 @@ mod tests {
         assert_eq!(observations[0]["uid"], "trae-discovery-uid");
         assert_eq!(observations[0]["device"], "trae-device");
         drop(observations);
+        server.abort();
+        drop(state);
+        std::fs::remove_dir_all(config_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn trae_international_menu_requires_a_successful_probe_for_each_account_and_app() {
+        use axum::routing::{get, post};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let generations = std::sync::Arc::new(AtomicUsize::new(0));
+        let generation_requests = generations.clone();
+        let upstream = axum::Router::new()
+            .route("/api/remote/v1/models", get(|headers: HeaderMap, Query(query): Query<BTreeMap<String, String>>| async move {
+                assert_eq!(headers["authorization"], "Cloud-IDE-JWT trae-discovery-access");
+                assert_eq!(headers["x-device-id"], "trae-device");
+                assert_eq!(query["functions"], "chat_v3,builder_v3,builder");
+                Json(json!({"data":{"list":[
+                    {"function":"builder_v3","models":[{"name":"Raw-Exact"},{"name":"Builder-only"}]},
+                    {"function":"chat_v3","models":[{"name":"Raw-Exact"},{"name":"Raw-Empty"},{"name":"Disabled","selectable":false}]}
+                ]}}))
+            }))
+            .route("/api/ide/v1/llm_raw_chat", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let generation_requests = generation_requests.clone();
+                async move {
+                    generation_requests.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(headers["authorization"], "Bearer trae-discovery-access");
+                    let content = match body["model_name"].as_str() {
+                        Some("Raw-Exact") => "event: output\ndata: {\"response\":\"OK\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n",
+                        Some("Raw-Empty") => "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n",
+                        _ => panic!("unexpected raw probe model"),
+                    };
+                    ([(header::CONTENT_TYPE, "text/event-stream")], content)
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let state = provider_api_test_state("trae-intl-model-menu");
+        let config_dir = state.config_dir.clone();
+        let execution = install_trae_channel_execution(
+            &state,
+            origin.clone(),
+            AppKind::Codex,
+            ProviderType::TraeIntl,
+            false,
+        )
+        .await;
+        let scope = json!({"scope":{"familyId":"family.trae_raw_chat_intl","accountId":"trae-discovery-account","authIdentityGeneration":1}});
+
+        let before = model_menu::web_fetch_oauth_model_menu(&state, scope.clone())
+            .await
+            .unwrap();
+        assert_eq!(before["status"], "diagnostic");
+        assert_eq!(before["apps"]["codex"]["test"], json!([]));
+        assert_eq!(
+            before["apps"]["codex"]["diagnostic"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(generations.load(Ordering::Relaxed), 0);
+
+        let mut saved_scope = scope.clone();
+        saved_scope["scope"]["saved"] = json!([{
+            "app": "codex",
+            "providerId": execution.stored.provider.id,
+            "providerRevision": execution.plan.provider_revision,
+            "runtimeFingerprint": execution.plan.runtime_fingerprint,
+        }]);
+        let saved = model_menu::web_fetch_oauth_model_menu(&state, saved_scope.clone())
+            .await
+            .unwrap();
+        assert_eq!(saved["apps"], before["apps"]);
+        saved_scope["scope"]["saved"][0]["providerRevision"] = json!(0);
+        assert_eq!(
+            model_menu::web_fetch_oauth_model_menu(&state, saved_scope)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
+        );
+
+        for (model, expected) in [("Raw-Exact", true), ("Raw-Empty", false)] {
+            let report = Box::pin(test_provider_inner(
+                &state,
+                execution.clone(),
+                &TestProviderQuery {
+                    app: AppKind::Codex,
+                    network: Some(true),
+                    timeout_ms: Some(3_000),
+                    model: Some(model.into()),
+                    test_prompt: Some("ping".into()),
+                    stream: Some(true),
+                },
+            ))
+            .await
+            .unwrap();
+            assert_eq!(report.ok, expected, "{}", report.message);
+            assert_eq!(report.model, model);
+            if expected {
+                assert_eq!(report.actual_model.as_deref(), Some(model));
+            }
+        }
+
+        let after = model_menu::web_fetch_oauth_model_menu(&state, scope.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            after["apps"]["codex"]["test"][0]["upstreamModel"],
+            "Raw-Exact"
+        );
+        assert_eq!(after["apps"]["codex"]["test"].as_array().unwrap().len(), 1);
+        assert_eq!(after["apps"]["claude"]["test"], json!([]));
+        assert_eq!(generations.load(Ordering::Relaxed), 2);
+
+        state
+            .mutate_accounts(|accounts| accounts.delete("trae-discovery-account"))
+            .await;
+        install_trae_channel_execution(
+            &state,
+            origin,
+            AppKind::Codex,
+            ProviderType::TraeIntl,
+            false,
+        )
+        .await;
+        let recreated = model_menu::web_fetch_oauth_model_menu(&state, scope)
+            .await
+            .unwrap();
+        assert_eq!(recreated["apps"]["codex"]["test"], json!([]));
+        assert_eq!(generations.load(Ordering::Relaxed), 2);
         server.abort();
         drop(state);
         std::fs::remove_dir_all(config_dir).unwrap();

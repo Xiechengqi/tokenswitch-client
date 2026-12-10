@@ -38,6 +38,7 @@ import {
   type BuddyModelCatalogControl,
 } from "./BuddyModelSelector";
 import type { SavedModelScope } from "@/lib/api/providers";
+import { useOAuthModelMenu, type OAuthModelInputCatalog } from "./OAuthModelSelector";
 import { useDevinModelCatalog, type DevinModelCatalogControl } from "./DevinModelSelector";
 import { UpstreamModelInput } from "./UpstreamModelInput";
 import { useZenModelCatalog, type ZenModelCatalogControl } from "./ZenModelSelector";
@@ -407,7 +408,7 @@ function SurfaceModelRow({
   catalog,
   devinCatalog,
   zenCatalog,
-  savedScope,
+  oauthCatalog,
   surface,
   validation,
   onChange,
@@ -415,7 +416,7 @@ function SurfaceModelRow({
   catalog?: BuddyModelCatalogControl;
   devinCatalog?: DevinModelCatalogControl;
   zenCatalog?: ZenModelCatalogControl;
-  savedScope?: SavedModelScope | null;
+  oauthCatalog?: OAuthModelInputCatalog;
   surface: BundleSurfaceEditorDraft;
   validation: BundleValidationIssue | null;
   onChange: (surface: BundleSurfaceEditorDraft) => void;
@@ -480,7 +481,7 @@ function SurfaceModelRow({
               catalog={catalog}
               devinCatalog={devinCatalog}
               zenCatalog={zenCatalog}
-              savedScope={savedScope}
+              oauthCatalog={oauthCatalog}
               id={bundleValidationFieldId({
                 code: "surfaceUpstreamModelRequired",
                 field: "upstreamModel",
@@ -1684,58 +1685,64 @@ function ActiveProviderBundleEditor({
     (surface) => modelPoliciesForSurface(surface).length === 1,
   );
   const enabledTestApps = BUNDLE_TEST_APP_ORDER.filter((app) =>
-    draft.surfaces.some((surface) => surface.app === app && surface.enabled),
+    automaticBundleProbeApp(draft.surfaces.filter((surface) => surface.app === app)) === app,
   );
   const managedProviderType =
     credentialProfile?.credentialPolicy.mode === "managed_account"
       ? credentialProfile.credentialPolicy.accountProviderType
       : undefined;
-  const hasSavedCatalog = [
-    "family.grok_oauth", "family.qoder_cosy", "family.kimi_code",
-  ].includes(family.familyId);
+  const usesSharedOAuthMenu = credentialProfile?.creationPolicy === "create_allowed" &&
+    managedProviderType != null && !["devin_oauth", "codebuddy_oauth", "workbuddy_oauth",
+      "deepseek_account", "gemini_cli", "antigravity_oauth", "agy_oauth", "cursor_oauth"].includes(managedProviderType);
   const savedBindingDraft = useMemo(
-    () => hasSavedCatalog && persisted && bundle ? editProviderBundleDraft(bundle) : undefined,
-    [hasSavedCatalog, persisted, bundle],
+    () => usesSharedOAuthMenu && persisted && bundle ? editProviderBundleDraft(bundle) : undefined,
+    [usesSharedOAuthMenu, persisted, bundle],
   );
-  function savedModelScope(app?: CoreProviderApp): SavedModelScope | null | undefined {
-    if (!hasSavedCatalog) return undefined;
+  function savedModelScope(app: CoreProviderApp): SavedModelScope | null {
     const saved = savedBindingDraft;
-    const resource = app && bundle?.surfaces[app];
-    if (!app || !saved || !resource?.runtime) return null;
-    const bindingChanged =
+    const resource = bundle?.surfaces[app];
+    const binding = resource?.provider.meta?.authBinding;
+    if (!saved || !resource?.runtime || !bundle?.enabledApps.includes(app) ||
       saved.id !== draft.id || saved.expectedRevision !== draft.expectedRevision ||
-      saved.endpoint !== draft.endpoint ||
-      Object.values(draft.secrets).some((secret) => secret.clear || secret.value);
-    if (bindingChanged) return null;
-
+      saved.endpoint !== draft.endpoint || binding?.accountId !== draft.accountId ||
+      binding?.authIdentityGeneration !== draft.accountGeneration) return null;
     const original = saved.surfaces.find((surface) => surface.app === app);
     const current = draft.surfaces.find((surface) => surface.app === app);
-    if (!original || !current || current.endpoint !== original.endpoint ||
-      current.profileId !== original.profileId || current.secret.clear || current.secret.value ||
-      stableStringify(original.headers) !== stableStringify(current.headers)) return null;
-
-    if (managedProviderType) {
-      const binding = resource.provider.meta?.authBinding;
-      if (binding?.accountId !== draft.accountId || binding.authIdentityGeneration !== draft.accountGeneration) return null;
-      const currentAccount = accountsQuery.data?.find((account) =>
-        account.id === draft.accountId &&
-        normalizeManagedAuthProvider(account.provider) === normalizeManagedAuthProvider(managedProviderType),
-      );
-      if (accountsQuery.data && currentAccount?.authIdentityGeneration !== draft.accountGeneration) return null;
-    }
+    if (!current?.enabled || !original || current.endpoint !== original.endpoint ||
+      current.profileId !== original.profileId ||
+      stableStringify(original.headers) !== stableStringify(current.headers) ||
+      stableStringify(original.driverOptions) !== stableStringify(current.driverOptions)) return null;
     return {
       app, providerId: resource.provider.id, providerRevision: resource.revision,
       runtimeFingerprint: resource.runtime.runtimeFingerprint,
     };
   }
-  const globalCatalogApp = credentialSourceApp && bundle?.enabledApps.includes(credentialSourceApp) &&
-    bundle.surfaces[credentialSourceApp]?.runtime
-    ? credentialSourceApp
-    : bundle?.enabledApps.find((app) => bundle.surfaces[app]?.runtime) ?? credentialSourceApp;
+  const fixedFieldsOpen = openCards.model && (draft.modelPolicyScope === "global"
+    ? draft.modelPolicy === "single"
+    : draft.surfaces.some((surface) => surface.enabled && surface.modelPolicy === "single"));
+  const testFieldsOpen = openCards.diagnostics && enabledTestApps.some((app) => !bundleProbeModel(draft, app).fixedModel);
+  const catalogAccount = accountsQuery.data?.find((account) =>
+    account.id === draft.accountId && managedProviderType &&
+      normalizeManagedAuthProvider(account.provider) === normalizeManagedAuthProvider(managedProviderType),
+  );
+  const catalogGeneration = !accountsQuery.data || catalogAccount?.authIdentityGeneration === draft.accountGeneration
+    ? draft.accountGeneration : undefined;
+  const oauthModelMenu = useOAuthModelMenu(
+    usesSharedOAuthMenu && showSupplyStep && (fixedFieldsOpen || testFieldsOpen) &&
+    draft.accountId && catalogGeneration != null
+      ? {
+          familyId: family.familyId, accountId: draft.accountId, authIdentityGeneration: catalogGeneration,
+          saved: BUNDLE_TEST_APP_ORDER.map(savedModelScope).filter((scope): scope is SavedModelScope => scope !== null),
+        }
+      : null,
+  );
+  function oauthCatalog(apps: readonly CoreProviderApp[], purpose: "fixed" | "test"): OAuthModelInputCatalog | undefined {
+    return usesSharedOAuthMenu ? { control: oauthModelMenu, apps, purpose } : undefined;
+  }
+  const globalFixedApps = draft.surfaces.filter((surface) => surface.enabled &&
+    modelPoliciesForSurface(surface).includes("single")).map((surface) => surface.app);
   const buddyCatalog = useBuddyModelCatalog(
-    managedProviderType, draft.accountId, draft.accountGeneration,
-    draft.modelPolicyScope === "global" ? draft.modelPolicy === "single"
-      : draft.surfaces.some((surface) => surface.modelPolicy === "single"),
+    managedProviderType, draft.accountId, catalogGeneration, showSupplyStep && (fixedFieldsOpen || testFieldsOpen),
   );
   const zenCatalog = useZenModelCatalog(
     family.familyId,
@@ -1752,15 +1759,9 @@ function ActiveProviderBundleEditor({
       ) ?? [],
     [accountsQuery.data, managedProviderType],
   );
-  const devinAccount = accounts.find((account) => account.id === draft.accountId);
   const devinCatalog = useDevinModelCatalog(
-    managedProviderType === "devin_oauth",
-    draft.accountId,
-    !accountsQuery.data || devinAccount?.authIdentityGeneration === draft.accountGeneration
-      ? draft.accountGeneration : undefined,
-    showSupplyStep && (openCards.diagnostics || (openCards.model && (draft.modelPolicyScope === "global"
-      ? draft.modelPolicy === "single"
-      : draft.surfaces.some((surface) => surface.modelPolicy === "single")))),
+    managedProviderType === "devin_oauth", draft.accountId, catalogGeneration,
+    showSupplyStep && (fixedFieldsOpen || testFieldsOpen),
   );
   const commonEndpointEditable =
     family.endpointScope === "bundle" &&
@@ -3004,7 +3005,7 @@ function ActiveProviderBundleEditor({
                           catalog={buddyCatalog}
                           devinCatalog={devinCatalog}
                           zenCatalog={zenCatalog}
-                          savedScope={savedModelScope(globalCatalogApp)}
+                          oauthCatalog={oauthCatalog(globalFixedApps, "fixed")}
                           id={bundleValidationFieldId({
                             code: "upstreamModelRequired",
                             field: "upstreamModel",
@@ -3046,7 +3047,7 @@ function ActiveProviderBundleEditor({
                             catalog={buddyCatalog}
                             devinCatalog={devinCatalog}
                             zenCatalog={zenCatalog}
-                            savedScope={savedModelScope(surface.app)}
+                            oauthCatalog={oauthCatalog([surface.app], "fixed")}
                             key={surface.app}
                             surface={surface}
                             validation={validation}
@@ -3065,7 +3066,7 @@ function ActiveProviderBundleEditor({
                         catalog={buddyCatalog}
                         devinCatalog={devinCatalog}
                         zenCatalog={zenCatalog}
-                        savedScope={savedModelScope(surface.app)}
+                        oauthCatalog={oauthCatalog([surface.app], "fixed")}
                         key={surface.app}
                         surface={surface}
                         validation={validation}
@@ -3162,7 +3163,7 @@ function ActiveProviderBundleEditor({
                     {t("providerBundle.testApp")}
                   </Label>
                   <span className="inline-flex h-9 items-center gap-1.5 rounded-md border bg-muted/40 px-3 text-xs font-medium">
-                    {automaticProbeApp ? <><AppLogo app={automaticProbeApp} size={14} />{APP_LABELS[automaticProbeApp]}</> : t("health.unsupported")}
+                    {automaticProbeApp ? <><AppLogo app={automaticProbeApp} size={14} />{APP_LABELS[automaticProbeApp]}</> : t("oauthModelMenu.connectivityOnly")}
                   </span>
                 </div>
                 <p className="text-xs text-muted-foreground">{t("providerBundle.automaticProbeHint")}</p>
@@ -3175,7 +3176,9 @@ function ActiveProviderBundleEditor({
                   </Label>
                   <UpstreamModelInput
                     id="provider-bundle-test-model"
+                    catalog={probeModel.fixedModel ? undefined : buddyCatalog}
                     devinCatalog={devinCatalog}
+                    oauthCatalog={automaticProbeApp && !probeModel.fixedModel ? oauthCatalog([automaticProbeApp], "test") : undefined}
                     disabled={!automaticProbeApp || Boolean(probeModel.fixedModel)}
                     value={probeModel.fixedModel ?? draft.testModel}
                     placeholder={probeModel.defaultModel}
@@ -3235,12 +3238,12 @@ function ActiveProviderBundleEditor({
                           </Label>
                           <UpstreamModelInput
                             id={`provider-bundle-${app}-test-model`}
+                            catalog={bundleProbeModel(draft, app).fixedModel ? undefined : buddyCatalog}
                             devinCatalog={devinCatalog}
+                            oauthCatalog={bundleProbeModel(draft, app).fixedModel ? undefined : oauthCatalog([app], "test")}
                             disabled={Boolean(bundleProbeModel(draft, app).fixedModel)}
                             value={bundleProbeModel(draft, app).fixedModel ?? draft.surfaceTestModels[app]}
-                            placeholder={
-                              bundleProbeModel(draft, app, healthCheckConfig?.testModels[app]).inheritedModel
-                            }
+                            placeholder={bundleProbeModel(draft, app, healthCheckConfig?.testModels[app]).inheritedModel}
                             className="focus:placeholder:text-transparent"
                             onValueChange={(value) =>
                               setDraft((current) => ({

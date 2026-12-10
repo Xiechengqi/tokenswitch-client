@@ -18,7 +18,6 @@ const MAX_RUNTIME_ENTRIES: usize = 128;
 const MAX_ACTIVE_CATALOG_FLIGHTS: usize = 64;
 const MAX_RUNTIME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MODEL_CATALOG_ENTRIES: usize = 256;
-const MAX_MODEL_ID_BYTES: usize = 256;
 const MAX_STALE_CATALOG_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const TRAE_MODEL_CATALOG_TTL_MS: i64 = 8 * 60 * 1_000;
 
@@ -144,7 +143,7 @@ impl TraeModelCatalog {
     }
 
     pub(crate) fn resolve_raw_model(&self, requested: &str) -> Result<String, String> {
-        raw_passthrough_capability(requested)?;
+        crate::domain::trae::validate_raw_model_name(requested)?;
         if !self.raw_configs.contains_key(requested) {
             return Err("Trae raw_chat model is not present in the bound account catalog".into());
         }
@@ -456,7 +455,7 @@ pub fn parse_trae_model_catalog(value: &Value) -> Result<FetchedTraeModelCatalog
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| format!("Trae model detail entry {index} is missing config_name"))?;
-        if id.len() > MAX_MODEL_ID_BYTES {
+        if id.len() > crate::domain::trae::TRAE_MODEL_NAME_MAX_BYTES {
             return Err("Trae model id exceeds the size limit".to_string());
         }
         let duplicate_key = id.to_ascii_lowercase();
@@ -918,14 +917,7 @@ mod tests {
 /// Intl has no reviewed live discovery endpoint. This capability record only
 /// describes request syntax; it is never returned as account entitlement.
 pub(crate) fn raw_passthrough_capability(model: &str) -> Result<TraeModelCapability, String> {
-    if model.is_empty()
-        || model.trim() != model
-        || model.len() > MAX_MODEL_ID_BYTES
-        || model.chars().any(char::is_control)
-        || model.eq_ignore_ascii_case("auto")
-    {
-        return Err("Trae raw_chat requires an explicit exact upstream model name".into());
-    }
+    crate::domain::trae::validate_raw_model_name(model)?;
     Ok(TraeModelCapability {
         id: model.into(),
         display_name: model.into(),

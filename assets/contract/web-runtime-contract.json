@@ -1110,6 +1110,14 @@
       "notes": "Discover models for an existing Grok, Qoder, or Kimi binding at its expected provider revision and runtime fingerprint."
     },
     {
+      "name": "fetch_oauth_model_menu",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "providers",
+      "notes": "Read the selected account's editor model catalog, projected by Registry Surface and purpose. Supports unsaved bindings and validates optional saved Provider revisions. Does not save Providers or send generation requests."
+    },
+    {
       "name": "fetch_devin_account_models",
       "workspaceAccess": "tenant",
       "support": "native",

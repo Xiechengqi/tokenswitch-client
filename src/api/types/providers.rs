@@ -403,6 +403,10 @@ pub(in crate::api) struct TestProviderResponse {
     pub(in crate::api) support: AdapterSupport,
     pub(in crate::api) endpoint: String,
     pub(in crate::api) model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::api) configured_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::api) actual_model: Option<String>,
     pub(in crate::api) stream: bool,
     pub(in crate::api) header_names: Vec<String>,
     pub(in crate::api) network_checked: bool,

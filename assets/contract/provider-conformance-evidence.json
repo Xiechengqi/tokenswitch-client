@@ -108,8 +108,8 @@
           "receipts": []
         },
         "discovery": {
-          "verificationLevel": "unsupported",
-          "liveState": "not_applicable",
+          "verificationLevel": "fixture_verified",
+          "liveState": "live_pending",
           "receipts": []
         }
       }
@@ -163,8 +163,8 @@
           "receipts": []
         },
         "test": {
-          "verificationLevel": "unsupported",
-          "liveState": "not_applicable",
+          "verificationLevel": "fixture_verified",
+          "liveState": "live_pending",
           "receipts": []
         },
         "discovery": {

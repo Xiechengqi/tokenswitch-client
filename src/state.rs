@@ -165,6 +165,7 @@ mod codex_refresh_claim;
 mod grok_media_resident;
 mod in_flight;
 mod provider_bundle;
+pub(crate) mod provider_model_menu;
 mod share_capability;
 mod share_value_quota;
 
@@ -1108,6 +1109,7 @@ pub struct ServerStateInner {
     trae_login_flows: RwLock<TraeLoginFlowStore>,
     devin_login_flows: AsyncMutex<BTreeMap<String, DevinLoginFlow>>,
     devin_catalogs: AsyncMutex<BTreeMap<DevinAccountVersion, DevinCatalogEntry>>,
+    pub(crate) provider_model_menus: provider_model_menu::ModelMenuCache,
     devin_session_turns: Mutex<hashlink::LruCache<uuid::Uuid, u32>>,
     codex_device_flows: RwLock<CodexDeviceFlowStore>,
     device_flow_principals: RwLock<DeviceFlowPrincipalStore>,
@@ -1618,6 +1620,7 @@ fn record_managed_refresh_terminal_audit(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ManagedAccountRefreshAccess {
     BoundAccount,
+    BoundIncarnation(u64),
     BoundKimi(crate::proxy::kimi_runtime::KimiCredentialScope),
     ActiveAccount,
 }
@@ -1625,7 +1628,7 @@ enum ManagedAccountRefreshAccess {
 impl ManagedAccountRefreshAccess {
     fn flight_key(&self) -> &str {
         match self {
-            Self::BoundAccount => "bound",
+            Self::BoundAccount | Self::BoundIncarnation(_) => "bound",
             Self::BoundKimi(credential) => credential.fingerprint(),
             Self::ActiveAccount => "active",
         }
@@ -1809,6 +1812,11 @@ fn ensure_managed_account_refresh_access(
     account_id: &str,
     access: &ManagedAccountRefreshAccess,
 ) -> Result<(), ManagedAccountRefreshError> {
+    if let ManagedAccountRefreshAccess::BoundIncarnation(expected) = access {
+        if accounts.account_incarnation(account_id) != Some(*expected) {
+            return Err(ManagedAccountRefreshError::IdentityChanged { provider_type });
+        }
+    }
     if access == &ManagedAccountRefreshAccess::ActiveAccount
         && provider_type == ProviderType::CodexOAuth
         && accounts
@@ -7355,6 +7363,7 @@ impl ServerStateInner {
             trae_login_flows: RwLock::new(TraeLoginFlowStore::default()),
             devin_login_flows: AsyncMutex::default(),
             devin_catalogs: AsyncMutex::default(),
+            provider_model_menus: provider_model_menu::ModelMenuCache::default(),
             devin_session_turns: Mutex::new(hashlink::LruCache::new(5_000)),
             codex_device_flows: RwLock::new(CodexDeviceFlowStore::default()),
             device_flow_principals: RwLock::new(DeviceFlowPrincipalStore::default()),
@@ -13853,14 +13862,16 @@ impl ServerStateInner {
         if !force && !account_needs_native_refresh(&account, now) {
             return Ok(());
         }
-        // All bound Kimi callers coalesce only on the credentials that will be refreshed.
-        let access = if provider_type == ProviderType::KimiCode
-            && access == ManagedAccountRefreshAccess::BoundAccount
-        {
+        // Bind the owner of an in-flight refresh to the account instance it read.
+        let access = if access == ManagedAccountRefreshAccess::BoundAccount {
             let incarnation = incarnation.ok_or(ManagedAccountRefreshError::NotFound)?;
-            ManagedAccountRefreshAccess::BoundKimi(
-                crate::proxy::kimi_runtime::KimiCredentialScope::capture(&account, incarnation),
-            )
+            if provider_type == ProviderType::KimiCode {
+                ManagedAccountRefreshAccess::BoundKimi(
+                    crate::proxy::kimi_runtime::KimiCredentialScope::capture(&account, incarnation),
+                )
+            } else {
+                ManagedAccountRefreshAccess::BoundIncarnation(incarnation)
+            }
         } else {
             access
         };
@@ -13869,13 +13880,14 @@ impl ServerStateInner {
             account.token_refresh_generation,
         );
         let key = format!(
-            "{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}",
             provider_type.as_str(),
             account.id.len(),
             account.id,
             refresh_generation.0,
             refresh_generation.1,
             access.flight_key(),
+            incarnation.unwrap_or_default(),
         );
         let (flight, owner) = self.managed_account_refreshes.flight(key.clone())?;
         if owner {
@@ -13962,13 +13974,7 @@ impl ServerStateInner {
         );
         let account = {
             let accounts = self.accounts.read().await;
-            if matches!(access, ManagedAccountRefreshAccess::BoundKimi(_))
-                && ensure_managed_account_refresh_access(
-                    &accounts,
-                    provider_type,
-                    account_id,
-                    access,
-                )
+            if ensure_managed_account_refresh_access(&accounts, provider_type, account_id, access)
                 .is_err()
             {
                 return;
@@ -16424,12 +16430,33 @@ impl ServerStateInner {
         #[cfg(test)] models_url_override: Option<&str>,
     ) -> Result<crate::clients::oauth::copilot_models::CopilotModelCatalog, CopilotModelCatalogError>
     {
+        self.copilot_model_menu_catalog(
+            account_id,
+            expected_auth_identity_generation,
+            timeout,
+            false,
+            #[cfg(test)]
+            models_url_override,
+        )
+        .await
+    }
+
+    pub(crate) async fn copilot_model_menu_catalog(
+        self: &Arc<Self>,
+        account_id: &str,
+        expected_auth_identity_generation: u64,
+        timeout: Duration,
+        force_refresh: bool,
+        #[cfg(test)] models_url_override: Option<&str>,
+    ) -> Result<crate::clients::oauth::copilot_models::CopilotModelCatalog, CopilotModelCatalogError>
+    {
         let (catalog, key) = self
             .copilot_model_catalog_with_auth_budget(
                 account_id,
                 expected_auth_identity_generation,
                 timeout,
                 true,
+                force_refresh,
                 #[cfg(test)]
                 models_url_override,
             )
@@ -16457,6 +16484,7 @@ impl ServerStateInner {
         expected_auth_identity_generation: u64,
         timeout: Duration,
         allow_auth_refresh: bool,
+        force_refresh: bool,
         #[cfg(test)] models_url_override: Option<&str>,
     ) -> Result<
         (
@@ -16495,7 +16523,12 @@ impl ServerStateInner {
             api_origin: api_origin.clone(),
         };
         let now_ms = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
-        if let Some(catalog) = self.copilot_model_catalogs.fresh(&key, now_ms).await {
+        if let Some(catalog) = self
+            .copilot_model_catalogs
+            .fresh(&key, now_ms)
+            .await
+            .filter(|_| !force_refresh)
+        {
             self.ensure_copilot_model_catalog_key_current(&key).await?;
             return Ok((catalog, key));
         }
@@ -16508,7 +16541,12 @@ impl ServerStateInner {
                 message: "Copilot model discovery capacity is exhausted".into(),
             })?;
         let now_ms = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
-        if let Some(catalog) = self.copilot_model_catalogs.fresh(&key, now_ms).await {
+        if let Some(catalog) = self
+            .copilot_model_catalogs
+            .fresh(&key, now_ms)
+            .await
+            .filter(|_| !force_refresh)
+        {
             self.ensure_copilot_model_catalog_key_current(&key).await?;
             return Ok((catalog, key));
         }
@@ -16670,6 +16708,7 @@ impl ServerStateInner {
                 expected_generation,
                 timeout,
                 allow_auth_refresh,
+                false,
                 #[cfg(test)]
                 models_url_override,
             )
@@ -17199,11 +17238,9 @@ impl ServerStateInner {
         expected_auth_identity_generation: u64,
         request_timeout: Duration,
     ) -> Result<crate::proxy::qoder_runtime::PreparedQoderRuntime, QoderRuntimeError> {
-        use crate::domain::qoder::{
-            machine_token_from_raw, QoderAccountProfile, QoderCosySession, QoderCredentialRail,
-        };
+        use crate::domain::qoder::{QoderAccountProfile, QoderCredentialRail};
         use crate::proxy::qoder_runtime::{
-            parse_qoder_model_catalog, PreparedQoderRuntime, QoderCachedSession, QoderRuntimeScope,
+            parse_qoder_model_catalog, PreparedQoderRuntime, QoderRuntimeScope,
         };
 
         if self.credential_persistence_degraded() {
@@ -17302,81 +17339,9 @@ impl ServerStateInner {
                 {
                     return Err(QoderRuntimeError::IdentityChanged);
                 }
-                let endpoints = crate::clients::oauth::qoder::QoderEndpoints::from_account(
-                    &account,
-                    profile.site,
-                );
-                let machine_token =
-                    machine_token_from_raw(account.raw.as_ref()).unwrap_or_default();
-                let machine = profile.machine(&machine_token);
-                machine
-                    .validate(profile.site)
-                    .map_err(QoderRuntimeError::InvalidAccount)?;
-                let (access_token, refresh_token, expires_at_ms, gateway_base_url) =
-                    if profile.credential_rail == QoderCredentialRail::PatJobToken {
-                        let pat = account
-                            .api_key
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|value| value.starts_with("pt-") && value.len() > 3)
-                            .ok_or_else(|| {
-                                QoderRuntimeError::InvalidAccount(
-                                    "Qoder PAT account is missing a pt-* credential".to_string(),
-                                )
-                            })?;
-                        let exchanged = crate::clients::oauth::qoder::exchange_pat_job_token(
-                            &self.http_client().await,
-                            &endpoints,
-                            pat,
-                            now_ms,
-                        )
-                        .await
-                        .map_err(qoder_client_runtime_error)?;
-                        let token = exchanged.access_token().ok_or_else(|| {
-                            QoderRuntimeError::Upstream {
-                                status_code: 502,
-                                message: "Qoder PAT exchange returned no job token".to_string(),
-                                retryable: false,
-                            }
-                        })?;
-                        let expires_at_ms = exchanged
-                            .expires_at_ms()
-                            .unwrap_or_else(|| now_ms.saturating_add(24 * 60 * 60 * 1_000));
-                        (
-                            token.to_string(),
-                            exchanged.refresh_token().unwrap_or_default().to_string(),
-                            Some(expires_at_ms),
-                            endpoints.job_gateway_base_url.clone(),
-                        )
-                    } else {
-                        let token = account
-                            .access_token
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                            .ok_or_else(|| {
-                                QoderRuntimeError::InvalidAccount(
-                                    "Qoder OAuth account is missing an access token".to_string(),
-                                )
-                            })?;
-                        (
-                            token.to_string(),
-                            account
-                                .refresh_token
-                                .as_deref()
-                                .map(str::trim)
-                                .unwrap_or_default()
-                                .to_string(),
-                            account.expires_at,
-                            endpoints.gateway_base_url.clone(),
-                        )
-                    };
-                let identity = profile.identity(&access_token, &refresh_token);
-                let session = QoderCosySession::new(profile.site, identity, machine)
-                    .map_err(QoderRuntimeError::InvalidAccount)?;
-                let cached =
-                    QoderCachedSession::new(session, gateway_base_url, expires_at_ms, now_ms)
-                        .map_err(QoderRuntimeError::InvalidAccount)?;
+                let cached = self
+                    .prepare_qoder_catalog_session(&account, &profile)
+                    .await?;
                 if !self
                     .qoder_runtime_snapshot_matches(
                         app,

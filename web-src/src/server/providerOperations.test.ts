@@ -32,11 +32,11 @@ describe("providerResourceSupportsOperation", () => {
     );
   });
 
-  it("keeps driver-specific unsupported operations disabled", () => {
-    const kiro = resource("claude.kiro_oauth");
+  it.each(["kiro_oauth", "amazon_q_oauth", "github_copilot"])("enables native model tests for %s", (provider) => {
+    const subscription = resource(`claude.${provider}`);
 
-    expect(providerResourceSupportsOperation(kiro, "test")).toBe(false);
-    expect(providerResourceSupportsOperation(kiro, "connectivity")).toBe(true);
+    expect(providerResourceSupportsOperation(subscription, "test")).toBe(true);
+    expect(providerResourceSupportsOperation(subscription, "connectivity")).toBe(true);
   });
 
   it("disables retired model tests for Cursor OAuth and API key profiles", () => {

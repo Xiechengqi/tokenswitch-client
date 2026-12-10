@@ -8,7 +8,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, USER_AGENT};
 use reqwest::{Method, StatusCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -1038,6 +1038,143 @@ pub(crate) async fn fetch_model_detail(
     })?;
     ensure_success_envelope(&value, "model detail")?;
     Ok(value)
+}
+
+pub(crate) struct TraeAdvisoryModel {
+    pub name: String,
+    pub display_name: Option<String>,
+    pub chat: bool,
+    pub unavailable: bool,
+}
+
+const TRAE_CATALOG_GROUPS: [&str; 3] = ["chat_v3", "builder_v3", "builder"];
+const TRAE_INTL_CATALOG_ORIGINS: [&str; 3] = [
+    "https://core-normal.traeapi.us",
+    "https://core-normal.trae.ai",
+    "https://coresg-normal.trae.ai",
+];
+
+pub(crate) async fn fetch_intl_advisory_models(
+    http: &reqwest::Client,
+    account: &Account,
+    request_timeout: Duration,
+) -> Result<Vec<TraeAdvisoryModel>, TraeClientError> {
+    if account.provider_type != ProviderType::TraeIntl {
+        return Err(TraeClientError::bad_request(
+            "international Trae catalog requires an international account",
+        ));
+    }
+    let profile = validate_runtime_account(account)?;
+    let access_token = required_access_token(account)?;
+    let protocol = crate::domain::trae::TraeProtocol::for_provider(account.provider_type)
+        .map_err(TraeClientError::bad_request)?;
+    let origins = &TRAE_INTL_CATALOG_ORIGINS[..];
+    #[cfg(test)]
+    let endpoints = TraeRuntimeEndpoints::for_account(account)?;
+    #[cfg(test)]
+    let test_origins = [endpoints.agent_origin.as_str().trim_end_matches('/')];
+    #[cfg(test)]
+    let origins = if test_origins[0] == protocol.agent_origin {
+        origins
+    } else {
+        &test_origins
+    };
+    for origin in origins {
+        let mut request = http
+            .get(format!("{origin}/api/remote/v1/models"))
+            .query(&[("functions", TRAE_CATALOG_GROUPS.join(","))])
+            .header("authorization", format!("Cloud-IDE-JWT {access_token}"));
+        for (key, value) in protocol.headers(&profile, access_token, false) {
+            if key != "authorization" {
+                request = request.header(key, value);
+            }
+        }
+        let (status, body) = execute_bounded_with(
+            request,
+            "international model directory",
+            request_timeout,
+            2 * 1024 * 1024,
+        )
+        .await?;
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            continue;
+        }
+        if status != StatusCode::OK {
+            return Err(TraeClientError::upstream(
+                status,
+                "international model directory",
+                &[],
+            ));
+        }
+        return parse_intl_advisory_models(&body);
+    }
+    Err(TraeClientError::bad_gateway(
+        "international Trae model directory routes are unavailable",
+    ))
+}
+
+fn parse_intl_advisory_models(body: &[u8]) -> Result<Vec<TraeAdvisoryModel>, TraeClientError> {
+    #[derive(Deserialize)]
+    struct Response {
+        code: Option<u32>,
+        data: Data,
+    }
+    #[derive(Deserialize)]
+    struct Data {
+        list: Vec<Group>,
+    }
+    #[derive(Deserialize)]
+    struct Group {
+        function: String,
+        models: Vec<Row>,
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        name: String,
+        display_name: Option<String>,
+        status: Option<bool>,
+        selectable: Option<bool>,
+    }
+    let invalid = || TraeClientError::protocol("incomplete international Trae model directory");
+    let payload: Response = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if payload.code.is_some_and(|code| code != 0) {
+        return Err(invalid());
+    }
+    let mut groups = std::collections::BTreeMap::new();
+    for group in payload.data.list {
+        if !TRAE_CATALOG_GROUPS.contains(&group.function.as_str())
+            || groups.insert(group.function, group.models).is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    // The chat group is the relevant source for raw-chat. Builder-only entries
+    // can be displayed as directory metadata even when no raw route is known.
+    if !groups.contains_key("chat_v3") {
+        return Err(invalid());
+    }
+    let mut models = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for function in TRAE_CATALOG_GROUPS {
+        for row in groups.remove(function).unwrap_or_default() {
+            crate::domain::trae::validate_raw_model_name(&row.name).map_err(|_| invalid())?;
+            if seen.insert(row.name.clone()) {
+                models.push(TraeAdvisoryModel {
+                    name: row.name,
+                    display_name: row.display_name,
+                    chat: function == "chat_v3",
+                    unavailable: row.status == Some(false) || row.selectable == Some(false),
+                });
+            }
+        }
+    }
+    if models.is_empty() {
+        return Err(invalid());
+    }
+    Ok(models)
 }
 
 pub(crate) async fn fetch_entitlement_usage(

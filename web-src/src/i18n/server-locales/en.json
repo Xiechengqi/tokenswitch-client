@@ -569,6 +569,26 @@
       "title": "Discard unsaved changes?"
     }
   },
+  "oauthModelMenu": {
+    "ready": "Account model catalog",
+    "empty": "The account returned an empty model catalog.",
+    "stale": "Cached model catalog",
+    "diagnostic": "Advisory directory",
+    "suggestions": "Built-in model suggestions",
+    "auth_failed": "Sign in again to read the model catalog.",
+    "rate_limited": "The model catalog request was rate limited.",
+    "incomplete": "The upstream model catalog is incomplete.",
+    "unavailable": "The account model catalog is unavailable.",
+    "unsupported": "This source does not offer an account model catalog.",
+    "noCandidate": "No catalog models apply to these interfaces.",
+    "keepCurrent": "The saved model remains editable.",
+    "directoryOnly": "Directory entry only",
+    "builtin": "Built-in suggestion",
+    "entitlementUnverified": "Account entitlement unverified",
+    "planUnverified": "Plan eligibility unverified",
+    "upstreamDefault": "Upstream default",
+    "connectivityOnly": "Link connectivity only"
+  },
   "savedModels": {
     "saveBinding": "Save the account or credential binding to read its models.",
     "source": "Catalog source: {{source}}",
@@ -1752,6 +1772,7 @@
     }
   },
   "streamCheck": {
+    "testedModel": "Tested model: {{model}}",
     "checkParams": "Check Parameters",
     "codexOauthTokenInvalidated": "{{providerName}} OAuth token has been invalidated",
     "codexOauthTokenInvalidatedHint": "tokenswitch retried after refreshing the token, but OpenAI still rejected it. Sign in with OpenAI OAuth again.",

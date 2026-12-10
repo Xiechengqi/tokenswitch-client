@@ -530,6 +530,13 @@ async fn copilot_native_endpoints_preserve_messages_and_responses_without_chat_i
             .await
             .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<ProviderTestActualModel>()
+                    .map(|model| model.0.as_str()),
+                Some("opaque-model"),
+            );
             let bytes = collect_response_body(response).await;
             if stream {
                 let text = String::from_utf8(bytes.to_vec()).unwrap();

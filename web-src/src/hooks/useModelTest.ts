@@ -32,6 +32,9 @@ export function useModelTest(appId: AppId) {
               time: new Date(Date.now() + Math.min(result.retryAfterSeconds, 86400) * 1000).toLocaleString(),
             })
           : "";
+        const testedModel = result.modelUsed
+          ? t("streamCheck.testedModel", { model: result.modelUsed })
+          : undefined;
 
         if (result.status === "operational") {
           toast.success(
@@ -40,7 +43,7 @@ export function useModelTest(appId: AppId) {
               responseTimeMs: result.responseTimeMs,
               defaultValue: `${providerName} 模型测试正常 (${result.responseTimeMs}ms)`,
             }),
-            { closeButton: true },
+            { closeButton: true, description: testedModel },
           );
         } else if (result.status === "degraded") {
           toast.warning(
@@ -49,6 +52,7 @@ export function useModelTest(appId: AppId) {
               responseTimeMs: result.responseTimeMs,
               defaultValue: `${providerName} 模型可用但较慢 (${result.responseTimeMs}ms)`,
             }),
+            { description: testedModel },
           );
         } else if (result.errorCategory === "modelNotFound") {
           toast.error(

@@ -569,6 +569,26 @@
       "title": "未保存の変更を破棄しますか？"
     }
   },
+  "oauthModelMenu": {
+    "ready": "アカウントのモデル一覧",
+    "empty": "アカウントから返されたモデル一覧は空です。",
+    "stale": "前回取得したモデル一覧",
+    "diagnostic": "参考モデル一覧",
+    "suggestions": "組み込みモデル候補",
+    "auth_failed": "モデル一覧を取得するには再認証してください。",
+    "rate_limited": "モデル一覧のリクエストがレート制限を受けました。",
+    "incomplete": "上流のモデル一覧を完全に取得できませんでした。",
+    "unavailable": "現在アカウントのモデル一覧を取得できません。",
+    "unsupported": "このソースではアカウントのモデル一覧を利用できません。",
+    "noCandidate": "選択中のインターフェースに適したモデルはありません。",
+    "keepCurrent": "入力済みのモデルは手動で編集できます。",
+    "directoryOnly": "一覧表示のみ",
+    "builtin": "組み込み候補",
+    "entitlementUnverified": "アカウントの利用権限は未確認",
+    "planUnverified": "プランの利用権限は未確認",
+    "upstreamDefault": "上流の既定値",
+    "connectivityOnly": "接続先の確認のみ"
+  },
   "savedModels": {
     "saveBinding": "アカウントまたは認証情報の紐付けを保存するとモデルを取得できます。",
     "source": "取得元：{{source}}",
@@ -1745,6 +1765,7 @@
     }
   },
   "streamCheck": {
+    "testedModel": "テストしたモデル：{{model}}",
     "checkParams": "チェックパラメーター",
     "codexOauthTokenInvalidated": "{{providerName}} の OAuth token はサーバー側で無効化されています",
     "codexOauthTokenInvalidatedHint": "tokenswitch は token を更新して再試行しましたが、OpenAI は引き続き拒否しました。OpenAI OAuth で再ログインしてください。",

@@ -1851,6 +1851,7 @@ async fn web_invoke_dispatch(
             Ok(json!(results))
         }
         "fetch_saved_provider_models" => web_fetch_saved_provider_models(state, &args).await,
+        "fetch_oauth_model_menu" => providers::model_menu::web_fetch_oauth_model_menu(state, args).await,
         "fetch_devin_account_models" => web_fetch_devin_account_models(state, &args).await,
         "fetch_buddy_account_models" => web_fetch_buddy_account_models(state, &args).await,
         "fetch_opencode_zen_models" => web_fetch_opencode_zen_models(state, &args).await,

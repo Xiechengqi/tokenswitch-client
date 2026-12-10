@@ -257,6 +257,12 @@ impl QoderModelCatalog {
         self.raw_configs.get(model_key.trim())
     }
 
+    fn is_fresh(&self, now_ms: i64) -> bool {
+        self.expires_at_ms > now_ms
+    }
+}
+
+impl FetchedQoderModelCatalog {
     pub fn public_models(&self, site: QoderSite) -> Vec<QoderPublicModelCapability> {
         let aliases = qoder_model_aliases(site);
         let mut output = Vec::new();
@@ -287,10 +293,6 @@ impl QoderModelCatalog {
         output.sort_by(|left, right| left.id.cmp(&right.id));
         output.dedup_by(|left, right| left.id == right.id);
         output
-    }
-
-    fn is_fresh(&self, now_ms: i64) -> bool {
-        self.expires_at_ms > now_ms
     }
 
     fn retained_bytes(&self) -> usize {

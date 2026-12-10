@@ -43,6 +43,22 @@ it("uses independent Devin defaults for global fixed routing and the selected te
   expect(bundleProbeModel(draft, other, "server-default").effectiveModel).toBe("swe-2-1-low");
 });
 
+it("scopes one test override to its authoring App and follows a forced upstream model", () => {
+  const raw = createProviderBundleDraft(familyById("family.trae_raw_chat")!);
+  raw.testApp = "codex";
+  raw.testModel = "Exact-Codex-Name";
+  expect(bundleProbeModel(raw, "claude", "generic-default").effectiveModel).toBeUndefined();
+  raw.surfaceTestModels.claude = "Exact-Claude-Name";
+  expect(bundleProbeModel(raw, "claude").effectiveModel).toBe("Exact-Claude-Name");
+  const grok = createProviderBundleDraft(familyById("family.grok_oauth")!);
+  grok.modelPolicy = "single";
+  grok.upstreamModel = "wire-model";
+  grok.testModel = "other-model";
+  expect(bundleProbeModel(grok, grok.testApp).effectiveModel).toBe("wire-model");
+  grok.modelPolicy = "passthrough";
+  expect(bundleProbeModel(grok, grok.testApp).effectiveModel).toBe("other-model");
+});
+
 describe("Buddy probe model selection", () => {
   it("follows single upstream models and keeps passthrough overrides without global GPT defaults", () => {
     for (const product of ["workbuddy_oauth", "codebuddy_oauth"]) {
@@ -322,9 +338,11 @@ describe("Provider Bundle drafts", () => {
     expect(toProviderBundleWriteDraft(draft)).toMatchObject({ testApp: "codex", testModel: undefined });
   });
 
-  it("does not claim an automatic probe for unsupported Drivers", () => {
-    const copilot = createProviderBundleDraft(familyById("family.github_copilot")!);
-    expect(automaticBundleProbeApp(copilot.surfaces)).toBeUndefined();
+  it("selects an enabled App with model-test support", () => {
+    for (const family of ["kiro_oauth", "amazon_q_oauth", "github_copilot"]) {
+      const draft = createProviderBundleDraft(familyById(`family.${family}`)!);
+      expect(automaticBundleProbeApp(draft.surfaces)).toBe("codex");
+    }
     const grok = createProviderBundleDraft(familyById("family.grok_oauth")!);
     expect(automaticBundleProbeApp(grok.surfaces)).toBe("codex");
     grok.surfaces.find((surface) => surface.app === "codex")!.enabled = false;

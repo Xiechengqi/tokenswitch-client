@@ -307,6 +307,36 @@ async fn fetch_catalog(
     ttl: Duration,
     timeout: Duration,
 ) -> Result<GrokModelCatalog, GrokModelCatalogFailure> {
+    fetch_catalog_inner(http, scope, access_token, url, ttl, timeout, false).await
+}
+
+pub(crate) async fn refresh_model_menu(
+    http: &reqwest::Client,
+    scope: &GrokModelCatalogScope,
+    access_token: &str,
+    timeout: Duration,
+) -> Result<GrokModelCatalog, GrokModelCatalogFailure> {
+    fetch_catalog_inner(
+        http,
+        scope,
+        access_token,
+        GROK_MODELS_URL,
+        cache_ttl(),
+        timeout,
+        true,
+    )
+    .await
+}
+
+async fn fetch_catalog_inner(
+    http: &reqwest::Client,
+    scope: &GrokModelCatalogScope,
+    access_token: &str,
+    url: &str,
+    ttl: Duration,
+    timeout: Duration,
+    force_refresh: bool,
+) -> Result<GrokModelCatalog, GrokModelCatalogFailure> {
     let access_token = access_token.trim();
     if access_token.is_empty() {
         return Err(GrokModelCatalogFailure::new(
@@ -317,7 +347,7 @@ async fn fetch_catalog(
     }
     let previous = cache().lock().await.get(scope).cloned();
     if let Some(cached) = previous.as_ref() {
-        if cached.fetched_at.elapsed() < ttl {
+        if !force_refresh && cached.fetched_at.elapsed() < ttl {
             crate::metrics::record_grok_model_catalog("cache_fresh");
             return Ok(catalog_from_cache(cached, "cache_fresh", false));
         }

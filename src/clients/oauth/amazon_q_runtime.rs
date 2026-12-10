@@ -146,10 +146,10 @@ enum FailureKind {
 }
 
 #[derive(Debug, Clone)]
-struct DiscoveryFailure {
+pub(crate) struct DiscoveryFailure {
     kind: FailureKind,
-    message: String,
-    status: Option<reqwest::StatusCode>,
+    pub(crate) message: String,
+    pub(crate) status: Option<reqwest::StatusCode>,
 }
 
 impl DiscoveryFailure {
@@ -694,6 +694,34 @@ async fn fetch_catalog(
     Err(DiscoveryFailure::unavailable(
         "Amazon Q model pagination exceeds page limit",
     ))
+}
+
+pub(crate) async fn fetch_account_models(
+    http: &reqwest::Client,
+    account: &Account,
+    timeout: Duration,
+) -> Result<Arc<AmazonQModelCatalogData>, DiscoveryFailure> {
+    let token = account
+        .access_token
+        .as_deref()
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| {
+            DiscoveryFailure::with_status(
+                FailureKind::Unavailable,
+                reqwest::StatusCode::UNAUTHORIZED,
+                "Amazon Q access token is unavailable",
+            )
+        })?;
+    let identity = runtime_identity(account)?;
+    fetch_catalog(
+        http,
+        token,
+        &identity,
+        None,
+        timeout,
+        &crate::infra::resident_memory::process_resident_memory(),
+    )
+    .await
 }
 
 fn parse_model(value: &Value) -> Result<AmazonQModelDescriptor, DiscoveryFailure> {

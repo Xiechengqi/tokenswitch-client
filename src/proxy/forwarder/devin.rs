@@ -130,6 +130,7 @@ pub(super) async fn forward_devin(
         },
     )?;
     let actual_uid = prepared.wire.model_uid.clone();
+    super::observe_provider_test_model(&actual_uid);
     let stream = prepared.stream;
     let compact = prepared.compact;
     let include_usage = prepared.include_usage;

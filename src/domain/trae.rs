@@ -23,6 +23,19 @@ pub const TRAE_DEVICE_BRAND: &str = "83DG";
 pub const TRAE_OS_VERSION: &str = "Windows 11 Pro";
 pub const TRAE_FUNCTION: &str = "solo_work_lite";
 pub const TRAE_DEFAULT_MODEL: &str = "glm-5.2";
+pub(crate) const TRAE_MODEL_NAME_MAX_BYTES: usize = 256;
+
+pub(crate) fn validate_raw_model_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty()
+        || name.trim() != name
+        || name.len() > TRAE_MODEL_NAME_MAX_BYTES
+        || name.chars().any(char::is_control)
+        || name.eq_ignore_ascii_case("auto")
+    {
+        return Err("Trae raw_chat requires an explicit exact upstream model name");
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

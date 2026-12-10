@@ -691,11 +691,13 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_drivers_are_reported_without_probing() {
-        assert_eq!(
-            provider_probe_support_for_driver("special.kiro"),
-            ProviderProbeSupport::Unsupported
-        );
+    fn native_subscription_tests_are_enabled_by_the_registry() {
+        for id in ["special.kiro", "special.amazon_q", "special.copilot"] {
+            assert_eq!(
+                provider_probe_support_for_driver(id),
+                ProviderProbeSupport::Supported
+            );
+        }
         assert_eq!(
             provider_probe_support_for_driver("http.openai_responses"),
             ProviderProbeSupport::Supported

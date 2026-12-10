@@ -2,7 +2,7 @@ use super::{
     gemini_catalog, read_provider_control_response_body, ApiError, FetchedProviderModel,
     ProviderModelsFetchResult, PROVIDER_MODELS_RESPONSE_BODY_LIMIT_BYTES,
 };
-use reqwest::{header::HeaderMap, Client};
+use reqwest::{header::HeaderMap, Client, StatusCode};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,6 +13,7 @@ use std::{
 pub(in crate::api) enum CatalogWire {
     Gemini,
     Messages,
+    ClaudeOAuth,
     OpenAi,
     Compatible,
 }
@@ -21,7 +22,7 @@ impl CatalogWire {
     fn cursor(self) -> &'static str {
         match self {
             Self::Gemini => "pageToken",
-            Self::Messages => "after_id",
+            Self::Messages | Self::ClaudeOAuth => "after_id",
             Self::OpenAi | Self::Compatible => "after",
         }
     }
@@ -61,7 +62,8 @@ impl CatalogWire {
             return gemini_catalog::parse_page(raw);
         }
         let next = match raw.get("has_more") {
-            None | Some(Value::Bool(false)) => None,
+            None if self != Self::ClaudeOAuth => None,
+            Some(Value::Bool(false)) => None,
             Some(Value::Bool(true)) => Some(
                 raw["last_id"]
                     .as_str()
@@ -87,6 +89,7 @@ impl CatalogWire {
             });
             let name = key
                 .and_then(Value::as_str)
+                .filter(|name| self != Self::ClaudeOAuth || name.trim() == *name)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or("missing model id")?;
@@ -124,7 +127,8 @@ pub(in crate::api) async fn fetch(
         .await
         .map_err(|_| {
             ApiError::bad_gateway("incomplete model catalog: discovery deadline exceeded")
-        })??;
+        })?
+        .map_err(|error| ApiError::bad_gateway(error.message))?;
     Ok(ProviderModelsFetchResult {
         url,
         models,
@@ -134,34 +138,51 @@ pub(in crate::api) async fn fetch(
     })
 }
 
-async fn read_pages(
+pub(super) struct CatalogReadError {
+    pub(super) status: Option<StatusCode>,
+    pub(super) incomplete: bool,
+    message: String,
+}
+
+pub(super) async fn read_pages(
     client: &Client,
     url: &str,
     headers: &HeaderMap,
     wire: CatalogWire,
-) -> Result<Vec<FetchedProviderModel>, ApiError> {
+) -> Result<Vec<FetchedProviderModel>, CatalogReadError> {
     let mut models = Vec::<FetchedProviderModel>::new();
     let mut indices = BTreeMap::<String, usize>::new();
     let mut seen = BTreeSet::new();
     let mut next = None::<String>;
-    let mut remaining = PROVIDER_MODELS_RESPONSE_BODY_LIMIT_BYTES;
+    let mut remaining = if wire == CatalogWire::ClaudeOAuth {
+        2 * 1024 * 1024
+    } else {
+        PROVIDER_MODELS_RESPONSE_BODY_LIMIT_BYTES
+    };
     for page in 1..=16 {
-        let incomplete = |why: &str| {
-            ApiError::bad_gateway(format!("incomplete model catalog on page {page}: {why}"))
+        let incomplete = |why: &str| CatalogReadError {
+            status: None,
+            incomplete: true,
+            message: format!("incomplete model catalog on page {page}: {why}"),
         };
         let mut request = client.get(url).headers(headers.clone());
+        if wire == CatalogWire::ClaudeOAuth {
+            request = request.query(&[("limit", "100")]);
+        }
         if let Some(cursor) = next.take() {
             request = request.query(&[(wire.cursor(), cursor)]);
         }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|e| incomplete(&e.without_url().to_string()))?;
+        let mut response = request.send().await.map_err(|error| CatalogReadError {
+            incomplete: page > 1,
+            ..incomplete(&error.without_url().to_string())
+        })?;
         if !response.status().is_success() {
-            return Err(incomplete(&format!(
-                "upstream returned HTTP {}",
-                response.status()
-            )));
+            let status = response.status();
+            return Err(CatalogReadError {
+                status: Some(status),
+                incomplete: page > 1,
+                ..incomplete(&format!("upstream returned HTTP {status}"))
+            });
         }
         let body = read_provider_control_response_body(&mut response, remaining)
             .await
@@ -197,9 +218,11 @@ async fn read_pages(
         }
         next = Some(cursor);
     }
-    Err(ApiError::bad_gateway(
-        "incomplete model catalog: page limit exceeded",
-    ))
+    Err(CatalogReadError {
+        status: None,
+        incomplete: true,
+        message: "incomplete model catalog: page limit exceeded".into(),
+    })
 }
 
 #[cfg(test)]

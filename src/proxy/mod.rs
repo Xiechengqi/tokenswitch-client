@@ -87,6 +87,7 @@ pub(crate) mod web_session_runtime;
 
 use serde_json::Value;
 
+pub(crate) use forwarder::fetch_codex_model_menu_manifest;
 pub use forwarder::forward;
 pub use forwarder::forward_codex_alpha_search;
 pub use forwarder::forward_codex_responses_ws;
@@ -94,6 +95,7 @@ pub use forwarder::forward_grok_media;
 pub(crate) use forwarder::forward_grok_media_provider_test;
 pub(crate) use forwarder::forward_provider_test;
 pub(crate) use forwarder::refresh_codex_model_capabilities;
+pub(crate) use forwarder::ProviderTestActualModel;
 pub(crate) use forwarder::{
     bind_codex_models_manifest, forward_codex_models_manifest,
     revalidate_execution_before_account_lease,

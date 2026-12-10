@@ -67,8 +67,7 @@ pub fn provider_has_probe(store: &ProviderStore, provider: &StoredProvider) -> b
         plan.provider_revision == provider.resource.revision
             && provider_probe_support(&plan) == ProviderProbeSupport::Supported
             && plan
-                .test_model
-                .as_deref()
+                .health_probe_model()
                 .is_some_and(|model| !model.trim().is_empty())
     })
 }

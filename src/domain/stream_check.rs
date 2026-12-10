@@ -28,6 +28,8 @@ pub struct StreamCheckResult {
     pub http_status: Option<u16>,
     #[serde(default)]
     pub model_used: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_model: Option<String>,
     pub tested_at: i64,
     pub retry_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +147,7 @@ fn build_reachability_result(
             message: "Reachable".to_string(),
             response_time_ms: Some(response_time),
             http_status: Some(status),
+            configured_model: None,
             model_used: String::new(),
             tested_at,
             retry_count: 0,
@@ -162,6 +165,7 @@ fn build_reachability_result(
             message,
             response_time_ms: Some(response_time),
             http_status: None,
+            configured_model: None,
             model_used: String::new(),
             tested_at,
             retry_count: 0,
@@ -206,6 +210,7 @@ fn failed_result(message: impl Into<String>, retry_count: u32) -> StreamCheckRes
         message: message.into(),
         response_time_ms: None,
         http_status: None,
+        configured_model: None,
         model_used: String::new(),
         tested_at: chrono::Utc::now().timestamp(),
         retry_count,

@@ -569,6 +569,26 @@
       "title": "放棄未儲存的變更？"
     }
   },
+  "oauthModelMenu": {
+    "ready": "帳號模型目錄",
+    "empty": "該帳號傳回的模型目錄為空。",
+    "stale": "上次取得的目錄",
+    "diagnostic": "參考目錄",
+    "suggestions": "內建模型建議",
+    "auth_failed": "請重新授權後讀取帳號模型目錄。",
+    "rate_limited": "模型目錄請求已受流量限制。",
+    "incomplete": "上游模型目錄未完整傳回。",
+    "unavailable": "暫時無法讀取帳號模型目錄。",
+    "unsupported": "此來源暫未開放帳號模型目錄。",
+    "noCandidate": "目錄裡沒有適用所選介面的模型。",
+    "keepCurrent": "已填寫的模型仍可手動編輯。",
+    "directoryOnly": "僅目錄可見",
+    "builtin": "內建建議",
+    "entitlementUnverified": "帳號呼叫權限待驗證",
+    "planUnverified": "方案權限待確認",
+    "upstreamDefault": "上游預設",
+    "connectivityOnly": "僅支援網址連線檢查"
+  },
   "savedModels": {
     "saveBinding": "儲存帳號或憑證綁定後即可讀取模型。",
     "source": "目錄來源：{{source}}",
@@ -1745,6 +1765,7 @@
     }
   },
   "streamCheck": {
+    "testedModel": "本次測試模型：{{model}}",
     "checkParams": "檢查參數",
     "codexOauthTokenInvalidated": "{{providerName}} OAuth token 已被服務端廢止",
     "codexOauthTokenInvalidatedHint": "tokenswitch 已嘗試重新整理 token 後重試，但 OpenAI 仍然拒絕。請重新執行 OpenAI OAuth 登入。",

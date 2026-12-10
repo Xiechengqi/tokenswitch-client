@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
 use axum::http::header::{
-    ACCEPT, CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
+    ACCEPT, CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
+    IF_NONE_MATCH,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -38,7 +39,7 @@ use crate::domain::accounts::claude_subscription::{
 #[cfg(test)]
 use crate::domain::accounts::store::CLAUDE_WEEKLY_OBSERVATION_MAX_FUTURE_MS;
 use crate::domain::accounts::store::{
-    effective_codex_workspace_id, grok_account_capability_enabled, AccountStore,
+    effective_codex_workspace_id, grok_account_capability_enabled, Account, AccountStore,
     GrokAccountCapability, CLAUDE_FABLE_CAPACITY_POOL,
 };
 use crate::domain::health::ProviderRequestOutcome as ProviderOutcome;
@@ -1409,6 +1410,19 @@ pub async fn forward(
     .await
 }
 
+tokio::task_local! {
+    static PROVIDER_TEST_MODEL: std::cell::RefCell<Option<String>>;
+}
+
+#[derive(Clone)]
+pub(crate) struct ProviderTestActualModel(pub String);
+
+fn observe_provider_test_model(model: &str) {
+    let _ = PROVIDER_TEST_MODEL.try_with(|observed| {
+        *observed.borrow_mut() = Some(model.to_string());
+    });
+}
+
 pub(crate) async fn forward_provider_test(
     state: ServerState,
     route: ProxyRoute,
@@ -1436,15 +1450,25 @@ pub(crate) async fn forward_provider_test(
         provider_test: true,
         ..ForwardAttemptContext::default()
     };
-    Box::pin(forward_with_attempt(
-        state,
-        route,
-        gemini_path,
-        headers,
-        body,
-        attempt_context,
-    ))
-    .await
+    PROVIDER_TEST_MODEL
+        .scope(std::cell::RefCell::new(None), async move {
+            let mut response = Box::pin(forward_with_attempt(
+                state,
+                route,
+                gemini_path,
+                headers,
+                body,
+                attempt_context,
+            ))
+            .await?;
+            if let Some(model) = PROVIDER_TEST_MODEL.with(|observed| observed.take()) {
+                response
+                    .extensions_mut()
+                    .insert(ProviderTestActualModel(model));
+            }
+            Ok(response)
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -1586,7 +1610,6 @@ pub(crate) async fn refresh_codex_model_capabilities(
         return;
     }
     let version = guard.client_version().to_string();
-    let memory = RequestMemoryBudget::new(CODEX_MODELS_MANIFEST_BODY_LIMIT_BYTES.saturating_mul(4));
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         let endpoint = codex_models_manifest_url(execution);
         for attempt in 0..2 {
@@ -1615,37 +1638,96 @@ pub(crate) async fn refresh_codex_model_capabilities(
             if !response.status().is_success() {
                 return Ok::<(), ProxyError>(());
             }
-            let headers = response.headers().clone();
-            let (body, transport_memory) = read_response_body_limited_with_memory(
-                &mut response,
-                CODEX_MODELS_MANIFEST_BODY_LIMIT_BYTES,
-                Some(&memory),
-            )
-            .await
-            .map_err(RequestMemoryResponseReadError::into_proxy_error)?;
-            let decoded = decode_response_body_with_memory(
-                &headers,
-                body,
-                transport_memory,
-                CODEX_MODELS_MANIFEST_BODY_LIMIT_BYTES,
-                Some(&memory),
-            )?;
+            let body = read_codex_manifest_response(&mut response).await?;
             // Revalidate after I/O so a reauthorized account cannot publish an
             // old credential's manifest into the current binding.
             let accounts = accounts_snapshot_for_execution_auth(state, execution).await?;
             execution.materialize_auth(&accounts)?;
-            if !decoded.preserve_content_encoding {
-                super::codex_models::update_manifest_models_for_version(
-                    &stored,
-                    &version,
-                    &decoded.body,
-                );
+            if let Some(body) = body {
+                super::codex_models::update_manifest_models_for_version(&stored, &version, &body);
             }
             break;
         }
         Ok(())
     })
     .await;
+}
+
+async fn read_codex_manifest_response(
+    response: &mut reqwest::Response,
+) -> Result<Option<Bytes>, ProxyError> {
+    let memory = RequestMemoryBudget::new(CODEX_MODELS_MANIFEST_BODY_LIMIT_BYTES.saturating_mul(4));
+    let headers = response.headers().clone();
+    let (body, transport_memory) = read_response_body_limited_with_memory(
+        response,
+        CODEX_MODELS_MANIFEST_BODY_LIMIT_BYTES,
+        Some(&memory),
+    )
+    .await
+    .map_err(RequestMemoryResponseReadError::into_proxy_error)?;
+    let decoded = decode_response_body_with_memory(
+        &headers,
+        body,
+        transport_memory,
+        CODEX_MODELS_MANIFEST_BODY_LIMIT_BYTES,
+        Some(&memory),
+    )?;
+    Ok((!decoded.preserve_content_encoding).then_some(decoded.body))
+}
+
+pub(crate) async fn fetch_codex_model_menu_manifest(
+    http: &reqwest::Client,
+    account: &Account,
+    version: &str,
+    etag: Option<&HeaderValue>,
+    endpoint: &str,
+) -> Result<(Option<Bytes>, Option<HeaderValue>), ProxyError> {
+    let token = account
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| ProxyError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "Codex access token is unavailable".into(),
+        })?;
+    let mut target = vec![
+        ("authorization".to_owned(), format!("Bearer {token}")),
+        (
+            "originator".to_owned(),
+            crate::codex_identity::DEFAULT_CODEX_ORIGINATOR.to_owned(),
+        ),
+    ];
+    if let Some(workspace) = crate::domain::accounts::store::effective_codex_workspace_id(account) {
+        target.push(("chatgpt-account-id".to_owned(), workspace));
+    }
+    let mut client = HeaderMap::new();
+    if let Some(tag) = etag {
+        client.insert(IF_NONE_MATCH, tag.clone());
+    }
+    let mut response = build_codex_models_request(http, endpoint, &target, &client, version)?
+        .send()
+        .await
+        .map_err(|_| ProxyError::bad_gateway("Codex model catalog request failed"))?;
+    let response_etag = response
+        .headers()
+        .get(ETAG)
+        .filter(|tag| tag.len() <= 512)
+        .cloned();
+    let status = response.status();
+    if status == StatusCode::NOT_MODIFIED {
+        return Ok((None, response_etag));
+    }
+    if !status.is_success() {
+        return Err(ProxyError {
+            status,
+            message: "Codex model catalog request was rejected".into(),
+        });
+    }
+    let body = read_codex_manifest_response(&mut response)
+        .await?
+        .ok_or_else(|| ProxyError::bad_gateway("unsupported Codex model catalog encoding"))?;
+    Ok((Some(body), response_etag))
 }
 
 fn build_codex_models_request(
@@ -3813,6 +3895,9 @@ async fn forward_with_attempt_inner(
             .flatten()
             .map(|timeout| tokio::time::Instant::now() + timeout);
 
+        if let Some(model) = final_model.as_deref() {
+            observe_provider_test_model(model);
+        }
         let send_timing = attempt_context.timing.get();
         if let Some(timing) = &send_timing {
             timing.mark(Milestone::SendStarted);
@@ -22913,6 +22998,7 @@ async fn forward_trae_metered(
             "Trae reasoning controls prepared"
         );
         adapter_request.actual_model = Some(model_id.clone());
+        observe_provider_test_model(&model_id);
         adapter_request.actual_model_source = Some(
             if provider_type == ProviderType::TraeIntl {
                 "trae_explicit_passthrough"
@@ -24305,6 +24391,7 @@ async fn forward_qoder_metered(
                     tool_names: prepared.continuation_input.tool_names.clone(),
                     pending_tool_calls: Vec::new(),
                 });
+        observe_provider_test_model(&prepared.model_key);
         let wire = send_qoder_generation(
             &state,
             &execution,
@@ -26855,6 +26942,7 @@ async fn forward_claude_kiro_inner_metered(
             .as_ref()
             .map(|timing| timing.wait(WaitKind::Headers));
         super::value_metering::mark_sent(value_attempt);
+        observe_provider_test_model(&prepared.upstream_model_id);
         let upstream_result = if stream_requested {
             match (first_frame_timeout, first_frame_deadline) {
                 (Some(timeout), Some(deadline)) => {
@@ -42032,6 +42120,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(claude.status(), StatusCode::OK);
+        assert_eq!(
+            claude
+                .extensions()
+                .get::<ProviderTestActualModel>()
+                .map(|model| model.0.as_str()),
+            Some("amazon-q-test-model")
+        );
         let claude: Value = serde_json::from_slice(&collect_response_body(claude).await).unwrap();
         assert_eq!(
             claude.pointer("/content/0/text"),
@@ -42300,6 +42395,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(claude.status(), StatusCode::OK);
+        assert_eq!(
+            claude
+                .extensions()
+                .get::<ProviderTestActualModel>()
+                .map(|model| model.0.as_str()),
+            Some("claude-sonnet-4.8")
+        );
         let claude: Value = serde_json::from_slice(&collect_response_body(claude).await).unwrap();
         assert_eq!(
             claude.pointer("/content/0/text"),
