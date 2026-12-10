@@ -14,7 +14,7 @@ use super::super::request_memory::{
     RequestMemoryBudget, RequestMemoryComponent, RequestMemoryReservation,
 };
 use super::super::ProxyError;
-use super::RequestRejection;
+use super::UpstreamRejection;
 
 const HEADER_LEN: usize = 5;
 const MAX_WIRE_FRAME: usize = 16 * 1024 * 1024;
@@ -33,6 +33,104 @@ struct Trailer {
     error: Option<ConnectError>,
 }
 
+struct RequestTrace {
+    request_id: Option<String>,
+    sent_trace_id: uuid::Uuid,
+}
+
+impl RequestTrace {
+    fn new(request_id: Option<&str>) -> Self {
+        Self {
+            request_id: request_id.map(str::to_owned),
+            sent_trace_id: uuid::Uuid::new_v4(),
+        }
+    }
+
+    fn denial(
+        &self,
+        status: StatusCode,
+        http_status: StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        error: Option<&ConnectError>,
+        retry_after: Option<u64>,
+    ) -> ProxyError {
+        let code = error.and_then(|e| match e.code.as_str() {
+            "permission_denied" => Some("permission_denied"),
+            "unauthenticated" => Some("unauthenticated"),
+            _ => None,
+        });
+        let message = error.map_or("", |e| e.message.as_str());
+        let reason = if status == StatusCode::UNAUTHORIZED {
+            UpstreamRejection::Unauthenticated
+        } else if code == Some("permission_denied") {
+            UpstreamRejection::from_permission_message(message)
+        } else {
+            UpstreamRejection::Forbidden
+        };
+        let failure = if reason == UpstreamRejection::Forbidden
+            && code == Some("permission_denied")
+            && is_high_demand(message)
+        {
+            status_error(StatusCode::TOO_MANY_REQUESTS, retry_after)
+        } else {
+            reason.into_error()
+        };
+        // The Sentry trace we sent is available even for an empty HTTP error.
+        // A provider trace is recorded separately and only in a recognized format.
+        let upstream_trace_id = upstream_trace_id(headers, message);
+        tracing::info!(
+            target: "tokenswitch_client::request_audit",
+            request_id = self.request_id.as_deref(),
+            sent_trace_id = %self.sent_trace_id.simple(),
+            upstream_trace_id,
+            upstream_http_status = http_status.as_u16(),
+            upstream_code = code,
+            error_code = failure.error_code(),
+            "Devin rejected generation"
+        );
+        failure
+    }
+}
+
+fn is_high_demand(message: &str) -> bool {
+    let message = message.trim_start().to_ascii_lowercase();
+    [
+        "the model is currently in high demand",
+        "we are experiencing high demand",
+        "high demand:",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+}
+
+fn upstream_trace_id<'a>(
+    headers: &'a reqwest::header::HeaderMap,
+    message: &'a str,
+) -> Option<&'a str> {
+    headers
+        .get("x-trace-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(valid_trace_id)
+        .or_else(|| {
+            let (_, trace) = message.trim_end().strip_suffix(')')?.rsplit_once(" (")?;
+            let (label, id) = trace.split_once(": ")?;
+            if !label.eq_ignore_ascii_case("trace id") {
+                return None;
+            }
+            valid_trace_id(id)
+        })
+}
+
+fn valid_trace_id(id: &str) -> Option<&str> {
+    if !matches!(id.len(), 32 | 36) {
+        return None;
+    }
+    uuid::Uuid::try_parse(id)
+        .ok()
+        .filter(|v| !v.is_nil())
+        .map(|_| id)
+}
+
 pub(in crate::proxy) async fn send(
     client: &reqwest::Client,
     account: &PreparedDevinAccount,
@@ -40,8 +138,9 @@ pub(in crate::proxy) async fn send(
     idle_timeout: Duration,
     memory: Option<RequestMemoryBudget>,
     attempt: Option<&ValueAttemptGuard>,
+    request_id: Option<&str>,
 ) -> Result<DevinStream, ProxyError> {
-    let trace = super::random_id().replace('-', "");
+    let trace = RequestTrace::new(request_id);
     let span = super::random_id().replace('-', "");
     if let Some(attempt) = attempt {
         attempt.mark_sent();
@@ -59,7 +158,10 @@ pub(in crate::proxy) async fn send(
             .header(reqwest::header::ACCEPT, "*/*")
             .header("Connect-Protocol-Version", "1")
             .header("Connect-Accept-Encoding", "gzip")
-            .header("Sentry-Trace", format!("{trace}-{}-1", &span[..16]))
+            .header(
+                "Sentry-Trace",
+                format!("{}-{}-1", trace.sent_trace_id.simple(), &span[..16]),
+            )
             .body(body)
             .send(),
     )
@@ -85,15 +187,21 @@ pub(in crate::proxy) async fn send(
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok());
-        if status == StatusCode::FORBIDDEN {
-            if let Ok(Some(rejection)) = tokio::time::timeout_at(
+        if matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
+            let error = tokio::time::timeout_at(
                 deadline,
-                read_forbidden_response(&mut response, memory.as_ref()),
+                read_denial_response(&mut response, memory.as_ref()),
             )
             .await
-            {
-                return Err(ProxyError::devin_request_rejected(rejection));
-            }
+            .ok()
+            .flatten();
+            return Err(trace.denial(
+                status,
+                status,
+                response.headers(),
+                error.as_ref(),
+                retry_after,
+            ));
         }
         return Err(status_error(status, retry_after));
     }
@@ -113,6 +221,7 @@ pub(in crate::proxy) async fn send(
         ));
     }
     Ok(DevinStream {
+        trace,
         response,
         idle_timeout,
         memory,
@@ -122,10 +231,10 @@ pub(in crate::proxy) async fn send(
     })
 }
 
-async fn read_forbidden_response(
+async fn read_denial_response(
     response: &mut reqwest::Response,
     memory: Option<&RequestMemoryBudget>,
-) -> Option<RequestRejection> {
+) -> Option<ConnectError> {
     if !response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -149,10 +258,9 @@ async fn read_forbidden_response(
         .await
         .ok()?;
     // Unary Connect errors can appear directly or under an error field.
-    let error = serde_json::from_slice::<ConnectError>(&body)
+    serde_json::from_slice::<ConnectError>(&body)
         .ok()
-        .or_else(|| serde_json::from_slice::<Trailer>(&body).ok()?.error)?;
-    RequestRejection::from_upstream(&error.code, &error.message)
+        .or_else(|| serde_json::from_slice::<Trailer>(&body).ok()?.error)
 }
 
 pub(in crate::proxy) fn encode(
@@ -185,6 +293,7 @@ pub(in crate::proxy) fn encode(
 }
 
 pub(in crate::proxy) struct DevinStream {
+    trace: RequestTrace,
     response: reqwest::Response,
     idle_timeout: Duration,
     memory: Option<RequestMemoryBudget>,
@@ -260,7 +369,7 @@ impl DevinStream {
             std::mem::swap(&mut guard, &mut payload_memory);
         }
         if flag & 2 != 0 {
-            validate_trailer(&payload)?;
+            validate_trailer(&payload, &self.trace, self.response.headers())?;
             if !self.chunk.is_empty() || self.read_chunk().await?.is_some() {
                 return Err(ProxyError::bad_gateway(
                     "Devin emitted data after its Connect trailer",
@@ -320,7 +429,11 @@ impl DevinStream {
     }
 }
 
-fn validate_trailer(payload: &[u8]) -> Result<(), ProxyError> {
+fn validate_trailer(
+    payload: &[u8],
+    trace: &RequestTrace,
+    headers: &reqwest::header::HeaderMap,
+) -> Result<(), ProxyError> {
     if payload.is_empty() {
         return Ok(());
     }
@@ -337,7 +450,6 @@ fn validate_trailer(payload: &[u8]) -> Result<(), ProxyError> {
     let lower = error.message.to_ascii_lowercase();
     let status = match error.code.as_str() {
         "unauthenticated" => StatusCode::UNAUTHORIZED,
-        "permission_denied" if lower.contains("high demand") => StatusCode::TOO_MANY_REQUESTS,
         "permission_denied" => StatusCode::FORBIDDEN,
         "resource_exhausted" => StatusCode::TOO_MANY_REQUESTS,
         "failed_precondition"
@@ -353,10 +465,8 @@ fn validate_trailer(payload: &[u8]) -> Result<(), ProxyError> {
         "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_GATEWAY,
     };
-    if status == StatusCode::FORBIDDEN {
-        if let Some(rejection) = RequestRejection::from_upstream(&error.code, &error.message) {
-            return Err(ProxyError::devin_request_rejected(rejection));
-        }
+    if matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
+        return Err(trace.denial(status, StatusCode::OK, headers, Some(&error), None));
     }
     Err(status_error(status, None))
 }
@@ -374,16 +484,10 @@ pub(super) fn status_error(status: StatusCode, retry_after: Option<u64>) -> Prox
             "Devin reported a rate or usage limit",
             retry_after.unwrap_or(15),
         ),
-        StatusCode::UNAUTHORIZED => ProxyError {
+        StatusCode::BAD_REQUEST | StatusCode::PAYMENT_REQUIRED => ProxyError {
             status,
-            message: "Devin session was rejected; authorize the account again".into(),
+            message: "Devin rejected the request or selected model".into(),
         },
-        StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::PAYMENT_REQUIRED => {
-            ProxyError {
-                status,
-                message: "Devin rejected the request or selected model".into(),
-            }
-        }
         StatusCode::GATEWAY_TIMEOUT => timeout_error(),
         StatusCode::SERVICE_UNAVAILABLE => ProxyError {
             status,
@@ -484,12 +588,81 @@ mod tests {
 
     fn devin_stream(response: reqwest::Response) -> DevinStream {
         DevinStream {
+            trace: RequestTrace::new(None),
             response,
             idle_timeout: Duration::from_secs(2),
             memory: None,
             chunk: Bytes::new(),
             chunk_memory: None,
             ended: false,
+        }
+    }
+
+    #[test]
+    fn devin_denials_only_log_valid_trace_ids_and_classify_known_reasons() {
+        let id = "196e8314fdb144e7aebebb85bc85533e";
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-trace-id", "fixture-header-secret".parse().unwrap());
+        assert_eq!(
+            upstream_trace_id(&headers, &format!("failed (trace ID: {id})")),
+            Some(id)
+        );
+        for message in [
+            "fixture-body-secret",
+            "failed (trace ID: fixture-body-secret)",
+            "failed (trace ID: 00000000000000000000000000000000)",
+            "failed (trace ID: 196e8314fdb144e7aebebb85bc85533e) extra",
+        ] {
+            assert_eq!(upstream_trace_id(&headers, message), None);
+        }
+        headers.insert(
+            "x-trace-id",
+            "c18d5dbe-e214-4bf2-8d3f-4a17890ee84f".parse().unwrap(),
+        );
+        assert_eq!(
+            upstream_trace_id(&headers, "fixture-body-secret"),
+            Some("c18d5dbe-e214-4bf2-8d3f-4a17890ee84f")
+        );
+        let trace = RequestTrace::new(None);
+        for (code, message, expected) in [
+            (
+                "permission_denied",
+                "We are experiencing high demand. Please try again later.",
+                "tokenswitch_rate_limited",
+            ),
+            (
+                "permission_denied",
+                "Model access is not allowed for this account.",
+                "tokenswitch_devin_model_access_denied",
+            ),
+            (
+                "permission_denied",
+                "echo: high demand",
+                "tokenswitch_devin_upstream_forbidden",
+            ),
+            (
+                "fixture-code-secret",
+                "Your request was blocked by our content policy.",
+                "tokenswitch_devin_upstream_forbidden",
+            ),
+        ] {
+            let error = ConnectError {
+                code: code.into(),
+                message: message.into(),
+            };
+            for http_status in [StatusCode::OK, StatusCode::FORBIDDEN] {
+                let failure = trace.denial(
+                    StatusCode::FORBIDDEN,
+                    http_status,
+                    &headers,
+                    Some(&error),
+                    Some(12),
+                );
+                assert_eq!(failure.error_code(), expected);
+                if failure.status == StatusCode::TOO_MANY_REQUESTS {
+                    assert_eq!(failure.retry_after_seconds(), Some(12));
+                }
+            }
         }
     }
 

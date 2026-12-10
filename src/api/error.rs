@@ -46,12 +46,20 @@ impl InferenceApiError {
         error: proxy::ProxyError,
     ) -> Self {
         let concurrency = error.concurrency_metadata();
+        let rejection = error.devin_rejection();
+        let (status, error_type) = rejection.map_or_else(
+            || (error.status, error.error_type()),
+            |reason| reason.presentation(surface == InferenceSurface::Anthropic),
+        );
         Self {
             surface,
-            status: error.status,
-            message: error.client_message().to_string(),
+            status,
+            message: rejection.map_or_else(
+                || error.client_message().to_owned(),
+                |reason| reason.message_for_request(request_id.as_deref()),
+            ),
             code: error.error_code(),
-            error_type: error.error_type(),
+            error_type,
             retryable: error.retryable(),
             retry_after_seconds: error.retry_after_seconds(),
             scope: error.error_scope(),

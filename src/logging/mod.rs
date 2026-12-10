@@ -4,8 +4,8 @@ mod init;
 
 pub use audit::{
     classify_network_error, error_fingerprint, opaque_ref, AuditBatch, AuditCursor, AuditEvent,
-    AuditLog, AuditRequestDetails, AuditUploadCursor, AuditWriteError, SharedAuditLog,
-    AUDIT_UPLOAD_BATCH_LIMIT,
+    AuditLog, AuditRequestDetails, AuditStreamError, AuditUploadCursor, AuditWriteError,
+    SharedAuditLog, AUDIT_UPLOAD_BATCH_LIMIT,
 };
 pub use capture::{
     LogCapture, LogTailAccessError, LogTailResponse, LogTailSource, SharedLogCapture,

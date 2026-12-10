@@ -71,6 +71,9 @@ pub(super) async fn log_usage(
         requested_model: log.requested_model.clone(),
         actual_model: log.actual_model.clone().or_else(|| log.model.clone()),
         upstream_status: Some(status_code),
+        usage_outcome_unknown: Some(
+            log.failure_kind.as_deref() == Some("upstream_outcome_unknown"),
+        ),
         streaming: Some(log.is_streaming),
         stream_status: log.stream_status.clone(),
         input_tokens: log.input_tokens,

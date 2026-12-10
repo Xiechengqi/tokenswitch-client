@@ -140,6 +140,13 @@ impl AuditEvent {
     }
 }
 
+/// A terminal error observed after committing the downstream SSE headers.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditStreamError {
+    pub status: http::StatusCode,
+    pub code: &'static str,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AuditRequestDetails {
     pub provider_type: Option<String>,
@@ -148,6 +155,9 @@ pub struct AuditRequestDetails {
     pub requested_model: Option<String>,
     pub actual_model: Option<String>,
     pub upstream_status: Option<u16>,
+    pub stream_error: Option<AuditStreamError>,
+    /// An auth error after upstream accepted a generation does not prove zero usage.
+    pub usage_outcome_unknown: Option<bool>,
     pub first_token_ms: Option<u64>,
     pub streaming: Option<bool>,
     pub stream_status: Option<String>,
@@ -172,6 +182,8 @@ impl AuditRequestDetails {
             requested_model,
             actual_model,
             upstream_status,
+            stream_error,
+            usage_outcome_unknown,
             first_token_ms,
             streaming,
             stream_status,
@@ -296,10 +308,10 @@ pub struct AuditLog {
     active_requests: Mutex<HashMap<String, ActiveAuditRequest>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ActiveAuditRequest {
     details: AuditRequestDetails,
-    route_selected: bool,
+    route_event_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -578,11 +590,18 @@ impl AuditLog {
     }
 
     pub fn register_request(&self, request_id: &str) {
+        self.track_request(request_id, true);
+    }
+
+    pub(crate) fn track_request(&self, request_id: &str, audit_admitted: bool) {
         self.active_requests
             .lock()
             .expect("audit active request lock")
             .entry(request_id.to_string())
-            .or_default();
+            .or_insert_with(|| ActiveAuditRequest {
+                details: AuditRequestDetails::default(),
+                route_event_pending: audit_admitted,
+            });
     }
 
     pub fn enrich_request(&self, request_id: &str, details: AuditRequestDetails) {
@@ -604,12 +623,7 @@ impl AuditLog {
         let Some(request) = requests.get_mut(request_id) else {
             return false;
         };
-        if request.route_selected {
-            false
-        } else {
-            request.route_selected = true;
-            true
-        }
+        std::mem::take(&mut request.route_event_pending)
     }
 
     pub fn take_request_details(&self, request_id: &str) -> AuditRequestDetails {

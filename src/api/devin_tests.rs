@@ -172,12 +172,27 @@ async fn serve_devin_fixture_with_catalog(
                 let patch = decoded.tools.iter().any(|tool| tool.name.contains("apply_patch"))
                     && !decoded.prompts.iter().any(|prompt| prompt.source == 4);
                 let codex_exec = decoded.tools.iter().any(|tool| tool.name == "functions__exec");
+                let fixture_identity = decoded.system.contains("fixture-identity-marker");
+                let fixture_instructions = decoded.system.contains("fixture-workflow-marker");
                 shared.requests.lock().unwrap().push(decoded);
                 if control == "retry" && !shared.unavailable.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 if control == "unauthorized" {
                     return StatusCode::UNAUTHORIZED.into_response();
+                }
+                if fixture_identity || control == "unknown-forbidden" {
+                    return (StatusCode::FORBIDDEN, Json(json!({"error":{
+                        "code":"permission_denied", "message":"fixture-upstream-details (trace ID: 196e8314fdb144e7aebebb85bc85533e)"
+                    }}))).into_response();
+                }
+                if fixture_instructions {
+                    return (StatusCode::FORBIDDEN, Json(json!({"code":"permission_denied",
+                        "message":"Your request was blocked by our content policy. fixture-upstream-details"
+                    }))).into_response();
+                }
+                if control == "opaque-forbidden" {
+                    return (StatusCode::FORBIDDEN, "fixture-upstream-details").into_response();
                 }
                 if control == "tool-configuration" {
                     return (
@@ -238,7 +253,7 @@ async fn serve_devin_fixture_with_catalog(
                         }],
                         stop: 10, ..Default::default()
                     }.encode_to_vec()));
-                } else if control == "content-policy-after-output" {
+                } else if matches!(control.as_str(), "content-policy-after-output" | "unknown-after-output" | "unauthenticated-after-output") {
                     frames.push(text_frame(b"partial answer"));
                 } else if control == "fixture file contents" {
                     frames.push(connect_frame(0, &wire::ChatFrame {
@@ -302,6 +317,10 @@ async fn serve_devin_fixture_with_catalog(
                     frames.push(connect_frame(2, br#"{"error":{"code":"resource_exhausted","message":"quota"}}"#));
                 } else if matches!(control.as_str(), "content-policy" | "content-policy-after-output") {
                     frames.push(connect_frame(2, br#"{"error":{"code":"permission_denied","message":"Your request was blocked by our content policy. fixture-upstream-details"}}"#));
+                } else if control == "unknown-after-output" {
+                    frames.push(connect_frame(2, br#"{"error":{"code":"permission_denied","message":"fixture-upstream-details"}}"#));
+                } else if control == "unauthenticated-after-output" {
+                    frames.push(connect_frame(2, br#"{"error":{"code":"unauthenticated","message":"fixture-upstream-details"}}"#));
                 } else if control != "truncate" {
                     frames.push(connect_frame(2, b"{}"));
                 }
@@ -1782,7 +1801,21 @@ async fn devin_request_rejections_have_a_stable_scope_in_http_and_sse() {
             "tokenswitch_devin_tool_configuration_rejected",
             Some("request"),
         ),
-        ("model-forbidden", "tokenswitch_forbidden", None),
+        (
+            "model-forbidden",
+            "tokenswitch_devin_model_access_denied",
+            Some("provider_account"),
+        ),
+        (
+            "unknown-forbidden",
+            "tokenswitch_devin_upstream_forbidden",
+            None,
+        ),
+        (
+            "opaque-forbidden",
+            "tokenswitch_devin_upstream_forbidden",
+            None,
+        ),
     ] {
         let request = Request::builder()
             .method(Method::POST)
@@ -1833,7 +1866,7 @@ async fn devin_request_rejections_have_a_stable_scope_in_http_and_sse() {
     assert_eq!(terminal["response"]["error"]["scope"], "request");
     assert_eq!(terminal["response"]["error"]["retryable"], false);
     assert!(!body.contains("fixture-upstream-details"));
-    assert_eq!(upstream.requests.lock().unwrap().len(), 4);
+    assert_eq!(upstream.requests.lock().unwrap().len(), 6);
     assert!(
         !state
             .accounts_snapshot()
@@ -1842,6 +1875,306 @@ async fn devin_request_rejections_have_a_stable_scope_in_http_and_sse() {
             .unwrap()
             .needs_relogin
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_claude_rejections_preserve_the_system_blocks_and_the_actual_cause() {
+    let state = catalog_test_state("devin-claude-rejections");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    let account = install_devin_fixture(&state, &origin).await;
+    let cases = [
+        (
+            "fixture-identity-marker",
+            "ping",
+            "tokenswitch_devin_upstream_forbidden",
+            None,
+        ),
+        (
+            "fixture-workflow-marker",
+            "ping",
+            "tokenswitch_devin_content_policy_blocked",
+            Some("request"),
+        ),
+        (
+            "ordinary system",
+            "content-policy",
+            "tokenswitch_devin_content_policy_blocked",
+            Some("request"),
+        ),
+        (
+            "ordinary system",
+            "tool-configuration",
+            "tokenswitch_devin_tool_configuration_rejected",
+            Some("request"),
+        ),
+        (
+            "ordinary system",
+            "model-forbidden",
+            "tokenswitch_devin_model_access_denied",
+            Some("provider_account"),
+        ),
+        (
+            "ordinary system",
+            "opaque-forbidden",
+            "tokenswitch_devin_upstream_forbidden",
+            None,
+        ),
+    ];
+    for (system, input, code, scope) in cases {
+        for stream in [false, true] {
+            let body = json!({"model":"devin/swe-2","max_tokens":128000,"stream":stream,
+                "system":[{"type":"text","text":system},{"type":"text","text":"preserve-this-instruction"}],
+                "messages":[{"role":"user","content":input}]});
+            let req = Request::post("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let req =
+                router_ingress_request(req, "devin-claude-denial", Some("share-devin-claude"))
+                    .await;
+            let response = app_router(state.clone()).oneshot(req).await.unwrap();
+            let status = if scope == Some("request") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()["x-tokenswitch-error-code"], code);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-tokenswitch-error-scope")
+                    .and_then(|v| v.to_str().ok()),
+                scope
+            );
+            assert_eq!(response.headers()["x-should-retry"], "false");
+            let id = response.headers()["x-tokenswitch-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["type"], "error");
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(
+                body["error"]["type"],
+                if status == StatusCode::BAD_REQUEST {
+                    "invalid_request_error"
+                } else {
+                    "permission_error"
+                }
+            );
+            assert_eq!(body["request_id"], id);
+            if code == "tokenswitch_devin_upstream_forbidden" {
+                assert!(body["error"]["message"].as_str().unwrap().contains(&id));
+            }
+            assert_eq!(body["error"]["details"]["retryable"], false);
+            assert!(!body.to_string().contains("fixture-"));
+            let events = state.audit_log().read_batch(None, 256).unwrap().events;
+            let terminal = events
+                .iter()
+                .find(|e| {
+                    e.request_id.as_ref() == Some(&id) && e.event == "inference.request.rejected"
+                })
+                .unwrap();
+            assert_eq!(terminal.stage.as_deref(), Some("upstream_response"));
+            assert_eq!(terminal.error_code.as_deref(), Some(code));
+            assert_eq!(terminal.status_code, Some(status.as_u16()));
+            assert_eq!(terminal.upstream_status, Some(403));
+            let requests = upstream.requests.lock().unwrap();
+            let wire_system = &requests.last().unwrap().system;
+            assert!(
+                wire_system.contains(system) && wire_system.contains("preserve-this-instruction")
+            );
+        }
+    }
+    let account = state.find_account_by_id(&account).await.unwrap();
+    assert!(!account.needs_relogin && account.rate_limited_until.is_none());
+    assert_eq!(upstream.requests.lock().unwrap().len(), cases.len() * 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_claude_stream_rejection_settles_once_after_delivered_text() {
+    check_devin_claude_stream_rejection(true).await;
+}
+
+#[tokio::test]
+async fn devin_claude_stream_rejection_settles_when_audit_collection_is_off() {
+    check_devin_claude_stream_rejection(false).await;
+}
+
+async fn check_devin_claude_stream_rejection(audit_enabled: bool) {
+    let state = catalog_test_state("devin-claude-late-rejection");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    let account = install_devin_fixture(&state, &origin).await;
+    state.audit_log().set_enabled(audit_enabled);
+    for (input, code, status, error_type) in [
+        (
+            "content-policy-after-output",
+            "tokenswitch_devin_content_policy_blocked",
+            400,
+            "invalid_request_error",
+        ),
+        (
+            "unknown-after-output",
+            "tokenswitch_devin_upstream_forbidden",
+            403,
+            "permission_error",
+        ),
+        (
+            "unauthenticated-after-output",
+            "tokenswitch_devin_upstream_unauthenticated",
+            401,
+            "authentication_error",
+        ),
+    ] {
+        let req = Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"model":"devin/swe-2","max_tokens":64,"stream":true,
+                "messages":[{"role":"user","content":input}]})
+                .to_string(),
+            ))
+            .unwrap();
+        let request_id = unique_test_ingress_request_id("devin-claude-late-error");
+        let req = router_ingress_request_with_version_at(
+            req,
+            &request_id,
+            Some("share-devin-claude"),
+            crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await;
+        let response = app_router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // A CLI stops reading as soon as it sees the terminal event, before polling EOF.
+        let mut chunks = response.into_body().into_data_stream();
+        let mut body = String::new();
+        while let Some(bytes) = futures_util::StreamExt::next(&mut chunks).await {
+            body.push_str(std::str::from_utf8(&bytes.unwrap()).unwrap());
+            if body.contains("event: error\n") {
+                break;
+            }
+        }
+        drop(chunks);
+        let events = devin_events(&body);
+        assert!(events
+            .iter()
+            .any(|e| e["type"] == "content_block_delta" && e["delta"]["text"] == "partial answer"));
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["type"], "error");
+        assert_eq!(terminal["error"]["code"], code);
+        assert_eq!(terminal["error"]["type"], error_type);
+        assert_eq!(terminal["error"]["status"], status);
+        assert_eq!(terminal["error"]["retryable"], false);
+        assert_eq!(events.iter().filter(|e| e["type"] == "error").count(), 1);
+        assert!(!body.contains("message_stop") && !body.contains("fixture-upstream-details"));
+        let audit = state.audit_log().read_batch(None, 128).unwrap().events;
+        let mut request_events = audit
+            .iter()
+            .filter(|e| e.request_id.as_ref() == Some(&request_id));
+        if audit_enabled {
+            let event = request_events
+                .find(|e| e.event == "inference.request.rejected")
+                .unwrap();
+            assert_eq!(event.error_code.as_deref(), Some(code));
+            assert_eq!(event.status_code, Some(status));
+            assert_eq!(
+                event.upstream_status,
+                Some(if status == 400 { 403 } else { status })
+            );
+            assert_eq!(event.stage.as_deref(), Some("upstream_response"));
+            assert_eq!(event.stream_status.as_deref(), Some("failed"));
+        } else {
+            assert!(request_events.next().is_none());
+        }
+        if code == "tokenswitch_devin_upstream_forbidden" {
+            assert!(terminal["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&request_id));
+        }
+        let usage_failure = if status == 401 {
+            "upstream_outcome_unknown"
+        } else {
+            code
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let id = request_id.clone();
+                let log = state
+                    .query_usage(move |usage| usage.find_request(&id))
+                    .await
+                    .unwrap();
+                if log.is_some_and(|log| {
+                    log.status_code == status && log.failure_kind.as_deref() == Some(usage_failure)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Share usage must retain the terminal outcome");
+        let account = state.find_account_by_id(&account).await.unwrap();
+        assert_eq!(account.needs_relogin, status == 401);
+    }
+    assert_eq!(upstream.requests.lock().unwrap().len(), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_claude_messages_completes_a_client_tool_round_trip() {
+    let state = catalog_test_state("devin-claude-tool-result");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let mut request = json!({"model":"devin/swe-2","max_tokens":64,
+        "system":[{"type":"text","text":"Use the local task tool when asked."}],
+        "tools":[{"name":"TaskOutput","description":"Read the local task result.",
+            "input_schema":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]}}],
+        "messages":[{"role":"user","content":"task-output"}]});
+    let first = call_devin(
+        &state,
+        AppKind::Claude,
+        "/v1/messages",
+        request.clone(),
+        StatusCode::OK,
+    )
+    .await;
+    let first: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(first["stop_reason"], "tool_use");
+    let call = first["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "tool_use")
+        .unwrap();
+    assert_eq!(call["name"], "TaskOutput");
+    assert_eq!(call["input"], json!({"task_id":"fixture-task"}));
+    request["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant", "content":first["content"]}),
+        json!({"role":"user", "content":[{"type":"tool_result","tool_use_id":call["id"],"content":"fixture task completed"}]})
+    ]);
+    request["stream"] = json!(true);
+    let second = call_devin(
+        &state,
+        AppKind::Claude,
+        "/v1/messages",
+        request,
+        StatusCode::OK,
+    )
+    .await;
+    let events = devin_events(&second);
+    assert_eq!(events.last().unwrap()["type"], "message_stop");
+    let requests = upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].prompts.iter().any(|p| p.source == 4
+        && p.result_id == "devin/task-output"
+        && p.text.as_deref() == Some("fixture task completed")));
     server.abort();
 }
 

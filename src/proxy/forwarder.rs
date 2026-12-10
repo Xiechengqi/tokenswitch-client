@@ -34068,14 +34068,19 @@ fn stream_terminal_error_with_identity(
     status_code: u16,
     identity: &super::response_semantics::DeliveredResponseIdentity,
 ) -> Option<Bytes> {
-    let devin_rejection = if status_code == StatusCode::FORBIDDEN.as_u16() {
-        super::devin::RequestRejection::from_marker(message)
-    } else {
-        None
-    };
+    render_stream_terminal_error(route, message, status_code, identity, None)
+}
+
+fn render_stream_terminal_error(
+    route: ProxyRoute,
+    message: &str,
+    status_code: u16,
+    identity: &super::response_semantics::DeliveredResponseIdentity,
+    devin_rejection: Option<super::DevinUpstreamRejection>,
+) -> Option<Bytes> {
     let (error_code, message) = devin_rejection.map_or_else(
         || stream_error_code_and_message(message),
-        |rejection| (rejection.code(), rejection.client_message()),
+        |reason| (reason.code(), message),
     );
     let mut error = json!({
         "type": "upstream_error",
@@ -34090,9 +34095,13 @@ fn stream_terminal_error_with_identity(
         error["type"] = json!("upstream_tool_json_error");
         error["retryable"] = json!(false);
     }
-    if devin_rejection.is_some() {
-        error["type"] = json!("permission_error");
-        error["scope"] = json!("request");
+    if let Some(reason) = devin_rejection {
+        let (status, error_type) = reason.presentation(route == ProxyRoute::ClaudeMessages);
+        error["status"] = json!(status.as_u16());
+        error["type"] = json!(error_type);
+        if let Some(scope) = reason.scope() {
+            error["scope"] = json!(scope);
+        }
         error["retryable"] = json!(false);
     }
     match route {
@@ -51524,6 +51533,19 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         assert!(responses.contains("event: response.failed"));
         assert!(responses.contains("tokenswitch_stream_error"));
         assert!(!responses.contains("data: [DONE]"));
+
+        let foreign_message = "[CC_DEVIN_REJECTION] tokenswitch_devin_content_policy_blocked";
+        let frame =
+            stream_terminal_error_frame(ProxyRoute::ClaudeMessages, foreign_message, 403).unwrap();
+        let body = std::str::from_utf8(&frame).unwrap();
+        let event: Value = serde_json::from_str(
+            body.lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(event["error"]["code"], "tokenswitch_stream_error");
+        assert!(event["error"].get("scope").is_none());
 
         let timeout = stream_terminal_error_frame(
             ProxyRoute::CodexResponses,

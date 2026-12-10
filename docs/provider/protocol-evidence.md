@@ -3974,6 +3974,16 @@ Codex CLI 0.175.0 在 Responses Lite 请求中发送 `parallel_tool_calls=false`
 
 Client 按调用方的串行设置向 Devin 传达每轮一个调用，并按 wire ID 组装工具参数。省略 ID 的增量接在最近一次显式寻址的调用上。串行响应只向客户端交付首个调用，续接历史只收录已交付的调用，Devin 收到真实工具结果后再选择下一步。并行响应按首次出现的顺序交付调用。两种模式都限制每个上游响应最多 128 个不同调用 ID。 [CLIProxyAPI 流式工具增量组装](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor.go#L864-L910)
 
+### Claude Code 经 Devin Share 的上游拒绝（2026-12-10）
+
+Claude Code 2.1.329 的两次调用分别选中 `claude-opus-5-5-medium` 和 `swe-2-1-max`，Devin 均返回 403。在同一 Share 和 SWE 模型上，短消息、原工具集、原输出上限与思考设置、等长的中性系统文本均可完成。单独保留身份段时收到原因未分类的 403（请求 `a4be31ed-5541-4beb-997e-266bd6883efd`）。单独保留工作说明时收到明确的内容策略拒绝（`5170f5f3-0b66-4e4f-83ff-3616580f7569`）。两段一起在首个 SSE 事件之前被拒绝（`5fdf6890-d802-41ae-a67b-ea75184c9d7b`）。身份段触发的具体上游规则仍未知。
+
+Devin 的 HTTP 错误及 Connect 尾帧共用分类。Claude Messages 对已证实的请求级拒绝返回 400 `invalid_request_error`，已开始的流用同一类型发出终止错误。原因未明和明确的模型权限拒绝各有自己的 403 错误码。原因未明时，消息正文带上可安全展示的 TokenSwitch 请求 ID，方便直接从 CLI 查日志。401 指向绑定的 Devin 账号。系统提示按原内容传递。当前协议证据尚未提供让上述原始模板成功生成的上游接入方式。 [CLIProxyAPI 的 Devin Connect 权限及容量夹具](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/helps/devin_wire_test.go#L328-L345)
+
+Client 的运行日志以 Share 请求 ID 关联出站 Sentry trace，若上游给出有效 trace ID 也独立记录。运行日志记录实际 HTTP 状态，终态审计记录上游逻辑状态（包括 Connect 错误）、对外语义状态与错误码。关闭审计采集时，Share 用量记录仍保留流内拒绝的终态。上游在已输出内容后返回 401 时，用量结果记为未知。
+
+本地回环对照中，Claude Code 2.1.329 的 `--print` 会展示 400 的内容策略文案。收到原因未明的 403 时，CLI 会在正文前加上 `Failed to authenticate`，正文中的 TokenSwitch 请求 ID 仍可用于排查。一次 400 对照捕获到 CLI 主动发出三个 POST，检查 Router 候选切换时应按每个请求 ID 分别核对。
+
 ### Devin 上游会话与轮次（2026-12-09）
 
 CLIProxyAPI 优先取调用方的会话标识。已有 UUID 可直接用于 Devin，其他会话字符串确定性映射为 UUID，缺少标识时才生成随机值。`GetChatMessage` 的字段 15.1 和 16 分别携带会话 UUID 和 cascade UUID。字段 15.2 从零递增，字段 15.4 标记用户轮次边界。Codex CLI 0.175.0 会同时发送 `session-id` 和 `thread-id`。 [CLIProxyAPI 会话解析](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor.go#L3348-L3386) [Devin 轮次与边界](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/helps/devin_wire.go#L477-L512) [Codex 请求头](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/codex-api/src/requests/headers.rs#L27-L35)

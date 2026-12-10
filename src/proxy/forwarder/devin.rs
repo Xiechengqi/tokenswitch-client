@@ -205,6 +205,7 @@ pub(super) async fn forward_devin(
             options.execution.request_timeout(),
             options.memory.clone(),
             value_attempt.as_ref(),
+            context.request_id.as_deref(),
         )
         .await;
         let attempt_result = async {
@@ -242,7 +243,9 @@ pub(super) async fn forward_devin(
             }
             Err(error) => {
                 context.failure_kind = match (&value_attempt, error.status) {
-                    _ if error.devin_request_rejection().is_some() => {
+                    _ if error.status == StatusCode::FORBIDDEN
+                        && error.devin_rejection().is_some() =>
+                    {
                         Some(error.error_code().into())
                     }
                     (Some(attempt), StatusCode::UNAUTHORIZED) if attempt.proves_no_usage() => {
@@ -354,6 +357,8 @@ pub(super) async fn forward_devin(
         if let Err(error) = &result {
             if error.status == StatusCode::UNAUTHORIZED {
                 context.failure_kind = Some("upstream_outcome_unknown".into());
+            } else if let Some(reason) = error.devin_rejection() {
+                context.failure_kind = Some(reason.code().into());
             }
             handle_upstream_failure(&options.state, &account.version, error).await;
         }
@@ -479,6 +484,30 @@ async fn settle(
         provider_outcome_from_status(status.as_u16()),
     )
     .await;
+}
+
+fn audit_stream_rejection(options: &DevinForwardOptions, error: &ProxyError) {
+    let Some((id, reason)) = options
+        .request_context
+        .request_id
+        .as_deref()
+        .zip(error.devin_rejection())
+    else {
+        return;
+    };
+    let (status, _) = reason.presentation(options.route == ProxyRoute::ClaudeMessages);
+    options.state.enrich_audit_request(
+        id,
+        AuditRequestDetails {
+            upstream_status: Some(error.status.as_u16()),
+            usage_outcome_unknown: Some(error.status == StatusCode::UNAUTHORIZED),
+            stream_error: Some(crate::logging::AuditStreamError {
+                status,
+                code: reason.code(),
+            }),
+            ..Default::default()
+        },
+    );
 }
 
 async fn handle_upstream_failure(
@@ -882,11 +911,13 @@ fn stream_response(
         if let Err(error) = result {
             handle_upstream_failure(&options.state, &version, &error).await;
             finish_stream(&mut guard, error.status.as_u16(), "failed").await;
-            let message = error.devin_request_rejection().map_or_else(
-                || error.client_message(),
-                |rejection| rejection.marker(),
+            audit_stream_rejection(&options, &error);
+            let reason = error.devin_rejection();
+            let message = reason.map_or_else(
+                || error.client_message().to_owned(),
+                |reason| reason.message_for_request(options.request_context.request_id.as_deref()),
             );
-            if let Some(bytes) = stream_terminal_error_with_identity(route, message, error.status.as_u16(), &identity) {
+            if let Some(bytes) = render_stream_terminal_error(route, &message, error.status.as_u16(), &identity, reason) {
                 yield Ok::<Bytes, std::io::Error>(bytes);
             }
         }

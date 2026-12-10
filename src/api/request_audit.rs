@@ -167,9 +167,10 @@ pub(crate) async fn audit_inference_request(
                 .into_response();
             }
         }
-        if audit_admitted {
-            state.register_audit_request(&context.request_id);
-        }
+        // Usage finalization still needs the stream outcome when audit collection is off.
+        state
+            .audit_log()
+            .track_request(&context.request_id, audit_admitted);
         tracing::info!(
             target: "tokenswitch_client::request_audit",
             event = "inference.request.accepted",
@@ -183,11 +184,11 @@ pub(crate) async fn audit_inference_request(
         );
     }
 
-    let mut pending_request = audit_admitted.then(|| PendingRequestAudit {
+    let mut pending_request = request_id.is_some().then(|| PendingRequestAudit {
         lifecycle: Some(RequestAuditLifecycle {
             state: state.clone(),
             audit: state.audit_log(),
-            audit_admitted: true,
+            audit_admitted,
             request_id: request_id.clone(),
             share_id: ingress
                 .as_ref()
@@ -320,14 +321,29 @@ impl RequestAuditLifecycle {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
         }
-        let interrupted = finish != RequestFinish::Completed;
         let details = self
             .request_id
             .as_deref()
             .map(|request_id| self.audit.take_request_details(request_id))
             .unwrap_or_default();
-        let status =
-            semantic_terminal_status(self.status, finish, details.stream_status.as_deref());
+        let stream_error = details.stream_error;
+        let usage_outcome_unknown = details.usage_outcome_unknown == Some(true);
+        // An SSE consumer may close immediately after reading the final error event.
+        let finish = if finish == RequestFinish::DownstreamCancelled
+            && self.streaming
+            && stream_error.is_some()
+        {
+            RequestFinish::Completed
+        } else {
+            finish
+        };
+        let interrupted = finish != RequestFinish::Completed;
+        let status = stream_error
+            .filter(|_| !interrupted && self.status.is_success())
+            .map(|error| error.status)
+            .unwrap_or_else(|| {
+                semantic_terminal_status(self.status, finish, details.stream_status.as_deref())
+            });
         let attempt_count = details
             .attempt
             .or_else(|| details.retry_count.map(|count| count.saturating_add(1)))
@@ -379,6 +395,7 @@ impl RequestAuditLifecycle {
             event.error_code = self
                 .error_code
                 .clone()
+                .or_else(|| stream_error.map(|error| error.code.to_owned()))
                 .or_else(|| fallback_error_code(status).map(str::to_string));
             event.stage = event
                 .error_code
@@ -425,7 +442,14 @@ impl RequestAuditLifecycle {
                 let state = self.state.clone();
                 let share_id = self.share_id.clone();
                 let user_email = self.user_email.clone();
-                let failure_kind = event.error_code.clone();
+                let failure_kind = if usage_outcome_unknown
+                    && event.error_code.as_deref()
+                        == Some(crate::proxy::DevinUpstreamRejection::Unauthenticated.code())
+                {
+                    Some("upstream_outcome_unknown".to_owned())
+                } else {
+                    event.error_code.clone()
+                };
                 let started_at_ms = self.started_at_ms;
                 let completed_at_ms = crate::infra::time::now_ms();
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -615,7 +639,9 @@ fn fallback_error_code(status: StatusCode) -> Option<&'static str> {
 }
 
 fn error_stage(code: &str) -> &'static str {
-    if code.contains("concurrency") || code.contains("parallel") {
+    if crate::proxy::DevinUpstreamRejection::from_code(code).is_some() {
+        "upstream_response"
+    } else if code.contains("concurrency") || code.contains("parallel") {
         "concurrency"
     } else if code.contains("oauth") || code.contains("credential") {
         "oauth_refresh"

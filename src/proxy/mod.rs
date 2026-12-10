@@ -128,6 +128,8 @@ pub(super) fn bounded_upstream_rate_limit_until(now_ms: i64, until_ms: i64) -> i
     )
 }
 
+pub(crate) use devin::UpstreamRejection as DevinUpstreamRejection;
+
 pub fn capabilities() -> Vec<adapters::AdapterCapability> {
     adapters::all_capabilities()
 }
@@ -191,18 +193,8 @@ impl ProxyError {
     pub(crate) const ANTIGRAVITY_RETIRED_CODE: &'static str =
         "tokenswitch_antigravity_oauth_retired";
 
-    fn devin_request_rejected(rejection: devin::RequestRejection) -> Self {
-        Self {
-            status: axum::http::StatusCode::FORBIDDEN,
-            message: rejection.marker().into(),
-        }
-    }
-
-    fn devin_request_rejection(&self) -> Option<devin::RequestRejection> {
-        if self.status != axum::http::StatusCode::FORBIDDEN {
-            return None;
-        }
-        devin::RequestRejection::from_marker(&self.message)
+    pub(crate) fn devin_rejection(&self) -> Option<DevinUpstreamRejection> {
+        DevinUpstreamRejection::from_marker(self.status, &self.message)
     }
 
     pub(crate) fn retired_provider(
@@ -473,7 +465,7 @@ impl ProxyError {
     }
 
     pub fn client_message(&self) -> &str {
-        if let Some(rejection) = self.devin_request_rejection() {
+        if let Some(rejection) = self.devin_rejection() {
             return rejection.client_message();
         }
         let message = self
@@ -528,8 +520,8 @@ impl ProxyError {
     }
 
     pub fn error_scope(&self) -> Option<&'static str> {
-        if self.devin_request_rejection().is_some() {
-            return Some("request");
+        if let Some(rejection) = self.devin_rejection() {
+            return rejection.scope();
         }
         self.concurrency_metadata()
             .map(|metadata| metadata.scope.as_str())
@@ -570,7 +562,7 @@ impl ProxyError {
     }
 
     pub fn error_code(&self) -> &'static str {
-        if let Some(rejection) = self.devin_request_rejection() {
+        if let Some(rejection) = self.devin_rejection() {
             return rejection.code();
         }
         let message = self.message_without_retry_metadata();

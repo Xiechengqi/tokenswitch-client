@@ -2,57 +2,123 @@ pub(super) mod request;
 pub(super) mod response;
 pub(super) mod transport;
 
+use axum::http::StatusCode;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RequestRejection {
+pub(crate) enum UpstreamRejection {
     ContentPolicy,
     ToolConfiguration,
+    ModelAccess,
+    Forbidden,
+    Unauthenticated,
 }
 
-impl RequestRejection {
-    const CONTENT_POLICY_MARKER: &'static str = "[CC_DEVIN_CONTENT_POLICY_BLOCKED]";
-    const TOOL_CONFIGURATION_MARKER: &'static str = "[CC_DEVIN_TOOL_CONFIGURATION_REJECTED]";
+impl UpstreamRejection {
+    const PREFIX: &'static str = "[CC_DEVIN_REJECTION] ";
 
-    fn from_upstream(code: &str, message: &str) -> Option<Self> {
-        if code != "permission_denied" {
-            return None;
-        }
+    fn from_permission_message(message: &str) -> Self {
         let message = message.trim().to_ascii_lowercase();
-        if message.starts_with("your request was blocked by our content policy") {
-            Some(Self::ContentPolicy)
-        } else if message.starts_with("unable to process request due to an mcp configuration issue")
+        // Match the upstream's reason at the start of the message. An echoed
+        // prompt or the mere presence of a particular agent is not evidence.
+        let reason = |prefix: &str| {
+            message
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(['.', ' ', ':', '(']))
+        };
+        if reason("your request was blocked by our content policy") {
+            Self::ContentPolicy
+        } else if reason("unable to process request due to an mcp configuration issue") {
+            Self::ToolConfiguration
+        } else if reason("this account cannot use the requested model")
+            || reason("model access is not allowed for this account")
         {
-            Some(Self::ToolConfiguration)
+            Self::ModelAccess
         } else {
-            None
+            Self::Forbidden
         }
     }
 
-    pub(super) fn marker(self) -> &'static str {
-        match self {
-            Self::ContentPolicy => Self::CONTENT_POLICY_MARKER,
-            Self::ToolConfiguration => Self::TOOL_CONFIGURATION_MARKER,
+    pub(super) fn into_error(self) -> super::ProxyError {
+        super::ProxyError {
+            status: self.upstream_status(),
+            message: format!("{}{}", Self::PREFIX, self.code()),
         }
     }
 
-    pub(super) fn from_marker(message: &str) -> Option<Self> {
-        match message {
-            Self::CONTENT_POLICY_MARKER => Some(Self::ContentPolicy),
-            Self::TOOL_CONFIGURATION_MARKER => Some(Self::ToolConfiguration),
-            _ => None,
-        }
+    pub(super) fn from_marker(status: StatusCode, marker: &str) -> Option<Self> {
+        Self::from_code(marker.strip_prefix(Self::PREFIX)?)
+            .filter(|reason| reason.upstream_status() == status)
     }
 
-    pub(super) fn code(self) -> &'static str {
+    pub(crate) fn from_code(code: &str) -> Option<Self> {
+        [
+            Self::ContentPolicy,
+            Self::ToolConfiguration,
+            Self::ModelAccess,
+            Self::Forbidden,
+            Self::Unauthenticated,
+        ]
+        .into_iter()
+        .find(|reason| reason.code() == code)
+    }
+
+    pub(crate) fn code(self) -> &'static str {
         match self {
             Self::ContentPolicy => "tokenswitch_devin_content_policy_blocked",
             Self::ToolConfiguration => "tokenswitch_devin_tool_configuration_rejected",
+            Self::ModelAccess => "tokenswitch_devin_model_access_denied",
+            Self::Forbidden => "tokenswitch_devin_upstream_forbidden",
+            Self::Unauthenticated => "tokenswitch_devin_upstream_unauthenticated",
         }
+    }
+
+    pub(crate) fn scope(self) -> Option<&'static str> {
+        match self {
+            Self::ContentPolicy | Self::ToolConfiguration => Some("request"),
+            Self::ModelAccess | Self::Unauthenticated => Some("provider_account"),
+            Self::Forbidden => None,
+        }
+    }
+
+    fn upstream_status(self) -> StatusCode {
+        match self {
+            Self::Unauthenticated => StatusCode::UNAUTHORIZED,
+            _ => StatusCode::FORBIDDEN,
+        }
+    }
+
+    pub(crate) fn presentation(self, anthropic: bool) -> (StatusCode, &'static str) {
+        match self {
+            Self::ContentPolicy | Self::ToolConfiguration if anthropic => {
+                (StatusCode::BAD_REQUEST, "invalid_request_error")
+            }
+            Self::Unauthenticated => (StatusCode::UNAUTHORIZED, "authentication_error"),
+            _ => (StatusCode::FORBIDDEN, "permission_error"),
+        }
+    }
+
+    pub(crate) fn message_for_request(self, request_id: Option<&str>) -> String {
+        // Claude Code displays the message but can hide the response's request_id field.
+        if self == Self::Forbidden {
+            if let Some(id) = request_id.filter(|id| {
+                (1..=128).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            }) {
+                return format!("{} TokenSwitch request ID {id}.", self.client_message());
+            }
+        }
+        self.client_message().to_owned()
     }
 
     pub(super) fn client_message(self) -> &'static str {
         match self {
             Self::ContentPolicy => "Devin blocked this request under its content policy",
             Self::ToolConfiguration => "Devin rejected this request's tool configuration",
+            Self::ModelAccess => "The bound Devin account cannot use the selected model",
+            Self::Forbidden => "Devin upstream denied this request (403). The specific reason is unknown.",
+            Self::Unauthenticated => "Devin rejected the bound account's session. The Share owner must reauthorize the Devin account.",
         }
     }
 }
