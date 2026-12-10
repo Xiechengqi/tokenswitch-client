@@ -3,7 +3,7 @@ fn interrupted_attempt_keeps_only_received_tokens_through_expiry_and_late_revisi
     let (mut conn, scope, w, quota, revision) = setup();
     let tx = conn.transaction().unwrap();
     let mut admission = retention_admission(&scope, &w, &quota, &revision, "interrupted", 1);
-    admission.parallel_limit = 1;
+    admission.parallel_limit = Some(1);
     admit_in_tx(&tx, &admission).unwrap();
     let mut log = log_for(&scope, "interrupted");
     let interrupted_revision = 3;

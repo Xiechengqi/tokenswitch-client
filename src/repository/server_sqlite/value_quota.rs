@@ -124,8 +124,8 @@ pub(crate) struct Admission<'a> {
     pub estimate: RiskEstimate,
     pub resource_plan: Option<crate::domain::usage::value_pricing::ResourcePlan>,
     pub attribution: Option<crate::domain::usage::quota_ledger::QuotaAttribution>,
-    /// min(grant parallel limit, 4); counted over this scope's pending attempts.
-    pub parallel_limit: u32,
+    /// Effective user limit for this grant, counted over this scope's pending attempts.
+    pub parallel_limit: Option<u32>,
 }
 /// Result of a successful admission. `reserved_picos` is the bounded risk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1803,24 +1803,26 @@ fn admit_versioned_in_tx(
         if let Some(trial) = trial {
             available = available.min(trial_available_in_tx(tx, a.scope, trial)?);
         }
-        let in_flight: i64 = if a.window.account.is_some() {
-            tx.query_row(
-                "SELECT count(*) FROM quota_metering_facts f JOIN value_quota_attempts a USING(request_id,attempt_id)
-                 WHERE f.scope=?1 AND f.account_key=?4 AND f.account_started_at_ms>=?2
-                 AND (?3 IS NULL OR f.account_started_at_ms<?3) AND a.metering_status='pending'",
-                params![key, a.window.metered_start_ms(), a.window.ends_at_ms, a.window.account_key()?],
-                |r| r.get(0),
-            )?
-        } else {
-            tx.query_row(
-                "SELECT count(*) FROM value_quota_attempts WHERE scope=?1 AND metering_status='pending'
-                 AND started_at_ms>=?2 AND (?3 IS NULL OR started_at_ms<?3)",
-                params![key, a.window.metered_start_ms(), a.window.ends_at_ms],
-                |r| r.get(0),
-            )?
-        };
-        if u64::try_from(in_flight)? >= u64::from(a.parallel_limit.clamp(1, 4)) {
-            return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Busy).into());
+        if let Some(limit) = a.parallel_limit {
+            let in_flight: i64 = if a.window.account.is_some() {
+                tx.query_row(
+                    "SELECT count(*) FROM quota_metering_facts f JOIN value_quota_attempts a USING(request_id,attempt_id)
+                     WHERE f.scope=?1 AND f.account_key=?4 AND f.account_started_at_ms>=?2
+                     AND (?3 IS NULL OR f.account_started_at_ms<?3) AND a.metering_status='pending'",
+                    params![key, a.window.metered_start_ms(), a.window.ends_at_ms, a.window.account_key()?],
+                    |r| r.get(0),
+                )?
+            } else {
+                tx.query_row(
+                    "SELECT count(*) FROM value_quota_attempts WHERE scope=?1 AND metering_status='pending'
+                     AND started_at_ms>=?2 AND (?3 IS NULL OR started_at_ms<?3)",
+                    params![key, a.window.metered_start_ms(), a.window.ends_at_ms],
+                    |r| r.get(0),
+                )?
+            };
+            if u64::try_from(in_flight)? >= u64::from(limit) {
+                return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Busy).into());
+            }
         }
         // Bounded reservation: price(input estimate + output ceiling) at the
         // context tier implied by the estimate, never more than remains. An
@@ -4105,7 +4107,7 @@ mod tests {
                     input_tokens: 10,
                     output_tokens: 10,
                 },
-                parallel_limit: 4,
+                parallel_limit: Some(4),
                 enforce: true,
                 resource_plan: None,
                 attribution: Some(QuotaAttribution {
@@ -4169,7 +4171,7 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 10,
             },
-            parallel_limit: 4,
+            parallel_limit: Some(4),
             enforce: false,
             resource_plan: None,
             attribution: Some(QuotaAttribution {
@@ -4264,7 +4266,7 @@ mod tests {
                     effective_tier: "standard",
                     started_at_ms: 1,
                     estimate: ESTIMATE,
-                    parallel_limit: 4,
+                    parallel_limit: Some(4),
                 },
             )
             .unwrap();
@@ -4367,7 +4369,7 @@ mod tests {
                             input_tokens: 1_000,
                             output_tokens: 1_000,
                         },
-                        parallel_limit: 4,
+                        parallel_limit: Some(4),
                     },
                 );
                 match result {
@@ -4446,7 +4448,7 @@ mod tests {
                     effective_tier: "standard",
                     started_at_ms: at,
                     estimate: ESTIMATE,
-                    parallel_limit: 4,
+                    parallel_limit: Some(4),
                 },
             )
             .unwrap();
@@ -4561,7 +4563,7 @@ mod tests {
             effective_tier: "standard",
             started_at_ms: 1,
             estimate: ESTIMATE,
-            parallel_limit: 4,
+            parallel_limit: Some(4),
         };
         let tx = conn.transaction().unwrap();
         admit_in_tx(&tx, &a).unwrap();
@@ -4744,7 +4746,7 @@ mod tests {
                 effective_tier: "standard",
                 started_at_ms: 1,
                 estimate: ESTIMATE,
-                parallel_limit: 4,
+                parallel_limit: Some(4),
             },
         )
         .unwrap();
@@ -5000,7 +5002,7 @@ mod tests {
                 effective_tier: "standard",
                 started_at_ms: 1,
                 estimate: ESTIMATE,
-                parallel_limit: 4,
+                parallel_limit: Some(4),
             },
         )
         .unwrap();
@@ -5098,7 +5100,7 @@ mod tests {
                 input_tokens: 1,
                 output_tokens: 2,
             },
-            parallel_limit: 4,
+            parallel_limit: Some(4),
         };
         assert_eq!(
             admit_with_trial_in_tx(&tx, &admission("one", &scope), Some(&trial))
@@ -5294,7 +5296,7 @@ mod tests {
             effective_tier: "standard",
             started_at_ms: 1,
             estimate: ESTIMATE,
-            parallel_limit: 4,
+            parallel_limit: Some(4),
         };
         {
             let tx = conn.transaction().unwrap();
@@ -5418,7 +5420,7 @@ mod tests {
             effective_tier: "standard",
             started_at_ms: 1,
             estimate: ESTIMATE,
-            parallel_limit: 4,
+            parallel_limit: Some(4),
         };
         let tx = conn.transaction().unwrap();
         admit_versioned_in_tx(&tx, &a, None, false).unwrap();
@@ -5470,7 +5472,7 @@ mod tests {
             effective_tier: "standard",
             started_at_ms: 1,
             estimate: ESTIMATE,
-            parallel_limit: 4,
+            parallel_limit: Some(4),
         };
         let tx = conn.transaction().unwrap();
         admit_in_tx(&tx, &a).unwrap();
@@ -5495,6 +5497,75 @@ mod tests {
     }
 
     #[test]
+    fn value_quota_admission_honors_high_and_unlimited_user_parallel_limits() {
+        let (mut conn, scope, window, quota, revision) = setup();
+        let tx = conn.transaction().unwrap();
+        let grant: crate::domain::sharing::router_contract::ShareUserGrant =
+            serde_json::from_value(serde_json::json!({
+                "email": scope.email,
+                "policy": {"parallelLimit": 10, "valueQuota": quota}
+            }))
+            .unwrap();
+        let base = Admission {
+            attribution: None,
+            resource_plan: None,
+            enforce: true,
+            scope: &scope,
+            window: &window,
+            policy_epoch: "epoch",
+            quota: &quota,
+            pricing_revision: &revision,
+            request_id: "request",
+            attempt_id: "1",
+            effective_model: "model",
+            effective_tier: "standard",
+            started_at_ms: 1,
+            estimate: RiskEstimate {
+                input_tokens: 1_000,
+                output_tokens: 1_000,
+            },
+            parallel_limit: grant.effective_parallel_limit(),
+        };
+        for index in 0..10 {
+            admit_in_tx(
+                &tx,
+                &Admission {
+                    request_id: &format!("request-{index}"),
+                    ..base.clone()
+                },
+            )
+            .unwrap();
+        }
+        let busy = admit_in_tx(&tx, &base).unwrap_err();
+        assert_eq!(
+            busy.downcast_ref::<ValueQuotaRejection>().unwrap().kind,
+            ValueQuotaRejectionKind::Busy
+        );
+        assert!(
+            settle_outcome_in_tx(&tx, "request-0", "1", AttemptOutcome::NotSent, true).unwrap()
+        );
+        admit_in_tx(&tx, &base).unwrap();
+
+        let mut grant = grant;
+        let original_manager = grant.manager;
+        grant.manager =
+            crate::domain::sharing::router_contract::ShareGrantManager::RouterShareMarket;
+        assert_eq!(grant.effective_parallel_limit(), Some(4));
+        grant.manager = original_manager;
+        grant.policy.parallel_limit = None;
+        assert_eq!(grant.effective_parallel_limit(), None);
+        admit_in_tx(
+            &tx,
+            &Admission {
+                request_id: "unlimited",
+                parallel_limit: grant.effective_parallel_limit(),
+                ..base
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn value_quota_bounded_reservation_enforces_parallel_cap_with_a_distinct_busy_code() {
         let (mut conn, scope, window, quota, revision) = setup();
         let tx = conn.transaction().unwrap();
@@ -5513,7 +5584,7 @@ mod tests {
             effective_tier: "standard",
             started_at_ms: 1,
             estimate: ESTIMATE,
-            parallel_limit: 2,
+            parallel_limit: Some(2),
         };
         let estimate = RiskEstimate {
             input_tokens: 1_000,
@@ -5550,7 +5621,7 @@ mod tests {
             &tx,
             &Admission {
                 request_id: "big",
-                parallel_limit: 4,
+                parallel_limit: Some(4),
                 ..base.clone()
             },
         )
@@ -5560,7 +5631,7 @@ mod tests {
             &Admission {
                 request_id: "p3",
                 estimate,
-                parallel_limit: 4,
+                parallel_limit: Some(4),
                 ..base.clone()
             },
         )
@@ -5592,7 +5663,7 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 10,
             },
-            parallel_limit: 4,
+            parallel_limit: Some(4),
         };
         admit_in_tx(&tx, &a).unwrap();
         assert!(settle_outcome_in_tx(&tx, "not-sent", "1", AttemptOutcome::NotSent, true).unwrap());
@@ -5782,7 +5853,7 @@ mod tests {
                         input_tokens: 10,
                         output_tokens: 10,
                     },
-                    parallel_limit: 4,
+                    parallel_limit: Some(4),
                 },
             )
             .unwrap();
@@ -5857,7 +5928,7 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 10,
             },
-            parallel_limit: 4,
+            parallel_limit: Some(4),
         };
         admit_in_tx(&tx, &admission("retried", "1")).unwrap();
         admit_in_tx(&tx, &admission("retried", "2")).unwrap();
@@ -5931,7 +6002,7 @@ mod tests {
                     input_tokens: 10,
                     output_tokens: 10,
                 },
-                parallel_limit: 4,
+                parallel_limit: Some(4),
             },
         )
         .unwrap();
@@ -6013,7 +6084,7 @@ mod tests {
                         input_tokens: 10,
                         output_tokens: 10,
                     },
-                    parallel_limit: 4,
+                    parallel_limit: Some(4),
                 },
             )
             .unwrap();
@@ -6092,7 +6163,7 @@ mod tests {
                         input_tokens: 10,
                         output_tokens: 10,
                     },
-                    parallel_limit: 4,
+                    parallel_limit: Some(4),
                 },
             )
             .unwrap();

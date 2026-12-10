@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ShareUserGrantMap } from "@/lib/api/share";
 
-import { applyShareUserPolicyBatch, validParallelLimit, batchUsesUsd } from "./share-user-policy-batch";
+import { applyShareUserPolicyBatch, parseUserParallelLimit, toggleUserParallelUnlimited, updateUserParallelInput, userParallelDraft } from "./share-user-policy-batch";
 
 function grants(): ShareUserGrantMap {
   return {
@@ -85,25 +85,33 @@ describe("applyShareUserPolicyBatch", () => {
   });
 });
 
-
-describe("USD concurrency editing", () => {
-  it("rejects new high USD values, retains historical values, and leaves Token limits available", () => {
-    expect(validParallelLimit(8, false)).toBe(true);
-    expect(validParallelLimit(5, true)).toBe(false);
-    expect(validParallelLimit(4, true)).toBe(true);
-    expect(validParallelLimit(undefined, true)).toBe(true);
-    expect(validParallelLimit(8, true, 8)).toBe(true);
-    expect(validParallelLimit(9, true, 8)).toBe(false);
-    for (const n of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-      expect(validParallelLimit(n, true, n)).toBe(false);
+describe("Share user concurrency editing", () => {
+  it("defaults to 10, preserves unlimited, and validates the full API range", () => {
+    const finite = userParallelDraft(undefined, false);
+    expect(parseUserParallelLimit(finite)).toBe(10);
+    expect(parseUserParallelLimit(userParallelDraft())).toBeUndefined();
+    expect(parseUserParallelLimit(userParallelDraft(18))).toBe(18);
+    for (const value of ["0", "-1", "1.5", "1e2", "4294967296"]) {
+      expect(parseUserParallelLimit(updateUserParallelInput(finite, value))).toBeNaN();
     }
+    expect(parseUserParallelLimit(updateUserParallelInput(finite, "4294967295"))).toBe(4294967295);
+    const entered = updateUserParallelInput(finite, "19");
+    const unlimited = toggleUserParallelUnlimited(updateUserParallelInput(entered, "1.5"), true);
+    expect(parseUserParallelLimit(unlimited)).toBeUndefined();
+    expect(parseUserParallelLimit(toggleUserParallelUnlimited(unlimited, false))).toBe(19);
   });
-  it("caps mixed batches while an active USD policy is being converted to Token", () => {
-    const source = Object.values(grants());
-    source[0].policy.valueQuota = {limitUsdMicros: "1000000", tariffPolicyId: "api-equivalent-v1"};
-    const tokenPatch = {tokenLimit:{value:100, period:"day" as const}};
-    expect(batchUsesUsd(source, new Set([source[0].email, source[1].email]), tokenPatch)).toBe(true);
-    expect(batchUsesUsd(source, new Set([source[1].email]), tokenPatch)).toBe(false);
-    expect(batchUsesUsd(source, new Set([source[1].email]), {tokenLimit:{period:"day", valueQuota:source[0].policy.valueQuota}})).toBe(true);
+
+  it("clears the concurrency limit for a mixed batch and keeps each quota unit", () => {
+    const source = grants();
+    const usd = { limitUsdMicros: "1000000", tariffPolicyId: "api-equivalent-v1" } as const;
+    source["alice@example.com"].policy.valueQuota = usd;
+    delete source["alice@example.com"].policy.tokenLimit;
+    const updated = applyShareUserPolicyBatch(source, new Set(Object.keys(source)), {
+      parallelLimit: { value: undefined },
+    });
+    expect(updated["alice@example.com"].policy.parallelLimit).toBeUndefined();
+    expect(updated["bob@example.com"].policy.parallelLimit).toBeUndefined();
+    expect(updated["alice@example.com"].policy.valueQuota).toEqual(usd);
+    expect(updated["bob@example.com"].policy.valueQuota).toBeUndefined();
   });
 });

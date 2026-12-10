@@ -90,13 +90,21 @@ describe("Provider Bundle share user grants", () => {
       }
       await act(async () => { findButton(i18n.t("share.userLimit.batchEditSelected", { count: 2 })).click(); });
       const checkboxes = document.querySelectorAll('[role="dialog"] button[role="checkbox"]');
-      expect(checkboxes.length).toBe(4);
+      expect(checkboxes.length).toBe(5);
       for (const checkbox of checkboxes) expect(checkbox.getAttribute("aria-checked")).toBe("false");
       await act(async () => { document.querySelector<HTMLButtonElement>("#share-user-batch-parallel-enabled")!.click(); });
-      await act(async () => { typeInto(document.querySelector<HTMLInputElement>('[role="dialog"] input[type="number"]')!, "3"); });
+      const parallel = document.querySelector<HTMLInputElement>("#share-user-batch-parallel")!;
+      const unlimited = document.querySelector<HTMLButtonElement>("#share-user-batch-parallel-unlimited")!;
+      expect(parallel.value).toBe("");
+      await act(async () => { typeInto(parallel, "12"); });
+      await act(async () => { unlimited.click(); });
+      expect(parallel.disabled).toBe(true);
+      await act(async () => { unlimited.click(); });
+      expect(parallel.value).toBe("12");
+      await act(async () => { typeInto(parallel, ""); });
       await act(async () => { findButton(i18n.t("share.userLimit.batchApply", { count: 2 })).click(); });
-      expect(latest.userGrants["a@example.com"].policy.parallelLimit).toBe(3);
-      expect(latest.userGrants["b@example.com"].policy.parallelLimit).toBe(3);
+      expect(latest.userGrants["a@example.com"].policy.parallelLimit).toBe(10);
+      expect(latest.userGrants["b@example.com"].policy.parallelLimit).toBe(10);
       expect(latest.userGrants["b@example.com"].policy.tokenLimit).toBe(1000);
       expect(latest.userUsageEdits).toEqual({ "a@example.com": { action: "set", targetTokens: 300, expectedGrantRevision: 1 } });
       expect(document.querySelector('[role="dialog"]')).toBeNull();
@@ -152,6 +160,7 @@ describe("Provider Bundle share user grants", () => {
       "owner@example.com",
     ]);
     expect(latest.userGrants["friend@example.com"].role).toBe("shareto");
+    expect(latest.userGrants["friend@example.com"].policy.parallelLimit).toBe(10);
     expect(latest.userGrants["friend@example.com"].policy.allowedOperations).toBeUndefined();
     expect(grantCapabilityEdits({}, latest.userGrants)).toEqual({});
 

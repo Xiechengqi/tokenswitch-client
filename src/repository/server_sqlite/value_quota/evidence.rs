@@ -516,7 +516,7 @@ pub(super) fn materialize(
                 started_at_ms: started,
                 estimate: fact.estimate.unwrap_or_default(),
                 resource_plan: resource_plan.clone(),
-                parallel_limit: 4,
+                parallel_limit: Some(4),
             },
             None,
             fact.evidence_only,

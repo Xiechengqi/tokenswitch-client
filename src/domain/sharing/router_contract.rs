@@ -544,6 +544,16 @@ pub struct ShareUserGrant {
     pub entitlement_id: Option<String>,
 }
 
+impl ShareUserGrant {
+    pub(crate) fn effective_parallel_limit(&self) -> Option<u32> {
+        if self.manager == ShareGrantManager::RouterShareMarket && self.policy.value_quota.is_some()
+        {
+            return Some(self.policy.parallel_limit.unwrap_or(4).clamp(1, 4));
+        }
+        self.policy.parallel_limit
+    }
+}
+
 /// Server-owned scheduled policy. The ordinary policy stays enforced until
 /// activation; a newly authorized user has no access before that activation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

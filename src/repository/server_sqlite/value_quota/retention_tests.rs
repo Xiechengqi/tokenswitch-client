@@ -26,7 +26,7 @@ fn retention_admission<'a>(
             input_tokens: 10,
             output_tokens: 10,
         },
-        parallel_limit: 4,
+        parallel_limit: Some(4),
     }
 }
 

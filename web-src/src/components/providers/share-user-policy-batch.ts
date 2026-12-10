@@ -55,16 +55,33 @@ export function applyShareUserPolicyBatch(
   return updated;
 }
 
-export const USD_PARALLEL_LIMIT = 4;
+export const DEFAULT_USER_PARALLEL_LIMIT = 10;
 
-/** Retain a historical value when another field changes; never offer new USD limits above 4. */
-export function validParallelLimit(limit: number | undefined, usd: boolean, previous?: number): boolean {
-  return limit == null || (Number.isSafeInteger(limit) && limit >= 1
-    && (!usd || limit <= USD_PARALLEL_LIMIT || limit === previous));
+export type UserParallelDraft = {
+  input: string;
+  unlimited: boolean;
+  lastValidInput: string;
+};
+
+export function userParallelDraft(limit?: number, unlimited = limit == null): UserParallelDraft {
+  const input = limit == null ? "" : String(limit);
+  return { input, unlimited, lastValidInput: input };
 }
 
-/** Include active USD grants while a change of unit is still awaiting activation. */
-export function batchUsesUsd(grants: ShareUserGrant[], selected: ReadonlySet<string>, patch: ShareUserPolicyBatchPatch): boolean {
-  return selected.size > 0 && Boolean(patch.tokenLimit?.valueQuota || grants.some(grant =>
-    selected.has(grant.email) && (grant.policy.valueQuota || grant.pendingValueQuota?.policy.valueQuota)));
+export function parseUserParallelLimit(draft: UserParallelDraft): number | undefined {
+  if (draft.unlimited) return undefined;
+  const input = draft.input.trim();
+  if (!input) return DEFAULT_USER_PARALLEL_LIMIT;
+  const limit = Number(input);
+  // Invalid input must stay distinct from an intentional missing limit.
+  return /^[0-9]+$/.test(input) && limit >= 1 && limit <= 0xffffffff ? limit : NaN;
+}
+
+export function updateUserParallelInput(draft: UserParallelDraft, input: string): UserParallelDraft {
+  const updated = { ...draft, input };
+  return Number.isNaN(parseUserParallelLimit(updated)) ? updated : { ...updated, lastValidInput: input };
+}
+
+export function toggleUserParallelUnlimited(draft: UserParallelDraft, unlimited: boolean): UserParallelDraft {
+  return { ...draft, unlimited, input: draft.lastValidInput };
 }

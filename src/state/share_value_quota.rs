@@ -2644,7 +2644,7 @@ impl ServerStateInner {
                 .clone()
                 .context("value quota request identity missing")?;
             let attempt_id = context.attempt_count.unwrap_or(1).max(1).to_string();
-            let parallel_limit = grant.policy.parallel_limit.unwrap_or(4).min(4);
+            let parallel_limit = grant.effective_parallel_limit();
             let config_dir = self.config_dir.clone();
             let model = effective_model.to_owned();
             let attribution = context.quota_attribution.clone();

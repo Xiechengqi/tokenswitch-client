@@ -62,7 +62,7 @@ fn conversion_admission<'a>(
         started_at_ms: 1,
         estimate: ESTIMATE,
         resource_plan: None,
-        parallel_limit: 4,
+        parallel_limit: Some(4),
     }
 }
 fn conversion_log(tx: &Transaction<'_>, a: &Admission<'_>, tokens: u64) {

@@ -1427,8 +1427,9 @@
     "tunnelUrl": "Tunnel URL",
     "unlimited": "无上限",
     "userLimit": {
+      "parallelDefault": "留空默认 10",
+      "parallelInvalid": "并发上限请输入 1 到 4,294,967,295 之间的整数。",
       "valueQuota": {
-        "parallelCap": "美元额度每位用户最多并发 4 个请求；请输入 1–4，留空按 4 生效。未修改的历史高值仍按 4 生效。",
         "rejectUnpriced": "拒绝缺价请求（对文本与资源均生效）",
         "readiness": {
           "blocked": "美元等值额度尚未就绪",

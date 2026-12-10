@@ -2088,13 +2088,7 @@ impl ShareStore {
                 .unwrap_or_else(|| share.id.clone()),
             parallel_limit: share.parallel_limit,
             user_email: normalized_user_email,
-            user_parallel_limit: user_grant.and_then(|grant| {
-                if grant.policy.value_quota.is_some() {
-                    Some(grant.policy.parallel_limit.unwrap_or(4).min(4))
-                } else {
-                    grant.policy.parallel_limit
-                }
-            }),
+            user_parallel_limit: user_grant.and_then(ShareUserGrant::effective_parallel_limit),
         })
     }
 

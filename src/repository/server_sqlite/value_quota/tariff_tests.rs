@@ -80,7 +80,7 @@ fn installed_model_price_becomes_usable_at_boundary_without_a_heartbeat() {
             input_tokens: 1,
             output_tokens: 1,
         },
-        parallel_limit: 4,
+        parallel_limit: Some(4),
     };
     let error = admit_in_tx(&tx, &admission).unwrap_err();
     let diagnostic = error.downcast_ref::<PriceRejection>().unwrap();
@@ -157,7 +157,7 @@ fn tariff_activation_keeps_admitted_attempts_frozen_and_replays_idempotent() {
             input_tokens: 1,
             output_tokens: 1,
         },
-        parallel_limit: 4,
+        parallel_limit: Some(4),
     };
     admit_in_tx(&tx, &admission).unwrap();
     let before:(String,String,String)=tx.query_row("SELECT pricing_revision,frozen_tariff_json,pending_risk_picos FROM value_quota_attempts",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();

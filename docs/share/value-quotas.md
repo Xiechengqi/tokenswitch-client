@@ -37,7 +37,7 @@ Server-owned `valueMetering` 保存 `quotaPolicyEpoch/valueMeteredFromMs/effecti
 `repository/server_sqlite/value_quota.rs` 在 IMMEDIATE 事务内：
 
 1. 读取当前窗口跨 epoch 的已结算 `spent` 与在途 `pending`。`spent >= limit` → `VALUE_QUOTA_EXHAUSTED`；`spent < limit` 但 `spent + pending >= limit`（仅在途预占占满）→ `VALUE_QUOTA_BUSY`（可重试，避免把暂时状态当成到期锁死）。
-2. 并发上限 = min(授权 `parallelLimit`，4)，按本 scope 窗口内 `pending` attempt 计数；超过返回 `VALUE_QUOTA_BUSY`，不是 EXHAUSTED。两端用户编辑器显示并约束新输入为 1–4（留空实效为 4）；只修改其他字段时保留历史高值，实际仍按 4。Token 并发配置不受这个 UI 上限影响。
+2. 普通授权在 Token 和 USD 模式下都使用可选的 `parallelLimit`。两端编辑器的有限输入留空保存为 10，勾选「无限制」时省略字段。API 缺省表示无限制，现有空值和有限值原样生效。USD 账本按本 scope 窗口内的 `pending` attempt 检查有限上限，超出返回 `VALUE_QUOTA_BUSY`。市场托管 USD 车位规则见 §12。
 3. 有界预占 `risk = min(available, price(inputEstimate 新输入 + outputCeiling 输出))`，按估算输入选择适用的上下文档位和请求 tier。`inputEstimate` 以请求体字节／3 为基础，识别出的内嵌 base64 图片移除载荷字节、每张按 6,000 Token 估算；其他文件按解码体积估算，schema／metadata／工具参数等不作媒体解释。6,000 是预占启发式，不是所有模型图片输入的硬上界；最终按真实用量结算。`outputCeiling` 取 Anthropic `max_tokens`、OpenAI `max_tokens/max_completion_tokens/max_output_tokens`、Gemini `generationConfig.maxOutputTokens`，夹到 [1,128000]，缺省 32000。估算与预占写入 `meta` 的 `value_attempt:*`；每条仅保存当前模型需要的精确别名族，schema9 增加维护索引。
 4. attempt 身份为 (requestId, attemptId=attempt 序号)；冲突检查不含 policy epoch，策略编辑后的重试不冲突。
 
@@ -208,7 +208,7 @@ Router 托管授权（`manager=routerShareMarket`）的 managed upsert 可携带
 - 同一 entitlement 之后的 upsert（trial → paid、计费暂停 revoke 后恢复、App 范围升级、完整性修复重发）沿用原 binding（计量起点与 epoch 不变），只刷新 `pricingRevision`；只有金额、`tokenPeriod` 或 anchor 变化时才生成新的 `quotaPolicyEpoch`。sevenDays／thirtyDays 在付费 upsert 时重新物化 anchor，窗口随之从付费开始重算；自然周期中试用期用量计入同一窗口，与 Token 模式一致。不同 entitlement（即使同一 email）一律新建 binding。
 - 新建或策略变化需要与普通 USD 策略相同的门槛（Router v10＋`usdEquivalentQuotaV1`、SQLite authority 已提交、已启用绑定全部通过文本计量运行面、已激活价目）。不满足时 managed 操作失败（`VALUE_QUOTA_UNSUPPORTED_PROVIDER_SURFACE`／`VALUE_QUOTA_ROUTER_UPGRADE_OR_COMMITTED_STORAGE_REQUIRED`／`VALUE_QUOTA_SNAPSHOT_UNAVAILABLE`），Router 拉取路径与 `/_ctl/apply_share_settings` 都经由同一 ShareStore 提交（`prepare_value_bindings_with_context`），因此活动的托管 USD 授权不会无 binding 落盘。已绑定授权的后台重新准备失败只记 warn，不中止整个 ShareStore。
 
-准入（`admit_share_value_text`）、状态行与水位同步对托管授权与普通授权一视同仁；有效并发仍为 min(`parallelLimit`, 4)。用量校准（`edit_share_value_quota_usage`、`/_ctl/edit_value_usage`）对托管授权返回 400 `quota_target_invalid`；普通预览中的托管用户行仍为 `invalid_policy`（只读）。
+托管授权复用 `admit_share_value_text`、状态行与水位同步。托管 USD 车位的有效并发为 min(`parallelLimit`, 4)，缺省为 4。用量校准（`edit_share_value_quota_usage`、`/_ctl/edit_value_usage`）对托管授权返回 400 `quota_target_invalid`；普通预览中的托管用户行仍为 `invalid_policy`（只读）。
 
 能力声明：预览 `checks[]` 末尾固定包含 `{"code":"market_seat_quota","ready":true}` 和 `{"code":"market_trial_value","ready":true}`，分别表示本构建支持 USD 席位和一次性 USD 试用。它们始终 ready，不影响 `capabilityReady`／`reasonCode`；Router 缺失相应声明时禁止 USD 席位／新的正金额 USD 试用。Server Web 只列出失败的检查，因此这两项不显示；托管授权行与普通 USD 授权一样显示美元额度与周期，但不可校准。
 

@@ -26,7 +26,7 @@ fn unpriced_admission<'a>(
             input_tokens: 100,
             output_tokens: 100,
         },
-        parallel_limit: 4,
+        parallel_limit: Some(4),
     }
 }
 fn unpriced_log(
