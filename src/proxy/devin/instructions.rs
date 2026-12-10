@@ -1,11 +1,16 @@
-//! Claude Code client lines that Devin rejects in the system text.
+//! Claude Code and CodeBuddy Code client lines that Devin rejects in the
+//! system text.
 //!
 //! Devin ends a generation with Connect `permission_denied` when the system text
-//! carries some Claude Code client sentences. Devin's own matching ignores case
-//! and surrounding text, so a matching line is removed in full rather than partly
-//! rewritten. This module matches the exact sentences that Claude Code sends and
-//! leaves every other line unchanged. The bisection is recorded in
-//! `docs/provider/protocol-evidence.md`.
+//! carries some client sentences. Devin's own matching ignores case and
+//! surrounding text, so a matching line is removed in full rather than partly
+//! rewritten. The one exception is a CodeBuddy sentence that its template glues
+//! to the next heading: only that sentence is removed. This module matches the
+//! exact sentences that each client sends, only when that client's identity line
+//! is present, and leaves every other line unchanged. The bisection is recorded
+//! in `docs/provider/protocol-evidence.md`.
+
+use std::borrow::Cow;
 
 use serde_json::Value;
 
@@ -26,23 +31,57 @@ const CLIENT_FRAGMENTS: &[&str] = &[
     "Fast mode for Claude Code",
 ];
 
-/// Claude Code's security guidance, matched anywhere in the line. It is removed
-/// only when an identity line shows that Claude Code wrote the system text, so
-/// the same words written by a user stay in place.
+/// Claude Code's security guidance, matched anywhere in the line. CodeBuddy Code
+/// sends the same guidance. It is removed only when an identity line shows that
+/// one of these clients wrote the system text, so the same words written by a
+/// user stay in place.
 const CLAUDE_CODE_SECURITY_FRAGMENTS: &[&str] = &[
     "authorized security testing",
     "destructive techniques, DoS attacks",
     "Dual-use security tools",
 ];
 
+/// CodeBuddy Code's identity, matched at the start of the trimmed line. WorkBuddy
+/// runs CodeBuddy Code, which sends this prompt in print mode and to subagents.
+/// Devin accepts the line itself, so it is kept and only enables the CodeBuddy
+/// removals below.
+const CODEBUDDY_IDENTITY_PREFIX: &str = "You are CodeBuddy Code";
+
+/// CodeBuddy Code prompt lines that Devin rejects, matched anywhere in the line.
+/// Each fills one line of the rendered prompt. The security guidance above is
+/// removed as well.
+const CODEBUDDY_FRAGMENTS: &[&str] = &[
+    "Carefully consider the reversibility and blast radius of actions",
+    "You should proactively use the Agent tool with specialized agents",
+];
+
+/// CodeBuddy Code sentences that Devin rejects, removed from the line on their
+/// own. The prompt template glues the next heading to the end of this line.
+const CODEBUDDY_SENTENCES: &[&str] = &[
+    "- Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like \"Let me read the file:\" followed by a read tool call should just be \"Let me read the file.\" with a period.",
+];
+
+/// Which clients wrote the system text, from their identity lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Client {
+    claude_code: bool,
+    codebuddy: bool,
+}
+
+enum Line {
+    Keep,
+    Remove,
+    Rewrite(String),
+}
+
 /// Joins system and developer segments in order, as `"\n\n"`-separated text.
 /// A segment left empty after line removal is omitted. A segment with no
 /// matching line is kept byte for byte.
 pub(super) fn join(segments: Vec<String>) -> String {
-    let claude_code = has_identity(segments.iter().map(String::as_str));
+    let client = client(segments.iter().map(String::as_str));
     segments
         .into_iter()
-        .filter_map(|mut segment| sanitize_text(&mut segment, claude_code).then_some(segment))
+        .filter_map(|mut segment| sanitize_text(&mut segment, client).then_some(segment))
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -61,7 +100,7 @@ pub(super) fn sanitize_claude_system_messages(body: &mut Value) {
     if !messages.iter().any(is_system) {
         return;
     }
-    let claude_code = has_identity(
+    let client = client(
         content_texts(&body["system"]).chain(
             messages
                 .iter()
@@ -78,7 +117,7 @@ pub(super) fn sanitize_claude_system_messages(body: &mut Value) {
     messages.retain_mut(|message| {
         let keep_turn = index == last && after_assistant;
         index += 1;
-        let keep = !is_system(message) || sanitize_message(message, claude_code, keep_turn);
+        let keep = !is_system(message) || sanitize_message(message, client, keep_turn);
         if keep {
             after_assistant = message["role"] == "assistant";
         }
@@ -87,12 +126,12 @@ pub(super) fn sanitize_claude_system_messages(body: &mut Value) {
 }
 
 /// Returns `false` when the message should be dropped.
-fn sanitize_message(message: &mut Value, claude_code: bool, keep_turn: bool) -> bool {
+fn sanitize_message(message: &mut Value, client: Client, keep_turn: bool) -> bool {
     match message.get_mut("content") {
-        Some(Value::String(text)) => sanitize_text(text, claude_code) || keep_turn,
+        Some(Value::String(text)) => sanitize_text(text, client) || keep_turn,
         Some(Value::Array(blocks)) if !blocks.is_empty() => {
             blocks.retain_mut(|block| match block_text_mut(block) {
-                Some(text) => sanitize_text(text, claude_code),
+                Some(text) => sanitize_text(text, client),
                 None => true,
             });
             if blocks.is_empty() && keep_turn {
@@ -104,13 +143,16 @@ fn sanitize_message(message: &mut Value, claude_code: bool, keep_turn: bool) -> 
     }
 }
 
-/// Removes matching lines from `text` in place. Text with no matching line is
-/// left byte for byte. Otherwise a removed line that starts a paragraph also
-/// takes the blank lines after it, so no extra gap is left, and trailing
-/// whitespace is trimmed. Returns `false`, leaving `text` empty, when nothing
-/// but whitespace remains.
-fn sanitize_text(text: &mut String, claude_code: bool) -> bool {
-    if !text.lines().any(|line| is_removed(line, claude_code)) {
+/// Removes matching lines and sentences from `text` in place. Text with no
+/// match is left byte for byte. Otherwise a removed line that starts a
+/// paragraph also takes the blank lines after it, so no extra gap is left, and
+/// trailing whitespace is trimmed. Returns `false`, leaving `text` empty, when
+/// nothing but whitespace remains.
+fn sanitize_text(text: &mut String, client: Client) -> bool {
+    if text
+        .lines()
+        .all(|line| matches!(clean_line(line, client), Line::Keep))
+    {
         return true;
     }
     let mut kept = String::with_capacity(text.len());
@@ -118,17 +160,21 @@ fn sanitize_text(text: &mut String, claude_code: bool) -> bool {
     let mut skip_blank = false;
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\n', '\r']);
-        if is_removed(content, claude_code) {
-            skip_blank = after_gap;
-            continue;
-        }
-        let blank = content.trim().is_empty();
+        let line = match clean_line(content, client) {
+            Line::Keep => Cow::Borrowed(line),
+            Line::Remove => {
+                skip_blank = after_gap;
+                continue;
+            }
+            Line::Rewrite(rest) => Cow::Owned(rest + &line[content.len()..]),
+        };
+        let blank = line.trim().is_empty();
         if blank && skip_blank {
             continue;
         }
         skip_blank = false;
         after_gap = blank;
-        kept.push_str(line);
+        kept.push_str(&line);
     }
     kept.truncate(kept.trim_end().len());
     *text = kept;
@@ -162,11 +208,14 @@ fn content_texts(content: &Value) -> impl Iterator<Item = &str> {
     text.into_iter().chain(blocks.iter().filter_map(block_text))
 }
 
-fn has_identity<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
-    texts
-        .into_iter()
-        .flat_map(str::lines)
-        .any(|line| starts_with_identity(line.trim_start()))
+fn client<'a>(texts: impl IntoIterator<Item = &'a str>) -> Client {
+    let mut client = Client::default();
+    for line in texts.into_iter().flat_map(str::lines) {
+        let line = line.trim_start();
+        client.claude_code |= starts_with_identity(line);
+        client.codebuddy |= line.starts_with(CODEBUDDY_IDENTITY_PREFIX);
+    }
+    client
 }
 
 fn starts_with_identity(line: &str) -> bool {
@@ -175,15 +224,34 @@ fn starts_with_identity(line: &str) -> bool {
         .any(|prefix| line.starts_with(prefix))
 }
 
-fn is_removed(line: &str, claude_code: bool) -> bool {
+fn clean_line(line: &str, client: Client) -> Line {
+    if is_removed(line, client) {
+        return Line::Remove;
+    }
+    if !client.codebuddy {
+        return Line::Keep;
+    }
+    let mut rest = Cow::Borrowed(line);
+    for sentence in CODEBUDDY_SENTENCES {
+        if rest.contains(sentence) {
+            rest = Cow::Owned(rest.replace(sentence, ""));
+        }
+    }
+    match rest {
+        Cow::Borrowed(_) => Line::Keep,
+        Cow::Owned(rest) if rest.trim().is_empty() => Line::Remove,
+        Cow::Owned(rest) => Line::Rewrite(rest),
+    }
+}
+
+fn is_removed(line: &str, client: Client) -> bool {
     let line = line.trim();
+    let fragment = |fragments: &[&str]| fragments.iter().any(|fragment| line.contains(fragment));
     line.starts_with(BILLING_PREFIX)
         || starts_with_identity(line)
-        || (claude_code
-            && CLIENT_FRAGMENTS
-                .iter()
-                .chain(CLAUDE_CODE_SECURITY_FRAGMENTS)
-                .any(|fragment| line.contains(fragment)))
+        || (client.claude_code && fragment(CLIENT_FRAGMENTS))
+        || ((client.claude_code || client.codebuddy) && fragment(CLAUDE_CODE_SECURITY_FRAGMENTS))
+        || (client.codebuddy && fragment(CODEBUDDY_FRAGMENTS))
 }
 
 #[cfg(test)]
@@ -301,6 +369,63 @@ mod tests {
                 "  You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.\r\nRead files first.\r\n"
             ])),
             "Read files first."
+        );
+    }
+
+    #[test]
+    fn devin_instructions_remove_codebuddy_lines() {
+        const CODEBUDDY: &str = "You are CodeBuddy Code.You are an interactive CLI tool that helps users with software engineering tasks. Your main goal is to follow the USER's instructions at each message, denoted by the <user_query> tag.<content_policy>";
+        const COLON: &str = "- Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like \"Let me read the file:\" followed by a read tool call should just be \"Let me read the file.\" with a period.";
+        const CARE: &str = "Carefully consider the reversibility and blast radius of actions. Generally you can freely take local, reversible actions like editing files or running tests. Match the scope of your actions to what was actually requested.";
+        const AGENT: &str = "- You should proactively use the Agent tool with specialized agents when the task at hand matches the agent's description.";
+        let body = |identity: &str| {
+            format!(
+                "{identity}\n1. Keep users safe.\n</content_policy>\n\n{SECURITY}\n\n# Tone and style\n- Only use emojis if the user explicitly requests it.\n{COLON}# Task Management\nYou have access to task management tools.\n\n# Executing actions with care\n\n{CARE}\n\n# Tool usage policy\n- When doing file search, prefer to use the Agent tool in order to reduce context usage.\n{AGENT}\n\n- You can call multiple tools in a single response."
+            )
+        };
+        // The identity line stays. The glued heading after the colon sentence
+        // stays on its own.
+        assert_eq!(
+            join(segments(&[&body(CODEBUDDY), "# Session\n - Keep answers short."])),
+            format!(
+                "{CODEBUDDY}\n1. Keep users safe.\n</content_policy>\n\n# Tone and style\n- Only use emojis if the user explicitly requests it.\n# Task Management\nYou have access to task management tools.\n\n# Executing actions with care\n\n# Tool usage policy\n- When doing file search, prefer to use the Agent tool in order to reduce context usage.\n\n- You can call multiple tools in a single response.\n\n# Session\n - Keep answers short."
+            )
+        );
+        // The colon sentence may also end its line, and the identity may sit in
+        // another segment.
+        assert_eq!(
+            join(segments(&[
+                CODEBUDDY,
+                &format!("{COLON}\n\nUse the tools.\r\n  {COLON}  \r\nRead first.")
+            ])),
+            format!("{CODEBUDDY}\n\nUse the tools.\r\nRead first.")
+        );
+        // Without the CodeBuddy identity these lines are the user's own, and a
+        // Claude Code prompt keeps them as before.
+        let plain = body("You are a coding assistant.");
+        assert_eq!(join(segments(&[&plain])), plain);
+        assert_eq!(
+            join(segments(&[&format!(
+                "{COLON}# Task Management\n{CARE}\n{AGENT}"
+            )])),
+            format!("{COLON}# Task Management\n{CARE}\n{AGENT}")
+        );
+        assert_eq!(
+            join(segments(&[
+                IDENTITY,
+                &format!("{COLON}# Task Management\n{CARE}\n{AGENT}")
+            ])),
+            format!("{COLON}# Task Management\n{CARE}\n{AGENT}")
+        );
+        // The same cleaning applies to system entries inside `messages`.
+        let user = json!({"role":"user","content":"ping"});
+        let cleaned = sanitized(json!({
+            "system": CODEBUDDY,
+            "messages": [user, {"role":"system","content":format!("{AGENT}\nKeep this.")}]
+        }));
+        assert_eq!(
+            cleaned["messages"],
+            json!([user, {"role":"system","content":"Keep this."}])
         );
     }
 

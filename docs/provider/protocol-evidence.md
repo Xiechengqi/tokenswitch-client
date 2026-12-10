@@ -4019,6 +4019,42 @@ CLIProxyAPI 还移除 Codex 产品介绍和 CLI 渲染器 ANSI 说明两行。�
 
 系统块和 Claude Messages 中 `role: "system"` 消息的文本采用同一规则，作用于字符串内容和带 `text` 字段的块；document 块不在其内。移除后为空的块或消息会被省略；位于助手轮次之后的最后一条消息例外，保留为空文本，使对话仍以用户轮次结束，而不是变成助手预填充。位于段落开头的被移除行连带其后的空行，文本有改动时去掉末尾空白。没有命中的文本逐字发送。Client 不提供配置化的替换规则，新增规则需先在此记录证据。Devin 拒绝的原始消息可能回显请求，运行日志只记录其长度和 SHA-256 前 12 位十六进制摘要，用于归并同类的未分类拒绝。 [Devin 系统行清理](../../src/proxy/devin/instructions.rs)
 
+### WorkBuddy 经 Devin Share 的工具描述指纹（2026-12-10）
+
+WorkBuddy 5.11.3（内置 CodeBuddy CLI 2.176.0）以自定义模型 `swe-2-1-max` 经 Chat Completions 调用生产 Devin Share，首个 token 前收到 403 `tokenswitch_devin_tool_configuration_rejected`（请求 `2a346930-911e-4140-979c-05b3fdd8b202`）。Router 日志中该请求的 UA 为 `WorkBuddy/5.11.3 CLI/2.176.0`。Client 日志只记录上游消息长度 60 和摘要 `8314be17099b`，对应 Devin 的 `Unable to process request due to an MCP configuration issue.`。Router 只保存错误响应快照，不保存请求体，因此在客户端机器上沿用 WorkBuddy 进程的环境，以无界面方式运行同一 CLI，把请求发到本机抓取端点，再将各变体经同一 Share 重放。抓取用的临时文件和凭据已在验证后删除。
+
+请求带 23 个工具。逐个工具单独发送时只有 `Read` 被拒，原因是其描述首行：
+
+| 发送的工具描述 | 上游结果 |
+| --- | --- |
+| 完整 23 个工具 | MCP 配置拒绝（`10dc1144-c53e-4ecb-97f7-546855e59964`） |
+| 仅 `Read` | MCP 配置拒绝（`8b1708d3-1e78-48eb-b731-0d5f36432bd8`） |
+| 仅 `Read` 描述首行 `Reads a file from the local filesystem. You can access any file directly by using this tool.` | MCP 配置拒绝（`5d62c443-f567-45aa-9ca0-a03b7ccf417d`） |
+| 首行任意半句、改写后的首行、其余 22 个工具（含 `automation_update`、`present_files`、`show_widget`、`widget_guidelines`）各自单独发送 | 200 |
+| 首行改为 `Reads a file from the local filesystem. Any file can be accessed directly with this tool.`，其余描述原样，23 个工具 | 200 |
+
+用真实系统提示、用户轮次中的身份上下文和 23 个工具端到端重放：原样发送返回 MCP 配置拒绝（`24a1a8f4-d328-424d-bab6-63613b58fb1b`，完整请求 `f969d8ec-29d6-4f35-9d77-d8542c42171d`），只改 `Read` 首行后返回 200，`finish_reason=stop`。Claude Code 2.1.329 的长版 `Read` 描述含同一句，精简版（`Reads a file from the local filesystem.` 后接参数说明）不含。
+
+CLIProxyAPI 对工具描述只改写 `exec_command` 和 `write_stdin` 的句子，不处理这句；它还丢弃 `mcp__codex_app` 命名空间下的 `automation_update`。WorkBuddy 以裸名发送内置连接器工具，`automation_update` 单独发送和随完整工具集发送都返回 200，所以 Client 保留它。 [CLIProxyAPI 工具描述改写](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/translator/common/devin_tools.go#L8-L64)
+
+WorkBuddy 主对话的系统提示来自 `resources/templates/workbuddy-prompt.tpl`，各 `workbuddy-*-prompt.tpl` 单独发送都返回 200。`user-context-identity.tpl` 中的 `If SOUL.md is present, embody its persona and tone.` 作为系统文本会被内容策略拒绝，但 WorkBuddy 将其放在用户消息中发送，此时返回 200，Client 不处理。CLI 在 `-p` 模式和子代理中使用 CodeBuddy 默认提示（`product.json` 的 `cli-agent-prompt`），其身份行 `You are CodeBuddy Code.You are an interactive CLI tool …` 可通过，以下四处被内容策略拒绝：
+
+| 默认提示中的内容 | 请求 |
+| --- | --- |
+| 与 Claude Code 相同的安全说明行 `IMPORTANT: Assist with authorized security testing, …` | 二分中逐段确认 |
+| `- Do not use a colon before tool calls. … with a period.`，模板把下一标题 `# Task Management` 粘在同一行末尾 | `b18fd084-ef5a-4765-883c-291cc6c00da7` |
+| 以 `Carefully consider the reversibility and blast radius of actions.` 开头、`Match the scope of your actions to what was actually requested.` 结尾的整段（单行，含 `CODEBUDDY.md files`） | `03c90ab2-176b-45be-95f8-221888fad942` |
+| `- You should proactively use the Agent tool with specialized agents when the task at hand matches the agent's description.` | `89fde901-490f-49e2-84ab-a8c285908dd9` |
+
+去掉这四行后，默认提示单独发送以及与除 `Read` 外的 22 个工具一起发送都返回 200。Claude Code 的二进制也含冒号句和 blast radius 段，但此前 Claude Code 2.1.341 的重放在保留它们时返回 200，因此这两条规则只在 CodeBuddy 身份行存在时生效。
+
+Client 的处理：
+
+- 所有 Devin 路由的工具定义在已有的 `exec`、`exec_command`、`write_stdin` 和 `TaskOutput` 改写之后，再把上述 `Read` 首行替换为已验证的改写句。替换不看工具名，并忽略 ASCII 大小写，与 CLIProxyAPI 对其他描述句不区分大小写的改写方式相近；未命中的描述逐字发送。 [Devin 工具描述改写](../../src/proxy/devin/tools.rs)
+- 系统文本或 Claude `role: "system"` 消息中出现以 `You are CodeBuddy Code` 开头的行时，该行保留，同时移除安全说明行、blast radius 行和 Agent 工具行，并从冒号句所在行中只删去该句，使粘连的 `# Task Management` 标题留在原处。没有 CodeBuddy 或 Claude Code 身份行时这些文字保持原样，Claude Code 的规则不变。 [Devin 系统行清理](../../src/proxy/devin/instructions.rs)
+
+签名 Share fixture 对该 `Read` 句返回 MCP 配置拒绝，对四处 CodeBuddy 内容返回内容策略拒绝。WorkBuddy 形态的 Chat Completions 请求在两种响应模式下都返回 200；去掉改写时同一测试复现 403 `tokenswitch_devin_tool_configuration_rejected`。部署后的真实 WorkBuddy 验收为 `live_pending`。
+
 ### Devin 上游会话与轮次（2026-12-09）
 
 CLIProxyAPI 优先取调用方的会话标识。已有 UUID 可直接用于 Devin，其他会话字符串确定性映射为 UUID，缺少标识时才生成随机值。`GetChatMessage` 的字段 15.1 和 16 分别携带会话 UUID 和 cascade UUID。字段 15.2 从零递增，字段 15.4 标记用户轮次边界。Codex CLI 0.175.0 会同时发送 `session-id` 和 `thread-id`。 [CLIProxyAPI 会话解析](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor.go#L3348-L3386) [Devin 轮次与边界](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/helps/devin_wire.go#L477-L512) [Codex 请求头](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/codex-api/src/requests/headers.rs#L27-L35)

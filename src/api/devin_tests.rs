@@ -180,7 +180,21 @@ async fn serve_devin_fixture_with_catalog(
                 let fixture_instructions = system.contains("fixture-workflow-marker")
                     || ["built on anthropic's claude agent sdk", "claude code is available as a cli", "authorized security testing", "destructive techniques, dos attacks", "dual-use security tools"]
                         .iter()
-                        .any(|line| system.contains(line));
+                        .any(|line| system.contains(line))
+                    // CodeBuddy Code prompt sentences, rejected in WorkBuddy's
+                    // CodeBuddy prompt. Claude Code replays that kept the first
+                    // two returned 200, so the fixture keys them on the identity.
+                    || (system.contains("you are codebuddy code")
+                        && ["do not use a colon before tool calls", "carefully consider the reversibility and blast radius of actions", "proactively use the agent tool with specialized agents"]
+                            .iter()
+                            .any(|line| system.contains(line)));
+                // A tool description sentence that Devin reports as an MCP
+                // configuration issue, whatever the tool is called (2026-12-10).
+                let fixture_tool_configuration = decoded.tools.iter().any(|tool| {
+                    tool.description.to_lowercase().contains(
+                        "reads a file from the local filesystem. you can access any file directly by using this tool.",
+                    )
+                });
                 shared.requests.lock().unwrap().push(decoded);
                 if control == "retry" && !shared.unavailable.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -201,7 +215,7 @@ async fn serve_devin_fixture_with_catalog(
                 if control == "opaque-forbidden" {
                     return (StatusCode::FORBIDDEN, "fixture-upstream-details").into_response();
                 }
-                if control == "tool-configuration" {
+                if control == "tool-configuration" || fixture_tool_configuration {
                     return (
                         StatusCode::FORBIDDEN,
                         Json(json!({"code":"permission_denied","message":"Unable to process request due to an MCP configuration issue. fixture-upstream-details"})),
@@ -2281,6 +2295,72 @@ async fn devin_claude_code_requests_omit_client_lines_that_devin_rejects() {
                 .unwrap_or_default()
                 .contains("Claude Code")));
         }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_workbuddy_requests_rewrite_tool_and_prompt_sentences_that_devin_rejects() {
+    const READ: &str = "Reads a file from the local filesystem. You can access any file directly by using this tool.\nAssume this tool is able to read all files on the machine.\n\nUsage:\n- The file_path parameter must be an absolute path, not a relative path";
+    const COLON: &str = "- Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like \"Let me read the file:\" followed by a read tool call should just be \"Let me read the file.\" with a period.";
+    const SECURITY: &str = "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.";
+    let identity = "You are CodeBuddy Code.You are an interactive CLI tool that helps users with software engineering tasks.<content_policy>";
+    let system = format!(
+        "{identity}\n1. Keep users safe.\n</content_policy>\n\n{SECURITY}\n\n# Tone and style\n{COLON}# Task Management\nUse the task tools.\n\n# Executing actions with care\n\nCarefully consider the reversibility and blast radius of actions. Match the scope of your actions to what was actually requested.\n\n# Tool usage policy\n- You should proactively use the Agent tool with specialized agents when the task at hand matches the agent's description.\n- Call tools in parallel."
+    );
+    let expected = format!(
+        "{identity}\n1. Keep users safe.\n</content_policy>\n\n# Tone and style\n# Task Management\nUse the task tools.\n\n# Executing actions with care\n\n# Tool usage policy\n- Call tools in parallel."
+    );
+    let parameters = json!({"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]});
+    // WorkBuddy sends its connector tools under bare names. Devin accepts
+    // `automation_update`, so it is kept.
+    let tools = json!([
+        {"type":"function","function":{"name":"Read","description":READ,"parameters":parameters}},
+        {"type":"function","function":{"name":"automation_update","description":"Create or update an automation.","parameters":{"type":"object","properties":{}}}},
+        {"type":"function","function":{"name":"present_files","description":"Present files to the user.","parameters":{"type":"object","properties":{}}}},
+    ]);
+    let state = catalog_test_state("devin-workbuddy-tools");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    for stream in [false, true] {
+        let body = call_devin(
+            &state,
+            AppKind::Codex,
+            "/v1/chat/completions",
+            json!({"model":"devin/swe-2","stream":stream,"tools":tools,"messages":[
+                {"role":"system","content":system},
+                {"role":"user","content":"ping"}
+            ]}),
+            StatusCode::OK,
+        )
+        .await;
+        if !stream {
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["choices"][0]["finish_reason"], "stop", "{body}");
+        }
+        let requests = upstream.requests.lock().unwrap();
+        let sent = requests.last().unwrap();
+        assert_eq!(sent.system, expected);
+        let [read, automation, present] = sent.tools.as_slice() else {
+            panic!("expected every declared tool");
+        };
+        assert_eq!(read.name, "Read");
+        assert_eq!(
+            read.description,
+            READ.replacen(
+                "You can access any file directly by using this tool.",
+                "Any file can be accessed directly with this tool.",
+                1
+            )
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&read.parameters).unwrap(),
+            parameters
+        );
+        assert_eq!(automation.name, "automation_update");
+        assert_eq!(automation.description, "Create or update an automation.");
+        assert_eq!(present.name, "present_files");
+        assert_eq!(present.description, "Present files to the user.");
     }
     server.abort();
 }

@@ -597,7 +597,7 @@ fn tool_definitions(
             };
             definitions.push(wire::Tool {
                 name: name.into(),
-                description,
+                description: super::tools::sanitize_description(description),
                 parameters: function
                     .get("parameters")
                     .filter(|value| value.is_object())
