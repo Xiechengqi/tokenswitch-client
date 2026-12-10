@@ -17,6 +17,12 @@
 
 `.ai-bridge/` 是 agent handoff 工作区，不是产品文档，不参与本索引。其中的计划、状态和问题清单可能过期；稳定决策必须迁入 `docs/adr/` 或对应权威文档。
 
+## 项目 README
+
+| 文档 | 状态 | 说明 |
+| --- | --- | --- |
+| [README.en.md](README.en.md) | 权威 | 根 `README.md` 的英文完整版；根 README 为中文版 |
+
 ## 架构 `docs/architecture/`
 
 | 文档 | 状态 | 说明 |
@@ -41,6 +47,48 @@
 
 ## Provider `docs/provider/`
 
+先读 [Provider 文档导读](provider/README.md)。每个供应商一个单页，深入合同与证据保持分层。
+
+| 文档 | 状态 | 说明 |
+| --- | --- | --- |
+| [README.md](provider/README.md) | 权威 | Provider 文档分层、阅读路径、共同反代模型与证据纪律 |
+| [vendors/README.md](provider/vendors/README.md) | **生成** | 全部供应商单页索引；由 `scripts/generate-provider-docs.mjs` 生成 |
+
+### 供应商单页 `docs/provider/vendors/`
+
+| 文档 | 状态 | 说明 |
+| --- | --- | --- |
+| [Anthropic Claude](provider/vendors/anthropic.md) | 生成 | Claude Messages 原生反代与 Claude Code OAuth。 |
+| [OpenAI / Codex](provider/vendors/openai.md) | 生成 | Codex Responses、Chat、WebSocket 与 OAuth 反代。 |
+| [Google Gemini](provider/vendors/google.md) | 生成 | Gemini `/v1beta/*` 原生入口与模型目录。 |
+| [xAI Grok](provider/vendors/xai.md) | 生成 | Grok OAuth、Grok Build 与 Composer 反代。 |
+| [Kimi](provider/vendors/kimi.md) | 生成 | Kimi OAuth 与 Coding API Key 双轨反代。 |
+| [Qoder](provider/vendors/qoder.md) | 生成 | Qoder COSY 三凭据 rail 反代。 |
+| [Devin](provider/vendors/devin.md) | 生成 | Devin OAuth 与 SWE 模型反代。 |
+| [CodeBuddy](provider/vendors/codebuddy.md) | 生成 | CodeBuddy 双站 OAuth 反代。 |
+| [WorkBuddy](provider/vendors/workbuddy.md) | 生成 | WorkBuddy 双站 OAuth 与资源包反代。 |
+| [OpenCode Zen](provider/vendors/opencode-zen.md) | 生成 | OpenCode Zen 免 Key 免费车道。 |
+| [Trae](provider/vendors/trae.md) | 生成 | Trae SOLO 与 raw_chat 三通道反代。 |
+| [Kiro](provider/vendors/kiro.md) | 生成 | Kiro OAuth、EventStream、prompt cache 反代。 |
+| [Amazon Q](provider/vendors/amazon-q.md) | 生成 | Amazon Q Developer OAuth 反代。 |
+| [Ollama Cloud](provider/vendors/ollama.md) | 生成 | Ollama Cloud key 的 Chat 桥接。 |
+| [GitHub Copilot](provider/vendors/copilot.md) | 生成 | GitHub Copilot 席位与原生端点桥。 |
+| [DeepSeek](provider/vendors/deepseek.md) | 生成 | DeepSeek API Key 与 Web session/PoW。 |
+| [AWS Bedrock](provider/vendors/aws-bedrock.md) | 生成 | Bedrock Converse 双凭据反代。 |
+| [OpenRouter](provider/vendors/openrouter.md) | 生成 | OpenRouter Messages/Responses 双协议反代。 |
+| [NVIDIA](provider/vendors/nvidia.md) | 生成 | NVIDIA OpenAI-compatible Chat 反代。 |
+| [Zhipu GLM](provider/vendors/zhipu.md) | 生成 | Zhipu GLM Coding Plan。 |
+| [Alibaba Bailian](provider/vendors/bailian.md) | 生成 | Alibaba Bailian Coding Plan。 |
+| [MiniMax](provider/vendors/minimax.md) | 生成 | MiniMax Coding Plan。 |
+| [Volcengine](provider/vendors/volcengine.md) | 生成 | Volcengine Coding Plan。 |
+| [Xiaomi MiMo](provider/vendors/xiaomi-mimo.md) | 生成 | Xiaomi MiMo Coding Plan。 |
+| [Custom Provider](provider/vendors/custom.md) | 生成 | 自定义 HTTP 上游与协议桥。 |
+| [Cursor（已退役）](provider/vendors/cursor.md) | 生成 | Cursor 退役与 Grok Build 迁移。 |
+| [Antigravity / Agy（已退役）](provider/vendors/antigravity.md) | 生成 | Antigravity/Agy 退役迁移。 |
+| [Perplexity Web（隐藏）](provider/vendors/perplexity.md) | 生成 | Perplexity Web Cookie session 反代。 |
+
+### 横向证据、矩阵与计划
+
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
 | [protocol-evidence.md](provider/protocol-evidence.md) | 权威 | Provider 合同权威与外部协议证据边界；按日期追加的协议证据记录 |
@@ -48,26 +96,33 @@
 | [presentation.md](provider/presentation.md) | 权威 | 真实供应商身份、单一市场分类、同源图标资产与独立能力协商 |
 | [coverage.md](provider/coverage.md) | **生成** | 由 `scripts/audit/audit-provider-coverage.mjs` 生成，源为 `assets/contract/provider-coverage.json` |
 | [regression-matrix.md](provider/regression-matrix.md) | 权威 | Code Agent 回归矩阵的说明与判读口径；矩阵数据本身以同目录 `regression-matrix.json` 为准 |
-| [regression-matrix.json](provider/regression-matrix.json) | 数据 | 矩阵**真值来源**；`MATRIX_PATH` 默认值，被 `scripts/smoke/code-agent-matrix-summary.mjs`、`scripts/smoke/code-agent-regression.sh`、`scripts/static-checks.sh` 与 `scripts/release-readiness.sh` 消费 |
+| [regression-matrix.json](provider/regression-matrix.json) | 数据 | 矩阵**真值来源**；被 smoke、static checks 与 release readiness 消费 |
 | [transform-coverage.md](provider/transform-coverage.md) | 权威 | 跨协议 transform 覆盖 |
+
+### 深入实现合同
+
+这些文档面向改代码和审协议的人。入门阅读请先使用供应商单页。
+
+| 文档 | 状态 | 说明 |
+| --- | --- | --- |
 | [claude-oauth.md](provider/claude-oauth.md) | 权威 | Claude OAuth 单账号反代 |
-| [antigravity-oauth.md](provider/antigravity-oauth.md) | 权威 | Antigravity OAuth 退役、Share 迁移与历史数据 |
 | [codex-oauth.md](provider/codex-oauth.md) | 权威 | Codex OAuth 单账号反代 |
 | [grok-oauth.md](provider/grok-oauth.md) | 权威 | Grok OAuth 单账号反代 |
-| [kiro-prompt-cache.md](provider/kiro-prompt-cache.md) | 权威 | Kiro Prompt Caching 语义、usage 来源与 SQLite 持久化边界 |
-| [kiro-images.md](provider/kiro-images.md) | 权威 | Kiro/Amazon Q 最终图片字段预算、动画保真、blocking 工作量与取消资源归属 |
-| [gemini-cli.md](provider/gemini-cli.md) | 权威 | Gemini CLI 退役、历史只读兼容与账号迁移边界 |
-| [copilot.md](provider/copilot.md) | 权威 | Copilot 精确账号目录、Messages/Responses/Chat 原生端点、请求语义保护与 scope fencing |
+| [copilot.md](provider/copilot.md) | 权威 | Copilot 精确账号目录、原生端点、请求语义保护与 scope fencing |
 | [kimi-code.md](provider/kimi-code.md) | 权威 | Kimi Code 单账号反代 |
-| [qoder-cosy.md](provider/qoder-cosy.md) | 权威 | Qoder COSY 单账号反代、站点/凭据 rail、chat/app 发现与推理权限、动态 capability 与签名边界 |
-| [codebuddy-oauth.md](provider/codebuddy-oauth.md) | 权威 | CodeBuddy OAuth 单账号反代实现合同：单 ProviderType + 国内/国际站点、固定身份 OAuth/refresh、三 Surface、严格终态与 `fixture_verified / live_pending` 边界 |
-| [workbuddy-oauth.md](provider/workbuddy-oauth.md) | 权威 | 独立 WorkBuddy 产品、原生双站 OAuth、固定账号、共享协议原语与真实验收边界 |
-| [trae-solo.md](provider/trae-solo.md) | 权威 | Trae SOLO / CN raw_chat / Intl raw_chat 单账号反代合同：四协议、工具往返、续接、资源预算、固定身份与真实验收门禁 |
+| [qoder-cosy.md](provider/qoder-cosy.md) | 权威 | Qoder COSY 单账号反代、站点/凭据 rail、动态 capability 与签名边界 |
+| [codebuddy-oauth.md](provider/codebuddy-oauth.md) | 权威 | CodeBuddy OAuth 单账号反代实现合同 |
+| [workbuddy-oauth.md](provider/workbuddy-oauth.md) | 权威 | WorkBuddy 独立产品、原生双站 OAuth 与真实验收边界 |
+| [trae-solo.md](provider/trae-solo.md) | 权威 | Trae SOLO / raw_chat 单账号反代合同 |
 | [deepseek-web.md](provider/deepseek-web.md) | 权威 | DeepSeek Web bearer、session/PoW、严格终态与单账号恢复边界 |
-| [api-key-coding-plans.md](provider/api-key-coding-plans.md) | 权威 | 20 个 region × Surface typed API Key Plan、外部证据漂移门禁与 Ollama Cloud |
-| [web-session.md](provider/web-session.md) | 权威 | Grok/Perplexity Web Session 隐藏 typed Provider、独立 Cookie rail、严格终态、作用域隔离与 live-pending 门禁 |
-| [opencode-zen.md](provider/opencode-zen.md) | 权威 | OpenCode Zen 免 Key 免费车道：固定 Bearer public、铸造 session、三条推理路径与 live-pending 门禁 |
+| [api-key-coding-plans.md](provider/api-key-coding-plans.md) | 权威 | typed API Key Plan、外部证据漂移门禁与 Ollama Cloud |
+| [web-session.md](provider/web-session.md) | 权威 | Grok/Perplexity Web Session 隐藏 typed Provider 与 live-pending 门禁 |
+| [opencode-zen.md](provider/opencode-zen.md) | 权威 | OpenCode Zen 免 Key 免费车道 |
+| [kiro-prompt-cache.md](provider/kiro-prompt-cache.md) | 权威 | Kiro Prompt Caching 语义、usage 来源与 SQLite 持久化边界 |
+| [kiro-images.md](provider/kiro-images.md) | 权威 | Kiro/Amazon Q 图片字段预算、动画保真与取消资源归属 |
+| [gemini-cli.md](provider/gemini-cli.md) | 权威 | Gemini CLI 退役、历史只读兼容与账号迁移边界 |
 | [cursor.md](provider/cursor.md) | 权威 | Cursor 退役与 Grok Build 迁移 |
+| [antigravity-oauth.md](provider/antigravity-oauth.md) | 权威 | Antigravity OAuth 退役、Share 迁移与历史数据 |
 
 ## Share `docs/share/`
 

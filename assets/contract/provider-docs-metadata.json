@@ -1,0 +1,1271 @@
+{
+  "schemaVersion": 1,
+  "authority": "tokenswitch-client-provider-docs",
+  "vendors": [
+    {
+      "slug": "anthropic",
+      "title": "Anthropic Claude",
+      "category": "anthropic",
+      "status": "Stable",
+      "order": 10,
+      "summary": "Anthropic 入口覆盖官方 API Key、bearer relay 与 Claude OAuth。OAuth 版本把 Claude Code 的 Messages/count_tokens 身份、thinking、cache control、工具 ID 和套餐信号固定在一个明确账号上。",
+      "short": "Claude Messages 原生反代与 Claude Code OAuth。",
+      "features": [
+        "暴露 `POST /v1/messages` 与 count_tokens；API Key 与 OAuth 都走 Anthropic Messages。",
+        "保留流式、工具、图片、thinking、cache usage 和多轮工具结果关联。",
+        "Claude OAuth 读取套餐、周窗和模型能力投影，但不把目录可见性当作真实 entitlement。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Claude OAuth 使用 `oauth.claude_messages` driver 和 Claude Code wire identity；API Key 使用 `http.anthropic_messages` driver，出站不伪装成 CLI。"
+      ],
+      "principles": [
+        "Messages 请求在出站前做语义校验。无法无损表达的 system、tool、thinking 或 cache 形状会失败关闭。",
+        "空白无签名 thinking 只在明确边界内清理；完整空轮返回 400，不伪造历史。",
+        "usage 以最终上游观测为准，失败前已观察用量也写入唯一失败记录。"
+      ],
+      "references": [
+        {
+          "name": "CLIProxyAPI",
+          "usedFor": "Claude effort、OAuth 身份、目录与刷新差分；固定多个 commit 作为只读证据。",
+          "notAdopted": "账号池、TLS 指纹复制、无 deadline 的 detached drain 和猜测 advisor/密文规则。"
+        },
+        {
+          "name": "codex2api",
+          "usedFor": "订阅 OAuth 分页模型目录和 Claude OAuth 发现对照。",
+          "notAdopted": "跨账号调度、任意协议 fallback 和未经证明的自动恢复。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "Fable 5.2 等专项真实验收需要 `node scripts/smoke/claude-real-receipt.mjs --operation fable_5_2` 和独立 receipt。"
+      ],
+      "contracts": [
+        "../claude-oauth.md"
+      ],
+      "upstreamLabel": "Anthropic Messages API"
+    },
+    {
+      "slug": "openai",
+      "title": "OpenAI / Codex",
+      "category": "openai",
+      "status": "Stable",
+      "order": 20,
+      "summary": "OpenAI 入口覆盖 Codex OAuth 与 OpenAI API Key。Codex OAuth 同时服务 Claude 与 Codex Surface，核心工作是 Responses/Chat 双向转换、WebSocket 生命周期、图片能力和额度/重置券语义。",
+      "short": "Codex Responses、Chat、WebSocket 与 OAuth 反代。",
+      "features": [
+        "暴露 `POST /v1/responses`、`POST /v1/chat/completions`、Responses WebSocket 与图片生成/编辑。",
+        "Responses 与 Chat 可以双向互转，并保留工具、reasoning、usage 与唯一终态。",
+        "Codex OAuth 处理 Device/CLI PKCE、refresh、quota、reset credits 和模型能力。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "`oauth.openai_codex` driver 固定 Codex CLI outbound identity；API Key 使用 `http.openai_responses` driver。WS prewarm、compaction 和 Hosted Images 各自有独立能力开关。"
+      ],
+      "principles": [
+        "Responses 生命周期以 response id、sequence、terminal event 和提交点划界；post-commit 不重放。",
+        "WS 断连可在提交前走 HTTP/SSE fallback；已交付业务事件后不再透明重试。",
+        "429 按证据区分账号额度、模型容量和连接容量，不把所有限流都写成账号冷却。"
+      ],
+      "references": [
+        {
+          "name": "CLIProxyAPI",
+          "usedFor": "错误范围、模型目录、Images 路径、WS interrupt/late write 和并发 refresh 对照。",
+          "notAdopted": "自动故障转移、跨账号 token 复用和无提交点语义的重试。"
+        },
+        {
+          "name": "codex2api",
+          "usedFor": "独立文本驱动、跨连接上下文、WHAM expiry/subscription 对照。",
+          "notAdopted": "把参考项目的连接策略或账户文件格式作为运行时输入。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "Codex Images、WS prewarm、GPT Image 2.5 等能力在真实 receipt 前保持独立 live_pending。"
+      ],
+      "contracts": [
+        "../codex-oauth.md"
+      ],
+      "upstreamLabel": "OpenAI Responses API"
+    },
+    {
+      "slug": "google",
+      "title": "Google Gemini",
+      "category": "google",
+      "status": "Stable API Key；OAuth 隐藏/退役边界",
+      "order": 30,
+      "summary": "Gemini API Key 是当前主线 Gemini Surface。Google OAuth/Gemini CLI 保留隐藏或 legacy reader 边界；Custom Provider 也可以按绑定桥接 Gemini Native、Messages、Chat 或 Responses。",
+      "short": "Gemini `/v1beta/*` 原生入口与模型目录。",
+      "features": [
+        "暴露 `POST /v1beta/*` 与 `GET /v1beta/models`，覆盖 generate、streamGenerateContent、countTokens 和嵌入动作交集。",
+        "Gemini API Key 使用原生 Gemini 协议；Custom 可按绑定选择 Gemini Native 或跨协议桥。",
+        "目录分页有页数与字节预算，坏行、重复 token、错误信封和半份目录失败关闭。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "`http.gemini_native` driver 使用 API key/query；隐藏 OAuth profile 使用 `oauth.gemini_code_assist`，legacy Gemini CLI 只读。"
+      ],
+      "principles": [
+        "List/Get 公开模型声明方法与 driver 实际动作的交集，避免把嵌入模型展示成可生成模型。",
+        "检查点/续段只按通道真实语义传递；不把两段输出合并成无来源的单一 usage。",
+        "Gemini RPC/status、grounding、response identity 与候选分段都在本地严格验证。"
+      ],
+      "references": [
+        {
+          "name": "OpenCode",
+          "usedFor": "Gemini checkpoint/续段行为的只读对照。",
+          "notAdopted": "自动重发、任意 checkpoint 语义或把检查点当成账号状态。"
+        },
+        {
+          "name": "OmniRoute",
+          "usedFor": "分页模型目录、逐模型方法解析和 embedding/生成动作交集。",
+          "notAdopted": "其 OAuth fixture 或账号-device header 不直接成为本仓 wire。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "Gemini CLI OAuth 新建能力已退役；旧记录读取不代表当前可用反代。"
+      ],
+      "contracts": [
+        "../gemini-cli.md"
+      ],
+      "upstreamLabel": "Google Gemini API"
+    },
+    {
+      "slug": "xai",
+      "title": "xAI Grok",
+      "category": "xai",
+      "status": "Stable contract；专项 live_pending",
+      "order": 40,
+      "summary": "Grok OAuth 把 Claude/Codex 请求桥到 Grok Responses 与 Grok Build。实现重点包括 CLI identity、模型目录、reasoning replay、Composer 工具续轮、媒体任务和严格的 direct/Build 边界。",
+      "short": "Grok OAuth、Grok Build 与 Composer 反代。",
+      "features": [
+        "Claude/Codex Surface 共用 `oauth.grok_responses` driver。",
+        "支持模型目录、固定或透传模型、工具、reasoning effort、图片/视频能力的独立门禁。",
+        "Grok Build Composer 可按工具续轮；远程 compaction 默认关闭。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Grok 专用模块处理 replay scope、SSE BOM、keepalive、media task ownership、weekly/monthly quota 和 model capability。"
+      ],
+      "principles": [
+        "429 与 502/503 分开；429 按耗尽证据解析账号或模型范围。",
+        "reasoning replay 只在成功 completed 终态后提交，并绑定 Provider/Account/token generation/Share/session/model/rail。",
+        "远程 compaction 未获真实 receipt 前 `runtimeEnabled=false`。"
+      ],
+      "references": [
+        {
+          "name": "grok2api",
+          "usedFor": "Build Composer、CLI/media、cache 隔离和语义空闲时钟。",
+          "notAdopted": "跨请求共享上游缓存、Build 版本盲从和未证明的 group/session 头。"
+        },
+        {
+          "name": "sub2api",
+          "usedFor": "team/model 限流范围与 Composer 参数清理对照。",
+          "notAdopted": "账号池、商业路由、fallback、自动 Idempotency-Key 和写后重试。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "GR-04/05、远程 compaction、媒体与真实 xAI receipt 保持 live_pending。"
+      ],
+      "contracts": [
+        "../grok-oauth.md",
+        "../web-session.md"
+      ],
+      "upstreamLabel": "xAI Responses / Grok Build"
+    },
+    {
+      "slug": "kimi",
+      "title": "Kimi",
+      "category": "kimi",
+      "status": "OAuth stable contract；API Key experimental",
+      "order": 50,
+      "summary": "Kimi 覆盖 OAuth `kimi_code` 与静态 Coding API Key。OAuth 固定 `.com` 设备身份，桥接 Messages/Chat；API Key 套餐按 region/surface 使用固定 Messages/Chat endpoint。",
+      "short": "Kimi OAuth 与 Coding API Key 双轨反代。",
+      "features": [
+        "OAuth 支持 Device 登录、refresh、目录、K3 effort、thinking replay 和同账号一次 401 恢复。",
+        "静态 Key 的 Claude 入口走 `/coding/v1/messages`，Codex 入口走 `/coding/v1/chat/completions`。",
+        "本地展开工具 schema 的 JSON Pointer `$ref`，并有字节、节点和深度预算。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Kimi runtime 维护 thinking replay cache、目录代际、模型 capability 和固定 `.com` 身份；静态套餐由 coding plan contract 编译。"
+      ],
+      "principles": [
+        "目录声明、默认 effort、客户端别名和实际上游字段是三件独立事实。",
+        "thinking replay 绑定账号/token generation/session；不能把其他供应商的 thinking 伪造成 Kimi 历史。",
+        "工具 schema 在本地展开，循环、远程引用和超限输入在网络前拒绝。"
+      ],
+      "references": [
+        {
+          "name": "OmniRoute",
+          "usedFor": "账号目录中的协议、effort、上下文和模态解析。",
+          "notAdopted": "0.26.0 客户端元数据不替代本仓 KimiCLI/1.37.0 身份。"
+        },
+        {
+          "name": "CLIProxyAPI",
+          "usedFor": "Home/K3 capability 与 `/coding/v1/responses` 形状对照。",
+          "notAdopted": "404 后换协议、按域名猜测能力和无证明的 Responses executor。"
+        },
+        {
+          "name": "桌面参考仓",
+          "usedFor": "`.com`/`.ai` 域名配对证据。",
+          "notAdopted": "桌面注入、账号池或地区自动切换。"
+        },
+        {
+          "name": "OmniRoute / 9router",
+          "usedFor": "静态 Coding Plan 的 origin、route、catalog、quota evidence baseline。",
+          "notAdopted": "console Cookie 抓额度和无证据 tools 外推。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "Kimi 国际区、原生 Responses 第二轮工具和真实套餐目录仍需独立 receipt。"
+      ],
+      "contracts": [
+        "../kimi-code.md",
+        "../api-key-coding-plans.md"
+      ],
+      "upstreamLabel": "Kimi coding endpoints"
+    },
+    {
+      "slug": "qoder",
+      "title": "Qoder",
+      "category": "qoder",
+      "status": "Experimental / fixture_verified",
+      "order": 60,
+      "summary": "Qoder COSY 覆盖 Global OAuth、Global PAT 与 CN OAuth 三条 credential rail。实现重点是站点模型、COSY 签名、动态目录、工具续轮和严格错误分类。",
+      "short": "Qoder COSY 三凭据 rail 反代。",
+      "features": [
+        "Claude/Codex 请求经 canonical Chat 投影到 COSY。",
+        "Global OAuth、Global PAT、CN OAuth 分别建会话和刷新，不互相借用。",
+        "动态目录按站点、路由、effort/context 与账号代际隔离。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Qoder runtime 管理 session、签名时钟/UUID nonce、目录 revision、quota bucket 和 response alias 发布。"
+      ],
+      "principles": [
+        "COSY 错误码只在已审计分类内使用；未知 code 不回显为本地协议事实。",
+        "`[DONE]` 只是候选终态，必须结合业务内容、EOF 和唯一终态判断。",
+        "工具调用 ID/名称是不透明身份；别名冲突、非法 index 或重复 choice 会失败关闭。"
+      ],
+      "references": [
+        {
+          "name": "qoder2api-hub",
+          "usedFor": "目录 scene、终态投影、站点/路由快照和图片/工具差异。",
+          "notAdopted": "参考 mock 方言、无独立厂商录制的 SOLO 字节或未证明权限。"
+        },
+        {
+          "name": "TokenRouter",
+          "usedFor": "Qoder 网关、认证/刷新、嵌套错误分类和用量别名交叉核对。",
+          "notAdopted": "其他 Provider、调度、计费、UI 与 CN PAT 扩张。"
+        },
+        {
+          "name": "cli2api",
+          "usedFor": "禁用额度包和 quota 测试对照。",
+          "notAdopted": "自动签到、账号轮换和运营行为。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "Global OAuth、Global PAT、CN OAuth 三条 rail 的真实 receipt 分别缺失，不能互相替代。"
+      ],
+      "contracts": [
+        "../qoder-cosy.md"
+      ],
+      "upstreamLabel": "Qoder COSY gateway"
+    },
+    {
+      "slug": "devin",
+      "title": "Devin",
+      "category": "devin",
+      "status": "Experimental",
+      "order": 70,
+      "summary": "Devin OAuth 是 server_extension。Server 通过授权中心一次性码或既有 CLI 会话导入账号，再把 Claude/Codex 请求转换到 Devin Connect 协议。",
+      "short": "Devin OAuth 与 SWE 模型反代。",
+      "features": [
+        "支持授权、会话导入、`/v3/self` 身份核对、日/周配额和模型目录。",
+        "Claude、Codex、Chat Completions 与 Responses compaction 经自有转换接入。",
+        "模型 UID、名称和档位来自绑定账号目录，固定默认 `swe-2-1-max`。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Devin 专用 transport/request/response 模块处理 Connect 二进制帧、工具增量、停止原因和 usage；配额读取使用独立控制面。"
+      ],
+      "principles": [
+        "身份响应必须包含稳定 user ID，账号按用户与组织保存。",
+        "目录空结果权威；内置 SWE-2 条目只在连接故障或服务端暂时错误时作为标注来源的降级。",
+        "流式成功依赖 Connect 尾帧和完整 HTTP 响应，不用表面 JSON 成功替代终态。"
+      ],
+      "references": [
+        {
+          "name": "CLIProxyAPI",
+          "usedFor": "Devin PKCE、user status、model config 和 Connect wire 的只读协议基线。",
+          "notAdopted": " Basic/device fingerprint 之外的未证明认证扩张、账号池和任意模型枚举。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "真实 Devin 账号的模型 entitlement、配额扣减与生成 receipt 仍需独立验收。"
+      ],
+      "contracts": [],
+      "upstreamLabel": "Devin Connect API"
+    },
+    {
+      "slug": "codebuddy",
+      "title": "CodeBuddy",
+      "category": "codebuddy",
+      "status": "Experimental / fixture_verified",
+      "order": 80,
+      "summary": "CodeBuddy 是独立 ProviderType，覆盖国内与国际站。实现固定 CLI 身份、OAuth/refresh、目录、套餐、工具和严格终态，不与 WorkBuddy 混用账号或 receipt。",
+      "short": "CodeBuddy 双站 OAuth 反代。",
+      "features": [
+        "Claude/Codex Surface 共用 `special.codebuddy_oauth` driver。",
+        "目录默认档、固定模型、工具、reasoning、图片与 usage 经 Buddy runtime 转换。",
+        "国内/国际站点、套餐、资源包和官方用量分别建模。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "CodeBuddy runtime 使用产品/站点/平台身份缓存指纹；出站保留 CLI preamble 和 schema 约束。"
+      ],
+      "principles": [
+        "EOF 成功门槛由本仓定义，首个 `[DONE]` 不足以证明业务成功。",
+        "usage 尾帧可省略或显式空 `choices`，但必须通过对象校验。",
+        "未知业务码保留 HTTP 状态，不能伪装成额度或认证失效。"
+      ],
+      "references": [
+        {
+          "name": "workbuddy2api-hub",
+          "usedFor": "CLI/站点/档位和部分 Buddy wire 对照。",
+          "notAdopted": "Desktop/VSCode 可切换身份不是本仓必采行为。"
+        },
+        {
+          "name": "cli2api",
+          "usedFor": "body/SSE 上限、非流聚合、模型档位与错误处理差分。",
+          "notAdopted": "参考项目的运营轮换、进程改写和桌面式切换。"
+        },
+        {
+          "name": "codebuddy2openai",
+          "usedFor": "国内 Chat 出站形状对照。",
+          "notAdopted": "把转换器当成完整账号生命周期。"
+        },
+        {
+          "name": "magpie",
+          "usedFor": "WorkBuddy 插件参数、Schema、错误与套餐处理证据。",
+          "notAdopted": "Desktop 身份和新模型接受性在未回执前不启用。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "CodeBuddy 与 WorkBuddy receipt 独立；不能用一个产品的真实成功替代另一个产品。"
+      ],
+      "contracts": [
+        "../codebuddy-oauth.md"
+      ],
+      "upstreamLabel": "CodeBuddy CLI upstream"
+    },
+    {
+      "slug": "workbuddy",
+      "title": "WorkBuddy",
+      "category": "workbuddy",
+      "status": "Experimental / fixture_verified",
+      "order": 90,
+      "summary": "WorkBuddy 是独立产品，不与 CodeBuddy 混同。覆盖国内/国际站 OAuth、目录、推理、套餐、资源包和中国站个人账号可选每日签到。",
+      "short": "WorkBuddy 双站 OAuth 与资源包反代。",
+      "features": [
+        "Claude/Codex 请求经 Buddy runtime 转换，保留目录默认档、工具和 reasoning。",
+        "原生双站 OAuth、旋转刷新、企业身份和目录 origin 分开建模。",
+        "中国站个人账号每日签到默认关闭，由账号控制面持有，推理路径不执行。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "WorkBuddy 在 CodeBuddy 共享协议原语上叠加独立产品身份、站点目录和套餐/资源包模型。"
+      ],
+      "principles": [
+        "目录 origin 与 OAuth origin 不混用；企业身份校验必须走正确站点。",
+        "签到只是可选账号控制面能力，不改变官方用量、分享额度或推理冷却。",
+        "完整分页失败不能覆盖汇总用量；积分失效与周期重置分开。"
+      ],
+      "references": [
+        {
+          "name": "cli2api",
+          "usedFor": "WorkBuddy 聚合器、usage、档位和错误形状。",
+          "notAdopted": " Choices 省略之外的新 wire 外推。"
+        },
+        {
+          "name": "workbuddy-switch",
+          "usedFor": "按站点扫描官方用量与每日签到证据。",
+          "notAdopted": "自动签到之外的国际区策略冲突和运营轮换。"
+        },
+        {
+          "name": "workbuddy-cliproxy",
+          "usedFor": "WorkBuddy CLI proxy 对照。",
+          "notAdopted": "未经证实的 Desktop/新身份。"
+        },
+        {
+          "name": "magpie",
+          "usedFor": "产品图标、插件参数、Schema、错误和套餐处理证据。",
+          "notAdopted": "CodeBuddy 与 WorkBuddy receipt 混用。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "真实双站登录、旋转刷新、目录、四入口 stream/nonstream、429、取消和撤销回执仍为 live_pending。"
+      ],
+      "contracts": [
+        "../workbuddy-oauth.md"
+      ],
+      "upstreamLabel": "WorkBuddy CLI upstream"
+    },
+    {
+      "slug": "opencode-zen",
+      "title": "OpenCode Zen",
+      "category": "opencode_zen",
+      "status": "Experimental / free lane",
+      "order": 100,
+      "summary": "OpenCode Zen 是免 Key 免费车道。Server 不使用 OpenCode Go、付费 API Key、账号池或出口轮换，而是固定 `https://opencode.ai` 与 `Bearer public`，按目录选择三条推理路径。",
+      "short": "OpenCode Zen 免 Key 免费车道。",
+      "features": [
+        "Claude/Codex Surface 共用 `special.opencode_zen`；Gemini 不开放。",
+        "按目录选择 Messages、Chat 或 Responses 路径，未知协议和未审路径不可选。",
+        "维护 session 铸造、目录缓存、免费/付费/未知价格分类和严格终态。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Zen 运行时使用独立子进程和有界 stdio 协议；官方 Bun runtime 固定版本、固定 SHA-256、原子安装。"
+      ],
+      "principles": [
+        "Session 是可解码时间戳前缀加随机尾部，六天重铸；下游不能直接指定上游 session。",
+        "free-lane 429 按结构化错误分类，不把所有 429 都解释成套餐耗尽。",
+        "成功目录原子写盘；过期、未来时间或超限快照无效。"
+      ],
+      "references": [
+        {
+          "name": "zen-gate",
+          "usedFor": "免费目录、Bearer public、session 前缀、`/inference/v1` 路径和协议收尾。",
+          "notAdopted": "付费 API Key、OpenCode Go 凭证、账号池和旧 `/zen/v1` 指纹。"
+        },
+        {
+          "name": "opencode",
+          "usedFor": "1.19.5 CLI 系统提示兼容文本和身份证据。",
+          "notAdopted": "运行时下载 latest、复制完整 CLI 或执行未审工具。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "真实免费 lane 的模型可用性、地区限制和免费额度仍以 live receipt 为准。"
+      ],
+      "contracts": [
+        "../opencode-zen.md"
+      ],
+      "upstreamLabel": "OpenCode Zen inference"
+    },
+    {
+      "slug": "trae",
+      "title": "Trae",
+      "category": "trae",
+      "status": "Experimental / fixture_verified",
+      "order": 110,
+      "summary": "Trae 覆盖国内 SOLO、国内 raw_chat 与国际 raw_chat 三条独立驱动。三者端点、设备身份、图片和工具能力不同，不能互换。",
+      "short": "Trae SOLO 与 raw_chat 三通道反代。",
+      "features": [
+        "SOLO 支持结构化工具但拒绝图片；raw_chat 支持图片，文本工具模拟需显式开启。",
+        "CN 与 Intl 使用不同 OAuth origin、浏览器 origin、设备 proof 和目录。",
+        "目录、额度、模型缓存和会话准备按通道与账号代际隔离。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Trae runtime 分别处理 SOLO/raw decoder、设备私钥签名、目录缓存、会话准备和工具续接。"
+      ],
+      "principles": [
+        "`auth_callback_url` 必须满足官网 `127.0.0.1:<port>/authorize` 白名单，否则登录在官网阶段失败。",
+        "raw 图片与工具模拟是独立能力，不因同一 ProviderType 或账号而扩张到 SOLO。",
+        "目录变化会撤销旧准备结果；国际 raw 使用显式模型。"
+      ],
+      "references": [
+        {
+          "name": "trae2api-hub",
+          "usedFor": "SOLO/raw 端点、图片限制、模型组和客户端行为对照。",
+          "notAdopted": "mock 字节方言、参考缓冲输出、EOF 补 stop 和无证明新 decoder。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "三条通道的登录、轮换、模型、首段、工具第二轮和图片理解 receipt 必须分别验收。"
+      ],
+      "contracts": [
+        "../trae-solo.md"
+      ],
+      "upstreamLabel": "Trae SOLO / raw_chat"
+    },
+    {
+      "slug": "kiro",
+      "title": "Kiro",
+      "category": "kiro",
+      "status": "Experimental / fixture_verified",
+      "order": 120,
+      "summary": "Kiro OAuth 把 Claude/Codex 请求桥到 CodeWhisperer/EventStream 生态。实现重点是 region/profile、模型目录、ToolSearch、Prompt Cache 计量和图片处理预算。",
+      "short": "Kiro OAuth、EventStream、prompt cache 反代。",
+      "features": [
+        "Claude/Codex Surface 共用 `special.kiro` driver，forward/discovery/connectivity supported，test 不走通用探针。",
+        "支持工具、图片、结构化输出、停止序列、EventStream 解码和用量尾帧。",
+        "Prompt Cache 有本地 SQLite 计量合同，图片处理有字节、动画保真和 blocking 预算。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Kiro runtime 维护 endpoint、client features、history、wire frame/decoder、tool bridge 和 prompt-cache resident state。"
+      ],
+      "principles": [
+        "权威 `metadataEvent.tokenUsage` 优先；缺失时才使用带来源标记的 prompt cache 估算。",
+        "ToolSearch 引用必须保序并在第二轮可被模型选用；不能把引用降级为无结构文本后宣称工具成功。",
+        "共享/远端缓存当前不启用；Redis、session affinity 和命中驱动路由未迁入。"
+      ],
+      "references": [
+        {
+          "name": "kiro.rs",
+          "usedFor": "上游 tokenUsage、模型上限、图片缩放和跨请求图片缓存对照。",
+          "notAdopted": "本地缓存估价、账号调度、Redis/remote hit 和命中驱动路由。"
+        },
+        {
+          "name": "cli2api",
+          "usedFor": "Kiro 路径移除本地缓存估价的决策对照。",
+          "notAdopted": "把缺失 usage 伪装成权威 zero。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "ToolSearch、真实账号额度、Amazon Q 差异和图片 cache 命中率仍需真实回执。"
+      ],
+      "contracts": [
+        "../kiro-prompt-cache.md",
+        "../kiro-images.md"
+      ],
+      "upstreamLabel": "Kiro / CodeWhisperer EventStream"
+    },
+    {
+      "slug": "amazon-q",
+      "title": "Amazon Q",
+      "category": "amazon_q",
+      "status": "Experimental",
+      "order": 130,
+      "summary": "Amazon Q Developer 与 Kiro 共享部分协议原语，但有独立区域、目录、权益和账号类型。文档把它作为独立供应商验收。",
+      "short": "Amazon Q Developer OAuth 反代。",
+      "features": [
+        "Claude/Codex Surface 共用 `special.amazon_q` driver。",
+        "目录分页、模型上限、权益和 region profile 独立投影。",
+        "复用 Kiro 类 EventStream、图片和工具边界，但 receipt 独立。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Amazon Q runtime 使用独立 resident 模块与 device OAuth client，不继承 Kiro 账号或目录。"
+      ],
+      "principles": [
+        "同名模型也必须按 Amazon Q 自己的目录准入。",
+        "明确拒绝会使旧目录失效，不用 Kiro 结果补位。",
+        "官方 `amazon-q-developer-cli` wire 是协议对照，不是运行时依赖。"
+      ],
+      "references": [
+        {
+          "name": "amazon-q-developer-cli",
+          "usedFor": "官方 CLI wire、region/model/endpoint 形状。",
+          "notAdopted": "把 Kiro entitlement、账号或目录当作 Amazon Q 证据。"
+        },
+        {
+          "name": "kiro.rs",
+          "usedFor": "共享 EventStream/usage/image 形状的交叉证据。",
+          "notAdopted": "Amazon Q 独立权益和端点不能由 Kiro 推断。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "Amazon Q 的权益、模型、工具和图片验收必须单独完成。"
+      ],
+      "contracts": [],
+      "upstreamLabel": "Amazon Q Developer upstream"
+    },
+    {
+      "slug": "ollama",
+      "title": "Ollama Cloud",
+      "category": "ollama",
+      "status": "Stable contract",
+      "order": 140,
+      "summary": "Ollama Cloud 使用 Provider 持有的 Cloud key，把 Claude/Codex 请求桥到 OpenAI Chat。官方 daemon 的 Responses/cloud passthrough 只作为对照。",
+      "short": "Ollama Cloud key 的 Chat 桥接。",
+      "features": [
+        "Claude/Codex Surface 都走 `http.openai_chat` driver。",
+        "保留 finish 后的合法尾部 usage，迟到内容按协议错误处理。",
+        "账号/profile/plan 与 usage 通过官方 Cloud endpoints 读取。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Ollama Cloud 的 quota client 并发读取 `/api/me` 与 `/api/usage`，使用 Provider-owned key 和同 generation stale 规则。"
+      ],
+      "principles": [
+        "Chat finish_reason 是终态必要条件之一，不能因为出现 `[DONE]` 就忽略缺失 finish。",
+        "quota partial、redirect、body limit 和认证清理独立处理。",
+        "官方 daemon Responses 路由不自动成为本仓上游协议。"
+      ],
+      "references": [
+        {
+          "name": "ollama",
+          "usedFor": "官方 daemon `/v1/responses`、cloud passthrough 与 ChatHandler 路由对照。",
+          "notAdopted": "本地 daemon NDJSON 或无需认证的假设。"
+        },
+        {
+          "name": "9router",
+          "usedFor": "Ollama NDJSON 转换差异对照。",
+          "notAdopted": "把本地 NDJSON 转换器当作 Cloud Chat 合同。"
+        },
+        {
+          "name": "OmniRoute / 9router",
+          "usedFor": "coding-plan baseline 中的 Cloud quota endpoint 证据。",
+          "notAdopted": "非官方余额推断和 console cookie scraping。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "Cloud 原生 Responses、第二轮工具结果、长度终止和计量仍需真实 Cloud key receipt。"
+      ],
+      "contracts": [
+        "../api-key-coding-plans.md"
+      ],
+      "upstreamLabel": "Ollama Cloud Chat API"
+    },
+    {
+      "slug": "copilot",
+      "title": "GitHub Copilot",
+      "category": "copilot",
+      "status": "Experimental / fixture_verified",
+      "order": 150,
+      "summary": "GitHub Copilot 通过短票、席位目录和 entitlement 检查，把 Claude/Codex 请求桥到 Copilot 原生 Messages/Responses/Chat。github.com 与 GHES 需分开验收。",
+      "short": "GitHub Copilot 席位与原生端点桥。",
+      "features": [
+        "支持 token exchange、model/quota、套餐/SKU、premium 月界和 Claude/Codex bridge。",
+        "生成前按目录 `billing.restricted_to`、账号权益和端点检查。",
+        "原生 Responses 输出项 ID、双工具续轮和非流终态有回环合同。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Copilot optimizer/model map 是本仓维护的适配边界；专用 resident catalog 与 quota 客户端按账号 generation 隔离。"
+      ],
+      "principles": [
+        "目录声明、套餐字符串和实际 entitlement 是独立事实，未知套餐标 unverified。",
+        "有限 premium、组织池与 Share 月界分别计量，不把 plan 字符串当作账单。",
+        "Decisions 是独立非流操作，不能用普通 chat receipt 替代。"
+      ],
+      "references": [
+        {
+          "name": "CLIProxyAPI",
+          "usedFor": "Copilot executor 与 Decisions 非流端点对照。",
+          "notAdopted": "把 Decisions 混进普通生成或忽略端点限制。"
+        },
+        {
+          "name": "magpie",
+          "usedFor": "套餐、SKU、教育账号和 plan model 证据。",
+          "notAdopted": "教育/付费 plan 字符串相同不代表 entitlement 相同。"
+        },
+        {
+          "name": "OmniRoute",
+          "usedFor": "GitHub/GHE Copilot executor 形状对照。",
+          "notAdopted": "外仓账号池和任意 enterprise 推断。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "github.com/GHES、套餐升降级、企业域、短票轮换与 Decisions 真实验收仍 pending。"
+      ],
+      "contracts": [
+        "../copilot.md"
+      ],
+      "upstreamLabel": "GitHub Copilot API"
+    },
+    {
+      "slug": "deepseek",
+      "title": "DeepSeek",
+      "category": "deepseek",
+      "status": "API Key stable；Web account experimental",
+      "order": 160,
+      "summary": "DeepSeek 有两条轨道：静态 API Key 走 Messages/Chat，Web Account 使用显式导入 bearer、session 与 PoW。两条轨道的凭据、域名和恢复语义不能混用。",
+      "short": "DeepSeek API Key 与 Web session/PoW。",
+      "features": [
+        "API Key Claude 入口走 Anthropic Messages，Codex 入口走 Chat。",
+        "Web Account 只在 Claude Surface 注册，固定 `chat.deepseek.com`。",
+        "Web session/PoW、搜索元数据、严格终态和 session 重建都有独立合同。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "DeepSeek runtime 把 session、PoW、completion scope、搜索/尾读和 nonce-bound 文本工具模拟隔离在原账号。"
+      ],
+      "principles": [
+        "401/403 使当前 credential generation 失效，必须显式重导入，不自动借密码、Cookie 或 API key。",
+        "仅复用 session 的明确 400/404/409 可在提交前重建一次；提交后错误终止。",
+        "工具仍是 nonce-bound 文本模拟，不能标成 native tools。"
+      ],
+      "references": [
+        {
+          "name": "OmniRoute",
+          "usedFor": "Web/session/PoW/stream 形状和 FINISHED 后搜索元数据窗口。",
+          "notAdopted": "自动刷新、密码登录、native 工具权限和跨账号 session。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "Web bearer、真实搜索引用延迟、401/session 失效计数和 Key 原生 Responses 仍需 receipt。"
+      ],
+      "contracts": [
+        "../deepseek-web.md"
+      ],
+      "upstreamLabel": "DeepSeek API / chat.deepseek.com"
+    },
+    {
+      "slug": "aws-bedrock",
+      "title": "AWS Bedrock",
+      "category": "aws",
+      "status": "Experimental / planned contract",
+      "order": 170,
+      "summary": "AWS Bedrock 覆盖 AK/SK SigV4 与 bearer 两条凭据 rail，二者都进入 Converse。实现重点是 SigV4、EventStream CRC、messageStop、metadata 和 Claude Messages 转换。",
+      "short": "Bedrock Converse 双凭据反代。",
+      "features": [
+        "Claude Surface 可使用 AK/SK SigV4 或 bearer。",
+        "流式响应校验 CRC、messageStop 和尾部 metadata。",
+        "guardrail、stop_sequence、签名 thinking 与工具碎片按合同处理。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "`src/proxy/bedrock.rs` 与 adapter 测试固定 Converse/EventStream/TokenUsage 形状；两种凭据 rail 独立解析。"
+      ],
+      "principles": [
+        "Converse 的 messageStop 是业务终态核心，不以 TCP EOF 或空 chunk 替代。",
+        "SigV4 签名材料与 bearer 不互相 fallback。",
+        "官方文档摘要和 OmniRoute executor 只是形状证据，真实模型 entitlement 另验。"
+      ],
+      "references": [
+        {
+          "name": "OmniRoute",
+          "usedFor": "Bedrock executor/config/SigV4 形状证据。",
+          "notAdopted": "其账号、region 选择和重试策略不直接迁入。"
+        },
+        {
+          "name": "AWS 官方 Converse/EventStream/TokenUsage 文档",
+          "usedFor": "消息、流、CRC 与 usage 的权威形状。",
+          "notAdopted": "未在文档或 fixture 中出现的模型能力。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "Bedrock 双凭据、公开目录、工具和错误映射仍需真实 AWS receipt。"
+      ],
+      "contracts": [],
+      "upstreamLabel": "AWS Bedrock Converse"
+    },
+    {
+      "slug": "openrouter",
+      "title": "OpenRouter",
+      "category": "openrouter",
+      "status": "Stable",
+      "order": 180,
+      "summary": "OpenRouter 是静态 Key 上游。Claude Profile 使用 Anthropic Messages，Codex Profile 使用 OpenAI Responses；不能用参考项目的默认 Chat 配置替代本仓 Profile 事实。",
+      "short": "OpenRouter Messages/Responses 双协议反代。",
+      "features": [
+        "Claude Surface 走 `http.anthropic_messages`，Codex Surface 走 `http.openai_responses`。",
+        "凭据由 Provider 持有，支持固定模型或透传策略。",
+        "目录与连接测试使用同一 runtime plan。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "OpenRouter 没有专用 OAuth runtime；复杂性集中在通用 HTTP driver、协议转换和模型路由策略。"
+      ],
+      "principles": [
+        "同一 API Key 不意味两个 Surface 使用同一上游协议。",
+        "模型能力取决于上游模型与本仓 adapter 交集，不用参考目录外推 tools。",
+        "错误透传和 usage 以所选协议为准。"
+      ],
+      "references": [
+        {
+          "name": "OmniRoute",
+          "usedFor": "OpenRouter registry/default Chat 差异对照。",
+          "notAdopted": "默认 Chat 配置不能代表本仓 Messages/Responses Profile。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "真实 key 的模型可用性、价格和限流以 OpenRouter receipt 为准。"
+      ],
+      "contracts": [],
+      "upstreamLabel": "OpenRouter upstream"
+    },
+    {
+      "slug": "nvidia",
+      "title": "NVIDIA",
+      "category": "nvidia",
+      "status": "Stable",
+      "order": 190,
+      "summary": "NVIDIA 使用 OpenAI-compatible Chat。Claude/Codex Surface 都经 `http.openai_chat` driver 桥接，模型工具能力必须按具体模型验收。",
+      "short": "NVIDIA OpenAI-compatible Chat 反代。",
+      "features": [
+        "Claude/Codex 请求统一转换到 Chat Completions。",
+        "支持流式、工具和图片能力的 driver contract，但模型级能力不自动外推。",
+        "目录读取和 inference 使用 Provider-owned API key。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "NVIDIA 没有专用 OAuth runtime；使用通用 Chat driver 与模型路由策略。"
+      ],
+      "principles": [
+        "OpenAI-compatible 不等于完整 OpenAI Responses；本仓按 Chat 合同转换。",
+        "部分模型的工具能力需要实际模型证据。",
+        "usage 与 finish_reason 按 Chat strict terminal 规则校验。"
+      ],
+      "references": [
+        {
+          "name": "OmniRoute",
+          "usedFor": "NVIDIA registry 和部分模型工具能力目录对照。",
+          "notAdopted": "把部分模型能力推广到全部模型。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "NVIDIA 真实 key、具体模型工具、流式 usage 和错误映射以 live receipt 为准。"
+      ],
+      "contracts": [],
+      "upstreamLabel": "NVIDIA Chat API"
+    },
+    {
+      "slug": "zhipu",
+      "title": "Zhipu GLM",
+      "category": "zhipu",
+      "status": "Experimental / fixture_verified",
+      "order": 200,
+      "summary": "Zhipu 覆盖国内 `open.bigmodel.cn` 与国际 `api.z.ai` 两套 GLM Coding Plan。 该供应商属于 typed API Key Coding Plan：Provider 持有套餐 key，Claude/Codex 两个 Surface 使用 manifest 固定 origin、route、catalog 和 quota provenance。",
+      "short": "Zhipu GLM Coding Plan。",
+      "features": [
+        "Claude/Codex 两个 Surface 都由 Registry 中的 typed codingPlan Profile 描述。",
+        "origin、route、catalog、quota、stream terminal 和 error policy 由 `coding-plan-registry-manifest.json` 固定。",
+        "不提供账号绑定、跨账号 fallback 或 console Cookie 额度抓取。",
+        "Claude 使用 Anthropic Messages；Codex 使用 Chat Completions。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "`src/domain/providers/coding_plan.rs` 把 manifest 编译成 runtime contract；漂移审计会拒绝未 review 的 Family、route、quota 或 maturity 变化。"
+      ],
+      "principles": [
+        "固定 HTTPS origin 与 route 是合同的一部分，不能跟随重定向或模型名猜测。",
+        "quota unavailable 是显式状态，不用 endpoint、Cookie 或余额猜测补齐。",
+        "tools capability 没有显式模型证据时保持不外推。"
+      ],
+      "references": [
+        {
+          "name": "OmniRoute / 9router",
+          "usedFor": "origin、route、catalog、quota provenance、terminal 与 error policy 的只读 evidence baseline。",
+          "notAdopted": "账号池、跨 rail fallback、console Cookie  scraping、无证据 tools 外推和 live_without_receipt。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "静态套餐的真实登录、订阅、inference、tool 和 quota receipt 均保持 live_pending。"
+      ],
+      "contracts": [
+        "../api-key-coding-plans.md"
+      ],
+      "upstreamLabel": "Zhipu GLM coding endpoints"
+    },
+    {
+      "slug": "bailian",
+      "title": "Alibaba Bailian",
+      "category": "bailian",
+      "status": "Experimental / fixture_verified",
+      "order": 210,
+      "summary": "Bailian 覆盖国内与新加坡 DashScope Coding Plan。 该供应商属于 typed API Key Coding Plan：Provider 持有套餐 key，Claude/Codex 两个 Surface 使用 manifest 固定 origin、route、catalog 和 quota provenance。",
+      "short": "Alibaba Bailian Coding Plan。",
+      "features": [
+        "Claude/Codex 两个 Surface 都由 Registry 中的 typed codingPlan Profile 描述。",
+        "origin、route、catalog、quota、stream terminal 和 error policy 由 `coding-plan-registry-manifest.json` 固定。",
+        "不提供账号绑定、跨账号 fallback 或 console Cookie 额度抓取。",
+        "Claude 使用 Anthropic Messages；Codex 使用 Chat Completions；当前 quota provenance 为显式 unavailable。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "`src/domain/providers/coding_plan.rs` 把 manifest 编译成 runtime contract；漂移审计会拒绝未 review 的 Family、route、quota 或 maturity 变化。"
+      ],
+      "principles": [
+        "固定 HTTPS origin 与 route 是合同的一部分，不能跟随重定向或模型名猜测。",
+        "quota unavailable 是显式状态，不用 endpoint、Cookie 或余额猜测补齐。",
+        "tools capability 没有显式模型证据时保持不外推。"
+      ],
+      "references": [
+        {
+          "name": "OmniRoute / 9router",
+          "usedFor": "origin、route、catalog、quota provenance、terminal 与 error policy 的只读 evidence baseline。",
+          "notAdopted": "账号池、跨 rail fallback、console Cookie  scraping、无证据 tools 外推和 live_without_receipt。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "静态套餐的真实登录、订阅、inference、tool 和 quota receipt 均保持 live_pending。"
+      ],
+      "contracts": [
+        "../api-key-coding-plans.md"
+      ],
+      "upstreamLabel": "Bailian DashScope coding endpoints"
+    },
+    {
+      "slug": "minimax",
+      "title": "MiniMax",
+      "category": "minimax",
+      "status": "Experimental / fixture_verified",
+      "order": 220,
+      "summary": "MiniMax 覆盖国内与国际站。 该供应商属于 typed API Key Coding Plan：Provider 持有套餐 key，Claude/Codex 两个 Surface 使用 manifest 固定 origin、route、catalog 和 quota provenance。",
+      "short": "MiniMax Coding Plan。",
+      "features": [
+        "Claude/Codex 两个 Surface 都由 Registry 中的 typed codingPlan Profile 描述。",
+        "origin、route、catalog、quota、stream terminal 和 error policy 由 `coding-plan-registry-manifest.json` 固定。",
+        "不提供账号绑定、跨账号 fallback 或 console Cookie 额度抓取。",
+        "Claude 使用 Anthropic Messages；Codex 使用 Responses；`minimax` quota adapter 按站点读取。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "`src/domain/providers/coding_plan.rs` 把 manifest 编译成 runtime contract；漂移审计会拒绝未 review 的 Family、route、quota 或 maturity 变化。"
+      ],
+      "principles": [
+        "固定 HTTPS origin 与 route 是合同的一部分，不能跟随重定向或模型名猜测。",
+        "quota unavailable 是显式状态，不用 endpoint、Cookie 或余额猜测补齐。",
+        "tools capability 没有显式模型证据时保持不外推。"
+      ],
+      "references": [
+        {
+          "name": "OmniRoute / 9router",
+          "usedFor": "origin、route、catalog、quota provenance、terminal 与 error policy 的只读 evidence baseline。",
+          "notAdopted": "账号池、跨 rail fallback、console Cookie  scraping、无证据 tools 外推和 live_without_receipt。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "静态套餐的真实登录、订阅、inference、tool 和 quota receipt 均保持 live_pending。"
+      ],
+      "contracts": [
+        "../api-key-coding-plans.md"
+      ],
+      "upstreamLabel": "MiniMax coding endpoints"
+    },
+    {
+      "slug": "volcengine",
+      "title": "Volcengine",
+      "category": "volcengine",
+      "status": "Experimental / fixture_verified",
+      "order": 230,
+      "summary": "Volcengine Coding Plan 固定北京 region。 该供应商属于 typed API Key Coding Plan：Provider 持有套餐 key，Claude/Codex 两个 Surface 使用 manifest 固定 origin、route、catalog 和 quota provenance。",
+      "short": "Volcengine Coding Plan。",
+      "features": [
+        "Claude/Codex 两个 Surface 都由 Registry 中的 typed codingPlan Profile 描述。",
+        "origin、route、catalog、quota、stream terminal 和 error policy 由 `coding-plan-registry-manifest.json` 固定。",
+        "不提供账号绑定、跨账号 fallback 或 console Cookie 额度抓取。",
+        "Claude 使用 Anthropic Messages；Codex 使用 Responses；推理 key 与计量凭据分槽校验。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "`src/domain/providers/coding_plan.rs` 把 manifest 编译成 runtime contract；漂移审计会拒绝未 review 的 Family、route、quota 或 maturity 变化。"
+      ],
+      "principles": [
+        "固定 HTTPS origin 与 route 是合同的一部分，不能跟随重定向或模型名猜测。",
+        "quota unavailable 是显式状态，不用 endpoint、Cookie 或余额猜测补齐。",
+        "tools capability 没有显式模型证据时保持不外推。"
+      ],
+      "references": [
+        {
+          "name": "OmniRoute / 9router",
+          "usedFor": "origin、route、catalog、quota provenance、terminal 与 error policy 的只读 evidence baseline。",
+          "notAdopted": "账号池、跨 rail fallback、console Cookie  scraping、无证据 tools 外推和 live_without_receipt。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "静态套餐的真实登录、订阅、inference、tool 和 quota receipt 均保持 live_pending。"
+      ],
+      "contracts": [
+        "../api-key-coding-plans.md"
+      ],
+      "upstreamLabel": "Volcengine Ark coding endpoints"
+    },
+    {
+      "slug": "xiaomi-mimo",
+      "title": "Xiaomi MiMo",
+      "category": "xiaomi",
+      "status": "Experimental / fixture_verified",
+      "order": 240,
+      "summary": "Xiaomi MiMo Token Plan 覆盖中国与新加坡。 该供应商属于 typed API Key Coding Plan：Provider 持有套餐 key，Claude/Codex 两个 Surface 使用 manifest 固定 origin、route、catalog 和 quota provenance。",
+      "short": "Xiaomi MiMo Coding Plan。",
+      "features": [
+        "Claude/Codex 两个 Surface 都由 Registry 中的 typed codingPlan Profile 描述。",
+        "origin、route、catalog、quota、stream terminal 和 error policy 由 `coding-plan-registry-manifest.json` 固定。",
+        "不提供账号绑定、跨账号 fallback 或 console Cookie 额度抓取。",
+        "Claude 使用 Anthropic Messages；Codex 使用 Responses；当前 quota provenance 为显式 unavailable。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "`src/domain/providers/coding_plan.rs` 把 manifest 编译成 runtime contract；漂移审计会拒绝未 review 的 Family、route、quota 或 maturity 变化。"
+      ],
+      "principles": [
+        "固定 HTTPS origin 与 route 是合同的一部分，不能跟随重定向或模型名猜测。",
+        "quota unavailable 是显式状态，不用 endpoint、Cookie 或余额猜测补齐。",
+        "tools capability 没有显式模型证据时保持不外推。"
+      ],
+      "references": [
+        {
+          "name": "OmniRoute / 9router",
+          "usedFor": "origin、route、catalog、quota provenance、terminal 与 error policy 的只读 evidence baseline。",
+          "notAdopted": "账号池、跨 rail fallback、console Cookie  scraping、无证据 tools 外推和 live_without_receipt。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "静态套餐的真实登录、订阅、inference、tool 和 quota receipt 均保持 live_pending。"
+      ],
+      "contracts": [
+        "../api-key-coding-plans.md"
+      ],
+      "upstreamLabel": "Xiaomi MiMo token-plan endpoints"
+    },
+    {
+      "slug": "custom",
+      "title": "Custom Provider",
+      "category": "custom",
+      "status": "Stable",
+      "order": 250,
+      "summary": "Custom Provider 是用户自定义上游。它可以在 Claude、Codex、Gemini 三个 Surface 中选择 Anthropic Messages、OpenAI Chat、OpenAI Responses 或 Gemini Native 上游。",
+      "short": "自定义 HTTP 上游与协议桥。",
+      "features": [
+        "三个 App Surface 都可创建 Custom binding。",
+        "上游协议、认证、headers、模型策略和 endpoint 由表单显式配置。",
+        "不提供快捷预设；身份、认证和模型行为都按保存的绑定解释。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Custom 的 driver 在运行时按 binding 解析，不由 Registry 固定；`resolve_custom_binding` 是边界。"
+      ],
+      "principles": [
+        "Custom 的能力是绑定驱动与上游能力的交集，不因选择某个 Logo 或名称改变分类。",
+        "完整目录读取拒绝错误信封；Gemini Native 另有候选分段与动作交集合同。",
+        "自定义 header 不得覆盖认证、hop-by-hop 或受保护代理身份命名空间。"
+      ],
+      "references": [],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "每种 Custom 上游协议都要按实际绑定分别验收；不能用其他 Custom 的 receipt 替代。"
+      ],
+      "contracts": [],
+      "upstreamLabel": "Custom upstream",
+      "note": "Custom 的 Registry 行不显示固定 driver capability，因为实际 driver 由每个 binding 的上游协议在运行时解析。"
+    },
+    {
+      "slug": "cursor",
+      "title": "Cursor（已退役）",
+      "category": "cursor",
+      "status": "Retired / legacy reader",
+      "order": 260,
+      "summary": "Cursor OAuth 与 Cursor SDK Key 已退役。保留旧配置读取、迁移预览、引用保护和历史验收证据；新的 Grok Build 路径使用 Grok OAuth。",
+      "short": "Cursor 退役与 Grok Build 迁移。",
+      "features": [
+        "旧 OAuth/API key 记录可读取并用于迁移预览。",
+        "签名 Share 请求对退役类型返回 410 或迁移指引，不继续推理。",
+        "Grok Build 是替代主线，不使用 Cursor 账号池或桌面 MITM。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Cursor driver 在 Registry 中全部 operations unsupported；legacy reader 只服务历史数据。"
+      ],
+      "principles": [
+        "退役类型不能因为旧 fixture 成功而恢复生产转发。",
+        "历史目录、模型和 receipt 只作迁移证据。",
+        "Cursor IDE 专属 protobuf/session wire 不属于 server 主线。"
+      ],
+      "references": [
+        {
+          "name": "OmniRoute",
+          "usedFor": "Cursor OAuth 目录、空目录和本地选择器差异的历史证据。",
+          "notAdopted": "桌面客户端元数据、protobuf/session wire 和自动补全目录。"
+        }
+      ],
+      "acceptance": [
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "验收目标是旧记录读取、迁移预览、引用保护和退役响应，不是恢复推理。"
+      ],
+      "contracts": [
+        "../cursor.md"
+      ],
+      "upstreamLabel": "Retired Cursor upstream"
+    },
+    {
+      "slug": "antigravity",
+      "title": "Antigravity / Agy（已退役）",
+      "category": "antigravity",
+      "status": "Retired",
+      "order": 270,
+      "summary": "Antigravity OAuth 与 Agy OAuth 已退役。升级和备份恢复会清理 Share 引用、供应商与账号凭据；历史用量和结算记录保留。",
+      "short": "Antigravity/Agy 退役迁移。",
+      "features": [
+        "启动与恢复按固定顺序清理 Share 引用和凭据。",
+        "多绑定 Share 保留其他可用接口，单绑定 Share 通知 Router 删除。",
+        "历史类型只用于迁移、退役响应和历史用量读取。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Registry 中 Antigravity/Agy driver 全部 operations unsupported；退役迁移由启动/恢复路径执行。"
+      ],
+      "principles": [
+        "退役响应不是普通上游错误，不能触发重新登录或跨供应商 fallback。",
+        "有 Market 权益或终止确认的记录仍按既有结算路径处理。",
+        "历史证据可解释迁移，不代表当前可用能力。"
+      ],
+      "references": [
+        {
+          "name": "CLIProxyAPI / Antigravity-Manager",
+          "usedFor": "历史目录、quota、Cloud Code 与 Gemini/Claude wire 证据。",
+          "notAdopted": "恢复 Antigravity 生产反代、复制 Manager 桌面行为或推断 Project entitlement。"
+        }
+      ],
+      "acceptance": [
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "验收目标是清理、引用保护、历史用量保留和 Router 通知，不是推理成功。"
+      ],
+      "contracts": [
+        "../antigravity-oauth.md"
+      ],
+      "upstreamLabel": "Retired Antigravity upstream"
+    },
+    {
+      "slug": "perplexity",
+      "title": "Perplexity Web（隐藏）",
+      "category": "perplexity",
+      "status": "Hidden / experimental / high risk",
+      "order": 280,
+      "summary": "Perplexity Web 是隐藏 typed Provider，使用 provider-owned Cookie rail。它不创建或绑定 Account，只接受显式导入的 NextAuth session Cookie。",
+      "short": "Perplexity Web Cookie session 反代。",
+      "features": [
+        "固定 `https://www.perplexity.ai/rest/sse/perplexity_ask`。",
+        "Claude/Codex 只开放文本，tools/images 在零网络前拒绝。",
+        "上游 `COMPLETED` 加 `end_of_stream` 后才能映射下游 `[DONE]`。"
+      ],
+      "implementation": [
+        "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
+        "`src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。",
+        "协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。",
+        "Web session runtime 禁用 redirect、cookie jar、cross-origin，并丢弃 `Set-Cookie`/`Location`。"
+      ],
+      "principles": [
+        "Cookie allowlist 只接受 `__Secure-next-auth.session-token` 与 `.0`–`.15` 分片。",
+        "401/403 使当前 credential generation 失效，只能显式重导入。",
+        "快照/替换事件先完整聚合，不能提前把可撤回文本发给下游。"
+      ],
+      "references": [
+        {
+          "name": "OmniRoute / 9router",
+          "usedFor": "Perplexity Web endpoint、Cookie、SSE patch/terminal 形状。",
+          "notAdopted": "chunked Bearer 替代 rail、Set-Cookie 自动轮换、Firefox TLS 和文本模拟工具。"
+        }
+      ],
+      "acceptance": [
+        "离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。",
+        "请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。",
+        "隐藏 Provider 的真实 Cookie、模型接受性和可见性门禁均为 live_pending。"
+      ],
+      "contracts": [
+        "../web-session.md"
+      ],
+      "upstreamLabel": "Perplexity Web SSE",
+      "factRows": [
+        {
+          "family": "Perplexity Web Session",
+          "familyId": "web_session.perplexity_web",
+          "apps": "Claude、Codex",
+          "maturity": "experimental",
+          "visibility": "hidden",
+          "protocol": "special web SSE",
+          "auth": "cookie",
+          "credentials": "provider_owned cookie rail",
+          "capabilities": "✓/—/—"
+        }
+      ]
+    }
+  ]
+}
