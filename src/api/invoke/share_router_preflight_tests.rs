@@ -1,0 +1,881 @@
+//! Share saves that need the Router's consent, and Share App choices that must
+//! never write the Client's Provider.
+
+use super::*;
+use crate::domain::providers::bundle::{bundle_test_app, set_surface_enabled, surface_enabled};
+use crate::domain::sharing::router_contract::ShareSupport;
+use crate::domain::sharing::shares::SharePatchError;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use tower::ServiceExt;
+
+const BUNDLE: &str = "share-preflight-bundle";
+
+async fn fixture_state(label: &str) -> ServerState {
+    let fixture_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let config_dir = std::env::temp_dir().join(format!("tokenswitch-{label}-{fixture_id}"));
+    let state = crate::state::ServerStateInner::load(
+        crate::cli::Cli {
+            host: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: 0,
+            config_dir: Some(config_dir),
+            web_dist_dir: None,
+            log_level: "warn".into(),
+            command: None,
+        },
+        Arc::new(crate::logging::LogCapture::new(
+            crate::logging::RING_BUFFER_CAPACITY,
+        )),
+    )
+    .unwrap();
+    let mut config = state.config_snapshot().await;
+    config.owner.email = Some("owner@example.test".into());
+    config.client.tunnel_subdomain = Some("preflight-client".into());
+    state.replace_config(config).await.unwrap();
+    state
+        .upsert_provider_bundle_command(
+            serde_json::from_value(json!({
+                "id": BUNDLE,
+                "familyId": "family.nvidia",
+                "name": "Preflight bundle",
+                "modelPolicy": "single",
+                "upstreamModel": "moonshotai/kimi-k2.5",
+                "testApp": "codex",
+                "testModel": "moonshotai/kimi-k2.5",
+                "surfaces": [
+                    {"app": "claude", "enabled": true, "profileId": "claude.nvidia"},
+                    {"app": "codex", "enabled": true, "profileId": "codex.nvidia"}
+                ],
+                "credentialPatches": {
+                    "/settingsConfig/apiKey": {"action": "replace", "value": "fixture-only-key"}
+                }
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    state
+}
+
+fn bundle_command(share: Option<&Share>) -> Value {
+    let mut command = json!({
+        "bundleId": BUNDLE,
+        "enabled": true,
+        "subdomain": "preflight",
+        "tokenLimit": -1,
+        "parallelLimit": -1,
+        "expiresAt": "2099-01-01T00:00:00Z"
+    });
+    if let Some(share) = share {
+        command["shareId"] = json!(share.id);
+        command["expectedConfigRevision"] = json!(share.config_revision);
+    }
+    command
+}
+
+/// Creates the Bundle's Share while no Router is registered, so the save stays
+/// local and no tunnel or runtime refresh is awaited.
+async fn create_bundle_share(state: &ServerState) -> Share {
+    let share = web_save_provider_bundle_share(state, &bundle_command(None), None)
+        .await
+        .unwrap()
+        .unwrap();
+    crate::state::stop_share_tunnel(state, &share.id).await;
+    assert!(!share.free_access);
+    share
+}
+
+async fn stored_share(state: &ServerState, share_id: &str) -> Share {
+    state.shares.read().await.get(share_id).cloned().unwrap()
+}
+
+/// `(app, revision, surface enabled, test App)` for every Bundle Surface.
+async fn bundle_surface_snapshot(
+    state: &ServerState,
+) -> Vec<(AppKind, u64, bool, Option<AppKind>)> {
+    let providers = state.providers.read().await;
+    let mut surfaces = providers
+        .providers
+        .iter()
+        .filter(|stored| stored.provider.id == BUNDLE)
+        .map(|stored| {
+            (
+                stored.app,
+                stored.resource.revision,
+                surface_enabled(&stored.provider),
+                bundle_test_app(&stored.provider).ok().flatten(),
+            )
+        })
+        .collect::<Vec<_>>();
+    surfaces.sort_by_key(|surface| surface.0);
+    assert_eq!(surfaces.len(), 2, "both Bundle Surfaces exist");
+    surfaces
+}
+
+fn claude_only_patch() -> ShareSettingsPatch {
+    ShareSettingsPatch {
+        support: Some(ShareSupport {
+            claude: true,
+            codex: false,
+            gemini: false,
+        }),
+        ..ShareSettingsPatch::default()
+    }
+}
+
+async fn register_router(state: &ServerState, router_url: &str) {
+    let mut config = state.config_snapshot().await;
+    config.router.url = Some(router_url.to_string());
+    config.router.api_base = None;
+    let mut identity = crate::clients::router::client::generate_identity_without_installation();
+    identity.installation_id = "share-preflight-install".into();
+    config.router.identity = Some(identity);
+    state.replace_config(config.clone()).await.unwrap();
+    state
+        .record_router_quota_capability(
+            &config,
+            crate::clients::router::client::RouterShareCapabilities {
+                share_contract_version: 14,
+                capabilities: vec![
+                    "shareFreeAccessIntentV1".into(),
+                    "shareSubdomainIntentV1".into(),
+                    "shareConfiguredSupportV1".into(),
+                ],
+            },
+        )
+        .await;
+}
+
+#[derive(Clone, Default)]
+struct MockRouter {
+    intent_rejection: Arc<StdMutex<Option<(u16, Value)>>>,
+    current_share: Arc<StdMutex<Option<Value>>>,
+    sync_rejection: Arc<StdMutex<Option<(u16, Value)>>>,
+    intents: Arc<AtomicUsize>,
+    cancellations: Arc<StdMutex<Vec<Value>>>,
+    /// Deliver a concurrent local edit during a confirmed host reservation.
+    bump_after_subdomain_intent: Arc<StdMutex<Option<(ServerState, String)>>>,
+    lose_subdomain_intent_response: Arc<AtomicBool>,
+    subdomain_intents: Arc<StdMutex<Vec<Value>>>,
+    subdomain_cancellations: Arc<StdMutex<Vec<Value>>>,
+    claims: Arc<AtomicUsize>,
+    /// Every Share descriptor sync, with the `freeAccess` each upsert carried.
+    syncs: Arc<StdMutex<Vec<Vec<Option<bool>>>>>,
+    observe_commit: Arc<StdMutex<Option<ServerState>>>,
+    access_at_publish: Arc<StdMutex<Vec<(bool, bool)>>>,
+}
+
+async fn mock_free_access_intent(
+    axum::extract::State(router): axum::extract::State<MockRouter>,
+    axum::Json(_request): axum::Json<Value>,
+) -> (axum::http::StatusCode, axum::Json<Value>) {
+    router.intents.fetch_add(1, Ordering::SeqCst);
+    if let Some((status, body)) = router.intent_rejection.lock().unwrap().clone() {
+        return (
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            axum::Json(body),
+        );
+    }
+    let mut body = json!({
+        "ok": true,
+        "intentId": "fixture-free-access",
+        "expiresAt": "2099-01-01T00:00:00Z"
+    });
+    if let Some(share) = router.current_share.lock().unwrap().clone() {
+        body["currentShare"] = share;
+    }
+    (axum::http::StatusCode::OK, axum::Json(body))
+}
+
+async fn mock_cancel_intent(
+    axum::extract::State(router): axum::extract::State<MockRouter>,
+    axum::Json(request): axum::Json<Value>,
+) -> axum::Json<Value> {
+    router.cancellations.lock().unwrap().push(request);
+    axum::Json(json!({"ok": true}))
+}
+
+async fn mock_subdomain_intent(
+    axum::extract::State(router): axum::extract::State<MockRouter>,
+    axum::Json(request): axum::Json<Value>,
+) -> (axum::http::StatusCode, axum::Json<Value>) {
+    router.subdomain_intents.lock().unwrap().push(request);
+    let bump = router.bump_after_subdomain_intent.lock().unwrap().clone();
+    if let Some((state, share_id)) = bump {
+        state
+            .mutate_shares(|shares| {
+                let share = shares
+                    .shares
+                    .iter_mut()
+                    .find(|share| share.id == share_id)
+                    .unwrap();
+                share.config_revision += 1;
+            })
+            .await;
+    }
+    if router.lose_subdomain_intent_response.load(Ordering::SeqCst) {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({"message": "host reservation response interrupted"})),
+        );
+    }
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(json!({
+            "ok": true,
+            "intentId": "fixture-subdomain",
+            "expiresAt": "2099-01-01T00:00:00Z"
+        })),
+    )
+}
+
+async fn mock_cancel_subdomain_intent(
+    axum::extract::State(router): axum::extract::State<MockRouter>,
+    axum::Json(request): axum::Json<Value>,
+) -> axum::Json<Value> {
+    router.subdomain_cancellations.lock().unwrap().push(request);
+    axum::Json(json!({"ok": true}))
+}
+
+async fn mock_claim(
+    axum::extract::State(router): axum::extract::State<MockRouter>,
+) -> axum::Json<Value> {
+    router.claims.fetch_add(1, Ordering::SeqCst);
+    axum::Json(json!({"ok": true}))
+}
+
+async fn mock_strict_sync() -> axum::http::StatusCode {
+    // An older Router: the Client falls back to the legacy batch sync.
+    axum::http::StatusCode::NOT_FOUND
+}
+
+async fn mock_legacy_sync(
+    axum::extract::State(router): axum::extract::State<MockRouter>,
+    axum::Json(request): axum::Json<Value>,
+) -> (axum::http::StatusCode, axum::Json<Value>) {
+    let observer = router.observe_commit.lock().unwrap().clone();
+    if let Some(state) = observer {
+        let persisted =
+            if crate::repository::server_sqlite::is_committed(&state.config_dir).unwrap() {
+                crate::repository::server_sqlite::read_shares(&state.config_dir).unwrap()
+            } else {
+                ShareStore::load_or_default(&state.config_dir).unwrap()
+            };
+        if let Some(ops) = request["ops"].as_array() {
+            for op in ops {
+                let sent = &op["share"];
+                if let (Some(id), Some(free)) =
+                    (sent["shareId"].as_str(), sent["freeAccess"].as_bool())
+                {
+                    router
+                        .access_at_publish
+                        .lock()
+                        .unwrap()
+                        .push((free, persisted.get(id).unwrap().free_access));
+                }
+            }
+        }
+    }
+    let free_access = request["ops"]
+        .as_array()
+        .map(|ops| {
+            ops.iter()
+                .map(|op| op["share"]["freeAccess"].as_bool())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let publishing_public = free_access.contains(&Some(true));
+    router.syncs.lock().unwrap().push(free_access);
+    if publishing_public {
+        if let Some((status, body)) = router.sync_rejection.lock().unwrap().take() {
+            return (
+                axum::http::StatusCode::from_u16(status).unwrap(),
+                axum::Json(body),
+            );
+        }
+    }
+    (axum::http::StatusCode::OK, axum::Json(json!({"ok": true})))
+}
+
+async fn spawn_mock_router() -> (String, MockRouter) {
+    let router = MockRouter::default();
+    let app = axum::Router::new()
+        .route(
+            "/v1/shares/free-access-intent",
+            axum::routing::post(mock_free_access_intent),
+        )
+        .route(
+            "/v1/shares/free-access-intent/cancel",
+            axum::routing::post(mock_cancel_intent),
+        )
+        .route(
+            "/v1/shares/subdomain-intent",
+            axum::routing::post(mock_subdomain_intent),
+        )
+        .route(
+            "/v1/shares/subdomain-intent/cancel",
+            axum::routing::post(mock_cancel_subdomain_intent),
+        )
+        .route(
+            "/v1/shares/claim-subdomain",
+            axum::routing::post(mock_claim),
+        )
+        .route(
+            "/v1/shares/descriptor-batch-sync",
+            axum::routing::post(mock_strict_sync),
+        )
+        .route(
+            "/v1/shares/batch-sync",
+            axum::routing::post(mock_legacy_sync),
+        )
+        .with_state(router.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}"), router)
+}
+
+fn free_access_command(share: &Share) -> Value {
+    let mut command = bundle_command(Some(share));
+    command["freeAccess"] = json!(true);
+    command
+}
+
+fn assert_unchanged(before: &Share, after: &Share) {
+    assert!(!after.free_access, "free access must not be saved");
+    assert_eq!(after.config_revision, before.config_revision);
+}
+
+async fn post_share_save(
+    state: &ServerState,
+    path: &str,
+    body: Value,
+) -> (axum::http::StatusCode, Value) {
+    state
+        .push_session(crate::state::Session {
+            token: "fixture-admin".into(),
+        })
+        .await;
+    let request = axum::http::Request::post(path)
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer fixture-admin")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = crate::api::app_router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+fn upsert_command(share: &Share) -> Value {
+    json!({
+        "id": share.id,
+        "app": share.app,
+        "providerId": share.provider_id,
+        "providerType": share.provider_type,
+        "bindings": share.bindings,
+        "enabled": false,
+        "status": "paused",
+        "freeAccess": true,
+        "autoStart": false
+    })
+}
+
+// ---- Item 1: Share App choices never write the Provider ----
+
+#[tokio::test]
+async fn unchecking_codex_on_the_router_leaves_the_provider_untouched() {
+    let state = fixture_state("share-apps-provider").await;
+    let share = create_bundle_share(&state).await;
+    let providers_before = bundle_surface_snapshot(&state).await;
+
+    let saved = state
+        .apply_router_share_settings_patch_immediate(&share.id, claude_only_patch())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(bundle_surface_snapshot(&state).await, providers_before);
+    assert!(providers_before.iter().all(|surface| surface.2));
+    assert_eq!(saved.enabled_apps, Some(BTreeSet::from([AppKind::Claude])));
+    let providers = state.providers.read().await.clone();
+    let descriptor =
+        crate::domain::sharing::router_contract::descriptor_for_share(&saved, &providers);
+    assert!(descriptor.support.claude && !descriptor.support.codex);
+    assert_eq!(
+        json!(descriptor.configured_support),
+        json!(descriptor.support)
+    );
+    let mut projected = descriptor.clone();
+    state.project_router_provider_identity(&mut projected).await;
+    assert!(projected.configured_support.is_none());
+    register_router(&state, "http://127.0.0.1:9").await;
+    let mut projected = descriptor.clone();
+    state.project_router_provider_identity(&mut projected).await;
+    assert_eq!(
+        json!(projected.configured_support),
+        json!(descriptor.configured_support)
+    );
+}
+
+#[tokio::test]
+async fn router_app_change_is_busy_while_a_request_is_in_flight() {
+    let state = fixture_state("share-apps-busy").await;
+    let share = create_bundle_share(&state).await;
+    // A Share that lost a Surface binding must rebind it, which needs the
+    // Share to be idle.
+    state
+        .mutate_shares(|shares| {
+            shares
+                .shares
+                .iter_mut()
+                .find(|stored| stored.id == share.id)
+                .unwrap()
+                .bindings
+                .retain(|binding| binding.app != AppKind::Codex);
+        })
+        .await;
+    let share_before = stored_share(&state, &share.id).await;
+    let providers_before = bundle_surface_snapshot(&state).await;
+    let _in_flight = state.share_in_flight.try_acquire(&share.id, None).unwrap();
+
+    let error = state
+        .apply_router_share_settings_patch_immediate(&share.id, claude_only_patch())
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, SharePatchError::Invalid(message) if message == "share is busy"),
+        "{error:?}"
+    );
+    assert_eq!(bundle_surface_snapshot(&state).await, providers_before);
+    let share_after = stored_share(&state, &share.id).await;
+    assert_eq!(share_after.config_revision, share_before.config_revision);
+    assert_eq!(share_after.enabled_apps, share_before.enabled_apps);
+    assert_eq!(share_after.bindings, share_before.bindings);
+}
+
+#[tokio::test]
+async fn descriptor_support_is_the_share_choice_intersected_with_enabled_surfaces() {
+    let state = fixture_state("share-apps-descriptor").await;
+    let mut share = create_bundle_share(&state).await;
+    share.enabled_apps = Some(BTreeSet::from([AppKind::Claude, AppKind::Codex]));
+    let mut providers = state.providers.read().await.clone();
+    let codex = providers
+        .providers
+        .iter_mut()
+        .find(|stored| stored.app == AppKind::Codex && stored.provider.id == BUNDLE)
+        .unwrap();
+    set_surface_enabled(&mut codex.provider, false);
+
+    let descriptor =
+        crate::domain::sharing::router_contract::descriptor_for_share(&share, &providers);
+
+    assert!(descriptor.support.claude && !descriptor.support.codex && !descriptor.support.gemini);
+    let configured = descriptor
+        .configured_support
+        .expect("the Share still exposes Codex, which the Client disabled");
+    assert!(configured.claude && configured.codex && !configured.gemini);
+}
+
+#[tokio::test]
+async fn usd_preview_uses_only_callable_surfaces_for_unrestricted_bundle_share() {
+    let state = fixture_state("share-usd-effective-apps").await;
+    let share = create_bundle_share(&state).await;
+    assert!(share.enabled_apps.is_none());
+    state
+        .mutate_providers_immediate(|store| {
+            let claude = store
+                .providers
+                .iter_mut()
+                .find(|provider| provider.app == AppKind::Claude && provider.provider.id == BUNDLE)
+                .unwrap();
+            set_surface_enabled(&mut claude.provider, false);
+        })
+        .await
+        .unwrap();
+    let preview = state
+        .preview_share_value_quota(&share.id, share.config_revision, BTreeMap::new())
+        .await
+        .unwrap();
+    let checks = preview["checks"].as_array().unwrap();
+    let text_checks: Vec<_> = checks
+        .iter()
+        .filter(|check| check["code"] == "text_surface")
+        .collect();
+    assert_eq!(text_checks.len(), 1, "{checks:?}");
+    assert_eq!(text_checks[0]["app"], "codex");
+}
+
+#[tokio::test]
+async fn client_description_edit_keeps_a_router_narrowed_app_choice() {
+    let state = fixture_state("share-apps-description").await;
+    let share = create_bundle_share(&state).await;
+    let narrowed = state
+        .apply_router_share_settings_patch_immediate(&share.id, claude_only_patch())
+        .await
+        .unwrap()
+        .unwrap();
+    let providers_before = bundle_surface_snapshot(&state).await;
+
+    let mut command = bundle_command(Some(&narrowed));
+    command["description"] = json!("Edited on the Client");
+    let saved = web_save_provider_bundle_share(&state, &command, None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(saved.description.as_deref(), Some("Edited on the Client"));
+    assert_eq!(saved.enabled_apps, Some(BTreeSet::from([AppKind::Claude])));
+    assert_eq!(bundle_surface_snapshot(&state).await, providers_before);
+}
+
+// ---- Item 2: public free access needs the Router's consent first ----
+
+#[tokio::test]
+async fn router_market_conflict_rejects_free_access_before_anything_is_written() {
+    let state = fixture_state("share-free-conflict").await;
+    let share = create_bundle_share(&state).await;
+    let (url, router) = spawn_mock_router().await;
+    register_router(&state, &url).await;
+    *router.intent_rejection.lock().unwrap() = Some((
+        409,
+        json!({
+            "code": "SHARE_FREE_ACCESS_MARKET_CONFLICT",
+            "message": "public free Share cannot have an active Share Market listing or subscription",
+            "details": {"shareId": share.id, "activeListings": 1, "activeRentals": 2},
+            "errorId": "fixture"
+        }),
+    ));
+    let before = stored_share(&state, &share.id).await;
+
+    let error = web_save_provider_bundle_share(&state, &free_access_command(&before), None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(error.code, Some(SHARE_FREE_ACCESS_MARKET_CONFLICT));
+    assert_eq!(error.retryable, Some(false));
+    let details = error.details.as_deref().unwrap();
+    assert_eq!(details["activeListings"], 1);
+    assert_eq!(details["activeRentals"], 2);
+    assert_unchanged(&before, &stored_share(&state, &share.id).await);
+    assert_eq!(router.intents.load(Ordering::SeqCst), 1);
+    assert_eq!(router.claims.load(Ordering::SeqCst), 0);
+    assert!(router.syncs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn settings_patch_to_free_access_is_rejected_on_a_market_conflict() {
+    let state = fixture_state("share-free-patch-conflict").await;
+    let share = create_bundle_share(&state).await;
+    let (url, router) = spawn_mock_router().await;
+    register_router(&state, &url).await;
+    *router.intent_rejection.lock().unwrap() = Some((
+        409,
+        json!({"code": "SHARE_FREE_ACCESS_MARKET_CONFLICT", "message": "listed", "details": {}}),
+    ));
+    let before = stored_share(&state, &share.id).await;
+
+    let error = web_patch_share_settings(
+        &state,
+        &json!({"shareId": share.id}),
+        ShareSettingsPatch {
+            free_access: Some(true),
+            ..ShareSettingsPatch::default()
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(error.code, Some(SHARE_FREE_ACCESS_MARKET_CONFLICT));
+    assert_unchanged(&before, &stored_share(&state, &share.id).await);
+}
+
+#[tokio::test]
+async fn every_share_upsert_entry_point_checks_the_market_before_persisting() {
+    let state = fixture_state("share-upsert-market-conflict").await;
+    let share = create_bundle_share(&state).await;
+    let (url, router) = spawn_mock_router().await;
+    register_router(&state, &url).await;
+    *router.intent_rejection.lock().unwrap() = Some((
+        409,
+        json!({
+            "code": "SHARE_FREE_ACCESS_MARKET_CONFLICT",
+            "message": "listed",
+            "details": {"shareId": share.id}
+        }),
+    ));
+    let mut imported = share.clone();
+    imported.free_access = true;
+    for (path, input) in [
+        ("/api/shares", upsert_command(&share)),
+        (
+            "/web-api/invoke/create_share",
+            json!({"params": upsert_command(&share)}),
+        ),
+        ("/api/shares/import", json!({"shares": [imported]})),
+    ] {
+        let (status, body) = post_share_save(&state, path, input).await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{path}: {body}");
+        assert_eq!(
+            body["code"], SHARE_FREE_ACCESS_MARKET_CONFLICT,
+            "{path}: {body}"
+        );
+        assert_unchanged(&share, &stored_share(&state, &share.id).await);
+    }
+    assert_eq!(router.intents.load(Ordering::SeqCst), 3);
+    assert_eq!(router.claims.load(Ordering::SeqCst), 0);
+    assert!(router.syncs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn public_upsert_publishes_only_after_local_durability() {
+    let state = fixture_state("share-upsert-persist-first").await;
+    let share = create_bundle_share(&state).await;
+    let (url, router) = spawn_mock_router().await;
+    register_router(&state, &url).await;
+    *router.observe_commit.lock().unwrap() = Some(state.clone());
+
+    let mut command = upsert_command(&share);
+    command["tunnelSubdomain"] = json!("preflight-renamed");
+    let (status, body) = post_share_save(&state, "/api/shares", command).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["share"]["freeAccess"], true);
+    assert_eq!(body["routerSync"]["status"], "synced");
+    assert_eq!(router.intents.load(Ordering::SeqCst), 1);
+    assert_eq!(router.claims.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        router.subdomain_intents.lock().unwrap()[0]["subdomain"],
+        "preflight-renamed--preflight-client"
+    );
+    assert_eq!(
+        *router.access_at_publish.lock().unwrap(),
+        vec![(true, true)]
+    );
+    assert!(router.cancellations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_definitive_sync_conflict_restores_private_access_and_reports_the_result() {
+    let state = fixture_state("share-upsert-market-rollback").await;
+    let share = create_bundle_share(&state).await;
+    let (url, router) = spawn_mock_router().await;
+    register_router(&state, &url).await;
+    *router.observe_commit.lock().unwrap() = Some(state.clone());
+    *router.sync_rejection.lock().unwrap() = Some((
+        409,
+        json!({
+            "code": "SHARE_FREE_ACCESS_MARKET_CONFLICT",
+            "message": "listed after reservation expired",
+            "details": {"shareId": share.id}
+        }),
+    ));
+    let (status, body) = post_share_save(&state, "/api/shares", upsert_command(&share)).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["share"]["freeAccess"], false);
+    assert_eq!(body["routerSync"]["status"], "rejected");
+    assert_eq!(
+        body["routerSync"]["code"],
+        SHARE_FREE_ACCESS_MARKET_CONFLICT
+    );
+    assert!(body["routerSync"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("off locally"));
+    assert_eq!(
+        *router.access_at_publish.lock().unwrap(),
+        vec![(true, true), (false, false)]
+    );
+}
+
+#[tokio::test]
+async fn unreachable_router_refuses_free_access() {
+    let state = fixture_state("share-free-unreachable").await;
+    let share = create_bundle_share(&state).await;
+    register_router(&state, "http://127.0.0.1:9").await;
+    let before = stored_share(&state, &share.id).await;
+    let error = web_save_provider_bundle_share(&state, &free_access_command(&before), None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error.code, Some(SHARE_FREE_ACCESS_ROUTER_UNAVAILABLE));
+    assert_unchanged(&before, &stored_share(&state, &share.id).await);
+}
+
+#[tokio::test]
+async fn unregistered_router_refuses_free_access() {
+    let state = fixture_state("share-free-unregistered").await;
+    let share = create_bundle_share(&state).await;
+    let before = stored_share(&state, &share.id).await;
+
+    let error = web_save_provider_bundle_share(&state, &free_access_command(&before), None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error.code, Some(SHARE_FREE_ACCESS_ROUTER_UNAVAILABLE));
+    assert_unchanged(&before, &stored_share(&state, &share.id).await);
+}
+
+#[tokio::test]
+async fn failed_local_commit_releases_both_holds_without_moving_the_host() {
+    let state = fixture_state("share-free-reconcile").await;
+    let share = create_bundle_share(&state).await;
+    let (url, router) = spawn_mock_router().await;
+    register_router(&state, &url).await;
+    *router.bump_after_subdomain_intent.lock().unwrap() = Some((state.clone(), share.id.clone()));
+    let before = stored_share(&state, &share.id).await;
+    let mut command = free_access_command(&before);
+    command["subdomain"] = json!("preflight-renamed");
+
+    let error = web_save_provider_bundle_share(&state, &command, None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(error.code, Some("tokenswitch_share_revision_conflict"));
+    let after = stored_share(&state, &share.id).await;
+    assert!(!after.free_access);
+    assert_eq!(after.tunnel_subdomain, before.tunnel_subdomain);
+    assert_eq!(router.intents.load(Ordering::SeqCst), 1);
+    assert_eq!(router.claims.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        router.subdomain_intents.lock().unwrap()[0]["subdomain"],
+        "preflight-renamed--preflight-client"
+    );
+    let cancellations = router.cancellations.lock().unwrap();
+    assert_eq!(cancellations.len(), 1);
+    assert_eq!(cancellations[0]["shareId"], share.id);
+    assert_eq!(cancellations[0]["intentId"], "fixture-free-access");
+    let subdomain_cancellations = router.subdomain_cancellations.lock().unwrap();
+    assert_eq!(subdomain_cancellations.len(), 1);
+    assert_eq!(subdomain_cancellations[0]["shareId"], share.id);
+    assert_eq!(subdomain_cancellations[0]["intentId"], "fixture-subdomain");
+    assert!(router.syncs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn uncertain_host_reservation_leaves_the_share_unchanged_and_cancels_the_known_hold() {
+    let state = fixture_state("share-free-uncertain-claim").await;
+    let share = create_bundle_share(&state).await;
+    let (url, router) = spawn_mock_router().await;
+    register_router(&state, &url).await;
+    router
+        .lose_subdomain_intent_response
+        .store(true, Ordering::SeqCst);
+    let mut command = free_access_command(&share);
+    command["subdomain"] = json!("preflight-renamed");
+
+    let error = web_save_provider_bundle_share(&state, &command, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_unchanged(&share, &stored_share(&state, &share.id).await);
+    assert_eq!(router.claims.load(Ordering::SeqCst), 0);
+    assert_eq!(router.subdomain_intents.lock().unwrap().len(), 1);
+    assert_eq!(router.cancellations.lock().unwrap().len(), 1);
+    assert!(router.subdomain_cancellations.lock().unwrap().is_empty());
+    assert!(router.syncs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restoring_an_old_public_snapshot_cannot_replace_a_newer_private_share() {
+    let old_state = fixture_state("share-public-backup").await;
+    let mut backup = create_bundle_share(&old_state).await;
+    backup.free_access = true;
+    backup.config_revision = 5;
+    backup.descriptor_generation = 4;
+    let state = fixture_state("share-public-backup-stale").await;
+    let (url, router) = spawn_mock_router().await;
+    register_router(&state, &url).await;
+    *router.current_share.lock().unwrap() = Some(json!({
+        "configRevision": 6, "descriptorGeneration": 5, "freeAccess": false
+    }));
+
+    let (status, body) =
+        post_share_save(&state, "/api/shares/import", json!({ "shares": [backup] })).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "tokenswitch_share_revision_conflict");
+    assert!(state.shares.read().await.get(&backup.id).is_none());
+    assert_eq!(router.cancellations.lock().unwrap().len(), 1);
+    assert!(router.syncs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restoring_public_access_requires_a_router_while_private_import_stays_local() {
+    let old_state = fixture_state("share-offline-backup").await;
+    let mut backup = create_bundle_share(&old_state).await;
+    let state = fixture_state("share-offline-backup-restore").await;
+    backup.free_access = true;
+
+    let (status, body) =
+        post_share_save(&state, "/api/shares/import", json!({ "shares": [backup] })).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "{body}"
+    );
+    assert_eq!(body["code"], SHARE_FREE_ACCESS_ROUTER_UNAVAILABLE);
+    assert!(state.shares.read().await.get(&backup.id).is_none());
+
+    backup.free_access = false;
+    let (status, body) =
+        post_share_save(&state, "/api/shares/import", json!({ "shares": [backup] })).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert!(!stored_share(&state, &backup.id).await.free_access);
+}
+
+#[tokio::test]
+async fn a_valid_public_restore_discards_backup_acks_and_publishes_above_the_router_floor() {
+    let old_state = fixture_state("share-public-backup-ack").await;
+    let mut backup = create_bundle_share(&old_state).await;
+    backup.free_access = true;
+    backup.config_revision = 5;
+    backup.descriptor_generation = 4;
+    backup.router_synced_revision = 5;
+    backup.router_synced_descriptor_generation = 4;
+    backup.router_synced_descriptor_fingerprint = Some("backup-ack".into());
+    let id = backup.id.clone();
+    let state = fixture_state("share-public-backup-restore").await;
+    let (url, router) = spawn_mock_router().await;
+    register_router(&state, &url).await;
+    *router.observe_commit.lock().unwrap() = Some(state.clone());
+    *router.current_share.lock().unwrap() = Some(json!({
+        "configRevision": 7, "descriptorGeneration": 8, "freeAccess": true
+    }));
+
+    let (status, body) =
+        post_share_save(&state, "/api/shares/import", json!({ "shares": [backup] })).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let saved = stored_share(&state, &id).await;
+            if saved.router_synced_revision == saved.config_revision {
+                assert!(saved.config_revision > 7);
+                assert!(saved.descriptor_generation > 8);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the imported public Share is synchronized");
+    assert_eq!(
+        *router.access_at_publish.lock().unwrap(),
+        vec![(true, true)]
+    );
+}

@@ -155,6 +155,8 @@ pub struct ShareSettingsEditContext {
     pub expected_config_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_configured_support: Option<bool>,
 }
 
 /// One-shot opening balance for a genuinely new ordinary grant.
@@ -651,6 +653,11 @@ pub struct ShareDescriptor {
     pub expires_at: String,
     #[serde(default)]
     pub support: ShareSupport,
+    /// The Apps selected on the Share before disabled Provider surfaces are
+    /// removed. Its presence also confirms that this Client applies App edits
+    /// to the Share. Routers must announce `shareConfiguredSupportV1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_support: Option<ShareSupport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_provider: Option<ShareUpstreamProvider>,
     #[serde(default)]
@@ -1221,47 +1228,24 @@ pub fn descriptor_for_share_with_accounts_and_usage(
     accounts: Option<&AccountStore>,
     usage: Option<&UsageStore>,
 ) -> ShareDescriptor {
-    let mut bindings = BTreeMap::new();
-    if share.bindings.is_empty() {
-        if !share.provider_type.is_retired() {
-            bindings.insert(share.app, share.provider_id.clone());
-        }
-    } else {
-        for binding in &share.bindings {
-            if !binding.provider_type.is_retired() {
-                bindings.insert(binding.app, binding.provider_id.clone());
-            }
-        }
-    }
-
-    bindings.retain(|app, id| {
-        providers
-            .providers
-            .iter()
-            .find(|p| p.app == *app && &p.provider.id == id)
-            .map_or(*app != AppKind::Gemini, |p| p.supports_client_app())
-    });
+    let bindings = crate::domain::sharing::shares::routable_bindings(share, providers);
     let primary_app = if bindings.contains_key(&share.app) {
         share.app
     } else {
         bindings.keys().next().copied().unwrap_or(share.app)
     };
     let primary_id = bindings.get(&primary_app).cloned();
-    let mut enabled_apps = crate::domain::sharing::shares::share_enabled_apps(share);
-    enabled_apps.retain(|app| bindings.contains_key(app));
-    for (app, provider_id) in &bindings {
-        let Some(provider) = providers
-            .providers
-            .iter()
-            .find(|item| item.app == *app && item.provider.id == *provider_id)
-        else {
-            continue;
-        };
-        if !surface_enabled(&provider.provider) {
-            enabled_apps.remove(app);
-        }
-    }
+    // The Share's own App choice, then the callable Apps: that choice
+    // intersected with the Surfaces the Client keeps enabled.
+    let mut configured_apps = crate::domain::sharing::shares::share_enabled_apps(share);
+    configured_apps.retain(|app| bindings.contains_key(app));
+    let enabled_apps = crate::domain::sharing::shares::callable_bindings(share, providers)
+        .into_keys()
+        .collect();
     let support = crate::domain::sharing::shares::support_from_enabled_apps(&enabled_apps);
+    let configured_support = Some(crate::domain::sharing::shares::support_from_enabled_apps(
+        &configured_apps,
+    ));
 
     let mut app_runtimes = ShareAppRuntimes::default();
     let mut app_providers = ShareAppProviders::default();
@@ -1535,6 +1519,7 @@ pub fn descriptor_for_share_with_accounts_and_usage(
         created_at: share_created_at_rfc3339(share),
         expires_at: share_expires_at_rfc3339(share.expires_at),
         support,
+        configured_support,
         upstream_provider: primary_upstream,
         app_runtimes,
         app_providers,

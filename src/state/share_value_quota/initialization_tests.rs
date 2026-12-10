@@ -284,6 +284,7 @@ mod value_usage_initialization_tests {
             operation_id: "another-operation".into(),
             expected_config_revision: saved.config_revision,
             actor: Some("owner@example.com".into()),
+            requires_configured_support: None,
         });
         existing
             .user_grant_edits

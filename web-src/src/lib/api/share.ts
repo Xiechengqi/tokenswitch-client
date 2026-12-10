@@ -207,6 +207,8 @@ export interface ShareRecord {
   routerSyncedDescriptorGeneration: number;
   routerSyncedDescriptorFingerprint?: string | null;
   routerLastSyncError?: string | null;
+  /** Where this save stands on the Router; only on Share save responses. */
+  routerSync?: ShareRouterSync;
   allowPersonalCredits: boolean;
   autoConsumeBankedReset: boolean;
   bankedResetExpiryLeadMinutes: number;
@@ -215,6 +217,23 @@ export interface ShareRecord {
   capabilityConsent?: CapabilityConsent;
   grokMediaPolicy?: GrokMediaPolicy;
   userGrants: ShareUserGrantMap;
+}
+
+export type ShareRouterSyncStatus =
+  | "synced"
+  | "pending"
+  | "rejected"
+  | "local_only";
+
+/**
+ * Returned with a Share save. `pending` saved locally and keeps retrying;
+ * `rejected` means the Router refused the saved version (see `code`);
+ * `local_only` means no Router is registered.
+ */
+export interface ShareRouterSync {
+  status: ShareRouterSyncStatus;
+  code?: string;
+  message?: string;
 }
 
 export interface GrokMediaPolicy {

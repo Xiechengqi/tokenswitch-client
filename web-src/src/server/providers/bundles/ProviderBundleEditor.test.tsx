@@ -14,12 +14,13 @@ import { ProviderBundlesPage } from "./ProviderBundlesPage";
 
 const mocks = vi.hoisted(() => ({
   upsertBundle: vi.fn(), getBundle: vi.fn(), shareSave: vi.fn(), toastError: vi.fn(), onSaved: vi.fn(),
+  toastSuccess: vi.fn(), toastWarning: vi.fn(),
   validateBundleDraft: vi.fn(), previewGrant: vi.fn(), preflight: vi.fn(),
   shares: [] as ShareRecord[],
   fetchBuddyAccountModels: vi.fn(), fetchDevinAccountModels: vi.fn(), getBundles: vi.fn(), getBundleDeletePreview: vi.fn(),
   accounts: [] as ManagedAuthAccount[],
 }));
-vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: mocks.toastSuccess, warning: mocks.toastWarning } }));
 vi.mock("@/lib/api/providers", () => ({ providersApi: {
   upsertBundle: mocks.upsertBundle,
   getBundle: mocks.getBundle,
@@ -581,4 +582,96 @@ it("reviews after cancellation and replays a reviewed Share save after losing th
     await act(async () => root.unmount());
     client.clear(); container.remove();
   }
+});
+
+describe("Provider Bundle editor Router sync outcome", () => {
+  function boundShare(bundle: ProviderBundleView): ShareRecord {
+    return normalizeShareRecord({ id: "sync-share", bindings: { codex: bundle.id }, ownerEmail: "owner@example.com",
+      status: "active", shareSlug: "sync-share", expiresAt: "2099-01-01T00:00:00Z", configRevision: 1 })!;
+  }
+
+  async function renameAndSave(bundle: ProviderBundleView, run: (container: HTMLElement) => Promise<void>) {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}>
+        <ProviderBundleEditor bundle={bundle} onSaved={mocks.onSaved} onCancel={() => {}} />
+      </QueryClientProvider>));
+      await act(async () => {
+        const input = container.querySelector<HTMLInputElement>("#bundle-field-name")!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Renamed");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => saveButton().click());
+      await run(container);
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+      container.remove();
+    }
+  }
+
+  it("does not report success while the Router has not taken the save", async () => {
+    const bundle = fixture();
+    const share = boundShare(bundle);
+    mocks.shares = [share];
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, name: "Renamed", revision: 2 });
+    mocks.shareSave.mockResolvedValue({ ...share, configRevision: 2, routerSync: { status: "pending" } });
+    await renameAndSave(bundle, async () => {
+      expect(mocks.shareSave).toHaveBeenCalledTimes(1);
+      expect(mocks.toastWarning).toHaveBeenCalledWith(i18n.t("providerBundle.shareRouterPending"), expect.anything());
+      expect(mocks.toastSuccess).not.toHaveBeenCalled();
+      expect(mocks.toastError).not.toHaveBeenCalled();
+    });
+  });
+
+  it("reports success only when the Router holds the save", async () => {
+    const bundle = fixture();
+    const share = boundShare(bundle);
+    mocks.shares = [share];
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, name: "Renamed", revision: 2 });
+    mocks.shareSave.mockResolvedValue({ ...share, configRevision: 2, routerSync: { status: "synced" } });
+    await renameAndSave(bundle, async () => {
+      expect(mocks.toastSuccess).toHaveBeenCalledTimes(1);
+      expect(mocks.toastWarning).not.toHaveBeenCalled();
+      expect(mocks.onSaved).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("shows the Market copy beside the access mode when the Router refuses public free access", async () => {
+    const bundle = fixture();
+    const share = boundShare(bundle);
+    mocks.shares = [share];
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, name: "Renamed", revision: 2 });
+    mocks.shareSave.mockRejectedValue(new HttpResponseError("Share is listed on the Market", 409, {
+      code: "SHARE_FREE_ACCESS_MARKET_CONFLICT", retryable: false,
+      details: { shareId: share.id, activeListings: 1, activeRentals: 0 },
+    }));
+    const copy = i18n.t("providerBundle.shareFreeAccessMarketConflict");
+    await renameAndSave(bundle, async (container) => {
+      expect(mocks.shareSave).toHaveBeenCalledTimes(1);
+      expect(container.querySelector("#bundle-share-access-error")?.textContent).toBe(copy);
+      expect(mocks.toastError).toHaveBeenCalledWith(i18n.t("providerBundle.shareSaveFailed", { error: copy }));
+      expect(mocks.toastSuccess).not.toHaveBeenCalled();
+      expect(mocks.onSaved).not.toHaveBeenCalled();
+    });
+  });
+
+  it("shows the Market copy when the save comes back rejected by the Router", async () => {
+    const bundle = fixture();
+    const share = boundShare(bundle);
+    mocks.shares = [share];
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, name: "Renamed", revision: 2 });
+    mocks.shareSave.mockResolvedValue({ ...share, configRevision: 2,
+      routerSync: { status: "rejected", code: "SHARE_FREE_ACCESS_MARKET_CONFLICT", message: "listed" } });
+    const copy = i18n.t("providerBundle.shareFreeAccessMarketConflict");
+    await renameAndSave(bundle, async (container) => {
+      expect(container.querySelector("#bundle-share-access-error")?.textContent).toBe(copy);
+      expect(mocks.toastError).toHaveBeenCalledWith(copy, expect.anything());
+      expect(mocks.toastSuccess).not.toHaveBeenCalled();
+      expect(mocks.onSaved).not.toHaveBeenCalled();
+    });
+  });
 });

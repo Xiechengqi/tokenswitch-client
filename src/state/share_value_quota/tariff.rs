@@ -32,8 +32,8 @@ impl ServerStateInner {
             Err(_) => return Ok(Vec::new()),
         };
         let mut checks = Vec::new();
-        for binding in enabled_bindings(share, providers) {
-            let Some(plan) = providers.runtime_plan(binding.app, &binding.provider_id) else {
+        for (app, provider_id) in callable_bindings(share, providers) {
+            let Some(plan) = providers.runtime_plan(app, &provider_id) else {
                 continue;
             };
             if !crate::domain::usage::value_pricing::supports_value_text_runtime(
@@ -52,7 +52,7 @@ impl ServerStateInner {
                         )
                     else {
                         let mut check = serde_json::json!({"code":"model_price_coverage","ready":false,
-                            "app":binding.app,"providerId":binding.provider_id,"profileId":plan.profile_id.as_str(),
+                            "app":app,"providerId":provider_id,"profileId":plan.profile_id.as_str(),
                             "driverId":plan.driver_id.as_str(),"model":upstream_model,
                             "scope":"configured_model","reasonCode":"model_unresolved"});
                         owner_unpriced(&mut check);
@@ -68,8 +68,8 @@ impl ServerStateInner {
                     )?;
                     let mut check = serde_json::to_value(coverage)?;
                     check["code"] = "model_price_coverage".into();
-                    check["app"] = serde_json::to_value(binding.app)?;
-                    check["providerId"] = binding.provider_id.clone().into();
+                    check["app"] = serde_json::to_value(app)?;
+                    check["providerId"] = provider_id.clone().into();
                     check["profileId"] = plan.profile_id.as_str().into();
                     check["driverId"] = plan.driver_id.as_str().into();
                     check["scope"] = "configured_model".into();
@@ -83,9 +83,11 @@ impl ServerStateInner {
                 RuntimeModelPolicy::Passthrough => {
                     // Caller-chosen models cannot be enumerated safely. Each
                     // request still proves its exact execution model and tier.
-                    checks.push(serde_json::json!({"code":"model_price_coverage","ready":true,"app":binding.app,
-                        "providerId":binding.provider_id,"profileId":plan.profile_id.as_str(),
-                        "driverId":plan.driver_id.as_str(),"scope":"request_time"}));
+                    checks.push(
+                        serde_json::json!({"code":"model_price_coverage","ready":true,"app":app,
+                        "providerId":provider_id,"profileId":plan.profile_id.as_str(),
+                        "driverId":plan.driver_id.as_str(),"scope":"request_time"}),
+                    );
                 }
             }
         }

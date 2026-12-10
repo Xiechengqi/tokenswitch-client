@@ -106,6 +106,7 @@ async fn capability_enable_search(
                 operation_id: operation_id.into(),
                 expected_config_revision: share.config_revision,
                 actor: Some("owner@example.com".into()),
+                requires_configured_support: None,
             },
         ),
         ..Default::default()
@@ -853,6 +854,7 @@ async fn capability_only_edit_preserves_scheduled_financial_terms_usage_and_acti
             operation_id: "scheduled-capability-edit".into(),
             expected_config_revision: before.config_revision,
             actor: Some("owner@example.com".into()),
+            requires_configured_support: None,
         }),
         ..Default::default()
     };
@@ -1016,6 +1018,7 @@ async fn grant_capability_save_is_personal_signed_and_replayable() {
             operation_id: "personal-capability-1".into(),
             expected_config_revision: before.config_revision,
             actor: None,
+            requires_configured_support: None,
         }),
         ..Default::default()
     };

@@ -6202,33 +6202,63 @@ async fn router_log_retry_syncs_canonical_uuid_request_ids() {
     assert_eq!(synced.router_sync_attempt_count, 1);
 }
 
+fn share_save_test_intent() -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "intentId": "fixture-subdomain-intent",
+        "expiresAt": "2099-01-01T00:00:00Z"
+    }))
+}
+
+async fn wait_for_share_save_capabilities(state: &ServerState) {
+    tokenswitch_client::state::spawn_installation_heartbeat(state.clone());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state
+            .mutate_shares(|shares| shares.last_router_heartbeat_ms.is_some())
+            .await
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Client negotiated Share save intents");
+}
+
 #[tokio::test]
 async fn provider_share_settings_are_saved_atomically() {
-    let claim_count = Arc::new(AtomicUsize::new(0));
-    let claim_started = Arc::new(tokio::sync::Notify::new());
-    let claim_release = Arc::new(tokio::sync::Notify::new());
+    let reservation_count = Arc::new(AtomicUsize::new(0));
+    let reservation_started = Arc::new(tokio::sync::Notify::new());
+    let reservation_release = Arc::new(tokio::sync::Notify::new());
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let router_addr = listener.local_addr().unwrap();
-    let route_claim_count = claim_count.clone();
-    let route_claim_started = claim_started.clone();
-    let route_claim_release = claim_release.clone();
+    let route_reservation_count = reservation_count.clone();
+    let route_reservation_started = reservation_started.clone();
+    let route_reservation_release = reservation_release.clone();
     let router = Router::new()
         .route(
-            "/v1/shares/claim-subdomain",
+            "/v1/shares/subdomain-intent",
             post(move || {
-                let claim_count = route_claim_count.clone();
-                let claim_started = route_claim_started.clone();
-                let claim_release = route_claim_release.clone();
+                let reservation_count = route_reservation_count.clone();
+                let reservation_started = route_reservation_started.clone();
+                let reservation_release = route_reservation_release.clone();
                 async move {
-                    if claim_count.fetch_add(1, Ordering::SeqCst) == 1 {
-                        claim_started.notify_one();
-                        claim_release.notified().await;
+                    if reservation_count.fetch_add(1, Ordering::SeqCst) == 1 {
+                        reservation_started.notify_one();
+                        reservation_release.notified().await;
                     }
-                    StatusCode::OK
+                    share_save_test_intent()
                 }
             }),
+        )
+        .route(
+            "/v1/installations/heartbeat",
+            post(async || Json(json!({"capabilities": ["shareSubdomainIntentV1"]}))),
+        )
+        .route(
+            "/v1/shares/subdomain-intent/cancel",
+            post(async || Json(json!({"ok": true}))),
         )
         .route("/v1/shares/batch-sync", post(|| async { StatusCode::OK }))
         .route(
@@ -6252,6 +6282,7 @@ async fn provider_share_settings_are_saved_atomically() {
         },
     );
     state.replace_config(config).await.unwrap();
+    wait_for_share_save_capabilities(&state).await;
 
     let mut input = test_share_input("share-provider-save", "provider-save", ProviderType::Codex);
     input.tunnel_subdomain = Some("before-save".to_string());
@@ -6440,7 +6471,9 @@ async fn provider_share_settings_are_saved_atomically() {
             .await
             .unwrap()
     });
-    claim_started.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), reservation_started.notified())
+        .await
+        .expect("Router received the Share subdomain reservation");
     state
         .try_mutate_shares_immediate(|store| {
             store.apply_settings_patch(
@@ -6454,7 +6487,7 @@ async fn provider_share_settings_are_saved_atomically() {
         .await
         .unwrap()
         .unwrap();
-    claim_release.notify_one();
+    reservation_release.notify_one();
 
     let stale = pending_save.await.unwrap();
     let stale_status = stale.status();
@@ -6474,34 +6507,42 @@ async fn provider_share_settings_are_saved_atomically() {
         Some("concurrent editor wins")
     );
     assert_eq!(stored.tunnel_subdomain.as_deref(), Some("after-save"));
-    assert_eq!(stored.router_synced_revision, stored.config_revision);
+    assert_eq!(stored.router_synced_revision, saved_revision);
     assert!(stored.router_last_sync_error.is_none());
 }
 
 #[tokio::test]
-async fn share_subdomain_update_compensates_a_claim_lost_to_a_concurrent_edit() {
-    let claim_started = Arc::new(tokio::sync::Notify::new());
-    let claim_release = Arc::new(tokio::sync::Notify::new());
+async fn share_subdomain_update_releases_a_reservation_lost_to_a_concurrent_edit() {
+    let reservation_started = Arc::new(tokio::sync::Notify::new());
+    let reservation_release = Arc::new(tokio::sync::Notify::new());
     let batch_sync_count = Arc::new(AtomicUsize::new(0));
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let router_addr = listener.local_addr().unwrap();
-    let route_claim_started = claim_started.clone();
-    let route_claim_release = claim_release.clone();
+    let route_reservation_started = reservation_started.clone();
+    let route_reservation_release = reservation_release.clone();
     let route_batch_sync_count = batch_sync_count.clone();
     let router = Router::new()
         .route(
-            "/v1/shares/claim-subdomain",
+            "/v1/shares/subdomain-intent",
             post(move || {
-                let claim_started = route_claim_started.clone();
-                let claim_release = route_claim_release.clone();
+                let reservation_started = route_reservation_started.clone();
+                let reservation_release = route_reservation_release.clone();
                 async move {
-                    claim_started.notify_one();
-                    claim_release.notified().await;
-                    StatusCode::OK
+                    reservation_started.notify_one();
+                    reservation_release.notified().await;
+                    share_save_test_intent()
                 }
             }),
+        )
+        .route(
+            "/v1/installations/heartbeat",
+            post(async || Json(json!({"capabilities": ["shareSubdomainIntentV1"]}))),
+        )
+        .route(
+            "/v1/shares/subdomain-intent/cancel",
+            post(async || Json(json!({"ok": true}))),
         )
         .route(
             "/v1/shares/batch-sync",
@@ -6531,6 +6572,7 @@ async fn share_subdomain_update_compensates_a_claim_lost_to_a_concurrent_edit() 
         },
     );
     state.replace_config(config).await.unwrap();
+    wait_for_share_save_capabilities(&state).await;
 
     let mut input = test_share_input(
         "share-subdomain-cas",
@@ -6561,7 +6603,9 @@ async fn share_subdomain_update_compensates_a_claim_lost_to_a_concurrent_edit() 
             .await
             .unwrap()
     });
-    claim_started.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), reservation_started.notified())
+        .await
+        .expect("Router received the Share subdomain reservation");
     state
         .try_mutate_shares_immediate(|store| {
             store.apply_settings_patch(
@@ -6575,7 +6619,7 @@ async fn share_subdomain_update_compensates_a_claim_lost_to_a_concurrent_edit() 
         .await
         .unwrap()
         .unwrap();
-    claim_release.notify_one();
+    reservation_release.notify_one();
 
     let response = pending_update.await.unwrap();
     let status = response.status();
@@ -6591,8 +6635,8 @@ async fn share_subdomain_update_compensates_a_claim_lost_to_a_concurrent_edit() 
         stored.tunnel_subdomain.as_deref(),
         Some("before-subdomain-cas")
     );
-    assert_eq!(batch_sync_count.load(Ordering::SeqCst), 1);
-    assert_eq!(stored.router_synced_revision, stored.config_revision);
+    assert_eq!(batch_sync_count.load(Ordering::SeqCst), 0);
+    assert_eq!(stored.router_synced_revision, 0);
     assert!(stored.router_last_sync_error.is_none());
 }
 
@@ -10561,7 +10605,7 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
                     "enabled": true,
                     "subdomain": "bundle-share-grok-url",
                     "description": "One Bundle Share",
-                    "freeAccess": false,
+                    "freeAccess": true,
                     "tokenLimit": 500,
                     "parallelLimit": 5,
                     "expiresAt": "2035-01-01T00:00:00Z",
@@ -10631,7 +10675,7 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
             "enabled": false,
             "subdomain": "bundle-share-grok-url",
             "description": "Saved while paused",
-            "freeAccess": true,
+            "freeAccess": false,
             "tokenLimit": 250,
             "parallelLimit": 3,
             "expiresAt": "2036-01-01T00:00:00Z",
@@ -10653,9 +10697,8 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
         .share_in_flight
         .try_acquire(&share_id, None)
         .expect("test request should acquire the Share slot");
-    // Disabling a Bundle surface updates enabledApps but preserves the two
-    // stable bindings, so the policy save does not need the binding-mutation
-    // lock and may complete while an already-routed request drains.
+    // Disabling a Bundle surface preserves the Share's App selection and
+    // bindings, so the policy save can complete while a request drains.
     let reconciled = app
         .clone()
         .oneshot(json_request(
@@ -10675,9 +10718,9 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
     assert_eq!(reconciled["bindings"].as_array().map(Vec::len), Some(2));
     assert_eq!(reconciled["bindings"][0]["app"], "claude");
     assert_eq!(reconciled["bindings"][1]["app"], "codex");
-    assert_eq!(reconciled["enabledApps"], json!(["claude"]));
+    assert!(reconciled["enabledApps"].is_null());
     assert_eq!(reconciled["description"], "Saved while paused");
-    assert_eq!(reconciled["freeAccess"], true);
+    assert_eq!(reconciled["freeAccess"], false);
     assert_eq!(reconciled["tokenLimit"], 250);
     assert!(reconciled.get("acl").is_none());
     assert_eq!(
@@ -14175,6 +14218,14 @@ async fn share_reuse_is_explicit_and_shared_configuration_is_app_agnostic() {
         axum::serve(
             listener,
             Router::new()
+                .route(
+                    "/v1/installations/heartbeat",
+                    post(async || Json(json!({"capabilities": ["shareFreeAccessIntentV1"]}))),
+                )
+                .route(
+                    "/v1/shares/free-access-intent",
+                    post(async || share_save_test_intent()),
+                )
                 .route("/v1/shares/batch-sync", post(|| async { StatusCode::OK }))
                 .route(
                     "/v1/shares/runtime-refresh",
@@ -14194,6 +14245,7 @@ async fn share_reuse_is_explicit_and_shared_configuration_is_app_agnostic() {
     identity.public_key = BASE64_STANDARD.encode([8_u8; 32]);
     identity.private_key = BASE64_STANDARD.encode([7_u8; 32]);
     state.replace_config(config).await.unwrap();
+    wait_for_share_save_capabilities(&state).await;
     state
         .mutate_providers_immediate(|providers| {
             for (provider_app, provider_id) in [
@@ -14229,6 +14281,7 @@ async fn share_reuse_is_explicit_and_shared_configuration_is_app_agnostic() {
                 "description": "created from Claude",
                 "enabled": true,
                 "status": "active",
+                "freeAccess": true,
                 "autoStart": false,
                 "tokenLimit": 123,
                 "parallelLimit": 2
@@ -15751,13 +15804,10 @@ async fn share_user_usage_rebase_round_trips_over_the_invoke_wire_inner() {
 
     let created = state
         .mutate_shares_immediate(|store| {
-            store
-                .upsert(test_share_input(
-                    "share-usage-rebase",
-                    "provider-rebase",
-                    ProviderType::Codex,
-                ))
-                .unwrap()
+            let mut input =
+                test_share_input("share-usage-rebase", "provider-rebase", ProviderType::Codex);
+            input.tunnel_subdomain = Some("rebase-share".to_string());
+            store.upsert(input).unwrap()
         })
         .await
         .unwrap();

@@ -320,8 +320,17 @@ pub(in crate::api) async fn router_heartbeat(
     let now = now_ms();
     let config = state.config.read().await.clone();
     let http_client = state.http_client().await;
-    if let Err(error) =
-        crate::clients::router::client::pending_share_edits(&http_client, &config, Vec::new()).await
+    let configured_support = state
+        .router_supports_configured_support()
+        .await
+        .then_some(true);
+    if let Err(error) = crate::clients::router::client::pending_share_edits(
+        &http_client,
+        &config,
+        Vec::new(),
+        configured_support,
+    )
+    .await
     {
         let message = format!("router heartbeat probe failed: {error}");
         state

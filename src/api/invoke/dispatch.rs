@@ -808,10 +808,11 @@ async fn web_invoke_dispatch(
             )
             .await?
             .0;
-            Ok(web_share_json(
-                &state.config_snapshot().await,
-                &response.share,
-            )?)
+            let mut value = web_share_json(&state.config_snapshot().await, &response.share)?;
+            if let Some(report) = response.router_sync {
+                value["routerSync"] = json!(report);
+            }
+            Ok(value)
         }
         "add_share_binding" => {
             let value = web_payload(&args, &["params", "input"]);
@@ -910,8 +911,11 @@ async fn web_invoke_dispatch(
         "email_auth_logout" => web_email_auth_logout(state).await,
         "save_provider_share" => {
             let operator = share_usage_operator(state, headers).await;
-            let share = Box::pin(web_save_provider_share(state, &args, operator)).await?;
-            web_share_with_grant_permissions(&share)
+            let (share, router_sync) =
+                Box::pin(web_save_provider_share(state, &args, operator)).await?;
+            let mut value = web_share_with_grant_permissions(&share)?;
+            value["routerSync"] = json!(router_sync);
+            Ok(value)
         }
         "validate_provider_bundle_draft" => {
             require_provider_write_contract(state, headers)?;
@@ -928,9 +932,14 @@ async fn web_invoke_dispatch(
         }
         "save_provider_bundle_share" => {
             let operator = share_usage_operator(state, headers).await;
-            let share = Box::pin(web_save_provider_bundle_share(state, &args, operator)).await?;
-            match share.as_ref() {
-                Some(share) => web_share_json(&state.config_snapshot().await, share),
+            let saved =
+                Box::pin(web_save_provider_bundle_share_with_sync(state, &args, operator)).await?;
+            match saved {
+                Some((share, router_sync)) => {
+                    let mut value = web_share_json(&state.config_snapshot().await, &share)?;
+                    value["routerSync"] = json!(router_sync);
+                    Ok(value)
+                }
                 None => Ok(Value::Null),
             }
         }
@@ -1935,7 +1944,11 @@ async fn web_invoke_dispatch(
             )
             .await?
             .0;
-            Ok(json!(response.share))
+            let mut share = json!(response.share);
+            if let Some(report) = response.router_sync {
+                share["routerSync"] = json!(report);
+            }
+            Ok(share)
         }
         "enable_share" => {
             let share_id = web_arg_share_id(&args)?;

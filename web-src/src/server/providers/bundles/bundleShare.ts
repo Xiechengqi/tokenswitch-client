@@ -128,6 +128,46 @@ export function isValidShareSlug(value: string): boolean {
   );
 }
 
+/** The Router refused public free access: the Share is still listed or rented. */
+export const SHARE_FREE_ACCESS_MARKET_CONFLICT = "SHARE_FREE_ACCESS_MARKET_CONFLICT";
+/** No reachable, registered Router could confirm public free access. */
+export const SHARE_FREE_ACCESS_ROUTER_UNAVAILABLE = "SHARE_FREE_ACCESS_ROUTER_UNAVAILABLE";
+
+/** The i18n key of an access-mode error, shown beside the access field. */
+export function shareAccessErrorKey(code: string | null | undefined): string | null {
+  if (code === SHARE_FREE_ACCESS_MARKET_CONFLICT) {
+    return "providerBundle.shareFreeAccessMarketConflict";
+  }
+  if (code === SHARE_FREE_ACCESS_ROUTER_UNAVAILABLE) {
+    return "providerBundle.shareFreeAccessRouterUnavailable";
+  }
+  return null;
+}
+
+export type BundleShareSaveNotice =
+  | { kind: "success" }
+  | { kind: "pending"; detail?: string }
+  | { kind: "rejected"; accessErrorKey: string | null; detail?: string };
+
+/**
+ * What the editor tells the owner after a Share save, read from the Client's
+ * `routerSync` report rather than guessed from revisions or error text.
+ */
+export function bundleShareSaveNotice(
+  share: ShareRecord | undefined,
+): BundleShareSaveNotice {
+  const sync = share?.routerSync;
+  if (sync?.status === "pending") return { kind: "pending", detail: sync.message };
+  if (sync?.status === "rejected") {
+    return {
+      kind: "rejected",
+      accessErrorKey: shareAccessErrorKey(sync.code),
+      detail: sync.message,
+    };
+  }
+  return { kind: "success" };
+}
+
 export function shareForBundle(
   shares: ShareRecord[] | undefined,
   bundleId: string,

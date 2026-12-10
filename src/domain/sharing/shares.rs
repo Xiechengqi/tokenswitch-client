@@ -882,6 +882,24 @@ fn share_bound_apps(share: &Share) -> BTreeSet<AppKind> {
 }
 
 impl Share {
+    /// A restored backup has no acknowledgement in this Client. Start the next
+    /// sync above the last revision known by the Router.
+    pub(crate) fn reset_router_sync_for_restore(
+        &mut self,
+        config_floor: u64,
+        generation_floor: u64,
+    ) {
+        self.config_revision = self.config_revision.max(config_floor).saturating_add(1);
+        self.descriptor_generation = self.descriptor_generation.max(generation_floor);
+        self.descriptor_fingerprint = None;
+        self.router_synced_revision = 0;
+        self.router_synced_descriptor_generation = 0;
+        self.router_synced_descriptor_fingerprint = None;
+        self.router_last_synced_at_ms = None;
+        self.router_last_sync_error = None;
+        self.router_url = None;
+    }
+
     pub(crate) fn bound_provider_type(&self, app: AppKind) -> Option<ProviderType> {
         if self.bindings.is_empty() && app == self.app {
             return Some(self.provider_type);
@@ -903,6 +921,44 @@ pub fn share_enabled_apps(share: &Share) -> BTreeSet<AppKind> {
 
 pub fn share_app_api_enabled(share: &Share, app: AppKind) -> bool {
     share_enabled_apps(share).contains(&app)
+}
+
+/// App → Provider for every binding the Share can route to at all: not a
+/// retired Provider type, and a Provider that still serves that Client App.
+pub fn routable_bindings(share: &Share, providers: &ProviderStore) -> BTreeMap<AppKind, String> {
+    let mut bindings = BTreeMap::new();
+    if share.bindings.is_empty() {
+        if !share.provider_type.is_retired() {
+            bindings.insert(share.app, share.provider_id.clone());
+        }
+    } else {
+        for binding in &share.bindings {
+            if !binding.provider_type.is_retired() {
+                bindings.insert(binding.app, binding.provider_id.clone());
+            }
+        }
+    }
+    bindings.retain(|app, id| {
+        providers
+            .providers
+            .iter()
+            .find(|p| p.app == *app && &p.provider.id == id)
+            .map_or(*app != AppKind::Gemini, |p| p.supports_client_app())
+    });
+    bindings
+}
+
+/// App → Provider for the Apps the Share can serve: the owner's App choice,
+/// intersected with routable bindings whose Provider Surface is enabled. The
+/// descriptor's `support` and USD metering readiness both read this set, so an
+/// App the Provider cannot serve neither proves nor blocks USD metering.
+pub fn callable_bindings(share: &Share, providers: &ProviderStore) -> BTreeMap<AppKind, String> {
+    let selected = share_enabled_apps(share);
+    let mut bindings = routable_bindings(share, providers);
+    bindings.retain(|app, provider_id| {
+        selected.contains(app) && !providers.surface_is_disabled(*app, provider_id)
+    });
+    bindings
 }
 
 pub fn support_from_enabled_apps(
@@ -1251,6 +1307,16 @@ impl ShareStore {
         self.upsert_with_capacity(input, None)
     }
 
+    pub(crate) fn share_for_upsert(&self, input: &UpsertShareInput) -> Option<&Share> {
+        match input.id.as_deref() {
+            Some(id) => self.get(id),
+            None => self
+                .shares
+                .iter()
+                .find(|share| share.app == input.app && share.provider_id == input.provider_id),
+        }
+    }
+
     pub fn upsert_with_capacity(
         &mut self,
         mut input: UpsertShareInput,
@@ -1261,12 +1327,10 @@ impl ShareStore {
         let provider_id = input.provider_id.clone();
         let provider_type = input.provider_type;
         let app = input.app;
-        let existing_id = input.id.clone().or_else(|| {
-            self.shares
-                .iter()
-                .find(|item| item.app == app && item.provider_id == provider_id)
-                .map(|item| item.id.clone())
-        });
+        let existing_id = input
+            .id
+            .clone()
+            .or_else(|| self.share_for_upsert(&input).map(|share| share.id.clone()));
         if let Some(existing) = existing_id
             .as_deref()
             .and_then(|id| self.shares.iter().find(|share| share.id == id))
@@ -3630,6 +3694,15 @@ impl ShareStore {
                 {
                     return Err(SharePatchError::BindingImmutable);
                 }
+                share.config_revision = share.config_revision.max(existing.config_revision);
+                share.router_synced_revision = existing.router_synced_revision;
+                share.descriptor_generation = existing.descriptor_generation;
+                share.descriptor_fingerprint = existing.descriptor_fingerprint.clone();
+                share.router_synced_descriptor_generation =
+                    existing.router_synced_descriptor_generation;
+                share.router_synced_descriptor_fingerprint =
+                    existing.router_synced_descriptor_fingerprint.clone();
+                mark_share_config_pending(&mut share);
             }
             if candidate.cancel_pending_router_delete(&share.id) {
                 mark_share_config_pending(&mut share);
@@ -9016,6 +9089,7 @@ mod tests {
                 operation_id: "expand-1".into(),
                 expected_config_revision: original.config_revision,
                 actor: None,
+                requires_configured_support: None,
             }),
             support: Some(ShareSupport {
                 claude: true,
@@ -9067,6 +9141,7 @@ mod tests {
                 operation_id: "operation-1".into(),
                 expected_config_revision: original.config_revision,
                 actor: None,
+                requires_configured_support: None,
             }),
             user_usage_edits: Some(BTreeMap::from([(
                 "a@example.com".into(),

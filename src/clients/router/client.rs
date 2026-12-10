@@ -592,6 +592,8 @@ pub struct ShareEditView {
 pub struct SharePendingEditsPayload {
     #[serde(default)]
     pub share_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_support: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2129,7 +2131,218 @@ pub async fn claim_share_subdomain(
     }
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    bail!("router share subdomain claim failed: {status}: {body}");
+    let context = "router share subdomain claim failed";
+    if let Some(rejection) = RouterCodedRejection::from_response(context, status, &body) {
+        return Err(rejection.into());
+    }
+    bail!("{context}: {status}: {body}");
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareSaveIntentRequest<'a> {
+    installation_id: String,
+    #[serde(flatten)]
+    intent: ShareSaveIntentPayload<'a>,
+    timestamp_ms: i64,
+    nonce: String,
+    signature: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareSaveIntentPayload<'a> {
+    share_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subdomain: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intent_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ShareSaveIntentKind {
+    FreeAccess,
+    Subdomain,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShareSaveIntent {
+    pub intent_id: String,
+    #[serde(deserialize_with = "deserialize_share_save_expiry")]
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default)]
+    pub current_share: Option<ShareSaveIntentCurrentShare>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShareSaveIntentCurrentShare {
+    pub config_revision: u64,
+    pub descriptor_generation: u64,
+    pub free_access: bool,
+}
+
+fn deserialize_share_save_expiry<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<chrono::DateTime<chrono::Utc>, D::Error> {
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(serde::de::Error::custom)
+}
+
+/// The Router fences Share Market listings while the Client commits the
+/// public access change.
+pub(crate) async fn reserve_share_free_access(
+    http: &reqwest::Client,
+    config: &ServerConfig,
+    share_id: &str,
+) -> anyhow::Result<ShareSaveIntent> {
+    reserve_share_save_intent(
+        http,
+        config,
+        share_id,
+        ShareSaveIntentKind::FreeAccess,
+        None,
+    )
+    .await
+}
+
+/// Holds the canonical host label while the currently published Share and
+/// host remain usable.
+pub(crate) async fn reserve_share_subdomain(
+    http: &reqwest::Client,
+    config: &ServerConfig,
+    share_id: &str,
+    subdomain: &str,
+) -> anyhow::Result<ShareSaveIntent> {
+    let subdomain = canonicalize_share_subdomain(config, subdomain)?;
+    reserve_share_save_intent(
+        http,
+        config,
+        share_id,
+        ShareSaveIntentKind::Subdomain,
+        Some(&subdomain),
+    )
+    .await
+}
+
+async fn reserve_share_save_intent(
+    http: &reqwest::Client,
+    config: &ServerConfig,
+    share_id: &str,
+    kind: ShareSaveIntentKind,
+    subdomain: Option<&str>,
+) -> anyhow::Result<ShareSaveIntent> {
+    #[derive(Deserialize)]
+    struct Response {
+        ok: bool,
+        #[serde(flatten)]
+        intent: ShareSaveIntent,
+    }
+    let body = write_share_save_intent(
+        http,
+        config,
+        kind,
+        ShareSaveIntentPayload {
+            share_id,
+            subdomain,
+            intent_id: None,
+        },
+    )
+    .await?;
+    let response: Response =
+        serde_json::from_str(&body).context("decode Router Share save intent")?;
+    anyhow::ensure!(
+        response.ok && !response.intent.intent_id.is_empty(),
+        "Router did not confirm the Share save intent"
+    );
+    Ok(response.intent)
+}
+
+pub(crate) async fn cancel_share_save_intent(
+    http: &reqwest::Client,
+    config: &ServerConfig,
+    kind: ShareSaveIntentKind,
+    share_id: &str,
+    intent_id: &str,
+) -> anyhow::Result<()> {
+    let body = write_share_save_intent(
+        http,
+        config,
+        kind,
+        ShareSaveIntentPayload {
+            share_id,
+            subdomain: None,
+            intent_id: Some(intent_id),
+        },
+    )
+    .await?;
+    let response: serde_json::Value =
+        serde_json::from_str(&body).context("decode Router Share save intent cancellation")?;
+    anyhow::ensure!(
+        response["ok"].as_bool() == Some(true),
+        "Router did not confirm the Share save intent cancellation"
+    );
+    Ok(())
+}
+
+async fn write_share_save_intent(
+    http: &reqwest::Client,
+    config: &ServerConfig,
+    kind: ShareSaveIntentKind,
+    intent: ShareSaveIntentPayload<'_>,
+) -> anyhow::Result<String> {
+    let api_base = config
+        .router_api_base()
+        .ok_or_else(|| anyhow::anyhow!("router api base is not configured"))?
+        .trim_end_matches('/');
+    let identity = config
+        .registered_router_identity()
+        .ok_or_else(|| anyhow::anyhow!("router installation is not registered"))?;
+    let timestamp_ms = now_ms();
+    let nonce = nonce();
+    let (action, path) = match (kind, intent.intent_id.is_some()) {
+        (ShareSaveIntentKind::FreeAccess, false) => {
+            ("share_free_access_intent_v1", "free-access-intent")
+        }
+        (ShareSaveIntentKind::FreeAccess, true) => (
+            "share_free_access_intent_cancel_v1",
+            "free-access-intent/cancel",
+        ),
+        (ShareSaveIntentKind::Subdomain, false) => {
+            ("share_subdomain_intent_v1", "subdomain-intent")
+        }
+        (ShareSaveIntentKind::Subdomain, true) => (
+            "share_subdomain_intent_cancel_v1",
+            "subdomain-intent/cancel",
+        ),
+    };
+    let signature = sign_payload(identity, action, &intent, timestamp_ms, &nonce)?;
+    let request = ShareSaveIntentRequest {
+        installation_id: identity.installation_id.clone(),
+        intent,
+        timestamp_ms,
+        nonce,
+        signature,
+    };
+    let response = http
+        .post(format!("{api_base}/v1/shares/{path}"))
+        .json(&request)
+        .timeout(ROUTER_CONTROL_PLANE_SYNC_TIMEOUT)
+        .send()
+        .await
+        .context("send Router Share save intent")?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    let context = "router Share save intent failed";
+    if status.is_success() {
+        return Ok(body);
+    }
+    if let Some(rejection) = RouterCodedRejection::from_response(context, status, &body) {
+        return Err(rejection.into());
+    }
+    bail!("{context}: {status}: {body}");
 }
 
 pub async fn push_share_ops(
@@ -2372,12 +2585,22 @@ async fn push_share_ops_request(
         .registered_router_identity()
         .ok_or_else(|| anyhow::anyhow!("router installation is not registered"))?;
     let response = send_share_ops_request(http, &api_base, identity, ops).await?;
+    accept_legacy_share_response(response, "router share batch sync failed").await
+}
+
+async fn accept_legacy_share_response(
+    response: reqwest::Response,
+    context: &str,
+) -> anyhow::Result<()> {
     if response.status().is_success() {
         return Ok(());
     }
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    bail!("router share batch sync failed: {status}: {body}");
+    if let Some(rejection) = RouterCodedRejection::from_response(context, status, &body) {
+        return Err(rejection.into());
+    }
+    bail!("{context}: {status}: {body}");
 }
 
 async fn push_share_descriptor_ops_request(
@@ -2416,12 +2639,8 @@ async fn push_share_descriptor_ops_request(
     {
         let response =
             send_share_ops_request(http, &api_base, identity, legacy_share_operations(ops)).await?;
-        if response.status().is_success() {
-            return Ok(ShareDescriptorSyncOutcome::Legacy);
-        }
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        bail!("router legacy Share batch sync failed: {status}: {body}");
+        accept_legacy_share_response(response, "router legacy Share batch sync failed").await?;
+        return Ok(ShareDescriptorSyncOutcome::Legacy);
     }
 
     let body = response.text().await.unwrap_or_default();
@@ -2430,8 +2649,68 @@ async fn push_share_descriptor_ops_request(
             return Err(missing.into());
         }
     }
-    bail!("router strict Share descriptor sync failed: {status}: {body}");
+    let context = "router strict Share descriptor sync failed";
+    if let Some(rejection) = RouterCodedRejection::from_response(context, status, &body) {
+        return Err(rejection.into());
+    }
+    bail!("{context}: {status}: {body}");
 }
+
+/// A Router 4xx whose JSON body names a stable `code`: the Router decided, so
+/// retrying the same descriptor will not help. Display keeps the old
+/// "{context}: {status}: {body}" text for logs and stored sync errors.
+#[derive(Debug, Clone)]
+pub struct RouterCodedRejection {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+    pub details: serde_json::Value,
+    display: String,
+}
+
+impl RouterCodedRejection {
+    /// The Share still has an active Share Market listing or rental, so it
+    /// cannot become public free.
+    pub const SHARE_FREE_ACCESS_MARKET_CONFLICT: &'static str = "SHARE_FREE_ACCESS_MARKET_CONFLICT";
+
+    pub fn from_response(context: &str, status: reqwest::StatusCode, body: &str) -> Option<Self> {
+        if !status.is_client_error() {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(body).ok()?;
+        let code = value
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .filter(|code| !code.is_empty() && code.len() <= 128)?
+            .to_string();
+        Some(Self {
+            status: status.as_u16(),
+            code,
+            message: value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            details: value
+                .get("details")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            display: format!("{context}: {status}: {body}"),
+        })
+    }
+
+    pub fn is_free_access_market_conflict(&self) -> bool {
+        self.code == Self::SHARE_FREE_ACCESS_MARKET_CONFLICT
+    }
+}
+
+impl std::fmt::Display for RouterCodedRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display)
+    }
+}
+
+impl std::error::Error for RouterCodedRejection {}
 
 /// Router 409 `value_pricing_ack_missing`: a USD grant's binding references
 /// pricing revisions this installation never acknowledged on the Router
@@ -2658,6 +2937,7 @@ pub async fn pending_share_edits(
     http: &reqwest::Client,
     config: &ServerConfig,
     share_ids: Vec<String>,
+    configured_support: Option<bool>,
 ) -> anyhow::Result<Vec<ShareEditView>> {
     let api_base = config
         .router_api_base()
@@ -2667,7 +2947,10 @@ pub async fn pending_share_edits(
     let identity = config
         .registered_router_identity()
         .ok_or_else(|| anyhow::anyhow!("router installation is not registered"))?;
-    let payload = SharePendingEditsPayload { share_ids };
+    let payload = SharePendingEditsPayload {
+        share_ids,
+        configured_support,
+    };
     let request = signed_request(identity, "share_pending_edits", payload)?;
     let response = http
         .post(format!("{api_base}/v1/shares/pending-edits"))
@@ -3496,10 +3779,37 @@ mod tests {
 
         let pending = SharePendingEditsPayload {
             share_ids: vec!["share-alpha".to_string(), "share-beta".to_string()],
+            configured_support: None,
         };
         assert_eq!(
             serde_json::to_string(&pending).unwrap(),
             r#"{"shareIds":["share-alpha","share-beta"]}"#
+        );
+        let eligible = SharePendingEditsPayload {
+            configured_support: Some(true),
+            ..pending.clone()
+        };
+        assert_eq!(
+            serde_json::to_string(&eligible).unwrap(),
+            r#"{"shareIds":["share-alpha","share-beta"],"configuredSupport":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ShareSaveIntentPayload {
+                share_id: "share-alpha",
+                subdomain: None,
+                intent_id: Some("intent-alpha"),
+            })
+            .unwrap(),
+            r#"{"shareId":"share-alpha","intentId":"intent-alpha"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ShareSaveIntentPayload {
+                share_id: "share-alpha",
+                subdomain: Some("seat--client"),
+                intent_id: None,
+            })
+            .unwrap(),
+            r#"{"shareId":"share-alpha","subdomain":"seat--client"}"#
         );
         assert_eq!(
             sign_payload(

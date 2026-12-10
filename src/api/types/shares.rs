@@ -124,6 +124,18 @@ pub(in crate::api) struct ImportSharesResponse {
 pub(in crate::api) struct UpsertShareResponse {
     pub(in crate::api) ok: bool,
     pub(in crate::api) share: Share,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::api) router_sync: Option<crate::api::invoke::handlers::RouterSyncReport>,
+}
+
+impl UpsertShareResponse {
+    pub(in crate::api) fn saved(share: Share) -> Self {
+        Self {
+            ok: true,
+            share,
+            router_sync: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,4 +228,6 @@ pub(in crate::api) struct UpdateShareSubdomainResponse {
     pub(in crate::api) ok: bool,
     pub(in crate::api) remote_claimed: bool,
     pub(in crate::api) share: Share,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::api) router_sync: Option<crate::api::invoke::handlers::RouterSyncReport>,
 }

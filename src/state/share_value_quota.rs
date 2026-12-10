@@ -9,6 +9,7 @@ use super::*;
 use crate::domain::sharing::router_contract::{
     PendingValueQuota, ShareGrantManager, ShareTokenPeriod, ShareUserGrant, ShareUserPolicy,
 };
+use crate::domain::sharing::shares::callable_bindings;
 use crate::domain::usage::value_pricing::{
     PricingManifest, RiskEstimate, ValueError, ValueMeteringBinding, ValueQuotaRejection,
     ValueQuotaRejectionKind, ValueQuotaStatus,
@@ -119,24 +120,16 @@ fn window(grant: &ShareUserGrant, now: i64) -> anyhow::Result<ledger::Window> {
         metered_from_ms: binding.value_metered_from_ms,
     })
 }
-/// Bindings that can carry traffic. A bound but disabled app (often a
-/// Provider Bundle surface without credentials) serves no request, so it
-/// neither proves nor blocks USD metering; every request still checks its
-/// own runtime in the forwarder.
-fn enabled_bindings<'a>(
-    share: &'a Share,
-    providers: &'a ProviderStore,
-) -> impl Iterator<Item = &'a crate::domain::sharing::shares::ShareBinding> {
-    share.bindings.iter().filter(|binding| {
-        crate::domain::sharing::shares::share_app_api_enabled(share, binding.app)
-            && !providers.surface_is_disabled(binding.app, &binding.provider_id)
-    })
-}
+/// USD metering is ready only when every App the Share can serve runs a
+/// priced text runtime. It reads the same callable set the descriptor
+/// publishes as `support`, so an App the Provider cannot serve neither proves
+/// nor blocks it; every request still checks its own runtime in the forwarder.
 fn verified_text_bindings(share: &Share, providers: &ProviderStore) -> bool {
-    enabled_bindings(share, providers).next().is_some()
-        && enabled_bindings(share, providers).all(|binding| {
+    let bindings = callable_bindings(share, providers);
+    !bindings.is_empty()
+        && bindings.iter().all(|(app, provider_id)| {
             providers
-                .runtime_plan(binding.app, &binding.provider_id)
+                .runtime_plan(*app, provider_id)
                 .is_some_and(|plan| {
                     crate::domain::usage::value_pricing::supports_value_text_runtime(
                         plan.profile_id.as_str(),
@@ -939,9 +932,10 @@ impl ServerStateInner {
             Some(server_sqlite::AuthorityState::ShadowVerified) => "shadow_verified",
             None => "unavailable",
         };
-        let surfaces = enabled_bindings(&share, &providers)
-            .map(|binding| {
-                let plan = providers.runtime_plan(binding.app, &binding.provider_id);
+        let surfaces = callable_bindings(&share, &providers)
+            .into_iter()
+            .map(|(app, provider_id)| {
+                let plan = providers.runtime_plan(app, &provider_id);
                 let ready = plan.as_ref().is_some_and(|plan| {
                     crate::domain::usage::value_pricing::supports_value_text_runtime(
                         plan.profile_id.as_str(),
@@ -950,7 +944,7 @@ impl ServerStateInner {
                     )
                 });
                 serde_json::json!({"code":"text_surface", "ready":ready,
-                "app":binding.app, "providerId":binding.provider_id, "profileId":plan.as_ref().map(|p|p.profile_id.as_str()),
+                "app":app, "providerId":provider_id, "profileId":plan.as_ref().map(|p|p.profile_id.as_str()),
                 "reasonCode":if ready {None} else {Some("runtime_unsupported")},
                 "driverId":plan.as_ref().map(|p|p.driver_id.as_str())})
             })

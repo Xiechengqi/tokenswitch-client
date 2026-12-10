@@ -88,10 +88,9 @@ use crate::domain::accounts::store::{
 };
 use crate::domain::accounts::subscription_expiry::SubscriptionExpiryRuleDraft;
 use crate::domain::providers::bundle::{
-    bundle_family_id, bundle_id as provider_bundle_id, bundle_model_policy_scope,
-    bundle_model_policy_source, bundle_test_app, credential_source_app, default_enabled_test_app,
-    has_bundle_managed_metadata, is_explicit_bundle_surface, set_bundle_test_app,
-    set_surface_enabled, shared_credential_source_key, surface_enabled, ModelPolicyScope,
+    bundle_id as provider_bundle_id, bundle_model_policy_scope, bundle_model_policy_source,
+    credential_source_app, has_bundle_managed_metadata, is_explicit_bundle_surface,
+    shared_credential_source_key, surface_enabled, ModelPolicyScope,
     ProviderBundleReferencePreview, ProviderBundleView, ProviderBundleWriteDraft,
 };
 use crate::domain::providers::coding_plan::{
@@ -1011,6 +1010,9 @@ struct NegotiatedShareCapabilities {
     share_termination: bool,
     provider_identity: bool,
     gemini_ingress: bool,
+    configured_support: bool,
+    free_access_intent: bool,
+    subdomain_intent: bool,
     buddy_quota_presentation: bool,
     devin_plan_period: bool,
     resource_value_quotas: bool,
@@ -5356,69 +5358,6 @@ fn missing_family_share_bindings(
             provider_type: stored.provider_type,
         })
         .collect()
-}
-
-fn apply_bundle_surface_support(
-    store: &mut ProviderStore,
-    bundle_id: &str,
-    enabled: &BTreeSet<AppKind>,
-) -> Result<((), bool), SharePatchError> {
-    let family_id = store.providers.iter().find_map(|stored| {
-        (provider_bundle_id(&stored.provider) == Some(bundle_id))
-            .then(|| bundle_family_id(&stored.provider).map(str::to_string))
-            .flatten()
-    });
-    let next_test_app = crate::domain::providers::probe::automatic_probe_app(|app| {
-        enabled.contains(&app)
-            && store.providers.iter().any(|stored| {
-                stored.app == app
-                    && provider_bundle_id(&stored.provider) == Some(bundle_id)
-                    && stored.resource.profile_id.as_ref().is_some_and(|id| {
-                        crate::domain::providers::probe::profile_id_supports_probe(
-                            id.as_str(),
-                            stored.resource.custom_binding.as_ref(),
-                        )
-                    })
-            })
-    })
-    .or_else(|| {
-        family_id.as_deref().and_then(|family_id| {
-            default_enabled_test_app(family_id, &enabled.iter().copied().collect::<Vec<_>>())
-        })
-    });
-    let mut next_revision = 0u64;
-    let mut needs_write = false;
-    for stored in &store.providers {
-        if !stored.has_current_client_profile()
-            || provider_bundle_id(&stored.provider) != Some(bundle_id)
-        {
-            continue;
-        }
-        next_revision = next_revision.max(stored.resource.revision);
-        if surface_enabled(&stored.provider) != enabled.contains(&stored.app)
-            || next_test_app
-                .is_some_and(|app| bundle_test_app(&stored.provider).ok().flatten() != Some(app))
-        {
-            needs_write = true;
-        }
-    }
-    if !needs_write {
-        return Ok(((), false));
-    }
-    next_revision = next_revision.saturating_add(1);
-    for stored in &mut store.providers {
-        if !stored.has_current_client_profile()
-            || provider_bundle_id(&stored.provider) != Some(bundle_id)
-        {
-            continue;
-        }
-        set_surface_enabled(&mut stored.provider, enabled.contains(&stored.app));
-        if let Some(next_test_app) = next_test_app {
-            set_bundle_test_app(&mut stored.provider, next_test_app);
-        }
-        stored.resource.revision = next_revision;
-    }
-    Ok(((), true))
 }
 
 fn provider_share_projection_changes(
@@ -19556,6 +19495,18 @@ impl ServerStateInner {
                             .capabilities
                             .iter()
                             .any(|c| c == "geminiIngressV1"),
+                        configured_support: capability
+                            .capabilities
+                            .iter()
+                            .any(|c| c == "shareConfiguredSupportV1"),
+                        free_access_intent: capability
+                            .capabilities
+                            .iter()
+                            .any(|c| c == "shareFreeAccessIntentV1"),
+                        subdomain_intent: capability
+                            .capabilities
+                            .iter()
+                            .any(|c| c == "shareSubdomainIntentV1"),
                         buddy_quota_presentation: capability.buddy_quota_presentation(),
                         devin_plan_period: capability.devin_plan_period(),
                         resource_value_quotas: capability.resource_value_quotas(),
@@ -19641,6 +19592,36 @@ impl ServerStateInner {
             })
     }
 
+    pub(crate) async fn router_supports_configured_support(&self) -> bool {
+        let config = self.config_snapshot().await;
+        self.router_quota_capability
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|(base, id, at, c)| {
+                c.configured_support
+                    && at.elapsed() < Duration::from_secs(300)
+                    && config.router_api_base() == Some(base.as_str())
+                    && config
+                        .registered_router_identity()
+                        .is_some_and(|identity| identity.installation_id == *id)
+            })
+    }
+
+    /// The Router can hold a Share for public free access before the Client
+    /// saves it (`POST /v1/shares/free-access-intent`).
+    pub(crate) async fn router_supports_share_free_access_intent(&self) -> bool {
+        self.router_log_capabilities()
+            .await
+            .is_some_and(|capabilities| capabilities.free_access_intent)
+    }
+
+    pub(crate) async fn router_supports_share_subdomain_intent(&self) -> bool {
+        self.router_log_capabilities()
+            .await
+            .is_some_and(|capabilities| capabilities.subdomain_intent)
+    }
+
     pub(crate) async fn router_supports_provider_identity(&self) -> bool {
         let config = self.config_snapshot().await;
         self.router_quota_capability
@@ -19660,6 +19641,7 @@ impl ServerStateInner {
     /// Omit new nested fields for strict old Router readers, including runtime/claim paths.
     pub(crate) async fn project_router_provider_identity(&self, descriptor: &mut ShareDescriptor) {
         project_gemini_ingress(descriptor, self.router_supports_gemini_ingress().await);
+        project_configured_support(descriptor, self.router_supports_configured_support().await);
         project_provider_identity_capability(
             descriptor,
             self.router_supports_provider_identity().await,
@@ -20242,30 +20224,10 @@ impl ServerStateInner {
             ))));
         }
 
+        // The Share keeps its own exposed Apps. The Provider's Surface switches
+        // and default test App belong to the Client and are never written here:
+        // the callable Apps are this set intersected with the enabled Surfaces.
         let missing_bindings = missing_family_share_bindings(&share, &family_surfaces);
-        if !missing_bindings.is_empty() && self.share_in_flight.has_in_flight(share_id) {
-            return Ok(Err(SharePatchError::Invalid("share is busy".to_string())));
-        }
-
-        // The Provider write below is not part of the Share commit. Validate the
-        // patch first, so a rejected Share save leaves the Provider untouched.
-        if let Err(error) = self
-            .preview_share_settings_patch(share_id, patch.clone(), missing_bindings.clone())
-            .await?
-        {
-            return Ok(Err(error));
-        }
-        if let Err(error) = self
-            .try_mutate_providers_immediate_if_changed({
-                let bundle_id = bundle_id.clone();
-                let enabled = enabled.clone();
-                move |store| apply_bundle_surface_support(store, &bundle_id, &enabled)
-            })
-            .await?
-        {
-            return Ok(Err(error));
-        }
-
         let _binding_mutation = if missing_bindings.is_empty() {
             None
         } else {
@@ -20288,30 +20250,6 @@ impl ServerStateInner {
                 )
             },
         )
-        .await
-    }
-
-    /// Applies a settings patch to a copy of the Share store and discards it.
-    async fn preview_share_settings_patch(
-        &self,
-        share_id: &str,
-        patch: crate::domain::sharing::router_contract::ShareSettingsPatch,
-        bindings: Vec<ShareBinding>,
-    ) -> anyhow::Result<Result<(), SharePatchError>> {
-        let mut candidate = self.shares.read().await.clone();
-        let share_id = share_id.to_string();
-        let applied_at_ms = crate::infra::time::now_ms() as i64;
-        self.query_usage(move |usage| {
-            Ok(candidate
-                .apply_settings_patch_with_bindings_and_usage(
-                    &share_id,
-                    patch,
-                    &bindings,
-                    usage,
-                    applied_at_ms,
-                )
-                .map(|_| ()))
-        })
         .await
     }
 
@@ -21936,12 +21874,23 @@ pub async fn pending_router_log_count(state: &ServerState) -> usize {
         })
 }
 
+/// Old Routers reject unknown descriptor fields, so `configuredSupport` is sent
+/// only after the Router announces it.
+fn project_configured_support(descriptor: &mut ShareDescriptor, negotiated: bool) {
+    if !negotiated {
+        descriptor.configured_support = None;
+    }
+}
+
 fn project_gemini_ingress(descriptor: &mut ShareDescriptor, negotiated: bool) {
     if negotiated {
         return;
     }
     descriptor.bindings.remove(&AppKind::Gemini);
     descriptor.support.gemini = false;
+    if let Some(configured) = descriptor.configured_support.as_mut() {
+        configured.gemini = false;
+    }
     descriptor.app_runtimes.gemini = None;
     descriptor.app_availability.gemini = None;
     descriptor.app_providers.gemini.clear();
@@ -22263,14 +22212,21 @@ async fn pull_and_apply_pending_share_edits_locked(state: &ServerState) -> Share
         return summary;
     }
     let http_client = state.http_client().await;
-    let edits = match client::pending_share_edits(&http_client, &config, share_ids).await {
-        Ok(edits) => edits,
-        Err(error) => {
-            record_share_edit_sync_error(state, error.to_string()).await;
-            summary.error = Some(error.to_string());
-            return summary;
-        }
-    };
+    let configured_support = state
+        .router_supports_configured_support()
+        .await
+        .then_some(true);
+    let edits =
+        match client::pending_share_edits(&http_client, &config, share_ids, configured_support)
+            .await
+        {
+            Ok(edits) => edits,
+            Err(error) => {
+                record_share_edit_sync_error(state, error.to_string()).await;
+                summary.error = Some(error.to_string());
+                return summary;
+            }
+        };
     summary.pulled = edits.len();
     for edit in edits {
         apply_and_ack_share_edit(state, &config, edit, &mut summary).await;
@@ -23057,6 +23013,103 @@ async fn push_router_share_operations(
     config: &ServerConfig,
     operations: Vec<ShareSyncOperation>,
 ) -> anyhow::Result<client::ShareDescriptorSyncOutcome> {
+    let free_share_versions = operations
+        .iter()
+        .filter_map(|operation| operation.share.as_ref())
+        .filter(|share| share.free_access)
+        .map(|share| {
+            (
+                share.share_id.clone(),
+                (share.config_revision, share.descriptor_generation),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let result = push_router_share_operations_once(state, http_client, config, operations).await;
+    if let Err(error) = &result {
+        withdraw_free_access_after_market_conflict(state, &free_share_versions, error).await;
+    }
+    result
+}
+
+/// The Router refused a public free descriptor because the Share still has a
+/// Share Market listing or rental (the save's free-access hold expired and a
+/// listing appeared). Retrying the same descriptor can never succeed, so
+/// public free access is withdrawn locally as a new revision and the next sync
+/// publishes a descriptor the Router accepts.
+async fn withdraw_free_access_after_market_conflict(
+    state: &ServerState,
+    free_share_versions: &BTreeMap<String, (u64, u64)>,
+    error: &anyhow::Error,
+) {
+    let Some(rejection) = error
+        .downcast_ref::<client::RouterCodedRejection>()
+        .filter(|rejection| rejection.is_free_access_market_conflict())
+    else {
+        return;
+    };
+    let rejected = match rejection.details.get("shareId").and_then(Value::as_str) {
+        Some(id) => free_share_versions.get_key_value(id),
+        None if free_share_versions.len() == 1 => free_share_versions.first_key_value(),
+        None => None,
+    };
+    let Some((share_id, &(revision, generation))) = rejected else {
+        return;
+    };
+    let owned_share_id = share_id.clone();
+    let result = state
+        .try_mutate_share_quota_immediate(move |store, usage, applied_at_ms| {
+            if !store.get(&owned_share_id).is_some_and(|share| {
+                share.free_access
+                    && share.config_revision == revision
+                    && share.descriptor_generation == generation
+            }) {
+                return Ok(None);
+            }
+            store
+                .apply_settings_patch_with_usage(
+                    &owned_share_id,
+                    crate::domain::sharing::router_contract::ShareSettingsPatch {
+                        free_access: Some(false),
+                        ..Default::default()
+                    },
+                    usage,
+                    applied_at_ms,
+                )
+                .map(Some)
+        })
+        .await;
+    match result {
+        Ok(Ok(Some(share))) => {
+            tracing::warn!(
+                share_id = %share.id,
+                config_revision = share.config_revision,
+                "Router refused public free access while the Share has a Share Market listing or rental; public free access was withdrawn"
+            );
+            state.emit_event(
+                ServerEvent::new("share.changed", "share").message("share_free_access_withdrawn"),
+            );
+            state.router_share_sync_wakeup.notify_one();
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => tracing::warn!(
+            share_id = %share_id,
+            ?error,
+            "withdrawing public free access after a Router market conflict failed"
+        ),
+        Err(error) => tracing::warn!(
+            share_id = %share_id,
+            %error,
+            "withdrawing public free access after a Router market conflict failed"
+        ),
+    }
+}
+
+async fn push_router_share_operations_once(
+    state: &ServerState,
+    http_client: &reqwest::Client,
+    config: &ServerConfig,
+    operations: Vec<ShareSyncOperation>,
+) -> anyhow::Result<client::ShareDescriptorSyncOutcome> {
     let strict_required =
         state.shares.read().await.router_descriptor_sync_mode == RouterDescriptorSyncMode::Strict;
     let outcome = match client::push_share_descriptor_ops(
@@ -23200,39 +23253,6 @@ async fn sync_one_share_to_router_locked_with_policy(
         }
     }
     result.map(|_| true)
-}
-
-pub(crate) async fn reconcile_router_share_after_failed_claim(
-    state: &ServerState,
-    share_id: &str,
-) -> anyhow::Result<()> {
-    let (current_exists, pending_deletes) = {
-        let store = state.shares.read().await;
-        (
-            store.get(share_id).is_some(),
-            store
-                .pending_router_deletes
-                .iter()
-                .filter(|tombstone| tombstone.share_id == share_id)
-                .cloned()
-                .collect::<Vec<_>>(),
-        )
-    };
-    if !pending_deletes.is_empty() {
-        retry_router_share_deletes(state, &pending_deletes)
-            .await
-            .map(|_| ())
-    } else if current_exists {
-        let _sync = state.lock_router_share_sync().await;
-        let config = state.config_snapshot().await;
-        sync_one_share_to_router_locked_with_policy(state, &config, share_id, true)
-            .await
-            .map(|_| ())
-    } else {
-        anyhow::bail!(
-            "cannot reconcile Router Share {share_id}: no current Share or pending delete"
-        )
-    }
 }
 
 pub(crate) async fn sync_shares_to_router(
@@ -23511,6 +23531,7 @@ fn build_router_share_upsert_ops_with_policy<'a>(
         let conversions_supported = state.quota_conversion_router_negotiated().await;
         let provider_identity_supported = state.router_supports_provider_identity().await;
         let gemini_ingress_supported = state.router_supports_gemini_ingress().await;
+        let configured_support_supported = state.router_supports_configured_support().await;
         let (buddy_quota_supported, devin_plan_period_supported) =
             state.router_quota_presentation_capabilities().await;
         let termination_archive_since_ms = if state.router_supports_share_termination().await {
@@ -23632,6 +23653,7 @@ fn build_router_share_upsert_ops_with_policy<'a>(
                             provider_identity_supported,
                         );
                         project_gemini_ingress(&mut descriptor, gemini_ingress_supported);
+                        project_configured_support(&mut descriptor, configured_support_supported);
                         project_share_quota_capabilities(
                             &mut descriptor,
                             buddy_quota_supported,
@@ -35388,11 +35410,13 @@ mod tests {
             surfaces(&preview(state.clone()).await),
             vec![("codex".to_string(), true)]
         );
-        // Enabling the uncredentialed app makes it a real, failing surface.
+        // A legacy Share can select every binding. The descriptor and quota
+        // preview still expose just the routable Codex surface.
         set_enabled(None).await;
-        let both = surfaces(&preview(state.clone()).await);
-        assert!(both.contains(&("codex".to_string(), true)), "{both:?}");
-        assert!(both.contains(&("gemini".to_string(), false)), "{both:?}");
+        assert_eq!(
+            surfaces(&preview(state).await),
+            vec![("codex".to_string(), true)]
+        );
     }
 
     #[tokio::test]

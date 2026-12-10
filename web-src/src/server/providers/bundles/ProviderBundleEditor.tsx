@@ -1,5 +1,5 @@
 import { grantMediaOperationLabel, GrantReviewCancelled } from "@/lib/grant-capability-preview";
-import { readWebSessionToken } from "@/lib/runtime";
+import { HttpResponseError, readWebSessionToken } from "@/lib/runtime";
 import {
   Fragment,
   useEffect,
@@ -132,6 +132,8 @@ import {
   isValidShareSlug,
   bundleShareGrantHandlers,
   saveBundleShare,
+  bundleShareSaveNotice,
+  shareAccessErrorKey,
   shareForBundle,
   type BundleShareSaveAttempt,
   type ProviderBundleShareDraft,
@@ -1076,8 +1078,10 @@ function defaultBundleUserPolicy(
  * Private or public, as one choice. Public means any signed-in Router user may
  * call with their own token; it is never anonymous.
  */
-function ShareAccessModeField({ value, onChange, disabled }: {
+function ShareAccessModeField({ value, onChange, disabled, error }: {
   value: boolean; onChange: (freeAccess: boolean) => void; disabled?: boolean;
+  /** Why the Router refused this access mode, shown under the choice. */
+  error?: string | null;
 }) {
   const { t } = useTranslation();
   const options = [
@@ -1089,6 +1093,8 @@ function ShareAccessModeField({ value, onChange, disabled }: {
       <div
         role="radiogroup"
         aria-labelledby="bundle-share-access-title"
+        aria-describedby={error ? "bundle-share-access-error" : undefined}
+        aria-invalid={error ? true : undefined}
         className="inline-grid h-9 grid-cols-2 gap-0.5 rounded-md border border-border-default bg-muted/40 p-0.5"
         onKeyDown={(event) => {
           if (disabled || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
@@ -1122,6 +1128,11 @@ function ShareAccessModeField({ value, onChange, disabled }: {
       <p className="text-xs text-muted-foreground">
         {value ? t("share.freeAccess.publicHint") : t("share.freeAccess.privateHint")}
       </p>
+      {error ? (
+        <p id="bundle-share-access-error" role="alert" className="text-xs text-destructive">
+          {error}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -1133,6 +1144,8 @@ function BundleShareEditor({
   ownerEmail,
   shareUrl,
   disabled = false,
+  accessError,
+  onAccessErrorDismiss,
 }: {
   draft: ProviderBundleShareDraft;
   grokMedia: boolean;
@@ -1146,6 +1159,9 @@ function BundleShareEditor({
   ownerEmail: string;
   shareUrl?: string | null;
   disabled?: boolean;
+  /** A Router refusal of the access mode, shown beside the access field. */
+  accessError?: string | null;
+  onAccessErrorDismiss?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const routerManagedEmails = useMemo(
@@ -1307,7 +1323,11 @@ function BundleShareEditor({
             <ShareAccessModeField
               value={draft.freeAccess}
               disabled={disabled}
-              onChange={(freeAccess) => updateDraft({ freeAccess })}
+              error={accessError}
+              onChange={(freeAccess) => {
+                onAccessErrorDismiss?.();
+                updateDraft({ freeAccess });
+              }}
             />
           </div>
           <div className="space-y-3 border-t border-border-default/70 pt-4 md:col-span-2">
@@ -1603,6 +1623,7 @@ function ActiveProviderBundleEditor({
   const [rebindConfirmation, setRebindConfirmation] =
     useState<BundleRebindConfirmation | null>(null);
   const [shareSavePending, setShareSavePending] = useState(false);
+  const [shareAccessError, setShareAccessError] = useState<string | null>(null);
   const [requestDefaults, setRequestDefaults] =
     useState<ProviderRequestDefaults | null>(null);
   const [healthCheckConfig, setHealthCheckConfig] =
@@ -2100,6 +2121,7 @@ function ActiveProviderBundleEditor({
     }
     savingRef.current = true;
     setSaving(true);
+    setShareAccessError(null);
     const session = readWebSessionToken();
     let providerSaved = false;
     try {
@@ -2143,20 +2165,26 @@ function ActiveProviderBundleEditor({
         queryClient.invalidateQueries({ queryKey: shareKeys.list() }),
         queryClient.invalidateQueries({ queryKey: managedAccountKeys.all }),
       ]);
-      // The Client saves locally first; a Router rejection (for example a
-      // public free Share that still has a Market listing) must not read as
-      // success, because the Router keeps serving the previous version.
-      const routerError =
-        savedShare && savedShare.routerSyncedRevision < savedShare.configRevision
-          ? savedShare.routerLastSyncError
-          : null;
-      if (routerError) {
-        toast.warning(
-          routerError.includes("Share Market listing or subscription")
-            ? t("providerBundle.shareMarketBlocksFree")
-            : t("providerBundle.shareRouterRejected", { error: routerError }),
-          { duration: 15_000 },
-        );
+      // Only a save the Router holds reads as success. The Client reports it
+      // in `routerSync`; nothing here is inferred from revisions or text.
+      const notice = bundleShareSaveNotice(savedShare);
+      if (notice.kind === "rejected") {
+        // Saved here, but the Router keeps serving the previous version, so
+        // the editor stays open beside the reason.
+        const reason = notice.accessErrorKey
+          ? t(notice.accessErrorKey)
+          : t("providerBundle.shareRouterRejected", {
+              error: notice.detail ?? "",
+            });
+        if (notice.accessErrorKey) setShareAccessError(reason);
+        toast.error(reason, { duration: 15_000 });
+        return;
+      }
+      if (notice.kind === "pending") {
+        toast.warning(t("providerBundle.shareRouterPending"), {
+          description: notice.detail,
+          duration: 15_000,
+        });
       } else {
         toast.success(
           t("providerBundle.saved", { defaultValue: "供应商已保存" }),
@@ -2188,7 +2216,14 @@ function ActiveProviderBundleEditor({
         setValidation(conflict);
         focusIssue(conflict);
       }
+      // The Router refused (or could not confirm) the access mode before
+      // anything was saved; the reason belongs beside the access field.
+      const accessErrorKey =
+        error instanceof HttpResponseError ? shareAccessErrorKey(error.code) : null;
+      const accessError = accessErrorKey ? t(accessErrorKey) : null;
+      if (accessError) setShareAccessError(accessError);
       const message =
+        accessError ??
         conflict?.message ??
         (error instanceof Error ? error.message : String(error));
       toast.error(
@@ -3411,6 +3446,8 @@ function ActiveProviderBundleEditor({
                 ownerEmail={ownerEmail}
                 shareUrl={shareUrl}
                 disabled={saving}
+                accessError={shareAccessError}
+                onAccessErrorDismiss={() => setShareAccessError(null)}
               />
             </fieldset>
           </div>

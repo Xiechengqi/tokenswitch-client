@@ -2,6 +2,11 @@ use super::*;
 
 use std::collections::BTreeMap;
 
+use super::invoke::handlers::{
+    commit_share_save, preflight_share_free_access, preflight_share_save_with_router,
+    sync_saved_share_to_router,
+};
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct UpsertShareCommand {
@@ -58,10 +63,8 @@ pub(in crate::api) async fn import_shares(
             .await
             .map_err(ApiError::internal)?;
     }
-    let owner_email = state
-        .config
-        .read()
-        .await
+    let config = state.config_snapshot().await;
+    let owner_email = config
         .share_owner_email()
         .map(str::to_owned)
         .ok_or_else(|| ApiError::conflict("client owner email is not configured"))?;
@@ -101,8 +104,70 @@ pub(in crate::api) async fn import_shares(
         .map_err(map_share_patch_error)?
         .len();
     input.shares = imported_store.shares;
-    let imported = state
+    // A backup can contain an existing Share's public setting even if the
+    // Client no longer has that Share locally. Ask the registered Router for
+    // those IDs too before restoring the snapshot.
+    let incoming = input
+        .shares
+        .iter()
+        .enumerate()
+        .map(|(index, share)| (share.id.clone(), index))
+        .collect::<BTreeMap<_, _>>();
+    let bases = {
+        let shares = state.shares.read().await;
+        incoming
+            .keys()
+            .map(|id| (id.clone(), shares.get(id).cloned()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut consents = Vec::new();
+    let mut reserved_ids = Vec::new();
+    for (id, index) in incoming {
+        let share = &mut input.shares[index];
+        let previous = bases[&id].as_ref();
+        let consent = if previous.is_none() && share.free_access {
+            preflight_share_free_access(&state, &config, &id).await
+        } else {
+            preflight_share_save_with_router(&state, &config, previous, share).await
+        };
+        let consent = match consent {
+            Ok(consent) => consent,
+            Err(error) => return commit_share_save(&state, consents, async { Err(error) }).await,
+        };
+        if consent.reserved_changes() {
+            reserved_ids.push(id);
+        }
+        if previous.is_none() {
+            let floor = if let Some(remote) = consent.router_share() {
+                if !remote.free_access
+                    && (share.config_revision <= remote.config_revision
+                        || share.descriptor_generation <= remote.descriptor_generation)
+                {
+                    consents.push(consent);
+                    return commit_share_save(&state, consents, async {
+                        Err(ApiError::conflict_code(
+                            "tokenswitch_share_revision_conflict",
+                            "The Router has a newer private version of this Share. Import it with public free access off.",
+                        ))
+                    }).await;
+                }
+                (remote.config_revision, remote.descriptor_generation)
+            } else {
+                (0, 0)
+            };
+            share.reset_router_sync_for_restore(floor.0, floor.1);
+        }
+        consents.push(consent);
+    }
+    let imported = commit_share_save(&state, consents, async {
+        state
         .try_mutate_share_quota_immediate(move |store, usage, now| {
+            for (id, base) in &bases {
+                validate_share_save_base(
+                    store.get(id),
+                    base.as_ref().map(|share| (share.id.as_str(), share.config_revision)),
+                )?;
+            }
             let mut candidate = store.clone();
             let mut expected = BTreeMap::new();
             for share in &mut input.shares {
@@ -151,8 +216,18 @@ pub(in crate::api) async fn import_shares(
             Ok::<_, ApiError>(imported)
         })
         .await
-        .map_err(ApiError::internal)??;
+        .map_err(ApiError::internal)?
+    })
+    .await?;
     drop(reference_guard);
+    if !reserved_ids.is_empty() {
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(error) = crate::state::sync_shares_to_router(&state, &reserved_ids).await {
+                tracing::warn!(%error, "Restored Share Router synchronization remains pending");
+            }
+        });
+    }
     state.emit_event(
         ServerEvent::new("share.imported", "share").message(format!("imported {imported} shares")),
     );
@@ -200,11 +275,9 @@ pub(in crate::api) async fn upsert_share(
     }
     crate::domain::sharing::invariants::validate_and_normalize_upsert_input(&mut input)
         .map_err(map_share_patch_error)?;
+    let config = state.config_snapshot().await;
     input.owner_email = Some(
-        state
-            .config
-            .read()
-            .await
+        config
             .share_owner_email()
             .map(str::to_owned)
             .ok_or_else(|| ApiError::conflict("client owner email is not configured"))?,
@@ -232,71 +305,53 @@ pub(in crate::api) async fn upsert_share(
             &root_key.key,
         )
         .map_err(map_credential_source_error)?;
-    let previous = {
+    let (previous, staged) = {
         let shares = state.shares.read().await;
-        input
-            .id
-            .as_deref()
-            .and_then(|id| shares.get(id))
-            .or_else(|| {
-                shares
-                    .shares
-                    .iter()
-                    .find(|share| share.app == input.app && share.provider_id == input.provider_id)
-            })
-            .cloned()
+        let previous = shares.share_for_upsert(&input).cloned();
+        validate_share_save_revision(previous.as_ref(), expected_config_revision)?;
+        let staged = shares
+            .clone()
+            .upsert_with_capacity(input.clone(), Some(capacity_pool_id.clone()))
+            .map_err(map_share_patch_error)?;
+        (previous, staged)
     };
-    match (previous.as_ref(), expected_config_revision) {
-        (Some(previous), Some(expected)) if previous.config_revision != expected => {
-            return Err(ApiError::conflict_code(
-                "tokenswitch_share_revision_conflict",
-                format!(
-                    "Share changed since this editor was opened (expected revision {expected}, current revision {})",
-                    previous.config_revision
-                ),
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(ApiError::conflict_code(
-                "tokenswitch_share_revision_conflict",
-                "cannot apply expectedConfigRevision to a new Share",
-            ));
-        }
-        _ => {}
-    }
-    let share = state
+    let consent = if previous.is_none()
+        && input.id.is_some()
+        && staged.free_access
+        && config.has_registered_router_identity()
+    {
+        preflight_share_free_access(&state, &config, &staged.id).await?
+    } else {
+        preflight_share_save_with_router(&state, &config, previous.as_ref(), &staged).await?
+    };
+    let reserved_changes = consent.reserved_changes();
+    let restore_floor = previous
+        .is_none()
+        .then(|| {
+            consent
+                .router_share()
+                .map(|remote| (remote.config_revision, remote.descriptor_generation))
+        })
+        .flatten();
+    let base = previous
+        .as_ref()
+        .map(|share| (share.id.clone(), share.config_revision));
+    let share = commit_share_save(&state, [consent], async {
+        state
         .try_mutate_share_quota_immediate(move |store, usage, now| {
-            let current = input
-                .id
-                .as_deref()
-                .and_then(|id| store.get(id))
-                .or_else(|| {
-                    store.shares.iter().find(|share| {
-                        share.app == input.app && share.provider_id == input.provider_id
-                    })
-                });
-            match (current, expected_config_revision) {
-                (Some(current), Some(expected)) if current.config_revision != expected => {
-                    return Err(ApiError::conflict_code(
-                        "tokenswitch_share_revision_conflict",
-                        format!(
-                            "Share changed since this editor was opened (expected revision {expected}, current revision {})",
-                            current.config_revision
-                        ),
-                    ));
-                }
-                (None, Some(_)) => {
-                    return Err(ApiError::conflict_code(
-                        "tokenswitch_share_revision_conflict",
-                        "cannot apply expectedConfigRevision to a new Share",
-                    ));
-                }
-                _ => {}
-            }
+            validate_share_save_base(
+                store.share_for_upsert(&input),
+                base.as_ref().map(|(id, revision)| (id.as_str(), *revision)),
+            )?;
             let mut candidate = store.clone();
             let share = candidate
                 .upsert_with_capacity(input, Some(capacity_pool_id))
                 .map_err(map_share_patch_error)?;
+            if let Some((config_floor, generation_floor)) = restore_floor {
+                candidate.shares.iter_mut().find(|item| item.id == share.id)
+                    .expect("upserted Share exists")
+                    .reset_router_sync_for_restore(config_floor, generation_floor);
+            }
             if let Some(source) = candidate.quota_cycle_sources.get(&share.id).cloned() {
                 candidate.project_account_reset(&share.id, &source, usage, now).map_err(map_share_patch_error)?;
             }
@@ -315,9 +370,10 @@ pub(in crate::api) async fn upsert_share(
             Ok::<_, ApiError>(share)
         })
         .await
-        .map_err(ApiError::internal)??;
+        .map_err(ApiError::internal)?
+    })
+    .await?;
     drop(reference_guard);
-    spawn_share_upsert_sync(state.clone(), share.clone());
     let was_running = previous
         .as_ref()
         .is_some_and(crate::state::should_restore_share_tunnel);
@@ -339,8 +395,55 @@ pub(in crate::api) async fn upsert_share(
         crate::state::ensure_share_tunnel_running_for(state.clone(), &share.id, "share_upsert")
             .await;
     }
-    emit_share_event(&state, "share.changed", &share, "upserted");
-    Ok(Json(UpsertShareResponse { ok: true, share }))
+    let mut response = UpsertShareResponse::saved(share);
+    if reserved_changes {
+        response.router_sync = Some(sync_saved_share_to_router(&state, &response.share).await);
+        if let Some(current) = state.shares.read().await.get(&response.share.id) {
+            response.share = current.clone();
+        }
+    } else {
+        spawn_share_upsert_sync(state.clone(), response.share.clone());
+    }
+    emit_share_event(&state, "share.changed", &response.share, "upserted");
+    Ok(Json(response))
+}
+
+fn validate_share_save_revision(
+    current: Option<&Share>,
+    expected: Option<u64>,
+) -> Result<(), ApiError> {
+    if let Some(expected) = expected {
+        match current {
+            Some(share) if share.config_revision == expected => {}
+            Some(share) => {
+                return Err(ApiError::conflict_code(
+                    "tokenswitch_share_revision_conflict",
+                    format!("Share changed since this editor was opened (expected revision {expected}, current revision {})", share.config_revision),
+                ));
+            }
+            None => {
+                return Err(ApiError::conflict_code(
+                    "tokenswitch_share_revision_conflict",
+                    "cannot apply expectedConfigRevision to a new Share",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_share_save_base(
+    current: Option<&Share>,
+    expected: Option<(&str, u64)>,
+) -> Result<(), ApiError> {
+    let actual = current.map(|share| (share.id.as_str(), share.config_revision));
+    if actual != expected {
+        return Err(ApiError::conflict_code(
+            "tokenswitch_share_revision_conflict",
+            "Share changed while preparing this save",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_share_provider_reference(
@@ -543,7 +646,7 @@ pub(in crate::api) async fn add_share_binding(
         .map_err(ApiError::internal)??;
     spawn_share_upsert_sync(state.clone(), share.clone());
     emit_share_event(&state, "share.changed", &share, "binding_added");
-    Ok(Json(UpsertShareResponse { ok: true, share }))
+    Ok(Json(UpsertShareResponse::saved(share)))
 }
 
 pub(in crate::api) async fn remove_share_binding(
@@ -775,7 +878,7 @@ pub(in crate::api) async fn update_share_binding(
     crate::state::stop_share_tunnel(&state, &share.id).await;
     spawn_share_upsert_sync(state.clone(), share.clone());
     emit_share_event(&state, "share.changed", &share, "binding_updated");
-    Ok(Json(UpsertShareResponse { ok: true, share }))
+    Ok(Json(UpsertShareResponse::saved(share)))
 }
 
 pub(in crate::api) async fn share_connect_info(
@@ -812,9 +915,8 @@ pub(in crate::api) async fn update_share_subdomain(
     require_session(&state, &headers).await?;
     let subdomain = crate::domain::sharing::shares::normalize_share_subdomain(&input.subdomain)
         .map_err(ApiError::bad_request)?;
+    let reference_guard = state.lock_reference_mutations().await;
     let config = state.config.read().await.clone();
-    let providers = state.providers.read().await.clone();
-    let accounts = state.accounts.read().await.clone();
     let current = state
         .shares
         .read()
@@ -838,95 +940,47 @@ pub(in crate::api) async fn update_share_subdomain(
     let expected_config_revision = current.config_revision;
     let mut candidate = current.clone();
     candidate.tunnel_subdomain = Some(subdomain.clone());
-    let mut descriptor = state
-        .describe_share(&candidate, &providers, &accounts)
-        .await
-        .map_err(ApiError::internal)?;
-    let mut remote_claimed = false;
-    state
-        .project_router_provider_identity(&mut descriptor)
-        .await;
-    if config.has_registered_router_identity() {
-        let http_client = state.http_client().await;
-        if let Err(error) =
-            crate::clients::router::client::claim_share_subdomain(&http_client, &config, descriptor)
-                .await
-        {
-            if let Err(reconcile_error) =
-                crate::state::reconcile_router_share_after_failed_claim(&state, &id).await
-            {
-                tracing::warn!(
-                    share_id = %id,
-                    error = %reconcile_error,
-                    "Router Share reconciliation after an uncertain subdomain claim failed"
-                );
-            }
-            return Err(ApiError::bad_gateway(error.to_string()));
-        }
-        remote_claimed = true;
-    }
-    let share = match state
-        .try_mutate_shares_immediate(|store| {
-            let current = store
-                .get(&id)
-                .ok_or_else(|| ApiError::not_found("share not found"))?;
-            if current.config_revision != expected_config_revision {
-                return Err(ApiError::conflict_code(
-                    "tokenswitch_share_revision_conflict",
-                    format!(
-                        "Share changed during the subdomain claim (expected revision {}, current revision {})",
-                        expected_config_revision, current.config_revision
-                    ),
-                ));
-            }
-            store
-                .update_subdomain(&id, subdomain)
-                .map_err(map_share_patch_error)
-        })
-        .await
-    {
-        Ok(Ok(share)) => share,
-        Ok(Err(error)) => {
-            if remote_claimed {
-                if let Err(reconcile_error) =
-                    crate::state::reconcile_router_share_after_failed_claim(&state, &id).await
-                {
-                    tracing::warn!(
-                        share_id = %id,
-                        error = %reconcile_error,
-                        "Router Share reconciliation after a rejected local subdomain update failed"
-                    );
-                }
-            }
-            return Err(error);
-        }
-        Err(error) => {
-            if remote_claimed {
-                if let Err(reconcile_error) =
-                    crate::state::reconcile_router_share_after_failed_claim(&state, &id).await
-                {
-                    tracing::warn!(
-                        share_id = %id,
-                        error = %reconcile_error,
-                        "Router Share reconciliation after a failed local subdomain save failed"
-                    );
-                }
-            }
-            return Err(ApiError::internal(error));
-        }
-    };
-    spawn_share_upsert_sync(state.clone(), share.clone());
+    let consent =
+        preflight_share_save_with_router(&state, &config, Some(&current), &candidate).await?;
+    let reserved_changes = consent.reserved_changes();
+    let mutation_id = id.clone();
+    let share = commit_share_save(&state, [consent], async {
+        state
+            .try_mutate_shares_immediate(|store| {
+                let current = store
+                    .get(&mutation_id)
+                    .ok_or_else(|| ApiError::not_found("share not found"))?;
+                validate_share_save_revision(Some(current), Some(expected_config_revision))?;
+                store
+                    .update_subdomain(&mutation_id, subdomain)
+                    .map_err(map_share_patch_error)
+            })
+            .await
+            .map_err(ApiError::internal)?
+    })
+    .await?;
+    drop(reference_guard);
     crate::state::force_reconnect_share_tunnel(
         state.clone(),
         share.id.clone(),
         "share_subdomain_changed",
     )
     .await;
+    let router_sync = if reserved_changes {
+        Some(sync_saved_share_to_router(&state, &share).await)
+    } else {
+        spawn_share_upsert_sync(state.clone(), share.clone());
+        None
+    };
+    let remote_claimed = router_sync.as_ref().is_some_and(|report| {
+        report.status == crate::api::invoke::handlers::RouterSyncReport::SYNCED
+    });
     emit_share_event(&state, "share.changed", &share, "subdomain_updated");
     Ok(Json(UpdateShareSubdomainResponse {
         ok: true,
         remote_claimed,
         share,
+        router_sync,
     }))
 }
 
@@ -985,7 +1039,7 @@ pub(in crate::api) async fn pause_share(
     crate::state::stop_share_tunnel(&state, &share.id).await;
     spawn_share_upsert_sync(state.clone(), share.clone());
     emit_share_event(&state, "share.changed", &share, "paused");
-    Ok(Json(UpsertShareResponse { ok: true, share }))
+    Ok(Json(UpsertShareResponse::saved(share)))
 }
 
 pub(in crate::api) async fn resume_share(
@@ -1005,7 +1059,7 @@ pub(in crate::api) async fn resume_share(
     spawn_share_upsert_sync(state.clone(), share.clone());
     crate::state::ensure_share_tunnel_running_for(state.clone(), &share.id, "share_resumed").await;
     emit_share_event(&state, "share.changed", &share, "resumed");
-    Ok(Json(UpsertShareResponse { ok: true, share }))
+    Ok(Json(UpsertShareResponse::saved(share)))
 }
 
 pub(in crate::api) async fn start_share_tunnel(
@@ -1027,7 +1081,7 @@ pub(in crate::api) async fn start_share_tunnel(
     spawn_share_upsert_sync(state.clone(), share.clone());
     emit_share_event(&state, "share.changed", &share, "tunnel_started");
     emit_tunnel_event(&state, "tunnel.changed", &share.id, "share_started");
-    Ok(Json(UpsertShareResponse { ok: true, share }))
+    Ok(Json(UpsertShareResponse::saved(share)))
 }
 
 pub(in crate::api) async fn stop_share_tunnel(
@@ -1048,7 +1102,7 @@ pub(in crate::api) async fn stop_share_tunnel(
     spawn_share_upsert_sync(state.clone(), share.clone());
     emit_share_event(&state, "share.changed", &share, "tunnel_stopped");
     emit_tunnel_event(&state, "tunnel.changed", &share.id, "share_stopped");
-    Ok(Json(UpsertShareResponse { ok: true, share }))
+    Ok(Json(UpsertShareResponse::saved(share)))
 }
 
 pub(in crate::api) async fn restore_share_tunnels(
@@ -1093,7 +1147,7 @@ pub(in crate::api) async fn reset_share_usage(
         .map_err(ApiError::internal)??;
     spawn_share_upsert_sync(state.clone(), share.clone());
     emit_share_event(&state, "share.changed", &share, "usage_reset");
-    Ok(Json(UpsertShareResponse { ok: true, share }))
+    Ok(Json(UpsertShareResponse::saved(share)))
 }
 
 pub(in crate::api) async fn refresh_share_snapshots(

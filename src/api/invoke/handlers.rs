@@ -12,6 +12,9 @@ use crate::domain::sharing::router_contract::{
 };
 
 #[cfg(test)]
+#[path = "share_router_preflight_tests.rs"]
+mod share_router_preflight_tests;
+#[cfg(test)]
 #[path = "value_initialization_tests.rs"]
 mod value_initialization_tests;
 
@@ -494,25 +497,499 @@ pub(in crate::api) async fn web_fetch_models_for_config(
 pub(in crate::api) async fn web_patch_share_settings(
     state: &ServerState,
     args: &Value,
-    patch: ShareSettingsPatch,
+    mut patch: ShareSettingsPatch,
 ) -> Result<Share, ApiError> {
     let share_id = web_arg_share_id(args)?;
     let has_value_initializations =
         patch.user_value_usage_initializations.is_some() || patch.user_quota_conversions.is_some();
-    let share = state
-        .apply_share_settings_patch_immediate(&share_id, patch)
+    let reference_guard = if patch.free_access.is_some() {
+        Some(state.lock_reference_mutations().await)
+    } else {
+        None
+    };
+    let previous = state
+        .shares
+        .read()
         .await
-        .map_err(|error| {
-            if has_value_initializations {
+        .get(&share_id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("share not found"))?;
+    // Base the public-access decision and the commit on the same revision,
+    // including when the Share was already public during preflight.
+    if patch.free_access == Some(true) && patch.edit_context.is_none() {
+        patch.edit_context = Some(
+            crate::domain::sharing::router_contract::ShareSettingsEditContext {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                expected_config_revision: previous.config_revision,
+                actor: None,
+                requires_configured_support: None,
+            },
+        );
+    }
+    // A settings patch keeps its current subdomain.
+    let staged = if patch.free_access == Some(true) && !previous.free_access {
+        stage_share_settings_patch(state, &previous, patch.clone()).await
+    } else {
+        previous.clone()
+    };
+    let config = state.config_snapshot().await;
+    let consent =
+        preflight_share_save_with_router(state, &config, Some(&previous), &staged).await?;
+    let share = commit_share_save(state, [consent], async {
+        match state
+            .apply_share_settings_patch_immediate(&share_id, patch)
+            .await
+        {
+            Ok(Ok(share)) => Ok(share),
+            Ok(Err(error)) => Err(map_share_patch_error(error)),
+            Err(error) => Err(if has_value_initializations {
                 ApiError::value_usage_edit(error)
             } else {
                 ApiError::internal(error)
-            }
-        })?
-        .map_err(map_share_patch_error)?;
+            }),
+        }
+    })
+    .await?;
+    drop(reference_guard);
     spawn_share_upsert_sync(state.clone(), share.clone());
     emit_share_event(state, "share.changed", &share, "settings_patched");
     Ok(share)
+}
+
+/// The Share as a settings patch would leave it, without saving anything. A
+/// patch the dry run cannot apply falls back to the current Share with the
+/// requested access, which is all the Router checks before the real commit.
+async fn stage_share_settings_patch(
+    state: &ServerState,
+    previous: &Share,
+    patch: ShareSettingsPatch,
+) -> Share {
+    let mut candidate = state.shares.read().await.clone();
+    let share_id = previous.id.clone();
+    let applied_at_ms = crate::infra::time::now_ms() as i64;
+    let free_access = patch.free_access;
+    let staged = state
+        .query_usage(move |usage| {
+            Ok(candidate
+                .apply_settings_patch_with_usage(&share_id, patch, usage, applied_at_ms)
+                .ok())
+        })
+        .await
+        .ok()
+        .flatten();
+    staged.unwrap_or_else(|| {
+        let mut staged = previous.clone();
+        if let Some(free_access) = free_access {
+            staged.free_access = free_access;
+        }
+        staged
+    })
+}
+
+/// Stable codes for a Share save the Router refused, or could not confirm,
+/// before anything was written locally.
+const SHARE_FREE_ACCESS_MARKET_CONFLICT: &str =
+    crate::clients::router::client::RouterCodedRejection::SHARE_FREE_ACCESS_MARKET_CONFLICT;
+const SHARE_FREE_ACCESS_ROUTER_UNAVAILABLE: &str = "SHARE_FREE_ACCESS_ROUTER_UNAVAILABLE";
+
+/// The reservations that protect a local Share write until its descriptor
+/// reaches the Router. A failed commit releases the exact holds it acquired.
+#[must_use = "commit the Share save with commit_share_save"]
+pub(in crate::api) struct RouterSaveConsent {
+    share_id: String,
+    router: Option<ServerConfig>,
+    free_access: Option<crate::clients::router::client::ShareSaveIntent>,
+    subdomain: Option<crate::clients::router::client::ShareSaveIntent>,
+}
+
+impl RouterSaveConsent {
+    fn for_share(share_id: &str) -> Self {
+        Self {
+            share_id: share_id.to_owned(),
+            router: None,
+            free_access: None,
+            subdomain: None,
+        }
+    }
+
+    pub(in crate::api) fn reserved_changes(&self) -> bool {
+        self.free_access.is_some() || self.subdomain.is_some()
+    }
+
+    pub(in crate::api) fn router_share(
+        &self,
+    ) -> Option<&crate::clients::router::client::ShareSaveIntentCurrentShare> {
+        self.free_access.as_ref()?.current_share.as_ref()
+    }
+
+    fn intents(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            crate::clients::router::client::ShareSaveIntentKind,
+            &crate::clients::router::client::ShareSaveIntent,
+        ),
+    > {
+        use crate::clients::router::client::ShareSaveIntentKind;
+        self.free_access
+            .iter()
+            .map(|intent| (ShareSaveIntentKind::FreeAccess, intent))
+            .chain(
+                self.subdomain
+                    .iter()
+                    .map(|intent| (ShareSaveIntentKind::Subdomain, intent)),
+            )
+    }
+}
+
+/// Reserve a public access change and/or host rename without publishing them.
+pub(in crate::api) async fn preflight_share_save_with_router(
+    state: &ServerState,
+    config: &ServerConfig,
+    previous: Option<&Share>,
+    staged: &Share,
+) -> Result<RouterSaveConsent, ApiError> {
+    let mut consent = RouterSaveConsent::for_share(&staged.id);
+    let Some(previous) = previous else {
+        return Ok(consent);
+    };
+    if !previous.free_access && staged.free_access {
+        consent = preflight_share_free_access(state, config, &staged.id).await?;
+    }
+    if previous.tunnel_subdomain != staged.tunnel_subdomain
+        && config.has_registered_router_identity()
+    {
+        let subdomain = staged
+            .tunnel_subdomain
+            .clone()
+            .unwrap_or_else(|| staged.id.replace('_', "-"));
+        match preflight_share_subdomain(state, config, &staged.id, &subdomain).await {
+            Ok(intent) => {
+                consent.router = Some(config.clone());
+                consent.subdomain = Some(intent);
+            }
+            Err(error) => {
+                cancel_share_save_intents(state, &consent, false).await;
+                return Err(error);
+            }
+        }
+    }
+    Ok(consent)
+}
+
+pub(in crate::api) async fn preflight_share_free_access(
+    state: &ServerState,
+    config: &ServerConfig,
+    share_id: &str,
+) -> Result<RouterSaveConsent, ApiError> {
+    if !config.has_registered_router_identity() {
+        return Err(free_access_router_unavailable(
+            "router installation is not registered",
+        ));
+    }
+    if !state.router_supports_share_free_access_intent().await {
+        return Err(free_access_router_unavailable(
+            "the Router has not announced shareFreeAccessIntentV1",
+        ));
+    }
+    let http_client = state.http_client().await;
+    match crate::clients::router::client::reserve_share_free_access(&http_client, config, share_id)
+        .await
+    {
+        Ok(intent) => {
+            let mut consent = RouterSaveConsent::for_share(share_id);
+            consent.router = Some(config.clone());
+            consent.free_access = Some(intent);
+            Ok(consent)
+        }
+        Err(error) => Err(
+            match error
+                .downcast_ref::<crate::clients::router::client::RouterCodedRejection>()
+                .filter(|rejection| rejection.is_free_access_market_conflict())
+            {
+                Some(rejection) => free_access_market_conflict(rejection),
+                None => free_access_router_unavailable(error),
+            },
+        ),
+    }
+}
+
+async fn preflight_share_subdomain(
+    state: &ServerState,
+    config: &ServerConfig,
+    share_id: &str,
+    subdomain: &str,
+) -> Result<crate::clients::router::client::ShareSaveIntent, ApiError> {
+    if !state.router_supports_share_subdomain_intent().await {
+        return Err(ApiError::service_unavailable_code(
+            "SHARE_SUBDOMAIN_ROUTER_UNAVAILABLE",
+            "The Router must announce shareSubdomainIntentV1 before reserving a Share address.",
+        ));
+    }
+    let http = state.http_client().await;
+    crate::clients::router::client::reserve_share_subdomain(&http, config, share_id, subdomain)
+        .await
+        .map_err(|error| {
+            if error
+                .downcast_ref::<crate::clients::router::client::RouterCodedRejection>()
+                .is_some_and(|rejection| rejection.status == 409)
+            {
+                ApiError::conflict_code("SHARE_SUBDOMAIN_CONFLICT", error.to_string())
+            } else {
+                ApiError::bad_gateway(error.to_string())
+            }
+        })
+}
+
+async fn cancel_share_save_intents(
+    state: &ServerState,
+    consent: &RouterSaveConsent,
+    keep_subdomain: bool,
+) {
+    use crate::clients::router::client::ShareSaveIntentKind;
+    let Some(config) = &consent.router else {
+        return;
+    };
+    let http = state.http_client().await;
+    for (kind, intent) in consent.intents() {
+        if keep_subdomain && matches!(kind, ShareSaveIntentKind::Subdomain) {
+            continue;
+        }
+        if let Err(error) = crate::clients::router::client::cancel_share_save_intent(
+            &http,
+            config,
+            kind,
+            &consent.share_id,
+            &intent.intent_id,
+        )
+        .await
+        {
+            tracing::warn!(
+                share_id = %consent.share_id,
+                intent_id = %intent.intent_id,
+                %error,
+                "Router Share save intent cancellation will fall back to expiration"
+            );
+        }
+    }
+}
+
+pub(in crate::api) async fn commit_share_save<T>(
+    state: &ServerState,
+    consents: impl IntoIterator<Item = RouterSaveConsent>,
+    commit: impl std::future::Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    let consents = consents.into_iter().collect::<Vec<_>>();
+    let now = chrono::Utc::now();
+    let current = state.config_snapshot().await;
+    let result = if consents.iter().any(|consent| {
+        consent
+            .intents()
+            .any(|(_, intent)| intent.expires_at <= now)
+            || consent.router.as_ref().is_some_and(|target| {
+                target.router_api_base() != current.router_api_base()
+                    || target.registered_router_identity() != current.registered_router_identity()
+                    || target.share_client_subdomain() != current.share_client_subdomain()
+            })
+    }) {
+        Err(ApiError::service_unavailable_code(
+            "SHARE_SAVE_INTENT_EXPIRED",
+            "The Router reservation expired or the Router settings changed. Save the Share again.",
+        ))
+    } else {
+        commit.await
+    };
+    for consent in consents {
+        if result.is_err() {
+            cancel_share_save_intents(state, &consent, false).await;
+        } else if consent.free_access.is_some()
+            && !state
+                .shares
+                .read()
+                .await
+                .get(&consent.share_id)
+                .is_some_and(|share| share.free_access)
+        {
+            cancel_share_save_intents(state, &consent, true).await;
+        }
+    }
+    result
+}
+
+fn free_access_market_conflict(
+    rejection: &crate::clients::router::client::RouterCodedRejection,
+) -> ApiError {
+    let mut error = ApiError::conflict_code(
+        SHARE_FREE_ACCESS_MARKET_CONFLICT,
+        "This Share still has a Share Market listing or rental on the Router, so it cannot become public free. Stop the listing and wait for the rentals to end first.",
+    );
+    error.retryable = Some(false);
+    if !rejection.details.is_null() {
+        error.details = Some(Box::new(rejection.details.clone()));
+    }
+    error
+}
+
+fn free_access_router_unavailable(reason: impl std::fmt::Display) -> ApiError {
+    let mut error = ApiError::service_unavailable_code(
+        SHARE_FREE_ACCESS_ROUTER_UNAVAILABLE,
+        format!(
+            "The Router could not confirm that this Share has no Share Market listing or rental, so public free access was not saved: {reason}"
+        ),
+    );
+    error.retry_after_seconds = None;
+    error
+}
+
+/// Where the saved Share stands on the Router, returned with every Share save
+/// so the editor does not have to guess from revisions or error text.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::api) struct RouterSyncReport {
+    /// `synced`, `pending`, `rejected` or `local_only`.
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl RouterSyncReport {
+    pub(in crate::api) const SYNCED: &'static str = "synced";
+    pub(in crate::api) const PENDING: &'static str = "pending";
+    pub(in crate::api) const REJECTED: &'static str = "rejected";
+    pub(in crate::api) const LOCAL_ONLY: &'static str = "local_only";
+
+    fn new(status: &'static str) -> Self {
+        Self {
+            status,
+            code: None,
+            message: None,
+        }
+    }
+}
+
+/// Pushes a just-saved Share to the Router and reports the outcome. A coded
+/// Router 4xx is `rejected`; anything else that leaves the Share unsynced is
+/// `pending` and keeps retrying in the background.
+pub(in crate::api) async fn sync_saved_share_to_router(
+    state: &ServerState,
+    share: &Share,
+) -> RouterSyncReport {
+    if !state
+        .config_snapshot()
+        .await
+        .has_registered_router_identity()
+    {
+        return RouterSyncReport::new(RouterSyncReport::LOCAL_ONLY);
+    }
+    let result = Box::pin(crate::state::sync_share_to_router_with_runtime_refresh(
+        state, &share.id,
+    ))
+    .await;
+    let error = match result {
+        Ok(()) => None,
+        Err(error) => {
+            if let Some(rejection) =
+                error.downcast_ref::<crate::clients::router::client::RouterCodedRejection>()
+            {
+                if rejection.is_free_access_market_conflict() {
+                    return report_free_access_market_conflict(state, &share.id, rejection).await;
+                }
+                return RouterSyncReport {
+                    status: RouterSyncReport::REJECTED,
+                    code: Some(rejection.code.clone()),
+                    message: Some(rejection.message.clone()).filter(|m| !m.is_empty()),
+                };
+            }
+            tracing::warn!(
+                share_id = %share.id,
+                %error,
+                "Share was saved locally; Router sync remains pending"
+            );
+            Some(error.to_string())
+        }
+    };
+    let mut report = stored_router_sync_report(state, &share.id).await;
+    if report.status == RouterSyncReport::PENDING && report.message.is_none() {
+        report.message = error;
+    }
+    report
+}
+
+/// The Router refused the saved Share's public free descriptor because the
+/// Share still has a Share Market listing or rental. Publish the private
+/// revision when the sync path successfully withdrew public access.
+async fn report_free_access_market_conflict(
+    state: &ServerState,
+    share_id: &str,
+    rejection: &crate::clients::router::client::RouterCodedRejection,
+) -> RouterSyncReport {
+    let is_private = async || {
+        state
+            .shares
+            .read()
+            .await
+            .get(share_id)
+            .is_some_and(|share| !share.free_access)
+    };
+    if is_private().await {
+        if let Err(error) = Box::pin(crate::state::sync_share_to_router_with_runtime_refresh(
+            state, share_id,
+        ))
+        .await
+        {
+            tracing::warn!(
+                share_id,
+                %error,
+                "Share with public free access withdrawn is waiting for its Router sync"
+            );
+        }
+    }
+    let detail = Some(rejection.message.trim())
+        .filter(|message| !message.is_empty())
+        .map(|message| format!(" Router: {message}"))
+        .unwrap_or_default();
+    let outcome = if is_private().await {
+        "Public free access is off locally."
+    } else {
+        "The local Share has not been returned to private access."
+    };
+    RouterSyncReport {
+        status: RouterSyncReport::REJECTED,
+        code: Some(rejection.code.clone()),
+        message: Some(format!(
+            "The Router refused public free access because this Share still has a Share Market listing or rental. {outcome}{detail}"
+        )),
+    }
+}
+
+/// The Router sync state recorded on the stored Share.
+pub(in crate::api) async fn stored_router_sync_report(
+    state: &ServerState,
+    share_id: &str,
+) -> RouterSyncReport {
+    if !state
+        .config_snapshot()
+        .await
+        .has_registered_router_identity()
+    {
+        return RouterSyncReport::new(RouterSyncReport::LOCAL_ONLY);
+    }
+    let shares = state.shares.read().await;
+    let Some(share) = shares.get(share_id) else {
+        return RouterSyncReport::new(RouterSyncReport::PENDING);
+    };
+    if share.router_last_sync_error.is_none()
+        && share.router_synced_revision >= share.config_revision
+    {
+        return RouterSyncReport::new(RouterSyncReport::SYNCED);
+    }
+    RouterSyncReport {
+        status: RouterSyncReport::PENDING,
+        code: None,
+        message: share.router_last_sync_error.clone(),
+    }
 }
 
 pub(in crate::api) async fn web_provider_quota(
@@ -1395,6 +1872,25 @@ fn log_share_total_usage_edit(share_id: &str, operator: Option<&str>, edit: &Sha
     );
 }
 
+/// The Apps an existing Bundle Share keeps exposing across a Client save: its
+/// own choice limited to the Bundle's current bindings. Falls back to the
+/// enabled Surfaces only when nothing of that choice is still bound.
+fn provider_bundle_share_apps(
+    current: &Share,
+    bound_apps: &BTreeSet<AppKind>,
+    enabled_surface_apps: &BTreeSet<AppKind>,
+) -> BTreeSet<AppKind> {
+    let apps = match current.enabled_apps.as_ref() {
+        Some(apps) => apps.intersection(bound_apps).copied().collect(),
+        None => bound_apps.clone(),
+    };
+    if apps.is_empty() {
+        enabled_surface_apps.clone()
+    } else {
+        apps
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_provider_bundle_share(
     store: &mut ShareStore,
@@ -1427,7 +1923,14 @@ fn stage_provider_bundle_share(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
+    let bound_apps = bindings
+        .iter()
+        .map(|binding| binding.app)
+        .collect::<BTreeSet<_>>();
     if let Some(current) = current {
+        // The Share keeps its own exposed Apps (a Router edit may have narrowed
+        // them); the Bundle's Surface switches only limit what is callable.
+        let share_apps = provider_bundle_share_apps(&current, &bound_apps, enabled_apps);
         let share = store
             .replace_bundle_configuration_with_usage(
                 &current.id,
@@ -1454,7 +1957,7 @@ fn stage_provider_bundle_share(
                     previous_response_cache_enabled: Some(command.previous_response_cache_enabled),
                     grok_media_policy: command.grok_media_policy,
                     support: Some(crate::domain::sharing::shares::support_from_enabled_apps(
-                        enabled_apps,
+                        &share_apps,
                     )),
                     user_grants: command.user_grants.clone(),
                     user_grant_edits: command.user_grant_edits.clone(),
@@ -1516,17 +2019,9 @@ fn stage_provider_bundle_share(
                 grok_media_policy: command.grok_media_policy,
                 auto_start: Some(true),
                 description,
-                enabled_apps: {
-                    let bound = bindings
-                        .iter()
-                        .map(|binding| binding.app)
-                        .collect::<BTreeSet<_>>();
-                    if *enabled_apps == bound {
-                        None
-                    } else {
-                        Some(enabled_apps.clone())
-                    }
-                },
+                // A new Share exposes every bound App; the Surface switches
+                // decide which of them are callable.
+                enabled_apps: None,
                 bindings: bindings.to_vec(),
                 runtime_snapshot: None,
                 user_grants: command.user_grants.clone().unwrap_or_default(),
@@ -1570,11 +2065,25 @@ fn stage_provider_bundle_share(
     )))
 }
 
+#[cfg(test)]
 pub(in crate::api) async fn web_save_provider_bundle_share(
     state: &ServerState,
     args: &Value,
     operator: Option<String>,
 ) -> Result<Option<Share>, ApiError> {
+    Ok(Box::pin(web_save_provider_bundle_share_with_sync(
+        state, args, operator,
+    ))
+    .await?
+    .map(|(share, _)| share))
+}
+
+/// Saves the Bundle's Share and reports where it stands on the Router.
+pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
+    state: &ServerState,
+    args: &Value,
+    operator: Option<String>,
+) -> Result<Option<(Share, RouterSyncReport)>, ApiError> {
     let value = web_payload(args, &["params", "input"]);
     reject_retired_share_input_fields(value)?;
     let mut command = serde_json::from_value::<SaveProviderBundleShareCommand>(value.clone())
@@ -1727,13 +2236,13 @@ pub(in crate::api) async fn web_save_provider_bundle_share(
             .get(operation_id)
             .or(permanent.as_ref())
         {
-            return fingerprint
-                .replay(
-                    &receipt.patch_fingerprint,
-                    shares.get(command.share_id.as_deref().unwrap_or_default()),
-                    command.grok_media_policy,
-                )
-                .map(Some);
+            let replayed = fingerprint.replay(
+                &receipt.patch_fingerprint,
+                shares.get(command.share_id.as_deref().unwrap_or_default()),
+                command.grok_media_policy,
+            )?;
+            let report = stored_router_sync_report(state, &replayed.id).await;
+            return Ok(Some((replayed, report)));
         }
     }
 
@@ -1767,6 +2276,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share(
                                 .unwrap_or_else(|| "native-capability-preview".into()),
                             expected_config_revision: command.expected_config_revision.unwrap_or(0),
                             actor: operator.clone(),
+                            requires_configured_support: None,
                         },
                     ),
                     ..Default::default()
@@ -1882,34 +2392,8 @@ pub(in crate::api) async fn web_save_provider_bundle_share(
         None
     };
 
-    let mut remote_subdomain_claimed = false;
-    if subdomain_changed && previous.is_some() && config.has_registered_router_identity() {
-        let mut descriptor = state
-            .describe_share(&staged_share, &providers, &accounts)
-            .await
-            .map_err(ApiError::internal)?;
-        state
-            .project_router_provider_identity(&mut descriptor)
-            .await;
-        let http_client = state.http_client().await;
-        if let Err(error) =
-            crate::clients::router::client::claim_share_subdomain(&http_client, &config, descriptor)
-                .await
-        {
-            if let Err(reconcile_error) =
-                crate::state::reconcile_router_share_after_failed_claim(state, &staged_share.id)
-                    .await
-            {
-                tracing::warn!(
-                    share_id = %staged_share.id,
-                    error = %reconcile_error,
-                    "Router Share reconciliation after an uncertain Bundle subdomain claim failed"
-                );
-            }
-            return Err(ApiError::bad_gateway(error.to_string()));
-        }
-        remote_subdomain_claimed = true;
-    }
+    let consent =
+        preflight_share_save_with_router(state, &config, previous.as_ref(), &staged_share).await?;
 
     let command_for_commit = command.clone();
     let bundle_keys_for_commit = bundle_keys.clone();
@@ -1934,7 +2418,8 @@ pub(in crate::api) async fn web_save_provider_bundle_share(
     });
     let has_value_initializations = value_initializations.is_some();
     let staged_share_id = staged_share.id.clone();
-    let saved = match state
+    let saved = commit_share_save(state, [consent], async {
+        match state
         .try_mutate_share_quota_with_value_initializations(value_initializations, move |store, current_usage, applied_at_ms| {
             if let Some((operation_id, fingerprint)) = &initialization_operation {
                 if let Some(receipt) = store.applied_settings_operations.get(operation_id) {
@@ -1982,38 +2467,11 @@ pub(in crate::api) async fn web_save_provider_bundle_share(
         })
         .await
     {
-        Ok(Ok(saved)) => saved,
-        Ok(Err(error)) => {
-            if remote_subdomain_claimed {
-                if let Err(reconcile_error) =
-                    crate::state::reconcile_router_share_after_failed_claim(state, &staged_share.id)
-                        .await
-                {
-                    tracing::warn!(
-                        share_id = %staged_share.id,
-                        error = %reconcile_error,
-                        "Router Share reconciliation after a rejected Bundle Share save failed"
-                    );
-                }
-            }
-            return Err(error);
+        Ok(result) => result,
+        Err(error) => Err(if has_value_initializations { ApiError::value_usage_edit(error) } else { ApiError::internal(error) }),
         }
-        Err(error) => {
-            if remote_subdomain_claimed {
-                if let Err(reconcile_error) =
-                    crate::state::reconcile_router_share_after_failed_claim(state, &staged_share.id)
-                        .await
-                {
-                    tracing::warn!(
-                        share_id = %staged_share.id,
-                        error = %reconcile_error,
-                        "Router Share reconciliation after a failed Bundle Share commit failed"
-                    );
-                }
-            }
-            return Err(if has_value_initializations { ApiError::value_usage_edit(error) } else { ApiError::internal(error) });
-        }
-    };
+    })
+    .await?;
     drop(reference_guard);
 
     if !crate::state::should_restore_share_tunnel(&saved) {
@@ -2035,13 +2493,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share(
         )
         .await;
     }
-    if let Err(error) = crate::api::router::sync_share_upsert(state.clone(), saved.clone()).await {
-        tracing::warn!(
-            share_id = %saved.id,
-            %error,
-            "Provider Bundle Share was saved locally; Router sync remains pending"
-        );
-    }
+    let router_sync = sync_saved_share_to_router(state, &saved).await;
     let saved = state
         .shares
         .read()
@@ -2055,14 +2507,14 @@ pub(in crate::api) async fn web_save_provider_bundle_share(
         &saved,
         "provider_bundle_share_saved",
     );
-    Ok(Some(saved))
+    Ok(Some((saved, router_sync)))
 }
 
 pub(in crate::api) async fn web_save_provider_share(
     state: &ServerState,
     args: &Value,
     operator: Option<String>,
-) -> Result<Share, ApiError> {
+) -> Result<(Share, RouterSyncReport), ApiError> {
     let value = web_payload(args, &["params", "input"]);
     reject_retired_share_input_fields(value)?;
     if [
@@ -2120,6 +2572,7 @@ pub(in crate::api) async fn web_save_provider_share(
         .ok_or_else(|| ApiError::bad_request("parallelLimit is required"))?;
     let expires_at = web_arg_string_any(value, &["expiresAt", "expires_at"])?;
 
+    let reference_guard = state.lock_reference_mutations().await;
     let usage_for_quota = state.usage.read().await.clone();
     let mut staged = state.shares.read().await.clone();
     let current = staged
@@ -2186,44 +2639,14 @@ pub(in crate::api) async fn web_save_provider_share(
         .replace_configured_share(candidate.clone())
         .map_err(map_share_patch_error)?;
 
-    let mut remote_subdomain_claimed = false;
-    if subdomain_changed {
+    let consent = {
         let config = state.config.read().await.clone();
-        if config.has_registered_router_identity() {
-            let providers = state.providers.read().await.clone();
-            let accounts = state.accounts.read().await.clone();
-            let mut descriptor = state
-                .describe_share(&candidate, &providers, &accounts)
-                .await
-                .map_err(ApiError::internal)?;
-            state
-                .project_router_provider_identity(&mut descriptor)
-                .await;
-            let http_client = state.http_client().await;
-            if let Err(error) = crate::clients::router::client::claim_share_subdomain(
-                &http_client,
-                &config,
-                descriptor,
-            )
-            .await
-            {
-                if let Err(reconcile_error) =
-                    crate::state::reconcile_router_share_after_failed_claim(state, &share_id).await
-                {
-                    tracing::warn!(
-                        share_id,
-                        error = %reconcile_error,
-                        "Router Share reconciliation after an uncertain subdomain claim failed"
-                    );
-                }
-                return Err(ApiError::bad_gateway(error.to_string()));
-            }
-            remote_subdomain_claimed = true;
-        }
-    }
+        preflight_share_save_with_router(state, &config, Some(&current), &candidate).await?
+    };
 
     let mutation_share_id = share_id.clone();
-    let saved = match state
+    let saved = commit_share_save(state, [consent], async {
+        state
         .try_mutate_share_quota_immediate(move |store, usage, applied_at_ms| {
             let share_id = mutation_share_id;
             let current = store
@@ -2271,37 +2694,10 @@ pub(in crate::api) async fn web_save_provider_share(
                 .ok_or_else(|| ApiError::not_found("share not found"))
         })
         .await
-    {
-        Ok(Ok(saved)) => saved,
-        Ok(Err(error)) => {
-            if remote_subdomain_claimed {
-                if let Err(reconcile_error) =
-                    crate::state::reconcile_router_share_after_failed_claim(state, &share_id).await
-                {
-                    tracing::warn!(
-                        share_id,
-                        error = %reconcile_error,
-                        "Router Share reconciliation after a rejected local save failed"
-                    );
-                }
-            }
-            return Err(error);
-        }
-        Err(error) => {
-            if remote_subdomain_claimed {
-                if let Err(reconcile_error) =
-                    crate::state::reconcile_router_share_after_failed_claim(state, &share_id).await
-                {
-                    tracing::warn!(
-                        share_id,
-                        error = %reconcile_error,
-                        "Router Share reconciliation after a failed local save failed"
-                    );
-                }
-            }
-            return Err(ApiError::internal(error));
-        }
-    };
+        .map_err(ApiError::internal)?
+    })
+    .await?;
+    drop(reference_guard);
     if subdomain_changed && was_running {
         crate::state::force_reconnect_share_tunnel(
             state.clone(),
@@ -2310,13 +2706,7 @@ pub(in crate::api) async fn web_save_provider_share(
         )
         .await;
     }
-    crate::api::router::sync_share_upsert(state.clone(), saved.clone())
-        .await
-        .map_err(|error| {
-            ApiError::bad_gateway(format!(
-                "share was saved locally but router sync is pending: {error}"
-            ))
-        })?;
+    let router_sync = sync_saved_share_to_router(state, &saved).await;
     let saved = state
         .shares
         .read()
@@ -2330,7 +2720,7 @@ pub(in crate::api) async fn web_save_provider_share(
         &saved,
         "provider_share_settings_saved",
     );
-    Ok(saved)
+    Ok((saved, router_sync))
 }
 
 pub(in crate::api) fn expected_client_tunnel_url(

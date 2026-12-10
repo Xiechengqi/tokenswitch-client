@@ -11,7 +11,12 @@ import type {
   ShareUserQuotaView,
   ShareUserUsageRebase,
 } from "@/lib/api";
-import { SHARE_APP_TYPES, type GrokMediaPolicy } from "@/lib/api/share";
+import {
+  SHARE_APP_TYPES,
+  type GrokMediaPolicy,
+  type ShareRouterSync,
+  type ShareRouterSyncStatus,
+} from "@/lib/api/share";
 import {
   normalizeShareLimitValue,
   UNLIMITED_TOKEN_LIMIT,
@@ -487,6 +492,7 @@ export function normalizeShareRecord(raw: unknown): ShareRecord | null {
       ) ?? null,
     routerLastSyncError:
       readString(record, "routerLastSyncError", "router_last_sync_error") ?? null,
+    routerSync: normalizeShareRouterSync(record.routerSync ?? record.router_sync),
     allowPersonalCredits:
       readBool(record, "allowPersonalCredits", "allow_personal_credits") ?? false,
     autoConsumeBankedReset:
@@ -510,6 +516,27 @@ export function normalizeShareRecord(raw: unknown): ShareRecord | null {
     userGrants: normalizeShareUserGrants(
       record.userGrants ?? record.user_grants,
     ),
+  };
+}
+
+const ROUTER_SYNC_STATUSES: readonly ShareRouterSyncStatus[] = [
+  "synced",
+  "pending",
+  "rejected",
+  "local_only",
+];
+
+function normalizeShareRouterSync(raw: unknown): ShareRouterSync | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const value = raw as Record<string, unknown>;
+  const status = ROUTER_SYNC_STATUSES.find((item) => item === value.status);
+  if (!status) return undefined;
+  return {
+    status,
+    ...(typeof value.code === "string" && value.code ? { code: value.code } : {}),
+    ...(typeof value.message === "string" && value.message
+      ? { message: value.message }
+      : {}),
   };
 }
 
