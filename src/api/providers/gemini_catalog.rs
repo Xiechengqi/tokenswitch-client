@@ -67,7 +67,7 @@ mod tests {
     use super::*;
     use crate::api::providers::{
         http_catalog::{self, CatalogWire},
-        PROVIDER_MODELS_RESPONSE_BODY_LIMIT_BYTES,
+        CatalogAudience, PROVIDER_MODELS_RESPONSE_BODY_LIMIT_BYTES,
     };
     use axum::{extract::Query, routing::get, Json, Router};
     use reqwest::{header::HeaderMap, Client};
@@ -153,6 +153,7 @@ mod tests {
                 HeaderMap::new(),
                 timeout,
                 CatalogWire::Gemini,
+                CatalogAudience::Provider,
             )
             .await;
             match reason {

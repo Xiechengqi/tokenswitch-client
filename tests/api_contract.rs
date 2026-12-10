@@ -12070,6 +12070,17 @@ async fn codex_banked_reset_rejects_inactive_accounts_and_replays_before_oauth_r
 #[tokio::test]
 async fn models_routes_dispatch_codex_manifest_only_for_codex_client_requests() {
     let state = test_state();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let upstream = Router::new().route(
+        "/v1/models",
+        get(|| async {
+            Json(json!({"data":[{"id":"gpt-5.5"},{"id":"account-text-model","type":"chat"}]}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     upsert_shared_test_provider(
         &state,
         AppKind::Codex,
@@ -12077,7 +12088,8 @@ async fn models_routes_dispatch_codex_manifest_only_for_codex_client_requests() 
             id: "models-dispatch-codex".to_string(),
             name: "Models Dispatch Codex".to_string(),
             settings_config: json!({
-                "env": {"OPENAI_API_KEY": "sk-test"},
+                "env": {"OPENAI_API_KEY": "sk-test", "OPENAI_BASE_URL": endpoint},
+                "modelMapping": {"mode":"single","upstreamModel":"gpt-5.5"},
                 "models": ["gpt-5.5"]
             }),
             category: None,
@@ -12088,7 +12100,10 @@ async fn models_routes_dispatch_codex_manifest_only_for_codex_client_requests() 
     .await;
     let app = app_router(state);
 
-    for (index, path) in ["/v1/models", "/models"].into_iter().enumerate() {
+    for (index, path) in ["/v1/models", "/models", "/v1/models?client_version="]
+        .into_iter()
+        .enumerate()
+    {
         let response = app
             .clone()
             .oneshot(
@@ -12103,13 +12118,19 @@ async fn models_routes_dispatch_codex_manifest_only_for_codex_client_requests() 
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{path}");
-        assert_eq!(json_body(response).await["object"], "list", "{path}");
+        let body = json_body(response).await;
+        assert_eq!(body["object"], "list", "{path}");
+        assert!(body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "gpt-5.5"));
+        assert!(body.get("models").is_none());
     }
 
     for (index, path) in [
         "/v1/models?client_version=0.144.1",
         "/models?client_version=0.144.1",
-        "/backend-api/codex/models?client_version=0.144.1",
     ]
     .into_iter()
     .enumerate()
@@ -12127,8 +12148,30 @@ async fn models_routes_dispatch_codex_manifest_only_for_codex_client_requests() 
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = json_body(response).await;
+        assert_eq!(body["models"].as_array().unwrap().len(), 1);
+        assert_eq!(body["source"], "upstream");
+        assert_eq!(body["models"][0]["slug"], "gpt-5.5");
+        assert!(body.get("data").is_none());
     }
+    let native = provider_share_request(
+        json_request(
+            Method::GET,
+            "/backend-api/codex/models?client_version=0.144.1",
+            Value::Null,
+            None,
+        ),
+        AppKind::Codex,
+        "models-dispatch-codex",
+        "models-native-only",
+    )
+    .await;
+    assert_eq!(
+        app.oneshot(native).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    server.abort();
 }
 
 #[tokio::test]

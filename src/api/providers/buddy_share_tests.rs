@@ -67,6 +67,25 @@ async fn signed_buddy_catalog_and_generation_follow_the_same_product_site_and_po
                     StatusCode::OK,
                 )
                 .await;
+                let menu = signed_catalog_get(
+                    &state,
+                    "buddy-share",
+                    "/v1/models?client_version=0.170.0",
+                    StatusCode::OK,
+                )
+                .await;
+                let slugs = menu["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["slug"].as_str().unwrap())
+                    .collect::<std::collections::BTreeSet<_>>();
+                let expected = match policy {
+                    "passthrough" => vec![first, second],
+                    "revoked" => vec![],
+                    _ => vec![policy],
+                };
+                assert_eq!(slugs, expected.into_iter().collect());
                 let rows = list["data"].as_array().unwrap();
                 let ids = rows
                     .iter()

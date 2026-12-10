@@ -857,7 +857,7 @@ fn retry_delay_from_json(value: &Value, milliseconds: bool) -> Option<u64> {
     }
 }
 
-pub(super) fn retry_after_ms_from_headers(headers: &axum::http::HeaderMap) -> Option<u64> {
+pub(crate) fn retry_after_ms_from_headers(headers: &axum::http::HeaderMap) -> Option<u64> {
     headers
         .get("retry-after-ms")
         .and_then(|v| v.to_str().ok())

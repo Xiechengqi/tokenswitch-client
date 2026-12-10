@@ -61,6 +61,14 @@ Code Agent CLI
 
 推理入口路径（以 `inference_router()` 定义为准）：`/v1/messages`、`/v1/messages/count_tokens`、`/v1/chat/completions`、`/v1/responses`、`/v1/responses/compact`、`/v1/responses/input_tokens`、`/v1/models`、`/v1/images/generations`、`/v1/images/edits`、`/v1/images/files/:token`、`/v1/videos/generations`、`/v1/videos/:request_id`、`/v1/alpha/search`、Gemini 的 `/v1beta/*`、`/gemini/v1beta/*`、`/gemini/v1/*`，以及 `/claude/*`、`/codex/*`、`/backend-api/codex/*`、无前缀与双 `/v1/v1` 等兼容别名。
 
+### 2.3 Codex CLI 的 Share 模型菜单
+
+Codex Share 的 `GET /v1/models?client_version=…` 和 `/models?client_version=…` 返回 `models[].slug`。Client 使用签名 Share 对应的 Codex Surface、账号或 Key 和有效模型策略。固定模式公布一个可执行的规范模型，透传模式从账号目录、套餐 Registry 或带凭据的 HTTP 目录选取文本模型。目录查询只读取元数据。返回前再次校验账号、Provider 和租用者权限。普通 OpenAI SDK 的无版本请求继续返回 `data[]`。
+
+原生 Codex OAuth 使用 Client 配置的出站 Codex 身份版本查询上游目录。透传保留上游清单及 ETag，固定模式保留匹配条目的原始字段。合成清单和裁剪后的原生清单按最终响应生成 ETag。Devin 使用 Responses Lite，其余合成条目使用标准 Responses。Buddy 使用当前账号模型的上游默认推理档位，Trae 国际 raw 只发布同账号和 App 有成功生成回执的目录项。隐藏的 Web Session 仅接受无工具的文本请求，CLI 菜单为空。
+
+上游提供完整空集时返回空菜单。Custom HTTP 仅在目录首请求返回 404、405 或 501 时使用已配置目标。签名 Share 保留上游认证失败和限流的状态码，以及可用的 `Retry-After`。不完整分页返回错误。管理员读取 HTTP 目录时，上游 Key 失效返回 502，保留管理员登录会话。仅有 ID 的混合目录需要模型类型、路由能力或显式配置支持文本推理。CLI 的 `model_catalog_url` 填与推理同源的完整 `…/v1/models` 地址，兼容 0.170.0 和 0.175.0。0.175.0 的隐式 HTTPS 网关发现限读 1 MiB，大目录使用显式地址。CLI 会复用本地新鲜快照，策略变更在下一次在线刷新时可见。
+
 ## 3. 代码分层
 
 Client 身份恢复与市场离线下架遵循 [专项契约](client-identity-recovery.md)。普通离线回收保留公钥对应的原 installationId 和域名预留；Server 不因注册返回不同 UUID 静默替换已知身份。控制隧道就绪后再恢复 Share 及其后台元数据同步。Owner 市场下架不依赖原机在线，租约、清理和本机解锁分别协调，供应商账号及加密根密钥不参与身份修复。

@@ -1050,6 +1050,51 @@ fn parse_codex_menu(body: &[u8]) -> Result<(Vec<ModelMenuItem>, bool), ApiError>
     Ok((models, source_empty))
 }
 
+pub(super) async fn verified_trae_share_models(
+    state: &ServerState,
+    execution: &proxy::provider_ops::ProviderExecution,
+) -> Result<ProviderModelsFetchResult, ApiError> {
+    let Some((ProviderType::TraeIntl, id, generation)) =
+        execution.managed_account_identity_target()
+    else {
+        return Err(ApiError::conflict(
+            "Trae model catalog account binding changed",
+        ));
+    };
+    let identity = AccountIdentity::load(state, ProviderType::TraeIntl, id, generation).await?;
+    let snapshot = tokio::time::timeout(MENU_TIMEOUT, read_model_menu(state, &identity, false))
+        .await
+        .map_err(|_| {
+            ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Trae model catalog timed out")
+        })??;
+    let items = &snapshot.catalog.items;
+    let verified = state
+        .provider_model_menus
+        .verified_trae_models(&snapshot.key, execution.stored.app, items)
+        .await;
+    ensure_menu_snapshot_current(
+        &identity.current(state).await?,
+        identity.incarnation,
+        &snapshot,
+    )?;
+    Ok(ProviderModelsFetchResult {
+        url: String::new(),
+        models: items
+            .iter()
+            .filter(|item| verified.contains(item.upstream_model.as_str()))
+            .map(|item| FetchedProviderModel {
+                id: item.upstream_model.clone(),
+                upstream_model: item.upstream_model.clone(),
+                display_name: item.display_name.clone(),
+                raw: Value::Null,
+            })
+            .collect(),
+        source: Some("trae_intl_verified_raw_models".into()),
+        stale: Some(snapshot.catalog.stale),
+        fetched_at_ms: snapshot.catalog.fetched_at_ms,
+    })
+}
+
 pub(super) async fn codex_saved_models(
     state: &ServerState,
     execution: &proxy::provider_ops::ProviderExecution,

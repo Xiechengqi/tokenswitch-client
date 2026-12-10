@@ -28,7 +28,7 @@ pub struct KiroModelCatalog {
     pub source: &'static str,
     pub stale: bool,
     pub fetched_at_ms: Option<i64>,
-    failure_status: Option<reqwest::StatusCode>,
+    pub(crate) failure_status: Option<reqwest::StatusCode>,
 }
 
 #[derive(Debug, Clone)]

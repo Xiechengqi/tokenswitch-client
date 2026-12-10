@@ -1298,6 +1298,7 @@ fn runtime_driver_options(
     for name in [
         "testGrokWebsocketUrl",
         "testGrokModelsUrl",
+        "testCodexModelsUrl",
         "testKiroModelsUrl",
         "testCopilotModelsUrl",
         "testCopilotInferenceUrl",

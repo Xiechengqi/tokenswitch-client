@@ -3270,6 +3270,33 @@ pub(in crate::api) async fn fetch_provider_models_inner(
     execution: &proxy::provider_ops::ProviderExecution,
     timeout_ms: Option<u64>,
 ) -> Result<ProviderModelsFetchResult, ApiError> {
+    fetch_provider_catalog(state, execution, timeout_ms, CatalogAudience::Provider).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::api) enum CatalogAudience {
+    Provider,
+    CodexShare,
+}
+
+pub(in crate::api) async fn fetch_provider_catalog(
+    state: &ServerState,
+    execution: &proxy::provider_ops::ProviderExecution,
+    timeout_ms: Option<u64>,
+    audience: CatalogAudience,
+) -> Result<ProviderModelsFetchResult, ApiError> {
+    let share = audience == CatalogAudience::CodexShare;
+    let fixed = match &execution.plan.model_policy {
+        crate::domain::providers::runtime::RuntimeModelPolicy::Single { upstream_model }
+            if share =>
+        {
+            Some(upstream_model.as_str())
+        }
+        _ => None,
+    };
+    if share && execution.driver_is("special.trae_raw_chat_intl") {
+        return model_menu::verified_trae_share_models(state, execution).await;
+    }
     let runtime_stored = execution.runtime_stored_view();
     let stored = &runtime_stored;
     execution
@@ -3283,35 +3310,7 @@ pub(in crate::api) async fn fetch_provider_models_inner(
         return model_menu::codex_saved_models(state, execution, timeout).await;
     }
     if execution.driver_is("special.devin_oauth") {
-        let Some((ProviderType::DevinOAuth, account_id, generation)) =
-            execution.managed_account_identity_target()
-        else {
-            return Err(ApiError::bad_request(
-                "Devin model discovery requires one bound Account",
-            ));
-        };
-        let timeout = timeout_ms
-            .filter(|ms| *ms > 0)
-            .map(Duration::from_millis)
-            .unwrap_or_else(|| execution.request_timeout());
-        let runtime = state
-            .prepare_devin_account(account_id, generation, timeout, false)
-            .await
-            .map_err(ApiError::proxy)?;
-        if !state
-            .provider_runtime_plan(stored.app, &stored.provider.id)
-            .await
-            .is_some_and(|current| {
-                current.provider_revision == execution.plan.provider_revision
-                    && current.runtime_fingerprint == execution.plan.runtime_fingerprint
-            })
-            || !state.devin_account_is_current(&runtime.version).await
-        {
-            return Err(ApiError::conflict(
-                "Devin binding changed during model discovery",
-            ));
-        }
-        let catalog = &runtime.catalog;
+        let catalog = bound_devin_catalog(state, execution, timeout_ms).await?;
         let auto = catalog
             .resolve("auto")
             .ok()
@@ -3379,7 +3378,7 @@ pub(in crate::api) async fn fetch_provider_models_inner(
             ));
         }
         ensure_provider_outbound_allowed(state, execution).await?;
-        return fetch_trae_provider_models(state, execution, timeout_ms).await;
+        return fetch_trae_provider_models(state, execution, timeout_ms, fixed).await;
     }
     if let Some(contract) = execution.plan.coding_plan.as_ref() {
         return Ok(ProviderModelsFetchResult {
@@ -3619,6 +3618,14 @@ pub(in crate::api) async fn fetch_provider_models_inner(
                     .await
             }
         };
+        if share && (catalog.stale || catalog.fetched_at_ms.is_none()) {
+            return Err(ApiError::new(
+                catalog
+                    .failure_status
+                    .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+                "Bound account model catalog is unavailable",
+            ));
+        }
         return Ok(kiro_provider_models_fetch_result(catalog, &result_url));
     }
     if stored.provider_type == ProviderType::AmazonQOAuth {
@@ -3674,6 +3681,14 @@ pub(in crate::api) async fn fetch_provider_models_inner(
                     .await
             }
         };
+        if share && (catalog.stale || catalog.fetched_at_ms.is_none()) {
+            return Err(ApiError::new(
+                catalog
+                    .failure_status
+                    .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+                "Bound account model catalog is unavailable",
+            ));
+        }
         return Ok(amazon_q_provider_models_fetch_result(catalog, &result_url));
     }
     if stored.provider_type == ProviderType::KimiCode || execution.driver_is("oauth.kimi_code") {
@@ -3701,7 +3716,7 @@ pub(in crate::api) async fn fetch_provider_models_inner(
             state.kimi_model_catalog(
                 &execution.plan,
                 timeout,
-                true,
+                !share,
                 #[cfg(test)]
                 Some(url),
             ),
@@ -3713,6 +3728,12 @@ pub(in crate::api) async fn fetch_provider_models_inner(
                 "Kimi model discovery timed out",
             )
         })?;
+        if let Some(status) = catalog.failure_status.filter(|_| share) {
+            return Err(ApiError::new(
+                status,
+                "Bound Kimi model catalog request failed",
+            ));
+        }
         if catalog.source == "kimi_models_incomplete" {
             return Err(ApiError::bad_gateway(
                 "incomplete Kimi model catalog: upstream continuation is unverified",
@@ -3765,10 +3786,19 @@ pub(in crate::api) async fn fetch_provider_models_inner(
                     "Qoder model discovery timed out",
                 )
             })??;
+        let site = runtime.session.session.site;
+        let selected = fixed.map(|selector| {
+            crate::proxy::qoder_runtime::resolve_qoder_model_key(site, selector).ok()
+        });
         let models = runtime
             .catalog
-            .public_models(runtime.session.session.site)
+            .public_models(site)
             .into_iter()
+            .filter(|model| {
+                selected
+                    .as_ref()
+                    .is_none_or(|key| key.as_ref() == Some(&model.route.model_key))
+            })
             .map(|model| {
                 let route = model.route;
                 FetchedProviderModel {
@@ -3843,7 +3873,7 @@ pub(in crate::api) async fn fetch_provider_models_inner(
         UpstreamProtocol::OpenAiChat | UpstreamProtocol::OpenAiResponses => CatalogWire::OpenAi,
         _ => CatalogWire::Compatible,
     };
-    let fetched = http_catalog::fetch(&http_client, url, headers, timeout, wire).await?;
+    let fetched = http_catalog::fetch(&http_client, url, headers, timeout, wire, audience).await?;
     if !state
         .provider_runtime_plan(stored.app, &stored.provider.id)
         .await
@@ -3857,6 +3887,42 @@ pub(in crate::api) async fn fetch_provider_models_inner(
         ));
     }
     Ok(fetched)
+}
+
+pub(in crate::api) async fn bound_devin_catalog(
+    state: &ServerState,
+    execution: &proxy::provider_ops::ProviderExecution,
+    timeout_ms: Option<u64>,
+) -> Result<std::sync::Arc<crate::domain::devin::catalog::DevinCatalog>, ApiError> {
+    let Some((ProviderType::DevinOAuth, account_id, generation)) =
+        execution.managed_account_identity_target()
+    else {
+        return Err(ApiError::bad_request(
+            "Devin model discovery requires one bound Account",
+        ));
+    };
+    let timeout = timeout_ms
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| execution.request_timeout());
+    let runtime = state
+        .prepare_devin_account(account_id, generation, timeout, false)
+        .await
+        .map_err(ApiError::proxy)?;
+    if !state
+        .provider_runtime_plan(execution.stored.app, &execution.stored.provider.id)
+        .await
+        .is_some_and(|current| {
+            current.provider_revision == execution.plan.provider_revision
+                && current.runtime_fingerprint == execution.plan.runtime_fingerprint
+        })
+        || !state.devin_account_is_current(&runtime.version).await
+    {
+        return Err(ApiError::conflict(
+            "Devin binding changed during model discovery",
+        ));
+    }
+    Ok(runtime.catalog)
 }
 
 pub(super) async fn fetch_codebuddy_provider_models(
@@ -4041,6 +4107,7 @@ async fn fetch_trae_provider_models(
     state: &ServerState,
     execution: &proxy::provider_ops::ProviderExecution,
     timeout_ms: Option<u64>,
+    fixed: Option<&str>,
 ) -> Result<ProviderModelsFetchResult, ApiError> {
     let (
         provider_type @ (ProviderType::TraeSolo | ProviderType::TraeRaw | ProviderType::TraeIntl),
@@ -4090,10 +4157,12 @@ async fn fetch_trae_provider_models(
             Err(error) => return Err(trae_runtime_api_error(error)),
         }
     };
+    let selected = fixed.map(|selector| runtime.catalog.resolve_model(selector).ok());
     let models = runtime
         .catalog
         .enabled_models
         .iter()
+        .filter(|id| selected.as_ref().is_none_or(|model| model.as_ref() == Some(*id)))
         .map(|id| {
             let capability = runtime.catalog.capabilities.get(id);
             FetchedProviderModel {

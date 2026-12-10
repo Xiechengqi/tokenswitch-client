@@ -16971,6 +16971,12 @@ impl ServerStateInner {
             )
             .await
         {
+            let status = match &error {
+                ManagedAccountRefreshError::Refresh { status_code, .. } => {
+                    reqwest::StatusCode::from_u16(*status_code).ok()
+                }
+                _ => None,
+            };
             let credential = before_credential;
             let scope = catalog_scope(&credential);
             if kimi_refresh_error_is_retryable(&error) {
@@ -16979,12 +16985,14 @@ impl ServerStateInner {
                     .kimi_catalog_credential_matches(plan, &credential)
                     .await
                 {
-                    return stale.unwrap_or_else(unavailable_catalog);
+                    return stale
+                        .unwrap_or_else(unavailable_catalog)
+                        .with_failure_status(status);
                 }
             } else {
                 cache.invalidate(&scope).await;
             }
-            return unavailable_catalog();
+            return unavailable_catalog().with_failure_status(status);
         }
 
         let models_url = crate::domain::kimi_cli::KIMI_MODELS_URL;
@@ -17099,7 +17107,7 @@ impl ServerStateInner {
                         .await
                         .is_err()
                     {
-                        return unavailable_catalog();
+                        return unavailable_catalog().with_failure_status(error.status);
                     }
                 }
                 Err(error) => {
@@ -17121,7 +17129,9 @@ impl ServerStateInner {
                             .kimi_catalog_credential_matches(plan, &credential)
                             .await
                         {
-                            return stale.unwrap_or_else(unavailable_catalog);
+                            return stale
+                                .unwrap_or_else(unavailable_catalog)
+                                .with_failure_status(error.status);
                         }
                     } else {
                         cache.invalidate(&scope).await;
@@ -17129,7 +17139,7 @@ impl ServerStateInner {
                             return crate::proxy::kimi_runtime::capacity_rejected_catalog();
                         }
                     }
-                    return unavailable_catalog();
+                    return unavailable_catalog().with_failure_status(error.status);
                 }
             }
         }

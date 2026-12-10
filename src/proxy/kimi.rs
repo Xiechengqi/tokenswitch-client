@@ -133,7 +133,7 @@ pub(crate) fn catalog_aliases<'a>(
 
 pub(crate) const K3_DEFAULT_EFFORT: &str = "max";
 
-fn wire_model(alias: &str) -> Option<&'static str> {
+pub(crate) fn wire_model(alias: &str) -> Option<&'static str> {
     match alias {
         "kimi-k3" | "k3" => Some("k3"),
         KIMI_HIGHSPEED_MODEL => Some(KIMI_HIGHSPEED_MODEL),

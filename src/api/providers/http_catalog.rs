@@ -1,6 +1,6 @@
 use super::{
-    gemini_catalog, read_provider_control_response_body, ApiError, FetchedProviderModel,
-    ProviderModelsFetchResult, PROVIDER_MODELS_RESPONSE_BODY_LIMIT_BYTES,
+    gemini_catalog, read_provider_control_response_body, ApiError, CatalogAudience,
+    FetchedProviderModel, ProviderModelsFetchResult, PROVIDER_MODELS_RESPONSE_BODY_LIMIT_BYTES,
 };
 use reqwest::{header::HeaderMap, Client, StatusCode};
 use serde_json::Value;
@@ -107,6 +107,7 @@ impl CatalogWire {
                 display_name: row
                     .get("displayName")
                     .or_else(|| row.get("display_name"))
+                    .or_else(|| row.get("name").filter(|_| row.get("id").is_some()))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 raw: row.take(),
@@ -116,19 +117,48 @@ impl CatalogWire {
     }
 }
 
+pub(in crate::api) const NO_MODELS_ENDPOINT: &str = "no_models_endpoint";
+
 pub(in crate::api) async fn fetch(
     client: &Client,
     url: String,
     headers: HeaderMap,
     timeout: Duration,
     wire: CatalogWire,
+    audience: CatalogAudience,
 ) -> Result<ProviderModelsFetchResult, ApiError> {
     let models = tokio::time::timeout(timeout, read_pages(client, &url, &headers, wire))
         .await
         .map_err(|_| {
             ApiError::bad_gateway("incomplete model catalog: discovery deadline exceeded")
         })?
-        .map_err(|error| ApiError::bad_gateway(error.message))?;
+        .map_err(|error| {
+            let mut api = ApiError::bad_gateway(error.message);
+            // The admin client uses HTTP 401 to invalidate its own login session.
+            if audience == CatalogAudience::Provider {
+                return api;
+            }
+            match error.status {
+                Some(
+                    StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::NOT_IMPLEMENTED,
+                ) if !error.incomplete => {
+                    api.code = Some(NO_MODELS_ENDPOINT);
+                }
+                Some(status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) => {
+                    api.status = status;
+                }
+                Some(StatusCode::TOO_MANY_REQUESTS) => {
+                    api.status = StatusCode::TOO_MANY_REQUESTS;
+                    api = api
+                        .with_retryable(true)
+                        .with_retry_after_ms(error.retry_after_ms);
+                }
+                _ => {}
+            }
+            api
+        })?;
     Ok(ProviderModelsFetchResult {
         url,
         models,
@@ -141,6 +171,7 @@ pub(in crate::api) async fn fetch(
 pub(super) struct CatalogReadError {
     pub(super) status: Option<StatusCode>,
     pub(super) incomplete: bool,
+    retry_after_ms: Option<i64>,
     message: String,
 }
 
@@ -163,6 +194,7 @@ pub(super) async fn read_pages(
         let incomplete = |why: &str| CatalogReadError {
             status: None,
             incomplete: true,
+            retry_after_ms: None,
             message: format!("incomplete model catalog on page {page}: {why}"),
         };
         let mut request = client.get(url).headers(headers.clone());
@@ -181,6 +213,8 @@ pub(super) async fn read_pages(
             return Err(CatalogReadError {
                 status: Some(status),
                 incomplete: page > 1,
+                retry_after_ms: crate::proxy::retry_after_ms_from_headers(response.headers())
+                    .and_then(|delay| i64::try_from(delay).ok()),
                 ..incomplete(&format!("upstream returned HTTP {status}"))
             });
         }
@@ -221,6 +255,7 @@ pub(super) async fn read_pages(
     Err(CatalogReadError {
         status: None,
         incomplete: true,
+        retry_after_ms: None,
         message: "incomplete model catalog: page limit exceeded".into(),
     })
 }
@@ -282,8 +317,15 @@ mod tests {
                     tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
                 let mut headers = HeaderMap::new();
                 headers.insert("authorization", "Bearer fixture".parse().unwrap());
-                let result =
-                    fetch(&Client::new(), url, headers, Duration::from_secs(3), wire).await;
+                let result = fetch(
+                    &Client::new(),
+                    url,
+                    headers,
+                    Duration::from_secs(3),
+                    wire,
+                    CatalogAudience::Provider,
+                )
+                .await;
                 match mode {
                     "complete" => assert_eq!(
                         result

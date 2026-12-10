@@ -1950,7 +1950,33 @@ impl ShareStore {
         user_email: Option<&str>,
         now_ms: i64,
     ) -> Result<ShareInvocation, ShareInvocationRejection> {
-        let Some(share) = self.shares.iter_mut().find(|item| item.id == share_id) else {
+        let result = self.check_for_invocation(share_id, app, user_email, now_ms);
+        if let Err(rejection) = &result {
+            let status = match rejection.reason {
+                ShareRejectReason::Expired => Some("expired"),
+                ShareRejectReason::Exhausted => Some("exhausted"),
+                _ => None,
+            };
+            if let Some(status) = status {
+                if let Some(share) = self.shares.iter_mut().find(|item| item.id == share_id) {
+                    share.status = status.into();
+                    share.enabled = false;
+                }
+            }
+        }
+        result
+    }
+
+    /// Recheck access after an asynchronous metadata read without acquiring a
+    /// second concurrency slot or recording another invocation.
+    pub(crate) fn check_for_invocation(
+        &self,
+        share_id: &str,
+        app: AppKind,
+        user_email: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ShareInvocation, ShareInvocationRejection> {
+        let Some(share) = self.get(share_id) else {
             return Err(ShareInvocationRejection {
                 reason: ShareRejectReason::NotFound,
                 message: "Share not found on this tokenswitch.".to_string(),
@@ -1997,8 +2023,6 @@ impl ShareStore {
             .expires_at
             .is_some_and(|expires_at| share_expired(expires_at, now_ms))
         {
-            share.status = "expired".to_string();
-            share.enabled = false;
             return Err(ShareInvocationRejection {
                 reason: ShareRejectReason::Expired,
                 message: "Share has expired. Extend the share expiration or create a new share."
@@ -2012,8 +2036,6 @@ impl ShareStore {
             .token_limit
             .is_some_and(|token_limit| share.tokens_used >= token_limit)
         {
-            share.status = "exhausted".to_string();
-            share.enabled = false;
             return Err(ShareInvocationRejection {
                 reason: ShareRejectReason::Exhausted,
                 message:

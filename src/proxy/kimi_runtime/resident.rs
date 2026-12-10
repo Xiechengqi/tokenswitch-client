@@ -156,6 +156,7 @@ impl KimiModelCatalogCache {
             return capacity_rejected_catalog();
         };
         let catalog = KimiModelCatalog {
+            failure_status: None,
             data: Arc::new(KimiModelCatalogData {
                 models,
                 _memory: Some(memory),

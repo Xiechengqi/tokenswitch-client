@@ -196,6 +196,7 @@ pub struct KimiModelCatalogData {
 
 #[derive(Debug, Clone)]
 pub struct KimiModelCatalog {
+    pub(crate) failure_status: Option<StatusCode>,
     data: Arc<KimiModelCatalogData>,
     pub source: &'static str,
     pub fetched_at_ms: i64,
@@ -204,6 +205,11 @@ pub struct KimiModelCatalog {
 }
 
 impl KimiModelCatalog {
+    pub(crate) fn with_failure_status(mut self, status: Option<StatusCode>) -> Self {
+        self.failure_status = status;
+        self
+    }
+
     pub fn weak_snapshot(&self) -> std::sync::Weak<KimiModelCatalogData> {
         Arc::downgrade(&self.data)
     }
@@ -441,6 +447,7 @@ pub fn unavailable_catalog() -> KimiModelCatalog {
             _payload_memory: None,
         }),
         source: "kimi_models_unavailable",
+        failure_status: None,
         fetched_at_ms: 0,
         stale: false,
         expires_at_ms: 0,

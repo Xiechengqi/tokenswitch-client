@@ -117,7 +117,7 @@ pub fn base_model_id(model: &str) -> &str {
     trimmed
 }
 
-fn effort_suffix(model: &str) -> Option<&str> {
+pub(crate) fn effort_suffix(model: &str) -> Option<&str> {
     model
         .trim()
         .strip_suffix(')')?

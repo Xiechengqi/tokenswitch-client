@@ -46,7 +46,9 @@ use crate::domain::health::ProviderRequestOutcome as ProviderOutcome;
 use crate::domain::providers::bundle::surface_enabled;
 use crate::domain::providers::model::{AppKind, CodexImageToolStripPolicy, ProviderType};
 use crate::domain::providers::runtime::authoritative_managed_account;
-use crate::domain::providers::runtime::{managed_account_binding_with_generation, RuntimeAuthRef};
+use crate::domain::providers::runtime::{
+    managed_account_binding_with_generation, RuntimeAuthRef, RuntimeModelPolicy,
+};
 use crate::domain::providers::store::{ProviderStore, StoredProvider};
 use crate::domain::sharing::previous_response_cache::PreviousResponseCacheScope;
 use crate::domain::sharing::shares::{ShareInvocationRejection, ShareRejectReason, ShareStore};
@@ -1775,23 +1777,64 @@ fn build_codex_models_request(
         .timeout(Duration::from_secs(15)))
 }
 
+pub(crate) struct CodexManifestAccess {
+    _guard: ShareInFlightGuard,
+    share_id: String,
+    user_email: Option<String>,
+    account_incarnation: Option<u64>,
+}
+
+impl CodexManifestAccess {
+    pub(crate) async fn revalidate(
+        &self,
+        state: &ServerState,
+        execution: &ProviderExecution,
+    ) -> Result<(), ProxyError> {
+        let accounts = revalidate_execution_before_account_lease(
+            state,
+            execution,
+            Some(&self.share_id),
+            AppKind::Codex,
+        )
+        .await?;
+        if let Some((_, id)) = execution.managed_account_target() {
+            if accounts.account_incarnation(id) != self.account_incarnation {
+                return Err(ProxyError::conflict("Model catalog account was replaced"));
+            }
+        }
+        let shares = state.shares.read().await;
+        shares
+            .check_for_invocation(
+                &self.share_id,
+                AppKind::Codex,
+                self.user_email.as_deref(),
+                crate::infra::time::now_ms() as i64,
+            )
+            .map_err(share_rejection_to_proxy_error)?;
+        ensure_execution_matches_share_binding(execution, &shares, AppKind::Codex, &self.share_id)
+    }
+}
+
 pub(crate) async fn bind_codex_models_manifest(
     state: &ServerState,
     headers: &HeaderMap,
     expected_share_id: Option<&str>,
     expected_provider_id: Option<&str>,
-) -> Result<(ProviderExecution, ShareInFlightGuard), ProxyError> {
+) -> Result<(ProviderExecution, CodexManifestAccess), ProxyError> {
     let request_context = request_context_from_headers(headers);
     let share_id = request_context.share_id.as_deref().ok_or_else(|| {
         ProxyError::bad_request("Codex auxiliary requests require a Router Share binding")
     })?;
-    let (_, guard) = validate_and_acquire_share_invocation_value_operation(
-        state,
-        share_id,
-        AppKind::Codex,
-        request_context.user_email.as_deref(),
-    )
-    .await?;
+    let (_, guard) = state
+        .validate_and_acquire_share_invocation_with_value_text(
+            share_id,
+            AppKind::Codex,
+            request_context.user_email.as_deref(),
+            crate::infra::time::now_ms() as i64,
+            true,
+        )
+        .await
+        .map_err(share_rejection_to_proxy_error)?;
     let execution = select_codex_share_execution(state, share_id).await?;
     ensure_codex_manifest_binding(
         expected_share_id,
@@ -1799,7 +1842,27 @@ pub(crate) async fn bind_codex_models_manifest(
         Some(share_id),
         &execution.stored.provider.id,
     )?;
-    Ok((execution, guard))
+    let account_incarnation = if let Some((_, id)) = execution.managed_account_target() {
+        Some(
+            state
+                .accounts
+                .read()
+                .await
+                .account_incarnation(id)
+                .ok_or_else(|| ProxyError::conflict("Model catalog account disappeared"))?,
+        )
+    } else {
+        None
+    };
+    Ok((
+        execution,
+        CodexManifestAccess {
+            _guard: guard,
+            share_id: share_id.to_owned(),
+            user_email: request_context.user_email,
+            account_incarnation,
+        },
+    ))
 }
 
 pub(crate) async fn forward_codex_models_manifest(
@@ -1807,6 +1870,7 @@ pub(crate) async fn forward_codex_models_manifest(
     headers: HeaderMap,
     client_version: Option<String>,
     execution: ProviderExecution,
+    access: CodexManifestAccess,
 ) -> Result<Response, ProxyError> {
     ensure_codex_oauth_surface(&execution)?;
     let request_context = request_context_from_headers(&headers);
@@ -1827,6 +1891,14 @@ pub(crate) async fn forward_codex_models_manifest(
         acquire_account_in_flight(&state, &execution.stored, &accounts, &snapshot)?;
     let endpoint = codex_models_manifest_url(&execution);
     let version = codex_models_client_version(client_version.as_deref());
+    let fixed = match &execution.plan.model_policy {
+        RuntimeModelPolicy::Single { upstream_model } => Some(upstream_model.trim()),
+        RuntimeModelPolicy::Passthrough => None,
+    };
+    let mut request_headers = headers.clone();
+    if fixed.is_some() {
+        request_headers.remove("if-none-match");
+    }
     loop {
         let context =
             materialize_codex_auth_context(&state, &execution, &headers, endpoint.clone()).await?;
@@ -1834,7 +1906,7 @@ pub(crate) async fn forward_codex_models_manifest(
             &context.http_client,
             &context.url,
             &context.headers,
-            &headers,
+            &request_headers,
             &version,
         )?;
         let mut upstream = request.send().await.map_err(ProxyError::bad_gateway)?;
@@ -1888,13 +1960,27 @@ pub(crate) async fn forward_codex_models_manifest(
                 CODEX_MODELS_MANIFEST_BODY_LIMIT_BYTES,
             )?
         };
+        access.revalidate(&state, &execution).await?;
+        if fixed.is_some()
+            && (status == StatusCode::NOT_MODIFIED
+                || (status.is_success() && decoded.preserve_content_encoding))
+        {
+            return Err(ProxyError::bad_gateway(
+                "Cannot project the upstream Codex manifest",
+            ));
+        }
         if status.is_success() && !decoded.preserve_content_encoding {
-            let accounts = accounts_snapshot_for_execution_auth(&state, &execution).await?;
-            execution.materialize_auth(&accounts)?;
             super::codex_models::update_manifest_models_for_version(
                 &execution.runtime_stored_view(),
                 &version,
                 &decoded.body,
+            );
+        }
+        if let Some(target) = fixed.filter(|_| status.is_success()) {
+            let manifest = super::codex_models::filter_manifest(&decoded.body, |id| id == target)?;
+            return super::codex_models::projected_manifest_response(
+                serde_json::to_vec(&manifest).map_err(ProxyError::bad_gateway)?,
+                &headers,
             );
         }
         let mut response = Response::new(Body::from(decoded.body));

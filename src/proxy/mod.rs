@@ -64,6 +64,7 @@ mod request_governance;
 pub(crate) mod request_memory;
 mod request_timing;
 mod response_semantics;
+pub(crate) use response_semantics::retry_after_ms_from_headers;
 mod responses_phase;
 mod responses_tool_identity;
 mod responses_transport;
@@ -96,10 +97,7 @@ pub(crate) use forwarder::forward_grok_media_provider_test;
 pub(crate) use forwarder::forward_provider_test;
 pub(crate) use forwarder::refresh_codex_model_capabilities;
 pub(crate) use forwarder::ProviderTestActualModel;
-pub(crate) use forwarder::{
-    bind_codex_models_manifest, forward_codex_models_manifest,
-    revalidate_execution_before_account_lease,
-};
+pub(crate) use forwarder::{bind_codex_models_manifest, forward_codex_models_manifest};
 
 pub(crate) fn grok_fixed_api_base_url() -> &'static str {
     grok::default_base_url()

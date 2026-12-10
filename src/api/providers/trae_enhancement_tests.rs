@@ -955,6 +955,27 @@ async fn trae_signed_catalog_reports_per_model_lengths_and_image_declarations() 
             .unwrap();
         let share =
             signed_catalog_get(&state, "trae-share", "/v1/models?app=codex", StatusCode::OK).await;
+        let menu = signed_catalog_get(
+            &state,
+            "trae-share",
+            "/v1/models?client_version=0.175.0",
+            StatusCode::OK,
+        )
+        .await;
+        let menu_rows = menu["models"].as_array().unwrap();
+        if kind == ProviderType::TraeSolo {
+            assert!(
+                menu_rows.is_empty(),
+                "the configured fixed SOLO target was removed"
+            );
+        } else {
+            assert_eq!(menu_rows.len(), admin.models.len());
+            assert_eq!(
+                menu_rows.iter().find(|m| m["slug"] == "Vision").unwrap()["input_modalities"],
+                json!(["text", "image"])
+            );
+            assert!(menu_rows.iter().all(|m| m["shell_type"] == "disabled"));
+        }
         let rows = share["data"].as_array().unwrap();
         assert_eq!(rows.len(), admin.models.len());
         for row in rows {
@@ -986,4 +1007,72 @@ async fn trae_signed_catalog_reports_per_model_lengths_and_image_declarations() 
         }
     }
     task.abort();
+}
+
+#[tokio::test]
+async fn trae_intl_share_catalog_publishes_only_current_account_and_app_proofs() {
+    use crate::api::grok_catalog_provider_tests::{
+        configure_test_router, configure_test_share_binding, signed_catalog_get,
+    };
+    use crate::state::provider_model_menu::{
+        model_menu_cache_key, ModelMenuCatalog, ModelMenuItem,
+    };
+    let state = provider_api_test_state("intl-share-menu");
+    let execution = install_trae_channel_execution(
+        &state,
+        "http://127.0.0.1:9".into(),
+        AppKind::Codex,
+        ProviderType::TraeIntl,
+        false,
+    )
+    .await;
+    configure_test_router(&state).await;
+    configure_test_share_binding(
+        &state,
+        "intl-share",
+        AppKind::Codex,
+        execution.stored.provider.id.clone(),
+        ProviderType::TraeIntl,
+    )
+    .await;
+    let (_, id, _) = execution.managed_account_identity_target().unwrap();
+    let (account, incarnation) = state
+        .find_account_for_provider_with_incarnation(ProviderType::TraeIntl, id)
+        .await
+        .unwrap();
+    let key = model_menu_cache_key(&account, incarnation, "");
+    let mut model = ModelMenuItem::new("Verified".into(), None);
+    model.note = Some("directory_only");
+    let mut disabled = ModelMenuItem::new("Disabled".into(), None);
+    disabled.note = Some("not_selectable");
+    let mut catalog =
+        ModelMenuCatalog::observed(vec![model, disabled], "trae_intl_diagnostic_models");
+    catalog.diagnostic = true;
+    state
+        .provider_model_menus
+        .insert(key, catalog)
+        .await
+        .unwrap();
+    state
+        .provider_model_menus
+        .record_trae_test_proof(&key, AppKind::Claude, "Verified")
+        .await;
+    state
+        .provider_model_menus
+        .record_trae_test_proof(&[1; 32], AppKind::Codex, "Verified")
+        .await;
+    state
+        .provider_model_menus
+        .record_trae_test_proof(&key, AppKind::Codex, "Disabled")
+        .await;
+    let path = "/v1/models?client_version=0.175.0";
+    let empty = signed_catalog_get(&state, "intl-share", path, StatusCode::OK).await;
+    assert_eq!(empty["models"], json!([]));
+    state
+        .provider_model_menus
+        .record_trae_test_proof(&key, AppKind::Codex, "Verified")
+        .await;
+    let menu = signed_catalog_get(&state, "intl-share", path, StatusCode::OK).await;
+    assert_eq!(menu["models"].as_array().unwrap().len(), 1);
+    assert_eq!(menu["models"][0]["slug"], "Verified");
 }

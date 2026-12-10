@@ -719,6 +719,76 @@ fn strip_structured_string_lengths(schema: &mut Value) {
     }
 }
 
+/// Preserve the entire native descriptor, including future fields and visibility.
+pub(crate) fn filter_manifest(
+    body: &[u8],
+    allows: impl Fn(&str) -> bool,
+) -> Result<serde_json::Value, super::ProxyError> {
+    let mut manifest: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| super::ProxyError::bad_gateway("Invalid native Codex manifest"))?;
+    let rows = manifest
+        .get_mut("models")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| super::ProxyError::bad_gateway("Missing native Codex model list"))?;
+    if rows
+        .iter()
+        .any(|row| row["slug"].as_str().is_none_or(|s| s.trim().is_empty()))
+    {
+        return Err(super::ProxyError::bad_gateway(
+            "Invalid native Codex model slug",
+        ));
+    }
+    rows.retain(|row| row["slug"].as_str().is_some_and(&allows));
+    let mut slugs = std::collections::HashSet::new();
+    if rows
+        .iter()
+        .filter_map(|row| row["slug"].as_str())
+        .any(|slug| !slugs.insert(slug))
+    {
+        return Err(super::ProxyError::bad_gateway(
+            "Duplicate native Codex model slug",
+        ));
+    }
+    Ok(manifest)
+}
+
+pub(crate) fn projected_manifest_response(
+    body: Vec<u8>,
+    headers: &axum::http::HeaderMap,
+) -> Result<axum::response::Response, super::ProxyError> {
+    use axum::{
+        body::Body,
+        http::{header, StatusCode},
+        response::Response,
+    };
+    use sha2::{Digest, Sha256};
+    let etag = format!(r#""ts-{}""#, hex::encode(Sha256::digest(&body)));
+    let unchanged = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|candidate| {
+            candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+        });
+    Response::builder()
+        .status(if unchanged {
+            StatusCode::NOT_MODIFIED
+        } else {
+            StatusCode::OK
+        })
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "private, no-cache")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(if unchanged {
+            Body::empty()
+        } else {
+            Body::from(body)
+        })
+        .map_err(super::ProxyError::bad_gateway)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

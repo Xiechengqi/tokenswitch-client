@@ -2248,8 +2248,22 @@ async fn append_kimi_models(
             endpoint_override,
         )
         .await;
+    data.extend(kimi_share_rows(
+        provider,
+        &plan.model_policy,
+        &catalog.models,
+    ));
+    Some(catalog)
+}
+
+fn kimi_share_rows(
+    provider: &StoredProvider,
+    policy: &crate::domain::providers::runtime::RuntimeModelPolicy,
+    models: &[crate::proxy::kimi_runtime::KimiCatalogModel],
+) -> Vec<OpenAiModel> {
+    let mut data = Vec::new();
     let owner = model_owner(provider);
-    for (alias, row) in crate::proxy::kimi::catalog_aliases(&catalog.models, &plan.model_policy) {
+    for (alias, row) in crate::proxy::kimi::catalog_aliases(models, policy) {
         let raw = &row.raw;
         let k3 = row.id == crate::domain::kimi_cli::KIMI_K3_MODEL;
         let declared = raw
@@ -2323,7 +2337,7 @@ async fn append_kimi_models(
         });
     }
     data.sort_by(|left, right| left.id.cmp(&right.id));
-    Some(catalog)
+    data
 }
 
 #[derive(Debug, Deserialize)]
@@ -2397,11 +2411,11 @@ async fn serve_codex_models_manifest(
     state: ServerState,
     headers: HeaderMap,
     query: CodexModelsManifestQuery,
-    allow_devin_catalog: bool,
+    allow_share_catalog: bool,
 ) -> Result<Response, InferenceApiError> {
     let request_id = inference_request_id(&headers);
     let surface = InferenceSurface::OpenAi;
-    let (execution, _share_guard) = proxy::bind_codex_models_manifest(
+    let (execution, access) = proxy::bind_codex_models_manifest(
         &state,
         &headers,
         query.expected_share_id.as_deref(),
@@ -2409,35 +2423,27 @@ async fn serve_codex_models_manifest(
     )
     .await
     .map_err(|error| InferenceApiError::proxy(surface, request_id.clone(), error))?;
-    if allow_devin_catalog && execution.driver_is("special.devin_oauth") {
-        let catalog = models::discovered_share_models_for_execution(&state, &execution)
+    if allow_share_catalog && !execution.driver_is("oauth.openai_codex") {
+        let timeout = execution.request_timeout().min(Duration::from_secs(15));
+        let manifest =
+            tokio::time::timeout(timeout, models::codex_share_manifest(&state, &execution))
+                .await
+                .map_err(|_| {
+                    InferenceApiError::api(
+                        surface,
+                        request_id.clone(),
+                        ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Share model catalog timed out"),
+                    )
+                })?
+                .map_err(|error| InferenceApiError::api(surface, request_id.clone(), error))?;
+        access
+            .revalidate(&state, &execution)
             .await
-            .map_err(|error| InferenceApiError::api(surface, request_id.clone(), error))?;
-        if catalog.stale == Some(true) {
-            return Err(InferenceApiError::proxy(
-                surface,
-                request_id,
-                proxy::ProxyError {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    message: "Devin model catalog is temporarily unavailable".into(),
-                },
-            ));
-        }
-        let share_id = headers
-            .get("x-tokenswitch-share-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim);
-        proxy::revalidate_execution_before_account_lease(
-            &state,
-            &execution,
-            share_id,
-            AppKind::Codex,
-        )
-        .await
-        .map_err(|error| InferenceApiError::proxy(surface, request_id, error))?;
-        return Ok(Json(models::devin_codex_models_manifest(catalog)).into_response());
+            .map_err(|error| InferenceApiError::proxy(surface, request_id.clone(), error))?;
+        return proxy::codex_models::projected_manifest_response(manifest, &headers)
+            .map_err(|error| InferenceApiError::proxy(surface, request_id, error));
     }
-    proxy::forward_codex_models_manifest(state, headers, query.client_version, execution)
+    proxy::forward_codex_models_manifest(state, headers, query.client_version, execution, access)
         .await
         .map_err(|error| InferenceApiError::proxy(surface, request_id, error))
 }
@@ -5288,6 +5294,18 @@ mod grok_catalog_provider_tests {
         .await;
         assert_eq!(response["fetchedAtMs"], admin["fetchedAtMs"]);
         assert_eq!(response["source"], "coding_v1_models");
+        let menu = signed_catalog_get(&state, "kimi-share", SHARE_MENU_PATH, StatusCode::OK).await;
+        assert!(menu_slugs(&menu).contains(&"kimi-k3"));
+        assert!(!menu_slugs(&menu).contains(&"future-unreviewed-model"));
+        assert_eq!(
+            menu["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["slug"] == "kimi-k3")
+                .unwrap()["default_reasoning_level"],
+            "max"
+        );
         let public = response["data"]
             .as_array()
             .unwrap()
@@ -6193,6 +6211,11 @@ mod grok_catalog_provider_tests {
                 .iter()
                 .any(|entry| entry["modelKey"] == "must-not-discover"));
             assert_eq!(observed_users.lock().unwrap().as_slice(), ["bound-user"]);
+            set_catalog_policy(&state, &provider_id, Some("gmodel")).await;
+            let menu =
+                signed_catalog_get(&state, "qoder-bound-share", SHARE_MENU_PATH, StatusCode::OK)
+                    .await;
+            assert_eq!(menu_slugs(&menu), ["glm-5.3"]);
             server.abort();
         }
     }
@@ -6360,6 +6383,7 @@ mod grok_catalog_provider_tests {
     include!("devin_tests.rs");
     include!("buddy_catalog_tests.rs");
     include!("gemini_bound_catalog_tests.rs");
+    include!("codex_share_catalog_tests.rs");
     include!("zen_catalog_tests.rs");
     include!("client_recovery_tests.rs");
 }

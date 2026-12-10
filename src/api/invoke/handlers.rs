@@ -489,6 +489,7 @@ pub(in crate::api) async fn web_fetch_models_for_config(
         headers,
         std::time::Duration::from_secs(30),
         providers::http_catalog::CatalogWire::Compatible,
+        providers::CatalogAudience::Provider,
     )
     .await?;
     let models = fetched

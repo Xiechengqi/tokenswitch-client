@@ -1,0 +1,574 @@
+//! Project the executable catalog of one bound Codex Share into the CLI wire format.
+mod http;
+
+use super::{buddy_share_models, catalog_strings, ApiError, FetchedProviderModel, OpenAiModel};
+use crate::api::{kimi_share_rows, providers};
+use crate::domain::accounts::copilot::CopilotEndpoint;
+use crate::domain::providers::{
+    coding_plan::CodingPlanRoute,
+    model::ProviderType,
+    model_routing::{grok_requires_explicit_model_selection, normalize_grok_model},
+    registry::{profile_by_id, provider_registry, CreationPolicy, DriverBinding, ProfileSpec},
+    runtime::RuntimeModelPolicy,
+};
+use crate::proxy::{self, provider_ops::ProviderExecution};
+use crate::state::ServerState;
+use axum::http::StatusCode;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct Entry {
+    name: Option<String>,
+    efforts: Vec<String>,
+    default_effort: Option<String>,
+    images: bool,
+    tools: Option<bool>,
+    context: Option<u64>,
+}
+
+impl From<OpenAiModel> for Entry {
+    fn from(row: OpenAiModel) -> Self {
+        Self {
+            efforts: row.reasoning_efforts.unwrap_or_default(),
+            default_effort: row
+                .route_details
+                .default_reasoning_effort
+                .map(str::to_owned)
+                .or(row.route_details.upstream_default_reasoning_effort),
+            images: row
+                .input_modalities
+                .is_some_and(|m| m.iter().any(|v| v.eq_ignore_ascii_case("image"))),
+            tools: row.supports_tools,
+            context: row.context_window,
+            name: None,
+        }
+    }
+}
+
+impl Entry {
+    fn render(self, slug: String, devin: bool) -> Value {
+        let efforts: Vec<_> = self
+            .efforts
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v.as_str(),
+                    "none"
+                        | "minimal"
+                        | "low"
+                        | "medium"
+                        | "high"
+                        | "xhigh"
+                        | "max"
+                        | "ultra"
+                        | "persistent"
+                )
+            })
+            .collect();
+        let default = self
+            .default_effort
+            .as_ref()
+            .filter(|value| efforts.contains(value))
+            .or_else(|| {
+                if devin || efforts.len() == 1 {
+                    efforts.first().copied()
+                } else {
+                    None
+                }
+            });
+        let mut row = json!({
+            "slug": slug,
+            "display_name": self.name.as_deref().unwrap_or(&slug),
+            "base_instructions": if devin { "You are a coding assistant. Use the available tools to inspect the repository and complete the user's task." } else { "You are a coding assistant." },
+            "default_reasoning_level": default,
+            "supported_reasoning_levels": efforts.iter().map(|effort| json!({"effort": effort, "description": effort})).collect::<Vec<_>>(),
+            "shell_type": if self.tools == Some(true) { "shell_command" } else { "disabled" },
+            "visibility": "list", "supported_in_api": true, "priority": 0, "support_verbosity": false,
+            "truncation_policy": {"mode": "tokens", "limit": 10000}, "experimental_supported_tools": [],
+            "input_modalities": if self.images { &["text","image"][..] } else { &["text"][..] },
+        });
+        if let Some(context) = self
+            .context
+            .and_then(|v| i64::try_from(v).ok())
+            .filter(|v| *v > 0)
+        {
+            row["context_window"] = json!(context);
+        }
+        if devin {
+            row["use_responses_lite"] = json!(true);
+            row["tool_mode"] = json!("code_mode_only");
+        } else {
+            row["supports_reasoning_summary_parameter"] = json!(false);
+        }
+        row
+    }
+}
+
+type Entries = BTreeMap<String, Entry>;
+
+fn share_catalog_profile(execution: &ProviderExecution) -> Option<&'static ProfileSpec> {
+    if execution.stored.resource.profile_id.is_some() {
+        return profile_by_id(execution.plan.profile_id.as_str())
+            .filter(|profile| profile.creation_policy != CreationPolicy::ExistingOnly);
+    }
+    // Pre-Registry records carry a compatibility profile in their runtime plan.
+    // Use the resolved driver and ProviderType only when a current Surface supports both.
+    provider_registry().profiles.iter().find(|profile| {
+        profile.app == execution.stored.app
+            && profile.creation_policy != CreationPolicy::ExistingOnly
+            && profile.coding_plan.is_none()
+            && profile.compatibility_provider_type == Some(execution.stored.provider_type)
+            && matches!(&profile.driver_binding, DriverBinding::Fixed { driver_id } if driver_id == &execution.plan.driver_id)
+    })
+}
+
+pub(in crate::api) async fn codex_share_manifest(
+    state: &ServerState,
+    execution: &ProviderExecution,
+) -> Result<Vec<u8>, ApiError> {
+    let profile = share_catalog_profile(execution)
+        .ok_or_else(|| ApiError::bad_request("This Provider Surface has no Codex CLI catalog"))?;
+    let fixed = match &execution.plan.model_policy {
+        RuntimeModelPolicy::Single { upstream_model } => Some(upstream_model.trim()),
+        RuntimeModelPolicy::Passthrough => None,
+    };
+    let devin = execution.driver_is("special.devin_oauth");
+    let (entries, source) =
+        if proxy::web_session::is_web_session_driver(execution.plan.driver_id.as_str()) {
+            // The reviewed Web Session transport rejects Codex's ordinary tool definitions.
+            (
+                Entries::new(),
+                Some("reviewed_web_session_catalog".to_owned()),
+            )
+        } else if devin {
+            let catalog = providers::bound_devin_catalog(state, execution, None).await?;
+            if catalog.observed_at_ms.is_none() {
+                return Err(unavailable());
+            }
+            (
+                devin_entries(execution, &catalog, fixed),
+                Some(catalog.source.to_owned()),
+            )
+        } else if execution.stored.provider_type.is_buddy_oauth() {
+            let runtime = providers::bound_buddy_runtime(state, execution, None).await?;
+            if runtime.catalog.stale {
+                return Err(unavailable());
+            }
+            let fixed = fixed.map(proxy::codebuddy_runtime::normalized_model_selector);
+            let catalog = buddy_share_models(execution, &runtime);
+            let entries = catalog
+                .data
+                .into_iter()
+                .filter(|m| fixed.as_ref().is_none_or(|id| id == &m.id))
+                .map(|m| {
+                    let slug = m.id.clone();
+                    let mut entry = Entry::from(m);
+                    let effort = runtime
+                        .catalog
+                        .capabilities
+                        .get(&slug)
+                        .and_then(|cap| cap.upstream_default_reasoning_effort().ok().flatten());
+                    entry.efforts = effort.into_iter().map(str::to_owned).collect();
+                    entry.default_effort = effort.map(str::to_owned);
+                    (slug, entry)
+                })
+                .collect();
+            (entries, catalog.source)
+        } else {
+            let catalog = providers::fetch_provider_catalog(
+                state,
+                execution,
+                None,
+                providers::CatalogAudience::CodexShare,
+            )
+            .await;
+            let catalog = match catalog {
+                Err(error)
+                    if profile.profile_id.as_str() == "codex.custom_http"
+                        && error.code == Some(providers::http_catalog::NO_MODELS_ENDPOINT) =>
+                {
+                    http::configured_catalog(execution)
+                }
+                result => result?,
+            };
+            if catalog.stale == Some(true) {
+                return Err(unavailable());
+            }
+            let entries = if execution.driver_is("oauth.kimi_code") {
+                let models = catalog
+                    .models
+                    .into_iter()
+                    .map(|m| proxy::kimi_runtime::KimiCatalogModel {
+                        id: m.id,
+                        raw: m.raw,
+                    })
+                    .collect::<Vec<_>>();
+                let wire =
+                    fixed.and_then(|name| proxy::kimi::wire_model(&name.to_ascii_lowercase()));
+                kimi_share_rows(&execution.stored, &execution.plan.model_policy, &models)
+                    .into_iter()
+                    .filter(|m| fixed.is_none() || wire == Some(m.id.as_str()))
+                    .map(|m| (m.id.clone(), Entry::from(m)))
+                    .collect()
+            } else if execution.plan.coding_plan.is_none()
+                && execution.plan.driver_id.as_str().starts_with("http.")
+            {
+                http::entries(
+                    execution,
+                    &catalog.models,
+                    fixed,
+                    profile.default_upstream_model.as_deref(),
+                )
+            } else {
+                catalog_entries(execution, &catalog.models, fixed)
+            };
+            (entries, catalog.source)
+        };
+    encode_manifest(entries, devin, source.as_deref())
+}
+
+fn encode_manifest(
+    entries: Entries,
+    devin: bool,
+    source: Option<&str>,
+) -> Result<Vec<u8>, ApiError> {
+    // Explicit catalog URLs support larger catalogs than the implicit 1 MiB
+    // gateway read. Emit complete rows up to the upstream catalog budget.
+    let mut body = b"{".to_vec();
+    if let Some(source) = source {
+        body.extend_from_slice(br#""source":"#);
+        serde_json::to_writer(&mut body, source).map_err(ApiError::bad_gateway)?;
+        body.push(b',');
+    }
+    body.extend_from_slice(br#""models":["#);
+    for (i, (slug, entry)) in entries.into_iter().enumerate() {
+        if i > 0 {
+            body.push(b',');
+        }
+        serde_json::to_writer(&mut body, &entry.render(slug, devin))
+            .map_err(ApiError::bad_gateway)?;
+        if body.len() + 2 > 8 * 1024 * 1024 {
+            return Err(ApiError::bad_gateway("Codex model catalog exceeds 8 MiB"));
+        }
+    }
+    body.extend_from_slice(b"]}");
+    Ok(body)
+}
+
+fn unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Bound account model catalog is temporarily unavailable",
+    )
+}
+
+fn devin_entries(
+    execution: &ProviderExecution,
+    catalog: &crate::domain::devin::catalog::DevinCatalog,
+    fixed: Option<&str>,
+) -> Entries {
+    let mut rows = Entries::new();
+    let mut add = |slug: Option<&str>, selector: &str| {
+        if let Ok((model, effort)) = catalog.resolve(selector) {
+            rows.insert(
+                slug.unwrap_or(&model.id).to_owned(),
+                Entry {
+                    name: slug.is_none().then(|| model.label.clone()),
+                    efforts: effort
+                        .map(|v| vec![v.to_owned()])
+                        .unwrap_or_else(|| model.reasoning_efforts()),
+                    default_effort: Some(effort.unwrap_or("low").into()),
+                    images: model.images,
+                    context: model.context_window,
+                    tools: Some(true),
+                },
+            );
+        }
+    };
+    if let Some(fixed) = fixed {
+        add(None, fixed);
+    } else {
+        // Use the first configured mapping, as the Devin generation path does,
+        // including when a configured alias shadows a native group name.
+        let mut aliases = BTreeMap::new();
+        for (alias, target) in proxy::adapters::configured_model_aliases(
+            &execution.stored.provider.settings_config,
+            execution.stored.app,
+            execution.stored.provider_type,
+        ) {
+            aliases.entry(alias).or_insert(target);
+        }
+        for m in catalog.models().filter(|m| !aliases.contains_key(&m.id)) {
+            add(None, &m.id);
+        }
+        for (alias, target) in aliases {
+            add(Some(&alias), &target);
+        }
+    }
+    rows
+}
+
+fn catalog_entries(
+    execution: &ProviderExecution,
+    models: &[FetchedProviderModel],
+    fixed: Option<&str>,
+) -> Entries {
+    let product = execution.stored.provider_type;
+    if execution
+        .plan
+        .coding_plan
+        .as_ref()
+        .is_some_and(|p| !p.routes.contains_key(&CodingPlanRoute::CodexResponses))
+    {
+        return Entries::new();
+    }
+    let target = fixed.map(|name| match product {
+        ProviderType::GrokOAuth => normalize_grok_model(name),
+        ProviderType::AmazonQOAuth | ProviderType::KiroOAuth => {
+            proxy::kiro::resolve_model(name).unwrap_or_default()
+        }
+        ProviderType::OpenCodeZen => proxy::opencode_zen::base_model_id(name).to_owned(),
+        _ => name.to_owned(),
+    });
+    let mut rows = Entries::new();
+    for m in models {
+        let raw = &m.raw;
+        let matched = match product {
+            // These two readers have already resolved fixed selectors against their typed, site-specific live catalogs.
+            ProviderType::QoderCosy | ProviderType::TraeSolo => true,
+            ProviderType::AmazonQOAuth if target.as_deref() == Some("auto") => {
+                raw["default"] == true
+            }
+            ProviderType::AmazonQOAuth | ProviderType::KiroOAuth => target
+                .as_ref()
+                .is_none_or(|v| v.eq_ignore_ascii_case(&m.id)),
+            _ => target
+                .as_ref()
+                .is_none_or(|v| *v == m.id || *v == m.upstream_model),
+        };
+        if !matched {
+            continue;
+        }
+        if product == ProviderType::GrokOAuth
+            && (grok_requires_explicit_model_selection(&m.id)
+                || raw["accountCapability"]["responsesHttpSse"] != "supported")
+        {
+            continue;
+        }
+        if product == ProviderType::GitHubCopilot
+            && (raw["planStatus"] == "unverified"
+                || CopilotEndpoint::select(
+                    &catalog_strings(&raw["supportedEndpoints"]).unwrap_or_default(),
+                    CopilotEndpoint::Responses,
+                )
+                .is_err())
+        {
+            continue;
+        }
+        let mut row = descriptor_entry(m, None);
+        if matches!(product, ProviderType::TraeRaw | ProviderType::TraeIntl) {
+            row.tools = Some(
+                execution
+                    .plan
+                    .driver_options
+                    .get("traeToolSimulationEnabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+        }
+        if product == ProviderType::OpenCodeZen {
+            if let Some(effort) = fixed.and_then(proxy::opencode_zen::effort_suffix) {
+                row.efforts.retain(|v| v == effort);
+                if row.efforts.is_empty() {
+                    continue;
+                }
+            }
+        }
+        rows.insert(m.id.clone(), row);
+    }
+    if let Some(fixed) = fixed.filter(|_| rows.len() > 1) {
+        // Qoder can give one site-specific key several public selectors.
+        let preferred = fixed.strip_prefix("qoder/").unwrap_or(fixed);
+        let canonical = rows
+            .keys()
+            .find(|v| v.eq_ignore_ascii_case(preferred))
+            .or_else(|| rows.keys().next())
+            .cloned();
+        rows.retain(|id, _| Some(id) == canonical.as_ref());
+    }
+    rows
+}
+
+fn descriptor_images(raw: &Value) -> Option<bool> {
+    if raw["capabilities"]["channelAcceptsImages"] == false {
+        return Some(false);
+    }
+    let flags = [
+        "/capabilities/images",
+        "/capabilities/vision",
+        "/capabilities/supportsImages",
+        "/supportsImage",
+        "/supports_image",
+        "/vision",
+    ]
+    .into_iter()
+    .filter_map(|path| raw.pointer(path)?.as_bool());
+    let modalities = [
+        "/inputModalities",
+        "/supported_input_types",
+        "/capabilities/inputModalities",
+        "/architecture/input_modalities",
+        "/input_modalities",
+        "/modalities/input",
+        "/input",
+    ]
+    .into_iter()
+    .filter_map(|path| raw.pointer(path)?.as_array())
+    .map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|s| s.eq_ignore_ascii_case("image"))
+    });
+    flags.chain(modalities).reduce(|a, b| a && b)
+}
+
+fn descriptor_tools(raw: &Value) -> Option<bool> {
+    ["/capabilities/tools", "/supports_tools", "/supportsTools"]
+        .into_iter()
+        .filter_map(|key| raw.pointer(key)?.as_bool())
+        .chain(
+            raw["supported_parameters"]
+                .as_array()
+                .map(|parameters| parameters.iter().any(|name| name == "tools")),
+        )
+        .reduce(|a, b| a && b)
+}
+
+fn descriptor_context(raw: &Value) -> Option<u64> {
+    [
+        "/capabilities/contextWindow",
+        "/contextWindow",
+        "/context_window",
+        "/capabilities/maxTokens",
+        "/context_length",
+        "/limits/maxContextWindowTokens",
+        "/token_limits/max_input_tokens",
+        "/upstreamDeclared/context_window",
+    ]
+    .into_iter()
+    .find_map(|path| raw.pointer(path)?.as_u64().filter(|v| *v > 0))
+}
+
+fn descriptor_entry(model: &FetchedProviderModel, configured: Option<&Value>) -> Entry {
+    let sources = std::iter::once(&model.raw).chain(configured);
+    let mut efforts = sources.clone().filter_map(|raw| {
+        if raw["capabilities"]["supportsReasoningEffort"] == false {
+            return Some(Vec::new());
+        }
+        raw["capabilities"]["reasoningEfforts"]
+            .as_array()
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+    });
+    let mut allowed = efforts.next().unwrap_or_default();
+    for subset in efforts {
+        allowed.retain(|effort| subset.contains(effort));
+    }
+    Entry {
+        name: model.display_name.clone().or_else(|| {
+            configured
+                .and_then(|v| v["displayName"].as_str().or(v["display_name"].as_str()))
+                .map(str::to_owned)
+        }),
+        efforts: allowed,
+        default_effort: sources.clone().find_map(|raw| {
+            raw["capabilities"]["reasoningDefault"]
+                .as_str()
+                .map(str::to_owned)
+        }),
+        images: sources
+            .clone()
+            .filter_map(descriptor_images)
+            .reduce(|a, b| a && b)
+            == Some(true),
+        tools: sources
+            .clone()
+            .filter_map(descriptor_tools)
+            .reduce(|a, b| a && b),
+        context: sources.filter_map(descriptor_context).min(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_share_catalog_normalizes_amazon_q_modalities_within_channel_limits() {
+        let mut model = FetchedProviderModel {
+            id: "amazon-q-model".into(),
+            upstream_model: "amazon-q-model".into(),
+            display_name: None,
+            raw: json!({"supported_input_types":["TEXT","IMAGE"]}),
+        };
+        let modalities = |model: &FetchedProviderModel| {
+            descriptor_entry(model, None).render(model.id.clone(), false)["input_modalities"]
+                .clone()
+        };
+        assert_eq!(modalities(&model), json!(["text", "image"]));
+        model.raw["capabilities"] = json!({"channelAcceptsImages":false});
+        assert_eq!(modalities(&model), json!(["text"]));
+    }
+
+    #[test]
+    fn codex_share_catalog_configured_capabilities_fill_gaps_and_respect_upstream_limits() {
+        let local = json!({"vision":true, "context_window":10000, "capabilities":{
+            "tools":true, "reasoningEfforts":["low","high","ultra"], "reasoningDefault":"high"
+        }});
+        let mut model = FetchedProviderModel {
+            id: "custom".into(),
+            upstream_model: "custom".into(),
+            display_name: None,
+            raw: json!({"id":"custom"}),
+        };
+        let render = |model: &FetchedProviderModel| {
+            descriptor_entry(model, Some(&local)).render(model.id.clone(), false)
+        };
+        let declared = render(&model);
+        assert_eq!(declared["input_modalities"], json!(["text", "image"]));
+        assert_eq!(declared["shell_type"], "shell_command");
+        assert_eq!(declared["context_window"], 10000);
+        assert_eq!(declared["supported_reasoning_levels"][2]["effort"], "ultra");
+        model.raw = json!({"input_modalities":["text"], "context_length":8000, "supported_parameters":[],
+            "capabilities":{"reasoningEfforts":["low","medium"]}});
+        let restricted = render(&model);
+        assert_eq!(restricted["input_modalities"], json!(["text"]));
+        assert_eq!(restricted["shell_type"], "disabled");
+        assert_eq!(restricted["context_window"], 8000);
+        assert_eq!(
+            restricted["supported_reasoning_levels"],
+            json!([{"effort":"low","description":"low"}])
+        );
+        assert_eq!(restricted["default_reasoning_level"], "low");
+    }
+
+    #[test]
+    fn large_manifests_keep_complete_rows_for_explicit_and_implicit_catalog_urls() {
+        for (count, implicit) in [(1500, true), (3500, false)] {
+            let entries = (0..count)
+                .map(|i| (format!("text-model-{i:04}"), Entry::default()))
+                .collect();
+            let bytes = encode_manifest(entries, false, Some("upstream")).unwrap();
+            assert_eq!(bytes.len() <= 1024 * 1024, implicit);
+            let catalog: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(catalog["models"].as_array().unwrap().len(), count);
+        }
+    }
+}

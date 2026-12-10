@@ -3899,6 +3899,20 @@ fn apply_model_mapping(
     )
 }
 
+/// Resolve the same route-specific mapping that a public Responses request uses.
+pub(crate) fn responses_catalog_target(stored: &StoredProvider, slug: &str) -> String {
+    resolve_model_mapping(
+        &stored.provider.settings_config,
+        Some(slug),
+        ModelMappingContext {
+            app: stored.app,
+            provider_type: stored.provider_type,
+            route: Some(ProxyRoute::CodexResponses),
+        },
+    )
+    .map_or_else(|| slug.to_owned(), |decision| decision.actual_model)
+}
+
 fn resolve_model_mapping(
     settings: &Value,
     requested_model: Option<&str>,
@@ -4014,6 +4028,36 @@ pub(crate) fn configured_model_aliases(
         ],
         AppKind::Gemini => &[ProxyRoute::Gemini],
     };
+    finite_model_aliases(settings, app, provider_type, routes)
+}
+
+pub(crate) fn responses_catalog_aliases(stored: &StoredProvider) -> Vec<(String, String)> {
+    finite_model_aliases(
+        &stored.provider.settings_config,
+        stored.app,
+        stored.provider_type,
+        &[ProxyRoute::CodexResponses],
+    )
+}
+
+pub(crate) fn responses_catalog_row_applies(stored: &StoredProvider, row: &Value) -> bool {
+    row["enabled"] != false
+        && context_matches(
+            row,
+            ModelMappingContext {
+                app: stored.app,
+                provider_type: stored.provider_type,
+                route: Some(ProxyRoute::CodexResponses),
+            },
+        )
+}
+
+fn finite_model_aliases(
+    settings: &Value,
+    app: AppKind,
+    provider_type: ProviderType,
+    routes: &[ProxyRoute],
+) -> Vec<(String, String)> {
     let applies = |row: &Value| {
         routes.iter().any(|route| {
             context_matches(
