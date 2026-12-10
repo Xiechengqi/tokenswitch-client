@@ -13,3 +13,7 @@ dist/
 
 # Local work index. Keep it on disk, but do not include it in repository commits.
 docs/remaining-work-index.md
+
+# Local agent and audit workspaces.
+.agents/
+.audit/
