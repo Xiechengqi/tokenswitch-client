@@ -85,11 +85,21 @@ impl RequestTrace {
             upstream_trace_id,
             upstream_http_status = http_status.as_u16(),
             upstream_code = code,
+            upstream_message_digest = message_digest(message).as_deref(),
+            upstream_message_len = message.trim().len(),
             error_code = failure.error_code(),
             "Devin rejected generation"
         );
         failure
     }
+}
+
+/// Devin's denial text can echo the request, so the log carries only a short
+/// digest. Equal digests across requests identify the same unclassified reason.
+fn message_digest(message: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let message = message.trim();
+    (!message.is_empty()).then(|| hex::encode(&Sha256::digest(message.as_bytes())[..6]))
 }
 
 fn is_high_demand(message: &str) -> bool {
@@ -622,6 +632,15 @@ mod tests {
         assert_eq!(
             upstream_trace_id(&headers, "fixture-body-secret"),
             Some("c18d5dbe-e214-4bf2-8d3f-4a17890ee84f")
+        );
+        assert_eq!(message_digest(" \n"), None);
+        let digest = message_digest("fixture-body-secret").unwrap();
+        assert_eq!(digest.len(), 12);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(message_digest(" fixture-body-secret\n"), Some(digest));
+        assert_ne!(
+            message_digest("fixture-body-other"),
+            message_digest("fixture-body-secret")
         );
         let trace = RequestTrace::new(None);
         for (code, message, expected) in [

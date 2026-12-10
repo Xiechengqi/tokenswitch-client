@@ -1,3 +1,4 @@
+mod instructions;
 pub(super) mod request;
 pub(super) mod response;
 pub(super) mod transport;
@@ -117,7 +118,9 @@ impl UpstreamRejection {
             Self::ContentPolicy => "Devin blocked this request under its content policy",
             Self::ToolConfiguration => "Devin rejected this request's tool configuration",
             Self::ModelAccess => "The bound Devin account cannot use the selected model",
-            Self::Forbidden => "Devin upstream denied this request (403). The specific reason is unknown.",
+            // Claude Code adds its own login hint to every 403. The status stays 403
+            // because the cause may be account-level and callers may fail over.
+            Self::Forbidden => "Devin upstream denied this request (403). The specific reason is unknown, and signing in again will not resolve it.",
             Self::Unauthenticated => "Devin rejected the bound account's session. The Share owner must reauthorize the Devin account.",
         }
     }

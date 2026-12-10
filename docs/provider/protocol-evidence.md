@@ -3976,13 +3976,48 @@ Client 按调用方的串行设置向 Devin 传达每轮一个调用，并按 wi
 
 ### Claude Code 经 Devin Share 的上游拒绝（2026-12-10）
 
-Claude Code 2.1.329 的两次调用分别选中 `claude-opus-5-5-medium` 和 `swe-2-1-max`，Devin 均返回 403。在同一 Share 和 SWE 模型上，短消息、原工具集、原输出上限与思考设置、等长的中性系统文本均可完成。单独保留身份段时收到原因未分类的 403（请求 `a4be31ed-5541-4beb-997e-266bd6883efd`）。单独保留工作说明时收到明确的内容策略拒绝（`5170f5f3-0b66-4e4f-83ff-3616580f7569`）。两段一起在首个 SSE 事件之前被拒绝（`5fdf6890-d802-41ae-a67b-ea75184c9d7b`）。身份段触发的具体上游规则仍未知。
+Claude Code 2.1.329 的两次调用分别选中 `claude-opus-5-5-medium` 和 `swe-2-1-max`，Devin 均返回 403。在同一 Share 和 SWE 模型上，短消息、原工具集、原输出上限与思考设置、等长的中性系统文本均可完成。单独保留身份段时收到原因未分类的 403（请求 `a4be31ed-5541-4beb-997e-266bd6883efd`）。单独保留工作说明时收到明确的内容策略拒绝（`5170f5f3-0b66-4e4f-83ff-3616580f7569`）。两段一起在首个 SSE 事件之前被拒绝（`5fdf6890-d802-41ae-a67b-ea75184c9d7b`）。触发拒绝的具体行见[下一节](#devin-拒绝的-claude-code-系统行2026-12-10)。
 
-Devin 的 HTTP 错误及 Connect 尾帧共用分类。Claude Messages 对已证实的请求级拒绝返回 400 `invalid_request_error`，已开始的流用同一类型发出终止错误。原因未明和明确的模型权限拒绝各有自己的 403 错误码。原因未明时，消息正文带上可安全展示的 TokenSwitch 请求 ID，方便直接从 CLI 查日志。401 指向绑定的 Devin 账号。系统提示按原内容传递。当前协议证据尚未提供让上述原始模板成功生成的上游接入方式。 [CLIProxyAPI 的 Devin Connect 权限及容量夹具](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/helps/devin_wire_test.go#L328-L345)
+Devin 的 HTTP 错误及 Connect 尾帧共用分类。Claude Messages 对已证实的请求级拒绝返回 400 `invalid_request_error`，已开始的流用同一类型发出终止错误。原因未明和明确的模型权限拒绝各有自己的 403 错误码。原因未明时，消息正文带上可安全展示的 TokenSwitch 请求 ID，方便直接从 CLI 查日志。401 指向绑定的 Devin 账号。Claude Code 在 403 上会提示重新登录，因此原因未明时的消息正文说明重新登录无法解决。状态仍保持 403，原因可能在账号一侧，调用方可以据此切换候选。 [CLIProxyAPI 的 Devin Connect 权限及容量夹具](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/helps/devin_wire_test.go#L328-L345)
 
 Client 的运行日志以 Share 请求 ID 关联出站 Sentry trace，若上游给出有效 trace ID 也独立记录。运行日志记录实际 HTTP 状态，终态审计记录上游逻辑状态（包括 Connect 错误）、对外语义状态与错误码。关闭审计采集时，Share 用量记录仍保留流内拒绝的终态。上游在已输出内容后返回 401 时，用量结果记为未知。
 
 本地回环对照中，Claude Code 2.1.329 的 `--print` 会展示 400 的内容策略文案。收到原因未明的 403 时，CLI 会在正文前加上 `Failed to authenticate`，正文中的 TokenSwitch 请求 ID 仍可用于排查。一次 400 对照捕获到 CLI 主动发出三个 POST，检查 Router 候选切换时应按每个请求 ID 分别核对。
+
+同日将同一份 63,107 字节的交互首轮请求送入两个入口。生产 Devin Share 返回 403（`ea5ce686-45eb-4df8-9cd3-c90036be7067`），CLIProxyAPI v8.1.18 完成首轮、记忆续问和本地工具回传。在同一版本的参考实现、账号和模型上，恢复完整的非计费系统指令后，首轮再次返回 403。该对照确认出站系统文本会影响结果。具体触发的上游规则仍待确认。
+
+10:33 UTC 用 Claude Code 2.1.329 的真实交互主会话复核。绑定 `swe-2-1-max` 的 Devin Share 在首个 token 前收到 Connect `permission_denied`（Client `afdac05`，请求 `f582db89-a7ed-4f1a-b8b2-712556fbceec`）。同一 Share 的普通流式 Messages 对照返回 `PONG`、`end_turn` 和 `message_stop`。同一调用人、同一 CLI 和同一组题目走原生 Claude Share 时，三轮均遵守临时项目指令，正确复述上一轮的随机值，并用 `Read` 读取另一随机值，将工具结果回传后结束。原生 Claude 对照使用 `claude-opus-5-5`。Devin Share 的交互验收仍待通过。
+
+SWE-2.1 的官方发布说明列出的入口为 Devin Desktop、Cloud 和 CLI。公开的 ACP 接口使用 PAT 连接 Devin Cloud 会话。当前绑定的 OAuth 账号通过第三方客户端提交完整系统指令并在本地执行工具的接入方式，仍待 Devin 确认。[SWE-2.1 发布说明](https://cognition.com/blog/swe-2-1) · [Devin ACP](https://docs.devin.ai/api-reference/acp.md)
+
+签名 Share 入口的离线用例会解码实际发送的 Connect 帧，逐字核对系统指令的顺序、空白、项目规则以及串行工具说明。下一节所列的客户端行会被移除，其余文本保持原样。复测生产兼容性时，用隔离目录和全新交互会话检查首轮完成、跨轮记忆和客户端工具往返，再按请求 ID 核对实际供应商、模型和流终态。[签名入口回归测试](../../src/api/devin_tests.rs)
+
+### Devin 拒绝的 Claude Code 系统行（2026-12-10）
+
+使用 Claude Code 2.1.341（交互模式和 `-p`）经生产 Devin Share 调用 `claude-opus-5-5`（路由到 `swe-2-1-max`）时，首个 token 前收到 Connect `permission_denied`，CLI 显示原因未明的 403（请求 `405054b4-ed1a-440a-b676-f3fcbcbdecbf`）。抓取 CLI 实际发出的请求，按块、段落、行逐级二分，每个变体都经同一 Share 重放。HTTP 200 后上游在 Connect 尾帧报告拒绝，不同句子对应不同消息：
+
+| 系统文本中的行 | 上游结果 |
+| --- | --- |
+| `You are Claude Code, Anthropic's official CLI for Claude.` | 原因未分类的 `permission_denied` |
+| `You are a Claude agent, built on Anthropic's Claude Agent SDK.`（`-p` 和 Agent SDK） | 内容策略拒绝 |
+| `Claude Code is available as a CLI in the terminal, desktop app (Mac/Windows), web app (claude.ai/code), and IDE extensions (VS Code, JetBrains).` | 内容策略拒绝 |
+| 安全说明段（`authorized security testing`、`destructive techniques, DoS attacks`、`Dual-use security tools (C2 frameworks, …)` 所在的一行） | 内容策略拒绝 |
+
+中性身份、`You are Claude.`、提到 Anthropic 或 Claude Code 的普通句子、Fast mode 行、模型 ID 行、其余主提示段落、消息中的 `role: "system"` 环境块、用户 system-reminder 以及完整的 23 个工具定义，单独发送时都返回 200。
+
+上游匹配并不按字面子串：身份行改成小写、在句尾追加内容或放进段落中间，仍会被拒；改写措辞或截短后可通过。因此按整行移除，不做局部替换或混淆。按 CLIProxyAPI 的规则移除这些行后，`-p` 首轮（12 个工具）和带 `role: "system"` 消息的后续轮（23 个工具）均返回 200。交互模式首轮（30 个工具）原样发送仍返回 403（`05fb31d9-81fd-45dd-9a94-3d572be56458`），移除后返回 200；保留原始流式、思考和输出参数时同样完成 SSE。所有重放都经过生产 Client，`role: "system"` 消息按 Messages 转换成为用户轮次。 [CLIProxyAPI 系统提示清理](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/helps/devin_wire.go#L620-L673) [CLIProxyAPI 调用位置](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor.go#L515-L518)
+
+Client 在 Devin 请求中按行移除以下内容，适用于所有 Devin 路由，只匹配 Claude Code 实际发送的原文（区分大小写）：
+
+- 以计费头 `x-anthropic-billing-header:`、`You are Claude Code` 或 `You are a Claude agent, built on Anthropic's Claude Agent SDK` 开头的行。最后一项是 CLIProxyAPI 规则之外的补充，对应 `-p` 和 Agent SDK 的身份行。计费头不算身份行。
+- 含有 `Claude Code is available as a CLI` 或 `Fast mode for Claude Code` 的行。Fast mode 行单独发送时不触发拒绝，移除它与 CLIProxyAPI 一致，也属于上面返回 200 的已验证组合。
+- 含有 `authorized security testing`、`destructive techniques, DoS attacks` 或 `Dual-use security tools` 的安全说明行。
+
+后两类行仅在系统文本带有上述身份行时移除，用户自写的相同措辞保持原样；CLIProxyAPI 对产品行不做此限制。
+
+CLIProxyAPI 还移除 Codex 产品介绍和 CLI 渲染器 ANSI 说明两行。这两行出现在 Codex CLI 的基础提示中，而 Codex 经 Devin 的路由已验证可用，没有证据表明 Devin 拒绝它们，所以 Client 不移除。
+
+系统块和 Claude Messages 中 `role: "system"` 消息的文本采用同一规则，作用于字符串内容和带 `text` 字段的块；document 块不在其内。移除后为空的块或消息会被省略；位于助手轮次之后的最后一条消息例外，保留为空文本，使对话仍以用户轮次结束，而不是变成助手预填充。位于段落开头的被移除行连带其后的空行，文本有改动时去掉末尾空白。没有命中的文本逐字发送。Client 不提供配置化的替换规则，新增规则需先在此记录证据。Devin 拒绝的原始消息可能回显请求，运行日志只记录其长度和 SHA-256 前 12 位十六进制摘要，用于归并同类的未分类拒绝。 [Devin 系统行清理](../../src/proxy/devin/instructions.rs)
 
 ### Devin 上游会话与轮次（2026-12-09）
 

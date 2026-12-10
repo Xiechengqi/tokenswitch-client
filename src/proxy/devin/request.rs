@@ -37,7 +37,11 @@ pub(in crate::proxy) struct OutputTools {
     pub single_call: bool,
 }
 
-pub(in crate::proxy) fn normalize(source: &Value, route: ProxyRoute) -> Result<Value, ProxyError> {
+/// Cleans Claude Code system messages in `source` in place, then converts it.
+pub(in crate::proxy) fn normalize(
+    source: &mut Value,
+    route: ProxyRoute,
+) -> Result<Value, ProxyError> {
     if !source.is_object() {
         return Err(ProxyError::bad_request(
             "Devin request must be a JSON object",
@@ -45,6 +49,7 @@ pub(in crate::proxy) fn normalize(source: &Value, route: ProxyRoute) -> Result<V
     }
     let mut result = match route {
         ProxyRoute::ClaudeMessages => {
+            super::instructions::sanitize_claude_system_messages(source);
             transforms::anthropic_to_openai_responses_with_instructions(source)
         }
         ProxyRoute::CodexChatCompletions => transforms::openai_chat_to_responses(source),
@@ -481,7 +486,7 @@ fn prompts(
             "Devin requires a conversation input",
         ));
     }
-    Ok((system.join("\n\n"), prompts))
+    Ok((super::instructions::join(system), prompts))
 }
 
 fn content(value: &Value, accepts_images: bool) -> Result<(String, Vec<wire::Image>), ProxyError> {

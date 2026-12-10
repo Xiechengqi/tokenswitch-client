@@ -172,8 +172,15 @@ async fn serve_devin_fixture_with_catalog(
                 let patch = decoded.tools.iter().any(|tool| tool.name.contains("apply_patch"))
                     && !decoded.prompts.iter().any(|prompt| prompt.source == 4);
                 let codex_exec = decoded.tools.iter().any(|tool| tool.name == "functions__exec");
-                let fixture_identity = decoded.system.contains("fixture-identity-marker");
-                let fixture_instructions = decoded.system.contains("fixture-workflow-marker");
+                // Devin's observed reactions to Claude Code system lines (2026-12-10).
+                // Its matching ignores case, so the fixture does too.
+                let system = decoded.system.to_lowercase();
+                let fixture_identity = system.contains("fixture-identity-marker")
+                    || system.contains("you are claude code");
+                let fixture_instructions = system.contains("fixture-workflow-marker")
+                    || ["built on anthropic's claude agent sdk", "claude code is available as a cli", "authorized security testing", "destructive techniques, dos attacks", "dual-use security tools"]
+                        .iter()
+                        .any(|line| system.contains(line));
                 shared.requests.lock().unwrap().push(decoded);
                 if control == "retry" && !shared.unavailable.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1880,6 +1887,7 @@ async fn devin_request_rejections_have_a_stable_scope_in_http_and_sse() {
 
 #[tokio::test]
 async fn devin_claude_rejections_preserve_the_system_blocks_and_the_actual_cause() {
+    const PROJECT_RULE: &str = "Project access is read-only.\r\n  Ask before making changes.  ";
     let state = catalog_test_state("devin-claude-rejections");
     let (origin, upstream, server) = serve_devin_fixture().await;
     let account = install_devin_fixture(&state, &origin).await;
@@ -1924,7 +1932,11 @@ async fn devin_claude_rejections_preserve_the_system_blocks_and_the_actual_cause
     for (system, input, code, scope) in cases {
         for stream in [false, true] {
             let body = json!({"model":"devin/swe-2","max_tokens":128000,"stream":stream,
-                "system":[{"type":"text","text":system},{"type":"text","text":"preserve-this-instruction"}],
+                "system":[
+                    {"type":"text","text":"x-anthropic-billing-header: fixture"},
+                    {"type":"text","text":system},
+                    {"type":"text","text":PROJECT_RULE,"cache_control":{"type":"ephemeral"}}
+                ],
                 "messages":[{"role":"user","content":input}]});
             let req = Request::post("/v1/messages")
                 .header("content-type", "application/json")
@@ -1969,7 +1981,9 @@ async fn devin_claude_rejections_preserve_the_system_blocks_and_the_actual_cause
             );
             assert_eq!(body["request_id"], id);
             if code == "tokenswitch_devin_upstream_forbidden" {
-                assert!(body["error"]["message"].as_str().unwrap().contains(&id));
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(message.contains(&id));
+                assert!(message.contains("signing in again will not resolve it"));
             }
             assert_eq!(body["error"]["details"]["retryable"], false);
             assert!(!body.to_string().contains("fixture-"));
@@ -1985,9 +1999,9 @@ async fn devin_claude_rejections_preserve_the_system_blocks_and_the_actual_cause
             assert_eq!(terminal.status_code, Some(status.as_u16()));
             assert_eq!(terminal.upstream_status, Some(403));
             let requests = upstream.requests.lock().unwrap();
-            let wire_system = &requests.last().unwrap().system;
-            assert!(
-                wire_system.contains(system) && wire_system.contains("preserve-this-instruction")
+            assert_eq!(
+                requests.last().unwrap().system,
+                format!("{system}\n\n{PROJECT_RULE}")
             );
         }
     }
@@ -2129,11 +2143,14 @@ async fn check_devin_claude_stream_rejection(audit_enabled: bool) {
 
 #[tokio::test]
 async fn devin_claude_messages_completes_a_client_tool_round_trip() {
+    const PROJECT_RULE: &str = "  Project template revision 999.\r\nAccess is read-only.";
+    const TASK_RULE: &str = "Use the local task tool when asked.";
+    let system = format!("{PROJECT_RULE}\n\n{TASK_RULE}");
     let state = catalog_test_state("devin-claude-tool-result");
     let (origin, upstream, server) = serve_devin_fixture().await;
     install_devin_fixture(&state, &origin).await;
     let mut request = json!({"model":"devin/swe-2","max_tokens":64,
-        "system":[{"type":"text","text":"Use the local task tool when asked."}],
+        "system":system,
         "tools":[{"name":"TaskOutput","description":"Read the local task result.",
             "input_schema":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]}}],
         "messages":[{"role":"user","content":"task-output"}]});
@@ -2160,6 +2177,11 @@ async fn devin_claude_messages_completes_a_client_tool_round_trip() {
         json!({"role":"user", "content":[{"type":"tool_result","tool_use_id":call["id"],"content":"fixture task completed"}]})
     ]);
     request["stream"] = json!(true);
+    request["system"] = json!([
+        {"type":"text","text":PROJECT_RULE},
+        {"type":"text","text":TASK_RULE}
+    ]);
+    request["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
     let second = call_devin(
         &state,
         AppKind::Claude,
@@ -2170,11 +2192,96 @@ async fn devin_claude_messages_completes_a_client_tool_round_trip() {
     .await;
     let events = devin_events(&second);
     assert_eq!(events.last().unwrap()["type"], "message_stop");
+    assert!(events.iter().any(
+        |event| event["type"] == "message_delta" && event["delta"]["stop_reason"] == "end_turn"
+    ));
+    let text: String = events
+        .iter()
+        .filter(|event| event["delta"]["type"] == "text_delta")
+        .filter_map(|event| event["delta"]["text"].as_str())
+        .collect();
+    assert_eq!(text, "hello 你");
     let requests = upstream.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].system, system);
+    assert_eq!(
+        requests[1].system,
+        format!("{system}\n\nMake at most one tool call per turn. Wait for its result before choosing another tool call.")
+    );
     assert!(requests[1].prompts.iter().any(|p| p.source == 4
         && p.result_id == "devin/task-output"
         && p.text.as_deref() == Some("fixture task completed")));
+    server.abort();
+}
+
+/// Claude Code system lines that Devin rejects are removed before the request
+/// is sent. The fixture rejects them the way Devin did on 2026-12-10.
+#[tokio::test]
+async fn devin_claude_code_requests_omit_client_lines_that_devin_rejects() {
+    const SECURITY: &str = "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.";
+    let main = format!(
+        "\nYou are an agent working with the user toward their goals.\n\n{SECURITY}\n\n# Environment\n - Primary working directory: /work\n - Claude Code is available as a CLI in the terminal, desktop app (Mac/Windows), web app (claude.ai/code), and IDE extensions (VS Code, JetBrains).\n - Fast mode for Claude Code gives faster output on this session's model."
+    );
+    let expected = "You are an agent working with the user toward their goals.\n\n# Environment\n - Primary working directory: /work";
+    let environment =
+        "# Environment\nYou have been invoked in the following environment:\n - Platform: linux";
+    let state = catalog_test_state("devin-claude-code-identity");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    for (entrypoint, identity) in [
+        (
+            "cli",
+            "You are Claude Code, Anthropic's official CLI for Claude.",
+        ),
+        (
+            "sdk-cli",
+            "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+        ),
+    ] {
+        for stream in [false, true] {
+            let billing = format!(
+                "x-anthropic-billing-header: cc_version=2.1.341.f6f; cc_entrypoint={entrypoint};"
+            );
+            let request = json!({"model":"devin/swe-2","max_tokens":64,"stream":stream,
+            "system":[
+                {"type":"text","text":billing},
+                {"type":"text","text":identity},
+                {"type":"text","text":main,"cache_control":{"type":"ephemeral"}}
+            ],
+            "messages":[
+                {"role":"user","content":[{"type":"text","text":"ping"}]},
+                {"role":"system","content":[
+                    {"type":"text","text":format!("{environment}\n - Fast mode for Claude Code is enabled.")}
+                ]}
+            ]});
+            let body = call_devin(
+                &state,
+                AppKind::Claude,
+                "/v1/messages",
+                request,
+                StatusCode::OK,
+            )
+            .await;
+            if stream {
+                assert_eq!(devin_events(&body).last().unwrap()["type"], "message_stop");
+            } else {
+                let body: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(body["stop_reason"], "end_turn");
+            }
+            let requests = upstream.requests.lock().unwrap();
+            let sent = requests.last().unwrap();
+            assert_eq!(sent.system, expected);
+            assert!(sent
+                .prompts
+                .iter()
+                .any(|prompt| prompt.text.as_deref() == Some(environment)));
+            assert!(sent.prompts.iter().all(|prompt| !prompt
+                .text
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Claude Code")));
+        }
+    }
     server.abort();
 }
 

@@ -37,7 +37,7 @@ pub(super) async fn forward_devin(
         RequestMemoryComponent::NormalizedBody,
         super::super::request_memory::json_parse_working_bytes(&options.body),
     )?;
-    let source: Value = serde_json::from_slice(&options.body)
+    let mut source: Value = serde_json::from_slice(&options.body)
         .map_err(|_| ProxyError::bad_request("invalid Devin JSON request"))?;
     let (kind, account_id, generation) = options
         .execution
@@ -78,7 +78,7 @@ pub(super) async fn forward_devin(
         .await?;
     let scope = binding_scope(&options, &account);
     let continuation = continuation_scope(&options, &account, &scope).await;
-    let mut input = request::normalize(&source, options.route)?;
+    let mut input = request::normalize(&mut source, options.route)?;
     let mut resource_plan = resource_request_plan(
         match options.route {
             ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact => &input,
