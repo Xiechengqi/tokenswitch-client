@@ -1,431 +1,484 @@
-import { useState, type Dispatch, type SetStateAction } from "react";
+import { useId, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowRightLeft, Target } from "lucide-react";
-import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { Badge } from "@/components/ui/badge";
+import type { TFunction } from "i18next";
+import { ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import type { SavedModelScope } from "@/lib/api/providers";
 import { cn } from "@/lib/utils";
-import { profileById, type CoreProviderApp, type ProviderFamilySpec } from "@/server/providerRegistry";
-import { BuddyReasoningNotice, type BuddyModelCatalogControl } from "./BuddyModelSelector";
-import type { DevinModelCatalogControl } from "./DevinModelSelector";
-import type { OAuthModelInputCatalog } from "./OAuthModelSelector";
-import type { ZenModelCatalogControl } from "./ZenModelSelector";
-import { UpstreamModelInput } from "./UpstreamModelInput";
-import { RequestModelFilterEditor } from "./RequestModelFilterEditor";
-import { APP_LABELS, AppLogo } from "./bundleApps";
-import { bundleValidationFieldId, matchesBundleValidationIssue } from "./bundleValidation";
 import {
-  changeModelPolicyScope, defaultUpstreamModelForFamily, modelPoliciesForFamily, modelPoliciesForSurface, normalizeRequestFilter,
-  perAppModelPoliciesDiffer, requiresPerAppModelPolicy, supportsPerAppModelPolicy, updateBundleModel, updateSurfaceModel,
-  type BundleSurfaceEditorDraft, type BundleValidationIssue, type ProviderBundleEditorDraft,
+  profileById,
+  type CoreProviderApp,
+  type ProviderFamilySpec,
+  type ProviderModelPolicy,
+} from "@/server/providerRegistry";
+import { APP_LABELS, AppLogo } from "./bundleApps";
+import { BuddyReasoningNotice } from "./BuddyModelSelector";
+import {
+  changeModelPolicyScope,
+  defaultUpstreamModelForFamily,
+  modelPoliciesForFamily,
+  modelPoliciesForSurface,
+  modelPolicySignature,
+  normalizeRequestFilter,
+  perAppModelPoliciesDiffer,
+  requiresPerAppModelPolicy,
+  supportsPerAppModelPolicy,
+  type BundleSurfaceEditorDraft,
+  type BundleValidationIssue,
+  type ProviderBundleEditorDraft,
 } from "./bundleDraft";
+import { RequestModelFilterEditor } from "./RequestModelFilterEditor";
+import { UpstreamModelInput } from "./UpstreamModelInput";
 import type { useBundleModelCatalogs } from "./useBundleModelCatalogs";
 
-function modelFieldErrorClass(invalid: boolean) {
-  return invalid ? "border-destructive focus-visible:ring-destructive" : "";
-}
+type Policy = Pick<BundleSurfaceEditorDraft, "modelPolicy" | "upstreamModel" | "requestFilter">;
+type Catalogs = ReturnType<typeof useBundleModelCatalogs>;
+export type ShareInterfaceState = Partial<
+  Record<
+    CoreProviderApp,
+    {
+      providerId: string;
+      enabled: boolean;
+      locked: boolean;
+      providerDisabled: boolean;
+    }
+  >
+>;
 
-/**
- * One App's model decision on one line. Used both for the per-App scope and for the
- * Profile-fixed Surfaces in global scope, so the two read as the same kind of thing.
- */
-function SurfaceModelRow({
-  requestCandidates,
-  savedScopes,
-  catalog,
-  devinCatalog,
-  zenCatalog,
-  oauthCatalog,
-  surface,
-  validation,
-  onChange,
-}: {
-  requestCandidates?: string[];
-  savedScopes?: SavedModelScope[];
-  catalog?: BuddyModelCatalogControl;
-  devinCatalog?: DevinModelCatalogControl;
-  zenCatalog?: ZenModelCatalogControl;
-  oauthCatalog?: OAuthModelInputCatalog;
-  surface: BundleSurfaceEditorDraft;
-  validation: BundleValidationIssue | null;
-  onChange: (surface: BundleSurfaceEditorDraft) => void;
-}) {
-  const { t } = useTranslation();
-  const profile = profileById(surface.profileId);
-  if (!profile) return null;
-  const allowedModelPolicies = modelPoliciesForSurface(surface);
-  const configurable = allowedModelPolicies.length > 1;
-  return (
-    <div className="grid items-center gap-2 border-t py-2.5 first:border-t-0 sm:grid-cols-[minmax(0,7rem)_minmax(0,1fr)]">
-      <div className="flex min-w-0 items-center gap-2">
-        <AppLogo app={surface.app} size={15} muted={!surface.enabled} />
-        <span
-          className={cn(
-            "truncate text-sm",
-            !surface.enabled && "text-muted-foreground",
-          )}
-        >
-          {APP_LABELS[surface.app]}
-        </span>
-      </div>
-      {configurable ? (
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Tabs
-            value={surface.modelPolicy}
-            onValueChange={(value) => {
-              if (value !== "single" && value !== "passthrough") return;
-              if (!allowedModelPolicies.includes(value)) return;
-              onChange(
-                updateSurfaceModel(
-                  surface,
-                  value,
-                  value === "single" && !surface.upstreamModel.trim()
-                    ? (profile.defaultUpstreamModel ?? "")
-                    : surface.upstreamModel,
-                ),
-              );
-            }}
-          >
-            <TabsList className="h-9 gap-1 border bg-muted/40 p-1">
-              {allowedModelPolicies.map((policy) => (
-                <TabsTrigger
-                  key={policy}
-                  value={policy}
-                  className="h-7 min-w-0 gap-1.5 rounded-sm px-3 text-xs data-[state=active]:bg-background data-[state=active]:text-foreground"
-                >
-                  {policy === "single" ? (
-                    <Target className="h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <ArrowRightLeft className="h-3.5 w-3.5 shrink-0" />
-                  )}
-                  {policy === "single"
-                    ? t("providerBundle.modelSingle")
-                    : t("providerBundle.modelPassthrough")}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </Tabs>
-          {surface.modelPolicy === "single" ? (
-            <UpstreamModelInput
-              catalog={catalog}
-              devinCatalog={devinCatalog}
-              zenCatalog={zenCatalog}
-              oauthCatalog={oauthCatalog}
-              id={bundleValidationFieldId({
-                code: "surfaceUpstreamModelRequired",
-                field: "upstreamModel",
-                message: "",
-                surface: surface.app,
-              })}
-              aria-label={t("serverProviderForm.model.upstreamModel")}
-              placeholder={profile.defaultUpstreamModel ?? undefined}
-              className={cn(
-                "h-9 min-w-0 flex-1 basis-48",
-                modelFieldErrorClass(
-                  matchesBundleValidationIssue(
-                    validation,
-                    "upstreamModel",
-                    surface.app,
-                  ),
-                ),
-              )}
-              value={surface.upstreamModel}
-              onValueChange={(value) =>
-                onChange(
-                  updateSurfaceModel(
-                    surface,
-                    surface.modelPolicy,
-                    value,
-                  ),
-                )
-              }
-            />
-          ) : <BuddyReasoningNotice catalog={catalog} />}
-        </div>
-      ) : (
-        <div className="flex min-w-0 items-center gap-2 text-sm">
-          <Badge variant="secondary">
-            {t("providerBundle.modelProfileFixed")}
-          </Badge>
-          <span className="min-w-0 truncate text-muted-foreground">
-            {surface.modelPolicy === "single"
-              ? surface.upstreamModel
-              : t("providerBundle.modelPassthrough")}
-          </span>
-        </div>
-      )}
-      {requestCandidates && surface.modelPolicy === "passthrough" &&
-        <div className="sm:col-start-2"><RequestModelFilterEditor candidates={requestCandidates} savedScopes={savedScopes}
-          value={surface.requestFilter} onChange={(requestFilter) => onChange({ ...surface, requestFilter })} /></div>}
-    </div>
-  );
-}
-
-export function BundleModelPolicyFields({ family, draft, setDraft, validation, catalogs, inlineMerge }: {
+type Props = {
   family: ProviderFamilySpec;
   draft: ProviderBundleEditorDraft;
   setDraft: Dispatch<SetStateAction<ProviderBundleEditorDraft>>;
   validation: BundleValidationIssue | null;
-  catalogs: ReturnType<typeof useBundleModelCatalogs>;
-  inlineMerge?: { open: boolean; onOpenChange: (open: boolean) => void };
+  catalogs: Catalogs;
+  merging: boolean;
+  onMergeChange: (open: boolean) => void;
+  expandedApp: CoreProviderApp | null;
+  onExpandApp: (app: CoreProviderApp | null) => void;
+  renderSurface?: (surface: BundleSurfaceEditorDraft) => ReactNode;
+  renderStatus?: (app: CoreProviderApp) => ReactNode;
+  onProviderToggle?: (surface: BundleSurfaceEditorDraft, enabled: boolean) => void;
+  shareApps?: ShareInterfaceState;
+  onShareToggle?: (app: CoreProviderApp, enabled: boolean) => void;
+};
+
+const tabStyle =
+  "h-8 min-w-0 rounded px-2.5 text-xs focus-visible:ring-inset focus-visible:ring-offset-0 data-[state=inactive]:enabled:opacity-100 data-[state=active]:bg-background data-[state=active]:font-semibold data-[state=active]:text-foreground";
+const disclosureStyle =
+  "inline-flex min-w-0 items-center gap-2 rounded px-1 py-2 text-left text-sm hover:bg-muted/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-[-2px]";
+
+function policySummary(policy: Policy, t: TFunction) {
+  if (policy.modelPolicy === "single")
+    return [t("providerBundle.modelSingle"), policy.upstreamModel.trim()].filter(Boolean).join(" · ");
+  const filter = normalizeRequestFilter(policy.requestFilter);
+  return filter
+    ? [
+        t("providerBundle.modelPassthrough"),
+        t("providerBundle.filter_" + filter.mode),
+        filter.models.join(", "),
+      ].join(" · ")
+    : t("providerBundle.allPassthrough");
+}
+
+function ModelFields({
+  policy,
+  allowed,
+  defaultModel,
+  app,
+  fixedApps,
+  requestApps,
+  catalogs,
+  validation,
+  onChange,
+}: {
+  policy: Policy;
+  allowed: ProviderModelPolicy[];
+  defaultModel: string;
+  app?: CoreProviderApp;
+  fixedApps: CoreProviderApp[];
+  requestApps: CoreProviderApp[];
+  catalogs: Catalogs;
+  validation: BundleValidationIssue | null;
+  onChange: (patch: Partial<Policy>) => void;
 }) {
   const { t } = useTranslation();
-  const { buddyCatalog, devinCatalog, zenCatalog, oauthCatalog, requestCandidates, requestSavedScopes } = catalogs;
-  const allowedModelPolicies = modelPoliciesForFamily(family);
-  const defaultSharedModel = defaultUpstreamModelForFamily(family);
-  const perAppModelPolicySupported = supportsPerAppModelPolicy(family);
-  const perAppModelPolicyRequired = requiresPerAppModelPolicy(family);
-  const fixedModelSurfaces = draft.surfaces.filter(
-    (surface) => modelPoliciesForSurface(surface).length === 1,
-  );
-  const globalFixedApps = draft.surfaces.filter((surface) => surface.enabled &&
-    modelPoliciesForSurface(surface).includes("single")).map((surface) => surface.app);
-  const requestApps = draft.surfaces.filter((surface) => modelPoliciesForSurface(surface).includes("passthrough")).map((surface) => surface.app);
-  const [mergeApp, setMergeApp] = useState<CoreProviderApp>();
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const setMergeOpen = inlineMerge?.onOpenChange ?? setDialogOpen;
-  const updateSurface = (next: BundleSurfaceEditorDraft) => setDraft((current) => ({
-    ...current,
-    surfaces: current.surfaces.map((surface) => surface.app === next.app ? next : surface),
-  }));
-  const mergeOptions = draft.surfaces.map((surface, index) => {
-    const filter = normalizeRequestFilter(surface.requestFilter);
-    return <label key={surface.app} className="flex items-start gap-2 break-all text-sm">
-      <input type="radio" name="merge-model-policy" autoFocus={inlineMerge?.open && index === 0}
-        checked={surface.app === mergeApp} onChange={() => setMergeApp(surface.app)} />
-      {APP_LABELS[surface.app]} · {surface.modelPolicy === "single" ? surface.upstreamModel :
-        [t("providerBundle.modelPassthrough"), t("providerBundle.filter_" + (filter?.mode ?? "off")),
-          filter?.models.join(", ")].filter(Boolean).join(" · ")}
-    </label>;
-  });
-  const confirmMerge = () => {
-    if (!mergeApp) return;
-    setDraft((current) => changeModelPolicyScope(current, "global", mergeApp));
-    setMergeOpen(false);
-  };
-  if (inlineMerge?.open) {
-    return <fieldset className="min-w-0 space-y-3 rounded-md border p-3">
-      <legend className="px-1 text-sm font-medium">{t("providerBundle.modelScopeMergeTitle")}</legend>
-      <p className="text-sm text-muted-foreground">{t("providerBundle.modelScopeMergeMessage")}</p>
-      <div className="grid gap-2">{mergeOptions}</div>
-      <div className="flex flex-wrap justify-end gap-2">
-        <Button type="button" size="sm" variant="outline" onClick={() => setMergeOpen(false)}>{t("common.cancel")}</Button>
-        <Button type="button" size="sm" disabled={!mergeApp} onClick={confirmMerge}>{t("providerBundle.modelScopeMergeConfirm")}</Button>
-      </div>
-    </fieldset>;
-  }
+  const suffix = app ? "-" + app : "";
+  const locked = allowed.length === 1;
+  const invalid = validation?.field === "upstreamModel" && validation.surface === app;
   return (
-    <>
-      <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <Label className="shrink-0">
-            {t("providerBundle.modelScope")}
-          </Label>
-          {perAppModelPolicyRequired ? (
-            <Badge variant="secondary">
-              {t("providerBundle.modelScopePerApp")}
-            </Badge>
-          ) : perAppModelPolicySupported ? (
-            <Tabs
-              value={draft.modelPolicyScope}
-              onValueChange={(value) => {
-                if (value !== "global" && value !== "per_app") return;
-                if (
-                  value === "global" &&
-                  draft.modelPolicyScope === "per_app" &&
-                  perAppModelPoliciesDiffer(draft)
-                ) {
-                  setMergeApp(undefined);
-                  setMergeOpen(true);
-                  return;
-                }
-                setDraft((current) =>
-                  changeModelPolicyScope(current, value),
-                );
-              }}
+    <div className="grid min-w-0 gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {locked ? (
+          <span className="text-sm">
+            {t("providerBundle.modelProfileFixed")} ·{" "}
+            {t(policy.modelPolicy === "single" ? "providerBundle.modelSingle" : "providerBundle.modelPassthrough")}
+          </span>
+        ) : (
+          <Tabs
+            value={policy.modelPolicy}
+            onValueChange={(mode) => {
+              const modelPolicy = allowed.find((option) => option === mode);
+              if (modelPolicy)
+                onChange({
+                  modelPolicy,
+                  upstreamModel:
+                    modelPolicy === "single" && !policy.upstreamModel.trim() ? defaultModel : policy.upstreamModel,
+                });
+            }}
+          >
+            <TabsList
+              aria-label={t("serverProviderForm.model.title")}
+              className="h-auto max-w-full border bg-muted/40 p-0.5"
             >
-              <TabsList className="h-9 gap-1 border bg-muted/40 p-1">
-                <TabsTrigger
-                  value="global"
-                  className="h-7 rounded-sm px-3 text-xs"
-                >
+              {allowed.map((mode) => (
+                <TabsTrigger key={mode} value={mode} className={tabStyle}>
+                  {t(mode === "single" ? "providerBundle.modelSingle" : "providerBundle.modelPassthrough")}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </Tabs>
+        )}
+        {policy.modelPolicy === "single" ? (
+          locked ? (
+            <span className="break-all text-sm">{policy.upstreamModel}</span>
+          ) : (
+            <UpstreamModelInput
+              catalog={catalogs.buddyCatalog}
+              devinCatalog={catalogs.devinCatalog}
+              zenCatalog={catalogs.zenCatalog}
+              oauthCatalog={catalogs.oauthCatalog(fixedApps, "fixed")}
+              id={"bundle-field-upstreamModel" + suffix}
+              aria-label={t("serverProviderForm.model.upstreamModel")}
+              placeholder={defaultModel || t("serverProviderForm.model.upstreamModel")}
+              className={cn(
+                "h-9 min-w-0 flex-1 basis-48 focus-visible:ring-inset focus-visible:ring-offset-0",
+                invalid && "border-destructive",
+              )}
+              value={policy.upstreamModel}
+              onValueChange={(upstreamModel) => onChange({ upstreamModel })}
+            />
+          )
+        ) : (
+          <BuddyReasoningNotice catalog={catalogs.buddyCatalog} />
+        )}
+      </div>
+      {policy.modelPolicy === "passthrough" && (
+        <RequestModelFilterEditor
+          id={"bundle-field-modelPolicy" + suffix}
+          candidates={catalogs.requestCandidates(requestApps)}
+          savedScopes={catalogs.requestSavedScopes(requestApps)}
+          value={policy.requestFilter}
+          onChange={(requestFilter) => onChange({ requestFilter })}
+        />
+      )}
+    </div>
+  );
+}
+
+export function BundleModelPolicyFields({
+  family,
+  draft,
+  setDraft,
+  catalogs,
+  validation,
+  merging,
+  onMergeChange,
+  expandedApp,
+  onExpandApp,
+  renderSurface,
+  renderStatus,
+  onProviderToggle,
+  shareApps,
+  onShareToggle,
+}: Props) {
+  const { t } = useTranslation();
+  const id = useId();
+  const sharedTrigger = useRef<HTMLButtonElement>(null);
+  const scopeControl = useRef<HTMLDivElement>(null);
+  const [sharedOpen, setSharedOpen] = useState(true);
+  const [othersOpen, setOthersOpen] = useState(false);
+  const [mergeApp, setMergeApp] = useState<CoreProviderApp>();
+  const multi = draft.surfaces.length > 1;
+  const global = draft.modelPolicyScope === "global";
+  const bound = draft.surfaces.filter((s) => !shareApps || shareApps[s.app]);
+  const others = draft.surfaces.filter((s) => shareApps && !shareApps[s.app]);
+  const sharedSurfaces = draft.surfaces.filter((s) => modelPoliciesForSurface(s).includes("passthrough"));
+  const shared = global && multi && sharedSurfaces.length > 0;
+  const required = requiresPerAppModelPolicy(family);
+  const scopeLabel = global ? "providerBundle.modelScopeGlobal" : "providerBundle.modelScopePerApp";
+  const updateSurface = (app: CoreProviderApp, patch: Partial<BundleSurfaceEditorDraft>) =>
+    setDraft((current) => ({
+      ...current,
+      surfaces: current.surfaces.map((surface) => (surface.app === app ? { ...surface, ...patch } : surface)),
+    }));
+  const updateShared = (patch: Partial<Policy>) => setDraft((current) => ({ ...current, ...patch }));
+  const sharedFields = () => (
+    <ModelFields
+      policy={draft}
+      allowed={modelPoliciesForFamily(family)}
+      defaultModel={defaultUpstreamModelForFamily(family)}
+      fixedApps={sharedSurfaces
+        .filter((s) => s.enabled && modelPoliciesForSurface(s).includes("single"))
+        .map((s) => s.app)}
+      requestApps={sharedSurfaces.map((s) => s.app)}
+      validation={validation}
+      catalogs={catalogs}
+      onChange={updateShared}
+    />
+  );
+  const changeScope = (value: string) => {
+    if ((value !== "global" && value !== "per_app") || value === draft.modelPolicyScope) return;
+    if (value === "global" && perAppModelPoliciesDiffer(draft)) {
+      setMergeApp(undefined);
+      onMergeChange(true);
+      return;
+    }
+    setSharedOpen(true);
+    setDraft((current) => changeModelPolicyScope(current, value));
+  };
+
+  const mergeSource = draft.surfaces.find((s) => s.app === mergeApp);
+  function finishMerge() {
+    onMergeChange(false);
+    requestAnimationFrame(() =>
+      scopeControl.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus(),
+    );
+  }
+  const showShared =
+    shared &&
+    (sharedOpen ||
+      (!!validation && !validation.surface && ["modelPolicy", "upstreamModel"].includes(validation.field)));
+  function openShared() {
+    setSharedOpen(true);
+    sharedTrigger.current?.focus();
+    sharedTrigger.current?.scrollIntoView?.({ block: "nearest" });
+  }
+  function row(surface: BundleSurfaceEditorDraft) {
+    const { app } = surface;
+    const allowed = modelPoliciesForSurface(surface);
+    const usesSharedPolicy = global && sharedSurfaces.includes(surface);
+    const followsShared = usesSharedPolicy && multi;
+    // A template may fix the mode to passthrough while still taking the shared filter.
+    let effective: Policy = surface;
+    if (usesSharedPolicy) {
+      effective = allowed.length > 1 ? draft : { ...surface, requestFilter: draft.requestFilter };
+    }
+    const binding = shareApps?.[app];
+    const expanded = expandedApp === app || !multi;
+    const hasDetail = !!renderSurface || !followsShared;
+    const summary = [allowed.length === 1 && t("providerBundle.modelProfileFixed"), policySummary(effective, t)]
+      .filter(Boolean)
+      .join(" · ");
+    const panelId = id + "-" + app;
+    const name = (
+      <>
+        <span aria-hidden="true" className="inline-flex">
+          <AppLogo app={app} size={16} muted={!surface.enabled} />
+        </span>
+        <span>{APP_LABELS[app]} API</span>
+        {renderStatus?.(app)}
+      </>
+    );
+    return (
+      <div key={app} className="min-w-0 border-t py-1">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2">
+          {hasDetail && multi ? (
+            <button
+              className={disclosureStyle}
+              type="button"
+              aria-label={APP_LABELS[app] + " API"}
+              aria-expanded={expanded}
+              aria-controls={panelId}
+              onClick={() => onExpandApp(expanded ? null : app)}
+            >
+              <ChevronRight aria-hidden className={cn("h-4 w-4", expanded && "rotate-90")} />
+              {name}
+            </button>
+          ) : (
+            <span className="inline-flex items-center gap-2 py-2 text-sm font-medium">{name}</span>
+          )}
+          {followsShared ? (
+            <button
+              type="button"
+              className={cn(disclosureStyle, "max-w-full text-xs text-muted-foreground")}
+              aria-controls={id + "-shared"}
+              onClick={openShared}
+            >
+              <span className="truncate" title={summary}>
+                {t("providerBundle.sharedPolicy")} · {summary}
+              </span>
+            </button>
+          ) : (
+            <span className="min-w-0 max-w-full truncate text-xs text-muted-foreground" title={summary}>
+              {summary}
+            </span>
+          )}
+          {(binding || onProviderToggle) && (
+            <label className="ml-auto inline-flex items-center gap-2 whitespace-nowrap py-1 text-xs">
+              {binding ? t("providerBundle.shareOpen") : t("providerBundle.surfaceEnabled")}
+              <Switch
+                id={"surface-" + app + "-enabled"}
+                aria-label={
+                  APP_LABELS[app] +
+                  " API · " +
+                  t(binding ? "providerBundle.shareOpen" : "providerBundle.surfaceEnabled")
+                }
+                className="focus-visible:ring-inset focus-visible:ring-offset-0"
+                checked={binding ? binding.enabled : surface.enabled}
+                disabled={binding?.locked}
+                onCheckedChange={(enabled) => {
+                  if (binding) onShareToggle?.(app, enabled);
+                  else onProviderToggle?.(surface, enabled);
+                }}
+              />
+            </label>
+          )}
+        </div>
+        {binding?.enabled && (binding.providerDisabled || !surface.enabled) && (
+          <p className="text-xs text-amber-700">{t("providerBundle.disabledOnClient")}</p>
+        )}
+        {hasDetail && expanded && (
+          <div id={panelId} className="grid min-w-0 gap-3 pb-3 pt-1 sm:pl-6">
+            {!followsShared &&
+              (usesSharedPolicy ? (
+                sharedFields()
+              ) : (
+                <ModelFields
+                  policy={effective}
+                  allowed={allowed}
+                  defaultModel={profileById(surface.profileId)?.defaultUpstreamModel ?? ""}
+                  app={app}
+                  fixedApps={[app]}
+                  requestApps={[app]}
+                  validation={validation}
+                  catalogs={catalogs}
+                  onChange={(patch) => updateSurface(app, patch)}
+                />
+              ))}
+            {renderSurface?.(surface)}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-w-0 space-y-2">
+      {multi && (
+        <div
+          ref={scopeControl}
+          className="flex flex-wrap items-center justify-between gap-2"
+          id="bundle-field-modelScope"
+          tabIndex={-1}
+        >
+          <span className="text-sm font-medium">{t("serverProviderForm.model.title")}</span>
+          {required || !supportsPerAppModelPolicy(family) ? (
+            <span className="text-sm">{t(scopeLabel)}</span>
+          ) : (
+            <Tabs value={draft.modelPolicyScope} onValueChange={changeScope}>
+              <TabsList aria-label={t("providerBundle.modelScope")} className="h-auto border bg-muted/40 p-0.5">
+                <TabsTrigger value="global" disabled={merging} className={tabStyle}>
                   {t("providerBundle.modelScopeGlobal")}
                 </TabsTrigger>
-                <TabsTrigger
-                  value="per_app"
-                  className="h-7 rounded-sm px-3 text-xs"
-                >
+                <TabsTrigger value="per_app" disabled={merging} className={tabStyle}>
                   {t("providerBundle.modelScopePerApp")}
                 </TabsTrigger>
               </TabsList>
             </Tabs>
-          ) : (
-            <Badge variant="secondary">
-              {t("providerBundle.modelScopeGlobal")}
-            </Badge>
           )}
         </div>
-        {/* One sentence about the mode you are actually in beats a paragraph
-            describing both of them. */}
-        <p className="text-xs text-muted-foreground">
-          {draft.modelPolicyScope === "per_app"
-            ? t("providerBundle.modelScopePerAppHint", {
-                defaultValue: "每个应用接口各自决定使用哪个上游模型。",
-              })
-            : t("providerBundle.modelScopeGlobalHint", {
-                defaultValue:
-                  "所有可配置的应用接口共用同一个上游模型。",
-              })}
-        </p>
-
-        {draft.modelPolicyScope === "global" ? (
-          <>
-            <div className="flex flex-wrap items-center gap-2">
-              {allowedModelPolicies.length > 1 ? (
-                <Tabs
-                  value={draft.modelPolicy}
-                  onValueChange={(value) => {
-                    if (value !== "single" && value !== "passthrough")
-                      return;
-                    if (!allowedModelPolicies.includes(value)) return;
-                    setDraft((current) =>
-                      updateBundleModel(
-                        current,
-                        value,
-                        value === "single" &&
-                          !current.upstreamModel.trim()
-                          ? defaultSharedModel
-                          : current.upstreamModel,
-                      ),
-                    );
-                  }}
-                >
-                  <TabsList className="h-9 gap-1 border bg-muted/40 p-1">
-                    {allowedModelPolicies.map((policy) => (
-                      <TabsTrigger
-                        key={policy}
-                        value={policy}
-                        className="h-7 min-w-0 gap-1.5 rounded-sm px-3 text-xs data-[state=active]:bg-background data-[state=active]:text-foreground"
-                      >
-                        {policy === "single" ? (
-                          <Target className="h-3.5 w-3.5 shrink-0" />
-                        ) : (
-                          <ArrowRightLeft className="h-3.5 w-3.5 shrink-0" />
-                        )}
-                        {policy === "single"
-                          ? t("providerBundle.modelSingle")
-                          : t("providerBundle.modelPassthrough")}
-                      </TabsTrigger>
-                    ))}
-                  </TabsList>
-                </Tabs>
-              ) : (
-                <div className="inline-flex h-9 items-center gap-2 rounded-md border bg-muted/40 px-3 text-xs font-medium">
-                  {draft.modelPolicy === "single" ? (
-                    <Target className="h-3.5 w-3.5" />
-                  ) : (
-                    <ArrowRightLeft className="h-3.5 w-3.5" />
-                  )}
-                  {draft.modelPolicy === "single"
-                    ? t("providerBundle.modelSingle")
-                    : t("providerBundle.modelPassthrough")}
+      )}
+      {merging && (
+        <fieldset className="min-w-0 space-y-2 rounded-md border border-input p-3">
+          <legend className="px-1 text-sm font-medium">{t("providerBundle.modelScopeMergeTitle")}</legend>
+          <p className="text-sm">{t("providerBundle.modelScopeMergeMessage")}</p>
+          {draft.surfaces.map((s, index) => (
+            <label key={s.app} className="flex items-start gap-2 break-all text-sm">
+              <input
+                type="radio"
+                name={id + "-merge"}
+                autoFocus={index === 0}
+                checked={s.app === mergeApp}
+                onChange={() => setMergeApp(s.app)}
+              />
+              {APP_LABELS[s.app]} · {policySummary(s, t)}
+            </label>
+          ))}
+          {mergeSource && (
+            <div aria-live="polite" className="break-words text-xs text-muted-foreground">
+              {draft.surfaces
+                .filter((s) => modelPolicySignature(s) !== modelPolicySignature(mergeSource))
+                .map((s) => (
+                  <p key={s.app}>
+                    {t("providerBundle.mergeChange", {
+                      app: APP_LABELS[s.app],
+                      before: policySummary(s, t),
+                      after: policySummary(mergeSource, t),
+                    })}
+                  </p>
+                ))}
+            </div>
+          )}
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button type="button" size="sm" variant="outline" onClick={finishMerge}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={!mergeSource}
+              onClick={() => {
+                setDraft((current) => changeModelPolicyScope(current, "global", mergeApp));
+                setSharedOpen(true);
+                finishMerge();
+              }}
+            >
+              {t("providerBundle.modelScopeMergeConfirm")}
+            </Button>
+          </div>
+        </fieldset>
+      )}
+      {!merging && (
+        <>
+          {shared && (
+            <div className="rounded-md border border-input bg-muted/20 px-2">
+              <button
+                ref={sharedTrigger}
+                type="button"
+                className={cn(disclosureStyle, "flex-wrap")}
+                aria-expanded={showShared}
+                aria-controls={id + "-shared"}
+                onClick={() => setSharedOpen(!showShared)}
+              >
+                <ChevronRight aria-hidden className={cn("h-4 w-4", showShared && "rotate-90")} />
+                <span>{t("providerBundle.sharedPolicy")}</span>
+                <span className="text-xs text-muted-foreground">
+                  {sharedSurfaces.map((s) => APP_LABELS[s.app] + " API").join(" / ")}
+                </span>
+              </button>
+              {showShared && (
+                <div id={id + "-shared"} className="pb-3">
+                  {sharedFields()}
                 </div>
               )}
-              {draft.modelPolicy === "single" ? (
-                <UpstreamModelInput
-                  catalog={buddyCatalog}
-                  devinCatalog={devinCatalog}
-                  zenCatalog={zenCatalog}
-                  oauthCatalog={oauthCatalog(globalFixedApps, "fixed")}
-                  id={bundleValidationFieldId({
-                    code: "upstreamModelRequired",
-                    field: "upstreamModel",
-                    message: "",
-                  })}
-                  aria-label={t(
-                    "serverProviderForm.model.upstreamModel",
-                  )}
-                  placeholder={
-                    defaultSharedModel ||
-                    t("serverProviderForm.model.upstreamModel")
-                  }
-                  className={cn(
-                    "h-9 min-w-0 flex-1 basis-56",
-                    modelFieldErrorClass(
-                      matchesBundleValidationIssue(
-                        validation,
-                        "upstreamModel",
-                      ),
-                    ),
-                  )}
-                  value={draft.upstreamModel}
-                  onValueChange={(value) =>
-                    setDraft((current) =>
-                      updateBundleModel(
-                        current,
-                        current.modelPolicy,
-                        value,
-                      ),
-                    )
-                  }
-                />
-              ) : <BuddyReasoningNotice catalog={buddyCatalog} />}
             </div>
-            {draft.modelPolicy === "passthrough" && <RequestModelFilterEditor
-              candidates={requestCandidates(requestApps)} savedScopes={requestSavedScopes(requestApps)}
-              value={draft.requestFilter} onChange={(requestFilter) => setDraft((current) => ({ ...current, requestFilter }))} />}
-            {fixedModelSurfaces.length ? (
-              <div className="rounded-md border px-3">
-                {fixedModelSurfaces.map((surface) => (
-                  <SurfaceModelRow
-                    catalog={buddyCatalog}
-                    devinCatalog={devinCatalog}
-                    zenCatalog={zenCatalog}
-                    oauthCatalog={oauthCatalog([surface.app], "fixed")}
-                    key={surface.app}
-                    surface={surface}
-                    validation={validation}
-                    onChange={updateSurface}
-                  />
-                ))}
-              </div>
-            ) : null}
-          </>
-        ) : (
-          /* Per App means every Surface gets a line here — one place to compare
-             them, instead of one model field buried in each Surface tab. */
-          <div className="rounded-md border px-3">
-            {draft.surfaces.map((surface) => (
-              <SurfaceModelRow requestCandidates={requestCandidates([surface.app])} savedScopes={requestSavedScopes([surface.app])}
-                catalog={buddyCatalog}
-                devinCatalog={devinCatalog}
-                zenCatalog={zenCatalog}
-                oauthCatalog={oauthCatalog([surface.app], "fixed")}
-                key={surface.app}
-                surface={surface}
-                validation={validation}
-                onChange={updateSurface}
-              />
-            ))}
-          </div>
-        )}
-      </div>
-      {!inlineMerge && <ConfirmDialog
-        isOpen={dialogOpen}
-        title={t("providerBundle.modelScopeMergeTitle")}
-        message={t("providerBundle.modelScopeMergeMessage")}
-        confirmDisabled={!mergeApp}
-        options={<fieldset className="grid gap-2 px-6">{mergeOptions}</fieldset>}
-        confirmText={t("providerBundle.modelScopeMergeConfirm")}
-        cancelText={t("common.cancel")}
-        variant="info"
-        zIndex="top"
-        onConfirm={confirmMerge}
-        onCancel={() => setMergeOpen(false)}
-      />}
-    </>
+          )}
+          <div>{bound.map(row)}</div>
+          {others.length > 0 && (
+            <details
+              open={othersOpen || (!!validation?.surface && others.some((s) => s.app === validation.surface))}
+              onToggle={(event) => setOthersOpen(event.currentTarget.open)}
+            >
+              <summary className="cursor-pointer rounded py-2 text-xs font-medium focus-visible:outline-offset-[-2px]">
+                {t("providerBundle.otherInterfaces")}
+              </summary>
+              {others.map(row)}
+            </details>
+          )}
+        </>
+      )}
+    </div>
   );
 }

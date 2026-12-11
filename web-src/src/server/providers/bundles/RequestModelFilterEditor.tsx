@@ -8,11 +8,13 @@ import { providersApi, type SavedModelScope } from "@/lib/api/providers";
 import { validRequestModelId, type DraftRequestModelFilter } from "./bundleDraft";
 
 export function RequestModelFilterEditor({
+  id: fieldId,
   value,
   onChange,
   candidates,
   savedScopes,
 }: {
+  id?: string;
   value?: DraftRequestModelFilter;
   onChange: (filter?: DraftRequestModelFilter) => void;
   candidates: string[];
@@ -57,7 +59,7 @@ export function RequestModelFilterEditor({
           <TabsList aria-label={t("providerBundle.requestFilter")} className="h-9 border bg-muted/40 p-1">
             {(["denylist", "allowlist"] as const).map((option) => (
               <TabsTrigger key={option} value={option}
-                className="h-7 min-w-0 rounded-sm px-3 text-xs data-[state=active]:bg-background data-[state=active]:text-foreground">
+                className="h-7 min-w-0 rounded-sm px-3 text-xs focus-visible:ring-inset focus-visible:ring-offset-0 data-[state=inactive]:enabled:opacity-100 data-[state=active]:bg-background data-[state=active]:font-semibold data-[state=active]:text-foreground">
                 {t("providerBundle.filter_" + option)}
               </TabsTrigger>
             ))}
@@ -67,6 +69,8 @@ export function RequestModelFilterEditor({
       </div>
       <div className="flex gap-2">
         <Input
+          id={fieldId}
+          className="min-w-0 focus-visible:ring-inset focus-visible:ring-offset-0"
           list={list}
           onFocus={() => setCatalogOpened(true)}
           value={input}

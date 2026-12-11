@@ -27,7 +27,6 @@ import {
   Share2,
   SlidersHorizontal,
   Stethoscope,
-  Target,
   Trash2,
   Wrench,
 } from "lucide-react";
@@ -63,7 +62,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import type {
   ProviderBundleView,
@@ -219,12 +217,12 @@ function fieldErrorClass(invalid: boolean): string {
  * Two frames, not one: opening a card is a state change, and Radix only mounts the
  * collapsed content on the commit after that, so a single rAF finds nothing.
  */
-function scrollToWhenRendered(id: string, block: ScrollLogicalPosition) {
+function scrollToWhenRendered(id: string, block: ScrollLogicalPosition, focus = false) {
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
-      document
-        .getElementById(id)
-        ?.scrollIntoView({ behavior: "smooth", block });
+      const field = document.getElementById(id);
+      field?.scrollIntoView?.({ behavior: "smooth", block });
+      if (focus) field?.focus({ preventScroll: true });
     });
   });
 }
@@ -333,7 +331,6 @@ function authSchemeLabel(scheme: string, protocol: string): string {
 
 type ConfigCardId =
   | "connection"
-  | "model"
   | "surfaces"
   | "diagnostics"
   | "features"
@@ -361,7 +358,7 @@ function cardForValidationField(
     case "modelScope":
     case "modelPolicy":
     case "upstreamModel":
-      return "model";
+      return "surfaces";
     case "testApp":
     case "testModel":
     case "surfaceTestModel":
@@ -445,20 +442,7 @@ function SurfaceEditor({
 
   return (
     <div className="space-y-5 pt-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Badge variant="outline">{profile.label}</Badge>
-        <div className="flex items-center gap-2">
-          <Label htmlFor={`surface-${surface.app}-enabled`}>
-            {t("providerBundle.surfaceEnabled", { defaultValue: "启用 API" })}
-          </Label>
-          <Switch
-            id={`surface-${surface.app}-enabled`}
-            checked={surface.enabled}
-            onCheckedChange={(enabled) => onChange({ ...surface, enabled })}
-          />
-        </div>
-      </div>
-
+      <Badge variant="outline">{profile.label}</Badge>
       {profile.formComposition === "custom" && customPolicy ? (
         <div className="space-y-4">
           <div className="grid gap-4 md:grid-cols-2">
@@ -1463,13 +1447,15 @@ function ActiveProviderBundleEditor({
     (Boolean(bundle) && !duplicate) || draft.expectedRevision !== undefined;
   const family = familyById(draft.familyId) ?? initialFamily;
   const identityEditable = providerBundleIdentityEditable(family);
-  const [activeApp, setActiveApp] = useState<CoreProviderApp>(
+  const [activeApp, setActiveApp] = useState<CoreProviderApp | null>(
     draft.surfaces[0]?.app ?? "claude",
   );
+  const [mergingPolicies, setMergingPolicies] = useState(false);
   const [createStep, setCreateStep] = useState<CreateStep>(
     persisted ? "supply" : "family",
   );
   const showSupplyStep = persisted || createStep === "supply";
+  useEffect(() => { setMergingPolicies(false); }, [createStep]);
   const [highestCreateStep, setHighestCreateStep] = useState<CreateStep>(
     persisted ? "share" : "family",
   );
@@ -1489,11 +1475,8 @@ function ActiveProviderBundleEditor({
     useState<ProviderRequestDefaults | null>(null);
   const [healthCheckConfig, setHealthCheckConfig] =
     useState<ProviderHealthCheckConfig | null>(null);
-  // The three cards that always hold a decision start open; the rest are opt-in, so a
-  // fresh provider is a short page instead of six equally loud blocks of whitespace.
   const [openCards, setOpenCards] = useState<Record<ConfigCardId, boolean>>({
     connection: true,
-    model: true,
     surfaces: true,
     diagnostics: false,
     features: false,
@@ -1542,7 +1525,7 @@ function ActiveProviderBundleEditor({
   );
   const testFieldsOpen = openCards.diagnostics && enabledTestApps.some((app) => !bundleProbeModel(draft, app).fixedModel);
   const modelCatalogs = useBundleModelCatalogs(
-    family, draft, persisted ? bundle : undefined, accountsQuery.data, showSupplyStep && (openCards.model || testFieldsOpen),
+    family, draft, persisted ? bundle : undefined, accountsQuery.data, showSupplyStep && (openCards.surfaces || testFieldsOpen),
   );
   const { accounts, buddyCatalog, devinCatalog, zenCatalog, oauthCatalog } = modelCatalogs;
   const commonEndpointEditable =
@@ -1699,8 +1682,12 @@ function ActiveProviderBundleEditor({
 
   useEffect(() => {
     if (initialSection === "model") {
-      setCardOpen("model", true);
-      const frame = requestAnimationFrame(() => document.getElementById("bundle-card-model")?.scrollIntoView?.({block: "start"}));
+      setCardOpen("surfaces", true);
+      const frame = requestAnimationFrame(() => {
+        const card = document.getElementById("bundle-card-surfaces");
+        card?.focus({ preventScroll: true });
+        card?.scrollIntoView?.({ block: "start" });
+      });
       return () => cancelAnimationFrame(frame);
     }
     if (initialSection !== "share") return;
@@ -1743,6 +1730,7 @@ function ActiveProviderBundleEditor({
     const nextDraft = createDraftForSelectedFamily(next);
     setDraft(nextDraft);
     setActiveApp(nextDraft.surfaces[0]?.app ?? "claude");
+    setMergingPolicies(false);
     setShareDraft(createBundleShareDraft());
     setValidation(null);
     setCreateStep("family");
@@ -1782,7 +1770,7 @@ function ActiveProviderBundleEditor({
     // there is anything to scroll to.
     const card = cardForValidationField(issue.field, family.endpointScope);
     if (card) setCardOpen(card, true);
-    scrollToWhenRendered(bundleValidationFieldId(issue), "center");
+    scrollToWhenRendered(bundleValidationFieldId(issue), "center", true);
   };
 
   const selectCreateStep = (step: CreateStep) => {
@@ -1872,7 +1860,7 @@ function ActiveProviderBundleEditor({
     }));
 
   const submit = async (confirmation?: BundleRebindConfirmation) => {
-    if (savingRef.current) return;
+    if (savingRef.current || mergingPolicies) return;
     const nextValidation = firstBundleValidationIssue(draft);
     setValidation(nextValidation);
     if (nextValidation) {
@@ -2037,25 +2025,13 @@ function ActiveProviderBundleEditor({
   const shareUrl = existingShare?.tunnelUrl ?? existingShare?.subdomain;
   const showFamilyStep = !persisted && createStep === "family";
   const showShareStep = persisted || createStep === "share";
-  const showSurfaceTabs =
-    draft.surfaces.length > 1 || family.endpointScope === "surface";
-  const activeSurface =
-    draft.surfaces.find((surface) => surface.app === activeApp) ??
-    draft.surfaces[0];
 
   const readiness = bundleReadiness(draft);
   const surfaceTone = (app: CoreProviderApp) => {
     const item = readiness.surfaces.find((entry) => entry.app === app);
     return item ? readinessTone(item) : "off";
   };
-  // Each card only claims the gaps it can actually fix: a missing per-App model is the
-  // model card's problem even though it is a Surface-level value.
-  const modelGap = readiness.surfaces.some(
-    (surface) => surface.ownGap === "model",
-  );
-  const surfaceGapCount = readiness.surfaces.filter(
-    (surface) => surface.ownGap && surface.ownGap !== "model",
-  ).length;
+  const surfaceGapCount = readiness.surfaces.filter((surface) => surface.ownGap).length;
   const selectedAccount = accounts.find(
     (account) => account.id === draft.accountId,
   );
@@ -2068,12 +2044,6 @@ function ActiveProviderBundleEditor({
     ]
       .filter(Boolean)
       .join(" · ") || null;
-  const modelSummary =
-    draft.modelPolicyScope === "per_app"
-      ? t("providerBundle.modelScopePerApp")
-      : draft.modelPolicy === "single"
-        ? draft.upstreamModel.trim() || t("providerBundle.modelSingle")
-        : t("providerBundle.modelPassthrough");
   const surfacesSummary =
     draft.surfaces
       .filter((surface) => surface.enabled)
@@ -2665,16 +2635,33 @@ function ActiveProviderBundleEditor({
             </ConfigCard>
 
             <ConfigCard
-              id="bundle-card-model"
-              title={t("serverProviderForm.model.title")}
-              icon={<Target className="h-4 w-4 text-muted-foreground" />}
-              summary={modelSummary}
-              status={<CardGapStatus gap={modelGap ? "model" : null} />}
-              open={openCards.model}
-              onOpenChange={(open) => setCardOpen("model", open)}
+              id="bundle-card-surfaces"
+              title={t("providerBundle.surfaces")}
+              icon={<Layers className="h-4 w-4 text-muted-foreground" />}
+              summary={surfacesSummary}
+              status={
+                surfaceGapCount ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive">
+                    <StatusDot tone="gap" />
+                    {t("providerBundle.cardPending", {
+                      defaultValue: "待完善",
+                    })}
+                    <span className="tabular-nums">{surfaceGapCount}</span>
+                  </span>
+                ) : null
+              }
+              open={openCards.surfaces}
+              onOpenChange={(open) => {
+                setCardOpen("surfaces", open);
+                if (!open) setMergingPolicies(false);
+              }}
             >
               <BundleModelPolicyFields family={family} draft={draft} setDraft={setDraft}
-                validation={validation} catalogs={modelCatalogs} />
+                validation={validation} catalogs={modelCatalogs} expandedApp={activeApp} onExpandApp={setActiveApp}
+                merging={mergingPolicies} onMergeChange={setMergingPolicies}
+                renderStatus={(app) => <StatusDot tone={surfaceTone(app)} />}
+                onProviderToggle={(surface, enabled) => updateSurface({ ...surface, enabled })}
+                renderSurface={(surface) => <SurfaceEditor surface={surface} validation={validation} onChange={updateSurface} />} />
             </ConfigCard>
 
             {draft.surfaces.map(({ app }) => {
@@ -2694,75 +2681,6 @@ function ActiveProviderBundleEditor({
                   }}>{t("providerBundle.testModel")}</Button>}
               </div>;
             })}
-            {showSurfaceTabs || family.endpointScope === "surface" ? (
-              <ConfigCard
-                id="bundle-card-surfaces"
-                title={t("providerBundle.surfaces", {
-                  defaultValue: "应用接口",
-                })}
-                icon={<Layers className="h-4 w-4 text-muted-foreground" />}
-                summary={surfacesSummary}
-                status={
-                  surfaceGapCount ? (
-                    <span className="inline-flex items-center gap-1.5 rounded-full bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive">
-                      <StatusDot tone="gap" />
-                      {t("providerBundle.cardPending", {
-                        defaultValue: "待完善",
-                      })}
-                      <span className="tabular-nums">{surfaceGapCount}</span>
-                    </span>
-                  ) : null
-                }
-                open={openCards.surfaces}
-                onOpenChange={(open) => setCardOpen("surfaces", open)}
-              >
-                {showSurfaceTabs ? (
-                  <Tabs
-                    value={activeApp}
-                    onValueChange={(value) =>
-                      setActiveApp(value as CoreProviderApp)
-                    }
-                  >
-                    <TabsList
-                      className="grid h-auto w-full"
-                      style={{
-                        gridTemplateColumns: `repeat(${draft.surfaces.length}, minmax(0, 1fr))`,
-                      }}
-                    >
-                      {draft.surfaces.map((surface) => (
-                        <TabsTrigger
-                          key={surface.app}
-                          value={surface.app}
-                          className="min-w-0 gap-2"
-                        >
-                          <AppLogo app={surface.app} muted={!surface.enabled} />
-                          <span className="truncate">
-                            {APP_LABELS[surface.app]}
-                          </span>
-                          <StatusDot tone={surfaceTone(surface.app)} />
-                        </TabsTrigger>
-                      ))}
-                    </TabsList>
-                    {draft.surfaces.map((surface) => (
-                      <TabsContent key={surface.app} value={surface.app}>
-                        <SurfaceEditor
-                          surface={surface}
-                          validation={validation}
-                          onChange={updateSurface}
-                        />
-                      </TabsContent>
-                    ))}
-                  </Tabs>
-                ) : activeSurface ? (
-                  <SurfaceEditor
-                    surface={activeSurface}
-                    validation={validation}
-                    onChange={updateSurface}
-                  />
-                ) : null}
-              </ConfigCard>
-            ) : null}
-
             <ConfigCard
               id="bundle-card-diagnostics"
               title={t("providerBundle.cardDiagnostics", {
@@ -3116,7 +3034,7 @@ function ActiveProviderBundleEditor({
           <Button
             type="button"
             onClick={() => void submit()}
-            disabled={saving || (persisted && !dirty)}
+            disabled={saving || mergingPolicies || (persisted && !dirty)}
           >
             {saving ? (
               <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />

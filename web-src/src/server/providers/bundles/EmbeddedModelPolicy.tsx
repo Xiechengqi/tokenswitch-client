@@ -5,9 +5,9 @@ import { providersApi, type ProviderBundleView } from "@/lib/api/providers";
 import { embeddedParentOrigin, embeddedSessionToken, initializeEmbeddedAuth } from "@/lib/embeddedAuth";
 import { useManagedAccountsQuery } from "@/lib/query";
 import { useWorkspaceCommand } from "@/lib/workspaceScope";
-import { familyById, type ProviderFamilySpec } from "@/server/providerRegistry";
+import { familyById, type CoreProviderApp, type ProviderFamilySpec } from "@/server/providerRegistry";
 import { normalizeLanguage } from "@/i18n";
-import { BundleModelPolicyFields } from "./BundleModelPolicyFields";
+import { BundleModelPolicyFields, type ShareInterfaceState } from "./BundleModelPolicyFields";
 import { useBundleModelCatalogs } from "./useBundleModelCatalogs";
 import { bundleModelPolicySignature, editProviderBundleDraft } from "./bundleDraft";
 import { firstBundleValidationIssue } from "./bundleValidation";
@@ -21,7 +21,7 @@ export function policyEmbedTarget() {
   const bundleId = query.get("policyBundle");
   const shareId = query.get("policyShare");
   if (!origin || query.get("embed") !== "1" || !bundleId || !shareId) return null;
-  return { origin, bundleId, shareId, language: normalizeLanguage(query.get("policyLocale") ?? undefined) };
+  return { origin, bundleId, shareId, interfaces: query.get("policyLayout") === "interfaces", language: normalizeLanguage(query.get("policyLocale") ?? undefined) };
 }
 type Target = NonNullable<ReturnType<typeof policyEmbedTarget>>;
 
@@ -33,6 +33,19 @@ async function isBound(target: Target) {
   // The reference preview lists the Shares currently bound to this Bundle.
   const references = await providersApi.getBundleDeletePreview(target.bundleId);
   return references.bundleId === target.bundleId && references.shareIds.includes(target.shareId);
+}
+
+function readShareInterfaces(value: unknown, bundle: ProviderBundleView): ShareInterfaceState | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const apps: ShareInterfaceState = {};
+  for (const [app, row] of Object.entries(value)) {
+    if (app !== "claude" && app !== "codex" && app !== "gemini") return;
+    const surface = bundle.surfaces[app];
+    if (!surface || !row || row.providerId !== surface.provider.id || typeof row.enabled !== "boolean" ||
+      typeof row.locked !== "boolean" || typeof row.providerDisabled !== "boolean") return;
+    apps[app] = { providerId: row.providerId, enabled: row.enabled, locked: row.locked, providerDisabled: row.providerDisabled };
+  }
+  return Object.keys(apps).length ? apps : undefined;
 }
 
 export function EmbeddedModelPolicy({ target, authorized }: { target: Target; authorized: boolean }) {
@@ -63,6 +76,22 @@ function PolicyForm({ target, family, initial }: { target: Target; family: Provi
   const [baseline, setBaseline] = useState(() => editProviderBundleDraft(bundle));
   const [draft, setDraft] = useState(baseline);
   const [merging, setMerging] = useState(false);
+  const [shareApps, setShareApps] = useState<ShareInterfaceState>();
+  const [expandedApp, expand] = useState<CoreProviderApp | null>();
+  useEffect(() => {
+    if (!target.interfaces) return;
+    const receive = (event: MessageEvent) => {
+      const msg = event.data;
+      if (event.source !== window.parent || event.origin !== target.origin || msg?.channel !== channel ||
+        msg.shareId !== target.shareId || msg.bundleId !== target.bundleId || msg.type !== "interfaces") return;
+      const next = readShareInterfaces(msg.apps, bundle);
+      setShareApps(next);
+      if (!next) notify(target, { type: "unavailable" });
+    };
+    window.addEventListener("message", receive);
+    notify(target, { type: "requestInterfaces" });
+    return () => window.removeEventListener("message", receive);
+  }, [target, bundle]);
   const accounts = useManagedAccountsQuery();
   const catalogs = useBundleModelCatalogs(family, draft, bundle, accounts.data, true);
   const dirty = bundleModelPolicySignature(draft) !== bundleModelPolicySignature(baseline);
@@ -78,8 +107,11 @@ function PolicyForm({ target, family, initial }: { target: Target; family: Provi
     return () => { mounted.current = false; };
   }, []);
   const [saving, setSaving] = useState(false);
+  const layoutReady = !target.interfaces || Boolean(shareApps);
+  const valid = !validation && !merging;
 
   useLayoutEffect(() => {
+    if (!layoutReady) return;
     const element = container.current!;
     // Model catalog menus are portaled outside the fields. Leave room for their options.
     let menu: HTMLElement | null;
@@ -87,7 +119,7 @@ function PolicyForm({ target, family, initial }: { target: Target; family: Provi
       const fieldsHeight = element.getBoundingClientRect().height;
       const menuHeight = menu ? menu.offsetHeight + 8 : 0;
       notify(target, {
-        type: "state", dirty, valid: !validation && !merging,
+        type: "state", layout: target.interfaces ? "interfaces" : undefined, dirty, valid,
         height: Math.ceil(fieldsHeight + menuHeight),
       });
     };
@@ -103,7 +135,7 @@ function PolicyForm({ target, family, initial }: { target: Target; family: Provi
     const portals = new MutationObserver(observe);
     portals.observe(document.body, { childList: true });
     return () => { portals.disconnect(); sizes.disconnect(); };
-  }, [target, dirty, validation?.code, merging]);
+  }, [target, dirty, valid, layoutReady]);
 
   useEffect(() => {
     const receive = async (event: MessageEvent) => {
@@ -116,7 +148,7 @@ function PolicyForm({ target, family, initial }: { target: Target; family: Provi
       try {
         if (error) throw new Error(error);
         await initializeEmbeddedAuth();
-        if (merging || !embeddedSessionToken()) throw new Error(t("providerBundle.policyUnavailable"));
+        if (merging || !layoutReady || !embeddedSessionToken()) throw new Error(t("providerBundle.policyUnavailable"));
         const bound = await isBound(target);
         if (!bound || !mounted.current || !embeddedSessionToken()) {
           throw new Error(t("providerBundle.policyUnavailable"));
@@ -146,11 +178,16 @@ function PolicyForm({ target, family, initial }: { target: Target; family: Provi
     };
     window.addEventListener("message", receive);
     return () => window.removeEventListener("message", receive);
-  }, [target, dirty, draft, bundle, error, merging, t]);
+  }, [target, dirty, draft, bundle, error, merging, layoutReady, t]);
 
   return <fieldset ref={container} disabled={saving} className="m-0 min-w-0 space-y-2 border-0 bg-background p-1">
     <BundleModelPolicyFields family={family} draft={draft} setDraft={setDraft} validation={validation} catalogs={catalogs}
-      inlineMerge={{ open: merging, onOpenChange: setMerging }} />
+      merging={merging} onMergeChange={setMerging} shareApps={shareApps}
+      expandedApp={expandedApp === undefined ? draft.surfaces.find((s) => !shareApps || shareApps[s.app])?.app ?? null : expandedApp}
+      onExpandApp={expand} onShareToggle={(app, enabled) => {
+        const row = shareApps?.[app];
+        if (row && !row.locked) notify(target, { type: "setInterface", app, providerId: row.providerId, enabled });
+      }} />
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </fieldset>;
 }

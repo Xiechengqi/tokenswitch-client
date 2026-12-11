@@ -106,6 +106,34 @@ beforeEach(() => {
 });
 
 describe("Provider Bundle editor save stages", () => {
+  it("opens a single template-locked Gemini interface directly and keeps its passthrough filter editable", async () => {
+    const family = familyById("family.gemini_api_key")!;
+    const bundle = fixture();
+    const gemini = bundle.surfaces.gemini!;
+    bundle.familyId = family.familyId;
+    bundle.enabledApps = bundle.supportedApps = ["gemini"];
+    bundle.surfaces = { gemini: { ...gemini, profileId: family.surfaces[0].profileId } };
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}>
+        <ProviderBundleEditor bundle={bundle} initialSection="model" onSaved={mocks.onSaved} onCancel={() => {}} />
+      </QueryClientProvider>));
+      expect(container.querySelector("#surface-gemini-enabled")?.getAttribute("aria-checked")).toBe("true");
+      expect(container.querySelector("#bundle-field-modelScope")).toBeNull();
+      expect(container.textContent).toContain(i18n.t("providerBundle.modelProfileFixed"));
+      expect(requestFilterTabs(container)).toHaveLength(1);
+      expect(container.querySelector("#bundle-field-modelPolicy")).not.toBeNull();
+      expect(container.querySelector("#bundle-field-upstreamModel")).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+      container.remove();
+    }
+  });
+
   it("keeps independent filters on cancel and applies the explicitly selected App when merging", async () => {
     const bundle = fixture();
     bundle.modelPolicyScope = "per_app";
@@ -126,7 +154,8 @@ describe("Provider Bundle editor save stages", () => {
     const openMerge = async () => {
       const tab = findButton(container, "providerBundle.modelScopeGlobal");
       await act(async () => tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
-      return document.querySelector<HTMLElement>('[role="dialog"]')!;
+      return Array.from(container.querySelectorAll("fieldset")).find((field) =>
+        field.querySelector(":scope > legend")?.textContent === i18n.t("providerBundle.modelScopeMergeTitle"))!;
     };
     try {
       await act(async () => root.render(<QueryClientProvider client={client}>
@@ -135,11 +164,17 @@ describe("Provider Bundle editor save stages", () => {
       const dialog = await openMerge();
       expect(findButton(dialog, "providerBundle.modelScopeMergeConfirm").disabled).toBe(true);
       await act(async () => findButton(dialog, "common.cancel").click());
-      expect(requestFilterTabs(container)).toHaveLength(3);
+      expect(requestFilterTabs(container)).toHaveLength(1);
+      const row = Array.from(container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]"))
+        .find((button) => button.textContent?.includes("Codex API"))!;
+      await act(async () => row.click());
+      expect(container.querySelector("#surface-codex-enabled")?.getAttribute("aria-checked")).toBe("true");
+      expect(requestFilterTabs(container)[0].querySelector('[aria-selected="true"]')?.textContent).toBe(i18n.t("providerBundle.filter_denylist"));
       const reopened = await openMerge();
       const codex = Array.from(reopened.querySelectorAll("label"))
         .find((label) => label.textContent?.includes("codex-only"))!;
       await act(async () => codex.querySelector("input")!.click());
+      expect(reopened.querySelector("[aria-live]")?.textContent).toContain("claude-only");
       await act(async () => findButton(reopened, "providerBundle.modelScopeMergeConfirm").click());
       const filters = requestFilterTabs(container);
       expect(filters).toHaveLength(1);

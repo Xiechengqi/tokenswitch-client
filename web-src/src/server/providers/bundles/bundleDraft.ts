@@ -939,7 +939,7 @@ export function changeModelPolicyScope(
   };
 }
 
-function modelPolicySignature(policy: Pick<ProviderBundleEditorDraft, "modelPolicy" | "upstreamModel" | "requestFilter">) {
+export function modelPolicySignature(policy: Pick<ProviderBundleEditorDraft, "modelPolicy" | "upstreamModel" | "requestFilter">) {
   return JSON.stringify(policy.modelPolicy === "single"
     ? ["single", policy.upstreamModel.trim()]
     : ["passthrough", normalizeRequestFilter(policy.requestFilter)]);
