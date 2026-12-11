@@ -6,6 +6,7 @@ const MAX_CACHE_BREAKPOINTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CachePath {
+    Automatic,
     Tool(usize),
     System(usize),
     Message(usize, usize),
@@ -26,14 +27,29 @@ pub(crate) fn reconcile_forced_tool_choice(body: &mut Value) {
 }
 
 pub(crate) fn normalize_anthropic_cache_control(body: &mut Value, inject_defaults: bool) {
-    if inject_defaults {
-        inject_default_breakpoints(body);
-    }
+    normalize_with_defaults(body, inject_defaults.then_some("5m"));
+}
+
+pub(super) fn normalize_with_defaults(body: &mut Value, default_ttl: Option<&str>) {
+    let automatic = body.get("cache_control").is_some_and(valid_cache_control);
     let reserved_for_thread = body.get("thread").is_some_and(|thread| !thread.is_null());
-    enforce_cache_control_limit(
-        body,
-        MAX_CACHE_BREAKPOINTS - usize::from(reserved_for_thread),
-    );
+    let limit = MAX_CACHE_BREAKPOINTS - usize::from(reserved_for_thread);
+    if automatic {
+        // Anthropic automatically caches the final cacheable input. An explicit
+        // marker there describes the same position, including its explicit TTL.
+        if let Some(explicit) =
+            final_explicit_breakpoint(body).and_then(|path| remove_cache_control(body, path))
+        {
+            // A bare marker inherits the automatic settings. A block with
+            // its own TTL or scope keeps its complete explicit policy.
+            if explicit.as_object().is_some_and(|fields| fields.len() > 1) {
+                body["cache_control"] = explicit;
+            }
+        }
+    } else if let Some(ttl) = default_ttl {
+        inject_default_breakpoints(body, limit, ttl);
+    }
+    enforce_cache_control_limit(body, limit);
     normalize_cache_control_ttls(body);
 }
 
@@ -58,25 +74,111 @@ pub(crate) fn strip_extended_cache_ttls(body: &mut Value) {
     }
 }
 
-fn inject_default_breakpoints(body: &mut Value) {
-    let paths = collect_cache_paths(body);
-    if !paths
+fn cacheable_system_block(block: &Value) -> bool {
+    block.get("type").is_none_or(|kind| kind == "text")
+        && block["text"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty())
+}
+
+fn cacheable_message_block(block: &Value) -> bool {
+    match block["type"].as_str() {
+        Some("text") => block["text"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty()),
+        None | Some("" | "thinking" | "redacted_thinking") => false,
+        Some(_) => true,
+    }
+}
+
+// Stop at the final cacheable input even when it has no explicit marker.
+fn final_explicit_breakpoint(body: &Value) -> Option<CachePath> {
+    for (m, message) in body["messages"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
         .iter()
-        .any(|path| matches!(path, CachePath::System(_)))
+        .enumerate()
+        .rev()
+    {
+        let content = &message["content"];
+        if content.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return None;
+        }
+        if let Some(blocks) = content.as_array() {
+            if let Some((b, block)) = blocks
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, block)| cacheable_message_block(block))
+            {
+                return valid_cache_control(&block["cache_control"])
+                    .then_some(CachePath::Message(m, b));
+            }
+        }
+    }
+    if body["system"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    if let Some((i, block)) = body["system"].as_array().and_then(|blocks| {
+        blocks
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, block)| cacheable_system_block(block))
+    }) {
+        return valid_cache_control(&block["cache_control"]).then_some(CachePath::System(i));
+    }
+    let (i, tool) = body["tools"]
+        .as_array()?
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, t)| !tool_is_deferred(t))?;
+    valid_cache_control(&tool["cache_control"]).then_some(CachePath::Tool(i))
+}
+
+fn inject_default_breakpoints(body: &mut Value, limit: usize, ttl: &str) {
+    let default = if ttl == "1h" {
+        json!({"type":"ephemeral","ttl":"1h"})
+    } else {
+        ephemeral_cache_control()
+    };
+    let paths = collect_cache_paths(body);
+    if paths.len() >= limit {
+        return;
+    }
+    // An injected short breakpoint ahead of a caller's long one would shorten it.
+    let long_message = paths.iter().copied().any(|p| {
+        matches!(p, CachePath::Message(_, _))
+            && cache_control(body, p).is_some_and(|c| c["ttl"] == "1h")
+    });
+    if !long_message
+        && !paths
+            .iter()
+            .any(|path| matches!(path, CachePath::System(_)))
     {
         if let Some(system) = body.get_mut("system").and_then(Value::as_array_mut) {
-            if let Some(block) = system.last_mut().and_then(Value::as_object_mut) {
-                block.insert("cache_control".to_string(), ephemeral_cache_control());
+            if let Some(block) = system
+                .iter_mut()
+                .rev()
+                .find(|block| cacheable_system_block(block))
+                .and_then(Value::as_object_mut)
+            {
+                block.insert("cache_control".to_string(), default.clone());
             }
         }
     }
 
     let paths = collect_cache_paths(body);
-    let has_system = body
-        .get("system")
-        .and_then(Value::as_array)
-        .is_some_and(|system| !system.is_empty());
-    if !has_system && !paths.iter().any(|path| matches!(path, CachePath::Tool(_))) {
+    let has_system = body["system"]
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(cacheable_system_block));
+    if !long_message && !has_system && !paths.iter().any(|path| matches!(path, CachePath::Tool(_)))
+    {
         if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
             if let Some(tool) = tools
                 .iter_mut()
@@ -84,11 +186,14 @@ fn inject_default_breakpoints(body: &mut Value) {
                 .find(|tool| !tool_is_deferred(tool))
                 .and_then(Value::as_object_mut)
             {
-                tool.insert("cache_control".to_string(), ephemeral_cache_control());
+                tool.insert("cache_control".to_string(), default.clone());
             }
         }
     }
 
+    if collect_cache_paths(body).len() >= limit {
+        return;
+    }
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
@@ -100,11 +205,14 @@ fn inject_default_breakpoints(body: &mut Value) {
         let Some(content) = message.get_mut("content") else {
             continue;
         };
-        if let Some(text) = content.as_str().map(str::to_string) {
+        if let Some(text) = content.as_str() {
+            if text.trim().is_empty() {
+                continue;
+            }
             *content = json!([{
                 "type": "text",
                 "text": text,
-                "cache_control": {"type": "ephemeral"}
+                "cache_control": default
             }]);
             return;
         }
@@ -112,10 +220,11 @@ fn inject_default_breakpoints(body: &mut Value) {
             if let Some(block) = blocks
                 .iter_mut()
                 .rev()
-                .find_map(|block| block.as_object_mut())
+                .find(|block| cacheable_message_block(block))
+                .and_then(Value::as_object_mut)
             {
                 if !block.get("cache_control").is_some_and(valid_cache_control) {
-                    block.insert("cache_control".to_string(), ephemeral_cache_control());
+                    block.insert("cache_control".to_string(), default.clone());
                 }
                 return;
             }
@@ -161,10 +270,7 @@ fn normalize_cache_control_ttls(body: &mut Value) {
                 object.remove("ttl");
                 seen_five_minute = true;
             }
-            Some("5m") => {
-                object.remove("ttl");
-                seen_five_minute = true;
-            }
+            Some("5m") => seen_five_minute = true,
             Some(_) => {
                 object.remove("ttl");
                 seen_five_minute = true;
@@ -191,6 +297,9 @@ fn enforce_cache_control_limit(body: &mut Value, limit: usize) {
         .find(|path| matches!(path, CachePath::System(_)))
         .copied();
     let mut keep = Vec::with_capacity(limit);
+    if paths.contains(&CachePath::Automatic) {
+        keep.push(CachePath::Automatic);
+    }
     if let Some(path) = last_tool {
         keep.push(path);
     }
@@ -248,11 +357,15 @@ fn collect_cache_paths(body: &Value) -> Vec<CachePath> {
             }
         }
     }
+    if body.get("cache_control").is_some_and(valid_cache_control) {
+        paths.push(CachePath::Automatic);
+    }
     paths
 }
 
 fn cache_control_mut(body: &mut Value, path: CachePath) -> Option<&mut Value> {
     match path {
+        CachePath::Automatic => body.get_mut("cache_control"),
         CachePath::Tool(index) => body
             .get_mut("tools")?
             .as_array_mut()?
@@ -276,6 +389,7 @@ fn cache_control_mut(body: &mut Value, path: CachePath) -> Option<&mut Value> {
 
 fn cache_control(body: &Value, path: CachePath) -> Option<&Value> {
     match path {
+        CachePath::Automatic => body.get("cache_control"),
         CachePath::Tool(index) => body
             .get("tools")?
             .as_array()?
@@ -297,8 +411,9 @@ fn cache_control(body: &Value, path: CachePath) -> Option<&Value> {
     }
 }
 
-fn remove_cache_control(body: &mut Value, path: CachePath) {
+fn remove_cache_control(body: &mut Value, path: CachePath) -> Option<Value> {
     let block = match path {
+        CachePath::Automatic => Some(body),
         CachePath::Tool(index) => body
             .get_mut("tools")
             .and_then(Value::as_array_mut)
@@ -315,9 +430,7 @@ fn remove_cache_control(body: &mut Value, path: CachePath) {
             .and_then(Value::as_array_mut)
             .and_then(|items| items.get_mut(block)),
     };
-    if let Some(block) = block.and_then(Value::as_object_mut) {
-        block.remove("cache_control");
-    }
+    block?.as_object_mut()?.remove("cache_control")
 }
 
 #[cfg(test)]
@@ -529,6 +642,86 @@ mod tests {
         assert!(body
             .pointer("/messages/2/content/0/cache_control")
             .is_some());
+    }
+
+    #[test]
+    fn automatic_breakpoint_shares_the_budget_and_preserves_effective_ttls() {
+        let long = json!({"type":"ephemeral","ttl":"1h"});
+        for thread in [false, true] {
+            let mut body = json!({
+                "cache_control": long, "tools":[{"name":"lookup","cache_control":long},{"name":"later","defer_loading":true}],
+                "system":[{"type":"text","text":"sys","cache_control":long}],
+                "messages":[{"role":"user","content":[
+                    {"type":"text","text":"one","cache_control":long},
+                    {"type":"text","text":"two","cache_control":long},
+                    {"type":"text","text":"last"}]}]
+            });
+            if thread {
+                body["thread"] = json!({"type":"continue","previous_message_id":"msg_a"});
+            }
+            normalize_anthropic_cache_control(&mut body, true);
+            assert_eq!(count(&body), 4 - usize::from(thread));
+            assert_eq!(body["cache_control"], long);
+            assert!(body.pointer("/tools/1/cache_control").is_none());
+            assert!(body
+                .pointer("/messages/0/content/2/cache_control")
+                .is_none());
+            let once = body.clone();
+            normalize_anthropic_cache_control(&mut body, true);
+            assert_eq!(body, once);
+        }
+        let mut body = json!({"cache_control":long,"messages":[{"role":"user","content":"hi"}]});
+        assert!(has_extended_cache_ttl(&body));
+        strip_extended_cache_ttls(&mut body);
+        assert!(!has_extended_cache_ttl(&body));
+        assert_eq!(body["cache_control"], ephemeral_cache_control());
+    }
+
+    #[test]
+    fn explicit_final_ttl_and_earlier_short_breakpoints_apply_to_automatic_cache() {
+        for (earlier, final_ttl, expected) in [
+            ("1h", "1h", Some("1h")),
+            ("1h", "5m", Some("5m")),
+            ("5m", "1h", None),
+        ] {
+            let mut body = json!({"cache_control":{"type":"ephemeral","ttl":"1h"},
+                "tools":[{"name":"immediate","cache_control":{"type":"ephemeral","ttl":earlier}},{"name":"deferred","defer_loading":true}],
+                "messages":[{"role":"user","content":[{"type":"text","text":"last","cache_control":{"type":"ephemeral","ttl":final_ttl}}]}]});
+            normalize_anthropic_cache_control(&mut body, true);
+            assert_eq!(count(&body), 2);
+            assert_eq!(
+                body.pointer("/cache_control/ttl").and_then(Value::as_str),
+                expected
+            );
+            assert_eq!(body["tools"][0]["cache_control"]["ttl"], earlier);
+            assert!(body
+                .pointer("/messages/0/content/0/cache_control")
+                .is_none());
+            let once = body.clone();
+            normalize_anthropic_cache_control(&mut body, true);
+            assert_eq!(body, once);
+        }
+    }
+
+    #[test]
+    fn automatic_cache_uses_the_last_cacheable_block_and_its_explicit_policy() {
+        let mut body = json!({"cache_control":{"type":"ephemeral","ttl":"1h"},
+            "system":[{"type":"text","text":"instructions","cache_control":{"type":"ephemeral","scope":"global"}},
+                      {"type":"text","text":"  "}],
+            "messages":[{"role":"user","content":[{"type":"text","text":" " }]}]});
+        normalize_anthropic_cache_control(&mut body, true);
+        assert_eq!(
+            body["cache_control"],
+            json!({"type":"ephemeral","scope":"global"})
+        );
+        assert_eq!(count(&body), 1);
+        body.as_object_mut().unwrap().remove("cache_control");
+        normalize_anthropic_cache_control(&mut body, true);
+        assert_eq!(count(&body), 1);
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            ephemeral_cache_control()
+        );
     }
 
     #[test]

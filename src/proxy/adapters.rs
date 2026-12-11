@@ -282,10 +282,14 @@ impl GenericForwardingAdapter {
                 })
                 .unwrap_or_default();
         let custom_tool_names = responses_tool_context.custom_tool_names();
+        let oauth_count = route == Some(ProxyRoute::ClaudeCountTokens)
+            && stored.provider_type == ProviderType::ClaudeOAuth;
         let cache_config = cache_injection_config(stored);
-        let thinking_config = thinking_pipeline_config(stored);
-        let governance_config = request_governance_config(stored);
-        let body = maybe_inject_downstream_prompt_cache(body, stored, route, &cache_config)?;
+        let body = if oauth_count {
+            body
+        } else {
+            maybe_inject_downstream_prompt_cache(body, stored, route, &cache_config)?
+        };
         let (body, model, upstream_headers) = if stored.provider_type == ProviderType::GitHubCopilot
         {
             let prepared = match prepared_copilot {
@@ -305,9 +309,19 @@ impl GenericForwardingAdapter {
             let body = transform_body_for_upstream(body, stored, route)?;
             (body, model, Vec::new())
         };
-        let body = maybe_apply_request_governance(body, stored, &governance_config)?;
-        let body = maybe_apply_thinking_pipeline(body, stored, route, &thinking_config)?;
-        let body = maybe_inject_upstream_prompt_cache(body, stored, route, &cache_config)?;
+        let body =
+            maybe_apply_request_governance(body, stored, &request_governance_config(stored))?;
+        let body = if oauth_count {
+            body
+        } else {
+            let body = maybe_apply_thinking_pipeline(
+                body,
+                stored,
+                route,
+                &thinking_pipeline_config(stored),
+            )?;
+            maybe_inject_upstream_prompt_cache(body, stored, route, &cache_config)?
+        };
         let stream_requested = downstream_stream_requested || is_stream_requested(&body);
         Ok(AdapterRequest {
             body,
@@ -1914,10 +1928,12 @@ fn maybe_inject_downstream_prompt_cache(
     route: Option<ProxyRoute>,
     config: &CacheInjectionConfig,
 ) -> Result<Bytes, ProxyError> {
-    if downstream_format_for_request(stored, route) != UpstreamFormat::AnthropicMessages {
+    if stored.provider_type == ProviderType::ClaudeOAuth
+        || downstream_format_for_request(stored, route) != UpstreamFormat::AnthropicMessages
+    {
         return Ok(body);
     }
-    inject_prompt_cache_body(body, config)
+    inject_prompt_cache_body(body, config, stored.provider_type)
 }
 
 fn maybe_inject_upstream_prompt_cache(
@@ -1929,7 +1945,7 @@ fn maybe_inject_upstream_prompt_cache(
     if !is_anthropic_request_body(stored, route, &body) {
         return Ok(body);
     }
-    inject_prompt_cache_body(body, config)
+    inject_prompt_cache_body(body, config, stored.provider_type)
 }
 
 fn maybe_apply_thinking_pipeline(
@@ -1980,6 +1996,7 @@ fn is_anthropic_request_body(
 fn inject_prompt_cache_body(
     body: Bytes,
     config: &CacheInjectionConfig,
+    provider: ProviderType,
 ) -> Result<Bytes, ProxyError> {
     if !config.enabled {
         return Ok(body);
@@ -1989,7 +2006,11 @@ fn inject_prompt_cache_body(
             "request body must be valid json for cache injection: {error}"
         ))
     })?;
-    inject_prompt_cache(&mut value, config);
+    if provider == ProviderType::ClaudeOAuth {
+        super::anthropic_cache_control::normalize_with_defaults(&mut value, Some(&config.ttl));
+    } else {
+        inject_prompt_cache(&mut value, config);
+    }
     serde_json::to_vec(&value)
         .map(Bytes::from)
         .map_err(|error| {
@@ -6407,6 +6428,41 @@ mod tests {
                 .pointer("/messages/0/content/0/cache_control/ttl")
                 .and_then(Value::as_str),
             Some("1h")
+        );
+    }
+
+    #[test]
+    fn claude_oauth_provider_cache_injection_respects_caller_markers_and_counting() {
+        let adapter = adapter_for(AppKind::Claude, ProviderType::ClaudeOAuth);
+        let stored = stored_provider(
+            AppKind::Claude,
+            ProviderType::ClaudeOAuth,
+            json!({"cacheInjection":{"enabled":true,"ttl":"5m"}}),
+        );
+        let long = json!({"type":"ephemeral","ttl":"1h"});
+        let input = json!({
+            "model":"claude-sonnet-5-5","cache_control":long,
+            "tools":[{"name":"available"},{"name":"later","defer_loading":true}],
+            "messages":[{"role":"user","content":"keep this string"}]
+        });
+        let prepare = |input: &Value, route| {
+            let request = adapter
+                .transform_request_for_route(Bytes::from(input.to_string()), &stored, route, None)
+                .unwrap();
+            serde_json::from_slice::<Value>(&request.body).unwrap()
+        };
+        for route in [ProxyRoute::ClaudeMessages, ProxyRoute::ClaudeCountTokens] {
+            assert_eq!(prepare(&input, route), input);
+        }
+        let mut input = input;
+        input.as_object_mut().unwrap().remove("cache_control");
+        assert_eq!(prepare(&input, ProxyRoute::ClaudeCountTokens), input);
+        let generated = prepare(&input, ProxyRoute::ClaudeMessages);
+        assert_eq!(generated["tools"][0]["cache_control"]["type"], "ephemeral");
+        assert!(generated["tools"][1].get("cache_control").is_none());
+        assert_eq!(
+            generated["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
         );
     }
 

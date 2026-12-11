@@ -274,6 +274,8 @@ static CODEX_AUTHORIZE_SCOPE: &str = "openid profile email offline_access";
 static CODEX_OAUTH_ORIGINATOR: &str = "codex_cli_rs";
 static CLAUDE_TOKEN_URLS: &[&str] = &[CLAUDE_PLATFORM_TOKEN_URL, CLAUDE_API_TOKEN_URL];
 static CLAUDE_AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
+pub const CLAUDE_ACCOUNT_ON_HOLD: &str = "account_on_hold";
+
 pub const CLAUDE_WEB_PASTE_REDIRECT_URI: &str = "https://platform.claude.com/oauth/code/callback";
 pub const CLAUDE_API_TOKEN_URL: &str = "https://api.anthropic.com/v1/oauth/token";
 pub const CLAUDE_PLATFORM_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";

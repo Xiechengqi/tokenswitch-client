@@ -194,7 +194,7 @@ async fn claude_share_effort_uses_requested_and_mapped_model_capabilities() {
 }
 
 #[tokio::test]
-async fn claude_share_effort_recomputed_after_signature_repair() {
+async fn claude_share_effort_preserved_after_located_tool_repair() {
     let attempts = Arc::new(StdMutex::new(Vec::new()));
     let capture = attempts.clone();
     let reply = claude_r5_fixture()["nativeResponse"].clone();
@@ -204,16 +204,35 @@ async fn claude_share_effort_recomputed_after_signature_repair() {
         async move {
             let streaming = body["stream"] == true;
             let invalid_signature = body
-                .pointer("/messages/2/content/0/signature")
+                .pointer("/messages/2/content/1/extra_content/google/thought_signature")
                 .and_then(Value::as_str)
-                == Some("test-signature");
+                == Some("foreign");
+            let after_business = body.pointer("/messages/0/content").and_then(Value::as_str)
+                == Some("after business");
+            let after_start =
+                body.pointer("/messages/0/content").and_then(Value::as_str) == Some("after start");
+            let ambiguous =
+                body.pointer("/messages/0/content").and_then(Value::as_str) == Some("ambiguous");
             capture.lock().unwrap().push(body);
             if invalid_signature {
-                let error = json!({"type":"error","error":{"type":"invalid_request_error","message":"invalid signature"}});
+                let message = if ambiguous {
+                    "invalid signature"
+                } else {
+                    "messages.2.content.1.tool_use.extra_content: Extra inputs are not permitted"
+                };
+                let error = json!({"type":"error","error":{"type":"invalid_request_error","message":message}});
                 if streaming {
+                    let sse = claude_r5_sse(&reply);
+                    let prefix = if after_business {
+                        sse.split("event: message_delta").next().unwrap()
+                    } else if after_start {
+                        sse.split("event: content_block_start").next().unwrap()
+                    } else {
+                        ""
+                    };
                     return (
                         [(CONTENT_TYPE, "text/event-stream")],
-                        format!("event: error\ndata: {error}\n\n"),
+                        format!("{prefix}event: error\ndata: {error}\n\n"),
                     )
                         .into_response();
                 }
@@ -240,23 +259,72 @@ async fn claude_share_effort_recomputed_after_signature_repair() {
             "thinking":{"type":"between_tools"}, "output_config":{"effort":"low"},
             "messages":[{"role":"user","content":"first"},
                 {"role":"system","content":[],"output_config":{"effort":"high"}},
-                {"role":"assistant","content":[{"type":"thinking","thinking":"past","signature":"test-signature"}]},
-                {"role":"user","content":"next"}]
+                {"role":"assistant","content":[{"type":"thinking","thinking":"past","signature":"test-signature"},{"type":"tool_use","id":"toolu_one","name":"Read","input":{"p":"a"},"extra_content":{"google":{"thought_signature":"foreign"}}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_one","content":"ok"}]}]
         });
         let id = format!("effort-retry-{streaming}");
         assert_eq!(
-            assert_claude_share_effort(&state, share_id, &id, &body, Some("low"), Some("high"))
+            assert_claude_share_effort(&state, share_id, &id, &body, Some("low"), Some("low"))
                 .await,
             2
         );
         let mut attempts = attempts.lock().unwrap();
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0]["thinking"]["type"], "between_tools");
-        assert!(attempts[1].get("thinking").is_none());
+        let mut expected = attempts[0].clone();
+        expected["messages"][2]["content"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("extra_content");
+        assert_eq!(expected["messages"], attempts[1]["messages"]);
+        assert_eq!(expected["thinking"], attempts[1]["thinking"]);
         for wire in attempts.drain(..) {
             assert_eq!(wire["output_config"]["effort"], "low");
             assert_eq!(wire["messages"][1]["output_config"]["effort"], "high");
         }
+    }
+    for (prompt, streaming) in [
+        ("ambiguous", false),
+        ("ambiguous", true),
+        ("after start", true),
+        ("after business", true),
+    ] {
+        let input = json!({"model":"claude-fable-5-2","stream":streaming,"max_tokens":64,"metadata":{"session_id":"effort-retry"},
+            "messages":[{"role":"user","content":prompt},{"role":"user","content":"continue"},
+            {"role":"assistant","content":[{"type":"text","text":"calling"},{"type":"tool_use","id":"toolu_one","name":"Read","input":{},"extra_content":{"google":{"thought_signature":"foreign"}}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_one","content":"ok"}]}]});
+        let mut headers = test_share_headers(share_id);
+        headers.extend(claude_r5_native_headers());
+        let response = forward(
+            state.clone(),
+            ProxyRoute::ClaudeMessages,
+            None,
+            headers,
+            Bytes::from(input.to_string()),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let bytes = collect_response_body(response).await;
+        if streaming {
+            let events = claude_r5_events(&bytes);
+            assert!(events.iter().any(|event| event["type"] == "error"));
+            if prompt == "after start" {
+                assert!(events.iter().any(|event| event["type"] == "message_start"));
+            }
+            if prompt == "after business" {
+                assert!(events
+                    .iter()
+                    .any(|event| event["type"] == "content_block_delta"));
+            }
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["message"],
+                "invalid signature"
+            );
+        }
+        assert_eq!(attempts.lock().unwrap().drain(..).count(), 1);
     }
     server.abort();
 }

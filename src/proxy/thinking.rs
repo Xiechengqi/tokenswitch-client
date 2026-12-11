@@ -55,7 +55,12 @@ fn optimize_thinking(body: &mut Value) {
 
     if uses_adaptive_thinking(&model) {
         body["thinking"] = json!({"type": "adaptive"});
-        body["output_config"] = json!({"effort": "max"});
+        if body
+            .get("output_config")
+            .is_none_or(|config| config.is_object() || config.is_null())
+        {
+            body["output_config"]["effort"] = json!("max");
+        }
         return;
     }
 
@@ -124,7 +129,8 @@ pub(super) fn adaptive_thinking_is_default(model: &str) -> bool {
 
 pub(super) fn thinking_cannot_be_disabled(model: &str) -> bool {
     if let Some(capability) = crate::domain::claude_models::claude_model_capability(model) {
-        return capability.rejects_disabled_thinking;
+        // Sonnet 5.5 rejects "disabled" but supports explicitly switching to between_tools.
+        return capability.rejects_disabled_thinking && capability.id != "claude-sonnet-5-5";
     }
     let normalized = normalize_model_name(model);
     ["fable-5", "mythos-5"]

@@ -185,6 +185,24 @@ if (
 ) {
   fail("Opus 5.5 capability contract is incomplete or drifted from runtime");
 }
+for (const [id, timing, rejectsDisabled] of [
+  ["claude-sonnet-5-5", true, true],
+  ["claude-haiku-5-5", false, false],
+]) {
+  const cap = profile.modelCatalog?.capabilitiesByModel?.[id];
+  if (
+    !profile.modelCatalog?.models?.includes(id) ||
+    cap?.contextWindow !== 1_000_000 ||
+    cap.maxOutputTokens !== 128_000 ||
+    cap.perTurnEffort !== true ||
+    cap.perTurnTiming !== timing ||
+    cap.dynamicThinking !== true ||
+    cap.rejectsDisabledThinking !== rejectsDisabled ||
+    JSON.stringify(cap.effortLevels) !== '["low","medium","high","xhigh","max"]'
+  ) {
+    fail(`${id} capability contract drifted`);
+  }
+}
 const customToolAlias = profile?.runtimeControls?.customToolAlias;
 if (
   customToolAlias?.environment !== "TOKENSWITCH_CLAUDE_CUSTOM_TOOL_ALIAS" ||

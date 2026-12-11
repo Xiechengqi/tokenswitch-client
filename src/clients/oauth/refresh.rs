@@ -553,11 +553,11 @@ where
             }
         };
         if !response.status.is_success() {
-            let classified = classify_oauth_error(Some(response.status.as_u16()), &response.body);
-            let failure = AccountRefreshFailure::from_classification(
-                Some(response.status.as_u16()),
-                classified,
-                format!("OAuth refresh failed at {token_url}"),
+            let failure = classify_refresh_rejection(
+                account.provider_type,
+                response.status.as_u16(),
+                &response.body,
+                token_url,
             )
             .with_retry_after(response.retry_after_ms());
             let try_fallback =
@@ -1236,6 +1236,37 @@ impl OAuthHttpResponse {
     }
 }
 
+fn classify_refresh_rejection(
+    provider: ProviderType,
+    status: u16,
+    body: &str,
+    token_url: &str,
+) -> AccountRefreshFailure {
+    use crate::domain::accounts::oauth::CLAUDE_ACCOUNT_ON_HOLD;
+    let mut classified = classify_oauth_error(Some(status), body);
+    if provider == ProviderType::ClaudeOAuth
+        && status == 400
+        && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|error| {
+            error["error"] == "invalid_grant"
+                && (error["error_description"] == CLAUDE_ACCOUNT_ON_HOLD
+                    || error["error_uri"] == "https://claude.ai/restricted")
+        })
+    {
+        classified.kind = OAuthErrorKind::InvalidGrant;
+        classified.retryable = false;
+        classified.immediate_relogin = true;
+        // Persist a safe machine-readable reason. Redaction masks arbitrary
+        // text after a token endpoint URL, including this otherwise public code.
+        classified.message = CLAUDE_ACCOUNT_ON_HOLD.to_owned();
+        return AccountRefreshFailure::from_classification(Some(status), classified, "");
+    }
+    AccountRefreshFailure::from_classification(
+        Some(status),
+        classified,
+        format!("OAuth refresh failed at {token_url}"),
+    )
+}
+
 fn oauth_endpoint_fallback_allowed(error: &AccountRefreshFailure) -> bool {
     if matches!(
         error.kind,
@@ -1879,6 +1910,52 @@ mod tests {
                 endpoint_fallback_safe: false,
             };
             assert!(!oauth_endpoint_fallback_allowed(&error), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn claude_account_hold_requires_a_structured_refresh_rejection() {
+        let hold = r#"{"error":"invalid_grant","error_description":"account_on_hold"}"#;
+        for (provider, status, body, expected) in [
+            (ProviderType::ClaudeOAuth, 400, hold, true),
+            (
+                ProviderType::ClaudeOAuth,
+                400,
+                r#"{"error":"invalid_grant","error_uri":"https://claude.ai/restricted"}"#,
+                true,
+            ),
+            (
+                ProviderType::ClaudeOAuth,
+                400,
+                r#"{"error":"invalid_grant","error_uri":"https://claude.ai.example/restricted"}"#,
+                false,
+            ),
+            (
+                ProviderType::ClaudeOAuth,
+                400,
+                r#"{"error":"invalid_grant","error_description":"not account_on_hold"}"#,
+                false,
+            ),
+            (
+                ProviderType::ClaudeOAuth,
+                400,
+                "invalid_grant account_on_hold",
+                false,
+            ),
+            (
+                ProviderType::ClaudeOAuth,
+                400,
+                r#"{"error":"invalid_request","error_description":"account_on_hold"}"#,
+                false,
+            ),
+            (ProviderType::ClaudeOAuth, 429, hold, false),
+            (ProviderType::CodexOAuth, 400, hold, false),
+        ] {
+            assert_eq!(
+                classify_refresh_rejection(provider, status, body, "https://example.test/token")
+                    .immediate_relogin,
+                expected
+            );
         }
     }
 

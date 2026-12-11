@@ -4071,3 +4071,12 @@ Client 按 Provider 运行配置、账号授权版本、设备指纹、Share 和
 Codex 共用 manifest GET 构造和有界读包，仅用同工作区与客户端版本的 ETag。Claude OAuth 查询保留内置候选来源和单独开关。Kiro 以同账号的 profile 与区域读完整分页。Trae 国际分组目录属于诊断数据，只有同绑定和 App 成功探测过的聊天模型才可选。测试和目录样本均可在本仓离线运行，真实订阅账户的访问权限仍待回执。[Codex 与 Claude 目录](../../src/api/providers/model_menu.rs) · [Kiro 分页](../../src/clients/oauth/kiro_runtime.rs) · [Trae 国际参考目录](../../src/clients/oauth/trae.rs)
 
 Qoder、Kiro、Amazon Q 和 Copilot 的模型探测经原生转发器，要求有效文本、协议成功终态和实际出站模型。固定绑定的调度探测以固定模型为目标，Codex 请求修饰、Qoder alias 与真实 key、Devin 独立手动测试仍按各自合同处理。[探测判定](../../src/api/providers.rs) · [Provider 运行计划](../../src/domain/providers/runtime.rs)
+
+## 2026-12-11 Claude OAuth 单账号转发
+
+只读核对 CLIProxyAPI 提交 `8aaf875c8dddf577d47f57b01206bdffa255ddbb` 的计数请求、Claude executor、模型目录、Responses 格式转换和 OAuth 刷新拒绝。本机 Claude Code 2.1.345 包含 Sonnet 5.5 和 Haiku 5.5 的精确模型 ID。模型目录增量独立于当前 2.1.321 请求头版本。
+
+- CountTokens 保留原始指令、工具、thinking、tool_choice 和 output_config，提取会话信息后移除 metadata。HTTP 400 或首个 SSE 错误只有在字段路径定位到 assistant 工具调用的异源签名时才允许一次正文修复。
+- 顶层自动缓存与显式断点共用四个位置，Thread 额外占一个位置。SSE 工具名还原按完整事件处理，可跨多个 data 行。
+- Sonnet 5.5 和 Haiku 5.5 的目录值都是 1M 上下文和 128K 输出。Sonnet 的关闭思考表示为 between_tools，Haiku 支持 disabled。两者仅在 adaptive 模式补充历史绑定。两种模型有各自的真实验收 operation，初始状态均为 live_pending。
+- Chat 和 Responses 对 Sonnet、Haiku、Opus 5.5、Fable 5.2、Opus 4.8、Sonnet 与 Opus 4.6 以及 `claude-haiku-4-5-20251001` 使用 `output_config.format` 传递 JSON Schema。这些是已核对的本地转换。刷新端点返回结构化 `account_on_hold` 后，现有账号代次校验保护 `needs_relogin` 的持久化和重新授权。

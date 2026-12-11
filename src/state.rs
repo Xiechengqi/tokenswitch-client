@@ -14208,6 +14208,17 @@ impl ServerStateInner {
         if !force && !account_needs_native_refresh(&account, now) {
             return Ok(());
         }
+        if account.provider_type == ProviderType::ClaudeOAuth
+            && account.needs_relogin
+            && account.last_refresh_error.as_deref()
+                == Some(crate::domain::accounts::oauth::CLAUDE_ACCOUNT_ON_HOLD)
+        {
+            return Err(ManagedAccountRefreshError::Refresh {
+                status_code: 401,
+                message: "Claude OAuth account requires reauthorization".into(),
+                retry_after_ms: None,
+            });
+        }
         if account.provider_type.is_buddy_oauth() {
             let accounts = self.accounts.read().await;
             if account.refresh_token.as_deref().is_some_and(|token| {
@@ -33879,6 +33890,77 @@ mod tests {
         server.abort();
         drop(state);
         fs::remove_dir_all(config_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn claude_account_hold_persists_on_first_refresh_and_cannot_override_reauthorization() {
+        let id = "claude-hold-test";
+        let (state, old, requests, server) = background_native_refresh_failure_fixture(
+            id,
+            "old-refresh",
+            "account_on_hold".into(),
+            0,
+        )
+        .await;
+        let dir = state.config_dir.clone();
+        refresh_one_account_quota(&state, old.clone(), 10_000_000).await;
+        assert_eq!(requests.load(AtomicOrdering::SeqCst), 1);
+        drop(state);
+
+        let state = test_state_at(dir.clone());
+        let held = state.find_account_by_id(id).await.unwrap();
+        assert!(held.needs_relogin);
+        assert_eq!(held.refresh_consecutive_failures, 1);
+        assert!(held
+            .last_refresh_error
+            .as_deref()
+            .unwrap()
+            .contains("account_on_hold"));
+        assert!(!crate::clients::oauth::refresh::account_needs_native_refresh(&held, i64::MAX));
+        assert!(!account_quota_refresh_due(
+            &state.accounts_snapshot().await,
+            &held,
+            i64::MAX
+        ));
+        assert!(state
+            .refresh_managed_account_now(ProviderType::ClaudeOAuth, id)
+            .await
+            .is_err());
+        assert_eq!(requests.load(AtomicOrdering::SeqCst), 1);
+        let current = state
+            .mutate_accounts_immediate(|accounts| {
+                accounts.upsert(refresh_test_account_input(
+                    id,
+                    ProviderType::ClaudeOAuth,
+                    None,
+                    "new-access",
+                    "new-refresh",
+                    i64::MAX,
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(!current.needs_relogin);
+        assert!(current.token_refresh_generation > old.token_refresh_generation);
+        let updated = state
+            .commit_native_refresh_failure(
+                &old,
+                "account_on_hold".into(),
+                crate::domain::accounts::oauth::OAuthErrorKind::InvalidGrant,
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!updated.needs_relogin);
+        assert_eq!(
+            updated.token_refresh_generation,
+            current.token_refresh_generation
+        );
+        assert_eq!(requests.load(AtomicOrdering::SeqCst), 1);
+        server.abort();
+        drop(state);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

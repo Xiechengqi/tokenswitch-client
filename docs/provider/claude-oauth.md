@@ -71,6 +71,8 @@ Gemini 的首次 project discovery 使用独立 operation lock，不复用 token
 
 ## OAuth 刷新一致性
 
+Claude 刷新端点返回 HTTP 400、`error=invalid_grant`，并明确给出 `error_description=account_on_hold` 或 `error_uri=https://claude.ai/restricted` 时，首次失败即为该账号持久化 `needs_relogin`。重启后后台刷新和 401 强制刷新都会等待重新授权。同账号重新授权会更新代次，旧凭据的延迟错误无法写回。
+
 Claude OAuth refresh token 可能在刷新成功时立即轮换，旧 token 随即失效。因此刷新提交遵循以下顺序：
 
 1. 在账号单飞锁内调用 token endpoint。
@@ -125,7 +127,11 @@ Claude OAuth 出站 Messages/count_tokens 会在最终 CCH 之前，仅对历史
 
 Messages beta 由确定顺序的 capability engine 生成，未知客户端 beta 不透传。2.1.280 新增的 per-turn control/timing、mid-conversation tool changes、inline tools、system clear-at、dangerous tool safeguards、thinking binding/resumption 和 prompt cache eviction 均按模型能力、正文形状或显式请求 gate；Opus 5.5 自动启用 per-turn control，timing 只在顶层/消息级 `output_config.timing` 或显式请求时启用。Opus 5.5 的 OpenAI ingress reasoning 转换也读取同一 capability registry：显式 disabled/none 会收敛为 adaptive/low，避免发送该模型拒绝的 `thinking.type=disabled`。`thinking-display-updates-2026-08-18` 只在 `thinking.display="updates"` 时加入并与 redact beta 互斥。普通工具数组不触发 advanced-tool-use；只有审计过的 regex/BM25 tool-search 类型或 `defer_loading=true`（含 `custom.defer_loading`）才加入。Advisor 只识别精确的 `tools[].type=advisor_20260301`。普通 OAuth Messages 不再无条件获得 fallback-credit；只有显式 beta、有效 `fallback_credit_token` 或已获准保留的 OAuth `fallbacks` 才加入。服务端不会主动开启 model fallback：数组和 `default` 分别要求客户端显式请求匹配的 server-side-fallback beta；错配和 `count_tokens` fallback 字段均在最终 CCH 前移除。`count_tokens` 使用独立小集合，不继承 generation-only beta。模型目录、发现 metadata、reasoning 转换和 beta engine 共用 versioned capability registry；未知模型不乐观注入 model-gated beta。可用 `TOKENSWITCH_CLAUDE_BETA_PROFILE=minimal` 回退到最小服务端 profile，不改变账号绑定。
 
-cache-control pass 在 CCH 前全局扫描 tools、system 和 messages，规范化 TTL/order、最多保留 4 个 breakpoint，并优先保留最后 tool、最后 system 和最近 message marker；重复执行幂等。已审核的 `claude-opus-5-5`（含 `[1m]` 后缀）不支持本仓强制工具组合，生成请求的 `tool_choice.type=any|tool` 在身份、别名和签名改写前返回明确的 400，不静默降为 `auto`，也不删除签名历史。判断使用最终映射后的模型；其他模型保留移除不兼容顶层 thinking/context-management 的既有策略。`count_tokens` 仍删除生成专用字段后计数。可用 `TOKENSWITCH_CLAUDE_CACHE_REWRITE=disabled` 关闭 cache pass，该开关不绕过模型约束。
+顶层自动缓存和 tools、system、messages 中的显式标记共用 4 个缓存断点。Thread 请求预留一个位置。最后可缓存块已有标记时合并同一位置的设置，再按上游次序规范化 TTL。`TOKENSWITCH_CLAUDE_CACHE_REWRITE=disabled` 可关闭最终的缓存规范化。Provider 的可选缓存注入也使用这套预算。
+
+Sonnet 5.5 和 Haiku 5.5 的静态目录均提供 1M 上下文和 128K 最大输出。Sonnet 5.5 将关闭思考转换为 `between_tools`，与 Opus 5.5 一样，生成请求强制选择工具时返回 400。Haiku 5.5 支持 `disabled`，逐轮 timing 仅随显式 beta 发送。Chat 和 Responses 的 `json_schema` 在已核对型号上使用 `output_config.format`，未知型号的显式 `strict=true` 在转发前返回错误。
+
+Claude OAuth 的 `count_tokens` 先校验会话，再从正文去掉 `metadata` 和生成专用字段。计数保留调用方的 system、工具、thinking、tool_choice 和 output_config。旧 `output_format` 合并到 `output_config.format`，两者显式冲突时返回 400。计数请求跳过可选的生成参数和缓存注入。
 
 第三方请求的默认 tool 缓存断点只落在最后一个非 deferred tool；`defer_loading=true` 与 `custom.defer_loading=true` 都不接收自动注入。若全部工具都 deferred，则不注入 tool 断点，仍可在最近 user message 注入滚动断点。客户端显式提供的 tool 缓存标记不会因本规则被改写或删除。当前 Responses `tool_search` 仍经兼容式 `tool_search` 函数桥，不等同于上游原生 tool-search；显式 `execution=server` 等非客户端执行的声明与历史调用/结果会在 Responses→Anthropic 转换前返回 400，不能伪装成客户端可执行函数。缺省 execution 的既有兼容形状和显式 `client` 保持。原生开关、模型/credential 能力与请求内固定决策须另行差分和真实接受性验证后才能开放。
 
@@ -180,7 +186,7 @@ Claude 429 不再默认升级为账号 cooldown：明确 unified 5h/7d `rejected
 | --- | --- | --- | --- |
 | 建连失败 | 最多重放 1 次 | 有界重放 | 原 Provider、原账号 |
 | 401 且账号支持刷新 | 强制刷新后重放 1 次 | 强制刷新后重放 1 次 | 原 Provider、原账号 |
-| OAuth compatibility 400 / signature 错误 | 有界 body 兼容重放 | 不适用 | 原 Provider、原账号 |
+| HTTP 400 或流开头的 `invalid_request_error` 明确指向历史 assistant `tool_use` 的异源签名字段 | 只移除被拒绝的字段并重放 1 次 | 不适用 | 原 Provider、原账号 |
 | header/首事件超时 | 不重放 | 有界重放 | 不跨账号 |
 | 响应 body 读取失败 | 不重放 | 有界重放 | 不跨账号 |
 | 429 / 529 | 不重放 | 不重放 | 原 Provider、原账号 |

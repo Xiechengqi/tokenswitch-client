@@ -106,10 +106,10 @@ pub(crate) struct ClaudeForwardContract {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClaudeBodyRetryStage {
-    Thinking,
-    SignatureSensitive,
-    WebSearchHistory,
+pub(crate) struct ClaudeBodyRetryStage {
+    message: usize,
+    block: usize,
+    field: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,11 +136,96 @@ impl ClaudeBetaOperation {
 
 impl ClaudeBodyRetryStage {
     pub(crate) fn as_header_value(self) -> &'static str {
-        match self {
-            Self::Thinking => "thinking",
-            Self::SignatureSensitive => "signature_sensitive",
-            Self::WebSearchHistory => "web_search_history",
+        "tool_provenance"
+    }
+
+    // Only trust an upstream field path after checking it against the actual
+    // outbound assistant tool_use. Never walk tool input, tool results or thinking.
+    pub(crate) fn from_rejection(message: &str, request_body: &[u8]) -> Option<Self> {
+        let (path, reason) = message.trim().split_once(':')?;
+        let reason = reason.trim().to_ascii_lowercase();
+        if !(reason.starts_with("extra inputs are not permitted")
+            || reason.starts_with("invalid signature")
+            || reason.starts_with("unexpected field"))
+        {
+            return None;
         }
+        let mut parts = path.strip_prefix("messages.")?.splitn(4, '.');
+        let message = parts.next()?.parse().ok()?;
+        if parts.next()? != "content" {
+            return None;
+        }
+        let block = parts.next()?.parse().ok()?;
+        let field = parts.next()?;
+        let field = field.strip_prefix("tool_use.").unwrap_or(field);
+        let (field, rejected_path) = match field {
+            "signature" => ("signature", "/signature"),
+            "thoughtSignature" => ("thoughtSignature", "/thoughtSignature"),
+            "thought_signature" => ("thought_signature", "/thought_signature"),
+            "extra_content" => ("extra_content", "/extra_content"),
+            "extra_content.google" => ("extra_content", "/extra_content/google"),
+            "extra_content.google.thought_signature" => {
+                ("extra_content", "/extra_content/google/thought_signature")
+            }
+            _ => return None,
+        };
+        let stage = Self {
+            message,
+            block,
+            field,
+        };
+        let mut body: Value = serde_json::from_slice(request_body).ok()?;
+        // If the rejected container has legitimate siblings, removing only the
+        // signature would leave the same invalid container on the wire.
+        (stage.repair(&mut body)
+            && body["messages"][message]["content"][block]
+                .pointer(rejected_path)
+                .is_none())
+        .then_some(stage)
+    }
+
+    fn repair(self, body: &mut Value) -> bool {
+        let Some(turn) = body
+            .get_mut("messages")
+            .and_then(|turns| turns.get_mut(self.message))
+        else {
+            return false;
+        };
+        if turn["role"] != "assistant" {
+            return false;
+        }
+        let Some(block) = turn
+            .get_mut("content")
+            .and_then(|blocks| blocks.get_mut(self.block))
+            .and_then(Value::as_object_mut)
+        else {
+            return false;
+        };
+        if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+            return false;
+        }
+        if self.field != "extra_content" {
+            return block.remove(self.field).is_some();
+        }
+        let Some(extra) = block
+            .get_mut("extra_content")
+            .and_then(Value::as_object_mut)
+        else {
+            return false;
+        };
+        let Some(google) = extra.get_mut("google").and_then(Value::as_object_mut) else {
+            return false;
+        };
+        if google.remove("thought_signature").is_none() {
+            return false;
+        }
+        if google.is_empty() {
+            extra.remove("google");
+        }
+        if extra.is_empty() {
+            block.remove("extra_content");
+        }
+        true
     }
 }
 
@@ -227,25 +312,6 @@ fn apply_forward_contract_inner(
                 "claude oauth request body must be valid json: {error}"
             ))
         })?;
-        if !is_count_tokens
-            && value
-                .get("model")
-                .and_then(Value::as_str)
-                .and_then(claude_model_capability)
-                .is_some_and(|capability| !capability.supports_forced_tool_choice())
-            && value
-                .pointer("/tool_choice/type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| matches!(kind, "any" | "tool"))
-        {
-            return Err(ProxyError::bad_request(
-                "Selected Claude model does not support forced tool_choice; choose auto/none or a model supporting forced tools",
-            ));
-        }
-        thread_mode = super::claude_thread_alias::thread_mode_from_value(&value)?;
-        let billing_header = claude_billing_header_text_for_prompt(
-            first_user_text_for_billing(&value).unwrap_or_default(),
-        );
         client_class = detect_claude_client(client_headers, &value, is_count_tokens);
         if !feature_enabled(CLAUDE_NATIVE_PASSTHROUGH_ENV, true) {
             client_class = ClaudeClientClass::ThirdPartyAnthropic;
@@ -264,11 +330,8 @@ fn apply_forward_contract_inner(
         }
         if !client_class.is_confirmed_native() {
             session_id = session_id.or_else(|| Some(synth_session_id(identity_seed, &value)));
-            if let Some(session_id) = session_id.as_deref() {
-                ensure_claude_metadata_user_id(&mut value, identity_seed, session_id);
-            }
-            value = normalize_claude_code_identity(value, &billing_header);
         }
+        internal_betas = take_internal_anthropic_betas(&mut value);
         let tool_alias_seed = custom_tool_alias_enabled().then(|| {
             format!(
                 "{identity_seed}\0{}",
@@ -283,28 +346,69 @@ fn apply_forward_contract_inner(
         {
             crate::metrics::record_claude_optional_rewrite("tool_alias");
         }
-        if let Some(stage) = retry_stage {
-            apply_body_retry_stage_unsigned(&mut value, stage);
-        }
-        if !client_class.is_confirmed_native() && dateline_normalization_enabled() {
-            let hit_count = normalize_anthropic_dateline(&mut value).min(32);
-            if hit_count > 0 {
-                crate::metrics::record_claude_optional_rewrite("dateline");
-                tracing::debug!(hit_count, "normalized bounded Claude dateline fingerprints");
+        if is_count_tokens {
+            prepare_oauth_count_tokens_body(&mut value)?;
+        } else {
+            if value
+                .get("model")
+                .and_then(Value::as_str)
+                .and_then(claude_model_capability)
+                .is_some_and(|capability| !capability.supports_forced_tool_choice())
+                && value
+                    .pointer("/tool_choice/type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| matches!(kind, "any" | "tool"))
+            {
+                return Err(ProxyError::bad_request(
+                "Selected Claude model does not support forced tool_choice; choose auto/none or a model supporting forced tools",
+            ));
             }
+            thread_mode = super::claude_thread_alias::thread_mode_from_value(&value)?;
+            let billing_header = claude_billing_header_text_for_prompt(
+                first_user_text_for_billing(&value).unwrap_or_default(),
+            );
+            if !client_class.is_confirmed_native() {
+                if let Some(session_id) = session_id.as_deref() {
+                    ensure_claude_metadata_user_id(&mut value, identity_seed, session_id);
+                }
+                value = normalize_claude_code_identity(value, &billing_header);
+            }
+            if !client_class.is_confirmed_native() && dateline_normalization_enabled() {
+                let hit_count = normalize_anthropic_dateline(&mut value).min(32);
+                if hit_count > 0 {
+                    crate::metrics::record_claude_optional_rewrite("dateline");
+                    tracing::debug!(hit_count, "normalized bounded Claude dateline fingerprints");
+                }
+            }
+            if body_model_capability(&value).is_some_and(|model| model.id == "claude-sonnet-5-5")
+                && matches!(
+                    value.pointer("/thinking/type").and_then(Value::as_str),
+                    Some("disabled" | "between_tools")
+                )
+            {
+                value["thinking"]["type"] = Value::String("between_tools".into());
+                if let Some(config) = value
+                    .get_mut("output_config")
+                    .and_then(Value::as_object_mut)
+                {
+                    config.remove("effort");
+                    if config.is_empty() {
+                        value.as_object_mut().unwrap().remove("output_config");
+                    }
+                }
+            }
+            reconcile_forced_tool_choice(&mut value);
+            if !client_class.is_confirmed_native() {
+                normalize_claude_sampling(&mut value);
+            }
+            sanitize_claude_fallback_fields(
+                &mut value,
+                client_headers,
+                &internal_betas,
+                beta_operation,
+                client_class,
+            );
         }
-        reconcile_forced_tool_choice(&mut value);
-        if !client_class.is_confirmed_native() {
-            normalize_claude_sampling(&mut value);
-        }
-        internal_betas = take_internal_anthropic_betas(&mut value);
-        sanitize_claude_fallback_fields(
-            &mut value,
-            client_headers,
-            &internal_betas,
-            beta_operation,
-            client_class,
-        );
         if client_class.is_confirmed_native()
             && !native_extended_cache_ttl_allowed(
                 client_headers,
@@ -315,9 +419,6 @@ fn apply_forward_contract_inner(
             )
         {
             strip_extended_cache_ttls(&mut value);
-        }
-        if is_count_tokens {
-            remove_generation_fields_for_count_tokens(&mut value);
         }
         if feature_enabled(CLAUDE_CACHE_REWRITE_ENV, true) {
             normalize_anthropic_cache_control(
@@ -332,6 +433,9 @@ fn apply_forward_contract_inner(
             crate::metrics::record_claude_optional_rewrite("leading_system_hoist");
         }
         if !is_count_tokens {
+            if let Some(stage) = retry_stage {
+                stage.repair(&mut value);
+            }
             super::claude_compat::apply_preserved_thinking_binding(&mut value);
             super::claude_compat::validate_tool_schemas(&mut value)?;
             super::claude_compat::strip_orphaned_search_citations(&mut value, false);
@@ -978,11 +1082,13 @@ impl ClaudeToolNameStreamPatcher {
     fn drain(&mut self, finish: bool) -> Bytes {
         let mut output = Vec::new();
         while let Some((event_end, delimiter_len)) = claude_sse_event_boundary(&self.buffer) {
-            let event = self.buffer[..event_end].to_vec();
-            let delimiter = self.buffer[event_end..event_end + delimiter_len].to_vec();
-            self.buffer.drain(..event_end + delimiter_len);
-            output.extend_from_slice(&rewrite_claude_sse_event(&event, &self.aliases));
-            output.extend_from_slice(&delimiter);
+            let frame_len = event_end + delimiter_len;
+            output.extend(rewrite_claude_sse_event(
+                &self.buffer[..event_end],
+                &self.aliases,
+            ));
+            output.extend_from_slice(&self.buffer[event_end..frame_len]);
+            self.buffer.drain(..frame_len);
         }
         if finish && !self.buffer.is_empty() {
             let event = std::mem::take(&mut self.buffer);
@@ -997,55 +1103,71 @@ fn claude_sse_event_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
 }
 
 fn rewrite_claude_sse_event(event: &[u8], aliases: &BTreeMap<String, String>) -> Vec<u8> {
-    let Some((payload_start, payload_end)) = single_sse_data_payload_range(event) else {
-        let Ok(mut value) = serde_json::from_slice::<Value>(event) else {
-            return event.to_vec();
-        };
-        if !restore_claude_tool_names_in_value(&mut value, aliases) {
-            return event.to_vec();
-        }
-        return serde_json::to_vec(&value).unwrap_or_else(|_| event.to_vec());
-    };
-    let Ok(mut value) = serde_json::from_slice::<Value>(&event[payload_start..payload_end]) else {
+    let payload = super::sse_transport::raw::sse_data_payload(event);
+    let Ok(mut value) = serde_json::from_slice(payload.as_deref().unwrap_or(event)) else {
         return event.to_vec();
     };
     if !restore_claude_tool_names_in_value(&mut value, aliases) {
         return event.to_vec();
     }
-    let Ok(payload) = serde_json::to_vec(&value) else {
+    let Ok(restored) = serde_json::to_string(&value) else {
         return event.to_vec();
     };
-    let mut output = Vec::with_capacity(event.len() + payload.len());
-    output.extend_from_slice(&event[..payload_start]);
-    output.extend_from_slice(&payload);
-    output.extend_from_slice(&event[payload_end..]);
-    output
+    if payload.is_some() {
+        let Ok(event) = std::str::from_utf8(event) else {
+            return event.to_vec();
+        };
+        super::sse_transport::replace_first_sse_data_payload(event, &restored).into_bytes()
+    } else {
+        restored.into_bytes()
+    }
 }
 
-fn single_sse_data_payload_range(event: &[u8]) -> Option<(usize, usize)> {
-    let mut cursor = 0;
-    let mut found = None;
-    while cursor < event.len() {
-        let line_end = event[cursor..]
-            .iter()
-            .position(|byte| matches!(*byte, b'\r' | b'\n'))
-            .map(|offset| cursor + offset)
-            .unwrap_or(event.len());
-        let line = &event[cursor..line_end];
-        if let Some(payload) = line.strip_prefix(b"data:") {
-            if found.is_some() {
-                return None;
-            }
-            let leading_spaces = payload.iter().take_while(|byte| **byte == b' ').count();
-            found = Some((cursor + b"data:".len() + leading_spaces, line_end));
+// The SDK's user_profile_id/workspace_id/betas are header options. The
+// direct OAuth counter also rejects Messages context management and diagnostics.
+fn prepare_oauth_count_tokens_body(body: &mut Value) -> Result<(), ProxyError> {
+    let object = body
+        .as_object_mut()
+        .ok_or_else(|| ProxyError::bad_request("Claude count_tokens body must be an object"))?;
+    if let Some(format) = object
+        .remove("output_format")
+        .filter(|value| !value.is_null())
+    {
+        let config = object
+            .entry("output_config")
+            .or_insert_with(|| serde_json::json!({}));
+        if config.is_null() {
+            *config = serde_json::json!({});
         }
-        cursor = if event.get(line_end..line_end + 2) == Some(b"\r\n") {
-            line_end + 2
-        } else {
-            line_end.saturating_add(1)
-        };
+        let config = config.as_object_mut().ok_or_else(|| {
+            ProxyError::bad_request("Claude count_tokens output_config must be an object")
+        })?;
+        if config
+            .get("format")
+            .is_some_and(|current| !current.is_null() && current != &format)
+        {
+            return Err(ProxyError::bad_request(
+                "Conflicting count_tokens output_format and output_config.format",
+            ));
+        }
+        config.insert("format".into(), format);
     }
-    found
+    object.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "model"
+                | "messages"
+                | "system"
+                | "tools"
+                | "tool_choice"
+                | "thinking"
+                | "output_config"
+                | "cache_control"
+                | "compaction"
+                | "mcp_servers"
+        )
+    });
+    Ok(())
 }
 
 fn remove_generation_fields_for_count_tokens(body: &mut Value) {
@@ -1375,6 +1497,9 @@ fn normalize_claude_code_identity(mut body: Value, billing_header: &str) -> Valu
         return body;
     }
 
+    let add_identity_breakpoint = body.pointer("/cache_control/type").and_then(Value::as_str)
+        != Some("ephemeral")
+        && !has_extended_cache_ttl(&body);
     let is_claude_code_system = system_matches_claude_code_template(&body);
     let mut existing_system = if is_claude_code_system {
         None
@@ -1399,7 +1524,7 @@ fn normalize_claude_code_identity(mut body: Value, billing_header: &str) -> Valu
             append_system_blocks(&mut blocks, existing);
         }
     } else {
-        blocks.push(claude_identity_block());
+        blocks.push(claude_identity_block(add_identity_breakpoint));
         if let Some(system) = existing_system {
             append_system_blocks(&mut blocks, system);
         }
@@ -1444,28 +1569,6 @@ fn ensure_claude_code_identity(body: Value) -> Value {
 
 fn ensure_claude_oauth_billing_header_system(body: Value) -> Value {
     ensure_claude_code_identity(body)
-}
-
-fn apply_body_retry_stage(mut body: Value, stage: ClaudeBodyRetryStage) -> Value {
-    apply_body_retry_stage_unsigned(&mut body, stage);
-    finalize_claude_cch(body)
-}
-
-fn apply_body_retry_stage_unsigned(body: &mut Value, stage: ClaudeBodyRetryStage) {
-    match stage {
-        ClaudeBodyRetryStage::Thinking => {
-            downgrade_thinking_blocks_for_retry(body);
-        }
-        ClaudeBodyRetryStage::SignatureSensitive => {
-            downgrade_thinking_blocks_for_retry(body);
-            downgrade_signature_sensitive_blocks_for_retry(body);
-        }
-        ClaudeBodyRetryStage::WebSearchHistory => {
-            downgrade_thinking_blocks_for_retry(body);
-            downgrade_signature_sensitive_blocks_for_retry(body);
-            filter_web_search_history_blocks(body);
-        }
-    }
 }
 
 fn ensure_claude_tools_array(body: &mut Value) {
@@ -1561,12 +1664,12 @@ fn claude_billing_block(billing_header: &str) -> Value {
     })
 }
 
-fn claude_identity_block() -> Value {
-    serde_json::json!({
-        "type": "text",
-        "text": CLAUDE_CODE_IDENTITY_TEXT,
-        "cache_control": claude_cache_control()
-    })
+fn claude_identity_block(add_breakpoint: bool) -> Value {
+    let mut block = serde_json::json!({"type": "text", "text": CLAUDE_CODE_IDENTITY_TEXT});
+    if add_breakpoint {
+        block["cache_control"] = claude_cache_control();
+    }
+    block
 }
 
 fn migrate_system_to_messages(body: &mut Value, system: Value) {
@@ -1629,158 +1732,6 @@ fn is_billing_block(block: &Value) -> bool {
         .get("text")
         .and_then(Value::as_str)
         .is_some_and(|text| text.starts_with(BILLING_PREFIX))
-}
-
-fn downgrade_thinking_blocks_for_retry(body: &mut Value) -> bool {
-    let mut modified = false;
-    if body
-        .as_object_mut()
-        .and_then(|object| object.remove("thinking"))
-        .is_some()
-    {
-        modified = true;
-    }
-    modified
-        | rewrite_message_content_blocks(body, |block| match block_type(block) {
-            Some("thinking") => {
-                let text = block
-                    .get("thinking")
-                    .or_else(|| block.get("text"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or("(thinking omitted)");
-                Some(Some(text_block(text)))
-            }
-            Some("redacted_thinking") => Some(None),
-            _ => None,
-        })
-}
-
-fn downgrade_signature_sensitive_blocks_for_retry(body: &mut Value) -> bool {
-    rewrite_message_content_blocks(body, |block| match block_type(block) {
-        Some("tool_use") => Some(Some(text_block(&tool_use_retry_text(block)))),
-        Some("tool_result") => Some(Some(text_block(&tool_result_retry_text(block)))),
-        _ => {
-            if block.get("signature").is_some() {
-                let mut next = block.clone();
-                if let Some(object) = next.as_object_mut() {
-                    object.remove("signature");
-                }
-                Some(Some(next))
-            } else {
-                None
-            }
-        }
-    })
-}
-
-pub(crate) fn filter_web_search_history_blocks(body: &mut Value) -> bool {
-    let citations = super::claude_compat::strip_orphaned_search_citations(body, true);
-    rewrite_message_content_blocks(body, |block| match block_type(block) {
-        Some("server_tool_use") if is_web_search_server_tool_use(block) => Some(None),
-        Some("web_search_tool_result") => Some(None),
-        _ => None,
-    }) || citations
-}
-
-pub(crate) fn body_contains_web_search_history_blocks(body: &[u8]) -> bool {
-    body.windows(b"\"server_tool_use\"".len())
-        .any(|window| window == b"\"server_tool_use\"")
-        || body
-            .windows(b"\"web_search_tool_result\"".len())
-            .any(|window| window == b"\"web_search_tool_result\"")
-}
-
-fn rewrite_message_content_blocks(
-    body: &mut Value,
-    mut rewrite: impl FnMut(&Value) -> Option<Option<Value>>,
-) -> bool {
-    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
-        return false;
-    };
-    let mut modified = false;
-    for message in messages {
-        let role = message
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        let mut next_content = Vec::with_capacity(content.len());
-        let mut changed = false;
-        for block in content.iter() {
-            match rewrite(block) {
-                Some(Some(next)) => {
-                    next_content.push(next);
-                    changed = true;
-                }
-                Some(None) => {
-                    changed = true;
-                }
-                None => next_content.push(block.clone()),
-            }
-        }
-        if changed {
-            if next_content.is_empty() {
-                let placeholder = if role == "assistant" {
-                    "(assistant content removed)"
-                } else {
-                    "(content removed)"
-                };
-                next_content.push(text_block(placeholder));
-            }
-            *content = next_content;
-            modified = true;
-        }
-    }
-    modified
-}
-
-fn block_type(block: &Value) -> Option<&str> {
-    block.get("type").and_then(Value::as_str)
-}
-
-fn text_block(text: &str) -> Value {
-    serde_json::json!({"type": "text", "text": text})
-}
-
-fn tool_use_retry_text(block: &Value) -> String {
-    let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
-    let id = block.get("id").and_then(Value::as_str).unwrap_or("");
-    let input = block.get("input").cloned().unwrap_or(Value::Null);
-    if id.is_empty() {
-        format!("(tool_use) name={name} input={input}")
-    } else {
-        format!("(tool_use) id={id} name={name} input={input}")
-    }
-}
-
-fn tool_result_retry_text(block: &Value) -> String {
-    let tool_use_id = block
-        .get("tool_use_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let content = block.get("content").cloned().unwrap_or(Value::Null);
-    if tool_use_id.is_empty() {
-        format!("(tool_result) content={content}")
-    } else {
-        format!("(tool_result) tool_use_id={tool_use_id} content={content}")
-    }
-}
-
-fn is_web_search_server_tool_use(block: &Value) -> bool {
-    block
-        .get("name")
-        .or_else(|| block.get("tool_name"))
-        .and_then(Value::as_str)
-        .is_some_and(|name| name.contains("web_search"))
-        || block
-            .get("id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| id.starts_with("srvtoolu_ws_"))
 }
 
 fn system_matches_claude_code_template(body: &Value) -> bool {
@@ -2484,7 +2435,12 @@ fn body_model_uses_progress_display(body: &Value) -> bool {
     body_model_capability(body).is_some_and(|capability| {
         matches!(
             capability.id,
-            "claude-fable-5-2" | "claude-fable-5-1" | "claude-opus-5-5" | "claude-sonnet-5"
+            "claude-fable-5-2"
+                | "claude-fable-5-1"
+                | "claude-opus-5-5"
+                | "claude-sonnet-5"
+                | "claude-sonnet-5-5"
+                | "claude-haiku-5-5"
         )
     })
 }
@@ -3153,6 +3109,33 @@ mod tests {
     }
 
     #[test]
+    fn sonnet_haiku_55_gate_timing_binding_and_default_output_independently() {
+        for (model, timing) in [("claude-sonnet-5-5", true), ("claude-haiku-5-5", false)] {
+            let mut req = json!({"model":format!("{model}[1m]")});
+            apply_responses_default_max_tokens(&mut req);
+            assert_eq!(req["max_output_tokens"], 128_000);
+            for mode in ["enabled", "adaptive", "disabled", "between_tools"] {
+                let mut input = json!({"model":model,"thinking":{"type":mode},"output_config":{"timing":{}},
+                    "messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"opaque"}]}]});
+                assert_eq!(
+                    super::super::claude_compat::apply_preserved_thinking_binding(&mut input),
+                    mode == "adaptive"
+                );
+                let betas = build_anthropic_beta_value(
+                    &HeaderMap::new(),
+                    Some(&input),
+                    &[],
+                    false,
+                    true,
+                    ClaudeBetaOperation::Messages,
+                );
+                assert!(betas.split(',').any(|b| b == PER_TURN_CONTROL_BETA));
+                assert_eq!(betas.split(',').any(|b| b == PER_TURN_TIMING_BETA), timing);
+            }
+        }
+    }
+
+    #[test]
     fn fable52_captured_beta_shape_and_count_tokens_contract() {
         let body = json!({
             "model":"claude-fable-5-2", "max_tokens":128000, "stream":true,
@@ -3204,10 +3187,12 @@ mod tests {
         .unwrap();
         let count: Value = serde_json::from_slice(&count_body).unwrap();
         assert_eq!(count["model"], "claude-fable-5-2");
+        assert_eq!(count["thinking"], body["thinking"]);
+        assert_eq!(count["system"], body["system"]);
         for field in [
             "max_tokens",
             "stream",
-            "thinking",
+            "metadata",
             "output_config",
             "safeguards",
             "thread",
@@ -3831,12 +3816,12 @@ mod tests {
                 {"role": "user", "content": "follow-up A"}
             ]
         });
-        let second = json!({
+        let mut second = json!({
             "messages": [
                 {"role": "user", "content": [{"type": "text", "text": "initial request"}]},
                 {"role": "assistant", "content": [
                     {"type": "thinking", "thinking": "later reasoning", "signature": "CAQS-opaque"},
-                    {"type": "text", "text": "different answer"}
+                    {"type":"tool_use","id":"toolu_first","name":"Read","input":{},"thoughtSignature":"other"}
                 ]},
                 {"role": "user", "content": "follow-up B"}
             ]
@@ -3853,16 +3838,13 @@ mod tests {
             synth_session_id("account-1", &first),
             synth_session_id("account-1", &second)
         );
-
-        let retry = apply_body_retry_stage(second, ClaudeBodyRetryStage::Thinking);
-        assert_eq!(first_user_text_for_billing(&retry), Some("initial request"));
-        assert_ne!(
-            synth_session_id(
-                "account-1",
-                &json!({"messages": [{"role": "user", "content": "another initial request"}]})
-            ),
-            synth_session_id("account-1", &first)
-        );
+        let repair = ClaudeBodyRetryStage::from_rejection(
+            "messages.1.content.1.tool_use.thoughtSignature: Extra inputs are not permitted",
+            &serde_json::to_vec(&second).unwrap(),
+        )
+        .unwrap();
+        assert!(repair.repair(&mut second));
+        assert_eq!(first_user_text_for_billing(&second), Some(first_text));
     }
 
     #[test]
@@ -5837,6 +5819,35 @@ mod tests {
     }
 
     #[test]
+    fn claude_multiline_sse_restores_only_the_protocol_tool_name() {
+        let aliases = BTreeMap::from([("cc_tool_abc".to_owned(), "lookup".to_owned())]);
+        for ending in ["\n", "\r", "\r\n", "\n\r\n"] {
+            let sep = if ending == "\n\r\n" { "\n" } else { ending };
+            let end = if ending == "\n\r\n" {
+                ending.to_string()
+            } else {
+                ending.repeat(2)
+            };
+            let unchanged =
+                format!("event: ping{sep}data: {{ \"type\":{sep}data: \"ping\" }}{end}");
+            let event = format!("id: 3{sep}data: {{\"type\":\"content_block_start\",{sep}: keep{sep}retry: 5{sep}data: \"content_block\":{{\"type\":\"tool_use\",\"name\":\"cc_tool_abc\",\"input\":{{\"name\":\"cc_tool_abc\"}}}}}}{end}");
+            let wire = format!("{event}{unchanged}");
+            for split in 0..=wire.len() {
+                let mut patcher = ClaudeToolNameStreamPatcher::new(aliases.clone());
+                let mut out = patcher
+                    .push(Bytes::copy_from_slice(&wire.as_bytes()[..split]))
+                    .to_vec();
+                out.extend(patcher.push(Bytes::copy_from_slice(&wire.as_bytes()[split..])));
+                out.extend(patcher.finish());
+                let out = std::str::from_utf8(&out).unwrap();
+                assert!(out.starts_with(&format!("id: 3{sep}data: ")));
+                assert!(out.contains(r#""name":"lookup","input":{"name":"cc_tool_abc"}"#));
+                assert!(out.ends_with(&format!("{sep}: keep{sep}retry: 5{end}{unchanged}")));
+            }
+        }
+    }
+
+    #[test]
     fn claude_tool_name_stream_patcher_restores_mixed_blank_line_endings() {
         let event = b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"cc_tool_deadbeef\"}}\n\r\n";
         for split in 0..=event.len() {
@@ -5857,7 +5868,12 @@ mod tests {
 
     #[test]
     fn claude_r4_forced_tool_choice_rejects_unsupported_model_without_downgrade() {
-        for model in ["claude-opus-5-5", "claude-opus-5-5[1m]"] {
+        for model in [
+            "claude-opus-5-5",
+            "claude-opus-5-5[1m]",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5[1m]",
+        ] {
             for choice in [json!({"type":"any"}), json!({"type":"tool", "name":"Read"})] {
                 let request = json!({
                     "model": model, "max_tokens": 64, "thinking": {"type":"adaptive"},
@@ -5890,8 +5906,8 @@ mod tests {
                 )
                 .unwrap();
                 let counted: Value = serde_json::from_slice(&body).unwrap();
-                assert!(counted.get("tool_choice").is_none());
-                assert!(counted.get("thinking").is_none());
+                assert_eq!(counted["tool_choice"], request["tool_choice"]);
+                assert_eq!(counted["thinking"], request["thinking"]);
                 assert_eq!(counted["tools"][0]["name"], "Read");
             }
         }
@@ -5966,7 +5982,7 @@ mod tests {
             br#"{
                 "model":"claude-fable-5-2","max_tokens":4096,"temperature":0.2,"top_p":0.9,"top_k":40,
                 "stream":true,"stop_sequences":["x"],"anthropic_beta":["effort-2025-11-24"],
-                "output_config":{"effort":"high"},"messages":[
+                "system":"original system","metadata":{"session_id":"count-session"},"thinking":{"type":"adaptive"},"tool_choice":{"type":"auto"},"output_config":{"effort":"high"},"messages":[
                     {"role":"user","content":"hi"},
                     {"role":"system","content":[],"output_config":{"effort":"low"}}
                 ]
@@ -5991,13 +6007,17 @@ mod tests {
             "stop_sequences",
             "anthropic_beta",
             "betas",
-            "thinking",
-            "output_config",
+            "metadata",
             "context_management",
-            "tool_choice",
+            "tools",
         ] {
             assert!(value.get(field).is_none(), "unexpected field: {field}");
         }
+        assert_eq!(value["system"], "original system");
+        assert_eq!(value["messages"][0]["content"], "hi");
+        assert_eq!(value["thinking"], json!({"type":"adaptive"}));
+        assert_eq!(value["output_config"], json!({"effort":"high"}));
+        assert_eq!(value["tool_choice"], json!({"type":"auto"}));
         assert_eq!(contract.effective_reasoning_effort, None);
         let beta = contract
             .headers
@@ -6012,6 +6032,68 @@ mod tests {
 
         let signed_again = sign_claude_oauth_messages_body(value.clone());
         assert_eq!(value, signed_again, "CCH must sign the final filtered body");
+    }
+
+    #[test]
+    fn oauth_count_preserves_schema_and_uses_the_same_tool_alias_as_messages() {
+        let format = json!({"type":"json_schema","schema":{"type":"object"}});
+        let mut request = json!({
+            "model":"claude-haiku-5-5", "system":"user instructions",
+            "messages":[{"role":"user","content":"hi"}],
+            "tools":[{"name":"local.lookup","input_schema":{"type":"object"}}],
+            "tool_choice":{"type":"tool","name":"local.lookup"},
+            "metadata":{"session_id":"count-with-tool"},
+            "output_config":{"effort":"medium","format":null},"output_format":format,
+            "compaction":{},"mcp_servers":[],"workspace_id":"ws","user_profile_id":"p",
+            "context_management":{},"diagnostics":{},"future_generation_field":true
+        });
+        let headers = HeaderMap::new();
+        let mut url = String::from("https://example.test/v1/messages/count_tokens");
+        let mut body = Bytes::from(request.to_string());
+        let count =
+            apply_count_tokens_forward_contract(&mut url, &mut body, &headers, "account", false)
+                .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["output_config"],
+            json!({"effort":"medium","format":format})
+        );
+        for key in ["compaction", "mcp_servers", "messages", "system"] {
+            assert_eq!(value[key], request[key]);
+        }
+        for key in [
+            "metadata",
+            "output_format",
+            "workspace_id",
+            "user_profile_id",
+            "context_management",
+            "diagnostics",
+            "future_generation_field",
+        ] {
+            assert!(!value.as_object().unwrap().contains_key(key), "{key}");
+        }
+        let alias = value["tools"][0]["name"].as_str().unwrap();
+        assert!(claude_tool_name_is_legal(alias));
+        assert_eq!(value["tool_choice"]["name"], alias);
+        assert_eq!(
+            count.tool_name_map.get(alias).map(String::as_str),
+            Some("local.lookup")
+        );
+
+        let mut message_url = String::from("https://example.test/v1/messages");
+        let mut message_body = Bytes::from(request.to_string());
+        let message = apply_forward_contract(
+            &mut message_url,
+            &mut message_body,
+            &headers,
+            "account",
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(count.tool_name_map, message.tool_name_map);
+        request["output_config"]["format"] = json!({"type":"different"});
+        assert!(prepare_oauth_count_tokens_body(&mut request).is_err());
     }
 
     #[test]
@@ -6037,66 +6119,24 @@ mod tests {
     }
 
     #[test]
-    fn retry_stage_thinking_downgrades_thinking_blocks_to_text() {
-        let body = json!({
-            "thinking": {"type": "enabled"},
-            "system": [{"type": "text", "text": claude_billing_header_text()}],
-            "messages": [{
-                "role": "assistant",
-                "content": [
-                    {"type": "thinking", "thinking": "keep this", "signature": "bad"},
-                    {"type": "redacted_thinking", "data": "secret"},
-                    {"type": "text", "text": "visible"}
-                ]
-            }]
-        });
-
-        let result = apply_body_retry_stage(body, ClaudeBodyRetryStage::Thinking);
-        let content = result["messages"][0]["content"].as_array().unwrap();
-        assert!(result.get("thinking").is_none());
-        assert_eq!(content[0]["type"], json!("text"));
-        assert_eq!(content[0]["text"], json!("keep this"));
-        assert_eq!(content[1]["text"], json!("visible"));
-        assert_eq!(content.len(), 2);
-    }
-
-    #[test]
-    fn retry_stage_signature_sensitive_downgrades_tool_blocks() {
-        let body = json!({
-            "system": [{"type": "text", "text": claude_billing_header_text()}],
-            "messages": [
-                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "x"}}]},
-                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}
-            ]
-        });
-
-        let result = apply_body_retry_stage(body, ClaudeBodyRetryStage::SignatureSensitive);
-        assert_eq!(result["messages"][0]["content"][0]["type"], json!("text"));
-        assert!(result["messages"][0]["content"][0]["text"]
-            .as_str()
+    fn field_repair_preserves_parallel_tools_and_opaque_thinking() {
+        let mut body = json!({"messages":[{"role":"assistant","content":[
+            {"type":"thinking","thinking":"","signature":"signed"},
+            {"type":"redacted_thinking","data":"opaque"},
+            {"type":"tool_use","id":"one","name":"lookup","input":{"signature":"business"},"extra_content":{"google":{"thought_signature":"foreign","keep":true},"other":1}},
+            {"type":"tool_use","id":"two","name":"lookup","input":{},"signature":"unrelated"}
+        ]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"one","content":"result"}]}]});
+        let mut expected = body.clone();
+        expected["messages"][0]["content"][2]["extra_content"]["google"]
+            .as_object_mut()
             .unwrap()
-            .contains("(tool_use)"));
-        assert_eq!(result["messages"][1]["content"][0]["type"], json!("text"));
-    }
-
-    #[test]
-    fn retry_stage_web_search_removes_history_blocks() {
-        let body = json!({
-            "system": [{"type": "text", "text": claude_billing_header_text()}],
-            "messages": [{
-                "role": "assistant",
-                "content": [
-                    {"type": "server_tool_use", "id": "srvtoolu_ws_1", "name": "web_search", "input": {"query": "q"}},
-                    {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_ws_1", "content": []},
-                    {"type": "text", "text": "summary"}
-                ]
-            }]
-        });
-
-        let result = apply_body_retry_stage(body, ClaudeBodyRetryStage::WebSearchHistory);
-        let content = result["messages"][0]["content"].as_array().unwrap();
-        assert_eq!(content.len(), 1);
-        assert_eq!(content[0]["text"], json!("summary"));
+            .remove("thought_signature");
+        let stage = ClaudeBodyRetryStage::from_rejection(
+            "messages.0.content.2.tool_use.extra_content.google.thought_signature: Extra inputs are not permitted",
+            &serde_json::to_vec(&body).unwrap()).unwrap();
+        assert!(stage.repair(&mut body));
+        assert_eq!(expected, body);
+        assert!(!stage.repair(&mut body));
     }
 
     #[test]

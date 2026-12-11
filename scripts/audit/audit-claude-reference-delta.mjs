@@ -622,6 +622,21 @@ expectedOperations.push({
     "reconnect", "compacted_history",
   ],
 });
+for (const family of ["sonnet", "haiku"]) {
+  const operation = family + "_5_5";
+  expectedOperations.push({
+    operation,
+    requiredChecks: [
+      "bound_account_provider_share", "exact_" + operation + "_model", "count_tokens",
+      "messages_nonstream_usage", "messages_stream_terminal", "dynamic_thinking", "tool_roundtrip",
+      "per_turn_control", family === "sonnet" ? "per_turn_timing" : "no_implicit_timing",
+      family === "sonnet" ? "between_tools_disable" : "disabled_thinking",
+      "adaptive_only_binding", "structured_output", "context_1m_acceptance", "no_model_fallback",
+      "decoy_zero_requests", "secret_scan",
+    ],
+    requiredBodyHashes: ["count_tokens", "messages_nonstream", "messages_stream", "thinking", "tool_roundtrip", "per_turn_controls", "structured_output"],
+  });
+}
 const fable52 = baseline.fable52Extension;
 assert(
   fable52?.wireProfile === "claude-code-2.1.321-audited-2026-11-13" &&

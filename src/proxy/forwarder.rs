@@ -1,4 +1,5 @@
 mod devin;
+use super::sse_transport::replace_first_sse_data_payload;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -5614,8 +5615,20 @@ async fn forward_with_attempt_inner(
                                 continue 'attempt;
                             }
                             sse_error_outcome_recorded = true;
-                        } else if execution.driver_is("oauth.claude_messages") {
-                            if let Some(error) = sse_error {
+                        } else if execution.driver_is("oauth.claude_messages")
+                            && !pending_chunk_saw_business_output
+                            && semantic_protocol_error.is_none()
+                            && anthropic_semantics.as_ref().is_some_and(|stream| {
+                                stream.message_id().is_none()
+                                    && matches!(
+                                        stream.terminal(),
+                                        Some(AnthropicTerminal::Error(_))
+                                    )
+                            })
+                        {
+                            if let Some(error) = sse_error
+                                .filter(|error| error.error_type == "invalid_request_error")
+                            {
                                 if let Some(next_stage) = claude_body_retry_stage_for_error_message(
                                     error.message.as_deref().unwrap_or(&error.error_type),
                                     claude_body_retry_stage,
@@ -28483,8 +28496,16 @@ fn claude_non_stream_retry_stage(
     if status != StatusCode::BAD_REQUEST {
         return None;
     }
-    let message = upstream_error_message(body);
-    claude_body_retry_stage_for_error_message(&message, current_stage, request_body)
+    let rejection = serde_json::from_slice::<Value>(body).ok()?;
+    let error = rejection.get("error")?;
+    if error["type"] != "invalid_request_error" {
+        return None;
+    }
+    claude_body_retry_stage_for_error_message(
+        error["message"].as_str()?,
+        current_stage,
+        request_body,
+    )
 }
 
 fn maybe_rewrite_claude_cli_version_gate_body(
@@ -28632,51 +28653,23 @@ fn claude_body_retry_stage_for_error_message(
     current_stage: Option<ClaudeBodyRetryStage>,
     request_body: &[u8],
 ) -> Option<ClaudeBodyRetryStage> {
-    let message = message.to_ascii_lowercase();
     // Unsigned blank placeholders are removed before every official OAuth
     // attempt. A remaining rejection must not disable thinking or rewrite all
     // signed/redacted/tool history, even if the error also mentions signatures.
-    if message.contains("thinking block must contain") {
+    if message
+        .to_ascii_lowercase()
+        .contains("thinking block must contain")
+    {
         crate::metrics::record_proxy_semantic_guard(
             "claude_thinking_history",
             "upstream_empty_thinking",
         );
         return None;
     }
-    let web_search_error = message.contains("web_search")
-        || message.contains("server_tool_use")
-        || message.contains("web_search_tool_result");
-    if web_search_error && current_stage != Some(ClaudeBodyRetryStage::WebSearchHistory) {
-        return Some(ClaudeBodyRetryStage::WebSearchHistory);
-    }
-
-    let signature_error = message.contains("signature")
-        || message.contains("thought_signature")
-        || message.contains("expected `thinking`")
-        || message.contains("expected thinking")
-        || message.contains("redacted_thinking");
-    if !signature_error {
+    if current_stage.is_some() {
         return None;
     }
-
-    let tool_signature_error = message.contains("tool_use")
-        || message.contains("tool_result")
-        || message.contains("functioncall")
-        || message.contains("function_call")
-        || message.contains("functionresponse")
-        || message.contains("function_response");
-    match current_stage {
-        None => Some(ClaudeBodyRetryStage::Thinking),
-        Some(ClaudeBodyRetryStage::Thinking) if tool_signature_error => {
-            Some(ClaudeBodyRetryStage::SignatureSensitive)
-        }
-        Some(ClaudeBodyRetryStage::SignatureSensitive)
-            if super::claude_oauth::body_contains_web_search_history_blocks(request_body) =>
-        {
-            Some(ClaudeBodyRetryStage::WebSearchHistory)
-        }
-        _ => None,
-    }
+    ClaudeBodyRetryStage::from_rejection(message, request_body)
 }
 
 fn claude_sse_error_detector_for(
@@ -33511,28 +33504,6 @@ fn sse_patch_payload(event: &str) -> Option<std::borrow::Cow<'_, str>> {
     Some(payload)
 }
 
-fn replace_first_sse_data_payload(event: &str, payload: &str) -> String {
-    let mut replaced = false;
-    let mut output = String::new();
-    let mut separator = "";
-    for (line, ending) in super::sse_transport::lines_with_endings(event) {
-        if line.starts_with("data:") {
-            if replaced {
-                continue;
-            }
-            output.push_str(separator);
-            output.push_str("data: ");
-            output.push_str(payload);
-            replaced = true;
-        } else {
-            output.push_str(separator);
-            output.push_str(line);
-        }
-        separator = ending;
-    }
-    output
-}
-
 #[derive(Debug, Clone, Copy)]
 struct StreamTimeoutConfig {
     first_byte: Option<Duration>,
@@ -34928,19 +34899,15 @@ mod tests {
             .unwrap();
         let execution = ProviderExecution::from_store(&store, stored).unwrap();
 
+        let stage = ClaudeBodyRetryStage::from_rejection("messages.0.content.0.signature: Extra inputs are not permitted", br#"{"messages":[{"role":"assistant","content":[{"type":"tool_use","signature":"fixture"}]}]}"#).unwrap();
         let next = context
-            .next(
-                &execution,
-                Some(ClaudeBodyRetryStage::Thinking),
-                "body",
-                "thinking",
-            )
+            .next(&execution, Some(stage), "body", "tool_provenance")
             .unwrap();
         assert_eq!(next.attempt(), 1);
-        assert_eq!(next.body_retry_stage, Some(ClaudeBodyRetryStage::Thinking));
+        assert_eq!(next.body_retry_stage, Some(stage));
         assert!(!next.auth_refresh_attempted());
         assert_eq!(next.retry_audit.as_ref().unwrap().stage, "body");
-        assert_eq!(next.retry_audit.as_ref().unwrap().source, "thinking");
+        assert_eq!(next.retry_audit.as_ref().unwrap().source, "tool_provenance");
         assert_eq!(
             next.execution
                 .as_ref()
@@ -34951,10 +34918,7 @@ mod tests {
         let refreshed = next.reserve_auth_refresh(&execution).unwrap();
         assert!(refreshed.auth_refresh_attempted());
         assert_eq!(refreshed.attempt(), 2);
-        assert_eq!(
-            refreshed.body_retry_stage,
-            Some(ClaudeBodyRetryStage::Thinking)
-        );
+        assert_eq!(refreshed.body_retry_stage, Some(stage));
     }
 
     #[tokio::test]
@@ -47646,65 +47610,31 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             "messages.93.content.0.thinking: each thinking block must contain non-whitespace thinking",
             "messages.5.content.0.thinking: each thinking block must contain thinking; signature is empty",
         ] {
-            for stage in [
-                None,
-                Some(ClaudeBodyRetryStage::Thinking),
-                Some(ClaudeBodyRetryStage::SignatureSensitive),
-            ] {
-                assert_eq!(
-                    claude_body_retry_stage_for_error_message(message, stage, b"{}"),
-                    None,
-                );
-            }
+            assert_eq!(claude_body_retry_stage_for_error_message(message, None, b"{}"), None);
         }
     }
 
     #[test]
-    fn claude_retry_stage_ladder_handles_signature_and_tool_errors() {
+    fn claude_history_retry_requires_a_located_foreign_tool_field_and_runs_once() {
+        let body = br#"{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"good"},{"type":"tool_use","extra_content":{"google":{"thought_signature":"other"}}}]}]}"#;
+        let rejected =
+            "messages.0.content.1.tool_use.extra_content: Extra inputs are not permitted";
+        let stage = claude_body_retry_stage_for_error_message(rejected, None, body).unwrap();
         assert_eq!(
-            claude_body_retry_stage_for_error_message(
-                "Invalid signature in thinking block",
-                None,
-                b"{}",
-            ),
-            Some(ClaudeBodyRetryStage::Thinking)
-        );
-        assert_eq!(
-            claude_body_retry_stage_for_error_message(
-                "Invalid signature near tool_use",
-                Some(ClaudeBodyRetryStage::Thinking),
-                b"{}",
-            ),
-            Some(ClaudeBodyRetryStage::SignatureSensitive)
-        );
-        assert_eq!(
-            claude_body_retry_stage_for_error_message(
-                "Invalid signature",
-                Some(ClaudeBodyRetryStage::Thinking),
-                b"{}",
-            ),
+            claude_body_retry_stage_for_error_message(rejected, Some(stage), body),
             None
         );
-    }
-
-    #[test]
-    fn claude_retry_stage_ladder_handles_web_search_errors() {
-        assert_eq!(
-            claude_body_retry_stage_for_error_message(
-                "invalid value: server_tool_use web_search",
-                None,
-                b"{}",
-            ),
-            Some(ClaudeBodyRetryStage::WebSearchHistory)
-        );
-        assert_eq!(
-            claude_body_retry_stage_for_error_message(
-                "Invalid signature",
-                Some(ClaudeBodyRetryStage::SignatureSensitive),
-                br#"{"messages":[{"content":[{"type":"web_search_tool_result"}]}]}"#,
-            ),
-            Some(ClaudeBodyRetryStage::WebSearchHistory)
-        );
+        for message in [
+            "invalid signature",
+            "invalid server_tool_use",
+            "messages.0.content.0.signature: Invalid signature",
+            "messages.0.content.1.input.signature: Extra inputs are not permitted",
+        ] {
+            assert_eq!(
+                claude_body_retry_stage_for_error_message(message, None, body),
+                None
+            );
+        }
     }
 
     #[test]

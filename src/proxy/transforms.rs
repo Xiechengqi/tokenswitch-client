@@ -1071,15 +1071,15 @@ impl StreamFrame {
 }
 
 pub(crate) fn openai_chat_to_kiro(input: &Value) -> Result<Value, TransformError> {
-    openai_chat_to_anthropic_with_policy(input, false, true)
+    openai_chat_to_anthropic_with_policy(input, AnthropicTarget::Kiro)
 }
 
 pub(crate) fn openai_responses_to_kiro(input: &Value) -> Result<Value, TransformError> {
-    openai_responses_to_anthropic_with_policy(input, false, true)
+    openai_responses_to_anthropic_with_policy(input, AnthropicTarget::Kiro)
 }
 
 pub fn openai_chat_to_anthropic(input: &Value) -> Result<Value, TransformError> {
-    openai_chat_to_anthropic_with_policy(input, false, false)
+    openai_chat_to_anthropic_with_policy(input, AnthropicTarget::Generic)
 }
 
 #[cfg(test)]
@@ -1165,8 +1165,7 @@ mod claude_fable52_tests {
 }
 
 pub(crate) fn openai_chat_to_claude_oauth(input: &Value) -> Result<Value, TransformError> {
-    let mut output =
-        openai_chat_to_anthropic_with_policy(input, claude_oauth_system_policy(input), false)?;
+    let mut output = openai_chat_to_anthropic_with_policy(input, AnthropicTarget::ClaudeOAuth)?;
     preserve_claude_tool_strictness(input, &mut output);
     Ok(output)
 }
@@ -1202,6 +1201,48 @@ fn preserve_claude_tool_strictness(input: &Value, output: &mut Value) {
             tool["strict"] = json!(value);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnthropicTarget {
+    Generic,
+    Kiro,
+    ClaudeOAuth,
+}
+
+fn native_claude_output_format(
+    target: AnthropicTarget,
+    input: &Value,
+    format: Option<&Value>,
+) -> Result<Option<Value>, TransformError> {
+    let Some(format) = format
+        .filter(|format| target == AnthropicTarget::ClaudeOAuth && format["type"] == "json_schema")
+    else {
+        return Ok(None);
+    };
+    let descriptor = format.get("json_schema").unwrap_or(format);
+    let model = input["model"].as_str().unwrap_or_default();
+    if !crate::domain::claude_models::claude_model_capability(model)
+        .is_some_and(|cap| cap.supports_native_json_schema())
+    {
+        return if descriptor
+            .get("strict")
+            .or_else(|| format.get("strict"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            Err(TransformError::new(format!(
+                "Claude OAuth strict JSON schema is unsupported for model {model}"
+            )))
+        } else {
+            Ok(None)
+        };
+    }
+    let schema = descriptor
+        .get("schema")
+        .filter(|schema| schema.is_object())
+        .ok_or_else(|| TransformError::new("Claude OAuth json_schema requires a schema object"))?;
+    Ok(Some(json!({"type":"json_schema","schema":schema})))
 }
 
 fn claude_oauth_system_policy(input: &Value) -> bool {
@@ -1262,9 +1303,11 @@ fn emit_pending_claude_system(messages: &mut Vec<Value>, pending: &mut Vec<Value
 
 fn openai_chat_to_anthropic_with_policy(
     input: &Value,
-    preserve_system: bool,
-    preserve_tool_turns: bool,
+    target: AnthropicTarget,
 ) -> Result<Value, TransformError> {
+    let preserve_system =
+        target == AnthropicTarget::ClaudeOAuth && claude_oauth_system_policy(input);
+    let preserve_tool_turns = target == AnthropicTarget::Kiro;
     let messages = input
         .get("messages")
         .and_then(Value::as_array)
@@ -1304,9 +1347,10 @@ fn openai_chat_to_anthropic_with_policy(
             "Claude mid-conversation system instructions require a following user turn",
         ));
     }
-    if let Some(instruction) = input
-        .get("response_format")
-        .and_then(claude_structured_output_instruction)
+    let format = input.get("response_format");
+    let native_format = native_claude_output_format(target, input, format)?;
+    if let Some(instruction) =
+        format.and_then(|format| claude_format_instruction(format, native_format.is_some()))
     {
         if preserve_system {
             system_blocks.push(json!({"type":"text","text":instruction}));
@@ -1350,33 +1394,33 @@ fn openai_chat_to_anthropic_with_policy(
         &mut output,
         &["max_completion_tokens", "max_tokens", "max_output_tokens"],
     );
-    apply_openai_reasoning_to_anthropic(
-        input,
-        &mut output,
-        thinking_history_is_valid,
-        preserve_system,
-    )?;
+    apply_openai_reasoning_to_anthropic(input, &mut output, thinking_history_is_valid, target)?;
     apply_openai_tool_controls_to_anthropic(input, &mut output, None)?;
+    if let Some(format) = native_format {
+        output.entry("output_config").or_insert_with(|| json!({}))["format"] = format;
+    }
 
     Ok(Value::Object(output))
 }
 
 pub fn openai_responses_to_anthropic(input: &Value) -> Result<Value, TransformError> {
-    openai_responses_to_anthropic_with_policy(input, false, false)
+    openai_responses_to_anthropic_with_policy(input, AnthropicTarget::Generic)
 }
 
 pub(crate) fn openai_responses_to_claude_oauth(input: &Value) -> Result<Value, TransformError> {
     let mut output =
-        openai_responses_to_anthropic_with_policy(input, claude_oauth_system_policy(input), false)?;
+        openai_responses_to_anthropic_with_policy(input, AnthropicTarget::ClaudeOAuth)?;
     preserve_claude_tool_strictness(input, &mut output);
     Ok(output)
 }
 
 fn openai_responses_to_anthropic_with_policy(
     input: &Value,
-    preserve_system: bool,
-    preserve_tool_turns: bool,
+    target: AnthropicTarget,
 ) -> Result<Value, TransformError> {
+    let preserve_system =
+        target == AnthropicTarget::ClaudeOAuth && claude_oauth_system_policy(input);
+    let preserve_tool_turns = target == AnthropicTarget::Kiro;
     validate_response_tool_type_collisions(input)?;
     validate_anthropic_tool_search_execution(input)?;
     super::responses_phase::observe_items(input, "input", "messages", "request");
@@ -1414,10 +1458,12 @@ fn openai_responses_to_anthropic_with_policy(
             }
         }
     }
-    if let Some(instruction) = input
+    let format = input
         .pointer("/text/format")
-        .or_else(|| input.get("response_format"))
-        .and_then(claude_structured_output_instruction)
+        .or_else(|| input.get("response_format"));
+    let native_format = native_claude_output_format(target, input, format)?;
+    if let Some(instruction) =
+        format.and_then(|format| claude_format_instruction(format, native_format.is_some()))
     {
         if preserve_system {
             system_blocks.push(json!({"type":"text","text":instruction}));
@@ -1530,15 +1576,34 @@ fn openai_responses_to_anthropic_with_policy(
     ensure_leading_anthropic_user_message(&mut messages);
     let thinking_history_is_valid = trailing_turn_supports_thinking(&messages, fable_tool_turn);
     output.insert("messages".to_string(), Value::Array(messages));
-    apply_openai_reasoning_to_anthropic(
-        input,
-        &mut output,
-        thinking_history_is_valid,
-        preserve_system,
-    )?;
+    apply_openai_reasoning_to_anthropic(input, &mut output, thinking_history_is_valid, target)?;
     apply_openai_tool_controls_to_anthropic(input, &mut output, Some(&tool_context))?;
+    if let Some(format) = native_format {
+        output.entry("output_config").or_insert_with(|| json!({}))["format"] = format;
+    }
 
     Ok(Value::Object(output))
+}
+
+fn claude_format_instruction(format: &Value, native_schema: bool) -> Option<String> {
+    if !native_schema {
+        return claude_structured_output_instruction(format);
+    }
+    // The native format accepts only the schema. Keep the caller's other
+    // format instructions without duplicating the schema in the prompt.
+    let descriptor = format.get("json_schema").unwrap_or(format);
+    let text = |key: &str| {
+        descriptor
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    match (text("name"), text("description")) {
+        (Some(name), Some(description)) => Some(format!("Schema name: {name}\n{description}")),
+        (Some(name), None) => Some(format!("Schema name: {name}")),
+        (None, description) => description.map(str::to_owned),
+    }
 }
 
 fn claude_structured_output_instruction(format: &Value) -> Option<String> {
@@ -7468,7 +7533,7 @@ fn apply_openai_reasoning_to_anthropic(
     input: &Value,
     output: &mut Map<String, Value>,
     thinking_history_is_valid: bool,
-    preserve_effort: bool,
+    target: AnthropicTarget,
 ) -> Result<(), TransformError> {
     let reasoning_effort = input
         .pointer("/reasoning/effort")
@@ -7486,7 +7551,7 @@ fn apply_openai_reasoning_to_anthropic(
     let adaptive_by_default = super::thinking::adaptive_thinking_is_default(model);
     let cannot_disable_thinking = super::thinking::thinking_cannot_be_disabled(model);
     let explicitly_disabled = reasoning_effort.is_some_and(reasoning_explicitly_disabled);
-    let mapped_effort = if preserve_effort
+    let mapped_effort = if target == AnthropicTarget::ClaudeOAuth
         && reasoning_effort == Some("xhigh")
         && crate::domain::claude_models::claude_model_capability(model)
             .is_some_and(|capability| capability.effort_levels.contains(&"xhigh"))
@@ -7498,7 +7563,12 @@ fn apply_openai_reasoning_to_anthropic(
     let adaptive_should_think = adaptive_model && (adaptive_by_default || mapped_effort.is_some());
     let mut thinking_enabled = false;
 
-    if !thinking_history_is_valid {
+    let between_tools = target == AnthropicTarget::ClaudeOAuth
+        && crate::domain::claude_models::claude_model_capability(model)
+            .is_some_and(|cap| cap.id == "claude-sonnet-5-5");
+    if between_tools && (explicitly_disabled || !thinking_history_is_valid) {
+        output.insert("thinking".to_string(), json!({"type":"between_tools"}));
+    } else if !thinking_history_is_valid {
         if cannot_disable_thinking {
             return Err(TransformError::new(
                 "anthropic model requires thinking, but the tool history has no signed thinking block to replay",
@@ -8777,6 +8847,95 @@ mod tests {
             "<system-reminder>\ncall a tool now\n</system-reminder>"
         );
         assert_eq!(responses["messages"][2]["content"][1]["text"], "turn two");
+    }
+
+    #[test]
+    fn claude_oauth_schema_merges_with_effort_on_both_openai_surfaces() {
+        let schema = json!({"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false});
+        for responses in [false, true] {
+            let format = json!({"type":"json_schema","name":"answer","description":"Use metric units.","strict":true,"schema":schema});
+            let mut input = if responses {
+                json!({"input":"hi","instructions":"be brief","reasoning":{"effort":"xhigh"},"text":{"format":format}})
+            } else {
+                json!({"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"reasoning_effort":"xhigh","response_format":{"type":"json_schema","json_schema":format}})
+            };
+            let convert = if responses {
+                openai_responses_to_claude_oauth
+            } else {
+                openai_chat_to_claude_oauth
+            };
+            let generic = if responses {
+                openai_responses_to_anthropic
+            } else {
+                openai_chat_to_anthropic
+            };
+            for model in [
+                "claude-sonnet-5-5",
+                "claude-haiku-5-5",
+                "claude-opus-5-5",
+                "claude-fable-5-2",
+                "claude-opus-4-8",
+                "claude-opus-4-6",
+                "claude-sonnet-4-6",
+            ] {
+                input["model"] = json!(model);
+                let body = convert(&input).unwrap();
+                assert_eq!(
+                    body["output_config"]["format"],
+                    json!({"type":"json_schema","schema":schema})
+                );
+                assert_eq!(
+                    body["output_config"]["effort"],
+                    if matches!(model, "claude-sonnet-4-6" | "claude-opus-4-6") {
+                        "max"
+                    } else {
+                        "xhigh"
+                    }
+                );
+                let system = body["system"].to_string();
+                assert!(
+                    system.contains("be brief")
+                        && system.contains("Schema name: answer")
+                        && system.contains("Use metric units.")
+                        && !system.contains("additionalProperties")
+                );
+                assert!(generic(&input)
+                    .unwrap()
+                    .pointer("/output_config/format")
+                    .is_none());
+            }
+            input["model"] = json!("claude-unknown");
+            assert!(convert(&input)
+                .unwrap_err()
+                .to_string()
+                .contains("strict JSON schema"));
+            input["model"] = json!("claude-sonnet-5-5");
+            if responses {
+                input["reasoning"]["effort"] = json!("none");
+            } else {
+                input["reasoning_effort"] = json!("none");
+            }
+            let off = convert(&input).unwrap();
+            assert_eq!(off["thinking"], json!({"type":"between_tools"}));
+            assert!(off.pointer("/output_config/effort").is_none());
+            assert_eq!(off["output_config"]["format"]["schema"], schema);
+
+            input["model"] = json!("claude-haiku-5-5");
+            let function = json!({"name":"lookup","parameters":{"type":"object"}});
+            if responses {
+                input["reasoning"]["effort"] = json!("high");
+                input["tools"] = json!([{"type":"function","name":"lookup","parameters":function["parameters"]}]);
+            } else {
+                input["reasoning_effort"] = json!("high");
+                input["tools"] = json!([{"type":"function","function":function}]);
+            }
+            input["tool_choice"] = json!("required");
+            let forced = convert(&input).unwrap();
+            assert_eq!(forced["tool_choice"]["type"], "any");
+            assert_eq!(forced["thinking"]["type"], "disabled");
+            assert!(forced.pointer("/output_config/effort").is_none());
+            assert_eq!(forced["output_config"]["format"]["schema"], schema);
+        }
     }
 
     #[test]

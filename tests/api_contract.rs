@@ -3972,9 +3972,6 @@ async fn claude_oauth_legacy_forward_and_typed_plan_share_the_contract() {
             .is_none());
         assert!(headers.get("sec-fetch-mode").is_none());
         assert_eq!(body["model"], "claude-sonnet-4-6");
-        assert!(body["system"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("cch=") && !text.contains("cch=00000")));
         if path_and_query.starts_with("/v1/messages/count_tokens") {
             assert!(body.get("stream").is_none());
             assert!(body.get("max_tokens").is_none());
@@ -3982,6 +3979,12 @@ async fn claude_oauth_legacy_forward_and_typed_plan_share_the_contract() {
                 .get("anthropic-beta")
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|value| value.contains("token-counting")));
+            assert!(body.get("system").is_none());
+            assert!(body.get("metadata").is_none());
+        } else {
+            assert!(body["system"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("cch=") && !text.contains("cch=00000")));
         }
     }
 }
@@ -4126,6 +4129,10 @@ async fn claude_count_tokens_uses_oauth_contract_without_generation_usage() {
                             "temperature": 0.2,
                             "top_p": 0.9,
                             "stream": true,
+                            "metadata": {"session_id":"count-only"},
+                            "system":"original instructions",
+                            "thinking":{"type":"adaptive"},
+                            "tool_choice":{"type":"auto"},
                             "output_config": {"effort": "high"},
                             "anthropic_beta": ["effort-2025-11-24"],
                             "messages": [{"role": "user", "content": "count me"}]
@@ -4158,14 +4165,15 @@ async fn claude_count_tokens_uses_oauth_contract_without_generation_usage() {
         "temperature",
         "top_p",
         "stream",
-        "output_config",
+        "metadata",
         "anthropic_beta",
     ] {
         assert!(body.get(field).is_none(), "unexpected field: {field}");
     }
-    assert!(body["system"][0]["text"]
-        .as_str()
-        .is_some_and(|text| text.contains("cch=")));
+    assert_eq!(body["system"], "original instructions");
+    assert_eq!(body["thinking"], json!({"type":"adaptive"}));
+    assert_eq!(body["tool_choice"], json!({"type":"auto"}));
+    assert_eq!(body["output_config"], json!({"effort":"high"}));
     assert!(state
         .usage_snapshot()
         .await
@@ -5225,11 +5233,13 @@ async fn claude_oauth_body_retry_stays_on_original_provider() {
     let oauth_requests_for_route = Arc::clone(&oauth_requests);
     let oauth_upstream = Router::new().route(
         "/v1/messages",
-        post(move || {
+        post(move |Json(body): Json<Value>| {
             let oauth_requests = Arc::clone(&oauth_requests_for_route);
             async move {
                 let attempt = oauth_requests.fetch_add(1, Ordering::SeqCst);
-                if attempt == 0 {
+                let field = body.pointer("/messages/1/content/0/extra_content");
+                assert_eq!(field.is_some(), attempt == 0);
+                if field.is_some() {
                     Response::builder()
                         .status(StatusCode::BAD_REQUEST)
                         .header("content-type", "application/json")
@@ -5238,7 +5248,7 @@ async fn claude_oauth_body_retry_stays_on_original_provider() {
                                 "type": "error",
                                 "error": {
                                     "type": "invalid_request_error",
-                                    "message": "invalid thinking signature"
+                                    "message": "messages.1.content.0.tool_use.extra_content: Extra inputs are not permitted"
                                 }
                             })
                             .to_string(),
@@ -5322,7 +5332,9 @@ async fn claude_oauth_body_retry_stays_on_original_provider() {
                 json!({
                     "model": "claude-sonnet-4",
                     "max_tokens": 16,
-                    "messages": [{"role": "user", "content": "ping"}],
+                    "messages": [{"role": "user", "content": "ping"},{"role":"assistant","content":[
+                        {"type":"tool_use","name":"Read","id":"toolu_one","input":{"p":"a"},"extra_content":{"google":{"thought_signature":"foreign"}}}
+                    ]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_one","content":"ok"}]}],
                     "stream": false
                 }),
             )

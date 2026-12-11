@@ -311,6 +311,28 @@ pub(super) fn lines_with_endings(mut text: &str) -> impl Iterator<Item = (&str, 
     })
 }
 
+pub(super) fn replace_first_sse_data_payload(event: &str, payload: &str) -> String {
+    let mut replaced = false;
+    let mut output = String::new();
+    let mut separator = "";
+    for (line, ending) in lines_with_endings(event) {
+        if line == "data" || line.starts_with("data:") {
+            if replaced {
+                continue;
+            }
+            output.push_str(separator);
+            output.push_str("data: ");
+            output.push_str(payload);
+            replaced = true;
+        } else {
+            output.push_str(separator);
+            output.push_str(line);
+        }
+        separator = ending;
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

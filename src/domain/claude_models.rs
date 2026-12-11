@@ -20,7 +20,25 @@ impl ClaudeModelCapability {
     /// The reviewed 5.5 protocol rejects forced tools even without an explicit
     /// thinking setting. Preserve the caller's constraint by rejecting it.
     pub fn supports_forced_tool_choice(&self) -> bool {
-        self.id != "claude-opus-5-5"
+        !matches!(self.id, "claude-opus-5-5" | "claude-sonnet-5-5")
+    }
+
+    pub fn supports_native_json_schema(&self) -> bool {
+        matches!(
+            self.id,
+            "claude-sonnet-4-6"
+                | "claude-opus-4-6"
+                | "claude-opus-4-8"
+                | "claude-haiku-4-5-20251001"
+                | "claude-fable-5-2"
+                | "claude-opus-5-5"
+                | "claude-sonnet-5-5"
+                | "claude-haiku-5-5"
+        )
+    }
+
+    pub fn adaptive_only_binding(&self) -> bool {
+        matches!(self.id, "claude-sonnet-5-5" | "claude-haiku-5-5")
     }
 }
 
@@ -38,7 +56,7 @@ pub(crate) fn canonical_effort_name(value: &str) -> Option<&'static str> {
 }
 
 /// Sanitized subset of the model catalog embedded in official Claude Code
-/// 2.1.280, extended by the reviewed 2.1.321 Fable 5.2 capture. This is the
+/// 2.1.280, extended with the 2.1.321 Fable 5.2 and 2.1.345 model evidence. This is the
 /// single runtime truth for model-gated OAuth behavior and static discovery;
 /// unknown models deliberately receive no capability.
 pub const CLAUDE_MODEL_CAPABILITIES: &[ClaudeModelCapability] = &[
@@ -68,6 +86,34 @@ pub const CLAUDE_MODEL_CAPABILITIES: &[ClaudeModelCapability] = &[
         mid_conversation_tool_changes: true,
         per_turn_effort: true,
         per_turn_timing: true,
+        web_search: true,
+    },
+    ClaudeModelCapability {
+        id: "claude-sonnet-5-5",
+        context_window: 1_000_000,
+        max_output_tokens: 128_000,
+        input_modalities: TEXT_IMAGE,
+        effort_levels: FULL_EFFORT,
+        dynamic_thinking: true,
+        rejects_disabled_thinking: true,
+        mid_conversation_system: true,
+        mid_conversation_tool_changes: true,
+        per_turn_effort: true,
+        per_turn_timing: true,
+        web_search: true,
+    },
+    ClaudeModelCapability {
+        id: "claude-haiku-5-5",
+        context_window: 1_000_000,
+        max_output_tokens: 128_000,
+        input_modalities: TEXT_IMAGE,
+        effort_levels: FULL_EFFORT,
+        dynamic_thinking: true,
+        rejects_disabled_thinking: false,
+        mid_conversation_system: true,
+        mid_conversation_tool_changes: true,
+        per_turn_effort: true,
+        per_turn_timing: false,
         web_search: true,
     },
     ClaudeModelCapability {
@@ -202,7 +248,11 @@ pub fn supports_preserved_thinking(model: &str) -> bool {
     claude_model_capability(model).is_some_and(|capability| {
         matches!(
             capability.id,
-            "claude-fable-5-1" | "claude-fable-5-2" | "claude-opus-5-5"
+            "claude-fable-5-1"
+                | "claude-fable-5-2"
+                | "claude-opus-5-5"
+                | "claude-sonnet-5-5"
+                | "claude-haiku-5-5"
         )
     })
 }

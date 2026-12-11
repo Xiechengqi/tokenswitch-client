@@ -96,6 +96,24 @@ const operationSpecs = Object.freeze({
     expectedPlan: Object.freeze({ planType: "claude_max_20x", planLabel: "Claude Max 20x" }),
     exactModel: "claude-fable-5-2",
   }),
+  sonnet_5_5: Object.freeze({
+    accountEnv: "CLAUDE_OAUTH_TEST_ACCOUNT",
+    providerEnv: "TOKENSWITCH_CLAUDE_SONNET_5_5_PROVIDER_ID",
+    shareEnv: "TOKENSWITCH_CLAUDE_SONNET_5_5_SHARE_ID",
+    modelEnv: "TOKENSWITCH_CLAUDE_SONNET_5_5_MODEL",
+    receiptEnv: "CLAUDE_SONNET_5_5_REAL_RECEIPT_FILE",
+    expectedPlan: null,
+    exactModel: "claude-sonnet-5-5",
+  }),
+  haiku_5_5: Object.freeze({
+    accountEnv: "CLAUDE_OAUTH_TEST_ACCOUNT",
+    providerEnv: "TOKENSWITCH_CLAUDE_HAIKU_5_5_PROVIDER_ID",
+    shareEnv: "TOKENSWITCH_CLAUDE_HAIKU_5_5_SHARE_ID",
+    modelEnv: "TOKENSWITCH_CLAUDE_HAIKU_5_5_MODEL",
+    receiptEnv: "CLAUDE_HAIKU_5_5_REAL_RECEIPT_FILE",
+    expectedPlan: null,
+    exactModel: "claude-haiku-5-5",
+  }),
 });
 
 function env(name, fallback = "") {
@@ -162,7 +180,7 @@ if (!spec) {
       verificationState: "blocked_inputs",
       liveState: "live_pending",
       missingInputs: [
-        "--operation oauth_inference|max_5x_plan|max_20x_plan|fable_5_1|opus_5_5|fable_5_2",
+        "--operation oauth_inference|max_5x_plan|max_20x_plan|fable_5_1|opus_5_5|fable_5_2|sonnet_5_5|haiku_5_5",
       ],
     }),
   );
@@ -672,7 +690,7 @@ function expectedDecisions() {
       rateLimitScope: "fable_pool",
       modelFallback: "disabled",
     });
-  } else if (operation === "opus_5_5") {
+  } else if (["opus_5_5", "sonnet_5_5", "haiku_5_5"].includes(operation)) {
     Object.assign(decisions, {
       modelFallback: "disabled",
       context1mProbe: "bounded_small_request",

@@ -59,11 +59,11 @@ pub(crate) fn strip_unsigned_blank_thinking(body: &mut Value) -> Result<usize, P
 }
 
 pub(crate) fn apply_preserved_thinking_binding(body: &mut Value) -> bool {
-    let supported = body
+    let model = body
         .get("model")
         .and_then(Value::as_str)
-        .is_some_and(crate::domain::claude_models::supports_preserved_thinking);
-    if !supported
+        .unwrap_or_default();
+    if !crate::domain::claude_models::supports_preserved_thinking(model)
         || matches!(
             body.pointer("/tool_choice/type").and_then(Value::as_str),
             Some("any" | "tool")
@@ -75,9 +75,12 @@ pub(crate) fn apply_preserved_thinking_binding(body: &mut Value) -> bool {
         if !matches!(
             thinking.get("type").and_then(Value::as_str),
             Some("adaptive" | "enabled")
-        ) || thinking
-            .pointer("/block_binding/prefix_mismatch_behavior")
-            .is_some()
+        ) || (thinking["type"] == "enabled"
+            && crate::domain::claude_models::claude_model_capability(model)
+                .is_some_and(|capability| capability.adaptive_only_binding()))
+            || thinking
+                .pointer("/block_binding/prefix_mismatch_behavior")
+                .is_some()
             || thinking
                 .get("block_binding")
                 .is_some_and(|value| !value.is_object())
