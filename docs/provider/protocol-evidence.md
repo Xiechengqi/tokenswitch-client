@@ -2,6 +2,12 @@
 
 The Antigravity entries record research and implementation before retirement. See the [current Antigravity status](antigravity-oauth.md).
 
+## 2026-12-11 · Fixed-account Grok forwarding
+
+The CLI catalog ETag and handling of legacy X search names were checked against `grok2api@8535932b` (`backend/internal/infra/provider/cli/adapter.go` and `responses_x_search_filter.go`). Explicit content and account refusal markers were checked against `sub2api@ab99d56e` (`backend/internal/service/grok_upstream_errors.go`). The documented `xs_` and `as_` custom call IDs were checked against its `b87e2672` revision (`backend/internal/pkg/apicompat/responses_server_side_search.go`). The Server applies these rules to the bound credential and uses the configured CLI host for model discovery. Ordinary managed HTTP and WS-to-HTTP fallback both resolve to the CLI Responses host. Native WebSocket and media use the direct xAI host. The historical R6 validation counts apply to the R6 revision.
+
+Local fixtures cover content refusals, client tool declarations, conditional catalog refresh and pre-upstream rejection of remote compact. Live inference and media require independent fixed-account receipts. [Grok OAuth forwarding](grok-oauth.md)
+
 ## 2026-12-11 · OpenAI OAuth 兼容
 
 核对 CLIProxyAPI `8aaf875c8dddf577d47f57b01206bdffa255ddbb` 的 Claude / Chat → Codex 转换器、WebSocket 错误测试及 `internal/registry/models/codex_client_models.json`。该版本的 `gpt-6.2-sol` 清单仅列出 text、image。Chat 转换器区分自定义工具的原始输入与函数参数，显式调用 ID 可关联较早轮次的工具结果。对照 codex2api `f673d80d0c91531dbed88cab3b4135730de30d38` 的会话头处理、账号模型能力与到期缓存逻辑。两份源码均为只读协议证据。

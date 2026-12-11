@@ -3410,6 +3410,7 @@ dependencies = [
  "rsa",
  "rusqlite",
  "russh",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",

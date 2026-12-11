@@ -67,7 +67,7 @@ HTTP 四入口及 WebSocket 共用按协议路径的请求清理。只有请求 
 
 Provider 不存在、绑定缺失、账号不可用、并发饱和或处于 cooldown 时请求直接失败。即使仓库中存在第二个健康的 Grok Provider 或账号，也不会成为候选。
 
-旧配置只要存在有效的 Grok account binding，该 binding 也是 authoritative managed OAuth 身份；残留的 `OPENAI_API_KEY` 不能把请求降级成静态凭据，也不能关闭 CLI endpoint/header contract。Grok inference endpoint 对新 profile 和 legacy compatibility plan 都固定为官方 `https://api.x.ai/v1`，配置中的 base URL override 会被忽略并产生 runtime warning。
+旧配置只要存在有效的 Grok account binding，该 binding 也是 authoritative managed OAuth 身份；残留的 `OPENAI_API_KEY` 不能把请求降级成静态凭据，也不能关闭 CLI endpoint/header contract。新旧 profile 的运行计划基址均固定为 `https://api.x.ai/v1`。受管 HTTP 推理、网络 Provider 检查与 WS→HTTP fallback 在发送前解析到 `https://cli-chat-proxy.grok.com/v1/responses`。原生 WebSocket 使用 `wss://api.x.ai/v1/responses`，媒体使用 `https://api.x.ai/v1`。Debug 日志记录操作、最终服务主机和出站 CLI 版本。
 
 ## HTTP 与 SSE
 
@@ -80,7 +80,7 @@ HTTP 和 SSE 共用同一份 Grok request contract：
 - Responses body 会清理不受支持的字段，并校验 reasoning、tool 和 `encrypted_content` 形状。有精确 fresh catalog capability 时，HTTP、WebSocket 与 WS→HTTP fallback 的 effort 只接受该模型有序菜单中的 `none|minimal|low|medium|high|xhigh|max`；显式 `supports_reasoning_effort=false` 会删除 effort，但保留独立的 summary 控制。没有 fresh capability 时沿用既有保守静态判断，stale catalog 不能扩大权限。Codex Responses Lite 的 `additional_tools` 接受可选的规范 `role=developer`，随后把工具提升到 xAI 顶层 tools；完全相同的声明会去重，同名不同定义、其他 role、未知字段或无法无损映射的工具仍在本地 `422` fail closed。
 - 最终 Grok 工具清理会将缺失、`null` 或空数组的 `tools` 与孤立的 `tool_choice` 一起省略；对象型强制选择必须匹配清理后保留的工具类型，函数选择还必须精确匹配已声明函数名，否则省略无效选择。普通 `auto|none|required`、合法函数和 hosted 工具选择保持原有行为。HTTP Responses、Chat 转换、WebSocket `response.create` 及其 HTTP fallback 使用同一请求准备规则；不凭空注入工具。
 - Claude Messages 的客户端 function tools 会转换为 xAI Responses 的扁平声明（顶层 `name` / `description` / `parameters`），Anthropic hosted web search 会转换为 xAI `web_search`，不会把 Chat Completions 专用的嵌套 `function` 对象发给 xAI。
-- 普通 Responses HTTP/WS body 的 `prompt_cache_key` 由 Server 强制绑定到隔离后的 conversation id，客户端值不能覆盖；compact 请求只保留会话 header，body 必须省略 `prompt_cache_key`。
+- 普通 Responses HTTP/WS body 的 `prompt_cache_key` 由 Server 强制绑定到隔离后的 conversation id，客户端值不能覆盖。远程 `/responses/compact` 的 POST 和支持 WebSocket 升级的 GET 别名在固定绑定解析后返回 HTTP 422（`tokenswitch_protocol_incompatible`），上游提交次数为零。普通 `/responses` 仍接受经过校验的历史 compaction item。
 - 首次 401 允许对原账号强制 refresh 一次，再用新 Authorization 重放原请求；第二次 401 直接返回并只冷却原账号。
 - 429、403、5xx、网络错误或流内错误都不能触发跨 Provider/账号重放。
 - SSE 已向下游提交业务事件后不会透明重放完整请求。
@@ -93,7 +93,7 @@ OAuth 凭据发生轮换时，Server 先原子持久化候选账号快照，再�
 
 ## Hosted Search 响应语义
 
-Grok Responses 的 hosted `web_search_call` 和 `custom_tool_call`/`x_search` 是服务端工具，不是需要客户端执行的普通 function tool：
+Grok Responses 以 `web_search_call`、`x_search_call` 和 custom 调用的 `xs_` / `as_` call ID 识别服务端搜索。旧 X 工具名仅在无 namespace 且客户端未声明该名称时按托管搜索解释。显式声明的同名调用和普通 `x_lookup` 保留客户端工具语义。附件搜索由上游执行。
 
 - 流式和非流式桥都输出 Anthropic `server_tool_use`，随后输出匹配的 `web_search_tool_result` 或 `x_search_tool_result`。
 - 事件缺失 `output_index` 时按 item id 关联 added/done/input 事件，避免把并行搜索结果附着到错误 content block。
@@ -126,7 +126,7 @@ Grok Responses WebSocket 使用固定 `wss://api.x.ai/v1/responses`，并复用 
 - fallback 请求保持原 Provider、账号、conversation id、turn 和 single-model policy。
 - 裸 Responses body、nested `response.create.response` 和 flat `response.create` 使用同一清洗合同：删除 WS 不适用的 stream/background 字段、强制 `store=true`，并在带 `previous_response_id` 时删除重复 instructions。
 - `websocket` capability 未验证时在连接上游前返回 `503`。
-- 握手 HTTP 响应与普通 HTTP/媒体响应一样更新 entitlement header evidence，并把 403/5xx cooldown 只记录到绑定账号。
+- 握手、HTTP 和媒体沿用绑定账号的 entitlement 响应头。明确的内容审核 403 只结束当前请求。账号级、冲突或未知 403 仍触发原账号冷却；内容拒绝不会覆盖已验证的媒体能力。Router 的 `user_model_route_client_banned` 在选取 Share 前返回，可由 `x-tokenswitch-error-scope: router` 和 `Retry-After` 定位。
 
 生产中 WebSocket 上游不可配置。仅 `cfg(test)` 的 Driver option `testGrokWebsocketUrl` 可指向 loopback mock。
 
@@ -157,7 +157,7 @@ GR-N1 在 Grok Responses 的 HTTP JSON、SSE 和原生 WebSocket rail 上记录�
 
 `anomalous_dump` 仅表示流中出现单个至少 1024 字符的可见 bulk fragment，供后续人工评估；它不是厂商错误信号。所有分类都在原响应旁路完成，SSE 字节保持不变，不 hold、不自动重试、不切换账号、不写 cooldown，也不改变成功/失败或 terminal 语义。只有未来真实 receipt 给出明确且可复现的厂商失败码后，才可另行评审同账号、pre-commit、共享预算内的一次恢复；本指标本身不得成为恢复条件。
 
-GR-05 的 remote compaction 保持运行时禁用。只有固定 OAuth rail 的真实上游 receipt 能证明协议存在且完成独立的 scope、AEAD、TTL、失败语义与降级评审后才可另行设计；当前不采用 Grok Web Cookie、跨账号 cache，也不采用 sub2api 的账号池、商业路由或 fallback 逻辑。
+GR-05 的 remote compaction 保持运行时禁用。当前公开推理路由仅转发请求中的合法历史项；保存、按 ID 取回和删除响应以及代理端生成摘要均未开放。只有固定 OAuth rail 的真实上游 receipt 能证明协议存在且完成独立的 scope、AEAD、TTL、失败语义与降级评审后才可另行设计；当前不采用 Grok Web Cookie、跨账号 cache，也不采用 sub2api 的账号池、商业路由或 fallback 逻辑。
 
 ## 媒体能力
 
@@ -186,7 +186,7 @@ Grok 图片是 direct-XAI 实验能力，不代表 Build OAuth 官方保证。�
 Share URL 下的 `GET /v1/models` 使用该 Share 的 Codex Surface 绑定账号 access token 请求固定的 Grok CLI models endpoint：
 
 - 缓存按账号隔离，默认 TTL 为 300 秒，可通过 `TOKENSWITCH_GROK_MODELS_TTL_SECONDS` 在 1 秒到 24 小时范围内调整。
-- 支持 ETag/304；成功目录记录抓取时间。
+- 成功的受管 HTTP、SSE 或 WS→HTTP 响应带有变化的 `x-models-etag` 时，后台按出站凭据和 Provider 绑定重新读取目录。冷启动读取一次，已有目录使用其自身的 ETag 发条件 GET，304 可续期。每个绑定同时仅有一次后台请求，完成后退避 60 秒，全进程最多并发 8 次。推理请求无需等待目录网络 I/O。
 - 遇到可重试的网络或上游故障时，可返回同一绑定最近 24 小时内的完整目录，标记 `stale=true`。缺少这份目录时返回发现错误。
 - 上游目录响应体上限为 1 MiB，超限按上游失败处理。
 - entry 支持纯字符串以及 `id`、`model`、`modelId`、`name`、`_meta.model`、`_meta.modelId`，按该优先级选取标识；`hidden=true` 或 `_meta.hidden=true` 不对外发布。
@@ -224,12 +224,12 @@ GR-N3 的本地 fixture 已覆盖菜单顺序/去重、minimal/max、default mem
 | 变量 | 作用 |
 | --- | --- |
 | `TOKENSWITCH_CLIENT_XAI_CLIENT_ID` | 覆盖 xAI public client id；通常留空 |
-| `TOKENSWITCH_GROK_CLI_VERSION` | CLI version，默认 `1.0.13` |
-| `TOKENSWITCH_GROK_CLI_USER_AGENT` | 完整 CLI User-Agent 覆盖 |
+| `TOKENSWITCH_GROK_CLI_VERSION` | CLI SemVer，最低及默认均为 `1.0.13`。低版本与无效值回落至默认 |
+| `TOKENSWITCH_GROK_CLI_USER_AGENT` | 完整 CLI User-Agent 覆盖。以 `grok-shell/` 开头时，版本须和出站版本一致 |
 | `TOKENSWITCH_GROK_MODELS_TTL_SECONDS` | 模型目录缓存 TTL，默认 300 秒，范围 1-86400 秒 |
 | `TOKENSWITCH_GROK_OAUTH_CAPABILITIES` | 逗号分隔的 capability bootstrap，或 `all` |
 
-升级后需重新构建并重启 Server。已有部署若显式设置了旧的 `TOKENSWITCH_GROK_CLI_VERSION` 或 `TOKENSWITCH_GROK_CLI_USER_AGENT`，还需删除旧覆盖或同步更新；环境变量仍优先于内置默认值。在宿主机执行 `grok update` 不会修改 Server 自己发送的身份。
+版本策略随 Server 构建发布。宿主机的 `grok update` 仅更新本地 CLI。运维可用 Debug 日志中的 `operation`、`host` 和 `cli_version` 核对 Server 的出站身份。
 
 重点监控：
 

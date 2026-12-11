@@ -131,6 +131,8 @@ impl StreamEventTransformer {
         upstream: Option<UpstreamFormat>,
     ) -> Self {
         let downstream = downstream_format_for_route(route);
+        let grok_search = (stored.provider_type == ProviderType::GrokOAuth)
+            .then(|| super::grok::HostedSearchTools::new(&responses_tool_context));
         let bridge = match (upstream, downstream) {
             (Some(UpstreamFormat::OpenAiResponses), UpstreamFormat::OpenAiResponses)
                 if stored.provider_type == ProviderType::GrokOAuth
@@ -143,6 +145,7 @@ impl StreamEventTransformer {
             (Some(UpstreamFormat::OpenAiResponses), UpstreamFormat::AnthropicMessages) => Some(
                 StreamBridgeState::ResponsesAnthropic(ResponsesAnthropicState {
                     codex_search_name: responses_tool_context.codex_search_name.clone(),
+                    grok_search,
                     ..Default::default()
                 }),
             ),
@@ -186,6 +189,7 @@ impl StreamEventTransformer {
             ),
             (Some(UpstreamFormat::OpenAiResponses), UpstreamFormat::OpenAiChat) => {
                 let mut state = ResponsesChatState::new(downstream_include_usage);
+                state.grok_search = grok_search;
                 if stored.provider_type == ProviderType::CodexOAuth {
                     state.images = Some(Vec::new());
                     state.declared = responses_tool_context.codex_chat.clone();
@@ -212,9 +216,13 @@ impl StreamEventTransformer {
             (Some(UpstreamFormat::AnthropicMessages), UpstreamFormat::GeminiNative) => Some(
                 StreamBridgeState::ToGemini(Box::new(ToGeminiState::anthropic())),
             ),
-            (Some(UpstreamFormat::OpenAiResponses), UpstreamFormat::GeminiNative) => Some(
-                StreamBridgeState::ToGemini(Box::new(ToGeminiState::responses())),
-            ),
+            (Some(UpstreamFormat::OpenAiResponses), UpstreamFormat::GeminiNative) => {
+                let mut state = ToGeminiState::responses();
+                if let ToAnthropicSource::Responses(source) = &mut state.source {
+                    source.grok_search = grok_search;
+                }
+                Some(StreamBridgeState::ToGemini(Box::new(state)))
+            }
             (Some(UpstreamFormat::OpenAiChat), UpstreamFormat::GeminiNative) => {
                 let mut state = ToGeminiState::chat();
                 if let ToAnthropicSource::Chat(chat) = &mut state.source {
@@ -850,6 +858,7 @@ fn custom_tool_input_from_function_arguments(arguments: &str) -> String {
 #[derive(Debug, Default)]
 struct ResponsesAnthropicState {
     codex_search_name: Option<std::sync::Arc<str>>,
+    grok_search: Option<super::grok::HostedSearchTools>,
     next_block_index: u64,
     message_started: bool,
     text_block: Option<BlockState>,
@@ -1137,7 +1146,7 @@ impl ResponsesAnthropicState {
         if item.get("type").and_then(Value::as_str) == Some("reasoning") {
             return self.ensure_message_start(input);
         }
-        if hosted_search_name(item).is_some() {
+        if hosted_search_name(item, self.grok_search).is_some() {
             let output_index = response_output_index(input).unwrap_or_else(|| {
                 -(i64::try_from(self.item_ids.len())
                     .unwrap_or(i64::MAX)
@@ -1419,7 +1428,11 @@ impl ResponsesAnthropicState {
             );
             return frames;
         }
-        if hosted_search_name(item).is_some() {
+        let previous_search = self
+            .item_output_index(input, item)
+            .and_then(|index| self.pending_tool_items.get(&index))
+            .and_then(|pending| hosted_search_name(pending, self.grok_search));
+        if previous_search.is_some() || hosted_search_name(item, self.grok_search).is_some() {
             return self.finish_hosted_search(input, item);
         }
         if !matches!(
@@ -1634,9 +1647,20 @@ impl ResponsesAnthropicState {
             .remove(&output_index)
             .unwrap_or_else(|| json!({}));
         merge_bridge_item(&mut effective_item, item);
-        let Some(name) = hosted_search_name(&effective_item) else {
+        let Some(name) = hosted_search_name(&effective_item, self.grok_search) else {
             return Vec::new();
         };
+        let arguments = self.pending_tool_arguments.remove(&output_index);
+        if name == "attachment_search" {
+            self.pending_custom_inputs.remove(&output_index);
+            mark_response_item_emitted(
+                &mut self.completed_tool_items,
+                input,
+                Some(&effective_item),
+                &self.item_ids,
+            );
+            return Vec::new();
+        }
         let query = if name == "web_search" {
             effective_item
                 .pointer("/action/query")
@@ -1651,7 +1675,13 @@ impl ResponsesAnthropicState {
             hosted_search_query(
                 pending
                     .done
-                    .or_else(|| effective_item.get("input").cloned())
+                    .or_else(|| {
+                        effective_item
+                            .get("input")
+                            .or_else(|| effective_item.get("arguments"))
+                            .cloned()
+                    })
+                    .or_else(|| arguments.map(Value::String))
                     .unwrap_or_else(|| Value::String(pending.delta)),
             )
         };
@@ -4284,6 +4314,8 @@ impl ChatAnthropicState {
 #[derive(Debug)]
 struct ResponsesChatState {
     declared: transforms::DeclaredChatTools,
+    grok_search: Option<super::grok::HostedSearchTools>,
+    grok_hosted_ids: BTreeSet<String>,
     response_id: String,
     model: String,
     created: i64,
@@ -4304,6 +4336,8 @@ impl Default for ResponsesChatState {
     fn default() -> Self {
         Self {
             declared: Default::default(),
+            grok_search: None,
+            grok_hosted_ids: BTreeSet::new(),
             response_id: String::new(),
             model: String::new(),
             created: super::openai_chat_compat::unix_timestamp_seconds(),
@@ -4325,6 +4359,7 @@ impl Default for ResponsesChatState {
 #[derive(Debug, Default)]
 struct ResponsesChatToolState {
     native_custom: bool,
+    grok_hosted: bool,
     downstream_index: Option<u64>,
     call_id: String,
     name: String,
@@ -4403,6 +4438,7 @@ impl ResponsesChatState {
             .saturating_add(self.message_phases.retained_bytes())
             .saturating_add(tools)
             .saturating_add(item_ids)
+            .saturating_add(string_set_bytes(&self.grok_hosted_ids))
             .saturating_add(string_set_bytes(&self.emitted_text_items))
             .saturating_add(string_set_bytes(&self.emitted_reasoning_items))
             .saturating_add(string_set_bytes(&self.emitted_annotations))
@@ -4566,6 +4602,25 @@ impl ResponsesChatState {
         if self.completed {
             return Vec::new();
         }
+        if self.grok_search.is_some()
+            && input
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        "response.function_call_arguments.delta"
+                            | "response.function_call_arguments.done"
+                            | "response.custom_tool_call_input.delta"
+                            | "response.custom_tool_call_input.done"
+                    )
+                })
+            && response_output_index(input)
+                .and_then(|i| self.tools.get(&i))
+                .is_some_and(|tool| tool.grok_hosted)
+        {
+            return Vec::new();
+        }
         match input.get("type").and_then(Value::as_str) {
             Some("response.created" | "response.in_progress" | "response.queued") => {
                 self.capture_response_identity(input);
@@ -4716,6 +4771,9 @@ impl ResponsesChatState {
         let Some(item) = input.get("item") else {
             return Vec::new();
         };
+        if self.grok_hosted_item(input, item) {
+            return Vec::new();
+        }
         self.remember_item_identity(input, item);
         if !is_responses_tool_call(item) {
             return Vec::new();
@@ -4796,6 +4854,9 @@ impl ResponsesChatState {
         let Some(item) = input.get("item") else {
             return Vec::new();
         };
+        if self.grok_hosted_item(input, item) {
+            return Vec::new();
+        }
         self.remember_item_identity(input, item);
         if item.get("type").and_then(Value::as_str) == Some("reasoning") {
             let mut frames = Vec::new();
@@ -4882,6 +4943,56 @@ impl ResponsesChatState {
         frames
     }
 
+    // Done events may omit the call ID. Keep ownership with the output item
+    // across its input deltas and the terminal response snapshot.
+    fn grok_hosted_item(&mut self, input: &Value, item: &Value) -> bool {
+        let Some(tools) = self.grok_search else {
+            return false;
+        };
+        let id = item
+            .get("id")
+            .or_else(|| input.get("item_id"))
+            .and_then(Value::as_str);
+        let call = item.get("call_id").and_then(Value::as_str);
+        let keys = [
+            id.map(|s| format!("item:{s}")),
+            call.map(|s| format!("call:{s}")),
+        ];
+        let index = response_output_index(input);
+        let slot = index
+            .and_then(|i| self.tools.get(&i))
+            .filter(|tool| tool.grok_hosted);
+        let same_slot = slot.is_some_and(|tool| {
+            id.zip(index.and_then(|i| self.item_ids.get(&i)))
+                .is_none_or(|(id, old)| id == old)
+                && call.is_none_or(|id| tool.call_id.is_empty() || tool.call_id == id)
+        });
+        let hosted = same_slot
+            || tools.kind(item).is_some()
+            || keys
+                .iter()
+                .flatten()
+                .any(|id| self.grok_hosted_ids.contains(id));
+        if hosted {
+            self.grok_hosted_ids.extend(keys.into_iter().flatten());
+            if let Some(index) = index {
+                if let Some(id) = id {
+                    self.item_ids.insert(index, id.to_owned());
+                }
+                let tool = self.tools.entry(index).or_default();
+                tool.grok_hosted = true;
+                if let Some(call) = call {
+                    tool.call_id = call.to_owned();
+                }
+            }
+        } else if slot.is_some() {
+            if let Some(index) = index {
+                self.tools.remove(&index);
+            }
+        }
+        hosted
+    }
+
     fn update_tool_identity(&mut self, output_index: i64, item: &Value) {
         let state = self.tools.entry(output_index).or_default();
         state.custom = item.get("type").and_then(Value::as_str) == Some("custom_tool_call");
@@ -4908,6 +5019,14 @@ impl ResponsesChatState {
             {
                 state.native_custom = state.custom;
                 original.to_owned()
+            } else if self.grok_search.is_some() && item["type"] == "function_call" {
+                item.get("namespace")
+                    .and_then(Value::as_str)
+                    .filter(|ns| !ns.is_empty())
+                    .map_or_else(
+                        || name.to_string(),
+                        |ns| transforms::flatten_namespace_tool_name(ns, name),
+                    )
             } else {
                 name.to_owned()
             };
@@ -5849,18 +5968,17 @@ fn response_output_index(input: &Value) -> Option<i64> {
         })
 }
 
-fn hosted_search_name(item: &Value) -> Option<&'static str> {
-    match item.get("type").and_then(Value::as_str) {
-        Some("web_search_call") => Some("web_search"),
-        Some("custom_tool_call")
-            if item
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|name| name == "x_search" || name.starts_with("x_")) =>
-        {
-            Some("x_search")
-        }
-        _ => None,
+fn hosted_search_name(
+    item: &Value,
+    grok_search: Option<super::grok::HostedSearchTools>,
+) -> Option<&'static str> {
+    if let Some(tools) = grok_search {
+        return tools.kind(item);
+    }
+    if item.get("type").and_then(Value::as_str) == Some("web_search_call") {
+        Some("web_search")
+    } else {
+        transforms::hosted_x_search(item, None).then_some("x_search")
     }
 }
 
@@ -9123,6 +9241,138 @@ mod tests {
             "response.output_item.done"
         );
         assert_eq!(frames[1].payload_json()["sequence_number"], 9);
+    }
+
+    #[test]
+    fn grok_mixed_hosted_and_client_tools_match_across_json_sse_and_terminal_snapshot() {
+        let context = transforms::responses_tool_context(
+            &json!({"tools":[{"type":"function","function":{"name":"x_search"}}]}),
+        );
+        let search = super::super::grok::HostedSearchTools::new(&context);
+        let items = vec![
+            json!({"id":"s1","type":"custom_tool_call","call_id":"xs_call1","name":"x_search","input":"news"}),
+            json!({"id":"a1","type":"custom_tool_call","call_id":"as_call2","name":"attachment_search","input":"file"}),
+            json!({"id":"c1","type":"custom_tool_call","call_id":"call_lookup","name":"x_lookup","input":"lookup"}),
+            json!({"id":"c2","type":"custom_tool_call","call_id":"call_search","name":"x_search","input":"client"}),
+            json!({"id":"c3","type":"function_call","call_id":"call_ns","namespace":"mine","name":"x_thread_fetch","arguments":"{}"}),
+        ];
+        let response = json!({"id":"resp_mix","object":"response","status":"completed","output":items,"usage":{"input_tokens":5,"output_tokens":2}});
+        let chat = transforms::responses_to_chat_with_provider_tools(
+            &response,
+            false,
+            &Default::default(),
+            Some(search),
+        )
+        .unwrap();
+        let names = |item: &Value| item["name"].as_str().unwrap().to_string();
+        let expected = vec!["x_lookup", "x_search", "x_thread_fetch"];
+        let expected_chat = vec!["x_lookup", "x_search", "mine__x_thread_fetch"];
+        assert_eq!(
+            chat["choices"][0]["message"]["tool_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| names(&v["function"]))
+                .collect::<Vec<_>>(),
+            expected_chat
+        );
+        assert_eq!(chat["choices"][0]["finish_reason"], "tool_calls");
+        let messages =
+            transforms::responses_to_messages_with_provider_tools(&response, None, Some(search))
+                .unwrap();
+        assert_eq!(
+            messages["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["type"] == "tool_use")
+                .map(names)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(messages["usage"]["server_tool_use"]["x_search_requests"], 1);
+        assert_eq!(messages["stop_reason"], "tool_use");
+
+        let mut chat = ResponsesChatState {
+            grok_search: Some(search),
+            ..ResponsesChatState::new(true)
+        };
+        let mut messages = ResponsesAnthropicState {
+            grok_search: Some(search),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            events.push(
+                json!({"type":"response.output_item.added", "output_index":index, "item":item}),
+            );
+            if index < 2 {
+                events.push(json!({"type":"response.custom_tool_call_input.delta","output_index":index,"delta":"private-search"}));
+                events.push(json!({"type":"response.output_item.done", "output_index":index, "item":{"type":"custom_tool_call","id":item["id"]}}));
+            } else {
+                events.push(
+                    json!({"type":"response.output_item.done", "output_index":index, "item":item}),
+                );
+            }
+        }
+        events.push(json!({"type":"response.completed", "response":response}));
+        let mut calls = Vec::new();
+        let mut blocks = Vec::new();
+        let mut usage = Value::Null;
+        for event in events {
+            for frame in chat.transform(&event) {
+                let transforms::StreamPayload::Json(v) = frame.payload else {
+                    continue;
+                };
+                if let Some(call) = v
+                    .pointer("/choices/0/delta/tool_calls/0/function/name")
+                    .and_then(Value::as_str)
+                {
+                    calls.push(call.to_string());
+                }
+            }
+            for frame in messages.transform(&event) {
+                let v = frame.payload_json();
+                if v["type"] == "content_block_start" {
+                    blocks.push(v["content_block"].clone());
+                }
+                if v["type"] == "message_delta" {
+                    usage = v["usage"].clone();
+                    assert_eq!(v["delta"]["stop_reason"], "tool_use");
+                }
+            }
+        }
+        let mut sparse = ResponsesChatState {
+            grok_search: Some(search),
+            ..Default::default()
+        };
+        assert!(sparse
+            .output_item_added(&json!({"item":items[0]}))
+            .is_empty());
+        assert!(sparse.output_item_done(&json!({"output_index":0, "item":{"id":"s1","type":"custom_tool_call","name":"x_search"}})).is_empty());
+        assert!(!sparse.tools.values().any(|slot| slot.added));
+        assert_eq!(calls, expected_chat);
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|v| v["type"] == "tool_use")
+                .map(names)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|v| v["type"] == "server_tool_use")
+                .count(),
+            1
+        );
+        assert_eq!(usage["server_tool_use"]["x_search_requests"], 1);
+        let client_only = json!({"object":"response","status":"completed","output":[items[2], items[3], items[4]]});
+        assert!(!super::super::grok::grok_response_has_completed_search(
+            client_only.to_string().as_bytes(),
+            search
+        ));
     }
 
     #[test]

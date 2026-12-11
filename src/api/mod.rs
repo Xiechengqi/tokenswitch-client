@@ -841,7 +841,7 @@ fn inference_router(state: ServerState) -> Router<ServerState> {
         )
         .route(
             "/v1/responses/compact",
-            post(proxy_codex_responses_compact).get(proxy_codex_responses_ws),
+            post(proxy_codex_responses_compact).get(proxy_codex_responses_compact_ws),
         )
         .route(
             "/v1/v1/responses",
@@ -849,7 +849,7 @@ fn inference_router(state: ServerState) -> Router<ServerState> {
         )
         .route(
             "/v1/v1/responses/compact",
-            post(proxy_codex_responses_compact).get(proxy_codex_responses_ws),
+            post(proxy_codex_responses_compact).get(proxy_codex_responses_compact_ws),
         )
         .route(
             "/responses",
@@ -857,7 +857,7 @@ fn inference_router(state: ServerState) -> Router<ServerState> {
         )
         .route(
             "/responses/compact",
-            post(proxy_codex_responses_compact).get(proxy_codex_responses_ws),
+            post(proxy_codex_responses_compact).get(proxy_codex_responses_compact_ws),
         )
         .route(
             "/codex/v1/responses",
@@ -6813,6 +6813,17 @@ async fn proxy_codex_responses_compact(
     )
     .await
     .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error))
+}
+
+async fn proxy_codex_responses_compact_ws(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response, InferenceApiError> {
+    let request_id = inference_request_id(&headers);
+    proxy::forward_responses_ws_for_route(state, headers, ws, ProxyRoute::CodexResponsesCompact)
+        .await
+        .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error))
 }
 
 async fn proxy_codex_responses_ws(

@@ -33,6 +33,26 @@ pub struct GrokModelCatalogScope {
     pub request_identity_fingerprint: [u8; 32],
 }
 
+impl GrokModelCatalogScope {
+    pub(crate) fn from_account(
+        plan: &crate::domain::providers::runtime::ProviderRuntimePlan,
+        account: &Account,
+        account_incarnation: u64,
+    ) -> Option<Self> {
+        Some(Self {
+            app: plan.provider_key.app.as_str().to_string(),
+            provider_id: plan.provider_key.provider_id.clone(),
+            provider_revision: plan.provider_revision,
+            runtime_fingerprint: plan.runtime_fingerprint.clone(),
+            account_id: account.id.clone(),
+            account_incarnation,
+            auth_identity_generation: account.auth_identity_generation,
+            token_refresh_generation: account.token_refresh_generation,
+            request_identity_fingerprint: request_identity_fingerprint(account)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GrokModelCatalog {
     pub websocket_enabled: bool,
@@ -251,6 +271,109 @@ fn publish_catalog_with_parent(
     Ok(true)
 }
 
+// The catalog GET is authoritative. The inference header can only schedule a
+// revalidation, never supply an If-None-Match value or publish capabilities.
+pub(crate) fn next_catalog_revision() -> u64 {
+    REQUEST_REVISION.load(Ordering::Relaxed)
+}
+
+const HINT_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_HINT_FLIGHTS: usize = 8;
+struct HintAttempt {
+    etag: Box<str>,
+    finished_at: Option<Instant>,
+}
+
+type HintFlights = std::sync::Mutex<BTreeMap<GrokModelCatalogScope, HintAttempt>>;
+
+fn hint_flights() -> &'static HintFlights {
+    static FLIGHTS: OnceLock<HintFlights> = OnceLock::new();
+    FLIGHTS.get_or_init(Default::default)
+}
+
+pub(crate) struct HintFlight(GrokModelCatalogScope);
+
+impl Drop for HintFlight {
+    fn drop(&mut self) {
+        if let Some(slot) = hint_flights().lock().unwrap().get_mut(&self.0) {
+            slot.finished_at = Some(Instant::now());
+        }
+    }
+}
+
+pub(crate) async fn begin_hint_refresh(
+    scope: &GrokModelCatalogScope,
+    revision: u64,
+    hint: &str,
+) -> Option<HintFlight> {
+    let hint = hint.trim();
+    if hint.is_empty()
+        || hint.len() > 256
+        || hint == "*"
+        || !hint.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return None;
+    }
+    let mut entries = cache().lock().await;
+    let cached = entries.get_mut(scope);
+    if cached
+        .as_ref()
+        .is_some_and(|c| c.request_revision >= revision || c.etag.as_deref() == Some(hint))
+    {
+        return None;
+    }
+    let mut flights = hint_flights().lock().unwrap();
+    flights.retain(|_, attempt| {
+        attempt
+            .finished_at
+            .is_none_or(|t| t.elapsed() < HINT_BACKOFF)
+    });
+    if let Some(previous) = flights.get(scope) {
+        // A repeated hint cannot invalidate an authoritative 304. A distinct
+        // hint during backoff still prevents stale effort permissions.
+        if previous.etag.as_ref() != hint {
+            if let Some(cached) = cached {
+                cached.fresh_for = Duration::ZERO;
+            }
+        }
+        return None;
+    }
+    if let Some(cached) = cached {
+        cached.fresh_for = Duration::ZERO;
+    }
+    if flights.len() >= MAX_CACHED_CATALOGS
+        || flights.values().filter(|a| a.finished_at.is_none()).count() >= MAX_HINT_FLIGHTS
+    {
+        return None;
+    }
+    flights.insert(
+        scope.clone(),
+        HintAttempt {
+            etag: hint.into(),
+            finished_at: None,
+        },
+    );
+    Some(HintFlight(scope.clone()))
+}
+
+pub(crate) async fn refresh_from_hint(
+    http: &reqwest::Client,
+    scope: &GrokModelCatalogScope,
+    token: &str,
+    url: &str,
+) {
+    let _ = fetch_catalog_inner(
+        http,
+        scope,
+        token,
+        url,
+        cache_ttl(),
+        DEFAULT_REQUEST_TIMEOUT,
+        true,
+    )
+    .await;
+}
+
 pub async fn catalog_revision_is_current(scope: &GrokModelCatalogScope, revision: u64) -> bool {
     cache()
         .lock()
@@ -347,13 +470,15 @@ async fn fetch_catalog_inner(
     }
     let previous = cache().lock().await.get(scope).cloned();
     if let Some(cached) = previous.as_ref() {
-        if !force_refresh && cached.fetched_at.elapsed() < ttl {
+        if !force_refresh && cached.fetched_at.elapsed() < ttl.min(cached.fresh_for) {
             crate::metrics::record_grok_model_catalog("cache_fresh");
             return Ok(catalog_from_cache(cached, "cache_fresh", false));
         }
     }
     let request_revision = REQUEST_REVISION.fetch_add(1, Ordering::Relaxed);
 
+    let version = crate::domain::grok_cli::grok_cli_version();
+    crate::domain::grok_cli::trace_outbound("models", url, Some(&version));
     let mut request = http
         .get(url)
         .timeout(if timeout.is_zero() {
@@ -372,10 +497,7 @@ async fn fetch_catalog_inner(
             "x-grok-client-identifier",
             crate::domain::grok_cli::GROK_CLI_CLIENT_IDENTIFIER,
         )
-        .header(
-            "x-grok-client-version",
-            crate::domain::grok_cli::grok_cli_version(),
-        );
+        .header("x-grok-client-version", version);
     if let Some(etag) = previous.as_ref().and_then(|cached| cached.etag.as_deref()) {
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
@@ -394,11 +516,22 @@ async fn fetch_catalog_inner(
     };
     let status = response.status();
     if status == reqwest::StatusCode::NOT_MODIFIED {
-        let Some(mut cached) = previous else {
+        let Some(mut cached) = previous.filter(|c| {
+            c.etag.as_deref().is_some_and(|sent| {
+                response
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .is_none_or(|tag| {
+                        tag.to_str().is_ok_and(|v| {
+                            v.trim().trim_start_matches("W/") == sent.trim_start_matches("W/")
+                        })
+                    })
+            })
+        }) else {
             return Err(GrokModelCatalogFailure::new(
                 502,
                 false,
-                "Grok model catalog returned 304 without a scoped cache entry",
+                "Grok model catalog returned 304 without a matching scoped validator",
             ));
         };
         cached.fetched_at = Instant::now();
@@ -1098,6 +1231,91 @@ mod tests {
             parsed.capabilities["grok-menu"].default_reasoning_effort,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn grok_hint_coalesces_and_conditionally_revalidates_only_the_outbound_scope() {
+        let key = scope("hint-conditional", 1);
+        let mut catalog = resident_catalog();
+        catalog.capabilities = Arc::new(BTreeMap::from([(
+            "grok-test".into(),
+            GrokModelCapability::default(),
+        )]));
+        catalog.etag = Some(r#""v1""#.into());
+        catalog.request_revision = REQUEST_REVISION.fetch_add(1, Ordering::Relaxed);
+        let old = catalog.request_revision;
+        publish_catalog(&mut *cache().lock().await, &key, catalog).unwrap();
+        let current = next_catalog_revision();
+        for (revision, hint) in [
+            (old, "stale-reply"),
+            (current, r#""v1""#),
+            (current, "*"),
+            (current, ""),
+        ] {
+            assert!(begin_hint_refresh(&key, revision, hint).await.is_none());
+        }
+        let (a, b) = tokio::join!(
+            begin_hint_refresh(&key, current, "inference-hint"),
+            begin_hint_refresh(&key, current, "inference-hint")
+        );
+        assert_ne!(a.is_some(), b.is_some());
+        assert!(fresh_grok_model_capability(&key, "grok-test")
+            .await
+            .is_none());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/models",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["if-none-match"], r#""v1""#);
+                axum::http::StatusCode::NOT_MODIFIED
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        refresh_from_hint(
+            &reqwest::Client::new(),
+            &key,
+            "synthetic",
+            &format!("http://{address}/models"),
+        )
+        .await;
+        assert!(fresh_grok_model_capability(&key, "grok-test")
+            .await
+            .is_some());
+        drop((a, b));
+        assert!(
+            begin_hint_refresh(&key, next_catalog_revision(), "inference-hint")
+                .await
+                .is_none()
+        );
+        assert!(fresh_grok_model_capability(&key, "grok-test")
+            .await
+            .is_some());
+        assert!(
+            begin_hint_refresh(&key, next_catalog_revision(), "newer-hint")
+                .await
+                .is_none()
+        );
+        assert!(fresh_grok_model_capability(&key, "grok-test")
+            .await
+            .is_none());
+        let next = GrokModelCatalogScope {
+            token_refresh_generation: 1,
+            ..key.clone()
+        };
+        assert!(fresh_grok_model_capability(&next, "grok-test")
+            .await
+            .is_none());
+        let flight = begin_hint_refresh(&next, next_catalog_revision(), "inference-hint")
+            .await
+            .unwrap();
+        drop(flight);
+        assert!(
+            begin_hint_refresh(&next, next_catalog_revision(), "inference-hint")
+                .await
+                .is_none()
+        );
+        server.abort();
     }
 
     #[tokio::test]

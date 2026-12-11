@@ -982,7 +982,7 @@ fn parse_local_shell_action(arguments: &str) -> Value {
     json!({"type": "exec", "command": arguments})
 }
 
-fn flatten_namespace_tool_name(namespace: &str, name: &str) -> String {
+pub(super) fn flatten_namespace_tool_name(namespace: &str, name: &str) -> String {
     let full_name = format!("{namespace}__{name}");
     if full_name.len() <= CHAT_TOOL_NAME_MAX_LEN {
         return full_name;
@@ -2151,12 +2151,13 @@ pub fn openai_chat_response_to_anthropic(input: &Value) -> Result<Value, Transfo
 }
 
 pub fn openai_responses_response_to_anthropic(input: &Value) -> Result<Value, TransformError> {
-    responses_to_messages_with_search_name(input, None)
+    responses_to_messages_with_provider_tools(input, None, None)
 }
 
-pub(super) fn responses_to_messages_with_search_name(
+pub(super) fn responses_to_messages_with_provider_tools(
     input: &Value,
     search_name: Option<&str>,
+    grok_search: Option<super::grok::HostedSearchTools>,
 ) -> Result<Value, TransformError> {
     super::responses_phase::observe_items(input, "output", "messages", "response");
     let mut content = Vec::new();
@@ -2180,7 +2181,10 @@ pub(super) fn responses_to_messages_with_search_name(
                     ));
                     web_search_requests = web_search_requests.saturating_add(1);
                 }
-                Some("custom_tool_call") if openai_hosted_x_search(item) => {
+                Some("custom_tool_call")
+                    if grok_search.and_then(|tools| tools.kind(item))
+                        == Some("attachment_search") => {}
+                _ if hosted_x_search(item, grok_search) => {
                     content.extend(openai_hosted_search_to_anthropic(item, "x_search", None));
                     x_search_requests = x_search_requests.saturating_add(1);
                 }
@@ -2225,17 +2229,14 @@ pub(super) fn responses_to_messages_with_search_name(
 }
 
 pub fn openai_responses_response_to_chat(input: &Value) -> Result<Value, TransformError> {
-    openai_responses_response_to_chat_with_hosted_images(
-        input,
-        false,
-        &DeclaredChatTools::default(),
-    )
+    responses_to_chat_with_provider_tools(input, false, &DeclaredChatTools::default(), None)
 }
 
-pub(super) fn openai_responses_response_to_chat_with_hosted_images(
+pub(super) fn responses_to_chat_with_provider_tools(
     input: &Value,
     hosted_images: bool,
     declared: &DeclaredChatTools,
+    grok_search: Option<super::grok::HostedSearchTools>,
 ) -> Result<Value, TransformError> {
     super::responses_phase::observe_items(input, "output", "chat", "response");
     let mut text = Vec::new();
@@ -2246,6 +2247,9 @@ pub(super) fn openai_responses_response_to_chat_with_hosted_images(
     let mut image_ids = BTreeSet::new();
     if let Some(output) = input.get("output").and_then(Value::as_array) {
         for item in output {
+            if grok_search.and_then(|tools| tools.kind(item)).is_some() {
+                continue;
+            }
             match item.get("type").and_then(Value::as_str) {
                 Some("message") => {
                     if let Some(content) = item.get("content").and_then(Value::as_array) {
@@ -6708,7 +6712,16 @@ fn openai_response_output_to_anthropic(item: &Value) -> Option<Value> {
     }
 }
 
-fn openai_hosted_x_search(item: &Value) -> bool {
+pub(super) fn hosted_x_search(
+    item: &Value,
+    grok_search: Option<super::grok::HostedSearchTools>,
+) -> bool {
+    if let Some(tools) = grok_search {
+        return tools.kind(item) == Some("x_search");
+    }
+    if item.get("type").and_then(Value::as_str) != Some("custom_tool_call") {
+        return false;
+    }
     item.get("name")
         .and_then(Value::as_str)
         .is_some_and(|name| name == "x_search" || name.starts_with("x_"))
@@ -6745,7 +6758,12 @@ fn openai_hosted_search_to_anthropic(
             .unwrap_or_default()
             .to_string()
     } else {
-        openai_hosted_search_query(item.get("input").cloned().unwrap_or(Value::Null))
+        openai_hosted_search_query(
+            item.get("input")
+                .or_else(|| item.get("arguments"))
+                .cloned()
+                .unwrap_or(Value::Null),
+        )
     };
     vec![
         json!({

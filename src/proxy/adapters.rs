@@ -1548,11 +1548,14 @@ fn transform_response_for_downstream(
         return Ok(fallback_body);
     }
 
+    let grok_search = (stored.provider_type == ProviderType::GrokOAuth)
+        .then(|| super::grok::HostedSearchTools::new(responses_tool_context));
     let transformed = match (upstream_format, downstream_format) {
         (UpstreamFormat::OpenAiResponses, UpstreamFormat::AnthropicMessages) => {
-            transforms::responses_to_messages_with_search_name(
+            transforms::responses_to_messages_with_provider_tools(
                 &input,
                 responses_tool_context.codex_search_name.as_deref(),
+                grok_search,
             )
         }
         (UpstreamFormat::OpenAiChat, UpstreamFormat::AnthropicMessages) => {
@@ -1571,10 +1574,11 @@ fn transform_response_for_downstream(
             transforms::anthropic_response_to_openai_chat(&input)
         }
         (UpstreamFormat::OpenAiResponses, UpstreamFormat::OpenAiChat) => {
-            transforms::openai_responses_response_to_chat_with_hosted_images(
+            transforms::responses_to_chat_with_provider_tools(
                 &input,
                 stored.provider_type == ProviderType::CodexOAuth,
                 &responses_tool_context.codex_chat,
+                grok_search,
             )
         }
         (UpstreamFormat::OpenAiChat, UpstreamFormat::OpenAiResponses) => {
@@ -1603,7 +1607,7 @@ fn transform_response_for_downstream(
             })
         }
         (UpstreamFormat::OpenAiResponses, UpstreamFormat::GeminiNative) => {
-            transforms::openai_responses_response_to_anthropic(&input)
+            transforms::responses_to_messages_with_provider_tools(&input, None, grok_search)
                 .and_then(|value| transforms::anthropic_response_to_gemini(&value))
         }
         (UpstreamFormat::OpenAiChat, UpstreamFormat::GeminiNative) => {

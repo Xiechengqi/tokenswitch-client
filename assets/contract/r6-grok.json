@@ -87,7 +87,7 @@
     },
     {
       "operation": "http_inference",
-      "endpoint": "api.x.ai/v1/responses",
+      "endpoint": "cli-chat-proxy.grok.com/v1/responses (managed HTTP and WS-to-HTTP fallback)",
       "source": "src/proxy/grok.rs",
       "identity": "reviewed fixed OAuth CLI profile; no Build origin fallback"
     },

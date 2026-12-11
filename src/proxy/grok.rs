@@ -20,6 +20,7 @@ use crate::domain::providers::model_routing::{
     grok_requires_explicit_model_selection, normalize_grok_model, DEFAULT_GROK_MODEL,
 };
 
+pub(super) const MAX_REFUSAL_BODY_BYTES: usize = 16 * 1024;
 const GROK_API_BASE: &str = "https://api.x.ai/v1";
 const GROK_WS_URL: &str = "wss://api.x.ai/v1/responses";
 const GROK_VIDEO_REQUEST_ID_MAX_LEN: usize = 128;
@@ -337,6 +338,7 @@ pub(super) fn grok_quality_observation(body: &[u8]) -> Option<GrokQualityObserva
 
 #[derive(Debug)]
 pub(super) struct GrokResponsesSseInspector {
+    hosted_tools: HostedSearchTools,
     normalize_ping: bool,
     leading_bom_checked: bool,
     leading_bom_prefix: Vec<u8>,
@@ -357,6 +359,7 @@ impl Default for GrokResponsesSseInspector {
 impl GrokResponsesSseInspector {
     pub(super) fn new(normalize_ping: bool) -> Self {
         Self {
+            hosted_tools: HostedSearchTools::default(),
             normalize_ping,
             leading_bom_checked: false,
             leading_bom_prefix: Vec::new(),
@@ -367,6 +370,11 @@ impl GrokResponsesSseInspector {
             search_observation_pending: false,
             quality_observer: GrokQualityObserver::new(true),
         }
+    }
+
+    pub(super) fn with_tools(mut self, tools: HostedSearchTools) -> Self {
+        self.hosted_tools = tools;
+        self
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -489,7 +497,7 @@ impl GrokResponsesSseInspector {
         }
         if let Some(value) = grok_sse_json_payload(event) {
             let previous_count = self.completed_searches.len();
-            observe_completed_searches(&value, &mut self.completed_searches);
+            observe_completed_searches(&value, &mut self.completed_searches, self.hosted_tools);
             self.quality_observer.observe_value(&value);
             if self.completed_searches.len() > previous_count {
                 self.search_observation_pending = true;
@@ -530,7 +538,64 @@ impl GrokResponsesSseInspector {
     }
 }
 
-pub(super) fn grok_response_has_completed_search(body: &[u8]) -> bool {
+const LEGACY_X_SEARCH_NAMES: [&str; 5] = [
+    "x_search",
+    "x_user_search",
+    "x_semantic_search",
+    "x_keyword_search",
+    "x_thread_fetch",
+];
+
+/// Declared client tools take precedence over legacy name-only search shapes.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct HostedSearchTools {
+    declared: [bool; LEGACY_X_SEARCH_NAMES.len()],
+}
+
+impl HostedSearchTools {
+    pub(super) fn new(context: &super::transforms::ResponsesToolContext) -> Self {
+        Self {
+            declared: LEGACY_X_SEARCH_NAMES.map(|name| context.tool_kind(name).is_some()),
+        }
+    }
+
+    pub(super) fn kind(self, item: &Value) -> Option<&'static str> {
+        match item.get("type")?.as_str()? {
+            "web_search_call" => return Some("web_search"),
+            "x_search_call" => return Some("x_search"),
+            "custom_tool_call" | "function_call" => {}
+            _ => return None,
+        }
+        let call_id = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let custom = item["type"] == "custom_tool_call";
+        if custom && call_id.starts_with("xs_") {
+            return Some("x_search");
+        }
+        if custom && call_id.starts_with("as_") {
+            return Some("attachment_search");
+        }
+        if item
+            .get("namespace")
+            .and_then(Value::as_str)
+            .is_some_and(|ns| !ns.is_empty())
+        {
+            return None;
+        }
+        let name = item.get("name")?.as_str()?;
+        if !custom && name == "x_search" {
+            return None;
+        }
+        let index = LEGACY_X_SEARCH_NAMES
+            .iter()
+            .position(|known| *known == name)?;
+        (!self.declared[index]).then_some("x_search")
+    }
+}
+
+pub(super) fn grok_response_has_completed_search(body: &[u8], tools: HostedSearchTools) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
@@ -538,7 +603,7 @@ pub(super) fn grok_response_has_completed_search(body: &[u8]) -> bool {
         return false;
     }
     let mut completed = BTreeSet::new();
-    observe_completed_searches(&value, &mut completed);
+    observe_completed_searches(&value, &mut completed, tools);
     !completed.is_empty()
 }
 
@@ -730,7 +795,11 @@ fn grok_sse_json_payload(event: &[u8]) -> Option<Value> {
     Some(value)
 }
 
-fn observe_completed_searches(value: &Value, completed: &mut BTreeSet<String>) {
+fn observe_completed_searches(
+    value: &Value,
+    completed: &mut BTreeSet<String>,
+    tools: HostedSearchTools,
+) {
     match value.get("type").and_then(Value::as_str) {
         Some("response.output_item.done") => {
             if let Some(item) = value.get("item") {
@@ -738,14 +807,23 @@ fn observe_completed_searches(value: &Value, completed: &mut BTreeSet<String>) {
                     item,
                     value.get("output_index").and_then(Value::as_i64),
                     completed,
+                    tools,
                 );
             }
         }
         Some("response.completed") if grok_response_is_completed(value) => {
-            observe_response_search_output(value.get("response").unwrap_or(value), completed);
+            observe_response_search_output(
+                value.get("response").unwrap_or(value),
+                completed,
+                tools,
+            );
         }
         _ if grok_response_is_completed(value) => {
-            observe_response_search_output(value.get("response").unwrap_or(value), completed);
+            observe_response_search_output(
+                value.get("response").unwrap_or(value),
+                completed,
+                tools,
+            );
         }
         _ => {}
     }
@@ -767,12 +845,16 @@ fn grok_response_is_completed(value: &Value) -> bool {
         .is_none_or(|status| status == "completed")
 }
 
-fn observe_response_search_output(response: &Value, completed: &mut BTreeSet<String>) {
+fn observe_response_search_output(
+    response: &Value,
+    completed: &mut BTreeSet<String>,
+    tools: HostedSearchTools,
+) {
     let Some(output) = response.get("output").and_then(Value::as_array) else {
         return;
     };
     for (index, item) in output.iter().enumerate() {
-        record_completed_search(item, i64::try_from(index).ok(), completed);
+        record_completed_search(item, i64::try_from(index).ok(), completed, tools);
     }
 }
 
@@ -780,8 +862,12 @@ fn record_completed_search(
     item: &Value,
     output_index: Option<i64>,
     completed: &mut BTreeSet<String>,
+    tools: HostedSearchTools,
 ) {
-    let Some(kind) = grok_completed_search_kind(item) else {
+    let Some(kind) = tools
+        .kind(item)
+        .filter(|kind| matches!(*kind, "x_search" | "web_search"))
+    else {
         return;
     };
     if item
@@ -817,21 +903,6 @@ fn record_completed_search(
         });
     if completed.contains(&key) || completed.len() < GROK_SSE_MAX_COMPLETED_SEARCHES {
         completed.insert(key);
-    }
-}
-
-fn grok_completed_search_kind(item: &Value) -> Option<&'static str> {
-    match item.get("type").and_then(Value::as_str) {
-        Some("web_search_call") => Some("web_search"),
-        Some("x_search_call") => Some("x_search"),
-        Some("tool_search_call") => Some("tool_search"),
-        Some("custom_tool_call") => match item.get("name").and_then(Value::as_str) {
-            Some("web_search") => Some("web_search"),
-            Some("x_search") => Some("x_search"),
-            Some("tool_search") => Some("tool_search"),
-            _ => None,
-        },
-        _ => None,
     }
 }
 
@@ -943,6 +1014,7 @@ pub(super) fn apply_forward_contract_with_reasoning_capability(
     cli_profile: bool,
     reasoning_capability: Option<&GrokReasoningCapability>,
 ) -> Result<GrokForwardContract, ProxyError> {
+    ensure_route_supported(route)?;
     let protocol_transform =
         patch_grok_request_body_with_reasoning_capability(body, route, reasoning_capability)?;
     record_protocol_transform(&protocol_transform, "http");
@@ -962,12 +1034,10 @@ pub(super) fn apply_forward_contract_with_reasoning_capability(
         &model,
         tenant_scope,
     );
-    if route == ProxyRoute::CodexResponsesCompact {
-        remove_prompt_cache_key(body)?;
-    } else if let Some(session_id) = session_id.as_deref() {
+    if let Some(session_id) = session_id.as_deref() {
         inject_prompt_cache_key(body, session_id)?;
     }
-    let free_cache_identity = if cli_profile && route != ProxyRoute::CodexResponsesCompact {
+    let free_cache_identity = if cli_profile {
         maybe_apply_free_cache(body, session_id.as_deref())?
     } else {
         None
@@ -1016,6 +1086,15 @@ pub(super) fn apply_forward_contract_with_reasoning_capability(
     })
 }
 
+pub(super) fn ensure_route_supported(route: ProxyRoute) -> Result<(), ProxyError> {
+    if route == ProxyRoute::CodexResponsesCompact {
+        return Err(ProxyError::protocol_incompatible(
+            "Grok OAuth remote compaction is unavailable for this provider",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn websocket_url() -> &'static str {
     GROK_WS_URL
 }
@@ -1029,12 +1108,13 @@ pub(super) fn chat_upstream_url(resolved_url: &str, cli_profile: bool) -> String
         return resolved_url.to_string();
     }
     let trimmed = resolved_url.trim();
-    if let Some(path) = trimmed.strip_prefix(GROK_API_BASE) {
-        return format!("{GROK_CLI_BASE_URL}{path}");
+    // Rewrite only paths on the exact canonical origin.
+    if matches!(trimmed, "https://api.x.ai" | "https://api.x.ai/v1") {
+        return GROK_CLI_BASE_URL.to_string();
     }
-    if let Some(path) = trimmed.strip_prefix("https://api.x.ai") {
-        let path = path.strip_prefix("/v1").unwrap_or(path);
-        return format!("{GROK_CLI_BASE_URL}{path}");
+    if let Some(path) = trimmed.strip_prefix("https://api.x.ai/") {
+        let path = path.strip_prefix("v1/").unwrap_or(path);
+        return format!("{GROK_CLI_BASE_URL}/{path}");
     }
     trimmed.to_string()
 }
@@ -1284,19 +1364,6 @@ pub(super) fn inject_prompt_cache_key(
     Ok(())
 }
 
-fn remove_prompt_cache_key(body: &mut Bytes) -> Result<(), ProxyError> {
-    let mut value = serde_json::from_slice::<Value>(body).map_err(|error| {
-        ProxyError::bad_request(format!("Grok request body must be valid JSON: {error}"))
-    })?;
-    if let Some(object) = value.as_object_mut() {
-        object.remove("prompt_cache_key");
-    }
-    *body = serde_json::to_vec(&value)
-        .map(Bytes::from)
-        .map_err(|error| ProxyError::bad_request(format!("Grok request encode failed: {error}")))?;
-    Ok(())
-}
-
 fn patch_grok_request_value(
     value: &mut Value,
     _route: ProxyRoute,
@@ -1465,6 +1532,95 @@ fn retain_responses_allowlist(object: &mut Map<String, Value>) {
                 | "user"
         )
     });
+}
+
+/// Only an explicit refusal of this input can exempt a 403 from account cooldown.
+/// Inspect upstream error fields only. Echoed prompts, tool outputs and arbitrary
+/// nested fields must never change how an account rejection is handled.
+pub(super) fn is_content_refusal(headers: &HeaderMap, body: &[u8]) -> bool {
+    if body.len() > MAX_REFUSAL_BODY_BYTES || body.is_empty() {
+        return false;
+    }
+    if headers
+        .get_all("xai-entitlement-status")
+        .iter()
+        .any(|value| {
+            !value.to_str().is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "active" | "entitled" | "supported"
+                )
+            })
+        })
+    {
+        return false;
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(body) else {
+        return std::str::from_utf8(body).is_ok_and(content_refusal_message);
+    };
+    let mut request_scoped = false;
+    for envelope in std::iter::once(&payload).chain(payload.get("error")) {
+        for field in ["code", "error_code", "type", "category", "reason"] {
+            let Some(marker) = envelope.get(field) else {
+                continue;
+            };
+            let Some(code) = marker.as_str() else {
+                return false;
+            };
+            match code.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+                "content_filter"
+                | "content_policy_violation"
+                | "content_moderation"
+                | "content_policy"
+                | "new_sensitive"
+                | "cyber_policy" => request_scoped = true,
+                "error" | "forbidden" | "permission_denied" | "invalid_request_error" => {}
+                _ => return false,
+            }
+        }
+        if let Some(message) = envelope
+            .as_str()
+            .or_else(|| envelope.get("message").and_then(Value::as_str))
+        {
+            let lower = message.to_ascii_lowercase();
+            if [
+                "account",
+                "subscription",
+                "entitlement",
+                "suspend",
+                "banned",
+                "billing",
+                "not entitled",
+                "plan required",
+            ]
+            .iter()
+            .any(|word| lower.contains(word))
+            {
+                return false;
+            }
+            request_scoped |= content_refusal_message(message);
+        }
+    }
+    request_scoped
+}
+
+fn content_refusal_message(message: &str) -> bool {
+    matches!(
+        message
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .as_str(),
+        "image is sensitive"
+            | "text is sensitive"
+            | "content policy violation"
+            | "request blocked by content moderation"
+            | "request rejected by content moderation"
+            | "prohibited content"
+            | "forbidden content"
+            | "prompt violates content policy"
+            | "input violates content policy"
+    )
 }
 
 pub(super) fn parse_cooldown_until_ms(
@@ -2709,13 +2865,42 @@ mod tests {
     }
 
     #[test]
-    fn compact_contract_keeps_the_session_header_but_omits_prompt_cache_key() {
-        let mut body = json_body(json!({
-            "model": "grok",
-            "input": "ping",
-            "prompt_cache_key": "client-controlled"
-        }));
-        let contract = apply_forward_contract(
+    fn grok_content_refusals_require_unambiguous_upstream_evidence() {
+        let headers = HeaderMap::new();
+        for body in [
+            &b"image is sensitive"[..],
+            br#"{"error":"Text is sensitive."}"#,
+            br#"{"error":{"type":"invalid_request_error","code":"content_policy_violation"}}"#,
+        ] {
+            assert!(is_content_refusal(&headers, body));
+        }
+        for body in [
+            &b""[..],
+            b"<html>content policy violation</html>",
+            br#"{"input":{"code":"content_filter"}}"#,
+            br#"{"error":{"code":"account_suspended","message":"Image is sensitive"}}"#,
+            br#"{"code":"content_filter","error":"Subscription required"}"#,
+            br#"{"error":"user_model_route_client_banned: client is temporarily banned"}"#,
+            br#"{"error":{"code":"unknown_403","message":"text is sensitive"}}"#,
+        ] {
+            assert!(!is_content_refusal(&headers, body));
+        }
+        let mut denied = HeaderMap::new();
+        denied.insert("xai-entitlement-status", "inactive".parse().unwrap());
+        assert!(!is_content_refusal(&denied, b"text is sensitive"));
+        assert!(!is_content_refusal(&headers, &vec![b'x'; 16 * 1024 + 1]));
+        assert_eq!(
+            chat_upstream_url("https://api.x.ai.example/v1/responses", true),
+            "https://api.x.ai.example/v1/responses"
+        );
+    }
+
+    #[test]
+    fn grok_compact_contract_rejects_before_changing_the_request() {
+        let mut body =
+            json_body(json!({"model":"grok", "input":"ping", "prompt_cache_key":"original"}));
+        let original = body.clone();
+        let error = apply_forward_contract(
             &mut body,
             &HeaderMap::new(),
             ProxyRoute::CodexResponsesCompact,
@@ -2724,17 +2909,10 @@ mod tests {
             None,
             true,
         )
+        .err()
         .unwrap();
-        let value = serde_json::from_slice::<Value>(&body).unwrap();
-
-        assert!(value.get("prompt_cache_key").is_none());
-        assert_eq!(contract.session_id.as_deref(), Some("session-1"));
-        assert_eq!(
-            contract.headers.iter().find_map(|(name, value)| {
-                (*name == "x-grok-conv-id").then_some(value.as_str())
-            }),
-            Some("session-1")
-        );
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body, original);
     }
 
     #[test]
@@ -4071,7 +4249,10 @@ mod tests {
                 r#"{{"type":"response.completed","response":{{"status":"failed","output":{output}}}}}"#
             ),
         ] {
-            assert!(!grok_response_has_completed_search(payload.as_bytes()));
+            assert!(!grok_response_has_completed_search(
+                payload.as_bytes(),
+                HostedSearchTools::default()
+            ));
             assert!(grok_quality_observation(payload.as_bytes()).is_none());
             let mut inspector = GrokResponsesSseInspector::default();
             inspector.push(Bytes::from(format!("data: {payload}\n\n")));
@@ -4102,7 +4283,10 @@ mod tests {
     #[test]
     fn responses_search_observation_uses_stable_synthetic_keys_without_ids() {
         let body = br#"{"type":"response.completed","response":{"output":[{"type":"custom_tool_call","name":"x_search","status":"completed","input":{"query":"rust"}}]}}"#;
-        assert!(grok_response_has_completed_search(body));
+        assert!(grok_response_has_completed_search(
+            body,
+            HostedSearchTools::default()
+        ));
 
         let frame = format!("data: {}\n\n", String::from_utf8_lossy(body));
         let mut inspector = GrokResponsesSseInspector::default();

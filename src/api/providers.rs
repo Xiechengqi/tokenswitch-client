@@ -1552,6 +1552,13 @@ pub(in crate::api) async fn test_provider_inner(
             },
         )
         .map_err(ApiError::proxy)?;
+        if execution.driver_is("oauth.grok_responses") {
+            crate::domain::grok_cli::trace_outbound_headers(
+                "provider_check",
+                &endpoint,
+                &target_headers,
+            );
+        }
         match request.send().await {
             Ok(mut response) => {
                 let status = response.status().as_u16();
@@ -4521,20 +4528,12 @@ fn grok_model_catalog_scope(
     account: &crate::domain::accounts::store::Account,
     account_incarnation: u64,
 ) -> Result<crate::clients::oauth::grok_models::GrokModelCatalogScope, ApiError> {
-    Ok(crate::clients::oauth::grok_models::GrokModelCatalogScope {
-        app: execution.stored.app.as_str().to_string(),
-        provider_id: execution.stored.provider.id.clone(),
-        provider_revision: execution.plan.provider_revision,
-        runtime_fingerprint: execution.plan.runtime_fingerprint.clone(),
-        account_id: account.id.clone(),
+    crate::clients::oauth::grok_models::GrokModelCatalogScope::from_account(
+        &execution.plan,
+        account,
         account_incarnation,
-        auth_identity_generation: account.auth_identity_generation,
-        token_refresh_generation: account.token_refresh_generation,
-        request_identity_fingerprint:
-            crate::clients::oauth::grok_models::request_identity_fingerprint(account).ok_or_else(
-                || ApiError::unauthorized("Bound Grok account has no usable access token"),
-            )?,
-    })
+    )
+    .ok_or_else(|| ApiError::unauthorized("Bound Grok account has no usable access token"))
 }
 
 async fn ensure_grok_catalog_scope_current(

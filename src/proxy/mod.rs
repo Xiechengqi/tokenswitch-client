@@ -96,6 +96,7 @@ pub use forwarder::forward_codex_responses_ws;
 pub use forwarder::forward_grok_media;
 pub(crate) use forwarder::forward_grok_media_provider_test;
 pub(crate) use forwarder::forward_provider_test;
+pub(crate) use forwarder::forward_responses_ws_for_route;
 pub(crate) use forwarder::refresh_codex_model_capabilities;
 pub(crate) use forwarder::ProviderTestActualModel;
 pub(crate) use forwarder::{bind_codex_models_manifest, forward_codex_models_manifest};

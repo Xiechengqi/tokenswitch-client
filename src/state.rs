@@ -1319,6 +1319,75 @@ pub(crate) struct PreparedDevinAccount {
 
 pub type ServerState = Arc<ServerStateInner>;
 
+/// Identity of the credential used on the wire. Contains no bearer.
+pub(crate) struct GrokCatalogHint {
+    app: AppKind,
+    scope: crate::clients::oauth::grok_models::GrokModelCatalogScope,
+    revision: u64,
+    #[cfg(test)]
+    catalog_url: String,
+}
+
+impl GrokCatalogHint {
+    pub(crate) fn capture(
+        plan: &crate::domain::providers::runtime::ProviderRuntimePlan,
+        accounts: &AccountStore,
+        url: &str,
+        bearer: Option<&str>,
+    ) -> Option<Self> {
+        use crate::clients::oauth::grok_models::{self, GrokModelCatalogScope, GROK_MODELS_URL};
+        use crate::domain::providers::runtime::RuntimeAuthRef;
+        let RuntimeAuthRef::ManagedAccount {
+            account_id,
+            expected_provider_type: ProviderType::GrokOAuth,
+            auth_identity_generation,
+        } = &plan.auth_ref
+        else {
+            return None;
+        };
+        let catalog_url = GROK_MODELS_URL;
+        #[cfg(test)]
+        let catalog_url = plan
+            .driver_options
+            .get("testGrokModelsUrl")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(catalog_url);
+        let target = url::Url::parse(url).ok()?;
+        if target.origin() != url::Url::parse(catalog_url).ok()?.origin() {
+            return None;
+        }
+        let account = accounts.find_for_provider(ProviderType::GrokOAuth, Some(account_id))?;
+        if account.needs_relogin
+            || account.auth_identity_generation != *auth_identity_generation
+            || account.access_token.as_deref()?.trim() != bearer?
+        {
+            return None;
+        }
+        Some(Self {
+            app: plan.provider_key.app,
+            scope: GrokModelCatalogScope::from_account(
+                plan,
+                account,
+                accounts.account_incarnation(account_id)?,
+            )?,
+            revision: grok_models::next_catalog_revision(),
+            #[cfg(test)]
+            catalog_url: catalog_url.to_string(),
+        })
+    }
+
+    fn catalog_url(&self) -> &str {
+        #[cfg(test)]
+        {
+            &self.catalog_url
+        }
+        #[cfg(not(test))]
+        {
+            crate::clients::oauth::grok_models::GROK_MODELS_URL
+        }
+    }
+}
+
 pub(crate) struct GrokReasoningCapabilityScope<'a> {
     pub app: AppKind,
     pub provider_id: &'a str,
@@ -12131,6 +12200,68 @@ impl ServerStateInner {
             account.token_refresh_generation,
             crate::clients::oauth::grok_models::request_identity_fingerprint(account)?,
         ))
+    }
+
+    async fn grok_catalog_hint_token(&self, hint: &GrokCatalogHint) -> Option<String> {
+        use crate::clients::oauth::grok_models::GrokModelCatalogScope;
+        use crate::domain::providers::runtime::{RuntimeAuthRef, RuntimeConfigurationState};
+        let providers = self.providers.read().await;
+        let plan = providers.runtime_plan(hint.app, &hint.scope.provider_id)?;
+        if plan.configuration_state == RuntimeConfigurationState::NeedsAttention
+            || !matches!(&plan.auth_ref, RuntimeAuthRef::ManagedAccount { account_id, expected_provider_type: ProviderType::GrokOAuth, auth_identity_generation }
+                if account_id == &hint.scope.account_id && *auth_identity_generation == hint.scope.auth_identity_generation)
+        {
+            return None;
+        }
+        let accounts = self.accounts.read().await;
+        let account =
+            accounts.find_for_provider(ProviderType::GrokOAuth, Some(&hint.scope.account_id))?;
+        if self.credential_persistence_degraded()
+            || account.needs_relogin
+            || GrokModelCatalogScope::from_account(
+                &plan,
+                account,
+                accounts.account_incarnation(&account.id)?,
+            )? != hint.scope
+        {
+            return None;
+        }
+        account.access_token.clone()
+    }
+
+    pub(crate) async fn observe_grok_catalog_hint(
+        self: &Arc<Self>,
+        hint: GrokCatalogHint,
+        response: &reqwest::Response,
+    ) {
+        use crate::clients::oauth::grok_models;
+        let Some(etag) = response
+            .headers()
+            .get("x-models-etag")
+            .and_then(|v| v.to_str().ok())
+        else {
+            return;
+        };
+        if !response.status().is_success()
+            || url::Url::parse(hint.catalog_url())
+                .ok()
+                .is_none_or(|u| u.origin() != response.url().origin())
+        {
+            return;
+        }
+        let Some(flight) = grok_models::begin_hint_refresh(&hint.scope, hint.revision, etag).await
+        else {
+            return;
+        };
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let _flight = flight;
+            let http = state.http_client().await;
+            if let Some(token) = state.grok_catalog_hint_token(&hint).await {
+                grok_models::refresh_from_hint(&http, &hint.scope, &token, hint.catalog_url())
+                    .await;
+            }
+        });
     }
 
     pub(crate) async fn fresh_grok_reasoning_capability(
