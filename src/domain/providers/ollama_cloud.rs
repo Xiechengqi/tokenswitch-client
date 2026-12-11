@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::registry::ProviderKey;
 
@@ -141,6 +141,7 @@ pub struct OllamaCloudSnapshot {
     pub status: OllamaCloudSnapshotStatus,
     pub account: OllamaCloudSection<OllamaCloudAccountView>,
     pub usage: OllamaCloudSection<OllamaCloudUsageView>,
+    pub balance: OllamaCloudSection<OllamaCloudBalance>,
 }
 
 impl OllamaCloudSnapshot {
@@ -149,26 +150,109 @@ impl OllamaCloudSnapshot {
             .observed_at_ms
             .into_iter()
             .chain(self.usage.observed_at_ms)
+            .chain(self.balance.observed_at_ms)
             .max()
     }
 }
 
-pub fn snapshot_status<T, U>(
-    account: &OllamaCloudSection<T>,
-    usage: &OllamaCloudSection<U>,
-) -> OllamaCloudSnapshotStatus {
+pub fn snapshot_status(states: &[OllamaCloudSectionState]) -> OllamaCloudSnapshotStatus {
     use OllamaCloudSectionState::{Available, Error, Stale, Unavailable};
-    match (account.state, usage.state) {
-        (Available, Available) => OllamaCloudSnapshotStatus::Complete,
-        (Unavailable, Unavailable) => OllamaCloudSnapshotStatus::Unconfigured,
-        (Error, Error) | (Error, Unavailable) | (Unavailable, Error) => {
-            OllamaCloudSnapshotStatus::Error
-        }
-        (Stale, Stale) | (Stale, Available) | (Available, Stale) => {
-            OllamaCloudSnapshotStatus::Stale
-        }
-        _ => OllamaCloudSnapshotStatus::Partial,
+    if states.iter().all(|s| *s == Available) {
+        OllamaCloudSnapshotStatus::Complete
+    } else if states.iter().all(|s| *s == Unavailable) {
+        OllamaCloudSnapshotStatus::Unconfigured
+    } else if states.iter().all(|s| matches!(s, Error | Unavailable)) {
+        OllamaCloudSnapshotStatus::Error
+    } else if states.iter().all(|s| matches!(s, Available | Stale)) {
+        OllamaCloudSnapshotStatus::Stale
+    } else {
+        OllamaCloudSnapshotStatus::Partial
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OllamaCloudBalance {
+    pub included: OllamaIncludedBalance,
+    pub purchased_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum OllamaIncludedBalance {
+    Credits {
+        balance_usd: f64,
+        allowance_usd: f64,
+        from: String,
+        until: String,
+    },
+    Windows {
+        session: OllamaBalanceWindow,
+        weekly: OllamaBalanceWindow,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OllamaBalanceWindow {
+    pub remaining_percent: f64,
+    pub resets_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct OllamaUsageTotals {
+    #[serde(flatten)]
+    pub counts: OllamaUsageCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remainder: Option<OllamaUsageCounts>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<OllamaUsageGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OllamaUsageGroup {
+    pub model: String,
+    #[serde(flatten)]
+    pub counts: OllamaUsageCounts,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OllamaUsageCounts {
+    pub request_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OllamaUsageBucket {
+    pub from: String,
+    pub until: String,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(flatten)]
+    pub totals: OllamaUsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OllamaUsageHistory {
+    pub range: String,
+    pub scope: String,
+    pub granularity: String,
+    pub from: String,
+    pub until: String,
+    pub totals: OllamaUsageTotals,
+    pub buckets: Vec<OllamaUsageBucket>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -195,6 +279,8 @@ pub struct OllamaCloudAccountView {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OllamaCloudUsageView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<OllamaUsageHistory>,
     pub limits: Vec<OllamaCloudUsageWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<OllamaCloudActivityView>,
@@ -252,10 +338,114 @@ pub struct OllamaCloudObserved<T> {
     pub observed_at_ms: i64,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct OllamaRetryAfter {
+    pub account: Option<u64>,
+    pub usage: Option<u64>,
+    pub balance: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedOllamaSection<T> {
+    observation: Option<OllamaCloudObserved<T>>,
+    retry_at_ms: Option<i64>,
+    last_fetch_failed: bool,
+}
+
+impl<T> Default for CachedOllamaSection<T> {
+    fn default() -> Self {
+        Self {
+            observation: None,
+            retry_at_ms: None,
+            last_fetch_failed: false,
+        }
+    }
+}
+
+impl<T: Clone> CachedOllamaSection<T> {
+    pub fn observed(&self, now_ms: i64, ttl: u64) -> Option<OllamaCloudObserved<T>> {
+        self.observation
+            .as_ref()
+            .filter(|v| is_within(v.observed_at_ms, now_ms, ttl))
+            .cloned()
+    }
+
+    pub fn fresh(&self, now_ms: i64) -> Option<OllamaCloudObserved<T>> {
+        if self.last_fetch_failed {
+            return None;
+        }
+        self.observed(now_ms, OLLAMA_CLOUD_CACHE_TTL_MS)
+    }
+
+    pub fn retry_after(&self, now_ms: i64) -> Option<u64> {
+        self.retry_at_ms
+            .filter(|at| *at > now_ms)
+            .map(|at| at.saturating_sub(now_ms) as u64)
+    }
+
+    pub fn accept(&mut self, data: T, now_ms: i64) -> OllamaCloudSection<T> {
+        self.observation = Some(OllamaCloudObserved {
+            data: data.clone(),
+            observed_at_ms: now_ms,
+        });
+        self.retry_at_ms = None;
+        self.last_fetch_failed = false;
+        OllamaCloudSection::available(data, now_ms)
+    }
+
+    pub fn fail(
+        &mut self,
+        kind: OllamaCloudErrorKind,
+        reason: &str,
+        retry_after_ms: Option<u64>,
+        deferred: bool,
+        now_ms: i64,
+    ) -> OllamaCloudSection<T> {
+        self.last_fetch_failed = true;
+        if !deferred || kind != OllamaCloudErrorKind::RateLimited {
+            self.retry_at_ms = (kind == OllamaCloudErrorKind::RateLimited).then(|| {
+                now_ms.saturating_add(retry_after_ms.unwrap_or(60_000).min(i64::MAX as u64) as i64)
+            });
+        }
+        let retry_after_ms = if kind == OllamaCloudErrorKind::RateLimited {
+            self.retry_after(now_ms)
+        } else {
+            None
+        };
+        if matches!(
+            kind,
+            OllamaCloudErrorKind::RateLimited | OllamaCloudErrorKind::Transient
+        ) {
+            if let Some(old) = self.observed(now_ms, OLLAMA_CLOUD_STALE_TTL_MS) {
+                return OllamaCloudSection::stale(
+                    old.data,
+                    old.observed_at_ms,
+                    kind,
+                    reason,
+                    retry_after_ms,
+                );
+            }
+        }
+        self.observation = None;
+        OllamaCloudSection::error(kind, reason, retry_after_ms)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
-struct OllamaCloudCacheEntry {
-    account: Option<OllamaCloudObserved<OllamaCloudAccountView>>,
-    usage: Option<OllamaCloudObserved<OllamaCloudUsageView>>,
+pub struct OllamaCloudCacheEntry {
+    pub account: CachedOllamaSection<OllamaCloudAccountView>,
+    pub usage: CachedOllamaSection<OllamaCloudUsageView>,
+    pub balance: CachedOllamaSection<OllamaCloudBalance>,
+}
+
+impl OllamaCloudCacheEntry {
+    pub fn retry_after(&self, now_ms: i64) -> OllamaRetryAfter {
+        OllamaRetryAfter {
+            account: self.account.retry_after(now_ms),
+            usage: self.usage.retry_after(now_ms),
+            balance: self.balance.retry_after(now_ms),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -264,102 +454,15 @@ pub struct OllamaCloudCache {
 }
 
 impl OllamaCloudCache {
-    pub fn fresh_account(
-        &self,
-        key: &OllamaCloudCacheKey,
-        now_ms: i64,
-    ) -> Option<OllamaCloudObserved<OllamaCloudAccountView>> {
-        self.entries
-            .get(key)?
-            .account
-            .as_ref()
-            .filter(|item| is_within(item.observed_at_ms, now_ms, OLLAMA_CLOUD_CACHE_TTL_MS))
-            .cloned()
+    pub fn get(&self, key: &OllamaCloudCacheKey) -> Option<&OllamaCloudCacheEntry> {
+        self.entries.get(key)
     }
-
-    pub fn fresh_usage(
-        &self,
-        key: &OllamaCloudCacheKey,
-        now_ms: i64,
-    ) -> Option<OllamaCloudObserved<OllamaCloudUsageView>> {
-        self.entries
-            .get(key)?
-            .usage
-            .as_ref()
-            .filter(|item| is_within(item.observed_at_ms, now_ms, OLLAMA_CLOUD_CACHE_TTL_MS))
-            .cloned()
+    pub fn entry(&mut self, key: &OllamaCloudCacheKey) -> &mut OllamaCloudCacheEntry {
+        self.entries.entry(key.clone()).or_default()
     }
-
-    pub fn stale_account(
-        &self,
-        key: &OllamaCloudCacheKey,
-        now_ms: i64,
-    ) -> Option<OllamaCloudObserved<OllamaCloudAccountView>> {
-        self.entries
-            .get(key)?
-            .account
-            .as_ref()
-            .filter(|item| is_within(item.observed_at_ms, now_ms, OLLAMA_CLOUD_STALE_TTL_MS))
-            .cloned()
+    pub fn remove(&mut self, key: &OllamaCloudCacheKey) {
+        self.entries.remove(key);
     }
-
-    pub fn stale_usage(
-        &self,
-        key: &OllamaCloudCacheKey,
-        now_ms: i64,
-    ) -> Option<OllamaCloudObserved<OllamaCloudUsageView>> {
-        self.entries
-            .get(key)?
-            .usage
-            .as_ref()
-            .filter(|item| is_within(item.observed_at_ms, now_ms, OLLAMA_CLOUD_STALE_TTL_MS))
-            .cloned()
-    }
-
-    pub fn insert_account(
-        &mut self,
-        key: OllamaCloudCacheKey,
-        data: OllamaCloudAccountView,
-        observed_at_ms: i64,
-    ) {
-        self.retain_current(&key);
-        self.entries.entry(key).or_default().account = Some(OllamaCloudObserved {
-            data,
-            observed_at_ms,
-        });
-    }
-
-    pub fn insert_usage(
-        &mut self,
-        key: OllamaCloudCacheKey,
-        data: OllamaCloudUsageView,
-        observed_at_ms: i64,
-    ) {
-        self.retain_current(&key);
-        self.entries.entry(key).or_default().usage = Some(OllamaCloudObserved {
-            data,
-            observed_at_ms,
-        });
-    }
-
-    pub fn remove_account(&mut self, key: &OllamaCloudCacheKey) {
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.account = None;
-            if entry.usage.is_none() {
-                self.entries.remove(key);
-            }
-        }
-    }
-
-    pub fn remove_usage(&mut self, key: &OllamaCloudCacheKey) {
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.usage = None;
-            if entry.account.is_none() {
-                self.entries.remove(key);
-            }
-        }
-    }
-
     pub fn retain_current(&mut self, key: &OllamaCloudCacheKey) {
         self.entries.retain(|candidate, _| {
             candidate.credential_source_key != key.credential_source_key || candidate == key
@@ -410,12 +513,16 @@ mod tests {
     #[test]
     fn cache_fences_old_credential_generations_and_expires_stale_data() {
         let mut cache = OllamaCloudCache::default();
-        cache.insert_account(key(1), account("old"), 1_000);
-        cache.insert_account(key(2), account("new"), 2_000);
+        cache.entry(&key(1)).account.accept(account("old"), 1_000);
+        cache.retain_current(&key(2));
+        cache.entry(&key(2)).account.accept(account("new"), 2_000);
         assert_eq!(cache.len(), 1);
         assert_eq!(
             cache
-                .fresh_account(&key(2), 2_000)
+                .get(&key(2))
+                .unwrap()
+                .account
+                .observed(2_000, OLLAMA_CLOUD_CACHE_TTL_MS)
                 .unwrap()
                 .data
                 .id
@@ -423,7 +530,13 @@ mod tests {
             Some("new")
         );
         assert!(cache
-            .stale_account(&key(2), 2_000 + OLLAMA_CLOUD_STALE_TTL_MS as i64 + 1)
+            .get(&key(2))
+            .unwrap()
+            .account
+            .observed(
+                2_000 + OLLAMA_CLOUD_STALE_TTL_MS as i64 + 1,
+                OLLAMA_CLOUD_STALE_TTL_MS
+            )
             .is_none());
     }
 
@@ -444,19 +557,19 @@ mod tests {
         );
         let unavailable = OllamaCloudSection::<()>::unconfigured("missing key");
         assert_eq!(
-            snapshot_status(&available, &available),
+            snapshot_status(&[available.state, available.state]),
             OllamaCloudSnapshotStatus::Complete
         );
         assert_eq!(
-            snapshot_status(&available, &error),
+            snapshot_status(&[available.state, error.state]),
             OllamaCloudSnapshotStatus::Partial
         );
         assert_eq!(
-            snapshot_status(&available, &stale),
+            snapshot_status(&[available.state, stale.state]),
             OllamaCloudSnapshotStatus::Stale
         );
         assert_eq!(
-            snapshot_status(&unavailable, &unavailable),
+            snapshot_status(&[unavailable.state, unavailable.state]),
             OllamaCloudSnapshotStatus::Unconfigured
         );
     }

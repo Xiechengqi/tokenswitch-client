@@ -1020,9 +1020,15 @@ fn runtime_auth_ref(
         } => managed_account_auth_ref(stored, accounts, *account_provider_type, warnings),
         CredentialPolicy::StaticSecret { slots, auth_scheme } => {
             let summary = redact_provider(&stored.provider).1;
-            let (slots, auth_scheme, credential_configured) = if let Some(contract) =
-                profile.coding_plan.as_ref()
+            let (slots, auth_scheme, credential_configured) = if *auth_scheme
+                == AuthScheme::OllamaSignature
             {
+                (
+                    slots.clone(),
+                    *auth_scheme,
+                    summary.ollama_device_confirmed(&stored.provider),
+                )
+            } else if let Some(contract) = profile.coding_plan.as_ref() {
                 (
                     vec![contract.inference.credential_slot.clone()],
                     contract.inference.auth_scheme,

@@ -58,7 +58,7 @@ pub fn static_auth_carrier(
             "",
         ),
         AuthScheme::Query => ("query", field().unwrap_or("key").to_string(), ""),
-        AuthScheme::OAuth | AuthScheme::AwsSigV4 => bail!(
+        AuthScheme::OAuth | AuthScheme::AwsSigV4 | AuthScheme::OllamaSignature => bail!(
             "static Provider cannot materialize {:?} authentication",
             scheme
         ),

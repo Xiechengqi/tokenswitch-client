@@ -88,7 +88,7 @@ function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
   if (quotaSource === "kiro_oauth") {
     return <KiroOauthQuotaFooter meta={provider.meta} inline />;
   }
-  if (quotaSource === "ollama_cloud") {
+  if (quotaSource === "ollama_cloud" || resource.profileId?.endsWith(".ollama_device")) {
     return <OllamaQuotaFooter resource={resource} inline />;
   }
   return null;

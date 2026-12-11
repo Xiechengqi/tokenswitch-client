@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "authority": "assets/contract/provider-registry.json",
   "counts": {
-    "families": 41,
-    "profiles": 95,
-    "drivers": 30,
-    "pairs": 93
+    "families": 42,
+    "profiles": 97,
+    "drivers": 31,
+    "pairs": 95
   },
   "pairs": [
     {
@@ -193,6 +193,16 @@
     {
       "profileId": "claude.ollama_cloud",
       "driverId": "http.openai_chat",
+      "strategy": "http",
+      "transports": [
+        "http",
+        "sse"
+      ],
+      "acceptance": "live_pending"
+    },
+    {
+      "profileId": "claude.ollama_device",
+      "driverId": "ollama.device_chat",
       "strategy": "http",
       "transports": [
         "http",
@@ -445,6 +455,16 @@
     {
       "profileId": "codex.ollama_cloud",
       "driverId": "http.openai_chat",
+      "strategy": "http",
+      "transports": [
+        "http",
+        "sse"
+      ],
+      "acceptance": "live_pending"
+    },
+    {
+      "profileId": "codex.ollama_device",
+      "driverId": "ollama.device_chat",
       "strategy": "http",
       "transports": [
         "http",

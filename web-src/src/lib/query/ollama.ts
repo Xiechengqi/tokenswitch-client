@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
   providersApi,
@@ -28,26 +28,37 @@ export function isOllamaCloudSnapshotForResource(
   );
 }
 
-function assertSnapshotScope(
+export function assertOllamaSnapshotScope(
   snapshot: OllamaCloudSnapshot,
   resource: ProviderResource,
+  client: QueryClient,
 ): OllamaCloudSnapshot {
   if (!isOllamaCloudSnapshotForResource(snapshot, resource)) {
+    // An upstream device disconnect can advance the Bundle revision during this GET.
+    if (
+      snapshot.providerKey.app === resource.app &&
+      snapshot.providerKey.providerId === resource.provider.id &&
+      snapshot.providerRevision > resource.revision
+    ) {
+      void client.invalidateQueries({ queryKey: ["provider-bundles"] });
+    }
     throw new Error("Provider changed while reading its Ollama account usage");
   }
   return snapshot;
 }
 
 export function useOllamaQuota(resource: ProviderResource, enabled = true) {
+  const client = useQueryClient();
   return useQuery<OllamaCloudSnapshot>({
     queryKey: ollamaCloudKeys.snapshot(resource),
     queryFn: async () =>
-      assertSnapshotScope(
+      assertOllamaSnapshotScope(
         await providersApi.getProviderAccountUsage(
           resource.app,
           resource.provider.id,
         ),
         resource,
+        client,
       ),
     enabled,
     staleTime: 5 * 60_000,
@@ -65,12 +76,13 @@ export function useRefreshOllamaQuota(resource: ProviderResource) {
     mutationKey: [...queryKey, "force-refresh"],
     gcTime: 0,
     mutationFn: async () =>
-      assertSnapshotScope(
+      assertOllamaSnapshotScope(
         await providersApi.refreshProviderAccountUsage(
           resource.app,
           resource.provider.id,
         ),
         resource,
+        queryClient,
       ),
     onSuccess: (snapshot) => {
       queryClient.setQueryData(queryKey, snapshot);

@@ -1575,3 +1575,512 @@ async fn assert_chat_choice_tails(product: ProviderType, route: ProxyRoute) {
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn ollama_device_bundle_signed_round_trips_survive_restart_and_revoke() {
+    use crate::domain::providers::registry::ProviderKey;
+    use crate::state::ollama_device::OllamaDeviceAction;
+    use base64::{
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        Engine as _,
+    };
+    use ed25519_dalek::{Signature, VerifyingKey};
+    const ACCOUNT: &str = "26b12b0c-1bad-41f9-a806-1fd81d053269";
+    let id = "device-bundle";
+    let state = forwarder_test_state("ollama-device-bundle");
+    let mut draft = json!({"id":id,"name":"Ollama Subscription","familyId":"family.ollama_device",
+        "modelPolicyScope":"global","modelPolicy":"single","upstreamModel":"gpt-oss:20b",
+        "testApp":"codex","testModel":"gpt-oss:20b","clientRequestId":"create-device",
+        "surfaces":[{"app":"claude","enabled":true,"profileId":"claude.ollama_device"},
+                    {"app":"codex","enabled":true,"profileId":"codex.ollama_device"}]});
+    state
+        .upsert_provider_bundle_command(serde_json::from_value(draft.clone()).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+
+    async fn device(
+        state: &ServerState,
+        app: AppKind,
+        action: OllamaDeviceAction,
+        status: &Value,
+    ) -> Value {
+        let key = ProviderKey::new(app, "device-bundle").unwrap();
+        serde_json::to_value(
+            state
+                .ollama_device_command(
+                    key,
+                    action,
+                    status["credentialGeneration"].as_u64(),
+                    status["providerRevision"].as_u64(),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    assert!(
+        !state
+            .provider_bundle_share_preflight(id)
+            .await
+            .unwrap()
+            .can_share
+    );
+    let empty = device(
+        &state,
+        AppKind::Claude,
+        OllamaDeviceAction::Status,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(empty["status"], "unconfigured");
+    let pending = device(&state, AppKind::Claude, OllamaDeviceAction::Start, &empty).await;
+    assert_eq!(pending["status"], "pending");
+    assert!(
+        !state
+            .provider_bundle_view(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .credential_configured
+    );
+    let current = device(
+        &state,
+        AppKind::Codex,
+        OllamaDeviceAction::Status,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(current, pending);
+    assert!(state
+        .ollama_device_command(
+            ProviderKey::new(AppKind::Codex, id).unwrap(),
+            OllamaDeviceAction::Start,
+            Some(0),
+            Some(0)
+        )
+        .await
+        .unwrap()
+        .is_err());
+    let url = url::Url::parse(pending["connectUrl"].as_str().unwrap()).unwrap();
+    let public = url
+        .query_pairs()
+        .find(|(name, _)| name == "key")
+        .unwrap()
+        .1
+        .into_owned();
+    let public_ssh = String::from_utf8(URL_SAFE_NO_PAD.decode(&public).unwrap()).unwrap();
+    let blob = public_ssh.strip_prefix("ssh-ed25519 ").unwrap().to_owned();
+    let wire = STANDARD.decode(&blob).unwrap();
+    let verifier = VerifyingKey::from_bytes(wire[19..].try_into().unwrap()).unwrap();
+    let phase = Arc::new(AtomicUsize::new(0));
+    let revoked = Arc::new(AtomicUsize::new(0));
+    let captures = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    #[derive(Clone)]
+    struct DeviceUpstream {
+        verifier: VerifyingKey,
+        public_blob: String,
+        disconnect_path: String,
+        phase: Arc<AtomicUsize>,
+        deletes: Arc<AtomicUsize>,
+        requests: Arc<std::sync::Mutex<Vec<Value>>>,
+    }
+    async fn signed_response(
+        axum::extract::State(mock): axum::extract::State<DeviceUpstream>,
+        method: axum::http::Method,
+        uri: axum::http::Uri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let Some((public_key, signature)) = headers
+            .get("authorization")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.split_once(':'))
+        else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        assert_eq!(public_key, mock.public_blob);
+        let signed = format!("{method},{}", uri.path_and_query().unwrap());
+        let signature = Signature::from_slice(&STANDARD.decode(signature).unwrap()).unwrap();
+        mock.verifier
+            .verify_strict(signed.as_bytes(), &signature)
+            .unwrap();
+        assert!(uri
+            .query()
+            .unwrap()
+            .split('&')
+            .any(|p| p.starts_with("ts=")));
+
+        let phase = mock.phase.load(Ordering::SeqCst);
+        let json = match (method.as_str(), uri.path()) {
+            ("POST", "/api/me") if phase == 0 => return StatusCode::UNAUTHORIZED.into_response(),
+            ("POST", "/api/me") if phase == 2 => {
+                json!({"id": "aba119ab-edc9-4dcb-8602-e997088aaa00", "plan": "pro"})
+            }
+            ("POST", "/api/me") => json!({"id": ACCOUNT, "plan": "pro"}),
+            ("GET", "/v1/models") => {
+                json!({"object": "list", "data": [{"id": "gpt-oss:20b", "object": "model"}]})
+            }
+            ("GET", "/api/usage") => json!({"limits": {"session": {"usage": 0, "models": []}}}),
+            ("GET", "/api/balance") => json!({
+                "included": {"balance_usd": 0, "allowance_usd": 20,
+                    "period": {"from": "2026-10-01T00:00:00Z", "until": "2026-11-01T00:00:00Z"}},
+                "purchased": {"balance_usd": 0}
+            }),
+            ("DELETE", path) if path == mock.disconnect_path => {
+                if phase == 3 {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                mock.deletes.fetch_add(1, Ordering::SeqCst);
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            ("POST", "/v1/chat/completions") => {
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["model"], "gpt-oss:20b");
+                let followup = payload["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "tool");
+                mock.requests.lock().unwrap().push(payload);
+                if followup {
+                    let end = json!({"id": "round2", "model": "gpt-oss:20b",
+                        "choices": [{"index": 0, "delta": {"content": "finished"}, "finish_reason": "stop"}]});
+                    return (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {end}\n\ndata: [DONE]\n\n"),
+                    )
+                        .into_response();
+                }
+                json!({"id": "round1", "model": "gpt-oss:20b", "object": "chat.completion",
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "reasoning": "consult registry", "content": "",
+                    "tool_calls": [{"id": "call_lookup", "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"}}]
+                }}]})
+            }
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        axum::Json(json).into_response()
+    }
+    let upstream = axum::Router::new()
+        .fallback(signed_response)
+        .with_state(DeviceUpstream {
+            verifier,
+            public_blob: blob,
+            disconnect_path: format!("/api/user/keys/{public}"),
+            phase: phase.clone(),
+            deletes: revoked.clone(),
+            requests: captures.clone(),
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    state.set_ollama_cloud_origin_for_test(&origin).await;
+    assert_eq!(
+        device(
+            &state,
+            AppKind::Claude,
+            OllamaDeviceAction::Confirm,
+            &pending
+        )
+        .await,
+        pending
+    );
+    phase.store(1, Ordering::SeqCst);
+    let connected = device(
+        &state,
+        AppKind::Codex,
+        OllamaDeviceAction::Confirm,
+        &pending,
+    )
+    .await;
+    assert_eq!(connected["accountId"], ACCOUNT);
+    assert!(connected.get("connectUrl").is_none());
+    assert!(
+        state
+            .provider_bundle_view(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .credential_configured
+    );
+    draft.as_object_mut().unwrap().remove("clientRequestId");
+    draft["expectedRevision"] = connected["providerRevision"].clone();
+    draft["name"] = json!("renamed subscription");
+    state
+        .upsert_provider_bundle_command(serde_json::from_value(draft).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let alias = ProviderKey::new(AppKind::Claude, id).unwrap();
+    let slot = crate::domain::providers::ollama_device::DEVICE_SLOT;
+    assert!(state
+        .reveal_provider_credential_command(&alias, slot)
+        .await
+        .unwrap()
+        .is_err());
+    let quota = state
+        .ollama_cloud_snapshot(alias, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(quota.balance.data.unwrap().purchased_usd, 0.0);
+    let endpoint = origin.clone();
+    state
+        .mutate_providers_immediate(move |store| {
+            for p in &mut store.providers {
+                p.provider.settings_config["testRuntimeEndpoint"] = json!(endpoint);
+            }
+        })
+        .await
+        .unwrap();
+    let config_dir = state.config_dir.clone();
+    let disk = std::fs::read_to_string(config_dir.join("providers.json")).unwrap();
+    let persisted =
+        crate::domain::providers::store::ProviderStore::load_runtime_or_default(&config_dir)
+            .unwrap();
+    let views = serde_json::to_string(&state.provider_views(None).await).unwrap();
+    for p in &persisted.providers {
+        let material = persisted.materialize_provider_record(p).unwrap();
+        let seed = material.provider.settings_config["ollamaDeviceKey"]
+            .as_str()
+            .unwrap()
+            .split_once(':')
+            .unwrap()
+            .1;
+        assert!(!disk.contains(seed) && !views.contains(seed));
+    }
+    drop(state);
+    let state = crate::state::ServerStateInner::load(
+        crate::cli::Cli {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            config_dir: Some(config_dir),
+            web_dist_dir: None,
+            log_level: "warn".into(),
+            command: None,
+        },
+        Arc::new(crate::logging::LogCapture::new(
+            crate::logging::RING_BUFFER_CAPACITY,
+        )),
+    )
+    .unwrap();
+    state.set_ollama_cloud_origin_for_test(&origin).await;
+    let bound = device(
+        &state,
+        AppKind::Codex,
+        OllamaDeviceAction::Status,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(bound["accountId"], ACCOUNT);
+    assert!(
+        state
+            .provider_bundle_share_preflight(id)
+            .await
+            .unwrap()
+            .can_share
+    );
+    state
+        .push_session(crate::state::Session {
+            token: "fixture-device-admin".into(),
+        })
+        .await;
+    let discover = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/api/providers/{id}/fetch-models"))
+        .header("authorization", "Bearer fixture-device-admin")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({"app":"codex","merge":false}).to_string(),
+        ))
+        .unwrap();
+    let catalog = send_fixture_request(&state, discover).await;
+    assert_eq!(catalog.status(), StatusCode::OK);
+    let listing: Value = serde_json::from_slice(&collect_response_body(catalog).await).unwrap();
+    assert_eq!(listing["models"][0]["id"], "gpt-oss:20b", "{listing}");
+
+    for route in [ProxyRoute::ClaudeMessages, ProxyRoute::CodexResponses] {
+        let mut first = ollama_r5_request(route, json!("low"));
+        let claude = route == ProxyRoute::ClaudeMessages;
+        first["tools"] = if claude {
+            json!([{"name":"lookup","input_schema":{"type":"object"}}])
+        } else {
+            json!([{"type":"function","name":"lookup","parameters":{"type":"object"}}])
+        };
+        let send = |request: Value| {
+            forward_for_test_surface(
+                state.clone(),
+                route,
+                id.into(),
+                None,
+                HeaderMap::new(),
+                Bytes::from(request.to_string()),
+            )
+        };
+        let response = send(first.clone()).await.unwrap();
+        let reply: Value = serde_json::from_slice(&collect_response_body(response).await).unwrap();
+        let mut next = first;
+        next["stream"] = json!(true);
+        if claude {
+            assert!(reply["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["id"] == "call_lookup"));
+            let messages = next["messages"].as_array_mut().unwrap();
+            messages.push(json!({"role":"assistant","content":reply["content"]}));
+            messages.push(json!({"role":"user","content":[{"type":"text","text":"interpret the result"},{"type":"tool_result","tool_use_id":"call_lookup","content":"42"}]}));
+        } else {
+            let mut items = vec![json!({"role":"user","content":"hello"})];
+            items.extend(reply["output"].as_array().unwrap().iter().cloned());
+            items
+                .push(json!({"type":"function_call_output","call_id":"call_lookup","output":"42"}));
+            next["input"] = json!(items);
+        }
+        let response = send(next).await.unwrap();
+        let events = r8_sse_payloads(&collect_response_body(response).await);
+        let terminal = if claude {
+            "message_stop"
+        } else {
+            "response.completed"
+        };
+        assert_eq!(
+            events.iter().filter(|e| e["type"] == terminal).count(),
+            1,
+            "{events:?}"
+        );
+        let requests = captures.lock().unwrap();
+        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+        let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+        assert_eq!(assistant["reasoning"], "consult registry", "{messages:?}");
+        assert_eq!(assistant["tool_calls"][0]["id"], "call_lookup");
+        let tool = messages
+            .iter()
+            .position(|m| m["role"] == "tool" && m["tool_call_id"] == "call_lookup")
+            .unwrap();
+        assert_eq!(messages[tool]["content"], "42");
+        if claude {
+            assert!(messages[tool + 1]
+                .to_string()
+                .contains("interpret the result"));
+        }
+    }
+    phase.store(2, Ordering::SeqCst);
+    let target = ProviderKey::new(AppKind::Codex, id).unwrap();
+    let suspended = state
+        .ollama_cloud_snapshot(target.clone(), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(suspended.account.data.is_none() && suspended.balance.data.is_none());
+    let pending = device(
+        &state,
+        AppKind::Codex,
+        OllamaDeviceAction::Status,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(pending["status"], "pending");
+    assert!(state
+        .ollama_device_command(
+            target.clone(),
+            OllamaDeviceAction::Confirm,
+            pending["credentialGeneration"].as_u64(),
+            pending["providerRevision"].as_u64()
+        )
+        .await
+        .unwrap()
+        .is_err());
+    phase.store(1, Ordering::SeqCst);
+    let bound = device(
+        &state,
+        AppKind::Codex,
+        OllamaDeviceAction::Confirm,
+        &pending,
+    )
+    .await;
+    assert_eq!(bound["accountId"], ACCOUNT);
+    phase.store(3, Ordering::SeqCst);
+    assert!(state
+        .ollama_device_command(
+            target,
+            OllamaDeviceAction::Revoke,
+            bound["credentialGeneration"].as_u64(),
+            bound["providerRevision"].as_u64()
+        )
+        .await
+        .unwrap()
+        .is_err());
+    assert_eq!(
+        device(
+            &state,
+            AppKind::Claude,
+            OllamaDeviceAction::Status,
+            &Value::Null
+        )
+        .await,
+        bound
+    );
+    // A disconnect in the owner's browser is observed by /api/me on refresh.
+    phase.store(0, Ordering::SeqCst);
+    let refreshed = state
+        .ollama_cloud_snapshot(ProviderKey::new(AppKind::Codex, id).unwrap(), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(refreshed.account.data.is_none() && refreshed.balance.data.is_none());
+    let pending = device(
+        &state,
+        AppKind::Claude,
+        OllamaDeviceAction::Status,
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(pending["status"], "pending");
+    assert!(pending["connectUrl"].as_str().is_some());
+    assert!(
+        !state
+            .provider_bundle_view(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .credential_configured
+    );
+    phase.store(1, Ordering::SeqCst);
+    let bound = device(
+        &state,
+        AppKind::Claude,
+        OllamaDeviceAction::Confirm,
+        &pending,
+    )
+    .await;
+    assert_eq!(bound["accountId"], ACCOUNT);
+    let cleared = device(&state, AppKind::Claude, OllamaDeviceAction::Revoke, &bound).await;
+    assert_eq!(cleared["status"], "unconfigured");
+    assert_eq!(revoked.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        device(
+            &state,
+            AppKind::Codex,
+            OllamaDeviceAction::Status,
+            &Value::Null
+        )
+        .await,
+        cleared
+    );
+    assert!(forward_for_test_surface(
+        state,
+        ProxyRoute::CodexResponses,
+        id.into(),
+        None,
+        HeaderMap::new(),
+        Bytes::from(ollama_r5_request(ProxyRoute::CodexResponses, json!("low")).to_string())
+    )
+    .await
+    .is_err());
+    assert_eq!(captures.lock().unwrap().len(), 4);
+    server.abort();
+}

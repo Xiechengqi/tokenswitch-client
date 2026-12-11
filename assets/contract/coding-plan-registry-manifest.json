@@ -4,7 +4,7 @@
   "capturedAt": "2026-08-30T00:00:00Z",
   "generatedFrom": {
     "providerRegistry": "assets/contract/provider-registry.json",
-    "providerRegistrySha256": "b39f2ae19e6e44a53d052cf30970bdd5aef4be168add2eec35dd66f3357be7cc",
+    "providerRegistrySha256": "aaf6899078c017ddd90a1ae742e91890e8c7201d3fe16d532005fe3297001a01",
     "sourceBaseline": "assets/contract/coding-plan-source-baseline.json",
     "sourceBaselineSha256": "ce7e20e698f3dd1e455fe677a678983f1e3962637048519e562768640b178840",
     "sourceCommits": {
@@ -2464,7 +2464,11 @@
         },
         {
           "method": "GET",
-          "path": "/api/usage"
+          "path": "/api/usage?range=7d&group_by=model"
+        },
+        {
+          "method": "GET",
+          "path": "/api/balance"
         }
       ],
       "concurrentPartialSections": true,

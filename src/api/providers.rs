@@ -1522,7 +1522,9 @@ pub(in crate::api) async fn test_provider_inner(
     let mut grok_model_rejected = false;
     if query.network.unwrap_or(false) {
         let started = std::time::Instant::now();
-        let http_client = state.http_client().await;
+        let http_client = state
+            .provider_http_client(execution.plan.driver_id.as_str())
+            .await;
         let mut client_headers = HeaderMap::new();
         if stream {
             client_headers.insert(
@@ -3874,12 +3876,14 @@ pub(in crate::api) async fn fetch_provider_catalog(
         .materialize_auth(&accounts)
         .map_err(ApiError::proxy)?;
     execution
-        .apply_auth(&mut target_headers, &mut url, &materialized_auth)
+        .apply_auth_for_method("GET", &mut target_headers, &mut url, &materialized_auth)
         .map_err(ApiError::proxy)?;
     execution
         .finalize_outbound_identity(&mut target_headers)
         .map_err(ApiError::proxy)?;
-    let http_client = state.http_client().await;
+    let http_client = state
+        .provider_http_client(execution.plan.driver_id.as_str())
+        .await;
     let mut headers = HeaderMap::new();
     proxy::outbound_request::insert_target_headers(&mut headers, &target_headers)
         .map_err(ApiError::proxy)?;
@@ -4979,7 +4983,10 @@ fn s1_provider_for_profile(
         "codex.kiro_oauth" => ("Kiro OAuth", json!({})),
         "claude.kimi_code" | "codex.kimi_code" | "gemini.kimi_code" => ("Kimi OAuth", json!({})),
         "claude.opencode_zen" | "codex.opencode_zen" => ("OpenCode Zen", json!({})),
-        "claude.devin_oauth" | "codex.devin_oauth" => (profile.label.as_str(), json!({})),
+        "claude.devin_oauth"
+        | "codex.devin_oauth"
+        | "claude.ollama_device"
+        | "codex.ollama_device" => (profile.label.as_str(), json!({})),
         "claude.qoder_cosy" | "codex.qoder_cosy" | "gemini.qoder_cosy" => {
             ("Qoder OAuth", json!({}))
         }

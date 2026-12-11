@@ -15,6 +15,7 @@ use super::store::StoredProvider;
 pub const SECRET_KEEP_SENTINEL: &str = "__TOKENSWITCH_SECRET_KEEP__";
 
 const KNOWN_JSON_SECRET_POINTERS: &[&str] = &[
+    super::ollama_device::DEVICE_SLOT,
     "/settingsConfig/auth/OPENAI_API_KEY",
     "/settingsConfig/apiKey",
     "/settingsConfig/webSession/cookie",
@@ -40,6 +41,19 @@ const KNOWN_JSON_SECRET_POINTERS: &[&str] = &[
 pub struct CredentialSummary {
     pub configured: bool,
     pub slots: Vec<String>,
+}
+
+impl CredentialSummary {
+    pub(super) fn ollama_device_confirmed(&self, provider: &Provider) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot == super::ollama_device::DEVICE_SLOT)
+            && provider
+                .settings_config
+                .get("ollamaDeviceConfirmed")
+                .and_then(Value::as_bool)
+                == Some(true)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +272,16 @@ impl ProviderView {
         runtime: Option<super::runtime::ProviderRuntimePlan>,
     ) -> Self {
         let (provider, credentials) = redact_provider(&stored.provider);
+        let profile_id = stored.resource.profile_id.as_ref();
+        let credential_configured =
+            if profile_id.is_some_and(|id| super::ollama_device::device_profile(id.as_str())) {
+                credentials.ollama_device_confirmed(&provider)
+            } else {
+                credentials.configured
+                    || profile_id
+                        .and_then(|id| profile_by_id(id.as_str()))
+                        .is_some_and(|profile| profile.uses_no_credentials())
+            };
         Self {
             app: stored.app,
             provider,
@@ -269,13 +293,7 @@ impl ProviderView {
             custom_binding: stored.resource.custom_binding.clone(),
             identity: provider_identity_view(stored),
             order_index,
-            credential_configured: credentials.configured
-                || stored
-                    .resource
-                    .profile_id
-                    .as_ref()
-                    .and_then(|id| profile_by_id(id.as_str()))
-                    .is_some_and(|profile| profile.uses_no_credentials()),
+            credential_configured,
             credential_slots: credentials.slots,
             cursor_account: cursor_account_view(stored),
             runtime,
@@ -381,6 +399,9 @@ pub fn redact_provider(provider: &Provider) -> (Provider, CredentialSummary) {
 }
 
 pub fn reveal_provider_credential(provider: &Provider, slot: &str) -> anyhow::Result<String> {
+    if slot == super::ollama_device::DEVICE_SLOT {
+        anyhow::bail!("Ollama device signing keys cannot be exported");
+    }
     let (_, summary) = redact_provider(provider);
     if !summary.slots.iter().any(|configured| configured == slot) {
         anyhow::bail!("Provider credential slot is not configured: {slot}");

@@ -532,6 +532,24 @@ pub fn resolve_stored_provider_credential_source(
             )
             .into_bytes()
         }
+        CredentialPolicy::StaticSecret {
+            auth_scheme: crate::domain::providers::registry::AuthScheme::OllamaSignature,
+            ..
+        } => {
+            // The verified subscription survives device rotation and revocation. Pending
+            // enrollments have no account identity to use for cross-Surface sharing.
+            let Some(id) = stored
+                .provider
+                .settings_config
+                .get("ollamaDeviceAccountId")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .filter(|id| !id.is_nil())
+            else {
+                return Ok(None);
+            };
+            format!("ollama-account\0{id}").into_bytes()
+        }
         CredentialPolicy::StaticSecret { .. } if profile.uses_no_credentials() => {
             // Public Zen has no key material. Only the two Surfaces of the same
             // explicit Bundle share this identity; never merge all public users.

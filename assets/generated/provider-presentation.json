@@ -187,6 +187,10 @@
       "category": "ollama",
       "icon": "ollama"
     },
+    "family.ollama_device": {
+      "category": "ollama",
+      "icon": "ollama"
+    },
     "family.cursor_oauth": {
       "category": "cursor",
       "icon": "cursor"
@@ -724,5 +728,5 @@
       "sha256": "a4813730fcfa95f5c97821b451c1e04a9e5f3626b895ebfd63bd30f146629f2e"
     }
   },
-  "catalogVersion": "c73d4d17df8048e5ddba8d141d2f0b2cd0392cfeb997cbb104a5433a4442505c"
+  "catalogVersion": "ae6c1ca2dba959c828d82d9269009c81c70b32ddacb89b0f8b0bbcd169d708e4"
 }

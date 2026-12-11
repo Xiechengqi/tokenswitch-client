@@ -11,6 +11,15 @@ export interface ServerProviderPreset {
   iconColor?: string;
 }
 
+const ollamaSubscriptionPreset: ServerProviderPreset = {
+  name: "Ollama Subscription",
+  websiteUrl: "https://ollama.com",
+  notes: "",
+  settingsConfig: { modelMapping: { mode: "single", upstreamModel: "kimi-k2.7-code" } },
+  category: "official",
+  icon: "ollama",
+};
+
 /**
  * Server-owned creation defaults keyed by the authoritative Provider Registry
  * profileId. Values contain no credentials and are reviewed with the Registry
@@ -296,6 +305,7 @@ export const serverProviderPresets: Readonly<
     "icon": "perplexity",
     "iconColor": "#20808D"
   },
+  "claude.ollama_device": ollamaSubscriptionPreset,
   "claude.ollama_cloud": {
     "name": "Ollama API Key",
     "websiteUrl": "https://ollama.com",
@@ -754,6 +764,7 @@ export const serverProviderPresets: Readonly<
     "icon": "perplexity",
     "iconColor": "#20808D"
   },
+  "codex.ollama_device": ollamaSubscriptionPreset,
   "codex.ollama_cloud": {
     "name": "Ollama API Key",
     "websiteUrl": "https://ollama.com",

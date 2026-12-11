@@ -3964,7 +3964,9 @@ async fn forward_with_attempt_inner(
             adapter_request.body = reservation.retain_bytes(adapter_request.body);
         }
 
-        let http_client = state.http_client().await;
+        let http_client = state
+            .provider_http_client(execution.plan.driver_id.as_str())
+            .await;
         // Tier handling is value-quota only: the raw tier stays raw in the
         // context/usage log, and one shared function canonicalizes it.
         let value_facts = value_metering.then(|| {

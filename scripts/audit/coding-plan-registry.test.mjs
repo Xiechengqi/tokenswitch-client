@@ -95,6 +95,9 @@ test("Ollama Cloud stays Provider-owned, display-only, and generation fenced", (
     ollama.profiles.map((profile) => profile.app),
     ["claude", "codex"],
   );
+  assert.deepEqual(ollama.accountProjection.requests.map(({ method, path }) => [method, path]), [
+    ["POST", "/api/me"], ["GET", "/api/usage?range=7d&group_by=model"], ["GET", "/api/balance"],
+  ]);
   assert.equal(ollama.accountProjection.concurrentPartialSections, true);
   assert.equal(ollama.accountProjection.redirects, "disabled");
   assert.equal(ollama.accountProjection.maxResponseBytes, 512 * 1024);

@@ -43,6 +43,7 @@ export const SUBSCRIPTION_FAMILY_IDS = [
   "family.google_oauth",
   "family.grok_oauth",
   "family.ollama_cloud",
+  "family.ollama_device",
   "family.kiro_oauth",
   "family.amazon_q_oauth",
   "family.github_copilot",

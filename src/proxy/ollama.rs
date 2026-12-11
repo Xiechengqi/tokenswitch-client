@@ -112,6 +112,17 @@ pub(super) fn normalize_chat(output: &mut Value) -> Result<(), TransformError> {
     let object = output
         .as_object_mut()
         .ok_or_else(|| TransformError::new("Ollama request must be an object"))?;
+    // Ollama's Chat request reads assistant history from "reasoning".
+    // Keep an explicit official value when clients provide both wire aliases.
+    if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages.iter_mut().filter(|m| m["role"] == "assistant") {
+            if message.get("reasoning").is_none() {
+                if let Some(text) = super::chat_reasoning::text(message).filter(|v| !v.is_empty()) {
+                    message["reasoning"] = Value::String(text.to_owned());
+                }
+            }
+        }
+    }
     if let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut) {
         reasoning.remove("effort");
         if reasoning.is_empty() {

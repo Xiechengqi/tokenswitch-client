@@ -686,6 +686,7 @@ const writerSourcePaths = Object.freeze([
   "src/repository/server_sqlite.rs",
   "src/state.rs",
   "src/state/antigravity_retirement.rs",
+  "src/state/ollama_device.rs",
   "src/state/provider_bundle.rs",
 ]);
 
@@ -804,6 +805,16 @@ function buildWriterInventory() {
           "src/api/invoke/dispatch.rs::update_providers_sort_order",
           "src/domain/providers/store.rs::update_sort_order",
         ],
+      ),
+      writer(
+        "ollama-device-binding",
+        "src/api/invoke/dispatch.rs::manage_ollama_device",
+        "Confirms the account with Ollama and commits the encrypted device credential and pinned identity to every linked Surface under the Provider reference guard.",
+        "retain the revision- and generation-checked device lifecycle command",
+        "phase-3",
+        "closed",
+        "An interrupted remote revoke must be retryable and a concurrent edit must not replace the verified account.",
+        ["src/state/ollama_device.rs::ollama_device_command", "src/state.rs::commit_provider_change_with_reference_guard"],
       ),
       writer(
         "bundle-upsert",
@@ -1357,6 +1368,7 @@ export function validatePhase0Contracts(contracts) {
     "antigravity-retirement",
     "model-discovery-merge",
     "invoke-sort",
+    "ollama-device-binding",
     "bundle-upsert",
     "bundle-rebind-custom",
     "bundle-sort",

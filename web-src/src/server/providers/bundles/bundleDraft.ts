@@ -495,6 +495,7 @@ function credentialSlotsForFamily(
   const profile = profileById(family.credentialProfileId);
   if (!profile) return [];
   if (profile.credentialPolicy.mode === "static_secret") {
+    if (profile.credentialPolicy.authScheme === "ollama_signature") return [];
     return profile.credentialPolicy.slots.map((slot) => ({
       logical: slot,
       pointer: slot.startsWith("/") ? slot : PRIMARY_SECRET_SLOT,

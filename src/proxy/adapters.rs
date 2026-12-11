@@ -1358,6 +1358,8 @@ fn transform_body_for_upstream_with_context(
                 super::codebuddy_runtime::transform_buddy_claude_request(&input)
             } else if stored.provider_type == ProviderType::QoderCosy {
                 super::qoder_runtime::claude_to_chat(&input)
+            } else if ollama_chat {
+                transforms::anthropic_to_openai_chat_preserving_history(&input, true)
             } else {
                 transforms::anthropic_to_openai_chat(&input)
             }

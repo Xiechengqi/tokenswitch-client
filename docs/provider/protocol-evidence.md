@@ -1,5 +1,13 @@
 # Protocol evidence policy
 
+## Ollama Cloud 设备绑定与订阅用量（2026-12-11）
+
+官方 `41f5fe100` 的 `auth/auth.go`、`server/cloud_proxy.go`、`api/client.go` 和 `server/routes.go` 定义了浏览器绑定的 OpenSSH 公钥编码、Ed25519 请求签名与设备撤销。Server 为每个 Ollama Subscription Bundle 单独生成设备密钥，确认 `POST /api/me` 返回的 UUID 后启用 Claude/Codex，后续签名绑定方法、路径及带时间戳的查询。旧 API Key Bundle 沿用 Bearer。S2 加密保存设备密钥，撤销后同一 Bundle 保留订阅账号约束。
+
+官方 `docs/api/cloud-usage.mdx` 和 `docs/api/balance.mdx` 分别定义分组历史与余额。管理卡片展示套餐内及购买余额，保留零值、旧窗口重置时间和小额费用精度。Share 投影随凭据代次刷新。Router 的 `ShareUpstreamQuota` 严格校验字段，套餐内金额或旧窗口使用现有 `tiers` 传递。购买余额没有上限，完整金额由 Server 管理接口提供。sub2api 的用量快照和 9router 的兼容层用于对照。构建与验收使用本仓 fixture。
+
+设备授权与 Hosted 原生 Messages/Responses 的真实权益仍为 `live_pending`。同账号、同模型的原生对照可用 `OLLAMA_API_KEY` 与 `OLLAMA_LIVE_MODEL` 运行 `cargo test ollama_hosted_native_live -- --ignored`。上游接受性独立于本地 Chat 桥的双轮工具合同。
+
 The Antigravity entries record research and implementation before retirement. See the [current Antigravity status](antigravity-oauth.md).
 
 ## 2026-12-11 · Single-account Kiro forwarding

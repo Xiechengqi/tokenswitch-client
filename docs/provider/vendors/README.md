@@ -19,7 +19,7 @@
 | [Trae](trae.md) | Experimental / fixture_verified | Trae SOLO 与 raw_chat 三通道反代。 |
 | [Kiro](kiro.md) | Experimental / fixture_verified | Kiro OAuth、EventStream、prompt cache 反代。 |
 | [Amazon Q](amazon-q.md) | Experimental | Amazon Q Developer OAuth 反代。 |
-| [Ollama Cloud](ollama.md) | Stable contract | Ollama Cloud key 的 Chat 桥接。 |
+| [Ollama Cloud](ollama.md) | Stable contract | Ollama 订阅设备授权、Cloud key、工具续轮和用量。 |
 | [GitHub Copilot](copilot.md) | Experimental / fixture_verified | GitHub Copilot 席位与原生端点桥。 |
 | [DeepSeek](deepseek.md) | API Key stable；Web account experimental | DeepSeek API Key 与 Web session/PoW。 |
 | [AWS Bedrock](aws-bedrock.md) | Experimental / planned contract | Bedrock Converse 双凭据反代。 |

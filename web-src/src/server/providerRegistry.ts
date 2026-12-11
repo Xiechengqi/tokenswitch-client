@@ -31,6 +31,7 @@ export type ProviderAuthScheme =
   | "api_key"
   | "bearer"
   | "oauth"
+  | "ollama_signature"
   | "aws_sig_v4"
   | "custom_header"
   | "query";

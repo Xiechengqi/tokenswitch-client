@@ -55,7 +55,7 @@ use crate::clients::oauth::refresh::{
     validate_native_account_refresh_receipt, AccountRefreshFailure,
 };
 use crate::clients::oauth::trae::{PendingTraeLoginFlow, TraeLoginFlowStore, TraeLoginStatus};
-use crate::clients::ollama_cloud::{OllamaCloudClient, OllamaCloudFetchError};
+use crate::clients::ollama_cloud::{OllamaAuth, OllamaCloudClient, OllamaCloudFetchError};
 use crate::clients::router::client::{
     self, ActivateTunnelPayload, NamespaceLeasePayload, NamespaceLeaseResponse,
     NamespaceRenewLeasePayload, ShareEditAckPayload, ShareEditView, TunnelStatePayload,
@@ -110,11 +110,13 @@ use crate::domain::providers::model::{
     AppKind, AuthBinding, Provider, ProviderMeta, ProviderType, MANAGED_ACCOUNT_AUTH_BINDING_SOURCE,
 };
 use crate::domain::providers::ollama_cloud::{
-    snapshot_status as ollama_cloud_snapshot_status, OllamaCloudAccountView, OllamaCloudCache,
-    OllamaCloudCacheKey, OllamaCloudErrorKind, OllamaCloudObserved, OllamaCloudSection,
-    OllamaCloudSectionState, OllamaCloudSnapshot, OllamaCloudSnapshotSource, OllamaCloudUsageView,
-    OllamaCloudUsageWindowKind,
+    snapshot_status as ollama_cloud_snapshot_status, CachedOllamaSection, OllamaCloudAccountView,
+    OllamaCloudBalance, OllamaCloudCache, OllamaCloudCacheKey, OllamaCloudErrorKind,
+    OllamaCloudObserved, OllamaCloudSection, OllamaCloudSectionState, OllamaCloudSnapshot,
+    OllamaCloudSnapshotSource, OllamaCloudUsageView, OllamaCloudUsageWindowKind,
+    OllamaIncludedBalance, OLLAMA_CLOUD_STALE_TTL_MS,
 };
+use crate::domain::providers::ollama_device::{device_profile, DeviceKey, DEVICE_SLOT};
 use crate::domain::providers::registry::{
     profile_by_id, resolve_custom_binding, CreationPolicy, CredentialPolicy, CustomBindingInput,
     DriverBinding, ProfileId, ProviderFieldScope, ProviderKey,
@@ -165,6 +167,7 @@ mod codex_refresh_claim;
 mod grok_media_resident;
 mod in_flight;
 mod model_filters;
+pub mod ollama_device;
 mod provider_bundle;
 pub(crate) mod provider_model_menu;
 mod share_capability;
@@ -2327,44 +2330,86 @@ fn trimmed_ollama_value(value: Option<&str>) -> Option<String> {
 fn ollama_cloud_share_projection(
     account: Option<&OllamaCloudObserved<OllamaCloudAccountView>>,
     usage: Option<&OllamaCloudObserved<OllamaCloudUsageView>>,
+    balance: Option<&OllamaCloudObserved<OllamaCloudBalance>>,
 ) -> Option<OllamaCloudShareProjection> {
-    if account.is_none() && usage.is_none() {
+    if account.is_none() && usage.is_none() && balance.is_none() {
         return None;
     }
     let account_email = account.and_then(|item| trimmed_ollama_value(item.data.email.as_deref()));
     let plan = account.and_then(|item| trimmed_ollama_value(item.data.plan.as_deref()));
-    let activity_cost = usage.and_then(|item| {
-        item.data
-            .activity
-            .as_ref()
-            .and_then(|activity| trimmed_ollama_value(activity.cost.as_deref()))
-    });
+    let activity_cost = usage
+        .and_then(|item| {
+            item.data
+                .history
+                .as_ref()?
+                .totals
+                .counts
+                .usage_usd
+                .map(|v| v.to_string())
+        })
+        .or_else(|| {
+            usage.and_then(|item| {
+                item.data
+                    .activity
+                    .as_ref()
+                    .and_then(|activity| trimmed_ollama_value(activity.cost.as_deref()))
+            })
+        });
     let queried_at = account
         .into_iter()
         .map(|item| item.observed_at_ms)
         .chain(usage.into_iter().map(|item| item.observed_at_ms))
+        .chain(balance.map(|b| b.observed_at_ms))
         .max();
-    let tiers = usage
-        .map(|item| {
-            item.data
-                .limits
-                .iter()
-                .map(|window| ShareUpstreamQuotaTier {
-                    label: match window.kind {
-                        OllamaCloudUsageWindowKind::Session => "session",
-                        OllamaCloudUsageWindowKind::Weekly => "weekly",
-                    }
-                    .to_string(),
-                    utilization: window.utilization,
-                    resets_at: None,
-                    used: None,
-                    limit: None,
-                    unit: None,
+    // Purchased credit has no denominator or reset time. Only the included
+    // allowance and the older usage windows can be represented by Router tiers.
+    let tiers = match balance.map(|b| &b.data.included) {
+        Some(OllamaIncludedBalance::Credits {
+            balance_usd,
+            allowance_usd,
+            until,
+            ..
+        }) => {
+            if *allowance_usd > 0.0 && (0.0..=*allowance_usd).contains(balance_usd) {
+                let used = allowance_usd - balance_usd;
+                vec![ShareUpstreamQuotaTier {
+                    label: "Monthly included".into(),
+                    utilization: (used / allowance_usd) * 100.0,
+                    resets_at: Some(until.clone()),
+                    used: Some(used),
+                    limit: Some(*allowance_usd),
+                    unit: Some("USD".into()),
+                    ..Default::default()
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        Some(OllamaIncludedBalance::Windows { session, weekly }) => {
+            [("session", session), ("weekly", weekly)]
+                .into_iter()
+                .map(|(name, window)| ShareUpstreamQuotaTier {
+                    label: name.into(),
+                    utilization: 100.0 - window.remaining_percent,
+                    resets_at: Some(window.resets_at.clone()),
                     ..Default::default()
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        }
+        None => usage
+            .into_iter()
+            .flat_map(|item| &item.data.limits)
+            .map(|window| ShareUpstreamQuotaTier {
+                label: match window.kind {
+                    OllamaCloudUsageWindowKind::Session => "session",
+                    OllamaCloudUsageWindowKind::Weekly => "weekly",
+                }
+                .into(),
+                utilization: window.utilization,
+                ..Default::default()
+            })
+            .collect(),
+    };
     Some(OllamaCloudShareProjection {
         account_email,
         quota: ShareUpstreamQuota {
@@ -2407,6 +2452,7 @@ struct OllamaCloudRefreshResult {
     source: OllamaCloudSnapshotSource,
     account: OllamaCloudSection<OllamaCloudAccountView>,
     usage: OllamaCloudSection<OllamaCloudUsageView>,
+    balance: OllamaCloudSection<OllamaCloudBalance>,
 }
 
 #[derive(Debug, Default)]
@@ -2423,20 +2469,8 @@ impl OllamaCloudRefreshFlight {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
-    fn complete(
-        &self,
-        source: OllamaCloudSnapshotSource,
-        account: OllamaCloudSection<OllamaCloudAccountView>,
-        usage: OllamaCloudSection<OllamaCloudUsageView>,
-    ) {
-        *self
-            .result
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(OllamaCloudRefreshResult {
-            source,
-            account,
-            usage,
-        });
+    fn complete(&self, result: OllamaCloudRefreshResult) {
+        *self.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
     }
 
     fn completed_result(&self) -> Option<OllamaCloudRefreshResult> {
@@ -2581,7 +2615,7 @@ fn ollama_cloud_target_from_store(
         .ok_or(ProviderCommandError::NotFound)?;
     if !is_ollama_cloud_provider(stored) {
         return Err(ProviderCommandError::Invalid(
-            "Provider is not an Ollama API Key Provider".to_string(),
+            "Provider is not an Ollama Cloud Provider".to_string(),
         ));
     }
     let credential_source_key = shared_credential_source_key(stored)
@@ -2623,10 +2657,23 @@ fn is_ollama_cloud_provider(stored: &StoredProvider) -> bool {
     }
 }
 
+enum OllamaProviderCredential {
+    ApiKey(zeroize::Zeroizing<String>),
+    Device(Box<DeviceKey>),
+}
+impl OllamaProviderCredential {
+    fn auth(&self) -> OllamaAuth<'_> {
+        match self {
+            Self::ApiKey(key) => OllamaAuth::ApiKey(key),
+            Self::Device(key) => OllamaAuth::Device(key),
+        }
+    }
+}
+
 fn ollama_cloud_credentials_from_store(
     providers: &ProviderStore,
     target: &OllamaCloudTarget,
-) -> anyhow::Result<Result<zeroize::Zeroizing<String>, String>> {
+) -> anyhow::Result<Result<OllamaProviderCredential, String>> {
     let stored = providers
         .providers
         .iter()
@@ -2636,47 +2683,88 @@ fn ollama_cloud_credentials_from_store(
         })
         .ok_or_else(|| anyhow::anyhow!("Ollama credential source disappeared"))?;
     let mut materialized = providers.materialize_provider_record(stored)?;
-    let result = [
-        "/settingsConfig/apiKey",
-        "/settingsConfig/auth/OPENAI_API_KEY",
-        "/settingsConfig/env/OPENAI_API_KEY",
-        "/settingsConfig/env/ANTHROPIC_AUTH_TOKEN",
-        "/settingsConfig/env/ANTHROPIC_API_KEY",
-        "/settingsConfig/env/API_KEY",
-    ]
-    .iter()
-    .find_map(|slot| reveal_provider_credential(&materialized.provider, slot).ok())
-    .map(zeroize::Zeroizing::new)
-    .map(|secret| {
-        if secret.trim().len() == secret.len() {
-            secret
-        } else {
-            zeroize::Zeroizing::new(secret.trim().to_string())
-        }
-    })
-    .filter(|secret| !secret.is_empty())
-    .ok_or_else(|| "Ollama API key is not configured".to_string());
+    let result = if stored
+        .resource
+        .profile_id
+        .as_ref()
+        .is_some_and(|p| device_profile(p.as_str()))
+    {
+        materialized
+            .provider
+            .settings_config
+            .get("ollamaDeviceKey")
+            .and_then(Value::as_str)
+            .and_then(|v| DeviceKey::decode(v).ok())
+            .filter(|key| key.account().is_some())
+            .map(|key| OllamaProviderCredential::Device(Box::new(key)))
+            .ok_or_else(|| "Ollama device needs browser sign-in".to_owned())
+    } else {
+        [
+            "/settingsConfig/apiKey",
+            "/settingsConfig/auth/OPENAI_API_KEY",
+            "/settingsConfig/env/OPENAI_API_KEY",
+            "/settingsConfig/env/ANTHROPIC_AUTH_TOKEN",
+            "/settingsConfig/env/ANTHROPIC_API_KEY",
+            "/settingsConfig/env/API_KEY",
+        ]
+        .iter()
+        .find_map(|slot| reveal_provider_credential(&materialized.provider, slot).ok())
+        .map(zeroize::Zeroizing::new)
+        .map(|secret| {
+            if secret.trim().len() == secret.len() {
+                secret
+            } else {
+                zeroize::Zeroizing::new(secret.trim().to_string())
+            }
+        })
+        .filter(|secret| !secret.is_empty())
+        .map(OllamaProviderCredential::ApiKey)
+        .ok_or_else(|| "Ollama API key is not configured".to_string())
+    };
     crate::domain::providers::credentials::zeroize_materialized_provider(
         &mut materialized.provider,
     );
     Ok(result)
 }
 
+fn merge_ollama_section<T: Clone>(
+    section: &mut CachedOllamaSection<T>,
+    result: Result<T, OllamaCloudFetchError>,
+    deferred: bool,
+    now: i64,
+) -> OllamaCloudSection<T> {
+    match result {
+        Ok(value) => section.accept(value, now),
+        Err(error) => section.fail(
+            error.kind,
+            error.public_message(),
+            error.retry_after_ms,
+            deferred,
+            now,
+        ),
+    }
+}
+
 fn ollama_cloud_snapshot(
     target: &OllamaCloudTarget,
-    source: OllamaCloudSnapshotSource,
-    account: OllamaCloudSection<OllamaCloudAccountView>,
-    usage: OllamaCloudSection<OllamaCloudUsageView>,
+    result: OllamaCloudRefreshResult,
 ) -> OllamaCloudSnapshot {
+    let OllamaCloudRefreshResult {
+        source,
+        account,
+        usage,
+        balance,
+    } = result;
     OllamaCloudSnapshot {
         provider_key: target.provider_key.clone(),
         provider_revision: target.provider_revision,
         credential_source_key: target.cache_key.credential_source_key.clone(),
         credential_generation: target.cache_key.credential_generation,
         source,
-        status: ollama_cloud_snapshot_status(&account, &usage),
+        status: ollama_cloud_snapshot_status(&[account.state, usage.state, balance.state]),
         account,
         usage,
+        balance,
     }
 }
 
@@ -4641,6 +4729,39 @@ fn apply_provider_write_drafts_with_binding_mode(
         if let Some((_, reason)) = existing.as_ref().and_then(|s| s.provider_type.retirement()) {
             return Err(ProviderCommandError::Invalid(reason.to_string()));
         }
+        // Device keys can only be issued or revoked by the device lifecycle command.
+        if draft
+            .credential_patches
+            .get(DEVICE_SLOT)
+            .is_some_and(|p| !matches!(p, CredentialPatch::Keep))
+            || provider
+                .settings_config
+                .get("ollamaDeviceKey")
+                .is_some_and(|v| {
+                    v.as_str() != Some(crate::domain::providers::credentials::SECRET_KEEP_SENTINEL)
+                })
+        {
+            return Err(ProviderCommandError::Invalid(
+                "Ollama device credentials are server-managed".into(),
+            ));
+        }
+        for field in [
+            "ollamaDeviceAccountId",
+            "ollamaDeviceConfirmed",
+            "ollamaDeviceKey",
+        ] {
+            if let Some(old) = existing
+                .as_ref()
+                .and_then(|old| old.provider.settings_config.get(field))
+            {
+                let settings = provider.settings_config.as_object_mut().ok_or_else(|| {
+                    ProviderCommandError::Invalid("Ollama device settings must be an object".into())
+                })?;
+                settings.insert(field.into(), old.clone());
+            } else if let Some(settings) = provider.settings_config.as_object_mut() {
+                settings.remove(field);
+            }
+        }
         merge_provider_credentials(
             existing.as_ref().map(|item| &item.provider),
             &mut provider,
@@ -4656,6 +4777,13 @@ fn apply_provider_write_drafts_with_binding_mode(
             existing.as_ref(),
             binding_mode,
         )?;
+        if resource
+            .profile_id
+            .as_ref()
+            .is_some_and(|p| device_profile(p.as_str()))
+        {
+            ollama_device::require_device_storage(store)?;
+        }
         let profile = resource
             .profile_id
             .as_ref()
@@ -4994,6 +5122,19 @@ fn validate_profile_credentials(
             auth_scheme: crate::domain::providers::registry::AuthScheme::None,
             slots,
         } if slots.is_empty() => Ok(()),
+        CredentialPolicy::StaticSecret {
+            auth_scheme: crate::domain::providers::registry::AuthScheme::OllamaSignature,
+            ..
+        } => {
+            if summary.slots.iter().any(|slot| {
+                slot != DEVICE_SLOT && !slot.starts_with("/settingsConfig/extraHeaders/")
+            }) {
+                return Err(ProviderCommandError::Invalid(
+                    "Use browser sign-in for an Ollama Subscription Provider".into(),
+                ));
+            }
+            Ok(())
+        }
         CredentialPolicy::StaticSecret { .. } if !primary_credential_configured => {
             Err(ProviderCommandError::Invalid(format!(
                 "Provider profile {} requires a credential",
@@ -7367,6 +7508,7 @@ impl ServerStateInner {
             }
         }
         if !sqlite_committed && crate::repository::server_sqlite::is_committed(&config_dir)? {
+            providers.prepare_committed_sqlite_format();
             usage = crate::repository::server_sqlite::read_runtime_usage(&config_dir)?;
         }
         crate::infra::startup::advance("local_state", 0);
@@ -8929,6 +9071,13 @@ impl ServerStateInner {
         self.http_client.read().await.clone()
     }
 
+    pub(crate) async fn provider_http_client(&self, driver_id: &str) -> reqwest::Client {
+        if driver_id == crate::domain::providers::ollama_device::DRIVER_ID {
+            return self.ollama_cloud_client.read().await.transport();
+        }
+        self.http_client().await
+    }
+
     pub(crate) async fn web_session_http_client(&self) -> reqwest::Client {
         self.web_session_http_client.read().await.clone()
     }
@@ -9788,9 +9937,11 @@ impl ServerStateInner {
             .ollama_cloud_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let account = cache.stale_account(&target.cache_key, now_ms);
-        let usage = cache.stale_usage(&target.cache_key, now_ms);
-        ollama_cloud_share_projection(account.as_ref(), usage.as_ref())
+        let entry = cache.get(&target.cache_key)?;
+        let account = entry.account.observed(now_ms, OLLAMA_CLOUD_STALE_TTL_MS);
+        let usage = entry.usage.observed(now_ms, OLLAMA_CLOUD_STALE_TTL_MS);
+        let balance = entry.balance.observed(now_ms, OLLAMA_CLOUD_STALE_TTL_MS);
+        ollama_cloud_share_projection(account.as_ref(), usage.as_ref(), balance.as_ref())
     }
 
     pub(crate) fn apply_ollama_cloud_share_projections(
@@ -9901,147 +10052,167 @@ impl ServerStateInner {
         force_refresh: bool,
     ) -> anyhow::Result<Result<OllamaCloudSnapshot, ProviderCommandError>> {
         for _ in 0..3 {
-            let target = {
+            let (target, refresh_flight) = {
                 let providers = self.providers.read().await;
-                match ollama_cloud_target_from_store(&providers, &provider_key) {
+                let target = match ollama_cloud_target_from_store(&providers, &provider_key) {
                     Ok(target) => target,
                     Err(error) => return Ok(Err(error)),
+                };
+                self.retain_current_ollama_cloud_cache(&target.cache_key);
+                if !force_refresh {
+                    if let Some(result) =
+                        self.fresh_ollama_cloud_sections(&target.cache_key, now_ms_i64())
+                    {
+                        return Ok(Ok(ollama_cloud_snapshot(&target, result)));
+                    }
                 }
+                let flight = self.ollama_cloud_refresh_flight(&target.cache_key);
+                (target, flight)
             };
-            self.retain_current_ollama_cloud_cache(&target.cache_key);
-
-            if !force_refresh {
-                if let Some((account, usage)) =
-                    self.fresh_ollama_cloud_sections(&target.cache_key, now_ms_i64())
-                {
-                    return Ok(Ok(ollama_cloud_snapshot(
-                        &target,
-                        OllamaCloudSnapshotSource::FreshCache,
-                        account,
-                        usage,
-                    )));
-                }
-            }
-
-            let refresh_flight = self.ollama_cloud_refresh_flight(&target.cache_key);
             let (refresh_guard, waited) = match Arc::clone(&refresh_flight.gate).try_lock_owned() {
                 Ok(guard) => (guard, false),
                 Err(_) => (Arc::clone(&refresh_flight.gate).lock_owned().await, true),
             };
-            if waited {
-                let current = {
-                    let providers = self.providers.read().await;
-                    match ollama_cloud_target_from_store(&providers, &provider_key) {
-                        Ok(target) => target,
-                        Err(error) => return Ok(Err(error)),
-                    }
-                };
-                if current.cache_key != target.cache_key {
-                    drop(refresh_guard);
-                    continue;
-                }
-                if let Some(result) = refresh_flight.completed_result() {
-                    return Ok(Ok(ollama_cloud_snapshot(
-                        &current,
-                        result.source,
-                        result.account,
-                        result.usage,
-                    )));
-                }
-            } else {
-                refresh_flight.clear_result();
-            }
-
             let credentials = {
                 let providers = self.providers.read().await;
                 let current = match ollama_cloud_target_from_store(&providers, &provider_key) {
                     Ok(target) => target,
                     Err(error) => return Ok(Err(error)),
                 };
-                if current.cache_key != target.cache_key {
+                if current.cache_key != target.cache_key
+                    || !self.ollama_cloud_flight_current(&current.cache_key, &refresh_flight)
+                {
                     drop(refresh_guard);
                     continue;
+                }
+                if waited {
+                    if let Some(result) = refresh_flight.completed_result() {
+                        return Ok(Ok(ollama_cloud_snapshot(&current, result)));
+                    }
+                } else {
+                    refresh_flight.clear_result();
+                }
+                if !force_refresh || waited {
+                    if let Some(result) =
+                        self.fresh_ollama_cloud_sections(&current.cache_key, now_ms_i64())
+                    {
+                        return Ok(Ok(ollama_cloud_snapshot(&current, result)));
+                    }
                 }
                 match ollama_cloud_credentials_from_store(&providers, &current)? {
                     Ok(credentials) => credentials,
                     Err(reason) => {
                         self.clear_ollama_cloud_cache(&target.cache_key);
-                        let account = OllamaCloudSection::unconfigured(reason.clone());
-                        let usage = OllamaCloudSection::unconfigured(reason);
-                        refresh_flight.complete(
-                            OllamaCloudSnapshotSource::Configuration,
-                            account.clone(),
-                            usage.clone(),
-                        );
-                        let snapshot = ollama_cloud_snapshot(
-                            &current,
-                            OllamaCloudSnapshotSource::Configuration,
-                            account,
-                            usage,
-                        );
+                        let sections = OllamaCloudRefreshResult {
+                            source: OllamaCloudSnapshotSource::Configuration,
+                            account: OllamaCloudSection::unconfigured(reason.clone()),
+                            usage: OllamaCloudSection::unconfigured(reason.clone()),
+                            balance: OllamaCloudSection::unconfigured(reason),
+                        };
+                        refresh_flight.complete(sections.clone());
+                        let snapshot = ollama_cloud_snapshot(&current, sections);
                         self.schedule_ollama_cloud_share_projection_sync(target.cache_key.clone());
                         return Ok(Ok(snapshot));
                     }
                 }
             };
 
-            if !force_refresh || waited {
-                if let Some((account, usage)) =
-                    self.fresh_ollama_cloud_sections(&target.cache_key, now_ms_i64())
-                {
-                    return Ok(Ok(ollama_cloud_snapshot(
-                        &target,
-                        OllamaCloudSnapshotSource::FreshCache,
-                        account,
-                        usage,
-                    )));
+            let client = self.ollama_cloud_client.read().await.clone();
+            let retry = self
+                .ollama_cloud_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&target.cache_key)
+                .map(|entry| entry.retry_after(now_ms_i64()))
+                .unwrap_or_default();
+            let mut fetched = client.fetch_sections(credentials.auth(), retry).await;
+            if let OllamaProviderCredential::Device(key) = credentials {
+                let suspend = match &fetched.account {
+                    Ok(account) => {
+                        let remote = account
+                            .id
+                            .as_deref()
+                            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                            .filter(|id| !id.is_nil());
+                        if remote.is_none() {
+                            // Without a verified identity, discard this quota response.
+                            // Only a changed identity or an explicit device 401 suspends inference.
+                            fetched.account = Err(OllamaCloudFetchError::authentication());
+                        }
+                        remote.is_some() && remote != key.account()
+                    }
+                    Err(error) => error.device_signin_required,
+                };
+                if suspend {
+                    match self.suspend_ollama_binding(target.clone(), *key).await? {
+                        Ok(_) | Err(ProviderCommandError::Conflict { .. }) => continue,
+                        Err(err) => return Ok(Err(err)),
+                    }
                 }
             }
-
-            let client = self.ollama_cloud_client.read().await.clone();
-            let result = client.fetch(&credentials).await;
-            let current = {
-                let providers = self.providers.read().await;
-                match ollama_cloud_target_from_store(&providers, &provider_key) {
-                    Ok(target) => target,
-                    Err(error) => return Ok(Err(error)),
-                }
+            // Keep the Provider read guard through the cache write. Rotation/deletion
+            // cannot prune a generation in the gap between this check and publication.
+            let providers = self.providers.read().await;
+            let current = match ollama_cloud_target_from_store(&providers, &provider_key) {
+                Ok(current) => current,
+                Err(error) => return Ok(Err(error)),
             };
-            if current.cache_key != target.cache_key {
-                drop(refresh_guard);
+            if current.cache_key != target.cache_key
+                || !self.ollama_cloud_flight_current(&current.cache_key, &refresh_flight)
+            {
                 continue;
             }
-
-            if result
-                .account
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.kind == OllamaCloudErrorKind::Authentication)
-                || result
-                    .usage
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.kind == OllamaCloudErrorKind::Authentication)
-            {
-                self.clear_ollama_cloud_cache(&target.cache_key);
+            let now = now_ms_i64();
+            let denied = [
+                fetched.account.as_ref().err(),
+                fetched.usage.as_ref().err(),
+                fetched.balance.as_ref().err(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|e| e.kind == OllamaCloudErrorKind::Authentication);
+            let mut cache = self
+                .ollama_cloud_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if denied {
+                cache.remove(&target.cache_key);
+                fetched.account = Err(OllamaCloudFetchError::authentication());
+                fetched.usage = Err(OllamaCloudFetchError::authentication());
+                fetched.balance = Err(OllamaCloudFetchError::authentication());
             }
-            let observed_at_ms = now_ms_i64();
-            let account = self.ollama_cloud_account_section(
-                &target.cache_key,
-                result.account,
-                observed_at_ms,
+            let entry = cache.entry(&target.cache_key);
+            let account = merge_ollama_section(
+                &mut entry.account,
+                fetched.account,
+                retry.account.is_some(),
+                now,
             );
             let usage =
-                self.ollama_cloud_usage_section(&target.cache_key, result.usage, observed_at_ms);
-            let source = if matches!(account.state, OllamaCloudSectionState::Stale)
-                || matches!(usage.state, OllamaCloudSectionState::Stale)
+                merge_ollama_section(&mut entry.usage, fetched.usage, retry.usage.is_some(), now);
+            let balance = merge_ollama_section(
+                &mut entry.balance,
+                fetched.balance,
+                retry.balance.is_some(),
+                now,
+            );
+            drop(cache);
+            drop(providers);
+            let source = if [account.state, usage.state, balance.state]
+                .contains(&OllamaCloudSectionState::Stale)
             {
                 OllamaCloudSnapshotSource::StaleCache
             } else {
                 OllamaCloudSnapshotSource::Live
             };
-            refresh_flight.complete(source, account.clone(), usage.clone());
-            let snapshot = ollama_cloud_snapshot(&current, source, account, usage);
+            let sections = OllamaCloudRefreshResult {
+                source,
+                account,
+                usage,
+                balance,
+            };
+            refresh_flight.complete(sections.clone());
+            let snapshot = ollama_cloud_snapshot(&current, sections);
             self.schedule_ollama_cloud_share_projection_sync(target.cache_key.clone());
             return Ok(Ok(snapshot));
         }
@@ -10095,104 +10266,45 @@ impl ServerStateInner {
         refresh
     }
 
+    // Delete and re-create can reuse both the Provider ID and credential generation.
+    fn ollama_cloud_flight_current(
+        &self,
+        key: &OllamaCloudCacheKey,
+        flight: &Arc<OllamaCloudRefreshFlight>,
+    ) -> bool {
+        self.ollama_cloud_refreshes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .is_some_and(|current| current.ptr_eq(&Arc::downgrade(flight)))
+    }
+
     fn fresh_ollama_cloud_sections(
         &self,
         key: &OllamaCloudCacheKey,
-        now_ms: i64,
-    ) -> Option<(
-        OllamaCloudSection<OllamaCloudAccountView>,
-        OllamaCloudSection<OllamaCloudUsageView>,
-    )> {
+        now: i64,
+    ) -> Option<OllamaCloudRefreshResult> {
+        fn fresh<T: Clone>(
+            section: &CachedOllamaSection<T>,
+            now: i64,
+        ) -> Option<OllamaCloudSection<T>> {
+            let value = section.fresh(now)?;
+            Some(OllamaCloudSection::available(
+                value.data,
+                value.observed_at_ms,
+            ))
+        }
         let cache = self
             .ollama_cloud_cache
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let account = cache.fresh_account(key, now_ms)?;
-        let usage = cache.fresh_usage(key, now_ms)?;
-        Some((
-            OllamaCloudSection::available(account.data, account.observed_at_ms),
-            OllamaCloudSection::available(usage.data, usage.observed_at_ms),
-        ))
-    }
-
-    fn ollama_cloud_account_section(
-        &self,
-        key: &OllamaCloudCacheKey,
-        result: Result<OllamaCloudAccountView, OllamaCloudFetchError>,
-        observed_at_ms: i64,
-    ) -> OllamaCloudSection<OllamaCloudAccountView> {
-        let mut cache = self
-            .ollama_cloud_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match result {
-            Ok(account) => {
-                cache.insert_account(key.clone(), account.clone(), observed_at_ms);
-                OllamaCloudSection::available(account, observed_at_ms)
-            }
-            Err(error) => {
-                let stale = error
-                    .permits_stale()
-                    .then(|| cache.stale_account(key, observed_at_ms))
-                    .flatten();
-                if let Some(stale) = stale {
-                    OllamaCloudSection::stale(
-                        stale.data,
-                        stale.observed_at_ms,
-                        error.kind,
-                        error.public_message(),
-                        error.retry_after_ms,
-                    )
-                } else {
-                    cache.remove_account(key);
-                    OllamaCloudSection::error(
-                        error.kind,
-                        error.public_message(),
-                        error.retry_after_ms,
-                    )
-                }
-            }
-        }
-    }
-
-    fn ollama_cloud_usage_section(
-        &self,
-        key: &OllamaCloudCacheKey,
-        result: Result<OllamaCloudUsageView, OllamaCloudFetchError>,
-        observed_at_ms: i64,
-    ) -> OllamaCloudSection<OllamaCloudUsageView> {
-        let mut cache = self
-            .ollama_cloud_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match result {
-            Ok(usage) => {
-                cache.insert_usage(key.clone(), usage.clone(), observed_at_ms);
-                OllamaCloudSection::available(usage, observed_at_ms)
-            }
-            Err(error) => {
-                let stale = error
-                    .permits_stale()
-                    .then(|| cache.stale_usage(key, observed_at_ms))
-                    .flatten();
-                if let Some(stale) = stale {
-                    OllamaCloudSection::stale(
-                        stale.data,
-                        stale.observed_at_ms,
-                        error.kind,
-                        error.public_message(),
-                        error.retry_after_ms,
-                    )
-                } else {
-                    cache.remove_usage(key);
-                    OllamaCloudSection::error(
-                        error.kind,
-                        error.public_message(),
-                        error.retry_after_ms,
-                    )
-                }
-            }
-        }
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = cache.get(key)?;
+        Some(OllamaCloudRefreshResult {
+            source: OllamaCloudSnapshotSource::FreshCache,
+            account: fresh(&entry.account, now)?,
+            usage: fresh(&entry.usage, now)?,
+            balance: fresh(&entry.balance, now)?,
+        })
     }
 
     fn retain_current_ollama_cloud_cache(&self, key: &OllamaCloudCacheKey) {
@@ -10207,13 +10319,13 @@ impl ServerStateInner {
             .ollama_cloud_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.remove_account(key);
-        cache.remove_usage(key);
+        cache.remove(key);
     }
 
     #[cfg(test)]
-    async fn set_ollama_cloud_client_for_test(&self, client: OllamaCloudClient) {
-        *self.ollama_cloud_client.write().await = client;
+    pub(crate) async fn set_ollama_cloud_origin_for_test(&self, origin: &str) {
+        *self.ollama_cloud_client.write().await =
+            OllamaCloudClient::for_test_origin(origin).unwrap();
     }
 
     #[cfg(test)]
@@ -11210,15 +11322,22 @@ impl ServerStateInner {
             );
         }
 
-        *self.providers.write().await = candidate;
+        {
+            let mut providers = self.providers.write().await;
+            *providers = candidate;
+            self.ollama_cloud_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain_keys(&ollama_cloud_cache_keys);
+            self.ollama_cloud_refreshes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|key, _| ollama_cloud_cache_keys.contains(key));
+        }
         self.web_session_runtime
             .write()
             .await
             .retain_scopes(&web_session_scopes);
-        self.ollama_cloud_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain_keys(&ollama_cloud_cache_keys);
         if self.ollama_cloud_post_commit_refresh_is_enabled() {
             for provider_key in ollama_cloud_refresh_keys {
                 self.refresh_ollama_cloud_after_provider_commit(provider_key);
@@ -30011,6 +30130,7 @@ mod tests {
         let app = Router::new()
             .route("/api/me", post(ollama_mock_me))
             .route("/api/usage", get(ollama_mock_usage))
+            .route("/api/balance", get(|| async { Json(json!({"included":{"balance_usd":0,"allowance_usd":100,"period":{"from":"2026-01-01T00:00:00Z","until":"2026-02-01T00:00:00Z"}},"purchased":{"balance_usd":0}})) }))
             .with_state(mock);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -30027,9 +30147,7 @@ mod tests {
             usage_requests: Arc::new(AtomicUsize::new(0)),
         };
         let (origin, server) = spawn_ollama_usage_mock(mock.clone()).await;
-        state
-            .set_ollama_cloud_client_for_test(OllamaCloudClient::for_test_origin(&origin).unwrap())
-            .await;
+        state.set_ollama_cloud_origin_for_test(&origin).await;
         state.enable_ollama_cloud_post_commit_refresh_for_test();
 
         install_ollama_bundle(&state, "ollama-post-commit", "post-commit-key").await;
@@ -30077,8 +30195,7 @@ mod tests {
                 .ollama_cloud_cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.insert_account(
-                target.cache_key.clone(),
+            cache.entry(&target.cache_key).account.accept(
                 OllamaCloudAccountView {
                     id: Some("account-1".to_string()),
                     email: Some("owner@example.com".to_string()),
@@ -30091,9 +30208,9 @@ mod tests {
                 },
                 observed_at_ms,
             );
-            cache.insert_usage(
-                cache_key.clone(),
+            cache.entry(&cache_key).usage.accept(
                 OllamaCloudUsageView {
+                    history: None,
                     limits: vec![
                         crate::domain::providers::ollama_cloud::OllamaCloudUsageWindow {
                             kind: OllamaCloudUsageWindowKind::Session,
@@ -30207,6 +30324,75 @@ mod tests {
             Some("owner@example.com")
         );
         assert!(state.accounts.read().await.accounts.is_empty());
+
+        let start = "2026-12-01T00:00:00Z";
+        let end = "2027-01-01T00:00:00Z";
+        let credits = |remaining, allowance| OllamaIncludedBalance::Credits {
+            balance_usd: remaining,
+            allowance_usd: allowance,
+            from: start.into(),
+            until: end.into(),
+        };
+        let window =
+            |remaining_percent| crate::domain::providers::ollama_cloud::OllamaBalanceWindow {
+                remaining_percent,
+                resets_at: end.into(),
+            };
+        for (included, tiers) in [
+            (
+                credits(75.0, 100.0),
+                json!([{"label":"Monthly included","used":25.0,
+                "limit":100.0,"unit":"USD","utilization":25.0,"resetsAt":end}]),
+            ),
+            (credits(0.0, 0.0), json!([])),
+            (
+                OllamaIncludedBalance::Windows {
+                    session: window(0.0),
+                    weekly: window(100.0),
+                },
+                json!([{"label":"session","utilization":100.0,"resetsAt":end},
+                       {"label":"weekly","utilization":0.0,"resetsAt":end}]),
+            ),
+        ] {
+            state
+                .ollama_cloud_cache
+                .lock()
+                .unwrap()
+                .entry(&cache_key)
+                .balance
+                .accept(
+                    OllamaCloudBalance {
+                        included,
+                        purchased_usd: 12.5,
+                    },
+                    observed_at_ms,
+                );
+            let ops = build_router_share_upsert_ops_with_policy(
+                &state,
+                &BTreeSet::from([share.id.clone()]),
+                true,
+            )
+            .await
+            .unwrap();
+            let wire = serde_json::to_value(ops[0].share.as_ref().unwrap()).unwrap();
+            for path in [
+                "/appRuntimes/codex",
+                "/appProviders/codex/0",
+                "/upstreamProvider",
+            ] {
+                let provider = wire.pointer(path).unwrap();
+                // These are the quota fields accepted by Router's strict reader.
+                assert_eq!(
+                    provider["quota"],
+                    json!({
+                        "status":"ok", "plan":"free", "activityCost":"0.00000",
+                        "queriedAt":observed_at_ms, "tiers":tiers
+                    }),
+                    "{path}"
+                );
+                assert!(provider["quotaBlocked"].is_null());
+            }
+        }
     }
 
     #[tokio::test]
@@ -30219,9 +30405,7 @@ mod tests {
             usage_requests: Arc::new(AtomicUsize::new(0)),
         };
         let (origin, server) = spawn_ollama_usage_mock(mock.clone()).await;
-        state
-            .set_ollama_cloud_client_for_test(OllamaCloudClient::for_test_origin(&origin).unwrap())
-            .await;
+        state.set_ollama_cloud_origin_for_test(&origin).await;
         let key = ProviderKey::new(AppKind::Codex, "ollama-partial").unwrap();
 
         let partial = state
@@ -30269,6 +30453,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ollama_forced_refresh_obeys_balance_retry_after_without_hiding_usage() {
+        let state = test_state();
+        install_ollama_bundle(&state, "ollama-cooldown", "test").await;
+        let balance_calls = Arc::new(AtomicUsize::new(0));
+        let hits = balance_calls.clone();
+        let usage_calls = Arc::new(AtomicUsize::new(0));
+        let usage = usage_calls.clone();
+        let app=Router::new().route("/api/me",post(||async{Json(json!({"id":"stable","plan":"pro"}))}))
+           .route("/api/usage",get(move |query:axum::extract::Query<BTreeMap<String,String>>| { let hits=usage.clone(); async move{
+             assert_eq!(query.0["group_by"],"model"); assert_eq!(query.0["range"],"7d"); hits.fetch_add(1,AtomicOrdering::SeqCst);
+             Json(json!({"limits":{"session":{"usage":0}}}))} }))
+           .route("/api/balance",get(move ||{let hits=hits.clone();async move{
+              if hits.fetch_add(1,AtomicOrdering::SeqCst)==0 {
+                axum::response::IntoResponse::into_response(Json(json!({"included":{"balance_usd":72.5,"allowance_usd":100,"period":{"from":"2026-01-01T00:00:00Z","until":"2026-02-01T00:00:00Z"}},"purchased":{"balance_usd":0}})))
+              }else{ axum::response::IntoResponse::into_response((StatusCode::TOO_MANY_REQUESTS,[("retry-after","60")])) }
+           }}));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        state.set_ollama_cloud_origin_for_test(&origin).await;
+        let pk = ProviderKey::new(AppKind::Codex, "ollama-cooldown").unwrap();
+        for i in 0..4 {
+            let result = state
+                .ollama_cloud_snapshot(pk.clone(), true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.usage.state, OllamaCloudSectionState::Available);
+            assert_eq!(result.balance.data.unwrap().purchased_usd, 0.0);
+            if i > 0 {
+                assert_eq!(result.balance.state, OllamaCloudSectionState::Stale);
+            }
+        }
+        assert_eq!(balance_calls.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(usage_calls.load(AtomicOrdering::SeqCst), 4);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn ollama_authentication_failure_clears_all_cached_sections() {
         let state = test_state();
         install_ollama_bundle(&state, "ollama-auth-clear", "auth-key").await;
@@ -30278,9 +30501,7 @@ mod tests {
             usage_requests: Arc::new(AtomicUsize::new(0)),
         };
         let (origin, server) = spawn_ollama_usage_mock(mock.clone()).await;
-        state
-            .set_ollama_cloud_client_for_test(OllamaCloudClient::for_test_origin(&origin).unwrap())
-            .await;
+        state.set_ollama_cloud_origin_for_test(&origin).await;
         let key = ProviderKey::new(AppKind::Codex, "ollama-auth-clear").unwrap();
 
         let complete = state
@@ -30323,9 +30544,7 @@ mod tests {
             usage_requests: Arc::new(AtomicUsize::new(0)),
         };
         let (origin, server) = spawn_ollama_usage_mock(mock.clone()).await;
-        state
-            .set_ollama_cloud_client_for_test(OllamaCloudClient::for_test_origin(&origin).unwrap())
-            .await;
+        state.set_ollama_cloud_origin_for_test(&origin).await;
         let claude_key = ProviderKey::new(AppKind::Claude, "ollama-shared-flight").unwrap();
         let codex_key = ProviderKey::new(AppKind::Codex, "ollama-shared-flight").unwrap();
 
@@ -30416,86 +30635,96 @@ mod tests {
 
     #[tokio::test]
     async fn ollama_refresh_discards_an_in_flight_result_after_credential_rotation() {
-        let state = test_state();
-        let provider_id = "ollama-rotation";
-        let created = state
-            .upsert_provider_command(
-                AppKind::Codex,
-                ollama_test_provider(provider_id, "Ollama Rotation"),
-                Some(ProfileId::parse("codex.ollama_cloud").unwrap()),
-                None,
-                Some("ollama-rotation-create".to_string()),
-                BTreeMap::from([(
-                    "/settingsConfig/apiKey".to_string(),
-                    CredentialPatch::Replace {
-                        value: "old-key".to_string(),
-                    },
-                )]),
-            )
+        for recreate in [false, true] {
+            let state = test_state();
+            let provider_id = "ollama-rotation";
+            let created = state
+                .upsert_provider_command(
+                    AppKind::Codex,
+                    ollama_test_provider(provider_id, "Ollama Rotation"),
+                    Some(ProfileId::parse("codex.ollama_cloud").unwrap()),
+                    None,
+                    Some("ollama-rotation-create".to_string()),
+                    BTreeMap::from([(
+                        "/settingsConfig/apiKey".to_string(),
+                        CredentialPatch::Replace {
+                            value: "old-key".to_string(),
+                        },
+                    )]),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let mock = OllamaRotationMock {
+                old_started: Arc::new(AtomicUsize::new(0)),
+                old_started_notify: Arc::new(Notify::new()),
+                release_old: Arc::new(Notify::new()),
+            };
+            let app = Router::new()
+                .route("/api/me", post(ollama_rotation_me))
+                .route("/api/usage", get(ollama_rotation_usage))
+                .with_state(mock.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            state
+                .set_ollama_cloud_origin_for_test(&format!("http://{addr}"))
+                .await;
+            let key = ProviderKey::new(AppKind::Codex, provider_id).unwrap();
+            let refresh_state = state.clone();
+            let refresh_key = key.clone();
+            let refresh = tokio::spawn(async move {
+                refresh_state.ollama_cloud_snapshot(refresh_key, true).await
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while mock.old_started.load(AtomicOrdering::SeqCst) < 2 {
+                    mock.old_started_notify.notified().await;
+                }
+            })
             .await
-            .unwrap()
-            .unwrap();
-        let mock = OllamaRotationMock {
-            old_started: Arc::new(AtomicUsize::new(0)),
-            old_started_notify: Arc::new(Notify::new()),
-            release_old: Arc::new(Notify::new()),
-        };
-        let app = Router::new()
-            .route("/api/me", post(ollama_rotation_me))
-            .route("/api/usage", get(ollama_rotation_usage))
-            .with_state(mock.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        state
-            .set_ollama_cloud_client_for_test(
-                OllamaCloudClient::for_test_origin(&format!("http://{addr}")).unwrap(),
-            )
-            .await;
-        let key = ProviderKey::new(AppKind::Codex, provider_id).unwrap();
-        let refresh_state = state.clone();
-        let refresh_key = key.clone();
-        let refresh =
-            tokio::spawn(
-                async move { refresh_state.ollama_cloud_snapshot(refresh_key, true).await },
-            );
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while mock.old_started.load(AtomicOrdering::SeqCst) < 2 {
-                mock.old_started_notify.notified().await;
-            }
-        })
-        .await
-        .expect("old credential requests did not start");
+            .expect("old credential requests did not start");
 
-        let updated = state
-            .upsert_provider_command(
-                AppKind::Codex,
-                ollama_test_provider(provider_id, "Ollama Rotation"),
-                Some(ProfileId::parse("codex.ollama_cloud").unwrap()),
-                Some(created.resource.revision),
-                None,
-                BTreeMap::from([(
-                    "/settingsConfig/apiKey".to_string(),
-                    CredentialPatch::Replace {
-                        value: "new-key".to_string(),
-                    },
-                )]),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        mock.release_old.notify_waiters();
-        let snapshot = refresh.await.unwrap().unwrap().unwrap();
-        assert_eq!(snapshot.provider_revision, updated.resource.revision);
-        assert_eq!(
-            snapshot.credential_generation,
-            updated.resource.credential_generation
-        );
-        assert_eq!(
-            snapshot.account.data.as_ref().unwrap().id.as_deref(),
-            Some("new-account")
-        );
-        server.abort();
+            if recreate {
+                state
+                    .delete_provider_command(
+                        AppKind::Codex,
+                        provider_id.into(),
+                        created.resource.revision,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            let updated = state
+                .upsert_provider_command(
+                    AppKind::Codex,
+                    ollama_test_provider(provider_id, "Ollama Rotation"),
+                    Some(ProfileId::parse("codex.ollama_cloud").unwrap()),
+                    (!recreate).then_some(created.resource.revision),
+                    None,
+                    BTreeMap::from([(
+                        "/settingsConfig/apiKey".to_string(),
+                        CredentialPatch::Replace {
+                            value: "new-key".to_string(),
+                        },
+                    )]),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            mock.release_old.notify_waiters();
+            let snapshot = refresh.await.unwrap().unwrap().unwrap();
+            assert_eq!(snapshot.provider_revision, updated.resource.revision);
+            assert_eq!(
+                snapshot.credential_generation,
+                updated.resource.credential_generation
+            );
+            assert_eq!(
+                snapshot.account.data.as_ref().unwrap().id.as_deref(),
+                Some("new-account")
+            );
+            server.abort();
+        }
     }
 
     #[tokio::test]

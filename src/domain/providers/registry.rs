@@ -434,6 +434,7 @@ pub enum AuthScheme {
     #[serde(rename = "oauth")]
     OAuth,
     AwsSigV4,
+    OllamaSignature,
     CustomHeader,
     Query,
 }
@@ -1654,7 +1655,9 @@ fn validate_operation_contract(
     Ok(())
 }
 
-const REVIEWED_FIRST_CLASS_PROFILE_ADDITIONS: [&str; 58] = [
+const REVIEWED_FIRST_CLASS_PROFILE_ADDITIONS: [&str; 60] = [
+    "claude.ollama_device",
+    "codex.ollama_device",
     "claude.anthropic_api_key",
     "claude.google_oauth",
     "claude.kimi_code",
@@ -1749,8 +1752,8 @@ mod tests {
         let registry = provider_registry();
         validate_registry(registry).unwrap();
 
-        assert_eq!(registry.families.len(), 41);
-        assert_eq!(registry.profiles.len(), 95);
+        assert_eq!(registry.families.len(), 42);
+        assert_eq!(registry.profiles.len(), 97);
         assert_eq!(registry.legacy_preset_mappings.len(), 31);
         assert_eq!(registry.custom_recipes.len(), 1);
         assert_eq!(

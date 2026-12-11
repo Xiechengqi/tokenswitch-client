@@ -15,6 +15,7 @@ use crate::domain::accounts::store::{effective_codex_workspace_id, Account, Acco
 use crate::domain::providers::coding_plan::CodingPlanRoute;
 use crate::domain::providers::credentials::unique_runtime_credential;
 use crate::domain::providers::model::{AppKind, CodexImageToolStripPolicy, ProviderType};
+use crate::domain::providers::ollama_device::{self, DeviceKey};
 use crate::domain::providers::registry::{
     provider_registry, AuthScheme, OperationSupport, UpstreamProtocol,
 };
@@ -520,7 +521,27 @@ impl ProviderExecution {
                 credential_generation,
             } => {
                 self.ensure_credential_generation(*credential_generation)?;
-                if *auth_scheme == AuthScheme::None {
+                if *auth_scheme == AuthScheme::OllamaSignature {
+                    if !self.driver_is(ollama_device::DRIVER_ID) {
+                        return Err(ProxyError::bad_request("invalid Ollama device driver"));
+                    }
+                    let encoded = self
+                        .stored
+                        .provider
+                        .settings_config
+                        .get("ollamaDeviceKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let key = DeviceKey::decode(encoded).map_err(|_| {
+                        ProxyError::bad_request("Ollama device needs browser sign-in")
+                    })?;
+                    if key.account().is_none() {
+                        return Err(ProxyError::bad_request(
+                            "Ollama device is awaiting browser sign-in",
+                        ));
+                    }
+                    AuthApplication::OllamaDevice(Arc::new(key))
+                } else if *auth_scheme == AuthScheme::None {
                     AuthApplication::NoAuth(MaterializedAuth::default())
                 } else {
                     let secret = self.provider_secret_from_slots(slots, false)?;
@@ -630,7 +651,28 @@ impl ProviderExecution {
         url: &mut String,
         auth: &AuthApplication,
     ) -> Result<(), ProxyError> {
+        self.apply_auth_for_method("POST", headers, url, auth)
+    }
+
+    pub fn apply_auth_for_method(
+        &self,
+        method: &str,
+        headers: &mut Vec<(String, String)>,
+        url: &mut String,
+        auth: &AuthApplication,
+    ) -> Result<(), ProxyError> {
         let auth = match auth {
+            AuthApplication::OllamaDevice(key) => {
+                let mut target =
+                    Url::parse(url).map_err(|_| ProxyError::bad_request("invalid Ollama URL"))?;
+                let signature = key
+                    .authorize(method, &mut target, chrono::Utc::now().timestamp())
+                    .map_err(|e| ProxyError::bad_request(e.to_string()))?;
+                headers.retain(|(name, _)| !canonical_auth_header(name));
+                replace_header(headers, "authorization", &signature);
+                *url = target.into();
+                return Ok(());
+            }
             AuthApplication::Inject(auth) | AuthApplication::NoAuth(auth) => auth,
             AuthApplication::ProtocolOwned | AuthApplication::LegacyPreserve => return Ok(()),
         };
@@ -1074,6 +1116,7 @@ impl ProviderOperation {
 
 #[derive(Clone)]
 pub(crate) enum AuthApplication {
+    OllamaDevice(Arc<DeviceKey>),
     Inject(MaterializedAuth),
     ProtocolOwned,
     NoAuth(MaterializedAuth),
@@ -1084,14 +1127,17 @@ impl AuthApplication {
     fn values_mut(&mut self) -> Option<&mut MaterializedAuth> {
         match self {
             Self::Inject(auth) | Self::NoAuth(auth) => Some(auth),
-            Self::ProtocolOwned | Self::LegacyPreserve => None,
+            Self::OllamaDevice(_) | Self::ProtocolOwned | Self::LegacyPreserve => None,
         }
     }
 
     pub(crate) fn injected_values(&self) -> Option<&MaterializedAuth> {
         match self {
             Self::Inject(auth) => Some(auth),
-            Self::ProtocolOwned | Self::NoAuth(_) | Self::LegacyPreserve => None,
+            Self::OllamaDevice(_)
+            | Self::ProtocolOwned
+            | Self::NoAuth(_)
+            | Self::LegacyPreserve => None,
         }
     }
 }
@@ -1100,6 +1146,7 @@ impl std::fmt::Debug for AuthApplication {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Inject(auth) => formatter.debug_tuple("Inject").field(auth).finish(),
+            Self::OllamaDevice(_) => formatter.write_str("OllamaDevice"),
             Self::ProtocolOwned => formatter.write_str("ProtocolOwned"),
             Self::NoAuth(auth) => formatter.debug_tuple("NoAuth").field(auth).finish(),
             Self::LegacyPreserve => formatter.write_str("LegacyPreserve"),

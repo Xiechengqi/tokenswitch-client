@@ -10,14 +10,17 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::domain::providers::ollama_cloud::{
-    OllamaCloudAccountView, OllamaCloudActivityPeriod, OllamaCloudActivityView,
-    OllamaCloudErrorKind, OllamaCloudModelUsage, OllamaCloudUsageView, OllamaCloudUsageWindow,
-    OllamaCloudUsageWindowKind, OLLAMA_CLOUD_MAX_MODELS,
+    OllamaBalanceWindow, OllamaCloudAccountView, OllamaCloudActivityPeriod,
+    OllamaCloudActivityView, OllamaCloudBalance, OllamaCloudErrorKind, OllamaCloudModelUsage,
+    OllamaCloudUsageView, OllamaCloudUsageWindow, OllamaCloudUsageWindowKind,
+    OllamaIncludedBalance, OllamaRetryAfter, OllamaUsageHistory, OLLAMA_CLOUD_MAX_MODELS,
 };
+use crate::domain::providers::ollama_device::DeviceKey;
 
 const OLLAMA_CLOUD_ORIGIN: &str = "https://ollama.com";
 const OLLAMA_ME_PATH: &str = "/api/me";
 const OLLAMA_USAGE_PATH: &str = "/api/usage";
+const OLLAMA_BALANCE_PATH: &str = "/api/balance";
 const OLLAMA_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_OLLAMA_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -27,6 +30,7 @@ pub struct OllamaCloudClient {
     http: Client,
     me_endpoint: Url,
     usage_endpoint: Url,
+    balance_endpoint: Url,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +38,7 @@ pub struct OllamaCloudFetchError {
     pub kind: OllamaCloudErrorKind,
     message: String,
     pub retry_after_ms: Option<u64>,
+    pub(crate) device_signin_required: bool,
 }
 
 impl OllamaCloudFetchError {
@@ -41,6 +46,7 @@ impl OllamaCloudFetchError {
         &self.message
     }
 
+    #[cfg(test)]
     pub fn permits_stale(&self) -> bool {
         matches!(
             self.kind,
@@ -48,10 +54,10 @@ impl OllamaCloudFetchError {
         )
     }
 
-    fn authentication() -> Self {
+    pub(crate) fn authentication() -> Self {
         Self::new(
             OllamaCloudErrorKind::Authentication,
-            "Ollama Cloud rejected this API key",
+            "Ollama Cloud rejected the credential",
             None,
         )
     }
@@ -89,6 +95,7 @@ impl OllamaCloudFetchError {
             kind,
             message: message.into(),
             retry_after_ms,
+            device_signin_required: false,
         }
     }
 }
@@ -105,9 +112,19 @@ impl std::error::Error for OllamaCloudFetchError {}
 pub struct OllamaCloudFetchResult {
     pub account: Result<OllamaCloudAccountView, OllamaCloudFetchError>,
     pub usage: Result<OllamaCloudUsageView, OllamaCloudFetchError>,
+    pub balance: Result<OllamaCloudBalance, OllamaCloudFetchError>,
+}
+
+pub enum OllamaAuth<'a> {
+    ApiKey(&'a str),
+    Device(&'a DeviceKey),
 }
 
 impl OllamaCloudClient {
+    pub(crate) fn transport(&self) -> Client {
+        self.http.clone()
+    }
+
     pub fn official() -> anyhow::Result<Self> {
         Self::for_origin(OLLAMA_CLOUD_ORIGIN)
     }
@@ -130,10 +147,16 @@ impl OllamaCloudClient {
             .tcp_keepalive(Duration::from_secs(60))
             .no_gzip()
             .build()?;
+        let mut usage_endpoint = exact_endpoint(&origin, OLLAMA_USAGE_PATH)?;
+        usage_endpoint
+            .query_pairs_mut()
+            .append_pair("range", "7d")
+            .append_pair("group_by", "model");
         Ok(Self {
             http,
             me_endpoint: exact_endpoint(&origin, OLLAMA_ME_PATH)?,
-            usage_endpoint: exact_endpoint(&origin, OLLAMA_USAGE_PATH)?,
+            usage_endpoint,
+            balance_endpoint: exact_endpoint(&origin, OLLAMA_BALANCE_PATH)?,
         })
     }
 
@@ -142,45 +165,107 @@ impl OllamaCloudClient {
         Self::for_origin(origin)
     }
 
+    #[cfg(test)]
     pub async fn fetch(&self, api_key: &str) -> OllamaCloudFetchResult {
-        let authorization = authorization_value(api_key);
-        let (account, usage) = match authorization {
-            Ok(authorization) => tokio::join!(
-                self.fetch_account(authorization.clone()),
-                self.fetch_usage(authorization)
+        self.fetch_sections(OllamaAuth::ApiKey(api_key), OllamaRetryAfter::default())
+            .await
+    }
+
+    pub async fn fetch_sections(
+        &self,
+        auth: OllamaAuth<'_>,
+        retry: OllamaRetryAfter,
+    ) -> OllamaCloudFetchResult {
+        let (account, usage, balance) = tokio::join!(
+            self.read_section(
+                Method::POST,
+                &self.me_endpoint,
+                &auth,
+                retry.account,
+                parse_account
             ),
-            Err(error) => (Err(error.clone()), Err(error)),
-        };
-        OllamaCloudFetchResult { account, usage }
+            self.read_section(
+                Method::GET,
+                &self.usage_endpoint,
+                &auth,
+                retry.usage,
+                parse_usage
+            ),
+            self.read_section(
+                Method::GET,
+                &self.balance_endpoint,
+                &auth,
+                retry.balance,
+                parse_balance
+            )
+        );
+        OllamaCloudFetchResult {
+            account,
+            usage,
+            balance,
+        }
     }
 
-    async fn fetch_account(
+    async fn read_section<T>(
         &self,
-        authorization: HeaderValue,
+        method: Method,
+        endpoint: &Url,
+        auth: &OllamaAuth<'_>,
+        retry: Option<u64>,
+        parse: fn(&serde_json::Value) -> Result<T, OllamaCloudFetchError>,
+    ) -> Result<T, OllamaCloudFetchError> {
+        if retry.is_some() {
+            return Err(OllamaCloudFetchError::rate_limited(retry));
+        }
+        let body = self.execute_json(method, endpoint, auth).await?;
+        parse(&body)
+    }
+
+    pub async fn device_account(
+        &self,
+        key: &DeviceKey,
     ) -> Result<OllamaCloudAccountView, OllamaCloudFetchError> {
-        let body = self
-            .execute_json(Method::POST, &self.me_endpoint, authorization, true)
-            .await?;
-        parse_account(&body)
+        self.read_section(
+            Method::POST,
+            &self.me_endpoint,
+            &OllamaAuth::Device(key),
+            None,
+            parse_account,
+        )
+        .await
     }
 
-    async fn fetch_usage(
-        &self,
-        authorization: HeaderValue,
-    ) -> Result<OllamaCloudUsageView, OllamaCloudFetchError> {
-        let body = self
-            .execute_json(Method::GET, &self.usage_endpoint, authorization, false)
-            .await?;
-        parse_usage(&body)
+    pub async fn disconnect(&self, key: &DeviceKey) -> Result<(), OllamaCloudFetchError> {
+        let endpoint = self
+            .me_endpoint
+            .join(&format!("/api/user/keys/{}", key.encoded_public_key()))
+            .map_err(|_| OllamaCloudFetchError::invalid_response())?;
+        self.execute_json(Method::DELETE, &endpoint, &OllamaAuth::Device(key))
+            .await
+            .map(|_| ())
     }
 
     async fn execute_json(
         &self,
         method: Method,
         endpoint: &Url,
-        authorization: HeaderValue,
-        content_type_json: bool,
+        auth: &OllamaAuth<'_>,
     ) -> Result<serde_json::Value, OllamaCloudFetchError> {
+        let mut url = endpoint.clone();
+        let authorization = match auth {
+            OllamaAuth::ApiKey(key) => authorization_value(key)?,
+            OllamaAuth::Device(key) => {
+                let signature = key
+                    .authorize(method.as_str(), &mut url, chrono::Utc::now().timestamp())
+                    .map_err(|_| OllamaCloudFetchError::authentication())?;
+                let mut header = HeaderValue::from_str(&signature)
+                    .map_err(|_| OllamaCloudFetchError::authentication())?;
+                header.set_sensitive(true);
+                header
+            }
+        };
+        let content_type_json = method == Method::POST;
+        let disconnect = method == Method::DELETE;
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(AUTHORIZATION, authorization);
@@ -190,19 +275,27 @@ impl OllamaCloudClient {
         }
         let mut response = self
             .http
-            .request(method, endpoint.clone())
+            .request(method, url.clone())
             .headers(headers)
             .timeout(OLLAMA_REQUEST_TIMEOUT)
             .send()
             .await
             .map_err(|_| OllamaCloudFetchError::transient())?;
-        if response.url() != endpoint {
+        if response.url() != &url {
             return Err(OllamaCloudFetchError::invalid_response());
         }
         match response.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND if disconnect => {
+                return Ok(serde_json::Value::Null)
+            }
             status if status.is_success() => {}
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(OllamaCloudFetchError::authentication())
+            status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                return Err(OllamaCloudFetchError {
+                    device_signin_required: status == StatusCode::UNAUTHORIZED
+                        && matches!(auth, OllamaAuth::Device(_))
+                        && endpoint == &self.me_endpoint,
+                    ..OllamaCloudFetchError::authentication()
+                });
             }
             StatusCode::TOO_MANY_REQUESTS => {
                 return Err(OllamaCloudFetchError::rate_limited(retry_after_ms(
@@ -213,6 +306,9 @@ impl OllamaCloudClient {
                 return Err(OllamaCloudFetchError::transient())
             }
             _ => return Err(OllamaCloudFetchError::invalid_response()),
+        }
+        if disconnect {
+            return Ok(serde_json::Value::Null);
         }
         let bytes = crate::infra::http::read_response_body_limited(
             &mut response,
@@ -400,6 +496,43 @@ struct RawPeriod {
 }
 
 fn parse_usage(body: &serde_json::Value) -> Result<OllamaCloudUsageView, OllamaCloudFetchError> {
+    if body.get("totals").is_some() || body.get("buckets").is_some() {
+        let history: OllamaUsageHistory = serde_json::from_value(body.clone())
+            .map_err(|_| OllamaCloudFetchError::invalid_response())?;
+        if history.scope != "self"
+            || !matches!(
+                (history.range.as_str(), history.granularity.as_str()),
+                ("7d" | "30d", "day") | ("24h", "hour")
+            )
+            || history.buckets.len() > 31
+            || parse_timestamp(&history.from)? > parse_timestamp(&history.until)?
+        {
+            return Err(OllamaCloudFetchError::invalid_response());
+        }
+        for totals in
+            std::iter::once(&history.totals).chain(history.buckets.iter().map(|b| &b.totals))
+        {
+            if totals.groups.len() > OLLAMA_CLOUD_MAX_MODELS
+                || totals.groups.iter().any(|g| {
+                    g.model.is_empty()
+                        || g.model.len() > 256
+                        || g.model.chars().any(char::is_control)
+                })
+            {
+                return Err(OllamaCloudFetchError::invalid_response());
+            }
+        }
+        for bucket in &history.buckets {
+            if parse_timestamp(&bucket.from)? > parse_timestamp(&bucket.until)? {
+                return Err(OllamaCloudFetchError::invalid_response());
+            }
+        }
+        return Ok(OllamaCloudUsageView {
+            history: Some(history),
+            limits: vec![],
+            activity: None,
+        });
+    }
     let raw: RawUsage = serde_json::from_value(body.clone())
         .map_err(|_| OllamaCloudFetchError::invalid_response())?;
     let mut limits = Vec::with_capacity(2);
@@ -425,7 +558,66 @@ fn parse_usage(body: &serde_json::Value) -> Result<OllamaCloudUsageView, OllamaC
     if limits.is_empty() && activity.is_none() {
         return Err(OllamaCloudFetchError::invalid_response());
     }
-    Ok(OllamaCloudUsageView { limits, activity })
+    Ok(OllamaCloudUsageView {
+        limits,
+        activity,
+        history: None,
+    })
+}
+
+fn parse_balance(body: &serde_json::Value) -> Result<OllamaCloudBalance, OllamaCloudFetchError> {
+    let invalid = OllamaCloudFetchError::invalid_response;
+    let money = |path: &str| {
+        body.pointer(path)
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite())
+            .ok_or_else(invalid)
+    };
+    let timestamp = |path: &str| -> Result<String, OllamaCloudFetchError> {
+        let value = body
+            .pointer(path)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(invalid)?;
+        parse_timestamp(value)?;
+        Ok(value.to_owned())
+    };
+    let window = |name| -> Result<OllamaBalanceWindow, OllamaCloudFetchError> {
+        let remaining_percent = money(&format!("/included/{name}/remaining_percent"))?;
+        if !(0.0..=100.0).contains(&remaining_percent) {
+            return Err(invalid());
+        }
+        Ok(OllamaBalanceWindow {
+            remaining_percent,
+            resets_at: timestamp(&format!("/included/{name}/resets_at"))?,
+        })
+    };
+    let included = if body.pointer("/included/session").is_some()
+        || body.pointer("/included/weekly").is_some()
+    {
+        if body.pointer("/included/balance_usd").is_some() {
+            return Err(invalid());
+        }
+        OllamaIncludedBalance::Windows {
+            session: window("session")?,
+            weekly: window("weekly")?,
+        }
+    } else {
+        let from = timestamp("/included/period/from")?;
+        let until = timestamp("/included/period/until")?;
+        if parse_timestamp(&from)? >= parse_timestamp(&until)? {
+            return Err(invalid());
+        }
+        OllamaIncludedBalance::Credits {
+            balance_usd: money("/included/balance_usd")?,
+            allowance_usd: money("/included/allowance_usd")?,
+            from,
+            until,
+        }
+    };
+    Ok(OllamaCloudBalance {
+        included,
+        purchased_usd: money("/purchased/balance_usd")?,
+    })
 }
 
 fn normalize_activity(raw: RawActivity) -> Result<OllamaCloudActivityView, OllamaCloudFetchError> {
@@ -660,6 +852,37 @@ mod tests {
     }
 
     #[test]
+    fn official_usage_and_both_balance_shapes_preserve_units_and_missing_values() {
+        let from = "2026-09-15T09:30:00Z";
+        let until = "2026-10-15T09:30:00Z";
+        let view=parse_usage(&json!({"range":"7d","scope":"self","granularity":"day","from":from,"until":until,
+            "totals":{"request_count":15,"usage_usd":0.01718,"input_tokens":106000,"groups":[{"model":"m","request_count":2}],"remainder":{"request_count":13}},
+            "buckets":[{"from":from,"until":until,"partial":true,"request_count":0}]})).unwrap().history.unwrap();
+        assert_eq!(view.totals.counts.usage_usd, Some(0.01718));
+        assert_eq!(view.totals.groups[0].counts.usage_usd, None);
+        assert_eq!(view.buckets[0].totals.counts.request_count, 0);
+        let new=parse_balance(&json!({"included":{"balance_usd":72.5,"allowance_usd":100,"period":{"from":from,"until":until}},"purchased":{"balance_usd":25}})).unwrap();
+        assert_eq!(new.purchased_usd, 25.0);
+        assert!(matches!(
+            new.included,
+            OllamaIncludedBalance::Credits {
+                balance_usd: 72.5,
+                allowance_usd: 100.0,
+                ..
+            }
+        ));
+        let mut legacy = json!({"included":{"session":{"remaining_percent":75,"resets_at":until},"weekly":{"remaining_percent":0,"resets_at":until}},"purchased":{"balance_usd":0}});
+        let old = parse_balance(&legacy).unwrap();
+        assert!(
+            matches!(old.included,OllamaIncludedBalance::Windows{session,weekly} if session.remaining_percent==75.0 && weekly.remaining_percent==0.0)
+        );
+        assert_eq!(old.purchased_usd, 0.0);
+        legacy["included"]["weekly"]["remaining_percent"] = json!(101);
+        assert!(parse_balance(&legacy).is_err());
+        assert!(parse_balance(&json!({"purchased":{}})).is_err());
+    }
+
+    #[test]
     fn account_parser_accepts_case_variants_and_missing_optional_free_fields() {
         let upper = parse_account(&json!({
             "ID": "one",
@@ -870,13 +1093,61 @@ mod tests {
                 || account.name.is_some()
                 || account.plan.is_some()
         );
-        assert!(usage
-            .limits
-            .iter()
-            .any(|window| window.kind == OllamaCloudUsageWindowKind::Session));
-        assert!(usage
-            .limits
-            .iter()
-            .any(|window| window.kind == OllamaCloudUsageWindowKind::Weekly));
+        assert!(usage.history.is_some() || !usage.limits.is_empty() || usage.activity.is_some());
+        result.balance.expect("fetch live Ollama balance");
+    }
+    // Deliberately opt-in: all three hosted requests consume the same user's entitlement.
+    #[tokio::test]
+    #[ignore = "requires OLLAMA_API_KEY and an entitled OLLAMA_LIVE_MODEL"]
+    async fn ollama_hosted_native_live() {
+        let key = Zeroizing::new(std::env::var("OLLAMA_API_KEY").expect("set OLLAMA_API_KEY"));
+        let model = std::env::var("OLLAMA_LIVE_MODEL").expect("set OLLAMA_LIVE_MODEL");
+        assert!(!model.trim().is_empty());
+        let client = OllamaCloudClient::official().unwrap();
+        let cases = [
+            (
+                "/v1/chat/completions",
+                json!({"model":model,"messages":[{"role":"user","content":"Reply OK."}],"stream":false}),
+                "/choices/0/message",
+            ),
+            (
+                "/v1/messages",
+                json!({"model":model,"messages":[{"role":"user","content":"Reply OK."}],"max_tokens":128,"stream":false}),
+                "/content",
+            ),
+            (
+                "/v1/responses",
+                json!({"model":model,"input":"Reply OK.","stream":false}),
+                "/output",
+            ),
+        ];
+        let mut failed = Vec::new();
+        for (path, body, expected) in cases {
+            let mut response = client
+                .http
+                .post(format!("{OLLAMA_CLOUD_ORIGIN}{path}"))
+                .header(AUTHORIZATION, authorization_value(&key).unwrap())
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+                .timeout(Duration::from_secs(90))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = crate::infra::http::read_response_body_limited(
+                &mut response,
+                MAX_OLLAMA_RESPONSE_BYTES,
+            )
+            .await
+            .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            if !status.is_success() || value.pointer(expected).is_none() {
+                failed.push((path, status));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "Hosted contract unavailable for selected account/model: {failed:?}"
+        );
     }
 }

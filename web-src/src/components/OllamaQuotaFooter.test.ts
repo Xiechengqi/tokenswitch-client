@@ -11,6 +11,13 @@ const translations: Record<string, string> = {
   "provider.ollama.session": "Session",
   "provider.ollama.weekly": "Weekly",
   "provider.ollama.cost": "Activity ${{value}}",
+  "provider.ollama.window": "{{name}} {{value}}% remaining · {{reset}}",
+  "provider.ollama.resets": "Resets {{value}}",
+  "provider.ollama.included":
+    "Included {{balance}} / {{allowance}} · {{reset}}",
+  "provider.ollama.purchased": "Purchased {{value}}",
+  "provider.ollama.requests": "{{range}} · {{count}} requests",
+  "provider.ollama.historyCost": "Usage {{value}}",
   "provider.ollama.modelsMore": "+{{count}} more",
 };
 const t = ((key: string, options?: Record<string, unknown>) => {
@@ -79,6 +86,62 @@ describe("Ollama quota formatting", () => {
     expect(usage?.activity).toBeDefined();
     if (usage?.activity) usage.activity.cost = "1.26";
     expect(formatOllamaCloudSummary(value, t)).toContain("Activity $1.3");
+    if (usage?.activity) usage.activity.cost = "0.01718";
+    expect(formatOllamaCloudSummary(value, t)).toContain("Activity $0.01718");
+  });
+
+  it("shows zero balances, precise usage and the included period reset", () => {
+    const value = snapshot();
+    const from = "2026-10-01T00:00:00Z",
+      until = "2026-11-01T00:00:00Z";
+    value.balance = {
+      state: "available",
+      data: {
+        included: {
+          kind: "credits",
+          balanceUsd: 0,
+          allowanceUsd: 20,
+          from,
+          until,
+        },
+        purchasedUsd: 0,
+      },
+    };
+    value.usage.data = {
+      limits: [],
+      history: {
+        from,
+        until,
+        range: "7d",
+        granularity: "day",
+        scope: "self",
+        buckets: [],
+        totals: {
+          request_count: 3,
+          usage_usd: 0.01718,
+          groups: [{ model: "model-a", request_count: 3 }],
+        },
+      },
+    };
+    const result = formatOllamaCloudSummary(value, t);
+    expect(result).toContain("Included $0.00 / $20.00");
+    expect(result).toContain("Purchased $0.00");
+    expect(result).toContain("Usage $0.01718");
+    expect(result).toContain(new Date(until).toLocaleString());
+    expect(formatOllamaCloudModels(value, t)).toBe("model-a 3");
+
+    value.balance.data!.included = {
+      kind: "windows",
+      session: { remainingPercent: 0, resetsAt: from },
+      weekly: { remainingPercent: 75, resetsAt: until },
+    };
+    const windows = formatOllamaCloudSummary(value, t);
+    expect(windows).toContain(
+      `Session 0% remaining · Resets ${new Date(from).toLocaleString()}`,
+    );
+    expect(windows).toContain(
+      `Weekly 75% remaining · Resets ${new Date(until).toLocaleString()}`,
+    );
   });
 
   it("prefers email and falls back to one account identifier", () => {

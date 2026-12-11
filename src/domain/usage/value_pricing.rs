@@ -92,6 +92,7 @@ pub fn value_metering_strategy(driver: &str) -> Option<&'static str> {
         | "oauth.grok_responses"
         | "oauth.kimi_code"
         | "http.openai_chat"
+        | "ollama.device_chat"
         | "special.copilot"
         | "aws.bedrock_sigv4"
         | "http.bedrock_bearer"

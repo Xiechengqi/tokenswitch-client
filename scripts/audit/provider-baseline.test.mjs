@@ -77,7 +77,7 @@ test("Provider registry matches the shared runtime inventory expectations", () =
 test("first-class Server Profiles are committed additions, not candidates", () => {
   const compatibility = contract("provider-legacy-compatibility.json");
   const registry = contract("provider-registry.json");
-  assert.equal(compatibility.firstClassProfileAdditions.length, 54);
+  assert.equal(compatibility.firstClassProfileAdditions.length, 56);
   assert.deepEqual(compatibility.customRecipeAdditions, [
     "claude.anthropic_bearer_relay",
   ]);

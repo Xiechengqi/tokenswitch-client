@@ -2,14 +2,14 @@
   "format": "tokenswitch-provider-registry-expectations",
   "schemaVersion": 1,
   "counts": {
-    "families": 41,
-    "profiles": 95,
+    "families": 42,
+    "profiles": 97,
     "legacyPresetMappings": 31,
-    "drivers": 30
+    "drivers": 31
   },
   "firstClassProfiles": {
-    "claude": 40,
-    "codex": 33,
+    "claude": 41,
+    "codex": 34,
     "gemini": 16
   },
   "requiredProfileIds": [
@@ -37,7 +37,9 @@
     "codex.trae_raw_chat_intl",
     "gemini.trae_raw_chat_intl",
     "claude.opencode_zen",
-    "codex.opencode_zen"
+    "codex.opencode_zen",
+    "claude.ollama_device",
+    "codex.ollama_device"
   ],
   "requiredDriverIds": [
     "special.amazon_q",
@@ -49,7 +51,8 @@
     "special.trae_solo",
     "special.trae_raw_chat",
     "special.trae_raw_chat_intl",
-    "special.opencode_zen"
+    "special.opencode_zen",
+    "ollama.device_chat"
   ],
   "requiredFamilyIds": [
     "family.amazon_q_oauth",
@@ -59,6 +62,7 @@
     "family.trae_solo",
     "family.trae_raw_chat",
     "family.trae_raw_chat_intl",
-    "family.opencode_zen"
+    "family.opencode_zen",
+    "family.ollama_device"
   ]
 }

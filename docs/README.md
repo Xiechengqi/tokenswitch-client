@@ -71,7 +71,7 @@
 | [Trae](provider/vendors/trae.md) | 生成 | Trae SOLO 与 raw_chat 三通道反代。 |
 | [Kiro](provider/vendors/kiro.md) | 生成 | Kiro OAuth、EventStream、prompt cache 反代。 |
 | [Amazon Q](provider/vendors/amazon-q.md) | 生成 | Amazon Q Developer OAuth 反代。 |
-| [Ollama Cloud](provider/vendors/ollama.md) | 生成 | Ollama Cloud key 的 Chat 桥接。 |
+| [Ollama Cloud](provider/vendors/ollama.md) | 生成 | Ollama 订阅设备授权、API key、Chat 桥接与余额。 |
 | [GitHub Copilot](provider/vendors/copilot.md) | 生成 | GitHub Copilot 席位与原生端点桥。 |
 | [DeepSeek](provider/vendors/deepseek.md) | 生成 | DeepSeek API Key 与 Web session/PoW。 |
 | [AWS Bedrock](provider/vendors/aws-bedrock.md) | 生成 | Bedrock Converse 双凭据反代。 |

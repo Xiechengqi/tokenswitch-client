@@ -322,6 +322,7 @@ function validateOllamaContract(registry, baseline, sources) {
     'const OLLAMA_CLOUD_ORIGIN: &str = "https://ollama.com"',
     'const OLLAMA_ME_PATH: &str = "/api/me"',
     'const OLLAMA_USAGE_PATH: &str = "/api/usage"',
+    'const OLLAMA_BALANCE_PATH: &str = "/api/balance"',
     "const MAX_OLLAMA_RESPONSE_BYTES: usize = 512 * 1024",
     ".redirect(reqwest::redirect::Policy::none())",
     "tokio::join!",
@@ -350,7 +351,8 @@ function validateOllamaContract(registry, baseline, sources) {
       fixedOrigin: "https://ollama.com",
       requests: [
         { method: "POST", path: "/api/me", body: "empty" },
-        { method: "GET", path: "/api/usage" },
+        { method: "GET", path: "/api/usage?range=7d&group_by=model" },
+        { method: "GET", path: "/api/balance" },
       ],
       concurrentPartialSections: true,
       redirects: "disabled",

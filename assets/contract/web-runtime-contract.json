@@ -1419,6 +1419,15 @@
       "notes": "Reads the exact Provider revision, credential generation, and runtime-fingerprint coding-plan quota snapshot."
     },
     {
+      "name": "manage_ollama_device",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "providers",
+      "endpoint": "POST /web-api/invoke/manage_ollama_device",
+      "notes": "Manages the authenticated workspace's own Ollama device binding with Provider revision and credential generation fencing."
+    },
+    {
       "name": "get_provider_account_usage",
       "workspaceAccess": "tenant",
       "support": "native",

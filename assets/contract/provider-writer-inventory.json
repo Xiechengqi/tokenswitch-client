@@ -9,11 +9,11 @@
     },
     {
       "path": "src/api/invoke/dispatch.rs",
-      "sha256": "5d5c2094ce3fdff6fd2e5b1a2aa1c5aa914e7d838be9711ce4c697842d7e0090"
+      "sha256": "ff434e672a084494866622797be36bba6997e93438a582323a21b13e57b8f6b5"
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "75460b74152e2cb6d15961ae66b92d5ad5edd114750c9480d03e28d62d051141"
+      "sha256": "edf72283208780bdd826865552090f84f36b28c7d191a9ffaac0856b234e496a"
     },
     {
       "path": "src/api/types/providers.rs",
@@ -21,7 +21,7 @@
     },
     {
       "path": "src/domain/providers/credentials.rs",
-      "sha256": "818710e96035f78a8282ba06d413e7fd2328786be8618c75ba1859cf2f8cea63"
+      "sha256": "7e2de12b506b205c0918749c761ef8320e580500110c6c1f81b19b3b2a2d0609"
     },
     {
       "path": "src/domain/providers/migrate.rs",
@@ -33,11 +33,11 @@
     },
     {
       "path": "src/domain/providers/store.rs",
-      "sha256": "12cb25a84b78bdd2cf836790b7e96b89cc323f56e6a71d277f20d9f1f65214a0"
+      "sha256": "8213fbbe4d6502174fdd9539f7752f6acb2189b5264c776419ee482e82f66830"
     },
     {
       "path": "src/domain/providers/store_v2.rs",
-      "sha256": "80e694f2849d70e62793221acde174b004a4c204b9bea10acdeaffdbef6fe3d6"
+      "sha256": "4573d5db64cc60a0a4b6cd1b04f7ebf01695c51737493a4f99299103ba80d4db"
     },
     {
       "path": "src/infra/backup.rs",
@@ -49,15 +49,19 @@
     },
     {
       "path": "src/repository/server_sqlite.rs",
-      "sha256": "b3daf4d12e0e9c5db035a3ed90b22403597a412fbe0e910b99f1778257c367e1"
+      "sha256": "2ace599e22032256865adcb2f5cf7575c6a411701484d9d6b816e88c5e45923b"
     },
     {
       "path": "src/state.rs",
-      "sha256": "c5fccd48bf2b3b6560db0ad4ac87f0a03cf8848debf792578c11acfad01653e4"
+      "sha256": "6a770c2adfc2b0006ade9d4c7360331b30fdd63b18316520bfce373dd3ebc1ec"
     },
     {
       "path": "src/state/antigravity_retirement.rs",
       "sha256": "6c13581d919165aa8eececbf2a2103edd7870c7d5a842d7bcd26578526b22499"
+    },
+    {
+      "path": "src/state/ollama_device.rs",
+      "sha256": "a62e712470d25b445f8438f0e8512ec9d70ec555509e23a48d8705fcac0d5abe"
     },
     {
       "path": "src/state/provider_bundle.rs",
@@ -146,6 +150,19 @@
       "evidence": [
         "src/api/invoke/dispatch.rs::update_providers_sort_order",
         "src/domain/providers/store.rs::update_sort_order"
+      ]
+    },
+    {
+      "id": "ollama-device-binding",
+      "source": "src/api/invoke/dispatch.rs::manage_ollama_device",
+      "currentBehavior": "Confirms the account with Ollama and commits the encrypted device credential and pinned identity to every linked Surface under the Provider reference guard.",
+      "targetCommand": "retain the revision- and generation-checked device lifecycle command",
+      "closePhase": "phase-3",
+      "closureStatus": "closed",
+      "risk": "An interrupted remote revoke must be retryable and a concurrent edit must not replace the verified account.",
+      "evidence": [
+        "src/state/ollama_device.rs::ollama_device_command",
+        "src/state.rs::commit_provider_change_with_reference_guard"
       ]
     },
     {

@@ -12,7 +12,9 @@ import type {
   OllamaCloudUsageWindow,
   ProviderResource,
 } from "@/lib/api/providers";
-import { useOllamaQuota, useRefreshOllamaQuota } from "@/lib/query/ollama";
+import { ollamaCloudKeys, useOllamaQuota, useRefreshOllamaQuota } from "@/lib/query/ollama";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { providersApi, type OllamaDeviceStatus } from "@/lib/api/providers";
 import { cn } from "@/lib/utils";
 import { extractErrorMessage } from "@/utils/errorUtils";
 
@@ -38,7 +40,9 @@ function compactNumber(value: number): string {
 
 function activityCost(value: string): string {
   const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed.toFixed(1) : value;
+  if (!Number.isFinite(parsed)) return value;
+  const rounded = parsed.toFixed(1);
+  return parsed !== 0 && Number(rounded) === 0 ? value : rounded;
 }
 
 function usageWindowLabel(
@@ -60,7 +64,12 @@ function accountLabel(snapshot: OllamaCloudSnapshot): string | null {
 }
 
 function firstSectionReason(snapshot: OllamaCloudSnapshot): string | null {
-  return snapshot.account.reason || snapshot.usage.reason || null;
+  return (
+    snapshot.account.reason ||
+    snapshot.balance?.reason ||
+    snapshot.usage.reason ||
+    null
+  );
 }
 
 export function formatOllamaCloudSummary(
@@ -68,15 +77,58 @@ export function formatOllamaCloudSummary(
   t: TFunction,
 ): string {
   const identity = accountLabel(snapshot);
+  const history = snapshot.usage.data?.history;
+  const balance = snapshot.balance?.data;
+  const money = (value: number) =>
+    new Intl.NumberFormat(undefined, {
+      style: "currency",
+      currency: "USD",
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 8,
+    }).format(value);
+  const resetTime = (stamp: string) =>
+    t("provider.ollama.resets", { value: new Date(stamp).toLocaleString() });
+  const included = balance?.included;
   const windows =
-    snapshot.usage.data?.limits.map((window) => usageWindowLabel(window, t)) ??
-    [];
+    included?.kind === "windows"
+      ? (["session", "weekly"] as const).map((kind) =>
+          t("provider.ollama.window", {
+            name: t(`provider.ollama.${kind}`),
+            value: compactNumber(included[kind].remainingPercent),
+            reset: resetTime(included[kind].resetsAt),
+          }),
+        )
+      : !balance
+        ? (snapshot.usage.data?.limits.map((window) =>
+            usageWindowLabel(window, t),
+          ) ?? [])
+        : [];
   const cost = snapshot.usage.data?.activity?.cost;
   const usage = [
     ...windows,
-    cost !== undefined
-      ? t("provider.ollama.cost", { value: activityCost(cost) })
+    included?.kind === "credits"
+      ? t("provider.ollama.included", {
+          balance: money(included.balanceUsd),
+          allowance: money(included.allowanceUsd),
+          reset: resetTime(included.until),
+        })
       : undefined,
+    balance
+      ? t("provider.ollama.purchased", { value: money(balance.purchasedUsd) })
+      : undefined,
+    history
+      ? t("provider.ollama.requests", {
+          range: history.range,
+          count: history.totals.request_count,
+        })
+      : undefined,
+    history?.totals.usage_usd !== undefined
+      ? t("provider.ollama.historyCost", {
+          value: money(history.totals.usage_usd),
+        })
+      : cost !== undefined
+        ? t("provider.ollama.cost", { value: activityCost(cost) })
+        : undefined,
   ].filter(Boolean);
   const reason = firstSectionReason(snapshot);
   return [
@@ -117,6 +169,16 @@ export function formatOllamaCloudModels(
   snapshot: OllamaCloudSnapshot,
   t: TFunction,
 ): string {
+  const groups = snapshot.usage.data?.history?.totals.groups;
+  if (groups)
+    return formatModelList(
+      groups.map((row) => ({
+        name: row.model,
+        requestCount: row.request_count,
+      })),
+      false,
+      t,
+    );
   return (
     snapshot.usage.data?.limits
       .map((window) => {
@@ -139,8 +201,89 @@ function observedAt(snapshot?: OllamaCloudSnapshot): number | undefined {
   const values = [
     snapshot.account.observedAtMs,
     snapshot.usage.observedAtMs,
+    snapshot.balance?.observedAtMs,
   ].filter((value): value is number => typeof value === "number");
   return values.length > 0 ? Math.max(...values) : undefined;
+}
+
+function OllamaDeviceControls({ resource }: { resource: ProviderResource }) {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const queryKey = [
+    "ollama-device",
+    resource.app,
+    resource.provider.id,
+    resource.revision,
+  ];
+  const binding = useQuery({
+    queryKey,
+    queryFn: () => providersApi.manageOllamaDevice(resource, "status"),
+    gcTime: 0,
+    retry: false,
+  });
+  const action = useMutation({
+    mutationFn: (op: "start" | "confirm" | "revoke") =>
+      providersApi.manageOllamaDevice(resource, op, binding.data),
+    onSuccess: async (next: OllamaDeviceStatus) => {
+      client.setQueryData(queryKey, next);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["provider-bundles"] }),
+        client.invalidateQueries({ queryKey: ollamaCloudKeys.all }),
+      ]);
+    },
+    onError: (error) => {
+      toast.error(extractErrorMessage(error));
+      void binding.refetch();
+    },
+  });
+  if (!binding.data)
+    return binding.isError ? (
+      <button type="button" onClick={() => void binding.refetch()}>
+        {t("provider.ollama.refresh")}
+      </button>
+    ) : null;
+  const { status, connectUrl } = binding.data;
+  return (
+    <div
+      className="flex items-center gap-2 text-xs"
+      onClick={(event) => event.stopPropagation()}
+    >
+      {status === "pending" && connectUrl && (
+        <a
+          href={connectUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="underline"
+        >
+          {t("provider.ollama.openSignIn")}
+        </a>
+      )}
+      {status !== "connected" && (
+        <button
+          type="button"
+          disabled={action.isPending}
+          onClick={() =>
+            action.mutate(status === "pending" ? "confirm" : "start")
+          }
+        >
+          {t(
+            status === "pending"
+              ? "provider.ollama.checkSignIn"
+              : "provider.ollama.startSignIn",
+          )}
+        </button>
+      )}
+      {status !== "unconfigured" && (
+        <button
+          type="button"
+          disabled={action.isPending}
+          onClick={() => action.mutate("revoke")}
+        >
+          {t("provider.ollama.revoke")}
+        </button>
+      )}
+    </div>
+  );
 }
 
 const OllamaQuotaFooter: React.FC<OllamaQuotaFooterProps> = ({
@@ -183,6 +326,7 @@ const OllamaQuotaFooter: React.FC<OllamaQuotaFooterProps> = ({
         t(`provider.ollama.source.${snapshot.source}`),
         snapshot.account.reason,
         snapshot.usage.reason,
+        snapshot.balance?.reason,
       ]
         .filter(Boolean)
         .join(" · ")
@@ -205,6 +349,9 @@ const OllamaQuotaFooter: React.FC<OllamaQuotaFooterProps> = ({
       title={detail || undefined}
       data-ollama-cloud-status={query.isPending ? "loading" : status}
     >
+      {resource.profileId?.endsWith(".ollama_device") && (
+        <OllamaDeviceControls resource={resource} />
+      )}
       <ProviderQuotaMetaRow
         timeLabel={timeLabel}
         loading={loading}

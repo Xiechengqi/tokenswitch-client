@@ -317,6 +317,14 @@ impl ProviderStore {
         super::store_v2::materialize_store(self)
     }
 
+    pub(crate) fn prepare_committed_sqlite_format(&mut self) {
+        // SQLite can import an empty S1 snapshot. Its first Provider row must use S2,
+        // just as it does when the legacy providers.json file was absent at activation.
+        if self.providers.is_empty() {
+            self.format = ProviderStoreFormat::S2;
+        }
+    }
+
     pub(crate) fn materialize_provider_record(
         &self,
         stored: &StoredProvider,

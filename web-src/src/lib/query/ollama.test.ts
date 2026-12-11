@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { QueryClient } from "@tanstack/react-query";
 
 import type {
   OllamaCloudSnapshot,
   ProviderResource,
 } from "@/lib/api/providers";
-import { isOllamaCloudSnapshotForResource, ollamaCloudKeys } from "./ollama";
+import { assertOllamaSnapshotScope, isOllamaCloudSnapshotForResource, ollamaCloudKeys } from "./ollama";
 
 function resource(): ProviderResource {
   return {
@@ -60,5 +61,16 @@ describe("Ollama account usage query scope", () => {
         resource(),
       ),
     ).toBe(false);
+  });
+
+  it("reloads device controls when a quota refresh suspends the current binding", () => {
+    const client = new QueryClient();
+    const list = ["provider-bundles"];
+    client.setQueryData(list, [resource()]);
+    expect(() => assertOllamaSnapshotScope({ ...snapshot(), providerRevision: 6 }, resource(), client)).toThrow();
+    expect(client.getQueryState(list)?.isInvalidated).toBe(false);
+    expect(() => assertOllamaSnapshotScope({ ...snapshot(), providerRevision: 8 }, resource(), client)).toThrow();
+    expect(client.getQueryState(list)?.isInvalidated).toBe(true);
+    client.clear();
   });
 });

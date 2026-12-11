@@ -8007,7 +8007,7 @@ async fn provider_registry_and_resource_views_publish_stable_identity() {
     );
     assert_eq!(
         registry["registry"]["profiles"].as_array().unwrap().len(),
-        95
+        97
     );
     assert!(registry["registry"]["families"]
         .as_array()
@@ -8081,7 +8081,10 @@ async fn provider_registry_and_resource_views_publish_stable_identity() {
     assert_eq!(presets.status(), StatusCode::OK);
     let presets = json_body(presets).await;
     let presets = presets["presets"].as_array().unwrap();
-    assert_eq!(presets.len(), 30);
+    assert_eq!(presets.len(), 31);
+    assert!(presets
+        .iter()
+        .any(|preset| preset["profileId"] == "codex.ollama_device"));
     assert!(presets.iter().all(|p| !matches!(
         p["profileId"].as_str(),
         Some("codex.cursor_oauth" | "codex.cursor_api_key")
@@ -8278,6 +8281,108 @@ async fn coding_plan_quota_web_invoke_uses_the_exact_provider_contract() {
         assert!(snapshot["quota"]["windows"].as_array().unwrap().is_empty());
         assert!(!serde_json::to_string(&snapshot).unwrap().contains(secret));
     }
+}
+
+fn ollama_device_bundle_draft() -> Value {
+    json!({"id":"device-admin", "name":"Ollama Subscription", "familyId":"family.ollama_device",
+        "clientRequestId":"create-device-admin","modelPolicyScope":"global","modelPolicy":"single","upstreamModel":"gpt-oss:20b",
+        "testApp":"codex","testModel":"gpt-oss:20b","surfaces":[
+            {"app":"claude","enabled":true,"profileId":"claude.ollama_device"},
+            {"app":"codex","enabled":true,"profileId":"codex.ollama_device"}]})
+}
+
+#[tokio::test]
+async fn ollama_device_creation_obeys_the_authoritative_store_format() {
+    use tokenswitch_client::domain::providers::store::ProviderStoreFormat;
+    for activate_sqlite in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "tokenswitch-ollama-storage-{}",
+            unique_test_state_suffix()
+        ));
+        tokenswitch_client::domain::settings::config::ServerConfig::empty()
+            .save(&dir)
+            .unwrap();
+        let file = dir.join("providers.json");
+        let legacy = br#"{"providers":[]}"#;
+        std::fs::write(&file, legacy).unwrap();
+        if activate_sqlite {
+            std::fs::write(dir.join("server-store-activation-request.json"), json!({
+                "status":"pending", "requestedAtMs":now_ms(), "requestedBy":"api-contract-fixture"
+            }).to_string()).unwrap();
+        }
+        let host = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut state = load_test_state(host, dir.clone());
+        if activate_sqlite {
+            assert_eq!(
+                state.providers_snapshot().await.storage_status().format,
+                ProviderStoreFormat::S2
+            );
+            drop(state);
+            state = load_test_state(host, dir.clone());
+        }
+        let app = app_router(state);
+        let token = setup_and_login(&app).await;
+        let (code, body) = custom_share_api(
+            &app,
+            &token,
+            Method::POST,
+            "/api/provider-bundles",
+            ollama_device_bundle_draft(),
+        )
+        .await;
+        if activate_sqlite {
+            assert_eq!(code, StatusCode::OK, "{body}");
+        } else {
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.to_string().contains("migrate-provider-store --apply"));
+            assert_eq!(std::fs::read(file).unwrap(), legacy);
+        }
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ollama_device_enrollment_is_admin_scoped_and_revision_checked() {
+    let state = test_state();
+    let app = app_router(state);
+    let token = setup_and_login(&app).await;
+    let (code, created) = custom_share_api(
+        &app,
+        &token,
+        Method::POST,
+        "/api/provider-bundles",
+        ollama_device_bundle_draft(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{created}");
+    let path = "/web-api/invoke/manage_ollama_device";
+    for bearer in [None, Some("inference-share-token")] {
+        let res = app
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                path,
+                json!({"app":"codex","providerId":"device-admin","action":"start"}),
+                bearer,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+    let command = json!({"app":"codex","providerId":"device-admin","action":"status"});
+    let (code, status) = custom_share_api(&app, &token, Method::POST, path, command.clone()).await;
+    assert_eq!(code, StatusCode::OK, "{status}");
+    assert_eq!(status["status"], "unconfigured");
+    let start = json!({"app":"codex","providerId":"device-admin","action":"start","credentialGeneration":status["credentialGeneration"],"providerRevision":status["providerRevision"]});
+    let (code, next) = custom_share_api(&app, &token, Method::POST, path, start.clone()).await;
+    assert_eq!(code, StatusCode::OK, "{next}");
+    assert!(next["connectUrl"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://ollama.com/connect?"));
+    let (code, _) = custom_share_api(&app, &token, Method::POST, path, start).await;
+    assert_eq!(code, StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -11005,6 +11110,11 @@ async fn every_create_allowed_provider_profile_has_a_working_creation_bridge() {
             }),
         };
         let credential_patches = match &profile.credential_policy {
+            CredentialPolicy::StaticSecret {
+                auth_scheme:
+                    tokenswitch_client::domain::providers::registry::AuthScheme::OllamaSignature,
+                ..
+            } => json!({}),
             CredentialPolicy::StaticSecret { .. } | CredentialPolicy::Custom => json!({
                 "/settingsConfig/apiKey": {
                     "action": "replace",

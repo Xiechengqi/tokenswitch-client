@@ -198,6 +198,17 @@ pub(crate) fn seal_store(
         let credentials = plaintext_credentials.get(&provider_key);
         match source_key {
             Some(source_key) if source_key != provider_key => {
+                // An unbound device Bundle can be saved before its owner starts sign-in.
+                if stored
+                    .resource
+                    .profile_id
+                    .as_ref()
+                    .is_some_and(|p| super::ollama_device::device_profile(p.as_str()))
+                    && credentials.is_none()
+                    && !plaintext_credentials.contains_key(&source_key)
+                {
+                    continue;
+                }
                 let source_credentials =
                     plaintext_credentials.get(&source_key).with_context(|| {
                         format!(

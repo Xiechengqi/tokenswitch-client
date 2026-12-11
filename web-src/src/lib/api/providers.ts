@@ -134,6 +134,7 @@ export type ProviderAuthScheme =
   | "api_key"
   | "bearer"
   | "oauth"
+  | "ollama_signature"
   | "aws_sig_v4"
   | "custom_header"
   | "query";
@@ -376,7 +377,50 @@ export interface OllamaCloudActivityView {
   modelsTruncated: boolean;
 }
 
+export interface OllamaUsageCounts {
+  request_count: number;
+  usage_usd?: number;
+  input_tokens?: number;
+  cached_input_tokens?: number;
+  output_tokens?: number;
+}
+
+export interface OllamaUsageTotals extends OllamaUsageCounts {
+  groups?: Array<OllamaUsageCounts & { model: string }>;
+  remainder?: OllamaUsageCounts;
+}
+
+export interface OllamaUsageHistory {
+  range: string;
+  scope: string;
+  granularity: string;
+  from: string;
+  until: string;
+  totals: OllamaUsageTotals;
+  buckets: Array<OllamaUsageTotals & { from: string; until: string; partial: boolean }>;
+}
+
+interface OllamaBalanceWindow {
+  remainingPercent: number;
+  resetsAt: string;
+}
+
+export interface OllamaCloudBalance {
+  included:
+    | { kind: "credits"; balanceUsd: number; allowanceUsd: number; from: string; until: string }
+    | { kind: "windows"; session: OllamaBalanceWindow; weekly: OllamaBalanceWindow };
+  purchasedUsd: number;
+}
+
+export interface OllamaDeviceStatus {
+  status: "unconfigured" | "pending" | "connected";
+  providerRevision: number;
+  credentialGeneration: number;
+  accountId?: string;
+  connectUrl?: string;
+}
 export interface OllamaCloudUsageView {
+  history?: OllamaUsageHistory;
   limits: OllamaCloudUsageWindow[];
   activity?: OllamaCloudActivityView;
 }
@@ -390,6 +434,7 @@ export interface OllamaCloudSnapshot {
   status: OllamaCloudSnapshotStatus;
   account: OllamaCloudSection<OllamaCloudAccountView>;
   usage: OllamaCloudSection<OllamaCloudUsageView>;
+  balance?: OllamaCloudSection<OllamaCloudBalance>;
 }
 
 export interface ProviderResource {
@@ -734,6 +779,24 @@ export const providersApi = {
     return await invokeCommand(
       "refresh_coding_plan_quota",
       { app, providerId },
+      { cache: "no-store" },
+    );
+  },
+
+  async manageOllamaDevice(
+    resource: ProviderResource,
+    action: "status" | "start" | "confirm" | "revoke",
+    observed?: OllamaDeviceStatus,
+  ): Promise<OllamaDeviceStatus> {
+    return await invokeCommand(
+      "manage_ollama_device",
+      {
+        app: resource.app,
+        providerId: resource.provider.id,
+        action,
+        providerRevision: observed?.providerRevision,
+        credentialGeneration: observed?.credentialGeneration,
+      },
       { cache: "no-store" },
     );
   },

@@ -782,7 +782,7 @@ fn load_stores(config_dir: &Path, runtime: bool) -> anyhow::Result<Authoritative
                 &key,
             )?;
         }
-        let providers = ProviderStore::load_runtime_or_default(&temporary)
+        let providers = load_committed_providers(&temporary)
             .context("load Providers from committed SQLite authority")?;
         let accounts = AccountStore::load_from_path(
             config_dir,
@@ -1530,11 +1530,13 @@ pub(crate) fn read_accounts(config_dir: &Path) -> anyhow::Result<AccountStore> {
 }
 
 pub(crate) fn read_providers(config_dir: &Path) -> anyhow::Result<ProviderStore> {
-    read_core_blob(
-        config_dir,
-        "providers.json",
-        ProviderStore::load_runtime_or_default,
-    )
+    read_core_blob(config_dir, "providers.json", load_committed_providers)
+}
+
+fn load_committed_providers(materialized_dir: &Path) -> anyhow::Result<ProviderStore> {
+    let mut providers = ProviderStore::load_runtime_or_default(materialized_dir)?;
+    providers.prepare_committed_sqlite_format();
+    Ok(providers)
 }
 
 pub(crate) fn read_shares(config_dir: &Path) -> anyhow::Result<ShareStore> {

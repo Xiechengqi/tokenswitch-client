@@ -49,6 +49,7 @@
     "family.kiro_oauth": { "category": "kiro", "icon": "kiro" },
     "family.amazon_q_oauth": { "category": "amazon_q", "icon": "aws" },
     "family.ollama_cloud": { "category": "ollama", "icon": "ollama" },
+    "family.ollama_device": { "category": "ollama", "icon": "ollama" },
     "family.cursor_oauth": { "category": "cursor", "icon": "cursor" },
     "family.cursor_api_key": { "category": "cursor", "icon": "cursor" },
     "family.antigravity_oauth": { "category": "antigravity", "icon": "gemini" },

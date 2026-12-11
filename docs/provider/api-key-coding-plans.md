@@ -38,15 +38,15 @@
 
 ## Ollama Cloud
 
-Ollama Cloud 不是 Account pool，也不是上述 20 个 `codingPlan` Profile。Claude/Codex 两个 Profile 共享一个 Provider Bundle 的 API Key generation；推理走固定 Ollama Cloud API，账号/用量只用于展示。
+Claude 和 Codex 可使用 **Ollama API Key** 或实验性的 **Ollama Subscription**。一个 Bundle 的两个 Surface 共享凭据与账号绑定。Claude Messages、Codex Responses 和 Chat 都经 Ollama Cloud 的 `/v1/chat/completions` 转发。
 
-- Key 只属于 Provider，不创建 Ollama inference Account；不保存 Cookie、settings session 或 HTML。
-- 只读投影并发执行 `POST https://ollama.com/api/me`（显式空 body）与 `GET https://ollama.com/api/usage`，使用敏感 Bearer header、15 秒 timeout、512 KiB 单响应上限和禁 redirect client。
-- account 与 usage 是独立 section，允许 partial success。成功 section 可单独进入 cache；只有 rate-limit/transient failure 可读取相同 `(credentialSourceKey, credentialGeneration)` 的一小时内 stale，认证失败清空两段 cache，坏 JSON/超限/redirect 不准 stale。
-- Claude/Codex Surface 共享同 generation single-flight。Provider 删除或换 Key 立即清除旧 scope；旧 Key 的在途结果提交前重新解析 Provider revision/generation，漂移后丢弃并按新 generation 重取。
-- account/usage、0% utilization、session/weekly window 和 activity cost 都是 display-only，不阻断推理、不改变健康状态、不选择 credential，也不进入持久化 Account pool。
+- API Key 通过 Bearer 认证。订阅设备授权要求 S2 加密存储。在 Provider 页面创建并保存 Ollama Subscription，点击「绑定 Ollama 设备」和「打开 Ollama 授权页」，完成官网绑定，再回到卡片点击「验证登录」。Server 核对 `POST /api/me` 的账号 UUID 后启用模型发现和推理。设备私钥保存在 Bundle 的凭据槽，每次请求对方法及最终 URI 签名。
+- 从卡片撤销授权会向 Ollama 注销该设备。再次授权时沿用同一 Bundle 已确认的账号。账号检查发现设备已在官网退出，或返回了其他账号时，转为等待授权。
+- 管理端并发访问固定的 `https://ollama.com` 上的 `POST /api/me`（空请求体）、`GET /api/usage?range=7d&group_by=model` 和 `GET /api/balance`。各请求超时 15 秒，响应大小上限为 512 KiB。用量接口提供七天合计、分桶和模型明细。余额接口分别提供套餐内和购买余额，旧套餐返回会话与周窗口及重置时间。
+- 三部分各自保存快照。新鲜快照保留五分钟，限流及临时错误可展示同一凭据一小时内的观察值。手动刷新也遵循对应接口的 `Retry-After`。认证失败会清除快照。删除或轮换凭据后，在途的旧响应不能写入新快照。
+- Share 沿用 Router 的 `ollama_cloud` 展示类型。现有 `tiers` 传递可计算的套餐用量及重置时间。购买余额在 Server 管理卡片和接口中完整展示。Server 始终按 Share 绑定的凭据推理。
 
-本地 fixture 已覆盖 exact method/path/header、optional schema drift、0..1 ratio、model/body bounds、redirect、错误脱敏、partial/stale、认证清理、Bundle single-flight、删除和 generation rotation。可选 `cargo test ollama_cloud_live_account_usage_from_env -- --ignored` 需要真实 `OLLAMA_API_KEY`；缺少 Key 或未执行推理、目录、usage 与错误验收时仍为 `live_pending`。
+本地测试覆盖请求验签、重启后使用同一设备、双轮工具调用、独立快照、凭据轮换和 Share 描述。使用 `OLLAMA_API_KEY` 可运行 `cargo test ollama_cloud_live_account_usage_from_env -- --ignored` 核对真实账号用量。再指定该账号可用的 `OLLAMA_LIVE_MODEL` 可运行 `cargo test ollama_hosted_native_live -- --ignored` 对照三个 Hosted 端点。实号设备绑定与模型权益按账号验收。
 
 ### R5 effort 兼容边界
 

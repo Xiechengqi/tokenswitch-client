@@ -438,6 +438,29 @@ async fn web_invoke_dispatch(
                 .map_err(map_provider_command_error)?;
             Ok(json!(snapshot))
         }
+        "manage_ollama_device" => {
+            use crate::state::ollama_device::OllamaDeviceAction;
+            require_web_admin_session(state, headers).await?;
+            let app = web_arg_app(&args)?;
+            let provider_id = web_arg_string_any(&args, &["providerId"])?;
+            let key = crate::domain::providers::registry::ProviderKey::new(app, provider_id)
+                .map_err(ApiError::bad_request)?;
+            let action: OllamaDeviceAction = web_arg_value(&args, "action")?;
+            if action != OllamaDeviceAction::Status {
+                require_provider_write_contract(state, headers)?;
+            }
+            let result = state
+                .ollama_device_command(
+                    key,
+                    action,
+                    web_optional_deserialize(&args, "credentialGeneration")?,
+                    web_optional_deserialize(&args, "providerRevision")?,
+                )
+                .await
+                .map_err(ApiError::provider_write)?
+                .map_err(map_provider_command_error)?;
+            Ok(json!(result))
+        }
         "get_provider_account_usage" | "refresh_provider_account_usage" => {
             let app = web_arg_app(&args)?;
             let provider_id = web_arg_string_any(&args, &["providerId", "provider_id", "id"])?;
