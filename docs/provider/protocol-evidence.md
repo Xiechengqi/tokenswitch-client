@@ -2,6 +2,12 @@
 
 The Antigravity entries record research and implementation before retirement. See the [current Antigravity status](antigravity-oauth.md).
 
+## 2026-12-11 · OpenAI OAuth 兼容
+
+核对 CLIProxyAPI `8aaf875c8dddf577d47f57b01206bdffa255ddbb` 的 Claude / Chat → Codex 转换器、WebSocket 错误测试及 `internal/registry/models/codex_client_models.json`。该版本的 `gpt-6.2-sol` 清单仅列出 text、image。Chat 转换器区分自定义工具的原始输入与函数参数，显式调用 ID 可关联较早轮次的工具结果。对照 codex2api `f673d80d0c91531dbed88cab3b4135730de30d38` 的会话头处理、账号模型能力与到期缓存逻辑。两份源码均为只读协议证据。
+
+Server 用签名 Share 回环覆盖托管搜索的授权与限制、自定义工具的 JSON / SSE 往返、结构化输出字段以及多 Share 的会话键和账号限额。名称恢复只认本次声明。搜索次数或域限制无法执行时返回客户错误。HTTP、原生 WS、WS 转 HTTP 和已提交 SSE 共享账号窗口语义，已发出的生成请求不因该限额重试。本次结论为本地协议验证，真实账号验收仍为 `live_pending`。
+
 ## Antigravity personal Cloud Code discovery
 
 An authenticated local `agy` 1.5.25 session used `POST loadCodeAssist` on `daily-cloudcode-pa.googleapis.com` with `metadata.ideType=ANTIGRAVITY` and omitted the eligibility mode and Project. Google returned a `cloudaicompanionProject`, `currentTier.id=free-tier`, `paidTier.id=g1-plus-tier`, and `isWorkspaceUser=false`. The catalog, quota summary, and `gemini-4-hydrogen-low` streaming inference used that same returned Project and each returned HTTP 200. The generation produced the requested text. This is evidence for the CLI session's Google AI Plus authorization. A hosted-code Pro account still requires live verification. [Antigravity-Manager discovery shape](https://github.com/lbjlaq/Antigravity-Manager/blob/c6e10444c953dd1cebc0e28cc05dea3333288f52/src-tauri/src/modules/quota.rs#L342)

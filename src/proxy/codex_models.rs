@@ -37,7 +37,7 @@ pub(crate) const BUILTIN_CODEX_MODELS: &[CodexModelCapability] = &[
     CodexModelCapability {
         id: "gpt-6.2-sol",
         reasoning_efforts: GPT_6_ASTRA_EFFORTS,
-        input_modalities: &["text", "image", "audio"],
+        input_modalities: TEXT_IMAGE,
         service_tiers: &["priority", "ultrafast"],
         use_responses_lite: true,
         context_window: Some(500_000),
@@ -705,17 +705,10 @@ pub(crate) fn normalize_structured_output_for_transport(
 }
 
 fn strip_structured_string_lengths(schema: &mut Value) {
-    let mut stack = vec![schema];
-    while let Some(value) = stack.pop() {
-        match value {
-            Value::Object(object) => {
-                object.remove("minLength");
-                object.remove("maxLength");
-                stack.extend(object.values_mut());
-            }
-            Value::Array(values) => stack.extend(values.iter_mut()),
-            _ => {}
-        }
+    if let Some(object) = schema.as_object_mut() {
+        object.remove("minLength");
+        object.remove("maxLength");
+        super::tool_schema::visit_subschemas(object, strip_structured_string_lengths);
     }
 }
 
@@ -838,10 +831,7 @@ mod tests {
         assert_eq!(normalize_reasoning_effort("gpt-5.6-luna", "ultra"), "max");
         assert_eq!(normalize_reasoning_effort("gpt-5.5", "max"), "max");
         assert_eq!(normalize_reasoning_effort("vendor/model", "max"), "max");
-        assert_eq!(
-            BUILTIN_CODEX_MODELS[0].input_modalities,
-            ["text", "image", "audio"]
-        );
+        assert_eq!(BUILTIN_CODEX_MODELS[0].input_modalities, ["text", "image"]);
         assert_eq!(BUILTIN_CODEX_MODELS[0].id, "gpt-6.2-sol");
         assert!(BUILTIN_CODEX_MODELS[0].reasoning_efforts.contains(&"max"));
         assert!(BUILTIN_CODEX_MODELS[0].use_responses_lite);
@@ -957,6 +947,39 @@ mod tests {
                 Some(&json!(1))
             );
         }
+    }
+
+    #[test]
+    fn sol_62_modalities_follow_the_bound_manifest_until_expiry() {
+        let provider = manifest_provider("sol-62-modality-scope", 1);
+        let scope = manifest_model_scope(&provider).unwrap();
+        update_manifest_models(
+            &provider,
+            br#"{"models":[{"slug":"gpt-6.2-sol","input_modalities":["text","image","audio"]}]}"#,
+        );
+        assert!(resolved_capability_for_model(&provider, "gpt-6.2-sol")
+            .unwrap()
+            .input_modalities
+            .unwrap()
+            .iter()
+            .any(|m| m == "audio"));
+        {
+            let mut cache = manifest_model_cache()
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            cache
+                .entries
+                .iter_mut()
+                .find(|entry| entry.scope == scope)
+                .unwrap()
+                .expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        assert_eq!(
+            resolved_capability_for_model(&provider, "gpt-6.2-sol")
+                .unwrap()
+                .input_modalities,
+            Some(strings(TEXT_IMAGE))
+        );
     }
 
     #[test]

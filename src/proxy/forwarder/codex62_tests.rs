@@ -31,6 +31,7 @@ async fn codex62_output_budgets_survive_http_compact_and_websocket_boundaries() 
             expected
         );
         let (message, _) = prepare_codex_responses_websocket_request(
+            None,
             TungsteniteMessage::Text(
                 json!({"type": "response.create", "response": request}).to_string(),
             ),

@@ -35,6 +35,7 @@ enum CodexWindowEnvelope {
 
 #[derive(Clone, Copy)]
 struct CodexWindowReply {
+    code: &'static str,
     wire: CodexWindowWire,
     envelope: CodexWindowEnvelope,
     after_text: bool,
@@ -45,7 +46,10 @@ struct CodexWindowReply {
 
 impl CodexWindowReply {
     fn event(self) -> Value {
-        let mut error = json!({"code":"usage_limit_reached","message":"window exhausted"});
+        let mut error = json!({"code":self.code,"message":"window exhausted"});
+        if self.code == codex::SHARING_LIMIT {
+            error["type"] = json!("invalid_request_error");
+        }
         if let Some(at) = self.absolute {
             error["resets_at"] = json!(at);
         }
@@ -63,7 +67,7 @@ impl CodexWindowReply {
                 json!({"type":"response.failed","response":{"id":"resp_window","status":"failed","error":error}})
             }
             CodexWindowEnvelope::BodyError => json!({
-                "type":"error","status":429,"headers":{"Retry-After":"2"},"retry_after_ms":2000,
+                "type":"error","status":if self.code==codex::SHARING_LIMIT {400} else {429},"headers":{"Retry-After":"2"},"retry_after_ms":2000,
                 "body":{"error":error,"headers":{"retry-after-ms":"2000"},"retry_after":2}
             }),
             CodexWindowEnvelope::InlineError => {
@@ -419,12 +423,14 @@ impl CodexR6Fixture {
             user_email: Some("owner@example.com".to_string()),
             ..Default::default()
         };
+        let upstream_session =
+            codex_scoped_cache_key(&self.execution, &scope, Some("r6-native-session"));
         let client_headers = codex_responses_client_headers(headers).unwrap();
         let cleanup = prepare_responses_websocket_target_with_client_headers(
             &self.state,
             &self.execution,
             ResponsesWebsocketMode::Codex,
-            Some("r6-native-session"),
+            upstream_session.as_deref(),
             None,
             &client_headers,
             Some(&scope),
@@ -488,7 +494,7 @@ impl CodexR6Fixture {
             &self.state,
             &self.execution,
             ResponsesWebsocketMode::Codex,
-            Some("r6-native-session"),
+            upstream_session.as_deref(),
             None,
             &client_headers,
             Some(&scope),
@@ -985,7 +991,10 @@ fn codex_billing_fixture_event(code: &str, failed: bool) -> Value {
     if matches!(code, "turn_rate_limit_exceeded" | "model_at_capacity") {
         error["retry_after"] = json!(7);
     }
-    if code == "usage_limit_reached" {
+    if code == "subscription_sharing_usage_limit_exceeded" {
+        error["type"] = json!("invalid_request_error");
+    }
+    if codex::usage_window_code(code).is_some() {
         error["resets_in_seconds"] = json!(9);
     }
 
@@ -1005,6 +1014,7 @@ async fn codex_billing_failures_preserve_reason_and_single_send_on_http_and_ws()
         ("model_at_capacity", Some(7)),
         ("model_is_at_capacity", Some(60)),
         ("usage_limit_reached", Some(9)),
+        ("subscription_sharing_usage_limit_exceeded", Some(9)),
     ] {
         for failed in [false, true] {
             for after_text in [false, true] {
@@ -1078,7 +1088,7 @@ async fn codex_billing_failures_preserve_reason_and_single_send_on_http_and_ws()
                     .unwrap();
                 assert_eq!(
                     account.rate_limited_until.is_some(),
-                    code == "usage_limit_reached",
+                    codex::usage_window_code(code).is_some(),
                     "{code}"
                 );
                 assert_eq!(upstream.requests.lock().unwrap().len(), 1);
@@ -1126,6 +1136,7 @@ async fn codex_window_reset_is_shared_by_client_and_account() {
                 let start = crate::infra::time::now_ms() as i64;
                 let reset_ms = absolute_offset.map(|sec| (start / 1_000 + sec) * 1_000);
                 let reply = CodexWindowReply {
+                    code: "usage_limit_reached",
                     wire,
                     envelope,
                     after_text: false,
@@ -1147,6 +1158,7 @@ async fn codex_window_reset_is_shared_by_client_and_account() {
     for wire in [Stream, Aggregate, WebSocket, Fallback] {
         let at = crate::infra::time::now_ms() as i64 + 300_000;
         let reply = CodexWindowReply {
+            code: "usage_limit_reached",
             wire,
             envelope: Failed,
             after_text: true,
@@ -1161,6 +1173,7 @@ async fn codex_window_reset_is_shared_by_client_and_account() {
             for after_text in [false, true] {
                 let at = crate::infra::time::now_ms() as i64 + 300_000;
                 let reply = CodexWindowReply {
+                    code: "usage_limit_reached",
                     wire,
                     envelope,
                     after_text,
@@ -1171,6 +1184,24 @@ async fn codex_window_reset_is_shared_by_client_and_account() {
                 codex_assert_window_reply("wrapper", reply, Some(at), 300).await;
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn codex_wire_subscription_sharing_fallback_and_ws_envelopes() {
+    use CodexWindowWire::*;
+    for wire in [Raw429, Aggregate, WebSocket, Fallback] {
+        let at = crate::infra::time::now_ms() as i64 + 300_000;
+        let reply = CodexWindowReply {
+            code: codex::SHARING_LIMIT,
+            wire,
+            envelope: CodexWindowEnvelope::BodyError,
+            after_text: true,
+            absolute: Some(at),
+            relative: Some(1),
+            header_seconds: Some(2),
+        };
+        codex_assert_window_reply("sharing", reply, Some(at), 300).await;
     }
 }
 
@@ -1204,7 +1235,13 @@ async fn codex_assert_window_reply(
             CodexWindowEnvelope::BodyError => &event["body"]["error"],
             CodexWindowEnvelope::InlineError => event,
         };
-        assert_eq!(error["code"], "usage_limit_reached", "{name}: {events:?}");
+        assert_eq!(error["code"], reply.code, "{name}: {events:?}");
+        if reply.code == codex::SHARING_LIMIT
+            && matches!(reply.envelope, CodexWindowEnvelope::BodyError)
+        {
+            assert_eq!(event["status"], 429);
+            assert_eq!(error["type"], "rate_limit_error");
+        }
         if reply.header_seconds.is_some() {
             let advertised = error["retry_after"].as_i64().unwrap();
             assert_eq!(
@@ -1264,15 +1301,11 @@ async fn codex_assert_window_reply(
             assert!(events.iter().any(|e| e["delta"] == "written"));
             assert!(events
                 .iter()
-                .any(|e| e.pointer("/response/error/code") == Some(&json!("usage_limit_reached"))));
+                .any(|e| e.pointer("/response/error/code") == Some(&json!(reply.code))));
             None
         } else {
             let error = result.unwrap_err();
-            assert_eq!(
-                error.error_code(),
-                "usage_limit_reached",
-                "{name}: {error:?}"
-            );
+            assert_eq!(error.error_code(), reply.code, "{name}: {error:?}");
             Some(error.retry_after_seconds().unwrap() as i64)
         }
     };

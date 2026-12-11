@@ -97,6 +97,7 @@ async fn responses_message_text_types_cover_all_codex_transports() {
             frame
         };
         let (prepared, _) = prepare_codex_responses_websocket_request(
+            None,
             TungsteniteMessage::Text(frame.to_string()),
             &provider,
             false,
@@ -245,7 +246,7 @@ async fn responses_cache_control_covers_all_codex_transports() {
                 TungsteniteMessage::Text(frame.to_string())
             };
             let (prepared, _) = prepare_codex_responses_websocket_request(
-                frame, &provider, false, None, &intent, None,
+                None, frame, &provider, false, None, &intent, None,
             )
             .await
             .unwrap();

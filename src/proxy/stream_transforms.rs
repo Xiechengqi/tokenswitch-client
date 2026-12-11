@@ -141,7 +141,10 @@ impl StreamEventTransformer {
                 ))
             }
             (Some(UpstreamFormat::OpenAiResponses), UpstreamFormat::AnthropicMessages) => Some(
-                StreamBridgeState::ResponsesAnthropic(ResponsesAnthropicState::default()),
+                StreamBridgeState::ResponsesAnthropic(ResponsesAnthropicState {
+                    codex_search_name: responses_tool_context.codex_search_name.clone(),
+                    ..Default::default()
+                }),
             ),
             (Some(UpstreamFormat::OpenAiChat), UpstreamFormat::AnthropicMessages) => {
                 // These Chat endpoints can send usage after finish_reason. Hold tools
@@ -185,6 +188,7 @@ impl StreamEventTransformer {
                 let mut state = ResponsesChatState::new(downstream_include_usage);
                 if stored.provider_type == ProviderType::CodexOAuth {
                     state.images = Some(Vec::new());
+                    state.declared = responses_tool_context.codex_chat.clone();
                 }
                 Some(StreamBridgeState::ResponsesChat(state))
             }
@@ -845,6 +849,7 @@ fn custom_tool_input_from_function_arguments(arguments: &str) -> String {
 
 #[derive(Debug, Default)]
 struct ResponsesAnthropicState {
+    codex_search_name: Option<std::sync::Arc<str>>,
     next_block_index: u64,
     message_started: bool,
     text_block: Option<BlockState>,
@@ -1674,7 +1679,7 @@ impl ResponsesAnthropicState {
                 "content_block": {
                     "type": "server_tool_use",
                     "id": tool_use_id,
-                    "name": name,
+                    "name": if name == "web_search" {self.codex_search_name.as_deref().unwrap_or(name)} else {name},
                     "input": {}
                 }
             }),
@@ -1692,7 +1697,7 @@ impl ResponsesAnthropicState {
                 "content_block": {
                     "type": format!("{name}_tool_result"),
                     "tool_use_id": tool_use_id,
-                    "content": []
+                    "content": if name == "web_search" && self.codex_search_name.is_some() {transforms::hosted_search_results(&effective_item)} else {Vec::new()}
                 }
             }),
         ));
@@ -4278,6 +4283,7 @@ impl ChatAnthropicState {
 
 #[derive(Debug)]
 struct ResponsesChatState {
+    declared: transforms::DeclaredChatTools,
     response_id: String,
     model: String,
     created: i64,
@@ -4297,6 +4303,7 @@ struct ResponsesChatState {
 impl Default for ResponsesChatState {
     fn default() -> Self {
         Self {
+            declared: Default::default(),
             response_id: String::new(),
             model: String::new(),
             created: super::openai_chat_compat::unix_timestamp_seconds(),
@@ -4317,6 +4324,7 @@ impl Default for ResponsesChatState {
 
 #[derive(Debug, Default)]
 struct ResponsesChatToolState {
+    native_custom: bool,
     downstream_index: Option<u64>,
     call_id: String,
     name: String,
@@ -4327,6 +4335,25 @@ struct ResponsesChatToolState {
     custom: bool,
     added: bool,
     done: bool,
+}
+
+impl ResponsesChatToolState {
+    fn wire_input(&self) -> &str {
+        if self.native_custom {
+            &self.custom_input
+        } else {
+            &self.arguments
+        }
+    }
+
+    fn observe_custom_snapshot(&mut self, snapshot: Option<&Value>) {
+        if let Some(text) = snapshot
+            .and_then(Value::as_str)
+            .filter(|text| text.starts_with(&self.custom_input))
+        {
+            self.custom_input.push_str(&text[self.custom_input.len()..]);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -4711,23 +4738,11 @@ impl ResponsesChatState {
             return Vec::new();
         };
         let state = self.tools.entry(output_index).or_default();
-        state.arguments.push_str(delta);
-        let mut frames = self.open_tool(output_index);
-        let Some(state) = self.tools.get_mut(&output_index) else {
-            return frames;
-        };
-        if state.added && state.emitted_arguments < state.arguments.len() {
-            let delta = state.arguments[state.emitted_arguments..].to_string();
-            state.emitted_arguments = state.arguments.len();
-            frames.push(chat_tool_arguments_chunk(
-                &self.response_id,
-                &self.model,
-                self.created,
-                state.downstream_index.unwrap_or(0),
-                &delta,
-            ));
+        if state.done {
+            return Vec::new();
         }
-        frames
+        state.arguments.push_str(delta);
+        self.emit_unseen_tool_arguments(output_index)
     }
 
     fn argument_done(&mut self, input: &Value) -> Vec<StreamFrame> {
@@ -4752,8 +4767,15 @@ impl ResponsesChatState {
         };
         let state = self.tools.entry(output_index).or_default();
         state.custom = true;
+        if state.done {
+            return Vec::new();
+        }
         state.custom_input.push_str(delta);
-        Vec::new()
+        if state.native_custom {
+            self.emit_unseen_tool_arguments(output_index)
+        } else {
+            Vec::new()
+        }
     }
 
     fn custom_input_done(&mut self, input: &Value) -> Vec<StreamFrame> {
@@ -4762,8 +4784,9 @@ impl ResponsesChatState {
         };
         let state = self.tools.entry(output_index).or_default();
         state.custom = true;
-        let custom_input = preferred_custom_tool_input(input.get("input"), &state.custom_input);
-        if state.arguments.is_empty() {
+        state.observe_custom_snapshot(input.get("input"));
+        if !state.native_custom && state.arguments.is_empty() {
+            let custom_input = preferred_custom_tool_input(input.get("input"), &state.custom_input);
             state.arguments = custom_tool_arguments(custom_input);
         }
         self.emit_unseen_tool_arguments(output_index)
@@ -4844,14 +4867,11 @@ impl ResponsesChatState {
         };
         let output_index = self.resolve_tool_index(output_index, item);
         self.update_tool_identity(output_index, item);
-        let custom_input = self
-            .tools
-            .get(&output_index)
-            .map(|state| state.custom_input.as_str())
-            .unwrap_or_default();
-        if let Some(arguments) = responses_tool_arguments_for_chat(item, custom_input) {
-            let state = self.tools.entry(output_index).or_default();
-            if state.arguments.is_empty() {
+        let state = self.tools.entry(output_index).or_default();
+        if state.native_custom {
+            state.observe_custom_snapshot(item.get("input"));
+        } else if state.arguments.is_empty() {
+            if let Some(arguments) = responses_tool_arguments_for_chat(item, &state.custom_input) {
                 state.arguments = arguments;
             }
         }
@@ -4880,8 +4900,16 @@ impl ResponsesChatState {
         {
             state.name = if item.get("type").and_then(Value::as_str) == Some("tool_search_call") {
                 "tool_search".to_string()
+            } else if let Some(original) = item
+                .get("namespace")
+                .is_none_or(Value::is_null)
+                .then(|| self.declared.original(name, state.custom))
+                .flatten()
+            {
+                state.native_custom = state.custom;
+                original.to_owned()
             } else {
-                name.to_string()
+                name.to_owned()
             };
         }
         if let Some(signature) = bridge_thought_signature(item) {
@@ -4930,28 +4958,33 @@ impl ResponsesChatState {
         }
         let downstream_index = self.next_tool_index;
         self.next_tool_index = self.next_tool_index.saturating_add(1);
-        let (call_id, name, arguments, thought_signature) = {
+        let (call_id, name, arguments, thought_signature, native_custom) = {
             let state = self
                 .tools
                 .get_mut(&output_index)
                 .expect("tool state exists");
             state.downstream_index = Some(downstream_index);
             state.added = true;
-            let arguments = state.arguments.clone();
+            let arguments = state.wire_input().to_owned();
             state.emitted_arguments = arguments.len();
             (
                 state.call_id.clone(),
                 state.name.clone(),
                 arguments,
                 state.thought_signature.clone(),
+                state.native_custom,
             )
         };
-        let mut tool_call = json!({
-            "index": downstream_index,
-            "id": call_id,
-            "type": "function",
-            "function": {"name": name, "arguments": arguments}
-        });
+        let mut tool_call = if native_custom {
+            json!({"index":downstream_index,"id":call_id,"type":"custom","custom":{"name":name,"input":arguments}})
+        } else {
+            json!({
+                "index": downstream_index,
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments}
+            })
+        };
         attach_chat_thought_signature(&mut tool_call, thought_signature.as_deref());
         let mut frames = self.ensure_role_chunk();
         frames.push(chat_stream_chunk(
@@ -4970,16 +5003,17 @@ impl ResponsesChatState {
         let Some(state) = self.tools.get_mut(&output_index) else {
             return frames;
         };
-        if state.added && state.emitted_arguments < state.arguments.len() {
-            let delta = state.arguments[state.emitted_arguments..].to_string();
-            state.emitted_arguments = state.arguments.len();
+        if state.added && state.emitted_arguments < state.wire_input().len() {
+            let delta = &state.wire_input()[state.emitted_arguments..];
             frames.push(chat_tool_arguments_chunk(
                 &self.response_id,
                 &self.model,
                 self.created,
                 state.downstream_index.unwrap_or(0),
-                &delta,
+                delta,
+                state.native_custom,
             ));
+            state.emitted_arguments = state.wire_input().len();
         }
         frames
     }
@@ -5786,12 +5820,18 @@ fn chat_tool_arguments_chunk(
     created: i64,
     index: u64,
     arguments: &str,
+    custom: bool,
 ) -> StreamFrame {
+    let call = if custom {
+        json!({"index":index,"custom":{"input":arguments}})
+    } else {
+        json!({"index":index,"function":{"arguments":arguments}})
+    };
     chat_stream_chunk(
         response_id,
         model,
         created,
-        json!({"tool_calls": [{"index": index, "function": {"arguments": arguments}}]}),
+        json!({"tool_calls": [call]}),
         Value::Null,
         None,
     )

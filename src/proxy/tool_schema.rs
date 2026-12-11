@@ -327,11 +327,14 @@ fn normalize_codex_schema_node_inner(value: &mut Value) {
         .and_then(Value::as_object_mut)
     {
         children.retain(|pattern, _| !has_incompatible_codex_unicode_escape(pattern));
-        for child in children.values_mut() {
-            normalize_codex_schema_node_inner(child);
-        }
     }
+    visit_subschemas(object, normalize_codex_schema_node_inner);
+}
+
+/// Visit schema positions, keeping user property names, examples, defaults and enum data opaque.
+pub(super) fn visit_subschemas(object: &mut Map<String, Value>, visit: fn(&mut Value)) {
     for key in [
+        "patternProperties",
         "properties",
         "$defs",
         "definitions",
@@ -340,7 +343,7 @@ fn normalize_codex_schema_node_inner(value: &mut Value) {
     ] {
         if let Some(children) = object.get_mut(key).and_then(Value::as_object_mut) {
             for child in children.values_mut() {
-                normalize_codex_schema_node_inner(child);
+                visit(child);
             }
         }
     }
@@ -361,17 +364,17 @@ fn normalize_codex_schema_node_inner(value: &mut Value) {
         if let Some(child) = object.get_mut(key) {
             if let Some(children) = child.as_array_mut() {
                 for child in children {
-                    normalize_codex_schema_node_inner(child);
+                    visit(child);
                 }
             } else {
-                normalize_codex_schema_node_inner(child);
+                visit(child);
             }
         }
     }
     for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
         if let Some(children) = object.get_mut(key).and_then(Value::as_array_mut) {
             for child in children {
-                normalize_codex_schema_node_inner(child);
+                visit(child);
             }
         }
     }

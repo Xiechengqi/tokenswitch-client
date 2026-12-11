@@ -1,5 +1,9 @@
 #![allow(dead_code)]
 
+mod codex_chat_tools;
+mod openai_wire;
+pub(super) use codex_chat_tools::DeclaredChatTools;
+
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -26,6 +30,8 @@ const DEFAULT_UPSTREAM_REFUSAL_MESSAGE: &str = "The upstream model refused to pr
 const ANTHROPIC_BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ResponsesToolContext {
+    pub(super) codex_chat: DeclaredChatTools,
+    pub(super) codex_search_name: Option<std::sync::Arc<str>>,
     chat_name_to_spec: BTreeMap<String, ResponsesToolSpec>,
     namespace_name_to_chat_name: BTreeMap<(String, String), String>,
     historical_names: HistoricalToolNames,
@@ -65,6 +71,8 @@ impl ResponsesToolContext {
         );
         chat_specs
             .saturating_add(namespace_names)
+            .saturating_add(self.codex_chat.retained_bytes())
+            .saturating_add(self.codex_search_name.as_deref().map_or(0, str::len))
             .saturating_add(self.historical_names.retained_bytes())
             .saturating_add(self.validation_error.as_ref().map_or(0, String::capacity))
     }
@@ -1653,18 +1661,19 @@ fn claude_structured_output_instruction(format: &Value) -> Option<String> {
 }
 
 pub fn openai_chat_to_responses(input: &Value) -> Result<Value, TransformError> {
-    openai_chat_to_responses_with_hosted_images(input, false)
+    openai_chat_to_responses_inner(input, None)
 }
 
-fn openai_chat_to_responses_with_hosted_images(
+fn openai_chat_to_responses_inner(
     input: &Value,
-    hosted_images: bool,
+    mut codex: Option<&mut codex_chat_tools::ChatWireTools>,
 ) -> Result<Value, TransformError> {
     let messages = input
         .get("messages")
         .and_then(Value::as_array)
         .ok_or_else(|| TransformError::new("openai chat messages must be an array"))?;
-    let (instructions, response_input) = openai_chat_messages_to_response_input(messages);
+    let (instructions, response_input) =
+        openai_chat_messages_to_response_input(messages, codex.as_deref_mut())?;
 
     let mut output = Map::new();
     copy_value(input, &mut output, "model");
@@ -1705,20 +1714,28 @@ fn openai_chat_to_responses_with_hosted_images(
     } else if let Some(effort) = input.get("reasoning_effort") {
         output.insert("reasoning".to_string(), json!({"effort": effort.clone()}));
     }
-    if let Some(tools) = openai_chat_tools_to_responses(input.get("tools"), hosted_images) {
-        output.insert("tools".to_string(), tools);
-    }
-    if let Some(tool_choice) = input.get("tool_choice") {
-        output.insert(
-            "tool_choice".to_string(),
-            openai_chat_tool_choice_to_responses(tool_choice),
-        );
+    if let Some(codex) = codex {
+        codex.map_declarations(input, &mut output)?;
+    } else {
+        if let Some(tools) = openai_chat_tools_to_responses(input.get("tools")) {
+            output.insert("tools".into(), tools);
+        }
+        if let Some(choice) = input.get("tool_choice") {
+            output.insert(
+                "tool_choice".into(),
+                openai_chat_tool_choice_to_responses(choice),
+            );
+        }
     }
     if let Some(response_format) = input.get("response_format") {
-        output.insert(
-            "text".to_string(),
-            json!({"format": response_format.clone()}),
-        );
+        let format = openai_wire::chat_response_format(response_format)?;
+        let mut text = input
+            .get("text")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        text.insert("format".into(), format);
+        output.insert("text".into(), Value::Object(text));
     } else {
         copy_value(input, &mut output, "text");
     }
@@ -1727,16 +1744,25 @@ fn openai_chat_to_responses_with_hosted_images(
 }
 
 pub fn openai_chat_to_codex_oauth_responses(input: &Value) -> Result<Value, TransformError> {
-    let mut bounded = input.clone();
-    normalize_codex_oauth_chat_call_ids(&mut bounded);
-    openai_chat_to_responses_with_hosted_images(&bounded, true)
+    codex_chat_request(input.clone(), &mut ResponsesToolContext::default())
 }
 
-fn normalize_codex_oauth_chat_call_ids(input: &mut Value) {
-    let Some(messages) = input.get_mut("messages").and_then(Value::as_array_mut) else {
-        return;
-    };
+pub(super) fn codex_chat_request(
+    mut input: Value,
+    context: &mut ResponsesToolContext,
+) -> Result<Value, TransformError> {
+    let used = normalize_codex_oauth_chat_call_ids(&mut input);
+    let mut tools = codex_chat_tools::ChatWireTools::new(&input, used)?;
+    let output = openai_chat_to_responses_inner(&input, Some(&mut tools))?;
+    context.codex_chat = tools.declared;
+    Ok(output)
+}
+
+fn normalize_codex_oauth_chat_call_ids(input: &mut Value) -> HashSet<String> {
     let mut used = HashSet::new();
+    let Some(messages) = input.get_mut("messages").and_then(Value::as_array_mut) else {
+        return used;
+    };
     for message in messages.iter() {
         match message.get("role").and_then(Value::as_str) {
             Some("assistant") => {
@@ -1786,6 +1812,7 @@ fn normalize_codex_oauth_chat_call_ids(input: &mut Value) {
             _ => {}
         }
     }
+    used
 }
 
 fn reserve_short_codex_call_id(value: Option<&Value>, used: &mut HashSet<String>) {
@@ -1937,7 +1964,18 @@ pub(super) fn openai_responses_to_chat_with_context(
         );
     }
     if let Some(format) = input.pointer("/text/format") {
-        output.insert("response_format".to_string(), format.clone());
+        let chat_format = if format["type"] == "json_schema" && format.get("json_schema").is_none()
+        {
+            let mut descriptor = format.clone();
+            descriptor
+                .as_object_mut()
+                .expect("typed format is an object")
+                .remove("type");
+            json!({"type":"json_schema","json_schema":descriptor})
+        } else {
+            format.clone()
+        };
+        output.insert("response_format".into(), chat_format);
     }
 
     Ok(Value::Object(output))
@@ -2113,6 +2151,13 @@ pub fn openai_chat_response_to_anthropic(input: &Value) -> Result<Value, Transfo
 }
 
 pub fn openai_responses_response_to_anthropic(input: &Value) -> Result<Value, TransformError> {
+    responses_to_messages_with_search_name(input, None)
+}
+
+pub(super) fn responses_to_messages_with_search_name(
+    input: &Value,
+    search_name: Option<&str>,
+) -> Result<Value, TransformError> {
     super::responses_phase::observe_items(input, "output", "messages", "response");
     let mut content = Vec::new();
     let mut web_search_requests = 0_u64;
@@ -2128,11 +2173,15 @@ pub fn openai_responses_response_to_anthropic(input: &Value) -> Result<Value, Tr
                     }
                 }
                 Some("web_search_call") => {
-                    content.extend(openai_hosted_search_to_anthropic(item, "web_search"));
+                    content.extend(openai_hosted_search_to_anthropic(
+                        item,
+                        "web_search",
+                        search_name,
+                    ));
                     web_search_requests = web_search_requests.saturating_add(1);
                 }
                 Some("custom_tool_call") if openai_hosted_x_search(item) => {
-                    content.extend(openai_hosted_search_to_anthropic(item, "x_search"));
+                    content.extend(openai_hosted_search_to_anthropic(item, "x_search", None));
                     x_search_requests = x_search_requests.saturating_add(1);
                 }
                 Some("function_call") | Some("custom_tool_call") | Some("tool_search_call") => {
@@ -2176,12 +2225,17 @@ pub fn openai_responses_response_to_anthropic(input: &Value) -> Result<Value, Tr
 }
 
 pub fn openai_responses_response_to_chat(input: &Value) -> Result<Value, TransformError> {
-    openai_responses_response_to_chat_with_hosted_images(input, false)
+    openai_responses_response_to_chat_with_hosted_images(
+        input,
+        false,
+        &DeclaredChatTools::default(),
+    )
 }
 
 pub(super) fn openai_responses_response_to_chat_with_hosted_images(
     input: &Value,
     hosted_images: bool,
+    declared: &DeclaredChatTools,
 ) -> Result<Value, TransformError> {
     super::responses_phase::observe_items(input, "output", "chat", "response");
     let mut text = Vec::new();
@@ -2217,10 +2271,12 @@ pub(super) fn openai_responses_response_to_chat_with_hosted_images(
                     }
                 }
                 Some("function_call") | Some("custom_tool_call") | Some("tool_search_call") => {
-                    if let Some(tool_call) = openai_response_function_call_to_chat(
-                        item,
-                        &ResponsesToolContext::default(),
-                    ) {
+                    if let Some(tool_call) = declared.restore_call(item).or_else(|| {
+                        openai_response_function_call_to_chat(
+                            item,
+                            &ResponsesToolContext::default(),
+                        )
+                    }) {
                         tool_calls.push(tool_call);
                     }
                 }
@@ -3819,6 +3875,21 @@ fn anthropic_to_openai_responses_with_system_mode(
     input: &Value,
     system_as_instructions: bool,
 ) -> Result<Value, TransformError> {
+    anthropic_responses_request(input, system_as_instructions, None)
+}
+
+pub(crate) fn anthropic_to_codex_oauth_responses(
+    input: &Value,
+    context: &mut ResponsesToolContext,
+) -> Result<Value, TransformError> {
+    anthropic_responses_request(input, true, Some(context))
+}
+
+fn anthropic_responses_request(
+    input: &Value,
+    system_as_instructions: bool,
+    codex: Option<&mut ResponsesToolContext>,
+) -> Result<Value, TransformError> {
     let messages = input
         .get("messages")
         .and_then(Value::as_array)
@@ -3830,10 +3901,23 @@ fn anthropic_to_openai_responses_with_system_mode(
     if let Some(reasoning) = anthropic_reasoning_to_openai(input) {
         output.insert("reasoning".to_string(), reasoning);
     }
-    if let Some(tools) = anthropic_tools_to_openai_responses(input.get("tools")) {
+    apply_anthropic_request_controls_to_openai_responses(input, &mut output);
+    if let Some(context) = codex {
+        context.codex_search_name =
+            openai_wire::map_messages_tools(input, &mut output)?.map(Into::into);
+        copy_value(input, &mut output, "prompt_cache_key");
+        if let Some(format) = input
+            .pointer("/output_config/format")
+            .filter(|v| !v.is_null())
+        {
+            output.insert(
+                "text".into(),
+                json!({"format":openai_wire::messages_response_format(format)?}),
+            );
+        }
+    } else if let Some(tools) = anthropic_tools_to_openai_responses(input.get("tools")) {
         output.insert("tools".to_string(), tools);
     }
-    apply_anthropic_request_controls_to_openai_responses(input, &mut output);
     let mut response_input = Vec::new();
     if system_as_instructions {
         if let Some(instructions) = anthropic_system_to_openai_instructions(input.get("system")) {
@@ -3908,7 +3992,10 @@ pub fn anthropic_to_gemini_native(input: &Value) -> Result<Value, TransformError
     Ok(Value::Object(output))
 }
 
-fn openai_chat_messages_to_response_input(messages: &[Value]) -> (Vec<String>, Vec<Value>) {
+fn openai_chat_messages_to_response_input(
+    messages: &[Value],
+    mut codex: Option<&mut codex_chat_tools::ChatWireTools>,
+) -> Result<(Vec<String>, Vec<Value>), TransformError> {
     let mut instructions = Vec::new();
     let mut input = Vec::new();
     let mut pending_media = Vec::new();
@@ -3920,6 +4007,9 @@ fn openai_chat_messages_to_response_input(messages: &[Value]) -> (Vec<String>, V
             .unwrap_or("user");
         if !matches!(role, "tool" | "function") {
             flush_responses_tool_media(&mut input, &mut pending_media);
+            if let Some(tools) = codex.as_deref_mut() {
+                tools.start_batch();
+            }
         }
         match role {
             "system" | "developer" => {
@@ -3931,15 +4021,23 @@ fn openai_chat_messages_to_response_input(messages: &[Value]) -> (Vec<String>, V
                 }
             }
             "tool" | "function" => {
-                let call_id = message
-                    .get("tool_call_id")
-                    .or_else(|| message.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let (call_id, output_type) = if let Some(tools) = codex.as_deref_mut() {
+                    tools.result(message)?
+                } else {
+                    (
+                        message
+                            .get("tool_call_id")
+                            .or_else(|| message.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        "function_call_output",
+                    )
+                };
                 let output = message.get("content").cloned().unwrap_or(Value::Null);
                 let extraction = extract_tool_media(&output, ToolMediaScope::ResponsesNative);
                 input.push(json!({
-                    "type": "function_call_output",
+                    "type": output_type,
                     "call_id": call_id,
                     "output": extraction
                         .as_ref()
@@ -3947,7 +4045,7 @@ fn openai_chat_messages_to_response_input(messages: &[Value]) -> (Vec<String>, V
                         .unwrap_or_else(|| openai_chat_tool_output_to_string(message.get("content")))
                 }));
                 if let Some(extraction) = extraction {
-                    queue_responses_tool_media(&mut pending_media, call_id, &extraction.media);
+                    queue_responses_tool_media(&mut pending_media, &call_id, &extraction.media);
                 }
             }
             "assistant" => {
@@ -3970,14 +4068,19 @@ fn openai_chat_messages_to_response_input(messages: &[Value]) -> (Vec<String>, V
                 }
                 if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
                     for (index, tool_call) in tool_calls.iter().enumerate() {
-                        if let Some(item) = openai_chat_tool_call_to_response_item(tool_call, index)
+                        if let Some(tools) = codex.as_deref_mut() {
+                            input.push(tools.call(tool_call, false)?);
+                        } else if let Some(item) =
+                            openai_chat_tool_call_to_response_item(tool_call, index)
                         {
                             input.push(item);
                         }
                     }
                 }
-                if let Some(function_call) = message.get("function_call") {
-                    if let Some(item) =
+                if let Some(function_call) = message.get("function_call").filter(|v| !v.is_null()) {
+                    if let Some(tools) = codex.as_deref_mut() {
+                        input.push(tools.call(function_call, true)?);
+                    } else if let Some(item) =
                         openai_chat_legacy_function_call_to_response_item(function_call)
                     {
                         input.push(item);
@@ -3996,7 +4099,7 @@ fn openai_chat_messages_to_response_input(messages: &[Value]) -> (Vec<String>, V
     }
     flush_responses_tool_media(&mut input, &mut pending_media);
 
-    (instructions, input)
+    Ok((instructions, input))
 }
 
 fn queue_responses_tool_media(pending: &mut Vec<Value>, call_id: &str, media: &[ToolMediaPart]) {
@@ -4327,17 +4430,11 @@ pub(super) fn openai_chat_legacy_tool_delta(payload: &Value) -> Option<Value> {
     }))
 }
 
-fn openai_chat_tools_to_responses(tools: Option<&Value>, hosted_images: bool) -> Option<Value> {
+fn openai_chat_tools_to_responses(tools: Option<&Value>) -> Option<Value> {
     let tools = tools?.as_array()?;
     let response_tools = tools
         .iter()
-        .filter_map(|tool| {
-            if hosted_images && super::codex_hosted_images::is_tool(tool) {
-                Some(tool.clone())
-            } else {
-                openai_chat_tool_to_response_tool(tool)
-            }
-        })
+        .filter_map(openai_chat_tool_to_response_tool)
         .collect::<Vec<_>>();
     (!response_tools.is_empty()).then_some(Value::Array(response_tools))
 }
@@ -6617,7 +6714,20 @@ fn openai_hosted_x_search(item: &Value) -> bool {
         .is_some_and(|name| name == "x_search" || name.starts_with("x_"))
 }
 
-fn openai_hosted_search_to_anthropic(item: &Value, name: &str) -> Vec<Value> {
+pub(super) fn hosted_search_results(item: &Value) -> Vec<Value> {
+    item.pointer("/action/sources").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|source| {
+            let url = source["url"].as_str()?.trim();
+            if url.is_empty() { return None; }
+            Some(json!({"type":"web_search_result","url":url,"title":source["title"].as_str().unwrap_or_default()}))
+        }).collect()
+}
+
+fn openai_hosted_search_to_anthropic(
+    item: &Value,
+    name: &str,
+    search_name: Option<&str>,
+) -> Vec<Value> {
     let raw_id = item
         .get("id")
         .or_else(|| item.get("call_id"))
@@ -6641,13 +6751,13 @@ fn openai_hosted_search_to_anthropic(item: &Value, name: &str) -> Vec<Value> {
         json!({
             "type": "server_tool_use",
             "id": tool_use_id,
-            "name": name,
+            "name": search_name.unwrap_or(name),
             "input": {"query": query}
         }),
         json!({
             "type": format!("{name}_tool_result"),
             "tool_use_id": tool_use_id,
-            "content": []
+            "content": if search_name.is_some() {hosted_search_results(item)} else {Vec::new()}
         }),
     ]
 }
@@ -7461,34 +7571,38 @@ fn anthropic_tools_to_openai_responses(tools: Option<&Value>) -> Option<Value> {
                 if is_anthropic_web_search_tool(tool) {
                     return json!({"type": "web_search"});
                 }
-                let mut output = Map::new();
-                output.insert("type".to_string(), json!("function"));
-                output.insert(
-                    "name".to_string(),
-                    Value::String(
-                        tool.get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_string(),
-                    ),
-                );
-                output.insert(
-                    "description".to_string(),
-                    tool.get("description")
-                        .cloned()
-                        .unwrap_or(Value::String(String::new())),
-                );
-                output.insert(
-                    "parameters".to_string(),
-                    normalize_function_parameters(tool.get("input_schema")),
-                );
-                if let Some(strict) = tool.get("strict").and_then(Value::as_bool) {
-                    output.insert("strict".to_string(), Value::Bool(strict));
-                }
-                Value::Object(output)
+                anthropic_function_to_responses(tool)
             })
             .collect(),
     ))
+}
+
+fn anthropic_function_to_responses(tool: &Value) -> Value {
+    let mut output = Map::new();
+    output.insert("type".to_string(), json!("function"));
+    output.insert(
+        "name".to_string(),
+        Value::String(
+            tool.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string(),
+        ),
+    );
+    output.insert(
+        "description".to_string(),
+        tool.get("description")
+            .cloned()
+            .unwrap_or(Value::String(String::new())),
+    );
+    output.insert(
+        "parameters".to_string(),
+        normalize_function_parameters(tool.get("input_schema")),
+    );
+    if let Some(strict) = tool.get("strict").and_then(Value::as_bool) {
+        output.insert("strict".to_string(), Value::Bool(strict));
+    }
+    Value::Object(output)
 }
 
 fn anthropic_tools_to_gemini(tools: Option<&Value>) -> Option<Value> {

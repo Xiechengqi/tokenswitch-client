@@ -25,7 +25,7 @@ const DEFAULT_SHARE_MODEL_COOLDOWN_MS: i64 = 5 * 60_000;
 
 #[derive(Clone, Copy)]
 enum LimitScope {
-    UsageWindow,
+    UsageWindow(&'static str),
     ExhaustedWindow,
     Turn,
     ModelCapacity,
@@ -96,20 +96,23 @@ impl RateLimit {
                 now.saturating_add(DEFAULT_ACCOUNT_RATE_LIMIT_COOLDOWN_MS),
                 "local_default",
             ));
-        let mut usage = false;
+        let mut usage = None;
         let mut turn = false;
         let mut capacity = false;
         let mut billing = false;
         for code in codes.filter_map(limit_code) {
             match code {
-                "usage_limit_reached" => usage = true,
+                SHARING_LIMIT => usage = Some(SHARING_LIMIT),
+                "usage_limit_reached" => {
+                    usage.get_or_insert(code);
+                }
                 "turn_rate_limit_exceeded" => turn = true,
                 "model_at_capacity" | "model_is_at_capacity" => capacity = true,
                 _ => billing = true,
             }
         }
-        let scope = if usage {
-            LimitScope::UsageWindow
+        let scope = if let Some(code) = usage {
+            LimitScope::UsageWindow(code)
         } else if exhausted.is_some() {
             LimitScope::ExhaustedWindow
         } else if capacity {
@@ -131,10 +134,23 @@ impl RateLimit {
         }
     }
 
+    pub(in crate::proxy) fn prepare_http_response(
+        &self,
+        headers: &mut HeaderMap,
+        body: &mut bytes::Bytes,
+    ) {
+        self.install_account_retry_after(headers);
+        if matches!(self.scope, LimitScope::UsageWindow(SHARING_LIMIT)) {
+            if let Some(encoded) = limit_payload_with_retry_hint(body, self) {
+                *body = encoded.into();
+            }
+        }
+    }
+
     pub(in crate::proxy) fn account_window(&self) -> bool {
         matches!(
             self.scope,
-            LimitScope::UsageWindow | LimitScope::ExhaustedWindow
+            LimitScope::UsageWindow(_) | LimitScope::ExhaustedWindow
         )
     }
 
@@ -154,11 +170,8 @@ impl RateLimit {
     }
 
     pub(in crate::proxy) fn account_error(&self, message: &str) -> ProxyError {
-        let message = if matches!(self.scope, LimitScope::UsageWindow) {
-            format!(
-                "{}usage_limit_reached: {message}",
-                ProxyError::CODEX_LIMIT_PREFIX
-            )
+        let message = if let LimitScope::UsageWindow(code) = self.scope {
+            format!("{}{code}: {message}", ProxyError::CODEX_LIMIT_PREFIX)
         } else {
             message.to_owned()
         };
@@ -247,7 +260,7 @@ impl RateLimit {
             return;
         };
         let (reason, evidence) = match self.scope {
-            LimitScope::UsageWindow => ("usage_limit", "usage_limit_reached"),
+            LimitScope::UsageWindow(code) => ("usage_limit", code),
             LimitScope::ExhaustedWindow => ("rate_limit", "exhausted_window"),
             _ => ("rate_limit", "transient_or_retry_after"),
         };
@@ -284,14 +297,53 @@ pub(in crate::proxy) fn transient_capacity_code(code: &str) -> Option<&'static s
     .find(|known| code.trim().eq_ignore_ascii_case(known))
 }
 
+pub(in crate::proxy) const SHARING_LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
+
+pub(in crate::proxy) fn usage_window_code(code: &str) -> Option<&'static str> {
+    [SHARING_LIMIT, "usage_limit_reached"]
+        .into_iter()
+        .find(|known| code.trim().eq_ignore_ascii_case(known))
+}
+
 pub(in crate::proxy) fn limit_code(code: &str) -> Option<&'static str> {
     transient_capacity_code(code)
         .or_else(|| billing_code(code))
-        .or_else(|| {
-            code.trim()
-                .eq_ignore_ascii_case("usage_limit_reached")
-                .then_some("usage_limit_reached")
-        })
+        .or_else(|| usage_window_code(code))
+}
+
+/// The subscription backend can wrap this account limit in HTTP 400/invalid_request_error.
+pub(in crate::proxy) fn effective_http_status(status: StatusCode, body: &[u8]) -> StatusCode {
+    if status == StatusCode::BAD_REQUEST
+        && openai_payload_values(body)
+            .iter()
+            .any(|value| sharing_error_path(value).is_some())
+    {
+        return StatusCode::TOO_MANY_REQUESTS;
+    }
+    status
+}
+
+// Change only fields of the quota error envelope. WS lifecycle types and any
+// diagnostic/user data nested elsewhere in the document retain their meaning.
+fn normalize_sharing_envelope(value: &mut Value) -> Option<&'static str> {
+    let path = sharing_error_path(value)?;
+    let error = value.pointer_mut(path).expect("matched quota envelope");
+    if error["type"] == "invalid_request_error" {
+        error["type"] = Value::from("rate_limit_error");
+    }
+    for key in [
+        "/status",
+        "/status_code",
+        "/body/status",
+        "/body/status_code",
+    ] {
+        if let Some(status) = value.pointer_mut(key) {
+            if status.as_u64() == Some(400) || status.as_str() == Some("400") {
+                *status = Value::from(429);
+            }
+        }
+    }
+    Some(path)
 }
 
 pub(in crate::proxy) fn billing_code(code: &str) -> Option<&'static str> {
@@ -319,25 +371,32 @@ pub(crate) fn semantic_rate_limit_error(
     ProxyError::rate_limited(message, limit.retry_after_seconds())
 }
 
-pub(in crate::proxy) fn websocket_limit_hint(payload: &[u8], limit: &RateLimit) -> Option<String> {
+pub(in crate::proxy) fn limit_payload_with_retry_hint(
+    payload: &[u8],
+    limit: &RateLimit,
+) -> Option<String> {
     if matches!(limit.scope, LimitScope::Billing) {
         return None;
     }
     let mut value: Value = serde_json::from_slice(payload).ok()?;
-    let envelope = [
-        "/response/error",
-        "/response/status_details/error",
-        "/error",
-        "/status_details/error",
-        "/body/error",
-    ]
-    .into_iter()
-    .find(|path| {
-        value
-            .pointer(path)
-            .is_some_and(|error| error.as_object().is_some_and(|fields| !fields.is_empty()))
-    })
-    .or_else(|| (value["type"] == "error" && value["code"].is_string()).then_some(""))?;
+    let envelope = if matches!(limit.scope, LimitScope::UsageWindow(SHARING_LIMIT)) {
+        normalize_sharing_envelope(&mut value)?
+    } else {
+        [
+            "/response/error",
+            "/response/status_details/error",
+            "/error",
+            "/status_details/error",
+            "/body/error",
+        ]
+        .into_iter()
+        .find(|path| {
+            value
+                .pointer(path)
+                .is_some_and(|error| error.as_object().is_some_and(|fields| !fields.is_empty()))
+        })
+        .or_else(|| (value["type"] == "error" && value["code"].is_string()).then_some(""))?
+    };
     let seconds = limit.retry_after_seconds();
     let error = value.pointer_mut(envelope)?.as_object_mut()?;
     if limit.account_window() {
@@ -439,7 +498,7 @@ pub(crate) fn rate_limit_until(
     body: &[u8],
     now_ms: i64,
 ) -> Option<i64> {
-    if status != StatusCode::TOO_MANY_REQUESTS {
+    if effective_http_status(status, body) != StatusCode::TOO_MANY_REQUESTS {
         return None;
     }
     Some(RateLimit::from_body(headers, body, now_ms).until_ms)
@@ -482,17 +541,28 @@ fn codex_dated_model_alias(base: &str, dated: &str) -> bool {
                 .all(u8::is_ascii_digit))
 }
 
+const ERROR_ENVELOPES: [&str; 6] = [
+    "/error",
+    "/body/error",
+    "/response/error",
+    "/response/status_details/error",
+    "/status_details/error",
+    "",
+];
+
+pub(in crate::proxy) fn sharing_error_path(value: &Value) -> Option<&'static str> {
+    ERROR_ENVELOPES.into_iter().find(|path| {
+        value
+            .pointer(path)
+            .and_then(|e| e["code"].as_str())
+            .is_some_and(|code| code.trim().eq_ignore_ascii_case(SHARING_LIMIT))
+    })
+}
+
 fn error_objects(value: &Value) -> impl Iterator<Item = &Value> {
-    [
-        "/error",
-        "/body/error",
-        "/response/error",
-        "/response/status_details/error",
-        "/status_details/error",
-        "",
-    ]
-    .into_iter()
-    .filter_map(|path| value.pointer(path))
+    ERROR_ENVELOPES
+        .into_iter()
+        .filter_map(|path| value.pointer(path))
 }
 
 fn model_capacity_error(text: &str) -> bool {

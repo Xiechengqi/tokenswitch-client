@@ -264,7 +264,7 @@ impl GenericForwardingAdapter {
             .provider_type
             .ensure_active()
             .map_err(|error| ProxyError::bad_request(error.to_string()))?;
-        let (responses_tool_context, downstream_stream_requested, downstream_include_usage) =
+        let (mut responses_tool_context, downstream_stream_requested, downstream_include_usage) =
             serde_json::from_slice::<Value>(&body)
                 .map(|input| {
                     observe_downstream(&input);
@@ -300,13 +300,23 @@ impl GenericForwardingAdapter {
                 None => prepare_copilot_request(body, stored, route, copilot_metadata)?,
             };
             (
-                transform_body_for_upstream(prepared.body, stored, route)?,
+                transform_body_for_upstream_with_context(
+                    prepared.body,
+                    stored,
+                    route,
+                    &mut responses_tool_context,
+                )?,
                 prepared.model,
                 prepared.upstream_headers,
             )
         } else {
             let (body, model) = apply_request_preprocessors(body, stored, route);
-            let body = transform_body_for_upstream(body, stored, route)?;
+            let body = transform_body_for_upstream_with_context(
+                body,
+                stored,
+                route,
+                &mut responses_tool_context,
+            )?;
             (body, model, Vec::new())
         };
         let body =
@@ -1255,10 +1265,20 @@ enum ExplicitUpstreamFormat {
     Transform(UpstreamFormat),
 }
 
+#[cfg(test)]
 fn transform_body_for_upstream(
     body: Bytes,
     stored: &StoredProvider,
     route: Option<ProxyRoute>,
+) -> Result<Bytes, ProxyError> {
+    transform_body_for_upstream_with_context(body, stored, route, &mut Default::default())
+}
+
+fn transform_body_for_upstream_with_context(
+    body: Bytes,
+    stored: &StoredProvider,
+    route: Option<ProxyRoute>,
+    tool_context: &mut transforms::ResponsesToolContext,
 ) -> Result<Bytes, ProxyError> {
     let Some(upstream_format) = upstream_format_for_route(stored, route, &body) else {
         return Ok(body);
@@ -1328,7 +1348,7 @@ fn transform_body_for_upstream(
     let mut output = match (stored.app, upstream_format) {
         (AppKind::Claude, UpstreamFormat::OpenAiResponses) => {
             if stored.provider_type == ProviderType::CodexOAuth {
-                transforms::anthropic_to_openai_responses_with_instructions(&input)
+                transforms::anthropic_to_codex_oauth_responses(&input, tool_context)
             } else {
                 transforms::anthropic_to_openai_responses(&input)
             }
@@ -1382,7 +1402,7 @@ fn transform_body_for_upstream(
             if input.get("input").is_some() {
                 Ok(input)
             } else if stored.provider_type == ProviderType::CodexOAuth {
-                transforms::openai_chat_to_codex_oauth_responses(&input)
+                transforms::codex_chat_request(input, tool_context)
             } else {
                 transforms::openai_chat_to_responses(&input)
             }
@@ -1530,7 +1550,10 @@ fn transform_response_for_downstream(
 
     let transformed = match (upstream_format, downstream_format) {
         (UpstreamFormat::OpenAiResponses, UpstreamFormat::AnthropicMessages) => {
-            transforms::openai_responses_response_to_anthropic(&input)
+            transforms::responses_to_messages_with_search_name(
+                &input,
+                responses_tool_context.codex_search_name.as_deref(),
+            )
         }
         (UpstreamFormat::OpenAiChat, UpstreamFormat::AnthropicMessages) => {
             transforms::openai_chat_response_to_anthropic(&input)
@@ -1551,6 +1574,7 @@ fn transform_response_for_downstream(
             transforms::openai_responses_response_to_chat_with_hosted_images(
                 &input,
                 stored.provider_type == ProviderType::CodexOAuth,
+                &responses_tool_context.codex_chat,
             )
         }
         (UpstreamFormat::OpenAiChat, UpstreamFormat::OpenAiResponses) => {

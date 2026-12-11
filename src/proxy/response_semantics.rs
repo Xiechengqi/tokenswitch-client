@@ -794,13 +794,17 @@ fn failure_from_value(value: &Value, response: &Value, status: Option<&str>) -> 
     .into_iter()
     .flatten()
     .any(|candidate| classify_failure_origin(candidate) == FailureOrigin::Client);
-    let origin = if client_failure {
+    let origin = if client_failure
+        && !code
+            .trim()
+            .eq_ignore_ascii_case(super::providers::codex::SHARING_LIMIT)
+    {
         FailureOrigin::Client
     } else {
         FailureOrigin::Provider
     };
     let (account_reset_at_ms, quota_delay) =
-        if code.trim().eq_ignore_ascii_case("usage_limit_reached") {
+        if super::providers::codex::usage_window_code(&code).is_some() {
             let now = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
             let at = super::providers::codex::window_reset_from_value(value, now);
             (at, at.map(|at| at.saturating_sub(now) as u64))

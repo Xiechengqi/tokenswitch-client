@@ -20,6 +20,15 @@
 
 单账号边界用于避免重复执行、重复计费、会话漂移，以及 OAuth token、workspace、WebSocket 连接或 prompt cache identity 在账号之间串用。
 
+## Messages、Chat 与 Responses 兼容
+
+- Messages 通过 `web_search_20250305` 或 `web_search_20260209` 声明托管搜索。桥接按声明名称绑定强制选择，传递允许域和位置，请求来源并在 JSON、SSE 中还原工具名。普通函数可以使用 `web_search` 名称。一次声明多个托管搜索或指定无法执行的 `max_uses`、`blocked_domains`、`allowed_callers` 会在发送前返回 400。托管搜索需要调用者在该绑定上已获 Web Search 授权。
+- Chat 的 `response_format.json_schema` 和 Messages 的 `output_config.format` 转成 Responses 的 `text.format`。保留显式 `strict: false`。Messages 缺省名称为 `structured_output`，缺省严格模式为 `true`。上游对子 schema 关键词的限制只应用在 schema 节点，业务属性名、默认值与示例按原样传递。
+- Chat 的 `function` 和 `custom` 工具均可声明、选择和回传。出站工具名最长 64 个 ASCII 字符，按工具类型消除重名。返回客户端时用本次声明还原原名。自定义工具的 `input` 在 JSON 和流式增量中都是原始文本。工具结果带 ID 时可以跨消息引用未结束的调用。省略 ID 时，当前助手批次必须有唯一匹配项，否则返回 400。
+- 标准 Responses 的 `prompt_cache_key` 优先保留调用方提供的值。Server 为客户端会话生成的键绑定签名 Share、规范化调用人、Provider 运行配置、账号及授权代次。支持 `Session-Id`，稳定会话头优先于逐请求的 `x-client-request-id`。原生 WS 和 HTTP 回退使用同一规则。
+- `gpt-6.2-sol` 冷启动输入模态为文本和图片。有效期内的绑定账号 manifest 可逐字段覆盖，包括明确声明的音频。缓存到期后使用冷启动值。
+- 上游错误码 `subscription_sharing_usage_limit_exceeded` 对应账号用量窗口。上游 HTTP 400 或 429 都按 429 处理，用重置时间计算 `Retry-After` 并冷却绑定账号。SSE 已输出正文时保留已发内容，发送失败终态并记录 429。其他 Share 绑定同一账号时同样受到冷却。
+
 ## 账号中心选择
 
 `accounts.json` 持久化 `activeCodexOauthAccountId`。`GET /api/accounts` 的 `codexOauth` 字段和 Web 兼容命令 `auth_get_status` 的 `codex_oauth` 字段都返回以下状态：

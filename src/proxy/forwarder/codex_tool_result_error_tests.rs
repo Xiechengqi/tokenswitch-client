@@ -154,7 +154,7 @@ async fn responses_tool_result_error_covers_all_codex_transports() {
                     TungsteniteMessage::Text(frame.to_string())
                 };
                 let (prepared, _) = prepare_codex_responses_websocket_request(
-                    message, &provider, false, None, &intent, None,
+                    None, message, &provider, false, None, &intent, None,
                 )
                 .await
                 .unwrap();

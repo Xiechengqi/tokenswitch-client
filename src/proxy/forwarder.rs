@@ -2217,11 +2217,12 @@ pub async fn forward_codex_alpha_search(
         )
         .await
         .map_err(ProxyError::bad_gateway)?;
-        let decoded = decode_response_body_for_proxy_with_limit(
+        let mut decoded = decode_response_body_for_proxy_with_limit(
             &response_headers,
             response_body,
             CODEX_ALPHA_SEARCH_RESPONSE_BODY_LIMIT_BYTES,
         )?;
+        let status = codex::effective_http_status(status, &decoded.body);
         super::value_metering::buffered_error(
             value_attempt.as_ref(),
             &execution,
@@ -2241,7 +2242,7 @@ pub async fn forward_codex_alpha_search(
         )
         .await
         {
-            limit.install_account_retry_after(&mut response_headers);
+            limit.prepare_http_response(&mut response_headers, &mut decoded.body);
         }
         record_provider_outcome(
             &state,
@@ -3125,10 +3126,27 @@ async fn forward_with_attempt_inner(
             .await;
         }
         let adapter = adapters::adapter_for(app, stored.provider_type);
-        let codex_oauth_session_id = request_context
-            .session_id
-            .as_deref()
-            .and_then(codex_oauth_upstream_session_id);
+        let codex_oauth_session_id = if execution.driver_is("oauth.openai_codex") {
+            let other_header = if request_context.session_id.is_none()
+                && matches!(
+                    route,
+                    ProxyRoute::ClaudeMessages | ProxyRoute::ClaudeCountTokens
+                ) {
+                codex_oauth_session_id_from_headers(&headers)
+            } else {
+                None
+            };
+            codex_scoped_cache_key(
+                &execution,
+                &request_context,
+                request_context
+                    .session_id
+                    .as_deref()
+                    .or(other_header.as_deref()),
+            )
+        } else {
+            None
+        };
         let gemini_path_for_request = gemini_path.clone();
         let copilot_metadata = adapters::CopilotRequestMetadata {
             has_anthropic_beta: headers.contains_key("anthropic-beta"),
@@ -4282,7 +4300,10 @@ async fn forward_with_attempt_inner(
                 &original_decoded.body,
                 &mut request_context,
             );
-            if codex_image_tool_rejection_body(&original_decoded.body) {
+            if codex::effective_http_status(status, &original_decoded.body)
+                != StatusCode::TOO_MANY_REQUESTS
+                && codex_image_tool_rejection_body(&original_decoded.body)
+            {
                 if let Some(retry_body) =
                     codex_image_tool_stripped_body_bytes(&adapter_request.body)?
                 {
@@ -4456,15 +4477,25 @@ async fn forward_with_attempt_inner(
         }
 
         if execution.driver_is("oauth.openai_codex")
-            && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+            && (matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::TOO_MANY_REQUESTS
+            ) || status.is_server_error())
         {
+            let limit_bytes = if status == StatusCode::BAD_REQUEST
+                && codex_overflow_compact_eligible(route, &execution, &attempt_context)
+            {
+                CODEX_OVERFLOW_SUMMARY_BODY_LIMIT_BYTES
+            } else {
+                PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES
+            };
             let decoded = match buffered_upstream_body.take() {
                 Some(decoded) => decoded,
                 None => {
                     let (bytes, response_transport_memory) =
                         read_response_body_limited_with_memory(
                             &mut upstream,
-                            PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
+                            limit_bytes,
                             attempt_context.request_memory(),
                         )
                         .await
@@ -4473,11 +4504,13 @@ async fn forward_with_attempt_inner(
                         &response_headers,
                         bytes,
                         response_transport_memory,
-                        PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
+                        limit_bytes,
                         attempt_context.request_memory(),
                     )?
                 }
             };
+            status = codex::effective_http_status(status, &decoded.body);
+            status_code = status.as_u16();
             super::value_metering::buffered_error(
                 value_attempt_guard.as_ref(),
                 &execution,
@@ -4486,22 +4519,25 @@ async fn forward_with_attempt_inner(
                 &decoded.body,
                 &mut request_context,
             );
-            let capacity_failure = openai_capacity_shed_failure_from_bytes(&decoded.body)
-                .or_else(|| {
-                    (status.as_u16() == 529).then(|| SemanticFailure {
-                        account_reset_at_ms: None,
-                        retry_after_ms: None,
-                        origin: FailureOrigin::Provider,
-                        code: "server_is_overloaded".to_string(),
-                        message: "OpenAI Codex upstream returned HTTP 529".to_string(),
-                    })
+            let capacity_failure = (status == StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error())
+            .then(|| openai_capacity_shed_failure_from_bytes(&decoded.body))
+            .flatten()
+            .or_else(|| {
+                (status.as_u16() == 529).then(|| SemanticFailure {
+                    account_reset_at_ms: None,
+                    retry_after_ms: None,
+                    origin: FailureOrigin::Provider,
+                    code: "server_is_overloaded".to_string(),
+                    message: "OpenAI Codex upstream returned HTTP 529".to_string(),
                 })
-                .map(|mut failure| {
-                    failure.retry_after_ms =
-                        super::response_semantics::retry_after_ms_from_headers(&response_headers)
-                            .or(failure.retry_after_ms);
-                    failure
-                });
+            })
+            .map(|mut failure| {
+                failure.retry_after_ms =
+                    super::response_semantics::retry_after_ms_from_headers(&response_headers)
+                        .or(failure.retry_after_ms);
+                failure
+            });
             if let Some(failure) = capacity_failure.as_ref() {
                 if let Some(next_attempt) = next_codex_capacity_retry_attempt(
                     route,
@@ -4580,7 +4616,7 @@ async fn forward_with_attempt_inner(
         }
 
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let decoded = match buffered_upstream_body.take() {
+            let mut decoded = match buffered_upstream_body.take() {
                 Some(decoded) => decoded,
                 None => {
                     let (bytes, response_transport_memory) =
@@ -4651,7 +4687,7 @@ async fn forward_with_attempt_inner(
             )
             .await
             {
-                limit.install_account_retry_after(&mut response_headers);
+                limit.prepare_http_response(&mut response_headers, &mut decoded.body);
             }
             if route == ProxyRoute::ClaudeCountTokens {
                 crate::metrics::record_claude_count_tokens_outcome("rate_limited");
@@ -7740,11 +7776,16 @@ pub async fn forward_codex_responses_ws(
     validate_codex_allowed_client(&stored, route, &headers, request_context.share_id.is_some())?;
     refresh_execution_managed_account_if_needed(&state, &execution).await?;
     state.ensure_codex_model_capabilities(&execution).await;
-    let mut session_id = codex_oauth_session_id_from_request(&headers, b"").or_else(|| {
-        execution
-            .driver_is("oauth.grok_responses")
-            .then(super::grok::new_session_id)
-    });
+    let mut session_id = if execution.driver_is("oauth.grok_responses") {
+        codex_oauth_session_id_from_request(&headers, b"")
+            .or_else(|| Some(super::grok::new_session_id()))
+    } else {
+        codex_scoped_cache_key(
+            &execution,
+            &request_context,
+            request_context.session_id.as_deref(),
+        )
+    };
     if execution.driver_is("oauth.grok_responses") {
         if let Some(raw) = session_id.as_deref() {
             let tenant_scope = grok_tenant_scope(&request_context, &stored);
@@ -10519,7 +10560,11 @@ async fn forward_codex_images_request(
     };
     let started = Instant::now();
     let first_event_timeout = execution.stream_first_byte_timeout();
-    let session_id = codex_oauth_session_id_from_request(&headers, &prepared.body);
+    let session_id = codex_scoped_cache_key(
+        &execution,
+        &request_context,
+        request_context.session_id.as_deref(),
+    );
     if let Err(error) = refresh_execution_managed_account_if_needed(&state, &execution).await {
         let timeout = error.status == StatusCode::GATEWAY_TIMEOUT;
         record_codex_images_prebody_failure(
@@ -10798,7 +10843,7 @@ async fn forward_codex_images_request(
             }
             Ok(Ok(bytes)) => bytes,
         };
-        let decoded = match decode_response_body_for_proxy_with_limit(
+        let mut decoded = match decode_response_body_for_proxy_with_limit(
             &response_headers,
             bytes,
             super::MEDIA_RESPONSE_BODY_LIMIT_BYTES,
@@ -10823,6 +10868,8 @@ async fn forward_codex_images_request(
                 return Err(error);
             }
         };
+        let status = codex::effective_http_status(status, &decoded.body);
+        let status_code = status.as_u16();
         super::value_metering::buffered_error(
             value_attempt.as_ref(),
             &execution,
@@ -10843,7 +10890,7 @@ async fn forward_codex_images_request(
             )
             .await
             {
-                limit.install_account_retry_after(&mut response_headers);
+                limit.prepare_http_response(&mut response_headers, &mut decoded.body);
             }
         }
         let mut usage_accumulator = StreamUsageAccumulator::new(
@@ -10986,7 +11033,7 @@ async fn forward_codex_images_request(
     let downstream_stream = prepared.stream;
     let stream = codex_images_response_stream(CodexImagesStreamArgs {
         state,
-        stored,
+
         upstream,
         prepared,
         image_scope,
@@ -10997,6 +11044,7 @@ async fn forward_codex_images_request(
         first_event_deadline,
         first_event_timeout,
         idle_timeout: execution.stream_idle_timeout(),
+        execution,
         keepalive_interval: CODEX_IMAGES_KEEPALIVE_INTERVAL,
         public_origin,
         account_in_flight_guard,
@@ -11714,7 +11762,7 @@ fn validate_codex_image_size(model: &str, size: &str) -> Result<String, ProxyErr
 
 struct CodexImagesStreamArgs {
     state: ServerState,
-    stored: StoredProvider,
+    execution: ProviderExecution,
     upstream: reqwest::Response,
     prepared: CodexImagesPreparedRequest,
     image_scope: Option<CodexImageScope>,
@@ -11736,7 +11784,7 @@ fn codex_images_response_stream(
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::convert::Infallible>> {
     let CodexImagesStreamArgs {
         state,
-        stored,
+        execution,
         upstream,
         prepared,
         image_scope,
@@ -11752,6 +11800,7 @@ fn codex_images_response_stream(
         account_in_flight_guard,
         share_invocation_guard,
     } = args;
+    let stored = execution.runtime_stored_view();
     let mut lifecycle = CodexImagesLifecycleGuard {
         armed: true,
         state: state.clone(),
@@ -11777,6 +11826,7 @@ fn codex_images_response_stream(
         share_invocation_guard,
     };
     async_stream::stream! {
+        let response_headers=upstream.headers().clone();
         let mut inner = upstream.bytes_stream();
         let mut parser = CodexImagesResponseParser::for_request(prepared.transport, prepared.operation);
         parser.text_driver = Some(prepared.actual_model.clone());
@@ -11895,6 +11945,16 @@ fn codex_images_response_stream(
                             }
                             CodexImagesProtocolEvent::Completed(completion) => {
                                 terminal = Some(Ok(completion));
+                                break;
+                            }
+                            CodexImagesProtocolEvent::SharingLimit(failure) => {
+                                let mut limit=codex::RateLimit::from_failure(&response_headers, &failure);
+                                limit.record(&state,&execution,lifecycle.request_context.share_id.as_deref(),Some(&prepared.actual_model)).await;
+                                terminal=Some(Err(CodexImagesFailure{
+                                    kind:CodexImagesFailureKind::SharingLimit(limit.retry_after_seconds()),
+                                    status_code:429,code:codex::SHARING_LIMIT,
+                                    message:bounded_codex_image_message(failure.message)
+                                }));
                                 break;
                             }
                             CodexImagesProtocolEvent::Failed(error) => {
@@ -12138,6 +12198,7 @@ enum CodexImagesProtocolEvent {
     Partial(CodexImagePartial),
     Completed(CodexImagesCompletion),
     Failed(CodexImagesFailure),
+    SharingLimit(SemanticFailure),
 }
 
 struct CodexImagePartial {
@@ -12309,6 +12370,7 @@ impl CodexImagesResponseParser {
                             parsed,
                             CodexImagesProtocolEvent::Completed(_)
                                 | CodexImagesProtocolEvent::Failed(_)
+                                | CodexImagesProtocolEvent::SharingLimit(_)
                         );
                         self.terminal_seen |= terminal;
                         saw_semantic_event = true;
@@ -12328,6 +12390,20 @@ impl CodexImagesResponseParser {
         value: &Value,
         event_name: Option<&str>,
     ) -> Result<Option<CodexImagesProtocolEvent>, CodexImagesFailure> {
+        if codex::sharing_error_path(value).is_some() {
+            if let SemanticObservation::Failure(failure)
+            | SemanticObservation::ErrorFrame(failure) =
+                super::response_semantics::classify_value(value)
+            {
+                if failure
+                    .code
+                    .trim()
+                    .eq_ignore_ascii_case(codex::SHARING_LIMIT)
+                {
+                    return Ok(Some(CodexImagesProtocolEvent::SharingLimit(failure)));
+                }
+            }
+        }
         if self.transport == CodexImageTransport::Images {
             return self.direct_event_from_value(value);
         }
@@ -12505,6 +12581,7 @@ impl CodexImagesResponseParser {
 
 #[derive(Debug, Clone, Copy)]
 enum CodexImagesFailureKind {
+    SharingLimit(u64),
     Upstream,
     Protocol,
     Network,
@@ -12586,12 +12663,14 @@ impl CodexImagesFailure {
             CodexImagesFailureKind::Timeout => Some(ProviderOutcome::Failure {
                 status_code: StatusCode::GATEWAY_TIMEOUT.as_u16(),
             }),
+            CodexImagesFailureKind::SharingLimit(_) => Some(provider_outcome_from_status(429)),
             CodexImagesFailureKind::Local | CodexImagesFailureKind::ModelUnavailable => None,
         }
     }
 
     fn stream_status(&self) -> &'static str {
         match self.kind {
+            CodexImagesFailureKind::SharingLimit(_) => "rate_limited",
             CodexImagesFailureKind::Network => "upstream_error",
             CodexImagesFailureKind::Timeout => "timeout",
             _ => "failed",
@@ -12600,6 +12679,7 @@ impl CodexImagesFailure {
 
     fn metric_outcome(&self) -> &'static str {
         match self.kind {
+            CodexImagesFailureKind::SharingLimit(_) => "rate_limited",
             CodexImagesFailureKind::Upstream => "upstream_failed",
             CodexImagesFailureKind::Protocol => "protocol_error",
             CodexImagesFailureKind::Network => "network_failure",
@@ -12803,7 +12883,7 @@ fn merge_codex_image_usage_text(current: Option<String>, next: Option<String>) -
 }
 
 fn render_codex_images_error(stream: bool, error: &CodexImagesFailure) -> Bytes {
-    let payload = json!({
+    let mut payload = json!({
         "type": "error",
         "error": {
             "type": if matches!(error.kind, CodexImagesFailureKind::ModelUnavailable) { "invalid_request_error" } else { "server_error" },
@@ -12811,6 +12891,10 @@ fn render_codex_images_error(stream: bool, error: &CodexImagesFailure) -> Bytes 
             "message": error.message,
         }
     });
+    if let CodexImagesFailureKind::SharingLimit(seconds) = error.kind {
+        payload["error"]["type"] = json!("rate_limit_error");
+        payload["error"]["retry_after"] = json!(seconds);
+    }
     if stream {
         Bytes::from(format!("event: error\ndata: {payload}\n\n"))
     } else {
@@ -14529,7 +14613,10 @@ async fn bridge_responses_websocket_inner(
                             None
                         };
                         let (message, policy_metadata) = if matches!(mode, ResponsesWebsocketMode::Codex) {
+                            let frame_key = original_response_body.as_ref().and_then(codex_session_from_value).and_then(|seed|
+                                codex_scoped_cache_key(&execution,&request_context,Some(&seed)));
                             match prepare_codex_responses_websocket_request(
+                                frame_key.as_deref().or(grok_session_id.as_deref()),
                                 message,
                                 &execution.runtime_stored_view(),
                                 codex_service_tier(&execution),
@@ -15731,7 +15818,7 @@ async fn bridge_responses_websocket_inner(
                                         let turn = active_usage_turn.as_ref();
                                         let limit = record_codex_semantic_rate_limit(state, &execution, &HeaderMap::new(), failure,
                                             turn.and_then(|turn| turn.request_context.share_id.as_deref()), turn.and_then(|turn| turn.sent_model.as_deref())).await;
-                                        if let Some(encoded) = codex::websocket_limit_hint(payload, &limit) {
+                                        if let Some(encoded) = codex::limit_payload_with_retry_hint(payload, &limit) {
                                             message = match message {
                                                 TungsteniteMessage::Binary(_) => TungsteniteMessage::Binary(encoded.into_bytes()),
                                                 _ => TungsteniteMessage::Text(encoded),
@@ -17573,6 +17660,11 @@ fn run_codex_websocket_http_fallback<'a>(
                         .await;
                     }
                 };
+                let status = if execution.driver_is("oauth.openai_codex") {
+                    codex::effective_http_status(status, &body)
+                } else {
+                    status
+                };
                 let capacity_failure = openai_capacity_shed_failure_from_bytes(&body)
                     .or_else(|| {
                         (status.as_u16() == 529).then(|| SemanticFailure {
@@ -17850,8 +17942,9 @@ fn run_codex_websocket_http_fallback<'a>(
                             .is_none()
                             .then(|| limit.retry_after_seconds() * 1000);
                         for payload in replay_payloads {
-                            let payload = codex::websocket_limit_hint(payload.as_bytes(), &limit)
-                                .unwrap_or(payload);
+                            let payload =
+                                codex::limit_payload_with_retry_hint(payload.as_bytes(), &limit)
+                                    .unwrap_or(payload);
                             relay_codex_http_fallback_event(
                                 downstream,
                                 output_patcher,
@@ -17866,7 +17959,7 @@ fn run_codex_websocket_http_fallback<'a>(
                             relay_codex_http_fallback_event(
                                 downstream,
                                 output_patcher,
-                                codex::websocket_limit_hint(terminal.as_bytes(), &limit)
+                                codex::limit_payload_with_retry_hint(terminal.as_bytes(), &limit)
                                     .unwrap_or(terminal),
                                 attempt_context.request_memory(),
                                 fallback_tool_argument_memory.as_ref(),
@@ -18822,6 +18915,7 @@ fn inject_previous_response_context_into_websocket_message_with_memory(
 }
 
 async fn prepare_codex_responses_websocket_request(
+    prompt_cache_key: Option<&str>,
     message: TungsteniteMessage,
     stored: &StoredProvider,
     service_tier: impl Into<crate::domain::providers::model::CodexServiceTier>,
@@ -18855,6 +18949,7 @@ async fn prepare_codex_responses_websocket_request(
     } else {
         &mut frame
     };
+    insert_codex_prompt_cache_key(target, prompt_cache_key);
     let responses_lite_requested = codex_responses_lite_requested_value(target);
     sanitize_codex_oauth_request_body(target);
     super::tool_schema::normalize_codex_tool_schemas(target);
@@ -20864,6 +20959,11 @@ async fn maybe_mark_upstream_rate_limited(
     if kiro_provider::handle_subscription_throttle(state, execution, status, headers, body).await {
         return None;
     }
+    let status = if execution.driver_is("oauth.openai_codex") {
+        codex::effective_http_status(status, body)
+    } else {
+        status
+    };
     if status != StatusCode::TOO_MANY_REQUESTS {
         return None;
     }
@@ -30696,19 +30796,76 @@ async fn record_gemini_failed_usage(
     }
 }
 
+// Only the authenticated ingress context and the selected runtime binding can scope a
+// generated upstream identifier. Never use a signed request ID as a session seed.
+fn codex_scoped_cache_key(
+    execution: &ProviderExecution,
+    context: &UsageLogContext,
+    seed: Option<&str>,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let (ProviderType::CodexOAuth, account, generation) =
+        execution.managed_account_identity_target()?
+    else {
+        return None;
+    };
+    let share = context.share_id.as_deref()?.trim();
+    let principal = context.user_email.as_deref()?.trim().to_ascii_lowercase();
+    let seed = validated_session_id(seed?)?;
+    if share.is_empty() || principal.is_empty() || principal.len() > 320 {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"tokenswitch:codex-prompt-cache:v1\0");
+    for value in [
+        share,
+        &principal,
+        execution.stored.app.as_str(),
+        &execution.stored.provider.id,
+        &execution.plan.runtime_fingerprint,
+        account,
+        &seed,
+    ] {
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    digest.update(generation.to_be_bytes());
+    Some(hex::encode(digest.finalize()))
+}
+
 fn codex_oauth_session_id_from_request(headers: &HeaderMap, body: &[u8]) -> Option<String> {
-    codex_oauth_session_id_from_body(body)
-        .or_else(|| optional_header(headers, "x-session-affinity"))
-        .or_else(|| optional_header(headers, "x-client-request-id"))
-        .or_else(|| optional_header(headers, "session_id"))
-        .or_else(|| optional_header(headers, "x-session-id"))
-        .or_else(|| optional_header(headers, "x-codex-session-id"))
-        .or_else(|| optional_header(headers, "x-codex-window-id"))
-        .and_then(|value| codex_oauth_upstream_session_id(&value))
+    codex_oauth_session_id_from_body(body).or_else(|| codex_oauth_session_id_from_headers(headers))
+}
+
+fn codex_oauth_session_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    [
+        "session-id",
+        "session_id",
+        "x-session-id",
+        "x-codex-session-id",
+        "x-session-affinity",
+        "x-codex-window-id",
+        "x-client-request-id",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        let value = optional_header(headers, key)?;
+        match key {
+            "session-id" | "x-client-request-id" => validated_session_id(&value),
+            "x-codex-window-id" => codex_oauth_upstream_session_id(
+                value.rsplit_once(':').map_or(value.as_str(), |(id, _)| id),
+            ),
+            _ => codex_oauth_upstream_session_id(&value),
+        }
+    })
 }
 
 fn codex_oauth_session_id_from_body(body: &[u8]) -> Option<String> {
-    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let value = serde_json::from_slice::<Value>(body).ok()?;
+    codex_session_from_value(&value)
+}
+
+fn codex_session_from_value(value: &Value) -> Option<String> {
     [
         "/prompt_cache_key",
         "/metadata/session_id",
@@ -30736,11 +30893,6 @@ fn codex_oauth_upstream_session_id(session_id: &str) -> Option<String> {
         .strip_prefix("codex_")
         .unwrap_or(session_id)
         .trim();
-    let session_id = session_id
-        .split_once(':')
-        .map(|(id, _)| id)
-        .unwrap_or(session_id)
-        .trim();
     validated_session_id(session_id)
 }
 
@@ -30751,9 +30903,14 @@ fn append_codex_oauth_session_headers(
     let Some(session_id) = session_id.map(str::trim).filter(|item| !item.is_empty()) else {
         return;
     };
-    headers.push(("session_id", session_id.to_string()));
-    headers.push(("x-client-request-id", session_id.to_string()));
-    headers.push(("x-codex-window-id", format!("{session_id}:0")));
+    replace_or_push_header(headers, "session_id", session_id.to_owned());
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("x-client-request-id"))
+    {
+        headers.push(("x-client-request-id", session_id.to_owned()));
+    }
+    replace_or_push_header(headers, "x-codex-window-id", format!("{session_id}:0"));
 }
 
 const CODEX_ALLOWED_CLIENT_REQUEST_HEADERS: &[&str] = &[
@@ -31008,6 +31165,17 @@ pub(super) fn codex_responses_body_has_compaction_trigger(body: &[u8]) -> bool {
     super::codex_compaction::body_has_compaction_trigger(&value)
 }
 
+fn insert_codex_prompt_cache_key(body: &mut Value, prompt_cache_key: Option<&str>) {
+    if body.get("prompt_cache_key").is_none() {
+        if let Some(key) = prompt_cache_key
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            body["prompt_cache_key"] = Value::String(key.to_string());
+        }
+    }
+}
+
 fn normalize_codex_oauth_responses_body(
     mut body: Value,
     prompt_cache_key: Option<&str>,
@@ -31034,14 +31202,7 @@ fn normalize_codex_oauth_responses_body(
         }
     }
 
-    if body.get("prompt_cache_key").is_none() {
-        if let Some(key) = prompt_cache_key
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-        {
-            body["prompt_cache_key"] = Value::String(key.to_string());
-        }
-    }
+    insert_codex_prompt_cache_key(&mut body, prompt_cache_key);
 
     normalize_codex_oauth_include(&mut body);
 
@@ -33942,6 +34103,7 @@ fn inference_operation_for_route(route: ProxyRoute) -> InferenceOperation {
 
 fn session_id_from_request(route: ProxyRoute, headers: &HeaderMap, body: &[u8]) -> Option<String> {
     optional_header(headers, "x-tokenswitch-session-id")
+        .and_then(|value| validated_session_id(&value))
         .or_else(|| match route {
             ProxyRoute::ClaudeMessages | ProxyRoute::ClaudeCountTokens => {
                 claude_session_id_from_request(headers, body)
@@ -34413,6 +34575,7 @@ mod tests {
     include!("forwarder/codex_r4_tests.rs");
     include!("forwarder/codex_r6_tests.rs");
     include!("forwarder/codex62_tests.rs");
+    include!("forwarder/codex_wire_tests.rs");
     include!("forwarder/codex_images_policy_tests.rs");
     include!("forwarder/claude_timing_tests.rs");
     include!("forwarder/r5_timing_tests.rs");
@@ -46697,7 +46860,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         .await;
         CodexImagesStreamArgs {
             state: state.clone(),
-            stored,
+            execution: execution.clone(),
             upstream,
             prepared,
             image_scope: None,
@@ -47780,6 +47943,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         let intent = crate::proxy::codex_request_policy::extract_intent(&body);
         let frame = json!({"type":"response.create","response":body});
         let (prepared, _) = prepare_codex_responses_websocket_request(
+            None,
             TungsteniteMessage::Text(frame.to_string()),
             &provider,
             false,
@@ -47899,6 +48063,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             }
             let intent = crate::proxy::codex_request_policy::extract_intent(&request["response"]);
             let (prepared, _) = prepare_codex_responses_websocket_request(
+                None,
                 TungsteniteMessage::Text(request.to_string()),
                 &provider,
                 false,
@@ -48538,6 +48703,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         });
         let intent = crate::proxy::codex_request_policy::extract_intent(&request["response"]);
         let (prepared, metadata) = prepare_codex_responses_websocket_request(
+            None,
             TungsteniteMessage::Text(request.to_string()),
             &provider,
             false,
@@ -48618,6 +48784,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         let frame = json!({"type":"response.create","response":request});
         let intent = crate::proxy::codex_request_policy::extract_intent(&request);
         let (prepared, _) = prepare_codex_responses_websocket_request(
+            None,
             TungsteniteMessage::Text(frame.to_string()),
             &provider,
             false,
@@ -48818,6 +48985,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         let provider = stored_provider(AppKind::Codex, ProviderType::CodexOAuth, json!({}), None);
         let intent = crate::proxy::codex_request_policy::extract_intent(&request);
         let (prepared, _) = prepare_codex_responses_websocket_request(
+            None,
             TungsteniteMessage::Text(request.to_string()),
             &provider,
             false,
@@ -48851,6 +49019,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         let intent = crate::proxy::codex_request_policy::extract_intent(&request["response"]);
 
         let (prepared, metadata) = prepare_codex_responses_websocket_request(
+            None,
             TungsteniteMessage::Text(request.to_string()),
             &provider,
             true,
@@ -48905,6 +49074,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         };
 
         let (prepared, _) = prepare_codex_responses_websocket_request(
+            None,
             TungsteniteMessage::Text(request.to_string()),
             &provider,
             false,
@@ -49125,6 +49295,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             })
             .collect::<Vec<_>>();
         let error = prepare_codex_responses_websocket_request(
+            None,
             TungsteniteMessage::Text(
                 json!({
                     "type": "response.create",
