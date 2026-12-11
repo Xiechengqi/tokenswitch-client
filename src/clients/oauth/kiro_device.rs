@@ -132,6 +132,13 @@ pub struct KiroDeviceError {
 }
 
 impl KiroDeviceError {
+    fn version_retired(&self) -> bool {
+        crate::domain::providers::kiro::retired_ide_version(
+            self.status.as_u16(),
+            self.message.as_bytes(),
+        )
+    }
+
     fn bad_request(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -496,9 +503,15 @@ pub async fn poll_social_device_flow(
         })
         .transpose()?;
     let discovered_profile = if token_profile_arn.is_none() {
-        discover_profile_arn(http, Some(&flow.auth_region), &access_token, None)
-            .await?
-            .map(|(profile_arn, _)| profile_arn)
+        discover_profile_arn(
+            http,
+            Some(&flow.auth_region),
+            &access_token,
+            None,
+            &machine_id_from_refresh_token(&refresh_token),
+        )
+        .await?
+        .map(|(profile_arn, _)| profile_arn)
     } else {
         None
     };
@@ -709,7 +722,7 @@ async fn account_input_from_token(
         })
         .transpose()?;
     let discovered_profile = if explicit_profile_arn.is_none() {
-        discover_profile_arn(http, Some(&flow.region), &access_token, None).await?
+        discover_profile_arn(http, Some(&flow.region), &access_token, None, &machine_id).await?
     } else {
         None
     };
@@ -869,42 +882,67 @@ pub(crate) async fn fetch_usage_limits(
     token_type: Option<&str>,
 ) -> Result<Value, KiroDeviceError> {
     let region = normalize_region(region)?;
-    let user_agent = format!(
-        "aws-sdk-js/1.0.0 ua/2.1 os/macos lang/js md/nodejs#22.22.0 api/codewhispererruntime#1.0.0 m/N,E KiroIDE-2.3.0-{machine_id}"
-    );
-    let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-2.3.0-{machine_id}");
-    let q_host = format!("q.{region}.amazonaws.com");
-    if let Some(profile_arn) = profile_arn.filter(|value| !value.trim().is_empty()) {
-        match send_usage_limits_get(
+    let host = management_host(&region)?;
+    fetch_usage_limits_at(
+        http,
+        &format!("https://{host}"),
+        profile_arn,
+        machine_id,
+        access_token,
+        token_type,
+        crate::domain::providers::kiro::DEFAULT_IDE_VERSION,
+    )
+    .await
+}
+
+async fn fetch_usage_limits_at(
+    http: &reqwest::Client,
+    base: &str,
+    profile_arn: Option<&str>,
+    machine_id: &str,
+    access_token: &str,
+    token_type: Option<&str>,
+    initial_version: &str,
+) -> Result<Value, KiroDeviceError> {
+    let mut version = initial_version.to_owned();
+    let mut profile = profile_arn.filter(|arn| !arn.trim().is_empty());
+    let mut retried_version = false;
+    loop {
+        let (amz_user_agent, user_agent) =
+            super::kiro_runtime::management_user_agents(&version, machine_id);
+        let result = send_usage_limits_get(
             http,
-            &usage_limits_url(&q_host, Some(profile_arn)),
-            &q_host,
+            &usage_limits_url(base, profile),
             &amz_user_agent,
             &user_agent,
             access_token,
             token_type,
         )
-        .await
-        {
-            Ok(value) => return Ok(value),
-            Err(error) if should_retry_usage_without_profile_arn(&error, true) => {}
-            Err(error) => return Err(error),
+        .await;
+        match result {
+            Err(error) if error.version_retired() => {
+                if retried_version {
+                    return Err(error);
+                }
+                let next = super::kiro_runtime::effective_ide_version(http).await;
+                if next == version {
+                    return Err(error);
+                }
+                version = next;
+                retried_version = true;
+            }
+            Err(error) if should_retry_usage_without_profile_arn(&error, profile.is_some()) => {
+                profile = None
+            }
+            result => return result,
         }
     }
+}
 
-    // No committed reference or live receipt proves that changing the host is
-    // safe for the same credential. A compatibility retry therefore removes
-    // only profileArn and stays on the exact q.{region} endpoint.
-    send_usage_limits_get(
-        http,
-        &usage_limits_url(&q_host, None),
-        &q_host,
-        &amz_user_agent,
-        &user_agent,
-        access_token,
-        token_type,
-    )
-    .await
+fn management_host(region: &str) -> Result<String, KiroDeviceError> {
+    crate::domain::providers::kiro::KiroApiDomain::configured()
+        .map(|domain| domain.management_host(region))
+        .map_err(KiroDeviceError::bad_request)
 }
 
 fn should_retry_usage_without_profile_arn(
@@ -912,6 +950,7 @@ fn should_retry_usage_without_profile_arn(
     request_had_profile_arn: bool,
 ) -> bool {
     request_had_profile_arn
+        && !error.version_retired()
         && (error.status == StatusCode::FORBIDDEN
             || (error.status == StatusCode::BAD_REQUEST
                 && (error.message.contains("Improperly formed request")
@@ -921,7 +960,6 @@ fn should_retry_usage_without_profile_arn(
 async fn send_usage_limits_get(
     http: &reqwest::Client,
     url: &str,
-    host: &str,
     amz_user_agent: &str,
     user_agent: &str,
     access_token: &str,
@@ -931,7 +969,6 @@ async fn send_usage_limits_get(
         .get(url)
         .header("x-amz-user-agent", amz_user_agent)
         .header("user-agent", user_agent)
-        .header("host", host)
         .header("Accept", "application/json")
         .header("amz-sdk-invocation-id", random_hex(16))
         .header("amz-sdk-request", "attempt=1; max=1")
@@ -951,9 +988,13 @@ pub(crate) async fn fetch_available_profile_arn(
     region: &str,
     access_token: &str,
     token_type: Option<&str>,
+    machine_id: &str,
 ) -> Result<Option<String>, KiroDeviceError> {
     let region = normalize_region(region)?;
-    let host = format!("q.{region}.amazonaws.com");
+    let host = management_host(&region)?;
+    let version = super::kiro_runtime::effective_ide_version(http).await;
+    let (amz_user_agent, user_agent) =
+        super::kiro_runtime::management_user_agents(&version, machine_id);
     let mut request = http
         .post(format!("https://{host}/"))
         .header("content-type", "application/x-amz-json-1.0")
@@ -962,6 +1003,8 @@ pub(crate) async fn fetch_available_profile_arn(
             "AmazonCodeWhispererService.ListAvailableProfiles",
         )
         .header("accept", "application/json")
+        .header("x-amz-user-agent", amz_user_agent)
+        .header("user-agent", user_agent)
         .header("host", &host)
         .header("amz-sdk-invocation-id", random_hex(16))
         .header("amz-sdk-request", "attempt=1; max=1")
@@ -1001,14 +1044,18 @@ pub(crate) async fn discover_profile_arn(
     auth_region: Option<&str>,
     access_token: &str,
     token_type: Option<&str>,
+    machine_id: &str,
 ) -> Result<Option<(String, String)>, KiroDeviceError> {
     let regions = crate::domain::providers::kiro::profile_discovery_regions(auth_region)
         .ok_or_else(|| KiroDeviceError::bad_request("invalid Kiro auth region"))?;
     for region in regions {
-        match fetch_available_profile_arn(http, &region, access_token, token_type).await {
+        match fetch_available_profile_arn(http, &region, access_token, token_type, machine_id).await
+        {
             Ok(Some(profile_arn)) => return Ok(Some((profile_arn, region))),
             Ok(None) => {}
-            Err(error) if error.status == StatusCode::UNAUTHORIZED => return Err(error),
+            Err(error) if error.status == StatusCode::UNAUTHORIZED || error.version_retired() => {
+                return Err(error)
+            }
             Err(_) => {}
         }
     }
@@ -1016,20 +1063,24 @@ pub(crate) async fn discover_profile_arn(
 }
 
 async fn handle_json_response<T: for<'de> Deserialize<'de>>(
-    response: reqwest::Response,
+    mut response: reqwest::Response,
     context: &str,
 ) -> Result<T, KiroDeviceError> {
-    if response.status().is_success() {
-        return response.json::<T>().await.map_err(|error| {
+    let status = response.status();
+    let bytes = crate::infra::http::read_response_body_limited(&mut response, 2 * 1024 * 1024)
+        .await
+        .map_err(|error| {
+            KiroDeviceError::bad_gateway(format!("read {context} response failed: {error}"))
+        })?;
+    if status.is_success() {
+        return serde_json::from_slice(&bytes).map_err(|error| {
             KiroDeviceError::bad_gateway(format!("parse {context} response failed: {error}"))
         });
     }
-    let status = response.status();
-    let text = response
-        .text()
-        .await
-        .unwrap_or_else(|_| format!("HTTP {status}"));
-    let message = serde_json::from_str::<Value>(&text)
+    if crate::domain::providers::kiro::retired_ide_version(status.as_u16(), &bytes) {
+        return Err(KiroDeviceError::remote(status, "FEATURE_NOT_SUPPORTED"));
+    }
+    let message = serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|value| {
             value
@@ -1039,7 +1090,7 @@ async fn handle_json_response<T: for<'de> Deserialize<'de>>(
                 .or_else(|| value.get("error").and_then(Value::as_str))
                 .map(str::to_string)
         })
-        .unwrap_or(text);
+        .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
     Err(KiroDeviceError::remote(status, message))
 }
 
@@ -1337,9 +1388,9 @@ fn normalize_issuer_url(raw: &str) -> Result<String, KiroDeviceError> {
     Ok(url.to_string())
 }
 
-fn usage_limits_url(host: &str, profile_arn: Option<&str>) -> String {
+fn usage_limits_url(base: &str, profile_arn: Option<&str>) -> String {
     let mut url = format!(
-        "https://{host}/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true"
+        "{base}/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true"
     );
     if let Some(profile_arn) = profile_arn.filter(|value| !value.trim().is_empty()) {
         url.push_str("&profileArn=");
@@ -1598,6 +1649,53 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(usage_error.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn kiro_quota_version_retry_preserves_profile_and_bearer_on_same_endpoint() {
+        use axum::{http::HeaderMap, response::IntoResponse};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let got = seen.clone();
+        let app = axum::Router::new().fallback(axum::routing::get(
+            move |uri: axum::http::Uri, headers: HeaderMap| {
+                let got = got.clone();
+                async move {
+                    let version = headers["x-amz-user-agent"].to_str().unwrap().to_owned();
+                    assert!(headers["user-agent"]
+                        .to_str()
+                        .unwrap()
+                        .contains(version.split_whitespace().last().unwrap()));
+                    assert_eq!(headers["authorization"], "Bearer fixture");
+                    assert!(uri.query().unwrap().contains("profileArn=profile-fixture"));
+                    got.lock().unwrap().push(version);
+                    (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(json!({"reason":"FEATURE_NOT_SUPPORTED"})),
+                    )
+                        .into_response()
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let e = fetch_usage_limits_at(
+            &reqwest::Client::new(),
+            &format!("http://{addr}"),
+            Some("profile-fixture"),
+            "fixture-machine",
+            "fixture",
+            None,
+            "retired-test",
+        )
+        .await
+        .unwrap_err();
+        assert!(e.version_retired());
+        let versions = seen.lock().unwrap();
+        assert_eq!(versions.len(), 2);
+        assert!(versions[0].contains("KiroIDE-retired-test-"));
+        assert_ne!(versions[0], versions[1]);
+        server.abort();
     }
 
     #[test]

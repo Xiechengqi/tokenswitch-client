@@ -2,6 +2,16 @@
 
 The Antigravity entries record research and implementation before retirement. See the [current Antigravity status](antigravity-oauth.md).
 
+## 2026-12-11 · Single-account Kiro forwarding
+
+The reference is the committed tree of `kiro.rs@63bec3c38380a949809e63ff5bd50ec02517911e`. Management hosts and version retirement were checked in `src/kiro/token_manager.rs` and `kiro_version.rs`. The native reasoning fields, tool history and image markers come from `src/anthropic/converter.rs`. The refusal fields and compact outcomes were checked in `src/kiro/model/events/metadata.rs` and `src/anthropic/responses_compaction.rs`.
+
+Server fixtures exercise the Messages, Chat Completions and Responses routes. They check the outbound model, the exact signed-history repair, adjacent tool receipts, and a compact retry that shortens only tool output text. A hosted search emits the search call and result as each becomes available. One Share invocation owns the public outcome. Each model generation owns its usage, including usage already received in complete EventStream frames when the client disconnects. MCP uses the same bound account.
+
+Concurrent catalog refreshes share a lock per binding. An authoritative denial clears the cached entitlement before waiting callers can publish or reuse it. A signature repair rechecks the account incarnation, credential generation and request identity before reusing prepared headers.
+
+Image reuse sampling is opt-in and retains at most 256 scoped fingerprints. Live model entitlement, vendor acceptance of the management domain, and production repeat rates remain pending. [Image processing and sampling](kiro-images.md)
+
 ## 2026-12-11 · Fixed-account Grok forwarding
 
 The CLI catalog ETag and handling of legacy X search names were checked against `grok2api@8535932b` (`backend/internal/infra/provider/cli/adapter.go` and `responses_x_search_filter.go`). Explicit content and account refusal markers were checked against `sub2api@ab99d56e` (`backend/internal/service/grok_upstream_errors.go`). The documented `xs_` and `as_` custom call IDs were checked against its `b87e2672` revision (`backend/internal/pkg/apicompat/responses_server_side_search.go`). The Server applies these rules to the bound credential and uses the configured CLI host for model discovery. Ordinary managed HTTP and WS-to-HTTP fallback both resolve to the CLI Responses host. Native WebSocket and media use the direct xAI host. The historical R6 validation counts apply to the R6 revision.

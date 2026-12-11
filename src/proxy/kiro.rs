@@ -2,12 +2,9 @@
 
 pub(crate) mod client_features;
 mod endpoint;
-mod history;
+pub(crate) mod history;
 mod image;
-use history::{
-    history_reasoning_content, normalize_messages, pair_orphaned_tool_uses,
-    preserve_resent_tool_results,
-};
+use history::{history_reasoning_content, pair_orphaned_tool_uses, preserve_resent_tool_results};
 mod model;
 mod response;
 pub(crate) mod structured;
@@ -662,7 +659,7 @@ pub(crate) fn prepare_kiro_request_with_context_and_memory(
     request_memory: Option<&RequestMemoryBudget>,
 ) -> Result<KiroPreparedRequest, ProxyError> {
     let mut body = body.clone();
-    image::prepare_anthropic_images_with_memory(&mut body, request_memory)?;
+    image::prepare_anthropic_images_with_memory(&mut body, account.provider_type, request_memory)?;
     prepare_kiro_request_from_processed_images(account, body, context)
 }
 
@@ -687,8 +684,15 @@ pub(crate) async fn prepare_kiro_request_bounded(
         )
         .map(|prepared| (prepared, prepared_memory));
     }
-    let (body, prepared_memory) =
-        image::prepare_bounded(body, request_memory, prepared_memory, timeout).await?;
+    let (body, prepared_memory) = image::prepare_bounded(
+        body,
+        request_memory,
+        prepared_memory,
+        timeout,
+        account.provider_type,
+        &context.cache_namespace,
+    )
+    .await?;
     let prepared = prepare_kiro_request_from_processed_images(account, body, context)?;
     Ok((prepared, prepared_memory))
 }
@@ -747,12 +751,15 @@ fn prepare_kiro_request_from_processed_images(
     })
 }
 
+#[cfg(test)]
 fn anthropic_to_kiro_request(
     body: &Value,
     account: &KiroAccountData,
     tool_mode: ToolCompatibilityMode,
 ) -> Result<KiroRequestBuild, ProxyError> {
-    anthropic_to_kiro_request_with_catalog(body, account, tool_mode, None, None)
+    let mut body = body.clone();
+    history::prepare_messages(&mut body, account.product == CodeWhispererProduct::Kiro)?;
+    anthropic_to_kiro_request_with_catalog(&body, account, tool_mode, None, None)
 }
 
 fn anthropic_to_kiro_request_with_catalog(
@@ -767,29 +774,18 @@ fn anthropic_to_kiro_request_with_catalog(
         .and_then(|v| v.as_str())
         .ok_or_else(|| ProxyError::bad_request("missing model"))?;
     let resolved_model = catalog_model_id
-        .map(|model_id| model::resolve_catalog_authorized(model_id, catalog_max_input_tokens))
+        .map(|model_id| {
+            model::resolve_catalog_authorized(model_id, catalog_max_input_tokens, account.product)
+        })
         .or_else(|| model::resolve_static(model))
         .ok_or_else(|| {
             ProxyError::bad_request(format!("Kiro model identifier is invalid: {model}"))
         })?;
     let model_id = resolved_model.upstream_model_id.as_str();
-    let raw_messages = body
+    let messages = body
         .get("messages")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| ProxyError::bad_request("missing messages"))?;
-    if raw_messages.is_empty() {
-        return Err(ProxyError::bad_request("messages is empty"));
-    }
-
-    let mut normalized_messages = normalize_messages(raw_messages);
-    let last_user_idx = normalized_messages
-        .iter()
-        .rposition(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
-        .ok_or_else(|| ProxyError::bad_request("missing user message"))?;
-    let messages = &mut normalized_messages[..=last_user_idx];
-    if account.product == CodeWhispererProduct::Kiro {
-        history::normalize_tool_call_ids(messages)?;
-    }
+        .expect("prepared conversation messages");
     let raw_read = history_uses_read_pages(messages)
         || body
             .get("tools")
@@ -833,35 +829,19 @@ fn anthropic_to_kiro_request_with_catalog(
         mapped: &mut tool_name_map,
     };
     let (mut content, images, tool_results) = parse_user_content(
-        messages[last_user_idx].get("content"),
+        messages.last().and_then(|m| m.get("content")),
         &mut names,
         Some(&tool_name_registry.original_names),
     )?;
-    let mut history = build_history(body, messages, model_id, &mut names)?;
-    preserve_resent_tool_results(&history, &tool_results, &mut content);
-    let (mut validated_tool_results, orphaned_tool_use_ids) =
-        validate_tool_pairing(&history, &tool_results);
-    if tool_results.iter().any(|result| {
-        result["content"]
-            .as_array()
-            .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_reference"))
-            && !validated_tool_results.contains(result)
-            && !history
-                .iter()
-                .filter_map(|m| {
-                    m.pointer("/userInputMessage/userInputMessageContext/toolResults")?
-                        .as_array()
-                })
-                .any(|results| results.contains(result))
-    }) {
-        return Err(ProxyError::bad_request(
-            "tool_reference result must match its tool use",
-        ));
-    }
-    validated_tool_results.extend(pair_orphaned_tool_uses(
-        &mut history,
-        &orphaned_tool_use_ids,
-    ));
+    let mut history = build_history(body, messages, &resolved_model, &mut names)?;
+    let validated_tool_results = if account.product == CodeWhispererProduct::Kiro {
+        tool_results
+    } else {
+        preserve_resent_tool_results(&history, &tool_results, &mut content);
+        let (mut results, orphaned) = validate_tool_pairing(&history, &tool_results);
+        results.extend(pair_orphaned_tool_uses(&mut history, &orphaned));
+        results
+    };
     add_missing_history_tools(&mut tools, &history);
     tool_name_registry.configure_response(body);
     if account.product == CodeWhispererProduct::Kiro {
@@ -1412,17 +1392,15 @@ fn original_tool_name(
 fn build_history(
     body: &Value,
     messages: &[Value],
-    model_id: &str,
+    resolved_model: &model::KiroResolvedModel,
     names: &mut KiroRequestToolNames,
 ) -> Result<Vec<Value>, ProxyError> {
     let mut history = Vec::new();
-    let prefix = if model::additional_request_fields(
-        body,
-        &model::resolve_catalog_authorized(model_id, None),
-    )
-    .ok()
-    .flatten()
-    .is_some()
+    let model_id = resolved_model.upstream_model_id.as_str();
+    let prefix = if model::additional_request_fields(body, resolved_model)
+        .ok()
+        .flatten()
+        .is_some()
     {
         None
     } else {
@@ -1485,6 +1463,7 @@ fn build_history(
                         &assistant_buffer,
                         names.mapped,
                         names.mode,
+                        names.product,
                     ));
                     assistant_buffer.clear();
                 }
@@ -1506,6 +1485,7 @@ fn build_history(
             &assistant_buffer,
             names.mapped,
             names.mode,
+            names.product,
         ));
     }
     if !user_buffer.is_empty() {
@@ -1607,6 +1587,7 @@ fn merge_assistant_messages(
     messages: &[&Value],
     tool_name_map: &mut HashMap<String, String>,
     tool_mode: ToolCompatibilityMode,
+    product: CodeWhispererProduct,
 ) -> Value {
     let mut content_parts = Vec::new();
     let mut tool_uses = Vec::new();
@@ -1618,7 +1599,10 @@ fn merge_assistant_messages(
         }
         tool_uses.extend(msg_tool_uses);
     }
-    let content = if content_parts.is_empty() && !tool_uses.is_empty() {
+    let content = if product == CodeWhispererProduct::AmazonQ
+        && content_parts.is_empty()
+        && !tool_uses.is_empty()
+    {
         " ".to_string()
     } else {
         content_parts.join("\n\n")
@@ -1803,9 +1787,20 @@ impl KiroRequestToolNames<'_> {
                     reference["tool_name"] = json!(map_tool_name(name, self.mapped, self.mode));
                     result.push(reference);
                 }
-                Some("image") => append_kiro_image(block, images),
-                Some("text") => text.extend(block.get("text").and_then(Value::as_str)),
-                _ => text.extend(block.as_str()),
+                Some("image") => {
+                    let before = images.len();
+                    append_kiro_image(block, images);
+                    if self.product == CodeWhispererProduct::Kiro && images.len() > before {
+                        text.push(format!(
+                            "[image #{} attached to this message]",
+                            images.len()
+                        ));
+                    }
+                }
+                Some("text") => {
+                    text.extend(block.get("text").and_then(Value::as_str).map(str::to_owned))
+                }
+                _ => text.extend(block.as_str().map(str::to_owned)),
             }
         }
         if !text.is_empty() || result.is_empty() {
@@ -2692,11 +2687,14 @@ impl SseBuilder {
             "cache_creation_input_tokens":usage.cache_creation_tokens
         });
         usage.apply_metering_fields(&mut usage_json);
+        let mut delta =
+            json!({"stop_reason":stop_reason,"stop_sequence":self.stop_reason.sequence()});
+        self.stop_reason.write_details(&mut delta);
         out.push(self.observed_sse(
             "message_delta",
             json!({
                 "type":"message_delta",
-                "delta":{"stop_reason":stop_reason,"stop_sequence":self.stop_reason.sequence()},
+                "delta":delta,
                 "usage":usage_json
             }),
         ));
@@ -3831,6 +3829,7 @@ fn kiro_event_bytes_to_anthropic_json_with_context_window(
         "stop_sequence": stop_reason.sequence(),
         "usage": usage_json
     });
+    stop_reason.write_details(&mut message);
     if !stop_reason.is_refusal() {
         if let Some(schema) = &tool_name_registry.structured_schema {
             structured::rewrite_message(&mut message, schema);
@@ -4229,7 +4228,7 @@ fn number_f64_value(value: &Value) -> Option<f64> {
 }
 
 fn context_window_size(model: &str) -> u64 {
-    model::fallback_context_window(model).0
+    model::fallback_context_window(model, CodeWhispererProduct::Kiro).0
 }
 
 fn estimate_tokens(text: &str) -> i32 {
@@ -5060,25 +5059,37 @@ mod tests {
         const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
         let image =
             json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}});
-        for content in [
-            json!([{"type":"text","text":"describe this"}, image.clone()]),
-            json!([{"type":"text","text":"describe this"}, {
-                "type":"tool_result","tool_use_id":"tool-1","content":[image.clone()]
-            }]),
+        let direct =
+            json!({"role":"user","content":[{"type":"text","text":"describe this"},image]});
+        let call = json!({"role":"assistant","content":[{"type":"tool_use","id":"tool-1","name":"screenshot","input":{}}]});
+        let receipt = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","content":[image]}]});
+        let orphan = json!({"type":"tool_result","tool_use_id":"unknown","content":[image]});
+        for (messages, expected, paired) in [
+            (json!([direct]), 1, false),
+            (
+                json!([{"role":"user","content":"capture"},call,receipt]),
+                1,
+                true,
+            ),
+            (json!([receipt]), 0, false),
+            (json!([{"role":"user","content":[image,orphan]}]), 1, false),
+            (
+                json!([{"role":"user","content":"capture"},call,
+                {"role":"user","content":[receipt["content"][0],orphan,receipt["content"][0]]}]),
+                1,
+                true,
+            ),
         ] {
-            let body = json!({
-                "model":"claude-sonnet-4-8",
-                "messages":[{"role":"user","content":content}]
-            });
+            let body = json!({"model":"claude-sonnet-4-8","messages":messages});
             let request = prepare_kiro_request(&server_account(), &body).unwrap();
-            assert_eq!(
-                request
-                    .body
-                    .pointer("/conversationState/currentMessage/userInputMessage/images")
-                    .and_then(Value::as_array)
-                    .map(Vec::len),
-                Some(1)
-            );
+            let user = &request.body["conversationState"]["currentMessage"]["userInputMessage"];
+            assert_eq!(user["images"].as_array().unwrap().len(), expected);
+            if paired {
+                assert_eq!(
+                    user["userInputMessageContext"]["toolResults"][0]["content"][0]["text"],
+                    "[image #1 attached to this message]"
+                );
+            }
         }
     }
 

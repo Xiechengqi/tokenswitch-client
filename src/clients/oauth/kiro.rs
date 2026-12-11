@@ -662,6 +662,7 @@ where
             &auth_region_value,
             &access_token,
             kiro_token_type_header(account),
+            machine_id.as_deref().unwrap_or(&account.id),
         )
         .await
         {
@@ -802,6 +803,7 @@ async fn discover_refresh_profile_arn(
     auth_region: &str,
     access_token: &str,
     token_type: Option<&str>,
+    machine_id: &str,
 ) -> Option<String> {
     #[cfg(test)]
     {
@@ -832,11 +834,17 @@ async fn discover_refresh_profile_arn(
         }
     }
 
-    discover_profile_arn(http, Some(auth_region), access_token, token_type)
-        .await
-        .ok()
-        .flatten()
-        .map(|(profile_arn, _)| profile_arn)
+    discover_profile_arn(
+        http,
+        Some(auth_region),
+        access_token,
+        token_type,
+        machine_id,
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|(profile_arn, _)| profile_arn)
 }
 
 async fn post_json(

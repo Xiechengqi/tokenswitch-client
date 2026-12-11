@@ -4,6 +4,26 @@ use crate::domain::accounts::store::Account;
 
 pub(crate) const DEFAULT_REGION: &str = "us-east-1";
 
+pub(crate) const DEFAULT_IDE_VERSION: &str = "2.3.0";
+
+pub(crate) fn retired_ide_version(status: u16, body: &[u8]) -> bool {
+    if status != 403 {
+        return false;
+    }
+    const CODE: &str = "FEATURE_NOT_SUPPORTED";
+    const MESSAGE: &str = "This version of Kiro is no longer supported";
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        return ["/reason", "/code", "/error/reason", "/error/code"]
+            .iter()
+            .any(|path| value.pointer(path).and_then(Value::as_str) == Some(CODE))
+            || value
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with(MESSAGE));
+    }
+    std::str::from_utf8(body).is_ok_and(|s| s.trim() == CODE || s.trim().starts_with(MESSAGE))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KiroApiDomain {
     Amazonaws,

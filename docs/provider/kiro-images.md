@@ -10,4 +10,8 @@ Kiro OAuth 和 Amazon Q OAuth 使用各自固定账号、产品、凭据、区�
 
 图片处理后重新核对账号实例、身份/凭据代次、产品/区域身份和 Provider revision/runtime fingerprint；绑定发生变化则拒绝使用结果。这些本地错误不授权刷新、换账号、换区域、换端点或重放生成。现有严格 EventStream CRC、终态、错误与使用量合同继续适用。
 
-`TOKENSWITCH_KIRO_API_DOMAIN=kiro` 为 Kiro 生成和 MCP 选择 `runtime.{region}.kiro.dev`，为绑定账号模型目录选择 `management.{region}.kiro.dev`。默认值为 `amazonaws`，域名族固定于进程生命周期。新域名的真实账号接受性仍为 `live_pending`。
+Kiro 在图片去重前按对话轮次配对工具调用和结果。孤立或重复结果里的截图不会挤掉有效截图。工具图片在发给上游的结果文本中标注同一条用户消息里的图片序号。
+
+设置 `TOKENSWITCH_KIRO_IMAGE_REUSE_SAMPLE=1` 后，debug 日志记录处理图片数、重复图片数和重复处理耗时。采样使用进程内随机密钥计算指纹，在最近 256 个指纹中匹配相同绑定与会话内的重复输入。默认关闭，采样状态只保留指纹和计数。
+
+`TOKENSWITCH_KIRO_API_DOMAIN=kiro` 为 Kiro 生成和 MCP 选择 `runtime.{region}.kiro.dev`，为模型目录、配置档案和额度查询选择 `management.{region}.kiro.dev`。默认值为 `amazonaws`，域名族固定于进程生命周期。新域名的真实账号接受性仍为 `live_pending`。

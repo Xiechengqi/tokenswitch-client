@@ -8,7 +8,7 @@ async fn kiro_enhancement_stop_metadata_survives_every_public_surface() {
             kiro::fixture_event_frame("assistantResponseEvent", &json!({"content":"answer"}));
         frames.extend(kiro::fixture_event_frame(
             "metadataEvent",
-            &json!({"stopReason":reason}),
+            &json!({"stopReason":reason,"stopDetails":{"refusal":{"category":"SAFETY","explanation":"cannot continue","internal":"private-marker"}}}),
         ));
         frames.extend(kiro::fixture_event_frame("endEvent", &json!({})));
         let (address, server) = spawn_kiro_eventstream_upstream(frames).await;
@@ -51,6 +51,15 @@ async fn kiro_enhancement_stop_metadata_survives_every_public_surface() {
                 assert_eq!(response.status(), StatusCode::OK);
                 let bytes = collect_response_body(response).await;
                 let text = String::from_utf8(bytes.clone()).unwrap();
+                assert!(!text.contains("private-marker"));
+                if route == ProxyRoute::ClaudeMessages && reason == "CONTENT_FILTERED" {
+                    assert!(
+                        text.contains(r#""category":"safety""#) && text.contains("cannot continue"),
+                        "{text}"
+                    );
+                } else if reason == "MAX_TOKENS" {
+                    assert!(!text.contains("cannot continue"));
+                }
                 let marker = match route {
                     ProxyRoute::ClaudeMessages => expected,
                     ProxyRoute::CodexChatCompletions => {
@@ -122,6 +131,15 @@ async fn kiro_enhancement_hosted_search_completes_on_bound_account_for_all_surfa
             "http://127.0.0.1:9/token".into(),
         )
         .await;
+        let share_id = "kiro-hosted-share";
+        install_bound_test_share(
+            &state,
+            share_id,
+            route.app(),
+            ProviderType::KiroOAuth,
+            &provider,
+        )
+        .await;
         for streaming in [false, true] {
             let mut body = match route {
                 ProxyRoute::CodexResponses => {
@@ -135,12 +153,11 @@ async fn kiro_enhancement_hosted_search_completes_on_bound_account_for_all_surfa
                 }
             };
             body["stream"] = json!(streaming);
-            let response = forward_for_test_surface(
+            let response = forward(
                 state.clone(),
                 route,
-                provider.clone(),
                 None,
-                HeaderMap::new(),
+                test_share_headers(share_id),
                 Bytes::from(body.to_string()),
             )
             .await
@@ -164,6 +181,41 @@ async fn kiro_enhancement_hosted_search_completes_on_bound_account_for_all_surfa
                     .snapshot()
                     .current(ProviderType::KiroOAuth, "kiro-hosted-account"),
                 0
+            );
+        }
+        let shares = state.shares.read().await;
+        let share = shares.get(share_id).unwrap();
+        assert_eq!(share.requests_count, 2);
+        assert_eq!(share.tokens_used, 60);
+        let usage = state.usage.read().await;
+        let parents: Vec<_> = usage
+            .logs
+            .iter()
+            .filter(|l| l.record_kind == UsageRecordKind::UserInference)
+            .collect();
+        assert_eq!(parents.len(), 2);
+        for parent in parents {
+            assert_eq!(parent.attempt_count, 2);
+            let mut rounds: Vec<_> = usage
+                .logs
+                .iter()
+                .filter(|l| l.parent_request_id.as_deref() == Some(parent.request_id.as_str()))
+                .collect();
+            rounds.sort_by_key(|l| l.attempt_count);
+            assert_eq!(
+                rounds.iter().map(|l| l.attempt_count).collect::<Vec<_>>(),
+                vec![1, 2]
+            );
+            assert!(rounds
+                .iter()
+                .all(|l| l.record_kind == UsageRecordKind::InternalSupplemental));
+            assert_eq!(
+                rounds.iter().filter_map(|l| l.input_tokens).sum::<u64>(),
+                20
+            );
+            assert_eq!(
+                rounds.iter().filter_map(|l| l.output_tokens).sum::<u64>(),
+                10
             );
         }
     }
@@ -639,4 +691,512 @@ async fn kiro_and_amazon_q_messages_preserve_stop_sequence_across_usage_events()
         assert_eq!(calls.load(Ordering::SeqCst), 4, "{case}");
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn kiro_search_progress_precedes_mcp_and_failure_or_cancel_settles_the_share_once() {
+    for (route, reject_at) in [
+        (ProxyRoute::ClaudeMessages, None),
+        (ProxyRoute::CodexResponses, Some("mcp")),
+        (ProxyRoute::CodexResponses, Some("generation")),
+    ] {
+        let cancel = reject_at.is_none();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let wait = release.clone();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let sent = sends.clone();
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refreshed = refreshes.clone();
+        let app = axum::Router::new().fallback(axum::routing::post(move |uri:axum::http::Uri, axum::Json(body):axum::Json<Value>| {
+            let wait = wait.clone();
+            let sent = sent.clone();
+            let refreshed = refreshed.clone();
+            async move {
+                if uri.path() == "/token" {
+                    refreshed.fetch_add(1, Ordering::SeqCst);
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                if uri.path().ends_with("/mcp") {
+                    wait.notified().await;
+                    if reject_at == Some("mcp") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    return axum::Json(json!({"jsonrpc":"2.0","id":body["id"],"result":{"content":[]}})).into_response();
+                }
+                if sent.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                let mut frames=kiro::fixture_event_frame("toolUseEvent",&json!({"toolUseId":"search","name":kiro::client_features::SEARCH_TOOL,"input":"{\"query\":\"news\"}","stop":true}));
+                frames.extend(kiro::fixture_event_frame("metadataEvent",&json!({"tokenUsage":{"inputTokens":10,"outputTokens":5}})));
+                frames.extend(kiro::fixture_event_frame("endEvent",&json!({})));
+                Response::new(Body::from(frames))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = forwarder_test_state(&format!(
+            "kiro-search-progress-{}",
+            reject_at.unwrap_or("cancel")
+        ));
+        let provider = install_kiro_test_provider_for_app(
+            &state,
+            route.app(),
+            "kiro-progress",
+            format!("http://{addr}"),
+            format!("http://{addr}/token"),
+        )
+        .await;
+        let share = "kiro-progress-share";
+        install_bound_test_share(
+            &state,
+            share,
+            route.app(),
+            ProviderType::KiroOAuth,
+            &provider,
+        )
+        .await;
+        let body = if cancel {
+            json!({"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"search"}],"tools":[{"type":"web_search_20250305","name":"web_search"}],"stream":true})
+        } else {
+            json!({"model":"claude-sonnet-4-8","input":"search","tools":[{"type":"web_search"}],"stream":true})
+        };
+        let response = forward(
+            state.clone(),
+            route,
+            None,
+            test_share_headers(share),
+            Bytes::from(body.to_string()),
+        )
+        .await
+        .unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first = std::str::from_utf8(&first).unwrap();
+        assert!(
+            first.contains(if cancel {
+                "server_tool_use"
+            } else {
+                "response.web_search_call.searching"
+            }),
+            "{first}"
+        );
+        assert!(!first.contains("web_search_tool_result"));
+        if cancel {
+            drop(stream);
+        } else {
+            release.notify_one();
+            let mut tail = String::new();
+            while let Some(frame) = stream.next().await {
+                tail.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
+            }
+            assert_eq!(
+                tail.matches("\"type\":\"response.failed\"").count(),
+                1,
+                "{tail}"
+            );
+            assert!(!tail.contains("response.completed"));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if state.shares.read().await.get(share).unwrap().requests_count == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            state.shares.read().await.get(share).unwrap().tokens_used,
+            15
+        );
+        assert_eq!(
+            sends.load(Ordering::SeqCst),
+            if reject_at == Some("generation") {
+                2
+            } else {
+                1
+            }
+        );
+        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn kiro_compaction_overflow_retries_only_big_results_and_reports_one_terminal() {
+    let observations = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let seen = observations.clone();
+    let app=axum::Router::new().fallback(axum::routing::post(move |axum::Json(body):axum::Json<Value>| {
+        let seen=seen.clone();
+        async move {
+            let n={let mut s=seen.lock().unwrap();s.push(body);s.len()};
+            if n==1 {return (StatusCode::BAD_REQUEST,axum::Json(json!({"reason":"CONTENT_LENGTH_EXCEEDS_THRESHOLD"}))).into_response();}
+            let mut frames=kiro::fixture_event_frame("metadataEvent",&json!({"stopReason":"MAX_TOKENS","tokenUsage":{"inputTokens":8,"outputTokens":2}}));
+            frames.extend(kiro::fixture_event_frame("endEvent",&json!({})));
+            Response::new(Body::from(frames))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = forwarder_test_state("kiro-compact-overflow");
+    let provider = install_kiro_test_provider_for_app(
+        &state,
+        AppKind::Codex,
+        "kiro-compact-overflow",
+        format!("http://{addr}"),
+        "http://127.0.0.1:9/token".into(),
+    )
+    .await;
+    let input = json!([{"role":"user","content":"keep this"},{"type":"function_call","call_id":"tool-a","name":"lookup","arguments":"{}"},
+        {"type":"function_call_output","call_id":"tool-a","output":format!("HEAD{}TAIL","字".repeat(12000))}]);
+    let response = forward_for_test_surface(
+        state.clone(),
+        ProxyRoute::CodexResponsesCompact,
+        provider.clone(),
+        None,
+        HeaderMap::new(),
+        Bytes::from(json!({"model":"claude-sonnet-4-8","stream":true,"input":input}).to_string()),
+    )
+    .await
+    .unwrap();
+    let out = String::from_utf8(collect_response_body(response).await).unwrap();
+    assert_eq!(
+        out.lines()
+            .filter(|l| *l == "event: response.incomplete")
+            .count(),
+        1,
+        "{out}"
+    );
+    assert!(
+        out.contains("max_output_tokens")
+            && !out.contains("response.output_item.added")
+            && !out.contains("response.completed")
+    );
+    {
+        let requests = observations.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let path="/conversationState/currentMessage/userInputMessage/userInputMessageContext/toolResults/0";
+        let first = requests[0].pointer(path).unwrap();
+        let second = requests[1].pointer(path).unwrap();
+        assert_eq!(first["toolUseId"], second["toolUseId"]);
+        let text = second.pointer("/content/0/text").unwrap().as_str().unwrap();
+        assert!(text.starts_with("HEAD") && text.ends_with("TAIL") && text.len() <= 25000);
+    }
+    let bad = json!({"model":"claude-sonnet-4-8","input":[{"type":"function_call_output","call_id":"orphan","output":"no"}]});
+    let error = forward_for_test_surface(
+        state,
+        ProxyRoute::CodexResponsesCompact,
+        provider,
+        None,
+        HeaderMap::new(),
+        Bytes::from(bad.to_string()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(observations.lock().unwrap().len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn kiro_signature_replay_changes_only_historical_reasoning() {
+    let state = forwarder_test_state("kiro-signature-replay");
+    let rotating_state = state.clone();
+    let seen = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let captured = seen.clone();
+    let app = axum::Router::new().fallback(axum::routing::post(
+        move |axum::Json(body): axum::Json<Value>| {
+            let captured = captured.clone();
+            let rotating_state = rotating_state.clone();
+            async move {
+                let n = {
+                    let mut requests = captured.lock().unwrap();
+                    requests.push(body);
+                    requests.len()
+                };
+                if n == 1 {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({"reason":"THINKING_SIGNATURE_INVALID"})),
+                    )
+                        .into_response();
+                }
+                if n == 3 {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({"message":"THINKING_SIGNATURE_INVALID"})),
+                    )
+                        .into_response();
+                }
+                if n == 4 {
+                    rotating_state
+                        .mutate_accounts_immediate(|accounts| {
+                            accounts.mark_refresh_success(
+                                "kiro-signature-account",
+                                crate::domain::accounts::store::AccountRefreshUpdate {
+                                    access_token: Some("rotated-during-request".into()),
+                                    ..Default::default()
+                                },
+                            );
+                        })
+                        .await
+                        .unwrap();
+                    return (StatusCode::BAD_REQUEST, "THINKING_SIGNATURE_INVALID\n")
+                        .into_response();
+                }
+                let mut frames =
+                    kiro::fixture_event_frame("assistantResponseEvent", &json!({"content":"ok"}));
+                frames.extend(kiro::fixture_event_frame("endEvent", &json!({})));
+                Response::new(Body::from(frames))
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = install_kiro_test_provider_for_app(
+        &state,
+        AppKind::Claude,
+        "kiro-signature",
+        format!("http://{addr}"),
+        "http://127.0.0.1:9/token".into(),
+    )
+    .await;
+    let body = json!({"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"check"},
+        {"role":"assistant","content":[{"type":"thinking","thinking":"historical","signature":"old-signature"},
+         {"type":"tool_use","id":"a","name":"lookup","input":{"reasoningContent":"literal"}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"reasoningContent"}]}]});
+    for status in [StatusCode::OK, StatusCode::BAD_REQUEST] {
+        let response = forward_for_test_surface(
+            state.clone(),
+            ProxyRoute::ClaudeMessages,
+            provider.clone(),
+            None,
+            HeaderMap::new(),
+            Bytes::from(body.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), status);
+        let bytes = collect_response_body(response).await;
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"message":"THINKING_SIGNATURE_INVALID"})
+            );
+        }
+    }
+    let error = forward_for_test_surface(
+        state,
+        ProxyRoute::ClaudeMessages,
+        provider,
+        None,
+        HeaderMap::new(),
+        Bytes::from(body.to_string()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, StatusCode::CONFLICT);
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let mut expected = requests[0].clone();
+    assert!(kiro::history::has_reasoning_signature(&expected));
+    kiro::history::strip_reasoning_signatures(&mut expected);
+    assert_eq!(expected, requests[1]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn kiro_actual_outbound_model_controls_preserve_effort_on_each_surface() {
+    let sent = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let seen = sent.clone();
+    let app = axum::Router::new().fallback(axum::routing::post(
+        move |axum::Json(body): axum::Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(body);
+                Response::new(Body::from(kiro_text_eventstream("ok")))
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (route, model, effort, expected) in [
+        (ProxyRoute::ClaudeMessages, "grok-4.7", "max", "xhigh"),
+        (ProxyRoute::CodexResponses, "gpt-5.6-sol", "xhigh", "xhigh"),
+        (
+            ProxyRoute::CodexChatCompletions,
+            "gpt-5.6-terra",
+            "none",
+            "none",
+        ),
+        (ProxyRoute::CodexChatCompletions, "grok-4.7", "low", "low"),
+    ] {
+        let state = forwarder_test_state(&format!("kiro-effort-{expected}"));
+        let provider = install_kiro_test_provider_for_app(
+            &state,
+            route.app(),
+            "kiro-effort",
+            format!("http://{addr}"),
+            "http://127.0.0.1:9/token".into(),
+        )
+        .await;
+        state
+            .mutate_providers_immediate(move |providers| {
+                providers.providers[0].provider.settings_config["modelMapping"] =
+                    json!({"mode":"single","upstreamModel":model});
+            })
+            .await
+            .unwrap();
+        let client_model = "claude-sonnet-4-8";
+        let mut body = json!({"model":client_model,"messages":[{"role":"user","content":"hi"}]});
+        match route {
+            ProxyRoute::ClaudeMessages => body["output_config"] = json!({"effort":effort}),
+            ProxyRoute::CodexChatCompletions => body["reasoning_effort"] = json!(effort),
+            _ => body = json!({"model":client_model,"input":"hi","reasoning":{"effort":effort}}),
+        }
+        let response = forward_for_test_surface(
+            state,
+            route,
+            provider,
+            None,
+            HeaderMap::new(),
+            Bytes::from(body.to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(response.status().is_success());
+        let request = sent.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            request["additionalModelRequestFields"],
+            json!({"reasoning":{"effort":expected}}),
+            "{route:?} for {model}: {request}"
+        );
+        assert_eq!(
+            request.pointer("/conversationState/currentMessage/userInputMessage/modelId"),
+            Some(&json!(model))
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn kiro_complete_usage_frames_survive_cancellation_mid_generation() {
+    let continue_stream = Arc::new(tokio::sync::Notify::new());
+    let gate = continue_stream.clone();
+    let app=axum::Router::new().fallback(axum::routing::post(move || {
+        let gate=gate.clone();
+        async move {
+            let chunks=async_stream::stream! {
+                yield Ok::<_,std::io::Error>(Bytes::from(kiro::fixture_event_frame("metadataEvent",&json!({"tokenUsage":{"inputTokens":12,"outputTokens":3}}))));
+                gate.notify_one();
+                std::future::pending::<()>().await;
+            };
+            Response::new(Body::from_stream(chunks))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = forwarder_test_state("kiro-partial-hosted");
+    let provider = install_kiro_test_provider_for_app(
+        &state,
+        AppKind::Claude,
+        "kiro-partial-hosted",
+        format!("http://{addr}"),
+        "http://127.0.0.1:9/token".into(),
+    )
+    .await;
+    let share = "kiro-partial-hosted-share";
+    install_bound_test_share(
+        &state,
+        share,
+        AppKind::Claude,
+        ProviderType::KiroOAuth,
+        &provider,
+    )
+    .await;
+    let body = json!({"model":"claude-sonnet-4-8","stream":true,"messages":[{"role":"user","content":"search"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]});
+    let response = forward(
+        state.clone(),
+        ProxyRoute::ClaudeMessages,
+        None,
+        test_share_headers(share),
+        Bytes::from(body.to_string()),
+    )
+    .await
+    .unwrap();
+    let mut stream = response.into_body().into_data_stream();
+    // Poll the actual response until the first keepalive. The generation is
+    // still blocked after delivering a complete usage frame and has no endEvent.
+    let first = tokio::time::timeout(Duration::from_secs(15), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!first.is_empty());
+    tokio::time::timeout(Duration::from_secs(2), continue_stream.notified())
+        .await
+        .unwrap();
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let shares = state.shares.read().await;
+            let s = shares.get(share).unwrap();
+            if s.requests_count == 1 && s.tokens_used == 15 {
+                break;
+            }
+            drop(shares);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn amazon_q_rejects_a_kiro_compaction_item_before_any_outbound_call() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async { StatusCode::BAD_GATEWAY }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = forwarder_test_state("amazonq-kiro-compact-item");
+    let base = format!("http://{addr}");
+    let (_, provider, _) = install_amazon_q_test_bundle(
+        &state,
+        "amazonq-compact-item",
+        base.clone(),
+        format!("{base}/models"),
+        base,
+    )
+    .await;
+    let input = json!({"model":"claude-sonnet-4-8","input":[{"type":"compaction","encrypted_content":"tokenswitch-kiro.compaction.v1:eA=="},
+        {"role":"user","content":"continue"}]});
+    let e = forward_for_test_surface(
+        state,
+        ProxyRoute::CodexResponses,
+        provider,
+        None,
+        HeaderMap::new(),
+        Bytes::from(input.to_string()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.status, StatusCode::BAD_REQUEST);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    server.abort();
 }

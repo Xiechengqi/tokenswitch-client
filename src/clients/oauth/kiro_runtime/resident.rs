@@ -78,21 +78,26 @@ impl RuntimeCache {
     }
 }
 
-fn catalog_bytes(key: &ModelCacheKey, descriptors: &[KiroModelDescriptor]) -> usize {
-    let mut bytes = std::mem::size_of::<(ModelCacheKey, CachedModels)>()
-        .saturating_add(std::mem::size_of::<usize>() * 2)
-        .saturating_mul(12);
-    for value in [
+pub(super) fn key_bytes(key: &ModelCacheKey) -> usize {
+    [
         &key.app,
         &key.provider_id,
         &key.runtime_fingerprint,
         &key.account_id,
         &key.profile_scope,
         &key.runtime_region,
-    ] {
-        bytes = bytes.saturating_add(value.capacity());
-    }
-    bytes = bytes
+    ]
+    .into_iter()
+    .fold(0usize, |bytes, value| {
+        bytes.saturating_add(value.capacity())
+    })
+}
+
+fn catalog_bytes(key: &ModelCacheKey, descriptors: &[KiroModelDescriptor]) -> usize {
+    let mut bytes = std::mem::size_of::<(ModelCacheKey, CachedModels)>()
+        .saturating_add(std::mem::size_of::<usize>() * 2)
+        .saturating_mul(12)
+        .saturating_add(key_bytes(key))
         .saturating_add(std::mem::size_of::<usize>() * 8)
         .saturating_add(
             descriptors

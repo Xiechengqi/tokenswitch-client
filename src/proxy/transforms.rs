@@ -7679,6 +7679,23 @@ fn apply_openai_reasoning_to_anthropic(
         .get("max_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_OPENAI_TO_ANTHROPIC_MAX_TOKENS);
+    if target == AnthropicTarget::Kiro {
+        if let Some(effort) = reasoning_effort {
+            let effort = effort.trim().to_ascii_lowercase();
+            let effort = match effort.as_str() {
+                "off" | "disabled" => "none",
+                "minimal" => "low",
+                "none" | "low" | "medium" | "high" | "xhigh" | "max" => &effort,
+                _ => return Err(TransformError::new("unsupported Kiro reasoning effort")),
+            };
+            output.insert(
+                "thinking".into(),
+                json!({"type": if effort == "none" { "disabled" } else { "adaptive" }}),
+            );
+            output.insert("output_config".into(), json!({"effort":effort}));
+            return Ok(());
+        }
+    }
     let adaptive_model = super::thinking::uses_adaptive_thinking(model);
     let adaptive_by_default = super::thinking::adaptive_thinking_is_default(model);
     let cannot_disable_thinking = super::thinking::thinking_cannot_be_disabled(model);

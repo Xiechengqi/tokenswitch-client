@@ -8,12 +8,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::domain::accounts::store::Account;
+use crate::infra::resident_flights::ResidentFlights;
 use crate::infra::resident_memory::{ResidentMemoryBudget, ResidentMemoryReservation};
 use crate::infra::time::now_ms;
 
 mod resident;
 
-pub const FALLBACK_IDE_VERSION: &str = "0.9.2";
+pub const FALLBACK_IDE_VERSION: &str = crate::domain::providers::kiro::DEFAULT_IDE_VERSION;
 #[cfg(not(test))]
 const IDE_METADATA_URL: &str =
     "https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json";
@@ -99,6 +100,12 @@ struct RuntimeCache {
 }
 
 static CACHE: LazyLock<Mutex<RuntimeCache>> = LazyLock::new(|| Mutex::new(RuntimeCache::default()));
+static CATALOG_FLIGHTS: LazyLock<ResidentFlights<ModelCacheKey>> = LazyLock::new(|| {
+    ResidentFlights::new(
+        crate::infra::resident_memory::process_resident_memory(),
+        resident::MAX_CACHED_CATALOGS,
+    )
+});
 
 pub(crate) fn request_identity_fingerprint(account: &Account, access_token: &str) -> [u8; 32] {
     let mut digest = Sha256::new();
@@ -193,6 +200,7 @@ pub(crate) struct ModelDiscoveryFailure {
     pub(crate) message: String,
     pub(crate) status: Option<reqwest::StatusCode>,
     pub(crate) later_page_failure: bool,
+    retired_version: bool,
     profile_arn_compatibility_error: bool,
 }
 
@@ -203,6 +211,7 @@ impl ModelDiscoveryFailure {
             message: message.into(),
             status: None,
             later_page_failure: false,
+            retired_version: false,
             profile_arn_compatibility_error: false,
         }
     }
@@ -213,6 +222,7 @@ impl ModelDiscoveryFailure {
             message: message.into(),
             status: None,
             later_page_failure: false,
+            retired_version: false,
             profile_arn_compatibility_error: false,
         }
     }
@@ -223,6 +233,7 @@ impl ModelDiscoveryFailure {
             message: message.into(),
             status: Some(status),
             later_page_failure: false,
+            retired_version: false,
             profile_arn_compatibility_error: false,
         }
     }
@@ -233,6 +244,7 @@ impl ModelDiscoveryFailure {
             message: message.into(),
             status: Some(status),
             later_page_failure: false,
+            retired_version: false,
             profile_arn_compatibility_error: false,
         }
     }
@@ -268,21 +280,26 @@ pub async fn effective_ide_version(http: &reqwest::Client) -> String {
 
     #[cfg(not(test))]
     {
-        let fetched =
-            tokio::time::timeout(Duration::from_secs(2), http.get(IDE_METADATA_URL).send())
+        let version = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut response = http
+                .get(IDE_METADATA_URL)
+                .send()
                 .await
-                .ok()
-                .and_then(Result::ok);
-        let version = match fetched {
-            Some(response) if response.status().is_success() => response
-                .json::<IdeMetadata>()
+                .ok()?
+                .error_for_status()
+                .ok()?;
+            let bytes = crate::infra::http::read_response_body_limited(&mut response, 64 * 1024)
                 .await
-                .ok()
-                .and_then(|metadata| metadata.current_release)
-                .map(|value| value.trim().to_string())
-                .filter(|value| valid_version(value)),
-            _ => None,
-        };
+                .ok()?;
+            serde_json::from_slice::<IdeMetadata>(&bytes)
+                .ok()?
+                .current_release
+                .map(|s| s.trim().to_owned())
+                .filter(|s| valid_version(s))
+        })
+        .await
+        .ok()
+        .flatten();
         if let Some(version) = version {
             CACHE.lock().await.publish_ide(&version, now);
             version
@@ -338,7 +355,7 @@ pub async fn model_catalog_scoped(
     endpoint_override: Option<&str>,
     request_timeout: Duration,
 ) -> KiroModelCatalog {
-    let now = now_ms().min(i64::MAX as u128) as i64;
+    let deadline = tokio::time::Instant::now() + request_timeout;
     let identity =
         match crate::domain::providers::kiro::operational_runtime_identity_from_account(account) {
             Ok(identity) => identity,
@@ -376,31 +393,39 @@ pub async fn model_catalog_scoped(
             .unwrap_or_else(|| "profileless_api_key".to_string()),
         runtime_region: identity.runtime_region.clone(),
     };
-    if let Some(cached) = CACHE
-        .lock()
-        .await
-        .models_snapshot(&cache_key, now, MODEL_CACHE_TTL_MS)
-    {
-        return KiroModelCatalog {
-            descriptors: cached.descriptors.as_ref().clone(),
-            source: "kiro_account_cache",
-            stale: false,
-            fetched_at_ms: Some(cached.fetched_at_ms),
-            failure_status: None,
-        };
+    if let Some(cached) = cached_catalog(&cache_key, false).await {
+        return cached;
     }
-
+    // Serialize discovery for this exact binding. A late success cannot reinstate
+    // a catalog after a later request received an authoritative denial.
+    let _flight = match tokio::time::timeout_at(
+        deadline,
+        CATALOG_FLIGHTS.lock(&cache_key, resident::key_bytes(&cache_key)),
+    )
+    .await
+    {
+        Ok(Some(guard)) => guard,
+        _ => {
+            return cached_catalog(&cache_key, true).await.unwrap_or_else(|| {
+                unavailable_model_catalog("kiro_model_discovery_transient_without_cache")
+            })
+        }
+    };
+    if let Some(cached) = cached_catalog(&cache_key, false).await {
+        return cached;
+    }
     let fetched = fetch_models(
         http,
         account,
         &identity,
         access_token,
         endpoint_override,
-        request_timeout,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
     )
     .await;
     match fetched {
         Ok(descriptors) => {
+            let now = now_ms().min(i64::MAX as u128) as i64;
             CACHE
                 .lock()
                 .await
@@ -415,31 +440,44 @@ pub async fn model_catalog_scoped(
         }
         Err(error) if error.kind == ModelDiscoveryFailureKind::Unavailable => {
             tracing::warn!(account_id = %account.id, error = %error, "Kiro model discovery rejected bound account capability");
-            unavailable_model_catalog_with_status("kiro_model_access_unavailable", error.status)
+            // A later transport outage cannot restore a catalog this request invalidated.
+            CACHE.lock().await.models.remove(&cache_key);
+            unavailable_model_catalog_with_status(
+                if error.retired_version {
+                    "kiro_ide_version_unsupported"
+                } else {
+                    "kiro_model_access_unavailable"
+                },
+                error.status,
+            )
         }
         Err(error) => {
             tracing::warn!(account_id = %account.id, error = %error, "Kiro model discovery failed transiently");
-            if let Some(cached) =
-                CACHE
-                    .lock()
-                    .await
-                    .models_snapshot(&cache_key, now, STALE_MODEL_CACHE_TTL_MS)
-            {
-                KiroModelCatalog {
-                    descriptors: cached.descriptors.as_ref().clone(),
-                    source: "kiro_account_cache",
-                    stale: true,
-                    fetched_at_ms: Some(cached.fetched_at_ms),
-                    failure_status: None,
-                }
-            } else {
+            cached_catalog(&cache_key, true).await.unwrap_or_else(|| {
                 unavailable_model_catalog_with_status(
                     "kiro_model_discovery_transient_without_cache",
                     error.status,
                 )
-            }
+            })
         }
     }
+}
+
+async fn cached_catalog(key: &ModelCacheKey, stale: bool) -> Option<KiroModelCatalog> {
+    let now = now_ms().min(i64::MAX as u128) as i64;
+    let ttl = if stale {
+        STALE_MODEL_CACHE_TTL_MS
+    } else {
+        MODEL_CACHE_TTL_MS
+    };
+    let cached = CACHE.lock().await.models_snapshot(key, now, ttl)?;
+    Some(KiroModelCatalog {
+        descriptors: cached.descriptors.as_ref().clone(),
+        source: "kiro_account_cache",
+        stale: now.saturating_sub(cached.fetched_at_ms) >= MODEL_CACHE_TTL_MS,
+        fetched_at_ms: Some(cached.fetched_at_ms),
+        failure_status: None,
+    })
 }
 
 #[cfg(test)]
@@ -617,7 +655,8 @@ async fn fetch_models_with_profile_fallback(
                 }
                 Err(error) => {
                     let retry_region = error.status == Some(reqwest::StatusCode::FORBIDDEN)
-                        && !error.later_page_failure;
+                        && !error.later_page_failure
+                        && !error.retired_version;
                     last_failure = Some(error);
                     if !retry_region {
                         return Err(last_failure.expect("failure was set"));
@@ -678,7 +717,8 @@ pub(crate) async fn fetch_models_for_api_key(
 ) -> Result<Vec<String>, String> {
     let region = crate::domain::providers::kiro::normalize_region(region)
         .ok_or_else(|| "invalid Kiro runtime region".to_string())?;
-    let host = format!("q.{region}.amazonaws.com");
+    let host =
+        crate::domain::providers::kiro::KiroApiDomain::configured()?.management_host(&region);
     let url = format!("https://{host}/ListAvailableModels?origin=AI_EDITOR");
     fetch_models_request(
         http,
@@ -711,6 +751,13 @@ async fn fetch_models_request(
     .map_err(|_| ModelDiscoveryFailure::transient("model discovery timed out"))?
 }
 
+pub(super) fn management_user_agents(version: &str, machine_id: &str) -> (String, String) {
+    let identity = format!("KiroIDE-{version}-{machine_id}");
+    let amz = format!("aws-sdk-js/1.0.0 {identity}");
+    let user_agent = format!("aws-sdk-js/1.0.0 ua/2.1 os/macos lang/js md/nodejs#22.22.0 api/codewhispererruntime#1.0.0 m/N,E {identity}");
+    (amz, user_agent)
+}
+
 async fn read_models_pages(
     http: &reqwest::Client,
     url: &str,
@@ -719,18 +766,12 @@ async fn read_models_pages(
     machine_id: &str,
     token_type: Option<&str>,
 ) -> Result<Vec<KiroModelDescriptor>, ModelDiscoveryFailure> {
+    let version = effective_ide_version(http).await;
+    let (amz_user_agent, user_agent) = management_user_agents(&version, machine_id);
     let mut request = http
         .get(url)
-        .header(
-            "x-amz-user-agent",
-            format!("aws-sdk-js/1.0.0 KiroIDE-{FALLBACK_IDE_VERSION}-{machine_id}"),
-        )
-        .header(
-            "user-agent",
-            format!(
-                "aws-sdk-js/1.0.0 ua/2.1 os/macos lang/js md/nodejs#22.22.0 api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{FALLBACK_IDE_VERSION}-{machine_id}"
-            ),
-        )
+        .header("x-amz-user-agent", amz_user_agent)
+        .header("user-agent", user_agent)
         .header("host", host)
         .header("authorization", format!("Bearer {access_token}"))
         .header("connection", "close");
@@ -761,6 +802,16 @@ async fn read_models_pages(
             })?;
         remaining -= bytes.len();
         if !status.is_success() {
+            if crate::domain::providers::kiro::retired_ide_version(status.as_u16(), &bytes) {
+                return Err(ModelDiscoveryFailure {
+                    retired_version: true,
+                    later_page_failure: page > 0,
+                    ..ModelDiscoveryFailure::unavailable_with_status(
+                        "Kiro IDE version is no longer supported",
+                        status,
+                    )
+                });
+            }
             let message = format!("Kiro catalog page returned {status}");
             let failure = if status.is_server_error()
                 || matches!(
@@ -863,9 +914,18 @@ pub fn model_discovery_url(account: &Account) -> Result<String, String> {
     let identity =
         crate::domain::providers::kiro::operational_runtime_identity_from_account(account)
             .map_err(|error| format!("bound account has {error}"))?;
-    let region = discovery_region_candidates(&identity.runtime_region)[0];
+    let domain = crate::domain::providers::kiro::KiroApiDomain::configured()?;
+    let region = match domain {
+        crate::domain::providers::kiro::KiroApiDomain::Amazonaws => {
+            discovery_region_candidates(&identity.runtime_region)[0]
+        }
+        crate::domain::providers::kiro::KiroApiDomain::Kiro => &identity.runtime_region,
+    };
     discovery_url(
-        &format!("https://q.{region}.amazonaws.com/ListAvailableModels?origin=AI_EDITOR"),
+        &format!(
+            "https://{}/ListAvailableModels?origin=AI_EDITOR",
+            domain.management_host(region)
+        ),
         identity.profile_arn.as_deref(),
     )
     .map_err(|error| error.to_string())
@@ -1005,6 +1065,12 @@ mod tests {
                     |headers: axum::http::HeaderMap,
                      Query(query): Query<BTreeMap<String, String>>| async move {
                         assert_eq!(headers["authorization"], "Bearer fixture");
+                        let ua = headers["x-amz-user-agent"].to_str().unwrap();
+                        assert!(headers["user-agent"]
+                            .to_str()
+                            .unwrap()
+                            .contains(ua.split_whitespace().last().unwrap()));
+                        assert!(ua.ends_with("-machine"));
                         assert_eq!(query["profileArn"], "profile-fixture");
                         match (
                             query.get("nextToken").map(String::as_str),
@@ -1018,6 +1084,11 @@ mod tests {
                                 Json(json!({"models":[{"modelId":"model-two"}],"nextToken":"p+/="}))
                                     .into_response()
                             }
+                            (Some("p+/="), "retired") => (
+                                StatusCode::FORBIDDEN,
+                                Json(json!({"reason":"FEATURE_NOT_SUPPORTED"})),
+                            )
+                                .into_response(),
                             (Some("p+/="), "deny") => StatusCode::FORBIDDEN.into_response(),
                             (Some("p+/="), _) => {
                                 Json(json!({"models":[{"modelId":"model-two"}]})).into_response()
@@ -1062,6 +1133,12 @@ mod tests {
             .unwrap_err()
             .message
             .contains("continuation"));
+        let retired = fetch("retired").await.unwrap_err();
+        assert!(
+            retired.retired_version
+                && retired.later_page_failure
+                && !retired.profile_arn_compatibility_error
+        );
         let denied = fetch("deny").await.unwrap_err();
         assert_eq!(denied.status, Some(StatusCode::FORBIDDEN));
         assert!(denied.later_page_failure);
@@ -1607,6 +1684,10 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_success_does_not_reuse_same_scope_stale_catalog() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_route = entered.clone();
+        let release_route = release.clone();
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -1620,7 +1701,19 @@ mod tests {
             )
             .route(
                 "/malformed",
-                axum::routing::get(|| async { axum::Json(json!({"unexpected": []})) }),
+                axum::routing::get(move || {
+                    let entered = entered_route.clone();
+                    let release = release_route.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        axum::Json(json!({"unexpected": []}))
+                    }
+                }),
+            )
+            .route(
+                "/offline",
+                axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
             );
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -1676,17 +1769,36 @@ mod tests {
             .fetched_at_ms =
             (now_ms().min(i64::MAX as u128) as i64).saturating_sub(MODEL_CACHE_TTL_MS);
 
+        let malformed_url = format!("http://{address}/malformed");
         let malformed = model_catalog_scoped(
             &http,
             &account,
             &scope,
-            Some(&format!("http://{address}/malformed")),
+            Some(&malformed_url),
             Duration::from_secs(2),
-        )
-        .await;
+        );
+        let overlapping = async {
+            entered.notified().await;
+            let url = format!("http://{address}/offline");
+            let next =
+                model_catalog_scoped(&http, &account, &scope, Some(&url), Duration::from_secs(2));
+            tokio::pin!(next);
+            assert!(tokio::time::timeout(Duration::from_millis(30), &mut next)
+                .await
+                .is_err());
+            release.notify_one();
+            next.await
+        };
+        let (malformed, offline) = tokio::join!(malformed, overlapping);
         assert!(malformed.descriptors.is_empty());
         assert_eq!(malformed.source, "kiro_model_access_unavailable");
         assert!(!malformed.stale);
+        assert_eq!(
+            offline.source,
+            "kiro_model_discovery_transient_without_cache"
+        );
+        assert!(offline.descriptors.is_empty());
+        assert!(!CACHE.lock().await.models.contains_key(&key));
         server.abort();
     }
 

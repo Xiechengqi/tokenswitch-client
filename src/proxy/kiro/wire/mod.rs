@@ -13,6 +13,14 @@ pub(crate) use event::{parse_event, Event};
 pub(crate) use frame::crc32;
 pub(crate) use frame::Frame;
 
+/// Examine one complete frame in an already-owned transport buffer, without a second decoder buffer.
+pub(super) fn first_frame(bytes: &[u8]) -> Result<Option<(Frame, usize)>, WireError> {
+    match frame::parse_frame(bytes, frame::DEFAULT_MAX_FRAME_LENGTH, usize::MAX)? {
+        frame::ParseOutcome::Incomplete => Ok(None),
+        frame::ParseOutcome::Complete { frame, consumed } => Ok(Some((frame, consumed))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

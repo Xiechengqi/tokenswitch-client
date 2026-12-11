@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+use crate::domain::providers::model::ProviderType;
 use crate::proxy::request_memory::{
     retained_json_bytes, RequestMemoryBudget, RequestMemoryComponent, RequestMemoryReservation,
 };
@@ -39,6 +40,7 @@ struct ImageWork {
     cancelled: Option<Arc<AtomicBool>>,
     pixels: usize,
     encodes: usize,
+    reuse_scope: Option<u64>,
     // Processed fields stay charged until the enclosing body reservation has
     // adopted them, including when later images expand from compact inputs.
     retained_outputs: Vec<RequestMemoryReservation>,
@@ -100,17 +102,28 @@ pub(super) async fn prepare_bounded(
     budget: Option<&RequestMemoryBudget>,
     memory: Option<RequestMemoryReservation>,
     timeout: Duration,
+    provider: ProviderType,
+    scope: &str,
 ) -> Result<(Value, Option<RequestMemoryReservation>), ProxyError> {
     let pool = IMAGE_JOBS
         .get_or_init(|| Arc::new(Semaphore::new(MAX_BLOCKING_JOBS)))
         .clone();
+    static SAMPLE_ENABLED: OnceLock<bool> = OnceLock::new();
+    let reuse_scope = (provider == ProviderType::KiroOAuth
+        && *SAMPLE_ENABLED.get_or_init(|| {
+            std::env::var("TOKENSWITCH_KIRO_IMAGE_REUSE_SAMPLE").as_deref() == Ok("1")
+        }))
+    .then(|| sample_hash(scope));
     run_bounded(
         body,
         budget,
         memory,
         timeout,
         pool,
-        prepare_images_controlled,
+        move |body, budget, work| {
+            work.reuse_scope = reuse_scope;
+            prepare_request_input(body, provider, budget, work)
+        },
     )
     .await
 }
@@ -176,14 +189,27 @@ struct PreparedImage {
 
 #[cfg(test)]
 pub(super) fn prepare_anthropic_images(body: &mut Value) -> Result<(), ProxyError> {
-    prepare_anthropic_images_with_memory(body, None)
+    validate_image_placement(body)?;
+    prepare_images_controlled(body, None, &mut ImageWork::default())
 }
 
 pub(super) fn prepare_anthropic_images_with_memory(
     body: &mut Value,
+    provider: ProviderType,
     request_memory: Option<&RequestMemoryBudget>,
 ) -> Result<(), ProxyError> {
-    prepare_images_controlled(body, request_memory, &mut ImageWork::default())
+    prepare_request_input(body, provider, request_memory, &mut ImageWork::default())
+}
+
+fn prepare_request_input(
+    body: &mut Value,
+    provider: ProviderType,
+    budget: Option<&RequestMemoryBudget>,
+    work: &mut ImageWork,
+) -> Result<(), ProxyError> {
+    validate_image_placement(body)?;
+    super::history::prepare_messages(body, provider == ProviderType::KiroOAuth)?;
+    prepare_images_controlled(body, budget, work)
 }
 
 fn prepare_images_controlled(
@@ -192,7 +218,6 @@ fn prepare_images_controlled(
     work: &mut ImageWork,
 ) -> Result<(), ProxyError> {
     work.checkpoint()?;
-    validate_image_placement(body)?;
     let mut hashes = Vec::new();
     visit_image_blocks(body, &mut |block| {
         work.checkpoint()?;
@@ -228,7 +253,11 @@ fn prepare_images_controlled(
             });
             return Ok(());
         }
+        let started = work.reuse_scope.map(|_| std::time::Instant::now());
         let prepared = prepare_image_controlled(data, request_memory, work)?;
+        if let (Some(scope), Some(started)) = (work.reuse_scope, started) {
+            observe_reuse(scope, &digest, started.elapsed());
+        }
         if let Some(memory) = prepared.memory.as_ref() {
             memory
                 .resize(
@@ -572,6 +601,52 @@ fn magic_format(bytes: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else {
         None
+    }
+}
+
+// A per-process keyed sample retains fingerprints only. The bounded window
+// measures repeat work after in-request deduplication, within the same binding/session.
+fn sample_hash<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
+    use std::hash::BuildHasher;
+    static KEY: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+    KEY.get_or_init(Default::default).hash_one(value)
+}
+
+#[derive(Default)]
+struct ReuseSample {
+    recent: std::collections::VecDeque<u64>,
+    images: u64,
+    repeats: u64,
+    repeat_ms: u64,
+}
+
+impl ReuseSample {
+    fn observe(&mut self, key: u64, elapsed: Duration) {
+        const WINDOW: usize = 256;
+        self.images = self.images.saturating_add(1);
+        if let Some(i) = self.recent.iter().position(|k| *k == key) {
+            self.recent.remove(i);
+            self.repeats = self.repeats.saturating_add(1);
+            self.repeat_ms = self
+                .repeat_ms
+                .saturating_add(elapsed.as_millis().min(u64::MAX as u128) as u64);
+        } else if self.recent.len() == WINDOW {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(key);
+    }
+}
+
+fn observe_reuse(scope: u64, digest: &[u8; 32], elapsed: Duration) {
+    static SAMPLE: OnceLock<std::sync::Mutex<ReuseSample>> = OnceLock::new();
+    if let Ok(mut sample) = SAMPLE.get_or_init(Default::default).lock() {
+        sample.observe(sample_hash(&(scope, digest)), elapsed);
+        tracing::debug!(
+            processed_images = sample.images,
+            repeat_images = sample.repeats,
+            repeat_processing_ms = sample.repeat_ms,
+            "Kiro image reuse sample"
+        );
     }
 }
 
@@ -1055,6 +1130,22 @@ mod tests {
     }
 
     #[test]
+    fn kiro_image_reuse_sample_is_scoped_and_bounded() {
+        let mut sample = ReuseSample::default();
+        let time = Duration::from_millis(3);
+        for key in [("one", 1), ("two", 1), ("one", 1)] {
+            sample.observe(sample_hash(&key), time);
+        }
+        assert_eq!((sample.images, sample.repeats, sample.repeat_ms), (3, 1, 3));
+        for i in 2..=258 {
+            sample.observe(sample_hash(&("one", i)), time);
+        }
+        sample.observe(sample_hash(&("one", 1)), time);
+        assert_eq!(sample.recent.len(), 256);
+        assert_eq!(sample.repeats, 1);
+    }
+
+    #[test]
     fn image_decode_working_set_obeys_request_memory_budget() {
         let mut body = json!({
             "messages": [{
@@ -1071,7 +1162,9 @@ mod tests {
         });
         let budget = RequestMemoryBudget::new(PNG_1X1.len().saturating_add(1));
 
-        let error = prepare_anthropic_images_with_memory(&mut body, Some(&budget)).unwrap_err();
+        let error =
+            prepare_anthropic_images_with_memory(&mut body, ProviderType::KiroOAuth, Some(&budget))
+                .unwrap_err();
 
         assert!(error.is_request_memory_exhausted(), "{error:?}");
         assert!(budget.is_exhausted());

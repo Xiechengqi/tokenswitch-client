@@ -4,6 +4,7 @@ use serde_json::Value;
 pub(super) struct StopReason {
     reason: Option<&'static str>,
     sequence: Option<String>,
+    details: Option<Value>,
 }
 
 impl StopReason {
@@ -24,6 +25,30 @@ impl StopReason {
             Some(_) => return,
             _ => self.reason,
         };
+        if self.is_refusal() {
+            let refusal = payload.pointer("/stopDetails/refusal");
+            let mut details = serde_json::Map::new();
+            for (key, limit) in [("category", 128), ("explanation", 4096)] {
+                if let Some(text) = refusal
+                    .and_then(|r| r.get(key))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let end = text.floor_char_boundary(limit.min(text.len()));
+                    let value = if key == "category" {
+                        text[..end].to_ascii_lowercase()
+                    } else {
+                        text[..end].to_owned()
+                    };
+                    details.insert(key.into(), Value::String(value));
+                }
+            }
+            if !details.is_empty() {
+                details.insert("type".into(), Value::String("refusal".into()));
+                self.details = Some(Value::Object(details));
+            }
+        }
         if self.reason == Some("stop_sequence") {
             if let Some(matched) = payload
                 .get("stopSequence")
@@ -52,8 +77,15 @@ impl StopReason {
             .flatten()
     }
 
+    pub(super) fn write_details(&self, target: &mut Value) {
+        if let Some(details) = &self.details {
+            target["stop_details"] = details.clone();
+        }
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         self.sequence.as_ref().map_or(0, String::capacity)
+            + self.details.as_ref().map_or(0, super::retained_json_bytes)
     }
 }
 

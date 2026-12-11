@@ -7,6 +7,7 @@ use crate::proxy::{ProxyError, ProxyRoute};
 pub(crate) const SEARCH_TOOL: &str = "tokenswitch_kiro_web_search";
 pub(crate) const MAX_SEARCH_ROUNDS: usize = 5;
 const COMPACTION_PREFIX: &str = "tokenswitch-kiro.compaction.v1:";
+const MAX_SUMMARY_BYTES: usize = 65_536;
 
 pub(crate) struct SearchPolicy {
     pub max_uses: usize,
@@ -126,9 +127,6 @@ pub(crate) fn operation(
             "Kiro request must be a JSON object",
         ));
     }
-    if route == ProxyRoute::CodexResponsesCompact {
-        return Ok(Some(Operation::Compact));
-    }
     if let Some(items) = body.get("input").and_then(Value::as_array) {
         let triggers: Vec<_> = items
             .iter()
@@ -136,13 +134,21 @@ pub(crate) fn operation(
             .filter(|(_, item)| item["type"] == "compaction_trigger")
             .collect();
         if !triggers.is_empty() {
-            if triggers.len() != 1 || triggers[0].0 + 1 != items.len() {
+            if !matches!(
+                route,
+                ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact
+            ) || triggers.len() != 1
+                || triggers[0].0 + 1 != items.len()
+            {
                 return Err(ProxyError::bad_request(
                     "Kiro compaction requires exactly one final compaction_trigger",
                 ));
             }
             return Ok(Some(Operation::Compact));
         }
+    }
+    if route == ProxyRoute::CodexResponsesCompact {
+        return Ok(Some(Operation::Compact));
     }
     if body
         .get("tool_choice")
@@ -169,11 +175,12 @@ pub(crate) fn hosted_search(tool: &Value) -> bool {
 }
 
 pub(crate) fn prepare_source(source: &mut Value, operation: Operation) -> Result<(), ProxyError> {
-    restore_compaction(source)?;
     if matches!(operation, Operation::Compact) {
         if let Some(items) = source.get_mut("input").and_then(Value::as_array_mut) {
             items.retain(|item| item["type"] != "compaction_trigger");
+            validate_compact_tools(items)?;
         }
+        restore_compaction(source)?;
         source
             .as_object_mut()
             .expect("JSON request object")
@@ -184,6 +191,145 @@ pub(crate) fn prepare_source(source: &mut Value, operation: Operation) -> Result
     // response retains the client's streaming choice and emits keepalives.
     source["stream"] = json!(false);
     Ok(())
+}
+
+/// Validate original Responses items before the general conversation adapter can merge turns
+/// or drop incomplete calls. Only an unanswered suffix can be closed as interrupted.
+fn validate_compact_tools(items: &mut Vec<Value>) -> Result<(), ProxyError> {
+    use std::collections::{HashMap, HashSet};
+    let mut seen = HashSet::new();
+    let mut pending = HashMap::new();
+    let mut order = Vec::new();
+    let mut receiving = false;
+    for item in items.iter() {
+        let kind = item["type"].as_str().unwrap_or("message");
+        let output_kind = match kind {
+            "function_call" => Some("function_call_output"),
+            "custom_tool_call" => Some("custom_tool_call_output"),
+            "tool_search_call" => Some("tool_search_output"),
+            _ => None,
+        };
+        if output_kind.is_some()
+            || matches!(
+                kind,
+                "function_call_output" | "custom_tool_call_output" | "tool_search_output"
+            )
+        {
+            let id = item["call_id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    ProxyError::bad_request("Kiro compaction tool item requires a call_id")
+                })?;
+            if let Some(output) = output_kind {
+                if receiving && !pending.is_empty()
+                    || !seen.insert(id)
+                    || item["status"] == "incomplete"
+                {
+                    return Err(ProxyError::bad_request(
+                        "Kiro compaction has an ambiguous or incomplete tool call",
+                    ));
+                }
+                receiving = false;
+                order.push(id);
+                pending.insert(id, output);
+            } else if pending.remove(id) != Some(kind) {
+                return Err(ProxyError::bad_request(
+                    "Kiro compaction tool result has no matching call",
+                ));
+            } else {
+                receiving = true;
+            }
+        } else if !pending.is_empty() && kind != "reasoning" {
+            return Err(ProxyError::bad_request(
+                "Kiro compaction tool results must follow their calls",
+            ));
+        }
+    }
+    let interrupted: Vec<_> = order
+        .into_iter()
+        .filter_map(|id| Some((id, pending.get(id)?)))
+        .map(|(id, kind)| {
+            json!({
+                "type": kind, "call_id": id, "is_error": true,
+                "output": "Tool execution was interrupted before compaction and produced no result."
+            })
+        })
+        .collect();
+    items.extend(interrupted);
+    Ok(())
+}
+
+const COMPACT_TOOL_BYTES: usize = 25_000;
+
+/// Only tool-result text is eligible. Preserve images, tool references and IDs.
+pub(crate) fn bound_compact_tool_outputs(request: &mut Value) -> bool {
+    let Some(messages) = request.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut texts = Vec::new();
+    for message in messages {
+        if message["role"] != "user" {
+            continue;
+        }
+        for result in message["content"].as_array_mut().into_iter().flatten() {
+            if result["type"] != "tool_result" {
+                continue;
+            }
+            match result.get_mut("content") {
+                Some(Value::String(text)) => texts.push(text),
+                Some(Value::Array(blocks)) => {
+                    for b in blocks {
+                        if b["type"] == "text" {
+                            if let Some(Value::String(text)) = b.get_mut("text") {
+                                texts.push(text);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let total = texts.iter().fold(0usize, |n, s| n.saturating_add(s.len()));
+    if total <= COMPACT_TOOL_BYTES {
+        return false;
+    }
+    const MARK: &str = "\n[tool output truncated for compaction]\n";
+    let floor = (COMPACT_TOOL_BYTES / texts.len()).min(1024);
+    let mut excess = total - COMPACT_TOOL_BYTES;
+    for text in texts {
+        if excess == 0 {
+            break;
+        }
+        let cut = excess.min(text.len().saturating_sub(floor));
+        if cut == 0 {
+            continue;
+        }
+        let target = text.len() - cut;
+        let marker = if target >= MARK.len() { MARK } else { "" };
+        let keep = target - marker.len();
+        let head = text.floor_char_boundary(keep / 2);
+        let tail = text.ceil_char_boundary(text.len() - (keep - keep / 2));
+        let removed = (tail - head) - marker.len();
+        text.replace_range(head..tail, marker);
+        excess = excess.saturating_sub(removed);
+    }
+    true
+}
+
+pub(crate) fn exact_error_code(body: &[u8], expected: &str) -> bool {
+    serde_json::from_slice::<Value>(body).ok().is_some_and(|v| {
+        [
+            "/reason",
+            "/code",
+            "/__type",
+            "/error/code",
+            "/error/reason",
+        ]
+        .iter()
+        .any(|p| v.pointer(p).and_then(Value::as_str) == Some(expected))
+    })
 }
 
 pub(crate) fn restore_compaction(source: &mut Value) -> Result<(), ProxyError> {
@@ -200,7 +346,7 @@ pub(crate) fn restore_compaction(source: &mut Value) -> Result<(), ProxyError> {
             .and_then(|value| value.strip_prefix(COMPACTION_PREFIX))
             .ok_or_else(|| ProxyError::bad_request("Kiro cannot restore this compaction item"))?;
         use base64::Engine;
-        if encoded.len() > 90_000 {
+        if encoded.len() > MAX_SUMMARY_BYTES.div_ceil(3) * 4 {
             return Err(ProxyError::bad_request("Kiro compaction item is too large"));
         }
         let bytes = base64::engine::general_purpose::STANDARD
@@ -208,6 +354,11 @@ pub(crate) fn restore_compaction(source: &mut Value) -> Result<(), ProxyError> {
             .map_err(|_| ProxyError::bad_request("Kiro compaction item is malformed"))?;
         let summary = String::from_utf8(bytes)
             .map_err(|_| ProxyError::bad_request("Kiro compaction summary must be UTF-8"))?;
+        if summary.len() > MAX_SUMMARY_BYTES || summary.trim().is_empty() {
+            return Err(ProxyError::bad_request(
+                "Kiro compaction summary has an invalid length",
+            ));
+        }
         *item = json!({"type":"message","role":"user","content":[{"type":"input_text",
             "text":format!("<prior-conversation-summary>\n{summary}\n</prior-conversation-summary>")}]});
     }
@@ -351,16 +502,39 @@ pub(crate) fn compact_response(message: &Value) -> Result<Value, ProxyError> {
         .filter(|block| block["type"] == "text")
         .filter_map(|block| block.get("text").and_then(Value::as_str))
         .collect::<String>();
-    if message["stop_reason"] != "end_turn" || summary.trim().is_empty() || summary.len() > 65_536 {
-        return Err(ProxyError::bad_gateway(
-            "Kiro compaction did not produce a complete bounded summary",
-        ));
+    let mut response = json!({
+        "id":format!("resp_{}",next_uuid_like("compaction-response")), "object":"response",
+        "created_at":super::unix_timestamp_secs(), "model":message["model"],"output":[],
+        "usage":crate::proxy::transforms::openai_responses_usage_from_anthropic_usage(message.get("usage")),
+        "error":null,"incomplete_details":null
+    });
+    let failure = match message["stop_reason"].as_str() {
+        Some("max_tokens") => {
+            response["status"] = json!("incomplete");
+            response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+            None
+        }
+        Some("model_context_window_exceeded") => Some((
+            "context_length_exceeded",
+            "Kiro compaction exceeded the context window",
+        )),
+        Some("refusal") => Some(("content_filter", "Kiro refused the compaction request")),
+        Some("end_turn") if !summary.trim().is_empty() && summary.len() <= MAX_SUMMARY_BYTES => {
+            use base64::Engine;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(summary.as_bytes());
+            response["status"] = json!("completed");
+            response["output"] = json!([{"type":"compaction","id":format!("cmp_{}",next_uuid_like("compaction-item")),"encrypted_content":format!("{COMPACTION_PREFIX}{encoded}")}]);
+            None
+        }
+        _ => Some((
+            "compaction_error",
+            "Kiro did not produce a complete bounded summary",
+        )),
+    };
+    if let Some((code, text)) = failure {
+        response["status"] = json!("failed");
+        response["error"] = json!({"code":code,"message":text});
     }
-    use base64::Engine;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(summary.as_bytes());
-    let mut response = crate::proxy::transforms::anthropic_response_to_openai_responses(message)
-        .map_err(|error| ProxyError::bad_gateway(error.to_string()))?;
-    response["output"] = json!([{"type":"compaction","id":format!("cmp_{}",next_uuid_like("compaction-item")),"encrypted_content":format!("{COMPACTION_PREFIX}{encoded}")}]);
     Ok(response)
 }
 
@@ -409,22 +583,23 @@ pub(crate) fn finish_structured(message: &mut Value, request: &Value) {
     }
 }
 
-pub(crate) fn message_sse(message: &Value) -> bytes::Bytes {
+pub(crate) fn message_sse(
+    message: &Value,
+    blocks: &[Value],
+    offset: usize,
+    terminal: bool,
+) -> bytes::Bytes {
     let mut output = Vec::new();
-    let mut initial = message.clone();
-    initial["content"] = json!([]);
-    initial["stop_reason"] = Value::Null;
-    initial["usage"] = json!({"input_tokens":message["usage"]["input_tokens"],"output_tokens":0});
-    output.extend(super::sse(
-        "message_start",
-        json!({"type":"message_start","message":initial}),
-    ));
-    for (index, block) in message["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
+    if offset == 0 {
+        let initial = json!({"id":message["id"],"role":"assistant","type":"message","model":message["model"],
+            "content":[],"stop_reason":null,"stop_sequence":null,
+            "usage":{"input_tokens":message["usage"]["input_tokens"],"output_tokens":0}});
+        output.extend(super::sse(
+            "message_start",
+            json!({"type":"message_start","message":initial}),
+        ));
+    }
+    for (index, block) in (offset..).zip(blocks) {
         let mut start = block.clone();
         let delta = match block.get("type").and_then(Value::as_str) {
             Some("text") => {
@@ -465,7 +640,79 @@ pub(crate) fn message_sse(message: &Value) -> bytes::Bytes {
             json!({"type":"content_block_stop","index":index}),
         ));
     }
-    output.extend(super::sse("message_delta", json!({"type":"message_delta","delta":{"stop_reason":message["stop_reason"],"stop_sequence":message["stop_sequence"]},"usage":message["usage"]})));
-    output.extend(super::sse("message_stop", json!({"type":"message_stop"})));
+    if terminal {
+        let mut delta =
+            json!({"stop_reason":message["stop_reason"],"stop_sequence":message["stop_sequence"]});
+        if let Some(details) = message.get("stop_details") {
+            delta["stop_details"] = details.clone();
+        }
+        output.extend(super::sse(
+            "message_delta",
+            json!({"type":"message_delta","delta":delta,"usage":message["usage"]}),
+        ));
+        output.extend(super::sse("message_stop", json!({"type":"message_stop"})));
+    }
     bytes::Bytes::from(output)
+}
+
+/// Snapshot verified usage as a hosted generation is buffered. The final message decoder remains
+/// authoritative on success. On a disconnect, retain only observations from complete frames.
+pub(crate) struct BufferedUsage {
+    cursor: usize,
+    stopped: bool,
+    accumulator: super::KiroUsageAccumulator,
+}
+
+impl BufferedUsage {
+    pub(crate) fn new(context_window: u64) -> Self {
+        Self {
+            cursor: 0,
+            stopped: false,
+            accumulator: super::KiroUsageAccumulator::with_context_window(context_window),
+        }
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        bytes: &[u8],
+        usage: &mut crate::domain::usage::store::TokenUsage,
+    ) {
+        while !self.stopped {
+            let (frame, consumed) = match super::wire::first_frame(&bytes[self.cursor..]) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(_) => {
+                    self.stopped = true;
+                    break;
+                }
+            };
+            self.cursor += consumed;
+            match super::wire::parse_event(frame) {
+                Ok(super::wire::Event::Usage {
+                    event_type,
+                    payload,
+                }) => {
+                    self.accumulator.apply_event(&event_type, &payload);
+                    let acc = &self.accumulator;
+                    let value = acc.final_usage(0);
+                    let has_input =
+                        acc.metrics_input_tokens.is_some() || acc.context_input_tokens.is_some();
+                    usage.input_tokens = has_input.then_some(value.input_tokens as u64);
+                    usage.cache_read_tokens = acc.cache_read_tokens.map(|n| n.max(0) as u64);
+                    usage.cache_creation_tokens =
+                        acc.cache_creation_tokens.map(|n| n.max(0) as u64);
+                    usage.raw_input_tokens = usage.input_tokens.map(|n| {
+                        n.saturating_add(usage.cache_read_tokens.unwrap_or(0))
+                            .saturating_add(usage.cache_creation_tokens.unwrap_or(0))
+                    });
+                    usage.output_tokens = acc.output_tokens.map(|n| n.max(0) as u64);
+                    usage.credit_usage = value.credit_usage;
+                    usage.total_tokens = None;
+                    *usage = usage.with_derived_total();
+                }
+                Ok(super::wire::Event::End) | Err(_) => self.stopped = true,
+                _ => {}
+            }
+        }
+    }
 }

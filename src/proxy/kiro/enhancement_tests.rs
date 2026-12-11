@@ -313,6 +313,11 @@ fn enhancement_compaction_round_trip_rejects_unrecognized_payloads() {
         &mut json!({"input":[{"type":"compaction","encrypted_content":"other-vendor"}]})
     )
     .is_err());
+    for invalid in [String::new(), "x".repeat(65_537)] {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(invalid);
+        let mut input = json!({"input":[{"type":"compaction","encrypted_content":format!("tokenswitch-kiro.compaction.v1:{encoded}")}]});
+        assert!(client_features::restore_compaction(&mut input).is_err());
+    }
 }
 
 #[tokio::test]
@@ -513,4 +518,83 @@ fn kiro_ambiguous_historical_tool_ids_fail_before_send() {
         assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
         assert!(!error.message.contains(bad));
     }
+}
+
+#[test]
+fn kiro_compaction_outcomes_and_repair_are_scoped_to_responses() {
+    for (reason, status, code) in [
+        ("max_tokens", "incomplete", "max_output_tokens"),
+        ("refusal", "failed", "content_filter"),
+        (
+            "model_context_window_exceeded",
+            "failed",
+            "context_length_exceeded",
+        ),
+        ("tool_use", "failed", "compaction_error"),
+    ] {
+        let response=client_features::compact_response(&json!({"type":"message","model":"grok-4.7",
+            "content":[{"type":"text","text":"partial"}],"stop_reason":reason,"usage":{"input_tokens":2,"output_tokens":1}})).unwrap();
+        assert_eq!(response["status"], status);
+        assert_eq!(response["output"], json!([]));
+        let detail = response
+            .pointer("/error/code")
+            .or_else(|| response.pointer("/incomplete_details/reason"))
+            .unwrap();
+        assert_eq!(detail, code);
+    }
+    assert!(client_features::operation(
+        ProviderType::KiroOAuth,
+        ProxyRoute::ClaudeMessages,
+        br#"{"input":[{"type":"compaction_trigger"}]}"#
+    )
+    .is_err());
+    assert_eq!(
+        model::resolve_catalog_authorized("grok-4.7", None, CodeWhispererProduct::Kiro)
+            .context_window,
+        500_000
+    );
+    assert_eq!(
+        model::resolve_catalog_authorized("grok-4.7", Some(1234), CodeWhispererProduct::Kiro)
+            .context_window,
+        1234
+    );
+    assert!(model::resolve_static("grok-4.7").is_none());
+    let amazon_q =
+        model::resolve_catalog_authorized("grok-4.7", None, CodeWhispererProduct::AmazonQ);
+    assert_eq!(
+        amazon_q.context_window_source,
+        model::KiroCapabilitySource::ConservativeDefault
+    );
+    assert_eq!(amazon_q.reasoning_shape, model::KiroReasoningShape::None);
+}
+
+#[test]
+fn kiro_forwarded_turns_retain_parallel_order_and_isolate_late_receipts() {
+    let mut input = enhancement_body();
+    let call = |id: &str| json!({"type":"tool_use","id":id,"name":"lookup","input":{}});
+    let result =
+        |id: &str, text: &str| json!({"type":"tool_result","tool_use_id":id,"content":text});
+    input["messages"] = json!([{"role":"user","content":"go"},{"role":"assistant","content":[call("a"),call("b"),call("c")]},
+        {"role":"user","content":[result("b","B"),result("b","DUPLICATE"),result("a","A")]},
+        {"role":"assistant","content":"continue"},{"role":"user","content":[result("a","new-A"),result("orphan","DROP"),{"type":"text","text":"next"}]}]);
+    let wire = anthropic_to_kiro_request(&input, &test_account(), ToolCompatibilityMode::Raw)
+        .unwrap()
+        .body;
+    let history = &wire["conversationState"]["history"];
+    assert_eq!(history[1]["assistantResponseMessage"]["content"], "");
+    let results = &history[2]["userInputMessage"]["userInputMessageContext"]["toolResults"];
+    assert_eq!(
+        results
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["toolUseId"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["b", "a", "c"]
+    );
+    assert_eq!(results[2]["status"], "error");
+    let current = &wire["conversationState"]["currentMessage"]["userInputMessage"];
+    assert!(current["content"].as_str().unwrap().contains("new-A"));
+    assert_eq!(current["userInputMessageContext"]["toolResults"], json!([]));
+    assert!(!wire.to_string().contains("DUPLICATE") && !wire.to_string().contains("DROP"));
 }

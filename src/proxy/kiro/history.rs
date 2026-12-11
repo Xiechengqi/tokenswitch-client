@@ -1,9 +1,15 @@
 use super::*;
 
-pub(super) fn normalize_messages(messages: &[Value]) -> Vec<Value> {
+pub(super) fn prepare_messages(body: &mut Value, kiro: bool) -> Result<(), ProxyError> {
+    let messages = body
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| ProxyError::bad_request("missing messages"))?;
+    if messages.is_empty() {
+        return Err(ProxyError::bad_request("messages is empty"));
+    }
     let mut normalized: Vec<Value> = Vec::new();
-    for message in messages {
-        let mut message = message.clone();
+    for mut message in messages.drain(..) {
         if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
             for block in blocks {
                 match block.get("type").and_then(Value::as_str) {
@@ -32,17 +38,33 @@ pub(super) fn normalize_messages(messages: &[Value]) -> Vec<Value> {
         ) {
             continue;
         }
-        if message["role"] == "user" && normalized.last().is_some_and(|last| last["role"] == "user")
+        if let Some(last) = normalized
+            .last_mut()
+            .filter(|last| message["role"] == "user" && last["role"] == "user")
         {
-            let last = normalized.last_mut().expect("adjacent user message");
-            let mut blocks = content_blocks(last.get("content"));
-            blocks.extend(content_blocks(message.get("content")));
-            last["content"] = Value::Array(blocks);
+            let content = &mut last["content"];
+            if !content.is_array() {
+                *content = Value::Array(content_blocks(content.take()));
+            }
+            content
+                .as_array_mut()
+                .expect("user content array")
+                .extend(content_blocks(message["content"].take()));
         } else {
             normalized.push(message);
         }
     }
-    normalized
+    let last_user = normalized
+        .iter()
+        .rposition(|m| m["role"] == "user")
+        .ok_or_else(|| ProxyError::bad_request("missing user message"))?;
+    normalized.truncate(last_user + 1);
+    if kiro {
+        normalize_tool_call_ids(&mut normalized)?;
+        pair_kiro_turns(&mut normalized)?;
+    }
+    *messages = normalized;
+    Ok(())
 }
 
 /// Only rewrite ID fields on the outgoing copy of Kiro conversation history.
@@ -110,10 +132,99 @@ pub(super) fn normalize_tool_call_ids(messages: &mut [Value]) -> Result<(), Prox
     Ok(())
 }
 
-fn content_blocks(content: Option<&Value>) -> Vec<Value> {
+/// Pair results before lifting tool images onto the user message. An old or
+/// duplicate result must not attach its screenshots to an unrelated turn.
+fn pair_kiro_turns(messages: &mut [Value]) -> Result<(), ProxyError> {
+    // Keep fingerprints instead of copies of historical screenshots or tool output.
+    fn fingerprint(value: &Value) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, value).expect("hash writer is infallible");
+        hash.finalize().into()
+    }
+    let mut pending = Vec::new();
+    let mut eligible = HashSet::new();
+    let mut previous = HashMap::new();
+    let count = messages.len();
+    for (index, message) in messages.iter_mut().enumerate() {
+        if message["role"] == "assistant" {
+            for block in message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|b| b["type"] == "tool_use")
+            {
+                let id = block["id"].as_str().expect("validated tool call ID");
+                if !eligible.insert(id.to_owned()) {
+                    return Err(ProxyError::bad_request(
+                        "Kiro assistant has duplicate tool call IDs",
+                    ));
+                }
+                pending.push(id.to_owned());
+            }
+            continue;
+        }
+        if pending.is_empty()
+            && !message["content"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|b| b["type"] == "tool_result"))
+        {
+            continue;
+        }
+        let items = match message.get_mut("content").map(Value::take) {
+            Some(Value::Array(items)) => items,
+            Some(Value::String(text)) => vec![json!({"type":"text","text":text})],
+            _ => Vec::new(),
+        };
+        let mut seen = HashSet::new();
+        let mut kept = Vec::with_capacity(items.len());
+        for mut block in items {
+            if block["type"] != "tool_result" {
+                kept.push(block);
+                continue;
+            }
+            let id = block["tool_use_id"]
+                .as_str()
+                .expect("validated tool result ID");
+            if !seen.insert(id.to_owned()) {
+                continue;
+            }
+            if eligible.remove(id) {
+                previous.insert(id.to_owned(), fingerprint(&block));
+                kept.push(block);
+            } else if let Some(old) = previous.get_mut(id) {
+                let current = fingerprint(&block);
+                if *old != current {
+                    *old = current;
+                    kept.push(json!({"type":"text","text":format!("Updated result for tool call {id}\n{}", flatten_content_to_text(block.get("content")))}));
+                    if let Some(Value::Array(parts)) = block.get_mut("content").map(Value::take) {
+                        kept.extend(parts.into_iter().filter(|b| b["type"] == "image"));
+                    }
+                }
+            } else if index + 1 == count
+                && block["content"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item["type"] == "tool_reference"))
+            {
+                return Err(ProxyError::bad_request(
+                    "tool_reference result must match its tool use",
+                ));
+            }
+        }
+        for id in pending.drain(..).filter(|id| eligible.remove(id)) {
+            let interrupted = json!({"type":"tool_result","tool_use_id":id,"is_error":true,
+                "content":"The tool call was interrupted before a result was available."});
+            previous.insert(id, fingerprint(&interrupted));
+            kept.push(interrupted);
+        }
+        message["content"] = Value::Array(kept);
+    }
+    Ok(())
+}
+
+fn content_blocks(content: Value) -> Vec<Value> {
     match content {
-        Some(Value::String(text)) => vec![json!({"type":"text","text":text})],
-        Some(Value::Array(blocks)) => blocks.clone(),
+        Value::String(text) => vec![json!({"type":"text","text":text})],
+        Value::Array(blocks) => blocks,
         _ => Vec::new(),
     }
 }
@@ -250,6 +361,33 @@ pub(super) fn retain_model_reasoning(history: &mut [Value], messages: &[Value], 
             {
                 assistant.remove("reasoningContent");
             }
+        }
+    }
+}
+
+pub(crate) fn has_reasoning_signature(body: &Value) -> bool {
+    body.pointer("/conversationState/history")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|turn| {
+            turn.pointer("/assistantResponseMessage/reasoningContent")
+                .is_some()
+        })
+}
+
+pub(crate) fn strip_reasoning_signatures(body: &mut Value) {
+    for turn in body
+        .pointer_mut("/conversationState/history")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(assistant) = turn
+            .get_mut("assistantResponseMessage")
+            .and_then(Value::as_object_mut)
+        {
+            assistant.remove("reasoningContent");
         }
     }
 }

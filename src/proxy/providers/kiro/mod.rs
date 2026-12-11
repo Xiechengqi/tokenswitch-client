@@ -85,6 +85,16 @@ pub(crate) fn prepare_canonical_request(
             .and_then(Value::as_array)
             .is_some_and(|items| items.iter().any(|item| item["type"] == "compaction"));
         let body = if has_compaction {
+            if product.provider_type != ProviderType::KiroOAuth
+                || !matches!(
+                    route,
+                    ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact
+                )
+            {
+                return Err(ProxyError::bad_request(
+                    "Kiro compaction items require a Kiro Responses route",
+                ));
+            }
             driver::client_features::restore_compaction(&mut original)?;
             Bytes::from(
                 serde_json::to_vec(&original)
@@ -180,8 +190,35 @@ pub(crate) fn local_count_tokens_body(
 pub(crate) struct BoundPreparedRequest {
     pub(crate) account_id: String,
     pub(crate) replay_allowed: bool,
+    pub(crate) binding: PreparedAccountBinding,
     pub(crate) prepared: driver::KiroPreparedRequest,
     pub(crate) prepared_memory: Option<RequestMemoryReservation>,
+}
+
+pub(crate) struct PreparedAccountBinding {
+    owner: String,
+    identity_generation: u64,
+    token_generation: u64,
+    request_identity: String,
+}
+
+impl PreparedAccountBinding {
+    pub(crate) fn matches(&self, accounts: &AccountStore, product: ProviderType, id: &str) -> bool {
+        accounts.kiro_prompt_cache_owner_id(id) == Some(self.owner.as_str())
+            && accounts
+                .find_for_provider(product, Some(id))
+                .is_some_and(|current| {
+                    current.auth_identity_generation == self.identity_generation
+                        && current.token_refresh_generation == self.token_generation
+                        && driver::KiroAccountData::from_account(current)
+                            .ok()
+                            .and_then(|data| {
+                                driver::prompt_cache_request_identity(current, &data).ok()
+                            })
+                            .as_ref()
+                            == Some(&self.request_identity)
+                })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,6 +398,12 @@ pub(crate) async fn prepare_bound_request(
         catalog_max_input_tokens,
         session_id: Some(cache_session.to_string()),
     };
+    let binding = PreparedAccountBinding {
+        owner: cache_owner_id.to_owned(),
+        identity_generation: account.auth_identity_generation,
+        token_generation: account.token_refresh_generation,
+        request_identity: cache_request_identity,
+    };
     let prepared_memory = request_memory
         .map(|budget| {
             budget.reserve(
@@ -383,19 +426,7 @@ pub(crate) async fn prepare_bound_request(
     // credential and persistent account incarnation before using its result.
     if driver::has_image_input(request_body) {
         let live_accounts = state.accounts_snapshot().await;
-        let current_account =
-            live_accounts.find_for_provider(product.provider_type, Some(account_id));
-        if live_accounts.kiro_prompt_cache_owner_id(account_id) != Some(cache_owner_id)
-            || !current_account.is_some_and(|current| {
-                current.auth_identity_generation == account.auth_identity_generation
-                    && current.token_refresh_generation == account.token_refresh_generation
-                    && driver::KiroAccountData::from_account(current)
-                        .ok()
-                        .and_then(|data| driver::prompt_cache_request_identity(current, &data).ok())
-                        .as_ref()
-                        == Some(&cache_request_identity)
-            })
-        {
+        if !binding.matches(&live_accounts, product.provider_type, account_id) {
             return Err(ProxyError::conflict(
                 "Kiro image preparation account binding changed",
             ));
@@ -425,6 +456,7 @@ pub(crate) async fn prepare_bound_request(
     Ok(BoundPreparedRequest {
         account_id: account_id.to_string(),
         replay_allowed,
+        binding,
         prepared,
         prepared_memory,
     })

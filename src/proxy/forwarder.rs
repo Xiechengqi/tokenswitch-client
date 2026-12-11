@@ -3057,7 +3057,7 @@ async fn forward_with_attempt_inner(
                 started,
                 request_memory: attempt_context.request_memory().cloned(),
                 timing: attempt_context.timing.clone(),
-                auth_refresh_budget: None,
+                feature_attempts: None,
                 canonical_override: None,
                 canonical_response: false,
             })
@@ -26598,7 +26598,7 @@ struct ClaudeKiroForwardOptions {
     timing: TimingSlot,
     canonical_override: Option<kiro_provider::CanonicalRequest>,
     canonical_response: bool,
-    auth_refresh_budget: Option<Arc<AtomicBool>>,
+    feature_attempts: Option<Arc<KiroFeatureAttempts>>,
 }
 
 struct ClaudeDeepSeekForwardOptions {
@@ -27182,11 +27182,10 @@ async fn forward_claude_kiro(options: ClaudeKiroForwardOptions) -> Result<Respon
         options.route,
         &options.body,
     )?;
-    let result = if let Some(operation) = operation {
-        forward_kiro_client_features(options, operation).await
-    } else {
-        forward_claude_kiro_inner(options).await
-    };
+    if let Some(operation) = operation {
+        return forward_kiro_client_features(options, operation).await;
+    }
+    let result = forward_claude_kiro_inner(options).await;
     if let Err(error) = &result {
         if error.is_request_memory_exhausted() {
             record_kiro_memory_exhaustion(
@@ -27204,16 +27203,36 @@ async fn forward_claude_kiro(options: ClaudeKiroForwardOptions) -> Result<Respon
 }
 
 async fn forward_claude_kiro_inner(
-    options: ClaudeKiroForwardOptions,
+    mut options: ClaudeKiroForwardOptions,
 ) -> Result<Response, ProxyError> {
+    let mut receipt = options
+        .canonical_override
+        .as_ref()
+        .map(|c| KiroFeatureReceipt::new(&options, c, true));
+    if let Some(receipt) = receipt.as_ref() {
+        options.request_context = receipt.context.as_ref().expect("open receipt").clone();
+        receipt.begin_generation().await;
+    }
     let mut value_attempt = None;
-    let result = forward_claude_kiro_inner_metered(options, &mut value_attempt).await;
+    let result =
+        forward_claude_kiro_inner_metered(options, &mut value_attempt, receipt.as_mut()).await;
+    if let Some(receipt) = receipt.as_mut() {
+        receipt
+            .finish(
+                result
+                    .as_ref()
+                    .map_or_else(|e| e.status.as_u16(), |r| r.status().as_u16()),
+            )
+            .await?;
+        settle_value_attempt_before_retry(&mut value_attempt).await;
+    }
     result.map(|response| crate::proxy::value_metering::response(response, value_attempt))
 }
 
 async fn forward_claude_kiro_inner_metered(
     options: ClaudeKiroForwardOptions,
     value_attempt: &mut Option<crate::state::ValueAttemptGuard>,
+    mut receipt: Option<&mut KiroFeatureReceipt>,
 ) -> Result<Response, ProxyError> {
     let ClaudeKiroForwardOptions {
         state,
@@ -27231,7 +27250,7 @@ async fn forward_claude_kiro_inner_metered(
         timing,
         canonical_override,
         canonical_response,
-        auth_refresh_budget,
+        feature_attempts,
     } = options;
     let product = kiro_provider::product_boundary(&stored)?;
     let expected_provider_type = product.provider_type;
@@ -27309,26 +27328,57 @@ async fn forward_claude_kiro_inner_metered(
         .map_err(binding_snapshot_error_to_proxy_error)?;
     let http_client = state.http_client().await;
     let ide_version = kiro_provider::runtime_client_version(&state, expected_provider_type).await;
+    let mut signature_retried = false;
+    let mut signature_replay: Option<kiro_provider::BoundPreparedRequest> = None;
+    let mut predecoded_error = None;
     let (mut upstream, prepared, prepared_memory, first_frame_deadline) = loop {
-        let accounts = accounts_snapshot_for_execution_auth(&state, &execution).await?;
-        let bound = kiro_provider::prepare_bound_request(
+        let accounts = revalidate_execution_before_account_lease(
             &state,
             &execution,
-            &stored,
-            &accounts,
-            route,
-            &request_context,
-            &request_body,
-            &actual_model,
-            &ide_version,
-            claude_code_tools,
-            request_memory.as_ref(),
+            request_context.share_id.as_deref(),
+            route.app(),
         )
         .await?;
-        let replay_allowed = bound.replay_allowed;
-        let _bound_account_id = bound.account_id;
-        let prepared = bound.prepared;
-        let prepared_memory = bound.prepared_memory;
+        audit_attempt
+            .ensure_binding(&execution, &accounts)
+            .map_err(binding_snapshot_error_to_proxy_error)?;
+        let bound = match signature_replay.take() {
+            Some(previous) => {
+                if !previous.binding.matches(
+                    &accounts,
+                    expected_provider_type,
+                    &previous.account_id,
+                ) {
+                    return Err(ProxyError::conflict(
+                        "Kiro account binding changed before signature repair",
+                    ));
+                }
+                previous
+            }
+            None => {
+                kiro_provider::prepare_bound_request(
+                    &state,
+                    &execution,
+                    &stored,
+                    &accounts,
+                    route,
+                    &request_context,
+                    &request_body,
+                    &actual_model,
+                    &ide_version,
+                    claude_code_tools,
+                    request_memory.as_ref(),
+                )
+                .await?
+            }
+        };
+        let kiro_provider::BoundPreparedRequest {
+            account_id,
+            replay_allowed,
+            binding,
+            mut prepared,
+            prepared_memory,
+        } = bound;
         let serialized_body_bytes = serialized_json_bytes(&prepared.body);
         let target_header_bytes = prepared
             .headers
@@ -27352,7 +27402,10 @@ async fn forward_claude_kiro_inner_metered(
             .map(Bytes::from)
             .map_err(|error| ProxyError::bad_request(format!("encode Kiro request: {error}")))?;
         debug_assert_eq!(serialized_body.len(), serialized_body_bytes);
-        request_context.attempt_count = Some(audit_attempt.attempt().saturating_add(1));
+        request_context.attempt_count = Some(feature_attempts.as_ref().map_or_else(
+            || audit_attempt.attempt().saturating_add(1),
+            |a| a.generations.fetch_add(1, Ordering::SeqCst) + 1,
+        ));
         *value_attempt = super::value_metering::admit(
             &state,
             &execution,
@@ -27423,25 +27476,87 @@ async fn forward_claude_kiro_inner_metered(
                 timing.mark(Milestone::Headers);
             }
         }
-        let upstream = match upstream_result {
+        let mut upstream = match upstream_result {
             Ok(upstream) => upstream,
             Err(error) => {
                 record_provider_outcome(&state, &stored, ProviderOutcome::NetworkFailure).await;
                 return Err(ProxyError::bad_gateway(error));
             }
         };
+        if stored.provider_type == ProviderType::KiroOAuth
+            && upstream.status() == StatusCode::BAD_REQUEST
+            && !signature_retried
+            && !audit_attempt.auth_refresh_attempted()
+            && feature_attempts
+                .as_ref()
+                .is_none_or(|a| a.recovery_available())
+            && kiro::history::has_reasoning_signature(&prepared.body)
+        {
+            let headers = upstream.headers().clone();
+            let (bytes, memory) = read_response_body_limited_with_memory(
+                &mut upstream,
+                PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
+                request_memory.as_ref(),
+            )
+            .await
+            .map_err(|e| e.into_proxy_error())?;
+            let decoded = decode_response_body_with_memory(
+                &headers,
+                bytes,
+                memory,
+                PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
+                request_memory.as_ref(),
+            )?;
+            if (kiro::client_features::exact_error_code(
+                &decoded.body,
+                "THINKING_SIGNATURE_INVALID",
+            ) || decoded.body.trim_ascii() == b"THINKING_SIGNATURE_INVALID")
+                && feature_attempts
+                    .as_ref()
+                    .is_none_or(|a| a.recovery_available())
+                && advance_audited_attempt(
+                    &state,
+                    route,
+                    &request_context,
+                    &execution,
+                    &mut audit_attempt,
+                    "body",
+                    "kiro_thinking_signature_invalid",
+                )
+            {
+                signature_retried = true;
+                kiro::history::strip_reasoning_signatures(&mut prepared.body);
+                signature_replay = Some(kiro_provider::BoundPreparedRequest {
+                    account_id,
+                    replay_allowed,
+                    binding,
+                    prepared,
+                    prepared_memory,
+                });
+                if let Some(a) = &feature_attempts {
+                    a.recovery_used.store(true, Ordering::SeqCst);
+                }
+                if let Some(attempt) = value_attempt.as_ref() {
+                    attempt.mark_upstream_error();
+                }
+                settle_value_attempt_before_retry(value_attempt).await;
+                continue;
+            }
+            predecoded_error = Some(decoded);
+        }
         match retry_policy::unauthorized_recovery_decision(
             upstream.status(),
             stored.provider_type,
             audit_attempt.auth_refresh_attempted(),
             replay_allowed
-                && auth_refresh_budget
+                && !signature_retried
+                && feature_attempts
                     .as_ref()
-                    .is_none_or(|budget| !budget.load(Ordering::SeqCst)),
+                    .is_none_or(|a| a.recovery_available()),
         ) {
             Some(AuthRecoveryDecision::RefreshAndReplaySameBinding) => {
-                if let Some(budget) = &auth_refresh_budget {
-                    budget.store(true, Ordering::SeqCst);
+                if let Some(a) = &feature_attempts {
+                    a.recovery_used.store(true, Ordering::SeqCst);
                 }
                 let Some((provider_type, account_id, expected_generation)) =
                     execution.managed_account_identity_target()
@@ -27561,34 +27676,51 @@ async fn forward_claude_kiro_inner_metered(
         .await;
     }
 
-    let (bytes, response_transport_memory) = match read_response_body_limited_with_memory(
-        &mut upstream,
-        PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
-        request_memory.as_ref(),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(error) if error.is_memory_exhausted() => {
-            return Err(error.into_proxy_error());
-        }
-        Err(error) => {
-            record_provider_outcome(&state, &stored, ProviderOutcome::NetworkFailure).await;
-            return Err(error.into_proxy_error());
-        }
-    };
-    let decoded = match decode_response_body_with_memory(
-        &response_headers,
-        bytes,
-        response_transport_memory,
-        PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
-        request_memory.as_ref(),
-    ) {
-        Ok(decoded) => decoded,
-        Err(error) if error.is_request_memory_exhausted() => return Err(error),
-        Err(error) => {
-            record_provider_outcome(&state, &stored, ProviderOutcome::NetworkFailure).await;
-            return Err(error);
+    let decoded = if let Some(decoded) = predecoded_error {
+        decoded
+    } else {
+        let transport = match receipt.as_deref_mut() {
+            Some(receipt) if status.is_success() => {
+                read_kiro_feature_generation(
+                    &mut upstream,
+                    request_memory.as_ref(),
+                    receipt,
+                    prepared.context_window,
+                )
+                .await
+            }
+            _ => {
+                read_response_body_limited_with_memory(
+                    &mut upstream,
+                    PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
+                    request_memory.as_ref(),
+                )
+                .await
+            }
+        };
+        let (bytes, response_transport_memory) = match transport {
+            Ok(result) => result,
+            Err(error) if error.is_memory_exhausted() => {
+                return Err(error.into_proxy_error());
+            }
+            Err(error) => {
+                record_provider_outcome(&state, &stored, ProviderOutcome::NetworkFailure).await;
+                return Err(error.into_proxy_error());
+            }
+        };
+        match decode_response_body_with_memory(
+            &response_headers,
+            bytes,
+            response_transport_memory,
+            PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
+            request_memory.as_ref(),
+        ) {
+            Ok(decoded) => decoded,
+            Err(error) if error.is_request_memory_exhausted() => return Err(error),
+            Err(error) => {
+                record_provider_outcome(&state, &stored, ProviderOutcome::NetworkFailure).await;
+                return Err(error);
+            }
         }
     };
     let bytes = decoded.body;
@@ -27606,19 +27738,21 @@ async fn forward_claude_kiro_inner_metered(
             None,
         )
         .await;
-        log_usage(
-            &state,
-            &stored,
-            status_code,
-            started.elapsed().as_millis(),
-            model_metadata.clone(),
-            TokenUsage::default(),
-            UsageLogContext {
-                is_streaming: stream_requested,
-                ..request_context
-            },
-        )
-        .await;
+        if receipt.is_none() {
+            log_usage(
+                &state,
+                &stored,
+                status_code,
+                started.elapsed().as_millis(),
+                model_metadata.clone(),
+                TokenUsage::default(),
+                UsageLogContext {
+                    is_streaming: stream_requested,
+                    ..request_context
+                },
+            )
+            .await;
+        }
         if kiro_provider::is_client_validation_error(&bytes) {
             tracing::warn!(
                 provider_id = %stored.provider.id,
@@ -27655,30 +27789,32 @@ async fn forward_claude_kiro_inner_metered(
         Ok(message) => message,
         Err(error) => {
             let proxy_error = ProxyError::kiro_tool_json(error);
-            let quota_started_at_ms = request_context.started_at_ms;
-            let share_id = request_context.share_id.clone();
-            let user_email = request_context.user_email.clone();
-            log_usage(
-                &state,
-                &stored,
-                proxy_error.status.as_u16(),
-                started.elapsed().as_millis(),
-                model_metadata.clone(),
-                TokenUsage::default(),
-                UsageLogContext {
-                    is_streaming: false,
-                    ..request_context
-                },
-            )
-            .await;
-            record_share_invocation_result(
-                &state,
-                share_id.as_deref(),
-                user_email.as_deref(),
-                quota_started_at_ms,
-                TokenUsage::default(),
-            )
-            .await;
+            if receipt.is_none() {
+                let quota_started_at_ms = request_context.started_at_ms;
+                let share_id = request_context.share_id.clone();
+                let user_email = request_context.user_email.clone();
+                log_usage(
+                    &state,
+                    &stored,
+                    proxy_error.status.as_u16(),
+                    started.elapsed().as_millis(),
+                    model_metadata.clone(),
+                    TokenUsage::default(),
+                    UsageLogContext {
+                        is_streaming: false,
+                        ..request_context
+                    },
+                )
+                .await;
+                record_share_invocation_result(
+                    &state,
+                    share_id.as_deref(),
+                    user_email.as_deref(),
+                    quota_started_at_ms,
+                    TokenUsage::default(),
+                )
+                .await;
+            }
             record_provider_outcome(
                 &state,
                 &stored,
@@ -27695,6 +27831,17 @@ async fn forward_claude_kiro_inner_metered(
             return Err(proxy_error);
         }
     };
+    let cache_usage_estimated = message
+        .pointer("/usage/cache_usage_source")
+        .and_then(Value::as_str)
+        == Some("local_prompt_cache_estimate");
+    let usage = crate::domain::usage::store::usage_from_json(&message);
+    if let Some(receipt) = receipt.as_deref_mut() {
+        receipt.usage = usage;
+        if let Some(context) = &mut receipt.context {
+            context.usage_estimated |= cache_usage_estimated;
+        }
+    }
     if let Some(memory) = response_semantic_memory.as_ref() {
         memory
             .resize(retained_json_bytes(&message))
@@ -27704,11 +27851,6 @@ async fn forward_claude_kiro_inner_metered(
         timing.observe_anthropic_value(&message);
         timing.observe_terminal(TimingResult::Complete);
     }
-    let cache_usage_estimated = message
-        .pointer("/usage/cache_usage_source")
-        .and_then(Value::as_str)
-        == Some("local_prompt_cache_estimate");
-    let usage = crate::domain::usage::store::usage_from_json(&message);
     let canonical_response_size = serialized_json_bytes(&message);
     let response_memory = request_memory
         .as_ref()
@@ -27747,31 +27889,33 @@ async fn forward_claude_kiro_inner_metered(
     } else {
         response_bytes
     };
-    let quota_started_at_ms = request_context.started_at_ms;
-    let share_id_for_record = request_context.share_id.clone();
-    let user_email_for_record = request_context.user_email.clone();
-    log_usage(
-        &state,
-        &stored,
-        status_code,
-        started.elapsed().as_millis(),
-        model_metadata,
-        usage,
-        UsageLogContext {
-            is_streaming: false,
-            usage_estimated: request_context.usage_estimated || cache_usage_estimated,
-            ..request_context
-        },
-    )
-    .await;
-    record_share_invocation_result(
-        &state,
-        share_id_for_record.as_deref(),
-        user_email_for_record.as_deref(),
-        quota_started_at_ms,
-        usage,
-    )
-    .await;
+    if receipt.is_none() {
+        let quota_started_at_ms = request_context.started_at_ms;
+        let share_id_for_record = request_context.share_id.clone();
+        let user_email_for_record = request_context.user_email.clone();
+        log_usage(
+            &state,
+            &stored,
+            status_code,
+            started.elapsed().as_millis(),
+            model_metadata,
+            usage,
+            UsageLogContext {
+                is_streaming: false,
+                usage_estimated: request_context.usage_estimated || cache_usage_estimated,
+                ..request_context
+            },
+        )
+        .await;
+        record_share_invocation_result(
+            &state,
+            share_id_for_record.as_deref(),
+            user_email_for_record.as_deref(),
+            quota_started_at_ms,
+            usage,
+        )
+        .await;
+    }
     record_provider_outcome(&state, &stored, ProviderOutcome::from_status(status_code)).await;
 
     let mut response = Response::new(Body::from(response_bytes));

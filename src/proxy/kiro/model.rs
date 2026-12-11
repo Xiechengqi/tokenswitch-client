@@ -1,3 +1,4 @@
+use super::CodeWhispererProduct;
 use serde_json::Value;
 
 const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
@@ -8,6 +9,7 @@ const LARGE_CLAUDE_CONTEXT_WINDOW: u64 = 1_000_000;
 pub(crate) enum KiroModelFamily {
     Claude,
     Gpt,
+    Grok,
     Unknown,
 }
 
@@ -15,7 +17,7 @@ pub(crate) enum KiroModelFamily {
 pub(crate) enum KiroReasoningShape {
     None,
     ClaudeOutputConfig,
-    GptReasoning,
+    ReasoningEffort,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,38 +123,43 @@ pub(crate) fn resolve_static(model: &str) -> Option<KiroResolvedModel> {
     let known = crate::domain::providers::kiro::STATIC_MODEL_IDS
         .iter()
         .any(|candidate| *candidate == upstream_model_id);
-    known.then(|| resolve_authorized_model(upstream_model_id, None))
+    known.then(|| resolve_authorized_model(upstream_model_id, None, CodeWhispererProduct::Kiro))
 }
 
 pub(crate) fn resolve_catalog_authorized(
     model_id: &str,
     max_input_tokens: Option<u64>,
+    product: CodeWhispererProduct,
 ) -> KiroResolvedModel {
-    resolve_authorized_model(model_id.trim().to_string(), max_input_tokens)
+    resolve_authorized_model(model_id.trim().to_string(), max_input_tokens, product)
 }
 
 fn resolve_authorized_model(
     upstream_model_id: String,
     max_input_tokens: Option<u64>,
+    product: CodeWhispererProduct,
 ) -> KiroResolvedModel {
     let lower = upstream_model_id.to_ascii_lowercase();
     let family = if lower.starts_with("claude-") {
         KiroModelFamily::Claude
     } else if lower.starts_with("gpt-") {
         KiroModelFamily::Gpt
+    } else if product == CodeWhispererProduct::Kiro && lower == "grok-4.7" {
+        KiroModelFamily::Grok
     } else {
         KiroModelFamily::Unknown
     };
-    let (fallback_context, fallback_source) = fallback_context_window(&upstream_model_id);
+    let (fallback_context, fallback_source) = fallback_context_window(&upstream_model_id, product);
     let (context_window, context_window_source) = max_input_tokens
         .filter(|tokens| *tokens > 0)
         .map(|tokens| (tokens, KiroCapabilitySource::Catalog))
         .unwrap_or((fallback_context, fallback_source));
-    let reasoning_shape = if matches!(
-        lower.as_str(),
-        "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna"
-    ) {
-        KiroReasoningShape::GptReasoning
+    let reasoning_shape = if family == KiroModelFamily::Grok
+        || matches!(
+            lower.as_str(),
+            "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna"
+        ) {
+        KiroReasoningShape::ReasoningEffort
     } else if supports_claude_reasoning(&lower) {
         KiroReasoningShape::ClaudeOutputConfig
     } else {
@@ -167,12 +174,18 @@ fn resolve_authorized_model(
     }
 }
 
-pub(crate) fn fallback_context_window(model: &str) -> (u64, KiroCapabilitySource) {
+pub(crate) fn fallback_context_window(
+    model: &str,
+    product: CodeWhispererProduct,
+) -> (u64, KiroCapabilitySource) {
     let raw = model.trim().to_ascii_lowercase();
     let explicitly_large = raw.ends_with("[1m]") || raw.ends_with("-1m");
     let mapped = normalize_known_model(model).unwrap_or(raw);
     if explicitly_large {
         return (LARGE_CLAUDE_CONTEXT_WINDOW, KiroCapabilitySource::Static);
+    }
+    if product == CodeWhispererProduct::Kiro && mapped == "grok-4.7" {
+        return (500_000, KiroCapabilitySource::Static);
     }
     if mapped.starts_with("gpt-") {
         return (GPT_CONTEXT_WINDOW, KiroCapabilitySource::Static);
@@ -214,15 +227,17 @@ pub(crate) fn additional_request_fields(
     body: &Value,
     model: &KiroResolvedModel,
 ) -> Result<Option<Value>, &'static str> {
-    if body.pointer("/thinking/type").and_then(Value::as_str) == Some("disabled")
-        || model.reasoning_shape == KiroReasoningShape::None
-    {
-        return Ok(None);
-    }
     let thinking_type = body.pointer("/thinking/type").and_then(Value::as_str);
     let explicit_effort = body
         .pointer("/output_config/effort")
         .and_then(Value::as_str);
+    let explicit_none = model.reasoning_shape == KiroReasoningShape::ReasoningEffort
+        && explicit_effort == Some("none");
+    if model.reasoning_shape == KiroReasoningShape::None
+        || (thinking_type == Some("disabled") && !explicit_none)
+    {
+        return Ok(None);
+    }
     let normalized_model = model.upstream_model_id.to_ascii_lowercase();
     if normalized_model == "claude-opus-4.6" && thinking_type != Some("adaptive") {
         return Ok(None);
@@ -237,7 +252,7 @@ pub(crate) fn additional_request_fields(
         &normalized_model,
     )?;
     Ok(match model.reasoning_shape {
-        KiroReasoningShape::GptReasoning => Some(serde_json::json!({
+        KiroReasoningShape::ReasoningEffort => Some(serde_json::json!({
             "reasoning": { "effort": effort }
         })),
         KiroReasoningShape::ClaudeOutputConfig => Some(serde_json::json!({
@@ -267,6 +282,9 @@ fn normalize_effort(raw: &str, model: &str) -> Result<&'static str, &'static str
         "max" => "max",
         _ => return Err("unsupported Kiro reasoning effort"),
     };
+    if model == "grok-4.7" && matches!(effort, "max" | "xhigh") {
+        return Ok("xhigh");
+    }
     if effort == "none" && !model.starts_with("gpt-") {
         return Ok("high");
     }
@@ -306,19 +324,32 @@ mod tests {
 
     #[test]
     fn catalog_limit_overrides_static_context_window() {
-        let resolved = resolve_catalog_authorized("claude-sonnet-4.6", Some(900_000));
+        let resolved = resolve_catalog_authorized(
+            "claude-sonnet-4.6",
+            Some(900_000),
+            CodeWhispererProduct::Kiro,
+        );
         assert_eq!(resolved.context_window, 900_000);
         assert_eq!(
             resolved.context_window_source,
             KiroCapabilitySource::Catalog
         );
-        assert_eq!(fallback_context_window("gpt-5.6-sol").0, 272_000);
-        assert_eq!(fallback_context_window("claude-opus-4.8").0, 1_000_000);
         assert_eq!(
-            fallback_context_window("claude-sonnet-4-5[1m]").0,
+            fallback_context_window("gpt-5.6-sol", CodeWhispererProduct::Kiro).0,
+            272_000
+        );
+        assert_eq!(
+            fallback_context_window("claude-opus-4.8", CodeWhispererProduct::Kiro).0,
             1_000_000
         );
-        assert_eq!(fallback_context_window("claude-haiku-4.5-1m").0, 1_000_000);
+        assert_eq!(
+            fallback_context_window("claude-sonnet-4-5[1m]", CodeWhispererProduct::Kiro).0,
+            1_000_000
+        );
+        assert_eq!(
+            fallback_context_window("claude-haiku-4.5-1m", CodeWhispererProduct::Kiro).0,
+            1_000_000
+        );
     }
 
     #[test]
@@ -326,7 +357,8 @@ mod tests {
         assert!(resolve_static("claude-sonnet-500").is_none());
         assert!(resolve_static("gpt-5.6-unknown").is_none());
 
-        let future = resolve_catalog_authorized("claude-haiku-6-20260827", None);
+        let future =
+            resolve_catalog_authorized("claude-haiku-6-20260827", None, CodeWhispererProduct::Kiro);
         assert_eq!(future.upstream_model_id, "claude-haiku-6-20260827");
         assert_eq!(future.context_window, 200_000);
         assert_eq!(
@@ -357,10 +389,12 @@ mod tests {
         );
         let unconfirmed = resolve_static("claude-sonnet-4.8").unwrap();
         assert_eq!(unconfirmed.reasoning_shape, KiroReasoningShape::None);
-        let future = resolve_catalog_authorized("claude-sonnet-5.1", None);
+        let future =
+            resolve_catalog_authorized("claude-sonnet-5.1", None, CodeWhispererProduct::Kiro);
         assert_eq!(future.reasoning_shape, KiroReasoningShape::None);
 
-        let uppercase_opus = resolve_catalog_authorized("Claude-Opus-4.6", None);
+        let uppercase_opus =
+            resolve_catalog_authorized("Claude-Opus-4.6", None, CodeWhispererProduct::Kiro);
         assert_eq!(
             uppercase_opus.reasoning_shape,
             KiroReasoningShape::ClaudeOutputConfig

@@ -3,7 +3,7 @@ use serde_json::Value;
 use super::{next_uuid_like, CodeWhispererProduct, KiroAccountData};
 use crate::proxy::ProxyError;
 
-pub(super) const FALLBACK_IDE_VERSION: &str = "0.9.2";
+pub(super) const FALLBACK_IDE_VERSION: &str = crate::domain::providers::kiro::DEFAULT_IDE_VERSION;
 const FALLBACK_CLI_VERSION: &str = "1.19.0";
 const SYSTEM_VERSION: &str = "macos";
 const NODE_VERSION: &str = "22.22.0";
