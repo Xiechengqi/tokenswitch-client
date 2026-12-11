@@ -187,6 +187,7 @@ Share URL 下的 `GET /v1/models` 使用该 Share 的 Codex Surface 绑定账号
 
 - 缓存按账号隔离，默认 TTL 为 300 秒，可通过 `TOKENSWITCH_GROK_MODELS_TTL_SECONDS` 在 1 秒到 24 小时范围内调整。
 - 成功的受管 HTTP、SSE 或 WS→HTTP 响应带有变化的 `x-models-etag` 时，后台按出站凭据和 Provider 绑定重新读取目录。冷启动读取一次，已有目录使用其自身的 ETag 发条件 GET，304 可续期。每个绑定同时仅有一次后台请求，完成后退避 60 秒，全进程最多并发 8 次。推理请求无需等待目录网络 I/O。
+- 同一绑定的后台目录 GET 发出后，如果后发的推理请求返回不同的目录提示，先发 GET 的 200 或 304 都不能恢复旧能力。后续目录 GET 成功后即可再次使用新鲜的模型能力。
 - 遇到可重试的网络或上游故障时，可返回同一绑定最近 24 小时内的完整目录，标记 `stale=true`。缺少这份目录时返回发现错误。
 - 上游目录响应体上限为 1 MiB，超限按上游失败处理。
 - entry 支持纯字符串以及 `id`、`model`、`modelId`、`name`、`_meta.model`、`_meta.modelId`，按该优先级选取标识；`hidden=true` 或 `_meta.hidden=true` 不对外发布。
