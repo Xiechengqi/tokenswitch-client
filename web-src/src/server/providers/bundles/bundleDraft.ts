@@ -194,7 +194,7 @@ export function excludedProbeModel(draft: ProviderBundleEditorDraft, app: CorePr
   const surface = draft.surfaces.find((item) => item.app === app);
   if (!surface?.enabled) return;
   const policy = draft.modelPolicyScope === "global" ? draft : surface;
-  const rule = policy.modelPolicy === "passthrough" && policy.requestFilter;
+  const rule = policy.modelPolicy === "passthrough" && normalizeRequestFilter(policy.requestFilter);
   if (!rule) return;
   const model = bundleProbeModel(draft, app, globalDefault).effectiveModel;
   if (!model) return;
@@ -891,7 +891,7 @@ export function updateSurfaceModel(
 export function normalizeRequestFilter(filter?: DraftRequestModelFilter): RequestModelFilter | undefined {
   if (!filter) return undefined;
   const ids = filter.input?.trim() ? [...filter.models, filter.input] : filter.models;
-  if (filter.mode === "denylist" && !ids.length) return undefined;
+  if (!ids.length) return undefined;
   return { mode: filter.mode, models: [...new Set(ids.map((id) => id.trim()))].sort() };
 }
 
@@ -939,13 +939,20 @@ export function changeModelPolicyScope(
   };
 }
 
-export function perAppModelPoliciesDiffer(
-  draft: ProviderBundleEditorDraft,
-): boolean {
-  const signatures = draft.surfaces.map((surface) => surface.modelPolicy === "single"
-    ? JSON.stringify(["single", surface.upstreamModel.trim()])
-    : JSON.stringify(["passthrough", normalizeRequestFilter(surface.requestFilter)]));
-  return new Set(signatures).size > 1;
+function modelPolicySignature(policy: Pick<ProviderBundleEditorDraft, "modelPolicy" | "upstreamModel" | "requestFilter">) {
+  return JSON.stringify(policy.modelPolicy === "single"
+    ? ["single", policy.upstreamModel.trim()]
+    : ["passthrough", normalizeRequestFilter(policy.requestFilter)]);
+}
+
+export function perAppModelPoliciesDiffer(draft: ProviderBundleEditorDraft): boolean {
+  return new Set(draft.surfaces.map(modelPolicySignature)).size > 1;
+}
+
+export function bundleModelPolicySignature(draft: ProviderBundleEditorDraft): string {
+  return JSON.stringify([draft.modelPolicyScope, draft.modelPolicyScope === "global"
+    ? modelPolicySignature(draft)
+    : draft.surfaces.map((surface) => [surface.app, modelPolicySignature(surface)])]);
 }
 
 export function updateBundleModel(

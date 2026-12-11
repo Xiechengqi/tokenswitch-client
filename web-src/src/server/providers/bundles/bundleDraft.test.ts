@@ -7,6 +7,7 @@ import type {
 } from "@/lib/api/providers";
 import { customAuthSchemesForProtocol, familyById, profileById, providerRegistry } from "@/server/providerRegistry";
 import {
+  excludedProbeModel,
   normalizeRequestFilter,
   automaticBundleProbeApp,
   bundleProbeModel,
@@ -1229,6 +1230,11 @@ it("copies global filters to every independent surface and explicitly merges the
   merged.requestFilter = {mode:"denylist",models:[]};
   expect(toProviderBundleWriteDraft(merged).requestFilter).toBeUndefined();
   expect(toProviderBundleWriteDraft(merged).requestFilterVersion).toBe(1);
+  merged.requestFilter = { mode: "allowlist", models: [] };
+  expect(toProviderBundleWriteDraft(merged).requestFilter).toBeUndefined();
+  expect(excludedProbeModel(merged, merged.testApp, "probe-model")).toBeUndefined();
+  merged.requestFilter.input = " typed-model ";
+  expect(toProviderBundleWriteDraft(merged).requestFilter).toEqual({ mode: "allowlist", models: ["typed-model"] });
 });
 
 it("saves a pending exact request ID and never serializes editor input", () => {

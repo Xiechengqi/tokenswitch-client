@@ -48,7 +48,7 @@ async function standaloneHandshake(): Promise<void> {
     if (!renewed) credential = null;
   }
 }
-function parentOrigin(): string | null {
+export function embeddedParentOrigin(): string | null {
   if (window.parent === window) return null;
   try {
     const value = new URLSearchParams(window.location.search).get("routerOrigin");
@@ -82,7 +82,7 @@ export async function initializeEmbeddedAuth(): Promise<void> {
       });
     return pending;
   }
-  const origin = parentOrigin();
+  const origin = embeddedParentOrigin();
   if (!origin || typeof globalThis.crypto?.randomUUID !== "function" || disabled || (credential && credential.expiresAt > Date.now() + 30_000)) return;
   if (pending) return pending;
   if (!listenerInstalled) {

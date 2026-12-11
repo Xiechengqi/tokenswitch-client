@@ -77,6 +77,15 @@ function fixture(): ProviderBundleView {
   };
 }
 
+function requestFilterTabs(container: Element) {
+  return Array.from(container.querySelectorAll<HTMLElement>('[role="tablist"]'))
+    .filter((tabs) => tabs.getAttribute("aria-label") === i18n.t("providerBundle.requestFilter"));
+}
+
+function selectTab(tab: Element) {
+  return act(async () => { tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })); });
+}
+
 function saveButton(): HTMLButtonElement {
   const button = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
     .find(button => button.textContent === i18n.t("common.save"));
@@ -126,15 +135,15 @@ describe("Provider Bundle editor save stages", () => {
       const dialog = await openMerge();
       expect(findButton(dialog, "providerBundle.modelScopeMergeConfirm").disabled).toBe(true);
       await act(async () => findButton(dialog, "common.cancel").click());
-      expect(container.querySelectorAll("select:has(option[value=allowlist])")).toHaveLength(3);
+      expect(requestFilterTabs(container)).toHaveLength(3);
       const reopened = await openMerge();
       const codex = Array.from(reopened.querySelectorAll("label"))
         .find((label) => label.textContent?.includes("codex-only"))!;
       await act(async () => codex.querySelector("input")!.click());
       await act(async () => findButton(reopened, "providerBundle.modelScopeMergeConfirm").click());
-      const filters = container.querySelectorAll<HTMLSelectElement>("select:has(option[value=allowlist])");
+      const filters = requestFilterTabs(container);
       expect(filters).toHaveLength(1);
-      expect(filters[0].value).toBe("denylist");
+      expect(filters[0].querySelector('[aria-selected="true"]')?.textContent).toBe(i18n.t("providerBundle.filter_denylist"));
       await act(async () => saveButton().click());
       expect(mocks.upsertBundle).toHaveBeenCalledWith(expect.objectContaining({
         modelPolicyScope: "global", requestFilter: { mode: "denylist", models: ["codex-only"] },
@@ -179,9 +188,9 @@ describe("Provider Bundle editor save stages", () => {
         <QueryClientProvider client={client}><ProviderBundlesPage /></QueryClientProvider>,
       ));
       const mode = await vi.waitFor(() => {
-        const select = container.querySelector<HTMLSelectElement>("select:has(option[value=allowlist])");
-        expect(select?.value).toBe("denylist");
-        return select!;
+        const tabs = requestFilterTabs(container)[0];
+        expect(tabs?.querySelector('[aria-selected="true"]')?.textContent).toBe(i18n.t("providerBundle.filter_denylist"));
+        return tabs;
       });
       expect(window.location.search).toBe("?view=providers");
       await vi.waitFor(() => expect(container.querySelector('datalist option[value="menu-id"]')).not.toBeNull());
@@ -189,10 +198,8 @@ describe("Provider Bundle editor save stages", () => {
       expect(mocks.fetchSavedModels).toHaveBeenCalledWith({
         app: "codex", providerId: bundle.id, providerRevision: codex.revision, runtimeFingerprint: "saved-codex",
       }, expect.anything());
-      await act(async () => {
-        mode.value = "allowlist";
-        mode.dispatchEvent(new Event("change", { bubbles: true }));
-      });
+      await selectTab(Array.from(mode.querySelectorAll('[role="tab"]'))
+        .find((tab) => tab.textContent === i18n.t("providerBundle.filter_allowlist"))!);
       await act(async () => {
         const input = Array.from(container.querySelectorAll<HTMLInputElement>("input[list]"))
           .find((item) => item.getAttribute("aria-label") === i18n.t("providerBundle.requestModelId"))!;

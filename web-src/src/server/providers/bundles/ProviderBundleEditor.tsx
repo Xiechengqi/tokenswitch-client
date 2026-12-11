@@ -15,7 +15,6 @@ import type { TFunction } from "i18next";
 import {
   ArrowLeft,
   ArrowRight,
-  ArrowRightLeft,
   ChevronDown,
   Copy,
   KeyRound,
@@ -32,17 +31,9 @@ import {
   Wrench,
 } from "lucide-react";
 import { toast } from "sonner";
-import {
-  BuddyReasoningNotice,
-  useBuddyModelCatalog,
-  type BuddyModelCatalogControl,
-} from "./BuddyModelSelector";
-import type { SavedModelScope } from "@/lib/api/providers";
-import { useOAuthModelMenu, type OAuthModelInputCatalog } from "./OAuthModelSelector";
-import { useDevinModelCatalog, type DevinModelCatalogControl } from "./DevinModelSelector";
-import { RequestModelFilterEditor } from "./RequestModelFilterEditor";
+import { BundleModelPolicyFields } from "./BundleModelPolicyFields";
+import { useBundleModelCatalogs } from "./useBundleModelCatalogs";
 import { UpstreamModelInput } from "./UpstreamModelInput";
-import { useZenModelCatalog, type ZenModelCatalogControl } from "./ZenModelSelector";
 import { resolveBundleIcon } from "./bundleIcon";
 
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -144,23 +135,15 @@ import {
   automaticBundleProbeApp,
   bundleProbeModel,
   BUNDLE_TEST_APP_ORDER,
-  changeModelPolicyScope,
   excludedProbeModel,
-  defaultUpstreamModelForFamily,
   duplicateProviderBundleDraft,
   editProviderBundleDraft,
   familyCredentialSlots,
-  modelPoliciesForFamily,
-  modelPoliciesForSurface,
   normalizeBundleTestApp,
-  perAppModelPoliciesDiffer,
+  normalizeRequestFilter,
   providerBundleIdentityEditable,
-  requiresPerAppModelPolicy,
   resolvePersistedCodexControlTarget,
-  supportsPerAppModelPolicy,
-  updateBundleModel,
   updateSurfaceEndpoint,
-  updateSurfaceModel,
   toProviderBundleWriteDraft,
   updateCustomProtocol,
   useRecommendedCustomAuth,
@@ -402,141 +385,6 @@ function CardGapStatus({ gap }: { gap: BundleGap | null }) {
   );
 }
 
-/**
- * One App's model decision on one line. Used both for the per-App scope and for the
- * Profile-fixed Surfaces in global scope, so the two read as the same kind of thing.
- */
-function SurfaceModelRow({
-  requestCandidates,
-  savedScopes,
-  catalog,
-  devinCatalog,
-  zenCatalog,
-  oauthCatalog,
-  surface,
-  validation,
-  onChange,
-}: {
-  requestCandidates?: string[];
-  savedScopes?: SavedModelScope[];
-  catalog?: BuddyModelCatalogControl;
-  devinCatalog?: DevinModelCatalogControl;
-  zenCatalog?: ZenModelCatalogControl;
-  oauthCatalog?: OAuthModelInputCatalog;
-  surface: BundleSurfaceEditorDraft;
-  validation: BundleValidationIssue | null;
-  onChange: (surface: BundleSurfaceEditorDraft) => void;
-}) {
-  const { t } = useTranslation();
-  const profile = profileById(surface.profileId);
-  if (!profile) return null;
-  const allowedModelPolicies = modelPoliciesForSurface(surface);
-  const configurable = allowedModelPolicies.length > 1;
-  return (
-    <div className="grid items-center gap-2 border-t py-2.5 first:border-t-0 sm:grid-cols-[minmax(0,7rem)_minmax(0,1fr)]">
-      <div className="flex min-w-0 items-center gap-2">
-        <AppLogo app={surface.app} size={15} muted={!surface.enabled} />
-        <span
-          className={cn(
-            "truncate text-sm",
-            !surface.enabled && "text-muted-foreground",
-          )}
-        >
-          {APP_LABELS[surface.app]}
-        </span>
-      </div>
-      {configurable ? (
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Tabs
-            value={surface.modelPolicy}
-            onValueChange={(value) => {
-              if (value !== "single" && value !== "passthrough") return;
-              if (!allowedModelPolicies.includes(value)) return;
-              onChange(
-                updateSurfaceModel(
-                  surface,
-                  value,
-                  value === "single" && !surface.upstreamModel.trim()
-                    ? (profile.defaultUpstreamModel ?? "")
-                    : surface.upstreamModel,
-                ),
-              );
-            }}
-          >
-            <TabsList className="h-9 gap-1 border bg-muted/40 p-1">
-              {allowedModelPolicies.map((policy) => (
-                <TabsTrigger
-                  key={policy}
-                  value={policy}
-                  className="h-7 min-w-0 gap-1.5 rounded-sm px-3 text-xs data-[state=active]:bg-background data-[state=active]:text-foreground"
-                >
-                  {policy === "single" ? (
-                    <Target className="h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <ArrowRightLeft className="h-3.5 w-3.5 shrink-0" />
-                  )}
-                  {policy === "single"
-                    ? t("providerBundle.modelSingle")
-                    : t("providerBundle.modelPassthrough")}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </Tabs>
-          {surface.modelPolicy === "single" ? (
-            <UpstreamModelInput
-              catalog={catalog}
-              devinCatalog={devinCatalog}
-              zenCatalog={zenCatalog}
-              oauthCatalog={oauthCatalog}
-              id={bundleValidationFieldId({
-                code: "surfaceUpstreamModelRequired",
-                field: "upstreamModel",
-                message: "",
-                surface: surface.app,
-              })}
-              aria-label={t("serverProviderForm.model.upstreamModel")}
-              placeholder={profile.defaultUpstreamModel ?? undefined}
-              className={cn(
-                "h-9 min-w-0 flex-1 basis-48",
-                fieldErrorClass(
-                  matchesBundleValidationIssue(
-                    validation,
-                    "upstreamModel",
-                    surface.app,
-                  ),
-                ),
-              )}
-              value={surface.upstreamModel}
-              onValueChange={(value) =>
-                onChange(
-                  updateSurfaceModel(
-                    surface,
-                    surface.modelPolicy,
-                    value,
-                  ),
-                )
-              }
-            />
-          ) : <BuddyReasoningNotice catalog={catalog} />}
-        </div>
-      ) : (
-        <div className="flex min-w-0 items-center gap-2 text-sm">
-          <Badge variant="secondary">
-            {t("providerBundle.modelProfileFixed")}
-          </Badge>
-          <span className="min-w-0 truncate text-muted-foreground">
-            {surface.modelPolicy === "single"
-              ? surface.upstreamModel
-              : t("providerBundle.modelPassthrough")}
-          </span>
-        </div>
-      )}
-      {requestCandidates && surface.modelPolicy === "passthrough" &&
-        <div className="sm:col-start-2"><RequestModelFilterEditor candidates={requestCandidates} savedScopes={savedScopes}
-          value={surface.requestFilter} onChange={(requestFilter) => onChange({ ...surface, requestFilter })} /></div>}
-    </div>
-  );
-}
 function runtimeRowLabel(id: RuntimeSummaryRowId, t: TFunction): string {
   switch (id) {
     case "endpoint":
@@ -1638,8 +1486,6 @@ function ActiveProviderBundleEditor({
     useState<ProviderRequestDefaults | null>(null);
   const [healthCheckConfig, setHealthCheckConfig] =
     useState<ProviderHealthCheckConfig | null>(null);
-  const [mergeApp, setMergeApp] = useState<CoreProviderApp>();
-  const [modelScopeConfirmOpen, setModelScopeConfirmOpen] = useState(false);
   // The three cards that always hold a decision start open; the rest are opt-in, so a
   // fresh provider is a short page instead of six equally loud blocks of whitespace.
   const [openCards, setOpenCards] = useState<Record<ConfigCardId, boolean>>({
@@ -1687,104 +1533,14 @@ function ActiveProviderBundleEditor({
     .map(([slot]) => slot)
     .sort()
     .join("\n");
-  const allowedModelPolicies = modelPoliciesForFamily(family);
-  const defaultSharedModel = defaultUpstreamModelForFamily(family);
-  const perAppModelPolicySupported = supportsPerAppModelPolicy(family);
-  const perAppModelPolicyRequired = requiresPerAppModelPolicy(family);
-  const fixedModelSurfaces = draft.surfaces.filter(
-    (surface) => modelPoliciesForSurface(surface).length === 1,
-  );
   const enabledTestApps = BUNDLE_TEST_APP_ORDER.filter((app) =>
     automaticBundleProbeApp(draft.surfaces.filter((surface) => surface.app === app)) === app,
   );
-  const managedProviderType =
-    credentialProfile?.credentialPolicy.mode === "managed_account"
-      ? credentialProfile.credentialPolicy.accountProviderType
-      : undefined;
-  const usesSharedOAuthMenu = credentialProfile?.creationPolicy === "create_allowed" &&
-    managedProviderType != null && !["devin_oauth", "codebuddy_oauth", "workbuddy_oauth",
-      "deepseek_account", "gemini_cli", "antigravity_oauth", "agy_oauth", "cursor_oauth"].includes(managedProviderType);
-  const savedBindingDraft = useMemo(
-    () => persisted && bundle ? editProviderBundleDraft(bundle) : undefined,
-    [persisted, bundle],
-  );
-  function savedModelScope(app: CoreProviderApp): SavedModelScope | null {
-    const saved = savedBindingDraft;
-    const resource = bundle?.surfaces[app];
-    const binding = resource?.provider.meta?.authBinding;
-    if (!saved || !resource?.runtime || !bundle?.enabledApps.includes(app) ||
-      saved.id !== draft.id || saved.expectedRevision !== draft.expectedRevision ||
-      saved.endpoint !== draft.endpoint || saved.awsRegion !== draft.awsRegion ||
-      (binding?.accountId ?? "") !== draft.accountId ||
-      binding?.authIdentityGeneration !== draft.accountGeneration ||
-      Object.values(draft.secrets).some((secret) => secret.clear || secret.value)) return null;
-    const original = saved.surfaces.find((surface) => surface.app === app);
-    const current = draft.surfaces.find((surface) => surface.app === app);
-    if (!current?.enabled || !original || current.endpoint !== original.endpoint ||
-      current.profileId !== original.profileId || current.secret.clear || current.secret.value ||
-      current.headers.some((header) => !header.configured || header.removed ||
-        header.value || header.name !== header.originalName) ||
-      stableStringify(original.customBinding) !== stableStringify(current.customBinding) ||
-      stableStringify(original.driverOptions) !== stableStringify(current.driverOptions)) return null;
-    return {
-      app, providerId: resource.provider.id, providerRevision: resource.revision,
-      runtimeFingerprint: resource.runtime.runtimeFingerprint,
-    };
-  }
-  const fixedFieldsOpen = openCards.model;
   const testFieldsOpen = openCards.diagnostics && enabledTestApps.some((app) => !bundleProbeModel(draft, app).fixedModel);
-  const catalogAccount = accountsQuery.data?.find((account) =>
-    account.id === draft.accountId && managedProviderType &&
-      normalizeManagedAuthProvider(account.provider) === normalizeManagedAuthProvider(managedProviderType),
+  const modelCatalogs = useBundleModelCatalogs(
+    family, draft, persisted ? bundle : undefined, accountsQuery.data, showSupplyStep && (openCards.model || testFieldsOpen),
   );
-  const catalogGeneration = !accountsQuery.data || catalogAccount?.authIdentityGeneration === draft.accountGeneration
-    ? draft.accountGeneration : undefined;
-  const oauthModelMenu = useOAuthModelMenu(
-    usesSharedOAuthMenu && showSupplyStep && (fixedFieldsOpen || testFieldsOpen) &&
-    draft.accountId && catalogGeneration != null
-      ? {
-          familyId: family.familyId, accountId: draft.accountId, authIdentityGeneration: catalogGeneration,
-          saved: BUNDLE_TEST_APP_ORDER.map(savedModelScope).filter((scope): scope is SavedModelScope => scope !== null),
-        }
-      : null,
-  );
-  function oauthCatalog(apps: readonly CoreProviderApp[], purpose: "fixed" | "test"): OAuthModelInputCatalog | undefined {
-    return usesSharedOAuthMenu ? { control: oauthModelMenu, apps, purpose } : undefined;
-  }
-  const globalFixedApps = draft.surfaces.filter((surface) => surface.enabled &&
-    modelPoliciesForSurface(surface).includes("single")).map((surface) => surface.app);
-  const buddyCatalog = useBuddyModelCatalog(
-    managedProviderType, draft.accountId, catalogGeneration, showSupplyStep && (fixedFieldsOpen || testFieldsOpen),
-  );
-  const zenCatalog = useZenModelCatalog(
-    family.familyId,
-    showSupplyStep && (fixedFieldsOpen || testFieldsOpen),
-  );
-  const accounts = useMemo(
-    () =>
-      accountsQuery.data?.filter(
-        (account) =>
-          managedProviderType &&
-          normalizeManagedAuthProvider(account.provider) ===
-            normalizeManagedAuthProvider(managedProviderType),
-      ) ?? [],
-    [accountsQuery.data, managedProviderType],
-  );
-  const devinCatalog = useDevinModelCatalog(
-    managedProviderType === "devin_oauth", draft.accountId, catalogGeneration,
-    showSupplyStep && (fixedFieldsOpen || testFieldsOpen),
-  );
-  function requestCandidates(apps: CoreProviderApp[]) {
-    return [...(buddyCatalog.data?.models ?? []), ...(devinCatalog.data?.models ?? []),
-      ...(zenCatalog.data?.models ?? []),
-      ...apps.flatMap((app) => oauthModelMenu.data?.apps[app]?.request ?? []),
-      ...(oauthModelMenu.data?.suggestions ?? [])].map((row) => row.id);
-  }
-  function requestSavedScopes(apps: CoreProviderApp[]) {
-    return usesSharedOAuthMenu || buddyCatalog.supported || devinCatalog.supported || zenCatalog.supported ? []
-      : apps.map(savedModelScope).filter((scope): scope is SavedModelScope => Boolean(scope));
-  }
-  const requestApps = draft.surfaces.filter((surface) => modelPoliciesForSurface(surface).includes("passthrough")).map((surface) => surface.app);
+  const { accounts, buddyCatalog, devinCatalog, zenCatalog, oauthCatalog } = modelCatalogs;
   const commonEndpointEditable =
     family.endpointScope === "bundle" &&
     family.surfaces.some((surface) => {
@@ -2913,207 +2669,16 @@ function ActiveProviderBundleEditor({
               open={openCards.model}
               onOpenChange={(open) => setCardOpen("model", open)}
             >
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <Label className="shrink-0">
-                    {t("providerBundle.modelScope")}
-                  </Label>
-                  {perAppModelPolicyRequired ? (
-                    <Badge variant="secondary">
-                      {t("providerBundle.modelScopePerApp")}
-                    </Badge>
-                  ) : perAppModelPolicySupported ? (
-                    <Tabs
-                      value={draft.modelPolicyScope}
-                      onValueChange={(value) => {
-                        if (value !== "global" && value !== "per_app") return;
-                        if (
-                          value === "global" &&
-                          draft.modelPolicyScope === "per_app" &&
-                          perAppModelPoliciesDiffer(draft)
-                        ) {
-                          setMergeApp(undefined);
-                          setModelScopeConfirmOpen(true);
-                          return;
-                        }
-                        setDraft((current) =>
-                          changeModelPolicyScope(current, value),
-                        );
-                      }}
-                    >
-                      <TabsList className="h-9 gap-1 border bg-muted/40 p-1">
-                        <TabsTrigger
-                          value="global"
-                          className="h-7 rounded-sm px-3 text-xs"
-                        >
-                          {t("providerBundle.modelScopeGlobal")}
-                        </TabsTrigger>
-                        <TabsTrigger
-                          value="per_app"
-                          className="h-7 rounded-sm px-3 text-xs"
-                        >
-                          {t("providerBundle.modelScopePerApp")}
-                        </TabsTrigger>
-                      </TabsList>
-                    </Tabs>
-                  ) : (
-                    <Badge variant="secondary">
-                      {t("providerBundle.modelScopeGlobal")}
-                    </Badge>
-                  )}
-                </div>
-                {/* One sentence about the mode you are actually in beats a paragraph
-                    describing both of them. */}
-                <p className="text-xs text-muted-foreground">
-                  {draft.modelPolicyScope === "per_app"
-                    ? t("providerBundle.modelScopePerAppHint", {
-                        defaultValue: "每个应用接口各自决定使用哪个上游模型。",
-                      })
-                    : t("providerBundle.modelScopeGlobalHint", {
-                        defaultValue:
-                          "所有可配置的应用接口共用同一个上游模型。",
-                      })}
-                </p>
-
-                {draft.modelPolicyScope === "global" ? (
-                  <>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {allowedModelPolicies.length > 1 ? (
-                        <Tabs
-                          value={draft.modelPolicy}
-                          onValueChange={(value) => {
-                            if (value !== "single" && value !== "passthrough")
-                              return;
-                            if (!allowedModelPolicies.includes(value)) return;
-                            setDraft((current) =>
-                              updateBundleModel(
-                                current,
-                                value,
-                                value === "single" &&
-                                  !current.upstreamModel.trim()
-                                  ? defaultSharedModel
-                                  : current.upstreamModel,
-                              ),
-                            );
-                          }}
-                        >
-                          <TabsList className="h-9 gap-1 border bg-muted/40 p-1">
-                            {allowedModelPolicies.map((policy) => (
-                              <TabsTrigger
-                                key={policy}
-                                value={policy}
-                                className="h-7 min-w-0 gap-1.5 rounded-sm px-3 text-xs data-[state=active]:bg-background data-[state=active]:text-foreground"
-                              >
-                                {policy === "single" ? (
-                                  <Target className="h-3.5 w-3.5 shrink-0" />
-                                ) : (
-                                  <ArrowRightLeft className="h-3.5 w-3.5 shrink-0" />
-                                )}
-                                {policy === "single"
-                                  ? t("providerBundle.modelSingle")
-                                  : t("providerBundle.modelPassthrough")}
-                              </TabsTrigger>
-                            ))}
-                          </TabsList>
-                        </Tabs>
-                      ) : (
-                        <div className="inline-flex h-9 items-center gap-2 rounded-md border bg-muted/40 px-3 text-xs font-medium">
-                          {draft.modelPolicy === "single" ? (
-                            <Target className="h-3.5 w-3.5" />
-                          ) : (
-                            <ArrowRightLeft className="h-3.5 w-3.5" />
-                          )}
-                          {draft.modelPolicy === "single"
-                            ? t("providerBundle.modelSingle")
-                            : t("providerBundle.modelPassthrough")}
-                        </div>
-                      )}
-                      {draft.modelPolicy === "single" ? (
-                        <UpstreamModelInput
-                          catalog={buddyCatalog}
-                          devinCatalog={devinCatalog}
-                          zenCatalog={zenCatalog}
-                          oauthCatalog={oauthCatalog(globalFixedApps, "fixed")}
-                          id={bundleValidationFieldId({
-                            code: "upstreamModelRequired",
-                            field: "upstreamModel",
-                            message: "",
-                          })}
-                          aria-label={t(
-                            "serverProviderForm.model.upstreamModel",
-                          )}
-                          placeholder={
-                            defaultSharedModel ||
-                            t("serverProviderForm.model.upstreamModel")
-                          }
-                          className={cn(
-                            "h-9 min-w-0 flex-1 basis-56",
-                            fieldErrorClass(
-                              matchesBundleValidationIssue(
-                                validation,
-                                "upstreamModel",
-                              ),
-                            ),
-                          )}
-                          value={draft.upstreamModel}
-                          onValueChange={(value) =>
-                            setDraft((current) =>
-                              updateBundleModel(
-                                current,
-                                current.modelPolicy,
-                                value,
-                              ),
-                            )
-                          }
-                        />
-                      ) : <BuddyReasoningNotice catalog={buddyCatalog} />}
-                    </div>
-                    {draft.modelPolicy === "passthrough" && <RequestModelFilterEditor
-                      candidates={requestCandidates(requestApps)} savedScopes={requestSavedScopes(requestApps)}
-                      value={draft.requestFilter} onChange={(requestFilter) => setDraft((current) => ({ ...current, requestFilter }))} />}
-                    {fixedModelSurfaces.length ? (
-                      <div className="rounded-md border px-3">
-                        {fixedModelSurfaces.map((surface) => (
-                          <SurfaceModelRow
-                            catalog={buddyCatalog}
-                            devinCatalog={devinCatalog}
-                            zenCatalog={zenCatalog}
-                            oauthCatalog={oauthCatalog([surface.app], "fixed")}
-                            key={surface.app}
-                            surface={surface}
-                            validation={validation}
-                            onChange={updateSurface}
-                          />
-                        ))}
-                      </div>
-                    ) : null}
-                  </>
-                ) : (
-                  /* Per App means every Surface gets a line here — one place to compare
-                     them, instead of one model field buried in each Surface tab. */
-                  <div className="rounded-md border px-3">
-                    {draft.surfaces.map((surface) => (
-                      <SurfaceModelRow requestCandidates={requestCandidates([surface.app])} savedScopes={requestSavedScopes([surface.app])}
-                        catalog={buddyCatalog}
-                        devinCatalog={devinCatalog}
-                        zenCatalog={zenCatalog}
-                        oauthCatalog={oauthCatalog([surface.app], "fixed")}
-                        key={surface.app}
-                        surface={surface}
-                        validation={validation}
-                        onChange={updateSurface}
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
+              <BundleModelPolicyFields family={family} draft={draft} setDraft={setDraft}
+                validation={validation} catalogs={modelCatalogs} />
             </ConfigCard>
 
             {draft.surfaces.map(({ app }) => {
               const blocked = excludedProbeModel(draft, app, healthCheckConfig?.testModels[app]);
               if (!blocked) return null;
               const policy = draft.modelPolicyScope === "global" ? draft : draft.surfaces.find((s) => s.app === app);
-              const allowed = policy?.requestFilter?.mode === "allowlist" ? policy.requestFilter.models[0] : undefined;
+              const filter = normalizeRequestFilter(policy?.requestFilter);
+              const allowed = filter?.mode === "allowlist" ? filter.models[0] : undefined;
               return <div key={app} className="flex flex-wrap items-center gap-2 text-sm text-amber-700">
                 {t("providerBundle.probeExcluded", { app:APP_LABELS[app], model:blocked })}
                 {allowed ? <Button type="button" size="sm" variant="outline" onClick={() => setDraft((current) => ({
@@ -3567,28 +3132,6 @@ function ActiveProviderBundleEditor({
           rebindConfirmation ? submit(rebindConfirmation) : undefined
         }
         onCancel={() => setRebindConfirmation(null)}
-      />
-      <ConfirmDialog
-        isOpen={modelScopeConfirmOpen}
-        title={t("providerBundle.modelScopeMergeTitle")}
-        message={t("providerBundle.modelScopeMergeMessage")}
-        confirmDisabled={!mergeApp}
-        options={<fieldset className="grid gap-2 px-6">{draft.surfaces.map((surface) =>
-          <label key={surface.app} className="flex items-start gap-2 break-all text-sm">
-            <input type="radio" name="merge-model-policy" checked={surface.app === mergeApp} onChange={() => setMergeApp(surface.app)} />
-            {APP_LABELS[surface.app]} · {surface.modelPolicy === "single" ? surface.upstreamModel :
-              [t("providerBundle.modelPassthrough"), t("providerBundle.filter_" + (surface.requestFilter?.mode ?? "off")),
-                surface.requestFilter?.models.join(", ")].filter(Boolean).join(" · ")}
-          </label>)}</fieldset>}
-        confirmText={t("providerBundle.modelScopeMergeConfirm")}
-        cancelText={t("common.cancel")}
-        variant="info"
-        zIndex="top"
-        onConfirm={() => {
-          setDraft((current) => changeModelPolicyScope(current, "global", mergeApp));
-          setModelScopeConfirmOpen(false);
-        }}
-        onCancel={() => setModelScopeConfirmOpen(false)}
       />
       <ConfirmDialog
         isOpen={closeGuard.confirmOpen}

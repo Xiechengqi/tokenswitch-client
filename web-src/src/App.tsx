@@ -3,6 +3,7 @@ import { Network } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 
+import { EmbeddedModelPolicy, policyEmbedTarget } from "@/server/providers/bundles/EmbeddedModelPolicy";
 import ServerApp from "@/ServerApp";
 import { ClientWebLoginPage } from "@/components/ClientWebLoginPage";
 import { LoginPanel } from "@/components/LoginPanel";
@@ -16,6 +17,7 @@ import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/wor
 export default function App() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  const [policyTarget] = useState(policyEmbedTarget);
   const [context, setContext] = useState<WebRuntimeContext | null>(null);
   const [error, setError] = useState("");
   const generation = useRef(0);
@@ -86,6 +88,13 @@ export default function App() {
       };
     return context?.marketListed ? { ...OWNER_SCOPE, marketListed: true } : OWNER_SCOPE;
   }, [context, signOut]);
+  if (policyTarget) {
+    if (!context && !error) return null;
+    return <WorkspaceScope.Provider value={scope}>
+      <EmbeddedModelPolicy key={scope.leaseId ?? "owner"} target={policyTarget}
+        authorized={!error && context?.mode === "local-admin" && context.status !== "workspace_leased"} />
+    </WorkspaceScope.Provider>;
+  }
   if (error)
     return (
       <EmptyState title={t("common.error")} value={error}>
