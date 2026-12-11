@@ -1,3 +1,4 @@
+import { useProviderDetails } from "@/components/providers/providerDisclosures";
 import React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { authImportBuddyCredentials } from "@/lib/api/auth";
@@ -42,6 +43,7 @@ export const CodeBuddyOAuthSection: React.FC<CodeBuddyOAuthSectionProps> = ({
   ...props
 }) => {
   const { t } = useTranslation();
+  const importPanel = useProviderDetails(`${authProvider}.import`);
   const product = authProvider === "workbuddy_oauth" ? "WorkBuddy" : "CodeBuddy";
   const locale = product === "WorkBuddy" ? "workBuddyOauth" : "codeBuddyOauth";
   const accountsQuery = useManagedAccountsQuery({
@@ -225,8 +227,8 @@ export const CodeBuddyOAuthSection: React.FC<CodeBuddyOAuthSectionProps> = ({
           })}
         </p>
       </div>
-      <details className="space-y-2">
-        <summary className="cursor-pointer text-sm">{t(`${locale}.importTitle`, { defaultValue: "Import credentials" })}</summary>
+      <details className="space-y-2" open={importPanel.open}>
+        <summary className="cursor-pointer text-sm" onClick={importPanel.toggle}>{t(`${locale}.importTitle`, { defaultValue: "Import credentials" })}</summary>
         <p className="text-xs text-muted-foreground">{t(`${locale}.importHint`, { defaultValue: "The selected product and site apply to every entry. Paste a token pair with UID/domain or an account/auth export. Preview validates locally; it does not contact the provider." })}</p>
         <Textarea
           value={credentials} disabled={importBusy || loginBusy}

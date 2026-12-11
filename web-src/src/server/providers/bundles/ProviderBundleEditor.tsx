@@ -31,13 +31,14 @@ import {
   Wrench,
 } from "lucide-react";
 import { toast } from "sonner";
-import { BundleModelPolicyFields } from "./BundleModelPolicyFields";
+import { BundleModelPolicyFields, sharedModelPolicySurfaces } from "./BundleModelPolicyFields";
 import { useBundleModelCatalogs } from "./useBundleModelCatalogs";
 import { UpstreamModelInput } from "./UpstreamModelInput";
 import { resolveBundleIcon } from "./bundleIcon";
 
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { ProviderIconControl } from "@/components/providers/ProviderIconControl";
+import { ProviderDisclosures, useDisclosurePreferences, useProviderPanel, type ProviderDisclosureValues } from "@/components/providers/providerDisclosures";
 import { ShareSubheading } from "@/components/providers/ShareSubheading";
 import { ShareUserGrantsEditor } from "@/components/providers/ShareUserGrantsEditor";
 import { CodexBankedResetPanel } from "@/components/providers/forms/CodexBankedResetPanel";
@@ -75,6 +76,7 @@ import { managedAuthAccountLabel, normalizeManagedAuthProvider } from "@/lib/aut
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import { copyText } from "@/lib/clipboard";
 import { stableStringify } from "@/lib/stableStringify";
+import { useWorkspaceScope } from "@/lib/workspaceScope";
 import {
   managedAccountKeys,
   shareKeys,
@@ -140,6 +142,7 @@ import {
   familyCredentialSlots,
   normalizeBundleTestApp,
   normalizeRequestFilter,
+  modelPoliciesForSurface,
   providerBundleIdentityEditable,
   resolvePersistedCodexControlTarget,
   updateSurfaceEndpoint,
@@ -217,12 +220,14 @@ function fieldErrorClass(invalid: boolean): string {
  * Two frames, not one: opening a card is a state change, and Radix only mounts the
  * collapsed content on the commit after that, so a single rAF finds nothing.
  */
-function scrollToWhenRendered(id: string, block: ScrollLogicalPosition, focus = false) {
+function focusWhenRendered(editor: HTMLElement | null, id: string, block: ScrollLogicalPosition, fallbackId?: string) {
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
-      const field = document.getElementById(id);
+      if (!editor?.isConnected) return;
+      let field = editor.querySelector<HTMLElement>("#" + id);
+      if (fallbackId && (!field || field.matches(":disabled"))) field = editor.querySelector("#" + fallbackId);
       field?.scrollIntoView?.({ behavior: "smooth", block });
-      if (focus) field?.focus({ preventScroll: true });
+      field?.focus({ preventScroll: true });
     });
   });
 }
@@ -418,8 +423,9 @@ function SurfaceEditor({
   onChange: (surface: BundleSurfaceEditorDraft) => void;
 }) {
   const { t } = useTranslation();
-  const [showRuntimeJson, setShowRuntimeJson] = useState(false);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const runtimeJson = useProviderPanel(`runtimeJson.${surface.app}`);
+  const advanced = useProviderPanel(`advanced.${surface.app}`);
+  const moreOptions = useProviderPanel(`moreOptions.${surface.app}`);
   const profile = profileById(surface.profileId);
   if (!profile) return null;
   const customPolicy = customPolicyForProfile(profile);
@@ -451,12 +457,7 @@ function SurfaceEditor({
                 {t("serverProviderForm.endpoint.url")}
               </Label>
               <Input
-                id={bundleValidationFieldId({
-                  code: "endpointInvalid",
-                  field: "endpoint",
-                  message: "",
-                  surface: surface.app,
-                })}
+                id={bundleValidationFieldId({ field: "endpoint", surface: surface.app })}
                 type="url"
                 placeholder="https://api.example.com/v1"
                 className={fieldErrorClass(
@@ -509,12 +510,7 @@ function SurfaceEditor({
                 {customCredentialLabel}
               </Label>
               <SecretInput
-                id={bundleValidationFieldId({
-                  code: "surfaceCredentialRequired",
-                  field: "surfaceSecret",
-                  message: "",
-                  surface: surface.app,
-                })}
+                id={bundleValidationFieldId({ field: "surfaceSecret", surface: surface.app })}
                 className={fieldErrorClass(
                   matchesBundleValidationIssue(
                     validation,
@@ -545,16 +541,7 @@ function SurfaceEditor({
                 : "providerBundle.authPreserved",
             )}
           </p>
-          <Collapsible
-            open={
-              advancedOpen ||
-              (validation?.surface === surface.app &&
-                ["customBinding", "authField", "headers"].includes(
-                  validation.field,
-                ))
-            }
-            onOpenChange={setAdvancedOpen}
-          >
+          <Collapsible open={advanced.open} onOpenChange={advanced.setOpen}>
             <CollapsibleTrigger asChild>
               <Button type="button" variant="ghost" size="sm">
                 <ChevronDown className="mr-1.5 h-3.5 w-3.5" />
@@ -609,12 +596,7 @@ function SurfaceEditor({
                     }}
                   >
                     <SelectTrigger
-                      id={bundleValidationFieldId({
-                        code: "customBindingInvalid",
-                        field: "customBinding",
-                        message: "",
-                        surface: surface.app,
-                      })}
+                      id={bundleValidationFieldId({ field: "customBinding", surface: surface.app })}
                       className={fieldErrorClass(
                         matchesBundleValidationIssue(
                           validation,
@@ -656,12 +638,7 @@ function SurfaceEditor({
                           })}
                     </Label>
                     <Input
-                      id={bundleValidationFieldId({
-                        code: "authFieldRequired",
-                        field: "authField",
-                        message: "",
-                        surface: surface.app,
-                      })}
+                      id={bundleValidationFieldId({ field: "authField", surface: surface.app })}
                       value={surface.driverOptions.apiKeyField ?? ""}
                       placeholder={
                         surface.customBinding.authScheme === "query"
@@ -683,12 +660,8 @@ function SurfaceEditor({
               {/* A table, not a stack of loose input pairs: header rows are two columns of
               the same shape repeated, and a header row makes that readable at a glance. */}
               <div
-                id={bundleValidationFieldId({
-                  code: "shareCredentialConflict",
-                  field: "headers",
-                  message: "",
-                  surface: surface.app,
-                })}
+                tabIndex={-1}
+                id={bundleValidationFieldId({ field: "headers", surface: surface.app })}
                 className={cn(
                   "space-y-2 rounded-md",
                   fieldErrorClass(
@@ -788,7 +761,7 @@ function SurfaceEditor({
                 </div>
               </div>
 
-              <Collapsible>
+              <Collapsible open={moreOptions.open} onOpenChange={moreOptions.setOpen}>
                 <CollapsibleTrigger asChild>
                   <Button
                     type="button"
@@ -838,9 +811,10 @@ function SurfaceEditor({
                 size="sm"
                 variant="ghost"
                 className="h-7 px-2 text-xs"
-                onClick={() => setShowRuntimeJson((current) => !current)}
+                aria-pressed={runtimeJson.open}
+                onClick={() => runtimeJson.setOpen(!runtimeJson.open)}
               >
-                {showRuntimeJson
+                {runtimeJson.open
                   ? t("providerBundle.runtimeTable", { defaultValue: "摘要" })
                   : "JSON"}
               </Button>
@@ -859,7 +833,7 @@ function SurfaceEditor({
               </Button>
             </div>
           </div>
-          {showRuntimeJson ? (
+          {runtimeJson.open ? (
             <pre className="max-h-80 overflow-auto rounded-md border bg-background p-3 font-mono text-xs leading-relaxed">
               {JSON.stringify(surface.runtime, null, 2)}
             </pre>
@@ -1412,6 +1386,7 @@ function RetiredProviderPreview({
 }
 
 export function ProviderBundleEditor(props: ProviderBundleEditorProps) {
+  const workspace = useWorkspaceScope();
   if (props.bundle && isRetiredBundle(props.bundle)) {
     return (
       <RetiredProviderPreview
@@ -1421,18 +1396,21 @@ export function ProviderBundleEditor(props: ProviderBundleEditorProps) {
       />
     );
   }
-  return <ActiveProviderBundleEditor {...props} />;
+  const workspaceId = workspace.role === "tenant" ? ["tenant", workspace.leaseId ?? workspace.tenantEmail] : ["owner"];
+  const editorKey = JSON.stringify([...workspaceId, props.bundle?.id, props.duplicate, props.initialFamilyId]);
+  return <ActiveProviderBundleEditor key={editorKey} {...props} workspaceId={workspaceId} />;
 }
 
 function ActiveProviderBundleEditor({
   initialFamilyId,
+  workspaceId,
   bundle,
   duplicate = false,
   initialSection,
   onCancel,
   onSaved,
   onOpenShareSettings,
-}: ProviderBundleEditorProps) {
+}: ProviderBundleEditorProps & { workspaceId: (string | null | undefined)[] }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const initialFamily = (initialFamilyId && familyById(initialFamilyId)) || recommendedFamily();
@@ -1447,9 +1425,13 @@ function ActiveProviderBundleEditor({
     (Boolean(bundle) && !duplicate) || draft.expectedRevision !== undefined;
   const family = familyById(draft.familyId) ?? initialFamily;
   const identityEditable = providerBundleIdentityEditable(family);
-  const [activeApp, setActiveApp] = useState<CoreProviderApp | null>(
-    draft.surfaces[0]?.app ?? "claude",
-  );
+  // New and duplicate drafts have their own UUID, which is retained on save.
+  const disclosures = useDisclosurePreferences(`provider-disclosures:v1:${JSON.stringify([...workspaceId, draft.id])}`);
+  const activeApp = draft.surfaces.find((surface) => surface.app === disclosures.values.activeApp)?.app ?? null;
+  const preferredApp = activeApp ?? draft.surfaces.find((s) => s.enabled)?.app ?? draft.surfaces[0]?.app;
+  const sharedSurfaces = sharedModelPolicySurfaces(draft);
+  const hasSharedPanel = draft.surfaces.length > 1 && sharedSurfaces.length > 0;
+  const isCardOpen = (card: ConfigCardId) => disclosures.values[card] === true;
   const [mergingPolicies, setMergingPolicies] = useState(false);
   const [createStep, setCreateStep] = useState<CreateStep>(
     persisted ? "supply" : "family",
@@ -1475,14 +1457,6 @@ function ActiveProviderBundleEditor({
     useState<ProviderRequestDefaults | null>(null);
   const [healthCheckConfig, setHealthCheckConfig] =
     useState<ProviderHealthCheckConfig | null>(null);
-  const [openCards, setOpenCards] = useState<Record<ConfigCardId, boolean>>({
-    connection: true,
-    surfaces: true,
-    diagnostics: false,
-    features: false,
-    accountOps: false,
-    clients: false,
-  });
   const [revealedCredentialValues, setRevealedCredentialValues] = useState<
     Record<string, string>
   >({});
@@ -1490,6 +1464,7 @@ function ActiveProviderBundleEditor({
     Record<string, CredentialRevealStatus>
   >({});
   const credentialRevealGeneration = useRef(0);
+  const editorRef = useRef<HTMLFieldSetElement>(null);
   const shareSectionRef = useRef<HTMLDivElement>(null);
   const sharesQuery = useSharesQuery();
   const clientTunnelQuery = useClientTunnelQuery();
@@ -1523,9 +1498,9 @@ function ActiveProviderBundleEditor({
   const enabledTestApps = BUNDLE_TEST_APP_ORDER.filter((app) =>
     automaticBundleProbeApp(draft.surfaces.filter((surface) => surface.app === app)) === app,
   );
-  const testFieldsOpen = openCards.diagnostics && enabledTestApps.some((app) => !bundleProbeModel(draft, app).fixedModel);
+  const testFieldsOpen = isCardOpen("diagnostics") && enabledTestApps.some((app) => !bundleProbeModel(draft, app).fixedModel);
   const modelCatalogs = useBundleModelCatalogs(
-    family, draft, persisted ? bundle : undefined, accountsQuery.data, showSupplyStep && (openCards.surfaces || testFieldsOpen),
+    family, draft, persisted ? bundle : undefined, accountsQuery.data, showSupplyStep && (isCardOpen("surfaces") || testFieldsOpen),
   );
   const { accounts, buddyCatalog, devinCatalog, zenCatalog, oauthCatalog } = modelCatalogs;
   const commonEndpointEditable =
@@ -1682,13 +1657,13 @@ function ActiveProviderBundleEditor({
 
   useEffect(() => {
     if (initialSection === "model") {
-      setCardOpen("surfaces", true);
-      const frame = requestAnimationFrame(() => {
-        const card = document.getElementById("bundle-card-surfaces");
-        card?.focus({ preventScroll: true });
-        card?.scrollIntoView?.({ block: "start" });
-      });
-      return () => cancelAnimationFrame(frame);
+      if (hasSharedPanel) {
+        disclosures.reveal({ surfaces: true, sharedPolicy: true });
+        focusWhenRendered(editorRef.current, "bundle-shared-policy", "start");
+      } else if (preferredApp) {
+        openSurface(preferredApp);
+      }
+      return;
     }
     if (initialSection !== "share") return;
     const frame = requestAnimationFrame(() => {
@@ -1698,7 +1673,7 @@ function ActiveProviderBundleEditor({
       });
     });
     return () => cancelAnimationFrame(frame);
-  }, [initialSection]);
+  }, [initialSection]); // A link navigates once, even if the draft or a disclosure changes later.
 
   useEffect(() => {
     if (!shareDraft.enabled || shareDraft.subdomain.trim() || existingShare)
@@ -1729,7 +1704,6 @@ function ActiveProviderBundleEditor({
     if (!next) return;
     const nextDraft = createDraftForSelectedFamily(next);
     setDraft(nextDraft);
-    setActiveApp(nextDraft.surfaces[0]?.app ?? "claude");
     setMergingPolicies(false);
     setShareDraft(createBundleShareDraft());
     setValidation(null);
@@ -1748,29 +1722,43 @@ function ActiveProviderBundleEditor({
       app: issue.surface ? APP_LABELS[issue.surface] : undefined,
     });
 
-  const setCardOpen = (card: ConfigCardId, open: boolean) =>
-    setOpenCards((current) => ({ ...current, [card]: open }));
-
-  const revealCard = (card: ConfigCardId) => {
-    setCardOpen(card, true);
-    scrollToWhenRendered(`bundle-card-${card}`, "start");
+  const setCardOpen = (card: ConfigCardId, open: boolean) => disclosures.remember({ [card]: open });
+  const openSurface = (app: CoreProviderApp) => {
+    disclosures.reveal({ surfaces: true, activeApp: app });
+    focusWhenRendered(editorRef.current, `bundle-app-${app}`, "start", "bundle-card-surfaces");
   };
 
   const focusSurface = (app: CoreProviderApp) => {
-    setActiveApp(app);
-    revealCard("surfaces");
+    const gap = readiness.surfaces.find((surface) => surface.app === app)?.gap;
+    if (!gap) return openSurface(app);
+    const shared = gap === readiness.connection;
+    const field = gap === "model" ? "upstreamModel" : gap === "credential" && !shared ? "surfaceSecret" : gap;
+    const sharedModel = gap === "model" && sharedSurfaces.some((s) => s.app === app && modelPoliciesForSurface(s).length > 1);
+    focusIssue({ field, surface: shared || sharedModel ? undefined : app });
   };
 
-  const focusIssue = (issue: BundleValidationIssue) => {
-    if (issue.surface) setActiveApp(issue.surface);
+  const focusIssue = (issue: Pick<BundleValidationIssue, "field" | "surface">) => {
     if (!persisted) {
       setCreateStep(issue.field === "family" ? "family" : "supply");
     }
     // A collapsed card keeps its content unmounted, so opening it has to happen before
     // there is anything to scroll to.
     const card = cardForValidationField(issue.field, family.endpointScope);
-    if (card) setCardOpen(card, true);
-    scrollToWhenRendered(bundleValidationFieldId(issue), "center", true);
+    const path: ProviderDisclosureValues = card ? { [card]: true } : {};
+    if (card === "surfaces") {
+      if (issue.surface) path.activeApp = issue.surface;
+      else if (issue.field === "modelPolicy" || issue.field === "upstreamModel") {
+        if (hasSharedPanel) path.sharedPolicy = true;
+        else path.activeApp = draft.surfaces[0]?.app;
+      }
+      if (issue.surface && ["customBinding", "authField", "headers"].includes(issue.field))
+        path[`advanced.${issue.surface}`] = true;
+    }
+    if (issue.field === "surfaceTestModel") path.probeOverrides = true;
+    disclosures.reveal(path);
+    const field = issue.field === "endpoint" && card === "connection" ? { field: issue.field } : issue;
+    const id = issue.field === "surfaces" ? "bundle-card-surfaces" : bundleValidationFieldId(field);
+    focusWhenRendered(editorRef.current, id, "center", card ? `bundle-card-${card}` : undefined);
   };
 
   const selectCreateStep = (step: CreateStep) => {
@@ -2087,8 +2075,9 @@ function ActiveProviderBundleEditor({
       })
     : t("providerBundle.featuresAllOff", { defaultValue: "全部关闭" });
 
-  return (
+  const form = (
     <fieldset
+      ref={editorRef}
       disabled={saving}
       className="mx-auto m-0 flex min-w-0 w-full max-w-5xl flex-col gap-6 border-0 p-0 pb-24"
     >
@@ -2254,11 +2243,7 @@ function ActiveProviderBundleEditor({
                 <div className="space-y-2">
                   <Label>{t("serverProviderForm.basic.name")}</Label>
                   <Input
-                    id={bundleValidationFieldId({
-                      code: "nameRequired",
-                      field: "name",
-                      message: "",
-                    })}
+                    id={bundleValidationFieldId({ field: "name" })}
                     value={draft.name}
                     className={cn(
                       fieldErrorClass(
@@ -2311,18 +2296,15 @@ function ActiveProviderBundleEditor({
               icon={<KeyRound className="h-4 w-4 text-muted-foreground" />}
               summary={connectionSummary}
               status={<CardGapStatus gap={readiness.connection} />}
-              open={openCards.connection}
+              open={isCardOpen("connection")}
               onOpenChange={(open) => setCardOpen("connection", open)}
             >
               <div className="space-y-5">
                 {credentialProfile?.credentialPolicy.mode ===
                 "managed_account" ? (
                   <div
-                    id={bundleValidationFieldId({
-                      code: "accountRequired",
-                      field: "account",
-                      message: "",
-                    })}
+                    tabIndex={-1}
+                    id={bundleValidationFieldId({ field: "account" })}
                     className={cn(
                       matchesBundleValidationIssue(validation, "account") &&
                         "rounded-md border border-destructive p-3",
@@ -2415,11 +2397,7 @@ function ActiveProviderBundleEditor({
                               ) : null}
                             </div>
                             <SecretInput
-                              id={bundleValidationFieldId({
-                                code: "credentialRequired",
-                                field: "credential",
-                                message: "",
-                              })}
+                              id={bundleValidationFieldId({ field: "credential" })}
                               className={fieldErrorClass(
                                 matchesBundleValidationIssue(
                                   validation,
@@ -2475,11 +2453,7 @@ function ActiveProviderBundleEditor({
                       <div className="space-y-2">
                         <Label>AWS Region</Label>
                         <Input
-                          id={bundleValidationFieldId({
-                            code: "awsRegionRequired",
-                            field: "awsRegion",
-                            message: "",
-                          })}
+                          id={bundleValidationFieldId({ field: "awsRegion" })}
                           className={fieldErrorClass(
                             matchesBundleValidationIssue(
                               validation,
@@ -2505,11 +2479,7 @@ function ActiveProviderBundleEditor({
                       {t("serverProviderForm.endpoint.url")}
                     </Label>
                     <Input
-                      id={bundleValidationFieldId({
-                        code: "endpointInvalid",
-                        field: "endpoint",
-                        message: "",
-                      })}
+                      id={bundleValidationFieldId({ field: "endpoint" })}
                       type="url"
                       placeholder="https://api.example.com/v1"
                       className={fieldErrorClass(
@@ -2538,7 +2508,7 @@ function ActiveProviderBundleEditor({
                       variant="ghost"
                       size="sm"
                       className="h-7 px-2 text-xs"
-                      onClick={() => revealCard("surfaces")}
+                      onClick={() => { if (preferredApp) openSurface(preferredApp); }}
                     >
                       {t("providerBundle.goToSurfaces", {
                         defaultValue: "前往应用接口",
@@ -2650,14 +2620,16 @@ function ActiveProviderBundleEditor({
                   </span>
                 ) : null
               }
-              open={openCards.surfaces}
+              open={isCardOpen("surfaces")}
               onOpenChange={(open) => {
                 setCardOpen("surfaces", open);
                 if (!open) setMergingPolicies(false);
               }}
             >
               <BundleModelPolicyFields family={family} draft={draft} setDraft={setDraft}
-                validation={validation} catalogs={modelCatalogs} expandedApp={activeApp} onExpandApp={setActiveApp}
+                validation={validation} catalogs={modelCatalogs} expandedApp={activeApp}
+                onExpandApp={(app) => disclosures.remember({ activeApp: app })}
+                onRevealApp={(app) => disclosures.reveal({ activeApp: app })}
                 merging={mergingPolicies} onMergeChange={setMergingPolicies}
                 renderStatus={(app) => <StatusDot tone={surfaceTone(app)} />}
                 onProviderToggle={(surface, enabled) => updateSurface({ ...surface, enabled })}
@@ -2675,10 +2647,7 @@ function ActiveProviderBundleEditor({
                 {allowed ? <Button type="button" size="sm" variant="outline" onClick={() => setDraft((current) => ({
                   ...current, surfaceTestModels:{...current.surfaceTestModels,[app]:allowed}
                 }))}>{t("providerBundle.probeUse",{model:allowed})}</Button> :
-                  <Button type="button" size="sm" variant="outline" onClick={() => {
-                    setCardOpen("diagnostics",true);
-                    requestAnimationFrame(() => document.getElementById("bundle-card-diagnostics")?.scrollIntoView?.({block:"start"}));
-                  }}>{t("providerBundle.testModel")}</Button>}
+                  <Button type="button" size="sm" variant="outline" onClick={() => focusIssue({ field: "surfaceTestModel", surface: app })}>{t("providerBundle.testModel")}</Button>}
               </div>;
             })}
             <ConfigCard
@@ -2688,7 +2657,7 @@ function ActiveProviderBundleEditor({
               })}
               icon={<Stethoscope className="h-4 w-4 text-muted-foreground" />}
               summary={diagnosticsSummary}
-              open={openCards.diagnostics}
+              open={isCardOpen("diagnostics")}
               onOpenChange={(open) => setCardOpen("diagnostics", open)}
             >
               <div className="space-y-4">
@@ -2740,7 +2709,8 @@ function ActiveProviderBundleEditor({
                   ) : null}
                 </div>
 
-                <Collapsible>
+                <Collapsible open={disclosures.values.probeOverrides === true}
+                  onOpenChange={(open) => disclosures.remember({ probeOverrides: open })}>
                   <CollapsibleTrigger asChild>
                     <Button
                       type="button"
@@ -2810,7 +2780,7 @@ function ActiveProviderBundleEditor({
                   <SlidersHorizontal className="h-4 w-4 text-muted-foreground" />
                 }
                 summary={featuresSummary}
-                open={openCards.features}
+                open={isCardOpen("features")}
                 onOpenChange={(open) => setCardOpen("features", open)}
               >
                 <div className="space-y-5">
@@ -2919,7 +2889,7 @@ function ActiveProviderBundleEditor({
                 summary={t("providerBundle.cardAccountOpsSummary", {
                   defaultValue: "额度重置 · 邀请码",
                 })}
-                open={openCards.accountOps}
+                open={isCardOpen("accountOps")}
                 onOpenChange={(open) => setCardOpen("accountOps", open)}
               >
                 <div className="space-y-6">
@@ -2951,10 +2921,10 @@ function ActiveProviderBundleEditor({
                 summary={t("providerBundle.cardClientsSummary", {
                   defaultValue: "已验证客户端 · 近期客户端观测",
                 })}
-                open={openCards.clients}
+                open={isCardOpen("clients")}
                 onOpenChange={(open) => setCardOpen("clients", open)}
               >
-                {openCards.clients ? <BundleClientsPanel bundle={bundle} /> : null}
+                {isCardOpen("clients") ? <BundleClientsPanel bundle={bundle} /> : null}
               </ConfigCard>
             ) : null}
           </div>
@@ -3084,4 +3054,5 @@ function ActiveProviderBundleEditor({
       />
     </fieldset>
   );
+  return <ProviderDisclosures.Provider value={disclosures}>{form}</ProviderDisclosures.Provider>;
 }

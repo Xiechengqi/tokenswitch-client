@@ -1,3 +1,4 @@
+import { useProviderDetails } from "@/components/providers/providerDisclosures";
 import React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -11,17 +12,17 @@ const prefix = "codexBankedReset.reconciliation.";
 
 export function ResetBoundaryReconciliation({ target }: { target: CodexBankedResetTarget }) {
   const { t } = useTranslation();
-  const [open, setOpen] = React.useState(false);
+  const panel = useProviderDetails("codex.resetBoundary");
   const [id, setId] = React.useState("");
   const operations = useQuery({
-    queryKey: ["codex_reset_operations", target], queryFn: () => api.listOperations(target), enabled: open, retry: false,
+    queryKey: ["codex_reset_operations", target], queryFn: () => api.listOperations(target), enabled: panel.open, retry: false,
   });
   const pending = operations.data?.operations.filter(op => op.status !== "confirmed" && op.status !== "rejected") ?? [];
   const confirmed = operations.data?.operations.filter(op => op.status === "confirmed") ?? [];
   const operation = operations.data?.operations.find(op => op.operationId === id);
-  return <details className="text-sm" onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary className="cursor-pointer font-medium">{t(prefix + "title")}</summary>
-    {open && <div className="mt-2 space-y-2">
+  return <details className="text-sm" open={panel.open}>
+    <summary className="cursor-pointer font-medium" onClick={panel.toggle}>{t(prefix + "title")}</summary>
+    {panel.open && <div className="mt-2 space-y-2">
       {operations.error && <p role="alert">{operations.error.message}</p>}
       {operations.isPending ? <p>{t("common.loading")}</p> : !operations.error && (pending.length + confirmed.length === 0
         ? <p>{t(prefix + "empty")}</p>
@@ -61,6 +62,7 @@ function StoredReceipt({ id }: { id: string }) {
 function BoundaryReview({ target, id }: { target: CodexBankedResetTarget; id: string }) {
   const { t } = useTranslation();
   const client = useQueryClient();
+  const requests = useProviderDetails(`codex.resetRequests.${id}`);
   const [input, setInput] = React.useState("");
   const [selection, setSelection] = React.useState<number | null>(null);
   const [evidence, setEvidence] = React.useState("");
@@ -112,7 +114,7 @@ function BoundaryReview({ target, id }: { target: CodexBankedResetTarget; id: st
         <td>{row.disputedValue ? [row.disputedValue.observedPicos ?? "—", row.disputedValue.pendingRiskPicos ?? "—", row.disputedValue.status].join(" / ") : "—"}
           {row.selectedDisputedValue && <div>{t(prefix + "newWindow")} · {[row.selectedDisputedValue.observedPicos ?? "—",row.selectedDisputedValue.pendingRiskPicos ?? "—",row.selectedDisputedValue.status].join(" / ")}</div>}</td>
       </tr>)}</tbody></table></div>
-      {data.requests.length > 0 && <details><summary>{t(prefix + "requests", { count: data.requestCount ?? undefined })}</summary>
+      {data.requests.length > 0 && <details open={requests.open}><summary onClick={requests.toggle}>{t(prefix + "requests", { count: data.requestCount ?? undefined })}</summary>
         <ul>{data.requests.map(r => <li className="break-all text-xs" key={r.requestId}>{utc(r.startedAtMs)} · {r.shareId} · {r.email} · {r.requestId} · {r.tokens} Token · {t(prefix + (r.newWindow ? "newWindow" : "oldWindow"))}</li>)}</ul>
         <Button type="button" size="sm" disabled={!offset || busy} onClick={() => setOffset(offset - 100)}>←</Button>
         <Button type="button" size="sm" disabled={offset + data.requests.length >= (data.requestCount ?? 0) || busy} onClick={() => setOffset(offset + 100)}>→</Button>

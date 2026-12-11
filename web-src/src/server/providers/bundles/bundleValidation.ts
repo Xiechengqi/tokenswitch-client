@@ -12,7 +12,11 @@ export function firstBundleValidationIssue(
   return validateProviderBundleDraftIssue(draft);
 }
 
-export function bundleValidationFieldId(issue: BundleValidationIssue): string {
+export function bundleValidationFieldId(issue: Pick<BundleValidationIssue, "field" | "surface">): string {
+  if (issue.field === "testModel") return "provider-bundle-test-model";
+  if (issue.field === "surfaceTestModel") return `provider-bundle-${issue.surface}-test-model`;
+  if (["timeoutSeconds", "streamFirstByteTimeoutSeconds", "streamIdleTimeoutSeconds"].includes(issue.field))
+    return `provider-bundle-${issue.field}`;
   if (issue.surface) {
     return `bundle-field-${issue.field}-${issue.surface}`;
   }

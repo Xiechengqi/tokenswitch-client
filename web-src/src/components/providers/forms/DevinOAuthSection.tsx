@@ -1,4 +1,5 @@
-import { useId, useState, type FormEvent } from "react";
+import { useProviderPanel } from "@/components/providers/providerDisclosures";
+import { useId, type FormEvent } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 
@@ -39,7 +40,7 @@ export function DevinOAuthSection({
   const { t } = useTranslation();
   const id = useId();
   const auth = useManagedAuth("devin_oauth");
-  const [showImport, setShowImport] = useState(false);
+  const importPanel = useProviderPanel("devin.import");
   const session = auth.deviceCode;
   const link = session && authorizationLink(session.verification_uri);
   const available = auth.accounts.filter((account) => !account.requiresReauthorization);
@@ -49,7 +50,7 @@ export function DevinOAuthSection({
     mutationFn: authImportDevinSession,
     onSuccess: async (account) => {
       await auth.invalidateAccountViews();
-      setShowImport(false);
+      importPanel.show(false);
       select(account);
     },
   });
@@ -131,13 +132,13 @@ export function DevinOAuthSection({
         <Button type="button" variant="outline"
           disabled={(!session && auth.isAddingAccount) || auth.isSubmittingOauthCallback || importSession.isPending}
           onClick={() => {
-            setShowImport(false);
+            importPanel.show(false);
             auth.addAccountWithMode("web_paste", { accountId: selectedAccountId });
           }}>
           {t(session ? "devinOauth.restart" : "devinOauth.start")}
         </Button>
         {!session && <Button type="button" variant="ghost" disabled={importSession.isPending}
-          onClick={() => setShowImport(!showImport)}>{t("devinOauth.import")}</Button>}
+          aria-expanded={importPanel.open} onClick={() => importPanel.setOpen(!importPanel.open)}>{t("devinOauth.import")}</Button>}
       </div>
       {session && !link && <p role="alert" className="text-sm text-destructive">{t("devinOauth.invalidLink")}</p>}
       {session && link && (
@@ -155,7 +156,7 @@ export function DevinOAuthSection({
           </div>
         </form>
       )}
-      {showImport && !session && (
+      {importPanel.open && !session && (
         <form onSubmit={submitSession} className="space-y-2 rounded-md border p-3">
           <Label htmlFor={`${id}-session`}>{t("devinOauth.session")}</Label>
           <Input id={`${id}-session`} name="sessionToken" type="password" required maxLength={8192}

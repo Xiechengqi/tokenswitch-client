@@ -49,6 +49,11 @@ function readShareInterfaces(value: unknown, bundle: ProviderBundleView): ShareI
 }
 
 export function EmbeddedModelPolicy({ target, authorized }: { target: Target; authorized: boolean }) {
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.classList.add("embedded-model-policy");
+    return () => root.classList.remove("embedded-model-policy");
+  }, []);
   const { i18n } = useTranslation();
   const canWrite = useWorkspaceCommand("upsert_provider_bundle");
   const enabled = authorized && canWrite && !!embeddedSessionToken();

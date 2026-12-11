@@ -1,3 +1,4 @@
+import { useProviderDetails, useProviderDisclosures } from "@/components/providers/providerDisclosures";
 import { preservesCapabilitySchedule, type ShareOperation } from "@/lib/share-capabilities";
 import { GrantCapabilityFields } from "./GrantCapabilityFields";
 import { grantQuotaTerms } from "@/lib/grant-capability-preview";
@@ -500,7 +501,14 @@ export function ShareUserGrantsEditor({
   const valueStatus = useShareValueStatus(shareId, configRevision != null && (hasUsdGrant || usdSelected), configRevision);
   const [applying, setApplying] = useState(false);
   const [amountAttempted, setAmountAttempted] = useState(false);
-  const [correctionEmail, setCorrectionEmail] = useState<string | null>(null);
+  const diagnosticsPanel = useProviderDetails("share.valueDiagnostics");
+  const correctionPanels = useProviderDisclosures();
+  // Each grant's enforced USD policy has its own opaque epoch.
+  const correctionProps = (epoch: string, visible = true) => ({
+    open: visible && correctionPanels.values.quotaCorrection === epoch,
+    onOpenChange: (open: boolean) => correctionPanels.remember({ quotaCorrection: open ? epoch : null }),
+    onApplied: () => correctionPanels.reveal({ quotaCorrection: null }),
+  });
   const needsConfirmation = (state: { preview?: ValuePreview }) =>
     !!state.preview && !valuePreviewBlocker(state.preview) && valuePreviewNeedsConfirmation(state.preview);
   /** True when it may apply now; an unseen schedule stops so the button reads "Confirm & apply". */
@@ -559,7 +567,7 @@ export function ShareUserGrantsEditor({
 
   const openAdd = () => {
     refreshAccountReset();
-    setCorrectionEmail(null);
+    if (!correctionPanels.scoped) correctionPanels.reveal({ quotaCorrection: null });
     setPreviewIntent("");
     setAmountAttempted(false);
     setDraftCycle(accountPreview?.accountQuotaCycle);
@@ -576,7 +584,7 @@ export function ShareUserGrantsEditor({
   const openEdit = (grant: ShareUserGrant) => {
     if (protectedEmails?.has(grant.email) || grant.valueQuotaMalformed) return;
     refreshAccountReset();
-    setCorrectionEmail(null);
+    if (!correctionPanels.scoped) correctionPanels.reveal({ quotaCorrection: null });
     setPreviewIntent("");
     setAmountAttempted(false);
     setDraftCycle(grant.accountQuotaCycle);
@@ -1091,7 +1099,7 @@ export function ShareUserGrantsEditor({
       {accountResetShown ? <ShareAccountResetStatus preview={accountPreview} saveFirst={!shareSaved}
         cycle={Object.values(value).find((grant) => grant.accountQuotaCycle)?.accountQuotaCycle}
         loadFailed={accountLoadFailed} onRetry={refreshAccountReset} /> : null}
-      {valueStatus.diagnostics ? <details className="rounded-md border p-2 text-xs text-muted-foreground"><summary>{t("share.userLimit.valueQuota.diagnostics")}</summary>
+      {valueStatus.diagnostics ? <details open={diagnosticsPanel.open} className="rounded-md border p-2 text-xs text-muted-foreground"><summary onClick={diagnosticsPanel.toggle}>{t("share.userLimit.valueQuota.diagnostics")}</summary>
         <p className="mt-2">{t("share.userLimit.valueQuota.diagnosticsSummary",{attempts:valueStatus.diagnostics.attempts,pending:valueStatus.diagnostics.pendingAttempts,
           unavailable:valueStatus.diagnostics.unavailableAttempts,gaps:valueStatus.diagnostics.coverageGaps,checkpoints:valueStatus.diagnostics.dailyCheckpoints})}</p>
         {valueStatus.diagnostics.capacityWarning ? <p className="mt-1 text-destructive" role="status">{t("share.userLimit.valueQuota.capacityWarning")}</p>:null}
@@ -1131,7 +1139,6 @@ export function ShareUserGrantsEditor({
               const scheduled = !malformed && grant.pendingValueQuota?.policy?.valueQuota ? grant.pendingValueQuota : undefined;
               const usdLimit = malformed ? undefined : grant.policy.valueQuota?.limitUsdMicros;
               const rowStatus = usdLimit ? matchingValueStatus(valueStatus.items, grant) : undefined;
-              const emailKey = grant.email.trim().toLowerCase();
               // Corrections need a live USD window; only a Token-enforced user waiting for USD has none.
               const correctable = !!rowStatus && (!!usdLimit || rowStatus.meteringStatus !== "scheduled") && !!shareId && configRevision != null
                 && !disabled && grant.manager !== "routerShareMarket" && !protectedEmails?.has(grant.email);
@@ -1180,7 +1187,7 @@ export function ShareUserGrantsEditor({
                     {/* The correction toggle below is the one reconcile control. */}
                     <ShareValueUsageCell status={rowStatus} limitMicros={usdLimit} stale={valueStatus.stale} />
                     {correctable && rowStatus ? <ShareValueUsageCorrection key={grant.email} shareId={shareId!} revision={configRevision!} grant={grant} status={rowStatus}
-                      onSaved={valueStatus.merge} open={!draft && correctionEmail === emailKey} onOpenChange={(open) => setCorrectionEmail(open ? emailKey : null)} /> : null}
+                      onSaved={valueStatus.merge} {...correctionProps(rowStatus.policyEpoch, !draft)} /> : null}
                   </> : <div className="whitespace-normal break-all font-mono text-xs">
                     {enforcedPolicy.tokenPeriod === "accountReset" && !stored.usageQuota ? t("share.userLimit.accountReset.pending") : tokens(currentGrantTokens(stored, usageEdits))}
                   </div>}
@@ -1396,7 +1403,7 @@ export function ShareUserGrantsEditor({
                   {editingValueStatus && editingValueStatus.meteringStatus !== "scheduled" && shareId && configRevision != null && !disabled && !protectedEmails?.has(editedEmail) ?
                     <ShareValueUsageCorrection key={`${editedEmail}:${configRevision}`} shareId={shareId} revision={configRevision}
                       grant={savedGrant} status={editingValueStatus} onSaved={valueStatus.merge}
-                      open={correctionEmail === editedEmail} onOpenChange={open => setCorrectionEmail(open ? editedEmail : null)} /> : null}
+                      {...correctionProps(editingValueStatus.policyEpoch)} /> : null}
                 </>}
               </div> : null}
               <div className="space-y-2">

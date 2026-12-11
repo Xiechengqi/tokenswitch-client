@@ -8,6 +8,7 @@ import type { ManagedAuthAccount } from "@/lib/api/auth";
 import { familyById } from "@/server/providerRegistry";
 import i18n from "@/i18n";
 import { HttpResponseError } from "@/lib/runtime";
+import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/workspaceScope";
 import { normalizeShareRecord } from "@/utils/shareRecordNormalize";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
 import { ProviderBundlesPage } from "./ProviderBundlesPage";
@@ -86,6 +87,13 @@ function selectTab(tab: Element) {
   return act(async () => { tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })); });
 }
 
+async function openPanel(container: Element, selector: string) {
+  const trigger = container.querySelector<HTMLButtonElement>(selector);
+  expect(trigger, selector).not.toBeNull();
+  if (trigger!.getAttribute("aria-expanded") !== "true")
+    await act(async () => trigger!.click());
+}
+
 function saveButton(): HTMLButtonElement {
   const button = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
     .find(button => button.textContent === i18n.t("common.save"));
@@ -94,6 +102,7 @@ function saveButton(): HTMLButtonElement {
 }
 
 beforeEach(() => {
+  localStorage.clear();
   vi.resetAllMocks();
   mocks.accounts = [];
   mocks.shares = [];
@@ -105,8 +114,122 @@ beforeEach(() => {
   }));
 });
 
+describe("Provider editor disclosures", () => {
+  function editorFixture() {
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const cancel = vi.fn();
+    let visit = 0;
+    const render = async (bundle: ProviderBundleView, scope: WorkspaceScopeValue = OWNER_SCOPE,
+      options: { initialSection?: "model"; duplicate?: boolean } = {}) => {
+      await act(async () => root.render(<QueryClientProvider client={client}><WorkspaceScope.Provider value={scope}>
+        <ProviderBundleEditor key={++visit} bundle={bundle} {...options} onSaved={mocks.onSaved} onCancel={cancel} />
+      </WorkspaceScope.Provider></QueryClientProvider>));
+    };
+    const expanded = (id: string) => container.querySelector("#" + id)?.getAttribute("aria-expanded");
+    const close = async () => { await act(async () => root.unmount()); client.clear(); container.remove(); };
+    return { container, render, expanded, cancel, close };
+  }
+
+  it("restores manual nested choices across visits, isolating providers, leases and duplicate drafts", async () => {
+    const view = editorFixture();
+    const { container, expanded } = view;
+    const bundle = fixture();
+    const advanced = () => Array.from(container.querySelectorAll("button")).find(b => b.textContent === i18n.t("providerBundle.authAdvanced"))!;
+    const more = () => Array.from(container.querySelectorAll("button")).find(b => b.textContent === i18n.t("providerBundle.moreOptions"))!;
+    try {
+      await view.render(bundle);
+      const cards = Array.from(container.querySelectorAll('[id^="bundle-card-"]'));
+      expect(cards.length).toBeGreaterThanOrEqual(4);
+      expect(cards.every(c => c.getAttribute("aria-expanded") === "false")).toBe(true);
+      await openPanel(container, "#bundle-card-surfaces");
+      expect(expanded("bundle-shared-policy")).toBe("false");
+      expect(expanded("bundle-app-codex")).toBe("false");
+      await openPanel(container, "#bundle-app-codex");
+      expect(advanced().getAttribute("aria-expanded")).toBe("false");
+      await act(async () => advanced().click());
+      expect(more().getAttribute("aria-expanded")).toBe("false");
+      await act(async () => more().click());
+      const card = container.querySelector<HTMLButtonElement>("#bundle-card-surfaces")!;
+      await act(async () => card.click());
+      expect(container.querySelector("#surface-codex-user-agent")).toBeNull();
+      await act(async () => card.click());
+      expect(container.querySelector("#surface-codex-user-agent")).not.toBeNull();
+      await openPanel(container, "#bundle-app-claude");
+      expect(advanced().getAttribute("aria-expanded")).toBe("false");
+      await openPanel(container, "#bundle-app-codex");
+      expect(saveButton().disabled).toBe(true);
+      await act(async () => container.querySelector<HTMLButtonElement>('button[title="' + i18n.t("common.back") + '"]')!.click());
+      expect(view.cancel).toHaveBeenCalledOnce();
+
+      await view.render({ ...bundle, name: "Renamed", revision: 2 });
+      expect(container.querySelector("#surface-codex-user-agent")).not.toBeNull();
+      const tenant = { role: "tenant", leaseId: "first", commands: new Set<string>() } as const;
+      await view.render(bundle, tenant);
+      expect(expanded("bundle-card-surfaces")).toBe("false");
+      await openPanel(container, "#bundle-card-diagnostics");
+      await view.render(bundle, { ...tenant, leaseId: "second" });
+      expect(expanded("bundle-card-diagnostics")).toBe("false");
+      await view.render({ ...bundle, id: "other-provider" });
+      expect(expanded("bundle-card-surfaces")).toBe("false");
+      await view.render(bundle, OWNER_SCOPE, { duplicate: true });
+      await act(async () => Array.from(container.querySelectorAll("button")).find(b => b.textContent === i18n.t("common.next"))!.click());
+      expect(expanded("bundle-card-surfaces")).toBe("false");
+      await view.render(bundle);
+      expect(container.querySelector("#surface-codex-user-agent")).not.toBeNull();
+      expect(expanded("bundle-card-diagnostics")).toBe("false");
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+    } finally { await view.close(); }
+  });
+
+  it("reveals a model link and a nested probe error without replacing the normal view", async () => {
+    const view = editorFixture();
+    const { container, expanded } = view;
+    const bundle = { ...fixture(), surfaceTestModels: { codex: "x".repeat(257) } };
+    const saved = () => Object.entries(localStorage).filter(([key]) => key.startsWith("provider-disclosures:"));
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
+      expect(expanded("bundle-shared-policy")).toBe("true");
+      expect(saved()).toHaveLength(0);
+      await openPanel(container, "#bundle-card-connection");
+      const manual = saved();
+      await view.render(bundle);
+      expect(expanded("bundle-card-surfaces")).toBe("false");
+      await act(async () => {
+        const input = container.querySelector<HTMLInputElement>("#bundle-field-name")!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Edited");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => saveButton().click());
+      await vi.waitFor(() => expect(document.activeElement?.id).toBe("provider-bundle-codex-test-model"));
+      expect(saved()).toEqual(manual);
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+      await view.render(bundle);
+      expect(expanded("bundle-card-connection")).toBe("true");
+      expect(expanded("bundle-card-diagnostics")).toBe("false");
+    } finally { await view.close(); }
+  });
+
+  it("recovers from invalid stored data and remembers manual changes in memory if storage refuses writes", async () => {
+    const view = editorFixture();
+    const bundle = { ...fixture(), id: "unwritable-storage" };
+    const key = 'provider-disclosures:v1:["owner","unwritable-storage"]';
+    localStorage.setItem(key, "{");
+    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("Quota exceeded"); });
+    try {
+      await view.render(bundle);
+      expect(view.expanded("bundle-card-surfaces")).toBe("false");
+      await openPanel(view.container, "#bundle-card-surfaces");
+      await view.render(bundle);
+      expect(view.expanded("bundle-card-surfaces")).toBe("true");
+      expect(saveButton().disabled).toBe(true);
+    } finally { write.mockRestore(); await view.close(); }
+  });
+});
+
 describe("Provider Bundle editor save stages", () => {
-  it("opens a single template-locked Gemini interface directly and keeps its passthrough filter editable", async () => {
+  it("opens a single Gemini interface from a model link, and collapses it on a normal first visit", async () => {
     const family = familyById("family.gemini_api_key")!;
     const bundle = fixture();
     const gemini = bundle.surfaces.gemini!;
@@ -127,6 +250,16 @@ describe("Provider Bundle editor save stages", () => {
       expect(requestFilterTabs(container)).toHaveLength(1);
       expect(container.querySelector("#bundle-field-modelPolicy")).not.toBeNull();
       expect(container.querySelector("#bundle-field-upstreamModel")).toBeNull();
+      await act(async () => root.render(<QueryClientProvider client={client}>
+        <ProviderBundleEditor key="normal-visit" bundle={bundle} onSaved={mocks.onSaved} onCancel={() => {}} />
+      </QueryClientProvider>));
+      await openPanel(container, "#bundle-card-surfaces");
+      expect(container.querySelector("#bundle-app-gemini")?.getAttribute("aria-expanded")).toBe("false");
+      expect(container.querySelector("#surface-gemini-enabled")?.getAttribute("aria-checked")).toBe("true");
+      expect(requestFilterTabs(container)).toHaveLength(0);
+      await openPanel(container, "#bundle-app-gemini");
+      expect(requestFilterTabs(container)).toHaveLength(1);
+      expect(saveButton().disabled).toBe(true);
     } finally {
       await act(async () => root.unmount());
       client.clear();
@@ -161,6 +294,8 @@ describe("Provider Bundle editor save stages", () => {
       await act(async () => root.render(<QueryClientProvider client={client}>
         <ProviderBundleEditor bundle={bundle} onSaved={mocks.onSaved} onCancel={() => {}} />
       </QueryClientProvider>));
+      await openPanel(container, "#bundle-card-surfaces");
+      await openPanel(container, "#bundle-app-claude");
       const dialog = await openMerge();
       expect(findButton(dialog, "providerBundle.modelScopeMergeConfirm").disabled).toBe(true);
       await act(async () => findButton(dialog, "common.cancel").click());
@@ -409,6 +544,8 @@ describe("Provider Bundle editor save stages", () => {
       expect(container.querySelector("#provider-bundle-quick-preset")).toBeNull();
       expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe(bundle.name);
       expect(mocks.upsertBundle).not.toHaveBeenCalled();
+      await openPanel(container, "#bundle-card-surfaces");
+      await openPanel(container, "#bundle-app-claude");
       const advanced = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
         .find((button) => button.textContent === i18n.t("providerBundle.authAdvanced"))!;
       await act(async () => advanced.click());
@@ -481,8 +618,9 @@ describe("Provider Bundle editor save stages", () => {
         await act(async () => root.render(<QueryClientProvider client={client}>
           <ProviderBundleEditor bundle={view} onSaved={mocks.onSaved} onCancel={() => {}} />
         </QueryClientProvider>));
+        await openPanel(container, "#bundle-card-connection");
         expect(container.textContent).toContain("旧账号昵称");
-        await act(async () => container.querySelector<HTMLButtonElement>("#bundle-card-diagnostics")!.click());
+        await openPanel(container, "#bundle-card-diagnostics");
         const model = container.querySelector<HTMLInputElement>("#provider-bundle-test-model")!;
         expect(model.value).toBe("auto");
         expect(model.disabled).toBe(true);
@@ -523,7 +661,9 @@ describe("Provider Bundle editor save stages", () => {
       const next = [...container.querySelectorAll<HTMLButtonElement>("button")]
         .find((button) => button.textContent === i18n.t("common.next"))!;
       await act(async () => next.click());
-      await act(async () => container.querySelector<HTMLButtonElement>("#bundle-card-diagnostics")!.click());
+      await openPanel(container, "#bundle-card-diagnostics");
+      await openPanel(container, "#bundle-card-surfaces");
+      await openPanel(container, "#bundle-shared-policy");
       const upstream = container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel")!;
       const probe = container.querySelector<HTMLInputElement>("#provider-bundle-test-model")!;
       expect(upstream.value).toBe("swe-2-1-max");
@@ -567,6 +707,8 @@ describe("Provider Bundle editor save stages", () => {
       await act(async () => root.render(<QueryClientProvider client={client}>
         <ProviderBundleEditor bundle={fixture()} onSaved={mocks.onSaved} onCancel={() => {}} />
       </QueryClientProvider>));
+      await openPanel(container, "#bundle-card-surfaces");
+      await openPanel(container, "#bundle-app-claude");
       expect(container.textContent).not.toContain(i18n.t("serverProviderForm.binding.authScheme"));
       expect(container.textContent).toContain(i18n.t("providerBundle.apiKey"));
       const advanced = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
@@ -606,6 +748,10 @@ describe("Provider Bundle editor save stages", () => {
       expect(mocks.toastError).toHaveBeenCalledWith(expect.stringContaining(i18n.t("providerBundle.sharePreflight.auth_mismatch")));
       expect(container.textContent).toContain(i18n.t("serverProviderForm.binding.authScheme"));
       expect(container.querySelector("#bundle-field-customBinding-codex")).not.toBeNull();
+      expect(Object.keys(localStorage).some(key => key.startsWith("provider-disclosures:"))).toBe(false);
+      const advanced = Array.from(container.querySelectorAll("button")).find(b => b.textContent === i18n.t("providerBundle.authAdvanced"))!;
+      await act(async () => advanced.click());
+      expect(advanced.getAttribute("aria-expanded")).toBe("false");
     } finally {
       await act(async () => root.unmount()); client.clear(); container.remove();
     }

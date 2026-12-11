@@ -4,6 +4,7 @@ import type { TFunction } from "i18next";
 import { ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { useProviderPanel } from "@/components/providers/providerDisclosures";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import {
@@ -56,6 +57,7 @@ type Props = {
   onMergeChange: (open: boolean) => void;
   expandedApp: CoreProviderApp | null;
   onExpandApp: (app: CoreProviderApp | null) => void;
+  onRevealApp?: (app: CoreProviderApp) => void;
   renderSurface?: (surface: BundleSurfaceEditorDraft) => ReactNode;
   renderStatus?: (app: CoreProviderApp) => ReactNode;
   onProviderToggle?: (surface: BundleSurfaceEditorDraft, enabled: boolean) => void;
@@ -67,6 +69,12 @@ const tabStyle =
   "h-8 min-w-0 rounded px-2.5 text-xs focus-visible:ring-inset focus-visible:ring-offset-0 data-[state=inactive]:enabled:opacity-100 data-[state=active]:bg-background data-[state=active]:font-semibold data-[state=active]:text-foreground";
 const disclosureStyle =
   "inline-flex min-w-0 items-center gap-2 rounded px-1 py-2 text-left text-sm hover:bg-muted/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-[-2px]";
+
+export function sharedModelPolicySurfaces(draft: ProviderBundleEditorDraft) {
+  return draft.modelPolicyScope === "global"
+    ? draft.surfaces.filter((surface) => modelPoliciesForSurface(surface).includes("passthrough"))
+    : [];
+}
 
 function policySummary(policy: Policy, t: TFunction) {
   if (policy.modelPolicy === "single")
@@ -186,6 +194,7 @@ export function BundleModelPolicyFields({
   onMergeChange,
   expandedApp,
   onExpandApp,
+  onRevealApp,
   renderSurface,
   renderStatus,
   onProviderToggle,
@@ -196,15 +205,15 @@ export function BundleModelPolicyFields({
   const id = useId();
   const sharedTrigger = useRef<HTMLButtonElement>(null);
   const scopeControl = useRef<HTMLDivElement>(null);
-  const [sharedOpen, setSharedOpen] = useState(true);
+  const sharedPanel = useProviderPanel("sharedPolicy", true);
   const [othersOpen, setOthersOpen] = useState(false);
   const [mergeApp, setMergeApp] = useState<CoreProviderApp>();
   const multi = draft.surfaces.length > 1;
   const global = draft.modelPolicyScope === "global";
   const bound = draft.surfaces.filter((s) => !shareApps || shareApps[s.app]);
   const others = draft.surfaces.filter((s) => shareApps && !shareApps[s.app]);
-  const sharedSurfaces = draft.surfaces.filter((s) => modelPoliciesForSurface(s).includes("passthrough"));
-  const shared = global && multi && sharedSurfaces.length > 0;
+  const sharedSurfaces = sharedModelPolicySurfaces(draft);
+  const shared = multi && sharedSurfaces.length > 0;
   const required = requiresPerAppModelPolicy(family);
   const scopeLabel = global ? "providerBundle.modelScopeGlobal" : "providerBundle.modelScopePerApp";
   const updateSurface = (app: CoreProviderApp, patch: Partial<BundleSurfaceEditorDraft>) =>
@@ -234,7 +243,11 @@ export function BundleModelPolicyFields({
       onMergeChange(true);
       return;
     }
-    setSharedOpen(true);
+    if (value === "global") sharedPanel.show(true);
+    else if (!expandedApp) {
+      const next = bound.find((s) => s.enabled) ?? bound[0];
+      if (next) onRevealApp?.(next.app);
+    }
     setDraft((current) => changeModelPolicyScope(current, value));
   };
 
@@ -247,17 +260,17 @@ export function BundleModelPolicyFields({
   }
   const showShared =
     shared &&
-    (sharedOpen ||
-      (!!validation && !validation.surface && ["modelPolicy", "upstreamModel"].includes(validation.field)));
+    (sharedPanel.open ||
+      (!renderSurface && !!validation && !validation.surface && ["modelPolicy", "upstreamModel"].includes(validation.field)));
   function openShared() {
-    setSharedOpen(true);
+    sharedPanel.show(true);
     sharedTrigger.current?.focus();
     sharedTrigger.current?.scrollIntoView?.({ block: "nearest" });
   }
   function row(surface: BundleSurfaceEditorDraft) {
     const { app } = surface;
     const allowed = modelPoliciesForSurface(surface);
-    const usesSharedPolicy = global && sharedSurfaces.includes(surface);
+    const usesSharedPolicy = sharedSurfaces.includes(surface);
     const followsShared = usesSharedPolicy && multi;
     // A template may fix the mode to passthrough while still taking the shared filter.
     let effective: Policy = surface;
@@ -265,7 +278,8 @@ export function BundleModelPolicyFields({
       effective = allowed.length > 1 ? draft : { ...surface, requestFilter: draft.requestFilter };
     }
     const binding = shareApps?.[app];
-    const expanded = expandedApp === app || !multi;
+    const canCollapse = multi || !!renderSurface;
+    const expanded = expandedApp === app || !canCollapse;
     const hasDetail = !!renderSurface || !followsShared;
     const summary = [allowed.length === 1 && t("providerBundle.modelProfileFixed"), policySummary(effective, t)]
       .filter(Boolean)
@@ -283,8 +297,9 @@ export function BundleModelPolicyFields({
     return (
       <div key={app} className="min-w-0 border-t py-1">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2">
-          {hasDetail && multi ? (
+          {hasDetail && canCollapse ? (
             <button
+              id={"bundle-app-" + app}
               className={disclosureStyle}
               type="button"
               aria-label={APP_LABELS[app] + " API"}
@@ -394,7 +409,7 @@ export function BundleModelPolicyFields({
           <legend className="px-1 text-sm font-medium">{t("providerBundle.modelScopeMergeTitle")}</legend>
           <p className="text-sm">{t("providerBundle.modelScopeMergeMessage")}</p>
           {draft.surfaces.map((s, index) => (
-            <label key={s.app} className="flex items-start gap-2 break-all text-sm">
+            <label key={s.app} className="model-policy-merge-option text-sm">
               <input
                 type="radio"
                 name={id + "-merge"}
@@ -402,11 +417,11 @@ export function BundleModelPolicyFields({
                 checked={s.app === mergeApp}
                 onChange={() => setMergeApp(s.app)}
               />
-              {APP_LABELS[s.app]} · {policySummary(s, t)}
+              <span>{APP_LABELS[s.app]} · {policySummary(s, t)}</span>
             </label>
           ))}
           {mergeSource && (
-            <div aria-live="polite" className="break-words text-xs text-muted-foreground">
+            <div aria-live="polite" className="min-w-0 [overflow-wrap:anywhere] text-xs text-muted-foreground">
               {draft.surfaces
                 .filter((s) => modelPolicySignature(s) !== modelPolicySignature(mergeSource))
                 .map((s) => (
@@ -431,7 +446,7 @@ export function BundleModelPolicyFields({
               disabled={!mergeSource}
               onClick={() => {
                 setDraft((current) => changeModelPolicyScope(current, "global", mergeApp));
-                setSharedOpen(true);
+                sharedPanel.show(true);
                 finishMerge();
               }}
             >
@@ -445,12 +460,13 @@ export function BundleModelPolicyFields({
           {shared && (
             <div className="rounded-md border border-input bg-muted/20 px-2">
               <button
+                id="bundle-shared-policy"
                 ref={sharedTrigger}
                 type="button"
                 className={cn(disclosureStyle, "flex-wrap")}
                 aria-expanded={showShared}
                 aria-controls={id + "-shared"}
-                onClick={() => setSharedOpen(!showShared)}
+                onClick={() => sharedPanel.setOpen(!showShared)}
               >
                 <ChevronRight aria-hidden className={cn("h-4 w-4", showShared && "rotate-90")} />
                 <span>{t("providerBundle.sharedPolicy")}</span>

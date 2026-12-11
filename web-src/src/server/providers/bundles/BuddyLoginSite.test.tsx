@@ -113,6 +113,11 @@ async function mount(bundle: ProviderBundleView) {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   };
   await render();
+  const connection = container.querySelector<HTMLButtonElement>("#bundle-card-connection")!;
+  if (connection.getAttribute("aria-expanded") === "false") await act(async () => connection.click());
+  if (mocks.accounts.length) {
+    await vi.waitFor(() => expect(container.textContent).toContain(i18n.t("accountAuth.addAnotherAccount")));
+  }
   return {
     container, render,
     selector: () => container.querySelector<HTMLSelectElement>(`#${bundle.familyId.slice(7)}-login-site`)!,
@@ -132,6 +137,7 @@ const initialCheckin: WorkBuddyCheckinView = {
 };
 
 beforeEach(() => {
+  localStorage.clear();
   vi.resetAllMocks(); mocks.accounts = []; mocks.cancel.mockResolvedValue(undefined);
   mocks.getCheckin.mockResolvedValue(initialCheckin);
   mocks.setCheckinPolicy.mockImplementation(async (_id, _generation, revision, enabled, time) => ({
@@ -142,6 +148,32 @@ beforeEach(() => {
 });
 
 describe("Buddy provider check-in entry", () => {
+  it("remembers the import disclosure across visits without retaining or submitting its contents", async () => {
+    const bundle = fixture("workbuddy_oauth");
+    const first = await mount(bundle);
+    try {
+      const details = first.container.querySelector("details")!;
+      expect(details.open).toBe(false);
+      await act(async () => details.querySelector("summary")!.click());
+      expect(details.open).toBe(true);
+      await act(async () => {
+        const textarea = details.querySelector("textarea")!;
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "unsaved-import");
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(first.save().disabled).toBe(true);
+      expect(JSON.stringify(localStorage)).not.toContain("unsaved-import");
+    } finally { await first.close(); }
+    const reopened = await mount(bundle);
+    try {
+      const details = reopened.container.querySelector("details")!;
+      expect(details.open).toBe(true);
+      expect(details.querySelector("textarea")!.value).toBe("");
+      expect(mocks.importCredentials).not.toHaveBeenCalled();
+      expect(mocks.start).not.toHaveBeenCalled();
+    } finally { await reopened.close(); }
+  });
+
   it("lets the bound WorkBuddy account opt in and check in without saving the provider", async () => {
     mocks.accounts = [account("workbuddy_oauth", "cn")];
     const view = await mount(fixture("workbuddy_oauth"));

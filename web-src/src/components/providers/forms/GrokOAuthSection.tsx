@@ -1,3 +1,4 @@
+import { useProviderPanel } from "@/components/providers/providerDisclosures";
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -51,7 +52,7 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
 }) => {
   const { t } = useTranslation();
   const [copied, setCopied] = React.useState(false);
-  const [showAuthJsonImport, setShowAuthJsonImport] = React.useState(false);
+  const importPanel = useProviderPanel("grok.import");
   const [authJsonInput, setAuthJsonInput] = React.useState("");
   const [isImporting, setIsImporting] = React.useState(false);
   const [oauthCodeInput, setOauthCodeInput] = React.useState("");
@@ -176,7 +177,7 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
       const response = await authApi.importGrokAuthJson(parsed);
       await invalidateAccountViews();
       setAuthJsonInput("");
-      setShowAuthJsonImport(false);
+      importPanel.show(false);
       onAccountSelect?.(response.account.id);
       toast.success(
         t("grokOauth.importSuccess", {
@@ -368,7 +369,8 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
           type="button"
           variant="outline"
           className="w-full"
-          onClick={() => setShowAuthJsonImport((value) => !value)}
+          aria-expanded={importPanel.open}
+          onClick={() => importPanel.setOpen(!importPanel.open)}
         >
           <FileJson className="mr-2 h-4 w-4" />
           {t("grokOauth.importAuthJson", {
@@ -377,7 +379,7 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
         </Button>
       </div>
 
-      {showAuthJsonImport && (
+      {importPanel.open && (
         <div className="space-y-2">
           <Textarea
             value={authJsonInput}

@@ -11,9 +11,9 @@ import { useValueMessage } from "./ShareValueReadiness";
  * Immediate, audited reconcile; deliberately outside the staged Share save.
  * Collapsed by default; a blocked window opens it from the row.
  */
-export function ShareValueUsageCorrection({ shareId, revision, grant, status, onSaved, open, onOpenChange }: {
+export function ShareValueUsageCorrection({ shareId, revision, grant, status, onSaved, open, onOpenChange, onApplied }: {
   shareId: string; revision: number; grant: ShareUserGrant; status: ValueStatus; onSaved: (rows: ValueStatus[]) => void;
-  open: boolean; onOpenChange: (open: boolean) => void;
+  open: boolean; onOpenChange: (open: boolean) => void; onApplied: () => void;
 }) {
   const { t } = useTranslation(); const render = useValueMessage(); const q = "share.userLimit.valueQuota.";
   const [amount, setAmount] = useState(""); const [explanation, setExplanation] = useState("");
@@ -41,7 +41,7 @@ export function ShareValueUsageCorrection({ shareId, revision, grant, status, on
       if (refused) { setFailure(render(valueErrorMessage({ code: refused.code }))); return; }
       const updated = rows.find((item) => item.email === email);
       setResult(t(q + "applied", { used: valueUsageLabel(updated?.usedPicos ?? target ?? status.observedPicos) }));
-      setAmount(""); setExplanation(""); onOpenChange(false);
+      setAmount(""); setExplanation(""); onApplied();
     } catch (error) { setFailure(render(valueErrorMessage(error))); } finally { setWorking(false); }
   };
   return <div className="mt-1 max-w-md space-y-1 text-xs">

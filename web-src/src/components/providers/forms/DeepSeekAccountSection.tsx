@@ -1,3 +1,4 @@
+import { useProviderPanel } from "@/components/providers/providerDisclosures";
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -32,7 +33,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
   const { t } = useTranslation();
   const [identifier, setIdentifier] = React.useState("");
   const [accessToken, setAccessToken] = React.useState("");
-  const [showForm, setShowForm] = React.useState(false);
+  const accountForm = useProviderPanel("deepseek.accountForm");
 
   const {
     accounts,
@@ -84,7 +85,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
       onAccountSelect?.(account.id);
       setIdentifier("");
       setAccessToken("");
-      setShowForm(false);
+      accountForm.show(false);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     }
@@ -207,7 +208,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
         </p>
       )}
 
-      {showForm && (
+      {accountForm.open && (
         <form className="space-y-3" onSubmit={handleSubmit}>
           <div className="space-y-2">
             <Label htmlFor="deepseek-identifier">
@@ -259,7 +260,8 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
             <Button
               type="button"
               variant="ghost"
-              onClick={() => setShowForm(false)}
+              aria-expanded={true}
+              onClick={() => accountForm.setOpen(false)}
             >
               {t("common.cancel", "取消")}
             </Button>
@@ -267,10 +269,11 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
         </form>
       )}
 
-      {!showForm && (
+      {!accountForm.open && (
         <Button
           type="button"
-          onClick={() => setShowForm(true)}
+          aria-expanded={false}
+          onClick={() => accountForm.setOpen(true)}
           className="w-full"
           variant="outline"
         >
