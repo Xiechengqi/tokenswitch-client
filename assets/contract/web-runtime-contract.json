@@ -202,6 +202,14 @@
     },
     {
       "method": "GET",
+      "path": "/web-api/usage/clients",
+      "feature": "usage",
+      "authentication": "session",
+      "responseEnvelope": "data_meta",
+      "notes": "Aggregates user inference requests by self-reported agent client family and version, with failure outcome and failure kind breakdowns; observation only."
+    },
+    {
+      "method": "GET",
       "path": "/web-api/usage/requests",
       "feature": "usage",
       "authentication": "session",

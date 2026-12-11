@@ -106,6 +106,20 @@ pub(in crate::api) async fn usage_models(
     Ok(Json(UsageDataResponse { data, meta }))
 }
 
+pub(in crate::api) async fn usage_clients(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(params): Query<UsageQueryParams>,
+) -> Result<Json<UsageClientsResponse>, ApiError> {
+    require_session(&state, &headers).await?;
+    let (query, meta) = usage_query(params)?;
+    let data = state
+        .query_usage(move |usage| usage.query_clients(&query))
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(UsageDataResponse { data, meta }))
+}
+
 pub(in crate::api) async fn usage_shares(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -215,6 +229,7 @@ fn usage_query(params: UsageQueryParams) -> Result<(UsageQuery, UsageResponseMet
             actual_model: normalized_optional(params.actual_model),
             outcome: params.outcome,
             usage_state: params.usage_state,
+            client_family: normalized_optional(params.client_family),
         },
         UsageResponseMeta {
             from_ms,

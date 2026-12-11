@@ -97,6 +97,7 @@ const usageEndpointPaths = [
   "/web-api/usage/provider-bundles",
   "/web-api/usage/models",
   "/web-api/usage/shares",
+  "/web-api/usage/clients",
   "/web-api/usage/requests",
   "/web-api/usage/requests/:id",
 ];

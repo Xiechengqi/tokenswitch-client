@@ -478,6 +478,7 @@ fn tenant_path(route: &str, path: &str) -> bool {
             | "/web-api/usage/provider-bundles"
             | "/web-api/usage/models"
             | "/web-api/usage/shares"
+            | "/web-api/usage/clients"
             | "/web-api/usage/requests/:id"
             | "/web-api/usage/requests"
             | "/api/events"

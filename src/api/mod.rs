@@ -728,6 +728,7 @@ pub fn app_router(state: ServerState) -> Router {
         )
         .route("/web-api/usage/models", get(usage_models))
         .route("/web-api/usage/shares", get(usage_shares))
+        .route("/web-api/usage/clients", get(usage_clients))
         .route("/web-api/usage/requests/:id", get(usage_request_detail))
         .route("/web-api/usage/requests", get(usage_requests))
         .route("/web-api/invoke/*command", post(web_invoke_compat))

@@ -1,6 +1,10 @@
 import type { ManagedAuthAccount } from "@/lib/api/auth";
 import type { ProviderBundleView, ProviderResource } from "@/lib/api/providers";
 import { managedAuthAccountLabel, managedAuthProvidersMatch } from "@/lib/authBinding";
+import {
+  clientCompatibilityFor,
+  type ClientCompatibilityEntry,
+} from "@/lib/agentClients";
 import { familyById, profileById } from "@/server/providerRegistry";
 
 export function isRetiredCursorBundle(bundle: ProviderBundleView): boolean {
@@ -121,4 +125,20 @@ export function providerBundleDisplayTarget(
     .map(endpointFromResource)
     .find((value): value is string => Boolean(value));
   return { kind: "api_url", value: endpoint ?? null };
+}
+
+/**
+ * Reviewed agent client compatibility for each App the bundle enables, matched
+ * on that App's Provider type, so a Claude-only bundle never lists Codex clients.
+ */
+export function bundleClientCompatibility(
+  bundle: ProviderBundleView,
+): ClientCompatibilityEntry[] {
+  return Object.entries(bundle.surfaces).flatMap(([app, resource]) =>
+    resource
+      ? clientCompatibilityFor(resource.providerTypeId).filter(
+          (entry) => entry.surface === app,
+        )
+      : [],
+  );
 }

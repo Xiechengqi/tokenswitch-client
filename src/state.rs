@@ -1025,6 +1025,7 @@ struct NegotiatedShareCapabilities {
     grant_capabilities: bool,
     watermark_batch: bool,
     unpriced_policy: bool,
+    client_identity: bool,
 }
 type CachedRouterShareCapabilities = (
     String,
@@ -13413,6 +13414,18 @@ impl ServerStateInner {
     }
 
     async fn commit_usage_append(&self, append: PreparedUsageAppend) -> anyhow::Result<UsageLog> {
+        let first_terminal = append.first_terminal_user_outcome();
+        let log = self.commit_usage_append_once(append).await?;
+        if first_terminal {
+            crate::metrics::record_provider_client_outcome(&log);
+        }
+        Ok(log)
+    }
+
+    async fn commit_usage_append_once(
+        &self,
+        append: PreparedUsageAppend,
+    ) -> anyhow::Result<UsageLog> {
         let expected_log = append.log().clone();
         let has_market_receipt = self.shares.read().await.shares.iter().any(|share| {
             share.market_requests.contains_key(&expected_log.request_id)
@@ -19584,6 +19597,7 @@ impl ServerStateInner {
                                 .any(|c| c == "shareGrantCapabilitiesV1"),
                         watermark_batch: capability.value_quota_watermark_batch(),
                         unpriced_policy: capability.value_quota_unpriced_policy(),
+                        client_identity: capability.request_client_identity(),
                     },
                 )
             });
@@ -24216,6 +24230,15 @@ pub(crate) async fn share_request_log_entry(
         model: model.clone(),
         request_model: log.requested_model.clone().unwrap_or_else(|| model.clone()),
         request_agent: log.request_agent.clone().unwrap_or_default(),
+        client_family: log
+            .client_family
+            .clone()
+            .filter(|_| capabilities.is_some_and(|caps| caps.client_identity)),
+        client_version: log
+            .client_family
+            .as_ref()
+            .and(log.client_version.clone())
+            .filter(|_| capabilities.is_some_and(|caps| caps.client_identity)),
         requested_model: log.requested_model.clone().unwrap_or_else(|| model.clone()),
         actual_model: log.actual_model.clone().unwrap_or_else(|| model.clone()),
         actual_model_source: log
@@ -36640,6 +36663,65 @@ mod tests {
             .unwrap()
             .service_terminal
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn share_request_log_sends_client_identity_only_after_router_announces_it() {
+        let state = test_state();
+        configure_registered_test_router(&state, "http://127.0.0.1:9", "client-install").await;
+        state
+            .mutate_shares_immediate(|s| {
+                s.upsert(router_sync_share_input("client-share", "provider"))
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        let mut log = UsageLog::new(
+            AppKind::Codex,
+            "provider".into(),
+            "Provider".into(),
+            ProviderType::DevinOAuth,
+            200,
+            1,
+            UsageModelMetadata {
+                model: Some("model".into()),
+                ..Default::default()
+            },
+            TokenUsage::default(),
+        );
+        log.apply_context(UsageLogContext {
+            share_id: Some("client-share".into()),
+            ..Default::default()
+        });
+        log.client_family = Some("workbuddy".into());
+        log.client_version = Some("5.11.3".into());
+
+        let legacy =
+            serde_json::to_value(share_request_log_entry(&state, &log).await.unwrap()).unwrap();
+        assert!(legacy.get("clientFamily").is_none());
+        assert!(legacy.get("clientVersion").is_none());
+
+        let config = state.config_snapshot().await;
+        state
+            .record_router_quota_capability(
+                &config,
+                client::RouterShareCapabilities {
+                    share_contract_version: 7,
+                    capabilities: vec!["shareRequestClientIdentityV1".into()],
+                },
+            )
+            .await;
+        let reported =
+            serde_json::to_value(share_request_log_entry(&state, &log).await.unwrap()).unwrap();
+        assert_eq!(reported["clientFamily"], "workbuddy");
+        assert_eq!(reported["clientVersion"], "5.11.3");
+
+        // A version never travels without its family.
+        log.client_family = None;
+        let orphan =
+            serde_json::to_value(share_request_log_entry(&state, &log).await.unwrap()).unwrap();
+        assert!(orphan.get("clientFamily").is_none());
+        assert!(orphan.get("clientVersion").is_none());
     }
 
     fn test_state() -> ServerState {

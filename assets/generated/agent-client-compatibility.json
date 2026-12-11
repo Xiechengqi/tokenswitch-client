@@ -1,0 +1,134 @@
+{
+  "schemaVersion": 1,
+  "families": [
+    {
+      "key": "claude-code",
+      "displayName": "Claude Code",
+      "agentKey": "claude-code"
+    },
+    {
+      "key": "codex",
+      "displayName": "Codex",
+      "agentKey": "codex"
+    },
+    {
+      "key": "workbuddy",
+      "displayName": "WorkBuddy",
+      "agentKey": null
+    },
+    {
+      "key": "codebuddy",
+      "displayName": "CodeBuddy Code",
+      "agentKey": null
+    },
+    {
+      "key": "opencode",
+      "displayName": "OpenCode",
+      "agentKey": "opencode"
+    },
+    {
+      "key": "grok",
+      "displayName": "Grok CLI",
+      "agentKey": "grok"
+    },
+    {
+      "key": "gemini-cli",
+      "displayName": "Gemini CLI",
+      "agentKey": null
+    },
+    {
+      "key": "pi",
+      "displayName": "Pi",
+      "agentKey": "pi"
+    },
+    {
+      "key": "agy",
+      "displayName": "Antigravity CLI",
+      "agentKey": "agy"
+    }
+  ],
+  "entries": [
+    {
+      "providerType": "devin_oauth",
+      "app": "claude",
+      "client": "claude-code",
+      "clientVersion": "2.1.341",
+      "status": "supported",
+      "verificationLevel": "replay_verified",
+      "verifiedAt": "2026-12-10"
+    },
+    {
+      "providerType": "devin_oauth",
+      "app": "codex",
+      "client": "codex",
+      "clientVersion": "0.175.0",
+      "status": "supported",
+      "verificationLevel": "live_verified",
+      "verifiedAt": "2026-12-09"
+    },
+    {
+      "providerType": "devin_oauth",
+      "app": "codex",
+      "client": "workbuddy",
+      "clientVersion": "5.11.3",
+      "status": "supported",
+      "verificationLevel": "replay_verified",
+      "verifiedAt": "2026-12-10"
+    },
+    {
+      "providerType": "opencode_zen",
+      "app": "claude",
+      "client": "claude-code",
+      "clientVersion": "2.1.327",
+      "status": "partial",
+      "verificationLevel": "controlled_verified",
+      "verifiedAt": "2026-11-19"
+    },
+    {
+      "providerType": "opencode_zen",
+      "app": "codex",
+      "client": "codex",
+      "clientVersion": "0.170.0",
+      "status": "partial",
+      "verificationLevel": "controlled_verified",
+      "verifiedAt": "2026-11-19"
+    },
+    {
+      "providerType": "workbuddy_oauth",
+      "app": "codex",
+      "client": "codex",
+      "clientVersion": "0.161.0",
+      "status": "supported",
+      "verificationLevel": "replay_verified",
+      "verifiedAt": "2026-11-05"
+    },
+    {
+      "providerType": "workbuddy_oauth",
+      "app": "claude",
+      "client": "claude-code",
+      "clientVersion": "2.1.305",
+      "status": "supported",
+      "verificationLevel": "replay_verified",
+      "verifiedAt": "2026-11-04"
+    },
+    {
+      "providerType": "codebuddy_oauth",
+      "app": "codex",
+      "client": "codex",
+      "clientVersion": "0.161.0",
+      "status": "supported",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-11-05"
+    },
+    {
+      "providerType": "codebuddy_oauth",
+      "app": "claude",
+      "client": "claude-code",
+      "clientVersion": "2.1.305",
+      "status": "supported",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-11-04"
+    }
+  ],
+  "catalogVersion": "d991726c987f9bcec046fc786de9578816c5af17624c3beb7b11370b3c827205"
+}

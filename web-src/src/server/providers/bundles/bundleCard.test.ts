@@ -9,6 +9,7 @@ import type {
 import type { CoreProviderApp } from "@/server/providerRegistry";
 import type { ProviderMeta } from "@/types";
 import {
+  bundleClientCompatibility,
   providerBundleDisplayTarget,
   providerBundlePrimaryResource,
   providerBundleTestResource,
@@ -273,5 +274,32 @@ describe("Provider Bundle card data", () => {
       value: "cursor-owner@example.com",
       subscriptionLevel: "Cursor Pro+",
     });
+  });
+});
+
+describe("bundleClientCompatibility", () => {
+  const devinMeta = { providerType: "devin_oauth" } as ProviderMeta;
+
+  it("lists only the clients reviewed for the Apps the bundle enables", () => {
+    const claudeOnly = bundle("family.devin_oauth", {
+      claude: resource("claude", "devin", {}, devinMeta),
+    });
+    expect(
+      bundleClientCompatibility(claudeOnly).map((entry) => [entry.surface, entry.client]),
+    ).toEqual([["claude", "claude-code"]]);
+
+    const both = bundle("family.devin_oauth", {
+      claude: resource("claude", "devin", {}, devinMeta),
+      codex: resource("codex", "devin", {}, devinMeta),
+    });
+    expect(
+      bundleClientCompatibility(both).map((entry) => `${entry.surface}:${entry.client}`).sort(),
+    ).toEqual(["claude:claude-code", "codex:codex", "codex:workbuddy"]);
+  });
+
+  it("lists nothing for a Provider type without reviewed clients", () => {
+    expect(
+      bundleClientCompatibility(bundle("family.custom", { claude: resource("claude", "custom", {}) })),
+    ).toEqual([]);
   });
 });

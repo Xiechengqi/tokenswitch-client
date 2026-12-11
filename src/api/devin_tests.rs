@@ -2323,10 +2323,12 @@ async fn devin_workbuddy_requests_rewrite_tool_and_prompt_sentences_that_devin_r
     let (origin, upstream, server) = serve_devin_fixture().await;
     install_devin_fixture(&state, &origin).await;
     for stream in [false, true] {
-        let body = call_devin(
+        let body = call_devin_as(
             &state,
-            AppKind::Codex,
+            "share-devin-codex",
+            "owner@example.com",
             "/v1/chat/completions",
+            &[("user-agent", "WorkBuddy/5.11.3 CLI/2.176.0")],
             json!({"model":"devin/swe-2","stream":stream,"tools":tools,"messages":[
                 {"role":"system","content":system},
                 {"role":"user","content":"ping"}
@@ -2361,6 +2363,20 @@ async fn devin_workbuddy_requests_rewrite_tool_and_prompt_sentences_that_devin_r
         assert_eq!(automation.description, "Create or update an automation.");
         assert_eq!(present.name, "present_files");
         assert_eq!(present.description, "Present files to the user.");
+    }
+    // Usage records the client the request reported, without its raw UA.
+    let logs = state
+        .query_usage(|usage| {
+            usage.select_logs(&crate::domain::usage::history::UsageSelection::default())
+        })
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 2);
+    for log in logs {
+        assert_eq!(log.client_family.as_deref(), Some("workbuddy"));
+        assert_eq!(log.client_version.as_deref(), Some("5.11.3"));
+        let stored = serde_json::to_string(&log).unwrap();
+        assert!(!stored.contains("CLI/2.176.0"), "{stored}");
     }
     server.abort();
 }

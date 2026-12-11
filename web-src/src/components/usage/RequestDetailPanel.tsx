@@ -7,6 +7,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { agentClientLabel } from "@/lib/agentClients";
 import { useUsageRequest } from "@/lib/query/usage";
 import { requestProcessedTokens, usageToken } from "@/types/usage";
 import { getLocaleFromLanguage } from "./format";
@@ -78,7 +79,7 @@ export function RequestDetailPanel({ requestId, onClose }: RequestDetailPanelPro
                 <Detail label={t("usage.userEmail", "用户邮箱")} value={request.userEmail} mono />
                 <Detail label={t("usage.userCountry", "用户国家/地区")} value={[request.userCountry, request.userCountryIso3].filter(Boolean).join(" · ") || undefined} />
                 <Detail label={t("usage.dataSourceLabel", "数据来源")} value={request.dataSource} mono />
-                <Detail label={t("usage.requestAgent", "请求客户端")} value={request.requestAgent} mono />
+                <Detail label={t("usage.requestAgent", "请求客户端")} value={request.clientFamily ? agentClientLabel(request.clientFamily, request.clientVersion, { unrecorded: t("usage.clientUnrecorded", "未记录"), other: t("usage.clientOther", "其他客户端") }) : request.requestAgent} mono />
                 <Detail label={t("usage.sessionId", "会话 ID")} value={request.sessionId} mono />
               </dl>
             </section>

@@ -1,6 +1,7 @@
 use crate::domain::providers::model::{AppKind, ProviderType};
 use crate::domain::usage::query::{
-    ModelUsage, ProviderBundleUsage, ShareUsage, UsageFacets, UsageOverview, UsageTrendPoint,
+    ClientUsage, ModelUsage, ProviderBundleUsage, ShareUsage, UsageFacets, UsageOverview,
+    UsageTrendPoint,
 };
 use crate::domain::usage::store::{UsageLog, UsageOutcome, UsageState};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,8 @@ pub(in crate::api) struct UsageQueryParams {
     pub(in crate::api) outcome: Option<UsageOutcome>,
     #[serde(default)]
     pub(in crate::api) usage_state: Option<UsageState>,
+    #[serde(default)]
+    pub(in crate::api) client_family: Option<String>,
     #[serde(default)]
     pub(in crate::api) window_ms: Option<u64>,
     #[serde(default)]
@@ -72,6 +75,7 @@ pub(in crate::api) type UsageFacetsResponse = UsageDataResponse<UsageFacets>;
 pub(in crate::api) type UsageProviderBundlesResponse = UsageDataResponse<Vec<ProviderBundleUsage>>;
 pub(in crate::api) type UsageModelsResponse = UsageDataResponse<Vec<ModelUsage>>;
 pub(in crate::api) type UsageSharesResponse = UsageDataResponse<Vec<ShareUsage>>;
+pub(in crate::api) type UsageClientsResponse = UsageDataResponse<Vec<ClientUsage>>;
 pub(in crate::api) type UsageRequestDetailResponse = UsageDataResponse<UsageLog>;
 
 #[derive(Debug, Serialize)]

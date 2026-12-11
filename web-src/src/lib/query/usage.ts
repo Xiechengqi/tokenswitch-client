@@ -52,6 +52,7 @@ function filterKey(filters: UsageFilters = {}) {
     filters.actualModel ?? null,
     filters.outcome ?? null,
     filters.usageState ?? null,
+    filters.clientFamily ?? null,
   ] as const;
 }
 
@@ -126,6 +127,14 @@ export function useShareUsage({ range, filters, options }: UsageQueryInput) {
   return useQuery({
     queryKey: usageKeys.resource("shares", range, filters),
     queryFn: () => usageApi.shares(apiQuery(range, filters)),
+    ...queryOptions(options),
+  });
+}
+
+export function useClientUsage({ range, filters, options }: UsageQueryInput) {
+  return useQuery({
+    queryKey: usageKeys.resource("clients", range, filters),
+    queryFn: () => usageApi.clients(apiQuery(range, filters)),
     ...queryOptions(options),
   });
 }

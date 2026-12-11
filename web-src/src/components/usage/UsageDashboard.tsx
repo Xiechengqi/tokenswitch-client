@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Activity, BarChart3, LayoutGrid, ListFilter, RefreshCw, Share2 } from "lucide-react";
+import { Activity, BarChart3, Bot, LayoutGrid, ListFilter, RefreshCw, Share2 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 
@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useUsageEventBridge } from "@/hooks/useUsageEventBridge";
+import { agentClientLabel } from "@/lib/agentClients";
 import { usageKeys, useUsageFacets } from "@/lib/query/usage";
 import { getUsageRangePresetLabel, resolveUsageRange } from "@/lib/usageRange";
 import { cn } from "@/lib/utils";
@@ -25,6 +26,7 @@ import {
   type UsageRangeSelection,
   type UsageState,
 } from "@/types/usage";
+import { ClientStatsTable } from "./ClientStatsTable";
 import { getLocaleFromLanguage } from "./format";
 import { ModelStatsTable } from "./ModelStatsTable";
 import { ProviderStatsTable } from "./ProviderStatsTable";
@@ -58,6 +60,7 @@ export function UsageDashboard() {
   const [modelKey, setModelKey] = useState<string>();
   const [outcome, setOutcome] = useState<UsageOutcome>();
   const [usageState, setUsageState] = useState<UsageState>();
+  const [clientFamily, setClientFamily] = useState<string>();
   const [refreshIntervalMs, setRefreshIntervalMs] = useState(30_000);
   const [requestId, setRequestId] = useState<string>();
 
@@ -80,7 +83,8 @@ export function UsageDashboard() {
     actualModel: parsedModel?.actualModel,
     outcome,
     usageState,
-  }), [app, bundleId, outcome, parsedModel, shareId, usageState, userEmail]);
+    clientFamily,
+  }), [app, bundleId, clientFamily, outcome, parsedModel, shareId, usageState, userEmail]);
 
   const facets = useUsageFacets({
     range,
@@ -103,6 +107,7 @@ export function UsageDashboard() {
     filters.actualModel ?? null,
     filters.outcome ?? null,
     filters.usageState ?? null,
+    filters.clientFamily ?? null,
   ]);
 
   const changeApp = (next: UsageAppFilter) => {
@@ -160,6 +165,9 @@ export function UsageDashboard() {
           <FilterSelect value={encoded(usageState)} onChange={(value) => setUsageState(decoded(value) as UsageState | undefined)} placeholder={t("usage.allUsageStates", "所有 Usage 状态")}>
             {(facets?.usageStates ?? []).map((item) => <SelectItem key={item.value} value={encoded(item.value)}>{t(`usage.usageState.${item.value}`, item.value)}</SelectItem>)}
           </FilterSelect>
+          <FilterSelect value={encoded(clientFamily)} onChange={(value) => setClientFamily(decoded(value))} placeholder={t("usage.allClients", "所有客户端")}>
+            {(facets?.clients ?? []).map((item) => <SelectItem key={item.value} value={encoded(item.value)}>{agentClientLabel(item.value, null, { unrecorded: t("usage.clientUnrecorded", "未记录"), other: t("usage.clientOther", "其他客户端") })}</SelectItem>)}
+          </FilterSelect>
 
           <Select value={String(refreshIntervalMs)} onValueChange={(value) => { setRefreshIntervalMs(Number(value)); void queryClient.invalidateQueries({ queryKey: usageKeys.all }); }}>
             <SelectTrigger className="h-9 w-[92px]" title={t("usage.refreshInterval", "刷新间隔")}><span className="flex items-center gap-2"><RefreshCw className="h-3.5 w-3.5" /><SelectValue /></span></SelectTrigger>
@@ -178,11 +186,13 @@ export function UsageDashboard() {
           <TabsTrigger value="providers" className="gap-2"><Activity className="h-4 w-4" />{t("usage.providerStats", "供应商")}</TabsTrigger>
           <TabsTrigger value="models" className="gap-2"><BarChart3 className="h-4 w-4" />{t("usage.modelStats", "模型")}</TabsTrigger>
           <TabsTrigger value="shares" className="gap-2"><Share2 className="h-4 w-4" />{t("usage.shareUsers", "Share / 用户")}</TabsTrigger>
+          <TabsTrigger value="clients" className="gap-2"><Bot className="h-4 w-4" />{t("usage.clientStats", "客户端")}</TabsTrigger>
         </TabsList>
         <TabsContent value="requests" className="mt-4"><RequestLogTable key={requestTableKey} range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} onSelect={setRequestId} /></TabsContent>
         <TabsContent value="providers" className="mt-4"><ProviderStatsTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
         <TabsContent value="models" className="mt-4"><ModelStatsTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
         <TabsContent value="shares" className="mt-4"><ShareUsageTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
+        <TabsContent value="clients" className="mt-4"><ClientStatsTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
       </Tabs>
 
       {requestId && <RequestDetailPanel requestId={requestId} onClose={() => setRequestId(undefined)} />}

@@ -786,6 +786,28 @@
       "testModelTooLong": "Test model is too long",
       "timeoutInvalid": "Request timeout is invalid",
       "upstreamModelRequired": "Upstream model is required"
+    },
+    "cardClients": "Agent clients",
+    "cardClientsSummary": "Verified clients · recent client observations",
+    "clientCompatibilityTitle": "Verified clients",
+    "clientCompatibilityHint": "Reviewed compatibility records for specific client versions with evidence. New client versions need to be verified again.",
+    "clientCompatibilityEmpty": "No client compatibility records for this provider type yet.",
+    "clientReviewDue": "Review due",
+    "clientReviewDueHint": "Verified more than {{days}} days ago; the client may have newer versions. Re-verify it following the maintenance steps.",
+    "clientObservationTitle": "Client observations",
+    "clientObservationHint": "Requests through this provider grouped by the client each request reported in its headers. Use it to spot problems; it is not a compatibility verdict.",
+    "verifiedClientsBadge": "{{count}} verified clients",
+    "clientStatus": {
+      "supported": "Supported",
+      "partial": "Partial",
+      "known_issue": "Known issue",
+      "unsupported": "Unsupported"
+    },
+    "clientVerification": {
+      "fixture_verified": "Fixture tests",
+      "replay_verified": "Replayed upstream",
+      "controlled_verified": "Real client, controlled upstream",
+      "live_verified": "Real client, production"
     }
   },
   "providerIcon": {
@@ -2043,7 +2065,15 @@
       "missing": "Unavailable",
       "parse_error": "Parse error",
       "interrupted": "Interrupted"
-    }
+    },
+    "allClients": "All clients",
+    "client": "Client",
+    "clientStats": "Clients",
+    "clientFailures": "Failures",
+    "lastSuccess": "Last success",
+    "lastFailure": "Last failure",
+    "clientUnrecorded": "Not recorded",
+    "clientOther": "Other client"
   },
   "workBuddyCheckin": {
     "title": "Daily check-in",

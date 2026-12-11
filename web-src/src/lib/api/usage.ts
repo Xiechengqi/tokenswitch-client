@@ -1,5 +1,6 @@
 import { jsonFetch } from "@/lib/runtime";
 import type {
+  ClientUsage,
   ModelUsage,
   ProviderBundleUsage,
   ShareUsage,
@@ -47,6 +48,8 @@ export const usageApi = {
     usageGet<ModelUsage[]>("/web-api/usage/models", query),
   shares: (query: UsageApiQuery) =>
     usageGet<ShareUsage[]>("/web-api/usage/shares", query),
+  clients: (query: UsageApiQuery) =>
+    usageGet<ClientUsage[]>("/web-api/usage/clients", query),
   requests: (query: UsageApiQuery, cursor?: string, limit = 50) =>
     jsonFetch<UsageRequestPage>(
       `/web-api/usage/requests?${queryString(query, { cursor, limit })}`,

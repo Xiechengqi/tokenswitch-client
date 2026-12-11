@@ -15,6 +15,7 @@ import type { TFunction } from "i18next";
 import {
   ArrowLeft,
   ArrowRight,
+  Bot,
   ChevronDown,
   Copy,
   KeyRound,
@@ -187,6 +188,7 @@ import {
 } from "./createStepNavigation";
 import { isRetiredBundle, isRetiredCursorBundle } from "./bundleCard";
 import { readUpstreamModel, readModelPolicy } from "@/server/providers/editor/providerDraft";
+import { BundleClientsPanel } from "./BundleClientsPanel";
 import { APP_LABELS, AppLogo } from "./bundleApps";
 import { ConfigCard } from "./ConfigCard";
 import {
@@ -335,7 +337,8 @@ type ConfigCardId =
   | "surfaces"
   | "diagnostics"
   | "features"
-  | "accountOps";
+  | "accountOps"
+  | "clients";
 
 /**
  * Where a save-blocking issue actually lives now that the form is a card stack.
@@ -1495,6 +1498,7 @@ function ActiveProviderBundleEditor({
     diagnostics: false,
     features: false,
     accountOps: false,
+    clients: false,
   });
   const [revealedCredentialValues, setRevealedCredentialValues] = useState<
     Record<string, string>
@@ -3017,6 +3021,22 @@ function ActiveProviderBundleEditor({
                     />
                   </div>
                 </div>
+              </ConfigCard>
+            ) : null}
+            {bundle && !duplicate ? (
+              <ConfigCard
+                id="bundle-card-clients"
+                title={t("providerBundle.cardClients", {
+                  defaultValue: "Agent 客户端",
+                })}
+                icon={<Bot className="h-4 w-4 text-muted-foreground" />}
+                summary={t("providerBundle.cardClientsSummary", {
+                  defaultValue: "已验证客户端 · 近期客户端观测",
+                })}
+                open={openCards.clients}
+                onOpenChange={(open) => setCardOpen("clients", open)}
+              >
+                {openCards.clients ? <BundleClientsPanel bundle={bundle} /> : null}
               </ConfigCard>
             ) : null}
           </div>

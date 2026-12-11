@@ -786,6 +786,28 @@
       "testModelTooLong": "テストモデルが長すぎます",
       "timeoutInvalid": "リクエストタイムアウトが無効です",
       "upstreamModelRequired": "上流モデルを入力してください"
+    },
+    "cardClients": "Agent クライアント",
+    "cardClientsSummary": "検証済みクライアント · 最近のクライアント観測",
+    "clientCompatibilityTitle": "検証済みクライアント",
+    "clientCompatibilityHint": "特定のクライアントバージョンと証拠に基づく、人手でレビューされた互換性記録です。新しいバージョンは再検証が必要です。",
+    "clientCompatibilityEmpty": "このプロバイダー種別にはまだクライアント互換性の記録がありません。",
+    "clientReviewDue": "再検証が必要",
+    "clientReviewDueHint": "検証から {{days}} 日以上経過しています。クライアントに新しいバージョンがある可能性があるため、保守手順に従って再検証してください。",
+    "clientObservationTitle": "クライアント観測",
+    "clientObservationHint": "このプロバイダー経由のリクエストを、リクエストヘッダーで自己申告されたクライアント別に集計します。問題の発見用であり、互換性の結論ではありません。",
+    "verifiedClientsBadge": "検証済みクライアント {{count}}",
+    "clientStatus": {
+      "supported": "対応",
+      "partial": "一部対応",
+      "known_issue": "既知の問題",
+      "unsupported": "非対応"
+    },
+    "clientVerification": {
+      "fixture_verified": "Fixture テスト",
+      "replay_verified": "実アップストリームで再送",
+      "controlled_verified": "実クライアント · 制御された上流",
+      "live_verified": "実クライアント · 本番検証"
     }
   },
   "providerIcon": {
@@ -2036,7 +2058,15 @@
       "missing": "使用量なし",
       "parse_error": "使用量の解析失敗",
       "interrupted": "中断済み"
-    }
+    },
+    "allClients": "すべてのクライアント",
+    "client": "クライアント",
+    "clientStats": "クライアント",
+    "clientFailures": "失敗の内訳",
+    "lastSuccess": "最終成功",
+    "lastFailure": "最終失敗",
+    "clientUnrecorded": "未記録",
+    "clientOther": "その他のクライアント"
   },
   "workBuddyCheckin": {
     "title": "毎日チェックイン",

@@ -1,0 +1,195 @@
+{
+  "schemaVersion": 1,
+  "authority": "docs/provider/agent-client-compatibility.md",
+  "note": "Reviewed compatibility of agent clients with Provider types. Each entry records what evidence exists for one client version on one App surface. Runtime Usage observations are separate and never promote an entry.",
+  "statuses": ["supported", "partial", "known_issue", "unsupported"],
+  "verificationLevels": ["fixture_verified", "replay_verified", "controlled_verified", "live_verified"],
+  "entries": [
+    {
+      "providerType": "devin_oauth",
+      "surface": "claude",
+      "client": "claude-code",
+      "clientVersion": "2.1.341",
+      "status": "supported",
+      "verificationLevel": "replay_verified",
+      "verifiedAt": "2026-12-10",
+      "tests": [
+        "devin_claude_code_requests_omit_client_lines_that_devin_rejects",
+        "devin_instructions_remove_claude_code_client_lines",
+        "devin_claude_messages_completes_a_client_tool_round_trip"
+      ],
+      "evidence": [
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "### Devin 拒绝的 Claude Code 系统行（2026-12-10）" },
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "### Claude Code 经 Devin Share 的上游拒绝（2026-12-10）" }
+      ],
+      "limitations": {
+        "en": "Captured interactive and -p requests were replayed through the production Client with the identity and product lines removed. The real CLI on the deployed build is still to be checked.",
+        "zh": "抓取的交互模式与 -p 请求在移除身份行与产品行后经生产 Client 重放通过；部署后真实 CLI 验收待完成。"
+      }
+    },
+    {
+      "providerType": "devin_oauth",
+      "surface": "codex",
+      "client": "codex",
+      "clientVersion": "0.175.0",
+      "status": "supported",
+      "verificationLevel": "live_verified",
+      "verifiedAt": "2026-12-09",
+      "tests": [
+        "devin_codex_fallback_accepts_client_tools_with_default_cached_search"
+      ],
+      "evidence": [
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "### Codex CLI 经 Devin Share 的工具、拒绝与目录（2026-12-09）" }
+      ],
+      "receipt": {
+        "doc": "docs/provider/protocol-evidence.md",
+        "heading": "### Codex CLI 经 Devin Share 的工具、拒绝与目录（2026-12-09）",
+        "summary": "The real CLI on the same Share read the test file and sent the follow-up request; the 0.175.0 title request also completed."
+      },
+      "limitations": {
+        "en": "Codex 0.169.0 title requests carry permission-escalation text that Devin's content policy rejects; 0.170.0 and later do not.",
+        "zh": "Codex 0.169.0 的标题请求附带权限升级说明，会被 Devin 内容策略拒绝；0.170.0 起不再附带。"
+      }
+    },
+    {
+      "providerType": "devin_oauth",
+      "surface": "codex",
+      "client": "workbuddy",
+      "clientVersion": "5.11.3",
+      "status": "supported",
+      "verificationLevel": "replay_verified",
+      "verifiedAt": "2026-12-10",
+      "tests": [
+        "devin_workbuddy_requests_rewrite_tool_and_prompt_sentences_that_devin_rejects",
+        "devin_tools_rewrite_rejected_read_sentence"
+      ],
+      "evidence": [
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "### WorkBuddy 经 Devin Share 的工具描述指纹（2026-12-10）" }
+      ],
+      "limitations": {
+        "en": "Chat Completions with the embedded CodeBuddy CLI 2.176.0. The real system prompt and 23 tools were replayed end to end with the Read sentence rewritten; the real WorkBuddy app on the deployed build is still to be checked.",
+        "zh": "Chat Completions，内置 CodeBuddy CLI 2.176.0。真实系统提示与 23 个工具在改写 Read 句后端到端重放通过；部署后真实 WorkBuddy 验收待完成。"
+      }
+    },
+    {
+      "providerType": "opencode_zen",
+      "surface": "claude",
+      "client": "claude-code",
+      "clientVersion": "2.1.327",
+      "status": "partial",
+      "verificationLevel": "controlled_verified",
+      "verifiedAt": "2026-11-19",
+      "tests": [
+        "opencode_zen_claude_cli_deferred_tools_cross_all_wires_and_both_modes",
+        "zen_claude_cli_reports_model_controls_and_retains_only_representable_thinking"
+      ],
+      "evidence": [
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "## 2026-11-19 OpenCode Zen Claude Code Messages compatibility" }
+      ],
+      "limitations": {
+        "en": "The official CLI passed through a real Router Share tunnel to a controlled Zen upstream. Real Zen generation and tools remain pending because the free lane returned free_usage_limit.",
+        "zh": "官方 CLI 经真实 Router Share 隧道连到受控 Zen 上游通过。真实 Zen 生成与工具调用因免费额度返回 free_usage_limit 仍待验证。"
+      }
+    },
+    {
+      "providerType": "opencode_zen",
+      "surface": "codex",
+      "client": "codex",
+      "clientVersion": "0.170.0",
+      "status": "partial",
+      "verificationLevel": "controlled_verified",
+      "verifiedAt": "2026-11-19",
+      "tests": [
+        "opencode_zen_codex_cli_envelope_uses_formal_forwarder_on_all_wires_and_modes",
+        "opencode_zen_codex_lite_exec_completes_the_formal_driver_roundtrip",
+        "opencode_zen_fixed_codex_effort_uses_the_current_target_menu"
+      ],
+      "evidence": [
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "## 2026-11-19 OpenCode Zen Codex Responses Lite compatibility" },
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "## 2026-11-19 OpenCode Zen fixed-model Codex defaults" }
+      ],
+      "limitations": {
+        "en": "The official CLI passed eight scenarios through an isolated Router Share tunnel and a controlled Zen upstream. Generation on the real free lane is still to be checked.",
+        "zh": "官方 CLI 经隔离 Router Share 隧道与受控 Zen 上游通过八个场景；真实免费车道上的生成仍待验证。"
+      }
+    },
+    {
+      "providerType": "workbuddy_oauth",
+      "surface": "codex",
+      "client": "codex",
+      "clientVersion": "0.161.0",
+      "status": "supported",
+      "verificationLevel": "replay_verified",
+      "verifiedAt": "2026-11-05",
+      "tests": [
+        "buddy_codex_cli_preamble_tool_history_and_connection_probe_share_the_adapter",
+        "buddy_codex_preamble_exception_is_scoped_to_responses_instructions"
+      ],
+      "evidence": [
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "## 2026-11-05 Codex CLI 开场声明导致 Buddy 11128" }
+      ],
+      "limitations": {
+        "en": "Synthetic controls on one WorkBuddy CN account showed the base-instruction preamble causes 400/11128. The real CLI on the deployed build is still to be checked, and the result does not extend to the international site.",
+        "zh": "单个 WorkBuddy CN 账号上的合成对照确认基础指令开头段落导致 400/11128。部署后真实 CLI 验收待完成，结论不外推到国际站。"
+      }
+    },
+    {
+      "providerType": "workbuddy_oauth",
+      "surface": "claude",
+      "client": "claude-code",
+      "clientVersion": "2.1.305",
+      "status": "supported",
+      "verificationLevel": "replay_verified",
+      "verifiedAt": "2026-11-04",
+      "tests": [
+        "buddy_claude_billing_metadata_is_removed_without_changing_other_system_content",
+        "buddy_claude_default_identity_normalization_preserves_caller_instructions_and_data"
+      ],
+      "evidence": [
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "## 2026-11-04 Claude CLI billing 元数据导致 Buddy 11128" }
+      ],
+      "limitations": {
+        "en": "Synthetic controls on one WorkBuddy CN account showed the billing metadata block causes 400/11128. The real CLI on the deployed build is still to be checked, and the result does not extend to the international site.",
+        "zh": "单个 WorkBuddy CN 账号上的合成对照确认 billing 元数据块导致 400/11128。部署后真实 CLI 验收待完成，结论不外推到国际站。"
+      }
+    },
+    {
+      "providerType": "codebuddy_oauth",
+      "surface": "codex",
+      "client": "codex",
+      "clientVersion": "0.161.0",
+      "status": "supported",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-11-05",
+      "tests": [
+        "buddy_codex_cli_preamble_tool_history_and_connection_probe_share_the_adapter"
+      ],
+      "evidence": [
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "## 2026-11-05 Codex CLI 开场声明导致 Buddy 11128" }
+      ],
+      "limitations": {
+        "en": "CodeBuddy shares the Buddy adapter, so the same preamble handling applies, but no CodeBuddy account has confirmed upstream acceptance.",
+        "zh": "CodeBuddy 与 WorkBuddy 共用 Buddy Adapter，同样处理开头段落；但尚无 CodeBuddy 账号确认上游接受性。"
+      }
+    },
+    {
+      "providerType": "codebuddy_oauth",
+      "surface": "claude",
+      "client": "claude-code",
+      "clientVersion": "2.1.305",
+      "status": "supported",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-11-04",
+      "tests": [
+        "buddy_claude_billing_metadata_is_removed_without_changing_other_system_content"
+      ],
+      "evidence": [
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "## 2026-11-04 Claude CLI billing 元数据导致 Buddy 11128" }
+      ],
+      "limitations": {
+        "en": "CodeBuddy shares the Buddy adapter, so the billing metadata is removed the same way, but no CodeBuddy account has confirmed upstream acceptance.",
+        "zh": "CodeBuddy 与 WorkBuddy 共用 Buddy Adapter，同样移除 billing 元数据；但尚无 CodeBuddy 账号确认上游接受性。"
+      }
+    }
+  ]
+}

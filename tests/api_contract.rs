@@ -7581,6 +7581,7 @@ async fn web_usage_rest_contract_requires_session_and_valid_ranges() {
         "/web-api/usage/provider-bundles",
         "/web-api/usage/models",
         "/web-api/usage/shares",
+        "/web-api/usage/clients",
         "/web-api/usage/requests",
         "/web-api/usage/requests/missing",
     ] {
@@ -7723,6 +7724,11 @@ async fn web_usage_rest_aggregates_bundles_surfaces_models_and_share_users() {
             false,
         ),
     ] {
+        let mut log = log;
+        if log.request_id == "req-codex" {
+            log.client_family = Some("codex".to_string());
+            log.client_version = Some("0.175.0".to_string());
+        }
         state.push_usage_log(log).await.unwrap();
     }
 
@@ -7819,6 +7825,36 @@ async fn web_usage_rest_aggregates_bundles_surfaces_models_and_share_users() {
         shares["data"][0]["users"][0]["userEmail"],
         "reader@example.com"
     );
+
+    let clients = json_body(
+        app.clone()
+            .oneshot(get("/web-api/usage/clients"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let clients = clients["data"].as_array().unwrap();
+    assert_eq!(clients.len(), 2);
+    assert!(clients.iter().any(|row| row["clientFamily"] == "codex"
+        && row["clientVersion"] == "0.175.0"
+        && row["metrics"]["requestCount"] == 1));
+    assert!(clients.iter().any(|row| row["clientFamily"] == "unrecorded"
+        && row["clientVersion"].is_null()
+        && row["metrics"]["requestCount"] == 1));
+
+    let codex_only = json_body(
+        app.clone()
+            .oneshot(json_request(
+                Method::GET,
+                &format!("/web-api/usage/overview?{query}&clientFamily=codex"),
+                json!({}),
+                Some(&token),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(codex_only["data"]["metrics"]["requestCount"], 1);
 
     let trends = json_body(
         app.clone()

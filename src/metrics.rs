@@ -318,6 +318,26 @@ pub fn record_provider_outcome(app: &str, provider_type: &str, outcome: Provider
     .increment(1);
 }
 
+/// Terminal outcome of one user request by agent client family. Every label is
+/// a closed set: the client version and anything else the caller reports stay
+/// in Usage records, and an unrecognised stored family counts as `unknown`.
+pub(crate) fn record_provider_client_outcome(log: &crate::domain::usage::store::UsageLog) {
+    use crate::domain::usage::agent_client::AgentClientFamily;
+    let client_family = log
+        .client_family
+        .as_deref()
+        .and_then(AgentClientFamily::parse)
+        .map_or("unknown", AgentClientFamily::as_str);
+    metrics::counter!(
+        "tokenswitch_provider_client_outcome_total",
+        "app" => log.app.as_str(),
+        "provider_type" => log.provider_type.as_str(),
+        "client_family" => client_family,
+        "outcome" => log.outcome.as_str()
+    )
+    .increment(1);
+}
+
 pub fn record_warm_refresh(provider_type: &str, result: &str) {
     metrics::counter!(
         "tokenswitch_account_warm_refresh_total",

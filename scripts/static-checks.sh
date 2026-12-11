@@ -42,6 +42,8 @@ for (const file of [
   'assets/contract/web-session-registry.json',
   'assets/contract/web-session-registry-manifest.json',
   'assets/contract/provider-coverage.json',
+  'assets/contract/agent-clients.json',
+  'assets/contract/provider-client-compatibility.json',
   'assets/contract/qoder-cli-oracle.json',
   'assets/contract/qoder-capability-extension.json',
   'assets/contract/router-provider-channel-baseline.json',
@@ -69,6 +71,7 @@ done
 echo "== provider audits =="
 node scripts/audit/audit-value-metering.mjs --check
 node scripts/generate-provider-presentation.mjs --check
+node scripts/generate-agent-client-compatibility.mjs --check
 node scripts/generate-provider-docs.mjs --check
 node scripts/generate-docs-visuals.mjs --check
 # Validate generated source fingerprints before the longer receipt fixtures.
@@ -76,6 +79,7 @@ node scripts/generate-docs-visuals.mjs --check
 node scripts/audit/audit-provider-phase0-contracts.mjs --check
 node --test scripts/audit/*.test.mjs
 node --test scripts/smoke/*.test.mjs
+node --test scripts/clients/*.test.mjs
 node scripts/audit/audit-qoder-cli-oracle.mjs
 node scripts/audit/audit-qoder-capability-extension.mjs
 node scripts/audit/audit-antigravity-reference-delta.mjs
@@ -90,6 +94,7 @@ node scripts/audit/audit-kiro-reference-delta.mjs
 node scripts/audit/audit-qoder-reference-delta.mjs
 node scripts/audit/audit-provider-enhancement-committed-target.mjs
 node scripts/audit/audit-server-provider-contract.mjs
+node scripts/audit/audit-provider-client-compatibility.mjs
 node scripts/audit/audit-provider-coverage.mjs --check
 node scripts/audit/audit-coding-plan-registry.mjs --check
 node scripts/audit/audit-web-session-registry.mjs --check

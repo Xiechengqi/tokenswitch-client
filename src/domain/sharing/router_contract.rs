@@ -1138,6 +1138,12 @@ pub struct ShareRequestLogEntry {
     pub model: String,
     pub request_model: String,
     pub request_agent: String,
+    /// Agent client recognised from request headers. Observation only; sent
+    /// only to Routers that announce `shareRequestClientIdentityV1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
     pub requested_model: String,
     pub actual_model: String,
     pub actual_model_source: String,

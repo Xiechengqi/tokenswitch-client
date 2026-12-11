@@ -46,6 +46,22 @@ Account manager inventory (`accounts/managers.rs::account_provider_types`): 24 s
 | `deepseek_api` | claude, codex | server_extension | yes |
 | `grok_oauth` | claude, codex | server_extension | yes |
 
+## Agent client compatibility
+
+Source: `assets/contract/provider-client-compatibility.json`. States and promotion rules: `docs/provider/agent-client-compatibility.md`.
+
+| ProviderType | App | Client | Version | Status | Verification | Verified | Limitations |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `devin_oauth` | claude | Claude Code | 2.1.341 | supported | replay_verified | 2026-12-10 | Captured interactive and -p requests were replayed through the production Client with the identity and product lines removed. The real CLI on the deployed build is still to be checked. |
+| `devin_oauth` | codex | Codex | 0.175.0 | supported | live_verified | 2026-12-09 | Codex 0.169.0 title requests carry permission-escalation text that Devin's content policy rejects; 0.170.0 and later do not. |
+| `devin_oauth` | codex | WorkBuddy | 5.11.3 | supported | replay_verified | 2026-12-10 | Chat Completions with the embedded CodeBuddy CLI 2.176.0. The real system prompt and 23 tools were replayed end to end with the Read sentence rewritten; the real WorkBuddy app on the deployed build is still to be checked. |
+| `opencode_zen` | claude | Claude Code | 2.1.327 | partial | controlled_verified | 2026-11-19 | The official CLI passed through a real Router Share tunnel to a controlled Zen upstream. Real Zen generation and tools remain pending because the free lane returned free_usage_limit. |
+| `opencode_zen` | codex | Codex | 0.170.0 | partial | controlled_verified | 2026-11-19 | The official CLI passed eight scenarios through an isolated Router Share tunnel and a controlled Zen upstream. Generation on the real free lane is still to be checked. |
+| `workbuddy_oauth` | codex | Codex | 0.161.0 | supported | replay_verified | 2026-11-05 | Synthetic controls on one WorkBuddy CN account showed the base-instruction preamble causes 400/11128. The real CLI on the deployed build is still to be checked, and the result does not extend to the international site. |
+| `workbuddy_oauth` | claude | Claude Code | 2.1.305 | supported | replay_verified | 2026-11-04 | Synthetic controls on one WorkBuddy CN account showed the billing metadata block causes 400/11128. The real CLI on the deployed build is still to be checked, and the result does not extend to the international site. |
+| `codebuddy_oauth` | codex | Codex | 0.161.0 | supported | fixture_verified | 2026-11-05 | CodeBuddy shares the Buddy adapter, so the same preamble handling applies, but no CodeBuddy account has confirmed upstream acceptance. |
+| `codebuddy_oauth` | claude | Claude Code | 2.1.305 | supported | fixture_verified | 2026-11-04 | CodeBuddy shares the Buddy adapter, so the billing metadata is removed the same way, but no CodeBuddy account has confirmed upstream acceptance. |
+
 ## claude legacy S1 preset fixtures
 
 | Name | providerType |

@@ -90,7 +90,7 @@ Router 通过**未签名**头 `x-tokenswitch-ingress-body-limit` 声明其上限
 
 ## 7. Share 契约 v7 兼容与 v8–v14 协商
 
-Server 普通未协商 descriptor 保持 Share Contract v7；accountReset 及其只读投影须显式协商后写 v8，一次性市场试用须 `marketTrialV1`＋reader≥9 后写 v9，USD 等值配额须 `usdEquivalentQuotaV1`＋reader≥10 后写 v10。v11/v12 分别须 `resourceValueQuotaV2` / `quotaUnitConversionV1`，v13/v14 须 `shareCapabilityPolicyV1` / `shareGrantCapabilitiesV1` 且 reader 达到对应版本。Router 滚动升级可读 v2..v14，Share Market 最低版本仍 v5。`cacheCreationTtlV1` 为独立日志能力。各版本在 v2 的统一 Share 访问边界上逐步追加：
+Server 普通未协商 descriptor 保持 Share Contract v7；accountReset 及其只读投影须显式协商后写 v8，一次性市场试用须 `marketTrialV1`＋reader≥9 后写 v9，USD 等值配额须 `usdEquivalentQuotaV1`＋reader≥10 后写 v10。v11/v12 分别须 `resourceValueQuotaV2` / `quotaUnitConversionV1`，v13/v14 须 `shareCapabilityPolicyV1` / `shareGrantCapabilitiesV1` 且 reader 达到对应版本。Router 滚动升级可读 v2..v14，Share Market 最低版本仍 v5。`cacheCreationTtlV1` 为独立日志能力；`shareRequestClientIdentityV1` 也是独立日志能力，协商后请求日志才附 `clientFamily` / `clientVersion`（见 `docs/provider/agent-client-compatibility.md`）。各版本在 v2 的统一 Share 访问边界上逐步追加：
 
 - v2：`freeAccess`（默认 `false`，即私有）、`userGrants`、`tokenLimit`、`parallelLimit`。
 - v4：不含凭据的 Provider 运行时探针描述 `appRuntimes.*.modelProbe` / `appProviders.*.modelProbe`。它包含 Server 权威测试模型、wire model、结构化请求、响应完成模式、payload revision 和 health fingerprint。Router 的 Curl、端到端测试、半小时定时探针不得另行维护硬编码模型或请求模板。

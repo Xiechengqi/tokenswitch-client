@@ -786,6 +786,28 @@
       "testModelTooLong": "測試模型過長",
       "timeoutInvalid": "請求逾時無效",
       "upstreamModelRequired": "請填寫實際上游模型"
+    },
+    "cardClients": "Agent 用戶端",
+    "cardClientsSummary": "已驗證用戶端 · 近期用戶端觀測",
+    "clientCompatibilityTitle": "已驗證用戶端",
+    "clientCompatibilityHint": "經人工審核的相容性記錄，以具體用戶端版本和證據為準；新版本需重新驗證。",
+    "clientCompatibilityEmpty": "此供應商類型尚無用戶端相容性記錄。",
+    "clientReviewDue": "需複驗",
+    "clientReviewDueHint": "驗證已超過 {{days}} 天，用戶端可能已有新版本，建議依維護流程重新驗證。",
+    "clientObservationTitle": "用戶端觀測",
+    "clientObservationHint": "按請求標頭自報的用戶端統計經此供應商的請求，只用於發現問題，不代表相容性結論。",
+    "verifiedClientsBadge": "已驗證用戶端 {{count}}",
+    "clientStatus": {
+      "supported": "支援",
+      "partial": "部分支援",
+      "known_issue": "已知問題",
+      "unsupported": "不支援"
+    },
+    "clientVerification": {
+      "fixture_verified": "Fixture 測試",
+      "replay_verified": "真實上游重放",
+      "controlled_verified": "真實用戶端 · 受控上游",
+      "live_verified": "真實用戶端 · 生產驗收"
     }
   },
   "providerIcon": {
@@ -2036,7 +2058,15 @@
       "missing": "未回傳用量",
       "parse_error": "用量解析失敗",
       "interrupted": "請求已中斷"
-    }
+    },
+    "allClients": "所有用戶端",
+    "client": "用戶端",
+    "clientStats": "用戶端",
+    "clientFailures": "失敗分布",
+    "lastSuccess": "最近成功",
+    "lastFailure": "最近失敗",
+    "clientUnrecorded": "未記錄",
+    "clientOther": "其他用戶端"
   },
   "workBuddyCheckin": {
     "title": "每日簽到",

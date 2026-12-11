@@ -133,6 +133,20 @@ export interface UsageFacets {
   models: ModelFacet[];
   outcomes: ValueFacet[];
   usageStates: ValueFacet[];
+  /** Agent client family keys, plus `unrecorded` for logs without one. */
+  clients: ValueFacet[];
+}
+
+/** Usage of one self-reported agent client version; observation only. */
+export interface ClientUsage {
+  /** Family key from `assets/contract/agent-clients.json`, or `unrecorded`. */
+  clientFamily: string;
+  clientVersion?: string | null;
+  metrics: UsageMetrics;
+  failureOutcomes: ValueFacet[];
+  failureKinds: ValueFacet[];
+  lastSuccessAtMs?: number | null;
+  lastFailureAtMs?: number | null;
 }
 
 export interface UsageRequest {
@@ -152,6 +166,8 @@ export interface UsageRequest {
   authIdentityGeneration?: number | null;
   model?: string | null;
   requestAgent?: string | null;
+  clientFamily?: string | null;
+  clientVersion?: string | null;
   sessionId?: string | null;
   requestedModel?: string | null;
   actualModel?: string | null;
@@ -227,6 +243,7 @@ export interface UsageFilters {
   actualModel?: string;
   outcome?: UsageOutcome;
   usageState?: UsageState;
+  clientFamily?: string;
 }
 
 export type UsageRangePreset = "today" | "1d" | "7d" | "14d" | "30d" | "custom";

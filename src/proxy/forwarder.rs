@@ -33953,6 +33953,7 @@ fn request_context_from_headers(headers: &HeaderMap) -> UsageLogContext {
         user_country: optional_header(headers, "x-tokenswitch-user-country"),
         is_health_check: optional_header(headers, "x-tokenswitch-health-check")
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
+        client: Some(super::agent_client::detect(headers)),
         started_at_ms: Some(current_time_ms()),
         ..UsageLogContext::default()
     }

@@ -17,6 +17,22 @@ pub struct UsageQuery {
     pub actual_model: Option<String>,
     pub outcome: Option<UsageOutcome>,
     pub usage_state: Option<UsageState>,
+    /// Agent client family key, or [`UNRECORDED_CLIENT`] for logs written
+    /// without one (older records and health checks).
+    pub client_family: Option<String>,
+}
+
+/// Facet and filter value for Usage logs that carry no client family.
+pub const UNRECORDED_CLIENT: &str = "unrecorded";
+
+/// Failure kinds kept per client row in [`ClientUsage`].
+const CLIENT_FAILURE_KIND_LIMIT: usize = 5;
+
+fn client_family_key(log: &UsageLog) -> &str {
+    log.client_family
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(UNRECORDED_CLIENT)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +68,10 @@ impl UsageQuery {
             && self
                 .usage_state
                 .is_none_or(|usage_state| log.usage_state == usage_state)
+            && self
+                .client_family
+                .as_deref()
+                .is_none_or(|family| client_family_key(log) == family)
     }
 
     fn matches_user_request(&self, log: &UsageLog) -> bool {
@@ -264,6 +284,32 @@ pub struct ModelUsage {
     pub metrics: UsageMetrics,
 }
 
+/// Usage of one agent client version. Client identity is self-reported by
+/// request headers, so these rows are observation only.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientUsage {
+    /// Family key, or [`UNRECORDED_CLIENT`].
+    pub client_family: String,
+    pub client_version: Option<String>,
+    pub metrics: UsageMetrics,
+    /// Terminal outcomes other than success, most frequent first.
+    pub failure_outcomes: Vec<ValueFacet>,
+    /// Most frequent failure kinds, at most five.
+    pub failure_kinds: Vec<ValueFacet>,
+    pub last_success_at_ms: Option<u128>,
+    pub last_failure_at_ms: Option<u128>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClientAccumulator {
+    metrics: MetricsAccumulator,
+    failure_outcomes: BTreeMap<String, u64>,
+    failure_kinds: BTreeMap<String, u64>,
+    last_success_at_ms: Option<u128>,
+    last_failure_at_ms: Option<u128>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareUserUsage {
@@ -331,6 +377,7 @@ pub struct UsageFacets {
     pub models: Vec<ModelFacet>,
     pub outcomes: Vec<ValueFacet>,
     pub usage_states: Vec<ValueFacet>,
+    pub clients: Vec<ValueFacet>,
 }
 
 #[derive(Debug, Clone)]
@@ -598,7 +645,11 @@ impl UsageStore {
         let mut models = BTreeMap::<(AppKind, String), u64>::new();
         let mut outcomes = BTreeMap::<String, u64>::new();
         let mut usage_states = BTreeMap::<String, u64>::new();
+        let mut clients = BTreeMap::<String, u64>::new();
         self.visit_query(query, true, |log| {
+            *clients
+                .entry(client_family_key(log).to_string())
+                .or_default() += 1;
             *surfaces.entry(log.app.as_str().to_string()).or_default() += 1;
             let bundle = bundles.entry(log.bundle_id.clone()).or_insert_with(|| {
                 (
@@ -685,7 +736,68 @@ impl UsageStore {
                 .collect(),
             outcomes: value_facets(outcomes),
             usage_states: value_facets(usage_states),
+            clients: value_facets(clients),
         })
+    }
+
+    /// User requests grouped by agent client family and version, busiest
+    /// first. Supplemental records are excluded: they carry no client and
+    /// would otherwise appear as an unrecorded client with no requests.
+    pub fn query_clients(&self, query: &UsageQuery) -> anyhow::Result<Vec<ClientUsage>> {
+        let mut groups = BTreeMap::<(String, Option<String>), ClientAccumulator>::new();
+        self.visit_query(query, true, |log| {
+            let key = (
+                client_family_key(log).to_string(),
+                log.client_version.clone().filter(|value| !value.is_empty()),
+            );
+            let group = groups.entry(key).or_default();
+            group.metrics.push(log);
+            match log.outcome {
+                UsageOutcome::Pending => {}
+                UsageOutcome::Success => {
+                    group.last_success_at_ms =
+                        Some(group.last_success_at_ms.unwrap_or(0).max(log.started_at_ms));
+                }
+                outcome => {
+                    *group
+                        .failure_outcomes
+                        .entry(outcome.as_str().to_string())
+                        .or_default() += 1;
+                    if let Some(kind) = log.failure_kind.as_deref().filter(|kind| !kind.is_empty())
+                    {
+                        *group.failure_kinds.entry(kind.to_string()).or_default() += 1;
+                    }
+                    group.last_failure_at_ms =
+                        Some(group.last_failure_at_ms.unwrap_or(0).max(log.started_at_ms));
+                }
+            }
+            Ok(())
+        })?;
+        let mut result = groups
+            .into_iter()
+            .map(|((client_family, client_version), group)| {
+                let mut failure_kinds = ranked_facets(group.failure_kinds);
+                failure_kinds.truncate(CLIENT_FAILURE_KIND_LIMIT);
+                ClientUsage {
+                    client_family,
+                    client_version,
+                    metrics: group.metrics.finish(),
+                    failure_outcomes: ranked_facets(group.failure_outcomes),
+                    failure_kinds,
+                    last_success_at_ms: group.last_success_at_ms,
+                    last_failure_at_ms: group.last_failure_at_ms,
+                }
+            })
+            .collect::<Vec<_>>();
+        result.sort_by(|left, right| {
+            right
+                .metrics
+                .request_count
+                .cmp(&left.metrics.request_count)
+                .then(left.client_family.cmp(&right.client_family))
+                .then(right.client_version.cmp(&left.client_version))
+        });
+        Ok(result)
     }
 
     fn visit_query(
@@ -776,6 +888,13 @@ fn value_facets(values: BTreeMap<String, u64>) -> Vec<ValueFacet> {
             request_count,
         })
         .collect()
+}
+
+/// Facets ordered by count, most frequent first, then by value.
+fn ranked_facets(values: BTreeMap<String, u64>) -> Vec<ValueFacet> {
+    let mut facets = value_facets(values);
+    facets.sort_by(|left, right| right.request_count.cmp(&left.request_count));
+    facets
 }
 
 #[cfg(test)]
@@ -954,5 +1073,102 @@ mod tests {
             store.query_requests(&UsageQuery::default(), Some("missing"), 50),
             Err(UsageCursorError::NotFound)
         ));
+    }
+
+    fn client_log(request_id: &str, started_at_ms: u128, client: Option<(&str, &str)>) -> UsageLog {
+        let mut log = usage_log(AppKind::Codex, request_id, started_at_ms);
+        log.client_family = client.map(|(family, _)| family.to_string());
+        log.client_version = client.map(|(_, version)| version.to_string());
+        log
+    }
+
+    #[test]
+    fn clients_group_by_family_and_version_with_failure_breakdown() {
+        let workbuddy = Some(("workbuddy", "5.11.3"));
+        let mut rejected = client_log("rejected", 300, workbuddy);
+        rejected.outcome = UsageOutcome::ClientError;
+        rejected.failure_kind = Some("upstream_policy_rejected".to_string());
+        let mut timeout = client_log("timeout", 400, workbuddy);
+        timeout.outcome = UsageOutcome::Timeout;
+        let mut supplemental = client_log("supplemental", 500, None);
+        supplemental.record_kind = UsageRecordKind::InternalSupplemental;
+        let store = UsageStore {
+            logs: vec![
+                client_log("ok", 100, workbuddy),
+                rejected,
+                timeout,
+                client_log("codex", 200, Some(("codex", "0.175.0"))),
+                client_log("old", 50, None),
+                supplemental,
+            ],
+            ..UsageStore::default()
+        };
+
+        let clients = store.query_clients(&UsageQuery::default()).unwrap();
+
+        assert_eq!(
+            clients
+                .iter()
+                .map(|row| (
+                    row.client_family.as_str(),
+                    row.client_version.as_deref(),
+                    row.metrics.request_count
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("workbuddy", Some("5.11.3"), 3),
+                ("codex", Some("0.175.0"), 1),
+                (UNRECORDED_CLIENT, None, 1),
+            ]
+        );
+        let workbuddy = &clients[0];
+        assert_eq!(workbuddy.metrics.failure_count, 2);
+        assert_eq!(
+            workbuddy
+                .failure_outcomes
+                .iter()
+                .map(|facet| facet.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["client_error", "timeout"]
+        );
+        assert_eq!(workbuddy.failure_kinds.len(), 1);
+        assert_eq!(workbuddy.failure_kinds[0].value, "upstream_policy_rejected");
+        assert_eq!(workbuddy.last_success_at_ms, Some(100));
+        assert_eq!(workbuddy.last_failure_at_ms, Some(400));
+    }
+
+    #[test]
+    fn client_filter_and_facet_treat_missing_family_as_unrecorded() {
+        let store = UsageStore {
+            logs: vec![
+                client_log("codex", 100, Some(("codex", "0.175.0"))),
+                client_log("old", 200, None),
+            ],
+            ..UsageStore::default()
+        };
+
+        let facets = store.query_facets(&UsageQuery::default()).unwrap();
+        assert_eq!(
+            facets
+                .clients
+                .iter()
+                .map(|facet| (facet.value.as_str(), facet.request_count))
+                .collect::<Vec<_>>(),
+            vec![("codex", 1), (UNRECORDED_CLIENT, 1)]
+        );
+        for (family, expected) in [("codex", "codex"), (UNRECORDED_CLIENT, "old")] {
+            let (page, _, total) = store
+                .query_requests(
+                    &UsageQuery {
+                        client_family: Some(family.to_string()),
+                        ..UsageQuery::default()
+                    },
+                    None,
+                    50,
+                )
+                .unwrap();
+            assert_eq!(total, 1, "{family}");
+            assert_eq!(page[0].request_id, expected);
+        }
     }
 }

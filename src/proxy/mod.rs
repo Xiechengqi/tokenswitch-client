@@ -2,6 +2,7 @@
 
 mod account_headers;
 pub mod adapters;
+mod agent_client;
 mod anthropic_cache_control;
 mod anthropic_dateline;
 mod anthropic_semantics;

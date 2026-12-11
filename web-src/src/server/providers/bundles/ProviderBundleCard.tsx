@@ -48,6 +48,7 @@ import {
 } from "@/utils/providerMetaUtils";
 import { getProviderSharePhase } from "@/utils/shareUtils";
 import {
+  bundleClientCompatibility,
   isRetiredBundle,
   isRetiredCursorBundle,
   providerBundleDisplayTarget,
@@ -55,6 +56,7 @@ import {
   providerBundleTestResource,
 } from "./bundleCard";
 import { APP_LABELS, AppLogo } from "./bundleApps";
+import { agentClientLabel, isUsableClientStatus } from "@/lib/agentClients";
 
 function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
   if (!resource) return null;
@@ -153,6 +155,13 @@ export function ProviderBundleCard({
   const { t } = useTranslation();
   const retired = isRetiredBundle(bundle);
   const primaryResource = providerBundlePrimaryResource(bundle);
+  const verifiedClients = bundleClientCompatibility(bundle).filter((entry) =>
+    isUsableClientStatus(entry.status),
+  );
+  const clientNames = {
+    unrecorded: t("usage.clientUnrecorded", "未记录"),
+    other: t("usage.clientOther", "其他客户端"),
+  };
   const connectivityResource = operationResource(bundle, supportsConnectivity);
   const configuredModelResource = providerBundleTestResource(bundle);
   const modelResource =
@@ -373,6 +382,23 @@ export function ProviderBundleCard({
                   ? t("providerBundle.modelScopeGlobal")
                   : t("providerBundle.modelScopePerApp")}
               </Badge>
+              {verifiedClients.length > 0 ? (
+                <Badge
+                  variant="outline"
+                  className="h-5 px-1.5 text-[10px]"
+                  title={verifiedClients
+                    .map(
+                      (entry) =>
+                        `${agentClientLabel(entry.client, entry.clientVersion, clientNames)} · ${APP_LABELS[entry.surface as keyof typeof APP_LABELS] ?? entry.surface} · ${t(`providerBundle.clientStatus.${entry.status}`, { defaultValue: entry.status })}`,
+                    )
+                    .join("\n")}
+                >
+                  {t("providerBundle.verifiedClientsBadge", {
+                    defaultValue: "已验证客户端 {{count}}",
+                    count: verifiedClients.length,
+                  })}
+                </Badge>
+              ) : null}
             </div>
 
             <button

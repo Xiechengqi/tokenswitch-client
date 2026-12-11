@@ -6,7 +6,8 @@
       "path": "src/domain/providers/model.rs",
       "sha256": "970e057c8b7a1ca165e3495073350fcc3df0b52686698def2bd5e37b34eed66b"
     },
-    "qoderOracle": "assets/contract/qoder-cli-oracle.json"
+    "qoderOracle": "assets/contract/qoder-cli-oracle.json",
+    "clientCompatibility": "assets/contract/provider-client-compatibility.json"
   },
   "verification": {
     "qoder": {

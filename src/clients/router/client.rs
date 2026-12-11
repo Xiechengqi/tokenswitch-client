@@ -1029,6 +1029,13 @@ impl RouterShareCapabilities {
             .iter()
             .any(|c| c == "valueQuotaWatermarkBatchV1")
     }
+    /// Share request logs may carry the recognised `clientFamily` and
+    /// `clientVersion`.
+    pub fn request_client_identity(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == "shareRequestClientIdentityV1")
+    }
     /// The Router's `valueQuota` reader accepts `unpricedUsage`.
     pub fn value_quota_unpriced_policy(&self) -> bool {
         self.capabilities

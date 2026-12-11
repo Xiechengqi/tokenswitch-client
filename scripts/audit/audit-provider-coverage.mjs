@@ -14,6 +14,11 @@ import {
 import { auditQoderCatalogScenes, loadQoderCatalogScenes } from "./audit-qoder-catalog-scenes.mjs";
 import { auditKiroImageBudget, loadKiroImageBudget } from "./audit-kiro-image-budget.mjs";
 import { auditAllR5Evidence } from "./audit-r5-provider-evidence.mjs";
+import {
+  auditAll as auditProviderClientCompatibility,
+  compatibilityPath as clientCompatibilityPath,
+  renderProviderClientCompatibility,
+} from "./audit-provider-client-compatibility.mjs";
 
 const repoRoot = path.resolve(new URL("../..", import.meta.url).pathname);
 const checkMode = process.argv.includes("--check");
@@ -94,6 +99,7 @@ function buildCoverage() {
       legacyCompatibility: path.relative(repoRoot, legacyCompatibilityPath),
       serverProviderTypes: requirements.providerTypeSource,
       qoderOracle: path.relative(repoRoot, qoderOraclePath),
+      clientCompatibility: clientCompatibilityPath,
     },
     verification: {
       qoder: qoderVerification,
@@ -233,6 +239,13 @@ function toMarkdown(coverage) {
     );
   }
   lines.push("");
+  const clientCompatibility = auditProviderClientCompatibility(repoRoot);
+  lines.push(
+    ...renderProviderClientCompatibility(
+      clientCompatibility.compatibility,
+      clientCompatibility.clients,
+    ),
+  );
   for (const key of ["claude", "codex", "gemini"]) {
     lines.push(`## ${key} legacy S1 preset fixtures`);
     lines.push("");

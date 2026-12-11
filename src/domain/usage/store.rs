@@ -207,11 +207,21 @@ struct UsageJournalRecord {
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedUsageAppend {
     record: UsageJournalRecord,
+    /// This revision is the request's first terminal outcome: there was no
+    /// earlier revision, or the earlier one was still pending.
+    first_terminal: bool,
 }
 
 impl PreparedUsageAppend {
     pub(crate) fn log(&self) -> &UsageLog {
         &self.record.log
+    }
+
+    /// A user request reaches its first terminal outcome with this revision,
+    /// so outcome counters see each request once whatever its revision count.
+    pub(crate) fn first_terminal_user_outcome(&self) -> bool {
+        let log = &self.record.log;
+        self.first_terminal && log.is_user_inference() && !log.is_health_check
     }
 
     pub(crate) fn persist(&self, config_dir: &Path) -> anyhow::Result<()> {
@@ -309,6 +319,15 @@ pub struct UsageLog {
     pub model: Option<String>,
     #[serde(default)]
     pub request_agent: Option<String>,
+    /// Agent client family the caller reported in its headers, as a key of
+    /// [`super::agent_client::AgentClientFamily`]. Observation only; never
+    /// used for routing, quota or billing. Unlike `request_agent`, which the
+    /// Router reads as the App family, this is never exported as that field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_family: Option<String>,
+    /// Normalized client version; see `normalize_client_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -630,6 +649,7 @@ pub struct UsageLogContext {
     pub share_slug: Option<String>,
     pub user_email: Option<String>,
     pub session_id: Option<String>,
+    pub client: Option<super::agent_client::AgentClient>,
     pub data_source: Option<String>,
     pub user_country: Option<String>,
     pub user_country_iso3: Option<String>,
@@ -1207,6 +1227,8 @@ impl UsageStore {
         } else if let Some(existing) = existing {
             log.router_export_sequence = existing.router_export_sequence;
         }
+        let first_terminal = log.outcome != UsageOutcome::Pending
+            && existing.is_none_or(|existing| existing.outcome == UsageOutcome::Pending);
         Ok(PreparedUsageAppend {
             record: UsageJournalRecord {
                 version: USAGE_JOURNAL_VERSION,
@@ -1214,6 +1236,7 @@ impl UsageStore {
                 sequence,
                 log,
             },
+            first_terminal,
         })
     }
 
@@ -1389,6 +1412,8 @@ impl UsageLog {
             auth_identity_generation: None,
             model: model.model,
             request_agent: None,
+            client_family: None,
+            client_version: None,
             session_id: None,
             requested_model: model.requested_model,
             actual_model: model.actual_model,
@@ -1496,6 +1521,10 @@ impl UsageLog {
             .map(|email| email.trim().to_ascii_lowercase())
             .filter(|email| !email.is_empty());
         self.session_id = context.session_id;
+        if let Some(client) = context.client.filter(|_| !context.is_health_check) {
+            self.client_family = Some(client.family.as_str().to_string());
+            self.client_version = client.version;
+        }
         self.data_source = context.data_source;
         self.is_health_check = context.is_health_check;
         self.user_country = context.user_country;

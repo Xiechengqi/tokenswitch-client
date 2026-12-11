@@ -95,6 +95,7 @@
 | [enhancement-plan.md](provider/enhancement-plan.md) | 计划 | 订阅账号反代与参考仓对比、当前增强计划及实施记录 |
 | [订阅 OAuth 模型发现计划](provider/oauth-model-discovery-plan.md) | 计划 | 14 个可新建类型的固定上游模型与测试模型选项、按账号取数依据、实施顺序和验收条件 |
 | [presentation.md](provider/presentation.md) | 权威 | 真实供应商身份、单一市场分类、同源图标资产与独立能力协商 |
+| [agent-client-compatibility.md](provider/agent-client-compatibility.md) | 权威 | Agent 客户端识别、Provider×客户端兼容性合同的状态与提升规则、新版本回归排查、Router 展示投影与请求日志能力，以及 Usage 客户端字段的回滚边界 |
 | [coverage.md](provider/coverage.md) | **生成** | 由 `scripts/audit/audit-provider-coverage.mjs` 生成，源为 `assets/contract/provider-coverage.json` |
 | [regression-matrix.md](provider/regression-matrix.md) | 权威 | Code Agent 回归矩阵的说明与判读口径；矩阵数据本身以同目录 `regression-matrix.json` 为准 |
 | [regression-matrix.json](provider/regression-matrix.json) | 数据 | 矩阵**真值来源**；被 smoke、static checks 与 release readiness 消费 |

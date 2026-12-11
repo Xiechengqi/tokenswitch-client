@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "authority": "src/domain/usage/agent_client.rs",
+  "detector": "src/proxy/agent_client.rs",
+  "note": "Agent client families recorded on Usage logs. Detection reads request headers only and is observation: it never takes part in authorization, routing, quota or billing. Keys and order match AgentClientFamily; routerAgentKey names the Router agent_detect key for the same client, or null when the Router does not detect it.",
+  "families": [
+    {
+      "key": "claude-code",
+      "displayName": "Claude Code",
+      "routerAgentKey": "claude-code",
+      "detection": {
+        "en": "User-Agent product claude-cli/<version> together with x-app cli or cli-bg, or x-claude-code-session-id.",
+        "zh": "User-Agent 含 claude-cli/<版本>，且带 x-app 为 cli 或 cli-bg，或带 x-claude-code-session-id。"
+      }
+    },
+    {
+      "key": "codex",
+      "displayName": "Codex",
+      "routerAgentKey": "codex",
+      "detection": {
+        "en": "User-Agent product codex_cli_rs, codex-tui, codex_vscode or codex_exec, or an originator starting with \"Codex \" that the User-Agent repeats as its product.",
+        "zh": "User-Agent 产品为 codex_cli_rs、codex-tui、codex_vscode 或 codex_exec；或 originator 以 \"Codex \" 开头且 User-Agent 以同名产品开头。"
+      }
+    },
+    {
+      "key": "workbuddy",
+      "displayName": "WorkBuddy",
+      "routerAgentKey": null,
+      "detection": {
+        "en": "User-Agent product WorkBuddy/<app version>, normally followed by CLI/<embedded CodeBuddy CLI version>. The app version is stored.",
+        "zh": "User-Agent 含 WorkBuddy/<应用版本>，通常后接 CLI/<内置 CodeBuddy CLI 版本>。记录的是应用版本。"
+      }
+    },
+    {
+      "key": "codebuddy",
+      "displayName": "CodeBuddy Code",
+      "routerAgentKey": null,
+      "detection": {
+        "en": "User-Agent product CodeBuddy, CodeBuddy-Code, CodeBuddyCode, CodeBuddy-CLI or CodeBuddy_CLI, matched case-insensitively. The standalone CLI's exact product name has not been captured yet.",
+        "zh": "User-Agent 产品为 CodeBuddy、CodeBuddy-Code、CodeBuddyCode、CodeBuddy-CLI 或 CodeBuddy_CLI，不区分大小写。独立 CLI 的确切产品名尚未抓包确认。"
+      }
+    },
+    {
+      "key": "opencode",
+      "displayName": "OpenCode",
+      "routerAgentKey": "opencode",
+      "detection": {
+        "en": "User-Agent opencode/<channel>/<version>/<client> together with x-opencode-session-id or x-session-affinity.",
+        "zh": "User-Agent 为 opencode/<渠道>/<版本>/<客户端>，且带 x-opencode-session-id 或 x-session-affinity。"
+      }
+    },
+    {
+      "key": "grok",
+      "displayName": "Grok CLI",
+      "routerAgentKey": "grok",
+      "detection": {
+        "en": "User-Agent product grok-shell with x-grok-client-identifier, or x-grok-client-identifier with x-grok-conv-id or x-grok-req-id.",
+        "zh": "User-Agent 含 grok-shell 且带 x-grok-client-identifier；或 x-grok-client-identifier 与 x-grok-conv-id、x-grok-req-id 之一同时出现。"
+      }
+    },
+    {
+      "key": "gemini-cli",
+      "displayName": "Gemini CLI",
+      "routerAgentKey": null,
+      "detection": {
+        "en": "User-Agent product GeminiCLI/<version>.",
+        "zh": "User-Agent 含 GeminiCLI/<版本>。"
+      }
+    },
+    {
+      "key": "pi",
+      "displayName": "Pi",
+      "routerAgentKey": "pi",
+      "detection": {
+        "en": "User-Agent product pi/<version> together with x-stainless-lang js.",
+        "zh": "User-Agent 含 pi/<版本>，且 x-stainless-lang 为 js。"
+      }
+    },
+    {
+      "key": "agy",
+      "displayName": "Antigravity CLI",
+      "routerAgentKey": "agy",
+      "detection": {
+        "en": "User-Agent starting with antigravity/cli/<version>.",
+        "zh": "User-Agent 以 antigravity/cli/<版本> 开头。"
+      }
+    },
+    {
+      "key": "other",
+      "displayName": "Other",
+      "routerAgentKey": null,
+      "detection": {
+        "en": "Any request that matches no family above, including SDKs and plain HTTP tools.",
+        "zh": "未命中以上任何规则的请求，包括 SDK 与普通 HTTP 工具。"
+      }
+    }
+  ]
+}

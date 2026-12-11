@@ -786,6 +786,28 @@
       "testModelTooLong": "测试模型过长",
       "timeoutInvalid": "请求超时无效",
       "upstreamModelRequired": "请填写实际上游模型"
+    },
+    "cardClients": "Agent 客户端",
+    "cardClientsSummary": "已验证客户端 · 近期客户端观测",
+    "clientCompatibilityTitle": "已验证客户端",
+    "clientCompatibilityHint": "经人工审核的兼容性记录，以具体客户端版本和证据为准；新版本需重新验证。",
+    "clientCompatibilityEmpty": "此供应商类型尚无客户端兼容性记录。",
+    "clientReviewDue": "需复验",
+    "clientReviewDueHint": "验证已超过 {{days}} 天，客户端可能已有新版本，建议按维护流程重新验证。",
+    "clientObservationTitle": "客户端观测",
+    "clientObservationHint": "按请求头自报的客户端统计经此供应商的请求，只用于发现问题，不代表兼容性结论。",
+    "verifiedClientsBadge": "已验证客户端 {{count}}",
+    "clientStatus": {
+      "supported": "支持",
+      "partial": "部分支持",
+      "known_issue": "已知问题",
+      "unsupported": "不支持"
+    },
+    "clientVerification": {
+      "fixture_verified": "Fixture 测试",
+      "replay_verified": "真实上游重放",
+      "controlled_verified": "真实客户端 · 受控上游",
+      "live_verified": "真实客户端 · 生产验收"
     }
   },
   "providerIcon": {
@@ -2041,7 +2063,15 @@
       "missing": "未返回用量",
       "parse_error": "用量解析失败",
       "interrupted": "请求已中断"
-    }
+    },
+    "allClients": "所有客户端",
+    "client": "客户端",
+    "clientStats": "客户端",
+    "clientFailures": "失败分布",
+    "lastSuccess": "最近成功",
+    "lastFailure": "最近失败",
+    "clientUnrecorded": "未记录",
+    "clientOther": "其他客户端"
   },
   "workBuddyCheckin": {
     "title": "每日签到",
