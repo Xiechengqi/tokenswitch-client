@@ -1,5 +1,6 @@
 // Repository-owned loopback receipts, never a vendor live acceptance receipt.
 include!("opencode_zen_r6_tests.rs");
+include!("opencode_zen_stream_tests.rs");
 
 async fn zen_test_options(state: &ServerState, body: Value) -> OpencodeZenForwardOptions {
     zen_test_options_for(state, AppKind::Codex, body).await
@@ -425,6 +426,15 @@ async fn opencode_zen_loopback_is_incremental_and_unread_bodies_settle_cancellat
 
 #[tokio::test]
 async fn opencode_zen_loopback_continuation_keeps_first_answer_and_sums_usage() {
+    zen_check_continuation_usage(false).await;
+}
+
+#[tokio::test]
+async fn opencode_zen_failed_continuation_keeps_partial_answer_and_its_own_usage_receipt() {
+    zen_check_continuation_usage(true).await;
+}
+
+async fn zen_check_continuation_usage(cut_second: bool) {
     use super::super::opencode_zen as zen;
     let _lock = zen::CATALOG_TEST_LOCK.lock().await;
     let state = forwarder_test_state("zen-continuation");
@@ -488,6 +498,14 @@ async fn opencode_zen_loopback_continuation_keeps_first_answer_and_sums_usage() 
             assert!(messages.iter().any(|message| message["content"] == "prior answer"));
             assert!(messages.iter().all(|message| message.get("reasoning_content").is_none()));
             if n == 1 { assert!(messages.iter().any(|message| message["content"] == "partial")); }
+            if n == 1 && cut_second {
+                let frames = [
+                    json!({"id":"chat_2","model":"hy4-flash-free","choices":[{"index":0,"delta":{"content":"discard"}}],"usage":{"prompt_tokens":6}}),
+                    json!({"choices":[],"usage":{"completion_tokens":40}}),
+                    json!({"choices":[],"usage":{"completion_tokens":40}}),
+                ].iter().map(|v| format!("data: {v}\n\n")).collect::<String>();
+                return Response::builder().header(CONTENT_TYPE,"text/plain").body(Body::from(frames)).unwrap();
+            }
             zen_fixture_sse(json!({"id":"chat_1","object":"chat.completion","model":"hy4-flash-free","choices":[{"index":0,"message":{"role":"assistant","content":if n==0 {"partial"} else {" rest"}},"finish_reason":if n==0 {"length"} else {"stop"}}],"usage":{"prompt_tokens":10,"completion_tokens":100,"total_tokens":110}}), zen::ZenWire::Chat)
         }
     }));
@@ -528,10 +546,25 @@ async fn opencode_zen_loopback_continuation_keeps_first_answer_and_sums_usage() 
         .await
         .unwrap();
     let response: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(response["status"], "completed");
-    assert_eq!(response["output_text"], "partial rest");
-    assert_eq!(response["usage"]["input_tokens"], 20);
-    assert_eq!(response["usage"]["output_tokens"], 200);
+    let (input, output) = if cut_second { (16, 140) } else { (20, 200) };
+    assert_eq!(
+        response["status"],
+        if cut_second {
+            "incomplete"
+        } else {
+            "completed"
+        }
+    );
+    assert_eq!(
+        response["output_text"],
+        if cut_second {
+            "partial"
+        } else {
+            "partial rest"
+        }
+    );
+    assert_eq!(response["usage"]["input_tokens"], input);
+    assert_eq!(response["usage"]["output_tokens"], output);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let log = state
         .usage_snapshot()
@@ -539,12 +572,25 @@ async fn opencode_zen_loopback_continuation_keeps_first_answer_and_sums_usage() 
         .request_detail("zen-receipt")
         .unwrap()
         .clone();
-    assert_eq!(log.output_tokens, Some(200));
-    assert_eq!(log.input_tokens, Some(20));
+    assert_eq!(log.output_tokens, Some(output));
+    assert_eq!(log.input_tokens, Some(input));
     assert_eq!(log.attempt_count, 2);
     assert_eq!(log.requested_reasoning_effort.as_deref(), Some("low"));
     assert_eq!(log.effective_reasoning_effort.as_deref(), Some("high"));
-    assert_eq!(log.value_generation_usage.unwrap().output_tokens, Some(100));
+    assert_eq!(
+        log.value_generation_usage.unwrap().output_tokens,
+        Some(output - 100)
+    );
+    let shares = state.shares.read().await;
+    let grant = &shares
+        .shares
+        .iter()
+        .find(|s| s.id == "zen-share")
+        .unwrap()
+        .user_grants["owner@example.test"];
+    assert_eq!(grant.usage.lifetime.tokens_used, input + output);
+    assert_eq!(grant.usage.lifetime.requests_count, 1);
+    drop(shares);
     let db = rusqlite::Connection::open(server_sqlite::database_path(&state.config_dir)).unwrap();
     let mut query = db.prepare("SELECT attempt_id,usage_picos FROM value_quota_attempts WHERE request_id='zen-receipt' ORDER BY attempt_id").unwrap();
     let rows: Vec<(String, String)> = query
@@ -556,7 +602,15 @@ async fn opencode_zen_loopback_continuation_keeps_first_answer_and_sums_usage() 
         rows,
         vec![
             ("1".into(), "1530000000".into()),
-            ("2".into(), "1530000000".into())
+            (
+                "2".into(),
+                if cut_second {
+                    "618000000"
+                } else {
+                    "1530000000"
+                }
+                .into()
+            )
         ]
     );
     assert_eq!(
@@ -818,11 +872,14 @@ async fn opencode_zen_fixed_models_choose_upstream_wire_before_conversion() {
         ("new-messages", Some("messages")),
         ("new-responses", Some("responses")),
     ] {
-        for route in [
+        for (route, stream) in [
             ProxyRoute::ClaudeMessages,
             ProxyRoute::CodexChatCompletions,
             ProxyRoute::CodexResponses,
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|route| [false, true].map(|stream| (route, stream)))
+        {
             let state = forwarder_test_state("zen-fixed-wire");
             let router = axum::Router::new().fallback(axum::routing::post(move |uri: axum::http::Uri, body: Bytes| async move {
                 assert_eq!(uri.path(), zen::endpoint_for(model));
@@ -843,10 +900,10 @@ async fn opencode_zen_fixed_models_choose_upstream_wire_before_conversion() {
             });
             let request = match route {
                 ProxyRoute::CodexResponses => {
-                    json!({"model":"downstream-alias","input":"hi","stream":false})
+                    json!({"model":"downstream-alias","input":"hi","stream":stream})
                 }
                 _ => {
-                    json!({"model":"downstream-alias","messages":[{"role":"user","content":"hi"}],"max_tokens":128,"stream":false})
+                    json!({"model":"downstream-alias","messages":[{"role":"user","content":"hi"}],"max_tokens":128,"stream":stream})
                 }
             };
             let mut options = zen_test_options(&state, request).await;
@@ -963,7 +1020,12 @@ fn opencode_zen_retry_after_accepts_http_date_and_never_echoes_unsafe_identifier
         "x-request-id",
         "unsafe-query?secret=private".parse().unwrap(),
     );
-    let error = zen_status_error(StatusCode::TOO_MANY_REQUESTS, &headers);
+    let error = super::super::opencode_zen::errors::http_failure(
+        StatusCode::TOO_MANY_REQUESTS,
+        &headers,
+        None,
+    )
+    .error;
     assert!(matches!(error.retry_after_seconds(), Some(28..=30)));
     assert!(!error.client_message().contains("private"));
 }

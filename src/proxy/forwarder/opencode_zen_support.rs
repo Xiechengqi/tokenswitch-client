@@ -306,6 +306,12 @@ async fn forward_opencode_zen_inner(
             return Err(error);
         }
     };
+    let generation = |profile| zen::errors::Generation {
+        origin: origin.to_owned(),
+        model: model.clone(),
+        profile,
+        request_id: request_id.clone(),
+    };
     let result = async {
         if tokio::time::Instant::now() >= first_deadline {
             return Err(ProxyError {
@@ -351,21 +357,12 @@ async fn forward_opencode_zen_inner(
             );
             return Err(failure.error);
         }
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !content_type.starts_with("text/event-stream") {
-            return Err(ProxyError::bad_gateway(
-                "OpenCode Zen expected an SSE response",
-            ));
-        }
         if prepared.stream {
             return Ok((Some(response), None, false));
         }
-        let (mut payload, _raw_memory) = zen_read_document(
+        let document = zen_read_document(
             response,
+            generation(prepared.lane_profile),
             &stored,
             route,
             &prepared,
@@ -376,19 +373,13 @@ async fn forward_opencode_zen_inner(
             timing.get(),
             &mut guard.usage,
             &mut guard.first_token_ms,
+            None,
         )
-        .await?;
-        if wire == zen::ZenWire::Chat
-            && zen::continuation_kind(&payload) == Some(zen::ContinuationKind::PureReasoning)
-        {
-            let mut candidate = payload.clone();
-            candidate["choices"][0]["finish_reason"] = json!("stop");
-            zen_validate_json(&candidate, wire)?;
-        } else {
-            zen_validate_json(&payload, wire)?;
-        }
-        zen::validate_client_tools(&payload, &prepared.client_tool_names)?;
+        .await;
         zen_observe_generation(&series, &guard.usage.snapshot(), &model).await?;
+        let (mut payload, mut document_memory) = document?;
+        zen_validate_json(&payload, wire)?;
+        zen::validate_client_tools(&payload, &prepared.client_tool_names)?;
         if let Some(t) = timing.get() {
             match wire {
                 zen::ZenWire::Chat => t.observe_chat_document(&payload),
@@ -486,8 +477,9 @@ async fn forward_opencode_zen_inner(
                             return Err(failure.error);
                         }
                         let mut observer = StreamUsageAccumulator::new(wire.semantics());
-                        let (mut continued, _memory) = zen_read_document(
+                        let document = zen_read_document(
                             response,
+                            generation(continuation.lane_profile),
                             &stored,
                             ProxyRoute::CodexChatCompletions,
                             &continuation,
@@ -498,9 +490,19 @@ async fn forward_opencode_zen_inner(
                             timing.get(),
                             &mut observer,
                             &mut None,
+                            Some(&mut payload["usage"]),
                         )
-                        .await?;
+                        .await;
                         let second = observer.finish_with_status();
+                        let first = guard.usage.snapshot();
+                        let mut merged = second.clone();
+                        merged.usage = zen_add_usage(first.usage, second.usage);
+                        merged.parse_error |= first.parse_error;
+                        merged.streamed_text_bytes = merged
+                            .streamed_text_bytes
+                            .saturating_add(first.streamed_text_bytes);
+                        guard.usage.replace_observation(merged);
+                        zen_observe_generation(&series, &second, &model).await?;
                         state
                             .update_usage_log(&request_id, |log| {
                                 log.value_generation_usage = Some(second.usage);
@@ -517,23 +519,19 @@ async fn forward_opencode_zen_inner(
                                     "OpenCode Zen request log disappeared during continuation",
                                 )
                             })?;
-                        zen_observe_generation(&series, &second, &model).await?;
-                        let first = guard.usage.snapshot();
-                        let mut merged = second.clone();
-                        merged.usage = zen_add_usage(first.usage, second.usage);
-                        merged.parse_error |= first.parse_error;
-                        merged.streamed_text_bytes = merged
-                            .streamed_text_bytes
-                            .saturating_add(first.streamed_text_bytes);
-                        guard.usage.replace_observation(merged);
+                        let (mut continued, memory) = document?;
                         zen_validate_json(&continued, wire)?;
                         zen::validate_client_tools(&continued, &continuation.client_tool_names)?;
                         zen_merge_continuation(&payload, &mut continued, kind)?;
-                        Ok::<Value, ProxyError>(continued)
+                        std::mem::swap(&mut continued["usage"], &mut payload["usage"]);
+                        Ok::<_, ProxyError>((continued, memory))
                     }
                     .await;
                     match continuation_result {
-                        Ok(continued) => payload = continued,
+                        Ok((continued, memory)) => {
+                            payload = continued;
+                            document_memory = memory;
+                        }
                         Err(error) => {
                             update_terminal_usage_error(&state, &request_id, error.message.clone())
                                 .await;
@@ -546,6 +544,14 @@ async fn forward_opencode_zen_inner(
                             }
                         }
                     }
+
+                    // A retained first segment or newly joined answer can be larger than
+                    // the last generation alone. Keep its conversion workspace until encoding.
+                    document_memory
+                        .resize(document_memory.bytes().max(
+                            super::request_memory::retained_json_bytes(&payload).saturating_mul(4),
+                        ))
+                        .map_err(|e| e.into_proxy_error())?;
                 }
             }
         }
@@ -611,6 +617,7 @@ async fn forward_opencode_zen_inner(
         include_usage,
         timing.get(),
     )
+    .with_response(upstream.headers(), generation(prepared.lane_profile))
     .with_client_tools(prepared.client_tool_names)
     .with_codex_exec(prepared.codex_exec_tool);
     let retained = match budget.reserve(
@@ -634,20 +641,23 @@ async fn forward_opencode_zen_inner(
         let _share = share_invocation_guard;
         let _lane = lane;
         let _series = series.clone();
+        let mut emitted = false;
         let mut idle_deadline = tokio::time::Instant::now() + execution.stream_idle_timeout().unwrap_or(Duration::from_secs(60));
         let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(15), Duration::from_secs(15));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let deadline = if decoder.semantic { total_deadline } else { total_deadline.min(first_deadline) };
-            let read = tokio::select! {
+            let read = if let Some(error) = decoder.take_deferred_error() {
+                Ok(Some(Err(error)))
+            } else { tokio::select! {
                 result = tokio::time::timeout_at(deadline.min(idle_deadline), upstream.next()) => result,
-                _ = heartbeat.tick() => {
+                _ = heartbeat.tick(), if emitted => {
                     let handoff = tokio::time::Instant::now();
-                    yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b": keepalive\n\n"));
+                    yield Ok::<Bytes, ProxyError>(Bytes::from_static(b": keepalive\n\n"));
                     idle_deadline += handoff.elapsed();
                     continue;
                 }
-            };
+            }};
             let result = match read {
                 Ok(Some(Ok(chunk))) => {
                     idle_deadline = tokio::time::Instant::now() + execution.stream_idle_timeout().unwrap_or(Duration::from_secs(60));
@@ -657,14 +667,13 @@ async fn forward_opencode_zen_inner(
                         Ok(_memory) => {
                             retained.resize(decoder.retained_bytes().saturating_add(guard.usage.retained_bytes()).saturating_add(decoder.working_bytes(&chunk)))
                                 .map_err(|e| e.into_proxy_error()).and_then(|_| {
-                                    guard.usage.push(&chunk);
-                                    decoder.push(&chunk).map(|bytes| (bytes, false))
+                                    decoder.push_observed(&chunk, Some(&mut guard.usage)).map(|bytes| (bytes, false))
                                 })
                         }
                     }
                 }
                 Ok(None) => decoder.finish().map(|bytes| (bytes, true)),
-                Ok(Some(Err(_))) => Err(ProxyError::bad_gateway("OpenCode Zen stream transport failed")),
+                Ok(Some(Err(error))) => Err(error),
                 Err(_) => Err(ProxyError { status: StatusCode::GATEWAY_TIMEOUT, message: "OpenCode Zen stream deadline exceeded".to_string() }),
             };
             let result = match result {
@@ -674,14 +683,18 @@ async fn forward_opencode_zen_inner(
                 Err(error) => Err(error),
             };
             if decoder.semantic && guard.first_token_ms.is_none() { guard.first_token_ms = Some(started.elapsed().as_millis()); }
-            let result = match result {
-                Ok(value) => match zen_observe_generation(&_series, &guard.usage.snapshot(), &model).await { Ok(()) => Ok(value), Err(error) => Err(error) },
-                Err(error) => Err(error),
-            };
+            // One transport chunk can contain both metered events and a later failure.
+            let result = zen_observe_generation(&_series, &guard.usage.snapshot(), &model).await.and(result);
             match result {
                 Err(error) => {
                     if let Some(t) = timing.get() { t.observe_terminal(TimingResult::Failed); }
-                    if let Some(frame) = finish_qoder_stream_failure(&mut guard, route, &error).await { yield Ok::<Bytes, std::io::Error>(frame); }
+                    let error = match error.retry_after_seconds().filter(|_| emitted) {
+                        Some(seconds) => ProxyError { status: error.status, message: format!("{}; Retry-After={seconds}", error.client_message()) },
+                        None => error,
+                    };
+                    let frame = finish_qoder_stream_failure(&mut guard, route, &error).await;
+                    if !emitted { yield Err(error); }
+                    else if let Some(frame) = frame { yield Ok(frame); }
                     return;
                 }
                 Ok((bytes, done)) => {
@@ -696,6 +709,7 @@ async fn forward_opencode_zen_inner(
                     }
                     if !bytes.is_empty() {
                         let handoff = tokio::time::Instant::now();
+                        emitted = true;
                         yield Ok(bytes);
                         idle_deadline += handoff.elapsed();
                     }
@@ -704,65 +718,16 @@ async fn forward_opencode_zen_inner(
             }
         }
     };
+    // An initial upstream error can still set the HTTP status and Retry-After.
+    // Keep the validated first output and the same pull-driven stream/guards.
+    let mut stream = Box::pin(stream);
+    let first = stream.next().await.transpose()?;
+    let stream = futures_util::stream::iter(first.map(Ok)).chain(stream);
     Response::builder()
         .header(CONTENT_TYPE, "text/event-stream")
         .header(CACHE_CONTROL, "no-cache, no-transform")
         .body(Body::from_stream(stream))
         .map_err(|e| ProxyError::bad_gateway(e.to_string()))
-}
-
-fn zen_status_error(status: StatusCode, headers: &HeaderMap) -> ProxyError {
-    // Never quote provider bodies or HTML in logs/client errors. Keep only a
-    // bounded request ID for correlation and a validated retry delay hint.
-    let request_id = ["x-request-id", "request-id", "cf-ray"]
-        .iter()
-        .find_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()))
-        .filter(|id| {
-            id.len() <= 128
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        });
-    let retry = headers
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            v.parse::<u64>().ok().or_else(|| {
-                httpdate::parse_http_date(v).ok().map(|date| {
-                    date.duration_since(std::time::SystemTime::now())
-                        .unwrap_or_default()
-                        .as_secs()
-                })
-            })
-        })
-        .map(|v| v.min(86400));
-    let kind = super::opencode_zen::classify_upstream_status(status.as_u16());
-    let mut error = ProxyError {
-        status: if status == StatusCode::TOO_MANY_REQUESTS
-            || status == StatusCode::FORBIDDEN
-            || status == StatusCode::UNAUTHORIZED
-        {
-            status
-        } else {
-            StatusCode::BAD_GATEWAY
-        },
-        message: format!(
-            "OpenCode Zen upstream {kind}: HTTP {}{}",
-            status.as_u16(),
-            request_id
-                .map(|id| format!("; request_id={id}"))
-                .unwrap_or_default()
-        ),
-    };
-    if let Some(seconds) = retry {
-        error.message = format!(
-            "{}{}]{}",
-            ProxyError::RETRY_AFTER_PREFIX,
-            seconds,
-            error.message
-        );
-    }
-    error
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -859,32 +824,44 @@ fn zen_merge_continuation(
             .unwrap_or("");
         next["choices"][0]["message"]["content"] = Value::String(format!("{prefix}{suffix}"));
     }
-    // Client usage covers both generations. Ledger evidence is observed
-    // separately per attempt before this presentation-only merge.
-    if let (Some(first), Some(next)) = (
-        first.get("usage").and_then(Value::as_object),
-        next.get_mut("usage").and_then(Value::as_object_mut),
-    ) {
-        fn add(first: &serde_json::Map<String, Value>, next: &mut serde_json::Map<String, Value>) {
-            for (key, value) in first {
-                if let Some(n) = value.as_u64() {
-                    next.insert(
-                        key.clone(),
-                        Value::from(
-                            n.saturating_add(next.get(key).and_then(Value::as_u64).unwrap_or(0)),
-                        ),
-                    );
-                } else if let (Some(a), Some(b)) = (
-                    value.as_object(),
-                    next.get_mut(key).and_then(Value::as_object_mut),
-                ) {
-                    add(a, b);
+    Ok(())
+}
+
+// SSE counters are cumulative within an attempt. Only different generations
+// are added here. Keep the observed subset when a generation omitted a detail.
+fn zen_add_chat_usage(target: &mut Value, other: &Value) {
+    fn total(usage: &Value) -> Option<u64> {
+        usage["total_tokens"].as_u64().or_else(|| {
+            Some(
+                usage["prompt_tokens"]
+                    .as_u64()?
+                    .saturating_add(usage["completion_tokens"].as_u64()?),
+            )
+        })
+    }
+    fn add(target: &mut Value, other: &Value) {
+        if let Some(n) = other.as_u64() {
+            *target = n.saturating_add(target.as_u64().unwrap_or(0)).into();
+        } else if let Some(fields) = other.as_object() {
+            if !target.is_object() {
+                *target = json!({});
+            }
+            for (key, value) in fields {
+                if value.is_object() || value.is_u64() {
+                    add(&mut target[key], value);
                 }
             }
         }
-        add(first, next);
     }
-    Ok(())
+    let combined_total = total(target)
+        .zip(total(other))
+        .map(|(a, b)| a.saturating_add(b));
+    add(target, other);
+    if let Some(n) = combined_total {
+        target["total_tokens"] = n.into();
+    } else if let Some(fields) = target.as_object_mut() {
+        fields.remove("total_tokens");
+    }
 }
 
 fn zen_add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
@@ -955,87 +932,17 @@ async fn zen_observe_generation(
         .await
 }
 
-struct ZenHttpFailure {
-    error: ProxyError,
-    scope: super::opencode_zen::CooldownScope,
-}
-
 async fn zen_http_error(
     response: &mut super::opencode_zen::transport::ZenResponse,
     deadline: tokio::time::Instant,
-) -> ZenHttpFailure {
-    use super::opencode_zen::CooldownScope;
-    let mut error = zen_status_error(response.status(), response.headers());
-    let mut scope = if matches!(response.status().as_u16(), 401 | 403) {
-        CooldownScope::Origin
-    } else {
-        CooldownScope::Model
-    };
-    if let Ok(Ok(body)) = tokio::time::timeout_at(deadline, response.read_limited(16 * 1024)).await
-    {
-        let lower = String::from_utf8_lossy(&body).to_ascii_lowercase();
-        let structured = serde_json::from_slice::<Value>(&body).ok();
-        // This reviewed response is also returned for incompatible tool names.
-        // Its type and day-long Retry-After alone do not establish model/IP
-        // quota exhaustion. Other 429s keep the genuine shared throttle path.
-        let request_gate = response.status() == StatusCode::TOO_MANY_REQUESTS
-            && structured.as_ref().is_some_and(|body| {
-                body.pointer("/error/type").and_then(Value::as_str) == Some("FreeUsageLimitError")
-                    && body
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .is_some_and(|message| {
-                            message.contains("Free models work in OpenCode (https://opencode.ai)")
-                        })
-            });
-        let category = if request_gate {
-            scope = CooldownScope::RequestProfile;
-            error.message =
-                error
-                    .message
-                    .replacen("upstream rate_limit:", "upstream request_gate:", 1);
-            Some("free_lane_gate")
-        } else if lower.contains("freeusagelimiterror") {
-            Some("free_usage_limit")
-        } else if lower.contains("freetiererror") {
-            Some("free_tier_gate")
-        } else if lower.trim_start().starts_with("<!doctype html")
-            || lower.trim_start().starts_with("<html")
-        {
-            Some("front_proxy_refused")
-        } else if lower.contains("regionerror")
-            || lower.contains("unsupported_country")
-            || lower.contains("region_not_supported")
-        {
-            Some("region_rejected")
-        } else {
-            None
-        };
-        let code = structured
-            .as_ref()
-            .and_then(|v| {
-                v.pointer("/error/code")
-                    .or_else(|| v.pointer("/error/type"))
-            })
-            .and_then(Value::as_str);
-        let client_category = match code {
-            Some("context_length_exceeded" | "context_window_exceeded" | "max_tokens_exceeded") => {
-                Some("context_limit")
-            }
-            Some("unsupported_parameter" | "invalid_parameter" | "invalid_request_error") => {
-                Some("parameter_rejected")
-            }
-            _ => None,
-        };
-        if category.is_none()
-            && matches!(response.status().as_u16(), 400 | 413 | 422)
-            && client_category.is_some()
-        {
-            error.status = StatusCode::BAD_REQUEST;
-        }
-        if let Some(category) = category.or(client_category) {
-            error.message.push_str(&format!("; category={category}"));
-        }
-    }
-    ZenHttpFailure { error, scope }
+) -> super::opencode_zen::errors::UpstreamFailure {
+    let body = tokio::time::timeout_at(deadline, response.read_limited(16 * 1024))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    super::opencode_zen::errors::http_failure(
+        response.status(),
+        response.headers(),
+        body.as_deref(),
+    )
 }

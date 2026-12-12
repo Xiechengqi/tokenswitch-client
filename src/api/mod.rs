@@ -1864,17 +1864,22 @@ async fn unfiltered_models_in_store(
     ) {
         data.clear();
         let owned_by = model_owner(provider);
-        for model in catalog.models.iter().filter(|model| model.selectable) {
+        let plan = providers
+            .runtime_plan(provider.app, &provider.provider.id)
+            .ok_or_else(|| ApiError::conflict("OpenCode Zen model discovery binding changed"))?;
+        for model in &catalog.models {
+            let Some(efforts) =
+                model.share_efforts(provider.app, &plan.model_policy, catalog.stale)
+            else {
+                continue;
+            };
             data.push(OpenAiModel {
                 route_details: Default::default(),
                 gemini_methods: None,
                 id: model.id.clone(),
                 object: "model",
                 owned_by: owned_by.clone(),
-                reasoning_efforts: (!catalog.stale
-                    && model.capabilities.reasoning == Some(true)
-                    && !model.capabilities.reasoning_efforts.is_empty())
-                .then(|| model.capabilities.reasoning_efforts.clone()),
+                reasoning_efforts: (!efforts.is_empty()).then_some(efforts),
                 input_modalities: Some(vec!["text".to_string()]),
                 context_window: model.context_window,
                 supports_tools: Some(model.capabilities.tools != Some(false)),

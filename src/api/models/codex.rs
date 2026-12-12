@@ -331,15 +331,14 @@ fn catalog_entries(
         ProviderType::AmazonQOAuth | ProviderType::KiroOAuth => {
             proxy::kiro::resolve_model(name).unwrap_or_default()
         }
-        ProviderType::OpenCodeZen => proxy::opencode_zen::base_model_id(name).to_owned(),
         _ => name.to_owned(),
     });
     let mut rows = Entries::new();
     for m in models {
         let raw = &m.raw;
         let matched = match product {
-            // These two readers have already resolved fixed selectors against their typed, site-specific live catalogs.
-            ProviderType::QoderCosy | ProviderType::TraeSolo => true,
+            // These readers already restricted the catalog to the resolved Share binding.
+            ProviderType::QoderCosy | ProviderType::TraeSolo | ProviderType::OpenCodeZen => true,
             ProviderType::AmazonQOAuth if target.as_deref() == Some("auto") => {
                 raw["default"] == true
             }
@@ -379,14 +378,6 @@ fn catalog_entries(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             );
-        }
-        if product == ProviderType::OpenCodeZen {
-            if let Some(effort) = fixed.and_then(proxy::opencode_zen::effort_suffix) {
-                row.efforts.retain(|v| v == effort);
-                if row.efforts.is_empty() {
-                    continue;
-                }
-            }
         }
         rows.insert(m.id.clone(), row);
     }

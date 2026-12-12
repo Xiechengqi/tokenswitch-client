@@ -31,31 +31,30 @@ struct Manifest {
     artifacts: Vec<Artifact>,
 }
 
-fn artifact() -> Result<Artifact, ProxyError> {
-    if !cfg!(target_os = "linux") {
-        return Err(runtime_error("unsupported_platform"));
-    }
-    let (arch, loader) = match std::env::consts::ARCH {
-        "x86_64" => ("x64", "/lib/ld-musl-x86_64.so.1"),
-        "aarch64" => ("aarch64", "/lib/ld-musl-aarch64.so.1"),
-        _ => return Err(runtime_error("unsupported_architecture")),
-    };
-    let musl = if Path::new(loader).exists() {
-        "-musl"
-    } else {
-        ""
-    };
+fn artifacts(
+    arch: &str,
+    musl: bool,
+    allow_gnu_alternate: bool,
+) -> Result<(Artifact, Option<Artifact>), ProxyError> {
     let baseline = if arch == "x64" { "-baseline" } else { "" };
-    let asset = format!("bun-linux-{arch}{musl}{baseline}");
     let manifest: Manifest = serde_json::from_str(include_str!(
         "../../../assets/contract/opencode-zen-runtime.json"
     ))
     .map_err(|_| runtime_error("invalid_manifest"))?;
-    manifest
-        .artifacts
-        .into_iter()
-        .find(|row| row.asset == asset)
-        .ok_or_else(|| runtime_error("unsupported_platform"))
+    let lookup = |libc: &str| {
+        let name = format!("bun-linux-{arch}{libc}{baseline}");
+        manifest
+            .artifacts
+            .iter()
+            .find(|row| row.asset == name)
+            .cloned()
+            .ok_or_else(|| runtime_error("unsupported_platform"))
+    };
+    let primary = lookup(if musl { "-musl" } else { "" })?;
+    let alternate = (musl && allow_gnu_alternate)
+        .then(|| lookup(""))
+        .transpose()?;
+    Ok((primary, alternate))
 }
 
 pub(crate) async fn ensure(
@@ -69,10 +68,32 @@ pub(crate) async fn ensure(
 }
 
 async fn ensure_inner(config_dir: &Path) -> Result<PathBuf, ProxyError> {
-    let artifact = artifact()?;
+    if !cfg!(target_os = "linux") {
+        return Err(runtime_error("unsupported_platform"));
+    }
+    let (arch, musl_loader, gnu_loader) = match std::env::consts::ARCH {
+        "x86_64" => (
+            "x64",
+            "/lib/ld-musl-x86_64.so.1",
+            "/lib64/ld-linux-x86-64.so.2",
+        ),
+        "aarch64" => (
+            "aarch64",
+            "/lib/ld-musl-aarch64.so.1",
+            "/lib/ld-linux-aarch64.so.1",
+        ),
+        _ => return Err(runtime_error("unsupported_architecture")),
+    };
     let override_path = std::env::var_os("TOKENSWITCH_ZEN_BUN_PATH")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    // Keep automatic provisioning on its original ABI. A mixed-libc host
+    // can also execute a separately pinned, explicitly configured GNU binary.
+    let (artifact, alternate) = artifacts(
+        arch,
+        Path::new(musl_loader).exists(),
+        override_path.is_some() && Path::new(gnu_loader).exists(),
+    )?;
     let root = config_dir
         .join("runtime/opencode-zen")
         .join(format!("bun-{VERSION}"))
@@ -84,9 +105,14 @@ async fn ensure_inner(config_dir: &Path) -> Result<PathBuf, ProxyError> {
     }
     let path = executable.clone();
     let row = artifact.clone();
-    if tokio::task::spawn_blocking(move || verify_binary(&path, &row))
-        .await
-        .unwrap_or(false)
+    if tokio::task::spawn_blocking(move || {
+        verify_binary(&path, &row)
+            || alternate
+                .as_ref()
+                .is_some_and(|alt| verify_binary(&path, alt))
+    })
+    .await
+    .unwrap_or(false)
     {
         verified.insert(executable.clone());
         return Ok(executable);
@@ -244,6 +270,20 @@ fn runtime_error(code: &str) -> ProxyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_zen_configured_runtime_matches_only_reviewed_host_abis() {
+        for arch in ["x64", "aarch64"] {
+            let (gnu, alternate) = artifacts(arch, false, true).unwrap();
+            assert!(alternate.is_none());
+            let (musl, alternate) = artifacts(arch, true, false).unwrap();
+            assert!(alternate.is_none());
+            let (primary, alternate) = artifacts(arch, true, true).unwrap();
+            assert_eq!(primary.binary_sha256, musl.binary_sha256);
+            assert_eq!(alternate.unwrap().binary_sha256, gnu.binary_sha256);
+            assert_ne!(gnu.binary_sha256, musl.binary_sha256);
+        }
+    }
 
     #[test]
     fn zen_runtime_archive_is_verified_before_atomic_install() {

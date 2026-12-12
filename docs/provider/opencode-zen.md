@@ -50,7 +50,7 @@ Chat 向 Messages 或 Responses 转换时，跨增量的工具名和参数先完
 
 Zen 推理使用固定 Bun 1.4.4 的 `fetch`，不再通过共享 reqwest/rustls 推理。系统消息与传输是同机同模型差分确认的两个兼容条件；强制 TLS 1.3、换 UA 或回退旧端点均不能独立证明有效。目录请求仍使用共享 Rust HTTP client。
 
-Server 在首个真实生成的计量之前准备运行时：从官方固定版本下载，分别验证 archive 与解压 binary 的 SHA-256，原子安装在 `<config-dir>/runtime/opencode-zen/bun-1.4.4/<platform>/bun`。Linux amd64 使用 baseline，覆盖 glibc/musl 与 arm64。运行时不会追随 latest，也不依赖安装 OpenCode CLI。离线部署可预置校验清单对应的 binary，并通过绝对路径 `TOKENSWITCH_ZEN_BUN_PATH` 指定；不匹配的 binary 会拒绝执行。下载失败或超时属于请求前检查失败，不产生已发送的生成计量。单个进程合并准备，后续请求复用已验证的 runtime。
+Server 在首个真实生成的计量之前准备运行时：从官方固定版本下载，分别验证 archive 与解压 binary 的 SHA-256，原子安装在 `<config-dir>/runtime/opencode-zen/bun-1.4.4/<platform>/bun`。Linux amd64 使用 baseline，覆盖 glibc/musl 与 arm64。同机具备两种动态加载器时，显式配置的 Bun 可使用任一对应本机架构的清单二进制，长度、执行权限和 SHA-256 均须匹配。运行时不会追随 latest，也不依赖安装 OpenCode CLI。离线部署可预置校验清单对应的 binary，并通过绝对路径 `TOKENSWITCH_ZEN_BUN_PATH` 指定；不匹配的 binary 会拒绝执行。下载失败或超时属于请求前检查失败，不产生已发送的生成计量。单个进程合并准备，后续请求复用已验证的 runtime。
 
 每个上游请求使用独立子进程和有界 stdio 协议，不监听推理 HTTP 端口，不将请求写入磁盘。子进程环境只保留所需的信任库配置；出站只使用显式 `TOKENSWITCH_OUTBOUND_PROXY`，不继承环境中的其他代理或 OpenCode 凭据。上游地址与六条路径固定受审，不跟随重定向。Rust 校验 16KiB metadata，按 32KiB 增量读取，正常 EOF 还须子进程成功退出；失败不能伪装干净 EOF。取消任一阶段或丢弃未读响应都会杀掉子进程；stdout 背压、总 deadline、首语义/空闲超时与既有 Rust 解析和计量生命周期共用。
 
@@ -62,13 +62,19 @@ Chat 必须有合法 finish_reason 与 `[DONE]`；HY4 已确认会在完整用�
 
 总 deadline 覆盖目录刷新、并发准入、上游头和完整响应；首语义 deadline 不因 role/usage/心跳重置。空闲时限只由上游字节推进，下游每 15 秒的 SSE 心跳不延长它。慢下游采用拉取背压；丢弃响应体时取消上游并记录 client_cancelled。账户/Share in-flight、请求预算和计量证据随响应体持有；响应从未被读取时也有取消收尾。
 
+当上游遗漏或错标 Content-Type，Server 在前 8 KiB 内识别 SSE 的 data 字段，允许前置注释、event、id 和 retry 行，然后继续校验完整协议终态。首次交付下游帧前的结构化错误可返回相应 HTTP 状态和上游 Retry-After。交付后，Server 在当前客户端协议中发送失败终态并记录相同的冷却范围。只有开始交付后才发送下游心跳。
+
+Chat 工具分片可用显式索引或稳定调用 ID 定位。同名并行调用分别保留各自的名称、参数和结果关联。缺少两者的续片必须能唯一归属，冲突、歧义和缺失最终调用 ID 会结束本次请求。
+
 ## 一次非流续写与计量
 
-仅对 Chat 上游的纯推理中断、仅推理正常结束及输出上限截断评估一次非流式续写。显式结构化输出、stop 或强制工具选择保留原有不完整结果。续写复用首轮的 Chat 历史、已映射的控制和目录快照，并要求实际 output usage、至少 512 剩余 token、上下文检查点符合本地保守上限且总时间尚有余量。第二段最多使用 8192 token，并受请求总预算约束。
+Chat 上游正常结束且只有推理内容，或已有回答因输出上限截断时，缓冲模式可发起一次续写。缺少终态、缺少 `[DONE]` 或传输中断均按失败收尾。显式结构化输出、stop 或强制工具选择保留原有不完整结果。续写复用首轮的 Chat 历史、已映射的控制和目录快照，并要求实际 output usage、至少 512 剩余 token、上下文检查点符合本地保守上限且总时间尚有余量。第二段最多使用 8192 token，并受请求总预算约束。第二次生成在断流前已上报的用量也归入该次 attempt，返回有效首段时保留两次生成已观察到的用量。
 
 截断回答保留第一段并追加续写，不以第二段替换第一段。不同生成的 usage 相加，同次 SSE 累计 usage 由公共累积器去重；Messages 采用 Exclusive 输入语义。续写失败保留有效首段及原有截断状态，无有效回答时返回失败。工具生成不会触发续写；续写意外调用工具会失败，不执行工具。
 
 每次上游生成使用独立 USD attempt。证据沿用公开请求 ID 并递增 attempt；公开日志及 token 分享用量只汇总一次，`value_generation_usage` 单独保存当前生成值，不能把累计 usage 写入最后一个 USD attempt。未知发送/未知用量保持保守状态，不将网络错误冒充未发送。
+
+签名 Share 的普通模型目录、CLI 连接信息和 Codex 模型清单按同一绑定策略选取模型。固定模型只发布其基础 ID，有效的固定推理后缀会收窄档位。透传遵循请求模型过滤器，目录过期时停止发布依赖新鲜声明的档位。Codex 可对明确支持关闭推理的 Messages 模型选择 `none`。当它是唯一档位时，模型仍可直接调用，现有 Router 连接命令的正档位列表为空。管理端选型仍可查看完整目录。Responses 工具结果中的图像等媒体和用户消息接受相同的文本能力校验，工具参数作为业务数据保留。
 
 ## 错误与模型目录
 

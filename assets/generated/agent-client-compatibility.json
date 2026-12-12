@@ -90,8 +90,8 @@
       "client": "codex",
       "clientVersion": "0.170.0",
       "status": "partial",
-      "verificationLevel": "controlled_verified",
-      "verifiedAt": "2026-11-19"
+      "verificationLevel": "live_verified",
+      "verifiedAt": "2026-11-20"
     },
     {
       "providerType": "workbuddy_oauth",
@@ -130,5 +130,5 @@
       "verifiedAt": "2026-11-04"
     }
   ],
-  "catalogVersion": "d991726c987f9bcec046fc786de9578816c5af17624c3beb7b11370b3c827205"
+  "catalogVersion": "c05b1de0df2deae6f2960e9604129752c1cb5a07fab323ecb21b4fb45cef1f07"
 }

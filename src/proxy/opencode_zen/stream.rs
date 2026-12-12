@@ -2,20 +2,154 @@
 //! transformer owns all downstream protocol encoding; this layer restores names
 //! before conversion and withholds terminal output until clean transport EOF.
 use super::*;
+use crate::proxy::streaming::StreamUsageAccumulator;
 use crate::proxy::{stream_transforms::StreamEventTransformer, ProxyError, ProxyRoute};
 use bytes::Bytes;
 
 const EVENT_LIMIT: usize = 1024 * 1024;
 
+// For mislabeled bodies require a data field within a bounded SSE preamble.
+// Inspect in place: the normal decoder still receives every original byte once.
+#[derive(Default)]
+struct SsePreamble {
+    bytes: usize,
+    field: Vec<u8>,
+    in_value: bool,
+}
+
+impl SsePreamble {
+    fn saw_data(&mut self, chunk: &[u8]) -> Result<bool, ProxyError> {
+        let invalid = || ProxyError::bad_gateway("OpenCode Zen expected an SSE response");
+        for &byte in chunk {
+            self.bytes += 1;
+            if self.bytes > 8192 {
+                return Err(invalid());
+            }
+            match byte {
+                b'\r' | b'\n' => {
+                    if !self.in_value && !self.field.is_empty() {
+                        return Err(invalid());
+                    }
+                    self.in_value = false;
+                    self.field.clear();
+                }
+                _ if self.in_value => {}
+                b':' => match self.field.as_slice() {
+                    b"data" => return Ok(true),
+                    b"" | b"event" | b"id" | b"retry" => self.in_value = true,
+                    _ => return Err(invalid()),
+                },
+                b'a'..=b'z' if self.field.len() < 5 => self.field.push(byte),
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(false)
+    }
+}
+
+struct ChatCallIdentity {
+    wire_index: Option<u64>,
+    id: Option<String>,
+}
+
+// The same downstream index must reach native Chat, tool-name restoration,
+// protocol bridges and buffered aggregation. A later explicit index can bind
+// an ID-only call without changing an index already sent to the client.
+#[derive(Default)]
+struct ChatCallIndices(BTreeMap<u64, ChatCallIdentity>);
+
+impl ChatCallIndices {
+    fn normalize(&mut self, call: &mut Value) -> Result<(), ProxyError> {
+        let invalid =
+            || ProxyError::bad_gateway("OpenCode Zen ambiguous or invalid tool call identity");
+        let fields = call.as_object_mut().ok_or_else(invalid)?;
+        // Some compatible serializers leave absent optional fields as null.
+        fields.retain(|key, value| {
+            !(matches!(key.as_str(), "id" | "index" | "type" | "function") && value.is_null())
+        });
+        if fields.get("id").and_then(Value::as_str) == Some("") {
+            fields.remove("id");
+        }
+        let wire = fields
+            .get("index")
+            .map(|v| v.as_u64().ok_or_else(invalid))
+            .transpose()?;
+        let id = fields
+            .get("id")
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(invalid)
+            })
+            .transpose()?;
+        let indexed = wire.and_then(|i| self.0.iter().find(|(_, c)| c.wire_index == Some(i)));
+        let named = id.and_then(|s| self.0.iter().find(|(_, c)| c.id.as_deref() == Some(s)));
+        let key = match (indexed, named) {
+            (Some((a, _)), Some((b, _))) if a != b => return Err(invalid()),
+            (Some((key, _)), _) | (_, Some((key, _))) => Some(*key),
+            (None, None)
+                if (wire.is_none()
+                    && (id.is_none() || self.0.values().any(|c| c.id.is_none())))
+                    || (id.is_none() && self.0.values().any(|c| c.wire_index.is_none())) =>
+            {
+                if self.0.len() != 1 {
+                    return Err(invalid());
+                }
+                self.0.keys().next().copied()
+            }
+            _ => None,
+        };
+        let key = match key {
+            Some(key) => key,
+            None if self.0.len() >= 128 => return Err(invalid()),
+            None => wire.filter(|i| !self.0.contains_key(i)).unwrap_or_else(|| {
+                (0..=128)
+                    .find(|i| !self.0.contains_key(i))
+                    .expect("at most 128 tool calls")
+            }),
+        };
+        let identity = self.0.entry(key).or_insert(ChatCallIdentity {
+            wire_index: None,
+            id: None,
+        });
+        if wire.zip(identity.wire_index).is_some_and(|(a, b)| a != b)
+            || id.zip(identity.id.as_deref()).is_some_and(|(a, b)| a != b)
+        {
+            return Err(invalid());
+        }
+        identity.wire_index = identity.wire_index.or(wire);
+        if let Some(id) = id {
+            if identity.id.is_none() {
+                identity.id = Some(id.to_owned());
+            } else {
+                // Chat clients concatenate string deltas. Repeated full IDs
+                // locate a fragment upstream but must be delivered only once.
+                fields.remove("id");
+            }
+        }
+        fields.insert("index".into(), key.into());
+        Ok(())
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.0
+            .values()
+            .map(|c| 96 + c.id.as_ref().map_or(0, String::capacity))
+            .sum()
+    }
+}
+
 pub(in crate::proxy) struct ZenStream {
     wire: ZenWire,
     pending: Vec<u8>,
+    deferred_error: Option<ProxyError>,
     held: Vec<u8>,
     rename: BTreeMap<String, String>,
     transformer: StreamEventTransformer,
     responses: crate::proxy::response_semantics::ResponsesSseInspector,
     anthropic: crate::proxy::anthropic_semantics::AnthropicSseInspector,
     tool_names: BTreeMap<u64, String>,
+    call_indices: ChatCallIndices,
     client_tools: Option<std::collections::BTreeSet<String>>,
     chat_tool_calls: Option<super::codex::ChatToolCalls>,
     finish_reason: Option<String>,
@@ -27,6 +161,9 @@ pub(in crate::proxy) struct ZenStream {
     timing: Option<crate::proxy::request_timing::ForwardTiming>,
     aggregation: Option<super::aggregate::ZenAggregation>,
     aggregate_input_bytes: usize,
+    preamble: Option<SsePreamble>,
+    hints: super::errors::ResponseHints,
+    generation: Option<super::errors::Generation>,
 }
 
 impl ZenStream {
@@ -42,6 +179,7 @@ impl ZenStream {
         Self {
             wire,
             pending: Vec::new(),
+            deferred_error: None,
             held: Vec::new(),
             rename,
             transformer: StreamEventTransformer::new_with_formats(
@@ -55,6 +193,7 @@ impl ZenStream {
                 true, crate::proxy::response_semantics::ResponsesEventVisibility::StandardClient),
             anthropic: Default::default(),
             tool_names: BTreeMap::new(),
+            call_indices: Default::default(),
             client_tools: None,
             chat_tool_calls: (wire == ZenWire::Chat && matches!(route, ProxyRoute::CodexResponses | ProxyRoute::ClaudeMessages))
                 .then(Default::default),
@@ -67,7 +206,26 @@ impl ZenStream {
             timing,
             aggregation: None,
             aggregate_input_bytes: 0,
+            preamble: None,
+            hints: Default::default(),
+            generation: None,
         }
+    }
+
+    pub(in crate::proxy) fn with_response(
+        mut self,
+        headers: &http::HeaderMap,
+        generation: super::errors::Generation,
+    ) -> Self {
+        let sse = headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"));
+        self.preamble = (!sse).then(SsePreamble::default);
+        self.hints = headers.into();
+        self.generation = Some(generation);
+        self
     }
 
     pub(in crate::proxy) fn with_client_tools(
@@ -94,6 +252,12 @@ impl ZenStream {
                 names.iter().map(|n| n.capacity().saturating_add(64)).sum()
             }))
             .saturating_add(self.pending.capacity())
+            .saturating_add(
+                self.deferred_error
+                    .as_ref()
+                    .map_or(0, |e| e.message.capacity()),
+            )
+            .saturating_add(self.call_indices.retained_bytes())
             .saturating_add(self.held.capacity())
             .saturating_add(
                 self.chat_tool_calls
@@ -110,6 +274,14 @@ impl ZenStream {
     pub(in crate::proxy) fn with_aggregation(mut self) -> Self {
         self.aggregation = Some(super::aggregate::ZenAggregation::new(self.wire));
         self
+    }
+
+    pub(in crate::proxy) fn chat_usage(&self) -> Option<&Value> {
+        self.aggregation.as_ref()?.chat_usage()
+    }
+
+    pub(in crate::proxy) fn take_deferred_error(&mut self) -> Option<ProxyError> {
+        self.deferred_error.take()
     }
 
     pub(in crate::proxy) fn chat_outcome(
@@ -152,7 +324,24 @@ impl ZenStream {
             })
     }
 
+    #[cfg(test)]
     pub(in crate::proxy) fn push(&mut self, chunk: &[u8]) -> Result<Bytes, ProxyError> {
+        self.push_observed(chunk, None)
+    }
+
+    pub(in crate::proxy) fn push_observed(
+        &mut self,
+        chunk: &[u8],
+        mut usage: Option<&mut StreamUsageAccumulator>,
+    ) -> Result<Bytes, ProxyError> {
+        if let Some(error) = self.take_deferred_error() {
+            return Err(error);
+        }
+        if let Some(preamble) = &mut self.preamble {
+            if preamble.saw_data(chunk)? {
+                self.preamble = None;
+            }
+        }
         if self.aggregation.is_some() {
             self.aggregate_input_bytes = self.aggregate_input_bytes.saturating_add(chunk.len());
             if self.aggregate_input_bytes > 8 * 1024 * 1024 {
@@ -174,7 +363,16 @@ impl ZenStream {
                 crate::proxy::anthropic_semantics::next_event_boundary(&self.pending)
             {
                 let raw: Vec<u8> = self.pending.drain(..at + delimiter).collect();
-                let frame = self.event(&raw)?;
+                let frame = match self.event(&raw, usage.as_deref_mut()) {
+                    Ok(frame) => frame,
+                    Err(error) if !output.is_empty() => {
+                        // Preserve frames already ready for delivery when the transport
+                        // coalesced them with a later failure into the same chunk.
+                        self.deferred_error = Some(error);
+                        return Ok(Bytes::from(output));
+                    }
+                    Err(error) => return Err(error),
+                };
                 if self.terminal_candidate {
                     if self.held.len().saturating_add(frame.len()) > EVENT_LIMIT {
                         return Err(ProxyError::bad_gateway(
@@ -190,7 +388,11 @@ impl ZenStream {
         Ok(Bytes::from(output))
     }
 
-    fn event(&mut self, raw: &[u8]) -> Result<Bytes, ProxyError> {
+    fn event(
+        &mut self,
+        raw: &[u8],
+        usage: Option<&mut StreamUsageAccumulator>,
+    ) -> Result<Bytes, ProxyError> {
         let text = std::str::from_utf8(raw)
             .map_err(|_| ProxyError::bad_gateway("OpenCode Zen SSE is not UTF-8"))?;
         let mut data = Vec::new();
@@ -225,16 +427,49 @@ impl ZenStream {
         }
         let mut value: Value = serde_json::from_str(&data)
             .map_err(|_| ProxyError::bad_gateway("OpenCode Zen malformed SSE JSON"))?;
-        if !value.is_object()
-            || value.get("error").is_some_and(|error| !error.is_null())
-            || value.get("type").and_then(Value::as_str) == Some("error")
-        {
-            return Err(ProxyError::bad_gateway("OpenCode Zen upstream error event"));
+        if !value.is_object() {
+            return Err(ProxyError::bad_gateway("OpenCode Zen invalid SSE document"));
+        }
+        if let Some(failure) = self.hints.stream_failure(event, &value) {
+            // Failed generations can report their only counters in the error
+            // frame. Malformed counters must not mask its status or retry hint.
+            let document = match self.wire {
+                ZenWire::Responses => value.get("response"),
+                ZenWire::Messages => value.get("message"),
+                ZenWire::Chat => None,
+            }
+            .filter(|doc| doc.get("usage").is_some())
+            .unwrap_or(&value);
+            if let Some(reported) = document.get("usage").filter(|v| !v.is_null()) {
+                if super::validation::stream_usage(document).is_ok() {
+                    if let Some(observer) = usage {
+                        observer.observe_json(document);
+                    }
+                    if self.wire == ZenWire::Chat {
+                        if let Some(aggregation) = &mut self.aggregation {
+                            aggregation.merge_chat_usage(reported);
+                        }
+                    }
+                } else if let Some(observer) = usage {
+                    observer.mark_parse_error();
+                }
+            }
+            if let Some(generation) = &self.generation {
+                generation.observe(&failure);
+            }
+            return Err(failure.error);
         }
         super::validation::stream_usage(&value)?;
         match self.wire {
             ZenWire::Chat => {
                 if let Some(delta) = value.pointer_mut("/choices/0/delta") {
+                    if let Some(calls) = delta.get_mut("tool_calls").filter(|v| !v.is_null()) {
+                        for call in calls.as_array_mut().ok_or_else(|| {
+                            ProxyError::bad_gateway("OpenCode Zen invalid tool call delta")
+                        })? {
+                            self.call_indices.normalize(call)?;
+                        }
+                    }
                     if crate::proxy::chat_reasoning::ALIASES.iter().any(|key| {
                         delta
                             .get(*key)
@@ -399,6 +634,9 @@ impl ZenStream {
                 );
             }
         }
+        if let Some(usage) = usage {
+            usage.observe_json(&value);
+        }
         if let Some(names) = &self.client_tools {
             // Responses and Messages publish tool identity on item/block creation.
             // Assemble Chat names and arguments before creating either one.
@@ -415,7 +653,7 @@ impl ZenStream {
                 .and_then(Value::as_array_mut)
             {
                 for call in calls {
-                    let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    let index = call["index"].as_u64().expect("normalized Chat tool index");
                     if let Some(function) = call.get_mut("function").and_then(Value::as_object_mut)
                     {
                         if let Some(fragment) = function
@@ -486,9 +724,22 @@ impl ZenStream {
     }
 
     pub(in crate::proxy) fn finish(&mut self) -> Result<Bytes, ProxyError> {
+        if let Some(error) = self.take_deferred_error() {
+            return Err(error);
+        }
         if self.pending.iter().any(|b| !b.is_ascii_whitespace()) {
             return Err(ProxyError::bad_gateway(
                 "OpenCode Zen incomplete SSE event at EOF",
+            ));
+        }
+        if self.finish_reason.as_deref() == Some("tool_calls")
+            && (self.call_indices.0.is_empty()
+                || self.call_indices.0.iter().any(|(index, c)| {
+                    c.id.is_none() || self.tool_names.get(index).is_none_or(String::is_empty)
+                }))
+        {
+            return Err(ProxyError::bad_gateway(
+                "OpenCode Zen missing completed tool call identity",
             ));
         }
         if self
@@ -803,6 +1054,114 @@ mod tests {
         let doc = messages.finish_document().unwrap();
         validate_json(&doc, ZenWire::Messages).unwrap();
         assert_eq!(doc["content"][0]["input"], json!({"path":"a"}));
+    }
+
+    #[test]
+    fn zen_chat_tool_ids_bind_parallel_indexless_fragments_on_all_surfaces() {
+        let names = ["lookup".to_string()]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        for route in [
+            ProxyRoute::CodexChatCompletions,
+            ProxyRoute::CodexResponses,
+            ProxyRoute::ClaudeMessages,
+        ] {
+            for aggregate in [false, true] {
+                let mut d = decoder(ZenWire::Chat, route).with_client_tools(names.clone());
+                if aggregate {
+                    d = d.with_aggregation();
+                }
+                let mut output = Vec::new();
+                for calls in [
+                    json!([{"id":"a","function":{"name":"loo","arguments":"{\"a\":"}},{"index":7,"id":"b","function":{"name":"look","arguments":"{\"b\":"}}]),
+                    json!([{"id":"b","function":{"name":"up","arguments":"2}"}},{"index":4,"id":"a","function":{"name":"kup","arguments":"1}"}}]),
+                ] {
+                    let chunk = frame(
+                        json!({"id":"chat","model":"test-free","choices":[{"index":0,"delta":{"tool_calls":calls}}]}),
+                    );
+                    output.extend_from_slice(&d.push(chunk.as_bytes()).unwrap());
+                }
+                d.push(
+                    frame(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))
+                        .as_bytes(),
+                )
+                .unwrap();
+                d.push(b"data: [DONE]\n\n").unwrap();
+                if aggregate {
+                    let doc = d.finish_document().unwrap();
+                    let calls = doc["choices"][0]["message"]["tool_calls"]
+                        .as_array()
+                        .unwrap();
+                    for (id, args) in [("a", r#"{"a":1}"#), ("b", r#"{"b":2}"#)] {
+                        let call = calls.iter().find(|v| v["id"] == id).unwrap();
+                        assert_eq!(call["function"]["name"], "lookup");
+                        assert_eq!(call["function"]["arguments"], args);
+                    }
+                } else {
+                    output.extend_from_slice(&d.finish().unwrap());
+                    let text = String::from_utf8(output).unwrap();
+                    assert!(
+                        text.contains("\"a\"") && text.contains("\"b\""),
+                        "{route:?}: {text}"
+                    );
+                    if route != ProxyRoute::CodexChatCompletions {
+                        assert!(text.contains("\"name\":\"lookup\""), "{text}");
+                    } else {
+                        let mut calls = BTreeMap::<u64, (String, String, String)>::new();
+                        for line in text.lines().filter_map(|l| l.strip_prefix("data: ")) {
+                            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                                continue;
+                            };
+                            for part in event
+                                .pointer("/choices/0/delta/tool_calls")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                            {
+                                let (id, name, args) =
+                                    calls.entry(part["index"].as_u64().unwrap()).or_default();
+                                id.push_str(part["id"].as_str().unwrap_or(""));
+                                name.push_str(part["function"]["name"].as_str().unwrap_or(""));
+                                args.push_str(part["function"]["arguments"].as_str().unwrap_or(""));
+                            }
+                        }
+                        assert_eq!(
+                            calls.into_values().collect::<Vec<_>>(),
+                            [
+                                ("a".into(), "lookup".into(), r#"{"a":1}"#.into()),
+                                ("b".into(), "lookup".into(), r#"{"b":2}"#.into()),
+                            ]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zen_chat_rejects_ambiguous_or_conflicting_identities_before_terminal() {
+        for invalid in [
+            json!({"function":{"arguments":"x"}}),
+            json!({"id":"a","index":2}),
+            json!({"id":"c","index":1}),
+            json!({"id":"a","index":3}),
+            json!(false),
+        ] {
+            let mut indices = ChatCallIndices::default();
+            for mut call in [json!({"id":"a","index":1}), json!({"id":"b","index":2})] {
+                indices.normalize(&mut call).unwrap();
+            }
+            assert!(
+                indices.normalize(&mut invalid.clone()).is_err(),
+                "{invalid}"
+            );
+        }
+        let mut indices = ChatCallIndices::default();
+        let mut continuation = json!({"function":{"arguments":"{}"}});
+        assert!(indices.normalize(&mut continuation).is_err());
+        indices.normalize(&mut json!({"id":"only"})).unwrap();
+        indices.normalize(&mut continuation).unwrap();
+        assert_eq!(continuation["index"], 0);
     }
 
     #[test]

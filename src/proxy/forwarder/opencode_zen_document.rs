@@ -12,13 +12,14 @@ use crate::{
     },
 };
 use futures_util::StreamExt;
-use http::{header::CONTENT_TYPE, StatusCode};
+use http::StatusCode;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn read_document(
     response: crate::proxy::opencode_zen::transport::ZenResponse,
+    generation: crate::proxy::opencode_zen::errors::Generation,
     stored: &StoredProvider,
     route: ProxyRoute,
     prepared: &crate::proxy::opencode_zen::PreparedUpstream,
@@ -29,18 +30,9 @@ pub(super) async fn read_document(
     timing: Option<ForwardTiming>,
     usage: &mut StreamUsageAccumulator,
     first_token_ms: &mut Option<u128>,
+    prior_chat_usage: Option<&mut Value>,
 ) -> Result<(Value, RequestMemoryReservation), ProxyError> {
     use crate::proxy::opencode_zen as zen;
-    if !response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("text/event-stream"))
-    {
-        return Err(ProxyError::bad_gateway(
-            "OpenCode Zen expected an SSE response",
-        ));
-    }
     let mut decoder = zen::ZenStream::new(
         stored,
         route,
@@ -50,6 +42,7 @@ pub(super) async fn read_document(
         true,
         timing,
     )
+    .with_response(response.headers(), generation)
     .with_client_tools(prepared.client_tool_names.clone())
     .with_codex_exec(prepared.codex_exec_tool.clone())
     .with_aggregation();
@@ -68,47 +61,54 @@ pub(super) async fn read_document(
         .unwrap_or(Duration::from_secs(60));
     let mut idle_deadline = tokio::time::Instant::now() + idle;
     let mut stream = response.bytes_stream();
-    loop {
-        let read_deadline = if decoder.semantic {
-            deadline
-        } else {
-            deadline.min(first_deadline)
-        };
-        let chunk = tokio::time::timeout_at(read_deadline.min(idle_deadline), stream.next())
-            .await
-            .map_err(|_| ProxyError {
-                status: StatusCode::GATEWAY_TIMEOUT,
-                message: "OpenCode Zen stream deadline exceeded".into(),
-            })?;
-        let Some(chunk) = chunk else {
-            break;
-        };
-        let chunk = chunk?;
-        idle_deadline = tokio::time::Instant::now() + idle;
-        let _pending = budget
-            .reserve(RequestMemoryComponent::TransportPending, chunk.len())
-            .map_err(|e| e.into_proxy_error())?;
-        retained
-            .resize(
-                decoder
-                    .retained_bytes()
-                    .saturating_add(usage.retained_bytes())
-                    .saturating_add(decoder.working_bytes(&chunk)),
-            )
-            .map_err(|e| e.into_proxy_error())?;
-        usage.push(&chunk);
-        decoder.push(&chunk)?;
-        if decoder.semantic && first_token_ms.is_none() {
-            *first_token_ms = Some(started.elapsed().as_millis());
+    let read = async {
+        loop {
+            let read_deadline = if decoder.semantic {
+                deadline
+            } else {
+                deadline.min(first_deadline)
+            };
+            let chunk = tokio::time::timeout_at(read_deadline.min(idle_deadline), stream.next())
+                .await
+                .map_err(|_| ProxyError {
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    message: "OpenCode Zen stream deadline exceeded".into(),
+                })?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            let chunk = chunk?;
+            idle_deadline = tokio::time::Instant::now() + idle;
+            let _pending = budget
+                .reserve(RequestMemoryComponent::TransportPending, chunk.len())
+                .map_err(|e| e.into_proxy_error())?;
+            retained
+                .resize(
+                    decoder
+                        .retained_bytes()
+                        .saturating_add(usage.retained_bytes())
+                        .saturating_add(decoder.working_bytes(&chunk)),
+                )
+                .map_err(|e| e.into_proxy_error())?;
+            decoder.push_observed(&chunk, Some(usage))?;
+            if decoder.semantic && first_token_ms.is_none() {
+                *first_token_ms = Some(started.elapsed().as_millis());
+            }
+            retained
+                .resize(
+                    decoder
+                        .retained_bytes()
+                        .saturating_add(usage.retained_bytes()),
+                )
+                .map_err(|e| e.into_proxy_error())?;
         }
-        retained
-            .resize(
-                decoder
-                    .retained_bytes()
-                    .saturating_add(usage.retained_bytes()),
-            )
-            .map_err(|e| e.into_proxy_error())?;
+        Ok::<_, ProxyError>(())
     }
+    .await;
+    if let (Some(prior), Some(observed)) = (prior_chat_usage, decoder.chat_usage()) {
+        super::zen_add_chat_usage(prior, observed);
+    }
+    read?;
     let payload = decoder.finish_document()?;
     let argument_working = payload
         .pointer("/choices/0/message/tool_calls")

@@ -135,3 +135,162 @@ async fn opencode_zen_public_and_management_catalogs_project_one_stale_capabilit
     );
     zen::clear_catalog();
 }
+
+#[tokio::test]
+async fn opencode_zen_signed_share_lists_only_the_bound_model_and_effort() {
+    use crate::proxy::opencode_zen as zen;
+    let _lock = zen::CATALOG_TEST_LOCK.lock().await;
+    let state = catalog_test_state("zen-bound-catalog");
+    configure_test_router(&state).await;
+    let provider = "zen-choice";
+    for (id, share, mapping) in [
+        (provider, "zen-choice-share", json!({"mode":"passthrough"})),
+        (
+            "zen-filtered",
+            "zen-filtered-share",
+            catalog_allowlist(&["union-alpha"]),
+        ),
+    ] {
+        state
+            .upsert_provider_draft_command(
+                crate::domain::providers::credentials::ProviderWriteDraft {
+                    app: AppKind::Codex,
+                    provider: serde_json::from_value(
+                        json!({"id":id,"name":"Zen","settingsConfig":{"modelMapping":mapping}}),
+                    )
+                    .unwrap(),
+                    profile_id: Some(
+                        crate::domain::providers::registry::ProfileId::parse("codex.opencode_zen")
+                            .unwrap(),
+                    ),
+                    custom_binding: None,
+                    expected_revision: None,
+                    client_request_id: None,
+                    credential_patches: Default::default(),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        configure_test_share_binding(
+            &state,
+            share,
+            AppKind::Codex,
+            id.into(),
+            ProviderType::OpenCodeZen,
+        )
+        .await;
+    }
+    let catalog = json!({"data":(["chat-free","union-alpha"].map(|id| json!({
+        "id":id,"type":"chat","cost":{"input":0,"output":0},"capabilities":{"tools":{"supported":true},
+        "reasoning":{"supported":true,"toggle":true,"effort":["low","high"]}}
+    })))});
+    zen::store_catalog_payload(&catalog);
+    for (model, ids, expected_efforts) in [
+        (None, vec!["chat-free", "union-alpha"], vec!["low", "high"]),
+        (Some("chat-free(low)"), vec!["chat-free"], vec!["low"]),
+        (
+            Some("union-alpha"),
+            vec!["union-alpha"],
+            vec!["low", "high", "none"],
+        ),
+        (Some("union-alpha(none)"), vec!["union-alpha"], vec!["none"]),
+        (Some("chat-free(none)"), vec![], vec![]),
+        (Some("chat-free(max)"), vec![], vec![]),
+        (Some("removed-model"), vec![], vec![]),
+    ] {
+        set_catalog_policy(&state, provider, model).await;
+        let list = signed_catalog_get(
+            &state,
+            "zen-choice-share",
+            "/v1/models?app=codex",
+            StatusCode::OK,
+        )
+        .await;
+        let manifest =
+            signed_catalog_get(&state, "zen-choice-share", SHARE_MENU_PATH, StatusCode::OK).await;
+        assert_eq!(menu_slugs(&manifest), ids, "{model:?}");
+        let commands = if model == Some("union-alpha(none)") {
+            &[][..]
+        } else {
+            ids.as_slice()
+        };
+        for (rows, expected) in [
+            (&list["data"], ids.as_slice()),
+            (&list["codexCli"]["models"], commands),
+        ] {
+            let actual: Vec<_> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(actual, expected, "{model:?}");
+        }
+        let menu_for = |id: &Value| {
+            if model.is_none() && id == "union-alpha" {
+                vec!["low", "high", "none"]
+            } else {
+                expected_efforts.clone()
+            }
+        };
+        for row in list["data"].as_array().unwrap() {
+            assert_eq!(row["reasoningEfforts"], json!(menu_for(&row["id"])));
+            assert_eq!(row["inputModalities"], json!(["text"]));
+        }
+        for row in manifest["models"].as_array().unwrap() {
+            let levels: Vec<_> = row["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["effort"].as_str().unwrap())
+                .collect();
+            assert_eq!(levels, menu_for(&row["slug"]));
+        }
+        assert_eq!(list["codexCli"]["fixed"], model.is_some());
+    }
+    let public = signed_catalog_get(
+        &state,
+        "zen-filtered-share",
+        "/v1/models?app=codex",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(public["data"].as_array().unwrap().len(), 1);
+    assert_eq!(public["codexCli"]["models"][0]["id"], "union-alpha");
+    let menu = signed_catalog_get(
+        &state,
+        "zen-filtered-share",
+        SHARE_MENU_PATH,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(menu_slugs(&menu), ["union-alpha"]);
+    state
+        .push_session(Session {
+            token: "catalog-admin".into(),
+        })
+        .await;
+    let management = admin_catalog(&state, "zen-filtered", StatusCode::OK).await;
+    assert_eq!(management["models"].as_array().unwrap().len(), 2);
+    set_catalog_policy(&state, provider, Some("chat-free(low)")).await;
+    zen::store_stale_catalog_payload(&catalog);
+    let stale = signed_catalog_get(
+        &state,
+        "zen-choice-share",
+        "/v1/models?app=codex",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["data"], json!([]));
+    assert_eq!(stale["codexCli"]["models"], json!([]));
+    signed_catalog_get(
+        &state,
+        "zen-choice-share",
+        SHARE_MENU_PATH,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    zen::clear_catalog();
+}

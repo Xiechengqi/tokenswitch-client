@@ -98,6 +98,11 @@ pub struct ZenModelCapabilities {
 }
 
 impl ZenModelCapabilities {
+    pub(super) fn can_disable_codex_reasoning(&self, protocol: ZenWire) -> bool {
+        protocol == ZenWire::Messages
+            && self.reasoning == Some(true)
+            && self.reasoning_toggle == Some(true)
+    }
     fn valid(&self) -> bool {
         [
             &self.tool_choices,
@@ -269,6 +274,50 @@ pub struct ZenModelView {
     pub effective_capabilities: Value,
 }
 
+impl ZenModelView {
+    /// Effective effort menu for this Share. None means the binding cannot serve the row.
+    pub(crate) fn share_efforts(
+        &self,
+        app: crate::domain::providers::model::AppKind,
+        policy: &crate::domain::providers::runtime::RuntimeModelPolicy,
+        stale: bool,
+    ) -> Option<Vec<String>> {
+        use crate::domain::providers::{model::AppKind, runtime::RuntimeModelPolicy};
+        if !self.selectable
+            || policy
+                .request_filter()
+                .is_some_and(|filter| !filter.allows(&self.id))
+        {
+            return None;
+        }
+        let mut efforts = if !stale && self.capabilities.reasoning == Some(true) {
+            self.capabilities.reasoning_efforts.clone()
+        } else {
+            Vec::new()
+        };
+        if !stale
+            && app == AppKind::Codex
+            && self
+                .protocol
+                .is_some_and(|wire| self.capabilities.can_disable_codex_reasoning(wire))
+        {
+            efforts.push("none".into());
+        }
+        if let RuntimeModelPolicy::Single { upstream_model } = policy {
+            if super::base_model_id(upstream_model) != self.id {
+                return None;
+            }
+            if let Some(pinned) = super::effort_suffix(upstream_model) {
+                efforts.retain(|effort| effort == pinned);
+                if efforts.is_empty() {
+                    return None;
+                }
+            }
+        }
+        Some(efforts)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ZenModelCatalogView {
@@ -311,44 +360,30 @@ impl ZenModelCatalogView {
     ) -> ZenCliConnections {
         use crate::domain::providers::model::AppKind;
         use crate::domain::providers::runtime::RuntimeModelPolicy;
-        let fixed = match policy {
-            RuntimeModelPolicy::Single { upstream_model } => Some(upstream_model.as_str()),
-            RuntimeModelPolicy::Passthrough { .. } => None,
-        };
+        let fixed = matches!(policy, RuntimeModelPolicy::Single { .. });
         let models = self
             .models
             .iter()
             .filter_map(|model| {
-                let selection = fixed.unwrap_or(&model.id);
-                if super::base_model_id(selection) != model.id {
-                    return None;
-                }
-                let admitted = self.admit(selection).ok()?;
-                if admitted.stale
-                    || admitted.capabilities.reasoning != Some(true)
-                    || admitted.capabilities.tools == Some(false)
-                {
+                let menu = model.share_efforts(app, policy, self.stale)?;
+                if menu.is_empty() || model.capabilities.tools == Some(false) {
                     return None;
                 }
                 let max_output_tokens = if app == AppKind::Claude {
-                    Some(admitted.max_output_tokens?.min(32_000))
+                    Some(model.max_output_tokens?.min(32_000))
                 } else {
                     None
                 };
-                let suffix = super::effort_suffix(selection);
                 let efforts: &[&str] = if app == AppKind::Claude {
                     &["high", "medium", "low", "xhigh", "max"]
                 } else {
+                    // The published Router command schema accepts positive levels only.
                     &["high", "medium", "low", "xhigh", "max", "minimal"]
                 };
-                let effort = efforts.iter().copied().find(|effort| {
-                    suffix.is_none_or(|suffix| suffix == *effort)
-                        && admitted
-                            .capabilities
-                            .reasoning_efforts
-                            .iter()
-                            .any(|value| value == *effort)
-                })?;
+                let effort = efforts
+                    .iter()
+                    .copied()
+                    .find(|effort| menu.iter().any(|value| value == *effort))?;
                 Some(ZenCliModel {
                     id: model.id.clone(),
                     display_name: model.display_name.clone(),
@@ -357,10 +392,7 @@ impl ZenModelCatalogView {
                 })
             })
             .collect();
-        ZenCliConnections {
-            fixed: fixed.is_some(),
-            models,
-        }
+        ZenCliConnections { fixed, models }
     }
 
     pub(in crate::proxy) fn admit(&self, id: &str) -> Result<ZenAdmission, &'static str> {

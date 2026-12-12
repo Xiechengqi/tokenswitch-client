@@ -97,8 +97,8 @@
       "client": "codex",
       "clientVersion": "0.170.0",
       "status": "partial",
-      "verificationLevel": "controlled_verified",
-      "verifiedAt": "2026-11-19",
+      "verificationLevel": "live_verified",
+      "verifiedAt": "2026-11-20",
       "tests": [
         "opencode_zen_codex_cli_envelope_uses_formal_forwarder_on_all_wires_and_modes",
         "opencode_zen_codex_lite_exec_completes_the_formal_driver_roundtrip",
@@ -108,9 +108,14 @@
         { "doc": "docs/provider/protocol-evidence.md", "heading": "## 2026-11-19 OpenCode Zen Codex Responses Lite compatibility" },
         { "doc": "docs/provider/protocol-evidence.md", "heading": "## 2026-11-19 OpenCode Zen fixed-model Codex defaults" }
       ],
+      "receipt": {
+        "doc": "docs/provider/protocol-evidence.md",
+        "heading": "## 2026-11-20 OpenCode Zen tool admission and cooldown repair",
+        "summary": "Codex CLI 0.170.0 completed eight cases and ten real generations on HY4 and DeepSeek through an isolated Router and Server, including tool results and resumed sessions."
+      },
       "limitations": {
-        "en": "The official CLI passed eight scenarios through an isolated Router Share tunnel and a controlled Zen upstream. Generation on the real free lane is still to be checked.",
-        "zh": "官方 CLI 经隔离 Router Share 隧道与受控 Zen 上游通过八个场景；真实免费车道上的生成仍待验证。"
+        "en": "The live receipt covers the two tested free Chat models, CLI aliases and defaults, Code Mode results and resumed sessions. Other models, upstream protocols and media require separate live receipts.",
+        "zh": "真实回执覆盖 HY4 和 DeepSeek 两个免费 Chat 模型、CLI 别名与默认参数、Code Mode 结果和会话恢复。其他模型、上游协议及媒体能力仍待分别实测。"
       }
     },
     {

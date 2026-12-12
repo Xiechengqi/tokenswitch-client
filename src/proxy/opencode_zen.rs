@@ -897,6 +897,10 @@ pub(super) fn validate_source_request(request: &Value) -> Result<(), super::Prox
             ));
         }
     }
+    validate_media(request)
+}
+
+fn validate_media(request: &Value) -> Result<(), super::ProxyError> {
     fn media(value: &Value) -> bool {
         match value {
             Value::Array(items) => items.iter().any(media),
@@ -910,6 +914,14 @@ pub(super) fn validate_source_request(request: &Value) -> Result<(), super::Prox
                     // Caller-defined tool arguments are opaque JSON, including
                     // objects whose own fields happen to resemble media parts.
                     return false;
+                }
+                // Responses puts tool result parts in output, unlike Messages' content.
+                if matches!(
+                    map.get("type").and_then(Value::as_str),
+                    Some("function_call_output" | "custom_tool_call_output" | "tool_search_output")
+                ) && map.get("output").is_some_and(media)
+                {
+                    return true;
                 }
                 map.get("type").and_then(Value::as_str).is_some_and(|kind| {
                     matches!(
@@ -1034,6 +1046,8 @@ fn prepare_for_route_inner(
         _ => Ok(bridge_request.clone()),
     }
     .map_err(|error| super::ProxyError::bad_request(error.to_string()))?;
+    // A common transform can lift media from a tool result into a user message.
+    validate_media(&converted)?;
     if target == F::OpenAiChat
         && source == F::OpenAiResponses
         && admitted.is_some()
@@ -1734,8 +1748,6 @@ pub fn restore_sse(body: &str, rename: &BTreeMap<String, String>) -> String {
 /// Why a finished turn may take one continuation, if it may.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContinuationKind {
-    /// The stream ended during reasoning and never produced an answer.
-    PureReasoning,
     /// The stream finished cleanly but carried only reasoning.
     ReasoningOnly,
     /// The answer was cut at the output ceiling.
@@ -1771,16 +1783,8 @@ pub fn continuation_kind(payload: &Value) -> Option<ContinuationKind> {
     if finish == "length" && !text.is_empty() {
         return Some(ContinuationKind::MaxTokens);
     }
-    if text.is_empty() && !reasoning.is_empty() {
-        return if finish.is_empty() {
-            Some(ContinuationKind::PureReasoning)
-        } else if matches!(finish, "stop" | "end_turn") {
-            Some(ContinuationKind::ReasoningOnly)
-        } else {
-            None
-        };
-    }
-    None
+    (text.is_empty() && !reasoning.is_empty() && matches!(finish, "stop" | "end_turn"))
+        .then_some(ContinuationKind::ReasoningOnly)
 }
 
 const CONTINUATION_INSTRUCTION: &str = "You reached the output token limit and your answer was cut off mid-way. Continue exactly from where you stopped. Do not repeat text you already wrote. Do not call tools for this continuation.";
@@ -1804,7 +1808,7 @@ pub fn continuation_messages(
             messages.push(serde_json::json!({"role":"assistant","content": text}));
             messages.push(serde_json::json!({"role":"user","content": CONTINUATION_INSTRUCTION}));
         }
-        ContinuationKind::PureReasoning | ContinuationKind::ReasoningOnly => {
+        ContinuationKind::ReasoningOnly => {
             let reasoning = super::chat_reasoning::text(message)?;
             messages.push(serde_json::json!({
                 "role": "user",
@@ -1818,6 +1822,7 @@ pub fn continuation_messages(
 #[path = "opencode_zen/catalog.rs"]
 mod catalog;
 mod controls;
+pub(super) mod errors;
 mod lane;
 mod validation;
 pub(super) use catalog::CatalogEndpoint;

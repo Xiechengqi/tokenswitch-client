@@ -138,18 +138,20 @@ fn select_effort<'a>(
         if admitted.stale {
             return Err(catalog_unavailable());
         }
-        if effort == "none" {
-            if admitted.endpoint.wire() == ZenWire::Messages
-                && caps.reasoning == Some(true)
-                && caps.reasoning_toggle == Some(true)
-            {
-                return Ok(selection);
-            }
-            return Err(parameter_error(
-                "reasoning.effort",
-                "has no reviewed reasoning-disable mapping for the resolved model",
-            ));
+    }
+    if effort == "none"
+        && matches!(
+            route,
+            ProxyRoute::CodexResponses | ProxyRoute::CodexChatCompletions
+        )
+    {
+        if !admitted.stale && caps.can_disable_codex_reasoning(admitted.endpoint.wire()) {
+            return Ok(selection);
         }
+        return Err(parameter_error(
+            "reasoning.effort",
+            "has no reviewed reasoning-disable mapping for the resolved model",
+        ));
     }
     if route == ProxyRoute::CodexResponses && (admitted.stale || caps.reasoning != Some(true)) {
         return Err(parameter_error(
@@ -973,6 +975,20 @@ mod tests {
             prepared.adaptations.effective_effort.as_deref(),
             Some("none")
         );
+        for (route, request) in [
+            (
+                ProxyRoute::CodexResponses,
+                json!({"model":"test-free","input":"hi","reasoning":{"effort":"none"}}),
+            ),
+            (
+                ProxyRoute::CodexChatCompletions,
+                json!({"model":"test-free(none)","messages":[{"role":"user","content":"hi"}]}),
+            ),
+        ] {
+            let prepared = prepare_for_model(&request, route, &native).unwrap();
+            let sent: Value = serde_json::from_slice(&prepared.body).unwrap();
+            assert_eq!(sent["thinking"], json!({"type":"disabled"}));
+        }
         native.capabilities.reasoning_toggle = None;
         assert_eq!(
             prepare_fixed(&request, &native, "gpt-6.2-sol")

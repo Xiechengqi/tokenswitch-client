@@ -1,0 +1,221 @@
+use super::{CooldownScope, LaneProfile};
+use crate::proxy::ProxyError;
+use http::{HeaderMap, StatusCode};
+use serde_json::Value;
+
+pub(in crate::proxy) struct UpstreamFailure {
+    pub(in crate::proxy) error: ProxyError,
+    pub(in crate::proxy) scope: CooldownScope,
+}
+
+#[derive(Default)]
+pub(super) struct ResponseHints {
+    request_id: Option<String>,
+    retry_after: Option<u64>,
+}
+
+impl From<&HeaderMap> for ResponseHints {
+    fn from(headers: &HeaderMap) -> Self {
+        let request_id = ["x-request-id", "request-id", "cf-ray"]
+            .iter()
+            .find_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()))
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+            .map(str::to_owned);
+        let retry_after = headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| {
+                v.parse::<u64>().ok().or_else(|| {
+                    httpdate::parse_http_date(v).ok().map(|date| {
+                        date.duration_since(std::time::SystemTime::now())
+                            .unwrap_or_default()
+                            .as_secs()
+                    })
+                })
+            })
+            .map(|n| n.min(86400));
+        Self {
+            request_id,
+            retry_after,
+        }
+    }
+}
+
+fn parameter_category(code: &str) -> Option<&'static str> {
+    match code {
+        "context_length_exceeded" | "context_window_exceeded" | "max_tokens_exceeded" => {
+            Some("context_limit")
+        }
+        "unsupported_parameter" | "invalid_parameter" | "invalid_request_error" => {
+            Some("parameter_rejected")
+        }
+        _ => None,
+    }
+}
+
+impl ResponseHints {
+    fn failure(
+        &self,
+        status: StatusCode,
+        detail: &Value,
+        fallback_category: Option<&str>,
+        stream: bool,
+    ) -> UpstreamFailure {
+        let kind = detail["type"].as_str().unwrap_or("");
+        let code = detail["code"].as_str().unwrap_or(kind);
+        let parameter = parameter_category(code).or_else(|| parameter_category(kind));
+        let request_gate = status == StatusCode::TOO_MANY_REQUESTS
+            && kind == "FreeUsageLimitError"
+            && detail["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Free models work in OpenCode (https://opencode.ai)"));
+        let scope = if request_gate {
+            CooldownScope::RequestProfile
+        } else if matches!(status.as_u16(), 401 | 403) {
+            CooldownScope::Origin
+        } else {
+            CooldownScope::Model
+        };
+        let category = if request_gate {
+            Some("free_lane_gate")
+        } else {
+            match kind {
+                "FreeUsageLimitError" => Some("free_usage_limit"),
+                "FreeTierError" => Some("free_tier_gate"),
+                _ => fallback_category.or(parameter),
+            }
+        };
+        let class = if request_gate {
+            "request_gate"
+        } else {
+            super::classify_upstream_status(status.as_u16())
+        };
+        let source = if stream { "SSE mapped to HTTP" } else { "HTTP" };
+        let mut message = format!(
+            "OpenCode Zen upstream {class}: {source} {}",
+            status.as_u16()
+        );
+        if let Some(id) = &self.request_id {
+            message.push_str(&format!("; request_id={id}"));
+        }
+        if let Some(category) = category {
+            message.push_str(&format!("; category={category}"));
+        }
+        if let Some(seconds) = self.retry_after {
+            message = format!("{}{seconds}]{message}", ProxyError::RETRY_AFTER_PREFIX);
+        }
+        let status = match status.as_u16() {
+            401 | 403 | 429 => status,
+            400 | 413 | 422 if parameter.is_some() && category == parameter => {
+                StatusCode::BAD_REQUEST
+            }
+            503 if stream => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        UpstreamFailure {
+            error: ProxyError { status, message },
+            scope,
+        }
+    }
+
+    pub(super) fn stream_failure(
+        &self,
+        event: Option<&str>,
+        value: &Value,
+    ) -> Option<UpstreamFailure> {
+        let ty = value["type"].as_str();
+        if value.get("error").is_none_or(Value::is_null)
+            && !matches!(ty, Some("error" | "response.failed"))
+            && !matches!(event, Some("error" | "response.failed"))
+            && value["status"] != "failed"
+        {
+            return None;
+        }
+        let detail = value
+            .pointer("/response/error")
+            .or_else(|| value.get("error"))
+            .unwrap_or(value);
+        // Error text is private and cannot establish quota or access scope.
+        let status = [detail["code"].as_str(), detail["type"].as_str()]
+            .into_iter()
+            .flatten()
+            .find_map(|code| {
+                Some(match code {
+                    "rate_limit_error"
+                    | "rate_limit_exceeded"
+                    | "insufficient_quota"
+                    | "too_many_requests"
+                    | "FreeUsageLimitError"
+                    | "FreeTierError" => StatusCode::TOO_MANY_REQUESTS,
+                    "authentication_error" | "invalid_api_key" => StatusCode::UNAUTHORIZED,
+                    "permission_error" | "permission_denied" => StatusCode::FORBIDDEN,
+                    "overloaded_error" => StatusCode::SERVICE_UNAVAILABLE,
+                    _ if parameter_category(code).is_some() => StatusCode::BAD_REQUEST,
+                    _ => return None,
+                })
+            })
+            .unwrap_or(StatusCode::BAD_GATEWAY);
+        Some(self.failure(status, detail, None, true))
+    }
+}
+
+pub(in crate::proxy) fn http_failure(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: Option<&[u8]>,
+) -> UpstreamFailure {
+    let bytes = body.unwrap_or_default();
+    let parsed = serde_json::from_slice::<Value>(bytes).ok();
+    let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    let category = if lower.contains("freeusagelimiterror") {
+        Some("free_usage_limit")
+    } else if lower.contains("freetiererror") {
+        Some("free_tier_gate")
+    } else if lower.trim_start().starts_with("<!doctype html")
+        || lower.trim_start().starts_with("<html")
+    {
+        Some("front_proxy_refused")
+    } else if ["regionerror", "unsupported_country", "region_not_supported"]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        Some("region_rejected")
+    } else {
+        None
+    };
+    ResponseHints::from(headers).failure(
+        status,
+        parsed
+            .as_ref()
+            .and_then(|v| v.get("error"))
+            .unwrap_or(&Value::Null),
+        category,
+        false,
+    )
+}
+
+pub(in crate::proxy) struct Generation {
+    pub(in crate::proxy) origin: String,
+    pub(in crate::proxy) model: String,
+    pub(in crate::proxy) profile: LaneProfile,
+    pub(in crate::proxy) request_id: String,
+}
+
+impl Generation {
+    pub(super) fn observe(&self, failure: &UpstreamFailure) {
+        super::observe_lane_error(
+            &self.origin,
+            &self.model,
+            self.profile,
+            failure.scope,
+            &self.request_id,
+            &failure.error,
+        );
+    }
+}

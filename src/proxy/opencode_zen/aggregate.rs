@@ -107,6 +107,16 @@ impl ZenAggregation {
             .sum()
     }
 
+    pub(super) fn chat_usage(&self) -> Option<&Value> {
+        self.document
+            .get("usage")
+            .filter(|v| self.wire == ZenWire::Chat && v.is_object())
+    }
+
+    pub(super) fn merge_chat_usage(&mut self, usage: &Value) {
+        crate::proxy::stream_transforms::merge_json_value(&mut self.document["usage"], usage);
+    }
+
     pub(super) fn observe(&mut self, value: &Value, event: Option<&str>) -> Result<(), ProxyError> {
         match self.wire {
             ZenWire::Chat => self.chat(value),
@@ -152,7 +162,7 @@ impl ZenAggregation {
             }
         }
         if let Some(usage) = value.get("usage").filter(|v| !v.is_null()) {
-            self.document["usage"] = usage.clone();
+            self.merge_chat_usage(usage);
         }
         let choices = value["choices"].as_array().ok_or_else(invalid)?;
         if choices.is_empty() {
@@ -231,12 +241,10 @@ impl ZenAggregation {
                     }
                 }
                 if let Some(usage) = value.get("usage") {
-                    let target = self
-                        .document
-                        .get_mut("usage")
-                        .and_then(Value::as_object_mut)
-                        .ok_or_else(invalid)?;
-                    target.extend(usage.as_object().ok_or_else(invalid)?.clone());
+                    crate::proxy::stream_transforms::merge_json_value(
+                        &mut self.document["usage"],
+                        usage,
+                    );
                 }
             }
             _ => {}

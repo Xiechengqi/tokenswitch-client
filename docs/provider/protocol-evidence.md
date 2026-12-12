@@ -1,5 +1,21 @@
 # Protocol evidence policy
 
+## 2026-12-11 OpenCode Zen Share discovery, tool fragments and stream accounting
+
+Read-only comparison used zen-gate commit `58fa1b7bd98662696ff92777c3c7e4957058b111`, especially `internal/lane/stream.go` for Chat tool fragments and `internal/lane/client.go` for stream decoding and continuation. Server resolves missing indices with stable call IDs and rejects ambiguous fragments. Only a clean Chat finish followed by clean transport EOF can qualify for one buffered continuation.
+
+The ordinary Share catalog, client connection settings and Codex manifest apply the bound model and effort policy to the same free-model snapshot. Buffered Chat responses merge cumulative usage fields, including nested cache details. Valid usage events observed before failure are attributed to their own generation. Mislabeled HTTP bodies pass a bounded SSE preamble check and the same terminal validation as labeled streams. Structured refusals retain their status, sanitized diagnostics, server retry hint and cooldown scope across the HTTP commit boundary. Text-only validation also covers media nested in tool results.
+
+A controlled CLI run on an amd64 host with both GNU and musl loaders exposed a checksum rejection of the manifest-listed GNU binary. Automatic runtime provisioning keeps its platform selection. An explicit override on a dual-loader host can match either pinned artifact for that architecture.
+
+The controlled December runs used the official Codex CLI 0.170.0 and Claude Code 2.1.326 with isolated Router Share tunnels and a local HTTPS Zen fixture. Codex decoded the signed catalog for fixed and passthrough Shares. Its eight scenarios produced 16 generations, covering ordinary tools, Code Mode and resumed sessions. All 16 Router records matched the observed model, requested and effective effort, input tokens and output tokens. The Code Mode scenarios used the CLI's bundled model metadata for its existing aliases. An additional run kept the explicit Share catalog URL and sent an ordinary tool round trip using the caller's GPT alias. Both generations resolved to the fixed HY4 model and reached the Router ledger. Claude Code completed one text turn on each of the two fixed models. The fixture deliberately split usage across events and labeled the response as plain text.
+
+Streaming Chat emits a stable tool-call ID once per downstream index, including when the upstream repeats the ID on every fragment. A failed generation can report its only counters on the failure event itself. Regressions check Chat and nested Responses usage, malformed counters, the public error status and the bounded diagnostics.
+
+The isolated Server change on base `8189dfc` passed all 4,660 default Rust tests across targets, with ten opt-in tests skipped by default. Both pinned Bun lifecycle tests and the offline resource probe also passed when invoked explicitly. Strict Clippy, the repository static checks, 506 Web tests and the local HTTP smoke passed. The working tree with concurrent provider changes passed `cargo check --lib`.
+
+The historical official Codex CLI 0.170.0 real HY4/DeepSeek receipts are recorded under the 2026-11-20 tool admission review below. Claude Code 2.1.327 has a controlled eight-case receipt and a real quota refusal under the 2026-11-19 Messages review. Image capability requires a separate model-specific, image-dependent live result.
+
 ## Ollama Cloud 设备绑定与订阅用量（2026-12-11）
 
 官方 `41f5fe100` 的 `auth/auth.go`、`server/cloud_proxy.go`、`api/client.go` 和 `server/routes.go` 定义了浏览器绑定的 OpenSSH 公钥编码、Ed25519 请求签名与设备撤销。Server 为每个 Ollama Subscription Bundle 单独生成设备密钥，确认 `POST /api/me` 返回的 UUID 后启用 Claude/Codex，后续签名绑定方法、路径及带时间戳的查询。旧 API Key Bundle 沿用 Bearer。S2 加密保存设备密钥，撤销后同一 Bundle 保留订阅账号约束。

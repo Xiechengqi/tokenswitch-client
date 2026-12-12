@@ -3443,15 +3443,36 @@ pub(in crate::api) async fn fetch_provider_catalog(
             crate::proxy::opencode_zen::refresh_model_catalog(&client, &state.config_dir, false)
                 .await
                 .map_err(ApiError::bad_gateway)?;
+        let models = catalog.models.into_iter().filter(|model| model.selectable).filter_map(|mut model| {
+            if share {
+                let efforts = model.share_efforts(stored.app, &execution.plan.model_policy, catalog.stale)?;
+                model.effective_capabilities["reasoningEfforts"] = serde_json::json!(efforts);
+            }
+            Some(FetchedProviderModel {
+                upstream_model: model.id.clone(),
+                display_name: Some(model.display_name),
+                raw: serde_json::json!({
+                    "id": model.id, "source": catalog.source, "stale": catalog.stale,
+                    "upstreamDeclared": {
+                        "context_window": model.context_window, "max_output_tokens": model.max_output_tokens,
+                        "capabilities": model.capabilities
+                    },
+                    "capabilitySource": "upstream_declaration_and_local_mapping",
+                    "capabilities": model.effective_capabilities,
+                }),
+                id: model.id,
+            })
+        }).collect();
         return Ok(ProviderModelsFetchResult {
-            url: format!("{}{}", crate::proxy::opencode_zen::ORIGIN, crate::proxy::opencode_zen::CATALOG_PATH),
-            models: catalog.models.into_iter().filter(|m|m.selectable).map(|m|FetchedProviderModel {
-                upstream_model:m.id.clone(),display_name:Some(m.display_name.clone()),
-                raw:serde_json::json!({"id":m.id,"source":catalog.source,"stale":catalog.stale,
-                    "upstreamDeclared":{"context_window":m.context_window,"max_output_tokens":m.max_output_tokens,"capabilities":m.capabilities},
-                    "capabilitySource":"upstream_declaration_and_local_mapping","capabilities":m.effective_capabilities}),id:m.id,
-            }).collect(),
-            source:Some(catalog.source.to_string()),stale:Some(catalog.stale),fetched_at_ms:Some(catalog.fetched_at_ms),
+            url: format!(
+                "{}{}",
+                crate::proxy::opencode_zen::ORIGIN,
+                crate::proxy::opencode_zen::CATALOG_PATH
+            ),
+            models,
+            source: Some(catalog.source.to_owned()),
+            stale: Some(catalog.stale),
+            fetched_at_ms: Some(catalog.fetched_at_ms),
         });
     }
 
