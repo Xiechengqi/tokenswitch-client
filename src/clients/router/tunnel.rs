@@ -1976,11 +1976,13 @@ mod tests {
         }
     }
 
-    fn pending_lease_fn(calls: Arc<AtomicUsize>) -> LeaseFn {
-        Arc::new(move |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
+    fn pending_lease_fn() -> (LeaseFn, mpsc::UnboundedReceiver<u64>) {
+        let (issued, generations) = mpsc::unbounded_channel();
+        let lease: LeaseFn = Arc::new(move |request| {
+            issued.send(request.generation).unwrap();
             Box::pin(std::future::pending())
-        })
+        });
+        (lease, generations)
     }
 
     fn pending_renew_fn() -> RenewLeaseFn {
@@ -2262,8 +2264,7 @@ mod tests {
     async fn concurrent_ensure_creates_one_actor_and_one_lease_attempt() {
         let dir = temp_config_dir("tunnel-concurrent-ensure");
         let supervisor = TunnelSupervisor::load_or_default(&dir).unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let lease = pending_lease_fn(calls.clone());
+        let (lease, mut generations) = pending_lease_fn();
         let renew = pending_renew_fn();
         let activate = pending_tunnel_control_fn();
         let state = pending_tunnel_control_fn();
@@ -2298,14 +2299,18 @@ mod tests {
                 started += 1;
             }
         }
-        tokio::task::yield_now().await;
-
         assert_eq!(started, 1);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), generations.recv())
+                .await
+                .unwrap(),
+            Some(1)
+        );
         let status = supervisor.status("share:concurrent").await.unwrap();
         assert_eq!(status.generation, 1);
         assert_eq!(status.desired_generation, 1);
         supervisor.stop("share:concurrent", "stopped").await;
+        assert!(generations.try_recv().is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2313,11 +2318,7 @@ mod tests {
     async fn force_reconnect_advances_generation_and_fences_stale_status() {
         let dir = temp_config_dir("tunnel-generation-fence");
         let supervisor = TunnelSupervisor::load_or_default(&dir).unwrap();
-        let (issued, mut generations) = tokio::sync::mpsc::unbounded_channel();
-        let lease: LeaseFn = Arc::new(move |request| {
-            issued.send(request.generation).unwrap();
-            Box::pin(std::future::pending())
-        });
+        let (lease, mut generations) = pending_lease_fn();
         let renew = pending_renew_fn();
         let activate = pending_tunnel_control_fn();
         let state = pending_tunnel_control_fn();
