@@ -2313,8 +2313,11 @@ mod tests {
     async fn force_reconnect_advances_generation_and_fences_stale_status() {
         let dir = temp_config_dir("tunnel-generation-fence");
         let supervisor = TunnelSupervisor::load_or_default(&dir).unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let lease = pending_lease_fn(calls.clone());
+        let (issued, mut generations) = tokio::sync::mpsc::unbounded_channel();
+        let lease: LeaseFn = Arc::new(move |request| {
+            issued.send(request.generation).unwrap();
+            Box::pin(std::future::pending())
+        });
         let renew = pending_renew_fn();
         let activate = pending_tunnel_control_fn();
         let state = pending_tunnel_control_fn();
@@ -2331,7 +2334,12 @@ mod tests {
                 "share-spec-v1",
             )
             .await;
-        tokio::task::yield_now().await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), generations.recv())
+                .await
+                .unwrap(),
+            Some(1)
+        );
         supervisor
             .force_reconnect(
                 "share:fenced",
@@ -2346,9 +2354,13 @@ mod tests {
                 TunnelReplacementMode::Graceful,
             )
             .await;
-        tokio::task::yield_now().await;
-
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), generations.recv())
+                .await
+                .unwrap(),
+            Some(2)
+        );
+        assert!(generations.try_recv().is_err());
         let slot = supervisor.slot_for("share:fenced").await;
         assert_eq!(slot.lock().await.retiring_handles.len(), 1);
         let current = supervisor.status("share:fenced").await.unwrap();
