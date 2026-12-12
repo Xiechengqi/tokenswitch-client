@@ -277,9 +277,21 @@ pub struct Provider {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Snapshot used by a single managed Codex execution, never persisted or read from client input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexCatalogIdentity {
+    pub account_incarnation: u64,
+    pub workspace_id: Option<String>,
+    pub client_version: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderMeta {
+    /// Filled only on a materialized execution. Catalog entries belong to this
+    /// incarnation and ChatGPT workspace, including after a same-ID reimport.
+    #[serde(skip)]
+    pub codex_catalog_identity: Option<CodexCatalogIdentity>,
     #[serde(default, rename = "custom_endpoints", alias = "customEndpoints")]
     pub custom_endpoints: Option<BTreeMap<String, Value>>,
     #[serde(default)]

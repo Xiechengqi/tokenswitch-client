@@ -14,7 +14,9 @@ use crate::domain::accounts::managers::{
 use crate::domain::accounts::store::{effective_codex_workspace_id, Account, AccountStore};
 use crate::domain::providers::coding_plan::CodingPlanRoute;
 use crate::domain::providers::credentials::unique_runtime_credential;
-use crate::domain::providers::model::{AppKind, CodexImageToolStripPolicy, ProviderType};
+use crate::domain::providers::model::{
+    AppKind, CodexCatalogIdentity, CodexImageToolStripPolicy, ProviderType,
+};
 use crate::domain::providers::ollama_device::{self, DeviceKey};
 use crate::domain::providers::registry::{
     provider_registry, AuthScheme, OperationSupport, UpstreamProtocol,
@@ -165,6 +167,21 @@ impl ProviderExecution {
                     })
                     .flatten()
             });
+        if let Some((target, _)) = &self.codex_quota_target {
+            let workspace = accounts
+                .find_for_provider(ProviderType::CodexOAuth, Some(&target.account_id))
+                .and_then(effective_codex_workspace_id);
+            let meta = self
+                .stored
+                .provider
+                .meta
+                .get_or_insert_with(Default::default);
+            meta.codex_catalog_identity = Some(CodexCatalogIdentity {
+                account_incarnation: target.account_incarnation,
+                workspace_id: workspace,
+                client_version: crate::codex_identity::configured_version(),
+            });
+        }
         self.quota_source_fence =
             self.managed_account_identity_target()
                 .and_then(|(provider_type, id, generation)| {
@@ -727,10 +744,22 @@ impl ProviderExecution {
         Ok(())
     }
 
+    pub(crate) fn codex_catalog_identity(&self) -> Option<&CodexCatalogIdentity> {
+        self.stored
+            .provider
+            .meta
+            .as_ref()?
+            .codex_catalog_identity
+            .as_ref()
+    }
+
     pub fn finalize_outbound_identity(
         &self,
         headers: &mut Vec<(String, String)>,
     ) -> Result<(), ProxyError> {
+        if let Some(identity) = self.codex_catalog_identity() {
+            crate::codex_identity::set_client_version(headers, &identity.client_version);
+        }
         super::outbound_identity::finalize_headers(&self.plan, headers)
     }
 

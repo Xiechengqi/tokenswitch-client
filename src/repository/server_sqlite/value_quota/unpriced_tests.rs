@@ -760,6 +760,70 @@ fn a_model_without_any_text_tier_is_tier_unpriced_and_zero_dimensions_are_stripp
 }
 
 #[test]
+fn codex63_pricing_uses_exact_identity_and_the_grant_unpriced_policy() {
+    let (mut conn, owner, window, mut quota, old) = setup();
+    let tx = conn.transaction().unwrap();
+    let raw: String = tx
+        .query_row(
+            "SELECT payload_json FROM value_pricing_snapshots WHERE revision=?1",
+            [&old],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut snapshot: PricingSnapshot = serde_json::from_str(&raw).unwrap();
+    let synthetic_price = snapshot.models.remove("model").unwrap();
+    for other in ["gpt-6.2-astra", "gpt-6-astra", "gpt-5.5"] {
+        snapshot
+            .models
+            .insert(other.into(), synthetic_price.clone());
+    }
+    let model = "gpt-6.3-astra";
+    assert!(snapshot.model(model).is_err());
+    let revision = snapshot.revision().unwrap();
+    install_in_tx(&tx, &owner, &revision, &snapshot, 0).unwrap();
+    let market = Scope {
+        entitlement_id: Some("contract".into()),
+        ..owner.clone()
+    };
+    for (scope, request, reject) in [
+        (&market, "market-astra", true),
+        (&owner, "strict-astra", true),
+        (&owner, "owner-astra", false),
+    ] {
+        quota.unpriced_usage = if request == "strict-astra" {
+            UnpricedUsage::Reject
+        } else {
+            UnpricedUsage::Zero
+        };
+        let admission = Admission {
+            enforce: true,
+            ..unpriced_admission(scope, &window, &quota, &revision, request, model)
+        };
+        let result = admit_with_trial_in_tx(&tx, &admission, None);
+        if reject {
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<crate::domain::usage::value_pricing::PriceRejection>()
+                    .unwrap()
+                    .reason_code,
+                "model_unpriced"
+            );
+            assert!(read_attempt_row(&tx, request, "1").unwrap().is_none());
+        } else {
+            result.unwrap();
+            let state = attempt_state(&tx, request);
+            assert_eq!(
+                (state.0.as_str(), state.2.as_deref()),
+                ("0", Some("model_unpriced"))
+            );
+        }
+    }
+    snapshot.models.insert(model.into(), synthetic_price);
+    assert!(snapshot.model(model).is_ok());
+}
+
+#[test]
 fn ultrafast_without_a_dedicated_tariff_stays_unpriced_and_market_refuses() {
     let (mut conn, scope, window, quota, revision) = setup();
     let tx = conn.transaction().unwrap();

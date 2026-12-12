@@ -2,6 +2,16 @@
 
 本文描述 tokenswitch-client 对 OpenAI/Codex OAuth 的生产边界、账号绑定、数据面行为和验收方式。目标是把 Provider Bundle 明确绑定的 ChatGPT OAuth 账号稳定暴露给 Codex/OpenAI-compatible 客户端；不提供账号池、轮询、权重调度、配额溢出或跨账号故障转移。
 
+## GPT-6.3 Astra
+
+绑定账号的签名 Share 用精确 ID `gpt-6.3-astra` 选模。普通 `GET /v1/models` 返回该账号 manifest 中可列出的文本模型，再应用 Provider 固定模型或模型过滤。不同 slug 可以有相同显示名。普通目录按账号实例、凭证、workspace 和实发客户端版本缓存 60 秒。空目录返回空列表，目录获取或解析失败返回错误。带 `client_version` 的 Codex 原生请求保留上游完整描述，受限 Share 只返回策略允许的行。目录返回前会复核 Share、Provider 和账号绑定。
+
+冷启动客户端版本为 `0.177.1`。管理员可用 `TOKENSWITCH_CODEX_CLIENT_VERSION` 固定到 `0.169.0` 及以上版本。配置优先于后台稳定版同步，目录 query、Version 和 User-Agent 使用服务端身份。文本和图片生成的默认文本驱动均为 `gpt-6.2-sol`。
+
+6.3 的兼容默认值包括 272000 上下文、文本和图片输入、`priority`、Responses Lite 和按序的 `configuration_update`。音频、最大上下文、默认推理档位、输出上限及高级档位以账号 manifest 实际字段为准。客户端显式 `ultra` 保留在 requested effort，现有出站协议发送 `max`。`persistent` 需要目录明确声明。仅带 `previous_response_id` 的续轮会保留未知的 effective effort。完整历史则按最后一项推理更新计量，HTTP 回退使用该次出站请求的最终档位。
+
+HTTP 400 明确拒绝请求模型时，用量日志记录上游结构化原因、实发版本，以及同账号同版本的近期目录是否包含该 slug。可用 `expectedShareId` 和 `expectedProviderId` 在相同 Share 上重新获取目录进行核对。金额配额按执行模型查找 Router 提供的价格。Market 缺价时在生成前拒绝，自管 Share 遵循 `unpricedUsage`。本仓回环测试覆盖上述协议，真实账号授权和高级能力的接受性为 `live_pending`。
+
 ## R5 离线差分
 
 `assets/contract/r5-codex-oauth.json` 固定 CLIProxyAPI `681ce41b`、codex2api `b6a827f` 的 committed-source 摘要和十组本仓合同。既有实际回环回归覆盖 stale/wrong/duplicate interrupt、迟到/缺失 ACK、旧物理连接、孤立工具输出和提交后断流；部分 refresh 响应与加密 journal 重启夹具增加了明确的 Codex 参数，未复制 driver 或改变生产 wire。
@@ -71,7 +81,7 @@ Content-Type: application/json
 - 同 subject 重新登录复用稳定派生的本地账号 ID；refresh 返回不同 subject 时 fail closed。
 - authorize、token、quota、models、alpha search、inference、Images 和 WebSocket endpoint 固定为经审计的 OpenAI/ChatGPT 生产 origin，Provider 配置不能把 OAuth 凭据导向自定义 host。
 - Server 不自动读取或写入宿主机用户的 `~/.codex/auth.json`。
-- Codex CLI identity 的显式环境变量优先级最高；否则使用成功同步的原子缓存或内置 `0.144.1`，且绝不降到内置版本以下。后台只接受 OpenAI Codex GitHub latest release 中严格的三段稳定 semver，网络失败不阻断启动。
+- Codex CLI identity 优先采用有效的显式版本。自动模式在成功同步的稳定版缓存和内置 `0.177.1` 中采用较高的版本。后台只接受 OpenAI Codex GitHub latest release 中严格的三段稳定 semver，网络失败不阻断启动。
 
 账号 token 使用共享的加密 `accounts.json` 持久化。控制面只返回凭据存在性、脱敏身份、状态和 quota，不返回 access token、refresh token、ID token、extra headers、profile 或 raw 上游载荷。
 
@@ -174,7 +184,7 @@ OpenAI OAuth 上游最终会删除不支持的 `previous_response_id`。Share �
 - 已向下游提交业务输出后绝不透明重放完整生成。此时把 `server_is_overloaded` / `slow_down` 改写为客户端可退避的 `server_error`，保留原始 message；`rate_limit_exceeded` 与 `invalid_request` 不改码、不走容量重试。
 - `TOKENSWITCH_PROXY_SEMANTIC_GUARD_ENABLED=0` 时没有生命周期缓冲，无法静默重试，只做已写出帧的错误码改写。
 - 启动期 `response.content_part.added` / `response.output_item.added` 只有在已知文本 part 真正为空时才按 Lifecycle 缓冲：`text` 为空且 `annotations`、`logprobs` 均缺失或为空数组；非空引用、logprobs 或未知 part 字段视为 Business。可缓冲的 message/reasoning/function_call/custom_tool_call 输出项本身也只接受各自已知的身份、状态及空内容字段；未知 item 字段或非字符串身份元数据视为 Business，立即关闭透明恢复窗口。正常空数组公告仍保留兼容；HTTP JSON/SSE、WebSocket 和 WS→HTTP fallback 复用同一分类器。官方 [Responses 类型参考](https://developers.openai.com/api/reference/resources/responses) 列出 `output_text.annotations`；这不证明私有 Codex 订阅实际会发该组合。
-- Token 换票 / refresh / Device 流使用与推理同源的官方 `originator` + User-Agent，凭据面不发 `version` 头。推理面继续配对 `originator` / User-Agent / `version`。关闭 Codex 版本同步并长期停在内置 `0.144.1` 会提高被上游优先降载的概率。
+- Token 换票 / refresh / Device 流使用与推理同源的官方 `originator` + User-Agent，凭据面不发 `version` 头。推理面继续配对 `originator` / User-Agent / `version`。关闭版本同步后，管理员可通过有效的显式版本控制后续升级。
 - 非流式 `response.failed` 和 SSE semantic failure 会保留 OpenAI 错误语义；容量降载的改码是唯一例外。
 - Responses Lite、custom/freeform tool、`tool_search`、usage 四桶和 `response.completed.output` 恢复使用同一执行身份：空 output 可按已完成项的索引顺序重建，索引缺失项另行追加；非空 output 保持终态字段权威，只用相同索引的 `response.output_item.done.item.id` 补缺失、`null` 或空白 ID，不覆盖已有 ID、工具参数和其他内容。HTTP SSE、下游非流聚合与 WebSocket 采用相同规则。
 - 普通 Responses HTTP/SSE、下游非流聚合、Dedicated Images 和 WS→HTTP fallback 共用有界增量 transport decoder：支持任意 chunk 边界、LF/CRLF/单 CR、多行 `data` 与 EOF tail，业务载荷必须是 UTF-8 JSON object。只丢弃 comment、无 data 控制帧、精确 `ping`/`keepalive`、仅含对应 `type` 的 JSON liveness，以及 `type=keepalive` 且只额外含非负 `u64` 整数 `sequence_number` 的 JSON 心跳；SSE `event` 与 JSON `type` 必须匹配，重复顶层键不能伪装为心跳。HTML、普通文本、JSON scalar/array、冲突 liveness 和其他坏 payload 均 fail closed；无 `event` 的未知 JSON 不被当作心跳静默丢弃，而继续交给业务语义检查。下游 Responses SSE 被重编码为单行 JSON data 的 canonical event，并固定使用 `text/event-stream; charset=utf-8`、`no-store/no-transform`、`X-Accel-Buffering: no` 与 `nosniff`。

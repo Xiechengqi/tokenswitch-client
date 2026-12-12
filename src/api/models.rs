@@ -129,6 +129,7 @@ pub(super) async fn discovered_share_models_for_execution(
     let selected = visible_catalog_rows(execution, &catalog.models);
     let owner = model_owner(provider);
     let native = execution.driver_is("http.gemini_native");
+    let codex = execution.driver_is("oauth.openai_codex");
     let data = selected
         .into_iter()
         .map(|(id, model)| {
@@ -138,7 +139,14 @@ pub(super) async fn discovered_share_models_for_execution(
                 .as_bool()
                 .or_else(|| caps["vision"].as_bool());
             OpenAiModel {
-                route_details: Default::default(),
+                route_details: super::types::ModelRouteDetails {
+                    upstream_default_reasoning_effort: caps["defaultReasoningEffort"]
+                        .as_str()
+                        .filter(|_| codex)
+                        .map(str::to_owned),
+                    max_mode_context_window: caps["maxContextWindow"].as_u64().filter(|_| codex),
+                    ..Default::default()
+                },
                 id,
                 object: "model",
                 owned_by: owner.clone(),
@@ -149,15 +157,19 @@ pub(super) async fn discovered_share_models_for_execution(
                         .collect()
                 }),
                 reasoning_efforts: catalog_strings(&caps["reasoningEfforts"])
-                    .filter(|v| !v.is_empty()),
-                input_modalities: images.map(|yes| {
-                    if yes {
-                        vec!["text".into(), "image".into()]
-                    } else {
-                        vec!["text".into()]
-                    }
-                }),
-                context_window: caps["maxTokens"]
+                    .filter(|v| codex || !v.is_empty()),
+                input_modalities: if codex {
+                    catalog_strings(&caps["inputModalities"])
+                } else {
+                    images.map(|yes| {
+                        if yes {
+                            vec!["text".into(), "image".into()]
+                        } else {
+                            vec!["text".into()]
+                        }
+                    })
+                },
+                context_window: caps[if codex { "contextWindow" } else { "maxTokens" }]
                     .as_u64()
                     .or_else(|| raw.pointer("/limits/maxContextWindowTokens")?.as_u64())
                     .or_else(|| raw["inputTokenLimit"].as_u64()),
@@ -292,6 +304,18 @@ fn visible_catalog_rows<'a>(
     execution: &ProviderExecution,
     models: &'a [FetchedProviderModel],
 ) -> BTreeMap<String, &'a FetchedProviderModel> {
+    if execution.driver_is("oauth.openai_codex") {
+        return models
+            .iter()
+            .filter(|row| match &execution.plan.model_policy {
+                RuntimeModelPolicy::Single { upstream_model } => row.id == upstream_model.trim(),
+                RuntimeModelPolicy::Passthrough { request_filter } => {
+                    request_filter.as_ref().is_none_or(|f| f.allows(&row.id))
+                }
+            })
+            .map(|row| (row.id.clone(), row))
+            .collect();
+    }
     if execution.driver_is("special.devin_oauth") {
         let find = |selector: &str| {
             models.iter().find(|model| {
@@ -393,6 +417,10 @@ pub(in crate::api) fn openai_model_list(
             && app.is_none_or(|app| provider.app == app)
             && provider_id.is_none_or(|id| provider.provider.id == id)
     }) {
+        // Managed Codex catalogs are served by the bound-account discovery path.
+        if provider.provider_type == ProviderType::CodexOAuth {
+            continue;
+        }
         let owned_by = model_owner(provider);
         let coding_plan = provider
             .resource
@@ -416,14 +444,6 @@ pub(in crate::api) fn openai_model_list(
         } else {
             provider_model_ids(provider)
         };
-        if provider.app == AppKind::Codex && provider.provider_type == ProviderType::CodexOAuth {
-            provider_models.extend(
-                crate::proxy::codex_models::BUILTIN_CODEX_MODELS
-                    .iter()
-                    .map(|capability| capability.id.to_string()),
-            );
-            provider_models.extend(crate::proxy::codex_models::manifest_model_ids(provider));
-        }
         if provider.provider_type == ProviderType::KiroOAuth {
             provider_models.extend(crate::proxy::kiro::supported_models());
         }

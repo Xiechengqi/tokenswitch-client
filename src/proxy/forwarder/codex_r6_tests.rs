@@ -389,6 +389,24 @@ impl CodexR6Fixture {
         previous: Option<&str>,
         trace: &str,
     ) -> Vec<Value> {
+        let mut body = json!({"type":"response.create","model":"gpt-5.4","input":"hello"});
+        if let Some(previous) = previous {
+            body["previous_response_id"] = json!(previous);
+        }
+        if matches!(self.behavior, CodexR6Behavior::ToolComplete) {
+            body["tools"] = json!([{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}]);
+        }
+
+        self.send_turn(beta, exclude, trace, body).await
+    }
+
+    async fn send_turn(
+        &self,
+        beta: Option<&str>,
+        exclude: Option<&str>,
+        trace: &str,
+        body: Value,
+    ) -> Vec<Value> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         // Restore only this synthetic Provider's authored loopback plan after
         // a credential write rebuilt runtime plans. Production code receives
@@ -447,14 +465,6 @@ impl CodexR6Fixture {
         .await
         .unwrap()
         .unwrap();
-        let mut body = json!({"type":"response.create","model":"gpt-5.4","input":"hello"});
-        if let Some(previous) = previous {
-            body["previous_response_id"] = json!(previous);
-        }
-        if matches!(self.behavior, CodexR6Behavior::ToolComplete) {
-            body["tools"] = json!([{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}]);
-        }
-
         client
             .send(TungsteniteMessage::Text(body.to_string()))
             .await

@@ -96,18 +96,20 @@ pub(crate) fn apply(
         // New native models advertise an explicit effort/update contract. Legacy
         // snapshots keep their existing wire behavior until an account manifest
         // advertises this capability.
-        if let Some(c) = capability
+        let declared_levels = capability
             .as_ref()
-            .filter(|c| c.supports_reasoning_effort_updates == Some(true))
+            .and_then(|cap| cap.reasoning_efforts.as_ref());
+        let enforce_levels = capability
+            .as_ref()
+            .and_then(|cap| cap.supports_reasoning_effort_updates)
+            == Some(true);
+        let supported = declared_levels.map(|levels| levels.contains(&normalized));
+        if (normalized == "persistent" && supported != Some(true))
+            || (enforce_levels && supported == Some(false))
         {
-            if c.reasoning_efforts
-                .as_ref()
-                .is_some_and(|levels| !levels.contains(&normalized))
-            {
-                return Err(ProxyError::bad_request(format!(
-                    "reasoning effort '{normalized}' is unsupported by model '{model}'"
-                )));
-            }
+            return Err(ProxyError::bad_request(format!(
+                "reasoning effort '{normalized}' is unsupported by model '{model}'"
+            )));
         }
         Ok(normalized)
     };
@@ -159,7 +161,7 @@ pub(crate) fn apply(
     let (effective_service_tier, service_tier_decision) = if tier == CodexServiceTier::Standard {
         (None, "server_disabled")
     } else {
-        match codex_models::service_tier_support(provider, model, tier.as_str()) {
+        match codex_models::service_tier_support(capability.as_ref(), tier.as_str()) {
             CapabilitySupport::Supported => {
                 object.insert(
                     "service_tier".to_string(),

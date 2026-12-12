@@ -27,6 +27,8 @@ pub(crate) struct ModelMenuItem {
     pub upstream_default: bool,
     #[serde(skip)]
     pub apps: Option<Vec<AppKind>>,
+    #[serde(skip)]
+    pub codex: Option<Box<crate::proxy::codex_models::ResolvedCodexModelCapability>>,
 }
 
 impl ModelMenuItem {
@@ -38,6 +40,7 @@ impl ModelMenuItem {
             note: None,
             upstream_default: false,
             apps: None,
+            codex: None,
         }
     }
 }
@@ -156,6 +159,9 @@ impl ModelMenuCache {
                     + item.id.capacity()
                     + item.upstream_model.capacity()
                     + item.display_name.as_ref().map_or(0, String::capacity)
+                    + item.codex.as_deref().map_or(0, |details| {
+                        std::mem::size_of_val(details) + details.heap_bytes()
+                    })
                     + item
                         .apps
                         .as_ref()

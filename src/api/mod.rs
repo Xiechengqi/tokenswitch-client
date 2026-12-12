@@ -1520,6 +1520,45 @@ async fn proxy_models(
     let app = query.app.unwrap_or(AppKind::Codex);
     let surface = inference_surface_for_app(app);
     let request_id = inference_request_id(&headers);
+    // Dispatch by the signed Share's binding. Admission below rechecks the binding
+    // before fetching, and revalidates it after the asynchronous catalog read.
+    let share_id = headers
+        .get("x-tokenswitch-share-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let native_codex = {
+        let shares = state.shares.read().await;
+        share_id
+            .and_then(|id| shares.get(id))
+            .and_then(|share| share.bindings.iter().find(|b| b.app == app))
+            .is_some_and(|binding| binding.provider_type == ProviderType::CodexOAuth)
+    };
+    if native_codex {
+        let (execution, access) = proxy::bind_codex_models_manifest(
+            &state,
+            app,
+            &headers,
+            query.expected_share_id.as_deref(),
+            query.expected_provider_id.as_deref(),
+        )
+        .await
+        .map_err(|e| InferenceApiError::proxy(surface, request_id.clone(), e))?;
+        if !execution.driver_is("oauth.openai_codex") {
+            return Err(InferenceApiError::proxy(
+                surface,
+                request_id,
+                proxy::ProxyError::conflict("Codex model catalog binding changed"),
+            ));
+        }
+        let catalog = models::discovered_share_models_for_execution(&state, &execution)
+            .await
+            .map_err(|e| InferenceApiError::api(surface, request_id.clone(), e))?;
+        access
+            .revalidate(&state, &execution)
+            .await
+            .map_err(|e| InferenceApiError::proxy(surface, request_id, e))?;
+        return Ok(Json(catalog));
+    }
     let (provider_id, _share_guard) = validate_router_share_surface(&state, &headers, app)
         .await
         .map_err(|error| InferenceApiError::proxy(surface, request_id.clone(), error))?;
@@ -2457,7 +2496,6 @@ async fn proxy_models_or_manifest(
             state,
             headers,
             CodexModelsManifestQuery {
-                client_version: query.client_version,
                 expected_share_id: query.expected_share_id,
                 expected_provider_id: query.expected_provider_id,
             },
@@ -2482,8 +2520,6 @@ async fn proxy_models_or_manifest(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CodexModelsManifestQuery {
-    #[serde(rename = "client_version")]
-    client_version: Option<String>,
     expected_share_id: Option<String>,
     expected_provider_id: Option<String>,
 }
@@ -2506,6 +2542,7 @@ async fn serve_codex_models_manifest(
     let surface = InferenceSurface::OpenAi;
     let (execution, access) = proxy::bind_codex_models_manifest(
         &state,
+        AppKind::Codex,
         &headers,
         query.expected_share_id.as_deref(),
         query.expected_provider_id.as_deref(),
@@ -2536,7 +2573,7 @@ async fn serve_codex_models_manifest(
         )
         .map_err(|error| InferenceApiError::proxy(surface, request_id, error));
     }
-    proxy::forward_codex_models_manifest(state, headers, query.client_version, execution, access)
+    proxy::forward_codex_models_manifest(state, headers, execution, access)
         .await
         .map_err(|error| InferenceApiError::proxy(surface, request_id, error))
 }

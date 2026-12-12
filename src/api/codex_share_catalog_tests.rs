@@ -325,6 +325,224 @@ async fn codex_share_catalog_devin_fixed_uid_advertises_only_the_executed_effort
     server.abort();
 }
 
+async fn bind_oauth_catalog(state: &ServerState, app: AppKind, id: &str, url: &str, policy: Value) {
+    let account = serde_json::from_value(json!({
+        "id": id, "providerType":"codex_oauth", "accessToken":format!("token-{id}"), "tokenType":"Bearer",
+        "raw":{"testCodexModelsUrl":url},
+        "profile":{"verifiedOpenAiClaims":{"subject":format!("sub-{id}"),"chatgpt_account_id":id},"codexWorkspaceProvenance":{"workspaceId":id,"source":"fixture"}}
+    })).unwrap();
+    state
+        .mutate_accounts_immediate(move |accounts| accounts.upsert(account))
+        .await
+        .unwrap();
+    let provider = format!("native-{id}");
+    let record = serde_json::from_value(json!({"id":provider,"name":provider,"settingsConfig":{"testCodexModelsUrl":url,"modelMapping":policy},
+        "meta":{"providerType":"codex_oauth","authBinding":{"source":"managed_account","authProvider":"codex_oauth","accountId":id,"authIdentityGeneration":1}}})).unwrap();
+    state
+        .mutate_providers_immediate(move |store| {
+            store.upsert_with_resource(
+                app,
+                record,
+                crate::domain::providers::store::ProviderResourceMetadata {
+                    profile_id: Some(
+                        ProfileId::parse(format!("{}.openai_oauth", app.as_str())).unwrap(),
+                    ),
+                    profile_schema_revision: Some(1),
+                    revision: 1,
+                    ..Default::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+    configure_test_share_binding(state, id, app, provider, ProviderType::CodexOAuth).await;
+}
+
+#[tokio::test]
+async fn codex63_signed_discovery_uses_only_visible_account_rows_and_exact_slugs() {
+    let state = catalog_test_state("astra63-share-catalog");
+    configure_test_router(&state).await;
+    crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/models", listener.local_addr().unwrap());
+    let route = get({
+        let (started, release, requests) = (started.clone(), release.clone(), requests.clone());
+        move |headers: HeaderMap,
+              Query(params): Query<std::collections::HashMap<String, String>>| {
+            let (started, release, requests) = (started.clone(), release.clone(), requests.clone());
+            async move {
+                let account = headers["chatgpt-account-id"].to_str().unwrap();
+                let version = crate::codex_identity::configured_version();
+                assert_eq!(headers["authorization"], format!("Bearer token-{account}"));
+                assert_eq!(headers["version"], version.as_str());
+                assert_eq!(params["client_version"], version);
+                assert!(headers["user-agent"]
+                    .to_str()
+                    .unwrap()
+                    .contains(&format!("/{version} ")));
+                requests.fetch_add(1, Ordering::SeqCst);
+                match account {
+                    "empty" => return Json(json!({"models":[]})).into_response(),
+                    "malformed" => {
+                        return Json(json!({"models":[{"slug":"old"},{"slug":"OLD"}]}))
+                            .into_response()
+                    }
+                    "forbidden" => return StatusCode::FORBIDDEN.into_response(),
+                    "limited" => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+                    "revoked" | "replaced" => {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    _ => {}
+                }
+                Json(json!({"models":[
+                    {"slug":"gpt-6.3-astra","display_name":"Astra","input_modalities":["text","image","audio"],"default_reasoning_level":"medium",
+                     "context_window":272000,"max_context_window":872000,"base_instructions":"private instructions","supported_reasoning_levels":[{"effort":"max"},{"effort":"persistent"}]},
+                    {"slug":"gpt-5.5","display_name":"Astra","input_modalities":["text"],"supported_reasoning_levels":[]},
+                    {"slug":"hidden","visibility":"hide"},{"slug":"audio-only","input_modalities":["audio"]}
+                ]})).into_response()
+            }
+        }
+    });
+    let upstream = Router::new().route("/models", route);
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    for (account, app, policy) in [
+        ("visible", AppKind::Codex, json!({"mode":"passthrough"})),
+        (
+            "filtered",
+            AppKind::Claude,
+            catalog_allowlist(&["gpt-6.3-astra"]),
+        ),
+        (
+            "alias",
+            AppKind::Codex,
+            json!({"mode":"single","upstreamModel":"Astra"}),
+        ),
+        (
+            "empty",
+            AppKind::Codex,
+            json!({"mode":"single","upstreamModel":"gpt-6.3-astra"}),
+        ),
+        ("malformed", AppKind::Codex, json!({"mode":"passthrough"})),
+        ("forbidden", AppKind::Codex, json!({"mode":"passthrough"})),
+        ("limited", AppKind::Codex, json!({"mode":"passthrough"})),
+        ("revoked", AppKind::Codex, json!({"mode":"passthrough"})),
+        ("replaced", AppKind::Codex, json!({"mode":"passthrough"})),
+    ] {
+        bind_oauth_catalog(&state, app, account, &url, policy).await;
+    }
+    let plain = signed_catalog_get(&state, "visible", "/v1/models", StatusCode::OK).await;
+    let models = plain["data"].as_array().unwrap();
+    assert_eq!(
+        models
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["gpt-5.5", "gpt-6.3-astra"]
+    );
+    assert_eq!(models[0]["reasoningEfforts"], json!([]));
+    let astra = &models[1];
+    assert_eq!(astra["contextWindow"], 272000);
+    assert_eq!(astra["maxModeContextWindow"], 872000);
+    assert_eq!(astra["inputModalities"], json!(["text", "image", "audio"]));
+    assert_eq!(astra["reasoningEfforts"], json!(["max", "persistent"]));
+    assert_eq!(astra["upstreamDefaultReasoningEffort"], "medium");
+    assert!(astra.get("maxOutputTokens").is_none() && astra.get("base_instructions").is_none());
+    signed_catalog_get(&state, "visible", "/v1/models", StatusCode::OK).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let claude =
+        signed_catalog_get(&state, "filtered", "/v1/models?app=claude", StatusCode::OK).await;
+    assert_eq!(claude["data"].as_array().unwrap().len(), 1);
+    assert_eq!(claude["data"][0]["id"], "gpt-6.3-astra");
+    for account in ["empty", "alias"] {
+        assert_eq!(
+            signed_catalog_get(&state, account, "/v1/models", StatusCode::OK).await["data"],
+            json!([])
+        );
+    }
+    for (account, status) in [
+        ("malformed", StatusCode::BAD_GATEWAY),
+        ("forbidden", StatusCode::FORBIDDEN),
+        ("limited", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        for path in ["/v1/models", SHARE_MENU_PATH] {
+            let request = router_ingress_request(
+                Request::builder().uri(path).body(Body::empty()).unwrap(),
+                "rejected-catalog",
+                Some(account),
+            )
+            .await;
+            assert_eq!(
+                app_router(state.clone())
+                    .oneshot(request)
+                    .await
+                    .unwrap()
+                    .status(),
+                status
+            );
+        }
+    }
+    for account in ["revoked", "replaced"] {
+        let pending = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let request = router_ingress_request(
+                    Request::builder()
+                        .uri("/v1/models")
+                        .body(Body::empty())
+                        .unwrap(),
+                    "late-catalog",
+                    Some(account),
+                )
+                .await;
+                app_router(state).oneshot(request).await.unwrap()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        if account == "revoked" {
+            state
+                .mutate_shares_immediate(|shares| {
+                    shares
+                        .shares
+                        .iter_mut()
+                        .find(|s| s.id == account)
+                        .unwrap()
+                        .enabled = false;
+                })
+                .await
+                .unwrap();
+        } else {
+            state
+                .mutate_accounts_immediate(|accounts| {
+                    let record = accounts
+                        .find_for_provider(ProviderType::CodexOAuth, Some(account))
+                        .unwrap()
+                        .clone();
+                    assert!(accounts.delete(account));
+                    accounts.upsert(
+                        serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap(),
+                    );
+                })
+                .await
+                .unwrap();
+        }
+        release.notify_one();
+        let response = pending.await.unwrap();
+        assert!(
+            response.status().is_client_error(),
+            "{} {}",
+            account,
+            response.status()
+        );
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn codex_share_catalog_native_preserves_rows_scopes_and_conditional_responses() {
     let state = catalog_test_state("native-codex-menu");
@@ -354,31 +572,12 @@ async fn codex_share_catalog_native_preserves_rows_scopes_and_conditional_respon
     }));
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     for id in ["alpha", "beta", "filtered"] {
-        state.mutate_accounts_immediate(move |accounts| accounts.upsert(serde_json::from_value(json!({
-            "id":id,"providerType":"codex_oauth","accessToken":format!("token-{id}"),"tokenType":"Bearer",
-            "profile":{"verifiedOpenAiClaims":{"subject":format!("sub-{id}"),"chatgpt_account_id":id},"codexWorkspaceProvenance":{"workspaceId":id,"source":"fixture"}}
-        })).unwrap())).await.unwrap();
-        let provider = format!("native-{id}");
-        let url = url.clone();
-        let native_id = provider.clone();
         let policy = if id == "filtered" {
             catalog_allowlist(&["shared"])
         } else {
             json!({"mode":"passthrough"})
         };
-        state.mutate_providers_immediate(move |store| store.upsert_with_resource(AppKind::Codex,
-            serde_json::from_value(json!({"id":native_id,"name":native_id,"settingsConfig":{"testCodexModelsUrl":url,"modelMapping":policy},
-                "meta":{"providerType":"codex_oauth","authBinding":{"source":"managed_account","authProvider":"codex_oauth","accountId":id,"authIdentityGeneration":1}}})).unwrap(),
-            crate::domain::providers::store::ProviderResourceMetadata{profile_id:Some(ProfileId::parse("codex.openai_oauth").unwrap()),profile_schema_revision:Some(1),revision:1,..Default::default()}
-        )).await.unwrap();
-        configure_test_share_binding(
-            &state,
-            id,
-            AppKind::Codex,
-            provider,
-            ProviderType::CodexOAuth,
-        )
-        .await;
+        bind_oauth_catalog(&state, AppKind::Codex, id, &url, policy).await;
     }
     for id in ["alpha", "beta"] {
         let native = conditional_menu(&state, id, None).await;

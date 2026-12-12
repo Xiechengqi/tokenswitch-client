@@ -13,7 +13,7 @@
   "currentSourceEvidence": [
     {
       "path": "src/api/mod.rs",
-      "sha256": "005b2edec0d56608713adb83997863b253e976494f81ed8c7e528401bcf80a62"
+      "sha256": "6bd0d9b0d73de51a181b3baea2f3be208cfb61ff970548c4294141257aab04c1"
     },
     {
       "path": "src/api/providers.rs",
@@ -25,7 +25,7 @@
     },
     {
       "path": "src/domain/providers/model.rs",
-      "sha256": "1144d5d3d2ec2d86aa765420f70fdd7caef25370a09e74c02c376ce61ff13075"
+      "sha256": "5e3afe67c847ce71b4019ec0e6ea311a43cf727719b1f25175440a652c808d0c"
     },
     {
       "path": "src/domain/providers/model_routing.rs",

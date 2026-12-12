@@ -1525,10 +1525,29 @@ async fn select_codex_share_execution(
     state: &ServerState,
     share_id: &str,
 ) -> Result<ProviderExecution, ProxyError> {
+    select_catalog_share_execution(state, share_id, AppKind::Codex)
+        .await
+        .map(|(execution, _)| execution)
+}
+
+async fn select_catalog_share_execution(
+    state: &ServerState,
+    share_id: &str,
+    app: AppKind,
+) -> Result<(ProviderExecution, Option<u64>), ProxyError> {
     let accounts = state.accounts_snapshot().await;
     let providers = state.providers.read().await;
     let shares = state.shares.read().await;
-    Ok(select_share_execution(&providers, &shares, &accounts, AppKind::Codex, share_id)?.0)
+    let (execution, _) = select_share_execution(&providers, &shares, &accounts, app, share_id)?;
+    let incarnation = execution
+        .managed_account_target()
+        .map(|(_, id)| {
+            accounts
+                .account_incarnation(id)
+                .ok_or_else(|| ProxyError::conflict("Model catalog account disappeared"))
+        })
+        .transpose()?;
+    Ok((execution, incarnation))
 }
 
 fn ensure_codex_oauth_surface(execution: &ProviderExecution) -> Result<(), ProxyError> {
@@ -1586,10 +1605,6 @@ async fn force_refresh_codex_auth_context(
     ensure_managed_credential_persistence_available(state, execution)
 }
 
-fn codex_models_client_version(_client_version: Option<&str>) -> String {
-    crate::codex_identity::configured_version()
-}
-
 /// State owns credential orchestration; this helper never selects an account
 /// and uses only the execution's generation-fenced binding.
 pub(crate) async fn refresh_codex_model_capabilities(
@@ -1617,6 +1632,7 @@ pub(crate) async fn refresh_codex_model_capabilities(
     let version = guard.client_version().to_string();
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         let endpoint = codex_models_manifest_url(execution);
+        let request_started = Instant::now();
         for attempt in 0..2 {
             let context = materialize_codex_auth_context(
                 state,
@@ -1648,8 +1664,14 @@ pub(crate) async fn refresh_codex_model_capabilities(
             // old credential's manifest into the current binding.
             let accounts = accounts_snapshot_for_execution_auth(state, execution).await?;
             execution.materialize_auth(&accounts)?;
+            ensure_codex_catalog_account(execution, &accounts)?;
             if let Some(body) = body {
-                super::codex_models::update_manifest_models_for_version(&stored, &version, &body);
+                super::codex_models::update_manifest_models_for_version(
+                    &stored,
+                    &version,
+                    &body,
+                    request_started,
+                )?;
             }
             break;
         }
@@ -1755,11 +1777,7 @@ fn build_codex_models_request(
         .append_pair("client_version", version);
 
     let mut identity_headers = target_headers.to_vec();
-    replace_or_push_owned_header(
-        &mut identity_headers,
-        "version".to_string(),
-        version.to_string(),
-    );
+    crate::codex_identity::set_client_version(&mut identity_headers, version);
     crate::codex_identity::finalize_owned_headers(&mut identity_headers);
     let mut headers = HeaderMap::new();
     super::outbound_request::insert_target_headers(&mut headers, &identity_headers)?;
@@ -1787,6 +1805,28 @@ pub(crate) struct CodexManifestAccess {
     account_incarnation: Option<u64>,
 }
 
+fn ensure_codex_catalog_account(
+    execution: &ProviderExecution,
+    accounts: &AccountStore,
+) -> Result<(), ProxyError> {
+    if let Some(identity) = execution.codex_catalog_identity() {
+        let id = execution
+            .managed_account_id()
+            .ok_or_else(|| ProxyError::conflict("Codex catalog account disappeared"))?;
+        if accounts.account_incarnation(id) != Some(identity.account_incarnation)
+            || accounts
+                .find_for_provider(ProviderType::CodexOAuth, Some(id))
+                .and_then(crate::domain::accounts::store::effective_codex_workspace_id)
+                != identity.workspace_id
+        {
+            return Err(ProxyError::conflict(
+                "Codex catalog account or workspace changed",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl CodexManifestAccess {
     pub(crate) async fn revalidate(
         &self,
@@ -1797,7 +1837,7 @@ impl CodexManifestAccess {
             state,
             execution,
             Some(&self.share_id),
-            AppKind::Codex,
+            execution.stored.app,
         )
         .await?;
         if let Some((_, id)) = execution.managed_account_target() {
@@ -1805,21 +1845,28 @@ impl CodexManifestAccess {
                 return Err(ProxyError::conflict("Model catalog account was replaced"));
             }
         }
+        ensure_codex_catalog_account(execution, &accounts)?;
         let shares = state.shares.read().await;
         shares
             .check_for_invocation(
                 &self.share_id,
-                AppKind::Codex,
+                execution.stored.app,
                 self.user_email.as_deref(),
                 crate::infra::time::now_ms() as i64,
             )
             .map_err(share_rejection_to_proxy_error)?;
-        ensure_execution_matches_share_binding(execution, &shares, AppKind::Codex, &self.share_id)
+        ensure_execution_matches_share_binding(
+            execution,
+            &shares,
+            execution.stored.app,
+            &self.share_id,
+        )
     }
 }
 
 pub(crate) async fn bind_codex_models_manifest(
     state: &ServerState,
+    app: AppKind,
     headers: &HeaderMap,
     expected_share_id: Option<&str>,
     expected_provider_id: Option<&str>,
@@ -1831,32 +1878,21 @@ pub(crate) async fn bind_codex_models_manifest(
     let (_, guard) = state
         .validate_and_acquire_share_invocation_with_value_text(
             share_id,
-            AppKind::Codex,
+            app,
             request_context.user_email.as_deref(),
             crate::infra::time::now_ms() as i64,
             true,
         )
         .await
         .map_err(share_rejection_to_proxy_error)?;
-    let execution = select_codex_share_execution(state, share_id).await?;
+    let (execution, account_incarnation) =
+        select_catalog_share_execution(state, share_id, app).await?;
     ensure_codex_manifest_binding(
         expected_share_id,
         expected_provider_id,
         Some(share_id),
         &execution.stored.provider.id,
     )?;
-    let account_incarnation = if let Some((_, id)) = execution.managed_account_target() {
-        Some(
-            state
-                .accounts
-                .read()
-                .await
-                .account_incarnation(id)
-                .ok_or_else(|| ProxyError::conflict("Model catalog account disappeared"))?,
-        )
-    } else {
-        None
-    };
     Ok((
         execution,
         CodexManifestAccess {
@@ -1871,7 +1907,6 @@ pub(crate) async fn bind_codex_models_manifest(
 pub(crate) async fn forward_codex_models_manifest(
     state: ServerState,
     headers: HeaderMap,
-    client_version: Option<String>,
     execution: ProviderExecution,
     access: CodexManifestAccess,
 ) -> Result<Response, ProxyError> {
@@ -1892,8 +1927,12 @@ pub(crate) async fn forward_codex_models_manifest(
     let snapshot = state.account_in_flight.snapshot();
     let _account_in_flight_guard =
         acquire_account_in_flight(&state, &execution.stored, &accounts, &snapshot)?;
+    let request_started = Instant::now();
     let endpoint = codex_models_manifest_url(&execution);
-    let version = codex_models_client_version(client_version.as_deref());
+    let version = execution
+        .codex_catalog_identity()
+        .map(|id| id.client_version.clone())
+        .unwrap_or_else(crate::codex_identity::configured_version);
     let project = !matches!(
         &execution.plan.model_policy,
         crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough {
@@ -1966,38 +2005,44 @@ pub(crate) async fn forward_codex_models_manifest(
             )?
         };
         access.revalidate(&state, &execution).await?;
-        if project
-            && (status == StatusCode::NOT_MODIFIED
-                || (status.is_success() && decoded.preserve_content_encoding))
-        {
+        if project && status == StatusCode::NOT_MODIFIED {
             return Err(ProxyError::bad_gateway(
-                "Cannot project the upstream Codex manifest",
+                "Cannot project an absent upstream Codex manifest",
             ));
         }
-        if status.is_success() && !decoded.preserve_content_encoding {
-            super::codex_models::update_manifest_models_for_version(
+        if status.is_success() {
+            if decoded.preserve_content_encoding {
+                return Err(ProxyError::bad_gateway(
+                    "Unsupported Codex model catalog encoding",
+                ));
+            }
+            let (mut manifest, _memory) = super::codex_models::update_manifest_models_for_version(
                 &execution.runtime_stored_view(),
                 &version,
                 &decoded.body,
-            );
-        }
-        if project && status.is_success() {
-            let manifest =
-                super::codex_models::filter_manifest(&decoded.body, |id| {
-                    match &execution.plan.model_policy {
-                        RuntimeModelPolicy::Single { upstream_model } => {
-                            id == upstream_model.trim()
+                request_started,
+            )?;
+            if project {
+                manifest["models"]
+                    .as_array_mut()
+                    .expect("validated Codex manifest")
+                    .retain(|row| {
+                        let id = row["slug"].as_str().expect("validated model slug");
+                        match &execution.plan.model_policy {
+                            RuntimeModelPolicy::Single { upstream_model } => {
+                                id == upstream_model.trim()
+                            }
+                            RuntimeModelPolicy::Passthrough { request_filter } => request_filter
+                                .as_ref()
+                                .is_none_or(|filter| filter.allows(id)),
                         }
-                        RuntimeModelPolicy::Passthrough { request_filter } => request_filter
-                            .as_ref()
-                            .is_none_or(|filter| filter.allows(id)),
-                    }
-                })?;
-            return super::codex_models::projected_manifest_response(
-                serde_json::to_vec(&manifest).map_err(ProxyError::bad_gateway)?,
-                execution.plan.model_policy.request_filter(),
-                &headers,
-            );
+                    });
+                return super::codex_models::projected_manifest_response(
+                    serde_json::to_vec(&manifest).map_err(ProxyError::bad_gateway)?,
+                    execution.plan.model_policy.request_filter(),
+                    &headers,
+                );
+            }
         }
         let mut response = Response::new(Body::from(decoded.body));
         *response.status_mut() = status;
@@ -4412,6 +4457,7 @@ async fn forward_with_attempt_inner(
             );
             if codex::effective_http_status(status, &original_decoded.body)
                 != StatusCode::TOO_MANY_REQUESTS
+                && codex::catalog_rejection(&original_decoded.body).is_none()
                 && codex_image_tool_rejection_body(&original_decoded.body)
             {
                 if let Some(retry_body) =
@@ -4616,6 +4662,29 @@ async fn forward_with_attempt_inner(
                     )?
                 }
             };
+            if status == StatusCode::BAD_REQUEST {
+                if let (Some(model), Some(reason)) = (
+                    final_model.as_deref(),
+                    codex::catalog_rejection(&decoded.body),
+                ) {
+                    let version = target_headers
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case("version"))
+                        .map(|(_, v)| v.as_str());
+                    let observation = match version.and_then(|v| {
+                        super::codex_models::manifest_contains_model_for_version(&stored, model, v)
+                    }) {
+                        Some(true) => "present",
+                        Some(false) => "absent",
+                        None => "unknown",
+                    };
+                    let version = version.unwrap_or("unknown");
+                    request_context.failure_kind = Some("upstream_model_rejected".into());
+                    request_context.error_message = Some(format!(
+                        "Codex {reason} (client_version={version}, account_catalog={observation})"
+                    ));
+                }
+            }
             status = codex::effective_http_status(status, &decoded.body);
             status_code = status.as_u16();
             super::value_metering::buffered_error(
@@ -4666,6 +4735,7 @@ async fn forward_with_attempt_inner(
         }
 
         if status == StatusCode::BAD_REQUEST
+            && request_context.failure_kind.as_deref() != Some("upstream_model_rejected")
             && codex_overflow_compact_eligible(route, &execution, &attempt_context)
         {
             let decoded = match buffered_upstream_body.take() {
@@ -17340,6 +17410,7 @@ struct CodexHttpRelayPolicy {
 }
 
 struct PreparedCodexHttpFallbackTarget {
+    codex_policy: Option<super::codex_request_policy::CodexRequestPolicyMetadata>,
     grok_catalog_hint: Option<crate::state::GrokCatalogHint>,
     http_client: reqwest::Client,
     url: String,
@@ -17490,7 +17561,11 @@ fn run_codex_websocket_http_fallback<'a>(
                     turn.codex_hosted_image_scope = target.codex_hosted_image_scope.take();
                 }
                 let grok_catalog_hint = target.grok_catalog_hint.take();
+                let codex_policy = target.codex_policy.take();
                 let request = build_codex_http_fallback_request(target)?;
+                if let (Some(turn), Some(policy)) = (active_usage_turn.as_mut(), codex_policy) {
+                    apply_codex_policy_metadata(&mut turn.request_context, policy);
+                }
                 if execution.driver_is("oauth.grok_responses") {
                     if let Some(turn) = active_usage_turn.as_mut() {
                         turn.request_context.requested_reasoning_effort =
@@ -18654,11 +18729,11 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
         adapter_request.body = clear_codex_responses_lite_marker_bytes(&adapter_request.body)?;
     }
     execution.finalize_request(&mut adapter_request)?;
-    if !grok {
+    let codex_policy = if !grok {
         let final_model = codex_model_from_body(&adapter_request.body)
             .or_else(|| adapter_request.actual_model.clone())
             .or_else(|| adapter_request.model.clone());
-        let (body, _) = super::codex_request_policy::apply_to_bytes(
+        let (body, policy) = super::codex_request_policy::apply_to_bytes(
             &adapter_request.body,
             &stored,
             final_model.as_deref(),
@@ -18682,7 +18757,10 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
                     ProxyError::bad_request(format!("encode Codex Responses body: {error}"))
                 })?;
         adapter_request.body = super::codex_http::finalize_body(&adapter_request.body)?;
-    }
+        Some(policy)
+    } else {
+        None
+    };
     let mut url = execution.resolve_endpoint(ProxyRoute::CodexResponses, None, &adapter_request)?;
     if grok {
         url = super::grok::chat_upstream_url(&url, grok_cli_profile(execution));
@@ -18771,6 +18849,7 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
         None
     };
     Ok(PreparedCodexHttpFallbackTarget {
+        codex_policy,
         grok_catalog_hint,
         http_client: state.http_client().await,
         url,
@@ -31730,7 +31809,7 @@ pub(super) fn normalize_codex_parallel_tool_calls_for_tools(
 
 fn sanitize_codex_oauth_request_body(body: &mut Value) {
     super::codex_request_policy::normalize_output_budget(body);
-    normalize_codex_oauth_reasoning_effort(body);
+    move_codex_reasoning_effort_alias(body);
 
     if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
         input.retain(|item| {
@@ -31959,30 +32038,25 @@ fn sanitize_codex_oauth_input_item_metadata(item: &mut Value) {
     }
 }
 
-fn normalize_codex_oauth_reasoning_effort(body: &mut Value) {
-    let model = body
-        .get("model")
+fn move_codex_reasoning_effort_alias(body: &mut Value) {
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    let Some(Value::String(alias)) = object.remove("reasoning_effort") else {
+        return;
+    };
+    if object
+        .get("reasoning")
+        .and_then(|value| value.get("effort"))
         .and_then(Value::as_str)
-        .map(str::to_string);
-    let effort = body
-        .pointer("/reasoning/effort")
-        .and_then(Value::as_str)
-        .or_else(|| body.get("reasoning_effort").and_then(Value::as_str))
-        .map(str::to_string);
-
-    if let Some(effort) = effort.as_deref() {
-        let normalized = model.as_deref().map_or_else(
-            || effort.to_string(),
-            |model| super::codex_models::normalize_reasoning_effort(model, effort),
-        );
-        if !body.get("reasoning").is_some_and(Value::is_object) {
-            body["reasoning"] = Value::Object(serde_json::Map::new());
-        }
-        body["reasoning"]["effort"] = Value::String(normalized);
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return;
     }
-    if let Some(object) = body.as_object_mut() {
-        object.remove("reasoning_effort");
+    if !object.get("reasoning").is_some_and(Value::is_object) {
+        object.insert("reasoning".into(), serde_json::json!({}));
     }
+    object["reasoning"]["effort"] = Value::String(alias);
 }
 
 fn is_codex_oauth_server_item_id(id: &str) -> bool {
@@ -35041,6 +35115,7 @@ mod tests {
     include!("forwarder/codex_r4_tests.rs");
     include!("forwarder/codex_r6_tests.rs");
     include!("forwarder/codex62_tests.rs");
+    include!("forwarder/codex63_tests.rs");
     include!("forwarder/codex_wire_tests.rs");
     include!("forwarder/codex_images_policy_tests.rs");
     include!("forwarder/claude_timing_tests.rs");
@@ -35407,6 +35482,7 @@ mod tests {
     #[test]
     fn grok_http_fallback_uses_one_protocol_accept_header() {
         let target = PreparedCodexHttpFallbackTarget {
+            codex_policy: None,
             grok_catalog_hint: None,
             http_client: reqwest::Client::new(),
             url: "https://example.invalid/v1/responses".to_string(),
@@ -35678,22 +35754,6 @@ mod tests {
         assert_eq!(retry.attempt, Some(2));
         assert_eq!(retry.retry_count, Some(1));
         assert_eq!(retry.error_code.as_deref(), Some("cached_stale"));
-    }
-
-    #[test]
-    fn codex_models_client_version_uses_server_identity() {
-        assert_eq!(
-            codex_models_client_version(Some("  codex-cli/9.9.9  ")),
-            crate::codex_identity::configured_version()
-        );
-        assert_eq!(
-            codex_models_client_version(Some("   ")),
-            crate::codex_identity::configured_version()
-        );
-        assert_eq!(
-            codex_models_client_version(None),
-            crate::codex_identity::configured_version()
-        );
     }
 
     #[tokio::test]
@@ -48556,7 +48616,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
     }
 
     #[test]
-    fn normalize_codex_oauth_gates_reasoning_and_strips_invalid_message_ids() {
+    fn codex_oauth_cleanup_preserves_effort_for_final_model_and_strips_invalid_message_ids() {
         let normalized = normalize_codex_oauth_responses_body(
             json!({
                 "model": "gpt-5.6-luna",
@@ -48570,7 +48630,10 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             None,
             CodexImageToolStripPolicy::Never,
         );
-        assert_eq!(normalized.pointer("/reasoning/effort"), Some(&json!("max")));
+        assert_eq!(
+            normalized.pointer("/reasoning/effort"),
+            Some(&json!("ultra"))
+        );
         assert!(normalized.pointer("/input/0/id").is_none());
         assert!(normalized.pointer("/input/1/id").is_none());
         assert_eq!(normalized.pointer("/input/2/id"), Some(&json!("item_call")));

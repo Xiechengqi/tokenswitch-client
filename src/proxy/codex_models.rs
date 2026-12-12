@@ -33,7 +33,18 @@ const TEXT_ONLY: &[&str] = &["text"];
 const PRIORITY: &[&str] = &["priority"];
 const NO_SERVICE_TIERS: &[&str] = &[];
 
-pub(crate) const BUILTIN_CODEX_MODELS: &[CodexModelCapability] = &[
+// Additional defaults for the managed OAuth driver. Share discovery uses account rows.
+const ASTRA_63: CodexModelCapability = CodexModelCapability {
+    id: "gpt-6.3-astra",
+    reasoning_efforts: GPT_6_ASTRA_EFFORTS,
+    input_modalities: TEXT_IMAGE,
+    service_tiers: PRIORITY,
+    use_responses_lite: true,
+    context_window: Some(272_000),
+    supports_reasoning_effort_updates: Some(true),
+};
+
+const BUILTIN_CODEX_MODELS: &[CodexModelCapability] = &[
     CodexModelCapability {
         id: "gpt-6.2-sol",
         reasoning_efforts: GPT_6_ASTRA_EFFORTS,
@@ -153,32 +164,65 @@ pub(crate) enum CapabilitySupport {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ResolvedCodexModelCapability {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_efforts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub input_modalities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tiers: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub use_responses_lite: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_search_tool: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_reasoning_effort_updates: Option<bool>,
 }
 
+impl ResolvedCodexModelCapability {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut bytes = self
+            .default_reasoning_effort
+            .as_ref()
+            .map_or(0, String::capacity);
+        for values in [
+            &self.reasoning_efforts,
+            &self.input_modalities,
+            &self.service_tiers,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            bytes += values.capacity() * std::mem::size_of::<String>();
+            bytes += values.iter().map(String::capacity).sum::<usize>();
+        }
+        bytes
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ManifestModelCapability {
-    id: String,
-    reasoning_efforts: Option<Vec<String>>,
-    input_modalities: Option<Vec<String>>,
-    service_tiers: Option<Vec<String>>,
-    use_responses_lite: Option<bool>,
-    context_window: Option<u64>,
-    supports_search_tool: Option<bool>,
-    supports_reasoning_effort_updates: Option<bool>,
+pub(crate) struct ManifestModelCapability {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub listed: bool,
+    pub capabilities: ResolvedCodexModelCapability,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ManifestModelScope {
     account_id: String,
+    account_incarnation: Option<u64>,
+    workspace_id: Option<String>,
     auth_identity_generation: u64,
     client_version: String,
 }
@@ -188,6 +232,7 @@ struct ManifestModelCacheEntry {
     scope: ManifestModelScope,
     models: Vec<ManifestModelCapability>,
     expires_at: Instant,
+    request_started: Instant,
     _memory: ResidentMemoryReservation,
 }
 
@@ -221,57 +266,54 @@ impl ManifestModelCache {
         self.replace(scope, models)
     }
 
+    #[cfg(test)]
     fn replace(
         &mut self,
         scope: Option<ManifestModelScope>,
         models: Vec<ManifestModelCapability>,
     ) -> usize {
-        let Some(scope) = scope else {
-            return 0;
-        };
+        self.install(scope, models, Instant::now())
+    }
+
+    fn install(
+        &mut self,
+        scope: Option<ManifestModelScope>,
+        models: Vec<ManifestModelCapability>,
+        request_started: Instant,
+    ) -> usize {
+        let Some(scope) = scope else { return 0 };
+        let previous = self.entries.iter().find(|entry| entry.scope == scope);
+        if let Some(newer) = previous.filter(|entry| entry.request_started > request_started) {
+            return newer.models.len();
+        }
+        let previous_count = previous.map_or(0, |entry| entry.models.len());
         let bytes = models.iter().fold(
             scope
                 .account_id
                 .capacity()
                 .saturating_add(scope.client_version.capacity())
+                .saturating_add(scope.workspace_id.as_ref().map_or(0, String::capacity))
                 .saturating_add(
                     models
                         .capacity()
                         .saturating_mul(std::mem::size_of::<ManifestModelCapability>()),
                 ),
             |bytes, model| {
-                [
-                    &model.reasoning_efforts,
-                    &model.input_modalities,
-                    &model.service_tiers,
-                ]
-                .into_iter()
-                .fold(
-                    bytes.saturating_add(model.id.capacity()),
-                    |bytes, values| {
-                        values.as_ref().map_or(bytes, |values| {
-                            values.iter().fold(
-                                bytes.saturating_add(
-                                    values
-                                        .capacity()
-                                        .saturating_mul(std::mem::size_of::<String>()),
-                                ),
-                                |bytes, value| bytes.saturating_add(value.capacity()),
-                            )
-                        })
-                    },
-                )
+                bytes
+                    .saturating_add(model.id.capacity())
+                    .saturating_add(model.display_name.as_ref().map_or(0, String::capacity))
+                    .saturating_add(model.capabilities.heap_bytes())
             },
         );
         let Some(memory) = self.parent.reserve(bytes) else {
-            return self.model_ids(Some(&scope)).len();
+            return previous_count;
         };
         if self.index_memory.is_none() {
             let Some(index_memory) = self.parent.reserve(
                 MANIFEST_CACHE_SCOPE_LIMIT
                     .saturating_mul(std::mem::size_of::<ManifestModelCacheEntry>()),
             ) else {
-                return self.model_ids(Some(&scope)).len();
+                return previous_count;
             };
             self.entries = Vec::with_capacity(MANIFEST_CACHE_SCOPE_LIMIT);
             self.index_memory = Some(index_memory);
@@ -285,11 +327,13 @@ impl ManifestModelCache {
             scope,
             models,
             expires_at: Instant::now() + MANIFEST_TTL,
+            request_started,
             _memory: memory,
         });
         model_count
     }
 
+    #[cfg(test)]
     fn model_ids(&self, scope: Option<&ManifestModelScope>) -> Vec<String> {
         let Some(scope) = scope else {
             return Vec::new();
@@ -308,13 +352,7 @@ impl ManifestModelCache {
             .iter()
             .rev()
             .find(|entry| &entry.scope == scope && entry.expires_at > Instant::now())?;
-        let model = normalize_model_id(model);
-        Some(
-            entry
-                .models
-                .iter()
-                .any(|entry| normalize_model_id(&entry.id) == model),
-        )
+        Some(entry.models.iter().any(|entry| entry.id == model))
     }
 
     fn capability(
@@ -323,14 +361,13 @@ impl ManifestModelCache {
         model: &str,
     ) -> Option<ManifestModelCapability> {
         let scope = scope?;
-        let model = normalize_model_id(model);
         self.entries
             .iter()
             .rev()
             .find(|entry| &entry.scope == scope && entry.expires_at > Instant::now())?
             .models
             .iter()
-            .find(|capability| normalize_model_id(&capability.id) == model)
+            .find(|capability| capability.id == model)
             .cloned()
     }
 }
@@ -341,53 +378,54 @@ fn manifest_model_cache() -> &'static RwLock<ManifestModelCache> {
 }
 
 fn manifest_model_scope(provider: &StoredProvider) -> Option<ManifestModelScope> {
-    let binding = provider.provider.meta.as_ref()?.auth_binding.as_ref()?;
+    if provider.provider_type != crate::domain::providers::model::ProviderType::CodexOAuth {
+        return None;
+    }
+    let meta = provider.provider.meta.as_ref()?;
+    let binding = meta.auth_binding.as_ref()?;
     let account_id = binding.account_id.as_deref()?.trim();
     if account_id.is_empty() {
         return None;
     }
+    let identity = meta.codex_catalog_identity.as_ref();
     Some(ManifestModelScope {
-        account_id: account_id.to_string(),
+        account_id: account_id.to_owned(),
+        account_incarnation: identity.map(|id| id.account_incarnation),
+        workspace_id: identity.and_then(|id| id.workspace_id.clone()),
         auth_identity_generation: binding.auth_identity_generation?,
-        client_version: crate::codex_identity::configured_version(),
+        client_version: identity
+            .map(|id| id.client_version.clone())
+            .unwrap_or_else(crate::codex_identity::configured_version),
     })
 }
 
 #[cfg(test)]
-pub(crate) fn update_manifest_models(provider: &StoredProvider, body: &[u8]) -> usize {
-    update_manifest_models_for_version(provider, &crate::codex_identity::configured_version(), body)
+pub(crate) fn update_manifest_models(provider: &StoredProvider, body: &[u8]) {
+    update_manifest_models_for_version(
+        provider,
+        &crate::codex_identity::configured_version(),
+        body,
+        Instant::now(),
+    )
+    .unwrap();
 }
 
 pub(crate) fn update_manifest_models_for_version(
     provider: &StoredProvider,
     version: &str,
     body: &[u8],
-) -> usize {
+    request_started: Instant,
+) -> Result<(Value, ResidentMemoryReservation), super::ProxyError> {
+    let manifest = parse_manifest(body)?;
     let scope = manifest_model_scope(provider).map(|mut scope| {
-        scope.client_version = version.to_string();
+        scope.client_version = version.to_owned();
         scope
     });
-    let previous_count = || {
-        manifest_model_cache()
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .model_ids(scope.as_ref())
-            .len()
-    };
-    let Some(_working_memory) =
-        process_resident_memory().reserve(super::request_memory::json_parse_working_bytes(body))
-    else {
-        return previous_count();
-    };
-    let Some(models) = parse_manifest_models(body) else {
-        return previous_count();
-    };
-    // Parsing is outside the global cache lock; only bounded snapshot install
-    // and eviction need exclusive access.
     manifest_model_cache()
         .write()
         .unwrap_or_else(|p| p.into_inner())
-        .replace(scope, models)
+        .install(scope, manifest.models, request_started);
+    Ok((manifest.document, manifest.memory))
 }
 
 /// One bounded singleflight slot per identity/version, independent of inference leases.
@@ -451,8 +489,11 @@ pub(crate) async fn manifest_refresh_guard(
                     .position(|flight| Arc::strong_count(flight) == 1)?;
                 flights.remove(index);
             }
-            let memory = process_resident_memory()
-                .reserve(2048 + scope.account_id.len() + scope.client_version.len())?;
+            let memory = process_resident_memory().reserve(
+                2048 + scope.account_id.len()
+                    + scope.client_version.len()
+                    + scope.workspace_id.as_ref().map_or(0, String::len),
+            )?;
             let flight = Arc::new(ManifestRefreshFlight {
                 scope,
                 gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -470,79 +511,125 @@ pub(crate) async fn manifest_refresh_guard(
     })
 }
 
+pub(crate) struct ParsedManifest {
+    document: Value,
+    pub(crate) models: Vec<ManifestModelCapability>,
+    memory: ResidentMemoryReservation,
+}
+
+pub(crate) fn parse_manifest(body: &[u8]) -> Result<ParsedManifest, super::ProxyError> {
+    let memory = process_resident_memory()
+        .reserve(super::request_memory::json_parse_working_bytes(body))
+        .ok_or_else(super::ProxyError::request_memory_exhausted)?;
+    let invalid = || super::ProxyError::bad_gateway("Invalid native Codex model manifest");
+    let document = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let models = manifest_rows(&document).ok_or_else(invalid)?;
+    Ok(ParsedManifest {
+        document,
+        models,
+        memory,
+    })
+}
+
+#[cfg(test)]
 fn parse_manifest_models(body: &[u8]) -> Option<Vec<ManifestModelCapability>> {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return None;
-    };
+    Some(parse_manifest(body).ok()?.models)
+}
+
+fn manifest_rows(value: &Value) -> Option<Vec<ManifestModelCapability>> {
     let models = value.get("models")?.as_array()?;
     if models.len() > 512 {
         return None;
     }
     let mut parsed = BTreeMap::new();
     for model in models {
-        let Some(id) = model
-            .get("slug")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|slug| valid_capability_token(slug, 128))
-        else {
-            continue;
-        };
-        if parsed.contains_key(id) {
+        let id = model.get("slug")?.as_str()?;
+        if !valid_capability_token(id, 128) || parsed.contains_key(&id.to_ascii_lowercase()) {
             return None;
         }
+        let optional_text = |key| match model.get(key) {
+            None | Some(Value::Null) => Some(None),
+            Some(value) => Some(Some(value.as_str()?)),
+        };
+        let visibility = optional_text("visibility")?;
+        let display_name = optional_text("display_name")?.map(|label| {
+            label
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(160)
+                .collect::<String>()
+        });
+        let input_modalities = parse_capability_values(model, "input_modalities", None)?;
+        let listed = visibility.is_none_or(|v| v == "list")
+            && input_modalities
+                .as_ref()
+                .is_none_or(|values| values.iter().any(|v| v == "text"));
+        let limit = |key| match model.get(key) {
+            None | Some(Value::Null) => Some(None),
+            Some(value) => Some(Some(value.as_u64()?).filter(|n| *n > 0)),
+        };
+        let flag = |key| match model.get(key) {
+            None | Some(Value::Null) => Some(None),
+            Some(value) => Some(Some(value.as_bool()?)),
+        };
+        let capabilities = ResolvedCodexModelCapability {
+            reasoning_efforts: parse_capability_values(
+                model,
+                "supported_reasoning_levels",
+                Some("effort"),
+            )?,
+            input_modalities,
+            service_tiers: parse_capability_values(model, "service_tiers", Some("id"))?,
+            use_responses_lite: flag("use_responses_lite")?,
+            context_window: limit("context_window")?,
+            max_context_window: limit("max_context_window")?,
+            max_output_tokens: limit("max_output_tokens")?,
+            default_reasoning_effort: optional_text("default_reasoning_level")?
+                .filter(|s| valid_capability_token(s, 64))
+                .map(str::to_ascii_lowercase),
+            supports_search_tool: flag("supports_search_tool")?,
+            supports_reasoning_effort_updates: flag("supports_reasoning_effort_updates")?,
+        };
         parsed.insert(
-            id.to_string(),
+            id.to_ascii_lowercase(),
             ManifestModelCapability {
                 id: id.to_string(),
-                reasoning_efforts: parse_capability_values(
-                    model,
-                    "supported_reasoning_levels",
-                    "effort",
-                ),
-                input_modalities: parse_string_capability_values(model, "input_modalities"),
-                service_tiers: parse_capability_values(model, "service_tiers", "id"),
-                use_responses_lite: model.get("use_responses_lite").and_then(Value::as_bool),
-                context_window: model.get("context_window").and_then(Value::as_u64),
-                supports_search_tool: model.get("supports_search_tool").and_then(Value::as_bool),
-                supports_reasoning_effort_updates: model
-                    .get("supports_reasoning_effort_updates")
-                    .and_then(Value::as_bool),
+                display_name,
+                listed,
+                capabilities,
             },
         );
     }
     Some(parsed.into_values().collect())
 }
 
-fn parse_capability_values(model: &Value, array_key: &str, value_key: &str) -> Option<Vec<String>> {
-    let values = model.get(array_key)?.as_array()?;
+fn parse_capability_values(
+    model: &Value,
+    field: &str,
+    member: Option<&str>,
+) -> Option<Option<Vec<String>>> {
+    let Some(value) = model.get(field).filter(|v| !v.is_null()) else {
+        return Some(None);
+    };
+    let values = value.as_array()?;
     if values.len() > 64 {
         return None;
     }
-    Some(normalize_capability_values(values.iter().filter_map(
-        |value| value.get(value_key).and_then(Value::as_str),
-    )))
-}
-
-fn parse_string_capability_values(model: &Value, array_key: &str) -> Option<Vec<String>> {
-    let values = model.get(array_key)?.as_array()?;
-    if values.len() > 64 {
-        return None;
+    let mut parsed = Vec::with_capacity(values.len());
+    for value in values {
+        let token = match member {
+            Some(key) => value.get(key)?.as_str()?,
+            None => value.as_str()?,
+        };
+        if !valid_capability_token(token, 64) {
+            return None;
+        }
+        let token = token.to_ascii_lowercase();
+        if !parsed.contains(&token) {
+            parsed.push(token)
+        }
     }
-    Some(normalize_capability_values(
-        values.iter().filter_map(Value::as_str),
-    ))
-}
-
-fn normalize_capability_values<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut values = values
-        .map(str::trim)
-        .filter(|value| valid_capability_token(value, 64))
-        .map(|value| value.to_ascii_lowercase())
-        .collect::<Vec<_>>();
-    values.sort();
-    values.dedup();
-    values
+    Some(Some(parsed))
 }
 
 fn valid_capability_token(value: &str, max_len: usize) -> bool {
@@ -553,29 +640,40 @@ fn valid_capability_token(value: &str, max_len: usize) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-pub(crate) fn manifest_model_ids(provider: &StoredProvider) -> Vec<String> {
-    let scope = manifest_model_scope(provider);
-    manifest_model_cache()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .model_ids(scope.as_ref())
-}
-
 /// None means no fresh account manifest, including failed or expired fetches.
 /// A fresh empty manifest is authoritative and returns Some(false).
 pub(crate) fn manifest_contains_model(provider: &StoredProvider, model: &str) -> Option<bool> {
     let scope = manifest_model_scope(provider)?;
+    manifest_model_cache()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_model(&scope, model)
+}
+
+pub(super) fn manifest_contains_model_for_version(
+    provider: &StoredProvider,
+    model: &str,
+    version: &str,
+) -> Option<bool> {
+    let mut scope = manifest_model_scope(provider)?;
+    scope.client_version = version.to_owned();
     let cache = manifest_model_cache()
         .read()
         .unwrap_or_else(|p| p.into_inner());
     cache.contains_model(&scope, model)
 }
 
-pub(crate) fn capability_for_model(model: &str) -> Option<&'static CodexModelCapability> {
+fn builtin_capability(
+    provider: &StoredProvider,
+    model: &str,
+) -> Option<&'static CodexModelCapability> {
+    if model == ASTRA_63.id
+        && provider.provider_type == crate::domain::providers::model::ProviderType::CodexOAuth
+    {
+        return Some(&ASTRA_63);
+    }
     let model = normalize_model_id(model);
-    BUILTIN_CODEX_MODELS
-        .iter()
-        .find(|capability| model == capability.id)
+    BUILTIN_CODEX_MODELS.iter().find(|cap| model == cap.id)
 }
 
 pub(crate) fn resolved_capability_for_model(
@@ -585,42 +683,30 @@ pub(crate) fn resolved_capability_for_model(
     let manifest = manifest_model_cache()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .capability(manifest_model_scope(provider).as_ref(), model);
-    let builtin = capability_for_model(model);
-    if manifest.is_none() && builtin.is_none() {
-        return None;
-    }
-    Some(ResolvedCodexModelCapability {
-        reasoning_efforts: manifest
-            .as_ref()
-            .and_then(|capability| capability.reasoning_efforts.clone())
-            .or_else(|| builtin.map(|capability| strings(capability.reasoning_efforts))),
-        input_modalities: manifest
-            .as_ref()
-            .and_then(|capability| capability.input_modalities.clone())
-            .or_else(|| builtin.map(|capability| strings(capability.input_modalities))),
-        service_tiers: manifest
-            .as_ref()
-            .and_then(|capability| capability.service_tiers.clone())
-            .or_else(|| builtin.map(|capability| strings(capability.service_tiers))),
-        use_responses_lite: manifest
-            .as_ref()
-            .and_then(|capability| capability.use_responses_lite)
-            .or_else(|| builtin.map(|capability| capability.use_responses_lite)),
-        context_window: manifest
-            .as_ref()
-            .and_then(|capability| capability.context_window)
-            .or_else(|| builtin.and_then(|capability| capability.context_window)),
-        supports_reasoning_effort_updates: manifest
-            .as_ref()
-            .and_then(|capability| capability.supports_reasoning_effort_updates)
-            .or_else(|| {
-                builtin.and_then(|capability| capability.supports_reasoning_effort_updates)
-            }),
-        supports_search_tool: manifest
-            .as_ref()
-            .and_then(|capability| capability.supports_search_tool),
-    })
+        .capability(manifest_model_scope(provider).as_ref(), model)
+        .map(|row| row.capabilities);
+    let builtin = builtin_capability(provider, model);
+    let Some(builtin) = builtin else {
+        return manifest;
+    };
+    let mut merged = manifest.unwrap_or_default();
+    merged
+        .reasoning_efforts
+        .get_or_insert_with(|| strings(builtin.reasoning_efforts));
+    merged
+        .input_modalities
+        .get_or_insert_with(|| strings(builtin.input_modalities));
+    merged
+        .service_tiers
+        .get_or_insert_with(|| strings(builtin.service_tiers));
+    merged
+        .use_responses_lite
+        .get_or_insert(builtin.use_responses_lite);
+    merged.context_window = merged.context_window.or(builtin.context_window);
+    merged.supports_reasoning_effort_updates = merged
+        .supports_reasoning_effort_updates
+        .or(builtin.supports_reasoning_effort_updates);
+    Some(merged)
 }
 
 pub(crate) fn responses_lite_support(provider: &StoredProvider, model: &str) -> CapabilitySupport {
@@ -634,14 +720,10 @@ pub(crate) fn responses_lite_support(provider: &StoredProvider, model: &str) -> 
 }
 
 pub(crate) fn service_tier_support(
-    provider: &StoredProvider,
-    model: &str,
+    capability: Option<&ResolvedCodexModelCapability>,
     service_tier: &str,
 ) -> CapabilitySupport {
-    let Some(capability) = resolved_capability_for_model(provider, model) else {
-        return CapabilitySupport::Unknown;
-    };
-    let Some(service_tiers) = capability.service_tiers else {
+    let Some(service_tiers) = capability.and_then(|cap| cap.service_tiers.as_ref()) else {
         return CapabilitySupport::Unknown;
     };
     if service_tiers
@@ -710,39 +792,6 @@ fn strip_structured_string_lengths(schema: &mut Value) {
         object.remove("maxLength");
         super::tool_schema::visit_subschemas(object, strip_structured_string_lengths);
     }
-}
-
-/// Preserve the entire native descriptor, including future fields and visibility.
-pub(crate) fn filter_manifest(
-    body: &[u8],
-    allows: impl Fn(&str) -> bool,
-) -> Result<serde_json::Value, super::ProxyError> {
-    let mut manifest: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|_| super::ProxyError::bad_gateway("Invalid native Codex manifest"))?;
-    let rows = manifest
-        .get_mut("models")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or_else(|| super::ProxyError::bad_gateway("Missing native Codex model list"))?;
-    if rows
-        .iter()
-        .any(|row| row["slug"].as_str().is_none_or(|s| s.trim().is_empty()))
-    {
-        return Err(super::ProxyError::bad_gateway(
-            "Invalid native Codex model slug",
-        ));
-    }
-    rows.retain(|row| row["slug"].as_str().is_some_and(&allows));
-    let mut slugs = std::collections::HashSet::new();
-    if rows
-        .iter()
-        .filter_map(|row| row["slug"].as_str())
-        .any(|slug| !slugs.insert(slug))
-    {
-        return Err(super::ProxyError::bad_gateway(
-            "Duplicate native Codex model slug",
-        ));
-    }
-    Ok(manifest)
 }
 
 pub(crate) fn projected_manifest_response(
@@ -888,6 +937,87 @@ mod tests {
     }
 
     #[test]
+    fn codex63_manifest_ignores_late_results_and_isolates_incarnations_and_workspaces() {
+        let mut provider = manifest_provider("astra-isolation", 1);
+        let meta = provider.provider.meta.as_mut().unwrap();
+        let identity = |account_incarnation, workspace_id| {
+            crate::domain::providers::model::CodexCatalogIdentity {
+                account_incarnation,
+                workspace_id,
+                client_version: "0.177.1".into(),
+            }
+        };
+        meta.codex_catalog_identity = Some(identity(11, Some("workspace-a".into())));
+        let scope = manifest_model_scope(&provider).unwrap();
+        let start = Instant::now();
+        let mut cache = ManifestModelCache::default();
+        cache.install(
+            Some(scope.clone()),
+            vec![manifest_model("gpt-6.3-astra")],
+            start,
+        );
+        cache.install(
+            Some(scope.clone()),
+            Vec::new(),
+            start - Duration::from_secs(1),
+        );
+        assert_eq!(cache.contains_model(&scope, "gpt-6.3-astra"), Some(true));
+        for id in [
+            "gpt_6.3_astra",
+            "GPT-6.3-ASTRA",
+            "Astra",
+            "provider/gpt-6.3-astra",
+            "gpt-5.5",
+        ] {
+            assert_eq!(cache.contains_model(&scope, id), Some(false));
+            assert!(cache.capability(Some(&scope), id).is_none());
+        }
+        for (incarnation, workspace) in [
+            (12, Some("workspace-a".into())),
+            (11, Some("workspace-b".into())),
+        ] {
+            provider
+                .provider
+                .meta
+                .as_mut()
+                .unwrap()
+                .codex_catalog_identity = Some(identity(incarnation, workspace));
+            assert_eq!(
+                cache.contains_model(&manifest_model_scope(&provider).unwrap(), "gpt-6.3-astra"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn codex63_persistent_requires_an_explicit_account_capability() {
+        let provider = manifest_provider("astra63-persistent", 1);
+        let model = "gpt-6.3-astra";
+        let original = json!({"model":model,"input":[{"type":"configuration_update","reasoning":{"effort":"persistent"}}]});
+        let apply = |body: &mut Value| {
+            let intent = crate::proxy::codex_request_policy::extract_intent(body);
+            crate::proxy::codex_request_policy::apply(body, &provider, Some(model), false, &intent)
+        };
+        assert!(apply(&mut original.clone()).is_err());
+        update_manifest_models(&provider,br#"{"models":[{"slug":"gpt-6.3-astra","supported_reasoning_levels":[{"effort":"persistent"}],"supports_reasoning_effort_updates":true}]}"#);
+        let mut body = original.clone();
+        let policy = apply(&mut body).unwrap();
+        assert_eq!(body, original);
+        assert_eq!(
+            policy.effective_reasoning_effort.as_deref(),
+            Some("persistent")
+        );
+        assert!(update_manifest_models_for_version(
+            &provider,
+            &crate::codex_identity::configured_version(),
+            br#"{"models":[{"slug":"gpt-6.3-astra","supported_reasoning_levels":[{}]}]}"#,
+            Instant::now()
+        )
+        .is_err());
+        assert!(apply(&mut body).is_ok());
+    }
+
+    #[test]
     fn manifest_parser_rejects_duplicates_and_bounds_model_count() {
         assert!(parse_manifest_models(
             br#"{"models":[{"slug":"duplicate"},{"slug":"duplicate"}]}"#
@@ -901,8 +1031,11 @@ mod tests {
                 .is_none()
         );
         let parsed = parse_manifest_models(br#"{"models":[{"slug":"gpt-6.2-sol","supports_reasoning_effort_updates":true,"context_window":500000}]}"#).unwrap();
-        assert_eq!(parsed[0].supports_reasoning_effort_updates, Some(true));
-        assert_eq!(parsed[0].context_window, Some(500_000));
+        assert_eq!(
+            parsed[0].capabilities.supports_reasoning_effort_updates,
+            Some(true)
+        );
+        assert_eq!(parsed[0].capabilities.context_window, Some(500_000));
     }
 
     #[test]
@@ -930,6 +1063,7 @@ mod tests {
         );
 
         for (model, websocket, lite) in [
+            ("gpt-6.3-astra", true, true),
             ("gpt-6-astra", false, true),
             ("gpt-6-astra", true, false),
             ("gpt-5.6-luna", true, true),
@@ -997,11 +1131,10 @@ mod tests {
     }
 
     #[test]
-    fn manifest_models_are_validated_sorted_and_ignore_invalid_ids() {
-        let models = parse_manifest_models(
-            br#"{"models":[{"slug":"gpt-5.6-sol"},{"slug":" gpt-5.5 "},{"slug":"bad/model"},{"slug":""},{"id":"ignored"}]}"#,
-        )
-        .unwrap();
+    fn manifest_rows_are_sorted_and_a_malformed_row_invalidates_the_snapshot() {
+        let models =
+            parse_manifest_models(br#"{"models":[{"slug":"gpt-5.6-sol"},{"slug":"gpt-5.5"}]}"#)
+                .unwrap();
         assert_eq!(
             models
                 .iter()
@@ -1009,6 +1142,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["gpt-5.5".to_string(), "gpt-5.6-sol".to_string()]
         );
+        for row in [
+            json!({"slug":" bad "}),
+            json!({"slug":"bad/model"}),
+            json!({"id":"ignored"}),
+            json!({}),
+        ] {
+            assert!(parse_manifest_models(
+                &serde_json::to_vec(&json!({"models":[{"slug":"valid"},row]})).unwrap()
+            )
+            .is_none());
+        }
         assert!(parse_manifest_models(b"not-json").is_none());
         assert!(parse_manifest_models(br#"{"models":null}"#).is_none());
     }
@@ -1020,15 +1164,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(models[0].id, "known-empty");
-        assert_eq!(models[0].service_tiers, Some(Vec::new()));
-        assert_eq!(models[0].reasoning_efforts, Some(vec!["high".to_string()]));
-        assert_eq!(models[0].context_window, Some(400000));
-        assert_eq!(models[0].supports_search_tool, Some(true));
+        assert_eq!(models[0].capabilities.service_tiers, Some(Vec::new()));
+        assert_eq!(
+            models[0].capabilities.reasoning_efforts,
+            Some(vec!["high".to_string()])
+        );
+        assert_eq!(models[0].capabilities.context_window, Some(400000));
+        assert_eq!(models[0].capabilities.supports_search_tool, Some(true));
         assert_eq!(models[1].id, "unknown-fields");
-        assert_eq!(models[1].service_tiers, None);
-        assert_eq!(models[1].reasoning_efforts, None);
-        assert_eq!(models[1].context_window, None);
-        assert_eq!(models[1].supports_search_tool, None);
+        assert_eq!(models[1].capabilities.service_tiers, None);
+        assert_eq!(models[1].capabilities.reasoning_efforts, None);
+        assert_eq!(models[1].capabilities.context_window, None);
+        assert_eq!(models[1].capabilities.supports_search_tool, None);
     }
 
     #[test]
@@ -1065,15 +1212,24 @@ mod tests {
         );
 
         assert_eq!(
-            service_tier_support(&provider, "manifest-supported", "priority"),
+            service_tier_support(
+                resolved_capability_for_model(&provider, "manifest-supported").as_ref(),
+                "priority"
+            ),
             CapabilitySupport::Supported
         );
         assert_eq!(
-            service_tier_support(&provider, "manifest-unsupported", "priority"),
+            service_tier_support(
+                resolved_capability_for_model(&provider, "manifest-unsupported").as_ref(),
+                "priority"
+            ),
             CapabilitySupport::Unsupported
         );
         assert_eq!(
-            service_tier_support(&provider, "manifest-unknown", "priority"),
+            service_tier_support(
+                resolved_capability_for_model(&provider, "manifest-unknown").as_ref(),
+                "priority"
+            ),
             CapabilitySupport::Unknown
         );
     }
@@ -1167,7 +1323,7 @@ mod tests {
         let mut cache = ManifestModelCache::with_parent(parent.clone());
         let scope = manifest_model_scope(&manifest_provider("owner-account", 1));
         let mut model = manifest_model("large-capability");
-        model.reasoning_efforts = Some(vec!["effort".repeat(1000)]);
+        model.capabilities.reasoning_efforts = Some(vec!["effort".repeat(1000)]);
         assert_eq!(cache.replace(scope.clone(), vec![model]), 1);
         let large = parent.snapshot().used_bytes;
         assert!(large > 6_000);
@@ -1211,13 +1367,9 @@ mod tests {
     fn manifest_model(id: &str) -> ManifestModelCapability {
         ManifestModelCapability {
             id: id.to_string(),
-            reasoning_efforts: None,
-            input_modalities: None,
-            service_tiers: None,
-            use_responses_lite: None,
-            context_window: None,
-            supports_search_tool: None,
-            supports_reasoning_effort_updates: None,
+            display_name: None,
+            listed: true,
+            capabilities: Default::default(),
         }
     }
 }

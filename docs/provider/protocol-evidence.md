@@ -439,6 +439,14 @@ The final build and unmodified `scripts/smoke/smoke-local.sh` passed all 10 loca
 
 Publication preflight on `907a178` also integrated the already committed Share UI changes into the generated Web assets. Web typecheck, 60 files / 436 tests, production build, asset-size checks and cargo check of the refreshed embedded resources passed. Provider presentation/Phase 0/coverage/UI matrix, Web i18n/runtime and docs-index audits passed. Rust src/tests remain byte-identical to the full validation digest above; the earlier 429-test Web receipt describes the preceding UI snapshot.
 
+## 2026-12-12 OpenAI OAuth GPT-6.3 Astra
+
+只读比对锁定 CLIProxyAPI `f54522960` 和 codex2api `f673d80d`。CLIProxyAPI 的 `internal/registry/models/codex_client_models.json` 在精确 slug `gpt-6.3-astra` 上列出 272000 上下文、872000 最大上下文、文本/图片/音频、默认 `medium`、`low/medium/high/xhigh/max/ultra/persistent`、推理更新、Lite、Code Mode 和 `priority`。该行声明最低客户端 `0.177.0`，同仓抓取工具默认 `0.177.1`。通用模型表的 Team、Plus 和 Pro 条目另列 128000 输出上限且推理等级止于 max。原生目录中 `gpt-5.5` 可以显示相同名称。codex2api 按实际出站身份查询目录，`proxy/codex_unsupported_model_gate.go` 说明同样的 HTTP 400 可能涉及账号权益或客户端版本。参考项目的套餐推断和多账号冷却不适用于固定 Share。
+
+本仓普通目录和原生目录共用行校验，区分有效空数组、策略过滤后的空列表与损坏的上游响应。普通目录只投影已声明字段，原生保留未知字段和可见性。推理能力缓存额外区分账号实例、workspace 和版本，迟到的成功响应不会覆盖较新快照。客户端版本可显式固定；冷启动采用 `0.177.1`。HTTP、WS 和 WS 转 HTTP 在最终模型上执行推理更新，单轮用量记录真实发出的 effort；服务器沿用 `ultra → max`，保留客户端自带的原生工具和代理消息。
+
+签名 Share 和回环上游提供离线协议证据。真实账号的目录、不同版本下的模型授权、音频、超长上下文、Ultra 和 persistent 行为及独立价格仍为 `live_pending`。6.3 沿用标准结构化输出约束；SIWC、自动生成代理消息和额外服务档位均无本次启用依据。[运行说明](codex-oauth.md)
+
 ## 2026-11-18 OpenAI GPT-6.2 compatibility
 
 Read-only protocol review pins CLIProxyAPI `a5e8f69e56309e1ef6d6872e667da81fdfbce2ce` and codex2api `4514623dda4a`. CLIProxyAPI's `internal/registry/models/codex_client_models.json` declares `gpt-6.2-sol` (500000 context, text/image/audio, priority/ultrafast) and `gpt-6.2-astra` (272000 context, text/image, priority), with Lite, reasoning updates, code mode and v2 collaboration. Both declare maximum context 872000 and minimum client 0.166.0; the fetch tool uses 0.169.0. These snapshots are compatibility evidence, never account entitlement or verified price evidence. The generic registry differs on Ultra/audio, so client Ultra mode must not be inferred from an effort scalar or synthesized by the proxy.

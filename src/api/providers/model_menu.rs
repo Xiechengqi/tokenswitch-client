@@ -582,12 +582,19 @@ async fn fetch_account_catalog(
             .await
         }
         ProviderType::CodexOAuth => {
+            let endpoint = CODEX_MANIFEST_URL;
+            #[cfg(test)]
+            let endpoint = account
+                .raw
+                .as_ref()
+                .and_then(|raw| raw["testCodexModelsUrl"].as_str())
+                .unwrap_or(endpoint);
             read_codex_catalog(
                 &state.web_session_http_client().await,
                 account,
                 version,
                 previous,
-                CODEX_MANIFEST_URL,
+                endpoint,
             )
             .await
         }
@@ -1016,41 +1023,24 @@ async fn read_codex_catalog(
 }
 
 fn parse_codex_menu(body: &[u8]) -> Result<(Vec<ModelMenuItem>, bool), ApiError> {
-    #[derive(Deserialize)]
-    struct Manifest {
-        models: Vec<Row>,
-    }
-    #[derive(Deserialize)]
-    struct Row {
-        slug: String,
-        display_name: Option<String>,
-        visibility: Option<String>,
-        input_modalities: Option<Vec<String>>,
-    }
-    let manifest: Manifest = serde_json::from_slice(body).map_err(|_| menu_incomplete())?;
-    if manifest.models.len() > MAX_MENU_ROWS {
-        return Err(menu_incomplete());
-    }
+    let manifest = proxy::codex_models::parse_manifest(body).map_err(|error| {
+        if error.status == StatusCode::BAD_GATEWAY {
+            menu_incomplete()
+        } else {
+            ApiError::proxy(error)
+        }
+    })?;
     let source_empty = manifest.models.is_empty();
-    let mut seen = BTreeSet::new();
-    let mut models = Vec::new();
-    for row in manifest.models {
-        if !valid_model_id(&row.slug) || !seen.insert(row.slug.to_ascii_lowercase()) {
-            return Err(menu_incomplete());
-        }
-        if row
-            .visibility
-            .as_deref()
-            .is_some_and(|visibility| visibility != "list")
-            || row
-                .input_modalities
-                .as_ref()
-                .is_some_and(|modalities| !modalities.iter().any(|m| m == "text"))
-        {
-            continue;
-        }
-        models.push(ModelMenuItem::new(row.slug, row.display_name));
-    }
+    let models = manifest
+        .models
+        .into_iter()
+        .filter(|row| row.listed)
+        .map(|row| {
+            let mut item = ModelMenuItem::new(row.id, row.display_name);
+            item.codex = Some(Box::new(row.capabilities));
+            item
+        })
+        .collect();
     Ok((models, source_empty))
 }
 
@@ -1133,6 +1123,14 @@ pub(super) async fn codex_saved_models(
     if !binding_current().await {
         return Err(ApiError::conflict("Codex model discovery binding changed"));
     }
+    if execution
+        .codex_catalog_identity()
+        .is_some_and(|id| id.client_version != scope_version(ProviderType::CodexOAuth))
+    {
+        return Err(ApiError::conflict(
+            "Codex client version changed during model discovery",
+        ));
+    }
     let account = identity.current(state).await?;
     ensure_menu_snapshot_current(&account, identity.incarnation, &catalog)?;
     Ok(ProviderModelsFetchResult {
@@ -1145,7 +1143,7 @@ pub(super) async fn codex_saved_models(
                 id: row.id.clone(),
                 upstream_model: row.upstream_model.clone(),
                 display_name: row.display_name.clone(),
-                raw: json!({"id": row.id, "source": "codex_account_manifest"}),
+                raw: json!({"id": row.id, "source": "codex_account_manifest", "capabilities": row.codex}),
             })
             .collect(),
         source: Some(catalog.catalog.source.into()),

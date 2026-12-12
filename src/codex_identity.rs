@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) const DEFAULT_CODEX_ORIGINATOR: &str = "codex_cli_rs";
-pub(crate) const DEFAULT_CODEX_VERSION: &str = "0.169.0";
+pub(crate) const DEFAULT_CODEX_VERSION: &str = "0.177.1";
+const MIN_CODEX_VERSION: &str = "0.169.0";
 
 const CODEX_VERSION_ENV: &str = "TOKENSWITCH_CODEX_CLIENT_VERSION";
 const CODEX_USER_AGENT_ENV: &str = "TOKENSWITCH_CODEX_USER_AGENT";
@@ -57,7 +58,7 @@ pub(crate) fn configured_version() -> String {
 fn resolve_configured_version(explicit: Option<&str>, synced: Option<&str>) -> String {
     explicit
         .map(str::trim)
-        .filter(|value| version_at_least(value, DEFAULT_CODEX_VERSION))
+        .filter(|value| version_at_least(value, MIN_CODEX_VERSION))
         .map(str::to_string)
         .or_else(|| {
             synced
@@ -202,7 +203,7 @@ fn read_version_cache(path: &Path) -> anyhow::Result<Option<CodexVersionCache>> 
         serde_json::from_slice(&content).with_context(|| format!("parse {}", path.display()))?;
     if cache.schema_version != CODEX_VERSION_CACHE_SCHEMA
         || cache.source != "github_latest_release"
-        || !stable_version_at_least(&cache.version, DEFAULT_CODEX_VERSION)
+        || !stable_version_at_least(&cache.version, MIN_CODEX_VERSION)
     {
         return Ok(None);
     }
@@ -296,7 +297,7 @@ pub(crate) fn finalize_headers(headers: &mut Vec<(&'static str, String)>) {
         )
     });
     let version = header_value(headers, "version")
-        .filter(|value| version_at_least(value, DEFAULT_CODEX_VERSION))
+        .filter(|value| version_at_least(value, MIN_CODEX_VERSION))
         .map(str::to_string)
         .unwrap_or(configured_version);
     let user_agent = set_user_agent_version(&user_agent, &version).unwrap_or(user_agent);
@@ -304,6 +305,11 @@ pub(crate) fn finalize_headers(headers: &mut Vec<(&'static str, String)>) {
     replace_or_push(headers, "user-agent", user_agent);
     replace_or_push(headers, "originator", originator);
     replace_or_push(headers, "version", version);
+}
+
+/// Install the selected Version before pairing User-Agent with the final header set.
+pub(crate) fn set_client_version(headers: &mut Vec<(String, String)>, version: &str) {
+    replace_or_push_owned(headers, "version", version.to_owned());
 }
 
 pub(crate) fn finalize_owned_headers(headers: &mut Vec<(String, String)>) {
@@ -318,7 +324,7 @@ pub(crate) fn finalize_owned_headers(headers: &mut Vec<(String, String)>) {
         )
     });
     let version = owned_header_value(headers, "version")
-        .filter(|value| version_at_least(value, DEFAULT_CODEX_VERSION))
+        .filter(|value| version_at_least(value, MIN_CODEX_VERSION))
         .map(str::to_string)
         .unwrap_or(configured_version);
     let user_agent = set_user_agent_version(&user_agent, &version).unwrap_or(user_agent);
@@ -471,10 +477,16 @@ mod tests {
             resolve_configured_version(Some("0.171.0"), Some("0.172.0")),
             "0.171.0"
         );
-        assert_eq!(resolve_configured_version(None, Some("0.172.0")), "0.172.0");
         assert_eq!(
-            resolve_configured_version(Some("0.144.0"), Some("0.172.0")),
-            "0.172.0"
+            resolve_configured_version(None, Some("0.172.0")),
+            DEFAULT_CODEX_VERSION
+        );
+        for pin in ["0.169.0", "0.177.0", "0.177.1"] {
+            assert_eq!(resolve_configured_version(Some(pin), Some("0.180.0")), pin);
+        }
+        assert_eq!(
+            resolve_configured_version(Some("0.144.0"), Some("0.180.0")),
+            "0.180.0"
         );
     }
 

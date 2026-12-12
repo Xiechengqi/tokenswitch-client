@@ -559,6 +559,31 @@ pub(in crate::proxy) fn sharing_error_path(value: &Value) -> Option<&'static str
     })
 }
 
+/// Only a structured rejection of the requested text model can explain a
+/// catalog mismatch. An unrelated tool or a free-form error stays untouched.
+pub(in crate::proxy) fn catalog_rejection(body: &[u8]) -> Option<&'static str> {
+    if body.len() > 64 * 1024 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let error = value.get("error")?;
+    if error
+        .get("param")
+        .and_then(Value::as_str)
+        .is_some_and(|param| param != "model")
+    {
+        return None;
+    }
+    if error["subreason"] == "model_not_in_accessible_catalog" {
+        return Some("model_not_in_accessible_catalog");
+    }
+    match error["code"].as_str()? {
+        "model_not_found" => Some("model_not_found"),
+        "model_not_supported" => Some("model_not_supported"),
+        _ => None,
+    }
+}
+
 fn error_objects(value: &Value) -> impl Iterator<Item = &Value> {
     ERROR_ENVELOPES
         .into_iter()
