@@ -47,6 +47,8 @@ export const SUBSCRIPTION_FAMILY_IDS = [
   "family.kiro_oauth",
   "family.amazon_q_oauth",
   "family.github_copilot",
+  "family.muse_oauth",
+  "family.muse_web",
   "family.kimi_code",
   "family.qoder_cosy",
   "family.devin_oauth",

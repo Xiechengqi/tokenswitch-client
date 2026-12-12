@@ -83,6 +83,7 @@
 | [Volcengine](provider/vendors/volcengine.md) | 生成 | Volcengine Coding Plan。 |
 | [Xiaomi MiMo](provider/vendors/xiaomi-mimo.md) | 生成 | Xiaomi MiMo Coding Plan。 |
 | [Custom Provider](provider/vendors/custom.md) | 生成 | 自定义 HTTP 上游与协议桥。 |
+| [Muse Code 与 Muse Web](provider/vendors/muse.md) | 生成 | 订阅授权、Share 推理和网页媒体任务。 |
 | [Cursor（已退役）](provider/vendors/cursor.md) | 生成 | Cursor 退役与 Grok Build 迁移。 |
 | [Antigravity / Agy（已退役）](provider/vendors/antigravity.md) | 生成 | Antigravity/Agy 退役迁移。 |
 | [Perplexity Web（隐藏）](provider/vendors/perplexity.md) | 生成 | Perplexity Web Cookie session 反代。 |

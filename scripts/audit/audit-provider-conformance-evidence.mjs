@@ -79,6 +79,8 @@ for (const driver of evidence.drivers ?? []) {
 }
 
 for (const required of [
+  "oauth.muse_responses",
+  "special.muse_web",
   "special.antigravity",
   "oauth.claude_messages",
   "oauth.openai_codex",

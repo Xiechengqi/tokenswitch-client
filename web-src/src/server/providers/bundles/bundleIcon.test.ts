@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { getIcon, hasIcon, iconList } from "@/icons/extracted";
 import { searchIcons } from "@/icons/extracted/metadata";
+import { serverProviderPresetForProfile } from "@/server/directProviderPresets";
 import { resolveBundleIcon } from "./bundleIcon";
 
 describe("Custom Provider icon", () => {
@@ -43,4 +44,20 @@ it("uses the Devin logo for the original placeholder and keeps explicit brand ch
   expect(resolveBundleIcon("family.devin_oauth", "custom")).toBe("devin");
   expect(resolveBundleIcon("family.devin_oauth", "grok")).toBe("grok");
   expect(getIcon("devin")).toContain('viewBox="0 0 425 425"');
+});
+
+it("uses the catalog marks across Muse creation presets and preserves saved icon choices", () => {
+  for (const [family, icon, apps] of [
+    ["muse_oauth", "meta", ["claude", "codex", "gemini"]],
+    ["muse_web", "muse", ["claude", "codex"]],
+  ] as const) {
+    expect(resolveBundleIcon(`family.${family}`)).toBe(icon);
+    for (const app of apps) {
+      expect(serverProviderPresetForProfile(`${app}.${family}`)?.icon).toBe(icon);
+    }
+    expect(resolveBundleIcon(`family.${family}`, "custom")).toBe("custom");
+    expect(resolveBundleIcon(`family.${family}`, "openai")).toBe("openai");
+  }
+  expect(iconList).toContain("muse");
+  expect(searchIcons("Muse Web")).toContain("muse");
 });

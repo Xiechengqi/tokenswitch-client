@@ -8,6 +8,7 @@ pub mod devin;
 pub mod grok_cli;
 pub mod health;
 pub mod kimi_cli;
+pub mod muse;
 pub mod providers;
 pub mod qoder;
 pub mod router;

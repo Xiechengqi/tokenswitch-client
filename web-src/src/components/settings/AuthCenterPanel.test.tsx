@@ -7,6 +7,7 @@ import type { BuddyProviderType } from "@/lib/api/providers";
 import type { AccountManagerCapability } from "@/lib/server-legacy-api";
 import { SERVER_DEFAULT_SETTINGS } from "@/lib/serverDefaultSettings";
 import { oauthQuotaAccountKey } from "@/lib/query/oauthQuotaKeys";
+import { getIconUrl } from "@/icons/extracted";
 import i18n from "@/i18n";
 import { AuthCenterPanel } from "./AuthCenterPanel";
 
@@ -155,6 +156,13 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   client.clear(); container.remove(); vi.restoreAllMocks();
+});
+
+it("renders the Meta mark for Muse Code and the Muse website mark for Muse Web", async () => {
+  await mount([capability("muse_oauth"), capability("muse_web")]);
+  expect(container.querySelector('[title="Muse Code"] svg title')?.textContent).toBe("Meta");
+  expect(getIconUrl("muse")).toBeTruthy();
+  expect(container.querySelector('img[alt="Muse Web"]')?.getAttribute("src")).toBe(getIconUrl("muse"));
 });
 
 describe.each(products)("%s in AuthCenter", (product) => {

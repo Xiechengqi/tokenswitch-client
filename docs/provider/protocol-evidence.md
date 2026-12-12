@@ -1,5 +1,17 @@
 # Protocol evidence policy
 
+## 2026-12-11 · Muse Code 订阅与 muse.ai 会话
+
+本次只读协议参照为 `CLIProxyAPI@8aaf875c8ddd` 的 `internal/auth/meta/meta.go`、`internal/runtime/executor/meta_executor*.go`、`internal/api/server_muse_code_test.go`，以及 `muse2api@ba547d04a54c` 的 `engine.py`。Server 的离线测试使用仓内回执与受控页面。
+
+Muse Code 通过 Meta 设备授权取得设备令牌，在固定的 `https://api.meta.ai/muse-code/key` 签发推理密钥。账号中心可区分待签发与无订阅权益。推理密钥只发往 Meta，Responses 的响应 ID、推理密文与条目引用绑定原 Share。已知模型目录、账号套餐与模型权限观测分别保存。工具接口沿用调用方提供的工具定义，原样尊重上游的客户端证明校验。[设备授权](../../src/clients/oauth/muse.rs) · [响应适配](../../src/proxy/muse.rs) · [签名 Share 测试](../../src/api/muse_share_tests.rs)
+
+Muse Web 通过管理员导入的 `hatch_sess` 运行。浏览器以普通网页会话检查工作区与设置菜单，按账号保存 Cookie 轮换。账号标识、Share、Provider 与用户决定媒体任务的访问权。重启恢复只打开已有线程。每次操作的浏览器进程退出后释放上下文。网页文本以完成后的结果发送，可返回兼容 SSE 帧。[网页执行器](../../src/clients/muse_web/browser.py) · [浏览器测试](../../tests/muse/browser_test.py) · [任务存储](../../src/repository/muse_jobs.rs)
+
+公开 Share 使用 `/v1/muse-code/` 下的四个辅助端点。配套 Router `cbebcd24e83e` 的 `is_allowed_direct_share_api_path` 接受 `/v1/`，根路径 `/muse-code/` 需要 Router 显式放行。Server 的两组入口共用签名 Share、账号绑定与权限检查，出站仍使用 Meta 的原始路径。[CLI 转发](../../src/proxy/forwarder/muse_cli.rs) · [入口测试](../../src/api/muse_share_tests.rs)
+
+真实付费订阅与官网会话验收为 `live_pending`。应分别记录实际获准的模型、工具授权、生成终态和账号公开的额度变化。
+
 ## 2026-12-11 OpenCode Zen Share discovery, tool fragments and stream accounting
 
 Read-only comparison used zen-gate commit `58fa1b7bd98662696ff92777c3c7e4957058b111`, especially `internal/lane/stream.go` for Chat tool fragments and `internal/lane/client.go` for stream decoding and continuation. Server resolves missing indices with stable call IDs and rejects ambiguous fragments. Only a clean Chat finish followed by clean transport EOF can qualify for one buffered continuation.

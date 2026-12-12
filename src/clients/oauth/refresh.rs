@@ -181,7 +181,8 @@ impl AccountRefreshFailure {
 pub fn provider_native_refresh_available(provider_type: ProviderType) -> bool {
     if matches!(
         provider_type,
-        ProviderType::KiroOAuth
+        ProviderType::MuseOAuth
+            | ProviderType::KiroOAuth
             | ProviderType::AmazonQOAuth
             | ProviderType::QoderCosy
             | ProviderType::CodeBuddyOAuth
@@ -197,6 +198,9 @@ pub fn provider_native_refresh_available(provider_type: ProviderType) -> bool {
 }
 
 pub fn account_has_refresh_token(account: &Account) -> bool {
+    if account.provider_type == ProviderType::MuseOAuth {
+        return super::muse::device_token(account).is_some();
+    }
     account
         .refresh_token
         .as_deref()
@@ -429,6 +433,11 @@ async fn execute_native_account_refresh_inner<F>(
 where
     F: FnMut(&AccountRefreshUpdate) -> Result<(), AccountRefreshFailure>,
 {
+    if account.provider_type == ProviderType::MuseOAuth {
+        let receipt = super::muse::refresh(http, account, now_ms).await?;
+        receipt_hook(&receipt)?;
+        return Ok(receipt);
+    }
     if account.provider_type == ProviderType::KiroOAuth {
         let receipt = crate::clients::oauth::kiro::refresh_kiro_account(
             http,
@@ -934,11 +943,13 @@ fn refresh_backoffs() -> &'static StdMutex<HashMap<String, RefreshBackoffState>>
 }
 
 fn refresh_lock_key(account: &Account) -> Option<String> {
-    let refresh_token = account
-        .refresh_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
+    let refresh_token = if account.provider_type == ProviderType::MuseOAuth {
+        super::muse::device_token(account)
+    } else {
+        account.refresh_token.as_deref()
+    }
+    .map(str::trim)
+    .filter(|value| !value.is_empty())?;
     let mut hasher = Sha256::new();
     hasher.update(account.provider_type.as_str().as_bytes());
     hasher.update([0]);

@@ -564,6 +564,18 @@ pub fn app_router(state: ServerState) -> Router {
             post(cancel_grok_device_login),
         )
         .route(
+            "/api/accounts/muse/device/start",
+            post(start_muse_device_login),
+        )
+        .route(
+            "/api/accounts/muse/device/poll",
+            post(poll_muse_device_login),
+        )
+        .route(
+            "/api/accounts/muse/device/cancel",
+            post(cancel_muse_device_login),
+        )
+        .route(
             "/api/accounts/kimi/device/start",
             post(start_kimi_device_login),
         )
@@ -880,6 +892,14 @@ fn inference_router(state: ServerState) -> Router<ServerState> {
             "/responses/input_tokens",
             post(proxy_responses_input_tokens),
         )
+        .route("/muse-code/models", get(muse_cli))
+        .route("/muse-code/config", get(muse_cli))
+        .route("/muse-code/search", post(muse_cli))
+        .route("/muse-code/browser_open", post(muse_cli))
+        .route("/v1/muse-code/models", get(muse_cli))
+        .route("/v1/muse-code/config", get(muse_cli))
+        .route("/v1/muse-code/search", post(muse_cli))
+        .route("/v1/muse-code/browser_open", post(muse_cli))
         .route("/alpha/search", post(proxy_codex_alpha_search))
         .route("/v1/alpha/search", post(proxy_codex_alpha_search))
         .route(
@@ -914,7 +934,16 @@ fn inference_router(state: ServerState) -> Router<ServerState> {
             "/videos/generations",
             post(proxy_grok_videos_generations).layer(DefaultBodyLimit::max(limits.media_bytes)),
         )
-        .route("/v1/videos/:request_id", get(proxy_grok_video_status))
+        .route(
+            "/v1/muse/media/:id",
+            get(muse_media_status).delete(muse_media_cancel),
+        )
+        .route("/v1/muse/media/:id/content", get(muse_media_content))
+        .route("/v1/videos/:id/content", get(muse_media_content))
+        .route(
+            "/v1/videos/:request_id",
+            get(proxy_grok_video_status).delete(muse_media_cancel),
+        )
         .route("/videos/:request_id", get(proxy_grok_video_status))
         .route("/v1/models/*path", post(proxy_gemini_model_action))
         .route("/v1beta/*path", any(proxy_gemini))
@@ -1672,7 +1701,10 @@ async fn unfiltered_models_in_store(
             && provider_id == Some(p.provider.id.as_str())
             && (matches!(
                 p.provider_type,
-                ProviderType::GitHubCopilot | ProviderType::DevinOAuth
+                ProviderType::GitHubCopilot
+                    | ProviderType::DevinOAuth
+                    | ProviderType::MuseOAuth
+                    | ProviderType::MuseWeb
             ) || p
                 .gemini_ingress()
                 .is_some_and(|binding| binding.driver_id == "http.gemini_native"))
@@ -2507,6 +2539,18 @@ async fn serve_codex_models_manifest(
     proxy::forward_codex_models_manifest(state, headers, query.client_version, execution, access)
         .await
         .map_err(|error| InferenceApiError::proxy(surface, request_id, error))
+}
+
+async fn muse_cli(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    uri: axum::extract::OriginalUri,
+    body: Bytes,
+) -> Result<Response, InferenceApiError> {
+    let request = inference_request_id(&headers);
+    proxy::muse_cli(state, headers, uri.0, body)
+        .await
+        .map_err(|e| InferenceApiError::proxy(InferenceSurface::OpenAi, request, e))
 }
 
 async fn proxy_codex_alpha_search(
@@ -6478,6 +6522,7 @@ mod grok_catalog_provider_tests {
     include!("devin_tests.rs");
     include!("buddy_catalog_tests.rs");
     include!("gemini_bound_catalog_tests.rs");
+    include!("muse_share_tests.rs");
     include!("codex_share_catalog_tests.rs");
 
     #[tokio::test]
@@ -6952,6 +6997,37 @@ async fn proxy_grok_videos_generations(
     )
     .await
     .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error))
+}
+
+async fn muse_media_content(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, InferenceApiError> {
+    let request = inference_request_id(&headers);
+    proxy::muse_media_lookup(state, headers, id, "content")
+        .await
+        .map_err(|e| InferenceApiError::proxy(InferenceSurface::OpenAi, request, e))
+}
+async fn muse_media_status(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, InferenceApiError> {
+    let request = inference_request_id(&headers);
+    proxy::muse_media_lookup(state, headers, id, "status")
+        .await
+        .map_err(|e| InferenceApiError::proxy(InferenceSurface::OpenAi, request, e))
+}
+async fn muse_media_cancel(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, InferenceApiError> {
+    let request = inference_request_id(&headers);
+    proxy::muse_media_lookup(state, headers, id, "cancel")
+        .await
+        .map_err(|e| InferenceApiError::proxy(InferenceSurface::OpenAi, request, e))
 }
 
 async fn proxy_grok_video_status(

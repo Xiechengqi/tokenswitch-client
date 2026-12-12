@@ -183,8 +183,8 @@ export function validateServerProviderContracts(
     throw new Error("invalid Server Provider requirements contract");
   }
   const providerTypes = requirements.providerTypes;
-  if (!Array.isArray(providerTypes) || providerTypes.length !== 30) {
-    throw new Error(`Server Provider requirements must contain 30 types`);
+  if (!Array.isArray(providerTypes) || providerTypes.length !== 32) {
+    throw new Error("Server Provider requirements must contain 32 types");
   }
   assertUnique(providerTypes, "variant", "Server Provider requirements");
   assertUnique(providerTypes, "id", "Server Provider requirements");

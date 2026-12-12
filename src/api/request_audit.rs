@@ -669,6 +669,14 @@ fn canonical_route(path: &str) -> &str {
         "/v1/images/files/:token"
     } else if matches!(path, "/v1/videos/generations" | "/videos/generations") {
         path
+    } else if path.starts_with("/v1/muse/media/") {
+        if path.ends_with("/content") {
+            "/v1/muse/media/:id/content"
+        } else {
+            "/v1/muse/media/:id"
+        }
+    } else if path.starts_with("/v1/videos/") && path.ends_with("/content") {
+        "/v1/videos/:id/content"
     } else if path.starts_with("/v1/videos/") {
         "/v1/videos/:request_id"
     } else if path.starts_with("/videos/") {
@@ -680,6 +688,19 @@ fn canonical_route(path: &str) -> &str {
 
 fn inference_route_info(path: &str) -> Option<InferenceRouteInfo> {
     let (app, surface, operation, inference_surface) = match canonical_route(path) {
+        "/muse-code/models"
+        | "/muse-code/config"
+        | "/muse-code/search"
+        | "/muse-code/browser_open"
+        | "/v1/muse-code/models"
+        | "/v1/muse-code/config"
+        | "/v1/muse-code/search"
+        | "/v1/muse-code/browser_open" => {
+            ("codex", "muse_code", "cli_helper", InferenceSurface::OpenAi)
+        }
+        "/v1/muse/media/:id" | "/v1/muse/media/:id/content" | "/v1/videos/:id/content" => {
+            ("codex", "openai", "media_task", InferenceSurface::OpenAi)
+        }
         "/v1/messages" | "/claude/v1/messages" => (
             "claude",
             "anthropic",

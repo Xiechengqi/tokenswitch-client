@@ -158,6 +158,10 @@ pub enum ProviderType {
     Nvidia,
     #[serde(rename = "deepseek_api")]
     DeepSeekApi,
+    #[serde(rename = "muse_oauth")]
+    MuseOAuth,
+    #[serde(rename = "muse_web")]
+    MuseWeb,
     #[serde(rename = "grok_oauth")]
     GrokOAuth,
 }
@@ -251,6 +255,8 @@ impl ProviderType {
             Self::AwsBedrock => "aws_bedrock",
             Self::Nvidia => "nvidia",
             Self::DeepSeekApi => "deepseek_api",
+            Self::MuseOAuth => "muse_oauth",
+            Self::MuseWeb => "muse_web",
             Self::GrokOAuth => "grok_oauth",
         }
     }
@@ -430,6 +436,8 @@ fn classify_claude_provider(provider: &Provider) -> ProviderType {
         Some("aws_bedrock") => return ProviderType::AwsBedrock,
         Some("nvidia") => return ProviderType::Nvidia,
         Some("deepseek_api") => return ProviderType::DeepSeekApi,
+        Some("muse_oauth") => return ProviderType::MuseOAuth,
+        Some("muse_web") => return ProviderType::MuseWeb,
         Some("grok_oauth") => return ProviderType::GrokOAuth,
         Some("ollama_cloud") => return ProviderType::OllamaCloud,
         Some("kiro_oauth") => return ProviderType::KiroOAuth,
@@ -489,6 +497,8 @@ fn classify_codex_provider(provider: &Provider) -> ProviderType {
         Some("github_copilot") => ProviderType::GitHubCopilot,
         Some("nvidia") => ProviderType::Nvidia,
         Some("deepseek_api") => ProviderType::DeepSeekApi,
+        Some("muse_oauth") => ProviderType::MuseOAuth,
+        Some("muse_web") => ProviderType::MuseWeb,
         Some("grok_oauth") => ProviderType::GrokOAuth,
         Some("kimi_code") => ProviderType::KimiCode,
         Some("qoder_cosy") => ProviderType::QoderCosy,
@@ -537,6 +547,8 @@ fn classify_gemini_provider(provider: &Provider) -> ProviderType {
         Some("cursor_apikey") => return ProviderType::CursorApiKey,
         Some("nvidia") => return ProviderType::Nvidia,
         Some("deepseek_api") => return ProviderType::DeepSeekApi,
+        Some("muse_oauth") => return ProviderType::MuseOAuth,
+        Some("muse_web") => return ProviderType::MuseWeb,
         Some("grok_oauth") => return ProviderType::GrokOAuth,
         Some("kimi_code") => return ProviderType::KimiCode,
         Some("qoder_cosy") => return ProviderType::QoderCosy,

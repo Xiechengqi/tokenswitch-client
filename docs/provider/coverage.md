@@ -44,6 +44,8 @@ Account manager inventory (`accounts/managers.rs::account_provider_types`): 24 s
 | `aws_bedrock` | claude | server_extension | yes |
 | `nvidia` | claude, codex | server_extension | yes |
 | `deepseek_api` | claude, codex | server_extension | yes |
+| `muse_oauth` | claude, codex, gemini | server_extension | yes |
+| `muse_web` | claude, codex | server_extension | yes |
 | `grok_oauth` | claude, codex | server_extension | yes |
 
 ## Agent client compatibility
@@ -161,7 +163,7 @@ Source: `assets/contract/provider-client-compatibility.json`. States and promoti
 
 ### Provider-owned API-key Coding Plans
 
-- The Registry contains 97 Profiles, including 20 typed `codingPlan` Profiles across Claude and Codex. Each contract fixes origin, upstream protocol, credential slot/auth scheme, route, reviewed model catalog, quota adapter, cache-token semantics, stream terminal, error envelope, and same-credential retry policy. These are Provider-owned credentials and never participate in Account pooling, rotation, quota selection, or cross-Provider fallback.
+- The Registry contains 102 Profiles, including 20 typed `codingPlan` Profiles across Claude and Codex. Each contract fixes origin, upstream protocol, credential slot/auth scheme, route, reviewed model catalog, quota adapter, cache-token semantics, stream terminal, error envelope, and same-credential retry policy. These are Provider-owned credentials and never participate in Account pooling, rotation, quota selection, or cross-Provider fallback.
 - `assets/contract/coding-plan-source-baseline.json` pins the reviewed OmniRoute and 9router commits plus every evidence-file SHA-256. `scripts/audit/audit-coding-plan-registry.mjs` derives a checked-in manifest and fails on any unreviewed Family, missing Claude/Codex surface, non-HTTPS/fixed route, credential-policy mismatch, model/quota/terminal drift, retry expansion, or stale generated output. `--check-sources` additionally verifies the available external repositories byte-for-byte. The manifest exposes region, maturity, `fixture_verified`/`live_pending`, model modality/context, and quota provenance; tools remain `not_inferred_without_explicit_model_evidence`.
 - Alibaba Coding Plan is split into China and Global/Singapore Families. Claude uses `x-api-key` against `/apps/anthropic/v1/messages`; Codex uses Bearer against `/v1/chat/completions`. Both regions have fixed DashScope Coding origins and reviewed catalogs. No stable official quota endpoint was evidenced, so the quota adapter is explicitly `unavailable` rather than inferred from console cookies or a different Alibaba Token Plan.
 - Within the Provider-owned Zhipu Coding Plan, `glm-5.3` is advertised only by the China and Global Codex Profiles. The reviewed 9router live receipt covers the OpenAI-compatible Coding endpoint and `reasoning_content`; it does not establish an Anthropic Messages rail, so the two Claude Profiles deliberately stop at their separately evidenced catalogs. Qoder independently maps a same-named model under the separate Qoder entitlement and never supplies Zhipu credentials.
@@ -453,7 +455,7 @@ Signed discovery intersects a complete bound-account catalog with the configured
 
 ### USD-equivalent metering
 
-All Registry-supported forwarding bindings share USD admission and settlement, independently of API key, OAuth, Coding Plan or Web Session credentials. The generated [metering inventory](../../assets/contract/value-metering-coverage.json) declares 42 families, 97 Profiles, 31 Drivers and 95 expanded Profile/Driver pairs. It verifies lifecycle ownership and hooks. Resolved legacy runtimes use their actual Driver.
+All Registry-supported forwarding bindings share USD admission and settlement, independently of API key, OAuth, Coding Plan or Web Session credentials. The generated [metering inventory](../../assets/contract/value-metering-coverage.json) declares 44 families, 102 Profiles, 33 Drivers and 100 expanded Profile/Driver pairs. It verifies lifecycle ownership and hooks. Resolved legacy runtimes use their actual Driver.
 
 Text uses the v10/v1 contract. Existing media, hosted tools and audio payloads require the explicit v11/v2 resource policy and a priced execution model/dimension. Missing model identities, resource prices or trustworthy usage are diagnosed separately from Provider eligibility. See [universal USD metering](../share/universal-value-metering.md) for evidence precision, retry/cancellation and rollout boundaries. All pairs remain live_pending.
 

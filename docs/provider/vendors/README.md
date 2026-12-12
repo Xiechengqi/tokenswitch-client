@@ -10,6 +10,7 @@
 | [OpenAI / Codex](openai.md) | Stable | Codex Responses、Chat、WebSocket 与 OAuth 反代。 |
 | [Google Gemini](google.md) | Stable API Key；OAuth 隐藏/退役边界 | Gemini `/v1beta/*` 原生入口与模型目录。 |
 | [xAI Grok](xai.md) | Stable contract；专项 live_pending | Grok OAuth、Grok Build 与 Composer 反代。 |
+| [Muse Code 与 Muse Web](muse.md) | Experimental | 设备授权、固定账号推理与网页媒体任务。 |
 | [Kimi](kimi.md) | OAuth stable contract；API Key experimental | Kimi OAuth 与 Coding API Key 双轨反代。 |
 | [Qoder](qoder.md) | Experimental / fixture_verified | Qoder COSY 三凭据 rail 反代。 |
 | [Devin](devin.md) | Experimental | Devin OAuth 与 SWE 模型反代。 |

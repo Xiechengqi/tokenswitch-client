@@ -1,4 +1,16 @@
 {
+  "muse": {
+    "code": "Muse Code 訂閱",
+    "login": "使用 Meta 登入",
+    "web": "Muse 網頁工作階段",
+    "import": "匯入工作階段",
+    "quota": "讀取本週用量",
+    "unknown": "訂閱狀態未知",
+    "quotaUnknown": "本週用量未知",
+    "pending_key": "已授權，等待簽發金鑰",
+    "subscription_required": "需要有效訂閱",
+    "active": "訂閱有效"
+  },
   "devinOauth": {
     "models": {
       "choose": "選擇 Devin 模型",

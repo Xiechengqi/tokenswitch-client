@@ -140,7 +140,9 @@ pub fn subscription_expiry_capability(provider_type: ProviderType) -> Subscripti
         ProviderType::CodexOAuth | ProviderType::OllamaCloud => {
             SubscriptionExpiryCapability::Automatic
         }
-        ProviderType::GeminiCli
+        ProviderType::MuseOAuth
+        | ProviderType::MuseWeb
+        | ProviderType::GeminiCli
         | ProviderType::AntigravityOAuth
         | ProviderType::AgyOAuth
         | ProviderType::GitHubCopilot

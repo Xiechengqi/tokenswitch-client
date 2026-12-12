@@ -89,6 +89,7 @@ export const iconMetadata: Record<string, IconMetadata> = {
   },
   stepfun: { name: "stepfun", displayName: "StepFun", defaultColor: "#005AFF" },
   meta: { name: "meta", displayName: "Meta", defaultColor: "#0082FB" },
+  muse: { name: "muse", displayName: "Muse Web" },
   huawei: { name: "huawei", displayName: "Huawei", defaultColor: "#C7000B" },
   newapi: { name: "newapi", displayName: "NewAPI", defaultColor: "#C738FB" },
   subrouter: {

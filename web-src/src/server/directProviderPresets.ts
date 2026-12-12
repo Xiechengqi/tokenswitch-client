@@ -1,4 +1,5 @@
 import type { ProviderCategory, ProviderMeta } from "@/types";
+import { resolveBundleIcon } from "@/server/providers/bundles/bundleIcon";
 
 export interface ServerProviderPreset {
   name: string;
@@ -20,6 +21,24 @@ const ollamaSubscriptionPreset: ServerProviderPreset = {
   icon: "ollama",
 };
 
+const museCodePreset: ServerProviderPreset = {
+  name: "Muse Code subscription",
+  websiteUrl: "https://dev.meta.ai/products/muse-code",
+  notes: "",
+  settingsConfig: {},
+  category: "official",
+  icon: resolveBundleIcon("family.muse_oauth"),
+};
+
+const museWebPreset: ServerProviderPreset = {
+  name: "Muse Web",
+  websiteUrl: "https://muse.ai",
+  notes: "",
+  settingsConfig: {},
+  category: "official",
+  icon: resolveBundleIcon("family.muse_web"),
+};
+
 /**
  * Server-owned creation defaults keyed by the authoritative Provider Registry
  * profileId. Values contain no credentials and are reviewed with the Registry
@@ -28,6 +47,11 @@ const ollamaSubscriptionPreset: ServerProviderPreset = {
 export const serverProviderPresets: Readonly<
   Record<string, ServerProviderPreset>
 > = {
+  "claude.muse_oauth": museCodePreset,
+  "codex.muse_oauth": museCodePreset,
+  "gemini.muse_oauth": museCodePreset,
+  "claude.muse_web": museWebPreset,
+  "codex.muse_web": museWebPreset,
   "claude.official_oauth": {
     "name": "Claude Official",
     "websiteUrl": "https://www.anthropic.com/claude-code",

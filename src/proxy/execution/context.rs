@@ -21,6 +21,7 @@ pub(in crate::proxy) struct ManagedAccountSnapshot {
     account_id: String,
     auth_identity_generation: u64,
     token_generation: u64,
+    incarnation: Option<u64>,
 }
 
 impl fmt::Debug for ManagedAccountSnapshot {
@@ -95,6 +96,7 @@ impl BindingSnapshot {
                     provider_type,
                     account_id: account_id.to_string(),
                     auth_identity_generation,
+                    incarnation: accounts.account_incarnation(&current.id),
                     token_generation: current.token_refresh_generation,
                 })
             }
@@ -131,6 +133,7 @@ impl BindingSnapshot {
                     provider_type: *expected_provider_type,
                     account_id: account_id.clone(),
                     auth_identity_generation: *auth_identity_generation,
+                    incarnation: accounts.account_incarnation(&current.id),
                     token_generation: current.token_refresh_generation,
                 })
             }
@@ -146,6 +149,7 @@ impl BindingSnapshot {
                     provider_type,
                     account_id: account_id.clone(),
                     auth_identity_generation: current.auth_identity_generation,
+                    incarnation: accounts.account_incarnation(&current.id),
                     token_generation: current.token_refresh_generation,
                 })
             }
@@ -238,6 +242,7 @@ impl BindingSnapshot {
             && match (&self.account, &other.account) {
                 (Some(left), Some(right)) => {
                     left.provider_type == right.provider_type
+                        && left.incarnation == right.incarnation
                         && left.account_id == right.account_id
                         && left.auth_identity_generation == right.auth_identity_generation
                 }
@@ -520,6 +525,7 @@ mod tests {
                 account_id: account_id.to_string(),
                 auth_identity_generation: auth_generation,
                 token_generation,
+                incarnation: None,
             }),
         }
     }

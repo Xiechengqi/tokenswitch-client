@@ -1,4 +1,16 @@
 {
+  "muse": {
+    "code": "Muse Code subscription",
+    "login": "Sign in with Meta",
+    "web": "Muse Web session",
+    "import": "Import session",
+    "quota": "Read weekly usage",
+    "unknown": "Subscription status unknown",
+    "quotaUnknown": "Weekly usage unavailable",
+    "pending_key": "Awaiting inference key",
+    "subscription_required": "Active subscription required",
+    "active": "Subscription active"
+  },
   "devinOauth": {
     "models": {
       "choose": "Choose a Devin model",

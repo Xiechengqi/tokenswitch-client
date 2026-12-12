@@ -16,6 +16,7 @@ import { CopilotAuthSection } from "./CopilotAuthSection";
 import { DeepSeekAccountSection } from "./DeepSeekAccountSection";
 import { GrokOAuthSection } from "./GrokOAuthSection";
 import { KiroOAuthSection } from "./KiroOAuthSection";
+import { MuseAccountSection } from "./MuseAccountSection";
 import { KimiOAuthSection } from "./KimiOAuthSection";
 import { DevinOAuthSection } from "./DevinOAuthSection";
 import { QoderOAuthSection } from "./QoderOAuthSection";
@@ -30,6 +31,8 @@ export const MANAGED_ACCOUNT_SECTION_PROVIDER_TYPES = [
   "cursor_oauth",
   "kiro_oauth",
   "amazon_q_oauth",
+  "muse_oauth",
+  "muse_web",
   "kimi_code",
   "qoder_cosy",
   "devin_oauth",
@@ -156,6 +159,9 @@ export function ManagedAccountSection({
       return <KiroOAuthSection {...common} />;
     case "amazon_q_oauth":
       return <AmazonQOAuthSection {...common} />;
+    case "muse_oauth":
+    case "muse_web":
+      return <MuseAccountSection {...common} provider={sectionProviderType} />;
     case "kimi_code":
       return <KimiOAuthSection {...common} />;
     case "devin_oauth":

@@ -4,7 +4,7 @@ WORKDIR /app
 COPY . .
 RUN cargo build --release --locked
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
@@ -17,3 +17,13 @@ ENV TOKENSWITCH_CLIENT_WEB_DIST_DIR=/opt/tokenswitch-client/web-dist
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -fsS http://127.0.0.1:15721/health >/dev/null || exit 1
 CMD ["tokenswitch-client", "--host", "0.0.0.0", "--port", "15721"]
+
+FROM runtime AS muse-web
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium python3-venv \
+    && python3 -m venv /opt/muse-browser \
+    && /opt/muse-browser/bin/pip install --no-cache-dir playwright==1.65.3 \
+    && rm -rf /var/lib/apt/lists/*
+ENV PATH="/opt/muse-browser/bin:${PATH}"
+
+FROM runtime AS default

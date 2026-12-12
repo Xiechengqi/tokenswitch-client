@@ -1,4 +1,16 @@
 {
+  "muse": {
+    "code": "Muse Code サブスクリプション",
+    "login": "Meta でログイン",
+    "web": "Muse Web セッション",
+    "import": "セッションをインポート",
+    "quota": "週間使用量を取得",
+    "unknown": "サブスクリプションの状態は不明",
+    "quotaUnknown": "週間使用量不明",
+    "pending_key": "推論キーの発行待ち",
+    "subscription_required": "有効なサブスクリプションが必要です",
+    "active": "サブスクリプション有効"
+  },
   "devinOauth": {
     "models": {
       "choose": "Devin モデルを選択",

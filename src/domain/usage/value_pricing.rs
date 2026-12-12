@@ -89,6 +89,8 @@ pub fn value_metering_strategy(driver: &str) -> Option<&'static str> {
         "oauth.claude_messages"
         | "http.anthropic_messages"
         | "oauth.openai_codex"
+        | "oauth.muse_responses"
+        | "special.muse_web"
         | "oauth.grok_responses"
         | "oauth.kimi_code"
         | "http.openai_chat"

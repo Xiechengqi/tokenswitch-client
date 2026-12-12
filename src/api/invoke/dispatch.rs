@@ -1384,6 +1384,28 @@ async fn web_invoke_dispatch(
             .await?;
             Ok(json!({ "ok": response.ok, "account": account }))
         }
+        "muse_import_session" => {
+            require_web_admin_session(state, headers).await?;
+            let cookie = web_arg_string_any(&args, &["cookie"])?;
+            let input = serde_json::from_value(json!({
+                "providerType": "muse_web",
+                "accessToken": cookie,
+            })).map_err(ApiError::bad_request)?;
+            let account = upsert_account(State(state.clone()), headers.clone(), Json(input))
+                .await?.0.account;
+            web_managed_auth_account_by_id(state, &account.id, "muse_web").await
+        }
+        "muse_web_quota" => {
+            require_web_admin_session(state, headers).await?;
+            let id = web_arg_string_any(&args, &["accountId"])?;
+            let account = state.find_account_for_provider(ProviderType::MuseWeb, &id).await
+                .ok_or_else(|| ApiError::not_found("Muse Web account not found"))?;
+            state.run_muse_browser(&account, json!({"action": "quota"}), None, None).await
+                .map_err(|error| ApiError::new(
+                    StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                    error.message,
+                ))
+        }
         "devin_import_session" => {
             let id = devin::import_session(
                 state,

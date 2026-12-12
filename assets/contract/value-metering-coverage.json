@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "authority": "assets/contract/provider-registry.json",
   "counts": {
-    "families": 42,
-    "profiles": 97,
-    "drivers": 31,
-    "pairs": 95
+    "families": 44,
+    "profiles": 102,
+    "drivers": 33,
+    "pairs": 100
   },
   "pairs": [
     {
@@ -42,6 +42,26 @@
     {
       "profileId": "claude.google_oauth",
       "driverId": "oauth.gemini_code_assist",
+      "strategy": "http",
+      "transports": [
+        "http",
+        "sse"
+      ],
+      "acceptance": "live_pending"
+    },
+    {
+      "profileId": "claude.muse_oauth",
+      "driverId": "oauth.muse_responses",
+      "strategy": "http",
+      "transports": [
+        "http",
+        "sse"
+      ],
+      "acceptance": "live_pending"
+    },
+    {
+      "profileId": "claude.muse_web",
+      "driverId": "special.muse_web",
       "strategy": "http",
       "transports": [
         "http",
@@ -312,6 +332,26 @@
       "acceptance": "live_pending"
     },
     {
+      "profileId": "codex.muse_oauth",
+      "driverId": "oauth.muse_responses",
+      "strategy": "http",
+      "transports": [
+        "http",
+        "sse"
+      ],
+      "acceptance": "live_pending"
+    },
+    {
+      "profileId": "codex.muse_web",
+      "driverId": "special.muse_web",
+      "strategy": "http",
+      "transports": [
+        "http",
+        "sse"
+      ],
+      "acceptance": "live_pending"
+    },
+    {
       "profileId": "codex.grok_oauth",
       "driverId": "oauth.grok_responses",
       "strategy": "http",
@@ -525,6 +565,16 @@
     {
       "profileId": "gemini.github_copilot",
       "driverId": "special.copilot",
+      "strategy": "http",
+      "transports": [
+        "http",
+        "sse"
+      ],
+      "acceptance": "live_pending"
+    },
+    {
+      "profileId": "gemini.muse_oauth",
+      "driverId": "oauth.muse_responses",
       "strategy": "http",
       "transports": [
         "http",

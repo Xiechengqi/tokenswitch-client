@@ -58,6 +58,9 @@ pub struct AccountStore {
     // Pre-upgrade accounts keep their existing ledger key until an identity change.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) codex_quota_owner_ids: BTreeMap<String, String>,
+    // A recreated Muse account must invalidate existing durable Provider/Share bindings.
+    #[serde(default, skip_serializing_if = "is_zero_generation")]
+    pub(crate) retired_muse_generation: u64,
     // In-flight requests do not survive a process restart. This non-persistent
     // generation distinguishes delete/recreate with the same ID and credentials.
     #[serde(skip)]
@@ -1159,7 +1162,7 @@ impl AccountStore {
             advance_account_generations(&previous, &mut account, &mut self.codex_quota_owner_ids);
             *existing = account.clone();
         } else {
-            initialize_account_generations(&mut account);
+            initialize_account_generations(&mut account, self.retired_muse_generation);
             if account.provider_type == ProviderType::CodexOAuth {
                 self.codex_quota_owner_ids
                     .insert(account.id.clone(), new_protocol_owner_id());
@@ -1422,6 +1425,17 @@ impl AccountStore {
 
     pub fn delete(&mut self, account_id: &str) -> bool {
         let before = self.accounts.len();
+        if let Some(account) = self.accounts.iter().find(|item| {
+            item.id == account_id
+                && matches!(
+                    item.provider_type,
+                    ProviderType::MuseOAuth | ProviderType::MuseWeb
+                )
+        }) {
+            self.retired_muse_generation = self
+                .retired_muse_generation
+                .max(account.auth_identity_generation);
+        }
         self.accounts.retain(|item| item.id != account_id);
         let deleted = self.accounts.len() != before;
         if deleted {
@@ -1498,6 +1512,9 @@ impl AccountStore {
             account.email = Some(value);
         }
         if let Some(value) = update.access_token {
+            if account.provider_type == ProviderType::MuseWeb {
+                account.expires_at = update.expires_at;
+            }
             account.access_token = Some(value);
         }
         if let Some(value) = update.refresh_token {
@@ -1991,6 +2008,7 @@ struct AccountAuthIdentitySnapshot {
     qoder_identity: Option<QoderIdentityEvidence>,
     codebuddy_identity: Option<CodeBuddyIdentityEvidence>,
     trae_identity: Option<TraeIdentityEvidence>,
+    muse_owner: Option<String>,
     fallback_email: Option<String>,
 }
 
@@ -2056,8 +2074,19 @@ impl AccountTokenSnapshot {
     }
 }
 
-fn initialize_account_generations(account: &mut Account) {
-    account.auth_identity_generation = initial_auth_identity_generation();
+fn is_zero_generation(value: &u64) -> bool {
+    *value == 0
+}
+
+fn initialize_account_generations(account: &mut Account, retired_muse_generation: u64) {
+    account.auth_identity_generation = if matches!(
+        account.provider_type,
+        ProviderType::MuseOAuth | ProviderType::MuseWeb
+    ) {
+        retired_muse_generation.saturating_add(1)
+    } else {
+        initial_auth_identity_generation()
+    };
     account.token_refresh_generation = u64::from(account_token_snapshot(account).has_material());
 }
 
@@ -2110,6 +2139,11 @@ fn account_auth_identity_snapshot(account: &Account) -> AccountAuthIdentitySnaps
         trae_identity: (account.provider_type.is_trae())
             .then(|| trae_identity_evidence(account))
             .flatten(),
+        muse_owner: account
+            .raw
+            .as_ref()
+            .and_then(|r| r["museScopePrivateKey"].as_str())
+            .map(str::to_owned),
         fallback_email: normalized_identity_email(account.email.as_deref()),
     }
 }
@@ -2120,6 +2154,12 @@ fn account_auth_identity_changed(
 ) -> bool {
     if previous.provider_type != current.provider_type {
         return true;
+    }
+    if matches!(
+        previous.provider_type,
+        ProviderType::MuseOAuth | ProviderType::MuseWeb
+    ) {
+        return previous.muse_owner != current.muse_owner;
     }
     if previous.provider_type == ProviderType::CodexOAuth
         && previous.codex_workspace_id != current.codex_workspace_id

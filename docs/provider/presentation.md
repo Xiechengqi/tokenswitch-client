@@ -5,7 +5,7 @@
 ## 权威与边界
 
 Rust Provider Registry 决定真实 Family/Profile；`assets/contract/provider-presentation.json`
-为每个 Family 声明单一展示分类和默认图标，精确覆盖当前全部 37 个 Family。名称、显式
+为 Registry 中的每个 Family 声明单一展示分类和默认图标。名称、显式
 图标及颜色来自保存的 Provider 展示配置。App API、上游协议、兼容 ProviderType、模型、
 URL 和自选 Logo 都不决定分类。例如 MiniMax 同时提供 Claude/Codex API，仍只属于
 MiniMax；自定义供应商选择 OpenAI Logo，仍属于自定义。
@@ -18,9 +18,13 @@ Bundle ID 相同且展示内容一致才合并多绑定。不能证明同一 Bun
 
 ## 资产发布
 
-现有本地 `web-src/src/icons/extracted` 的 72 个图标及 metadata 是图标源。生成物包含
+本地 `web-src/src/icons/extracted` 的图标文件及 metadata 是图标源。生成物包含
 资产内容、渲染方式、默认色、逐资产 SHA-256 和内容寻址 `catalogVersion`。彩色/图片
 资源不转单色 mask；inline SVG 保留原始颜色及 `currentColor` 语义。
+
+Muse Code 订阅产品页使用 Meta 蓝色环形网站图标，账号中心和 Provider 默认使用本地 `meta`。
+Muse Web 默认使用 `muse`，素材取自官网声明的 SVG favicon，与首页品牌标志采用相同的路径和渐变色。
+[Muse Code 产品页](https://dev.meta.ai/products/muse-code) · [Muse Web 官网图标](https://muse.ai/images/favicon/app-squiggle.svg) · [首页品牌标志](https://muse.ai/images/landing/brand/muse-logo.svg)
 
 ```bash
 node scripts/generate-provider-presentation.mjs

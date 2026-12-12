@@ -15,6 +15,46 @@
   },
   "drivers": [
     {
+      "driverId": "oauth.muse_responses",
+      "operations": {
+        "forward": {
+          "verificationLevel": "fixture_verified",
+          "liveState": "live_pending",
+          "receipts": []
+        },
+        "test": {
+          "verificationLevel": "fixture_verified",
+          "liveState": "live_pending",
+          "receipts": []
+        },
+        "discovery": {
+          "verificationLevel": "fixture_verified",
+          "liveState": "live_pending",
+          "receipts": []
+        }
+      }
+    },
+    {
+      "driverId": "special.muse_web",
+      "operations": {
+        "forward": {
+          "verificationLevel": "fixture_verified",
+          "liveState": "live_pending",
+          "receipts": []
+        },
+        "test": {
+          "verificationLevel": "fixture_verified",
+          "liveState": "live_pending",
+          "receipts": []
+        },
+        "discovery": {
+          "verificationLevel": "fixture_verified",
+          "liveState": "live_pending",
+          "receipts": []
+        }
+      }
+    },
+    {
       "driverId": "special.opencode_zen",
       "operations": {
         "forward": {

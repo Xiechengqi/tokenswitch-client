@@ -38,6 +38,7 @@ mod gemini_grounding;
 mod gemini_response_identity;
 mod gemini_semantics;
 pub(crate) mod json_schema;
+mod muse;
 pub(crate) mod responses_estimate;
 pub(crate) use gemini_semantics::gemini_rpc_status;
 mod grok;
@@ -106,6 +107,8 @@ pub(crate) fn grok_fixed_api_base_url() -> &'static str {
 }
 pub use forwarder::forward_images_edits;
 pub use forwarder::forward_images_generations;
+pub(crate) use forwarder::muse_cli::forward as muse_cli;
+pub(crate) use forwarder::muse_web::lookup as muse_media_lookup;
 pub(crate) use forwarder::validate_and_acquire_share_invocation;
 pub(crate) use request_governance::decode_request_body_for_proxy_with_limit;
 pub use router::ProxyRoute;

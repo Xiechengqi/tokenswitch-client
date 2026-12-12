@@ -3,6 +3,48 @@
   "authority": "tokenswitch-client-provider-docs",
   "vendors": [
     {
+      "slug": "muse",
+      "title": "Muse Code 与 Muse Web",
+      "category": "muse",
+      "status": "Experimental",
+      "order": 46,
+      "summary": "管理员可为 Share 绑定本人授权的 Meta Muse Code 订阅账号，也可单独绑定 muse.ai 网页账号。两种账号各自保存凭据和套餐观测。",
+      "short": "设备授权、固定账号推理与网页媒体任务。",
+      "features": [
+        "Muse Code 提供 Responses、Chat Completions、Claude Messages、Gemini generateContent 和流式入口。CLI 可读取模型与配置，提交搜索和网页打开请求。",
+        "Muse Web 提供文本对话、图片生成与编辑和视频任务。网页决定实际模型。文本流在网页完成后交付。"
+      ],
+      "implementation": [
+        "账号中心的 Muse Code 登录显示设备码。管理员在 Meta 确认后，服务端将设备令牌换成推理密钥。保存 Provider 时选定该账号，再将 Provider 绑定到 Share。",
+        "通过公开 Share 使用 CLI 辅助接口时，访问 `/v1/muse-code/` 下的 `GET models`、`GET config`、`POST search` 和 `POST browser_open`。Server 同时支持 `/muse-code/`。固定使用根路径的客户端需要 Router 放行对应的四个端点。",
+        "Muse Web 在账号中心导入本人官网会话，并从网页设置读取套餐和周用量。原生部署需要在服务进程的 PATH 中提供含 Playwright 的 python3，以及 Chromium 或 Google Chrome。容器部署可运行 `docker build --target muse-web -t tokenswitch-client:muse-web .` 构建含浏览器的镜像。Muse Code 可直接使用默认镜像。",
+        "提交图片或视频时可传 `Idempotency-Key`。同一用户在原绑定上重试相同请求可取回原任务，即使生成已占满并发名额。使用签名 Share 访问 `GET /v1/muse/media/{id}` 查询状态，`GET /v1/muse/media/{id}/content` 下载，`DELETE /v1/muse/media/{id}` 取消。结果保留 24 小时。"
+      ],
+      "principles": [
+        "设备令牌只发送至签发端，推理和 CLI 使用签发的密钥。同一绑定的并发 401 合并换钥。请求等待上游期间 Share 换绑，恢复端返回 409。额度冷却使用上游给出的有效重置时间。",
+        "续接标识和媒体任务绑定用户、Share、Provider 与账号。重启后，已记录线程的任务可查询现有结果，提交状态不明的任务标记为中断。"
+      ],
+      "references": [
+        {
+          "name": "CLIProxyAPI@8aaf875c8ddd",
+          "usedFor": "设备授权、订阅换钥、Responses 和 CLI 端点。",
+          "notAdopted": "多账号调度与客户端身份证明模拟。"
+        },
+        {
+          "name": "muse2api@ba547d04a54c",
+          "usedFor": "会话轮换、工作区唤醒、使用量和媒体交互。",
+          "notAdopted": "跨账号复用浏览器。"
+        }
+      ],
+      "acceptance": [
+        "签名 Share 回环测试覆盖 Responses、Chat、Messages、Gemini、工具参数分片与换绑。受控 Chromium 页面覆盖会话轮换、文字、图像、视频和周用量。线上设备授权、带工具请求的客户端证明、真实媒体生成和实际扣额需要有效账号验收。"
+      ],
+      "contracts": [
+        "../../share/extended-capabilities.md"
+      ],
+      "upstreamLabel": "Meta Responses 或 muse.ai 工作区"
+    },
+    {
       "slug": "anthropic",
       "title": "Anthropic Claude",
       "category": "anthropic",

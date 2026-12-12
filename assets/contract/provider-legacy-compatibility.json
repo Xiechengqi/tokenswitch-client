@@ -1213,6 +1213,11 @@
     ]
   },
   "firstClassProfileAdditions": [
+    "claude.muse_oauth",
+    "codex.muse_oauth",
+    "gemini.muse_oauth",
+    "claude.muse_web",
+    "codex.muse_web",
     "claude.ollama_device",
     "codex.ollama_device",
     "claude.anthropic_api_key",

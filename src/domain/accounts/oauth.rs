@@ -668,6 +668,26 @@ pub fn oauth_provider_spec(provider_type: ProviderType) -> Option<OAuthProviderS
             refresh_capability: OAuthRefreshCapability::OAuthRequest,
             quota_capability: OAuthQuotaCapability::LiveRefresh,
         }),
+        ProviderType::MuseOAuth => Some(OAuthProviderSpec {
+            provider_type,
+            stage: OAuthSupportStage::NativeRefreshProfile,
+            authorize_url: None,
+            authorize_flow: OAuthAuthorizeFlow::Unsupported,
+            authorize_scope: None,
+            token_urls: &[],
+            token_body_format: OAuthRequestBodyFormat::Json,
+            client_id: None,
+            client_id_env: None,
+            client_secret: None,
+            client_secret_env: None,
+            refresh_scope: None,
+            user_agent: Some("tokenswitch-client-muse"),
+            profile_url: None,
+            profile_strategy: OAuthProfileStrategy::ProviderSpecific,
+            quota_strategy: OAuthQuotaStrategy::ProviderSnapshot,
+            refresh_capability: OAuthRefreshCapability::ProviderDynamic,
+            quota_capability: OAuthQuotaCapability::CachedOnly,
+        }),
         ProviderType::KiroOAuth => Some(OAuthProviderSpec {
             provider_type,
             stage: OAuthSupportStage::NativeRefreshProfile,
@@ -853,6 +873,7 @@ pub fn oauth_provider_spec(provider_type: ProviderType) -> Option<OAuthProviderS
 
 pub fn oauth_specs() -> Vec<OAuthProviderSpec> {
     [
+        ProviderType::MuseOAuth,
         ProviderType::CodexOAuth,
         ProviderType::ClaudeOAuth,
         ProviderType::GeminiCli,

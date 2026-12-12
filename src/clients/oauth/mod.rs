@@ -15,6 +15,7 @@ pub mod kimi_device;
 pub mod kiro;
 pub mod kiro_device;
 pub mod kiro_runtime;
+pub(crate) mod muse;
 pub mod openai_jwks;
 pub mod qoder;
 pub mod quota;

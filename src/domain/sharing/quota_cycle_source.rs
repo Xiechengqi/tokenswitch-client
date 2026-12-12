@@ -43,8 +43,10 @@ pub fn provider_capability(provider: ProviderType) -> AccountResetCapability {
     use ProviderType::*;
     let (support, reason) = match provider {
         CodexOAuth | ClaudeOAuth => ("supported", "identity_unverified"),
-        GrokOAuth | KiroOAuth | AmazonQOAuth | CursorOAuth | GitHubCopilot | KimiCode
-        | QoderCosy | DevinOAuth => ("conditional", "quota_boundary_unavailable"),
+        MuseOAuth | MuseWeb | GrokOAuth | KiroOAuth | AmazonQOAuth | CursorOAuth
+        | GitHubCopilot | KimiCode | QoderCosy | DevinOAuth => {
+            ("conditional", "quota_boundary_unavailable")
+        }
         GeminiCli => ("conditional", "multiple_quota_scopes"),
         AntigravityOAuth | AgyOAuth => ("unsupported", "profile_unsupported"),
         CodeBuddyOAuth | WorkBuddyOAuth | TraeSolo | TraeRaw | TraeIntl => {

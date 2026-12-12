@@ -10,6 +10,8 @@ export type ManagedAuthProvider =
   | "cursor_oauth"
   | "kiro_oauth"
   | "amazon_q_oauth"
+  | "muse_oauth"
+  | "muse_web"
   | "kimi_code"
   | "qoder_cosy"
   | "devin_oauth"
@@ -62,6 +64,7 @@ export interface DeepSeekAccountStatus {
 }
 
 export interface ManagedAuthAccount {
+  entitlementStatus?: string | null;
   id: string;
   provider: ManagedAuthProvider;
   authIdentityGeneration: number;

@@ -28,6 +28,7 @@ pub(super) fn supports_unauthorized_recovery(provider_type: ProviderType) -> boo
         provider_type,
         ProviderType::ClaudeOAuth
             | ProviderType::CodexOAuth
+            | ProviderType::MuseOAuth
             | ProviderType::GrokOAuth
             | ProviderType::GeminiCli
             | ProviderType::KiroOAuth
@@ -48,6 +49,7 @@ mod tests {
         for provider_type in [
             ProviderType::ClaudeOAuth,
             ProviderType::CodexOAuth,
+            ProviderType::MuseOAuth,
             ProviderType::GrokOAuth,
             ProviderType::GeminiCli,
             ProviderType::KiroOAuth,

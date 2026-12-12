@@ -275,6 +275,7 @@ impl ProviderExecution {
             UpstreamProtocol::GeminiNative => Some("gemini_native"),
             UpstreamProtocol::Special => match self.plan.driver_id.as_str() {
                 "special.copilot"
+                | "special.muse_web"
                 | "special.qoder_cosy"
                 | "special.codebuddy_oauth"
                 | "special.workbuddy_oauth"

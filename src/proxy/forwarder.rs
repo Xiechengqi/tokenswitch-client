@@ -1,4 +1,6 @@
 mod devin;
+pub(crate) mod muse_cli;
+pub(crate) mod muse_web;
 use super::sse_transport::replace_first_sse_data_payload;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
@@ -2912,6 +2914,17 @@ async fn forward_with_attempt_inner(
                 ));
             }
         };
+        if matches!(
+            execution.stored.provider_type,
+            ProviderType::MuseOAuth | ProviderType::MuseWeb
+        ) && matches!(
+            route,
+            ProxyRoute::CodexResponsesCompact | ProxyRoute::ClaudeCountTokens
+        ) {
+            return Err(ProxyError::bad_request(
+                "The Muse profile does not support this operation",
+            ));
+        }
         if execution.driver_is("oauth.grok_responses") {
             super::grok::ensure_route_supported(route)?;
         }
@@ -2998,7 +3011,9 @@ async fn forward_with_attempt_inner(
                 attempt_context.timing.track_unbudgeted_owners();
             }
         }
-        if execution.driver_is("oauth.claude_messages") {
+        if execution.driver_is("oauth.claude_messages")
+            || execution.driver_is("oauth.muse_responses")
+        {
             refresh_execution_managed_account_if_needed(&state, &execution).await?;
         }
         let accounts_for_lease = revalidate_execution_before_account_lease(
@@ -3964,6 +3979,18 @@ async fn forward_with_attempt_inner(
             adapter_request.body = reservation.retain_bytes(adapter_request.body);
         }
 
+        let muse_request = if execution.driver_is("oauth.muse_responses") {
+            let (scope, account) =
+                super::muse::MuseScope::capture(&execution, &accounts_for_lease, &request_context)?;
+            let upstream_body = scope.prepare(&adapter_request.body)?;
+            let key = bearer_token_from_owned_headers(&target_headers)
+                .filter(|s| !s.starts_with("dca:"))
+                .ok_or_else(|| ProxyError::unauthorized("Muse inference key unavailable"))?
+                .to_owned();
+            Some((scope, account, key, upstream_body))
+        } else {
+            None
+        };
         let http_client = state
             .provider_http_client(execution.plan.driver_id.as_str())
             .await;
@@ -4089,6 +4116,35 @@ async fn forward_with_attempt_inner(
             let _wait = send_timing
                 .as_ref()
                 .map(|timing| timing.wait(WaitKind::Headers));
+            if execution.driver_is("special.muse_web") {
+                return Ok(muse_web::chat_transport(
+                    &state,
+                    &execution,
+                    &request_context,
+                    &accounts_for_lease,
+                    &adapter_request.body,
+                )
+                .await);
+            }
+            if let Some((_, _, key, upstream_body)) = &muse_request {
+                let endpoint = muse_responses_url(&execution);
+                return http_client
+                    .post(endpoint)
+                    .bearer_auth(key)
+                    .header(
+                        "accept",
+                        if adapter_request.upstream_stream_requested {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    )
+                    .header("content-type", "application/json")
+                    .timeout(execution.request_timeout())
+                    .body(upstream_body.clone())
+                    .send()
+                    .await;
+            }
             request.send().await
         };
         if let Some(guard) = &value_attempt_guard {
@@ -4184,6 +4240,31 @@ async fn forward_with_attempt_inner(
                 return Err(ProxyError::bad_gateway(error));
             }
         };
+        if let Some((scope, account, _, _)) = muse_request {
+            let observation = super::muse::ModelObservation {
+                state: state.clone(),
+                account,
+                model: final_model.clone().unwrap_or_default(),
+            };
+            upstream = super::muse::normalize_response(
+                upstream,
+                scope,
+                adapter_request.upstream_stream_requested,
+                observation,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                http::Response::builder()
+                    .status(error.status)
+                    .header("content-type", "application/json")
+                    .body(
+                        json!({"error":{"message":error.message,"code":"muse_invalid_response"}})
+                            .to_string(),
+                    )
+                    .unwrap()
+                    .into()
+            });
+        }
         if let Some(grok_catalog_hint) = grok_catalog_hint {
             state
                 .observe_grok_catalog_hint(grok_catalog_hint, &upstream)
@@ -4235,6 +4316,7 @@ async fn forward_with_attempt_inner(
                 &attempt_context,
                 &execution,
                 &target_headers,
+                request_context.share_id.as_deref(),
             )
             .await?
             {
@@ -4408,6 +4490,7 @@ async fn forward_with_attempt_inner(
                                     &attempt_context,
                                     &execution,
                                     &target_headers,
+                                    request_context.share_id.as_deref(),
                                 )
                                 .await?
                                 {
@@ -8721,6 +8804,17 @@ pub async fn forward_grok_media(
         body.len(),
     )?;
     let mut request_context = request_context_from_headers(&headers);
+    let share_id = request_context
+        .share_id
+        .as_deref()
+        .ok_or_else(|| ProxyError::bad_request("Video requests require a Router Share binding"))?;
+    if muse_web::bound_to_share(&state, Some(share_id)).await {
+        if method == Method::GET {
+            let id = upstream_path.trim_start_matches("/videos/").to_owned();
+            return muse_web::lookup(state, headers, id, "status").await;
+        }
+        return muse_web::create(state, headers, body, "video", request_context).await;
+    }
     let share_invocation_guard = if let Some(share_id) = request_context.share_id.clone() {
         let (share_name, guard) = validate_and_acquire_share_invocation_value_operation(
             &state,
@@ -8734,9 +8828,6 @@ pub async fn forward_grok_media(
     } else {
         None
     };
-    let share_id = request_context.share_id.as_deref().ok_or_else(|| {
-        ProxyError::bad_request("Grok media requests require a Router Share binding")
-    })?;
     let sticky_media_binding =
         if let Some(task_id) = super::grok::video_task_id_from_request(&upstream_path, &body) {
             Some(
@@ -8807,6 +8898,14 @@ pub async fn forward_images_generations(
 ) -> Result<Response, ProxyError> {
     let wire_body_len = body.len();
     let mut request_context = request_context_from_headers(&headers);
+    if muse_web::bound_to_share(&state, request_context.share_id.as_deref()).await {
+        let body = decode_request_body_for_proxy_with_limit(
+            &headers,
+            body,
+            state.request_body_limits.image_bytes,
+        )?;
+        return muse_web::create(state, headers, body, "image", request_context).await;
+    }
     let share_invocation_guard = if let Some(share_id) = request_context.share_id.clone() {
         let (share_name, guard) = validate_and_acquire_share_invocation_value_operation(
             &state,
@@ -8917,6 +9016,14 @@ pub async fn forward_images_edits(
 ) -> Result<Response, ProxyError> {
     let wire_body_len = body.len();
     let mut request_context = request_context_from_headers(&headers);
+    if muse_web::bound_to_share(&state, request_context.share_id.as_deref()).await {
+        let body = decode_request_body_for_proxy_with_limit(
+            &headers,
+            body,
+            state.request_body_limits.image_bytes,
+        )?;
+        return muse_web::create(state, headers, body, "edit", request_context).await;
+    }
     let share_invocation_guard = if let Some(share_id) = request_context.share_id.clone() {
         let (share_name, guard) = validate_and_acquire_share_invocation_value_operation(
             &state,
@@ -21302,6 +21409,9 @@ fn upstream_rate_limit_until(
     if status != StatusCode::TOO_MANY_REQUESTS {
         return None;
     }
+    if provider_type == ProviderType::MuseOAuth {
+        return crate::domain::muse::quota_reset_ms(body, now);
+    }
     if provider_type == ProviderType::CodexOAuth {
         return codex::rate_limit_until(status, headers, body, now);
     }
@@ -29471,6 +29581,12 @@ async fn next_claude_transport_attempt(
     failed: &ProviderExecution,
     reason: &'static str,
 ) -> Option<ForwardAttemptContext> {
+    if matches!(
+        failed.stored.provider_type,
+        ProviderType::MuseOAuth | ProviderType::MuseWeb
+    ) {
+        return None;
+    }
     if claude::transport_replay_safe(
         route,
         reason,
@@ -29488,12 +29604,45 @@ async fn next_claude_transport_attempt(
     None
 }
 
+async fn renew_muse_key_after_unauthorized(
+    state: &ServerState,
+    execution: &ProviderExecution,
+    share_id: Option<&str>,
+    rejected_key: Option<&str>,
+) -> Result<(), ProxyError> {
+    let accounts =
+        revalidate_execution_before_account_lease(state, execution, share_id, execution.stored.app)
+            .await?;
+    let (provider_type, id, generation) = execution
+        .managed_account_identity_target()
+        .ok_or_else(|| ProxyError::conflict("Muse requires one bound account"))?;
+    let account = accounts
+        .find_for_provider(provider_type, Some(id))
+        .ok_or_else(|| ProxyError::conflict("Muse account was removed"))?;
+    if account.access_token.as_deref() == rejected_key {
+        let incarnation = accounts
+            .account_incarnation(id)
+            .ok_or_else(|| ProxyError::conflict("Muse account was removed"))?;
+        state
+            .renew_rejected_muse_key(
+                id,
+                generation,
+                incarnation,
+                account.token_refresh_generation,
+            )
+            .await
+            .map_err(managed_account_refresh_error_to_proxy_error)?;
+    }
+    Ok(())
+}
+
 async fn next_unauthorized_attempt(
     state: &ServerState,
     route: ProxyRoute,
     attempt_context: &ForwardAttemptContext,
     execution: &ProviderExecution,
     target_headers: &[(String, String)],
+    share_id: Option<&str>,
 ) -> Result<Option<ForwardAttemptContext>, ProxyError> {
     if !supports_forced_auth_refresh(route, execution) {
         return Ok(None);
@@ -29515,15 +29664,28 @@ async fn next_unauthorized_attempt(
         let Some(mut next_attempt) = attempt_context.reserve_auth_refresh(execution) else {
             return Ok(None);
         };
-        if let Err(error) = force_refresh_execution_auth(
-            state,
-            provider_type,
-            account_id,
-            expected_generation,
-            target_headers,
-        )
-        .await
-        {
+        let refresh = if provider_type == ProviderType::MuseOAuth {
+            renew_muse_key_after_unauthorized(
+                state,
+                execution,
+                share_id,
+                bearer_token_from_owned_headers(target_headers),
+            )
+            .await
+        } else {
+            force_refresh_execution_auth(
+                state,
+                provider_type,
+                account_id,
+                expected_generation,
+                target_headers,
+            )
+            .await
+        };
+        if let Err(error) = refresh {
+            if provider_type == ProviderType::MuseOAuth {
+                return Err(error);
+            }
             mark_managed_account_auth_cooldown(
                 state,
                 execution,
@@ -29620,6 +29782,14 @@ async fn advance_attempt_binding_after_token_refresh(
     attempt_context
         .advance_binding_after_token_refresh(execution, &accounts)
         .map_err(binding_snapshot_error_to_proxy_error)
+}
+
+fn muse_responses_url(_execution: &ProviderExecution) -> &str {
+    #[cfg(test)]
+    if let Some(url) = _execution.stored.provider.settings_config["testMuseResponsesUrl"].as_str() {
+        return url;
+    }
+    "https://api.meta.ai/v1/responses"
 }
 
 fn supports_forced_auth_refresh(_route: ProxyRoute, execution: &ProviderExecution) -> bool {
@@ -30032,6 +30202,8 @@ fn auth_header_app_for(app: AppKind, provider_type: ProviderType) -> AppKind {
         ProviderType::Codex
         | ProviderType::CodexOAuth
         | ProviderType::OllamaCloud
+        | ProviderType::MuseOAuth
+        | ProviderType::MuseWeb
         | ProviderType::GrokOAuth => AppKind::Codex,
         ProviderType::KimiCode
         | ProviderType::QoderCosy
@@ -33342,7 +33514,7 @@ impl StreamForwardState {
 }
 
 #[derive(Debug, Default)]
-struct CodexCompletedOutputPatcher {
+pub(super) struct CodexCompletedOutputPatcher {
     enabled: bool,
     buffer: Vec<u8>,
     output_items_by_index: BTreeMap<i64, Value>,
@@ -33431,7 +33603,7 @@ impl CodexCompletedOutputPatcher {
         }
     }
 
-    fn collect_output_item_done(&mut self, value: &Value) {
+    pub(super) fn collect_output_item_done(&mut self, value: &Value) {
         let Some(item) = value.get("item").filter(|item| item.is_object()).cloned() else {
             return;
         };
@@ -33442,7 +33614,7 @@ impl CodexCompletedOutputPatcher {
         }
     }
 
-    fn patch_completed_output(&self, value: &mut Value) -> bool {
+    pub(super) fn patch_completed_output(&self, value: &mut Value) -> bool {
         if self.output_items_by_index.is_empty() && self.output_items_fallback.is_empty() {
             return false;
         }

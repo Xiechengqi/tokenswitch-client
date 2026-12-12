@@ -144,6 +144,8 @@ pub fn all_provider_types() -> &'static [ProviderType] {
         ProviderType::AwsBedrock,
         ProviderType::Nvidia,
         ProviderType::DeepSeekApi,
+        ProviderType::MuseOAuth,
+        ProviderType::MuseWeb,
         ProviderType::GrokOAuth,
     ]
 }
@@ -173,6 +175,8 @@ pub fn ui_provider_types(app: AppKind) -> &'static [ProviderType] {
             ProviderType::AwsBedrock,
             ProviderType::Nvidia,
             ProviderType::DeepSeekApi,
+            ProviderType::MuseOAuth,
+            ProviderType::MuseWeb,
             ProviderType::GrokOAuth,
         ],
         AppKind::Codex => &[
@@ -183,6 +187,8 @@ pub fn ui_provider_types(app: AppKind) -> &'static [ProviderType] {
             ProviderType::OllamaCloud,
             ProviderType::Nvidia,
             ProviderType::DeepSeekApi,
+            ProviderType::MuseOAuth,
+            ProviderType::MuseWeb,
             ProviderType::GrokOAuth,
             ProviderType::KimiCode,
             ProviderType::QoderCosy,
@@ -200,7 +206,7 @@ pub fn ui_provider_types(app: AppKind) -> &'static [ProviderType] {
             ProviderType::ClaudeOAuth,
             ProviderType::Gemini,
         ],
-        AppKind::Gemini => &[ProviderType::Gemini],
+        AppKind::Gemini => &[ProviderType::Gemini, ProviderType::MuseOAuth],
     }
 }
 
@@ -277,6 +283,8 @@ fn provider_api_key_url(provider_type: ProviderType) -> Option<&'static str> {
         | ProviderType::CursorOAuth
         | ProviderType::AntigravityOAuth
         | ProviderType::AgyOAuth
+        | ProviderType::MuseOAuth
+        | ProviderType::MuseWeb
         | ProviderType::GrokOAuth
         | ProviderType::OpenCodeZen => None,
     }
@@ -309,6 +317,8 @@ fn provider_website_url(provider_type: ProviderType) -> Option<&'static str> {
         ProviderType::OllamaCloud => Some("https://ollama.com"),
         ProviderType::AwsBedrock => Some("https://aws.amazon.com/bedrock"),
         ProviderType::Nvidia => Some("https://build.nvidia.com"),
+        ProviderType::MuseOAuth => Some("https://auth.meta.com"),
+        ProviderType::MuseWeb => Some("https://muse.ai"),
         ProviderType::GrokOAuth => Some("https://x.ai"),
     }
 }
@@ -344,6 +354,8 @@ fn provider_label(provider_type: ProviderType) -> &'static str {
         ProviderType::AwsBedrock => "AWS Bedrock",
         ProviderType::Nvidia => "Nvidia",
         ProviderType::DeepSeekApi => "DeepSeek API Key",
+        ProviderType::MuseOAuth => "Muse Code subscription",
+        ProviderType::MuseWeb => "Muse Web",
         ProviderType::GrokOAuth => "Grok OAuth",
     }
 }
@@ -534,6 +546,20 @@ fn provider_defaults(provider_type: ProviderType) -> ProviderDefaults {
             key: "OPENAI_API_KEY",
             aws_region: None,
         },
+        ProviderType::MuseOAuth => ProviderDefaults {
+            base_url: "https://api.meta.ai/v1",
+            api_format: "openai_responses",
+            model: "muse-spark-1.3",
+            key: "",
+            aws_region: None,
+        },
+        ProviderType::MuseWeb => ProviderDefaults {
+            base_url: "https://muse.ai",
+            api_format: "openai_chat",
+            model: "muse-chat",
+            key: "",
+            aws_region: None,
+        },
         ProviderType::GrokOAuth => ProviderDefaults {
             base_url: "https://api.x.ai/v1",
             api_format: "openai_responses",
@@ -593,6 +619,7 @@ fn provider_template_env(provider_type: ProviderType) -> &'static [&'static str]
             "CLAUDE_CODE_USE_BEDROCK",
         ],
         ProviderType::Nvidia | ProviderType::DeepSeekApi => &["OPENAI_BASE_URL", "OPENAI_API_KEY"],
+        ProviderType::MuseOAuth | ProviderType::MuseWeb => &[],
         ProviderType::GrokOAuth => &["OPENAI_BASE_URL", "XAI_API_KEY"],
     }
 }
@@ -626,6 +653,8 @@ fn credential_mode(provider_type: ProviderType) -> &'static str {
         | ProviderType::TraeRaw
         | ProviderType::TraeIntl
         | ProviderType::CursorOAuth
+        | ProviderType::MuseOAuth
+        | ProviderType::MuseWeb
         | ProviderType::GrokOAuth => "oauth_or_manual_token",
         ProviderType::AntigravityOAuth | ProviderType::AgyOAuth => "retired",
     }
@@ -655,12 +684,17 @@ fn account_supported(provider_type: ProviderType) -> bool {
             | ProviderType::AwsBedrock
             | ProviderType::Nvidia
             | ProviderType::DeepSeekApi
+            | ProviderType::MuseOAuth
+            | ProviderType::MuseWeb
             | ProviderType::GrokOAuth
     )
 }
 
-fn direct_config_supported(_provider_type: ProviderType) -> bool {
-    true
+fn direct_config_supported(provider_type: ProviderType) -> bool {
+    !matches!(
+        provider_type,
+        ProviderType::MuseOAuth | ProviderType::MuseWeb
+    )
 }
 
 fn managed_account_recommended(provider_type: ProviderType) -> bool {
@@ -682,6 +716,8 @@ fn managed_account_recommended(provider_type: ProviderType) -> bool {
             | ProviderType::TraeRaw
             | ProviderType::TraeIntl
             | ProviderType::CursorOAuth
+            | ProviderType::MuseOAuth
+            | ProviderType::MuseWeb
             | ProviderType::GrokOAuth
     )
 }
@@ -715,6 +751,8 @@ fn provider_note(app: AppKind, provider_type: ProviderType, ui_visible: bool) ->
         (_, ProviderType::QoderCosy) => {
             "Qoder COSY uses one explicitly bound managed account and a site-frozen signed driver; real-account acceptance remains external"
         }
+        (_, ProviderType::MuseOAuth) => "Meta device login and inference-key renewal for the selected subscription account",
+        (_, ProviderType::MuseWeb) => "Owner-imported Muse Web session with a dedicated browser context",
         (_, ProviderType::OpenCodeZen) => {
             "OpenCode Zen free lane uses Bearer public and one minted session; no API key and no account pool"
         }

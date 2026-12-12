@@ -624,7 +624,9 @@ fn runtime_upstream_format(plan: &ProviderRuntimePlan) -> Option<UpstreamFormat>
         UpstreamProtocol::OpenAiResponses => Some(UpstreamFormat::OpenAiResponses),
         UpstreamProtocol::GeminiNative => Some(UpstreamFormat::GeminiNative),
         UpstreamProtocol::Special => match plan.driver_id.as_str() {
-            "special.copilot" | "special.qoder_cosy" => Some(UpstreamFormat::OpenAiChat),
+            "special.muse_web" | "special.copilot" | "special.qoder_cosy" => {
+                Some(UpstreamFormat::OpenAiChat)
+            }
             "oauth.kimi_code" => Some(match plan.provider_key.app {
                 AppKind::Claude => UpstreamFormat::AnthropicMessages,
                 AppKind::Codex | AppKind::Gemini => UpstreamFormat::OpenAiChat,
@@ -860,6 +862,8 @@ fn adapter_profile(app: AppKind, provider_type: ProviderType) -> AdapterProfile 
         (AppKind::Claude, ProviderType::DeepSeekApi) => {
             ("claude_deepseek_anthropic_api", AdapterSupport::Native)
         }
+        (AppKind::Claude, ProviderType::MuseOAuth) => ("muse_responses", AdapterSupport::Native),
+        (AppKind::Claude, ProviderType::MuseWeb) => ("muse_web", AdapterSupport::Native),
         (AppKind::Claude, ProviderType::GrokOAuth) => {
             ("claude_to_grok_responses", AdapterSupport::Native)
         }
@@ -916,6 +920,8 @@ fn adapter_profile(app: AppKind, provider_type: ProviderType) -> AdapterProfile 
         (AppKind::Codex, ProviderType::Nvidia | ProviderType::DeepSeekApi) => {
             ("codex_openai_chat_compatible", AdapterSupport::Native)
         }
+        (AppKind::Codex, ProviderType::MuseOAuth) => ("muse_responses", AdapterSupport::Native),
+        (AppKind::Codex, ProviderType::MuseWeb) => ("muse_web", AdapterSupport::Native),
         (AppKind::Codex, ProviderType::GrokOAuth) => {
             ("codex_grok_responses", AdapterSupport::Native)
         }
@@ -961,6 +967,7 @@ fn adapter_profile(app: AppKind, provider_type: ProviderType) -> AdapterProfile 
         (AppKind::Gemini, ProviderType::DeepSeekApi) => {
             ("gemini_deepseek_openai_chat", AdapterSupport::Native)
         }
+        (AppKind::Gemini, ProviderType::MuseOAuth) => ("muse_responses", AdapterSupport::Native),
         (AppKind::Gemini, ProviderType::GrokOAuth) => {
             ("gemini_to_grok_responses", AdapterSupport::Native)
         }
@@ -973,6 +980,7 @@ fn adapter_profile(app: AppKind, provider_type: ProviderType) -> AdapterProfile 
         (AppKind::Gemini, ProviderType::CodeBuddyOAuth | ProviderType::WorkBuddyOAuth) => {
             ("gemini_to_codebuddy_chat", AdapterSupport::Native)
         }
+        (AppKind::Gemini, ProviderType::MuseWeb) => fallback("gemini_muse_web_unsupported"),
         (AppKind::Gemini, ProviderType::OpenCodeZen) => fallback("gemini_opencode_zen_unsupported"),
         (
             AppKind::Gemini,
@@ -1016,6 +1024,8 @@ fn requires_transform(app: AppKind, provider_type: ProviderType) -> bool {
                 | ProviderType::DeepSeekAccount
                 | ProviderType::OllamaCloud
                 | ProviderType::Nvidia
+                | ProviderType::MuseOAuth
+                | ProviderType::MuseWeb
                 | ProviderType::GrokOAuth
                 | ProviderType::CodeBuddyOAuth
                 | ProviderType::WorkBuddyOAuth
@@ -1035,6 +1045,8 @@ fn requires_transform(app: AppKind, provider_type: ProviderType) -> bool {
                 | ProviderType::OllamaCloud
                 | ProviderType::Nvidia
                 | ProviderType::DeepSeekApi
+                | ProviderType::MuseOAuth
+                | ProviderType::MuseWeb
                 | ProviderType::GrokOAuth
                 | ProviderType::KiroOAuth
                 | ProviderType::AmazonQOAuth
@@ -1057,6 +1069,8 @@ fn requires_transform(app: AppKind, provider_type: ProviderType) -> bool {
                 | ProviderType::OllamaCloud
                 | ProviderType::Nvidia
                 | ProviderType::DeepSeekApi
+                | ProviderType::MuseOAuth
+                | ProviderType::MuseWeb
                 | ProviderType::GrokOAuth
                 | ProviderType::KimiCode
                 | ProviderType::CodeBuddyOAuth
@@ -1090,6 +1104,8 @@ fn supports_stream_usage(app: AppKind, provider_type: ProviderType) -> bool {
                 | ProviderType::AmazonQOAuth
                 | ProviderType::DeepSeekAccount
                 | ProviderType::GitHubCopilot
+                | ProviderType::MuseOAuth
+                | ProviderType::MuseWeb
                 | ProviderType::GrokOAuth
                 | ProviderType::KimiCode
                 | ProviderType::CodeBuddyOAuth
@@ -1110,6 +1126,8 @@ fn supports_stream_usage(app: AppKind, provider_type: ProviderType) -> bool {
                 | ProviderType::OllamaCloud
                 | ProviderType::Nvidia
                 | ProviderType::DeepSeekApi
+                | ProviderType::MuseOAuth
+                | ProviderType::MuseWeb
                 | ProviderType::GrokOAuth
                 | ProviderType::KiroOAuth
                 | ProviderType::AmazonQOAuth
@@ -1133,6 +1151,8 @@ fn supports_stream_usage(app: AppKind, provider_type: ProviderType) -> bool {
                 | ProviderType::OllamaCloud
                 | ProviderType::Nvidia
                 | ProviderType::DeepSeekApi
+                | ProviderType::MuseOAuth
+                | ProviderType::MuseWeb
                 | ProviderType::GrokOAuth
                 | ProviderType::GitHubCopilot
                 | ProviderType::KimiCode
@@ -1158,6 +1178,8 @@ fn supports_model_list(app: AppKind, provider_type: ProviderType) -> bool {
                 | ProviderType::OllamaCloud
                 | ProviderType::Nvidia
                 | ProviderType::DeepSeekApi
+                | ProviderType::MuseOAuth
+                | ProviderType::MuseWeb
                 | ProviderType::GrokOAuth
                 | ProviderType::KiroOAuth
                 | ProviderType::AmazonQOAuth
@@ -1174,6 +1196,8 @@ fn supports_model_list(app: AppKind, provider_type: ProviderType) -> bool {
                 | ProviderType::OllamaCloud
                 | ProviderType::Nvidia
                 | ProviderType::DeepSeekApi
+                | ProviderType::MuseOAuth
+                | ProviderType::MuseWeb
                 | ProviderType::GrokOAuth
                 | ProviderType::KiroOAuth
                 | ProviderType::AmazonQOAuth
@@ -1190,6 +1214,8 @@ fn supports_model_list(app: AppKind, provider_type: ProviderType) -> bool {
                 | ProviderType::OllamaCloud
                 | ProviderType::Nvidia
                 | ProviderType::DeepSeekApi
+                | ProviderType::MuseOAuth
+                | ProviderType::MuseWeb
                 | ProviderType::GrokOAuth
                 | ProviderType::GitHubCopilot
                 | ProviderType::CodeBuddyOAuth
@@ -1217,6 +1243,8 @@ fn header_app_for(app: AppKind, provider_type: ProviderType) -> AppKind {
         ProviderType::Codex
         | ProviderType::CodexOAuth
         | ProviderType::OllamaCloud
+        | ProviderType::MuseOAuth
+        | ProviderType::MuseWeb
         | ProviderType::GrokOAuth => AppKind::Codex,
         ProviderType::KimiCode
         | ProviderType::QoderCosy
@@ -1843,7 +1871,10 @@ fn upstream_format_for(stored: &StoredProvider, body: &[u8]) -> Option<UpstreamF
             ProviderType::GitHubCopilot => Some(UpstreamFormat::OpenAiChat),
             ProviderType::OllamaCloud => Some(UpstreamFormat::OpenAiChat),
             ProviderType::Nvidia => Some(UpstreamFormat::OpenAiChat),
-            ProviderType::GrokOAuth => Some(UpstreamFormat::OpenAiResponses),
+            ProviderType::MuseWeb => Some(UpstreamFormat::OpenAiChat),
+            ProviderType::MuseOAuth | ProviderType::GrokOAuth => {
+                Some(UpstreamFormat::OpenAiResponses)
+            }
             ProviderType::KimiCode => Some(UpstreamFormat::AnthropicMessages),
             ProviderType::QoderCosy => Some(UpstreamFormat::OpenAiChat),
             ProviderType::CodeBuddyOAuth
@@ -1859,7 +1890,10 @@ fn upstream_format_for(stored: &StoredProvider, body: &[u8]) -> Option<UpstreamF
             ProviderType::GitHubCopilot => Some(UpstreamFormat::OpenAiChat),
             ProviderType::OllamaCloud => Some(UpstreamFormat::OpenAiChat),
             ProviderType::Nvidia | ProviderType::DeepSeekApi => Some(UpstreamFormat::OpenAiChat),
-            ProviderType::GrokOAuth => Some(UpstreamFormat::OpenAiResponses),
+            ProviderType::MuseWeb => Some(UpstreamFormat::OpenAiChat),
+            ProviderType::MuseOAuth | ProviderType::GrokOAuth => {
+                Some(UpstreamFormat::OpenAiResponses)
+            }
             ProviderType::KimiCode
             | ProviderType::QoderCosy
             | ProviderType::CodeBuddyOAuth
@@ -1884,7 +1918,10 @@ fn upstream_format_for(stored: &StoredProvider, body: &[u8]) -> Option<UpstreamF
             ProviderType::GitHubCopilot => Some(UpstreamFormat::OpenAiChat),
             ProviderType::OllamaCloud => Some(UpstreamFormat::OpenAiChat),
             ProviderType::Nvidia | ProviderType::DeepSeekApi => Some(UpstreamFormat::OpenAiChat),
-            ProviderType::GrokOAuth => Some(UpstreamFormat::OpenAiResponses),
+            ProviderType::MuseWeb => Some(UpstreamFormat::OpenAiChat),
+            ProviderType::MuseOAuth | ProviderType::GrokOAuth => {
+                Some(UpstreamFormat::OpenAiResponses)
+            }
             ProviderType::KimiCode
             | ProviderType::QoderCosy
             | ProviderType::CodeBuddyOAuth
@@ -2269,6 +2306,8 @@ fn default_base_url(provider_type: ProviderType) -> Option<String> {
         ProviderType::OllamaCloud => Some("https://ollama.com".to_string()),
         ProviderType::Nvidia => Some("https://integrate.api.nvidia.com".to_string()),
         ProviderType::DeepSeekApi => Some("https://api.deepseek.com".to_string()),
+        ProviderType::MuseOAuth => Some("https://api.meta.ai/v1".to_string()),
+        ProviderType::MuseWeb => Some("https://muse.ai".to_string()),
         ProviderType::GrokOAuth => Some(super::grok::default_base_url().to_string()),
         _ => None,
     }

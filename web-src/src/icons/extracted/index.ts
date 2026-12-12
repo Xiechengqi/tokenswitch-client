@@ -72,6 +72,7 @@ import qoderUrl from "./qoder.png";
 import bailianUrl from "./bailian.png";
 import workbuddyUrl from "./workbuddy.svg?url";
 import codebuddyUrl from "./codebuddy.svg?url";
+import museUrl from "./muse.svg?url";
 
 import { IconMetadata, iconMetadata } from "./metadata";
 
@@ -153,6 +154,7 @@ export const iconUrls: Record<string, string> = {
   bailian: bailianUrl,
   workbuddy: workbuddyUrl,
   codebuddy: codebuddyUrl,
+  muse: museUrl,
 };
 
 export const iconList = [...Object.keys(icons), ...Object.keys(iconUrls)].sort();

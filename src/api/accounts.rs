@@ -1841,7 +1841,7 @@ async fn persist_completed_grok_device_login(
     .await
 }
 
-async fn persist_completed_device_login(
+pub(in crate::api) async fn persist_completed_device_login(
     state: &ServerState,
     provider_type: ProviderType,
     device_code: &str,
@@ -1990,6 +1990,146 @@ pub(in crate::api) async fn cancel_grok_device_login(
         .await;
     drop(managed_auth_operation);
     Ok(Json(CancelGrokDeviceLoginResponse {
+        ok: true,
+        cancelled,
+    }))
+}
+
+fn muse_login_error(error: crate::clients::oauth::refresh::AccountRefreshFailure) -> ApiError {
+    ApiError::new(
+        StatusCode::from_u16(error.status_code).unwrap_or(StatusCode::BAD_GATEWAY),
+        error.message,
+    )
+}
+
+pub(in crate::api) async fn start_muse_device_login(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(_input): Json<StartMuseDeviceLoginRequest>,
+) -> Result<Json<StartMuseDeviceLoginResponse>, ApiError> {
+    let principal = require_web_admin_session(&state, &headers).await?;
+    let now = now_ms() as i64;
+    let (device, flow) =
+        crate::clients::oauth::muse::start(&state.web_session_http_client().await, now)
+            .await
+            .map_err(muse_login_error)?;
+    let _guard = state.lock_managed_auth_operations().await;
+    let expiry = flow.expires_ms;
+    if !state
+        .insert_muse_device_flow(device.device_code.clone(), flow, now)
+        .await
+    {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many pending Muse device logins",
+        ));
+    }
+    state
+        .bind_device_flow_principal(
+            ProviderType::MuseOAuth,
+            device.device_code.clone(),
+            principal.oauth_binding_id(),
+            expiry,
+            now,
+        )
+        .await;
+    Ok(Json(StartMuseDeviceLoginResponse { ok: true, device }))
+}
+
+pub(in crate::api) async fn poll_muse_device_login(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(input): Json<PollMuseDeviceLoginRequest>,
+) -> Result<Json<PollMuseDeviceLoginResponse>, ApiError> {
+    let principal = require_web_admin_session(&state, &headers)
+        .await?
+        .oauth_binding_id();
+    let now = now_ms() as i64;
+    require_device_flow_owner(
+        &state,
+        ProviderType::MuseOAuth,
+        &input.device_code,
+        &principal,
+        now,
+        "Muse",
+    )
+    .await?;
+    let flow = state
+        .muse_device_flow(&input.device_code, now)
+        .await
+        .ok_or_else(|| ApiError::unauthorized("Muse device flow expired"))?;
+    let mut flow = flow.lock().await;
+    let result = crate::clients::oauth::muse::poll(
+        &state.web_session_http_client().await,
+        &mut flow,
+        now_ms() as i64,
+    )
+    .await;
+    let retry_after_secs = ((flow.next_poll_ms - now_ms() as i64).max(1) as u64).div_ceil(1000);
+    drop(flow);
+    let account_input = match result {
+        Ok(Some(input)) => input,
+        Ok(None) => {
+            return Ok(Json(PollMuseDeviceLoginResponse {
+                ok: true,
+                pending: true,
+                message: "Waiting for Muse authorization".into(),
+                retry_after_secs: Some(retry_after_secs),
+                account: None,
+            }))
+        }
+        Err(error) => {
+            if !error.retryable {
+                let guard = state.lock_managed_auth_operations().await;
+                state
+                    .remove_device_flow_for_principal_under_managed_auth_guard(
+                        &guard,
+                        ProviderType::MuseOAuth,
+                        &input.device_code,
+                        &principal,
+                        now_ms() as i64,
+                    )
+                    .await;
+            }
+            return Err(muse_login_error(error));
+        }
+    };
+    let account = persist_completed_device_login(
+        &state,
+        ProviderType::MuseOAuth,
+        &input.device_code,
+        &principal,
+        account_input,
+    )
+    .await?;
+    Ok(Json(PollMuseDeviceLoginResponse {
+        ok: true,
+        pending: false,
+        message: account.entitlement_status.clone().unwrap_or_default(),
+        retry_after_secs: None,
+        account: Some(AccountLoginAccountSummary::from_account(&account)),
+    }))
+}
+
+pub(in crate::api) async fn cancel_muse_device_login(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(input): Json<CancelMuseDeviceLoginRequest>,
+) -> Result<Json<CancelMuseDeviceLoginResponse>, ApiError> {
+    let principal = require_web_admin_session(&state, &headers).await?;
+    let now = now_ms() as i64;
+    let managed_auth_operation = state.lock_managed_auth_operations().await;
+    let cancelled = state
+        .remove_device_flow_for_principal_under_managed_auth_guard(
+            &managed_auth_operation,
+            ProviderType::MuseOAuth,
+            &input.device_code,
+            &principal.oauth_binding_id(),
+            now,
+        )
+        .await;
+    drop(managed_auth_operation);
+    Ok(Json(CancelMuseDeviceLoginResponse {
         ok: true,
         cancelled,
     }))
@@ -3659,7 +3799,15 @@ pub(in crate::api) async fn account_refresh_plan(
         .cloned()
         .ok_or_else(|| ApiError::not_found("account not found"))?;
     let spec = oauth_provider_spec(account.provider_type);
-    let refresh_request = if account.provider_type == ProviderType::KiroOAuth {
+    let refresh_request = if account.provider_type == ProviderType::MuseOAuth {
+        Some(OAuthHttpRequest {
+            method: "POST",
+            url: crate::clients::oauth::muse::KEY.into(),
+            headers: vec![],
+            body: json!({"credential":"bound_device_grant","result":"subscription_inference_key"}),
+            body_format: crate::domain::accounts::oauth::OAuthRequestBodyFormat::Json,
+        })
+    } else if account.provider_type == ProviderType::KiroOAuth {
         Some(redact_oauth_request(OAuthHttpRequest {
             method: "POST",
             url: "kiro://dynamic-refresh".to_string(),
@@ -3693,8 +3841,14 @@ pub(in crate::api) async fn account_refresh_plan(
         .as_deref()
         .and_then(|token| build_profile_request(account.provider_type, token))
         .map(redact_oauth_request);
-    let refresh_required = token_expires_soon(&account, now_ms() as i64);
-    let message = if account.provider_type == ProviderType::KiroOAuth {
+    let refresh_required = if account.provider_type == ProviderType::MuseOAuth {
+        crate::clients::oauth::refresh::account_needs_native_refresh(&account, now_ms() as i64)
+    } else {
+        token_expires_soon(&account, now_ms() as i64)
+    };
+    let message = if account.provider_type == ProviderType::MuseOAuth {
+        "A missing or rejected Muse inference key can be reissued using the bound account's device grant".to_string()
+    } else if account.provider_type == ProviderType::KiroOAuth {
         "Kiro native refresh is dynamic and selected by authMethod; API key credentials do not refresh".to_string()
     } else if account.provider_type == ProviderType::GitHubCopilot {
         "GitHub Copilot refresh exchanges the bound account's GitHub OAuth token for a short-lived Copilot token; it never uses the generic OAuth refresh path".to_string()
@@ -3759,6 +3913,33 @@ pub(in crate::api) async fn account_quota(
     let force = query.force.unwrap_or(false);
     let now = now_ms() as i64;
     ensure_managed_account_outbound_allowed(&state, &existing).await?;
+    if existing.provider_type == ProviderType::MuseWeb {
+        let observation = state
+            .run_muse_browser(&existing, json!({"action":"quota"}), None, None)
+            .await
+            .map_err(|e| {
+                ApiError::new(
+                    StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                    e.message,
+                )
+            })?;
+        let account = state
+            .find_account_for_provider(ProviderType::MuseWeb, &id)
+            .await
+            .filter(|a| a.auth_identity_generation == existing.auth_identity_generation)
+            .ok_or_else(|| {
+                ApiError::conflict("Muse Web account changed during quota inspection")
+            })?;
+        let refreshed = observation["weeklyUsedPercent"].is_number();
+        return Ok(Json(AccountQuotaResponse {
+            ok: true,
+            quota: account_quota_public_view(&account, account.quota.as_ref()),
+            account: Some((&account).into()),
+            refreshed,
+            message: (!refreshed).then(|| "Muse Web weekly usage was unavailable".into()),
+            next_refresh_at: None,
+        }));
+    }
     state
         .refresh_active_account_if_needed_for_generation(
             existing.provider_type,

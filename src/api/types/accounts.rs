@@ -336,6 +336,22 @@ fn account_secret_values(account: &Account) -> Vec<&str> {
         .map(String::as_str)
         .chain(account.extra_headers.values().map(String::as_str))
         .chain(
+            ["museDeviceAccessToken", "museScopePrivateKey"]
+                .into_iter()
+                .filter_map(|key| account.raw.as_ref()?.get(key)?.as_str()),
+        )
+        .chain(
+            account
+                .access_token
+                .as_deref()
+                .into_iter()
+                .filter(|_| account.provider_type == ProviderType::MuseWeb)
+                .flat_map(|s| {
+                    s.split(';')
+                        .filter_map(|pair| pair.split_once('=').map(|(_, v)| v))
+                }),
+        )
+        .chain(
             account
                 .raw
                 .as_ref()
@@ -398,6 +414,8 @@ fn account_public_key_is_sensitive(key: &str) -> bool {
     matches!(
         compact.as_str(),
         "token"
+            | "musescopeprivatekey"
+            | "musedeviceaccesstoken"
             | "accesstoken"
             | "refreshtoken"
             | "idtoken"
@@ -695,6 +713,48 @@ pub(in crate::api) struct CancelGrokDeviceLoginResponse {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct PollGrokDeviceLoginResponse {
+    pub(in crate::api) ok: bool,
+    pub(in crate::api) pending: bool,
+    pub(in crate::api) message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::api) retry_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::api) account: Option<AccountLoginAccountSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::api) struct StartMuseDeviceLoginRequest {}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::api) struct StartMuseDeviceLoginResponse {
+    pub(in crate::api) ok: bool,
+    pub(in crate::api) device: crate::clients::oauth::muse::DeviceCode,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::api) struct PollMuseDeviceLoginRequest {
+    pub(in crate::api) device_code: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::api) struct CancelMuseDeviceLoginRequest {
+    pub(in crate::api) device_code: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::api) struct CancelMuseDeviceLoginResponse {
+    pub(in crate::api) ok: bool,
+    pub(in crate::api) cancelled: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::api) struct PollMuseDeviceLoginResponse {
     pub(in crate::api) ok: bool,
     pub(in crate::api) pending: bool,
     pub(in crate::api) message: String,

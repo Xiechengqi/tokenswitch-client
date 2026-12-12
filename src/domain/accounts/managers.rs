@@ -455,6 +455,27 @@ impl AccountProviderDriver {
     ) -> Result<Account, AccountManagerError> {
         self.ensure_provider_type(input.provider_type)?;
         validate_required_account_credential(&input)?;
+        if matches!(
+            input.provider_type,
+            ProviderType::MuseOAuth | ProviderType::MuseWeb
+        ) {
+            let mut raw = serde_json::Map::new();
+            if let Some(previous) = input.raw.as_ref().and_then(Value::as_object) {
+                for field in ["museDeviceAccessToken", "museDeviceExpiresAtMs"] {
+                    if input.provider_type == ProviderType::MuseOAuth {
+                        if let Some(value) = previous.get(field) {
+                            raw.insert(field.into(), value.clone());
+                        }
+                    }
+                }
+            }
+            // Each import starts a new ownership epoch, including replacement under the same ID.
+            raw.insert(
+                "museScopePrivateKey".into(),
+                Value::String(uuid::Uuid::new_v4().to_string()),
+            );
+            input.raw = Some(Value::Object(raw));
+        }
         if let Some(account_id) = input.id.as_deref() {
             if let Some(existing) = store
                 .accounts
@@ -711,8 +732,10 @@ pub fn manager_registration_for(provider_type: ProviderType) -> AccountManagerRe
 
 fn account_manager_kind_for(provider_type: ProviderType) -> AccountManagerKind {
     match provider_type {
+        ProviderType::MuseWeb => AccountManagerKind::ImportOnly,
         ProviderType::ClaudeOAuth
         | ProviderType::CodexOAuth
+        | ProviderType::MuseOAuth
         | ProviderType::GrokOAuth
         | ProviderType::GitHubCopilot
         | ProviderType::KiroOAuth
@@ -747,6 +770,48 @@ fn account_manager_kind_for(provider_type: ProviderType) -> AccountManagerKind {
 fn validate_required_account_credential(
     input: &UpsertAccountInput,
 ) -> Result<(), AccountManagerError> {
+    if matches!(
+        input.provider_type,
+        ProviderType::MuseOAuth | ProviderType::MuseWeb
+    ) {
+        if input.api_key.is_some()
+            || input.refresh_token.is_some()
+            || input.id_token.is_some()
+            || input.extra_headers.as_ref().is_some_and(|h| !h.is_empty())
+        {
+            return Err(AccountManagerError::CredentialUnavailable(
+                "Muse requires its account-specific credential fields".into(),
+            ));
+        }
+        if input.provider_type == ProviderType::MuseOAuth {
+            let grant = input
+                .raw
+                .as_ref()
+                .and_then(|raw| raw["museDeviceAccessToken"].as_str());
+            let token_valid = |s: &str| {
+                !s.is_empty() && s.len() <= 16384 && s.bytes().all(|b| b.is_ascii_graphic())
+            };
+            if grant.is_some_and(|s| !s.starts_with("dca:") || !token_valid(s))
+                || input
+                    .access_token
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("dca:") || !token_valid(s))
+                || (grant.is_none() && input.access_token.is_none())
+            {
+                return Err(AccountManagerError::CredentialUnavailable(
+                    "Muse requires a valid inference key or device grant".into(),
+                ));
+            }
+        } else if !input
+            .access_token
+            .as_deref()
+            .is_some_and(crate::domain::muse::valid_session_cookie)
+        {
+            return Err(AccountManagerError::CredentialUnavailable(
+                "Muse Web requires a hatch_sess cookie".into(),
+            ));
+        }
+    }
     if input.provider_type == ProviderType::DeepSeekAccount {
         validate_deepseek_account_input(input)?;
     }
@@ -1042,11 +1107,13 @@ pub fn account_import_templates() -> Vec<AccountImportTemplate> {
         .collect()
 }
 
-fn account_provider_types() -> [ProviderType; 22] {
+fn account_provider_types() -> [ProviderType; 24] {
     [
         ProviderType::ClaudeOAuth,
         ProviderType::CodexOAuth,
         ProviderType::GrokOAuth,
+        ProviderType::MuseOAuth,
+        ProviderType::MuseWeb,
         ProviderType::GeminiCli,
         ProviderType::GitHubCopilot,
         ProviderType::DeepSeekAccount,
@@ -1077,7 +1144,9 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
     let refresh_capability = oauth_spec
         .map(|spec| spec.refresh_capability)
         .unwrap_or(OAuthRefreshCapability::Unavailable);
-    let quota_capability = if provider_type.is_retired() {
+    let quota_capability = if provider_type == ProviderType::MuseWeb {
+        OAuthQuotaCapability::LiveRefresh
+    } else if provider_type.is_retired() {
         OAuthQuotaCapability::CachedOnly
     } else {
         oauth_spec.map_or(OAuthQuotaCapability::Unavailable, |spec| {
@@ -1119,6 +1188,8 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
             | ProviderType::CursorOAuth
             | ProviderType::AntigravityOAuth
             | ProviderType::AgyOAuth
+            | ProviderType::MuseOAuth
+            | ProviderType::MuseWeb
             | ProviderType::GrokOAuth
     );
     AccountManagerCapability {
@@ -1140,7 +1211,7 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
             "native_login"
         } else if supports_native_refresh {
             "manual_import_native_refresh"
-        } else if native_oauth_planned {
+        } else if provider_type == ProviderType::MuseWeb || native_oauth_planned {
             "manual_import_only"
         } else {
             "manual_api_key_available"
@@ -1151,7 +1222,7 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
             Some(
                 "static credentials are Provider-owned; this Account record is metadata/quota compatibility only",
             )
-        } else if supports_start_login {
+        } else if supports_start_login || provider_type == ProviderType::MuseWeb {
             None
         } else if supports_native_refresh {
             Some("native browser login/callback is disabled; import refresh credentials first")
@@ -1194,6 +1265,8 @@ pub(crate) fn account_credential_ownership(
     match provider_type {
         ProviderType::ClaudeOAuth
         | ProviderType::CodexOAuth
+        | ProviderType::MuseOAuth
+        | ProviderType::MuseWeb
         | ProviderType::GrokOAuth
         | ProviderType::GitHubCopilot
         | ProviderType::DeepSeekAccount
@@ -1267,6 +1340,7 @@ fn login_flows_for(provider_type: ProviderType) -> Vec<AccountLoginFlowCapabilit
             | ProviderType::AmazonQOAuth
             | ProviderType::KimiCode
             | ProviderType::QoderCosy
+            | ProviderType::MuseOAuth
             | ProviderType::GrokOAuth
     ) {
         flows.push(AccountLoginFlowCapability {
@@ -1276,6 +1350,7 @@ fn login_flows_for(provider_type: ProviderType) -> Vec<AccountLoginFlowCapabilit
             supports_cancel: matches!(
                 provider_type,
                 ProviderType::CodexOAuth
+                    | ProviderType::MuseOAuth
                     | ProviderType::GrokOAuth
                     | ProviderType::KimiCode
                     | ProviderType::QoderCosy
@@ -1422,6 +1497,15 @@ fn account_import_template_for(provider_type: ProviderType) -> AccountImportTemp
             profile_hints: vec!["userId", "deviceId", "deviceName", "deviceModel", "osVersion"],
             raw_hints: vec!["Kimi OAuth token response", "deviceId", "loginMethod"],
             notes: "Kimi Code device login is available via /api/accounts/kimi/device/start|poll|cancel; each Provider must explicitly bind one account",
+        },
+        ProviderType::MuseOAuth | ProviderType::MuseWeb => AccountImportTemplate {
+            provider_type,
+            credential_kind: if provider_type == ProviderType::MuseOAuth { "oauth_token" } else { "web_session" },
+            required_fields: vec!["providerType", "accessToken"],
+            optional_fields: vec!["id", "email"],
+            profile_hints: vec![],
+            raw_hints: vec![],
+            notes: if provider_type == ProviderType::MuseOAuth { "Sign in with Meta device authorization to enable same-account key renewal." } else { "Import your muse.ai session cookie for this account." },
         },
         ProviderType::GrokOAuth => AccountImportTemplate {
             provider_type,
@@ -1798,6 +1882,18 @@ mod tests {
                 true,
             ),
             (
+                ProviderType::MuseOAuth,
+                OAuthRefreshCapability::ProviderDynamic,
+                OAuthQuotaCapability::CachedOnly,
+                true,
+            ),
+            (
+                ProviderType::MuseWeb,
+                OAuthRefreshCapability::Unavailable,
+                OAuthQuotaCapability::LiveRefresh,
+                true,
+            ),
+            (
                 ProviderType::GeminiCli,
                 OAuthRefreshCapability::Unavailable,
                 OAuthQuotaCapability::CachedOnly,
@@ -2014,14 +2110,14 @@ mod tests {
                 .iter()
                 .filter(|item| item.kind == AccountManagerKind::NativeOAuth)
                 .count(),
-            15
+            16
         );
         assert_eq!(
             registrations
                 .iter()
                 .filter(|item| item.kind == AccountManagerKind::ImportOnly)
                 .count(),
-            3
+            4
         );
         assert_eq!(
             registrations

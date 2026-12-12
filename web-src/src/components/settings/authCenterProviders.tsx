@@ -3,6 +3,7 @@ import type { TFunction } from "i18next";
 import { Github, Sparkles } from "lucide-react";
 import { ClaudeIcon, CodexIcon, DeepSeekIcon } from "@/components/BrandIcons";
 import { ProviderIcon } from "@/components/ProviderIcon";
+import { resolveBundleIcon } from "@/server/providers/bundles/bundleIcon";
 import { AmazonQOAuthSection } from "@/components/providers/forms/AmazonQOAuthSection";
 import { ClaudeOAuthSection } from "@/components/providers/forms/ClaudeOAuthSection";
 import { CodeBuddyOAuthSection } from "@/components/providers/forms/CodeBuddyOAuthSection";
@@ -11,6 +12,7 @@ import { CopilotAuthSection } from "@/components/providers/forms/CopilotAuthSect
 import { DeepSeekAccountSection } from "@/components/providers/forms/DeepSeekAccountSection";
 import { GrokOAuthSection } from "@/components/providers/forms/GrokOAuthSection";
 import { KiroOAuthSection } from "@/components/providers/forms/KiroOAuthSection";
+import { MuseAccountSection } from "@/components/providers/forms/MuseAccountSection";
 import { KimiOAuthSection } from "@/components/providers/forms/KimiOAuthSection";
 import { TraeOAuthSection } from "@/components/providers/forms/TraeOAuthSection";
 import { DevinOAuthSection } from "@/components/providers/forms/DevinOAuthSection";
@@ -87,6 +89,22 @@ export function getAuthCenterProviders(
       title: t("amazonQOauth.title"),
       description: t("amazonQOauth.description"),
       content: <AmazonQOAuthSection showLoggedInAccounts />,
+    },
+    {
+      providerType: "muse_oauth",
+      value: "muse-code",
+      icon: <ProviderIcon icon={resolveBundleIcon("family.muse_oauth")} name="Muse Code" size={24} />,
+      title: "Muse Code",
+      description: t("muse.code"),
+      content: <MuseAccountSection provider="muse_oauth" showLoggedInAccounts />,
+    },
+    {
+      providerType: "muse_web",
+      value: "muse-web",
+      icon: <ProviderIcon icon={resolveBundleIcon("family.muse_web")} name="Muse Web" size={24} />,
+      title: "Muse Web",
+      description: t("muse.web"),
+      content: <MuseAccountSection provider="muse_web" showLoggedInAccounts />,
     },
     {
       providerType: "kimi_code",

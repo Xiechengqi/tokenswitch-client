@@ -1655,7 +1655,12 @@ fn validate_operation_contract(
     Ok(())
 }
 
-const REVIEWED_FIRST_CLASS_PROFILE_ADDITIONS: [&str; 60] = [
+const REVIEWED_FIRST_CLASS_PROFILE_ADDITIONS: [&str; 65] = [
+    "claude.muse_oauth",
+    "codex.muse_oauth",
+    "gemini.muse_oauth",
+    "claude.muse_web",
+    "codex.muse_web",
     "claude.ollama_device",
     "codex.ollama_device",
     "claude.anthropic_api_key",
@@ -1752,8 +1757,8 @@ mod tests {
         let registry = provider_registry();
         validate_registry(registry).unwrap();
 
-        assert_eq!(registry.families.len(), 42);
-        assert_eq!(registry.profiles.len(), 97);
+        assert_eq!(registry.families.len(), 44);
+        assert_eq!(registry.profiles.len(), 102);
         assert_eq!(registry.legacy_preset_mappings.len(), 31);
         assert_eq!(registry.custom_recipes.len(), 1);
         assert_eq!(
@@ -1909,7 +1914,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(required.len(), 43);
+        assert_eq!(required.len(), 48);
 
         for (provider_type, app) in required {
             let profiles = provider_registry()

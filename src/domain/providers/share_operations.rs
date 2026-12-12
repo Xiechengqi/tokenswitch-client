@@ -116,6 +116,12 @@ pub fn driver_implements(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool
     }
     // These transports have a narrower contract than their wire protocol.
     // In particular, Grok Responses does not implement OpenAI file/code tools.
+    if driver == "oauth.muse_responses" {
+        return matches!(op, WebSearch | WebFetch);
+    }
+    if driver == "special.muse_web" {
+        return matches!(op, ImageGenerate | ImageEdit | VideoGenerate);
+    }
     if driver == "oauth.grok_responses" {
         return matches!(op, ImageGenerate | ImageEdit | VideoGenerate | WebSearch);
     }

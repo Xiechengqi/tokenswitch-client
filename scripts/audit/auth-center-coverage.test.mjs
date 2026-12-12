@@ -13,10 +13,10 @@ const knownEntryGaps = JSON.parse(read("assets/contract/web-runtime-contract.jso
 const audit = (overrides = {}) => auditAuthCenterCoverage({ accountManagers, variantToId, registry, knownEntryGaps, ...overrides });
 
 test("AuthCenter covers all Rust managed accounts including the three Trae channels", () => {
-  assert.deepEqual(audit(), { errors: [], entryCount: 15, knownEntryGaps: [] });
+  assert.deepEqual(audit(), { errors: [], entryCount: 17, knownEntryGaps: [] });
 });
 
-for (const product of ["codebuddy_oauth", "workbuddy_oauth", "trae_solo", "trae_raw_chat", "trae_raw_chat_intl"]) {
+for (const product of ["codebuddy_oauth", "workbuddy_oauth", "trae_solo", "trae_raw_chat", "trae_raw_chat_intl", "muse_oauth", "muse_web"]) {
   test(`AuthCenter rejects a missing ${product} entry`, () => {
     const result = audit({ registry: registry.replace(`providerType: "${product}"`, "removed: true") });
     assert.ok(result.errors.includes(`AuthCenter is missing managed-account entry ${product}`));

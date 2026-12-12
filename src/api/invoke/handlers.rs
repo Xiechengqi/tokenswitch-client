@@ -3442,6 +3442,8 @@ pub(in crate::api) fn web_parse_auth_provider_type(value: &str) -> Result<Provid
         "github_copilot" => Ok(ProviderType::GitHubCopilot),
         "codex_oauth" => Ok(ProviderType::CodexOAuth),
         "grok_oauth" => Ok(ProviderType::GrokOAuth),
+        "muse_oauth" => Ok(ProviderType::MuseOAuth),
+        "muse_web" => Ok(ProviderType::MuseWeb),
         "kimi_code" => Ok(ProviderType::KimiCode),
         "claude_oauth" => Ok(ProviderType::ClaudeOAuth),
         "antigravity_oauth" | "agy_oauth" => Err(ApiError::antigravity_retired()),
@@ -3464,6 +3466,7 @@ pub(in crate::api) fn managed_auth_provider_label(provider_type: ProviderType) -
         ProviderType::GitHubCopilot => "github_copilot",
         ProviderType::CodexOAuth => "codex_oauth",
         ProviderType::GrokOAuth => "grok_oauth",
+        ProviderType::MuseOAuth | ProviderType::MuseWeb => provider_type.as_str(),
         ProviderType::KimiCode => "kimi_code",
         ProviderType::ClaudeOAuth => "claude_oauth",
         ProviderType::GeminiCli => "google_gemini_oauth",
@@ -3764,6 +3767,7 @@ pub(in crate::api) fn map_managed_auth_account(
         .flatten()
         .map(|profile| json!({ "site": profile.site }));
     let mut summary = json!({
+        "entitlementStatus":account.entitlement_status,
         "id": account.id,
         "provider": provider_label,
         "authIdentityGeneration": account.auth_identity_generation,
@@ -3992,6 +3996,23 @@ pub(in crate::api) async fn web_managed_auth_start_login(
                 State(state),
                 headers,
                 Json(StartAmazonQDeviceLoginRequest {}),
+            )
+            .await?
+            .0;
+            Ok(map_managed_auth_device_code(
+                provider_label,
+                &response.device.device_code,
+                &response.device.user_code,
+                &response.device.verification_uri,
+                response.device.expires_in,
+                response.device.interval,
+            ))
+        }
+        ProviderType::MuseOAuth => {
+            let response = start_muse_device_login(
+                State(state),
+                headers,
+                Json(StartMuseDeviceLoginRequest {}),
             )
             .await?
             .0;
@@ -4245,6 +4266,26 @@ pub(in crate::api) async fn web_managed_auth_poll_for_account(
                 })?;
             web_managed_auth_account_by_id(&state, account_id, provider_label).await
         }
+        ProviderType::MuseOAuth => {
+            let response = poll_muse_device_login(
+                State(state.clone()),
+                headers,
+                Json(PollMuseDeviceLoginRequest { device_code }),
+            )
+            .await?
+            .0;
+            if response.pending {
+                return Ok(Value::Null);
+            }
+            let account_id = response
+                .account
+                .as_ref()
+                .map(|account| account.id.as_str())
+                .ok_or_else(|| {
+                    ApiError::bad_gateway("Muse device flow completed without account")
+                })?;
+            web_managed_auth_account_by_id(&state, account_id, provider_label).await
+        }
         ProviderType::KimiCode => {
             let response = poll_kimi_device_login(
                 State(state.clone()),
@@ -4489,6 +4530,7 @@ pub(in crate::api) async fn web_managed_auth_cancel_login(
             | ProviderType::KiroOAuth
             | ProviderType::AmazonQOAuth
             | ProviderType::KimiCode
+            | ProviderType::MuseOAuth
     ) {
         let principal = require_web_admin_session(&state, &headers).await?;
         let managed_auth_operation = state.lock_managed_auth_operations().await;

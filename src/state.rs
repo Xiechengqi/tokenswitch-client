@@ -167,6 +167,7 @@ mod codex_refresh_claim;
 mod grok_media_resident;
 mod in_flight;
 mod model_filters;
+mod muse_web;
 pub mod ollama_device;
 mod provider_bundle;
 pub(crate) mod provider_model_menu;
@@ -1109,6 +1110,7 @@ pub struct ServerStateInner {
     grok_device_flows: RwLock<GrokDeviceFlowStore>,
     kiro_device_flows: RwLock<KiroDeviceFlowStore>,
     amazon_q_device_flows: RwLock<AmazonQDeviceFlowStore>,
+    muse_device_flows: RwLock<crate::clients::oauth::muse::DeviceFlows>,
     kimi_device_flows: RwLock<KimiDeviceFlowStore>,
     qoder_device_flows: RwLock<QoderDeviceFlowStore>,
     codebuddy_login_flows: RwLock<CodeBuddyLoginFlowStore>,
@@ -1696,6 +1698,10 @@ fn record_managed_refresh_terminal_audit(
 enum ManagedAccountRefreshAccess {
     BoundAccount,
     BoundIncarnation(u64),
+    RejectedMuseKey {
+        incarnation: u64,
+        token_generation: u64,
+    },
     BoundKimi(crate::proxy::kimi_runtime::KimiCredentialScope),
     ActiveAccount,
 }
@@ -1703,7 +1709,9 @@ enum ManagedAccountRefreshAccess {
 impl ManagedAccountRefreshAccess {
     fn flight_key(&self) -> &str {
         match self {
-            Self::BoundAccount | Self::BoundIncarnation(_) => "bound",
+            Self::BoundAccount | Self::BoundIncarnation(_) | Self::RejectedMuseKey { .. } => {
+                "bound"
+            }
             Self::BoundKimi(credential) => credential.fingerprint(),
             Self::ActiveAccount => "active",
         }
@@ -1887,7 +1895,12 @@ fn ensure_managed_account_refresh_access(
     account_id: &str,
     access: &ManagedAccountRefreshAccess,
 ) -> Result<(), ManagedAccountRefreshError> {
-    if let ManagedAccountRefreshAccess::BoundIncarnation(expected) = access {
+    if let ManagedAccountRefreshAccess::BoundIncarnation(expected)
+    | ManagedAccountRefreshAccess::RejectedMuseKey {
+        incarnation: expected,
+        ..
+    } = access
+    {
         if accounts.account_incarnation(account_id) != Some(*expected) {
             return Err(ManagedAccountRefreshError::IdentityChanged { provider_type });
         }
@@ -7623,6 +7636,7 @@ impl ServerStateInner {
             grok_device_flows: RwLock::new(GrokDeviceFlowStore::default()),
             kiro_device_flows: RwLock::new(KiroDeviceFlowStore::default()),
             amazon_q_device_flows: RwLock::new(AmazonQDeviceFlowStore::default()),
+            muse_device_flows: RwLock::new(Default::default()),
             kimi_device_flows: RwLock::new(KimiDeviceFlowStore::default()),
             qoder_device_flows: RwLock::new(QoderDeviceFlowStore::default()),
             codebuddy_login_flows: RwLock::new(CodeBuddyLoginFlowStore::default()),
@@ -9072,6 +9086,9 @@ impl ServerStateInner {
     }
 
     pub(crate) async fn provider_http_client(&self, driver_id: &str) -> reqwest::Client {
+        if matches!(driver_id, "oauth.muse_responses" | "special.muse_web") {
+            return self.web_session_http_client().await;
+        }
         if driver_id == crate::domain::providers::ollama_device::DRIVER_ID {
             return self.ollama_cloud_client.read().await.transport();
         }
@@ -11795,6 +11812,13 @@ impl ServerStateInner {
             claim = Some(codex_refresh_claim::claim(&self.config_dir, account)?);
             Ok(())
         };
+        let muse_client;
+        let http = if account.provider_type == ProviderType::MuseOAuth {
+            muse_client = self.web_session_http_client().await;
+            &muse_client
+        } else {
+            http
+        };
         let mut result = execute_native_account_refresh_client(
             http,
             account,
@@ -14149,6 +14173,26 @@ impl ServerStateInner {
         .await
     }
 
+    pub(crate) async fn renew_rejected_muse_key(
+        self: &Arc<Self>,
+        account_id: &str,
+        generation: u64,
+        incarnation: u64,
+        token_generation: u64,
+    ) -> Result<(), ManagedAccountRefreshError> {
+        self.refresh_managed_account_inner(
+            ProviderType::MuseOAuth,
+            account_id,
+            Some(generation),
+            true,
+            ManagedAccountRefreshAccess::RejectedMuseKey {
+                incarnation,
+                token_generation,
+            },
+        )
+        .await
+    }
+
     pub async fn refresh_active_account_now_for_generation(
         self: &Arc<Self>,
         provider_type: ProviderType,
@@ -14205,6 +14249,14 @@ impl ServerStateInner {
         })?;
         if !force && !account_needs_native_refresh(&account, now) {
             return Ok(());
+        }
+        if let ManagedAccountRefreshAccess::RejectedMuseKey {
+            token_generation, ..
+        } = &access
+        {
+            if account.token_refresh_generation != *token_generation {
+                return Ok(());
+            }
         }
         // Bind the owner of an in-flight refresh to the account instance it read.
         let access = if access == ManagedAccountRefreshAccess::BoundAccount {
@@ -14515,9 +14567,13 @@ impl ServerStateInner {
         )
         .await
         .unwrap_or_else(|_| {
-            let result = Err(AccountRefreshFailure::outcome_unknown(
-                "OAuth refresh outcome is unknown after the 30 second owner deadline",
-            ));
+            let result = Err(if account.provider_type == ProviderType::MuseOAuth {
+                AccountRefreshFailure::bad_gateway("Muse key issuance timed out")
+            } else {
+                AccountRefreshFailure::outcome_unknown(
+                    "OAuth refresh outcome is unknown after the 30 second owner deadline",
+                )
+            });
             record_refresh_flight_failure(&mut refresh_guard, &account, &result);
             result
         });
@@ -15862,6 +15918,9 @@ impl ServerStateInner {
             ProviderType::GrokOAuth => {
                 self.cancel_grok_device_flow(device_code).await;
             }
+            ProviderType::MuseOAuth => {
+                self.muse_device_flows.write().await.remove(device_code);
+            }
             ProviderType::KimiCode => {
                 self.cancel_kimi_device_flow(device_code).await;
             }
@@ -15905,6 +15964,9 @@ impl ServerStateInner {
                 }
                 ProviderType::GrokOAuth => {
                     self.cancel_grok_device_flow(device_code).await;
+                }
+                ProviderType::MuseOAuth => {
+                    self.muse_device_flows.write().await.remove(device_code);
                 }
                 ProviderType::KimiCode => {
                     self.cancel_kimi_device_flow(device_code).await;
@@ -16061,6 +16123,23 @@ impl ServerStateInner {
 
     pub async fn remove_grok_device_flow(&self, device_code: &str) -> bool {
         self.grok_device_flows.write().await.cancel(device_code)
+    }
+
+    pub(crate) async fn insert_muse_device_flow(
+        &self,
+        id: String,
+        flow: crate::clients::oauth::muse::DeviceFlow,
+        now: i64,
+    ) -> bool {
+        self.muse_device_flows.write().await.insert(id, flow, now)
+    }
+
+    pub(crate) async fn muse_device_flow(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> Option<Arc<tokio::sync::Mutex<crate::clients::oauth::muse::DeviceFlow>>> {
+        self.muse_device_flows.write().await.get(id, now)
     }
 
     pub async fn insert_kimi_device_flow(

@@ -22,7 +22,10 @@ pub(crate) fn native_model_id(name: &str) -> Option<&str> {
 
 impl GeminiIngress {
     pub fn allows_profile(profile: &str) -> bool {
-        matches!(profile, "gemini.google_api_key" | "gemini.custom_http")
+        matches!(
+            profile,
+            "gemini.google_api_key" | "gemini.custom_http" | "gemini.muse_oauth"
+        )
     }
 
     pub fn matches_provider(&self, provider_type: &str) -> bool {
@@ -36,6 +39,7 @@ impl GeminiIngress {
             ("gemini.custom_http", "http.anthropic_messages") => {
                 matches!(provider_type, "claude" | "claude_auth")
             }
+            ("gemini.muse_oauth", "oauth.muse_responses") => provider_type == "muse_oauth",
             _ => false,
         }
     }
@@ -49,6 +53,9 @@ impl GeminiIngress {
                 "gemini.custom_http",
                 "http.openai_chat" | "http.openai_responses" | "http.anthropic_messages",
             ) => &["generateContent", "streamGenerateContent"],
+            ("gemini.muse_oauth", "oauth.muse_responses") => {
+                &["generateContent", "streamGenerateContent"]
+            }
             _ => &[],
         }
     }

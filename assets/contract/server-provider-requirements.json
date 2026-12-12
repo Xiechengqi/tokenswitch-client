@@ -3,7 +3,7 @@
   "authority": "tokenswitch-client-product-requirements",
   "providerTypeSource": {
     "path": "src/domain/providers/model.rs",
-    "sha256": "970e057c8b7a1ca165e3495073350fcc3df0b52686698def2bd5e37b34eed66b"
+    "sha256": "1144d5d3d2ec2d86aa765420f70fdd7caef25370a09e74c02c376ce61ff13075"
   },
   "providerTypes": [
     { "variant": "Claude", "id": "claude", "label": "Anthropic official / API key", "apps": ["claude"], "coverageClass": "core" },
@@ -35,6 +35,8 @@
     { "variant": "AwsBedrock", "id": "aws_bedrock", "label": "AWS Bedrock compatibility schema", "apps": ["claude"], "coverageClass": "server_extension" },
     { "variant": "Nvidia", "id": "nvidia", "label": "Nvidia OpenAI-compatible API", "apps": ["claude", "codex"], "coverageClass": "server_extension" },
     { "variant": "DeepSeekApi", "id": "deepseek_api", "label": "DeepSeek API key", "apps": ["claude", "codex"], "coverageClass": "server_extension" },
+    { "variant": "MuseOAuth", "id": "muse_oauth", "label": "Muse Code subscription OAuth", "apps": ["claude", "codex", "gemini"], "coverageClass": "server_extension" },
+    { "variant": "MuseWeb", "id": "muse_web", "label": "Muse website session", "apps": ["claude", "codex"], "coverageClass": "server_extension" },
     { "variant": "GrokOAuth", "id": "grok_oauth", "label": "Grok/xAI OAuth reverse proxy", "apps": ["claude", "codex"], "coverageClass": "server_extension" }
   ]
 }

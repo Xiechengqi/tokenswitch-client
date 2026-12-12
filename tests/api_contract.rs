@@ -8003,11 +8003,11 @@ async fn provider_registry_and_resource_views_publish_stable_identity() {
         registry["registry"]["optionSchemas"]
             .as_array()
             .map(Vec::len),
-        Some(30)
+        Some(32)
     );
     assert_eq!(
         registry["registry"]["profiles"].as_array().unwrap().len(),
-        97
+        102
     );
     assert!(registry["registry"]["families"]
         .as_array()
@@ -8081,7 +8081,7 @@ async fn provider_registry_and_resource_views_publish_stable_identity() {
     assert_eq!(presets.status(), StatusCode::OK);
     let presets = json_body(presets).await;
     let presets = presets["presets"].as_array().unwrap();
-    assert_eq!(presets.len(), 31);
+    assert_eq!(presets.len(), 33);
     assert!(presets
         .iter()
         .any(|preset| preset["profileId"] == "codex.ollama_device"));
@@ -8119,7 +8119,12 @@ async fn provider_registry_and_resource_views_publish_stable_identity() {
     assert!(presets
         .iter()
         .any(|preset| preset["profileId"] == "codex.trae_solo"));
-    for profile in ["codex.trae_raw_chat", "codex.trae_raw_chat_intl"] {
+    for profile in [
+        "codex.trae_raw_chat",
+        "codex.trae_raw_chat_intl",
+        "codex.muse_oauth",
+        "codex.muse_web",
+    ] {
         assert!(presets.iter().any(|preset| preset["profileId"] == profile));
     }
     assert!(presets

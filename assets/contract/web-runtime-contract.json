@@ -578,6 +578,22 @@
       "notes": "Returns ManagedAuthDeviceCodeResponse for Copilot/Kiro/Kimi/Qoder device flow and browser OAuth providers; Qoder preserves Global/CN site and flow state."
     },
     {
+      "name": "muse_import_session",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "accounts",
+      "notes": "Administrator imports an owned Muse Web session as a new account."
+    },
+    {
+      "name": "muse_web_quota",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "accounts",
+      "notes": "Reads the selected Muse Web workspace subscription panel."
+    },
+    {
       "name": "devin_import_session",
       "workspaceAccess": "tenant",
       "support": "native",

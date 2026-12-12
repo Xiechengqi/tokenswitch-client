@@ -1147,6 +1147,8 @@ pub fn has_authoritative_subscription_oauth_binding(stored: &StoredProvider) -> 
             stored.provider_type,
             ProviderType::ClaudeOAuth
                 | ProviderType::CodexOAuth
+                | ProviderType::MuseOAuth
+                | ProviderType::MuseWeb
                 | ProviderType::GrokOAuth
                 | ProviderType::KimiCode
         )
@@ -1680,6 +1682,8 @@ fn default_base_url(provider_type: ProviderType) -> Option<&'static str> {
         ProviderType::AwsBedrock => Some("https://bedrock-runtime.${AWS_REGION}.amazonaws.com"),
         ProviderType::Nvidia => Some("https://integrate.api.nvidia.com"),
         ProviderType::DeepSeekApi => Some("https://api.deepseek.com"),
+        ProviderType::MuseOAuth => Some("https://api.meta.ai/v1"),
+        ProviderType::MuseWeb => Some("https://muse.ai"),
         ProviderType::GrokOAuth => Some("https://api.x.ai/v1"),
         ProviderType::OpenCodeZen => Some("https://opencode.ai"),
     }
@@ -1690,6 +1694,8 @@ fn managed_oauth_endpoint_is_fixed(provider_type: ProviderType) -> bool {
         provider_type,
         ProviderType::ClaudeOAuth
             | ProviderType::CodexOAuth
+            | ProviderType::MuseOAuth
+            | ProviderType::MuseWeb
             | ProviderType::GrokOAuth
             | ProviderType::KimiCode
             | ProviderType::QoderCosy
@@ -1880,6 +1886,8 @@ fn legacy_driver_id(stored: &StoredProvider) -> anyhow::Result<DriverId> {
             }
             _ => "http.openai_chat",
         },
+        ProviderType::MuseOAuth => "oauth.muse_responses",
+        ProviderType::MuseWeb => "special.muse_web",
         ProviderType::GrokOAuth => "oauth.grok_responses",
         ProviderType::OpenCodeZen => "special.opencode_zen",
     })

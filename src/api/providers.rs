@@ -1323,6 +1323,8 @@ pub(in crate::api) async fn test_provider_inner(
     if matches!(
         execution.plan.driver_id.as_str(),
         "special.opencode_zen"
+            | "oauth.muse_responses"
+            | "special.muse_web"
             | "special.devin_oauth"
             | "special.qoder_cosy"
             | "special.kiro"
@@ -1698,6 +1700,8 @@ async fn test_forwarded_provider_inner(
         .capability(stored.app, stored.provider_type);
     let network = query.network.unwrap_or(false);
     let provider_name = match execution.plan.driver_id.as_str() {
+        "oauth.muse_responses" => "Muse Code",
+        "special.muse_web" => "Muse Web",
         "special.devin_oauth" => "Devin OAuth",
         "special.qoder_cosy" => "Qoder COSY",
         "special.kiro" => "Kiro",
@@ -1707,7 +1711,12 @@ async fn test_forwarded_provider_inner(
     };
     let strict_text_probe = matches!(
         execution.plan.driver_id.as_str(),
-        "special.qoder_cosy" | "special.kiro" | "special.amazon_q" | "special.copilot"
+        "oauth.muse_responses"
+            | "special.muse_web"
+            | "special.qoder_cosy"
+            | "special.kiro"
+            | "special.amazon_q"
+            | "special.copilot"
     );
     let mut report = TestProviderResponse {
         ok: false,
@@ -3326,6 +3335,44 @@ pub(in crate::api) async fn fetch_provider_catalog(
     execution
         .ensure_operation_supported(proxy::provider_ops::ProviderOperation::Discovery)
         .map_err(ApiError::proxy)?;
+    if matches!(
+        stored.provider_type,
+        ProviderType::MuseOAuth | ProviderType::MuseWeb
+    ) {
+        let web = stored.provider_type == ProviderType::MuseWeb;
+        let ids = if web {
+            crate::domain::muse::WEB_MODELS
+        } else {
+            crate::domain::muse::CODE_MODELS
+        };
+        let account =
+            if let Some((kind, id, generation)) = execution.managed_account_identity_target() {
+                state
+                    .find_account_for_provider(kind, id)
+                    .await
+                    .filter(|a| a.auth_identity_generation == generation)
+            } else {
+                None
+            };
+        let now = crate::infra::time::now_ms() as i64;
+        let observed = |id: &str| {
+            account
+                .as_ref()
+                .and_then(|a| crate::domain::muse::model_observation(a, id, now))
+        };
+        let models = ids.iter().copied().filter(|id|fixed.is_none_or(|fixed| fixed==*id)
+            && proxy::ProxyError::check_requested_model(&execution.plan.model_policy,Some(id)).is_ok()
+            && observed(id)!=Some(crate::domain::accounts::capability_evidence::AccountCapabilityObservationState::Unsupported))
+            .map(|id| FetchedProviderModel {id:id.into(),upstream_model:id.into(),display_name:None,
+                raw:json!({"id":id,"accountObservation":observed(id),"capabilities":{"tools":!web,"supportsImages":false}})}).collect();
+        return Ok(ProviderModelsFetchResult {
+            url: "local://muse/catalog".into(),
+            source: Some("muse_reference_catalog".into()),
+            models,
+            stale: None,
+            fetched_at_ms: None,
+        });
+    }
     if execution.driver_is("oauth.openai_codex") {
         let timeout = timeout_ms
             .filter(|ms| *ms > 0)
@@ -5006,6 +5053,11 @@ fn s1_provider_for_profile(
         "claude.opencode_zen" | "codex.opencode_zen" => ("OpenCode Zen", json!({})),
         "claude.devin_oauth"
         | "codex.devin_oauth"
+        | "claude.muse_oauth"
+        | "codex.muse_oauth"
+        | "gemini.muse_oauth"
+        | "claude.muse_web"
+        | "codex.muse_web"
         | "claude.ollama_device"
         | "codex.ollama_device" => (profile.label.as_str(), json!({})),
         "claude.qoder_cosy" | "codex.qoder_cosy" | "gemini.qoder_cosy" => {
