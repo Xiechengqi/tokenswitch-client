@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
 
+use crate::domain::codebuddy::{
+    buddy_business_code, buddy_business_status as status_for_code, buddy_can_refresh_after_response,
+};
 use crate::proxy::request_timing::TimingResult;
 use bytes::Bytes;
 use rand::RngCore;
@@ -44,7 +47,7 @@ pub struct CodeBuddyUpstreamError {
 impl CodeBuddyUpstreamError {
     pub fn from_status_body(status: u16, body: &[u8]) -> Self {
         let value = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
-        let code = recursive_business_code(&value, 0);
+        let code = buddy_business_code(&value);
         let message = value
             .get("msg")
             .or_else(|| value.get("message"))
@@ -90,7 +93,7 @@ impl CodeBuddyUpstreamError {
     }
 
     fn from_event(value: &Value, named_error: bool) -> Option<Self> {
-        let code = recursive_business_code(value, 0).filter(|code| *code != 0);
+        let code = buddy_business_code(value).filter(|code| *code != 0);
         let error = value.get("error");
         let explicit = named_error
             || value.get("type").and_then(Value::as_str) == Some("error")
@@ -135,10 +138,7 @@ impl CodeBuddyUpstreamError {
     }
 
     pub fn is_authentication_failure(&self) -> bool {
-        self.status == 401
-            && self
-                .code
-                .is_none_or(|code| status_for_code(code) == axum::http::StatusCode::BAD_GATEWAY)
+        buddy_can_refresh_after_response(self.status, self.code)
     }
 
     pub fn is_rate_limited(&self) -> bool {
@@ -191,18 +191,6 @@ impl CodeBuddyUpstreamError {
             }
         }
         ProxyError { status, message }
-    }
-}
-
-fn status_for_code(code: i64) -> axum::http::StatusCode {
-    match code {
-        12_005 | 11_212 | 11_216 | 12_153 => axum::http::StatusCode::UNAUTHORIZED,
-        11_102 | 11_133 | 11_140 => axum::http::StatusCode::FORBIDDEN,
-        14_001..=14_018 | 6_001..=6_008 | 10_105 | 15_001 => {
-            axum::http::StatusCode::TOO_MANY_REQUESTS
-        }
-        11_101 | 11_115 | 11_128 | 11_148 | 11_153 => axum::http::StatusCode::BAD_REQUEST,
-        _ => axum::http::StatusCode::BAD_GATEWAY,
     }
 }
 
@@ -1584,40 +1572,6 @@ fn parse_buddy_sse_payload(data: &str, named_error: bool) -> Result<Value, Proxy
     }
 }
 
-fn recursive_business_code(value: &Value, depth: usize) -> Option<i64> {
-    if depth > 6 {
-        return None;
-    }
-    let own = value.get("code").and_then(integer_value);
-    if own.is_some_and(|code| code >= 1_000) {
-        return own;
-    }
-    match value {
-        Value::Object(object) => {
-            for key in ["data", "error", "details", "message"] {
-                let Some(child) = object.get(key) else {
-                    continue;
-                };
-                if let Some(code) = recursive_business_code(child, depth + 1) {
-                    return Some(code);
-                }
-                if let Some(text) = child.as_str() {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-                        if let Some(code) = recursive_business_code(&parsed, depth + 1) {
-                            return Some(code);
-                        }
-                    }
-                }
-            }
-            own.filter(|code| *code == 0)
-        }
-        Value::Array(values) => values
-            .iter()
-            .find_map(|value| recursive_business_code(value, depth + 1)),
-        _ => own.filter(|code| *code == 0),
-    }
-}
-
 fn next_event_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
     super::sse_transport::next_event_boundary(buffer)
 }
@@ -1773,6 +1727,30 @@ mod tests {
         };
         assert_eq!(error.code, Some(14_003));
         assert!(error.is_rate_limited());
+    }
+
+    #[test]
+    fn buddy_nested_rejection_wins_over_sibling_success_in_http_and_sse() {
+        for body in [
+            json!({"code":0,"data":{"code":0},"error":{"code":11212}}),
+            json!({"code":97000,"data":[{"code":0},{"details":r#"{"code":"11212"}"#}]}),
+        ] {
+            let http = CodeBuddyUpstreamError::from_status_body(401, body.to_string().as_bytes());
+            let mut decoder = CodeBuddySseDecoder::default();
+            let frame = Bytes::from(format!("data: {body}\n\ndata: [DONE]\n\n"));
+            let Err(CodeBuddySseDecodeError::Upstream(sse)) = decoder.push_classified(frame) else {
+                panic!("a terminal marker cannot hide an earlier authorization error")
+            };
+            for error in [http, sse] {
+                assert_eq!(error.code, Some(11_212));
+                assert_eq!(
+                    error.downstream_status(),
+                    axum::http::StatusCode::UNAUTHORIZED
+                );
+                assert!(!error.is_authentication_failure());
+            }
+            assert!(decoder.finish_classified().is_err());
+        }
     }
 
     #[test]

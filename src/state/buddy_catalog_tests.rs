@@ -252,7 +252,7 @@ async fn buddy_account_catalog_uses_stale_only_for_transient_errors() {
         )
         .await
         .unwrap_err();
-    assert!(error.is_authentication_failure());
+    assert!(error.can_refresh_credentials());
     assert!(state
         .codebuddy_runtime
         .stale_catalog(&scope, crate::infra::time::now_ms() as i64)

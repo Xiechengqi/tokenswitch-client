@@ -4083,7 +4083,7 @@ pub(super) async fn bound_buddy_runtime(
             .await
         {
             Ok(runtime) => return Ok(runtime),
-            Err(error) if error.is_authentication_failure() && !recovery_attempted => {
+            Err(error) if error.can_refresh_credentials() && !recovery_attempted => {
                 recovery_attempted = true;
                 state
                     .refresh_managed_account_now_for_generation(

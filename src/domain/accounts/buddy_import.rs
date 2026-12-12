@@ -6,6 +6,39 @@ use super::store::UpsertAccountInput;
 use crate::domain::codebuddy::{buddy_account_id, buddy_product_policy, CodeBuddySite};
 use crate::domain::providers::model::ProviderType;
 
+fn import_entries(payload: &Value) -> Result<&[Value], String> {
+    if let Some(entries) = payload.as_array() {
+        return Ok(entries);
+    }
+    let is_accounts_format = |label: &str| label.trim().eq_ignore_ascii_case("workbuddy-accounts");
+    let labels = ["format", "exportType"];
+    if payload.get("accounts").is_none()
+        && !labels.iter().any(|key| {
+            payload
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(is_accounts_format)
+        })
+    {
+        return Ok(std::slice::from_ref(payload));
+    }
+    for key in labels {
+        if let Some(value) = payload.get(key) {
+            let label = value
+                .as_str()
+                .ok_or_else(|| format!("invalid Buddy package {key}"))?;
+            if !label.trim().is_empty() && !is_accounts_format(label) {
+                return Err(format!("unsupported Buddy package {key}"));
+            }
+        }
+    }
+    let rows = payload
+        .get("accounts")
+        .and_then(Value::as_array)
+        .ok_or("Buddy package requires an accounts array")?;
+    Ok(rows)
+}
+
 pub fn normalize_buddy_import(
     product: ProviderType,
     site: CodeBuddySite,
@@ -43,13 +76,34 @@ pub fn normalize_buddy_import(
                 return Err("imported product does not match the explicit providerType".to_string());
             }
         }
-        if value.get("site").is_some_and(|value| {
-            value
-                .as_str()
-                .and_then(|value| CodeBuddySite::parse(value).ok())
-                != Some(site)
-        }) {
-            return Err("imported site does not match the explicit site".to_string());
+        if value.get("apiKey").and_then(Value::as_bool) == Some(true) {
+            return Err("Buddy subscription import requires OAuth credentials".to_string());
+        }
+        for key in ["site", "realm", "variant"] {
+            let Some(declared) = value.get(key) else {
+                continue;
+            };
+            let label = declared.as_str().map(str::trim);
+            // Legacy Switch files can omit the variant; its international
+            // exporter also uses "ai" in place of the Server's "intl".
+            let label = match (key, label) {
+                ("variant", None) if declared.is_null() => continue,
+                ("variant", Some("")) => continue,
+                ("variant", Some(label)) if label.eq_ignore_ascii_case("ai") => Some("intl"),
+                (_, label) => label,
+            };
+            if label.and_then(|label| CodeBuddySite::parse(label).ok()) != Some(site) {
+                return Err(format!("imported {key} does not match the explicit site"));
+            }
+        }
+        if value
+            .get("domain")
+            .and_then(Value::as_str)
+            .is_some_and(|domain| {
+                !domain.trim().is_empty() && site.canonical_token_domain(domain).is_none()
+            })
+        {
+            return Err("import domain is outside the explicit site".to_string());
         }
         for key in ["productPlatform", "product_platform", "platform"] {
             if value
@@ -63,20 +117,16 @@ pub fn normalize_buddy_import(
         }
         Ok(())
     };
-    validate_scope(payload)?;
-    let entries: Vec<&Value> = if let Some(values) = payload.as_array() {
-        values.iter().collect()
-    } else if let Some(values) = payload.get("accounts").and_then(Value::as_array) {
-        values.iter().collect()
-    } else {
-        vec![payload]
-    };
+    let entries = import_entries(payload)?;
+    if payload.get("accounts").is_some() {
+        validate_scope(payload)?;
+    }
     if entries.is_empty() || entries.len() > 32 {
         return Err("import requires 1 to 32 accounts".to_string());
     }
     let mut identities = std::collections::BTreeSet::new();
     entries
-        .into_iter()
+        .iter()
         .map(|entry| {
             if !entry.is_object() {
                 return Err("credential entry must be an object".to_string());
@@ -144,6 +194,8 @@ pub fn normalize_buddy_import(
             }
             Ok(input)
         })
+        .enumerate()
+        .map(|(index, result)| result.map_err(|error| format!("accounts[{index}] {error}")))
         .collect()
 }
 

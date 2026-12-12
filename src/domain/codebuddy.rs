@@ -92,6 +92,72 @@ pub fn buddy_account_display_name(account: &Account) -> Option<String> {
     })
 }
 
+pub(crate) fn buddy_business_status(code: i64) -> http::StatusCode {
+    match code {
+        12_005 | 11_212 | 11_216 | 12_153 => http::StatusCode::UNAUTHORIZED,
+        11_102 | 11_133 | 11_140 => http::StatusCode::FORBIDDEN,
+        14_001..=14_018 | 6_001..=6_008 | 10_105 | 15_001 => http::StatusCode::TOO_MANY_REQUESTS,
+        11_101 | 11_115 | 11_128 | 11_148 | 11_153 => http::StatusCode::BAD_REQUEST,
+        _ => http::StatusCode::BAD_GATEWAY,
+    }
+}
+
+/// Read only vendor envelope fields. Codes in generated messages or tool arguments
+/// do not describe the request outcome.
+pub(crate) fn buddy_business_code(value: &Value) -> Option<i64> {
+    find_business_code(value, 0, |code| {
+        buddy_business_status(code) != http::StatusCode::BAD_GATEWAY
+    })
+}
+
+pub(crate) fn buddy_refresh_response_code(value: &Value) -> Option<i64> {
+    // The refresh endpoint rejects every nonzero code, including short legacy codes.
+    find_business_code(value, 0, |code| code != 0)
+}
+
+fn find_business_code(value: &Value, depth: usize, definitive: fn(i64) -> bool) -> Option<i64> {
+    if depth > 6 {
+        return None;
+    }
+    let own = value.get("code").and_then(json_i64);
+    if own.is_some_and(definitive) {
+        return own;
+    }
+    let mut fallback = own.filter(|code| *code == 0 || *code >= 1_000);
+    let mut child_code = |child: &Value| {
+        let code = find_business_code(child, depth + 1, definitive)?;
+        if definitive(code) {
+            return Some(code);
+        }
+        if fallback.unwrap_or(0) == 0 {
+            fallback = Some(code);
+        }
+        None
+    };
+    let rejection = match value {
+        Value::Object(object) => ["data", "error", "details", "message"]
+            .iter()
+            .filter_map(|key| object.get(*key))
+            .find_map(&mut child_code),
+        Value::Array(values) => values.iter().find_map(&mut child_code),
+        Value::String(text) if text.trim_start().starts_with(['{', '[']) => {
+            // An encoded object or array occupies the same envelope slot.
+            return serde_json::from_str::<Value>(text)
+                .ok()
+                .and_then(|parsed| find_business_code(&parsed, depth, definitive));
+        }
+        _ => None,
+    };
+    rejection.or(fallback)
+}
+
+/// Only an otherwise unclassified upstream 401 can be recovered by rotating the bound credential.
+pub(crate) fn buddy_can_refresh_after_response(status: u16, business_code: Option<i64>) -> bool {
+    status == 401
+        && business_code
+            .is_none_or(|code| buddy_business_status(code) == http::StatusCode::BAD_GATEWAY)
+}
+
 /// The active, evidence-gated transport identity. WorkBuddy's native login
 /// does not by itself authorize switching its catalog or inference to Desktop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

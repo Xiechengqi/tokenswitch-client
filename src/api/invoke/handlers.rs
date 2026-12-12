@@ -408,7 +408,7 @@ pub(in crate::api) async fn web_fetch_buddy_account_models(
             .await
         {
             Ok(catalog) => break catalog,
-            Err(error) if error.is_authentication_failure() && !recovery_attempted => {
+            Err(error) if error.can_refresh_credentials() && !recovery_attempted => {
                 recovery_attempted = true;
                 state
                     .refresh_managed_account_now_for_generation(

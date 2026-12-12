@@ -22012,7 +22012,7 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
         let runtime = match codebuddy_provider::prepare_runtime(&state, &execution, &bound).await {
             Ok(runtime) => runtime,
             Err(error)
-                if error.is_authentication_failure()
+                if error.can_refresh_credentials()
                     && !recovery_attempt.auth_refresh_attempted() =>
             {
                 if !advance_audited_attempt(
@@ -22907,6 +22907,7 @@ fn codebuddy_runtime_error_to_proxy_error(error: CodeBuddyRuntimeError) -> Proxy
             status_code,
             message,
             retryable,
+            ..
         } => {
             let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
             ProxyError {

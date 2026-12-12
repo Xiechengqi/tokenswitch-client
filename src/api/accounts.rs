@@ -185,9 +185,12 @@ pub(in crate::api) async fn import_buddy_credentials(
     let apply = |store: &mut crate::domain::accounts::store::AccountStore| -> Result<Vec<Account>, ApiError> {
         let mut candidate = store.clone();
         let mut imported = Vec::new();
-        for mut account in inputs {
+        for (index, mut account) in inputs.into_iter().enumerate() {
             reuse_existing_codebuddy_identity_account(&candidate, &mut account);
-            imported.push(manager_for(account.provider_type).finish_login(&mut candidate, account).map_err(ApiError::bad_request)?);
+            let saved = manager_for(account.provider_type)
+                .finish_login(&mut candidate, account)
+                .map_err(|error| ApiError::bad_request(format!("accounts[{index}] {error}")))?;
+            imported.push(saved);
         }
         *store = candidate;
         Ok(imported)
@@ -4034,7 +4037,7 @@ pub(in crate::api) async fn account_quota(
     if !native_refresh_attempted
         && quota_result
             .as_ref()
-            .is_err_and(|error| error.upstream_status == Some(StatusCode::UNAUTHORIZED.as_u16()))
+            .is_err_and(|error| error.can_refresh_credentials)
         && !active_account.needs_relogin
         && provider_native_refresh_available(active_account.provider_type)
         && active_account

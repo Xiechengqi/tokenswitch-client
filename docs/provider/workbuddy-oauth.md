@@ -45,14 +45,16 @@ Server / Router 同时展示资源包额度与官方请求汇总，原始数据�
 Router 新字段须显式协商，旧 reader 省略；具体字段、刷新和回填规则见
 [Buddy 展示合同](codebuddy-oauth.md#2026-11-03-资源包与官方请求用量展示)。
 
-参考固定为 `cli2api@fb2eb35`、`workbuddy-switch@22b318c`、`workbuddy-cliproxy@6528fdc`、`codebuddy2openai@8804ad6`，只作本次协议研究的只读证据。测试与发布不依赖外仓。真实验收需独立双站登录/旋转刷新、目录、四入口 stream/nonstream、工具、reasoning、429、取消和撤销回执；不能复用 CodeBuddy 的历史成功作为 WorkBuddy 成功。
+早期接入参照 `cli2api@fb2eb35`、`workbuddy-switch@22b318c`、`workbuddy-cliproxy@6528fdc`、`codebuddy2openai@8804ad6`。当前复核的提交、出站身份和模型编码依据见[协议证据](protocol-evidence.md)。
 
 
-`POST /api/accounts/buddy/import` 与 Web `auth_import_buddy` 共用一套本地校验，输入为 `{providerType, site, payload, preview}`。`preview=true` 仅验证并返回脱敏账号摘要；`preview=false` 在写入锁内先验证整个候选副本，再一次持久化。支持扁平 camelCase/snake_case 双 token、`{account, auth}` 和 `accounts`/数组批量格式，最多 32 个账号、1 MiB。产品、站点、平台或同一旋转 token 的 owner 冲突时整批拒绝；既不联系厂商，也不从输入复制任意 endpoint/header/raw。预览不替代真实身份与权益验收。Web 切产品/站点即清除导入内容和预览，导入处理中锁定站点；成功后刷新账号、套餐与额度视图。
+`POST /api/accounts/buddy/import` 与 Web `auth_import_buddy` 共用本地校验，输入为 `{providerType, site, payload, preview}`。支持官方 `exportType=WorkBuddy-accounts`、Hub `format=workbuddy-accounts`、无标签账号包、裸数组和单条凭据。条目可以使用扁平 camelCase/snake_case 双 token 或嵌套的 `{account, auth}`，每次最多 32 个账号、1 MiB。
+
+导入按所选产品和站点核对登录平台、域名、`realm` 和 WorkBuddy Switch 的 `variant`。Hub 的 `product` 描述生成身份，`apiKey=true` 标记的静态密钥账号会被拒绝。预览返回脱敏账号摘要。确认导入时在写入锁内验证整个候选副本，再一次持久化。条目校验或旋转令牌归属冲突会拒绝整批写入，错误以从零开始的 `accounts[i]` 标出。输入中的 endpoint、header 和 raw 字段均不导入。Web 切换产品或站点会清除导入内容和预览，导入期间锁定站点，成功后刷新账号、套餐与额度视图。
 
 本轮整体 review 已修复 WorkBuddy→Claude 的提前终止、后台额度刷新遗漏、额度卡手动刷新使用旧产品、公开目录遗漏出站检查、现代套餐错误分类丢失、官方明细缺失请求 ID 导致少计等问题。回归包含产品 × 站点 × 四入口 × 流/非流、签名 Share 目录、原生登录 platform/cookie、刷新与第二次 401、取消与截断、导入预览/原子回滚/持久化、同 UID 隔离和历史重复 token 刷新前拒绝。
 
-独立真实回执合同为 `assets/contract/workbuddy-protocol.json`。执行 `node scripts/smoke/workbuddy-real-receipt.mjs --site cn` 或 `--site intl`，变量见 `.env.example` 中 `WORKBUDDY_*` / `TOKENSWITCH_WORKBUDDY_*`。回执 family、账号 scope 字段、catalog/runtime/绑定摘要的 domain 均与 CodeBuddy 分开；另一产品回执不能互认。缺输入返回 `blocked_inputs / live_pending`，fixture 模式只允许 `contract_verified / live_pending`；真实通过需要仓库外 mode 0600 的私有回执与当前 Server 精确绑定再次核对。
+独立真实回执合同为 `assets/contract/workbuddy-protocol.json`。schema 4 / harness 5 绑定两个 Provider、两份目录，以及 Messages、Chat Completions、Responses 各自的流式和非流式请求证据。每项有实际路由、请求体摘要与终态。WorkBuddy 使用独立的账号作用域、摘要命名空间和环境变量。国内与国际分别运行 `node scripts/smoke/workbuddy-real-receipt.mjs --site cn` 或 `--site intl`。仓库外私有回执和真站绑定的要求见[验收手册](../acceptance/real-acceptance-runbook.md)。
 
 2026-11-02 前一轮 WorkBuddy 接入验证：Rust 全量 4137 项通过、3 项既有忽略；Node 审计 2111 项、smoke 单测 13 项、Web 单测 289 项全部通过。格式、Clippy、类型检查、前端构建、契约及文档审计、本地启动 smoke 通过。离线 readiness 的 failures=0，但缺真实输入时 decision=blocked；双站真实验收仍为 live_pending / blocked_inputs，未执行部署，不据此宣称发布就绪。
 

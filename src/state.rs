@@ -1506,6 +1506,7 @@ fn codebuddy_client_runtime_error(
 ) -> CodeBuddyRuntimeError {
     let status_code = error.upstream_status.unwrap_or(error.status).as_u16();
     CodeBuddyRuntimeError::Upstream {
+        can_refresh_credentials: error.can_refresh_credentials(),
         status_code,
         retryable: error.is_transient(),
         message: error.message,
@@ -2051,6 +2052,7 @@ pub(crate) enum CodeBuddyRuntimeError {
     MemoryCapacity,
     Refresh(ManagedAccountRefreshError),
     Upstream {
+        can_refresh_credentials: bool,
         status_code: u16,
         message: String,
         retryable: bool,
@@ -2058,19 +2060,13 @@ pub(crate) enum CodeBuddyRuntimeError {
 }
 
 impl CodeBuddyRuntimeError {
-    pub(crate) fn is_authentication_failure(&self) -> bool {
+    pub(crate) fn can_refresh_credentials(&self) -> bool {
         matches!(
             self,
             Self::Upstream {
-                status_code: 401,
+                can_refresh_credentials: true,
                 ..
             }
-        ) || matches!(
-            self,
-            Self::Refresh(ManagedAccountRefreshError::Refresh {
-                status_code: 400 | 401 | 403,
-                ..
-            })
         )
     }
 }
@@ -6938,7 +6934,7 @@ impl ServerStateInner {
         .await;
         if result
             .as_ref()
-            .is_err_and(|error| error.upstream_status == Some(401))
+            .is_err_and(|error| error.can_refresh_credentials)
             && !active_account.needs_relogin
             && provider_native_refresh_available(active_account.provider_type)
             && account_has_refresh_token(&active_account)
@@ -7104,7 +7100,7 @@ impl ServerStateInner {
         .await;
         if result
             .as_ref()
-            .is_err_and(|error| error.upstream_status == Some(401))
+            .is_err_and(|error| error.can_refresh_credentials)
             && !active_account.needs_relogin
             && account_has_refresh_token(&active_account)
         {
@@ -18220,6 +18216,7 @@ impl ServerStateInner {
         }
         if account.needs_relogin {
             return Err(CodeBuddyRuntimeError::Upstream {
+                can_refresh_credentials: false,
                 status_code: 401,
                 message: "Buddy account requires login".into(),
                 retryable: false,
@@ -18296,6 +18293,7 @@ impl ServerStateInner {
                                 Err(message) => {
                                     self.invalidate_codebuddy_runtime_scope(&scope).await;
                                     return Err(CodeBuddyRuntimeError::Upstream {
+                                        can_refresh_credentials: false,
                                         status_code: 502,
                                         message,
                                         retryable: false,
@@ -18420,6 +18418,7 @@ impl ServerStateInner {
         }
         if account.needs_relogin {
             return Err(CodeBuddyRuntimeError::Upstream {
+                can_refresh_credentials: false,
                 status_code: 401,
                 message: "CodeBuddy account requires login".to_string(),
                 retryable: false,
@@ -18494,6 +18493,7 @@ impl ServerStateInner {
                     Ok((value, _)) => {
                         let parsed = parse_buddy_model_catalog(&value, provider_type, profile.site)
                             .map_err(|message| CodeBuddyRuntimeError::Upstream {
+                                can_refresh_credentials: false,
                                 status_code: 502,
                                 message,
                                 retryable: false,

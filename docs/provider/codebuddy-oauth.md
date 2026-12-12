@@ -1,6 +1,6 @@
 # CodeBuddy OAuth 单账号反代（实现合同）
 
-当前可创建和执行的入口为 Claude Messages、OpenAI Chat 和 Responses。`gemini.codebuddy_oauth` 仅保留历史记录身份。私有验收读取 `currentRealAcceptance`，每个站点核对两个 Provider、两个目录及四个请求体摘要。
+当前可创建和执行的入口为 Claude Messages、OpenAI Chat 和 Responses。`gemini.codebuddy_oauth` 仅保留历史记录身份。私有验收读取 `currentRealAcceptance`，每个站点核对两个 Provider、两个目录及三种协议各自的流式、非流式请求摘要与终态。
 
 
 2026-11-04 目录/套餐兼容增量与 WorkBuddy 共用：`onlyReasoning=true` 优先于嵌套
@@ -639,6 +639,8 @@ revision 4 保留的 `capabilities.images=true` 表示 Driver 能转发图片输
 
 数据面的同账号恢复只针对没有已识别业务拒绝码的 HTTP 401（包括 APISIX HTML 401），且至多一次。HTTP 401 即使夹带已知 `14003` 限流码，也按限流终止当前请求；上表三项许可码即使映射为下游 401，也不得刷新或重放。`12153` 是需要重新登录的会话终态，在生成响应中出现时同样不触发刷新重放；HTTP 403 不因业务码映射为 401 而升级为可恢复。未识别数字码与无业务码的 HTTP 401 仅在**恢复资格判断**上仍按原 HTTP 状态回退；下游状态映射不变。Intl/CN × 三 Surface × 流/非流的本地回环覆盖已知终态，不能据此声称厂商实际会在生成响应中返回这些组合。
 
+目录、套餐和官方用量读取按相同规则判断是否刷新当前账号。现代套餐接口并发返回不同结果时，明确的授权拒绝优先于可以刷新的 HTTP 401。控制面的 HTTP 错误诊断只记录操作、状态和可解析的业务码。目录读取超时或被调用方取消时保留当前登录状态。
+
 限流/配额枚举（部分）：`14001 UsageLimitExceeded`、`14002 ConversationChatTooMany`、`14003 RateLimitError`、`14012–14018` 企业与用户配额系列、`10105 ConversationLimitExceeded`、`15001 WebSearchRateLimit`、`11115 ContextTooLong`、`6001–6008 CraftRate{TPS,TPM,TPH,TPD,RPS,RPM,RPH,RPD}Limit`。完整表见 `workbuddy-cliproxy/codebuddy-open-questions.md` §4.1。
 
 **业务码定位算法**：官方 CLI 会**递归下钻最多 6 层**（`code` → `data` → `error`，并对 `message` / `details` 尝试 JSON 解析后再钻），只认 `code >= 1000`。反代若要向下游透传上游错误，需保持这层嵌套可被还原。
@@ -714,21 +716,11 @@ revision 4 保留的 `capabilities.images=true` 表示 Driver 能转发图片输
 
 真实验收需要**国内与国际各一份**脱敏 receipt，覆盖：登录、refresh 轮换、`/v3/config` 目录、Claude 和 Codex 的非流与流式、tools、首个 401、第二个 401、429、中途断流、未知模型拒绝，以及日志/控制面/持久化文件不泄露 token。
 
-LIVE-N1 的 `scripts/smoke/codebuddy-real-receipt.mjs` 一次只接受 `--site intl` 或 `--site cn`。对应 Account、Claude/Codex 两个 Provider、Share、exact model 和 receipt path 必须使用该 site 的独立环境变量；控制面只对通过生产 `CodeBuddyAccountProfile::parse` 验证的 Account 发布脱敏 `codebuddyCredentialScope.site`，validator 在开始和落盘前均要求该站点与 `--site` 精确相等，缺字段或漂移时失败关闭。投影不暴露 profile domain、UID、enterprise ID 或 token；脚本选择的站点及 receipt 自述不能代替真实 Account profile。三个 Provider 都必须是 `special.codebuddy_oauth` / `ready`，固定同一 Account 与当前 `authIdentityGeneration`，Share 显式固定三项绑定。validator 重新读取三份 `source=codebuddy_live_model_catalog`、`stale=false` 的 fresh catalog，并把 target commit/harness、Account 两代际、三个 Provider revision/runtime digest、Share revision/binding digest、exact model、三份 catalog snapshot 与六个 non-stream/stream body hash共同绑定进 scope digest。
+当前每个站点使用一个 OAuth Account、Claude 和 Codex 两个就绪的 `special.codebuddy_oauth` Provider、一个显式绑定两者的活跃 Share 和一个明确模型。校验器校对 `codebuddyCredentialScope.site`、`hasApiKey=false`、`needsRelogin=false`、账号世代、Provider revision/runtime fingerprint 和 Share configRevision。每个 App 在 Share 的 bindings 中恰有一条匹配记录，主绑定也须匹配。
 
-Share 控制面投影中的 `bindings` 已包含 `share.app` 的主绑定，主字段不是额外的第四条绑定。validator 直接要求 Claude/Codex/Gemini 各恰好一条完整匹配的绑定，并要求 `share.app/providerId/providerType` 与其对应条目一致；同 App 即使另有一条正确绑定，只要还存在重复或冲突条目便拒绝。此项防止歧义 Share 被写进真实验收证据，不改变生产 Share 路由或声称跨 API 原子快照。
+校验前后分别读取两份 `codebuddy_live_model_catalog`。目录请求带 `app`、`expectedShareId` 和 `expectedProviderId`。每份目录须新鲜、无模型 ID 重复，目标模型恰好出现一次。末次核验比较完整目录摘要，纯行重排允许通过。四个目录时间戳及私有回执在最终接受时仍须有效。
 
-三个 Provider 都按 Server 真实 `ProviderView` 校验顶层 `revision` 与 runtime `providerRevision`：两者必须明确存在、是非负安全整数且相等，runtime `runtimeFingerprint` 必须是非空白字符串；Share `configRevision` 也必须明确为非负安全整数。缺失、不一致、仅有旧 mock 的虚构顶层 `providerRevision` 或空白 fingerprint，在三份目录请求前失败；不以 `0` 补齐 receipt 作用域。此检查只加固私有证据，不能替代 Intl/CN 各自的真实上游验收。
-
-Intl/CN 的 Account 投影还必须明确给出布尔 `hasApiKey=false` 与 `needsRelogin=false`。字段缺失、`null` 或字符串 `"false"` 不等同于布尔值，均在 Provider 和三份目录请求前拒绝；这不改变生产 OAuth 身份或站点绑定。
-
-Intl/CN 两站的 validator 还要求 Share 明确给出 `enabled=true` 和 `status=active`；缺字段、disabled 或 paused 都在目录请求前失败关闭。仅因字段缺失而没有返回 `false`/非 active 值，不能被推断为已启用。此检查仍只约束私有验收证据，不把控制面分次读取变成原子快照。
-
-三份目录请求各带 `app`、所选 `expectedShareId` 和该 App 的 `expectedProviderId`。Server 的签名 Router ingress 先按实际 Share/App 选择 Provider，再比对预期绑定；普通 `providerId` 查询不承担选择作用。此核对只证明验收目录的路由作用域，不证明厂商模型权益或目录与后续推理组成原子快照。
-
-Intl/CN 私有 receipt 在末次 Account、两个 Provider 与 Share 绑定复核后，还会通过同一签名 Share/各 App Provider 栅栏重新读取 Claude、Codex 两份目录。各目录必须继续是合法实时来源、非 stale；完整 `data` 的所有模型 ID 必须是非空字符串、无首尾空白且唯一，选定模型须恰好一次。完整 `data` 按 ID 确定性排序后计算摘要，末次摘要分别等于 receipt 所绑定的初次摘要；纯行重排不算漂移，能力字段等内容变化仍拒绝。初次与末次共六份目录时间戳在同一接受时刻复核新鲜性。撤下或添加模型、目录失效、来源漂移及超前时间均拒绝接受。这是私有证据门槛；分次读取不是跨控制面与厂商的原子快照，也不能代替双站真实账号验收。
-
-当前私有 receipt schema v3 / harness 4 必须完整提供 15 项 `pass`、规定的 measurements、固定恢复决策、decoy 零计数与 secret scan；真实文件位于仓库外且权限为 `0600`。缺输入时只输出 `blocked_inputs/live_pending`；`TOKENSWITCH_CODEBUDDY_HARNESS_MODE=fixture` 即使所有 mock 检查通过也只接受 `contract_verified/live_pending`，不能写成 `live_verified`。真实模式只有完整私有 harness 已覆盖登录、refresh rotation、`12153`、权威空目录、billing、三 Surface、两段 401、唯一 terminal + EOF、generation/decoy/secret 检查时才接受 `live_verified`。任一站成功不得继承给另一站，receipt 也不自动开放 `deepseek-v4.1-flash`、企业或多模态能力。
+私有回执 schema 4 / harness 5 按 Messages、Chat Completions、Responses 分别记录流式和非流式的路由、请求体摘要与终态。六项观测和绑定一起进入 scope digest。当前验收包含 16 项检查，历史 schema 3 / harness 4 的四个 App 级摘要保存在 `realAcceptanceV3`。完整运行方式及终态标记见[双产品私有回执说明](../acceptance/real-acceptance-runbook.md)。缺输入为 `blocked_inputs/live_pending`，本地夹具为 `contract_verified/live_pending`。
 
 validator 在控制面请求前由只读描述符限量读取私有 receipt；读取前后都核对同一文件描述符的设备、inode、链接数、大小、权限以及纳秒级修改/状态变更时间。普通原位改写即使保持文件大小且发生在最后一次读取后、EOF 检查前，也会失败关闭，不再把读取期间变化的文件当成稳定证据。这是文件快照门槛，不证明并发原位改写与元数据复原情况下的原子视图，也不证明部署 commit 与本地 HEAD 一致。
 

@@ -951,10 +951,37 @@ assert(
 );
 
 const current = contract.currentRealAcceptance;
-assert(current.receiptSchemaVersion === 3 && current.harnessRevision === 4, "Buddy two-surface receipt revision");
+const previous = contract.realAcceptanceV3;
+assert(previous.receiptSchemaVersion === 3 && previous.harnessRevision === 4, "Buddy historical two-app receipt");
 for (const key of ["requiredChecks", "requiredBodyHashes", "requiredMeasurements", "requiredDecisions"]) {
   const retained = contract.realAcceptance[key].filter((name) => !name.startsWith("gemini"));
-  assert(JSON.stringify(current[key]) === JSON.stringify(retained), `Buddy active receipt ${key}`);
+  assert(JSON.stringify(previous[key]) === JSON.stringify(retained), `Buddy historical receipt ${key}`);
+}
+assert(current.receiptSchemaVersion === 4 && current.harnessRevision === 5, "Buddy three-protocol receipt revision");
+const workbuddyReceipt = JSON.parse(fs.readFileSync(path.join(repoRoot, "assets/contract/workbuddy-protocol.json"), "utf8")).currentRealAcceptance;
+for (const key of ["requestCases", "requiredChecks", "requiredMeasurements", "requiredDecisions", "receiptSchemaVersion", "harnessRevision"]) {
+  assert(objectDigest(workbuddyReceipt[key]) === objectDigest(current[key]), `Buddy active receipt ${key} differs by product`);
+}
+assert(Object.keys(current.requestCases).length === 6, "Buddy requires exactly six protocol cases");
+for (const [protocol, app, route, jsonTerminal, streamTerminal] of [
+  ["messages", "claude", "/v1/messages", "stop_reason", "message_stop"],
+  ["chat_completions", "codex", "/v1/chat/completions", "finish_reason", "[DONE]"],
+  ["responses", "codex", "/v1/responses", "completed", "response.completed"],
+]) {
+  for (const [mode, stream, terminal] of [["nonstream", false, jsonTerminal], ["stream", true, streamTerminal]]) {
+    assert(objectDigest(current.requestCases[`${protocol}_${mode}`]) === objectDigest({
+      app, method: "POST", path: route, stream, terminal,
+    }), `Buddy active receipt requires ${protocol}/${mode}`);
+  }
+}
+for (const [field, oldNames, newNames] of [
+  ["requiredChecks", ["claude_empty_payload_and_stream", "codex_empty_payload_and_stream"],
+    ["messages_nonstream_and_stream", "chat_completions_nonstream_and_stream", "responses_nonstream_and_stream"]],
+  ["requiredMeasurements", ["claudeRuns", "codexRuns"], ["messagesRuns", "chatCompletionsRuns", "responsesRuns"]],
+  ["requiredDecisions", [], []],
+]) {
+  const expected = [...previous[field].filter((name) => !oldNames.includes(name)), ...newNames].sort();
+  assert(objectDigest([...current[field]].sort()) === objectDigest(expected), `Buddy active receipt ${field}`);
 }
 const acceptance = contract.realAcceptance;
 assert(
@@ -987,7 +1014,7 @@ for (const [relativePath, anchors] of [
   [
     "scripts/smoke/codebuddy-real-receipt.mjs",
     [
-      "const HARNESS_REVISION = 4",
+      "const HARNESS_REVISION = 5",
       "codebuddy_live_model_catalog",
       "sameAccountFirst401",
       "const expectedLive = fixtureMode ? \"live_pending\" : \"live_verified\"",
@@ -997,7 +1024,7 @@ for (const [relativePath, anchors] of [
     "scripts/audit/codebuddy-real-receipt.test.mjs",
     [
       "CodeBuddy Intl and CN fixture receipts stay contract-only",
-      "CodeBuddy receipt scope binds all four body hashes",
+      "binds six requests to their routes, terminals and body hashes",
       "CodeBuddy Provider binding mismatch fails before receipt acceptance",
     ],
   ],

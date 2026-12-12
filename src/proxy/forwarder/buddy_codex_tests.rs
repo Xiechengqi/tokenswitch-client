@@ -289,6 +289,7 @@ fn buddy_namespaced_custom_tools_survive_the_complete_responses_bridge() {
                 .await;
                 for stream in [false, true] {
                     let input = json!({"model":"auto","stream":stream,
+                        "reasoning":{"effort":"low"},
                         "tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"lookup"}]},
                             {"type":"namespace","name":"files","tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]}],
                         "input":[{"role":"user","content":"Start"},
@@ -327,7 +328,11 @@ fn buddy_namespaced_custom_tools_survive_the_complete_responses_bridge() {
                         );
                     }
                     let observations = fixture.generation_observations();
-                    let sent = &observations.last().unwrap().body;
+                    let observed = observations.last().unwrap();
+                    assert_generation_identity(observed, site);
+                    let sent = &observed.body;
+                    assert_eq!(sent["reasoning_effort"], "high");
+                    assert!(sent.get("reasoning").is_none());
                     let messages = sent["messages"].as_array().unwrap();
                     for (call_id, result) in [
                         ("old-custom", "/workspace"),
@@ -345,6 +350,11 @@ fn buddy_namespaced_custom_tools_survive_the_complete_responses_bridge() {
                 }
                 assert_eq!(fixture.count(&fixture.generation_requests), 2);
                 assert_eq!(fixture.count(&fixture.refresh_requests), 0);
+                let requests = fixture.generation_observations();
+                assert_ne!(
+                    requests[0].headers["x-request-id"],
+                    requests[1].headers["x-request-id"]
+                );
                 server.abort();
             }
         }

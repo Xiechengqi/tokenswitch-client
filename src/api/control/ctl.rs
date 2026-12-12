@@ -970,7 +970,7 @@ pub(crate) async fn refresh_share_usage_item(
     if !native_refresh_attempted
         && quota_result
             .as_ref()
-            .is_err_and(|error| error.upstream_status == Some(StatusCode::UNAUTHORIZED.as_u16()))
+            .is_err_and(|error| error.can_refresh_credentials)
         && !active_account.needs_relogin
         && provider_native_refresh_available(active_account.provider_type)
         && active_account

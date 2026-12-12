@@ -624,7 +624,7 @@ async fn codebuddy_generation(
             .status(StatusCode::UNAUTHORIZED)
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(
-                json!({"code": code, "msg": "authorization unavailable"}).to_string(),
+                json!({"code":0, "data":{"code":0}, "error":{"code":code,"message":"authorization unavailable"}}).to_string(),
             ))
             .unwrap(),
         CodeBuddyGenerationReply::OversizedHttpUnauthorized => Response::builder()
@@ -1233,7 +1233,7 @@ where
         .unwrap();
 }
 
-fn assert_generation_observation(observation: &CodeBuddyRequestObservation, site: CodeBuddySite) {
+fn assert_generation_identity(observation: &CodeBuddyRequestObservation, site: CodeBuddySite) {
     assert_eq!(observation.uri, CODEBUDDY_CHAT_PATH);
     assert_eq!(
         observation.headers.get("x-user-id").map(String::as_str),
@@ -1287,6 +1287,10 @@ fn assert_generation_observation(observation: &CodeBuddyRequestObservation, site
             );
         }
     }
+}
+
+fn assert_generation_observation(observation: &CodeBuddyRequestObservation, site: CodeBuddySite) {
+    assert_generation_identity(observation, site);
     assert_eq!(observation.body["model"], site_model(site));
     assert_eq!(observation.body["stream"], true);
     assert_eq!(observation.body["stream_options"]["include_usage"], true);
@@ -3101,7 +3105,7 @@ fn codebuddy_r4_discovery_capacity_rejection_is_local_and_sends_no_requests() {
                     capacity_shed_provider_outcome(),
                     ProviderOutcome::CapacityShed { status_code: 503 }
                 );
-                assert!(!CodeBuddyRuntimeError::MemoryCapacity.is_authentication_failure());
+                assert!(!CodeBuddyRuntimeError::MemoryCapacity.can_refresh_credentials());
                 server.abort();
             }
         }

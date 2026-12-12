@@ -1,5 +1,15 @@
 # Protocol evidence policy
 
+## 2026-12-12 · Buddy 固定账号恢复、导入与三协议回执
+
+目录、套餐和官方用量读取保留上游业务拒绝。席位超限 `12005`、授权过期 `11212`、试用过期 `11216` 与生成请求使用同一恢复资格判定。只有尚未识别业务拒绝的 HTTP 401 可以触发一次同账号刷新。刷新接口的 `12153/invalid_grant` 使用既有重新登录状态。控制面回环测试在目录及额度入口记录实际刷新次数和最终账号状态。HTTP 错误诊断保留状态和业务码，嵌套的授权拒绝优先于同一响应中的成功码，目录收到明确授权拒绝后终止旧缓存回退。
+
+导入对照 `cli2api@3f16ad219d7b` 的 `internal/providers/workbuddy/import.go`、`workbuddy2api-hub@f918305ccd23` 的 `wb_accounts.py`，以及 `workbuddy-switch@22b318c1f44b` 的原生 OAuth 与账号导出。官方 `exportType` 与 Hub `format` 声明须与账号容器一致。Hub 的 `realm` 和登录 `platform` 与显式站点、产品交叉核对，生成 `product` 独立于登录来源。WorkBuddy Switch 的 `variant=cn/ai` 也须与所选站点相符，Hub 标记为 API Key 的条目在订阅导入时拒绝。旧裸数组、无标签包、扁平与嵌套行继续走同一预览及原子导入路径。
+
+本轮分别核对生成身份与模型编码。Hub `wb_identity.py` 的独立 CLI 2.168.2 按逻辑轮次关联 root。cli2api `headers.go` 的桌面内置 CLI 2.176.0 将 conversation-request 绑定至 session，`mapping.go` 对不同模型分别写入顶层或嵌套 effort。Server 的固定账号工具回环核对 CLI 2.142.0、每次生成的请求 ID 关系，以及绑定目录默认档位的顶层编码。以上为独立版本的源码与本地夹具证据。候选版本需在同一产品、站点和账号取得原生登录后目录、文本生成、工具往返的真实观测，reasoning 另按同模型比较。当前四组新身份与编码均待真站取证。
+
+schema 4 / harness 5 将三种公开推理协议的六个请求摘要、路由和终态绑定至同站回执。既有四摘要 v3 作为历史合同。两产品的国内、国际真实验收分别维持 `live_pending`。[私有回执采集与复核](../acceptance/real-acceptance-runbook.md)
+
 ## 2026-12-11 · Muse Code 订阅与 muse.ai 会话
 
 本次只读协议参照为 `CLIProxyAPI@8aaf875c8ddd` 的 `internal/auth/meta/meta.go`、`internal/runtime/executor/meta_executor*.go`、`internal/api/server_muse_code_test.go`，以及 `muse2api@ba547d04a54c` 的 `engine.py`。Server 的离线测试使用仓内回执与受控页面。

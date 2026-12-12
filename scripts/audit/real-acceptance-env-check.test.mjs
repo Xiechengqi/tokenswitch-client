@@ -50,33 +50,27 @@ function kiroScopeEnv(authKind, region) {
   };
 }
 
-function clearedCodeBuddyEnv() {
-  const cleared = { TOKENSWITCH_CODEBUDDY_REAL_SITE: "" };
-  for (const site of ["INTL", "CN"]) {
-    for (const name of [
-      `CODEBUDDY_${site}_TEST_ACCOUNT`,
-      `TOKENSWITCH_CODEBUDDY_${site}_CLAUDE_PROVIDER_ID`,
-      `TOKENSWITCH_CODEBUDDY_${site}_CODEX_PROVIDER_ID`,
-      `TOKENSWITCH_CODEBUDDY_${site}_SHARE_ID`,
-      `TOKENSWITCH_CODEBUDDY_${site}_MODEL`,
-      `CODEBUDDY_${site}_REAL_RECEIPT_FILE`,
-    ]) {
-      cleared[name] = "";
+function buddySiteEnv(product, site) {
+  const prefix = `${product}_${site}`.toUpperCase();
+  return {
+    [`${prefix}_TEST_ACCOUNT`]: `${product}-${site}-account`,
+    [`TOKENSWITCH_${prefix}_CLAUDE_PROVIDER_ID`]: `${product}-${site}-claude`,
+    [`TOKENSWITCH_${prefix}_CODEX_PROVIDER_ID`]: `${product}-${site}-codex`,
+    [`TOKENSWITCH_${prefix}_SHARE_ID`]: `${product}-${site}-share`,
+    [`TOKENSWITCH_${prefix}_MODEL`]: site === "intl" ? "default-model" : "default",
+    [`${prefix}_REAL_RECEIPT_FILE`]: `/tmp/${product}-${site}.json`,
+  };
+}
+
+function clearedBuddyEnv() {
+  const cleared = {};
+  for (const product of ["codebuddy", "workbuddy"]) {
+    cleared[`TOKENSWITCH_${product.toUpperCase()}_REAL_SITE`] = "";
+    for (const site of ["cn", "intl"]) {
+      for (const name of Object.keys(buddySiteEnv(product, site))) cleared[name] = "";
     }
   }
   return cleared;
-}
-
-function codeBuddySiteEnv(site) {
-  const prefix = site.toUpperCase();
-  return {
-    [`CODEBUDDY_${prefix}_TEST_ACCOUNT`]: `codebuddy-${site}-account`,
-    [`TOKENSWITCH_CODEBUDDY_${prefix}_CLAUDE_PROVIDER_ID`]: `codebuddy-${site}-claude`,
-    [`TOKENSWITCH_CODEBUDDY_${prefix}_CODEX_PROVIDER_ID`]: `codebuddy-${site}-codex`,
-    [`TOKENSWITCH_CODEBUDDY_${prefix}_SHARE_ID`]: `codebuddy-${site}-share`,
-    [`TOKENSWITCH_CODEBUDDY_${prefix}_MODEL`]: site === "intl" ? "default-model" : "default",
-    [`CODEBUDDY_${prefix}_REAL_RECEIPT_FILE`]: `/tmp/codebuddy-${site}.json`,
-  };
 }
 
 function runEnvCheck(overrides) {
@@ -186,7 +180,7 @@ function runEnvCheck(overrides) {
       TOKENSWITCH_AMAZON_Q_CLAUDE_PROVIDER_ID: "",
       TOKENSWITCH_AMAZON_Q_CODEX_PROVIDER_ID: "",
       ...clearedKiroMatrixEnv(),
-      ...clearedCodeBuddyEnv(),
+      ...clearedBuddyEnv(),
       TOKENSWITCH_CLIENT_TOKEN: "",
       SERVER_URL: "",
       ...overrides,
@@ -486,31 +480,24 @@ test("Qoder external gates keep the three credential rails independent", () => {
   assert.equal(globalPatAndCn.checks.qoderCnOauthGateStatus, "inputs-ready");
 });
 
-test("CodeBuddy Intl and CN private receipt gates remain independent", () => {
-  const common = {
-    STAGE: "AB7",
-    SERVER_URL: "https://server.example.test",
-    TOKENSWITCH_CLIENT_TOKEN: "server-token",
-    TOKENSWITCH_SHARE_URL: "https://codebuddy-share.example.test",
-    ROUTER_API_TOKEN: "router-token",
-  };
-  const intl = runEnvCheck({
-    ...common,
-    ...codeBuddySiteEnv("intl"),
-  });
-  assert.equal(intl.checks.codebuddyIntlGateStatus, "inputs-ready");
-  assert.equal(intl.checks.codebuddyCnGateStatus, "blocked-inputs");
-  assert.equal(intl.longTailInputsPresent.codebuddyIntlReceiptFile, true);
-  assert.equal(intl.longTailInputsPresent.codebuddyCnReceiptFile, false);
-
-  const cn = runEnvCheck({
-    ...common,
-    ...codeBuddySiteEnv("cn"),
-  });
-  assert.equal(cn.checks.codebuddyIntlGateStatus, "blocked-inputs");
-  assert.equal(cn.checks.codebuddyCnGateStatus, "inputs-ready");
-  assert.equal(cn.longTailInputsPresent.codebuddyIntlReceiptFile, false);
-  assert.equal(cn.longTailInputsPresent.codebuddyCnReceiptFile, true);
+test("Buddy private receipt gates are independent by product and site", () => {
+  for (const product of ["codebuddy", "workbuddy"]) {
+    for (const site of ["intl", "cn"]) {
+      const report = runEnvCheck({
+        STAGE: "AB7", SERVER_URL: "https://server.example.test", TOKENSWITCH_CLIENT_TOKEN: "server-token",
+        TOKENSWITCH_SHARE_URL: "https://share.example.test", ROUTER_API_TOKEN: "router-token",
+        ...buddySiteEnv(product, site),
+      });
+      for (const family of ["codebuddy", "workbuddy"]) {
+        for (const location of ["intl", "cn"]) {
+          const selected = product === family && site === location;
+          const key = family + (location === "intl" ? "Intl" : "Cn");
+          assert.equal(report.checks[key + "GateStatus"], selected ? "inputs-ready" : "blocked-inputs");
+          assert.equal(report.longTailInputsPresent[key + "ReceiptFile"], selected);
+        }
+      }
+    }
+  }
 });
 
 test("Amazon Q external gate is independent from Kiro and requires two explicit Provider IDs", () => {

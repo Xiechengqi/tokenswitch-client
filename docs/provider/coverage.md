@@ -389,6 +389,8 @@ Server-owned capability independently implemented from official Qoder CLI oracle
 
 ### `workbuddy_oauth` (WorkBuddy OAuth)
 
+- Both Buddy products bind Messages, Chat Completions and Responses separately in the v4 private receipt, covering six requests per site. The reviewed CLI 2.142.0 transport and catalog-default reasoning retain fixture coverage. CN and Intl each require their own live receipt.
+
 - Codex Responses has an explicitly authorized, exact leading CLI 0.161.0 paragraph compatibility exception at the Adapter boundary, preserving the behavioral expectation and all following instructions/context/tools. Chat, input system/developer items and other Providers/Apps are not scanned. Buddy Codex probes now exercise that paragraph at the existing token cap and retain wire revision 2 for current Router compatibility; an internal policy version invalidates their old health evidence. Probe success is not full-session acceptance. Product-aware HTTP/SSE 11128 diagnostics retain nonretryable classification and no auth replay. Exact WorkBuddy CN candidate requests and local fixtures are separate from deployment or CodeBuddy/Intl live acceptance. See docs/provider/codebuddy-oauth.md §5.11.
 
 - Intl catalog compatibility: onlyReasoning takes precedence over a simultaneous canDisableThinking flag; declared defaults, none restrictions and all other schema checks remain. Paid/free billing filters include the reviewed Intl package codes; missing or code-valued names for 006/035 use reviewed display fallbacks while real vendor names win. Exact-account Intl read-only probes confirmed the catalog flags and that expanded filters recover official names and deadlines; inference and deployment acceptance remain separate. See docs/provider/protocol-evidence.md.

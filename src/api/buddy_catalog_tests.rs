@@ -1,5 +1,240 @@
 // Included in grok_catalog_provider_tests to reuse signed-ingress fixtures.
 #[tokio::test]
+async fn buddy_catalog_and_billing_recover_only_unclassified_http_401() {
+    use crate::domain::codebuddy::{
+        CODEBUDDY_ACCOUNTS_PATH, CODEBUDDY_CONFIG_PATH, CODEBUDDY_REFRESH_PATH,
+        CODEBUDDY_RESOURCE_SUMMARY_PATH,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (product, site, domain) in [
+        (ProviderType::CodeBuddyOAuth, "intl", "www.codebuddy.ai"),
+        (ProviderType::WorkBuddyOAuth, "cn", "www.workbuddy.cn"),
+    ] {
+        for quota in [false, true] {
+            for (status, code, revoked) in [
+                (200, 12005, false),
+                (200, 11212, false),
+                (200, 11216, false),
+                (401, 12005, false),
+                (401, 11212, false),
+                (401, 11216, false),
+                (401, 14003, false),
+                (403, 0, false),
+                (408, 0, false),
+                (503, 0, false),
+                (503, 11212, false),
+                (401, 0, false),
+                (401, 0, true),
+            ] {
+                let recover = status == 401 && code == 0;
+                let refreshes = Arc::new(AtomicUsize::new(0));
+                let reads = Arc::new(AtomicUsize::new(0));
+                let upstream_refreshes = refreshes.clone();
+                let upstream_reads = reads.clone();
+                let upstream = Router::new().fallback(move |uri: axum::http::Uri| {
+                    let refreshes = upstream_refreshes.clone();
+                    let reads = upstream_reads.clone();
+                    async move {
+                        let error = (
+                            StatusCode::from_u16(status).unwrap(),
+                            Json(json!({
+                                "code":0,"data":{"code":0},"error":{"code":code}
+                            })),
+                        );
+                        let body = match uri.path() {
+                            CODEBUDDY_REFRESH_PATH => {
+                                refreshes.fetch_add(1, Ordering::SeqCst);
+                                if revoked {
+                                    json!({"code":12153,"msg":"invalid_grant"})
+                                } else {
+                                    json!({"accessToken":"rotated","refreshToken":"rotated-refresh",
+                                        "expiresIn":3600,"domain":domain})
+                                }
+                            }
+                            CODEBUDDY_ACCOUNTS_PATH => {
+                                json!({"code":0,"data":{"uid":"fixture-uid"}})
+                            }
+                            CODEBUDDY_CONFIG_PATH => {
+                                // A successful token rotation fetches config once to validate its owner.
+                                if !quota {
+                                    let read_number = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                                    if read_number != 2 || !recover || revoked {
+                                        return error;
+                                    }
+                                }
+                                json!({"code":0,"data":{"enterpriseId":"","models":[]}})
+                            }
+                            CODEBUDDY_RESOURCE_SUMMARY_PATH => {
+                                reads.fetch_add(1, Ordering::SeqCst);
+                                // A sibling package explicitly reporting expired trial wins over a bare 401.
+                                if site == "cn" && status == 200 && code == 11216 {
+                                    return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                                }
+                                return error;
+                            }
+                            _ => return error,
+                        };
+                        (StatusCode::OK, Json(body))
+                    }
+                });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let server =
+                    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+                let state = catalog_test_state("buddy-control-recovery");
+                // Native refresh backoff is keyed by product, account and refresh token.
+                let refresh_token = format!("fixture-{site}-{quota}-{status}-{code}-{revoked}");
+                let account = serde_json::from_value(json!({
+                    "id": "bound", "providerType": product,
+                    "accessToken": "initial", "refreshToken": refresh_token, "expiresAt": i64::MAX/2,
+                    "profile": {"site":site, "domain":domain, "uid":"fixture-uid"},
+                    "raw": {
+                        "observedAtMs": chrono::Utc::now().timestamp_millis(),
+                        "testCodeBuddyBaseUrl": origin, "testCodeBuddyBillingBaseUrl": origin
+                    }
+                })).unwrap();
+                state
+                    .mutate_accounts_immediate(|accounts| accounts.upsert(account))
+                    .await
+                    .unwrap();
+                if quota {
+                    assert!(state
+                        .refresh_bound_account_quota_for_generation(product, "bound", 1, true)
+                        .await
+                        .is_err());
+                } else {
+                    let router = Router::new()
+                        .route(
+                            "/web-api/invoke/:command",
+                            axum::routing::post(web_invoke_compat),
+                        )
+                        .with_state(state.clone());
+                    let body = json!({"providerType":product,"accountId":"bound","authIdentityGeneration":1});
+                    let request = Request::builder()
+                        .method("POST")
+                        .uri("/web-api/invoke/fetch_buddy_account_models")
+                        .header("content-type", "application/json")
+                        .header("x-tokenswitch-web-user-email", "owner@example.com")
+                        .body(Body::from(body.to_string()))
+                        .unwrap();
+                    let response = router.oneshot(request).await.unwrap();
+                    assert!(!response.status().is_success());
+                }
+                let case = (product, site, quota, status, code, revoked);
+                assert_eq!(
+                    refreshes.load(Ordering::SeqCst),
+                    usize::from(recover),
+                    "{case:?}"
+                );
+                let expected_reads = if recover && !revoked {
+                    if quota {
+                        2
+                    } else {
+                        3
+                    }
+                } else {
+                    1
+                };
+                assert_eq!(reads.load(Ordering::SeqCst), expected_reads, "{case:?}");
+                assert_eq!(
+                    state.accounts_snapshot().await.accounts[0].needs_relogin,
+                    revoked,
+                    "{case:?}"
+                );
+                server.abort();
+                let _ = std::fs::remove_dir_all(&state.config_dir);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn buddy_interrupted_catalog_read_preserves_the_bound_login() {
+    use crate::domain::codebuddy::{CODEBUDDY_CONFIG_PATH, CODEBUDDY_REFRESH_PATH};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let started = Arc::new(Notify::new());
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let config_started = started.clone();
+    let refresh_count = refreshes.clone();
+    let upstream = Router::new()
+        .route(
+            CODEBUDDY_CONFIG_PATH,
+            get(move || {
+                config_started.notify_one();
+                std::future::pending::<StatusCode>()
+            }),
+        )
+        .route(
+            CODEBUDDY_REFRESH_PATH,
+            axum::routing::post(move || {
+                refresh_count.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::INTERNAL_SERVER_ERROR }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let state = catalog_test_state("buddy-interrupted-catalog");
+    let input = serde_json::from_value(json!({
+        "id":"bound", "providerType":"workbuddy_oauth", "accessToken":"initial",
+        "refreshToken":"initial-refresh", "expiresAt":i64::MAX/2,
+        "profile":{"site":"cn","domain":"www.workbuddy.cn","uid":"fixture-uid"},
+        "raw":{"observedAtMs":chrono::Utc::now().timestamp_millis(),"testCodeBuddyBaseUrl":origin}
+    }))
+    .unwrap();
+    let account = state
+        .mutate_accounts_immediate(|accounts| accounts.upsert(input))
+        .await
+        .unwrap();
+    for cancel in [true, false] {
+        let context = state.clone();
+        let timeout = if cancel {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_millis(250)
+        };
+        let read = tokio::spawn(async move {
+            context
+                .prepare_buddy_account_catalog(
+                    ProviderType::WorkBuddyOAuth,
+                    "bound",
+                    1,
+                    timeout,
+                    true,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        if cancel {
+            read.abort();
+            assert!(read.await.unwrap_err().is_cancelled());
+        } else {
+            let error = read.await.unwrap().unwrap_err();
+            assert!(!error.can_refresh_credentials());
+        }
+        let saved = &state.accounts_snapshot().await.accounts[0];
+        assert_eq!(saved.needs_relogin, account.needs_relogin);
+        assert_eq!(
+            saved.token_refresh_generation,
+            account.token_refresh_generation
+        );
+        assert_eq!(
+            saved.auth_identity_generation,
+            account.auth_identity_generation
+        );
+        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+    }
+    server.abort();
+    let _ = std::fs::remove_dir_all(&state.config_dir);
+}
+
+#[tokio::test]
 async fn buddy_account_catalog_invoke_requires_auth_and_supports_unsaved_forms_without_secrets() {
     use crate::domain::codebuddy::CodeBuddySite;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

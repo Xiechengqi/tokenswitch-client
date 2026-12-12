@@ -15,6 +15,19 @@ function env(name, fallback = "") {
   return process.env[name] || fallback;
 }
 
+function buddyScopeInputs(product, site) {
+  const prefix = `${product.toUpperCase()}_${site.toUpperCase()}`;
+  const field = product + site;
+  return {
+    [field + "Account"]: Boolean(env(`${prefix}_TEST_ACCOUNT`)),
+    [field + "ClaudeProviderId"]: Boolean(env(`TOKENSWITCH_${prefix}_CLAUDE_PROVIDER_ID`)),
+    [field + "CodexProviderId"]: Boolean(env(`TOKENSWITCH_${prefix}_CODEX_PROVIDER_ID`)),
+    [field + "ShareId"]: Boolean(env(`TOKENSWITCH_${prefix}_SHARE_ID`)),
+    [field + "Model"]: env(`TOKENSWITCH_${prefix}_MODEL`),
+    [field + "ReceiptFile"]: Boolean(env(`${prefix}_REAL_RECEIPT_FILE`)),
+  };
+}
+
 function gitCommit() {
   try {
     return execFileSync("git", ["rev-parse", "--short", "HEAD"], {
@@ -253,18 +266,10 @@ const evidence = {
     qoderCnOauthClaudeProviderId: Boolean(env("TOKENSWITCH_QODER_CN_OAUTH_CLAUDE_PROVIDER_ID")),
     qoderCnOauthCodexProviderId: Boolean(env("TOKENSWITCH_QODER_CN_OAUTH_CODEX_PROVIDER_ID")),
     qoderCnOauthShareId: Boolean(env("TOKENSWITCH_QODER_CN_OAUTH_SHARE_ID")),
-    codebuddyIntlAccount: Boolean(env("CODEBUDDY_INTL_TEST_ACCOUNT")),
-    codebuddyIntlClaudeProviderId: Boolean(env("TOKENSWITCH_CODEBUDDY_INTL_CLAUDE_PROVIDER_ID")),
-    codebuddyIntlCodexProviderId: Boolean(env("TOKENSWITCH_CODEBUDDY_INTL_CODEX_PROVIDER_ID")),
-    codebuddyIntlShareId: Boolean(env("TOKENSWITCH_CODEBUDDY_INTL_SHARE_ID")),
-    codebuddyIntlModel: env("TOKENSWITCH_CODEBUDDY_INTL_MODEL"),
-    codebuddyIntlReceiptFile: Boolean(env("CODEBUDDY_INTL_REAL_RECEIPT_FILE")),
-    codebuddyCnAccount: Boolean(env("CODEBUDDY_CN_TEST_ACCOUNT")),
-    codebuddyCnClaudeProviderId: Boolean(env("TOKENSWITCH_CODEBUDDY_CN_CLAUDE_PROVIDER_ID")),
-    codebuddyCnCodexProviderId: Boolean(env("TOKENSWITCH_CODEBUDDY_CN_CODEX_PROVIDER_ID")),
-    codebuddyCnShareId: Boolean(env("TOKENSWITCH_CODEBUDDY_CN_SHARE_ID")),
-    codebuddyCnModel: env("TOKENSWITCH_CODEBUDDY_CN_MODEL"),
-    codebuddyCnReceiptFile: Boolean(env("CODEBUDDY_CN_REAL_RECEIPT_FILE")),
+    ...buddyScopeInputs("codebuddy", "Intl"),
+    ...buddyScopeInputs("codebuddy", "Cn"),
+    ...buddyScopeInputs("workbuddy", "Intl"),
+    ...buddyScopeInputs("workbuddy", "Cn"),
     githubCopilotAccount: Boolean(env("GITHUB_COPILOT_TEST_ACCOUNT")),
     githubCopilotDomain: env("GITHUB_COPILOT_GITHUB_DOMAIN"),
     githubCopilotClaudeProviderId: Boolean(env("TOKENSWITCH_COPILOT_CLAUDE_PROVIDER_ID")),
@@ -366,6 +371,8 @@ const evidence = {
     qoderCnOauthGateStatus: env("QODER_CN_OAUTH_GATE_STATUS"),
     codebuddyIntlGateStatus: env("CODEBUDDY_INTL_GATE_STATUS"),
     codebuddyCnGateStatus: env("CODEBUDDY_CN_GATE_STATUS"),
+    workbuddyIntlGateStatus: env("WORKBUDDY_INTL_GATE_STATUS"),
+    workbuddyCnGateStatus: env("WORKBUDDY_CN_GATE_STATUS"),
     copilotGateStatus: env("COPILOT_GATE_STATUS"),
     copilotBindingsStatus: env("COPILOT_BINDINGS_STATUS"),
     copilotModelsStatus: env("COPILOT_MODELS_STATUS"),

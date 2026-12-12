@@ -40,7 +40,7 @@ const contract = JSON.parse(
     "utf8",
   ),
 );
-const HARNESS_REVISION = 4;
+const HARNESS_REVISION = 5;
 const RECEIPT_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 // Match src/proxy/codebuddy_runtime.rs::CODEBUDDY_MODEL_CATALOG_TTL_MS.
 const CATALOG_MAX_AGE_MS = 8 * 60 * 1_000;
@@ -713,7 +713,7 @@ function validateReceipt(receipt, context) {
     "model",
     "catalogs",
     "checks",
-    "bodyHashes",
+    "requestEvidence",
     "measurements",
     "generations",
     "decisions",
@@ -724,7 +724,7 @@ function validateReceipt(receipt, context) {
     fail("CodeBuddy receipt must be an object");
   }
   if (!sameCanonical(Object.keys(receipt).sort(), fields.sort())) {
-    fail("CodeBuddy receipt fields do not match schema version 2");
+    fail("Buddy receipt fields do not match the current schema");
   }
   if (containsSecret(JSON.stringify(receipt))) {
     fail("CodeBuddy receipt contained secret-like material");
@@ -757,13 +757,15 @@ function validateReceipt(receipt, context) {
   }
   validateNamedPasses(receipt, "checks", contract.currentRealAcceptance.requiredChecks, "check");
 
-  const hashKeys = Object.keys(receipt.bodyHashes || {}).sort();
-  if (!sameCanonical(hashKeys, [...contract.currentRealAcceptance.requiredBodyHashes].sort())) {
-    fail("CodeBuddy receipt body hash set is incomplete");
+  const { requestCases } = contract.currentRealAcceptance;
+  if (!sameCanonical(Object.keys(receipt.requestEvidence || {}).sort(), Object.keys(requestCases).sort())) {
+    fail("Buddy receipt request evidence is incomplete");
   }
-  for (const name of contract.currentRealAcceptance.requiredBodyHashes) {
-    if (!/^[a-f0-9]{64}$/.test(receipt.bodyHashes[name])) {
-      fail(`CodeBuddy receipt body hash ${name} is invalid`);
+  for (const [name, expected] of Object.entries(requestCases)) {
+    const { bodySha256, ...observed } = receipt.requestEvidence[name] || {};
+    if (typeof bodySha256 !== "string" || !/^[a-f0-9]{64}$/.test(bodySha256) ||
+        !sameCanonical(observed, expected)) {
+      fail(`Buddy receipt request ${name} does not match its protocol, mode or terminal`);
     }
   }
 
@@ -778,10 +780,11 @@ function validateReceipt(receipt, context) {
   }
   const minimums = {
     catalogRuns: 2,
-    claudeRuns: 2,
-    codexRuns: 2,
+    messagesRuns: 2,
+    chatCompletionsRuns: 2,
+    responsesRuns: 2,
     recoveryRuns: 2,
-    terminalEofRuns: 4,
+    terminalEofRuns: 6,
   };
   for (const name of contract.currentRealAcceptance.requiredMeasurements) {
     const minimum = minimums[name] || 1;
@@ -811,14 +814,14 @@ function validateReceipt(receipt, context) {
   ) {
     fail("CodeBuddy receipt did not prove isolation and secret safety");
   }
-  const scopeDigest = digest(`tokenswitch-client:${product}-real-scope:v3`, {
+  const scopeDigest = digest(`tokenswitch-client:${product}-real-scope:v4`, {
     site,
     targetCommit: context.targetCommit,
     harnessRevision: HARNESS_REVISION,
     model,
     generations: context.generations,
     catalogs: context.catalogs,
-    bodyHashes: receipt.bodyHashes,
+    requestEvidence: receipt.requestEvidence,
   });
   if (receipt.scopeDigest !== scopeDigest || !/^[a-f0-9]{64}$/.test(receipt.scopeDigest)) {
     fail("CodeBuddy receipt scope digest does not match the selected bindings and bodies");

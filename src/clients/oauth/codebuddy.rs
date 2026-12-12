@@ -19,7 +19,8 @@ pub(crate) use checkin::{query_checkin_status, submit_checkin, CheckinFailure};
 use crate::domain::accounts::oauth::{merge_account_refresh_raw, OAuthErrorKind};
 use crate::domain::accounts::store::{Account, AccountRefreshUpdate, UpsertAccountInput};
 use crate::domain::codebuddy::{
-    buddy_account_id, buddy_product_policy, codebuddy_access_token_subject, BuddyClientIdentity,
+    buddy_account_id, buddy_business_code, buddy_business_status, buddy_product_policy,
+    buddy_refresh_response_code, codebuddy_access_token_subject, BuddyClientIdentity,
     CodeBuddyAccountProfile, CodeBuddySite, CODEBUDDY_ACCOUNTS_PATH, CODEBUDDY_AUTH_TOKEN_PATH,
     CODEBUDDY_CONFIG_PATH, CODEBUDDY_LOGIN_ACCOUNT_PATH, CODEBUDDY_REFRESH_PATH,
     CODEBUDDY_RESOURCE_FREE_PACKAGES_PATH, CODEBUDDY_RESOURCE_PAID_PACKAGES_PATH,
@@ -435,6 +436,7 @@ impl CodeBuddyLoginFlowStore {
 pub struct CodeBuddyClientError {
     pub status: StatusCode,
     pub upstream_status: Option<StatusCode>,
+    business_code: Option<i64>,
     pub terminal: bool,
     pub message: String,
 }
@@ -444,6 +446,7 @@ impl CodeBuddyClientError {
         Self {
             status: StatusCode::BAD_REQUEST,
             upstream_status: None,
+            business_code: None,
             terminal: true,
             message: message.into(),
         }
@@ -453,6 +456,7 @@ impl CodeBuddyClientError {
         Self {
             status: StatusCode::BAD_GATEWAY,
             upstream_status: None,
+            business_code: None,
             terminal: false,
             message: message.into(),
         }
@@ -462,40 +466,53 @@ impl CodeBuddyClientError {
         Self {
             status: StatusCode::BAD_GATEWAY,
             upstream_status: None,
+            business_code: None,
             terminal: true,
             message: message.into(),
         }
     }
 
     fn upstream(status: StatusCode, operation: &str, body: &[u8]) -> Self {
-        let terminal = !matches!(
-            status,
-            StatusCode::REQUEST_TIMEOUT
-                | StatusCode::TOO_MANY_REQUESTS
-                | StatusCode::INTERNAL_SERVER_ERROR
-                | StatusCode::BAD_GATEWAY
-                | StatusCode::SERVICE_UNAVAILABLE
-                | StatusCode::GATEWAY_TIMEOUT
-        );
+        let business_code = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|value| buddy_business_code(&value));
+        let authorization_denied =
+            business_code.map(buddy_business_status) == Some(StatusCode::UNAUTHORIZED);
+        let terminal = authorization_denied
+            || !matches!(
+                status,
+                StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::INTERNAL_SERVER_ERROR
+                    | StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            );
         let api_status = match status {
+            _ if authorization_denied => StatusCode::UNAUTHORIZED,
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => StatusCode::UNAUTHORIZED,
             StatusCode::TOO_MANY_REQUESTS => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::BAD_GATEWAY,
         };
+        // Catalog and billing error bodies can echo the request or credential.
+        let mut message = format!(
+            "CodeBuddy {operation} failed with upstream HTTP {}",
+            status.as_u16()
+        );
+        if let Some(code) = business_code.filter(|code| *code != 0) {
+            message.push_str(&format!(" (business code {code})"));
+        }
         Self {
             status: api_status,
             upstream_status: Some(status),
+            business_code,
             terminal,
-            message: format!(
-                "CodeBuddy {operation} failed with upstream HTTP {}: {}",
-                status.as_u16(),
-                public_error_body(body)
-            ),
+            message,
         }
     }
 
     fn business(operation: &str, code: i64, message: &str) -> Self {
-        let status = if matches!(code, 12_005 | 11_212 | 11_216 | 12_153) {
+        let status = if buddy_business_status(code) == StatusCode::UNAUTHORIZED {
             StatusCode::UNAUTHORIZED
         } else {
             StatusCode::BAD_GATEWAY
@@ -503,6 +520,7 @@ impl CodeBuddyClientError {
         Self {
             status,
             upstream_status: None,
+            business_code: Some(code),
             terminal: true,
             message: format!(
                 "CodeBuddy {operation} failed with business code {code}: {}",
@@ -519,19 +537,17 @@ impl CodeBuddyClientError {
             )
     }
 
-    pub(crate) fn is_transient(&self) -> bool {
-        self.upstream_status.is_none() && !self.terminal
-            || matches!(
-                self.upstream_status,
-                Some(
-                    StatusCode::REQUEST_TIMEOUT
-                        | StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::INTERNAL_SERVER_ERROR
-                        | StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT
-                )
+    pub(crate) fn can_refresh_credentials(&self) -> bool {
+        self.upstream_status.is_some_and(|status| {
+            crate::domain::codebuddy::buddy_can_refresh_after_response(
+                status.as_u16(),
+                self.business_code,
             )
+        })
+    }
+
+    pub(crate) fn is_transient(&self) -> bool {
+        !self.terminal
     }
 }
 
@@ -823,7 +839,7 @@ where
             "CodeBuddy refresh receipt has an unreadable business code",
         ));
     }
-    let business_code = find_business_code(&value, 0, |code| code != 0);
+    let business_code = buddy_refresh_response_code(&value);
     let business_message = string_at(
         &value,
         &["/msg", "/message", "/error/message", "/data/message"],
@@ -923,7 +939,7 @@ pub(crate) async fn fetch_model_config(
             "CodeBuddy model config response is not valid JSON: {error}"
         ))
     })?;
-    if let Some(code) = recursive_business_code(&value, 0) {
+    if let Some(code) = buddy_business_code(&value) {
         if code != 0 {
             let message =
                 string_at(&value, &["/msg", "/message", "/error/message"]).unwrap_or_default();
@@ -1016,15 +1032,14 @@ async fn fetch_billing_resources_inner(
             "billing free packages",
         ),
     );
-    for result in [&modern.0, &modern.1, &modern.2] {
-        if let Err(error) = result {
-            // The state-layer quota orchestration owns the single OAuth
-            // refresh/replay. Do not let a successful sibling response hide
-            // an authentication failure from another modern endpoint.
-            if error.is_authentication_failure() {
-                return Err(error.clone());
-            }
-        }
+    // Surface an authoritative rejection from any page before considering token recovery.
+    if let Some(error) = [&modern.0, &modern.1, &modern.2]
+        .into_iter()
+        .filter_map(|result| result.as_ref().err())
+        .filter(|error| error.is_authentication_failure())
+        .min_by_key(|error| error.can_refresh_credentials())
+    {
+        return Err(error.clone());
     }
     let legacy_fallback_allowed = [&modern.0, &modern.1, &modern.2].iter().all(|result| {
         result
@@ -1288,7 +1303,7 @@ impl CodeBuddyBillingClient<'_> {
         })?;
         let root_code = i64_at(&value, &["/code"]);
         let business_code = match root_code {
-            Some(0 | 200) | None => recursive_business_code(&value, 0),
+            Some(0 | 200) | None => buddy_business_code(&value),
             Some(code) => Some(code),
         };
         if let Some(code) = business_code {
@@ -1790,7 +1805,7 @@ async fn fetch_current_account_identity(
             "CodeBuddy refresh config response is not valid JSON: {error}"
         ))
     })?;
-    if let Some(code) = recursive_business_code(&config, 0) {
+    if let Some(code) = buddy_business_code(&config) {
         if code != 0 {
             let message =
                 string_at(&config, &["/msg", "/message", "/error/message"]).unwrap_or_default();
@@ -1914,45 +1929,6 @@ fn codebuddy_refresh_rejection(
         outcome_unknown: false,
         endpoint_fallback_safe: false,
     }
-}
-
-fn recursive_business_code(value: &Value, depth: usize) -> Option<i64> {
-    find_business_code(value, depth, |code| code >= 1_000)
-}
-
-fn find_business_code(value: &Value, depth: usize, is_failure: fn(i64) -> bool) -> Option<i64> {
-    if depth > 6 {
-        return None;
-    }
-    let own = i64_at(value, &["/code"]);
-    if own.is_some_and(is_failure) {
-        return own;
-    }
-    let mut success = own.filter(|code| *code == 0);
-    let mut child_code = |child: &Value| {
-        let code = find_business_code(child, depth + 1, is_failure)?;
-        if is_failure(code) {
-            Some(code)
-        } else {
-            success = Some(code);
-            None
-        }
-    };
-    let failure = match value {
-        Value::Object(object) => ["data", "error", "details", "message"]
-            .iter()
-            .filter_map(|key| object.get(*key))
-            .find_map(&mut child_code),
-        Value::Array(values) => values.iter().find_map(&mut child_code),
-        Value::String(text) if text.trim_start().starts_with(['{', '[']) => {
-            serde_json::from_str::<Value>(text)
-                .ok()
-                .as_ref()
-                .and_then(&mut child_code)
-        }
-        _ => None,
-    };
-    failure.or(success)
 }
 
 async fn poll_token(
@@ -2384,25 +2360,12 @@ fn non_empty(value: String) -> Option<String> {
     (!value.trim().is_empty()).then_some(value)
 }
 
-fn public_error_body(body: &[u8]) -> String {
-    let value = String::from_utf8_lossy(body);
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return "empty response".to_string();
-    }
-    let lowercase = trimmed.to_ascii_lowercase();
-    if lowercase.contains("<html") || lowercase.contains("<!doctype") {
-        return "upstream HTML error page".to_string();
-    }
-    sanitized_message(trimmed)
-}
-
 fn sanitized_message(message: &str) -> String {
     let message = message.trim();
     if message.is_empty() {
         return "unspecified upstream error".to_string();
     }
-    message.chars().take(512).collect()
+    crate::logging::redact_sensitive_text(&message.chars().take(512).collect::<String>())
 }
 
 #[cfg(test)]
@@ -3344,10 +3307,27 @@ mod tests {
     #[test]
     fn nested_nonzero_business_code_is_not_hidden_by_root_success_code() {
         assert_eq!(
-            recursive_business_code(&json!({"code": 0, "data": {"error": {"code": 12153}}}), 0),
+            buddy_business_code(&json!({"code": 0, "data": {"error": {"code": 12153}}})),
             Some(12153)
         );
-        assert_eq!(recursive_business_code(&json!({"code": 0}), 0), Some(0));
+        assert_eq!(buddy_business_code(&json!({"code": 0})), Some(0));
+    }
+
+    #[test]
+    fn buddy_control_http_errors_keep_codes_without_echoing_credentials_or_payloads() {
+        let body = br#"{"data":{"code":0,"prompt":"fixture-private"},"error":{"code":"11212","message":"fixture-secret"}}"#;
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::SERVICE_UNAVAILABLE] {
+            let error = CodeBuddyClientError::upstream(status, "model config", body);
+            assert_eq!(error.upstream_status, Some(status));
+            assert!(error.is_authentication_failure());
+            assert!(!error.is_transient());
+            assert!(!error.can_refresh_credentials());
+            assert!(error.message.contains("11212"));
+            assert!(!error.message.contains("fixture"));
+        }
+        let refresh = json!({"code":0,"data":[{"code":0},{"code":"2"}]});
+        assert_eq!(buddy_refresh_response_code(&refresh), Some(2));
+        assert_eq!(buddy_business_code(&refresh), Some(0));
     }
 
     #[test]

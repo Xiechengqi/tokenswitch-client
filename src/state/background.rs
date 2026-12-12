@@ -1602,7 +1602,7 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
     if !native_refresh_attempted
         && quota_result
             .as_ref()
-            .is_err_and(|error| error.upstream_status == Some(401))
+            .is_err_and(|error| error.can_refresh_credentials)
         && !active_account.needs_relogin
         && provider_native_refresh_available(active_account.provider_type)
         && account_has_refresh_token(&active_account)

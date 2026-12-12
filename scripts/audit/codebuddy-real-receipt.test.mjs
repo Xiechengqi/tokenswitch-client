@@ -188,45 +188,46 @@ function expectedDecisions() {
   };
 }
 
-function bodyHashes(value) {
+function requestEvidence(value) {
   return Object.fromEntries(
-    contract.currentRealAcceptance.requiredBodyHashes.map((name) => [
+    Object.entries(contract.currentRealAcceptance.requestCases).map(([name, spec]) => [
       name,
-      digest(`${product}-fixture:${value.site}`, name),
+      { ...spec, bodySha256: digest(`${product}-fixture:${value.site}`, name) },
     ]),
   );
 }
 
 function receipt(value, overrides = {}) {
-  const hashes = bodyHashes(value);
+  const requests = overrides.requestEvidence ?? requestEvidence(value);
   const scopedGenerations = generations(value);
-  const scopeDigest = digest(`tokenswitch-client:${product}-real-scope:v3`, {
+  const scopeDigest = digest(`tokenswitch-client:${product}-real-scope:v4`, {
     site: value.site,
     targetCommit,
-    harnessRevision: 4,
+    harnessRevision: 5,
     model: value.model,
     generations: scopedGenerations,
     catalogs: value.catalogs,
-    bodyHashes: hashes,
+    requestEvidence: requests,
   });
   const measurements = Object.fromEntries(
     contract.currentRealAcceptance.requiredMeasurements.map((name) => [name, 1]),
   );
   Object.assign(measurements, {
     catalogRuns: 2,
-    claudeRuns: 2,
-    codexRuns: 2,
+    messagesRuns: 2,
+    chatCompletionsRuns: 2,
+    responsesRuns: 2,
     recoveryRuns: 2,
-    terminalEofRuns: 4,
+    terminalEofRuns: 6,
   });
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     providerFamily: `${product}`,
     site: value.site,
     verificationState: "contract_verified",
     liveState: "live_pending",
     targetCommit,
-    harnessRevision: 4,
+    harnessRevision: 5,
     recordedAt: new Date().toISOString(),
     scopeDigest,
     model: value.model,
@@ -234,7 +235,7 @@ function receipt(value, overrides = {}) {
     checks: Object.fromEntries(
       contract.currentRealAcceptance.requiredChecks.map((name) => [name, "pass"]),
     ),
-    bodyHashes: hashes,
+    requestEvidence: requests,
     measurements,
     generations: scopedGenerations,
     decisions: expectedDecisions(),
@@ -527,9 +528,10 @@ async function withHarness(site, options, callback) {
     }),
   });
   try {
+    const overrides = typeof options?.receipt === "function" ? options.receipt(value) : options?.receipt;
     fs.writeFileSync(
       receiptFile,
-      `${JSON.stringify(receipt(value, options?.receipt || {}), null, 2)}\n`,
+      `${JSON.stringify(receipt(value, overrides), null, 2)}\n`,
       { mode: 0o600 },
     );
     const spec = specs[site];
@@ -912,18 +914,28 @@ test(`${productLabel} image policy rejects previous harness and obsolete disable
   }
 });
 
-test(product === "codebuddy" ? "CodeBuddy receipt scope binds all four body hashes" : "WorkBuddy receipt scope binds all four body hashes", async () => {
-  const value = fixture("cn");
-  const tampered = bodyHashes(value);
-  tampered.codex_stream = "f".repeat(64);
-  await withHarness(
-    "cn",
-    { receipt: { bodyHashes: tampered } },
-    async ({ result }) => {
-      assert.equal(result.code, 1);
+test(`${productLabel} binds six requests to their routes, terminals and body hashes`, async (t) => {
+  const original = requestEvidence(fixture("cn"));
+  const valid = receipt(fixture("cn"));
+  const { responses_stream, ...missing } = original;
+  for (const [fault, overrides] of Object.entries({
+    missing: { requestEvidence: missing },
+    substitutedProtocol: { requestEvidence: { ...original, responses_stream: original.chat_completions_stream } },
+    wrongApp: { requestEvidence: { ...original, responses_stream: { ...responses_stream, app: "claude" } } },
+    wrongMode: { requestEvidence: { ...original, responses_stream: { ...responses_stream, stream: false } } },
+    incomplete: { requestEvidence: { ...original, responses_stream: { ...responses_stream, terminal: "response.incomplete" } } },
+    alteredHash: (value) => ({
+      requestEvidence: { ...original, responses_stream: { ...responses_stream, bodySha256: "f".repeat(64) } },
+      scopeDigest: receipt(value).scopeDigest,
+    }),
+    insufficientRuns: { measurements: { ...valid.measurements, chatCompletionsRuns: 1 } },
+    formerVersion: { schemaVersion: 3, harnessRevision: 4 },
+  })) {
+    await t.test(fault, async () => withHarness("cn", { receipt: overrides }, async ({ result }) => {
+      assert.equal(result.code, 1, result.stdout);
       assert.match(result.stderr, /details redacted/);
-    },
-  );
+    }));
+  }
 });
 
 test(product === "codebuddy" ? "CodeBuddy Provider binding mismatch fails before receipt acceptance" : "WorkBuddy Provider binding mismatch fails before receipt acceptance", async () => {
@@ -1103,7 +1115,7 @@ test(`${productLabel} rejects the other product's receipt family and identity di
       assert.equal(result.stderr.trim(), `[FAIL] ${productLabel} acceptance failed (details redacted)`);
     }));
     await t.test(`${site}/scope`, () => withHarness(site, {
-      receipt: { scopeDigest: digest(`tokenswitch-client:${otherProduct}-real-scope:v3`, {}) },
+      receipt: { scopeDigest: digest(`tokenswitch-client:${otherProduct}-real-scope:v4`, {}) },
     }, async ({ result }) => {
       assert.equal(result.code, 1);
       assert.equal(result.stderr.trim(), `[FAIL] ${productLabel} acceptance failed (details redacted)`);

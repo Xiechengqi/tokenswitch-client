@@ -76,6 +76,7 @@ pub enum QuotaRefreshResult {
 pub struct QuotaRefreshFailure {
     pub status_code: u16,
     pub upstream_status: Option<u16>,
+    pub can_refresh_credentials: bool,
     pub message: String,
     pub retryable: bool,
     pub next_refresh_at: Option<i64>,
@@ -87,6 +88,7 @@ impl QuotaRefreshFailure {
         Self {
             status_code: 400,
             upstream_status: None,
+            can_refresh_credentials: false,
             message: message.into(),
             retryable: false,
             next_refresh_at: None,
@@ -116,6 +118,7 @@ impl QuotaRefreshFailure {
         Self {
             status_code,
             upstream_status: Some(upstream_status.as_u16()),
+            can_refresh_credentials: upstream_status == reqwest::StatusCode::UNAUTHORIZED,
             message: format!(
                 "{} quota request failed: upstream HTTP {}: {}",
                 provider_type.as_str(),
@@ -132,6 +135,7 @@ impl QuotaRefreshFailure {
         Self {
             status_code: 502,
             upstream_status: None,
+            can_refresh_credentials: false,
             message: format!("{} quota request failed: {error}", provider_type.as_str()),
             retryable: true,
             next_refresh_at: Some(now_ms.saturating_add(QUOTA_FAILURE_COOLDOWN_MS)),
@@ -151,6 +155,7 @@ impl QuotaRefreshFailure {
             error @ crate::infra::http::BoundedResponseBodyError::TooLarge { .. } => Self {
                 status_code: 502,
                 upstream_status: None,
+                can_refresh_credentials: false,
                 message: format!(
                     "{} quota response could not be read: {error}",
                     provider_type.as_str()
@@ -166,6 +171,7 @@ impl QuotaRefreshFailure {
         Self {
             status_code: 502,
             upstream_status: None,
+            can_refresh_credentials: false,
             message: format!(
                 "{} quota response is not valid JSON: {error}",
                 provider_type.as_str()
@@ -448,14 +454,12 @@ fn codebuddy_quota_failure(
     error: crate::clients::oauth::codebuddy::CodeBuddyClientError,
     now_ms: i64,
 ) -> QuotaRefreshFailure {
-    let upstream_status = error
-        .upstream_status
-        .map(|status| status.as_u16())
-        .or_else(|| error.is_authentication_failure().then_some(401));
+    let upstream_status = error.upstream_status.map(|status| status.as_u16());
     let retryable = error.is_transient();
     QuotaRefreshFailure {
         status_code: error.status.as_u16(),
         upstream_status,
+        can_refresh_credentials: error.can_refresh_credentials(),
         message: crate::logging::redact_sensitive_text(&error.message),
         retryable,
         next_refresh_at: retryable.then_some(now_ms.saturating_add(QUOTA_FAILURE_COOLDOWN_MS)),
@@ -1182,6 +1186,7 @@ fn trae_quota_failure(
     QuotaRefreshFailure {
         status_code: error.status.as_u16(),
         upstream_status,
+        can_refresh_credentials: upstream_status == Some(401),
         message: crate::logging::redact_sensitive_text(&error.message),
         retryable,
         next_refresh_at: retryable.then_some(now_ms.saturating_add(QUOTA_FAILURE_COOLDOWN_MS)),
@@ -1504,6 +1509,7 @@ fn qoder_quota_failure(
     QuotaRefreshFailure {
         status_code: error.status.as_u16(),
         upstream_status,
+        can_refresh_credentials: upstream_status == Some(401),
         message: crate::logging::redact_sensitive_text(&error.message),
         retryable,
         next_refresh_at: retryable.then_some(now_ms.saturating_add(QUOTA_FAILURE_COOLDOWN_MS)),
@@ -3881,6 +3887,7 @@ async fn refresh_kiro_quota(
     .map_err(|_| QuotaRefreshFailure {
         status_code: 504,
         upstream_status: None,
+        can_refresh_credentials: false,
         message: "kiro_oauth quota request timed out".to_string(),
         retryable: true,
         next_refresh_at: Some(now_ms.saturating_add(QUOTA_FAILURE_COOLDOWN_MS)),
@@ -3946,6 +3953,7 @@ async fn refresh_amazon_q_quota(
     .map_err(|message| QuotaRefreshFailure {
         status_code: 502,
         upstream_status: None,
+        can_refresh_credentials: false,
         message: format!("amazon_q_oauth quota request failed: {message}"),
         retryable: true,
         next_refresh_at: Some(now_ms.saturating_add(QUOTA_FAILURE_COOLDOWN_MS)),
@@ -4726,6 +4734,7 @@ async fn refresh_copilot_quota(
             QuotaRefreshFailure {
                 status_code: 502,
                 upstream_status: None,
+                can_refresh_credentials: false,
                 message: error.message,
                 retryable: true,
                 next_refresh_at: Some(now_ms.saturating_add(QUOTA_FAILURE_COOLDOWN_MS)),
