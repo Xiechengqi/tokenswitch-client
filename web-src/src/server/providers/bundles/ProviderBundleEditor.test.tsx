@@ -14,17 +14,19 @@ import { ProviderBundleEditor } from "./ProviderBundleEditor";
 import { ProviderBundlesPage } from "./ProviderBundlesPage";
 
 const mocks = vi.hoisted(() => ({
-  upsertBundle: vi.fn(), getBundle: vi.fn(), shareSave: vi.fn(), toastError: vi.fn(), onSaved: vi.fn(),
+  getCredential:vi.fn(), upsertBundle: vi.fn(), getBundle: vi.fn(), shareSave: vi.fn(), toastError: vi.fn(), onSaved: vi.fn(),
   toastSuccess: vi.fn(), toastWarning: vi.fn(),
   validateBundleDraft: vi.fn(), previewGrant: vi.fn(), preflight: vi.fn(),
-  shares: [] as ShareRecord[],
+  shares: [] as ShareRecord[]|undefined,
+  shareReadError:false, refetch:vi.fn(),
   fetchBuddyAccountModels: vi.fn(), fetchDevinAccountModels: vi.fn(), fetchSavedModels: vi.fn(),
   getBundles: vi.fn(), getBundleDeletePreview: vi.fn(),
   accounts: [] as ManagedAuthAccount[],
 }));
+vi.mock("@/lib/query/providerHealth",()=>({ useProviderHealth:()=>({data:undefined}) }));
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: mocks.toastSuccess, warning: mocks.toastWarning } }));
 vi.mock("@/lib/api/providers", () => ({ providersApi: {
-  upsertBundle: mocks.upsertBundle,
+  getCredential:mocks.getCredential, upsertBundle: mocks.upsertBundle,
   getBundle: mocks.getBundle,
   getBundles: mocks.getBundles,
   getBundleDeletePreview: mocks.getBundleDeletePreview,
@@ -37,12 +39,12 @@ vi.mock("@/lib/api/providers", () => ({ providersApi: {
 } }));
 vi.mock("@/lib/api/share", async (original) => ({
   ...await original<typeof import("@/lib/api/share")>(),
-  shareApi: { saveProviderBundleShare: mocks.shareSave, preflightProviderBundleShare: mocks.preflight, previewGrantCapabilities: mocks.previewGrant },
+  shareApi: { suggestShareSlug:async()=>({subdomain:"generated-demo"}), saveProviderBundleShare: mocks.shareSave, preflightProviderBundleShare: mocks.preflight, previewGrantCapabilities: mocks.previewGrant },
 }));
 vi.mock("@/lib/query", async (original) => ({
   ...await original<typeof import("@/lib/query")>(),
   useManagedAccountsQuery: () => ({ data: mocks.accounts }),
-  useSharesQuery: () => ({ data: mocks.shares }),
+  useSharesQuery: () => ({ data: mocks.shares,isError:mocks.shareReadError,refetch:mocks.refetch }),
   useClientTunnelQuery: () => ({ data: { config: { ownerEmail: "owner@example.com" } } }),
 }));
 vi.mock("@/components/providers/ShareUserGrantsEditor", () => ({
@@ -78,6 +80,33 @@ function fixture(): ProviderBundleView {
   };
 }
 
+function setRuntime(
+  codex: NonNullable<ProviderBundleView["surfaces"]["codex"]>,
+  id: string,
+  blocked?: string[],
+) {
+  codex.runtime = {
+    providerKey: { app: "codex", providerId: id },
+    providerRevision: codex.revision,
+    profileId: codex.profileId!,
+    profileSchemaRevision: 1,
+    driverId: "http.openai_responses",
+    driverContractRevision: 1,
+    endpoint: "https://example.invalid/v1",
+    upstreamProtocol: "open_ai_responses",
+    outboundIdentityPolicy: {},
+    authRef: {},
+    driverOptions: {},
+    configurationState: "ready",
+    modelPolicy: {
+      mode: "passthrough",
+      requestFilter: blocked ? { mode: "denylist", models: blocked } : undefined,
+    },
+    probePolicyFingerprint: "probe",
+    runtimeFingerprint: "saved-codex",
+    transportPolicy: { timeoutMs: 5_000, redirectPolicy: "same_origin", directConnection: true },
+  };
+}
 function requestFilterTabs(container: Element) {
   return Array.from(container.querySelectorAll<HTMLElement>('[role="tablist"]'))
     .filter((tabs) => tabs.getAttribute("aria-label") === i18n.t("providerBundle.requestFilter"));
@@ -106,6 +135,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   mocks.accounts = [];
   mocks.shares = [];
+  mocks.shareReadError=false;
   mocks.preflight.mockResolvedValue({canShare:true});
   mocks.validateBundleDraft.mockResolvedValue({ requiresRebind: false });
   mocks.fetchSavedModels.mockResolvedValue({ models: [] });
@@ -122,15 +152,315 @@ describe("Provider editor disclosures", () => {
     const cancel = vi.fn();
     let visit = 0;
     const render = async (bundle: ProviderBundleView, scope: WorkspaceScopeValue = OWNER_SCOPE,
-      options: { initialSection?: "model"; duplicate?: boolean } = {}) => {
+      options: { initialSection?: "model"; duplicate?: boolean } = {}, remount=true) => {
       await act(async () => root.render(<QueryClientProvider client={client}><WorkspaceScope.Provider value={scope}>
-        <ProviderBundleEditor key={++visit} bundle={bundle} {...options} onSaved={mocks.onSaved} onCancel={cancel} />
+        <ProviderBundleEditor key={remount?++visit:visit} bundle={bundle} {...options} onSaved={mocks.onSaved} onCancel={cancel} />
       </WorkspaceScope.Provider></QueryClientProvider>));
     };
     const expanded = (id: string) => container.querySelector("#" + id)?.getAttribute("aria-expanded");
     const close = async () => { await act(async () => root.unmount()); client.clear(); container.remove(); };
     return { container, render, expanded, cancel, close };
   }
+
+  const inputValue = (field: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    const proto =
+      field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(field, value);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const control = (key: string, root: ParentNode = document) =>
+    Array.from(root.querySelectorAll("button")).find((b) => b.textContent === i18n.t(key))!;
+
+  it("keeps draft changes while searching, blocks hidden selections, and confirms a deliberate switch", async () => {
+    const view = editorFixture();
+    const { container } = view;
+    try {
+      await view.render(fixture(), OWNER_SCOPE, { duplicate: true });
+      await act(async () => control("common.next").click());
+      await openPanel(container, "#bundle-card-identity");
+      await act(async () =>
+        inputValue(container.querySelector<HTMLTextAreaElement>("#bundle-field-notes")!, "keep this"),
+      );
+      await act(async () => control("common.previous").click());
+      const search = container.querySelector<HTMLInputElement>("#bundle-section-family input")!;
+      await act(async () => inputValue(search, "百炼"));
+      expect(control("common.next").disabled).toBe(true);
+      expect(container.querySelector<HTMLButtonElement>("#bundle-tab-supply")!.disabled).toBe(true);
+      for (const region of ["bailianCn", "bailianGlobal"])
+        expect(container.textContent).toContain(i18n.t("providerEdit." + region));
+      const pick = () =>
+        Array.from(container.querySelectorAll<HTMLButtonElement>("button[aria-pressed]")).find((b) =>
+          b.textContent?.includes(i18n.t("providerEdit.bailianCn")),
+        )!;
+      await act(async () => pick().click());
+      await act(async () => control("provider.unsavedChanges.keepEditing").click());
+      await act(async () => control("providerEdit.clearFilters").click());
+      await act(async () => control("common.next").click());
+      expect(container.querySelector<HTMLTextAreaElement>("#bundle-field-notes")?.value).toBe("keep this");
+      await act(async () => control("common.previous").click());
+      await act(async () => pick().click());
+      await act(async () => control("providerEdit.switchConfirm").click());
+      await act(async () => control("common.next").click());
+      await openPanel(container, "#bundle-card-identity");
+      expect(container.querySelector<HTMLTextAreaElement>("#bundle-field-notes")?.value).toBe("");
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+    } finally {
+      await view.close();
+    }
+  });
+
+  it("reveals one AWS credential on demand, discards late results and undoes optional clearing", async () => {
+    const view = editorFixture();
+    const { container } = view;
+    const bundle = fixture();
+    Object.assign(bundle, {
+      familyId: "family.aws_bedrock_aksk",
+      name: "AWS Bedrock AK/SK",
+      supportedApps: ["claude"],
+      enabledApps: ["claude"],
+      testApp: "claude",
+      credentialSlots: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"].map(
+        (key) => "/settingsConfig/env/" + key,
+      ),
+    });
+    const claude = bundle.surfaces.claude!;
+    bundle.surfaces = { claude };
+    Object.assign(claude, {
+      profileId: "claude.aws_bedrock_aksk",
+      providerType: "aws_bedrock_aksk",
+      providerTypeId: "aws_bedrock_aksk",
+      credentialSlots: bundle.credentialSlots,
+      credentialConfigured: true,
+      customBinding: undefined,
+    });
+    claude.provider.settingsConfig = {
+      env: { AWS_REGION: "us-east-1" },
+      modelMapping: { mode: "passthrough" },
+    };
+    let finish!: (value: string) => void;
+    mocks.getCredential
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockResolvedValue("visible-key");
+    try {
+      await view.render(bundle);
+      await openPanel(container, "#bundle-card-connection");
+      const fields = () =>
+        Array.from(container.querySelectorAll<HTMLInputElement>('input[id^="bundle-field-credential-"]'));
+      expect(new Set(fields().map((field) => field.id)).size).toBe(3);
+      expect(mocks.getCredential).not.toHaveBeenCalled();
+      await act(async () => control("common.show", container).click());
+      expect(mocks.getCredential).toHaveBeenCalledTimes(1);
+      expect(mocks.getCredential.mock.calls[0].slice(0, 2)).toEqual(["claude", bundle.id]);
+      await act(async () => container.querySelector<HTMLButtonElement>("#bundle-card-connection")!.click());
+      await act(async () => finish("late-secret"));
+      await openPanel(container, "#bundle-card-connection");
+      expect(fields().map((input) => input.value)).not.toContain("late-secret");
+      await act(async () => control("common.show", container).click());
+      expect(fields().map((input) => input.value)).toContain("visible-key");
+      await act(async () => control("common.hide", container).click());
+      expect(fields().map((input) => input.value)).not.toContain("visible-key");
+      await act(async () => control("providerEdit.clear", container).click());
+      expect(saveButton().disabled).toBe(false);
+      await act(async () => control("providerEdit.undoClear", container).click());
+      expect(saveButton().disabled).toBe(true);
+      expect(JSON.stringify(localStorage)).not.toContain("visible-key");
+    } finally {
+      await view.close();
+    }
+  });
+
+  it("checks a paused Share before any Provider or Share write and clears the local error on correction", async () => {
+    const view = editorFixture(),
+      bundle = fixture();
+    const { container } = view;
+    mocks.shares = [
+      {
+        id: "existing",
+        bindings: { codex: bundle.id },
+        status: "active",
+        ownerEmail: "owner@example.com",
+        parallelLimit: 3,
+        tokenLimit: -1,
+        shareSlug: "demo-test",
+        configRevision: 3,
+      } as ShareRecord,
+    ];
+    try {
+      await view.render(bundle);
+      await act(async () =>
+        inputValue(container.querySelector<HTMLInputElement>("#bundle-field-name")!, "New name"),
+      );
+      await openPanel(container, "#bundle-card-share");
+      const parallel = container.querySelector<HTMLInputElement>("#bundle-share-parallel-limit")!;
+      await act(async () => inputValue(parallel, "-2"));
+      await act(async () => container.querySelector<HTMLButtonElement>("#bundle-share-enabled")!.click());
+      expect(parallel.isConnected).toBe(true);
+      await act(async () => saveButton().click());
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        i18n.t("provider.share.limitInvalid"),
+      );
+      expect(mocks.validateBundleDraft).not.toHaveBeenCalled();
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+      expect(mocks.shareSave).not.toHaveBeenCalled();
+      await act(async () => inputValue(parallel, "7"));
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      mocks.upsertBundle.mockResolvedValue({ ...bundle, name: "New name", revision: 2 });
+      await act(async () => saveButton().click());
+      expect(mocks.upsertBundle).toHaveBeenCalledOnce();
+      expect(mocks.shareSave).toHaveBeenCalledWith(
+        expect.objectContaining({ enabled: false, parallelLimit: 7, expectedConfigRevision: 3 }),
+      );
+    } finally {
+      await view.close();
+    }
+  });
+
+  it("does not write hidden values when an unsaved Share is switched back off", async () => {
+    const view = editorFixture(),
+      bundle = fixture();
+    const { container } = view;
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, name: "Updated", revision: 2 });
+    try {
+      await view.render(bundle);
+      await act(async () =>
+        inputValue(container.querySelector<HTMLInputElement>("#bundle-field-name")!, "Updated"),
+      );
+      const toggle = container.querySelector<HTMLButtonElement>("#bundle-share-enabled")!;
+      await act(async () => toggle.click());
+      await act(async () =>
+        inputValue(container.querySelector<HTMLInputElement>("#bundle-share-parallel-limit")!, "-2"),
+      );
+      await act(async () => toggle.click());
+      await act(async () => saveButton().click());
+      expect(mocks.upsertBundle).toHaveBeenCalledOnce();
+      expect(mocks.shareSave).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
+      expect(mocks.shareSave.mock.calls[0][0].parallelLimit).not.toBe(-2);
+      expect(mocks.preflight).not.toHaveBeenCalled();
+    } finally {
+      await view.close();
+    }
+  });
+
+  it("treats catalog search and empty filter modes as transient, then pastes exact IDs atomically", async () => {
+    const view = editorFixture(),
+      bundle = fixture();
+    const { container } = view;
+    setRuntime(bundle.surfaces.codex!, bundle.id);
+    mocks.fetchSavedModels.mockResolvedValue({ models: [{ id: "Alpha" }] });
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
+      const tabs = requestFilterTabs(container)[0];
+      const mode = (key: string) =>
+        Array.from(tabs.querySelectorAll('[role="tab"]')).find(
+          (tab) => tab.textContent === i18n.t("providerBundle.filter_" + key),
+        )!;
+      await selectTab(mode("allowlist"));
+      await selectTab(mode("denylist"));
+      const search = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+      await act(async () => inputValue(search, "alp"));
+      expect(saveButton().disabled).toBe(true);
+      const candidate = () =>
+        Array.from(container.querySelectorAll<HTMLButtonElement>("button[aria-pressed]")).find((b) =>
+          b.textContent?.includes("Alpha"),
+        );
+      await vi.waitFor(() => expect(candidate()).toBeDefined());
+      await act(async () => candidate()!.click());
+      const exact = container.querySelector<HTMLInputElement>("#bundle-field-modelPolicy")!;
+      const paste = (text: string) => {
+        const event = new Event("paste", { bubbles: true, cancelable: true });
+        Object.defineProperty(event, "clipboardData", { value: { getData: () => text } });
+        exact.dispatchEvent(event);
+      };
+      await act(async () => paste("bad*,ignored"));
+      expect(container.textContent).not.toContain("ignored");
+      await act(async () => paste("Beta,Alpha\nBeta\nalpha"));
+      await act(async () => saveButton().click());
+      expect(mocks.upsertBundle).toHaveBeenCalledWith(
+        expect.objectContaining({ requestFilter: { mode: "denylist", models: ["Alpha", "Beta", "alpha"] } }),
+      );
+    } finally {
+      await view.close();
+    }
+  });
+  it("restores provider test models only on the original automatic interface", async () => {
+    const view = editorFixture(),
+      bundle = fixture();
+    bundle.enabledApps = ["claude", "codex"];
+    const { container } = view;
+    try {
+      await view.render(bundle);
+      await openPanel(container, "#bundle-card-surfaces");
+      await openPanel(container, "#bundle-card-diagnostics");
+      const model = () => container.querySelector<HTMLInputElement>("#provider-bundle-test-model")!;
+      const toggle = () =>
+        act(async () => container.querySelector<HTMLButtonElement>("#surface-codex-enabled")!.click());
+      await act(async () => inputValue(model(), "codex-only"));
+      await toggle();
+      expect(model().value).toBe("");
+      await act(async () => inputValue(model(), "claude-only"));
+      await toggle();
+      expect(model().value).toBe("codex-only");
+      await toggle();
+      expect(model().value).toBe("claude-only");
+    } finally {
+      await view.close();
+    }
+  });
+
+  it("waits for the initial Share read and preserves a draft across a remote deletion", async () => {
+    const view = editorFixture(),
+      bundle = fixture(),
+      { container } = view;
+    const refresh = () => view.render(bundle, OWNER_SCOPE, {}, false);
+    try {
+      mocks.shares = undefined;
+      await view.render(bundle);
+      await act(async () =>
+        inputValue(container.querySelector<HTMLInputElement>("#bundle-field-name")!, "Changed"),
+      );
+      expect(saveButton().disabled).toBe(true);
+      expect(container.querySelector("#bundle-share-enabled")).toBeNull();
+      mocks.shareReadError = true;
+      await refresh();
+      await act(async () => control("providerEdit.refresh").click());
+      expect(mocks.refetch).toHaveBeenCalledOnce();
+      mocks.shareReadError = false;
+      mocks.shares = [
+        {
+          id: "existing",
+          bindings: { codex: bundle.id },
+          status: "active",
+          ownerEmail: "owner@example.com",
+          parallelLimit: 3,
+          tokenLimit: -1,
+          shareSlug: "demo-test",
+          configRevision: 3,
+        } as ShareRecord,
+      ];
+      await refresh();
+      await openPanel(container, "#bundle-card-share");
+      expect(saveButton().disabled).toBe(false);
+      const limit = container.querySelector<HTMLInputElement>("#bundle-share-parallel-limit")!;
+      await act(async () => inputValue(limit, "15"));
+      mocks.shares = [];
+      await refresh();
+      expect(limit.value).toBe("15");
+      expect(saveButton().disabled).toBe(true);
+      await act(async () => control("share.userLimit.reloadShare").click());
+      expect(container.querySelector("#bundle-share-parallel-limit")).toBeNull();
+      expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe("Changed");
+      expect(saveButton().disabled).toBe(false);
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+    } finally {
+      await view.close();
+    }
+  });
 
   it("restores manual nested choices across visits, isolating providers, leases and duplicate drafts", async () => {
     const view = editorFixture();
@@ -334,16 +664,7 @@ describe("Provider Bundle editor save stages", () => {
     }
     const codex = bundle.surfaces.codex!;
     codex.credentialSlots.push("/settingsConfig/extraHeaders/X-Project");
-    codex.runtime = {
-      providerKey: { app: "codex", providerId: bundle.id }, providerRevision: codex.revision,
-      profileId: codex.profileId!, profileSchemaRevision: 1,
-      driverId: "http.openai_responses", driverContractRevision: 1,
-      endpoint: "https://example.invalid/v1", upstreamProtocol: "open_ai_responses",
-      outboundIdentityPolicy: {}, authRef: {}, driverOptions: {}, configurationState: "ready",
-      modelPolicy: { mode: "passthrough", requestFilter: { mode: "denylist", models: ["Alpha"] } },
-      probePolicyFingerprint: "probe", runtimeFingerprint: "saved-codex",
-      transportPolicy: { timeoutMs: 5_000, redirectPolicy: "same_origin", directConnection: true },
-    };
+    setRuntime(codex,bundle.id,["Alpha"]);
     mocks.fetchSavedModels.mockResolvedValue({ models: [{ id: "menu-id", upstreamModel: "wire-alias" }] });
     mocks.getBundles.mockResolvedValue([bundle]);
     mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
@@ -363,15 +684,17 @@ describe("Provider Bundle editor save stages", () => {
         return tabs;
       });
       expect(window.location.search).toBe("?view=providers");
-      await vi.waitFor(() => expect(container.querySelector('datalist option[value="menu-id"]')).not.toBeNull());
-      expect(container.querySelector('datalist option[value="wire-alias"]')).toBeNull();
+      await act(async () => container.querySelector<HTMLInputElement>('input[type="search"]')!.focus());
+      const ids = () => Array.from(container.querySelectorAll("button[aria-pressed]")).map(el=>el.textContent);
+      await vi.waitFor(() => expect(ids()).toContain("menu-id"));
+      expect(ids()).not.toContain("wire-alias");
       expect(mocks.fetchSavedModels).toHaveBeenCalledWith({
         app: "codex", providerId: bundle.id, providerRevision: codex.revision, runtimeFingerprint: "saved-codex",
       }, expect.anything());
       await selectTab(Array.from(mode.querySelectorAll('[role="tab"]'))
         .find((tab) => tab.textContent === i18n.t("providerBundle.filter_allowlist"))!);
       await act(async () => {
-        const input = Array.from(container.querySelectorAll<HTMLInputElement>("input[list]"))
+        const input = Array.from(container.querySelectorAll<HTMLInputElement>("input"))
           .find((item) => item.getAttribute("aria-label") === i18n.t("providerBundle.requestModelId"))!;
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, " model-B ");
         input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -422,8 +745,8 @@ describe("Provider Bundle editor save stages", () => {
         expect(mocks.getBundleDeletePreview).toHaveBeenCalledWith(bundle.id);
         await act(async () => button("cursorRetirement.create")!.click());
         await act(async () => button("common.next")!.click());
-        expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value)
-          .toBe(familyById("family.grok_oauth")!.label);
+        expect(container.querySelector("#bundle-field-name")).toBeNull();
+        expect(container.textContent).toContain(familyById("family.grok_oauth")!.label);
         expect(container.textContent).not.toContain("old-cursor-account");
         expect(mocks.upsertBundle).not.toHaveBeenCalled();
         expect(mocks.shareSave).not.toHaveBeenCalled();
@@ -463,6 +786,7 @@ describe("Provider Bundle editor save stages", () => {
     const toggle = (key: keyof typeof before) => container.querySelector<HTMLButtonElement>(`#bundle-share-${key}`);
     try {
       await open(legacy);
+      await openPanel(container,"#bundle-card-share");
       expect(toggle("imageGenerationEnabled")?.getAttribute("aria-checked")).toBe("true");
       expect(toggle("imageEditEnabled")?.getAttribute("aria-checked")).toBe("false");
       expect(toggle("videoGenerationEnabled")?.getAttribute("aria-checked")).toBe("false");
@@ -551,6 +875,7 @@ describe("Provider Bundle editor save stages", () => {
       await act(async () => advanced.click());
       expect(container.textContent).toContain("Authorization: Bearer");
       expect(container.querySelector("#provider-bundle-quick-preset")).toBeNull();
+      await openPanel(container,"#bundle-card-identity");
       await act(async () => {
         const notes = container.querySelector<HTMLTextAreaElement>("textarea")!;
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(notes, saved.notes);
@@ -683,10 +1008,20 @@ describe("Provider Bundle editor save stages", () => {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(upstream, "custom-uid");
         upstream.dispatchEvent(new Event("input", { bubbles: true }));
       });
+      const fetchedAtMs = Date.now() - 360_000;
+      mocks.fetchDevinAccountModels.mockResolvedValueOnce({
+        accountId: "devin-connected", authIdentityGeneration: 1, stale: true,
+        source: "devin_cached_model_configs", fetchedAtMs,
+        models: [{ id: "swe-2-1-max", displayName: "SWE-2.1", effort: "max" }],
+      });
       const refresh = upstream.parentElement!.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("devinOauth.models.refresh")}"]`)!;
       await act(async () => refresh.click());
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
       expect(mocks.fetchDevinAccountModels.mock.lastCall?.[1]).toBe(true);
+      expect(container.textContent).toContain(i18n.t("devinOauth.models.cached", { time: new Date(fetchedAtMs).toLocaleString() }));
+      expect(choose.disabled).toBe(false);
+      await act(async () => refresh.click());
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
       expect(container.textContent).toContain(i18n.t("devinOauth.models.empty"));
       expect(upstream.value).toBe("custom-uid");
       expect(probe.value).toBe("swe-2-1-max");
@@ -847,14 +1182,15 @@ it("reviews after cancellation and replays a reviewed Share save after losing th
   mocks.previewGrant.mockResolvedValue({ ready: true, expiresAt: Date.now() + 60_000, previewCredential: "reviewed-ticket",
     requiredAcknowledgements: [{ scope: "alice@example.com", operation: "tool.web_search", condition: "gap" }] });
   const confirmation = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
-  const alice = mocks.shares[0].userGrants!["alice@example.com"];
+  const alice = mocks.shares![0].userGrants!["alice@example.com"];
   mocks.shareSave.mockRejectedValueOnce(new TypeError("Connection closed")).mockResolvedValue({
-    ...mocks.shares[0], userGrants: { "alice@example.com": { ...alice, policy: { ...alice.policy, allowedOperations: ["tool.web_search"] } } },
+    ...mocks.shares![0], userGrants: { "alice@example.com": { ...alice, policy: { ...alice.policy, allowedOperations: ["tool.web_search"] } } },
   });
   const container = document.createElement("div"); document.body.appendChild(container);
   const root = createRoot(container), client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   try {
     await act(async () => root.render(<QueryClientProvider client={client}><ProviderBundleEditor bundle={bundle} onSaved={mocks.onSaved} onCancel={() => {}} /></QueryClientProvider>));
+    await openPanel(container,"#bundle-card-share");
     await act(async () => {
       const input = container.querySelector<HTMLInputElement>("#bundle-field-name")!;
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Renamed");
@@ -874,7 +1210,10 @@ it("reviews after cancellation and replays a reviewed Share save after losing th
       capabilityConsent: { credential: "reviewed-ticket", acceptUncovered: ["gap"] },
     }));
     expect(mocks.onSaved).not.toHaveBeenCalled();
-    mocks.shares = [{ ...mocks.shares[0], configRevision: 2 }];
+    mocks.shares = [{ ...mocks.shares![0], configRevision: 2 }];
+    // The polling query now sees a newer revision. The same reviewed receipt is still safe to replay.
+    await openPanel(container,"#bundle-card-identity");
+    expect(saveButton().disabled).toBe(false);
     mocks.previewGrant.mockRejectedValue(new HttpResponseError("Share changed", 409));
     await act(async () => saveButton().click());
     expect(mocks.upsertBundle).toHaveBeenCalledTimes(1);
@@ -925,7 +1264,9 @@ describe("Provider Bundle editor Router sync outcome", () => {
     mocks.shares = [share];
     mocks.upsertBundle.mockResolvedValue({ ...bundle, name: "Renamed", revision: 2 });
     mocks.shareSave.mockResolvedValue({ ...share, configRevision: 2, routerSync: { status: "pending" } });
-    await renameAndSave(bundle, async () => {
+    await renameAndSave(bundle, async (container) => {
+      expect(mocks.onSaved).not.toHaveBeenCalled();
+      expect(container.textContent).toContain(i18n.t("providerEdit.pending"));
       expect(mocks.shareSave).toHaveBeenCalledTimes(1);
       expect(mocks.toastWarning).toHaveBeenCalledWith(i18n.t("providerBundle.shareRouterPending"), expect.anything());
       expect(mocks.toastSuccess).not.toHaveBeenCalled();

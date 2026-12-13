@@ -2,9 +2,10 @@ import type { ManagedAuthAccount } from "@/lib/api/auth";
 import type { ProviderBundleView, ProviderResource } from "@/lib/api/providers";
 import { managedAuthAccountLabel, managedAuthProvidersMatch } from "@/lib/authBinding";
 import {
-  clientCompatibilityFor,
-  type ClientCompatibilityEntry,
+  clientCoverageFor,
+  type ClientCoverage,
 } from "@/lib/agentClients";
+import { modelPoliciesForSurface, normalizeRequestFilter, type ProviderBundleEditorDraft } from "./bundleDraft";
 import { familyById, profileById } from "@/server/providerRegistry";
 
 export function isRetiredCursorBundle(bundle: ProviderBundleView): boolean {
@@ -127,18 +128,33 @@ export function providerBundleDisplayTarget(
   return { kind: "api_url", value: endpoint ?? null };
 }
 
-/**
- * Reviewed agent client compatibility for each App the bundle enables, matched
- * on that App's Provider type, so a Claude-only bundle never lists Codex clients.
- */
-export function bundleClientCompatibility(
-  bundle: ProviderBundleView,
-): ClientCompatibilityEntry[] {
-  return Object.entries(bundle.surfaces).flatMap(([app, resource]) =>
-    resource
-      ? clientCompatibilityFor(resource.providerTypeId).filter(
-          (entry) => entry.surface === app,
-        )
-      : [],
-  );
+/** Disabled surfaces remain stored so their settings can be restored. */
+export function bundleClientCoverage(bundle: ProviderBundleView, accounts: ManagedAuthAccount[] = []): ClientCoverage[] {
+  return bundle.enabledApps.flatMap((app) => {
+    const resource = bundle.surfaces[app];
+    if (!resource || resource.app !== app) return [];
+    return [clientCoverageFor({
+      app, familyId: bundle.familyId, profileId: resource.profileId,
+      providerType: resource.providerTypeId,
+      site: accountForResource(resource, accounts)?.buddy?.site,
+    })];
+  });
+}
+
+export function draftClientCoverage(draft: ProviderBundleEditorDraft, account?: ManagedAuthAccount): ClientCoverage[] {
+  return draft.surfaces.filter((surface) => surface.enabled).map((surface) => {
+    const profile = profileById(surface.profileId);
+    const allowed = modelPoliciesForSurface(surface);
+    const shared = draft.modelPolicyScope === "global" && allowed.includes("passthrough");
+    const mode = shared && allowed.length > 1 ? draft.modelPolicy : surface.modelPolicy;
+    const filter = normalizeRequestFilter(shared ? draft.requestFilter : surface.requestFilter);
+    return clientCoverageFor({
+      familyId: draft.familyId,
+      app: surface.app,
+      profileId: surface.profileId,
+      providerType: profile?.compatibilityProviderType,
+      site: account?.buddy?.site,
+      restriction: mode === "single" ? "fixed" : filter?.mode,
+    });
+  });
 }

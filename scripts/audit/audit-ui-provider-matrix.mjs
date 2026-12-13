@@ -32,6 +32,7 @@ const files = {
     repoRoot,
     "web-src/src/server/providers/bundles/ProviderBundleEditor.tsx",
   ),
+  providerSaveHook: path.join(repoRoot, "web-src/src/server/providers/bundles/useProviderSave.ts"),
   providerBundleSave: path.join(
     repoRoot,
     "web-src/src/server/providers/bundles/bundleSave.ts",
@@ -224,7 +225,8 @@ function audit() {
     [familyPicker, "filterFamilies(providerRegistry.families", "Registry-backed family picker"],
     [providerBundleEditor, "<FamilyPicker", "Bundle family selection"],
     [providerBundleEditor, "createDraftForSelectedFamily", "Registry-backed bundle draft"],
-    [providerBundleEditor, "prepareBundleProviderSave", "Bundle save orchestration"],
+    [providerBundleEditor, "useProviderSave(", "Bundle save hook"],
+    [read(files.providerSaveHook), "prepareBundleProviderSave", "Bundle save orchestration"],
     [providerBundleSave, "toProviderBundleWriteDraft", "typed bundle writer"],
     [providerBundleSave, "previewBundleRebind", "Custom Bundle rebind preview"],
     [providerBundleSave, "applyBundleRebind", "Custom Bundle rebind apply"],

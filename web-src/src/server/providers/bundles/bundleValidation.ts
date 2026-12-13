@@ -1,8 +1,5 @@
 import type { CoreProviderApp } from "@/server/providerRegistry";
-import {
-  validateProviderBundleDraftIssue,
-  type BundleValidationIssue,
-} from "./bundleDraft";
+import { validateProviderBundleDraftIssue, type BundleValidationIssue } from "./bundleDraft";
 
 export type { BundleValidationIssue };
 
@@ -12,7 +9,11 @@ export function firstBundleValidationIssue(
   return validateProviderBundleDraftIssue(draft);
 }
 
-export function bundleValidationFieldId(issue: Pick<BundleValidationIssue, "field" | "surface">): string {
+export function bundleValidationFieldId(
+  issue: Pick<BundleValidationIssue, "field" | "surface" | "slot">,
+): string {
+  if (issue.field === "credential" && issue.slot)
+    return "bundle-field-credential-" + issue.slot.replace(/[^a-zA-Z0-9_-]/g, "-");
   if (issue.field === "testModel") return "provider-bundle-test-model";
   if (issue.field === "surfaceTestModel") return `provider-bundle-${issue.surface}-test-model`;
   if (["timeoutSeconds", "streamFirstByteTimeoutSeconds", "streamIdleTimeoutSeconds"].includes(issue.field))
@@ -28,9 +29,5 @@ export function matchesBundleValidationIssue(
   field: BundleValidationIssue["field"],
   surface?: CoreProviderApp,
 ): boolean {
-  return Boolean(
-    issue &&
-    issue.field === field &&
-    (surface === undefined || issue.surface === surface),
-  );
+  return Boolean(issue && issue.field === field && (surface === undefined || issue.surface === surface));
 }

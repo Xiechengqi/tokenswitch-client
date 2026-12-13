@@ -15,6 +15,7 @@ import {
 import { getIconMetadata } from "@/icons/extracted/metadata";
 
 interface ProviderIconControlProps {
+  compact?: boolean;
   icon?: string;
   iconColor?: string;
   providerName: string;
@@ -22,6 +23,7 @@ interface ProviderIconControlProps {
 }
 
 export function ProviderIconControl({
+  compact,
   icon,
   iconColor,
   providerName,
@@ -40,7 +42,7 @@ export function ProviderIconControl({
         <DialogTrigger asChild>
           <button
             type="button"
-            className="flex h-20 w-20 items-center justify-center rounded-lg border-2 border-muted bg-muted/30 p-3 transition-colors hover:border-primary hover:bg-muted/50"
+            className={`flex shrink-0 items-center justify-center rounded-lg border border-input bg-muted/30 transition-colors hover:border-primary hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${compact ? "h-11 w-11 p-1.5" : "h-20 w-20 p-3"}`}
             title={
               icon
                 ? t("providerIcon.clickToChange")
@@ -56,7 +58,7 @@ export function ProviderIconControl({
               icon={icon}
               name={providerName || "Provider"}
               color={iconColor}
-              size={48}
+              size={compact ? 28 : 48}
             />
           </button>
         </DialogTrigger>

@@ -5,7 +5,7 @@ import { normalizeManagedAuthProvider } from "@/lib/authBinding";
 import { stableStringify } from "@/lib/stableStringify";
 import { profileById, type CoreProviderApp, type ProviderFamilySpec } from "@/server/providerRegistry";
 import { BUNDLE_TEST_APP_ORDER, editProviderBundleDraft, type ProviderBundleEditorDraft } from "./bundleDraft";
-import { useBuddyModelCatalog } from "./BuddyModelSelector";
+import { isSelectableBuddyModel, useBuddyModelCatalog } from "./BuddyModelSelector";
 import { useDevinModelCatalog } from "./DevinModelSelector";
 import { useOAuthModelMenu, type OAuthModelInputCatalog } from "./OAuthModelSelector";
 import { useZenModelCatalog } from "./ZenModelSelector";
@@ -92,7 +92,8 @@ export function useBundleModelCatalogs(
     active,
   );
   function requestCandidates(apps: CoreProviderApp[]) {
-    return [...(buddyCatalog.data?.models ?? []), ...(devinCatalog.data?.models ?? []),
+    const buddyModels = (buddyCatalog.data?.models ?? []).filter(isSelectableBuddyModel);
+    return [...buddyModels, ...(devinCatalog.data?.models ?? []),
       ...(zenCatalog.data?.models ?? []),
       ...apps.flatMap((app) => oauthModelMenu.data?.apps[app]?.request ?? []),
       ...(oauthModelMenu.data?.suggestions ?? [])].map((row) => row.id);

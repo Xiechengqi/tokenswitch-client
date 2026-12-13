@@ -5170,7 +5170,7 @@
       ],
       "writer": [
         "src/state/provider_bundle.rs",
-        "web-src/src/server/providers/bundles/ProviderBundleEditor.tsx"
+        "web-src/src/server/providers/bundles/ProviderConnectionSection.tsx"
       ],
       "targetOwner": "bundle_management",
       "migration": "typed_bundle_preference",

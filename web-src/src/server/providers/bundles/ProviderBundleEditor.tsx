@@ -1,183 +1,73 @@
-import { grantMediaOperationLabel, GrantReviewCancelled } from "@/lib/grant-capability-preview";
-import { HttpResponseError, readWebSessionToken } from "@/lib/runtime";
-import {
-  Fragment,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type Dispatch,
-  type SetStateAction,
-} from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { draftModelSummary, providerChangeWarnings } from "./modelPolicySummary";
+import { ProviderDiagnosticsSection } from "./ProviderDiagnosticsSection";
+import { ProviderFeaturesSection } from "./ProviderFeaturesSection";
+import { ProviderConnectionSection } from "./ProviderConnectionSection";
+import { protocolLabel, authSchemeLabel } from "./bundleFields";
+import { SurfaceEditor } from "./SurfaceEditor";
+import { ProviderShareSection } from "./ProviderShareSection";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import type { TFunction } from "i18next";
-import {
-  ArrowLeft,
-  ArrowRight,
-  Bot,
-  ChevronDown,
-  Copy,
-  KeyRound,
-  Layers,
-  LoaderCircle,
-  Plus,
-  RefreshCw,
-  Save,
-  Share2,
-  SlidersHorizontal,
-  Stethoscope,
-  Trash2,
-  Wrench,
-} from "lucide-react";
+import { ArrowLeft, Bot, Layers, LoaderCircle, Save, Share2, Wrench, NotebookPen } from "lucide-react";
 import { toast } from "sonner";
 import { BundleModelPolicyFields, sharedModelPolicySurfaces } from "./BundleModelPolicyFields";
 import { useBundleModelCatalogs } from "./useBundleModelCatalogs";
-import { UpstreamModelInput } from "./UpstreamModelInput";
 import { resolveBundleIcon } from "./bundleIcon";
 
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { ProviderIconControl } from "@/components/providers/ProviderIconControl";
-import { ProviderDisclosures, useDisclosurePreferences, useProviderPanel, type ProviderDisclosureValues } from "@/components/providers/providerDisclosures";
-import { ShareSubheading } from "@/components/providers/ShareSubheading";
-import { ShareUserGrantsEditor } from "@/components/providers/ShareUserGrantsEditor";
+import {
+  ProviderDisclosures,
+  useDisclosurePreferences,
+  type ProviderDisclosureValues,
+} from "@/components/providers/providerDisclosures";
 import { CodexBankedResetPanel } from "@/components/providers/forms/CodexBankedResetPanel";
-import { ManagedAccountSection } from "@/components/providers/forms/ManagedAccountSection";
 import { CodexReferralPanel } from "@/components/providers/forms/CodexReferralPanel";
-import { SubdomainGeneratorButton } from "@/components/SubdomainGeneratorButton";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import type {
   ProviderBundleView,
-  ProviderCustomBinding,
   ProviderHealthCheckConfig,
   ProviderRequestDefaults,
 } from "@/lib/api/providers";
 import { providersApi } from "@/lib/api/providers";
-import { shareApi, type ShareUserPolicy } from "@/lib/api/share";
-import { managedAuthAccountLabel, normalizeManagedAuthProvider } from "@/lib/authBinding";
+import { shareApi } from "@/lib/api/share";
+import { managedAuthAccountLabel } from "@/lib/authBinding";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
-import { copyText } from "@/lib/clipboard";
-import { stableStringify } from "@/lib/stableStringify";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
+import { useClientTunnelQuery, useManagedAccountsQuery, useSharesQuery } from "@/lib/query";
 import {
-  managedAccountKeys,
-  shareKeys,
-  useClientTunnelQuery,
-  useManagedAccountsQuery,
-  useSharesQuery,
-} from "@/lib/query";
-import {
-  customPolicyForProfile,
-  customAuthSchemesForProtocol,
   driverForProfile,
   familyById,
   profileById,
   type CoreProviderApp,
   type ProviderFamilySpec,
 } from "@/server/providerRegistry";
-import {
-  CodexFeatureOptions,
-  type CodexFeatureOptionKey,
-  type CodexFeatureOptionValues,
-} from "@/server/providers/CodexFeatureOptions";
-import {
-  GrokFeatureOptions,
-  type GrokFeatureOptionKey,
-} from "@/server/providers/GrokFeatureOptions";
-import { profileAllowsEndpointEditing } from "@/server/providers/editor/providerDraft";
-import {
-  credentialInputValue,
-  updateCredentialInput,
-  type CredentialEdit,
-  type CredentialRevealStatus,
-} from "@/server/providers/editor/credentialEditing";
-import { SecretInput } from "@/server/ui/SecretInput";
+import { useProviderValidation } from "./useProviderValidation";
+import { useProviderDraft } from "./useProviderDraft";
+import { useProviderSave } from "./useProviderSave";
 import { cn } from "@/lib/utils";
-import {
-  buildShareUserGrants,
-  isValidShareEmail,
-  SHARE_TOKEN_PRESETS,
-} from "@/utils/shareFormUtils";
-import { DEFAULT_PARALLEL_LIMIT, formatShareTokens } from "@/utils/shareUtils";
-import {
-  BUNDLE_SHARE_EXPIRY_PRESETS,
-  GROK_MEDIA_OPERATIONS,
-  createBundleShareDraft,
-  shareLimitInput,
-  shareLimitState,
-  isValidShareSlug,
-  bundleShareGrantHandlers,
-  saveBundleShare,
-  bundleShareSaveNotice,
-  shareAccessErrorKey,
-  shareForBundle,
-  type BundleShareSaveAttempt,
-  type ProviderBundleShareDraft,
-} from "./bundleShare";
+import { createBundleShareDraft } from "./bundleShare";
 import {
   automaticBundleProbeApp,
+  effectiveSurfacePolicy,
   bundleProbeModel,
   BUNDLE_TEST_APP_ORDER,
   excludedProbeModel,
   duplicateProviderBundleDraft,
   editProviderBundleDraft,
-  familyCredentialSlots,
-  normalizeBundleTestApp,
   normalizeRequestFilter,
-  modelPoliciesForSurface,
   providerBundleIdentityEditable,
   resolvePersistedCodexControlTarget,
-  updateSurfaceEndpoint,
-  toProviderBundleWriteDraft,
-  updateCustomProtocol,
-  useRecommendedCustomAuth,
-  type BundleHeaderDraft,
-  type BundleSecretDraft,
-  type BundleSurfaceEditorDraft,
   type BundleValidationField,
   type BundleValidationIssue,
-  type ProviderBundleEditorDraft,
 } from "./bundleDraft";
 import { createDraftForSelectedFamily } from "./bundleDefaults";
-import {
-  applyBundleProviderSave,
-  BundleSaveUncertainError,
-  prepareBundleProviderSave,
-  reconcileBundleSaveDraft,
-  type BundleRebindConfirmation,
-} from "./bundleSave";
-import {
-  bundleCredentialConflict,
-  isBundleRefreshConflict,
-} from "./bundleErrors";
-import {
-  bundleValidationFieldId,
-  firstBundleValidationIssue,
-  matchesBundleValidationIssue,
-} from "./bundleValidation";
-import {
-  familyLabel,
-  preferredManagedAccount,
-  recommendedFamily,
-} from "./familyCatalog";
+import { bundleValidationFieldId } from "./bundleValidation";
+import { familyLabel, preferredManagedAccount, recommendedFamily } from "./familyCatalog";
 import { FamilyPicker } from "./FamilyPicker";
 import {
   canVisitCreateStep,
@@ -187,19 +77,14 @@ import {
   unlockCreateStep,
   type CreateStep,
 } from "./createStepNavigation";
-import { isRetiredBundle, isRetiredCursorBundle } from "./bundleCard";
+import { draftClientCoverage, isRetiredBundle, isRetiredCursorBundle } from "./bundleCard";
 import { readUpstreamModel, readModelPolicy } from "@/server/providers/editor/providerDraft";
+import { BundleClientSummary } from "./BundleClientSummary";
 import { BundleClientsPanel } from "./BundleClientsPanel";
-import { APP_LABELS, AppLogo } from "./bundleApps";
+import { APP_LABELS } from "./bundleApps";
 import { ConfigCard } from "./ConfigCard";
-import {
-  BundleReadinessBar,
-  StatusDot,
-  readinessTone,
-  useGapLabel,
-} from "./BundleReadinessBar";
-import { bundleReadiness, type BundleGap } from "./bundleReadiness";
-import { runtimeSummaryRows, type RuntimeSummaryRowId } from "./runtimeSummary";
+import { BundleReadinessBar, StatusDot, readinessTone } from "./BundleReadinessBar";
+import { bundleReadiness } from "./bundleReadiness";
 
 interface ProviderBundleEditorProps {
   initialFamilyId?: string;
@@ -212,129 +97,31 @@ interface ProviderBundleEditorProps {
   onOpenShareSettings?: () => void;
 }
 
-function fieldErrorClass(invalid: boolean): string {
-  return invalid ? "border-destructive focus-visible:ring-destructive" : "";
-}
-
 /**
  * Two frames, not one: opening a card is a state change, and Radix only mounts the
  * collapsed content on the commit after that, so a single rAF finds nothing.
  */
-function focusWhenRendered(editor: HTMLElement | null, id: string, block: ScrollLogicalPosition, fallbackId?: string) {
+function focusWhenRendered(
+  editor: HTMLElement | null,
+  id: string,
+  block: ScrollLogicalPosition,
+  fallbackId?: string,
+) {
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
       if (!editor?.isConnected) return;
       let field = editor.querySelector<HTMLElement>("#" + id);
-      if (fallbackId && (!field || field.matches(":disabled"))) field = editor.querySelector("#" + fallbackId);
+      if (fallbackId && (!field || field.matches(":disabled")))
+        field = editor.querySelector("#" + fallbackId);
       field?.scrollIntoView?.({ behavior: "smooth", block });
       field?.focus({ preventScroll: true });
     });
   });
 }
 
-function Section({
-  title,
-  icon,
-  action,
-  children,
-}: {
-  title: string;
-  icon?: React.ReactNode;
-  action?: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  return (
-    <section className="space-y-4 pb-6">
-      <h2 className="flex items-center justify-between gap-3 text-sm font-semibold">
-        <span className="flex min-w-0 items-center gap-2">
-          {icon}
-          {title}
-        </span>
-        {action}
-      </h2>
-      {children}
-    </section>
-  );
-}
-
-function fieldLabel(logical: string): string {
-  if (logical.endsWith("/VOLC_ACCESS_KEY_ID")) {
-    return "Volcengine Access Key ID";
-  }
-  if (logical.endsWith("/VOLC_SECRET_ACCESS_KEY")) {
-    return "Volcengine Secret Access Key";
-  }
-  switch (logical) {
-    case "access_key_id":
-      return "AWS Access Key ID";
-    case "secret_access_key":
-      return "AWS Secret Access Key";
-    case "session_token":
-      return "AWS Session Token";
-    default:
-      return "API Key / Token";
-  }
-}
-
-function credentialEditForBundleSecret(
-  slot: string,
-  secret: BundleSecretDraft,
-): CredentialEdit {
-  return {
-    slot,
-    configured: secret.configured,
-    action: secret.clear
-      ? "clear"
-      : secret.value
-        ? "replace"
-        : secret.configured
-          ? "keep"
-          : "replace",
-    value: secret.value,
-  };
-}
-
-function bundleSecretFromCredentialEdit(
-  edit: CredentialEdit,
-): BundleSecretDraft {
-  return {
-    configured: edit.configured,
-    value: edit.action === "replace" ? edit.value : "",
-    clear: edit.action === "clear",
-  };
-}
-
-function protocolLabel(protocol: string): string {
-  switch (protocol) {
-    case "anthropic_messages":
-      return "Claude / Anthropic Messages";
-    case "open_ai_chat":
-      return "OpenAI Chat Completions";
-    case "open_ai_responses":
-      return "OpenAI Responses";
-    case "gemini_native":
-      return "Gemini Native";
-    default:
-      return protocol;
-  }
-}
-
-function authSchemeLabel(scheme: string, protocol: string): string {
-  switch (scheme) {
-    case "api_key":
-      return protocol === "gemini_native" ? "x-goog-api-key" : "x-api-key";
-    case "bearer":
-      return "Authorization: Bearer";
-    case "custom_header":
-      return "Custom Header";
-    case "query":
-      return "Query parameter";
-    default:
-      return scheme;
-  }
-}
-
 type ConfigCardId =
+  | "identity"
+  | "share"
   | "connection"
   | "surfaces"
   | "diagnostics"
@@ -379,956 +166,6 @@ function cardForValidationField(
   }
 }
 
-function CardGapStatus({ gap }: { gap: BundleGap | null }) {
-  const gapLabel = useGapLabel();
-  if (!gap) return null;
-  return (
-    <span className="inline-flex items-center gap-1.5 rounded-full bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive">
-      <StatusDot tone="gap" />
-      {gapLabel(gap)}
-    </span>
-  );
-}
-
-function runtimeRowLabel(id: RuntimeSummaryRowId, t: TFunction): string {
-  switch (id) {
-    case "endpoint":
-      return t("serverProviderForm.endpoint.url");
-    case "protocol":
-      return t("serverProviderForm.binding.upstreamProtocol");
-    case "driver":
-      return t("providerBundle.runtimeDriver", { defaultValue: "驱动" });
-    case "model":
-      return t("serverProviderForm.model.upstreamModel");
-    case "timeout":
-      return t("providerBundle.connectionTimeouts", {
-        defaultValue: "连接与超时",
-      });
-    case "headers":
-      return t("serverProviderForm.headers.title");
-    case "region":
-      return "AWS Region";
-    default:
-      return t("providerBundle.runtimeState", { defaultValue: "配置状态" });
-  }
-}
-
-function SurfaceEditor({
-  surface,
-  validation,
-  onChange,
-}: {
-  surface: BundleSurfaceEditorDraft;
-  validation: BundleValidationIssue | null;
-  onChange: (surface: BundleSurfaceEditorDraft) => void;
-}) {
-  const { t } = useTranslation();
-  const runtimeJson = useProviderPanel(`runtimeJson.${surface.app}`);
-  const advanced = useProviderPanel(`advanced.${surface.app}`);
-  const moreOptions = useProviderPanel(`moreOptions.${surface.app}`);
-  const profile = profileById(surface.profileId);
-  if (!profile) return null;
-  const customPolicy = customPolicyForProfile(profile);
-  const customCredentialLabel = t("providerBundle.apiKey");
-  const headers = surface.headers.filter((header) => !header.removed);
-  const updateDriverOptions = (
-    patch: Partial<BundleSurfaceEditorDraft["driverOptions"]>,
-  ) =>
-    onChange({
-      ...surface,
-      driverOptions: { ...surface.driverOptions, ...patch },
-    });
-  const updateHeader = (id: string, patch: Partial<BundleHeaderDraft>) =>
-    onChange({
-      ...surface,
-      headers: surface.headers.map((item) =>
-        item.id === id ? { ...item, ...patch } : item,
-      ),
-    });
-
-  return (
-    <div className="space-y-5 pt-3">
-      <Badge variant="outline">{profile.label}</Badge>
-      {profile.formComposition === "custom" && customPolicy ? (
-        <div className="space-y-4">
-          <div className="grid gap-4 md:grid-cols-2">
-            <div className="space-y-2 md:col-span-2">
-              <Label htmlFor={`bundle-field-endpoint-${surface.app}`}>
-                {t("serverProviderForm.endpoint.url")}
-              </Label>
-              <Input
-                id={bundleValidationFieldId({ field: "endpoint", surface: surface.app })}
-                type="url"
-                placeholder="https://api.example.com/v1"
-                className={fieldErrorClass(
-                  matchesBundleValidationIssue(
-                    validation,
-                    "endpoint",
-                    surface.app,
-                  ),
-                )}
-                value={surface.endpoint}
-                onChange={(event) =>
-                  onChange(updateSurfaceEndpoint(surface, event.target.value))
-                }
-              />
-            </div>
-            <div className="space-y-2">
-              <Label>{t("serverProviderForm.binding.upstreamProtocol")}</Label>
-              <Select
-                value={surface.customBinding?.upstreamProtocol}
-                onValueChange={(upstreamProtocol) =>
-                  onChange(
-                    updateCustomProtocol(
-                      surface,
-                      upstreamProtocol as ProviderCustomBinding["upstreamProtocol"],
-                    ),
-                  )
-                }
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {customPolicy.protocols.map((protocol) => (
-                    <SelectItem key={protocol} value={protocol}>
-                      {protocolLabel(protocol)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div
-              className={cn(
-                "space-y-2",
-                surface.customBinding?.authScheme !== "custom_header" &&
-                  surface.customBinding?.authScheme !== "query" &&
-                  "md:col-span-2",
-              )}
-            >
-              <Label htmlFor={`bundle-field-surfaceSecret-${surface.app}`}>
-                {customCredentialLabel}
-              </Label>
-              <SecretInput
-                id={bundleValidationFieldId({ field: "surfaceSecret", surface: surface.app })}
-                className={fieldErrorClass(
-                  matchesBundleValidationIssue(
-                    validation,
-                    "surfaceSecret",
-                    surface.app,
-                  ),
-                )}
-                value={surface.secret.value}
-                placeholder={surface.secret.configured ? "••••••••" : undefined}
-                onChange={(event) =>
-                  onChange({
-                    ...surface,
-                    secret: {
-                      ...surface.secret,
-                      value: event.target.value,
-                      clear: false,
-                    },
-                  })
-                }
-              />
-            </div>
-          </div>
-
-          <p className="text-xs text-muted-foreground">
-            {t(
-              surface.authMode === "recommended"
-                ? "providerBundle.authAutomatic"
-                : "providerBundle.authPreserved",
-            )}
-          </p>
-          <Collapsible open={advanced.open} onOpenChange={advanced.setOpen}>
-            <CollapsibleTrigger asChild>
-              <Button type="button" variant="ghost" size="sm">
-                <ChevronDown className="mr-1.5 h-3.5 w-3.5" />
-                {t("providerBundle.authAdvanced")}
-              </Button>
-            </CollapsibleTrigger>
-            <CollapsibleContent className="space-y-4 pt-3">
-              <p className="text-xs text-muted-foreground">
-                {t("providerBundle.authAdvancedHint")}
-              </p>
-              <div className="grid gap-4 md:grid-cols-2">
-                <div className="space-y-2">
-                  <Label htmlFor={`bundle-field-customBinding-${surface.app}`}>
-                    {t("serverProviderForm.binding.authScheme")}
-                  </Label>
-                  <Select
-                    value={
-                      surface.authMode === "recommended"
-                        ? "recommended"
-                        : surface.customBinding?.authScheme
-                    }
-                    onValueChange={(authScheme) => {
-                      if (authScheme === "recommended") {
-                        onChange(useRecommendedCustomAuth(surface));
-                        return;
-                      }
-                      const typedAuthScheme =
-                        authScheme as ProviderCustomBinding["authScheme"];
-                      const requiresField =
-                        typedAuthScheme === "custom_header" ||
-                        typedAuthScheme === "query";
-                      onChange({
-                        ...surface,
-                        authMode: "manual",
-                        customBinding: {
-                          ...(surface.customBinding ?? {
-                            upstreamProtocol: customPolicy
-                              .protocols[0]! as ProviderCustomBinding["upstreamProtocol"],
-                          }),
-                          authScheme: typedAuthScheme,
-                        },
-                        driverOptions: {
-                          ...surface.driverOptions,
-                          apiKeyField: requiresField
-                            ? surface.driverOptions.apiKeyField ||
-                              (typedAuthScheme === "query"
-                                ? "key"
-                                : "x-api-key")
-                            : undefined,
-                        },
-                      });
-                    }}
-                  >
-                    <SelectTrigger
-                      id={bundleValidationFieldId({ field: "customBinding", surface: surface.app })}
-                      className={fieldErrorClass(
-                        matchesBundleValidationIssue(
-                          validation,
-                          "customBinding",
-                          surface.app,
-                        ),
-                      )}
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="recommended">
-                        {t("providerBundle.authRecommended")}
-                      </SelectItem>
-                      {customAuthSchemesForProtocol(
-                        profile,
-                        surface.customBinding!.upstreamProtocol,
-                      ).map((scheme) => (
-                        <SelectItem key={scheme} value={scheme}>
-                          {authSchemeLabel(
-                            scheme,
-                            surface.customBinding!.upstreamProtocol,
-                          )}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-                {surface.customBinding?.authScheme === "custom_header" ||
-                surface.customBinding?.authScheme === "query" ? (
-                  <div className="space-y-2">
-                    <Label htmlFor={`bundle-field-authField-${surface.app}`}>
-                      {surface.customBinding.authScheme === "query"
-                        ? t("providerBundle.queryParameter", {
-                            defaultValue: "API Key 查询参数名",
-                          })
-                        : t("providerBundle.authHeader", {
-                            defaultValue: "API Key Header 名称",
-                          })}
-                    </Label>
-                    <Input
-                      id={bundleValidationFieldId({ field: "authField", surface: surface.app })}
-                      value={surface.driverOptions.apiKeyField ?? ""}
-                      placeholder={
-                        surface.customBinding.authScheme === "query"
-                          ? "key"
-                          : "x-api-key"
-                      }
-                      onChange={(event) =>
-                        updateDriverOptions({ apiKeyField: event.target.value })
-                      }
-                    />
-                  </div>
-                ) : null}
-              </div>
-              {surface.customBinding?.authScheme === "query" ? (
-                <p className="text-xs text-amber-600">
-                  {t("providerBundle.authQueryWarning")}
-                </p>
-              ) : null}
-              {/* A table, not a stack of loose input pairs: header rows are two columns of
-              the same shape repeated, and a header row makes that readable at a glance. */}
-              <div
-                tabIndex={-1}
-                id={bundleValidationFieldId({ field: "headers", surface: surface.app })}
-                className={cn(
-                  "space-y-2 rounded-md",
-                  fieldErrorClass(
-                    matchesBundleValidationIssue(
-                      validation,
-                      "headers",
-                      surface.app,
-                    ),
-                  ),
-                )}
-              >
-                <Label>{t("serverProviderForm.headers.title")}</Label>
-                <div className="overflow-hidden rounded-md border">
-                  {headers.length ? (
-                    <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_2.25rem] items-center gap-2 border-b bg-muted/40 px-2 py-1.5 text-xs text-muted-foreground">
-                      <span>
-                        {t("providerBundle.headerName", {
-                          defaultValue: "名称",
-                        })}
-                      </span>
-                      <span>
-                        {t("providerBundle.headerValue", {
-                          defaultValue: "值",
-                        })}
-                      </span>
-                      <span />
-                    </div>
-                  ) : null}
-                  {headers.map((header) => (
-                    <div
-                      key={header.id}
-                      className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_2.25rem] items-center gap-2 border-b px-2 py-2"
-                    >
-                      <Input
-                        className="h-9"
-                        value={header.name}
-                        placeholder="x-header-name"
-                        aria-label={t("providerBundle.headerName", {
-                          defaultValue: "名称",
-                        })}
-                        onChange={(event) =>
-                          updateHeader(header.id, { name: event.target.value })
-                        }
-                      />
-                      <SecretInput
-                        className="h-9"
-                        value={header.value}
-                        placeholder={header.configured ? "••••••••" : undefined}
-                        aria-label={t("providerBundle.headerValue", {
-                          defaultValue: "值",
-                        })}
-                        onChange={(event) =>
-                          updateHeader(header.id, { value: event.target.value })
-                        }
-                      />
-                      <Button
-                        type="button"
-                        size="icon"
-                        variant="ghost"
-                        className="h-9 w-9"
-                        title={t("common.delete")}
-                        aria-label={t("common.delete")}
-                        onClick={() =>
-                          updateHeader(header.id, { removed: true })
-                        }
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
-                    </div>
-                  ))}
-                  <button
-                    type="button"
-                    className="flex w-full items-center gap-2 px-3 py-2 text-xs text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    onClick={() =>
-                      onChange({
-                        ...surface,
-                        headers: [
-                          ...surface.headers,
-                          {
-                            id: crypto.randomUUID(),
-                            name: "",
-                            configured: false,
-                            value: "",
-                            removed: false,
-                          },
-                        ],
-                      })
-                    }
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    {headers.length
-                      ? t("common.add")
-                      : t("providerBundle.headersEmpty", {
-                          defaultValue: "添加自定义请求头",
-                        })}
-                  </button>
-                </div>
-              </div>
-
-              <Collapsible open={moreOptions.open} onOpenChange={moreOptions.setOpen}>
-                <CollapsibleTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-8 px-2 text-xs"
-                  >
-                    <ChevronDown className="mr-1.5 h-3.5 w-3.5" />
-                    {t("providerBundle.moreOptions", {
-                      defaultValue: "更多选项",
-                    })}
-                  </Button>
-                </CollapsibleTrigger>
-                <CollapsibleContent className="pt-3">
-                  <div className="space-y-2">
-                    <Label htmlFor={`surface-${surface.app}-user-agent`}>
-                      {t("serverProviderForm.usage.customUserAgent")}
-                    </Label>
-                    <Input
-                      id={`surface-${surface.app}-user-agent`}
-                      value={surface.driverOptions.customUserAgent ?? ""}
-                      onChange={(event) =>
-                        updateDriverOptions({
-                          customUserAgent: event.target.value,
-                        })
-                      }
-                    />
-                  </div>
-                </CollapsibleContent>
-              </Collapsible>
-            </CollapsibleContent>
-          </Collapsible>
-        </div>
-      ) : null}
-
-      {surface.runtime ? (
-        <div className="space-y-2 rounded-md border bg-muted/20 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium">
-              {t("providerBundle.effectiveConfig", {
-                defaultValue: "有效运行配置",
-              })}
-            </span>
-            <div className="flex items-center gap-1">
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="h-7 px-2 text-xs"
-                aria-pressed={runtimeJson.open}
-                onClick={() => runtimeJson.setOpen(!runtimeJson.open)}
-              >
-                {runtimeJson.open
-                  ? t("providerBundle.runtimeTable", { defaultValue: "摘要" })
-                  : "JSON"}
-              </Button>
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                className="h-7 w-7"
-                title={t("common.copy")}
-                aria-label={t("common.copy")}
-                onClick={() =>
-                  void copyText(JSON.stringify(surface.runtime, null, 2))
-                }
-              >
-                <Copy className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
-          {runtimeJson.open ? (
-            <pre className="max-h-80 overflow-auto rounded-md border bg-background p-3 font-mono text-xs leading-relaxed">
-              {JSON.stringify(surface.runtime, null, 2)}
-            </pre>
-          ) : (
-            <dl className="grid gap-x-4 gap-y-1.5 text-xs sm:grid-cols-[minmax(0,7rem)_minmax(0,1fr)]">
-              {runtimeSummaryRows(surface.runtime).map((row) => (
-                <Fragment key={row.id}>
-                  <dt className="text-muted-foreground">
-                    {runtimeRowLabel(row.id, t)}
-                  </dt>
-                  <dd className="min-w-0 break-all font-mono">
-                    {row.value == null ? (
-                      <span className="font-sans text-muted-foreground">
-                        {row.id === "model"
-                          ? t("providerBundle.modelPassthrough")
-                          : t("providerBundle.runtimeUnset", {
-                              defaultValue: "默认",
-                            })}
-                      </span>
-                    ) : row.id === "protocol" ? (
-                      protocolLabel(row.value)
-                    ) : (
-                      row.value
-                    )}
-                  </dd>
-                </Fragment>
-              ))}
-            </dl>
-          )}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function positiveShareLimit(value: string): number | undefined {
-  const parsed = shareLimitInput(value);
-  return typeof parsed === "number" ? parsed : undefined;
-}
-
-function defaultBundleUserPolicy(
-  draft: ProviderBundleShareDraft,
-): ShareUserPolicy {
-  const expiryPreset = BUNDLE_SHARE_EXPIRY_PRESETS.find(
-    (preset) => preset.value === draft.expiry,
-  );
-  const currentExpiry = draft.expiry === "current" && draft.baseline
-    ? Date.parse(draft.baseline.expiresAt)
-    : Number.NaN;
-  return {
-    parallelLimit: positiveShareLimit(draft.parallelLimit),
-    tokenLimit: positiveShareLimit(draft.tokenLimit),
-    tokenPeriod: "lifetime",
-    expiresAt: expiryPreset
-      ? Date.now() + expiryPreset.seconds * 1000
-      : Number.isFinite(currentExpiry) ? currentExpiry : undefined,
-  };
-}
-
-/**
- * Private or public, as one choice. Public means any signed-in Router user may
- * call with their own token; it is never anonymous.
- */
-function ShareAccessModeField({ value, onChange, disabled, error }: {
-  value: boolean; onChange: (freeAccess: boolean) => void; disabled?: boolean;
-  /** Why the Router refused this access mode, shown under the choice. */
-  error?: string | null;
-}) {
-  const { t } = useTranslation();
-  const options = [
-    { id: false, label: t("share.freeAccess.private") },
-    { id: true, label: t("share.freeAccess.public") },
-  ];
-  return (
-    <div className="space-y-1.5">
-      <div
-        role="radiogroup"
-        aria-labelledby="bundle-share-access-title"
-        aria-describedby={error ? "bundle-share-access-error" : undefined}
-        aria-invalid={error ? true : undefined}
-        className="inline-grid h-9 grid-cols-2 gap-0.5 rounded-md border border-border-default bg-muted/40 p-0.5"
-        onKeyDown={(event) => {
-          if (disabled || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
-          event.preventDefault();
-          onChange(!value);
-          (event.currentTarget.querySelector(`[data-access="${!value}"]`) as HTMLButtonElement | null)?.focus();
-        }}
-      >
-        {options.map((option) => {
-          const selected = option.id === value;
-          return (
-            <button
-              key={String(option.id)}
-              type="button"
-              role="radio"
-              data-access={String(option.id)}
-              aria-checked={selected}
-              tabIndex={selected ? 0 : -1}
-              disabled={disabled}
-              onClick={() => onChange(option.id)}
-              className={cn(
-                "rounded px-4 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
-                selected ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {option.label}
-            </button>
-          );
-        })}
-      </div>
-      <p className="text-xs text-muted-foreground">
-        {value ? t("share.freeAccess.publicHint") : t("share.freeAccess.privateHint")}
-      </p>
-      {error ? (
-        <p id="bundle-share-access-error" role="alert" className="text-xs text-destructive">
-          {error}
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-function BundleShareEditor({
-  draft,
-  grokMedia,
-  onChange,
-  ownerEmail,
-  shareUrl,
-  disabled = false,
-  accessError,
-  onAccessErrorDismiss,
-}: {
-  draft: ProviderBundleShareDraft;
-  grokMedia: boolean;
-  /**
-   * A state setter, not a plain callback: ShareUserGrantsEditor reports a
-   * grant change and its usage-edit change through two callbacks in the same
-   * tick, so both updates must be applied functionally or the second one
-   * overwrites the first from a stale draft.
-   */
-  onChange: Dispatch<SetStateAction<ProviderBundleShareDraft>>;
-  ownerEmail: string;
-  shareUrl?: string | null;
-  disabled?: boolean;
-  /** A Router refusal of the access mode, shown beside the access field. */
-  accessError?: string | null;
-  onAccessErrorDismiss?: () => void;
-}) {
-  const { t, i18n } = useTranslation();
-  const routerManagedEmails = useMemo(
-    () =>
-      new Set(
-        Object.values(draft.userGrants)
-          .filter(
-            (grant) =>
-              grant.active !== false && grant.manager === "routerShareMarket",
-          )
-          .map((grant) => grant.email.trim().toLowerCase()),
-      ),
-    [draft.userGrants],
-  );
-  const protectedGrantEmails = useMemo(
-    () => routerManagedEmails,
-    [routerManagedEmails],
-  );
-  const normalizedOwnerEmail = ownerEmail.trim().toLowerCase();
-  const defaultUserPolicy = useMemo(
-    () => defaultBundleUserPolicy(draft),
-    [draft.expiry, draft.parallelLimit, draft.tokenLimit],
-  );
-  const displayedUserGrants = useMemo(
-    () =>
-      buildShareUserGrants({
-        source: draft.userGrants,
-        ownerEmail: normalizedOwnerEmail,
-        aclEmails: Object.values(draft.userGrants)
-          .filter((grant) => grant.active !== false && grant.role === "shareto")
-          .map((grant) => grant.email),
-        defaultPolicy: defaultUserPolicy,
-      }),
-    [defaultUserPolicy, draft.userGrants, normalizedOwnerEmail],
-  );
-  const slugInvalid = Boolean(
-    draft.subdomain.trim() && !isValidShareSlug(draft.subdomain),
-  );
-  const {
-    onChange: updateUserGrants,
-    onUsageEditsChange: updateUserUsageEdits,
-    onValueUsageInitializationsChange: updateValueUsageInitializations,
-  } = bundleShareGrantHandlers(onChange);
-  const updateDraft = (patch: Partial<ProviderBundleShareDraft>) =>
-    onChange((current) => ({ ...current, ...patch }));
-  const tokenLimitValue = shareLimitState(draft.tokenLimit, draft.baseline?.tokenLimit);
-  const tokenLimitInvalid = tokenLimitValue === "invalid";
-  const parallelLimitState = shareLimitState(draft.parallelLimit, draft.baseline?.parallelLimit);
-  const parallelLimitInvalid = parallelLimitState === "invalid";
-  // A stored 0 still saves untouched; it is flagged so the owner fixes it.
-  const tokenLimitLegacy = tokenLimitValue === "legacy";
-  const parallelLimitLegacy = parallelLimitState === "legacy";
-  const currentExpiryParsed = draft.baseline && draft.baseline.expiry === "current"
-    ? Date.parse(draft.baseline.expiresAt)
-    : Number.NaN;
-  const currentExpiryMs = Number.isFinite(currentExpiryParsed) ? currentExpiryParsed : undefined;
-
-  return (
-    <Section
-      title={t("provider.share.sectionTitle", { defaultValue: "远程分享" })}
-      icon={<Share2 className="h-4 w-4" />}
-      action={
-        <Switch
-          id="bundle-share-enabled"
-          checked={draft.enabled}
-          aria-label={t("provider.share.enableShare", {
-            defaultValue: "启用远程分享",
-          })}
-          onCheckedChange={(enabled) => updateDraft({ enabled })}
-        />
-      }
-    >
-      {draft.enabled ? (
-        <div className="grid gap-4 md:grid-cols-2">
-          {shareUrl ? (
-            <div className="space-y-2 md:col-span-2">
-              <Label htmlFor="bundle-share-host">
-                {t("share.subdomain", { defaultValue: "Share 完整域名" })}
-              </Label>
-              <div
-                id="bundle-share-host"
-                className="flex min-h-10 items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2"
-              >
-                <p className="min-w-0 flex-1 truncate font-mono text-sm">
-                  {shareUrl}
-                </p>
-                <Button
-                  type="button"
-                  size="icon"
-                  variant="ghost"
-                  className="h-8 w-8 shrink-0"
-                  title={t("common.copy")}
-                  aria-label={t("common.copy")}
-                  onClick={() => void copyText(shareUrl)}
-                >
-                  <Copy className="h-4 w-4" />
-                </Button>
-              </div>
-            </div>
-          ) : null}
-          <div className="space-y-2">
-            <Label htmlFor="bundle-share-subdomain">
-              {t("share.shareSlug", { defaultValue: "Share slug" })}
-            </Label>
-            <div className="flex items-center gap-2">
-              <Input
-                id="bundle-share-subdomain"
-                value={draft.subdomain}
-                aria-invalid={slugInvalid}
-                className={cn(slugInvalid && "border-destructive")}
-                onChange={(event) =>
-                  updateDraft({ subdomain: event.target.value })
-                }
-              />
-              <SubdomainGeneratorButton
-                embedded={false}
-                onGenerated={(subdomain) => updateDraft({ subdomain })}
-                onError={(message) => toast.error(message)}
-                suggest={() => shareApi.suggestShareSlug()}
-              />
-            </div>
-            {slugInvalid ? (
-              <p className="text-xs text-destructive">
-                {t("share.validation.invalidShareSlug", {
-                  defaultValue:
-                    "Share slug must be 6-30 lowercase DNS characters without '--'",
-                })}
-              </p>
-            ) : null}
-          </div>
-          <div className="space-y-2 md:col-span-2">
-            <Label>
-              {t("provider.share.description", { defaultValue: "描述" })}
-            </Label>
-            <Input
-              value={draft.description}
-              onChange={(event) =>
-                updateDraft({ description: event.target.value })
-              }
-            />
-          </div>
-          {grokMedia && draft.baseline?.legacyGrokMediaPolicy && (
-            <fieldset className="space-y-2 md:col-span-2">
-              <legend className="text-sm font-medium">{t("grokOauth.shareMediaPolicy")}</legend>
-              {GROK_MEDIA_OPERATIONS.map(([key, operation]) => (
-                <div key={key} className="flex items-center justify-between gap-3">
-                  <Label htmlFor={`bundle-share-${key}`}>{grantMediaOperationLabel(operation)}</Label>
-                  <Switch id={`bundle-share-${key}`} checked={draft.grokMediaPolicy[key]}
-                    onCheckedChange={enabled => onChange(current => ({
-                      ...current, grokMediaPolicy: { ...current.grokMediaPolicy, [key]: enabled },
-                    }))} />
-                </div>
-              ))}
-            </fieldset>
-          )}
-          {/* Outside in: who may call, the Share-wide limits, then each user's own. */}
-          <div className="space-y-3 border-t border-border-default/70 pt-4 md:col-span-2">
-            <ShareSubheading id="bundle-share-access-title" title={t("share.freeAccess.title")} />
-            <ShareAccessModeField
-              value={draft.freeAccess}
-              disabled={disabled}
-              error={accessError}
-              onChange={(freeAccess) => {
-                onAccessErrorDismiss?.();
-                updateDraft({ freeAccess });
-              }}
-            />
-          </div>
-          <div className="space-y-3 border-t border-border-default/70 pt-4 md:col-span-2">
-            <ShareSubheading
-              title={t("provider.share.limitsTitle")}
-              description={t("provider.share.limitsHint")}
-            />
-            <div className="grid gap-4 md:grid-cols-3">
-              <div className="space-y-2">
-                <Label htmlFor="bundle-share-token-limit">{t("share.tokenLimit")}</Label>
-                <Input
-                  id="bundle-share-token-limit"
-                  type="number"
-                  min={1}
-                  step={1}
-                  placeholder={t("share.unlimited")}
-                  aria-invalid={tokenLimitInvalid || undefined}
-                  aria-describedby="bundle-share-token-limit-note"
-                  className={cn(tokenLimitInvalid && "border-destructive")}
-                  value={draft.tokenLimit}
-                  onChange={(event) =>
-                    updateDraft({ tokenLimit: event.target.value })
-                  }
-                />
-                <div className="flex flex-wrap gap-1.5">
-                  <Button
-                    type="button"
-                    variant={draft.tokenLimit === "" ? "secondary" : "outline"}
-                    size="sm"
-                    className="h-7 px-2 text-xs"
-                    onClick={() => updateDraft({ tokenLimit: "" })}
-                  >
-                    {t("share.unlimited")}
-                  </Button>
-                  {SHARE_TOKEN_PRESETS.map((preset) => (
-                    <Button
-                      key={preset}
-                      type="button"
-                      variant={
-                        draft.tokenLimit === String(preset)
-                          ? "secondary"
-                          : "outline"
-                      }
-                      size="sm"
-                      className="h-7 px-2 text-xs"
-                      onClick={() => updateDraft({ tokenLimit: String(preset) })}
-                    >
-                      {formatShareTokens(preset, i18n.language)}
-                    </Button>
-                  ))}
-                </div>
-                <p
-                  id="bundle-share-token-limit-note"
-                  className={cn("text-xs", tokenLimitInvalid ? "text-destructive" : tokenLimitLegacy ? "text-warning" : "text-muted-foreground")}
-                >
-                  {tokenLimitInvalid
-                    ? t("provider.share.limitInvalid")
-                    : tokenLimitLegacy
-                      ? t("provider.share.limitLegacyZero")
-                    : typeof tokenLimitValue === "number"
-                      ? t("share.userLimit.tokenEcho", { value: formatShareTokens(tokenLimitValue, i18n.language) })
-                      : t("provider.share.tokenLimitHint")}
-                </p>
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="bundle-share-parallel-limit">{t("share.parallelLimit")}</Label>
-                <Input
-                  id="bundle-share-parallel-limit"
-                  type="number"
-                  min={1}
-                  step={1}
-                  placeholder={t("share.unlimited")}
-                  aria-invalid={parallelLimitInvalid || undefined}
-                  aria-describedby={parallelLimitInvalid || parallelLimitLegacy ? "bundle-share-parallel-limit-error" : undefined}
-                  className={cn(parallelLimitInvalid && "border-destructive")}
-                  value={draft.parallelLimit}
-                  onChange={(event) =>
-                    updateDraft({ parallelLimit: event.target.value })
-                  }
-                />
-                <div className="flex flex-wrap gap-1.5">
-                  <Button
-                    type="button"
-                    variant={draft.parallelLimit === "" ? "secondary" : "outline"}
-                    size="sm"
-                    className="h-7 px-2 text-xs"
-                    onClick={() => updateDraft({ parallelLimit: "" })}
-                  >
-                    {t("share.unlimited")}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant={
-                      draft.parallelLimit === String(DEFAULT_PARALLEL_LIMIT)
-                        ? "secondary"
-                        : "outline"
-                    }
-                    size="sm"
-                    className="h-7 px-2 text-xs"
-                    onClick={() =>
-                      updateDraft({
-                        parallelLimit: String(DEFAULT_PARALLEL_LIMIT),
-                      })
-                    }
-                  >
-                    {DEFAULT_PARALLEL_LIMIT}
-                  </Button>
-                </div>
-                {parallelLimitInvalid ? (
-                  <p id="bundle-share-parallel-limit-error" className="text-xs text-destructive">
-                    {t("provider.share.limitInvalid")}
-                  </p>
-                ) : parallelLimitLegacy ? (
-                  <p id="bundle-share-parallel-limit-error" className="text-xs text-warning">
-                    {t("provider.share.limitLegacyZero")}
-                  </p>
-                ) : null}
-              </div>
-              <div className="space-y-2">
-                <Label id="bundle-share-expiry-label">{t("share.expiration")}</Label>
-                <Select
-                  value={draft.expiry}
-                  onValueChange={(expiry) =>
-                    updateDraft({
-                      expiry: expiry as ProviderBundleShareDraft["expiry"],
-                    })
-                  }
-                >
-                  <SelectTrigger aria-labelledby="bundle-share-expiry-label" aria-describedby="bundle-share-expiry-hint">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {currentExpiryMs != null ? (
-                      <SelectItem value="current">
-                        {currentExpiryMs <= Date.now()
-                          ? t("provider.share.expiryEnded", { date: new Date(currentExpiryMs).toLocaleString(i18n.language) })
-                          : t("provider.share.expiryCurrent", { date: new Date(currentExpiryMs).toLocaleString(i18n.language) })}
-                      </SelectItem>
-                    ) : null}
-                    <SelectItem value="permanent">
-                      {t("share.expiry.permanent")}
-                    </SelectItem>
-                    {BUNDLE_SHARE_EXPIRY_PRESETS.map((preset) => (
-                      <SelectItem key={preset.value} value={preset.value}>
-                        {t("provider.share.expiryFromNow", { duration: t(preset.labelKey) })}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p id="bundle-share-expiry-hint" className="text-xs text-muted-foreground">
-                  {t("provider.share.expiryHint")}
-                </p>
-              </div>
-            </div>
-          </div>
-          <div className="border-t border-border-default/70 pt-4 md:col-span-2">
-            {grokMedia && (!draft.baseline || draft.baseline.grantCapabilityPolicy) && (
-              <p className="mb-2 text-xs text-muted-foreground">{t("share.grantMedia.byUserHint")}</p>
-            )}
-            <ShareUserGrantsEditor grantCapabilities={draft.baseline?.grantCapabilityPolicy} shareTokenLimit={Number(draft.tokenLimit) || -1}
-              shareId={draft.baseline?.shareId}
-              configRevision={draft.baseline?.configRevision}
-              disabled={disabled}
-              freeAccess={draft.freeAccess}
-              value={displayedUserGrants}
-              ownerEmail={normalizedOwnerEmail}
-              defaultPolicy={defaultUserPolicy}
-              protectedEmails={protectedGrantEmails}
-              usageEdits={draft.userUsageEdits}
-              savedGrants={draft.baseline?.userGrants ?? {}}
-              valueUsageInitializations={draft.userValueUsageInitializations}
-              onValueUsageInitializationsChange={updateValueUsageInitializations}
-              onUsageEditsChange={updateUserUsageEdits}
-              onChange={userGrants => updateUserGrants(userGrants)}
-            />
-          </div>
-        </div>
-      ) : null}
-    </Section>
-  );
-}
-
 function RetiredProviderPreview({
   bundle,
   onCancel,
@@ -1363,22 +200,35 @@ function RetiredProviderPreview({
           const profile = resource.profileId ? profileById(resource.profileId) : undefined;
           const model = readUpstreamModel(settings) || profile?.defaultUpstreamModel;
           const passthrough = profile && readModelPolicy(settings, profile) === "passthrough";
-          const fast = !passthrough && model && [
-            "cursor-composer-fast", "composer-2.5-fast", "grok-composer", "grok-composer-2.5-fast",
-          ].includes(model);
+          const fast =
+            !passthrough &&
+            model &&
+            ["cursor-composer-fast", "composer-2.5-fast", "grok-composer", "grok-composer-2.5-fast"].includes(
+              model,
+            );
           return (
             <li key={resource.app}>
               <strong>{APP_LABELS[resource.app]}</strong>
-              {" · "}{passthrough ? t("providerBundle.modelPassthrough") : model || "—"}
-              {cursor && <>{" · "}{t(fast ? "cursorRetirement.fast" : "cursorRetirement.selectModel")}</>}
+              {" · "}
+              {passthrough ? t("providerBundle.modelPassthrough") : model || "—"}
+              {cursor && (
+                <>
+                  {" · "}
+                  {t(fast ? "cursorRetirement.fast" : "cursorRetirement.selectModel")}
+                </>
+              )}
             </li>
           );
         })}
       </ul>
-      <p>{t("cursorRetirement.shares")} · {shareList}</p>
+      <p>
+        {t("cursorRetirement.shares")} · {shareList}
+      </p>
       {cursor && <p>{t("cursorRetirement.ledger")}</p>}
       <div className="flex gap-2">
-        <Button variant="outline" onClick={onCancel}>{t("common.back")}</Button>
+        <Button variant="outline" onClick={onCancel}>
+          {t("common.back")}
+        </Button>
         {cursor && onCreateGrok && <Button onClick={onCreateGrok}>{t("cursorRetirement.create")}</Button>}
       </div>
     </section>
@@ -1396,8 +246,14 @@ export function ProviderBundleEditor(props: ProviderBundleEditorProps) {
       />
     );
   }
-  const workspaceId = workspace.role === "tenant" ? ["tenant", workspace.leaseId ?? workspace.tenantEmail] : ["owner"];
-  const editorKey = JSON.stringify([...workspaceId, props.bundle?.id, props.duplicate, props.initialFamilyId]);
+  const workspaceId =
+    workspace.role === "tenant" ? ["tenant", workspace.leaseId ?? workspace.tenantEmail] : ["owner"];
+  const editorKey = JSON.stringify([
+    ...workspaceId,
+    props.bundle?.id,
+    props.duplicate,
+    props.initialFamilyId,
+  ]);
   return <ActiveProviderBundleEditor key={editorKey} {...props} workspaceId={workspaceId} />;
 }
 
@@ -1409,79 +265,85 @@ function ActiveProviderBundleEditor({
   initialSection,
   onCancel,
   onSaved,
-  onOpenShareSettings,
 }: ProviderBundleEditorProps & { workspaceId: (string | null | undefined)[] }) {
   const { t } = useTranslation();
-  const queryClient = useQueryClient();
   const initialFamily = (initialFamilyId && familyById(initialFamilyId)) || recommendedFamily();
-  const [draft, setDraft] = useState<ProviderBundleEditorDraft>(() =>
-    bundle
-      ? duplicate
-        ? duplicateProviderBundleDraft(bundle)
-        : editProviderBundleDraft(bundle)
-      : createDraftForSelectedFamily(initialFamily),
+  const sharesQuery = useSharesQuery();
+  const state = useProviderDraft(
+    () =>
+      bundle
+        ? duplicate
+          ? duplicateProviderBundleDraft(bundle)
+          : editProviderBundleDraft(bundle)
+        : createDraftForSelectedFamily(initialFamily),
+    sharesQuery.data,
   );
-  const persisted =
-    (Boolean(bundle) && !duplicate) || draft.expectedRevision !== undefined;
+  const {
+    draft,
+    setDraft,
+    resetProvider,
+    updateSurface,
+    existingShare,
+    shareDraft,
+    setShareDraft,
+    resetShare,
+    shareDirty,
+    providerDirty,
+    dirty,
+    shareSavePending,
+    baseline,
+  } = state;
+  const persisted = (Boolean(bundle) && !duplicate) || draft.expectedRevision !== undefined;
   const family = familyById(draft.familyId) ?? initialFamily;
   const identityEditable = providerBundleIdentityEditable(family);
   // New and duplicate drafts have their own UUID, which is retained on save.
-  const disclosures = useDisclosurePreferences(`provider-disclosures:v1:${JSON.stringify([...workspaceId, draft.id])}`);
-  const activeApp = draft.surfaces.find((surface) => surface.app === disclosures.values.activeApp)?.app ?? null;
+  const disclosures = useDisclosurePreferences(
+    `provider-disclosures:v1:${JSON.stringify([...workspaceId, draft.id])}`,
+  );
+  const activeApp =
+    draft.surfaces.find((surface) => surface.app === disclosures.values.activeApp)?.app ?? null;
   const preferredApp = activeApp ?? draft.surfaces.find((s) => s.enabled)?.app ?? draft.surfaces[0]?.app;
   const sharedSurfaces = sharedModelPolicySurfaces(draft);
   const hasSharedPanel = draft.surfaces.length > 1 && sharedSurfaces.length > 0;
   const isCardOpen = (card: ConfigCardId) => disclosures.values[card] === true;
   const [mergingPolicies, setMergingPolicies] = useState(false);
-  const [createStep, setCreateStep] = useState<CreateStep>(
-    persisted ? "supply" : "family",
-  );
+  const [createStep, setCreateStep] = useState<CreateStep>(persisted ? "supply" : "family");
   const showSupplyStep = persisted || createStep === "supply";
-  useEffect(() => { setMergingPolicies(false); }, [createStep]);
-  const [highestCreateStep, setHighestCreateStep] = useState<CreateStep>(
-    persisted ? "share" : "family",
-  );
-  const [validation, setValidation] = useState<BundleValidationIssue | null>(
-    null,
-  );
-  const [saving, setSaving] = useState(false);
-  const savingRef = useRef(false);
-  const savedBundleRef = useRef<ProviderBundleView | undefined>(
-    bundle && !duplicate ? bundle : undefined,
-  );
-  const [rebindConfirmation, setRebindConfirmation] =
-    useState<BundleRebindConfirmation | null>(null);
-  const [shareSavePending, setShareSavePending] = useState(false);
-  const [shareAccessError, setShareAccessError] = useState<string | null>(null);
-  const [requestDefaults, setRequestDefaults] =
-    useState<ProviderRequestDefaults | null>(null);
-  const [healthCheckConfig, setHealthCheckConfig] =
-    useState<ProviderHealthCheckConfig | null>(null);
-  const [revealedCredentialValues, setRevealedCredentialValues] = useState<
-    Record<string, string>
-  >({});
-  const [credentialRevealStatuses, setCredentialRevealStatuses] = useState<
-    Record<string, CredentialRevealStatus>
-  >({});
-  const credentialRevealGeneration = useRef(0);
+  useEffect(() => {
+    setMergingPolicies(false);
+  }, [createStep]);
+  const [highestCreateStep, setHighestCreateStep] = useState<CreateStep>(persisted ? "share" : "family");
+  const validationState = useProviderValidation(draft);
+  const { issues, validation, setValidation, validationMessage } = validationState;
+  const shareUnavailable = persisted && (!sharesQuery.data || Boolean(sharesQuery.isError));
+  const {
+    submit,
+    saving,
+    savedBundle,
+    sync,
+    shareConflict,
+    stage,
+    saveError,
+    setSaveError,
+    rebindConfirmation,
+    setRebindConfirmation,
+    shareAccessError,
+    setShareAccessError,
+  } = useProviderSave({
+    state,
+    initial: duplicate ? undefined : bundle,
+    validationState,
+    focusIssue,
+    openShare,
+    onSaved,
+    mergingPolicies,
+    shareUnavailable,
+  });
+  const [requestDefaults, setRequestDefaults] = useState<ProviderRequestDefaults | null>(null);
+  const [healthCheckConfig, setHealthCheckConfig] = useState<ProviderHealthCheckConfig | null>(null);
   const editorRef = useRef<HTMLFieldSetElement>(null);
   const shareSectionRef = useRef<HTMLDivElement>(null);
-  const sharesQuery = useSharesQuery();
   const clientTunnelQuery = useClientTunnelQuery();
-  const existingShare = shareForBundle(sharesQuery.data, draft.id);
-  const [shareDraft, setShareDraft] = useState<ProviderBundleShareDraft>(() =>
-    createBundleShareDraft(existingShare),
-  );
-  const shareSaveAttempt = useRef<BundleShareSaveAttempt>();
-  const draftBaselineRef = useRef(stableStringify(draft));
-  const shareBaselineRef = useRef(stableStringify(shareDraft));
-  const shareDirtyRef = useRef(false);
-  const shareDirty = stableStringify(shareDraft) !== shareBaselineRef.current;
-  shareDirtyRef.current = shareDirty || shareSavePending;
-  const dirty =
-    stableStringify(draft) !== draftBaselineRef.current ||
-    shareDirty ||
-    shareSavePending;
   const closeGuard = useUnsavedChangesGuard({
     active: true,
     dirty: dirty && !saving,
@@ -1489,71 +351,55 @@ function ActiveProviderBundleEditor({
   });
   const accountsQuery = useManagedAccountsQuery();
   const credentialProfile = profileById(family.credentialProfileId);
-  const credentialSourceApp = credentialProfile?.app;
-  const configuredCredentialSlotsKey = Object.entries(draft.secrets)
-    .filter(([, secret]) => secret.configured)
-    .map(([slot]) => slot)
-    .sort()
-    .join("\n");
-  const enabledTestApps = BUNDLE_TEST_APP_ORDER.filter((app) =>
-    automaticBundleProbeApp(draft.surfaces.filter((surface) => surface.app === app)) === app,
+
+  const enabledTestApps = BUNDLE_TEST_APP_ORDER.filter(
+    (app) => automaticBundleProbeApp(draft.surfaces.filter((surface) => surface.app === app)) === app,
   );
-  const testFieldsOpen = isCardOpen("diagnostics") && enabledTestApps.some((app) => !bundleProbeModel(draft, app).fixedModel);
+  const testFieldsOpen =
+    isCardOpen("diagnostics") && enabledTestApps.some((app) => !bundleProbeModel(draft, app).fixedModel);
   const modelCatalogs = useBundleModelCatalogs(
-    family, draft, persisted ? bundle : undefined, accountsQuery.data, showSupplyStep && (isCardOpen("surfaces") || testFieldsOpen),
+    family,
+    draft,
+    savedBundle,
+    accountsQuery.data,
+    showSupplyStep && (isCardOpen("surfaces") || testFieldsOpen),
   );
-  const { accounts, buddyCatalog, devinCatalog, zenCatalog, oauthCatalog } = modelCatalogs;
-  const commonEndpointEditable =
-    family.endpointScope === "bundle" &&
-    family.surfaces.some((surface) => {
-      const profile = profileById(surface.profileId);
-      return profile ? profileAllowsEndpointEditing(profile) : false;
-    });
+  const { accounts } = modelCatalogs;
   const codexDriverOptions = draft.surfaces.some((surface) => {
     const profile = profileById(surface.profileId);
-    return profile
-      ? driverForProfile(profile)?.driverId === "oauth.openai_codex"
-      : false;
+    return profile ? driverForProfile(profile)?.driverId === "oauth.openai_codex" : false;
   });
   const codexControlTarget = codexDriverOptions
-    ? resolvePersistedCodexControlTarget(bundle, draft, duplicate)
+    ? resolvePersistedCodexControlTarget(savedBundle, draft, !savedBundle)
     : null;
   const codexControlAccount = codexControlTarget
     ? accounts.find((account) => account.id === codexControlTarget.accountId)
     : undefined;
   const codexControlWorkspaceId =
-    codexControlAccount?.selected_workspace_id ??
-    codexControlAccount?.workspaces?.[0]?.id;
+    codexControlAccount?.selected_workspace_id ?? codexControlAccount?.workspaces?.[0]?.id;
   const grokDriverOptions = draft.surfaces.some((surface) => {
     const profile = profileById(surface.profileId);
-    return profile
-      ? driverForProfile(profile)?.driverId === "oauth.grok_responses"
-      : false;
+    return profile ? driverForProfile(profile)?.driverId === "oauth.grok_responses" : false;
   });
-  const ownerEmail =
-    existingShare?.ownerEmail ??
-    clientTunnelQuery.data?.config.ownerEmail ??
-    "";
+  const ownerEmail = existingShare?.ownerEmail ?? clientTunnelQuery.data?.config.ownerEmail ?? "";
 
   useEffect(() => {
     let active = true;
-    void Promise.all([
-      providersApi.getRequestDefaults(),
-      providersApi.getHealthCheckConfig(),
-    ])
-      .then(([request, health]) => {
-        if (active) {
-          setRequestDefaults(request);
-          setHealthCheckConfig(health);
-        }
+    const report = (error: unknown) => {
+      if (active) toast.error(error instanceof Error ? error.message : String(error));
+    };
+    void providersApi
+      .getRequestDefaults()
+      .then((result) => {
+        if (active) setRequestDefaults(result);
       })
-      .catch((error) => {
-        if (active) {
-          setRequestDefaults(null);
-          setHealthCheckConfig(null);
-          toast.error(error instanceof Error ? error.message : String(error));
-        }
-      });
+      .catch(report);
+    void providersApi
+      .getHealthCheckConfig()
+      .then((result) => {
+        if (active) setHealthCheckConfig(result);
+      })
+      .catch(report);
     return () => {
       active = false;
     };
@@ -1566,10 +412,7 @@ function ActiveProviderBundleEditor({
       const account = accounts.find((item) => item.id === draft.accountId);
       if (account?.authIdentityGeneration == null) return;
       setDraft((current) => {
-        if (
-          current.accountId !== account.id ||
-          current.accountGeneration != null
-        ) {
+        if (current.accountId !== account.id || current.accountGeneration != null) {
           return current;
         }
         return {
@@ -1581,6 +424,7 @@ function ActiveProviderBundleEditor({
     }
     const preferred = preferredManagedAccount(accounts);
     if (!preferred) return;
+    if (!persisted) state.setInitialAccount(preferred.id, preferred.authIdentityGeneration);
     setDraft((current) => {
       if (current.accountId) return current;
       return {
@@ -1589,71 +433,7 @@ function ActiveProviderBundleEditor({
         accountGeneration: preferred.authIdentityGeneration,
       };
     });
-  }, [
-    accounts,
-    credentialProfile?.credentialPolicy.mode,
-    draft.accountGeneration,
-    draft.accountId,
-  ]);
-
-  useEffect(() => {
-    const generation = credentialRevealGeneration.current + 1;
-    credentialRevealGeneration.current = generation;
-    setRevealedCredentialValues({});
-    setCredentialRevealStatuses({});
-
-    const slots = configuredCredentialSlotsKey
-      ? configuredCredentialSlotsKey.split("\n")
-      : [];
-    if (!persisted || !credentialSourceApp || slots.length === 0) return;
-
-    setCredentialRevealStatuses(
-      Object.fromEntries(slots.map((slot) => [slot, "loading" as const])),
-    );
-    for (const slot of slots) {
-      void providersApi
-        .getCredential(credentialSourceApp, draft.id, slot)
-        .then((value) => {
-          if (credentialRevealGeneration.current !== generation) return;
-          setRevealedCredentialValues((current) => ({
-            ...current,
-            [slot]: value,
-          }));
-          setCredentialRevealStatuses((current) => ({
-            ...current,
-            [slot]: "ready",
-          }));
-        })
-        .catch(() => {
-          if (credentialRevealGeneration.current !== generation) return;
-          setCredentialRevealStatuses((current) => ({
-            ...current,
-            [slot]: "error",
-          }));
-        });
-    }
-
-    return () => {
-      if (credentialRevealGeneration.current === generation) {
-        credentialRevealGeneration.current += 1;
-      }
-    };
-  }, [
-    configuredCredentialSlotsKey,
-    credentialSourceApp,
-    draft.expectedRevision,
-    draft.id,
-    persisted,
-  ]);
-
-  useEffect(() => {
-    const nextShareDraft = createBundleShareDraft(existingShare);
-    if (shareDirtyRef.current) return;
-    const nextFingerprint = stableStringify(nextShareDraft);
-    if (nextFingerprint === shareBaselineRef.current) return;
-    shareBaselineRef.current = nextFingerprint;
-    setShareDraft(nextShareDraft);
-  }, [existingShare?.id, existingShare?.configRevision]);
+  }, [accounts, credentialProfile?.credentialPolicy.mode, draft.accountGeneration, draft.accountId]);
 
   useEffect(() => {
     if (initialSection === "model") {
@@ -1666,6 +446,7 @@ function ActiveProviderBundleEditor({
       return;
     }
     if (initialSection !== "share") return;
+    disclosures.reveal({ share: true });
     const frame = requestAnimationFrame(() => {
       shareSectionRef.current?.scrollIntoView?.({
         behavior: "smooth",
@@ -1676,8 +457,7 @@ function ActiveProviderBundleEditor({
   }, [initialSection]); // A link navigates once, even if the draft or a disclosure changes later.
 
   useEffect(() => {
-    if (!shareDraft.enabled || shareDraft.subdomain.trim() || existingShare)
-      return;
+    if (!shareDraft.enabled || shareDraft.subdomain.trim() || existingShare) return;
     let active = true;
     void shareApi
       .suggestShareSlug()
@@ -1698,29 +478,30 @@ function ActiveProviderBundleEditor({
     };
   }, [existingShare, shareDraft.enabled, shareDraft.subdomain]);
 
+  const [copied, setCopied] = useState(Boolean(duplicate));
   const applyFamily = (familyId: string) => {
     if (persisted) return;
     const next = familyById(familyId);
     if (!next) return;
     const nextDraft = createDraftForSelectedFamily(next);
-    setDraft(nextDraft);
+    setCopied(false);
+    setShareAccessError(null);
+    resetProvider(nextDraft);
     setMergingPolicies(false);
-    setShareDraft(createBundleShareDraft());
+    resetShare(createBundleShareDraft());
+    setSaveError(null);
     setValidation(null);
     setCreateStep("family");
     setHighestCreateStep("family");
   };
 
+  const [pendingFamily, setPendingFamily] = useState<string>();
+  const [selectionVisible, setSelectionVisible] = useState(true);
   const changeFamily = (familyId: string) => {
     if (persisted || familyId === draft.familyId) return;
-    applyFamily(familyId);
+    if (dirty || copied) setPendingFamily(familyId);
+    else applyFamily(familyId);
   };
-
-  const validationMessage = (issue: BundleValidationIssue): string =>
-    t(`providerBundle.validation.${issue.code}`, {
-      defaultValue: issue.message,
-      app: issue.surface ? APP_LABELS[issue.surface] : undefined,
-    });
 
   const setCardOpen = (card: ConfigCardId, open: boolean) => disclosures.remember({ [card]: open });
   const openSurface = (app: CoreProviderApp) => {
@@ -1729,15 +510,25 @@ function ActiveProviderBundleEditor({
   };
 
   const focusSurface = (app: CoreProviderApp) => {
-    const gap = readiness.surfaces.find((surface) => surface.app === app)?.gap;
-    if (!gap) return openSurface(app);
-    const shared = gap === readiness.connection;
-    const field = gap === "model" ? "upstreamModel" : gap === "credential" && !shared ? "surfaceSecret" : gap;
-    const sharedModel = gap === "model" && sharedSurfaces.some((s) => s.app === app && modelPoliciesForSurface(s).length > 1);
-    focusIssue({ field, surface: shared || sharedModel ? undefined : app });
+    const issue = readiness.surfaces.find((surface) => surface.app === app)?.issue;
+    if (issue) {
+      setValidation(issue);
+      focusIssue(issue);
+    } else openSurface(app);
   };
 
-  const focusIssue = (issue: Pick<BundleValidationIssue, "field" | "surface">) => {
+  function openShare(field?: string) {
+    if (!persisted) setCreateStep("share");
+    disclosures.reveal({ share: true });
+    focusWhenRendered(
+      editorRef.current,
+      field ?? "bundle-card-share",
+      field ? "center" : "start",
+      "bundle-card-share",
+    );
+  }
+
+  function focusIssue(issue: Pick<BundleValidationIssue, "field" | "surface" | "slot">) {
     if (!persisted) {
       setCreateStep(issue.field === "family" ? "family" : "supply");
     }
@@ -1754,332 +545,83 @@ function ActiveProviderBundleEditor({
       if (issue.surface && ["customBinding", "authField", "headers"].includes(issue.field))
         path[`advanced.${issue.surface}`] = true;
     }
+
     if (issue.field === "surfaceTestModel") path.probeOverrides = true;
     disclosures.reveal(path);
     const field = issue.field === "endpoint" && card === "connection" ? { field: issue.field } : issue;
     const id = issue.field === "surfaces" ? "bundle-card-surfaces" : bundleValidationFieldId(field);
     focusWhenRendered(editorRef.current, id, "center", card ? `bundle-card-${card}` : undefined);
-  };
+  }
 
-  const selectCreateStep = (step: CreateStep) => {
-    if (!canVisitCreateStep(step, highestCreateStep)) return;
+  function navigateToStep(step: CreateStep) {
     setCreateStep(step);
+    requestAnimationFrame(() => {
+      editorRef.current?.scrollIntoView?.({ block: "start" });
+      editorRef.current?.querySelector<HTMLElement>("#bundle-tab-" + step)?.focus({ preventScroll: true });
+    });
+  }
+  const selectCreateStep = (step: CreateStep) => {
+    if (!visitable(step) || mergingPolicies) return;
+    navigateToStep(step);
   };
 
   const advanceCreateStep = () => {
     const next = nextCreateStep(createStep);
     if (!next) return;
     setHighestCreateStep((current) => unlockCreateStep(current, next));
-    setCreateStep(next);
+    navigateToStep(next);
   };
 
   const retreatCreateStep = () => {
     const previous = previousCreateStep(createStep);
-    if (previous) setCreateStep(previous);
-  };
-
-  const retryCredentialReveal = async (slot: string) => {
-    if (!persisted || !credentialSourceApp) return;
-    const generation = credentialRevealGeneration.current;
-    setCredentialRevealStatuses((current) => ({
-      ...current,
-      [slot]: "loading",
-    }));
-    try {
-      const value = await providersApi.getCredential(
-        credentialSourceApp,
-        draft.id,
-        slot,
-      );
-      if (credentialRevealGeneration.current !== generation) return;
-      setRevealedCredentialValues((current) => ({
-        ...current,
-        [slot]: value,
-      }));
-      setCredentialRevealStatuses((current) => ({
-        ...current,
-        [slot]: "ready",
-      }));
-    } catch {
-      if (credentialRevealGeneration.current !== generation) return;
-      setCredentialRevealStatuses((current) => ({
-        ...current,
-        [slot]: "error",
-      }));
-    }
-  };
-
-  const updateSurface = (next: BundleSurfaceEditorDraft) =>
-    setDraft((current) =>
-      normalizeBundleTestApp({
-        ...current,
-        surfaces: current.surfaces.map((surface) =>
-          surface.app === next.app ? next : surface,
-        ),
-      }),
-    );
-
-  const setDriverOption = <K extends CodexFeatureOptionKey>(key: K, checked: CodexFeatureOptionValues[K]) =>
-    setDraft((current) => ({
-      ...current,
-      surfaces: current.surfaces.map((surface) => {
-        const profile = profileById(surface.profileId);
-        if (driverForProfile(profile!)?.driverId !== "oauth.openai_codex")
-          return surface;
-        return {
-          ...surface,
-          driverOptions: { ...surface.driverOptions, [key]: checked },
-        };
-      }),
-    }));
-
-  const setGrokDriverOption = (key: GrokFeatureOptionKey, checked: boolean) =>
-    setDraft((current) => ({
-      ...current,
-      surfaces: current.surfaces.map((surface) => {
-        const profile = profileById(surface.profileId);
-        if (driverForProfile(profile!)?.driverId !== "oauth.grok_responses")
-          return surface;
-        return {
-          ...surface,
-          driverOptions: { ...surface.driverOptions, [key]: checked },
-        };
-      }),
-    }));
-
-  const submit = async (confirmation?: BundleRebindConfirmation) => {
-    if (savingRef.current || mergingPolicies) return;
-    const nextValidation = firstBundleValidationIssue(draft);
-    setValidation(nextValidation);
-    if (nextValidation) {
-      toast.error(validationMessage(nextValidation));
-      focusIssue(nextValidation);
-      return;
-    }
-    if (
-      shareDraft.enabled &&
-      shareDraft.subdomain.trim() &&
-      !isValidShareSlug(shareDraft.subdomain)
-    ) {
-      if (!persisted) setCreateStep("share");
-      toast.error(
-        t("share.validation.invalidShareSlug", {
-          defaultValue:
-            "Share slug must be 6-30 lowercase DNS characters without '--'",
-        }),
-      );
-      return;
-    }
-    if (
-      Object.values(shareDraft.userGrants).some(
-        (grant) => !isValidShareEmail(grant.email),
-      )
-    ) {
-      if (!persisted) setCreateStep("share");
-      toast.error(
-        t("share.validation.invalidEmail", {
-          defaultValue: "邮箱格式无效",
-        }),
-      );
-      return;
-    }
-    savingRef.current = true;
-    setSaving(true);
-    setShareAccessError(null);
-    const session = readWebSessionToken();
-    let providerSaved = false;
-    try {
-      if (family.familyId === "family.custom_http") {
-        await providersApi.validateBundleDraft(
-          toProviderBundleWriteDraft(draft),
-          shareDraft.enabled,
-        );
-      }
-      const result = confirmation
-        ? {
-            kind: "saved" as const,
-            bundle: await applyBundleProviderSave(draft, confirmation),
-          }
-        : await prepareBundleProviderSave(draft, savedBundleRef.current);
-      if (result.kind === "confirm") {
-        setRebindConfirmation(result.confirmation);
-        return;
-      }
-      const saved = result.bundle;
-      providerSaved = true;
-      savedBundleRef.current = saved;
-      setRebindConfirmation(null);
-      const savedDraft = editProviderBundleDraft(saved);
-      setDraft(savedDraft);
-      draftBaselineRef.current = stableStringify(savedDraft);
-      setShareSavePending(true);
-      const savedShare = await saveBundleShare(saved.id, shareDraft, existingShare, {
-        providerRevision: saved.revision,
-        session,
-        attempt: shareSaveAttempt,
-      });
-      const savedShareDraft = savedShare
-        ? createBundleShareDraft(savedShare)
-        : shareDraft;
-      shareBaselineRef.current = stableStringify(savedShareDraft);
-      setShareDraft(savedShareDraft);
-      setShareSavePending(false);
-      await Promise.allSettled([
-        queryClient.invalidateQueries({ queryKey: ["provider-bundles"] }),
-        queryClient.invalidateQueries({ queryKey: shareKeys.list() }),
-        queryClient.invalidateQueries({ queryKey: managedAccountKeys.all }),
-      ]);
-      // Only a save the Router holds reads as success. The Client reports it
-      // in `routerSync`; nothing here is inferred from revisions or text.
-      const notice = bundleShareSaveNotice(savedShare);
-      if (notice.kind === "rejected") {
-        // Saved here, but the Router keeps serving the previous version, so
-        // the editor stays open beside the reason.
-        const reason = notice.accessErrorKey
-          ? t(notice.accessErrorKey)
-          : t("providerBundle.shareRouterRejected", {
-              error: notice.detail ?? "",
-            });
-        if (notice.accessErrorKey) setShareAccessError(reason);
-        toast.error(reason, { duration: 15_000 });
-        return;
-      }
-      if (notice.kind === "pending") {
-        toast.warning(t("providerBundle.shareRouterPending"), {
-          description: notice.detail,
-          duration: 15_000,
-        });
-      } else {
-        toast.success(
-          t("providerBundle.saved", { defaultValue: "供应商已保存" }),
-        );
-      }
-      onSaved(saved);
-    } catch (error) {
-      setRebindConfirmation(null);
-      if (error instanceof BundleSaveUncertainError && error.latest) {
-        const latest = error.latest;
-        const recovered = reconcileBundleSaveDraft(draft, latest);
-        if (recovered) {
-          savedBundleRef.current = latest;
-          draftBaselineRef.current = stableStringify(
-            editProviderBundleDraft(latest),
-          );
-          setDraft(recovered);
-          setShareSavePending(true);
-        }
-      }
-      await Promise.allSettled([
-        queryClient.invalidateQueries({ queryKey: ["provider-bundles"] }),
-        queryClient.invalidateQueries({ queryKey: shareKeys.list() }),
-        queryClient.invalidateQueries({ queryKey: managedAccountKeys.all }),
-      ]);
-      if (error instanceof GrantReviewCancelled) return;
-      const conflict = bundleCredentialConflict(error, t);
-      if (conflict) {
-        setValidation(conflict);
-        focusIssue(conflict);
-      }
-      // The Router refused (or could not confirm) the access mode before
-      // anything was saved; the reason belongs beside the access field.
-      const accessErrorKey =
-        error instanceof HttpResponseError ? shareAccessErrorKey(error.code) : null;
-      const accessError = accessErrorKey ? t(accessErrorKey) : null;
-      if (accessError) setShareAccessError(accessError);
-      const message =
-        accessError ??
-        conflict?.message ??
-        (error instanceof Error ? error.message : String(error));
-      toast.error(
-        providerSaved
-          ? t("providerBundle.shareSaveFailed", { error: message })
-          : error instanceof BundleSaveUncertainError
-            ? t(
-                error.latest
-                  ? "providerBundle.saveUncertainReadBack"
-                  : "providerBundle.saveUncertain",
-                { diagnostics: error.diagnostics },
-              )
-            : isBundleRefreshConflict(error)
-              ? t("providerBundle.saveConflict", { error: message })
-              : message,
-      );
-    } finally {
-      savingRef.current = false;
-      setSaving(false);
-    }
+    if (previous) navigateToStep(previous);
   };
 
   const shareUrl = existingShare?.tunnelUrl ?? existingShare?.subdomain;
   const showFamilyStep = !persisted && createStep === "family";
   const showShareStep = persisted || createStep === "share";
 
-  const readiness = bundleReadiness(draft);
+  const readiness = bundleReadiness(draft, issues);
   const surfaceTone = (app: CoreProviderApp) => {
     const item = readiness.surfaces.find((entry) => entry.app === app);
     return item ? readinessTone(item) : "off";
   };
   const surfaceGapCount = readiness.surfaces.filter((surface) => surface.ownGap).length;
-  const selectedAccount = accounts.find(
-    (account) => account.id === draft.accountId,
-  );
-  const connectionSummary =
-    [
-      credentialProfile?.credentialPolicy.mode === "managed_account"
-        ? (selectedAccount ? managedAuthAccountLabel(selectedAccount) : null)
-        : null,
-      commonEndpointEditable ? draft.endpoint.trim() || null : null,
-    ]
-      .filter(Boolean)
-      .join(" · ") || null;
-  const surfacesSummary =
-    draft.surfaces
-      .filter((surface) => surface.enabled)
-      .map((surface) => APP_LABELS[surface.app])
-      .join(" · ") || t("providerBundle.surfaceOff", { defaultValue: "关" });
-  const automaticProbeApp = automaticBundleProbeApp(draft.surfaces);
-  const probeModel = bundleProbeModel(draft, draft.testApp, healthCheckConfig?.testModels[draft.testApp]);
-  const diagnosticsSummary = automaticProbeApp ? [
-    APP_LABELS[draft.testApp],
-    probeModel.effectiveModel,
+  const selectedAccount = accounts.find((account) => account.id === draft.accountId);
+  const clientCoverage = draftClientCoverage(draft, selectedAccount);
+  const surfacesSummary = draftModelSummary(draft, t);
+  const syncStatus = sync ? t("providerEdit." + sync.status) : "";
+  const dismissAccessError = useCallback(() => setShareAccessError(null), [setShareAccessError]);
+  const title = familyLabel(family, t);
+  const accountLabel = selectedAccount
+    ? [
+        managedAuthAccountLabel(selectedAccount),
+        selectedAccount.subscriptionLevel,
+        selectedAccount.requiresReauthorization && t("providerEdit.reauth"),
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : draft.accountId;
+  const editIssue = validation ?? issues[0];
+  const visitable = (step: CreateStep) =>
+    canVisitCreateStep(step, highestCreateStep) &&
+    !(createStep === "family" && !selectionVisible && step !== "family");
+  const changes = [
+    providerDirty && t("providerBundle.stepSupply"),
+    (shareDirty || shareSavePending) && t("providerBundle.stepShare"),
   ]
     .filter(Boolean)
-    .join(" · ") : t("health.unsupported");
-  const surfaceTestModelOverrides = enabledTestApps.filter((app) =>
-    !bundleProbeModel(draft, app).fixedModel && draft.surfaceTestModels[app]?.trim(),
-  ).length;
-  const enabledFeatureCount = [
-    "codexFastMode",
-    "codexImageGenerationEnabled",
-    "codexChatImageAutoInject",
-    "codexWebsocketEnabled",
-    "grokImageGenerationEnabled",
-    "grokImageEditEnabled",
-    "grokVideoGenerationEnabled",
-  ].filter((key) =>
-    draft.surfaces.some(
-      (surface) =>
-        key === "codexFastMode"
-          ? surface.driverOptions.codexServiceTier
-            ? surface.driverOptions.codexServiceTier !== "standard"
-            : surface.driverOptions.codexFastMode === true
-          : surface.driverOptions[
-              key as keyof BundleSurfaceEditorDraft["driverOptions"]
-            ] === true,
-    ),
-  ).length;
-  const featuresSummary = enabledFeatureCount
-    ? t("providerBundle.featuresEnabledCount", {
-        defaultValue: "已开启 {{count}} 项",
-        count: enabledFeatureCount,
-      })
-    : t("providerBundle.featuresAllOff", { defaultValue: "全部关闭" });
-
+    .join(" · ");
+  const impacts = persisted && providerDirty ? providerChangeWarnings(baseline, draft, t) : [];
+  if (shareDraft.baseline && existingShare?.status === "active" && !shareDraft.enabled)
+    impacts.push(t("providerEdit.impactPause"));
+  if (shareDraft.enabled && shareDraft.freeAccess && !existingShare?.freeAccess)
+    impacts.push(t("providerEdit.impactPublic"));
   const form = (
     <fieldset
       ref={editorRef}
       disabled={saving}
-      className="mx-auto m-0 flex min-w-0 w-full max-w-5xl flex-col gap-6 border-0 p-0 pb-24"
+      className="mx-auto m-0 flex min-w-0 w-full max-w-5xl flex-col gap-4 border-0 p-0 [&_input:focus]:ring-inset [&_textarea:focus]:ring-inset [&_button:focus-visible]:ring-inset [&_button:focus-visible]:ring-offset-0"
     >
       <div className="flex items-center gap-3">
         <Button
@@ -2091,24 +633,51 @@ function ActiveProviderBundleEditor({
         >
           <ArrowLeft className="h-4 w-4" />
         </Button>
+        {!showFamilyStep && (
+          <ProviderIconControl
+            compact
+            icon={resolveBundleIcon(draft.familyId, draft.icon)}
+            iconColor={draft.iconColor}
+            providerName={draft.name}
+            onChange={(icon, iconColor) => setDraft((current) => ({ ...current, icon, iconColor }))}
+          />
+        )}
         <div className="min-w-0 flex-1">
-          <h1 className="truncate text-lg font-semibold">
-            {persisted
-              ? t("providerBundle.edit", { defaultValue: "编辑供应商" })
-              : t("providerBundle.create", { defaultValue: "新建供应商" })}
+          <h1 id="bundle-title" className="truncate text-lg font-semibold" title={draft.name}>
+            {persisted ? draft.name || title : t("providerBundle.create")}
           </h1>
-          <div className="mt-1 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-            {family.surfaces.map((surface) => (
-              <AppLogo key={surface.app} app={surface.app} />
-            ))}
-            <span className="truncate">{familyLabel(family, t)}</span>
-            {dirty ? (
-              <Badge variant="outline">
-                {t("providerBundle.unsaved", { defaultValue: "未保存" })}
-              </Badge>
-            ) : null}
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+            <span className="truncate">
+              {!persisted || draft.name !== title ? title : t("providerBundle.edit")}
+            </span>
+            {!identityEditable && /^https?:\/\//i.test(draft.websiteUrl) && (
+              <a
+                className="max-w-full truncate underline underline-offset-2 focus-visible:outline-offset-[-2px]"
+                target="_blank"
+                rel="noopener noreferrer"
+                href={draft.websiteUrl}
+              >
+                {draft.websiteUrl}
+              </a>
+            )}
+            {accountLabel && (
+              <span className="truncate" title={accountLabel}>
+                {accountLabel}
+              </span>
+            )}
+            {dirty && <Badge variant="outline">{t("providerBundle.unsaved")}</Badge>}
           </div>
         </div>
+        {persisted && (
+          <Button type="button" variant="outline" className="shrink-0" size="sm" onClick={() => openShare()}>
+            <Share2 className="mr-1 h-4 w-4" />
+            {shareUnavailable
+              ? t("providerBundle.stepShare")
+              : shareDraft.enabled
+                ? t("provider.share.sharing")
+                : t(shareDraft.baseline ? "providerEdit.paused" : "provider.share.enable")}
+          </Button>
+        )}
       </div>
 
       {!persisted ? (
@@ -2117,7 +686,7 @@ function ActiveProviderBundleEditor({
           aria-label={t("providerBundle.stepNavigation", {
             defaultValue: "Provider creation steps",
           })}
-          className="grid grid-cols-3 gap-2"
+          className="grid scroll-mt-24 grid-cols-3 gap-2"
         >
           {CREATE_STEPS.map((step, index) => (
             <button
@@ -2126,16 +695,29 @@ function ActiveProviderBundleEditor({
               type="button"
               role="tab"
               aria-selected={createStep === step}
-              aria-controls={`bundle-section-${step}`}
-              aria-disabled={!canVisitCreateStep(step, highestCreateStep)}
-              disabled={!canVisitCreateStep(step, highestCreateStep)}
+              tabIndex={createStep === step ? 0 : -1}
+              onKeyDown={(event) => {
+                if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
+                event.preventDefault();
+                const available = CREATE_STEPS.filter(visitable);
+                const offset = event.key === "ArrowLeft" ? -1 : 1;
+                const target =
+                  event.key === "Home"
+                    ? available[0]
+                    : event.key === "End"
+                      ? available[available.length - 1]
+                      : available[(available.indexOf(step) + offset + available.length) % available.length];
+                if (target) selectCreateStep(target);
+              }}
+              aria-controls={step === createStep ? `bundle-section-${step}` : undefined}
+              aria-disabled={!visitable(step)}
+              disabled={!visitable(step)}
               className={cn(
                 "min-w-0 rounded-md border px-2 py-2 text-center text-xs font-medium sm:px-3 sm:text-sm",
                 createStep === step
                   ? "border-primary bg-primary/5 text-foreground"
                   : "border-border text-muted-foreground",
-                !canVisitCreateStep(step, highestCreateStep) &&
-                  "cursor-not-allowed opacity-50",
+                !visitable(step) && "cursor-not-allowed opacity-50",
               )}
               onClick={() => selectCreateStep(step)}
             >
@@ -2148,467 +730,100 @@ function ActiveProviderBundleEditor({
             </button>
           ))}
         </div>
-      ) : (
-        <div className="flex flex-wrap gap-2 text-xs">
-          {(
-            [
-              [
-                "supply",
-                t("providerBundle.stepSupply", { defaultValue: "配置" }),
-              ],
-              [
-                "share",
-                t("providerBundle.stepShare", { defaultValue: "远程分享" }),
-              ],
-            ] as const
-          ).map(([section, label]) => (
-            <Button
-              key={section}
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() =>
-                document
-                  .getElementById(`bundle-section-${section}`)
-                  ?.scrollIntoView({ behavior: "smooth", block: "start" })
-              }
-            >
-              {label}
-            </Button>
-          ))}
-        </div>
-      )}
+      ) : null}
 
-      <div className="space-y-6">
+      <div className="min-w-0 space-y-4">
         {showFamilyStep ? (
-          <div
-            id="bundle-section-family"
-            role="tabpanel"
-            aria-labelledby="bundle-tab-family"
-          >
-            <Section
-              title={t("providerBundle.family", { defaultValue: "供应商类型" })}
-            >
+          <div id="bundle-section-family" role="tabpanel" aria-labelledby="bundle-tab-family">
+            <section className="space-y-4">
+              <h2 className="text-sm font-semibold">{t("providerBundle.family")}</h2>
               <FamilyPicker
                 selectedFamilyId={draft.familyId}
                 onSelect={changeFamily}
-                onAutoSelect={applyFamily}
+                onSelectionVisible={setSelectionVisible}
               />
-            </Section>
+            </section>
           </div>
         ) : null}
 
         {showSupplyStep ? (
           <div
             id="bundle-section-supply"
-            role="tabpanel"
-            aria-labelledby="bundle-tab-supply"
+            role={persisted ? "region" : "tabpanel"}
+            aria-labelledby={persisted ? "bundle-title" : "bundle-tab-supply"}
             className="space-y-4"
           >
             <BundleReadinessBar readiness={readiness} onSelect={focusSurface} />
 
-            <Section
-              title={t("providerBundle.basic", { defaultValue: "基本信息" })}
-            >
-              <div className="grid gap-4 md:grid-cols-2">
-                <div className="space-y-2 md:col-span-2">
-                  <div className="flex items-center justify-center">
-                    <ProviderIconControl
-                      icon={resolveBundleIcon(draft.familyId, draft.icon)}
-                      iconColor={draft.iconColor}
-                      providerName={draft.name}
-                      onChange={(icon, iconColor) =>
-                        setDraft((current) => ({
-                          ...current,
-                          icon,
-                          iconColor,
-                        }))
-                      }
-                    />
-                  </div>
-                  {persisted ? (
-                    <p className="text-center text-sm text-muted-foreground">
-                      {familyLabel(family, t)}
-                    </p>
-                  ) : null}
-                  {duplicate ? (
-                    <p className="text-center text-sm text-muted-foreground">
-                      {t("providerBundle.duplicateSecretsCleared", {
-                        defaultValue:
-                          "Credentials are not copied. Enter them again before saving.",
-                      })}
-                    </p>
-                  ) : null}
-                </div>
-                <div className="space-y-2">
-                  <Label>{t("serverProviderForm.basic.name")}</Label>
+            {copied && !persisted && (
+              <p className="text-xs text-muted-foreground">
+                {t(
+                  credentialProfile?.credentialPolicy.mode === "managed_account"
+                    ? "providerEdit.copyManaged"
+                    : "providerEdit.copyManual",
+                )}
+              </p>
+            )}
+            {identityEditable && (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div className="min-w-0 space-y-1.5">
+                  <Label htmlFor="bundle-field-name">{t("serverProviderForm.basic.name")}</Label>
                   <Input
-                    id={bundleValidationFieldId({ field: "name" })}
+                    id="bundle-field-name"
                     value={draft.name}
-                    className={cn(
-                      fieldErrorClass(
-                        matchesBundleValidationIssue(validation, "name"),
-                      ),
-                      !identityEditable &&
-                        "cursor-default bg-muted/40 text-muted-foreground",
-                    )}
-                    readOnly={!identityEditable}
-                    onChange={(event) =>
-                      identityEditable &&
-                      setDraft({ ...draft, name: event.target.value })
-                    }
+                    aria-invalid={issues.some((i) => i.field === "name")}
+                    aria-describedby={editIssue?.field === "name" ? "bundle-issue" : undefined}
+                    onChange={(event) => setDraft({ ...draft, name: event.target.value })}
                   />
                 </div>
-                <div className="space-y-2">
-                  <Label>{t("serverProviderForm.basic.website")}</Label>
+                <div className="min-w-0 space-y-1.5">
+                  <Label htmlFor="bundle-field-website">{t("serverProviderForm.basic.website")}</Label>
                   <Input
+                    id="bundle-field-website"
                     type="url"
                     value={draft.websiteUrl}
-                    readOnly={!identityEditable}
-                    className={cn(
-                      !identityEditable &&
-                        "cursor-default bg-muted/40 text-muted-foreground",
-                    )}
-                    onChange={(event) =>
-                      identityEditable &&
-                      setDraft({ ...draft, websiteUrl: event.target.value })
-                    }
-                  />
-                </div>
-                <div className="space-y-2 md:col-span-2">
-                  <Label>{t("serverProviderForm.basic.notes")}</Label>
-                  <Textarea
-                    rows={2}
-                    value={draft.notes}
-                    onChange={(event) =>
-                      setDraft({ ...draft, notes: event.target.value })
-                    }
+                    onChange={(event) => setDraft({ ...draft, websiteUrl: event.target.value })}
                   />
                 </div>
               </div>
-            </Section>
-
+            )}
             <ConfigCard
-              id="bundle-card-connection"
-              title={t("providerBundle.cardConnection", {
-                defaultValue: "上游连接",
-              })}
-              icon={<KeyRound className="h-4 w-4 text-muted-foreground" />}
-              summary={connectionSummary}
-              status={<CardGapStatus gap={readiness.connection} />}
-              open={isCardOpen("connection")}
-              onOpenChange={(open) => setCardOpen("connection", open)}
+              icon={<NotebookPen className="h-4 w-4 text-muted-foreground" />}
+              id="bundle-card-identity"
+              title={t("serverProviderForm.basic.notes")}
+              summary={draft.notes}
+              open={isCardOpen("identity")}
+              onOpenChange={(open) => setCardOpen("identity", open)}
             >
-              <div className="space-y-5">
-                {credentialProfile?.credentialPolicy.mode ===
-                "managed_account" ? (
-                  <div
-                    tabIndex={-1}
-                    id={bundleValidationFieldId({ field: "account" })}
-                    className={cn(
-                      matchesBundleValidationIssue(validation, "account") &&
-                        "rounded-md border border-destructive p-3",
-                    )}
-                  >
-                    <ManagedAccountSection
-                      providerType={
-                        credentialProfile.credentialPolicy.accountProviderType
-                      }
-                      selectedAccountId={draft.accountId || null}
-                      selectedAccountGeneration={draft.accountGeneration}
-                      buddyLoginSite={draft.buddyLoginSite}
-                      onBuddyLoginSiteChange={(buddyLoginSite) => {
-                        setDraft((current) => ({ ...current, buddyLoginSite }));
-                      }}
-                      onAccountSelect={(accountId) => {
-                        const account = accounts.find(
-                          (item) => item.id === accountId,
-                        );
-                        setDraft((current) => ({
-                          ...current,
-                          accountId: accountId ?? "",
-                          accountGeneration: account?.authIdentityGeneration,
-                        }));
-                      }}
-                    />
-                    {matchesBundleValidationIssue(validation, "account") &&
-                    validation ? (
-                      <p className="mt-2 text-xs text-destructive">
-                        {validationMessage(validation)}
-                      </p>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                {familyCredentialSlots(family).length ? (
-                  <div className="grid gap-4 md:grid-cols-2">
-                    {familyCredentialSlots(family).map(
-                      ({ logical, pointer }) => {
-                        const actualPointer =
-                          Object.keys(draft.secrets).find(
-                            (slot) =>
-                              slot === pointer ||
-                              slot.endsWith(
-                                pointer.slice(pointer.lastIndexOf("/")),
-                              ),
-                          ) ?? pointer;
-                        const secret = draft.secrets[actualPointer] ?? {
-                          configured: false,
-                          value: "",
-                          clear: false,
-                        };
-                        const edit = credentialEditForBundleSecret(
-                          actualPointer,
-                          secret,
-                        );
-                        const revealedValue =
-                          revealedCredentialValues[actualPointer];
-                        const revealStatus =
-                          credentialRevealStatuses[actualPointer] ?? "idle";
-                        const value = credentialInputValue(edit, revealedValue);
-                        const loadingCurrent =
-                          edit.configured &&
-                          edit.action === "keep" &&
-                          revealStatus === "loading";
-                        const currentRevealFailed =
-                          edit.configured &&
-                          edit.action === "keep" &&
-                          revealStatus === "error";
-                        return (
-                          <div key={logical} className="space-y-2">
-                            <div className="flex min-h-6 items-center justify-between gap-2">
-                              <Label>{fieldLabel(logical)}</Label>
-                              {loadingCurrent ? (
-                                <LoaderCircle className="h-4 w-4 animate-spin text-muted-foreground" />
-                              ) : currentRevealFailed ? (
-                                <Button
-                                  type="button"
-                                  size="icon"
-                                  variant="ghost"
-                                  className="h-6 w-6"
-                                  title={t("common.retry")}
-                                  aria-label={t("common.retry")}
-                                  onClick={() =>
-                                    void retryCredentialReveal(actualPointer)
-                                  }
-                                >
-                                  <RefreshCw className="h-3.5 w-3.5" />
-                                </Button>
-                              ) : null}
-                            </div>
-                            <SecretInput
-                              id={bundleValidationFieldId({ field: "credential" })}
-                              className={fieldErrorClass(
-                                matchesBundleValidationIssue(
-                                  validation,
-                                  "credential",
-                                ),
-                              )}
-                              value={value}
-                              disabled={
-                                loadingCurrent || edit.action === "clear"
-                              }
-                              autoComplete="new-password"
-                              placeholder={
-                                loadingCurrent
-                                  ? t("serverProviderForm.credentials.loading")
-                                  : currentRevealFailed
-                                    ? t(
-                                        "serverProviderForm.credentials.loadFailedPlaceholder",
-                                      )
-                                    : t(
-                                        "serverProviderForm.credentials.placeholder",
-                                      )
-                              }
-                              onChange={(event) => {
-                                const next = updateCredentialInput(
-                                  edit,
-                                  event.target.value,
-                                  {
-                                    optional: logical === "session_token",
-                                    revealedValue,
-                                    revealStatus,
-                                  },
-                                );
-                                setDraft((current) => ({
-                                  ...current,
-                                  secrets: {
-                                    ...current.secrets,
-                                    [actualPointer]:
-                                      bundleSecretFromCredentialEdit(next),
-                                  },
-                                }));
-                              }}
-                            />
-                            {currentRevealFailed ? (
-                              <p className="text-xs text-destructive">
-                                {t("serverProviderForm.credentials.loadFailed")}
-                              </p>
-                            ) : null}
-                          </div>
-                        );
-                      },
-                    )}
-                    {credentialProfile?.formComposition === "aws" ? (
-                      <div className="space-y-2">
-                        <Label>AWS Region</Label>
-                        <Input
-                          id={bundleValidationFieldId({ field: "awsRegion" })}
-                          className={fieldErrorClass(
-                            matchesBundleValidationIssue(
-                              validation,
-                              "awsRegion",
-                            ),
-                          )}
-                          value={draft.awsRegion}
-                          onChange={(event) =>
-                            setDraft({
-                              ...draft,
-                              awsRegion: event.target.value,
-                            })
-                          }
-                        />
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                {commonEndpointEditable ? (
-                  <div className="space-y-2">
-                    <Label htmlFor="provider-bundle-endpoint">
-                      {t("serverProviderForm.endpoint.url")}
-                    </Label>
-                    <Input
-                      id={bundleValidationFieldId({ field: "endpoint" })}
-                      type="url"
-                      placeholder="https://api.example.com/v1"
-                      className={fieldErrorClass(
-                        matchesBundleValidationIssue(validation, "endpoint"),
-                      )}
-                      value={draft.endpoint}
-                      onChange={(event) =>
-                        setDraft({ ...draft, endpoint: event.target.value })
-                      }
-                    />
-                  </div>
-                ) : null}
-
-                {/* The address lives on each Surface for this family. Say so and point at
-                    it, rather than leaving a connection card that looks half-empty. */}
-                {family.endpointScope === "surface" ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed px-3 py-2.5">
-                    <span className="text-xs text-muted-foreground">
-                      {t("providerBundle.endpointPerSurfaceHint", {
-                        defaultValue:
-                          "该供应商的 API 地址与凭据在每个应用接口里单独配置。",
-                      })}
-                    </span>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="h-7 px-2 text-xs"
-                      onClick={() => { if (preferredApp) openSurface(preferredApp); }}
-                    >
-                      {t("providerBundle.goToSurfaces", {
-                        defaultValue: "前往应用接口",
-                      })}
-                      <ArrowRight className="ml-1 h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                ) : null}
-
-                <div className="space-y-2 border-t pt-4">
-                  <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <Label>
-                      {t("providerBundle.connectionTimeouts", {
-                        defaultValue: "连接与超时",
-                      })}
-                    </Label>
-                    <span className="text-xs text-muted-foreground">
-                      {t("providerBundle.timeoutHint", {
-                        defaultValue: "留空即使用全局默认值",
-                      })}
-                    </span>
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-3">
-                    {[
-                      {
-                        key: "timeoutSeconds" as const,
-                        defaultKey: "requestTimeoutSeconds" as const,
-                        label: t("providerBundle.requestTimeoutShort", {
-                          defaultValue: "请求超时",
-                        }),
-                        max: 3_600,
-                      },
-                      {
-                        key: "streamFirstByteTimeoutSeconds" as const,
-                        defaultKey: "streamFirstByteTimeoutSeconds" as const,
-                        label: t("providerBundle.firstByteTimeoutShort", {
-                          defaultValue: "首字节超时",
-                        }),
-                        max: 600,
-                      },
-                      {
-                        key: "streamIdleTimeoutSeconds" as const,
-                        defaultKey: "streamIdleTimeoutSeconds" as const,
-                        label: t("providerBundle.streamIdleTimeoutShort", {
-                          defaultValue: "流空闲超时",
-                        }),
-                        max: 3_600,
-                      },
-                    ].map(({ key, defaultKey, label, max }) => (
-                      <div key={key} className="space-y-1.5">
-                        <Label
-                          htmlFor={`provider-bundle-${key}`}
-                          className="text-xs font-normal text-muted-foreground"
-                        >
-                          {label}
-                        </Label>
-                        {/* The unit belongs in the field, not in the label: three labels
-                            each ending in "（秒）" made the row read as boilerplate. */}
-                        <div className="relative">
-                          <Input
-                            id={`provider-bundle-${key}`}
-                            type="number"
-                            min={1}
-                            max={max}
-                            step={1}
-                            value={draft.transport[key]}
-                            placeholder={
-                              requestDefaults
-                                ? String(requestDefaults[defaultKey])
-                                : undefined
-                            }
-                            className="pr-9 focus:placeholder:text-transparent [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-                            onChange={(event) =>
-                              setDraft((current) => ({
-                                ...current,
-                                transport: {
-                                  ...current.transport,
-                                  [key]: event.target.value,
-                                },
-                              }))
-                            }
-                          />
-                          <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground">
-                            {t("providerBundle.secondsUnit", {
-                              defaultValue: "秒",
-                            })}
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
+              <Label className="sr-only" htmlFor="bundle-field-notes">
+                {t("serverProviderForm.basic.notes")}
+              </Label>
+              <Textarea
+                id="bundle-field-notes"
+                rows={2}
+                value={draft.notes}
+                onChange={(event) => setDraft({ ...draft, notes: event.target.value })}
+              />
             </ConfigCard>
+
+            <ProviderConnectionSection
+              state={state}
+              family={family}
+              persisted={persisted}
+              accounts={accounts}
+              validationState={validationState}
+              requestDefaults={requestDefaults}
+              preferredApp={preferredApp}
+              openSurface={openSurface}
+              gap={readiness.connection}
+            />
 
             <ConfigCard
               id="bundle-card-surfaces"
               title={t("providerBundle.surfaces")}
               icon={<Layers className="h-4 w-4 text-muted-foreground" />}
               summary={surfacesSummary}
+              wrapSummary
               status={
                 surfaceGapCount ? (
                   <span className="inline-flex items-center gap-1.5 rounded-full bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive">
@@ -2626,259 +841,98 @@ function ActiveProviderBundleEditor({
                 if (!open) setMergingPolicies(false);
               }}
             >
-              <BundleModelPolicyFields family={family} draft={draft} setDraft={setDraft}
-                validation={validation} catalogs={modelCatalogs} expandedApp={activeApp}
+              <BundleModelPolicyFields
+                family={family}
+                draft={draft}
+                setDraft={setDraft}
+                validation={validation}
+                catalogs={modelCatalogs}
+                expandedApp={activeApp}
                 onExpandApp={(app) => disclosures.remember({ activeApp: app })}
                 onRevealApp={(app) => disclosures.reveal({ activeApp: app })}
-                merging={mergingPolicies} onMergeChange={setMergingPolicies}
+                merging={mergingPolicies}
+                onMergeChange={setMergingPolicies}
                 renderStatus={(app) => <StatusDot tone={surfaceTone(app)} />}
                 onProviderToggle={(surface, enabled) => updateSurface({ ...surface, enabled })}
-                renderSurface={(surface) => <SurfaceEditor surface={surface} validation={validation} onChange={updateSurface} />} />
+                renderSurface={(surface) => (
+                  <SurfaceEditor
+                    saved={savedBundle}
+                    error={validation ? validationMessage(validation) : undefined}
+                    surface={surface}
+                    validation={validation}
+                    onChange={updateSurface}
+                  />
+                )}
+              />
             </ConfigCard>
 
-            {draft.surfaces.map(({ app }) => {
+            <ConfigCard
+              id="bundle-card-clients"
+              title={t("providerBundle.cardClients", {
+                defaultValue: "Agent 客户端",
+              })}
+              icon={<Bot className="h-4 w-4 text-muted-foreground" />}
+              summary={<BundleClientSummary coverage={clientCoverage} />}
+              wrapSummary
+              open={isCardOpen("clients")}
+              onOpenChange={(open) => setCardOpen("clients", open)}
+            >
+              <p className="mb-3 text-xs text-muted-foreground">{t("providerEdit.clientHint")}</p>
+              {isCardOpen("clients") && (
+                <BundleClientsPanel coverage={clientCoverage} bundleId={savedBundle?.id} />
+              )}
+            </ConfigCard>
+            {draft.surfaces.map((surface) => {
+              const { app } = surface;
               const blocked = excludedProbeModel(draft, app, healthCheckConfig?.testModels[app]);
               if (!blocked) return null;
-              const policy = draft.modelPolicyScope === "global" ? draft : draft.surfaces.find((s) => s.app === app);
+              const policy = effectiveSurfacePolicy(draft, surface);
               const filter = normalizeRequestFilter(policy?.requestFilter);
               const allowed = filter?.mode === "allowlist" ? filter.models[0] : undefined;
-              return <div key={app} className="flex flex-wrap items-center gap-2 text-sm text-amber-700">
-                {t("providerBundle.probeExcluded", { app:APP_LABELS[app], model:blocked })}
-                {allowed ? <Button type="button" size="sm" variant="outline" onClick={() => setDraft((current) => ({
-                  ...current, surfaceTestModels:{...current.surfaceTestModels,[app]:allowed}
-                }))}>{t("providerBundle.probeUse",{model:allowed})}</Button> :
-                  <Button type="button" size="sm" variant="outline" onClick={() => focusIssue({ field: "surfaceTestModel", surface: app })}>{t("providerBundle.testModel")}</Button>}
-              </div>;
-            })}
-            <ConfigCard
-              id="bundle-card-diagnostics"
-              title={t("providerBundle.cardDiagnostics", {
-                defaultValue: "连通性测试",
-              })}
-              icon={<Stethoscope className="h-4 w-4 text-muted-foreground" />}
-              summary={diagnosticsSummary}
-              open={isCardOpen("diagnostics")}
-              onOpenChange={(open) => setCardOpen("diagnostics", open)}
-            >
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <Label className="shrink-0">
-                    {t("providerBundle.testApp")}
-                  </Label>
-                  <span className="inline-flex h-9 items-center gap-1.5 rounded-md border bg-muted/40 px-3 text-xs font-medium">
-                    {automaticProbeApp ? <><AppLogo app={automaticProbeApp} size={14} />{APP_LABELS[automaticProbeApp]}</> : t("oauthModelMenu.connectivityOnly")}
-                  </span>
-                </div>
-                <p className="text-xs text-muted-foreground">{t("providerBundle.automaticProbeHint")}</p>
-
-                <div className="space-y-1.5">
-                  <Label htmlFor="provider-bundle-test-model">
-                    {t("providerBundle.providerTestModel", {
-                      defaultValue: "供应商默认测试模型",
-                    })}
-                  </Label>
-                  <UpstreamModelInput
-                    id="provider-bundle-test-model"
-                    catalog={probeModel.fixedModel ? undefined : buddyCatalog}
-                    devinCatalog={devinCatalog}
-                    oauthCatalog={automaticProbeApp && !probeModel.fixedModel ? oauthCatalog([automaticProbeApp], "test") : undefined}
-                    disabled={!automaticProbeApp || Boolean(probeModel.fixedModel)}
-                    value={probeModel.fixedModel ?? draft.testModel}
-                    placeholder={probeModel.defaultModel}
-                    className="focus:placeholder:text-transparent"
-                    onValueChange={(value) =>
-                      setDraft((current) => ({
-                        ...current,
-                        testModel: value,
-                      }))
-                    }
-                  />
-                  {/* An empty field with a grey placeholder is ambiguous — it could be a
-                      default or it could be nothing. Spell the fallback out. */}
-                  {probeModel.fixedModel ? (
-                    <p className="text-xs text-muted-foreground">
-                      {t("providerBundle.testModelFollowsUpstreamHint", { model: probeModel.fixedModel })}
-                    </p>
-                  ) : !draft.testModel.trim() && probeModel.defaultModel ? (
-                    <p className="text-xs text-muted-foreground">
-                      {t("providerBundle.testModelDefaultHint", {
-                        defaultValue: "留空则使用 {{model}}",
-                        model: probeModel.defaultModel,
-                      })}
-                    </p>
-                  ) : null}
-                </div>
-
-                <Collapsible open={disclosures.values.probeOverrides === true}
-                  onOpenChange={(open) => disclosures.remember({ probeOverrides: open })}>
-                  <CollapsibleTrigger asChild>
+              return (
+                <div key={app} className="flex flex-wrap items-center gap-2 text-sm text-amber-700">
+                  {t("providerBundle.probeExcluded", { app: APP_LABELS[app], model: blocked })}
+                  {allowed ? (
                     <Button
                       type="button"
-                      variant="ghost"
                       size="sm"
-                      className="h-8 px-2 text-xs"
+                      variant="outline"
+                      onClick={() =>
+                        setDraft((current) => ({
+                          ...current,
+                          surfaceTestModels: { ...current.surfaceTestModels, [app]: allowed },
+                        }))
+                      }
                     >
-                      <ChevronDown className="mr-1.5 h-3.5 w-3.5" />
-                      {t("providerBundle.surfaceTestModelOverrides", {
-                        defaultValue: "App 特例",
-                      })}
-                      {surfaceTestModelOverrides ? (
-                        <Badge variant="secondary" className="ml-1.5">
-                          {surfaceTestModelOverrides}
-                        </Badge>
-                      ) : null}
+                      {t("providerBundle.probeUse", { model: allowed })}
                     </Button>
-                  </CollapsibleTrigger>
-                  <CollapsibleContent className="pt-3">
-                    <div className="grid gap-3 md:grid-cols-3">
-                      {enabledTestApps.map((app) => (
-                        <div key={app} className="space-y-1.5">
-                          <Label
-                            htmlFor={`provider-bundle-${app}-test-model`}
-                            className="flex items-center gap-2 text-xs font-normal text-muted-foreground"
-                          >
-                            <AppLogo app={app} size={14} />
-                            {APP_LABELS[app]}
-                          </Label>
-                          <UpstreamModelInput
-                            id={`provider-bundle-${app}-test-model`}
-                            catalog={bundleProbeModel(draft, app).fixedModel ? undefined : buddyCatalog}
-                            devinCatalog={devinCatalog}
-                            oauthCatalog={bundleProbeModel(draft, app).fixedModel ? undefined : oauthCatalog([app], "test")}
-                            disabled={Boolean(bundleProbeModel(draft, app).fixedModel)}
-                            value={bundleProbeModel(draft, app).fixedModel ?? draft.surfaceTestModels[app]}
-                            placeholder={bundleProbeModel(draft, app, healthCheckConfig?.testModels[app]).inheritedModel}
-                            className="focus:placeholder:text-transparent"
-                            onValueChange={(value) =>
-                              setDraft((current) => ({
-                                ...current,
-                                surfaceTestModels: {
-                                  ...current.surfaceTestModels,
-                                  [app]: value,
-                                },
-                              }))
-                            }
-                          />
-                        </div>
-                      ))}
-                    </div>
-                  </CollapsibleContent>
-                </Collapsible>
-              </div>
-            </ConfigCard>
-
-            {codexDriverOptions ||
-            grokDriverOptions ||
-            draft.familyId === "family.trae_raw_chat" ||
-            draft.familyId === "family.trae_raw_chat_intl" ? (
-              <ConfigCard
-                id="bundle-card-features"
-                title={t("providerBundle.cardFeatures", {
-                  defaultValue: "功能开关",
-                })}
-                icon={
-                  <SlidersHorizontal className="h-4 w-4 text-muted-foreground" />
-                }
-                summary={featuresSummary}
-                open={isCardOpen("features")}
-                onOpenChange={(open) => setCardOpen("features", open)}
-              >
-                <div className="space-y-5">
-                  {draft.familyId === "family.trae_raw_chat" ||
-                  draft.familyId === "family.trae_raw_chat_intl" ? (
-                    <Label className="flex items-center gap-2">
-                      <Checkbox
-                        checked={draft.surfaces.some(
-                          (surface) =>
-                            surface.driverOptions.traeToolSimulationEnabled === true,
-                        )}
-                        onCheckedChange={(checked) =>
-                          setDraft((current) => ({
-                            ...current,
-                            surfaces: current.surfaces.map((surface) => ({
-                              ...surface,
-                              driverOptions: {
-                                ...surface.driverOptions,
-                                traeToolSimulationEnabled: checked === true,
-                              },
-                            })),
-                          }))
-                        }
-                      />
-                      {t("traeOauth.toolSimulation", {
-                        defaultValue: "启用工具提示词模拟（由模型遵从提示词生成调用）",
-                      })}
-                    </Label>
-                  ) : null}
-
-                  {codexDriverOptions ? (
-                    <CodexFeatureOptions
-                      values={{
-                        codexServiceTier: draft.surfaces.find(
-                          (surface) => surface.driverOptions.codexServiceTier,
-                        )?.driverOptions.codexServiceTier ?? (
-                          draft.surfaces.some((surface) => surface.driverOptions.codexFastMode === true)
-                            ? "priority" : "standard"
-                        ),
-                        codexImageGenerationEnabled: draft.surfaces.some(
-                          (surface) =>
-                            surface.driverOptions
-                              .codexImageGenerationEnabled === true,
-                        ),
-                        codexChatImageAutoInject: draft.surfaces.some(
-                          (surface) => surface.driverOptions.codexChatImageAutoInject === true,
-                        ),
-                        codexImageResponsesModel: draft.surfaces.find(
-                          (surface) => surface.driverOptions.codexImageResponsesModel,
-                        )?.driverOptions.codexImageResponsesModel ?? "",
-                        codexImageTransport: draft.surfaces.find(
-                          (surface) => surface.driverOptions.codexImageTransport,
-                        )?.driverOptions.codexImageTransport ?? "responses",
-                        codexWebsocketEnabled: draft.surfaces.some(
-                          (surface) =>
-                            surface.driverOptions.codexWebsocketEnabled ===
-                            true,
-                        ),
-                      }}
-                      onChange={setDriverOption}
-                    />
-                  ) : null}
-                  {grokDriverOptions ? (
-                    <div className="space-y-2">
-                      {codexDriverOptions ? (
-                        <Label>
-                          {t("grokOauth.featureOptionsTitle", {
-                            defaultValue: "Grok OAuth 媒体能力",
-                          })}
-                        </Label>
-                      ) : null}
-                      <GrokFeatureOptions
-                        providerId={bundle?.surfaces.codex?.provider.id}
-                        values={{
-                          grokImageGenerationEnabled: draft.surfaces.some(
-                            (surface) =>
-                              surface.driverOptions
-                                .grokImageGenerationEnabled === true,
-                          ),
-                          grokImageEditEnabled: draft.surfaces.some(
-                            (surface) =>
-                              surface.driverOptions.grokImageEditEnabled ===
-                              true,
-                          ),
-                          grokVideoGenerationEnabled: draft.surfaces.some(
-                            (surface) =>
-                              surface.driverOptions
-                                .grokVideoGenerationEnabled === true,
-                          ),
-                        }}
-                        onChange={setGrokDriverOption}
-                      />
-                    </div>
-                  ) : null}
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => focusIssue({ field: "surfaceTestModel", surface: app })}
+                    >
+                      {t("providerBundle.testModel")}
+                    </Button>
+                  )}
                 </div>
-              </ConfigCard>
-            ) : null}
+              );
+            })}
+            <ProviderDiagnosticsSection
+              state={state}
+              healthCheckConfig={healthCheckConfig}
+              savedBundle={savedBundle}
+              modelCatalogs={modelCatalogs}
+              enabledTestApps={enabledTestApps}
+            />
 
+            <ProviderFeaturesSection
+              state={state}
+              providerId={savedBundle?.surfaces.codex?.provider.id}
+              codexDriverOptions={codexDriverOptions}
+              grokDriverOptions={grokDriverOptions}
+            />
             {codexControlTarget ? (
               <ConfigCard
                 id="bundle-card-account-ops"
@@ -2893,6 +947,13 @@ function ActiveProviderBundleEditor({
                 onOpenChange={(open) => setCardOpen("accountOps", open)}
               >
                 <div className="space-y-6">
+                  <p className="text-sm text-muted-foreground break-all">
+                    {t("providerEdit.opsTarget", {
+                      account: codexControlAccount
+                        ? managedAuthAccountLabel(codexControlAccount)
+                        : codexControlTarget.accountId,
+                    })}
+                  </p>
                   <CodexBankedResetPanel
                     accountId={codexControlTarget.accountId}
                     providerId={codexControlTarget.providerId}
@@ -2900,9 +961,7 @@ function ActiveProviderBundleEditor({
                     workspaceId={codexControlWorkspaceId}
                   />
                   <div className="space-y-3 border-t pt-5">
-                    <h3 className="text-sm font-semibold">
-                      {t("codexReferrals.sectionTitle")}
-                    </h3>
+                    <h3 className="text-sm font-semibold">{t("codexReferrals.sectionTitle")}</h3>
                     <CodexReferralPanel
                       providerId={codexControlTarget.providerId}
                       expectedRevision={codexControlTarget.expectedRevision}
@@ -2911,41 +970,48 @@ function ActiveProviderBundleEditor({
                 </div>
               </ConfigCard>
             ) : null}
-            {bundle && !duplicate ? (
-              <ConfigCard
-                id="bundle-card-clients"
-                title={t("providerBundle.cardClients", {
-                  defaultValue: "Agent 客户端",
-                })}
-                icon={<Bot className="h-4 w-4 text-muted-foreground" />}
-                summary={t("providerBundle.cardClientsSummary", {
-                  defaultValue: "已验证客户端 · 近期客户端观测",
-                })}
-                open={isCardOpen("clients")}
-                onOpenChange={(open) => setCardOpen("clients", open)}
-              >
-                {isCardOpen("clients") ? <BundleClientsPanel bundle={bundle} /> : null}
-              </ConfigCard>
-            ) : null}
           </div>
         ) : null}
 
-        {(showShareStep || !!shareDraft.baseline) ? (
+        {showShareStep || !!shareDraft.baseline ? (
           <div
             hidden={!showShareStep}
             id="bundle-section-share"
-            role="tabpanel"
-            aria-labelledby="bundle-tab-share"
+            role={persisted ? "region" : "tabpanel"}
+            aria-labelledby={persisted ? "bundle-card-share" : "bundle-tab-share"}
+            className="min-w-0 space-y-3"
             ref={shareSectionRef}
           >
-            {shareDirty &&
-            existingShare &&
-            shareDraft.baseline?.configRevision !==
-              existingShare.configRevision ? (
+            {!persisted && (
+              <div className="space-y-1 rounded-lg border bg-muted/30 p-3 text-sm [overflow-wrap:anywhere]">
+                <h2 className="font-semibold">{draft.name || title}</h2>
+                {accountLabel && <p>{accountLabel}</p>}
+                <p>{surfacesSummary}</p>
+              </div>
+            )}
+            {shareUnavailable && (
+              <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
+                {t(sharesQuery.isError ? "providerEdit.shareLoadFailed" : "providerEdit.shareLoading")}
+                {sharesQuery.isError && (
+                  <Button type="button" variant="outline" onClick={() => void sharesQuery.refetch()}>
+                    {t("providerEdit.refresh")}
+                  </Button>
+                )}
+              </div>
+            )}
+            {(sync?.status === "pending" || sync?.status === "rejected") && (
               <div
-                role="alert"
-                className="mb-3 flex items-center gap-3 text-sm text-warning"
+                role="status"
+                className="flex flex-wrap items-center gap-2 text-sm text-warning [overflow-wrap:anywhere]"
               >
+                {syncStatus} {shareAccessError ?? sync.message}
+                <Button type="button" size="sm" variant="outline" onClick={() => void sharesQuery.refetch()}>
+                  {t("providerEdit.refresh")}
+                </Button>
+              </div>
+            )}
+            {shareConflict ? (
+              <div role="alert" className="mb-3 flex flex-wrap items-center gap-3 text-sm text-warning">
                 <span>{t("share.userLimit.remoteChanged")}</span>
                 <Button
                   type="button"
@@ -2953,58 +1019,105 @@ function ActiveProviderBundleEditor({
                   disabled={saving}
                   onClick={() => {
                     const next = createBundleShareDraft(existingShare);
-                    shareBaselineRef.current = stableStringify(next);
-                    setShareDraft(next);
+                    resetShare(next);
+                    dismissAccessError();
+                    setSaveError(null);
                   }}
                 >
                   {t("share.userLimit.reloadShare")}
                 </Button>
               </div>
             ) : null}
-            <fieldset disabled={saving} className="min-w-0">
-              <BundleShareEditor
+            <fieldset disabled={saving || shareUnavailable} className="min-w-0">
+              <ProviderShareSection
+                syncStatus={
+                  shareUnavailable
+                    ? t(sharesQuery.isError ? "providerEdit.shareLoadFailed" : "providerEdit.shareLoading")
+                    : syncStatus
+                }
+                loading={shareUnavailable && !sharesQuery.data}
                 draft={shareDraft}
                 grokMedia={grokDriverOptions}
                 onChange={setShareDraft}
                 ownerEmail={ownerEmail}
                 shareUrl={shareUrl}
-                disabled={saving}
+                disabled={saving || shareUnavailable}
                 accessError={shareAccessError}
-                onAccessErrorDismiss={() => setShareAccessError(null)}
+                onAccessErrorDismiss={dismissAccessError}
               />
             </fieldset>
           </div>
         ) : null}
       </div>
 
-      <div className="sticky bottom-0 z-20 flex flex-wrap items-center justify-end gap-2 bg-background/95 py-4 backdrop-blur">
-        <Button
-          type="button"
-          variant="outline"
-          onClick={closeGuard.requestClose}
-          disabled={saving}
+      {!showFamilyStep && impacts.length > 0 && (
+        <div className="space-y-1 rounded-md border border-amber-500/60 bg-amber-500/10 p-3 text-sm [overflow-wrap:anywhere]">
+          <strong>{t("providerEdit.impact")}</strong>
+          {impacts.map((item, index) => (
+            <p key={index}>{item}</p>
+          ))}
+        </div>
+      )}
+      {validation && (
+        <div
+          className="rounded-md border border-destructive/50 bg-destructive/5 p-3 text-sm text-destructive [overflow-wrap:anywhere]"
+          role="alert"
         >
+          {validationMessage(validation)}
+        </div>
+      )}
+      {saveError && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/50 bg-destructive/5 p-3 text-sm text-destructive [overflow-wrap:anywhere]"
+        >
+          {saveError}
+        </div>
+      )}
+      <div className="sticky bottom-0 z-20 flex flex-wrap items-center justify-end gap-2 border-t bg-background/95 py-3 backdrop-blur">
+        <div className="mr-auto min-w-0 basis-full text-xs text-muted-foreground sm:flex-1 sm:basis-auto">
+          <span role="status">
+            {stage
+              ? t("providerEdit.saving_" + stage)
+              : shareSavePending
+                ? t("providerEdit.sharePending")
+                : changes}
+          </span>
+          {!saving && !showFamilyStep && editIssue && (
+            <button
+              type="button"
+              id="bundle-issue"
+              className="ml-1 max-w-full truncate align-middle text-destructive underline underline-offset-2 focus-visible:outline-offset-[-2px]"
+              onClick={() => {
+                setValidation(editIssue);
+                focusIssue(editIssue);
+              }}
+            >
+              {t("providerEdit.issues", { count: issues.length || 1 })} · {validationMessage(editIssue)}
+            </button>
+          )}
+        </div>
+        <Button type="button" variant="outline" onClick={closeGuard.requestClose} disabled={saving}>
           {t("common.cancel")}
         </Button>
         {!persisted && createStep !== "family" ? (
-          <Button
-            type="button"
-            variant="outline"
-            onClick={retreatCreateStep}
-            disabled={saving}
-          >
+          <Button type="button" variant="outline" onClick={retreatCreateStep} disabled={saving}>
             {t("common.previous")}
           </Button>
         ) : null}
         {!persisted && createStep !== "share" ? (
-          <Button type="button" onClick={advanceCreateStep} disabled={saving}>
+          <Button
+            type="button"
+            onClick={advanceCreateStep}
+            disabled={saving || mergingPolicies || (createStep === "family" && !selectionVisible)}
+          >
             {t("common.next")}
           </Button>
         ) : (
           <Button
             type="button"
             onClick={() => void submit()}
-            disabled={saving || mergingPolicies || (persisted && !dirty)}
+            disabled={saving || mergingPolicies || shareUnavailable || shareConflict || (persisted && !dirty)}
           >
             {saving ? (
               <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />
@@ -3015,6 +1128,20 @@ function ActiveProviderBundleEditor({
           </Button>
         )}
       </div>
+      <ConfirmDialog
+        isOpen={!!pendingFamily}
+        title={t("providerEdit.switchTitle")}
+        message={t("providerEdit.switchMessage")}
+        confirmText={t("providerEdit.switchConfirm")}
+        cancelText={t("provider.unsavedChanges.keepEditing")}
+        variant="destructive"
+        zIndex="top"
+        onCancel={() => setPendingFamily(undefined)}
+        onConfirm={() => {
+          if (pendingFamily) applyFamily(pendingFamily);
+          setPendingFamily(undefined);
+        }}
+      />
       <ConfirmDialog
         isOpen={rebindConfirmation !== null}
         title={t("providerBundle.rebindTitle")}
@@ -3036,9 +1163,7 @@ function ActiveProviderBundleEditor({
         confirmDisabled={saving}
         variant="info"
         zIndex="top"
-        onConfirm={() =>
-          rebindConfirmation ? submit(rebindConfirmation) : undefined
-        }
+        onConfirm={() => (rebindConfirmation ? submit(rebindConfirmation) : undefined)}
         onCancel={() => setRebindConfirmation(null)}
       />
       <ConfirmDialog

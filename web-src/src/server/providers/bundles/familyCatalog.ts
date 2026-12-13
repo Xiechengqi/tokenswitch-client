@@ -114,6 +114,8 @@ export function familyGroupId(familyId: string): FamilyGroupId {
  */
 const FAMILY_LABEL_KEYS: Record<string, string> = {
   "family.custom_http": "providerBundle.familyCustom",
+  "family.bailian_coding_plan_cn": "providerEdit.bailianCn",
+  "family.bailian_coding_plan_global": "providerEdit.bailianGlobal",
 };
 
 export function familyLabel(
@@ -130,6 +132,11 @@ export function familyLabel(
  */
 const FAMILY_SEARCH_ALIASES: Record<string, string[]> = {
   "family.custom_http": ["custom http", "自定义", "自訂", "カスタム"],
+  "family.zhipu_glm_cn": ["智谱", "智譜"],
+  "family.zhipu_glm_global": ["智谱", "智譜"],
+  "family.volcengine_coding_plan": ["火山引擎"],
+  "family.xiaomi_mimo_token_plan": ["小米"],
+  "family.xiaomi_mimo_token_plan_sgp": ["小米"],
   "family.kimi_code": ["kimi code oauth", "kimi code"],
   "family.kimi_coding_api_key": ["kimi code api key"],
   "family.qoder_cosy": ["qoder cosy"],
@@ -140,11 +147,11 @@ const FAMILY_SEARCH_ALIASES: Record<string, string[]> = {
   "family.trae_solo": ["trae", "trae cn solo"],
   "family.trae_raw_chat": ["trae", "trae cn raw"],
   "family.trae_raw_chat_intl": ["trae", "trae intl raw"],
-  "family.bailian_coding_plan_cn": ["alibaba", "alibaba china"],
+  "family.bailian_coding_plan_cn": ["alibaba", "alibaba china", "百炼", "百煉", "中国站", "中國站"],
   "family.bailian_coding_plan_global": [
     "alibaba",
     "alibaba global",
-    "alibaba singapore",
+    "alibaba singapore", "百炼", "百煉", "国际站", "國際站",
   ],
 };
 

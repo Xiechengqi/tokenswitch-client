@@ -1,0 +1,287 @@
+import type { ShareRouterSync } from "@/lib/api/share";
+import { GrantReviewCancelled } from "@/lib/grant-capability-preview";
+import { HttpResponseError, readWebSessionToken } from "@/lib/runtime";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
+
+import type { ProviderBundleView } from "@/lib/api/providers";
+import { providersApi } from "@/lib/api/providers";
+import { managedAccountKeys, shareKeys } from "@/lib/query";
+import type { useProviderValidation } from "./useProviderValidation";
+import {
+  createBundleShareDraft,
+  prepareBundleShare,
+  shareLimitState,
+  isValidShareSlug,
+  saveBundleShare,
+  bundleShareSaveNotice,
+  shareAccessErrorKey,
+  type BundleShareSaveAttempt,
+} from "./bundleShare";
+import {
+  editProviderBundleDraft,
+  toProviderBundleWriteDraft,
+  type BundleValidationIssue,
+} from "./bundleDraft";
+import {
+  applyBundleProviderSave,
+  BundleSaveUncertainError,
+  prepareBundleProviderSave,
+  reconcileBundleSaveDraft,
+  type BundleRebindConfirmation,
+} from "./bundleSave";
+import { bundleCredentialConflict, isBundleRefreshConflict } from "./bundleErrors";
+import { firstBundleValidationIssue } from "./bundleValidation";
+
+import type { useProviderDraft } from "./useProviderDraft";
+
+export function useProviderSave({
+  state,
+  initial,
+  validationState,
+  focusIssue,
+  openShare,
+  onSaved,
+  mergingPolicies,
+  shareUnavailable,
+}: {
+  state: ReturnType<typeof useProviderDraft>;
+  initial?: ProviderBundleView;
+  validationState: ReturnType<typeof useProviderValidation>;
+  focusIssue: (issue: BundleValidationIssue) => void;
+  openShare: (field?: string) => void;
+  onSaved: (bundle: ProviderBundleView) => void;
+  mergingPolicies: boolean;
+  shareUnavailable: boolean;
+}) {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const {
+    draft,
+    shareDraft,
+    resetProvider,
+    resetShare,
+    providerDirty,
+    existingShare,
+    remoteChanged,
+    setShareSavePending,
+  } = state;
+  const { validationMessage, setValidation } = validationState;
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [savedBundle, setSavedBundle] = useState(initial);
+  const shareSaveAttempt = useRef<BundleShareSaveAttempt>();
+  // If an idempotent save lost its response the polling query may have
+  // already advanced. Only the exact request, session and provider revision
+  // may replay the existing operation. An edited draft must resolve conflicts.
+  const attempt = shareSaveAttempt.current;
+  const canReplay =
+    !!attempt &&
+    attempt.draft === shareDraft &&
+    !providerDirty &&
+    attempt.providerRevision === savedBundle?.revision &&
+    attempt.params.bundleId === draft.id &&
+    attempt.session === readWebSessionToken();
+  const shareConflict = remoteChanged && !canReplay;
+  const [receipt, setReceipt] = useState<{ id: string; revision: number; sync: ShareRouterSync }>();
+  const matchingReceipt =
+    receipt &&
+    receipt.id === shareDraft.baseline?.shareId &&
+    receipt.revision === shareDraft.baseline.configRevision
+      ? receipt.sync
+      : undefined;
+  const reported = existingShare?.routerSync;
+  const sync =
+    matchingReceipt &&
+    (remoteChanged || !reported || (reported.status === "pending" && matchingReceipt.status === "rejected"))
+      ? matchingReceipt
+      : reported;
+  const [stage, setStage] = useState<"provider" | "share" | "sync" | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [localShareError, setLocalShareError] = useState<string | null>(null);
+  useEffect(() => {
+    setLocalShareError(null);
+  }, [shareDraft]);
+  const [rebindConfirmation, setRebindConfirmation] = useState<BundleRebindConfirmation | null>(null);
+  const [shareAccessError, setShareAccessError] = useState<string | null>(null);
+  const submit = async (confirmation?: BundleRebindConfirmation) => {
+    if (savingRef.current || mergingPolicies) return;
+    setSaveError(null);
+    setLocalShareError(null);
+    const nextValidation = firstBundleValidationIssue(draft);
+    setValidation(nextValidation);
+    if (nextValidation) {
+      toast.error(validationMessage(nextValidation));
+      focusIssue(nextValidation);
+      return;
+    }
+    if (shareUnavailable || shareConflict || (remoteChanged && attempt?.session !== readWebSessionToken())) {
+      setRebindConfirmation(null);
+      openShare();
+      return;
+    }
+    // A new, disabled Share has no settings to write. An existing paused
+    // Share still owns its slug, quotas and grants, and must be validated.
+    const effectiveShare =
+      !shareDraft.enabled && !shareDraft.baseline ? createBundleShareDraft() : shareDraft;
+    try {
+      prepareBundleShare(effectiveShare);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setRebindConfirmation(null);
+      setLocalShareError(message);
+      toast.error(message);
+      openShare(
+        shareDraft.subdomain && !isValidShareSlug(shareDraft.subdomain)
+          ? "bundle-share-subdomain"
+          : shareLimitState(shareDraft.tokenLimit, shareDraft.baseline?.tokenLimit) === "invalid"
+            ? "bundle-share-token-limit"
+            : shareLimitState(shareDraft.parallelLimit, shareDraft.baseline?.parallelLimit) === "invalid"
+              ? "bundle-share-parallel-limit"
+              : undefined,
+      );
+      return;
+    }
+    setStage("provider");
+    savingRef.current = true;
+    setSaving(true);
+    setShareAccessError(null);
+    const session = readWebSessionToken();
+    let providerSaved = false;
+    try {
+      if (draft.familyId === "family.custom_http") {
+        await providersApi.validateBundleDraft(toProviderBundleWriteDraft(draft), shareDraft.enabled);
+      }
+      const result = confirmation
+        ? {
+            kind: "saved" as const,
+            bundle: await applyBundleProviderSave(draft, confirmation),
+          }
+        : await prepareBundleProviderSave(draft, savedBundle);
+      if (result.kind === "confirm") {
+        setRebindConfirmation(result.confirmation);
+        return;
+      }
+      const saved = result.bundle;
+      providerSaved = true;
+      setSavedBundle(saved);
+      setStage("share");
+      setRebindConfirmation(null);
+      resetProvider(editProviderBundleDraft(saved));
+      setShareSavePending(true);
+      const savedShare = await saveBundleShare(saved.id, effectiveShare, existingShare, {
+        providerRevision: saved.revision,
+        session,
+        attempt: shareSaveAttempt,
+      });
+      const savedShareDraft = savedShare ? createBundleShareDraft(savedShare) : shareDraft;
+      resetShare(savedShareDraft);
+      setReceipt(
+        savedShare?.routerSync
+          ? { id: savedShare.id, revision: savedShare.configRevision, sync: savedShare.routerSync }
+          : undefined,
+      );
+      setStage("sync");
+      await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: ["provider-bundles"] }),
+        queryClient.invalidateQueries({ queryKey: shareKeys.list() }),
+        queryClient.invalidateQueries({ queryKey: managedAccountKeys.all }),
+      ]);
+      // Only a save the Router holds reads as success. The Client reports it
+      // in `routerSync`; nothing here is inferred from revisions or text.
+      const notice = bundleShareSaveNotice(savedShare);
+      if (notice.kind === "rejected") {
+        // Saved here, but the Router keeps serving the previous version, so
+        // the editor stays open beside the reason.
+        const reason = notice.accessErrorKey
+          ? t(notice.accessErrorKey)
+          : t("providerBundle.shareRouterRejected", {
+              error: notice.detail ?? "",
+            });
+        if (notice.accessErrorKey) setShareAccessError(reason);
+        openShare();
+        toast.error(reason, { duration: 15_000 });
+        return;
+      }
+      if (notice.kind === "pending") {
+        toast.warning(t("providerBundle.shareRouterPending"), {
+          description: notice.detail,
+          duration: 15_000,
+        });
+        openShare();
+        return;
+      } else {
+        toast.success(t("providerBundle.saved", { defaultValue: "供应商已保存" }));
+      }
+      onSaved(saved);
+    } catch (error) {
+      setRebindConfirmation(null);
+      if (error instanceof BundleSaveUncertainError && error.latest) {
+        const latest = error.latest;
+        const recovered = reconcileBundleSaveDraft(draft, latest);
+        if (recovered) {
+          setSavedBundle(latest);
+          resetProvider(recovered, editProviderBundleDraft(latest));
+          setShareSavePending(true);
+        }
+      }
+      await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: ["provider-bundles"] }),
+        queryClient.invalidateQueries({ queryKey: shareKeys.list() }),
+        queryClient.invalidateQueries({ queryKey: managedAccountKeys.all }),
+      ]);
+      if (error instanceof GrantReviewCancelled) {
+        setSaveError(t("providerEdit.reviewPending"));
+        openShare();
+        return;
+      }
+      const conflict = bundleCredentialConflict(error, t);
+      if (conflict) {
+        setValidation(conflict);
+        focusIssue(conflict);
+      }
+      // The Router refused (or could not confirm) the access mode before
+      // anything was saved; the reason belongs beside the access field.
+      const accessErrorKey = error instanceof HttpResponseError ? shareAccessErrorKey(error.code) : null;
+      const accessError = accessErrorKey ? t(accessErrorKey) : null;
+      if (accessError) setShareAccessError(accessError);
+      const message =
+        accessError ?? conflict?.message ?? (error instanceof Error ? error.message : String(error));
+      const failure =
+        providerSaved && (providerDirty || !savedBundle)
+          ? t("providerBundle.shareSaveFailed", { error: message })
+          : error instanceof BundleSaveUncertainError
+            ? t(error.latest ? "providerBundle.saveUncertainReadBack" : "providerBundle.saveUncertain", {
+                diagnostics: error.diagnostics,
+              })
+            : isBundleRefreshConflict(error)
+              ? t("providerBundle.saveConflict", { error: message })
+              : message;
+      setSaveError(conflict || accessError ? null : failure);
+      if (providerSaved && !conflict) openShare();
+      toast.error(failure);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+      setStage(null);
+    }
+  };
+
+  return {
+    submit,
+    sync,
+    shareConflict,
+    saving,
+    savedBundle,
+    stage,
+    saveError: localShareError ?? saveError,
+    setSaveError,
+    rebindConfirmation,
+    setRebindConfirmation,
+    shareAccessError:
+      matchingReceipt?.status === "rejected" && sync?.status === "synced" ? null : shareAccessError,
+    setShareAccessError,
+  };
+}

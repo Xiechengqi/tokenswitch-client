@@ -586,6 +586,14 @@
       "notes": "Administrator imports an owned Muse Web session as a new account."
     },
     {
+      "name": "muse_recheck_subscription",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "accounts",
+      "notes": "Administrator retries key issuance after a subscription change for this Muse account generation."
+    },
+    {
       "name": "muse_web_quota",
       "workspaceAccess": "tenant",
       "support": "native",
@@ -727,6 +735,24 @@
       "implemented": true,
       "feature": "settings",
       "notes": "Server web runtime shim."
+    },
+    {
+      "name": "get_codex_banked_reset_policy",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "settings",
+      "endpoint": "POST /web-api/invoke/get_codex_banked_reset_policy",
+      "notes": "Read the bound account reset policy and local execution status."
+    },
+    {
+      "name": "set_codex_banked_reset_policy",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "settings",
+      "endpoint": "POST /web-api/invoke/set_codex_banked_reset_policy",
+      "notes": "Update the administrator-authorized deadline policy for the bound Codex account."
     },
     {
       "name": "preview_codex_reset_reconciliation",

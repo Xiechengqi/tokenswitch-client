@@ -1,6 +1,6 @@
+import { policySummary } from "./modelPolicySummary";
 import { useId, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
-import type { TFunction } from "i18next";
 import { ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -16,12 +16,12 @@ import {
 import { APP_LABELS, AppLogo } from "./bundleApps";
 import { BuddyReasoningNotice } from "./BuddyModelSelector";
 import {
+  effectiveSurfacePolicy,
   changeModelPolicyScope,
   defaultUpstreamModelForFamily,
   modelPoliciesForFamily,
   modelPoliciesForSurface,
   modelPolicySignature,
-  normalizeRequestFilter,
   perAppModelPoliciesDiffer,
   requiresPerAppModelPolicy,
   supportsPerAppModelPolicy,
@@ -76,19 +76,6 @@ export function sharedModelPolicySurfaces(draft: ProviderBundleEditorDraft) {
     : [];
 }
 
-function policySummary(policy: Policy, t: TFunction) {
-  if (policy.modelPolicy === "single")
-    return [t("providerBundle.modelSingle"), policy.upstreamModel.trim()].filter(Boolean).join(" · ");
-  const filter = normalizeRequestFilter(policy.requestFilter);
-  return filter
-    ? [
-        t("providerBundle.modelPassthrough"),
-        t("providerBundle.filter_" + filter.mode),
-        filter.models.join(", "),
-      ].join(" · ")
-    : t("providerBundle.allPassthrough");
-}
-
 function ModelFields({
   policy,
   allowed,
@@ -120,7 +107,11 @@ function ModelFields({
         {locked ? (
           <span className="text-sm">
             {t("providerBundle.modelProfileFixed")} ·{" "}
-            {t(policy.modelPolicy === "single" ? "providerBundle.modelSingle" : "providerBundle.modelPassthrough")}
+            {t(
+              policy.modelPolicy === "single"
+                ? "providerBundle.modelSingle"
+                : "providerBundle.modelPassthrough",
+            )}
           </span>
         ) : (
           <Tabs
@@ -131,7 +122,9 @@ function ModelFields({
                 onChange({
                   modelPolicy,
                   upstreamModel:
-                    modelPolicy === "single" && !policy.upstreamModel.trim() ? defaultModel : policy.upstreamModel,
+                    modelPolicy === "single" && !policy.upstreamModel.trim()
+                      ? defaultModel
+                      : policy.upstreamModel,
                 });
             }}
           >
@@ -157,6 +150,7 @@ function ModelFields({
               zenCatalog={catalogs.zenCatalog}
               oauthCatalog={catalogs.oauthCatalog(fixedApps, "fixed")}
               id={"bundle-field-upstreamModel" + suffix}
+              aria-invalid={invalid}
               aria-label={t("serverProviderForm.model.upstreamModel")}
               placeholder={defaultModel || t("serverProviderForm.model.upstreamModel")}
               className={cn(
@@ -261,7 +255,10 @@ export function BundleModelPolicyFields({
   const showShared =
     shared &&
     (sharedPanel.open ||
-      (!renderSurface && !!validation && !validation.surface && ["modelPolicy", "upstreamModel"].includes(validation.field)));
+      (!renderSurface &&
+        !!validation &&
+        !validation.surface &&
+        ["modelPolicy", "upstreamModel"].includes(validation.field)));
   function openShared() {
     sharedPanel.show(true);
     sharedTrigger.current?.focus();
@@ -272,16 +269,15 @@ export function BundleModelPolicyFields({
     const allowed = modelPoliciesForSurface(surface);
     const usesSharedPolicy = sharedSurfaces.includes(surface);
     const followsShared = usesSharedPolicy && multi;
-    // A template may fix the mode to passthrough while still taking the shared filter.
-    let effective: Policy = surface;
-    if (usesSharedPolicy) {
-      effective = allowed.length > 1 ? draft : { ...surface, requestFilter: draft.requestFilter };
-    }
+    const effective = effectiveSurfacePolicy(draft, surface);
     const binding = shareApps?.[app];
     const canCollapse = multi || !!renderSurface;
     const expanded = expandedApp === app || !canCollapse;
     const hasDetail = !!renderSurface || !followsShared;
-    const summary = [allowed.length === 1 && t("providerBundle.modelProfileFixed"), policySummary(effective, t)]
+    const summary = [
+      allowed.length === 1 && t("providerBundle.modelProfileFixed"),
+      policySummary(effective, t),
+    ]
       .filter(Boolean)
       .join(" · ");
     const panelId = id + "-" + app;
@@ -392,7 +388,10 @@ export function BundleModelPolicyFields({
             <span className="text-sm">{t(scopeLabel)}</span>
           ) : (
             <Tabs value={draft.modelPolicyScope} onValueChange={changeScope}>
-              <TabsList aria-label={t("providerBundle.modelScope")} className="h-auto border bg-muted/40 p-0.5">
+              <TabsList
+                aria-label={t("providerBundle.modelScope")}
+                className="h-auto border bg-muted/40 p-0.5"
+              >
                 <TabsTrigger value="global" disabled={merging} className={tabStyle}>
                   {t("providerBundle.modelScopeGlobal")}
                 </TabsTrigger>
@@ -417,11 +416,16 @@ export function BundleModelPolicyFields({
                 checked={s.app === mergeApp}
                 onChange={() => setMergeApp(s.app)}
               />
-              <span>{APP_LABELS[s.app]} · {policySummary(s, t)}</span>
+              <span>
+                {APP_LABELS[s.app]} · {policySummary(s, t)}
+              </span>
             </label>
           ))}
           {mergeSource && (
-            <div aria-live="polite" className="min-w-0 [overflow-wrap:anywhere] text-xs text-muted-foreground">
+            <div
+              aria-live="polite"
+              className="min-w-0 [overflow-wrap:anywhere] text-xs text-muted-foreground"
+            >
               {draft.surfaces
                 .filter((s) => modelPolicySignature(s) !== modelPolicySignature(mergeSource))
                 .map((s) => (

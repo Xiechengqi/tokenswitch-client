@@ -41,7 +41,7 @@ describe("bundleReadiness", () => {
   it("clears once the shared connection is configured", () => {
     const draft = fillModels({
       ...createProviderBundleDraft(familyById("family.openai_oauth")!),
-      accountId: "account-1",
+      accountId: "account-1", accountGeneration: 1,
     });
     const readiness = bundleReadiness(draft);
     expect(readiness.connection).toBeNull();

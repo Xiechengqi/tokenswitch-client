@@ -20,19 +20,12 @@ import {
   familySupportedApps,
   filterFamilies,
   groupFamilies,
-  recommendedFamilyId,
   type FamilyAuthKind,
   type FamilyCategoryId,
 } from "./familyCatalog";
 import { APP_LABELS, AppLogo } from "./bundleApps";
 
-function FamilyLogo({
-  family,
-  label,
-}: {
-  family: ProviderFamilySpec;
-  label: string;
-}) {
+function FamilyLogo({ family, label }: { family: ProviderFamilySpec; label: string }) {
   const profile = profileById(family.credentialProfileId);
   const preset = profile ? createDraftForProfile(profile) : undefined;
   return (
@@ -88,11 +81,11 @@ function categoryLabel(
 export function FamilyPicker({
   selectedFamilyId,
   onSelect,
-  onAutoSelect,
+  onSelectionVisible,
 }: {
   selectedFamilyId: string;
   onSelect: (familyId: string) => void;
-  onAutoSelect?: (familyId: string) => void;
+  onSelectionVisible: (visible: boolean) => void;
 }) {
   const { t } = useTranslation();
   const [query, setQuery] = useState("");
@@ -101,26 +94,13 @@ export function FamilyPicker({
     () => filterFamilies(providerRegistry.families, query, appFilter),
     [appFilter, query],
   );
-  const groups = useMemo(
-    () => groupFamilies(visibleFamilies),
-    [visibleFamilies],
-  );
-  const selectedFamily =
-    visibleFamilies.find((family) => family.familyId === selectedFamilyId) ??
-    visibleFamilies.find(
-      (family) => family.familyId === recommendedFamilyId(visibleFamilies),
-    ) ??
-    visibleFamilies[0];
+  const groups = useMemo(() => groupFamilies(visibleFamilies), [visibleFamilies]);
+  const selectedFamily = visibleFamilies.find((family) => family.familyId === selectedFamilyId);
 
+  // Filtering is navigation. Only clicking a result may replace the draft.
   useEffect(() => {
-    if (
-      visibleFamilies.length === 0 ||
-      visibleFamilies.some((family) => family.familyId === selectedFamilyId)
-    ) {
-      return;
-    }
-    (onAutoSelect ?? onSelect)(recommendedFamilyId(visibleFamilies));
-  }, [onAutoSelect, onSelect, selectedFamilyId, visibleFamilies]);
+    onSelectionVisible(Boolean(selectedFamily));
+  }, [onSelectionVisible, selectedFamily]);
 
   return (
     <div className="space-y-4">
@@ -147,9 +127,10 @@ export function FamilyPicker({
               className={cn(
                 "inline-flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium",
                 appFilter === app
-                  ? "border-primary bg-primary text-primary-foreground"
+                  ? "border-sky-200 bg-sky-100 text-sky-800 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-100"
                   : "border-border bg-background text-muted-foreground hover:text-foreground",
               )}
+              aria-pressed={appFilter === app}
               onClick={() => setAppFilter(app)}
             >
               {app === "all" ? (
@@ -165,6 +146,21 @@ export function FamilyPicker({
         </div>
       </div>
 
+      {!selectedFamily && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm" role="status">
+          {t("providerEdit.chooseResult")}
+          <button
+            className="h-9 rounded-md border border-input px-3 focus-visible:ring-2 focus-visible:ring-inset"
+            type="button"
+            onClick={() => {
+              setQuery("");
+              setAppFilter("all");
+            }}
+          >
+            {t("providerEdit.clearFilters")}
+          </button>
+        </div>
+      )}
       {groups.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           {t("providerBundle.familySearchEmpty", {
@@ -180,19 +176,13 @@ export function FamilyPicker({
             // row. The pinned Custom entry is the only group shaped like that, and
             // dropping its heading leaves it reading as the default sitting on top.
             const headingRepeatsCard =
-              group.families.length === 1 &&
-              familyLabel(group.families[0], t) === categoryName;
+              group.families.length === 1 && familyLabel(group.families[0], t) === categoryName;
             return (
               <div key={group.groupId} className="space-y-2">
                 {headingRepeatsCard ? null : (
-                  <h3 className="text-sm font-semibold text-foreground">
-                    {categoryName}
-                  </h3>
+                  <h3 className="text-sm font-semibold text-foreground">{categoryName}</h3>
                 )}
-                <div
-                  role="radiogroup"
-                  className="grid grid-cols-1 gap-2 sm:grid-cols-2"
-                >
+                <div role="group" aria-label={categoryName} className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {group.families.map((family) => {
                     const selected = family.familyId === selectedFamilyId;
                     const supported = familySupportedApps(family);
@@ -206,8 +196,7 @@ export function FamilyPicker({
                       <button
                         key={family.familyId}
                         type="button"
-                        role="radio"
-                        aria-checked={selected}
+                        aria-pressed={selected}
                         onClick={() => onSelect(family.familyId)}
                         className={cn(
                           "flex min-h-[4.5rem] w-full flex-col gap-2 rounded-lg border px-3 py-2.5 text-left transition-colors",
@@ -219,39 +208,25 @@ export function FamilyPicker({
                         <div className="flex items-start justify-between gap-2">
                           <span className="flex min-w-0 items-center gap-2">
                             <FamilyLogo family={family} label={label} />
-                            <span className="truncate text-sm font-medium">
-                              {label}
-                            </span>
+                            <span className="truncate text-sm font-medium">{label}</span>
                           </span>
                           <span className="flex shrink-0 items-center gap-1">
-                            {(["claude", "codex", "gemini"] as const).map(
-                              (app) => (
-                                <span key={app} title={APP_LABELS[app]}>
-                                  <AppLogo
-                                    app={app}
-                                    size={14}
-                                    muted={!supported.includes(app)}
-                                  />
-                                </span>
-                              ),
-                            )}
+                            {(["claude", "codex", "gemini"] as const).map((app) => (
+                              <span key={app} title={APP_LABELS[app]}>
+                                <AppLogo app={app} size={14} muted={!supported.includes(app)} />
+                              </span>
+                            ))}
                           </span>
                         </div>
                         {showAuthBadge || experimental ? (
                           <div className="flex flex-wrap items-center gap-1.5">
                             {showAuthBadge ? (
-                              <Badge
-                                variant="outline"
-                                className="h-5 px-1.5 text-[10px]"
-                              >
+                              <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
                                 {authLabel}
                               </Badge>
                             ) : null}
                             {experimental ? (
-                              <Badge
-                                variant="secondary"
-                                className="h-5 px-1.5 text-[10px]"
-                              >
+                              <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
                                 {t("serverProviderForm.identity.experimental")}
                               </Badge>
                             ) : null}
@@ -282,16 +257,14 @@ export function FamilyPicker({
                   })
                 : familyAuthKind(selectedFamily) === "custom"
                   ? t("providerBundle.familyNeedsCustom", {
-                      defaultValue:
-                        "Each enabled App needs its own URL and credential.",
+                      defaultValue: "Each enabled App needs its own URL and credential.",
                     })
                   : familyAuthKind(selectedFamily) === "public"
                     ? t("providerBundle.familyNeedsNoSecret", {
                         defaultValue: "No API key. The free lane uses Bearer public.",
                       })
                     : t("providerBundle.familyNeedsSecret", {
-                        defaultValue:
-                          "Enter the shared credential before saving.",
+                        defaultValue: "Enter the shared credential before saving.",
                       }),
           })}
         </p>

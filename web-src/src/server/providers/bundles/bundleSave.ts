@@ -8,6 +8,7 @@ import { HttpResponseError } from "@/lib/runtime";
 import { stableStringify } from "@/lib/stableStringify";
 import {
   editProviderBundleDraft,
+  normalizeRequestFilter,
   toProviderBundleWriteDraft,
   type ProviderBundleEditorDraft,
 } from "./bundleDraft";
@@ -117,6 +118,23 @@ async function writeProvider(
   }
 }
 
+// Ignore transient picker state (e.g. an empty denylist) without losing
+// incomplete field edits that cannot yet be converted into a write request.
+export function providerDraftFingerprint(draft: ProviderBundleEditorDraft) {
+  const policy = (
+    value: Pick<ProviderBundleEditorDraft, "modelPolicy" | "requestFilter" | "upstreamModel">,
+  ) => ({
+    requestFilter:
+      value.modelPolicy === "passthrough" ? normalizeRequestFilter(value.requestFilter) : undefined,
+    upstreamModel: value.modelPolicy === "single" ? value.upstreamModel : undefined,
+  });
+  return stableStringify({
+    ...draft,
+    ...policy(draft),
+    surfaces: draft.surfaces.map((surface) => ({ ...surface, ...policy(surface) })),
+  });
+}
+
 export async function prepareBundleProviderSave(
   draft: ProviderBundleEditorDraft,
   baseline?: ProviderBundleView,
@@ -126,8 +144,8 @@ export async function prepareBundleProviderSave(
 > {
   if (
     baseline &&
-    stableStringify(draft) ===
-      stableStringify(editProviderBundleDraft(baseline))
+    providerDraftFingerprint(draft) ===
+      providerDraftFingerprint(editProviderBundleDraft(baseline))
   ) {
     return { kind: "saved", bundle: baseline };
   }

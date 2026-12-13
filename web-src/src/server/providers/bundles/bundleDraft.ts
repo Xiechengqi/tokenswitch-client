@@ -174,7 +174,7 @@ export function bundleProbeModel(
   const explicitTestModel = providerType != null && [
     "trae_raw_chat", "trae_raw_chat_intl", "kiro_oauth", "amazon_q_oauth", "github_copilot", "opencode_zen",
   ].includes(providerType);
-  const policy = draft.modelPolicyScope === "per_app" ? surface : draft;
+  const policy = surface && effectiveSurfacePolicy(draft, surface);
   const followsFixed = profile?.credentialPolicy.mode === "managed_account" && providerType !== "devin_oauth"
     || providerType === "opencode_zen";
   const fixedModel = followsFixed && policy?.modelPolicy === "single"
@@ -193,7 +193,7 @@ export function bundleProbeModel(
 export function excludedProbeModel(draft: ProviderBundleEditorDraft, app: CoreProviderApp, globalDefault?: string): string | undefined {
   const surface = draft.surfaces.find((item) => item.app === app);
   if (!surface?.enabled) return;
-  const policy = draft.modelPolicyScope === "global" ? draft : surface;
+  const policy = effectiveSurfacePolicy(draft,surface);
   const rule = policy.modelPolicy === "passthrough" && normalizeRequestFilter(policy.requestFilter);
   if (!rule) return;
   const model = bundleProbeModel(draft, app, globalDefault).effectiveModel;
@@ -837,7 +837,7 @@ export function duplicateProviderBundleDraft(
   return {
     ...source,
     id,
-    name: `${source.name} copy`,
+    name: providerBundleIdentityEditable(family) ? `${source.name} copy` : source.name,
     expectedRevision: undefined,
     clientRequestId: crypto.randomUUID(),
     secrets: Object.fromEntries(
@@ -879,6 +879,15 @@ export function modelPoliciesForSurface(
 ): ProviderModelPolicy[] {
   const profile = profileById(surface.profileId);
   return profile ? modelPoliciesForProfile(profile) : [];
+}
+
+// Some profiles permit only passthrough. They inherit a shared filter,
+// while a fixed-only profile always keeps its own upstream model.
+export function effectiveSurfacePolicy(draft: ProviderBundleEditorDraft, surface: BundleSurfaceEditorDraft) {
+  if (draft.modelPolicyScope !== "global") return surface;
+  const allowed = modelPoliciesForSurface(surface);
+  if (!allowed.includes("passthrough")) return surface;
+  return allowed.length > 1 ? draft : { ...surface, requestFilter: draft.requestFilter };
 }
 
 export function updateSurfaceModel(
@@ -1206,6 +1215,7 @@ export interface BundleValidationIssue {
   field: BundleValidationField;
   message: string;
   surface?: CoreProviderApp;
+  slot?: string;
 }
 
 function issue(
@@ -1213,39 +1223,41 @@ function issue(
   field: BundleValidationField,
   message: string,
   surface?: CoreProviderApp,
+  slot?: string,
 ): BundleValidationIssue {
-  return surface ? { code, field, message, surface } : { code, field, message };
+  return { code, field, message, ...(surface && { surface }), ...(slot && { slot }) };
 }
 
-export function validateProviderBundleDraftIssue(
+export function* bundleValidationIssues(
   draft: ProviderBundleEditorDraft,
-): BundleValidationIssue | null {
+): Generator<BundleValidationIssue> {
   const family = familyById(draft.familyId);
   if (!family) {
-    return issue(
+    yield issue(
       "familyUnavailable",
       "family",
       "Provider family is unavailable",
     );
+    return;
   }
   if (!draft.name.trim()) {
-    return issue("nameRequired", "name", "Provider name is required");
+    yield issue("nameRequired", "name", "Provider name is required");
   }
   if (!draft.surfaces.some((surface) => surface.enabled)) {
-    return issue(
+    yield issue(
       "surfaceRequired",
       "surfaces",
       "Enable at least one API Surface",
     );
   }
   if (draft.testModel.trim().length > 256) {
-    return issue("testModelTooLong", "testModel", "Test model is too long");
+    yield issue("testModelTooLong", "testModel", "Test model is too long");
   }
-  const longSurfaceTest = (
+  const longSurfaceTests = (
     Object.entries(draft.surfaceTestModels) as Array<[CoreProviderApp, string]>
-  ).find(([, model]) => model.trim().length > 256);
-  if (longSurfaceTest) {
-    return issue(
+  ).filter(([, model]) => model.trim().length > 256);
+  for (const longSurfaceTest of longSurfaceTests) {
+    yield issue(
       "surfaceTestModelTooLong",
       "surfaceTestModel",
       "Surface test model is too long",
@@ -1253,7 +1265,7 @@ export function validateProviderBundleDraftIssue(
     );
   }
   if (!validateDuration(draft.transport.timeoutSeconds, 1, 3_600)) {
-    return issue(
+    yield issue(
       "timeoutInvalid",
       "timeoutSeconds",
       "Provider request timeout is invalid",
@@ -1262,14 +1274,14 @@ export function validateProviderBundleDraftIssue(
   if (
     !validateDuration(draft.transport.streamFirstByteTimeoutSeconds, 1, 600)
   ) {
-    return issue(
+    yield issue(
       "firstByteTimeoutInvalid",
       "streamFirstByteTimeoutSeconds",
       "Provider first-byte timeout is invalid",
     );
   }
   if (!validateDuration(draft.transport.streamIdleTimeoutSeconds, 1, 3_600)) {
-    return issue(
+    yield issue(
       "idleTimeoutInvalid",
       "streamIdleTimeoutSeconds",
       "Provider stream idle timeout is invalid",
@@ -1277,23 +1289,24 @@ export function validateProviderBundleDraftIssue(
   }
   const credentialProfile = profileById(family.credentialProfileId);
   if (!credentialProfile) {
-    return issue(
+    yield issue(
       "credentialProfileUnavailable",
       "credential",
       "Credential profile is unavailable",
     );
+    return;
   }
   if (
     credentialProfile.credentialPolicy.mode === "managed_account" &&
     !draft.accountId
   ) {
-    return issue("accountRequired", "account", "Select an OAuth account");
+    yield issue("accountRequired", "account", "Select an OAuth account");
   }
   if (
     credentialProfile.credentialPolicy.mode === "managed_account" &&
-    draft.accountGeneration == null
+    draft.accountId && draft.accountGeneration == null
   ) {
-    return issue(
+    yield issue(
       "accountIdentityUnavailable",
       "account",
       "OAuth account identity is unavailable",
@@ -1302,34 +1315,34 @@ export function validateProviderBundleDraftIssue(
   for (const [slot, secret] of Object.entries(draft.secrets)) {
     const optional = slot.endsWith("/AWS_SESSION_TOKEN");
     if (!optional && !secret.configured && !secret.value.trim()) {
-      return issue(
+      yield issue(
         "credentialRequired",
         "credential",
-        "Configure the required credential",
+        "Configure the required credential", undefined, slot,
       );
     }
     if (!optional && secret.clear) {
-      return issue(
+      yield issue(
         "requiredCredentialCannotClear",
         "credential",
-        "A required credential cannot be cleared",
+        "A required credential cannot be cleared", undefined, slot,
       );
     }
   }
   if (credentialProfile.formComposition === "aws" && !draft.awsRegion.trim()) {
-    return issue("awsRegionRequired", "awsRegion", "AWS region is required");
+    yield issue("awsRegionRequired", "awsRegion", "AWS region is required");
   }
   if (
     credentialProfile.formComposition === "aws" &&
-    !/^[A-Za-z0-9-]{1,64}$/.test(draft.awsRegion.trim())
+    draft.awsRegion.trim() && !/^[A-Za-z0-9-]{1,64}$/.test(draft.awsRegion.trim())
   ) {
-    return issue("awsRegionInvalid", "awsRegion", "AWS region is invalid");
+    yield issue("awsRegionInvalid", "awsRegion", "AWS region is invalid");
   }
   if (
     requiresPerAppModelPolicy(family) &&
     draft.modelPolicyScope !== "per_app"
   ) {
-    return issue(
+    yield issue(
       "perAppModelRequired",
       "modelScope",
       "This Provider requires independent App model policies",
@@ -1339,27 +1352,27 @@ export function validateProviderBundleDraftIssue(
   for (const policy of policies) {
     const filter = policy.modelPolicy === "passthrough" && normalizeRequestFilter(policy.requestFilter);
     if (filter && (!filter.models.length || filter.models.length > 100 || !filter.models.every(validRequestModelId))) {
-      return issue("requestFilterInvalid", "modelPolicy", "Enter 1–100 exact request model IDs", "app" in policy ? policy.app : undefined);
+      yield issue("requestFilterInvalid", "modelPolicy", "Enter 1–100 exact request model IDs", "app" in policy ? policy.app : undefined);
     }
   }
   if (draft.modelPolicyScope === "global") {
     const allowedModelPolicies = modelPoliciesForFamily(family);
     if (!allowedModelPolicies.includes(draft.modelPolicy)) {
-      return issue(
+      yield issue(
         "modelPolicyInvalid",
         "modelPolicy",
         "Provider model policy is invalid",
       );
     }
     if (draft.modelPolicy === "single" && !draft.upstreamModel.trim()) {
-      return issue(
+      yield issue(
         "upstreamModelRequired",
         "upstreamModel",
         "Upstream model is required",
       );
     }
   } else if (!supportsPerAppModelPolicy(family)) {
-    return issue(
+    yield issue(
       "perAppModelUnsupported",
       "modelScope",
       "This Provider does not support independent App model policies",
@@ -1368,19 +1381,20 @@ export function validateProviderBundleDraftIssue(
   for (const surface of draft.surfaces) {
     const profile = profileById(surface.profileId);
     if (!profile) {
-      return issue(
+      yield issue(
         "profileUnavailable",
         "surfaces",
         `Profile ${surface.profileId} is unavailable`,
         surface.app,
       );
+      continue;
     }
     if (
       draft.modelPolicyScope === "per_app" &&
       profileHasConfigurableModelPolicy(profile)
     ) {
       if (!modelPoliciesForProfile(profile).includes(surface.modelPolicy)) {
-        return issue(
+        yield issue(
           "surfaceModelPolicyInvalid",
           "modelPolicy",
           `${surface.app} model policy is invalid`,
@@ -1388,7 +1402,7 @@ export function validateProviderBundleDraftIssue(
         );
       }
       if (surface.modelPolicy === "single" && !surface.upstreamModel.trim()) {
-        return issue(
+        yield issue(
           "surfaceUpstreamModelRequired",
           "upstreamModel",
           `${surface.app} upstream model is required`,
@@ -1405,11 +1419,11 @@ export function validateProviderBundleDraftIssue(
           profile.endpointPolicy === "custom" && surface.enabled,
         )
       ) {
-        return issue(
+        yield issue(
           "endpointInvalid",
           "endpoint",
           `${surface.app} endpoint is invalid`,
-          surface.app,
+          family.endpointScope === "bundle" ? undefined : surface.app,
         );
       }
     }
@@ -1423,12 +1437,13 @@ export function validateProviderBundleDraftIssue(
           surface.customBinding.upstreamProtocol,
         ).includes(surface.customBinding.authScheme)
       ) {
-        return issue(
+        yield issue(
           "customBindingInvalid",
           "customBinding",
           `${surface.app} custom protocol binding is invalid`,
           surface.app,
         );
+        continue;
       }
       const authScheme = surface.customBinding.authScheme;
       const apiKeyField = surface.driverOptions.apiKeyField?.trim();
@@ -1436,7 +1451,7 @@ export function validateProviderBundleDraftIssue(
         (authScheme === "custom_header" || authScheme === "query") &&
         !apiKeyField
       ) {
-        return issue(
+        yield issue(
           "authFieldRequired",
           "authField",
           `${surface.app} authentication field is required`,
@@ -1448,7 +1463,7 @@ export function validateProviderBundleDraftIssue(
         (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(apiKeyField ?? "") ||
           CUSTOM_AUTH_HEADER_DENYLIST.has(apiKeyField?.toLowerCase() ?? ""))
       ) {
-        return issue(
+        yield issue(
           "authHeaderInvalid",
           "authField",
           `${surface.app} authentication header name is invalid`,
@@ -1460,7 +1475,7 @@ export function validateProviderBundleDraftIssue(
         !surface.secret.configured &&
         !surface.secret.value.trim()
       ) {
-        return issue(
+        yield issue(
           "surfaceCredentialRequired",
           "surfaceSecret",
           `${surface.app} authentication credential is required`,
@@ -1476,7 +1491,7 @@ export function validateProviderBundleDraftIssue(
           EXTRA_HEADER_DENYLIST.has(name) ||
           names.has(name)
         ) {
-          return issue(
+          yield issue(
             "headerNameInvalid",
             "headers",
             `${surface.app} custom header name is invalid or repeated`,
@@ -1489,7 +1504,7 @@ export function validateProviderBundleDraftIssue(
           header.originalName !== trimmedName &&
           !header.value.trim()
         ) {
-          return issue(
+          yield issue(
             "headerRenameRequiresValue",
             "headers",
             `${surface.app} custom header value must be re-entered after renaming`,
@@ -1497,7 +1512,7 @@ export function validateProviderBundleDraftIssue(
           );
         }
         if (!header.configured && !header.value.trim()) {
-          return issue(
+          yield issue(
             "headerValueRequired",
             "headers",
             `${surface.app} custom header value is required`,
@@ -1507,7 +1522,10 @@ export function validateProviderBundleDraftIssue(
       }
     }
   }
-  return null;
+}
+
+export function validateProviderBundleDraftIssue(draft: ProviderBundleEditorDraft): BundleValidationIssue | null {
+  return bundleValidationIssues(draft).next().value ?? null;
 }
 
 export function validateProviderBundleDraft(

@@ -1,5 +1,9 @@
+import { savedModelSummary } from "./modelPolicySummary";
+import { operationResource, supportsConnectivity, supportsModelTest } from "./bundleChecks";
 import {
   Activity,
+  Wrench,
+  Image as ImageIcon,
   Copy,
   GripVertical,
   Link,
@@ -10,10 +14,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { resolveBundleIcon } from "./bundleIcon";
-import type {
-  DraggableAttributes,
-  DraggableSyntheticListeners,
-} from "@dnd-kit/core";
+import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
 
 import ClaudeOauthQuotaFooter from "@/components/ClaudeOauthQuotaFooter";
 import CodeBuddyOauthQuotaFooter from "@/components/CodeBuddyOauthQuotaFooter";
@@ -36,19 +37,10 @@ import { useModelTest } from "@/hooks/useModelTest";
 import { useStreamCheck } from "@/hooks/useStreamCheck";
 import { useProviderHealth } from "@/lib/query/providerHealth";
 import { cn } from "@/lib/utils";
-import {
-  modelPoliciesForProfile,
-  profileById,
-} from "@/server/providerRegistry";
-import { providerResourceSupportsOperation } from "@/server/providerOperations";
-import {
-  canTestLinkProvider,
-  canTestModelProvider,
-  getProviderQuotaSource,
-} from "@/utils/providerMetaUtils";
+import { getProviderQuotaSource } from "@/utils/providerMetaUtils";
 import { getProviderSharePhase } from "@/utils/shareUtils";
 import {
-  bundleClientCompatibility,
+  bundleClientCoverage,
   isRetiredBundle,
   isRetiredCursorBundle,
   providerBundleDisplayTarget,
@@ -56,7 +48,7 @@ import {
   providerBundleTestResource,
 } from "./bundleCard";
 import { APP_LABELS, AppLogo } from "./bundleApps";
-import { agentClientLabel, isUsableClientStatus } from "@/lib/agentClients";
+import { BundleClientSummary } from "./BundleClientSummary";
 
 function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
   if (!resource) return null;
@@ -92,31 +84,6 @@ function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
     return <OllamaQuotaFooter resource={resource} inline />;
   }
   return null;
-}
-
-function supportsConnectivity(resource: ProviderResource): boolean {
-  return (
-    providerResourceSupportsOperation(resource, "connectivity") ??
-    canTestLinkProvider(resource.provider, resource.app)
-  );
-}
-
-function supportsModelTest(resource: ProviderResource): boolean {
-  return (
-    providerResourceSupportsOperation(resource, "test") ??
-    canTestModelProvider(resource.provider, resource.app)
-  );
-}
-
-function operationResource(
-  bundle: ProviderBundleView,
-  supports: (resource: ProviderResource) => boolean,
-): ProviderResource | undefined {
-  return bundle.enabledApps
-    .map((app) => bundle.surfaces[app])
-    .find((resource): resource is ProviderResource =>
-      Boolean(resource && supports(resource)),
-    );
 }
 
 interface ProviderBundleCardProps {
@@ -155,21 +122,13 @@ export function ProviderBundleCard({
   const { t } = useTranslation();
   const retired = isRetiredBundle(bundle);
   const primaryResource = providerBundlePrimaryResource(bundle);
-  const verifiedClients = bundleClientCompatibility(bundle).filter((entry) =>
-    isUsableClientStatus(entry.status),
-  );
-  const clientNames = {
-    unrecorded: t("usage.clientUnrecorded", "未记录"),
-    other: t("usage.clientOther", "其他客户端"),
-  };
   const connectivityResource = operationResource(bundle, supportsConnectivity);
   const configuredModelResource = providerBundleTestResource(bundle);
   const modelResource =
     configuredModelResource && supportsModelTest(configuredModelResource)
       ? configuredModelResource
       : undefined;
-  const connectivityApp =
-    connectivityResource?.app ?? primaryResource?.app ?? "claude";
+  const connectivityApp = connectivityResource?.app ?? primaryResource?.app ?? "claude";
   const { checkProvider, isChecking } = useStreamCheck(connectivityApp);
   const claudeModelTest = useModelTest("claude");
   const codexModelTest = useModelTest("codex");
@@ -218,54 +177,8 @@ export function ProviderBundleCard({
         ? t("provider.share.resumeShort", { defaultValue: "开启分享" })
         : t("provider.share.enable", { defaultValue: "分享" });
   const connectivityId = connectivityResource?.provider.id ?? bundle.id;
-  const modelTesting = Boolean(
-    modelResource && modelTest.isTesting(modelResource.provider.id),
-  );
-  const modelSummaries = bundle.enabledApps.flatMap((app) => {
-    const resource = bundle.surfaces[app];
-    const policy = resource?.runtime?.modelPolicy;
-    if (!policy) return [];
-    const profile = resource.profileId
-      ? profileById(resource.profileId)
-      : undefined;
-    return [
-      {
-        app,
-        fixed: profile ? modelPoliciesForProfile(profile).length === 1 : false,
-        signature:
-          policy.mode === "single"
-            ? `single:${policy.upstreamModel}`
-            : "passthrough",
-        label:
-          policy.mode === "single"
-            ? t("providerBundle.modelSummarySingle", {
-                model: policy.upstreamModel,
-              })
-            : t("providerBundle.modelPassthrough"),
-      },
-    ];
-  });
-  const globalModelSummaries = modelSummaries.filter((item) => !item.fixed);
-  const fixedModelSummaries = modelSummaries.filter((item) => item.fixed);
-  const compactModelSummary =
-    bundle.modelPolicyScope === "global" &&
-    globalModelSummaries.length > 0 &&
-    new Set(globalModelSummaries.map((item) => item.signature)).size <= 1
-      ? [
-          globalModelSummaries[0]?.label,
-          ...fixedModelSummaries.map(
-            (item) =>
-              `${APP_LABELS[item.app]} (${t("providerBundle.modelProfileFixed")}): ${item.label}`,
-          ),
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : modelSummaries
-          .map(
-            (item) =>
-              `${APP_LABELS[item.app]}${item.fixed ? ` (${t("providerBundle.modelProfileFixed")})` : ""}: ${item.label}`,
-          )
-          .join(" · ");
+  const modelTesting = Boolean(modelResource && modelTest.isTesting(modelResource.provider.id));
+  const compactModelSummary = savedModelSummary(bundle, t);
   const iconButtonClass = "h-8 w-8 p-1";
 
   if (retired) {
@@ -273,7 +186,9 @@ export function ProviderBundleCard({
       <article className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4">
         <div>
           <h2 className="font-semibold">{bundle.name}</h2>
-          <p className="text-sm text-muted-foreground">{t(isRetiredCursorBundle(bundle) ? "cursorRetirement.status" : "providerRetirement.status")}</p>
+          <p className="text-sm text-muted-foreground">
+            {t(isRetiredCursorBundle(bundle) ? "cursorRetirement.status" : "providerRetirement.status")}
+          </p>
         </div>
         <div className="flex gap-2">
           <Button variant="outline" onClick={onEdit}>
@@ -288,7 +203,9 @@ export function ProviderBundleCard({
               {t(sharePhase === "sharing" ? "provider.share.stop" : "provider.share.delete")}
             </Button>
           )}
-          <Button variant="ghost" onClick={onDelete}>{t("common.delete")}</Button>
+          <Button variant="ghost" onClick={onDelete}>
+            {t("common.delete")}
+          </Button>
         </div>
       </article>
     );
@@ -301,8 +218,7 @@ export function ProviderBundleCard({
         isSharing
           ? "border-violet-500/60 shadow-sm shadow-violet-500/10"
           : "border-border hover:border-border-active hover:shadow-sm",
-        dragHandleProps?.isDragging &&
-          "z-10 scale-[1.01] cursor-grabbing border-primary shadow-lg",
+        dragHandleProps?.isDragging && "z-10 scale-[1.01] cursor-grabbing border-primary shadow-lg",
       )}
     >
       <div
@@ -341,18 +257,14 @@ export function ProviderBundleCard({
 
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-2">
-              <h2 className="truncate text-base font-semibold leading-none">
-                {bundle.name}
-              </h2>
+              <h2 className="truncate text-base font-semibold leading-none">{bundle.name}</h2>
               <div className="flex shrink-0 items-center gap-1">
                 {bundle.supportedApps.map((app) => (
                   <span
                     key={app}
                     className={cn(
                       "flex h-5 w-5 items-center justify-center",
-                      bundle.enabledApps.includes(app)
-                        ? "opacity-100"
-                        : "opacity-30 grayscale",
+                      bundle.enabledApps.includes(app) ? "opacity-100" : "opacity-30 grayscale",
                     )}
                     title={`${APP_LABELS[app]}${bundle.enabledApps.includes(app) ? "" : " (disabled)"}`}
                   >
@@ -382,24 +294,8 @@ export function ProviderBundleCard({
                   ? t("providerBundle.modelScopeGlobal")
                   : t("providerBundle.modelScopePerApp")}
               </Badge>
-              {verifiedClients.length > 0 ? (
-                <Badge
-                  variant="outline"
-                  className="h-5 px-1.5 text-[10px]"
-                  title={verifiedClients
-                    .map(
-                      (entry) =>
-                        `${agentClientLabel(entry.client, entry.clientVersion, clientNames)} · ${APP_LABELS[entry.surface as keyof typeof APP_LABELS] ?? entry.surface} · ${t(`providerBundle.clientStatus.${entry.status}`, { defaultValue: entry.status })}`,
-                    )
-                    .join("\n")}
-                >
-                  {t("providerBundle.verifiedClientsBadge", {
-                    defaultValue: "已验证客户端 {{count}}",
-                    count: verifiedClients.length,
-                  })}
-                </Badge>
-              ) : null}
             </div>
+            <BundleClientSummary coverage={bundleClientCoverage(bundle, accounts)} label />
 
             <button
               type="button"
@@ -420,10 +316,7 @@ export function ProviderBundleCard({
               <span className="min-w-0 truncate">{targetText}</span>
             </button>
             {compactModelSummary ? (
-              <p
-                className="truncate text-xs text-muted-foreground"
-                title={compactModelSummary}
-              >
+              <p className="truncate text-xs text-muted-foreground" title={compactModelSummary}>
                 {compactModelSummary}
               </p>
             ) : null}
@@ -536,8 +429,7 @@ export function ProviderBundleCard({
                 variant="ghost"
                 className={cn(
                   iconButtonClass,
-                  !connectivityResource &&
-                    "cursor-not-allowed text-muted-foreground opacity-40",
+                  !connectivityResource && "cursor-not-allowed text-muted-foreground opacity-40",
                 )}
                 disabled={!connectivityResource || isChecking(connectivityId)}
                 title={
@@ -565,8 +457,7 @@ export function ProviderBundleCard({
                 variant="ghost"
                 className={cn(
                   iconButtonClass,
-                  !modelResource &&
-                    "cursor-not-allowed text-muted-foreground opacity-40",
+                  !modelResource && "cursor-not-allowed text-muted-foreground opacity-40",
                 )}
                 disabled={!modelResource || modelTesting}
                 title={t("providerBundle.testModel")}
@@ -584,14 +475,51 @@ export function ProviderBundleCard({
                   <Activity className="h-4 w-4" />
                 )}
               </Button>
+              {bundle.familyId === "family.opencode_zen" && modelResource ? (
+                <>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className={iconButtonClass}
+                    disabled={modelTesting}
+                    title={t("zenModels.imageProbe")}
+                    aria-label={t("zenModels.imageProbe")}
+                    onClick={() =>
+                      void modelTest.testProvider(
+                        modelResource.provider.id,
+                        `${bundle.name} / ${APP_LABELS[modelResource.app]} · ${t("zenModels.imageTest")}`,
+                        "images",
+                      )
+                    }
+                  >
+                    <ImageIcon className="h-4 w-4" />
+                  </Button>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className={iconButtonClass}
+                    disabled={modelTesting}
+                    title={t("zenModels.toolProbe")}
+                    aria-label={t("zenModels.toolProbe")}
+                    onClick={() =>
+                      void modelTest.testProvider(
+                        modelResource.provider.id,
+                        `${bundle.name} / ${APP_LABELS[modelResource.app]} · ${t("zenModels.tool_roundtrip")}`,
+                        "tools",
+                      )
+                    }
+                  >
+                    <Wrench className="h-4 w-4" />
+                  </Button>
+                </>
+              ) : null}
               <Button
                 type="button"
                 size="icon"
                 variant="ghost"
-                className={cn(
-                  iconButtonClass,
-                  "hover:text-red-500 dark:hover:text-red-400",
-                )}
+                className={cn(iconButtonClass, "hover:text-red-500 dark:hover:text-red-400")}
                 title={t("common.delete")}
                 onClick={onDelete}
               >

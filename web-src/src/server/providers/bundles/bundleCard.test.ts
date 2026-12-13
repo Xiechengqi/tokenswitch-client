@@ -1,3 +1,5 @@
+import { createProviderBundleDraft } from "./bundleDraft";
+import { familyById } from "@/server/providerRegistry";
 import { describe, expect, it } from "vitest";
 
 import type { ManagedAuthAccount } from "@/lib/api/auth";
@@ -9,7 +11,8 @@ import type {
 import type { CoreProviderApp } from "@/server/providerRegistry";
 import type { ProviderMeta } from "@/types";
 import {
-  bundleClientCompatibility,
+  bundleClientCoverage,
+  draftClientCoverage,
   providerBundleDisplayTarget,
   providerBundlePrimaryResource,
   providerBundleTestResource,
@@ -277,29 +280,40 @@ describe("Provider Bundle card data", () => {
   });
 });
 
-describe("bundleClientCompatibility", () => {
+describe("bundleClientCoverage", () => {
   const devinMeta = { providerType: "devin_oauth" } as ProviderMeta;
 
   it("lists only the clients reviewed for the Apps the bundle enables", () => {
-    const claudeOnly = bundle("family.devin_oauth", {
-      claude: resource("claude", "devin", {}, devinMeta),
-    });
-    expect(
-      bundleClientCompatibility(claudeOnly).map((entry) => [entry.surface, entry.client]),
-    ).toEqual([["claude", "claude-code"]]);
-
     const both = bundle("family.devin_oauth", {
-      claude: resource("claude", "devin", {}, devinMeta),
-      codex: resource("codex", "devin", {}, devinMeta),
+      claude: resource("claude", "claude.devin_oauth", {}, devinMeta),
+      codex: resource("codex", "codex.devin_oauth", {}, devinMeta),
     });
-    expect(
-      bundleClientCompatibility(both).map((entry) => `${entry.surface}:${entry.client}`).sort(),
-    ).toEqual(["claude:claude-code", "codex:codex", "codex:workbuddy"]);
+    const records = bundleClientCoverage(both).flatMap((item) => item.reviews);
+    expect(records.map((entry) => entry.client)).toEqual(expect.arrayContaining(["claude-code", "codex", "workbuddy"]));
+    both.enabledApps = ["codex"];
+    const active = bundleClientCoverage(both);
+    expect(active.map((row) => row.app)).toEqual(["codex"]);
+    expect(active[0].reviews.some((r) => r.client === "claude-code")).toBe(false);
+    both.enabledApps = [];
+    expect(bundleClientCoverage(both)).toEqual([]);
   });
 
-  it("lists nothing for a Provider type without reviewed clients", () => {
-    expect(
-      bundleClientCompatibility(bundle("family.custom", { claude: resource("claude", "custom", {}) })),
-    ).toEqual([]);
+  it("follows the active draft and global and independent policies", () => {
+    const draft = createProviderBundleDraft(familyById("family.devin_oauth")!);
+    draft.modelPolicyScope = "global";
+    draft.modelPolicy = "passthrough";
+    draft.requestFilter = { mode: "allowlist", models: ["x"] };
+    expect(draftClientCoverage(draft).map((item) => item.restriction)).toEqual(["allowlist", "allowlist"]);
+    draft.surfaces[0].enabled = false;
+    draft.surfaces[1].modelPolicy = "single";
+    draft.modelPolicyScope = "per_app";
+    const result = draftClientCoverage(draft);
+    expect(result).toHaveLength(1);
+    expect(result[0]).toMatchObject({ app: "codex", restriction: "fixed" });
+  });
+
+  it("lists no reviewed clients for an unknown family", () => {
+    const custom = bundle("family.custom", { claude: resource("claude", "custom", {}) });
+    expect(bundleClientCoverage(custom)[0].reviews).toEqual([]);
   });
 });

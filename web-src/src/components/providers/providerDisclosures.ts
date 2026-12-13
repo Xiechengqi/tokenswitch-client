@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useState, type MouseEvent } from "react";
+import { createContext, useMemo, useCallback, useContext, useState, type MouseEvent } from "react";
 
 export type ProviderDisclosureValues = Partial<Record<string, boolean | string | null>>;
 const memory = new Map<string, ProviderDisclosureValues>();
@@ -48,7 +48,7 @@ export function useDisclosurePreferences(key?: string) {
       reveal(patch);
     }
   }, [key, reveal, state.saved]);
-  return { values: state.values, remember, reveal, scoped: key !== undefined };
+  return useMemo(() => ({ values: state.values, remember, reveal, scoped: key !== undefined }), [state.values, remember, reveal, key]);
 }
 
 export const ProviderDisclosures = createContext<ReturnType<typeof useDisclosurePreferences> | null>(null);

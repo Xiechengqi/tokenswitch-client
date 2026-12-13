@@ -288,7 +288,7 @@ function buildFieldConsumption(inventory) {
     persistedField("provider.extra.iconColor", "presentation"),
     persistedField("provider.extra.buddyLoginSite", "operation", {
       reader: ["src/domain/providers/bundle.rs", "web-src/src/server/providers/bundles/bundleDraft.ts"],
-      writer: ["src/state/provider_bundle.rs", "web-src/src/server/providers/bundles/ProviderBundleEditor.tsx"],
+      writer: ["src/state/provider_bundle.rs", "web-src/src/server/providers/bundles/ProviderConnectionSection.tsx"],
       targetOwner: "bundle_management",
       migration: "typed_bundle_preference",
       retirePhase: "never",

@@ -7,21 +7,12 @@ import type { BundleGap, BundleReadiness } from "./bundleReadiness";
 
 export type ReadinessTone = "ready" | "gap" | "off";
 
-export function readinessTone(surface: {
-  enabled: boolean;
-  gap: BundleGap | null;
-}): ReadinessTone {
-  if (!surface.enabled) return "off";
+export function readinessTone(surface: { enabled: boolean; gap: BundleGap | null }): ReadinessTone {
+  if (!surface.enabled && !surface.gap) return "off";
   return surface.gap ? "gap" : "ready";
 }
 
-export function StatusDot({
-  tone,
-  className,
-}: {
-  tone: ReadinessTone;
-  className?: string;
-}) {
+export function StatusDot({ tone, className }: { tone: ReadinessTone; className?: string }) {
   return (
     <span
       aria-hidden
@@ -40,6 +31,8 @@ export function useGapLabel() {
   const { t } = useTranslation();
   return (gap: BundleGap): string => {
     switch (gap) {
+      case "invalid":
+        return t("providerEdit.invalid");
       case "account":
         return t("providerBundle.gapAccount", { defaultValue: "缺账号" });
       case "endpoint":
@@ -53,8 +46,7 @@ export function useGapLabel() {
 }
 
 const TONE_CLASS: Record<ReadinessTone, string> = {
-  ready:
-    "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  ready: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
   gap: "border-destructive/30 bg-destructive/10 text-destructive",
   off: "border-border bg-muted/40 text-muted-foreground",
 };
@@ -87,7 +79,7 @@ export function BundleReadinessBar({
             type="button"
             onClick={() => onSelect(surface.app)}
             className={cn(
-              "inline-flex h-7 min-w-0 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "inline-flex h-7 min-w-0 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
               TONE_CLASS[tone],
             )}
           >
@@ -99,7 +91,9 @@ export function BundleReadinessBar({
                     defaultValue: "未启用",
                   })
                 : surface.gap
-                  ? gapLabel(surface.gap)
+                  ? surface.enabled
+                    ? gapLabel(surface.gap)
+                    : t("providerEdit.disabledInvalid")
                   : t("providerBundle.readinessReady", {
                       defaultValue: "就绪",
                     })}

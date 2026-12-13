@@ -1,10 +1,6 @@
 import { ChevronRight } from "lucide-react";
 
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 
 /**
@@ -18,6 +14,7 @@ export function ConfigCard({
   title,
   icon,
   summary,
+  wrapSummary,
   status,
   open,
   onOpenChange,
@@ -28,23 +25,23 @@ export function ConfigCard({
   icon?: React.ReactNode;
   /** Collapsed-state one-liner: the current answer, not a description of the card. */
   summary?: React.ReactNode;
+  wrapSummary?: boolean;
   status?: React.ReactNode;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   children: React.ReactNode;
 }) {
   return (
-    <Collapsible
-      open={open}
-      onOpenChange={onOpenChange}
-      className="rounded-lg border bg-card"
-    >
+    <Collapsible open={open} onOpenChange={onOpenChange} className="min-w-0 rounded-lg border bg-card">
       <div className="flex items-center gap-2 pr-3">
         <CollapsibleTrigger asChild>
           <button
             type="button"
             id={id}
-            className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-3 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={cn(
+              "flex min-w-0 flex-1 items-center gap-2 rounded-lg px-3 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+              wrapSummary && "flex-wrap",
+            )}
           >
             <ChevronRight
               className={cn(
@@ -53,9 +50,16 @@ export function ConfigCard({
               )}
             />
             {icon}
-            <span className="shrink-0 text-sm font-semibold">{title}</span>
+            <span className="min-w-0 text-sm font-semibold [overflow-wrap:anywhere]">{title}</span>
             {!open && summary ? (
-              <span className="min-w-0 truncate text-xs text-muted-foreground">
+              <span
+                className={cn(
+                  "min-w-0 text-xs text-muted-foreground",
+                  wrapSummary
+                    ? "basis-full [overflow-wrap:anywhere] pl-6 sm:flex-1 sm:basis-auto sm:pl-0"
+                    : "truncate",
+                )}
+              >
                 {summary}
               </span>
             ) : null}
@@ -64,7 +68,7 @@ export function ConfigCard({
         {status ? <div className="shrink-0">{status}</div> : null}
       </div>
       <CollapsibleContent>
-        <div className="border-t px-3 py-4 sm:px-4">{children}</div>
+        <div className="min-w-0 border-t px-3 py-4 sm:px-4">{children}</div>
       </CollapsibleContent>
     </Collapsible>
   );
