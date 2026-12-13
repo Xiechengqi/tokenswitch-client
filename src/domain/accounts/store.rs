@@ -465,30 +465,20 @@ pub fn active_account_usage_block(account: &Account, now_ms: i64) -> Option<Acco
         });
     }
 
+    if account.provider_type == ProviderType::DevinOAuth {
+        let until = devin_quota_deadline(account, now_ms, None)?;
+        return Some(AccountUsageBlock {
+            kind: AccountUsageBlockKind::QuotaExhausted,
+            reason: "upstream reported that a Devin quota window is exhausted",
+            scope: "devin_account",
+            until_ms: until,
+        });
+    }
     let quota = account.quota.as_ref()?;
     if !quota.success || account.last_refresh_error.is_some() {
         return None;
     }
     let evidence_deadline = quota_evidence_deadline(account, now_ms)?;
-    if account.provider_type == ProviderType::DevinOAuth {
-        let until = quota
-            .tiers
-            .iter()
-            .filter(|tier| {
-                matches!(tier.name.as_str(), "daily" | "weekly")
-                    && tier.source.as_deref() == Some("devin_user_status")
-                    && quota_tier_is_exhausted(tier)
-            })
-            .filter_map(|tier| tier.resets_at)
-            .filter(|reset| *reset > now_ms)
-            .min()?;
-        return Some(AccountUsageBlock {
-            kind: AccountUsageBlockKind::QuotaExhausted,
-            reason: "upstream reported that a Devin quota window is exhausted",
-            scope: "devin_account",
-            until_ms: until.min(evidence_deadline),
-        });
-    }
     let extra = quota.extra_usage.as_ref()?;
     let (reason, scope) = match account.provider_type {
         ProviderType::CodexOAuth
@@ -584,6 +574,48 @@ pub fn active_account_usage_block_for_share(
         return None;
     }
     Some(block)
+}
+
+/// A reset can influence admission only while its observation is current.
+/// Do not let implausible upstream dates pin an account indefinitely.
+pub(crate) fn devin_quota_deadline(
+    account: &Account,
+    now_ms: i64,
+    period: Option<&str>,
+) -> Option<i64> {
+    let quota = account.quota.as_ref()?;
+    if account.provider_type != ProviderType::DevinOAuth
+        || !quota.success
+        || account.last_refresh_error.is_some()
+    {
+        return None;
+    }
+    let observed = account.quota_refreshed_at?;
+    if observed > now_ms.saturating_add(60_000) {
+        return None;
+    }
+    let deadline = quota_evidence_deadline(account, now_ms)?
+        .min(observed.saturating_add(MAX_QUOTA_REFRESH_INTERVAL_MS * 2));
+    if deadline <= now_ms {
+        return None;
+    }
+    quota
+        .tiers
+        .iter()
+        .filter(|tier| {
+            matches!(tier.name.as_str(), "daily" | "weekly")
+                && period.is_none_or(|p| tier.name == p)
+                && tier.source.as_deref() == Some("devin_user_status")
+                && quota_tier_is_exhausted(tier)
+        })
+        .filter_map(|tier| tier.resets_at)
+        .filter(|reset| {
+            *reset > now_ms
+                && reset.saturating_sub(now_ms)
+                    <= crate::domain::devin::MAX_RETRY_SECONDS as i64 * 1000
+        })
+        .max()
+        .map(|until| until.min(deadline))
 }
 
 fn quota_evidence_deadline(account: &Account, now_ms: i64) -> Option<i64> {

@@ -14,6 +14,7 @@ struct DevinFixture {
     status: Mutex<Bytes>,
     catalog_requests: AtomicUsize,
     catalog_unavailable: AtomicBool,
+    catalog_limited: AtomicBool,
 }
 
 fn connect_frame(flag: u8, protobuf: &[u8]) -> Bytes {
@@ -144,6 +145,9 @@ async fn serve_devin_fixture_with_catalog(
                 let metadata = wire::MetadataRequest::decode(body).unwrap().metadata;
                 assert_eq!(metadata.fingerprint, "a".repeat(732));
                 shared.catalog_requests.fetch_add(1, Ordering::Relaxed);
+                if shared.catalog_limited.load(Ordering::Relaxed) {
+                    return StatusCode::TOO_MANY_REQUESTS.into_response();
+                }
                 if shared.catalog_unavailable.load(Ordering::Relaxed) {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
@@ -199,6 +203,10 @@ async fn serve_devin_fixture_with_catalog(
                 if control == "retry" && !shared.unavailable.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
+                if control == "busy" {
+                    return (StatusCode::TOO_MANY_REQUESTS, [("retry-after","48")],
+                        Json(json!({"code":"resource_exhausted","message":"The model is currently in high demand."}))).into_response();
+                }
                 if control == "unauthorized" {
                     return StatusCode::UNAUTHORIZED.into_response();
                 }
@@ -228,7 +236,18 @@ async fn serve_devin_fixture_with_catalog(
                     ).into_response();
                 }
                 let mut frames = Vec::new();
-                if patch {
+                if control == "empty-then-ok" && !shared.unavailable.swap(true,Ordering::SeqCst) {
+                    frames.push(connect_frame(0, &wire::ChatFrame {
+                        stop:2,usage:vec![wire::WireUsage { prompt:vec![0],completion:Some(0),..Default::default()}],
+                        ..Default::default()
+                    }.encode_to_vec()));
+                } else if control == "usage-then-fail" {
+                    frames.push(connect_frame(0, &wire::ChatFrame {
+                        usage: vec![wire::WireUsage {prompt: vec![17], completion: Some(3),
+                            cache_read:Some(4),cache_write:vec![2],..Default::default()}],
+                        ..Default::default()
+                    }.encode_to_vec()));
+                } else if patch {
                     frames.push(text_frame(b"Preparing a change."));
                     let call = wire::ChatFrame {
                         calls: vec![wire::ToolDelta { id:"devin/call".into(), name:"tokenswitch_apply_patch".into(),
@@ -334,7 +353,9 @@ async fn serve_devin_fixture_with_catalog(
                         }.encode_to_vec()));
                     }
                 }
-                if control == "trailer-error" {
+                if control == "usage-then-fail" {
+                    frames.push(connect_frame(2, br#"{"error":{"code":"unavailable","message":"temporary"}}"#));
+                } else if control == "trailer-error" {
                     frames.push(connect_frame(2, br#"{"error":{"code":"resource_exhausted","message":"quota"}}"#));
                 } else if matches!(control.as_str(), "content-policy" | "content-policy-after-output") {
                     frames.push(connect_frame(2, br#"{"error":{"code":"permission_denied","message":"Your request was blocked by our content policy. fixture-upstream-details"}}"#));
@@ -474,10 +495,12 @@ async fn devin_model_picker_refresh_reads_exact_uids_for_the_selected_account() 
     assert_eq!(upstream.catalog_requests.load(Ordering::Relaxed), 1);
     upstream.catalog_unavailable.store(true, Ordering::Relaxed);
     let fallback = request_json(&state, request(1, true, true), StatusCode::OK).await;
-    assert_eq!(fallback["source"], devin::catalog::STATIC_SOURCE);
+    assert_eq!(fallback["source"], devin::catalog::STALE_SOURCE);
+    assert_eq!(fallback["models"][1]["id"], "swe-2-1-max");
     assert_eq!(fallback["stale"], true);
     let still_live = request_json(&state, request(1, false, true), StatusCode::OK).await;
     assert_eq!(still_live["source"], devin::catalog::LIVE_SOURCE);
+    assert_eq!(still_live["fetchedAtMs"], fallback["fetchedAtMs"]);
     assert_eq!(still_live["models"][1]["id"], "swe-2-1-max");
     upstream.catalog_unavailable.store(false, Ordering::Relaxed);
     *upstream.catalog.lock().unwrap() = Bytes::new();
@@ -486,6 +509,241 @@ async fn devin_model_picker_refresh_reads_exact_uids_for_the_selected_account() 
     assert_eq!(empty["stale"], false);
     assert_eq!(upstream.catalog_requests.load(Ordering::Relaxed), 3);
     assert!(upstream.requests.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_catalog_and_model_capacity_do_not_cool_the_account() {
+    let state = catalog_test_state("devin-limit-scope");
+    let (origin, upstream, server) =
+        serve_devin_fixture_with_catalog(DEVIN_SWE_21_FIXTURE, &["swe-2-1-low", "swe-2-1-max"])
+            .await;
+    let id = install_devin_fixture(&state, &origin).await;
+    upstream.catalog_limited.store(true, Ordering::Relaxed);
+    for _ in 0..2 {
+        let runtime = state
+            .prepare_devin_account(&id, 1, std::time::Duration::from_secs(5), true)
+            .await
+            .unwrap();
+        assert!(runtime.catalog.stale());
+        assert_eq!(runtime.catalog.source, devin::catalog::STATIC_SOURCE);
+    }
+    assert_eq!(upstream.catalog_requests.load(Ordering::Relaxed), 1);
+    for (model, text, status) in [
+        ("missing", "unknown", StatusCode::SERVICE_UNAVAILABLE),
+        ("swe-2-1-max", "busy", StatusCode::TOO_MANY_REQUESTS),
+        (
+            "devin/swe-2-1:max",
+            "blocked",
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        ("devin/swe-2-1(low)", "ok", StatusCode::OK),
+    ] {
+        call_devin(
+            &state,
+            AppKind::Codex,
+            "/v1/responses",
+            json!({
+                "model":model,"input":text,"session_id":"capacity-test"
+            }),
+            status,
+        )
+        .await;
+    }
+    assert!(state
+        .find_account_by_id(&id)
+        .await
+        .unwrap()
+        .rate_limited_until
+        .is_none());
+    let calls = upstream.requests.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].model_uid, "swe-2-1-low");
+    assert_eq!(calls[1].session.turn, 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_only_retries_proven_zero_work_on_the_same_turn() {
+    let state = catalog_test_state("devin-verified-empty");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    let id = install_devin_fixture(&state, &origin).await;
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({"model":"devin/swe-2","input":"empty-then-ok"}),
+        StatusCode::OK,
+    )
+    .await;
+    {
+        let calls = upstream.requests.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].encode_to_vec(), calls[1].encode_to_vec());
+    }
+    use crate::domain::accounts::store::{devin_quota_deadline, AccountQuota, AccountQuotaTier};
+    let mut account = state.find_account_by_id(&id).await.unwrap();
+    let now = 1_800_000_000_000;
+    account.quota_refreshed_at = Some(now);
+    account.quota_next_refresh_at = None;
+    account.quota = Some(AccountQuota {
+        success: true,
+        tiers: [("daily", 5000), ("weekly", 20000)]
+            .into_iter()
+            .map(|(name, delay)| AccountQuotaTier {
+                name: name.into(),
+                source: Some("devin_user_status".into()),
+                utilization: Some(1.0),
+                resets_at: Some(now + delay),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    assert_eq!(devin_quota_deadline(&account, now, None), Some(now + 20000));
+    assert_eq!(
+        devin_quota_deadline(&account, now, Some("daily")),
+        Some(now + 5000)
+    );
+    account.quota.as_mut().unwrap().tiers[0].resets_at = Some(now + 9 * 86_400_000);
+    assert_eq!(devin_quota_deadline(&account, now, Some("daily")), None);
+    account.quota_refreshed_at = Some(now - 4_000_000);
+    assert_eq!(devin_quota_deadline(&account, now, None), None);
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_failed_first_batch_preserves_observed_usage_without_replay() {
+    let state = catalog_test_state("devin-usage-error");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    for stream in [true, false] {
+        call_devin(
+            &state,
+            AppKind::Codex,
+            "/v1/responses",
+            json!({
+                "model":"devin/swe-2","input":"usage-then-fail","stream":stream
+            }),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+    }
+    assert_eq!(upstream.requests.lock().unwrap().len(), 2);
+    let logs = state
+        .query_usage(|store| {
+            store.select_logs(&crate::domain::usage::history::UsageSelection::default())
+        })
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 2);
+    for log in logs {
+        assert_eq!(log.attempt_count, 1);
+        assert_eq!(log.status_code, 503);
+        assert_eq!(log.input_tokens, Some(17));
+        assert_eq!(log.output_tokens, Some(3));
+        assert_eq!(log.cache_read_tokens, Some(4));
+        assert_eq!(log.cache_creation_tokens, Some(2));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_per_turn_effort_and_late_directives_preserve_order() {
+    let state = catalog_test_state("devin-turn-controls");
+    let (origin, upstream, server) =
+        serve_devin_fixture_with_catalog(DEVIN_SWE_21_FIXTURE, &["swe-2-1-low", "swe-2-1-max"])
+            .await;
+    install_devin_fixture(&state, &origin).await;
+    call_devin(&state,AppKind::Claude,"/v1/messages",json!({
+        "model":"swe-2-1","max_tokens":64,"output_config":{"effort":"low"},
+        "messages":[{"role":"user","content":"start"},
+            {"role":"system","content":"Keep the result short.","output_config":{"effort":"max"}}]
+    }),StatusCode::OK).await;
+    for (path, body) in [
+        (
+            "/v1/responses",
+            json!({"model":"swe-2-1(low)","input":[
+            {"role":"developer","content":"prefix"},{"role":"user","content":"start"},
+            {"role":"developer","content":"late"},{"role":"user","content":"next"}]}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model":"swe-2-1:low","messages":[
+            {"role":"system","content":"prefix"},{"role":"user","content":"start"},
+            {"role":"developer","content":"late"},{"role":"user","content":"next"}]}),
+        ),
+    ] {
+        call_devin(&state, AppKind::Codex, path, body, StatusCode::OK).await;
+    }
+    let calls = upstream.requests.lock().unwrap();
+    assert_eq!(calls[0].model_uid, "swe-2-1-max");
+    for call in &calls[1..] {
+        assert_eq!(call.model_uid, "swe-2-1-low");
+        assert_eq!(call.system, "prefix");
+        assert_eq!(
+            call.prompts
+                .iter()
+                .filter_map(|p| p.text.as_deref())
+                .collect::<Vec<_>>(),
+            ["start", "late", "next"]
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_tool_images_stay_attached_to_parallel_results_and_replay() {
+    let state = catalog_test_state("devin-tool-images");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let first = call_devin(&state,AppKind::Codex,"/v1/responses",json!({
+        "model":"devin/swe-2","input":[
+            {"role":"user","content":"read both"},
+            {"type":"function_call","name":"read","call_id":"a","arguments":"{}"},
+            {"type":"function_call","name":"read","call_id":"b","arguments":"{}"},
+            {"type":"function_call_output","call_id":"b","output":[{"type":"input_image","image_url":"data:image/png;base64,Yg=="}]},
+            {"type":"function_call_output","call_id":"a","output":[{"type":"input_image","image_url":"data:image/png;base64,YQ=="}]}
+        ]
+    }),StatusCode::OK).await;
+    let first: Value = serde_json::from_str(&first).unwrap();
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({
+            "model":"devin/swe-2","previous_response_id":first["id"],"input":"continue"
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    call_devin(&state,AppKind::Claude,"/v1/messages",json!({
+        "model":"devin/swe-2","max_tokens":80,"messages":[
+            {"role":"user","content":"read"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}}]}]}]
+    }),StatusCode::OK).await;
+    for (index, request) in upstream.requests.lock().unwrap().iter().enumerate() {
+        assert!(request
+            .prompts
+            .iter()
+            .filter(|p| p.source != 4)
+            .all(|p| p.images.is_empty()));
+        let results: Vec<_> = request.prompts.iter().filter(|p| p.source == 4).collect();
+        assert_eq!(results.len(), if index == 2 { 1 } else { 2 });
+        for result in results {
+            assert_eq!(result.images.len(), 1);
+            assert_eq!(
+                result.images[0].base64_data,
+                if result.result_id == "a" {
+                    "YQ=="
+                } else {
+                    "Yg=="
+                }
+            );
+        }
+    }
     server.abort();
 }
 
@@ -844,7 +1102,7 @@ async fn devin_signed_shares_use_account_catalog_and_generate_on_each_surface() 
     assert_eq!(model["shell_type"], "shell_command");
     assert_eq!(model["use_responses_lite"], true);
     assert_eq!(model["tool_mode"], "code_mode_only");
-    assert_eq!(model["default_reasoning_level"], "low");
+    assert_eq!(model["default_reasoning_level"], "high");
     assert_eq!(model["input_modalities"], json!(["text", "image"]));
     assert!(!manifest.to_string().contains("$fixture"));
     signed_catalog_get(
@@ -2236,7 +2494,7 @@ async fn devin_claude_code_requests_omit_client_lines_that_devin_rejects() {
     let main = format!(
         "\nYou are an agent working with the user toward their goals.\n\n{SECURITY}\n\n# Environment\n - Primary working directory: /work\n - Claude Code is available as a CLI in the terminal, desktop app (Mac/Windows), web app (claude.ai/code), and IDE extensions (VS Code, JetBrains).\n - Fast mode for Claude Code gives faster output on this session's model."
     );
-    let expected = "You are an agent working with the user toward their goals.\n\n# Environment\n - Primary working directory: /work";
+    let expected = "You are an agent working with the user toward their goals.\n\nIMPORTANT: Limit security assistance to explicitly permitted assessments, defense, CTFs and education. Refuse destructive activity, denial of service, mass targeting, supply-chain attacks and malicious evasion. Require clear authorization for every dual-use capability, including command and control, credential tests and exploit development. Restrict it to approved assessments, CTFs, research or defense.\n\n# Environment\n - Primary working directory: /work";
     let environment =
         "# Environment\nYou have been invoked in the following environment:\n - Platform: linux";
     let state = catalog_test_state("devin-claude-code-identity");
@@ -2309,7 +2567,7 @@ async fn devin_workbuddy_requests_rewrite_tool_and_prompt_sentences_that_devin_r
         "{identity}\n1. Keep users safe.\n</content_policy>\n\n{SECURITY}\n\n# Tone and style\n{COLON}# Task Management\nUse the task tools.\n\n# Executing actions with care\n\nCarefully consider the reversibility and blast radius of actions. Match the scope of your actions to what was actually requested.\n\n# Tool usage policy\n- You should proactively use the Agent tool with specialized agents when the task at hand matches the agent's description.\n- Call tools in parallel."
     );
     let expected = format!(
-        "{identity}\n1. Keep users safe.\n</content_policy>\n\n# Tone and style\n# Task Management\nUse the task tools.\n\n# Executing actions with care\n\n# Tool usage policy\n- Call tools in parallel."
+        "{identity}\n1. Keep users safe.\n</content_policy>\n\nIMPORTANT: Limit security assistance to explicitly permitted assessments, defense, CTFs and education. Refuse destructive activity, denial of service, mass targeting, supply-chain attacks and malicious evasion. Require clear authorization for every dual-use capability, including command and control, credential tests and exploit development. Restrict it to approved assessments, CTFs, research or defense.\n\n# Tone and style\n# Task Management\nUse the task tools.\n\n# Executing actions with care\n\nBefore acting, assess what could be affected and whether the action can be undone. Match the scope of your actions to what was actually requested.\n\n# Tool usage policy\n- Use the Agent tool proactively when a specialist's description matches the task.\n- Call tools in parallel."
     );
     let parameters = json!({"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]});
     // WorkBuddy sends its connector tools under bare names. Devin accepts
@@ -2515,4 +2773,195 @@ async fn devin_task_output_round_trips_with_compatible_description() {
         && prompt.result_id == "devin/task-output"
         && prompt.text.as_deref() == Some("fixture output")));
     server.abort();
+}
+
+/// Opt-in end-to-end check. Both CLIs use isolated homes, synthetic credentials,
+/// the candidate signed ingress and a loopback Connect server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires TOKENSWITCH_TEST_CLAUDE_CLI and TOKENSWITCH_TEST_CODEX_CLI"]
+async fn released_agents_stream_through_signed_devin_share() {
+    let state = catalog_test_state("released-agents-devin");
+    let (origin, observations, upstream) =
+        serve_devin_fixture_with_catalog(DEVIN_SWE_21_FIXTURE, &["swe-2-1-low", "swe-2-1-max"])
+            .await;
+    install_devin_fixture(&state, &origin).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let bound = state.clone();
+    let ingress = Router::new().fallback(axum::routing::any(move |request: Request| {
+        let bound = bound.clone();
+        async move {
+            let share = match request.uri().path() {
+                "/v1/messages" | "/v1/messages/count_tokens" => "share-devin-claude",
+                "/v1/responses" | "/v1/models" => "share-devin-codex",
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            };
+            let signed = router_ingress_request(request, "released-agents", Some(share)).await;
+            app_router(bound).oneshot(signed).await.unwrap()
+        }
+    }));
+    let gateway = tokio::spawn(async move { axum::serve(listener, ingress).await.unwrap() });
+    for (name, var) in [
+        ("claude", "TOKENSWITCH_TEST_CLAUDE_CLI"),
+        ("codex", "TOKENSWITCH_TEST_CODEX_CLI"),
+    ] {
+        let home = state.config_dir.join(name);
+        std::fs::create_dir(&home).unwrap();
+        let mut cmd = tokio::process::Command::new(std::env::var(var).expect("CLI path"));
+        cmd.env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("TERM", "dumb")
+            .env("DISABLE_TELEMETRY", "1")
+            .env("DISABLE_AUTOUPDATER", "1")
+            .current_dir(&home)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if name == "claude" {
+            cmd.env("ANTHROPIC_BASE_URL", &base)
+                .env("ANTHROPIC_AUTH_TOKEN", "fixture-key")
+                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+                .args([
+                    "-p",
+                    "ping",
+                    "--permission-mode",
+                    "dontAsk",
+                    "--no-session-persistence",
+                    "--strict-mcp-config",
+                    "--max-turns",
+                    "2",
+                    "--model",
+                    "swe-2-1-max",
+                ]);
+        } else {
+            std::fs::write(home.join("config.toml"),format!(
+                "model_provider = \"fixture\"\nmodel = \"devin/swe-2-1\"\nmodel_reasoning_effort = \"max\"\n[model_providers.fixture]\nname = \"Fixture\"\nbase_url = \"{base}/v1\"\nenv_key = \"TEST_API_KEY\"\nwire_api = \"responses\"\nrequest_max_retries = 0\nstream_max_retries = 0\n"
+            )).unwrap();
+            cmd.env("CODEX_HOME", &home)
+                .env("TEST_API_KEY", "fixture-key")
+                .args([
+                    "exec",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "ping",
+                ]);
+        }
+        let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("hello 你"),
+            "{name}"
+        );
+    }
+    let calls = observations.requests.lock().unwrap();
+    assert!(calls.len() >= 2);
+    assert!(calls.iter().any(|c| c.model_uid == "swe-2-1-max"));
+    gateway.abort();
+    upstream.abort();
+}
+
+/// Opt-in regression for an installed release. All inputs are synthetic. The
+/// gateway signs the request in-process, and the upstream is a loopback fixture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "set TOKENSWITCH_TEST_PI_CLI to an installed Pi release binary"]
+async fn released_pi_cli_streams_through_signed_devin_share() {
+    let binary = std::env::var("TOKENSWITCH_TEST_PI_CLI").expect("Pi binary path");
+    let state = catalog_test_state("pi-devin-share");
+    let (origin, observations, upstream) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let bound = state.clone();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let captured = calls.clone();
+    let ingress = Router::new().fallback(axum::routing::any(move |request: Request| {
+        let bound = bound.clone();
+        let captured = captured.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            let share = match path.as_str() {
+                "/v1/messages" => "share-devin-claude",
+                "/v1/responses" | "/v1/chat/completions" => "share-devin-codex",
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            };
+            let signed = router_ingress_request(request, "pi-cli", Some(share)).await;
+            let response = app_router(bound).oneshot(signed).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream"));
+            captured.lock().unwrap().push(path);
+            response
+        }
+    }));
+    let gateway = tokio::spawn(async move { axum::serve(listener, ingress).await.unwrap() });
+    for (api, path, url) in [
+        ("openai-responses", "/v1/responses", format!("{base}/v1")),
+        (
+            "openai-completions",
+            "/v1/chat/completions",
+            format!("{base}/v1"),
+        ),
+        ("anthropic-messages", "/v1/messages", base),
+    ] {
+        let home = state.config_dir.join(api);
+        std::fs::create_dir(&home).unwrap();
+        let settings = json!({"providers": {"fixture": {
+            "baseUrl":url, "api":api, "apiKey":"pi-fixture",
+            "models":[{"id":"devin/swe-2","name":"Test","contextWindow":32768,"maxTokens":128}]
+        }}});
+        std::fs::write(home.join("models.json"), settings.to_string()).unwrap();
+        let mut cmd = tokio::process::Command::new(&binary);
+        cmd.env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("PI_CODING_AGENT_DIR", &home)
+            .current_dir(&home)
+            .args([
+                "--offline",
+                "--no-session",
+                "--no-tools",
+                "--no-extensions",
+                "--no-skills",
+                "--no-mcp",
+                "--no-context-files",
+                "--no-prompt-templates",
+                "--no-themes",
+                "--provider",
+                "fixture",
+                "--model",
+                "devin/swe-2",
+                "--print",
+                "ping",
+            ])
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{api}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "hello 你",
+            "{api}"
+        );
+        assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), [path]);
+    }
+    assert_eq!(observations.requests.lock().unwrap().len(), 3);
+    gateway.abort();
+    upstream.abort();
 }

@@ -5,6 +5,8 @@ use zeroize::Zeroizing;
 use crate::domain::accounts::store::{Account, UpsertAccountInput};
 use crate::domain::providers::model::ProviderType;
 
+pub(crate) const MAX_RETRY_SECONDS: u64 = 8 * 24 * 60 * 60;
+
 pub(crate) mod catalog;
 pub(crate) mod wire;
 

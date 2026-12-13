@@ -11,6 +11,7 @@ use crate::domain::usage::value_pricing::{
 };
 use crate::state::{DevinAccountVersion, PreparedDevinAccount};
 
+use crate::proxy::devin::transport::Disposition;
 use crate::proxy::devin::{request, response::DevinResponse, transport};
 use crate::proxy::stream_transforms::StreamEventTransformer;
 
@@ -78,10 +79,11 @@ pub(super) async fn forward_devin(
         .await?;
     let scope = binding_scope(&options, &account);
     let continuation = continuation_scope(&options, &account, &scope).await;
-    let mut input = request::normalize(&mut source, options.route)?;
+    let mut normalized = request::normalize(&mut source, options.route)?;
+    let input = &mut normalized.input;
     let mut resource_plan = resource_request_plan(
         match options.route {
-            ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact => &input,
+            ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact => &*input,
             _ => &source,
         },
         options.request_context.operation,
@@ -90,7 +92,7 @@ pub(super) async fn forward_devin(
         &options.state,
         options.memory.as_ref(),
         continuation.as_ref(),
-        &mut input,
+        input,
     )?;
     let input_model = input["model"]
         .as_str()
@@ -99,37 +101,65 @@ pub(super) async fn forward_devin(
     let requested = source["model"].as_str().unwrap_or("auto").to_owned();
     let model = match (&options.execution.plan.model_policy, options.provider_test) {
         (_, true) => input_model.into(),
-        (RuntimeModelPolicy::Passthrough { .. }, false) => adapters::configured_model_aliases(
-            &options.stored.provider.settings_config,
-            options.stored.app,
-            ProviderType::DevinOAuth,
-        )
-        .into_iter()
-        .find_map(|(alias, target)| (alias == input_model).then_some(target))
-        .unwrap_or_else(|| input_model.into()),
+        (RuntimeModelPolicy::Passthrough { .. }, false) => {
+            let aliases = adapters::configured_model_aliases(
+                &options.stored.provider.settings_config,
+                options.stored.app,
+                ProviderType::DevinOAuth,
+            );
+            let find = |name: &str| {
+                aliases
+                    .iter()
+                    .find(|(alias, _)| alias == name)
+                    .map(|(_, target)| target.clone())
+            };
+            find(input_model)
+                .or_else(|| {
+                    let (base, suffix) = protocol::catalog::selector(input_model);
+                    let effort = suffix?;
+                    let target = find(base)?;
+                    Some(if protocol::catalog::selector(&target).1.is_some() {
+                        target
+                    } else {
+                        format!("{target}:{effort}")
+                    })
+                })
+                .unwrap_or_else(|| input_model.to_owned())
+        }
         (RuntimeModelPolicy::Single { upstream_model }, false) => upstream_model.clone(),
     };
+    let requested_effort = protocol::catalog::selector(input_model)
+        .1
+        .or(account
+            .catalog
+            .resolve(input_model)
+            .ok()
+            .and_then(|(_, e)| e))
+        .or(request::requested_effort(input)?);
     let prepared_memory = transport::reserve(
         options.memory.as_ref(),
         RequestMemoryComponent::NormalizedBody,
-        super::super::request_memory::retained_json_bytes(&input).saturating_mul(3),
+        normalized.retained_bytes().saturating_mul(3),
     )?;
-    let session_id = upstream_session_id(headers, &source, &scope, replayed_session);
+    let (session_id, session_source) =
+        upstream_session_id(headers, &source, &scope, replayed_session);
     let mut prepared = request::prepare(
-        input,
+        normalized,
         &source,
         options.route,
         &account,
         &model,
         &scope,
-        || {
-            (
+        |uid| {
+            check_model_cooldown(&options, &account.version, uid)?;
+            Ok((
                 session_id,
                 options.state.next_devin_session_turn(session_id),
-            )
+            ))
         },
     )?;
     let actual_uid = prepared.wire.model_uid.clone();
+    let turn = prepared.wire.session.turn;
     super::observe_provider_test_model(&actual_uid);
     let stream = prepared.stream;
     let compact = prepared.compact;
@@ -180,6 +210,12 @@ pub(super) async fn forward_devin(
     context.is_streaming = stream;
     // Devin has no service-tier control on the wire. Price the exact catalog UID.
     context.effective_service_tier = None;
+    context.requested_reasoning_effort = requested_effort.map(str::to_owned);
+    context.effective_reasoning_effort = account
+        .catalog
+        .resolve(&actual_uid)
+        .ok()
+        .and_then(|(_, effort)| effort.map(str::to_owned));
     let (mut running, first, value_attempt) = loop {
         attempt += 1;
         context.attempt_count = Some(attempt);
@@ -208,10 +244,17 @@ pub(super) async fn forward_devin(
             context.request_id.as_deref(),
         )
         .await;
+        let mut running = None;
+        let mut disposition = Disposition::Stop;
         let attempt_result = async {
-            let upstream = start?;
-            let mut running = Running {
+            let upstream = start.map_err(|failure| {
+                disposition = failure.disposition;
+                failure.error
+            })?;
+            let runner = running.insert(Running {
                 upstream,
+                disposition: Disposition::Stop,
+                actual_uid: actual_uid.clone(),
                 output: DevinResponse::new(
                     output_params.0.clone(),
                     output_params.1,
@@ -225,23 +268,61 @@ pub(super) async fn forward_devin(
                     RequestMemoryComponent::StreamRetainedState,
                     0,
                 )?,
-            };
-            let first = tokio::time::timeout(options.execution.request_timeout(), running.next())
+            });
+            tokio::time::timeout(options.execution.request_timeout(), runner.next())
                 .await
-                .map_err(|_| ProxyError {
-                    status: StatusCode::GATEWAY_TIMEOUT,
-                    message: "Devin did not send a complete response event before the deadline"
-                        .into(),
-                })??;
-            Ok::<_, ProxyError>((running, first))
+                .unwrap_or_else(|_| {
+                    Err(ProxyError {
+                        status: StatusCode::GATEWAY_TIMEOUT,
+                        message: "Devin did not send a complete response event before the deadline"
+                            .into(),
+                    })
+                })
         }
         .await;
+        tracing::debug!(target: "tokenswitch_client::request_audit",
+            request_id = context.request_id.as_deref(), catalog = account.catalog.source, %actual_uid,
+            session_source, turn, attempt, elapsed_ms = options.started.elapsed().as_millis() as u64,
+            "Devin generation first batch");
         match attempt_result {
-            Ok((running, first)) => break (running, first, value_attempt),
-            Err(error) if attempt == 1 && retryable_before_output(&error) => {
-                settle_value_attempt_before_retry(&mut value_attempt).await;
+            Ok(first) => {
+                break (
+                    running.expect("a batch requires an upstream stream"),
+                    first,
+                    value_attempt,
+                )
             }
-            Err(error) => {
+            Err(mut error) => {
+                let mut usage = TokenUsage::default();
+                let mut received = false;
+                if let Some(runner) = running.as_ref() {
+                    disposition = runner.disposition;
+                    received = runner.output.received_frame();
+                    usage = runner.usage();
+                    runner.audit(&options, error.status);
+                    if let Some(guard) = value_attempt.as_ref() {
+                        if let Err(err) = guard.observe_tokens(usage, false).await {
+                            tracing::warn!(%err, "failed to record Devin usage before first output");
+                        }
+                    }
+                }
+                let retryable = match disposition {
+                    Disposition::VerifiedEmpty => true,
+                    Disposition::NotConnected | Disposition::Unavailable => !received,
+                    _ => false,
+                };
+                if attempt == 1 && retryable {
+                    settle_value_attempt_before_retry(&mut value_attempt).await;
+                    continue;
+                }
+                handle_upstream_failure(
+                    &options,
+                    &account.version,
+                    &actual_uid,
+                    disposition,
+                    &mut error,
+                )
+                .await;
                 context.failure_kind = match (&value_attempt, error.status) {
                     _ if error.status == StatusCode::FORBIDDEN
                         && error.devin_rejection().is_some() =>
@@ -257,15 +338,7 @@ pub(super) async fn forward_devin(
                     (Some(_), StatusCode::UNAUTHORIZED) => Some("upstream_outcome_unknown".into()),
                     _ => None,
                 };
-                handle_upstream_failure(&options.state, &account.version, &error).await;
-                settle(
-                    &options,
-                    &context,
-                    model_metadata,
-                    error.status,
-                    TokenUsage::default(),
-                )
-                .await;
+                settle(&options, &context, model_metadata, error.status, usage).await;
                 return Err(error);
             }
         }
@@ -276,7 +349,7 @@ pub(super) async fn forward_devin(
             &context,
             model_metadata,
             error.status,
-            TokenUsage::default(),
+            running.usage(),
         )
         .await;
         return Err(error);
@@ -304,11 +377,8 @@ pub(super) async fn forward_devin(
                 message: "Devin response did not finish before the deadline".into(),
             })
         });
-        let usage = usage_from_json_with_semantics(
-            &running.output.observed_usage(),
-            InputTokenSemantics::Inclusive,
-        );
-        let result = async {
+        let usage = running.usage();
+        let mut result = async {
             let mut response = final_result?;
             ensure_current(&options, &account.version).await?;
             let mut resources = ResourceUsageObserver::default();
@@ -354,18 +424,26 @@ pub(super) async fn forward_devin(
             Ok::<_, ProxyError>(response)
         }
         .await;
-        if let Err(error) = &result {
+        if let Err(error) = &mut result {
             if error.status == StatusCode::UNAUTHORIZED {
                 context.failure_kind = Some("upstream_outcome_unknown".into());
             } else if let Some(reason) = error.devin_rejection() {
                 context.failure_kind = Some(reason.code().into());
             }
-            handle_upstream_failure(&options.state, &account.version, error).await;
+            handle_upstream_failure(
+                &options,
+                &account.version,
+                &actual_uid,
+                running.disposition,
+                error,
+            )
+            .await;
         }
         let status = result
             .as_ref()
             .map(Response::status)
             .unwrap_or_else(|error| error.status);
+        running.audit(&options, status);
         settle(&options, &context, model_metadata, status, usage).await;
         return result;
     }
@@ -382,6 +460,9 @@ pub(super) async fn forward_devin(
         context.clone(),
     )
     .await;
+    let mut initial_usage = StreamUsageAccumulator::new(InputTokenSemantics::Inclusive);
+    // The consumer may drop the response without polling the body even once.
+    initial_usage.observe_json(&running.output.observed_usage());
     let guard = ShareStreamInterruptGuard {
         armed: true,
         state: options.state.clone(),
@@ -393,7 +474,7 @@ pub(super) async fn forward_devin(
         quota_started_at_ms: context.started_at_ms,
         started: options.started,
         first_token_ms: Some(first_token_ms),
-        usage: StreamUsageAccumulator::new(InputTokenSemantics::Inclusive),
+        usage: initial_usage,
     };
     let response = stream_response(
         options,
@@ -426,12 +507,36 @@ fn request_risk(wire: &protocol::wire::ChatRequest, framed_bytes: usize) -> Risk
     }
 }
 
-fn retryable_before_output(error: &ProxyError) -> bool {
-    matches!(
-        error.client_message(),
-        "proxy upstream request failed: Devin upstream connection failed"
-            | "Devin upstream is unavailable"
-    )
+fn cooldown_binding(options: &DevinForwardOptions, version: &DevinAccountVersion) -> String {
+    let key = json!([
+        options.execution.plan.runtime_fingerprint,
+        version.id,
+        version.incarnation,
+        version.auth_generation,
+        version.token_generation
+    ]);
+    hex::encode(Sha256::digest(key.to_string().as_bytes()))
+}
+
+fn check_model_cooldown(
+    options: &DevinForwardOptions,
+    version: &DevinAccountVersion,
+    uid: &str,
+) -> Result<(), ProxyError> {
+    if let Some(share) = options.request_context.share_id.as_deref() {
+        let now = crate::infra::time::now_ms() as i64;
+        if let Some(limit) =
+            options
+                .state
+                .share_model_cooldown(share, &cooldown_binding(options, version), uid, now)
+        {
+            return Err(ProxyError::rate_limited(
+                "Devin model is temporarily busy",
+                (limit.until_ms.saturating_sub(now) as u64).div_ceil(1000),
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn ensure_current(
@@ -511,21 +616,53 @@ fn audit_stream_rejection(options: &DevinForwardOptions, error: &ProxyError) {
 }
 
 async fn handle_upstream_failure(
-    state: &ServerState,
+    options: &DevinForwardOptions,
     version: &DevinAccountVersion,
-    error: &ProxyError,
+    uid: &str,
+    disposition: Disposition,
+    error: &mut ProxyError,
 ) {
+    let state = &options.state;
     if error.status == StatusCode::UNAUTHORIZED {
         if let Err(error) = state.reject_devin_account_session(version).await {
             tracing::warn!(%error, "could not persist Devin reauthorization state");
         }
     } else if error.status == StatusCode::TOO_MANY_REQUESTS {
-        let seconds = error.retry_after_seconds().unwrap_or(15);
-        state.limit_devin_account(version, seconds).await;
+        match disposition {
+            Disposition::ModelBusy(seconds) => {
+                if let Some(share) = options.request_context.share_id.as_deref() {
+                    let now = crate::infra::time::now_ms() as i64;
+                    state.mark_share_model_cooldown(
+                        share,
+                        &cooldown_binding(options, version),
+                        uid,
+                        now.saturating_add(seconds as i64 * 1000),
+                        "devin_model_busy",
+                        now,
+                    );
+                }
+            }
+            Disposition::AccountLimit { delay, period } => {
+                // Fresh quota evidence is already enforced by account admission.
+                // Don't persist its deadline as a second independent lock.
+                if delay.is_none() {
+                    if let Some(seconds) = state.devin_quota_delay(version, period).await {
+                        *error = ProxyError::rate_limited("Devin account quota exhausted", seconds);
+                        return;
+                    }
+                }
+                state
+                    .limit_devin_account(version, delay.unwrap_or(15))
+                    .await;
+            }
+            _ => {}
+        }
     }
 }
 
 struct Running {
+    actual_uid: String,
+    disposition: Disposition,
     upstream: transport::DevinStream,
     output: DevinResponse,
     retained: Option<RequestMemoryReservation>,
@@ -537,9 +674,28 @@ enum Batch {
 }
 
 impl Running {
+    fn usage(&self) -> TokenUsage {
+        usage_from_json_with_semantics(
+            &self.output.observed_usage(),
+            InputTokenSemantics::Inclusive,
+        )
+    }
+
+    fn audit(&self, options: &DevinForwardOptions, status: StatusCode) {
+        self.output.audit(
+            options.request_context.request_id.as_deref(),
+            &self.actual_uid,
+            status,
+            options.started,
+        );
+    }
+
     async fn next(&mut self) -> Result<Batch, ProxyError> {
         loop {
-            match self.upstream.next().await? {
+            match self.upstream.next().await.map_err(|failure| {
+                self.disposition = failure.disposition;
+                failure.error
+            })? {
                 Some((frame, _memory)) => {
                     transport::resize(
                         self.retained.as_ref(),
@@ -558,6 +714,9 @@ impl Running {
                             .saturating_mul(4)
                             .saturating_add(64 * 1024),
                     )?;
+                    if self.output.verified_empty() {
+                        self.disposition = Disposition::VerifiedEmpty;
+                    }
                     let (response, events) = self.output.finish()?;
                     return Ok(Batch::Terminal { response, events });
                 }
@@ -598,7 +757,7 @@ fn upstream_session_id(
     source: &Value,
     scope: &str,
     replayed: Option<Uuid>,
-) -> Uuid {
+) -> (Uuid, &'static str) {
     let body_id = |path: &str| {
         source
             .pointer(path)
@@ -681,15 +840,17 @@ fn upstream_session_id(
         )
     };
     // A verified continuation identifies its conversation more precisely than a cache hint.
-    explicit
-        .map(scoped)
-        .or(replayed)
-        .or_else(|| {
-            body_id("/prompt_cache_key")
-                .or_else(|| header_id("x-session-affinity"))
-                .map(scoped)
-        })
-        .unwrap_or_else(Uuid::new_v4)
+    if let Some(id) = explicit {
+        (scoped(id), "client")
+    } else if let Some(id) = replayed {
+        (id, "previous_response")
+    } else if let Some(id) =
+        body_id("/prompt_cache_key").or_else(|| header_id("x-session-affinity"))
+    {
+        (scoped(id), "cache_hint")
+    } else {
+        (Uuid::new_v4(), "generated")
+    }
 }
 
 async fn continuation_scope(
@@ -895,6 +1056,7 @@ fn stream_response(
                 if let Some(replay) = replay.take() {
                     remember_response(&options.state, replay, &output);
                 }
+                running.audit(&options, StatusCode::OK);
                 finish_stream(&mut guard, 200, "completed").await;
                 if !bytes.is_empty() { yield Ok::<Bytes, std::io::Error>(bytes); }
                 break Ok(());
@@ -908,8 +1070,9 @@ fn stream_response(
                 yield Ok::<Bytes, std::io::Error>(bytes);
             }
         };
-        if let Err(error) = result {
-            handle_upstream_failure(&options.state, &version, &error).await;
+        if let Err(mut error) = result {
+            running.audit(&options, error.status);
+            handle_upstream_failure(&options, &version, &running.actual_uid, running.disposition, &mut error).await;
             finish_stream(&mut guard, error.status.as_u16(), "failed").await;
             audit_stream_rejection(&options, &error);
             let reason = error.devin_rejection();
@@ -990,7 +1153,7 @@ mod session_tests {
                     HeaderValue::from_str(value).unwrap(),
                 );
             }
-            upstream_session_id(&headers, &body, "binding", replay)
+            upstream_session_id(&headers, &body, "binding", replay).0
         };
         let explicit = resolve(None, json!({"session_id":"conv:a"}), None);
         let previous = Uuid::new_v4();

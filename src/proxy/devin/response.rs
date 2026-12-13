@@ -22,9 +22,12 @@ pub(in crate::proxy) struct DevinResponse {
     calls: BTreeMap<String, usize>,
     active_call: Option<usize>,
     first_staged_item: Option<usize>,
+    closed_thinking: BTreeMap<usize, Value>,
     stop: u64,
     usage: Usage,
     bytes_seen: usize,
+    first_thinking: Option<std::time::Instant>,
+    first_text: Option<std::time::Instant>,
     scope: String,
     compact: bool,
     defer_after_reasoning: bool,
@@ -46,6 +49,44 @@ enum Item {
         raw_input: Text,
         custom: bool,
     },
+}
+
+// This is a boundary check, not cryptographic verification. Only known,
+// length-delimited Claude envelopes with a final marker can close early.
+#[derive(Message)]
+struct SignatureEnvelope {
+    #[prost(uint64, tag = "1")]
+    version: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    payload: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    trailer: u64,
+}
+
+fn complete_signature(signature: &[u8], kind: &str) -> bool {
+    if !matches!(kind, "anthropic" | "") || !(88..=128 * 1024).contains(&signature.len()) {
+        return false;
+    }
+    let raw = signature.strip_prefix(b"claude#").unwrap_or(signature);
+    let Ok(mut bytes) = STANDARD.decode(raw) else {
+        return false;
+    };
+    if matches!(raw.first(), Some(b'Q' | b'R')) {
+        let Ok(inner) = STANDARD.decode(&bytes) else {
+            return false;
+        };
+        bytes = inner;
+    }
+    if !bytes.ends_with(&[0x18, 1]) {
+        return false;
+    }
+    let Ok(envelope) = SignatureEnvelope::decode(bytes.as_slice()) else {
+        return false;
+    };
+    matches!(envelope.version, 2 | 4)
+        && envelope.trailer == 1
+        && envelope.payload.len() >= 64
+        && envelope.encode_to_vec() == bytes
 }
 
 #[derive(Default)]
@@ -84,6 +125,43 @@ struct Usage {
     metric_input: Option<u64>,
     metric_output: Option<u64>,
     metric_cached: Option<u64>,
+    positive_usage: bool,
+    reported_model: Option<String>,
+    upstream_id: Option<String>,
+    status: Option<u64>,
+}
+
+#[derive(Message)]
+struct UpstreamHeader {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(string, tag = "2")]
+    value: String,
+}
+
+fn request_id_digest(bytes: &bytes::Bytes) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if bytes.len() > 256 {
+        return None;
+    }
+    let id = match UpstreamHeader::decode(bytes.clone()) {
+        Ok(header)
+            if matches!(
+                header.name.to_ascii_lowercase().as_str(),
+                "x-request-id" | "request-id"
+            ) =>
+        {
+            header.value
+        }
+        Ok(_) => return None,
+        Err(_) => std::str::from_utf8(bytes).ok()?.to_owned(),
+    };
+    // Never retain arbitrary upstream headers or untrusted plaintext identifiers.
+    ((8..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
+    .then(|| hex::encode(&Sha256::digest(id.as_bytes())[..8]))
 }
 
 impl Usage {
@@ -99,6 +177,26 @@ impl Usage {
                 .ok_or_else(|| ProxyError::bad_gateway("invalid Devin usage total"))
         };
         for input in &frame.usage {
+            if !input.model.is_empty()
+                && input.model.len() <= 128
+                && input
+                    .model
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/'))
+            {
+                self.reported_model = Some(input.model.clone());
+            }
+            self.status = input.status.or(self.status);
+            if self.upstream_id.is_none() {
+                self.upstream_id = input.headers.iter().take(32).find_map(request_id_digest);
+            }
+            self.positive_usage |= input
+                .prompt
+                .iter()
+                .chain(&input.cache_write)
+                .any(|v| *v != 0)
+                || input.completion.unwrap_or(0) != 0
+                || input.cache_read.unwrap_or(0) != 0;
             self.prompt = sum(&input.prompt)?.or(self.prompt);
             self.completion = input.completion.or(self.completion);
             self.cached = input.cache_read.or(self.cached);
@@ -116,6 +214,7 @@ impl Usage {
                 if !value.is_finite() || value < 0.0 || value.fract() != 0.0 {
                     continue;
                 }
+                self.positive_usage |= value > 0.0;
                 match metric.name.as_str() {
                     "input_tokens" => self.metric_input = Some(value as u64),
                     "output_tokens" => self.metric_output = Some(value as u64),
@@ -165,15 +264,56 @@ impl DevinResponse {
             calls: BTreeMap::new(),
             active_call: None,
             first_staged_item: None,
+            closed_thinking: BTreeMap::new(),
             stop: 0,
             usage: Usage::default(),
             bytes_seen: 0,
+            first_thinking: None,
+            first_text: None,
             scope,
             compact,
             defer_after_reasoning,
             output_tools,
             tool_context,
         }
+    }
+
+    /// Called only after a clean success trailer and HTTP EOF. Missing counts,
+    /// malformed streams or a completed tool selection cannot prove zero work.
+    pub fn verified_empty(&self) -> bool {
+        self.stop == 2
+            && self.items.is_empty()
+            && !self.compact
+            && !self.output_tools.required
+            && self.usage.prompt == Some(0)
+            && self.usage.completion == Some(0)
+            && !self.usage.positive_usage
+    }
+
+    pub fn received_frame(&self) -> bool {
+        self.bytes_seen != 0
+    }
+
+    pub fn audit(
+        &self,
+        request_id: Option<&str>,
+        uid: &str,
+        status: http::StatusCode,
+        started: std::time::Instant,
+    ) {
+        let usage = &self.usage;
+        let elapsed =
+            |at: std::time::Instant| at.saturating_duration_since(started).as_millis() as u64;
+        tracing::debug!(target: "tokenswitch_client::request_audit",
+            request_id, uid, reported_model = usage.reported_model.as_deref(),
+            upstream_id_digest = usage.upstream_id.as_deref(), upstream_status = usage.status,
+            status = status.as_u16(), stop = self.stop,
+            wire_usage = usage.prompt.is_some() || usage.completion.is_some(),
+            metric_usage = usage.metric_input.is_some() || usage.metric_output.is_some(),
+            first_thinking_ms = self.first_thinking.map(elapsed),
+            first_text_ms = self.first_text.map(elapsed),
+            total_ms = started.elapsed().as_millis() as u64,
+            "Devin generation outcome");
     }
 
     pub fn observed_usage(&self) -> Value {
@@ -220,6 +360,8 @@ impl DevinResponse {
         let mut events = Vec::new();
         for part in &frame.thinking {
             if !part.is_empty() {
+                self.first_thinking
+                    .get_or_insert_with(std::time::Instant::now);
                 let index = self.text_index(true, &mut events)?;
                 let id = self.item_id(index, "rs");
                 if let Item::Reasoning { text, .. } = &mut self.items[index] {
@@ -231,7 +373,9 @@ impl DevinResponse {
                 }
             }
         }
-        if !frame.signature.is_empty() || !frame.signature_type.is_empty() {
+        let signature_changed = !frame.signature.is_empty() || !frame.signature_type.is_empty();
+        let previous_len = self.items.len();
+        if signature_changed {
             let index = match self
                 .items
                 .iter()
@@ -240,6 +384,11 @@ impl DevinResponse {
                 Some(index) => index,
                 None => self.text_index(true, &mut events)?,
             };
+            if self.closed_thinking.contains_key(&index) {
+                return Err(ProxyError::bad_gateway(
+                    "Devin continued a closed reasoning signature",
+                ));
+            }
             if let Item::Reasoning {
                 signature,
                 signature_type,
@@ -264,6 +413,7 @@ impl DevinResponse {
         }
         for part in &frame.text {
             if !part.is_empty() {
+                self.first_text.get_or_insert_with(std::time::Instant::now);
                 let index = self.text_index(false, &mut events)?;
                 let id = self.item_id(index, "msg");
                 if let Item::Text(text) = &mut self.items[index] {
@@ -283,8 +433,55 @@ impl DevinResponse {
                     .as_u64()
                     .is_some_and(|index| index < first_staged as u64)
             });
+            if self.defer_after_reasoning && (signature_changed || previous_len != self.items.len())
+            {
+                self.release_signed_text(first_staged, &mut events)?;
+            }
         }
         Ok(events)
+    }
+
+    fn release_signed_text(
+        &mut self,
+        first: usize,
+        events: &mut Vec<Value>,
+    ) -> Result<(), ProxyError> {
+        // Only release an adjacent text block. A pending tool or another
+        // reasoning block keeps the suffix staged until the Connect trailer.
+        let Some(index) = first.checked_sub(1) else {
+            return Ok(());
+        };
+        let Some(Item::Text(text)) = self.items.get(first) else {
+            return Ok(());
+        };
+        if first + 1 != self.items.len() {
+            return Ok(());
+        }
+        let item = &self.items[index];
+        let Item::Reasoning {
+            signature,
+            signature_type,
+            ..
+        } = item
+        else {
+            return Ok(());
+        };
+        if !complete_signature(signature, signature_type) {
+            return Ok(());
+        }
+        let closed = self.finish_item(item, index, false, "completed", events)?;
+        self.start_text(first, false, events);
+        if text.sent > 0 {
+            let delta = std::str::from_utf8(&text.value[..text.sent])
+                .map_err(|_| ProxyError::bad_gateway("invalid Devin text"))?;
+            events.push(json!({"type":"response.output_text.delta",
+                "item_id":self.item_id(first, "msg"),"output_index":first,"content_index":0,"delta":delta}));
+        }
+        // Sealing uses a random nonce. The terminal snapshot must reuse exactly
+        // the encrypted item that was delivered in output_item.done.
+        self.closed_thinking.insert(index, closed);
+        self.first_staged_item = None;
+        Ok(())
     }
 
     fn text_index(
@@ -461,6 +658,10 @@ impl DevinResponse {
                     }
                     emitted_tool = true;
                 }
+                if let Some(closed) = self.closed_thinking.get(&index) {
+                    output.push(closed.clone());
+                    continue;
+                }
                 let staged = self.first_staged_item.is_some_and(|first| index >= first);
                 let item = self.finish_item(item, output.len(), staged, status, &mut events)?;
                 output.push(item);
@@ -560,7 +761,11 @@ impl DevinResponse {
                 let args = arguments.complete()?;
                 let raw = raw_input.complete()?;
                 let custom_tool = self.tool_context.is_custom_tool_chat_name(name);
-                let args = if custom_tool && *custom && !raw.is_empty() {
+                let args = if custom_tool
+                    && (*custom || name == "apply_patch")
+                    && !raw.is_empty()
+                    && args.is_empty()
+                {
                     json!({"input":raw}).to_string()
                 } else if !raw.is_empty() {
                     return Err(ProxyError::bad_gateway(
@@ -580,10 +785,22 @@ impl DevinResponse {
                 let item = self
                     .tool_context
                     .response_item(&item_id, status, id, name, &args);
-                if item["type"] == "apply_patch_call" && !item["operation"]["type"].is_string() {
+                if item["type"] == "apply_patch_call"
+                    && !super::apply_patch::structured(&item["operation"])
+                {
                     return Err(ProxyError::bad_gateway(
                         "Devin returned an invalid apply_patch operation",
                     ));
+                }
+                if item["type"] == "custom_tool_call" {
+                    let patch = item["name"] == "apply_patch" && item.get("namespace").is_none();
+                    if (patch && !item["input"].as_str().is_some_and(super::apply_patch::raw))
+                        || (!raw.is_empty() && !*custom && !patch)
+                    {
+                        return Err(ProxyError::bad_gateway(
+                            "Devin returned an invalid custom tool payload",
+                        ));
+                    }
                 }
                 let mut started = item.clone();
                 started["status"] = json!("in_progress");
@@ -643,6 +860,156 @@ impl DevinResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn response() -> DevinResponse {
+        DevinResponse::new(
+            "devin/swe-2".into(),
+            false,
+            true,
+            OutputTools {
+                names: ["read".to_owned()].into(),
+                required: false,
+                single_call: false,
+            },
+            ResponsesToolContext::default(),
+            "test".into(),
+        )
+    }
+
+    #[test]
+    fn devin_split_signature_unblocks_text_once_and_keeps_sealed_identity() {
+        let signature = STANDARD.encode(
+            SignatureEnvelope {
+                version: 4,
+                payload: vec![42; 128],
+                trailer: 1,
+            }
+            .encode_to_vec(),
+        );
+        let split = signature.len() - 4;
+        for late in [false, true] {
+            let mut stream = response();
+            stream
+                .push(wire::ChatFrame {
+                    thinking: vec!["plan".into()],
+                    signature_type: "anthropic".into(),
+                    signature: vec![signature[..split].to_owned().into()],
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut events = Vec::new();
+            for is_text in [late, !late] {
+                let frame = if is_text {
+                    wire::ChatFrame {
+                        text: vec!["hello".into()],
+                        ..Default::default()
+                    }
+                } else {
+                    wire::ChatFrame {
+                        signature: vec![signature[split..].to_owned().into()],
+                        ..Default::default()
+                    }
+                };
+                assert!(events.is_empty());
+                events = stream.push(frame).unwrap();
+            }
+            let closed = events
+                .iter()
+                .position(|e| e["type"] == "response.output_item.done")
+                .unwrap();
+            let text = events
+                .iter()
+                .position(|e| e["type"] == "response.output_text.delta")
+                .unwrap();
+            assert!(closed < text);
+            assert_eq!(events[text]["delta"], "hello");
+            assert!(events[closed]["item"]["encrypted_content"].is_string());
+            let more = stream
+                .push(wire::ChatFrame {
+                    text: vec!["!".into()],
+                    stop: 2,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(more[0]["delta"], "!");
+            let (out, tail) = stream.finish().unwrap();
+            assert_eq!(out["output"][0], events[closed]["item"]);
+            assert!(!tail.iter().any(|e| e["output_index"] == 0));
+            assert!(stream
+                .push(wire::ChatFrame {
+                    signature: vec!["extra".into()],
+                    ..Default::default()
+                })
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn devin_raw_patch_requires_the_declared_custom_tool_and_complete_terminal() {
+        let patch = "*** Begin Patch\n*** Add File: a\n+line\n*** End Patch";
+        for (name, raw, args, stop, valid) in [
+            ("apply_patch", patch, "", 10, true),
+            ("apply_patch", patch, "{}", 10, false),
+            ("apply_patch", "*** Begin Patch", "", 10, false),
+            ("other", patch, "", 10, false),
+            ("apply_patch", patch, "", 3, true),
+        ] {
+            let mut stream = response();
+            stream.tool_context = crate::proxy::transforms::responses_tool_context(&json!({
+                "tools":[{"type":"custom","name":name}]
+            }));
+            stream.output_tools.names = [name.into()].into();
+            let events = stream
+                .push(wire::ChatFrame {
+                    calls: vec![wire::ToolDelta {
+                        id: "fixture-call".into(),
+                        name: name.into(),
+                        invalid_json: raw.to_owned().into(),
+                        arguments: args.to_owned().into(),
+                        ..Default::default()
+                    }],
+                    stop,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(events.is_empty());
+            let result = stream.finish();
+            assert_eq!(result.is_ok(), valid);
+            if let Ok((out, _)) = result {
+                if stop == 3 {
+                    assert_eq!(out["output"], json!([]));
+                } else {
+                    assert_eq!(out["output"][0]["input"], patch);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn devin_unknown_signatures_and_tools_stay_staged() {
+        let mut stream = response();
+        stream
+            .push(wire::ChatFrame {
+                thinking: vec!["plan".into()],
+                signature: vec!["opaque".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let events = stream
+            .push(wire::ChatFrame {
+                text: vec!["hello".into()],
+                stop: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(events.is_empty());
+        assert!(stream
+            .finish()
+            .unwrap()
+            .1
+            .iter()
+            .any(|e| e["delta"] == "hello"));
+    }
 
     #[test]
     fn devin_wire_limits_count_distinct_ids_in_both_tool_modes() {

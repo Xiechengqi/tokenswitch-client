@@ -198,6 +198,8 @@ pub(crate) struct WireUsage {
     pub cache_read: Option<u64>,
     #[prost(uint64, optional, tag = "6")]
     pub status: Option<u64>,
+    #[prost(bytes = "bytes", repeated, tag = "8")]
+    pub headers: Vec<bytes::Bytes>,
     #[prost(string, tag = "9")]
     pub model: String,
 }

@@ -371,7 +371,7 @@ pub(in crate::api) async fn web_fetch_devin_account_models(
         "authIdentityGeneration": input.auth_identity_generation,
         "models": models,
         "source": catalog.source,
-        "stale": catalog.observed_at_ms.is_none(),
+        "stale": catalog.stale(),
         "fetchedAtMs": catalog.observed_at_ms,
     }))
 }

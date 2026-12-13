@@ -3418,7 +3418,7 @@ pub(in crate::api) async fn fetch_provider_catalog(
             ),
             models,
             source: Some(catalog.source.into()),
-            stale: Some(catalog.observed_at_ms.is_none()),
+            stale: Some(catalog.stale()),
             fetched_at_ms: catalog.observed_at_ms,
         });
     }

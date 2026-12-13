@@ -786,6 +786,7 @@ async fn fetch_account_catalog(
                     .collect(),
                 runtime.catalog.source,
             );
+            response.stale = runtime.catalog.stale();
             response.fetched_at_ms = runtime.catalog.observed_at_ms;
             if response.fetched_at_ms.is_none() {
                 return Err(menu_unavailable(

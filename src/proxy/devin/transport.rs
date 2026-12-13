@@ -21,6 +21,97 @@ const MAX_WIRE_FRAME: usize = 16 * 1024 * 1024;
 const MAX_DECODED_FRAME: usize = 64 * 1024 * 1024;
 const MAX_CONNECT_ERROR_BYTES: usize = 64 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::proxy) enum Disposition {
+    #[default]
+    Stop,
+    NotConnected,
+    Unavailable,
+    VerifiedEmpty,
+    AccountLimit {
+        delay: Option<u64>,
+        period: Option<&'static str>,
+    },
+    ModelBusy(u64),
+}
+
+#[derive(Debug)]
+pub(in crate::proxy) struct Failure {
+    pub error: ProxyError,
+    pub disposition: Disposition,
+}
+
+impl From<ProxyError> for Failure {
+    fn from(error: ProxyError) -> Self {
+        Self {
+            error,
+            disposition: Disposition::Stop,
+        }
+    }
+}
+
+impl std::ops::Deref for Failure {
+    type Target = ProxyError;
+    fn deref(&self) -> &Self::Target {
+        &self.error
+    }
+}
+
+fn retry_seconds(value: &str, now: std::time::SystemTime) -> Option<u64> {
+    let value = value.trim();
+    let seconds = if value.bytes().all(|c| c.is_ascii_digit()) {
+        value.parse().ok()?
+    } else {
+        let delta = httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(now)
+            .ok()?;
+        delta
+            .as_secs()
+            .saturating_add(u64::from(delta.subsec_nanos() > 0))
+    };
+    Some(seconds.clamp(1, devin::MAX_RETRY_SECONDS))
+}
+
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    retry_seconds(
+        headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?,
+        std::time::SystemTime::now(),
+    )
+}
+
+fn quota_period(message: &str) -> Option<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    let contains = |word| {
+        lower
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|w| w == word)
+    };
+    if !contains("exhausted") || !contains("quota") {
+        return None;
+    }
+    ["weekly", "daily"].into_iter().find(|word| contains(word))
+}
+
+fn limited(message: &str, delay: Option<u64>) -> Failure {
+    let seconds = delay.unwrap_or(15);
+    if is_high_demand(message) {
+        let seconds = seconds.min(3600);
+        Failure {
+            error: ProxyError::rate_limited("Devin model is temporarily busy", seconds),
+            disposition: Disposition::ModelBusy(seconds),
+        }
+    } else {
+        Failure {
+            error: status_error(StatusCode::TOO_MANY_REQUESTS, delay),
+            disposition: Disposition::AccountLimit {
+                delay,
+                period: quota_period(message),
+            },
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ConnectError {
     code: String,
@@ -31,6 +122,8 @@ struct ConnectError {
 #[derive(Deserialize)]
 struct Trailer {
     error: Option<ConnectError>,
+    #[serde(default)]
+    metadata: serde_json::Value,
 }
 
 struct RequestTrace {
@@ -53,7 +146,7 @@ impl RequestTrace {
         headers: &reqwest::header::HeaderMap,
         error: Option<&ConnectError>,
         retry_after: Option<u64>,
-    ) -> ProxyError {
+    ) -> Failure {
         let code = error.and_then(|e| match e.code.as_str() {
             "permission_denied" => Some("permission_denied"),
             "unauthenticated" => Some("unauthenticated"),
@@ -69,11 +162,11 @@ impl RequestTrace {
         };
         let failure = if reason == UpstreamRejection::Forbidden
             && code == Some("permission_denied")
-            && is_high_demand(message)
+            && (is_high_demand(message) || quota_period(message).is_some())
         {
-            status_error(StatusCode::TOO_MANY_REQUESTS, retry_after)
+            limited(message, retry_after)
         } else {
-            reason.into_error()
+            reason.into_error().into()
         };
         // The Sentry trace we sent is available even for an empty HTTP error.
         // A provider trace is recorded separately and only in a recognized format.
@@ -149,7 +242,7 @@ pub(in crate::proxy) async fn send(
     memory: Option<RequestMemoryBudget>,
     attempt: Option<&ValueAttemptGuard>,
     request_id: Option<&str>,
-) -> Result<DevinStream, ProxyError> {
+) -> Result<DevinStream, Failure> {
     let trace = RequestTrace::new(request_id);
     let span = super::random_id().replace('-', "");
     if let Some(attempt) = attempt {
@@ -178,26 +271,28 @@ pub(in crate::proxy) async fn send(
     .await
     .map_err(|_| timeout_error())?
     .map_err(|error| {
-        ProxyError::bad_gateway(if error.is_connect() {
+        if error.is_connect() {
             if let Some(attempt) = attempt {
                 attempt.mark_not_sent();
             }
-            "Devin upstream connection failed"
+            Failure {
+                error: ProxyError::bad_gateway("Devin upstream connection failed"),
+                disposition: Disposition::NotConnected,
+            }
         } else {
-            "Devin could not start the upstream request"
-        })
+            ProxyError::bad_gateway("Devin could not start the upstream request").into()
+        }
     })?;
     let status = response.status();
     if let Some(attempt) = attempt {
         attempt.mark_upstream_status(status.as_u16());
     }
     if status != StatusCode::OK {
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
-        if matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
+        let retry_after = retry_after(response.headers());
+        if matches!(
+            status,
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS
+        ) {
             let error = tokio::time::timeout_at(
                 deadline,
                 read_denial_response(&mut response, memory.as_ref()),
@@ -205,6 +300,12 @@ pub(in crate::proxy) async fn send(
             .await
             .ok()
             .flatten();
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err(limited(
+                    error.as_ref().map_or("", |e| &e.message),
+                    retry_after,
+                ));
+            }
             return Err(trace.denial(
                 status,
                 status,
@@ -213,7 +314,14 @@ pub(in crate::proxy) async fn send(
                 retry_after,
             ));
         }
-        return Err(status_error(status, retry_after));
+        return Err(Failure {
+            error: status_error(status, retry_after),
+            disposition: if status == StatusCode::SERVICE_UNAVAILABLE && retry_after.is_none() {
+                Disposition::Unavailable
+            } else {
+                Disposition::Stop
+            },
+        });
     }
     if !response
         .headers()
@@ -226,9 +334,7 @@ pub(in crate::proxy) async fn send(
                 .eq_ignore_ascii_case("application/connect+proto")
         })
     {
-        return Err(ProxyError::bad_gateway(
-            "Devin returned an unexpected content type",
-        ));
+        return Err(ProxyError::bad_gateway("Devin returned an unexpected content type").into());
     }
     Ok(DevinStream {
         trace,
@@ -315,7 +421,7 @@ pub(in crate::proxy) struct DevinStream {
 impl DevinStream {
     pub async fn next(
         &mut self,
-    ) -> Result<Option<(wire::ChatFrame, Option<RequestMemoryReservation>)>, ProxyError> {
+    ) -> Result<Option<(wire::ChatFrame, Option<RequestMemoryReservation>)>, Failure> {
         if self.ended {
             return Ok(None);
         }
@@ -323,13 +429,13 @@ impl DevinStream {
         self.fill(&mut header).await?;
         let flag = header[0];
         if flag & !3 != 0 {
-            return Err(ProxyError::bad_gateway("invalid Devin Connect frame flags"));
+            return Err(ProxyError::bad_gateway("invalid Devin Connect frame flags").into());
         }
         let length = u32::from_be_bytes(header[1..].try_into().expect("four-byte length")) as usize;
         if length > MAX_WIRE_FRAME {
-            return Err(ProxyError::bad_gateway(
-                "Devin Connect frame exceeded its size limit",
-            ));
+            return Err(
+                ProxyError::bad_gateway("Devin Connect frame exceeded its size limit").into(),
+            );
         }
         let wire_memory = reserve(
             self.memory.as_ref(),
@@ -359,7 +465,8 @@ impl DevinStream {
                 if new_len > MAX_DECODED_FRAME {
                     return Err(ProxyError::bad_gateway(
                         "decompressed Devin frame exceeded its limit",
-                    ));
+                    )
+                    .into());
                 }
                 if new_len > decoded.capacity() {
                     let capacity = new_len
@@ -373,18 +480,21 @@ impl DevinStream {
             if !inflater.get_ref().is_empty() {
                 return Err(ProxyError::bad_gateway(
                     "unexpected bytes after compressed Devin frame",
-                ));
+                )
+                .into());
             }
             payload = decoded;
             std::mem::swap(&mut guard, &mut payload_memory);
         }
         if flag & 2 != 0 {
-            validate_trailer(&payload, &self.trace, self.response.headers())?;
             if !self.chunk.is_empty() || self.read_chunk().await?.is_some() {
                 return Err(ProxyError::bad_gateway(
                     "Devin emitted data after its Connect trailer",
-                ));
+                )
+                .into());
             }
+            // Even a failure trailer is authoritative only at clean HTTP EOF.
+            validate_trailer(&payload, &self.trace, self.response.headers())?;
             self.ended = true;
             return Ok(None);
         }
@@ -443,29 +553,38 @@ fn validate_trailer(
     payload: &[u8],
     trace: &RequestTrace,
     headers: &reqwest::header::HeaderMap,
-) -> Result<(), ProxyError> {
+) -> Result<(), Failure> {
     if payload.is_empty() {
         return Ok(());
     }
     if payload.len() > MAX_CONNECT_ERROR_BYTES {
-        return Err(ProxyError::bad_gateway(
-            "Devin Connect trailer exceeded its size limit",
-        ));
+        return Err(
+            ProxyError::bad_gateway("Devin Connect trailer exceeded its size limit").into(),
+        );
     }
     let trailer = serde_json::from_slice::<Trailer>(payload)
         .map_err(|_| ProxyError::bad_gateway("invalid Devin Connect trailer"))?;
     let Some(error) = trailer.error else {
         return Ok(());
     };
+    let delay = retry_after(headers).or_else(|| {
+        let (_, values) = trailer
+            .metadata
+            .as_object()?
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))?;
+        let value = values.as_array()?.first()?.as_str()?;
+        retry_seconds(value, std::time::SystemTime::now())
+    });
     let lower = error.message.to_ascii_lowercase();
     let status = match error.code.as_str() {
         "unauthenticated" => StatusCode::UNAUTHORIZED,
         "permission_denied" => StatusCode::FORBIDDEN,
         "resource_exhausted" => StatusCode::TOO_MANY_REQUESTS,
         "failed_precondition"
-            if ["quota", "credit", "acu", "exhausted"]
-                .iter()
-                .any(|word| lower.contains(word)) =>
+            if lower
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .any(|word| matches!(word, "quota" | "credit" | "credits" | "acu" | "acus")) =>
         {
             StatusCode::TOO_MANY_REQUESTS
         }
@@ -476,9 +595,19 @@ fn validate_trailer(
         _ => StatusCode::BAD_GATEWAY,
     };
     if matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
-        return Err(trace.denial(status, StatusCode::OK, headers, Some(&error), None));
+        return Err(trace.denial(status, StatusCode::OK, headers, Some(&error), delay));
     }
-    Err(status_error(status, None))
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(limited(&error.message, delay));
+    }
+    Err(Failure {
+        error: status_error(status, delay),
+        disposition: if status == StatusCode::SERVICE_UNAVAILABLE && delay.is_none() {
+            Disposition::Unavailable
+        } else {
+            Disposition::Stop
+        },
+    })
 }
 
 fn timeout_error() -> ProxyError {
@@ -605,6 +734,60 @@ mod tests {
             chunk: Bytes::new(),
             chunk_memory: None,
             ended: false,
+        }
+    }
+
+    #[test]
+    fn devin_backoff_honors_seconds_dates_and_connect_metadata() {
+        assert_eq!(quota_period("Weekly usage quota exhausted"), Some("weekly"));
+        assert_eq!(quota_period("daily quota exhausted"), Some("daily"));
+        assert_eq!(quota_period("daily high demand"), None);
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert_eq!(retry_seconds("0", now), Some(1));
+        assert_eq!(
+            retry_seconds("99999999", now),
+            Some(devin::MAX_RETRY_SECONDS)
+        );
+        assert_eq!(
+            retry_seconds(
+                &httpdate::fmt_http_date(now + Duration::from_secs(200)),
+                now
+            ),
+            Some(200)
+        );
+        assert_eq!(retry_seconds("-1", now), None);
+        assert_eq!(
+            retry_seconds(&httpdate::fmt_http_date(now - Duration::from_secs(1)), now),
+            None
+        );
+        let trace = RequestTrace::new(None);
+        for (body, disposition) in [
+            (
+                r#"{"error":{"code":"resource_exhausted","message":"quota"},"metadata":{"Retry-After":["3601"]}}"#,
+                Disposition::AccountLimit {
+                    delay: Some(3601),
+                    period: None,
+                },
+            ),
+            (
+                r#"{"error":{"code":"permission_denied","message":"The model is currently in high demand"}}"#,
+                Disposition::ModelBusy(15),
+            ),
+            (
+                r#"{"error":{"code":"unavailable"}}"#,
+                Disposition::Unavailable,
+            ),
+            (
+                r#"{"error":{"code":"permission_denied","message":"echo: high demand"}}"#,
+                Disposition::Stop,
+            ),
+        ] {
+            assert_eq!(
+                validate_trailer(body.as_bytes(), &trace, &Default::default())
+                    .unwrap_err()
+                    .disposition,
+                disposition
+            );
         }
     }
 

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use prost::Message;
 
 pub(crate) const LIVE_SOURCE: &str = "devin_cli_model_configs";
+pub(crate) const STALE_SOURCE: &str = "devin_cached_model_configs";
 pub(crate) const STATIC_SOURCE: &str = "devin_embedded_model_catalog";
 pub(crate) const DEFAULT_OUTPUT_LIMIT: u64 = 64_000;
 const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -59,14 +60,22 @@ impl DevinCatalog {
     }
 
     pub fn fallback() -> Self {
-        // Stable model observed as the CLI executor's fallback, with a fixed upstream UID.
+        // Only the known bootstrap, fixed-policy and connectivity-test UIDs. This
+        // is never evidence of entitlements or multimodal support.
         Self::build(
-            vec![ModelConfig {
-                uid: "swe-2-high".into(),
-                label: "SWE-2".into(),
+            [
+                ("swe-2-high", "SWE-2"),
+                ("swe-2-1-low", "SWE-2.1"),
+                ("swe-2-1-max", "SWE-2.1"),
+            ]
+            .into_iter()
+            .map(|(uid, label)| ModelConfig {
+                uid: uid.into(),
+                label: label.into(),
                 multimodal: false,
                 context_window: 262_000,
-            }],
+            })
+            .collect(),
             STATIC_SOURCE,
             None,
         )
@@ -141,6 +150,10 @@ impl DevinCatalog {
         })
     }
 
+    pub fn stale(&self) -> bool {
+        self.source != LIVE_SOURCE
+    }
+
     pub fn models(&self) -> impl Iterator<Item = &DevinModel> {
         self.models.values()
     }
@@ -149,7 +162,22 @@ impl DevinCatalog {
         &self,
         name: &str,
     ) -> Result<(&DevinModel, Option<&'static str>), DevinModelError> {
-        let name = name.trim();
+        let (name, suffix) = selector(name);
+        let (model, explicit) = self.resolve_base(name)?;
+        if explicit.is_some() {
+            return Ok((model, explicit));
+        }
+        let Some(suffix) = suffix else {
+            return Ok((model, None));
+        };
+        let uid = model.uid(Some(suffix))?;
+        Ok((model, model.effort_for_uid(uid)))
+    }
+
+    fn resolve_base(
+        &self,
+        name: &str,
+    ) -> Result<(&DevinModel, Option<&'static str>), DevinModelError> {
         if name == "auto" {
             return self
                 .models
@@ -179,7 +207,42 @@ impl DevinCatalog {
     }
 }
 
+/// Selector decorations are distinct from a concrete catalog UID. Never
+/// manufacture a new UID by appending a requested effort.
+pub(crate) fn selector(name: &str) -> (&str, Option<&'static str>) {
+    let name = name.trim();
+    let pair = name
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once('('))
+        .or_else(|| name.rsplit_once(':'));
+    if let Some((base, effort)) = pair {
+        if let Some(effort) = canonical_effort(effort) {
+            return (base.trim(), Some(effort));
+        }
+    }
+    (name, None)
+}
+
+pub(crate) fn canonical_effort(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "off" | "disabled" => Some("none"),
+        "auto" | "adaptive" => Some("auto"),
+        "extra_high" | "extra-high" => Some("xhigh"),
+        name => EFFORTS.into_iter().find(|v| *v == name),
+    }
+}
+
 impl DevinModel {
+    fn effort_for_uid(&self, uid: &str) -> Option<&'static str> {
+        self.variants
+            .iter()
+            .find_map(|(&effort, id)| (id == uid).then_some(effort))
+    }
+
+    pub fn default_effort(&self) -> Option<&'static str> {
+        self.effort_for_uid(&self.default_uid)
+    }
+
     pub fn exact_uids(&self) -> impl Iterator<Item = (&str, Option<&'static str>)> {
         let separate_default = !self.variants.values().any(|uid| uid == &self.default_uid);
         separate_default
@@ -201,14 +264,26 @@ impl DevinModel {
     }
 
     pub fn uid(&self, effort: Option<&str>) -> Result<&str, DevinModelError> {
-        match effort {
-            Some(effort) if !matches!(effort, "auto" | "adaptive") => self
-                .variants
-                .get(effort)
-                .map(String::as_str)
-                .ok_or(DevinModelError::UnsupportedEffort),
-            _ => Ok(&self.default_uid),
+        let Some(effort) = effort else {
+            return Ok(&self.default_uid);
+        };
+        let effort = canonical_effort(effort).ok_or(DevinModelError::UnsupportedEffort)?;
+        if effort == "auto" || self.variants.is_empty() {
+            return Ok(&self.default_uid);
         }
+        let target = EFFORTS
+            .iter()
+            .position(|&v| v == effort)
+            .ok_or(DevinModelError::UnsupportedEffort)?;
+        // Ascending order breaks ties toward the lower effort. Only select
+        // variants that this exact lane advertised.
+        EFFORTS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, value)| Some((i.abs_diff(target), self.variants.get(value)?)))
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, id)| id.as_str())
+            .ok_or(DevinModelError::UnsupportedEffort)
     }
 }
 
@@ -228,4 +303,39 @@ fn split_uid(uid: &str) -> (String, Option<&'static str>) {
         }
     }
     (lower, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devin_selector_never_invents_a_variant_or_changes_a_lane() {
+        let catalog = DevinCatalog::build(
+            ["a-low", "a-high", "a-low-fast", "a-max-fast", "b"]
+                .into_iter()
+                .map(|uid| ModelConfig {
+                    uid: uid.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            LIVE_SOURCE,
+            Some(1),
+        )
+        .unwrap();
+        for (selector, expected) in [
+            ("devin/a", "a-high"),
+            ("a:medium", "a-low"),
+            ("a(MAX)", "a-high"),
+            ("a-low:high", "a-low"),
+            ("a-fast:xhigh", "a-max-fast"),
+            ("a-fast(off)", "a-low-fast"),
+            ("b:low", "b"),
+        ] {
+            let (model, effort) = catalog.resolve(selector).unwrap();
+            assert_eq!(model.uid(effort).unwrap(), expected, "{selector}");
+        }
+        assert!(catalog.resolve("a:unrecognized").is_err());
+        assert!(catalog.resolve("a-high-fast").is_err());
+    }
 }

@@ -318,6 +318,7 @@ fn visible_catalog_rows<'a>(
     }
     if execution.driver_is("special.devin_oauth") {
         let find = |selector: &str| {
+            let (selector, _) = crate::domain::devin::catalog::selector(selector);
             models.iter().find(|model| {
                 let selector = selector.strip_prefix("devin/").unwrap_or(selector);
                 (selector == "auto" && model.raw["default"] == true)

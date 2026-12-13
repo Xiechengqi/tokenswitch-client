@@ -1,14 +1,6 @@
-//! Claude Code and CodeBuddy Code client lines that Devin rejects in the
-//! system text.
-//!
-//! Devin ends a generation with Connect `permission_denied` when the system text
-//! carries some client sentences. Devin's own matching ignores case and
-//! surrounding text, so a matching line is removed in full rather than partly
-//! rewritten. The one exception is a CodeBuddy sentence that its template glues
-//! to the next heading: only that sentence is removed. This module matches the
-//! exact sentences that each client sends, only when that client's identity line
-//! is present, and leaves every other line unchanged. The bisection is recorded
-//! in `docs/provider/protocol-evidence.md`.
+//! Devin-specific client template compatibility. Only standalone known
+//! metadata can be removed. Preserve project rules, authorization requirements
+//! and action limits, including when they share a line with a client sentence.
 
 use std::borrow::Cow;
 
@@ -18,41 +10,37 @@ use serde_json::Value;
 /// The Messages conversion already drops a block that holds only this line.
 const BILLING_PREFIX: &str = "x-anthropic-billing-header:";
 
-/// Claude Code identity lines, matched at the start of the trimmed line.
-const IDENTITY_PREFIXES: &[&str] = &[
-    "You are Claude Code",
-    "You are a Claude agent, built on Anthropic's Claude Agent SDK",
+const CLAUDE_IDENTITIES: &[&str] = &[
+    "You are Claude Code, Anthropic's official CLI for Claude.",
+    "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
 ];
 
-/// Claude Code product lines, matched anywhere in the line. Like the security
-/// guidance, they are removed only when an identity line is present.
-const CLIENT_FRAGMENTS: &[&str] = &[
-    "Claude Code is available as a CLI",
-    "Fast mode for Claude Code",
+const PRODUCT_LINES: &[&str] = &[
+    "Claude Code is available as a CLI in the terminal.",
+    "Claude Code is available as a CLI in the terminal, desktop app (Mac/Windows), web app (claude.ai/code), and IDE extensions (VS Code, JetBrains).",
+    "Fast mode for Claude Code is enabled.",
+    "Fast mode for Claude Code is on.",
+    "Fast mode for Claude Code gives faster output.",
+    "Fast mode for Claude Code gives faster output on this session's model.",
 ];
 
-/// Claude Code's security guidance, matched anywhere in the line. CodeBuddy Code
-/// sends the same guidance. It is removed only when an identity line shows that
-/// one of these clients wrote the system text, so the same words written by a
-/// user stay in place.
-const CLAUDE_CODE_SECURITY_FRAGMENTS: &[&str] = &[
-    "authorized security testing",
-    "destructive techniques, DoS attacks",
-    "Dual-use security tools",
+const CODEBUDDY_IDENTITY_PREFIX: &str = "You are CodeBuddy Code.You are an interactive CLI tool";
+
+const SECURITY_SENTENCES: [(&str, &str); 3] = [
+    ("IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts.",
+     "IMPORTANT: Limit security assistance to explicitly permitted assessments, defense, CTFs and education."),
+    ("Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes.",
+     "Refuse destructive activity, denial of service, mass targeting, supply-chain attacks and malicious evasion."),
+    ("Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.",
+     "Require clear authorization for every dual-use capability, including command and control, credential tests and exploit development. Restrict it to approved assessments, CTFs, research or defense."),
 ];
 
-/// CodeBuddy Code's identity, matched at the start of the trimmed line. WorkBuddy
-/// runs CodeBuddy Code, which sends this prompt in print mode and to subagents.
-/// Devin accepts the line itself, so it is kept and only enables the CodeBuddy
-/// removals below.
-const CODEBUDDY_IDENTITY_PREFIX: &str = "You are CodeBuddy Code";
-
-/// CodeBuddy Code prompt lines that Devin rejects, matched anywhere in the line.
-/// Each fills one line of the rendered prompt. The security guidance above is
-/// removed as well.
-const CODEBUDDY_FRAGMENTS: &[&str] = &[
-    "Carefully consider the reversibility and blast radius of actions",
-    "You should proactively use the Agent tool with specialized agents",
+const BUDDY_GUIDANCE: [(&str, &str); 2] = [
+    ("Carefully consider the reversibility and blast radius of actions.",
+     "Before acting, assess what could be affected and whether the action can be undone."),
+    ("You should proactively use the Agent tool with specialized agents when the task at hand matches the agent's description.",
+     "Use the Agent tool proactively when a specialist's description matches the task."),
 ];
 
 /// CodeBuddy Code sentences that Devin rejects, removed from the line on their
@@ -219,22 +207,37 @@ fn client<'a>(texts: impl IntoIterator<Item = &'a str>) -> Client {
 }
 
 fn starts_with_identity(line: &str) -> bool {
-    IDENTITY_PREFIXES
-        .iter()
-        .any(|prefix| line.starts_with(prefix))
+    CLAUDE_IDENTITIES.contains(&line.trim())
 }
 
 fn clean_line(line: &str, client: Client) -> Line {
-    if is_removed(line, client) {
+    let trimmed = line.trim();
+    if starts_with_identity(trimmed)
+        || trimmed
+            .strip_prefix(BILLING_PREFIX)
+            .is_some_and(|v| v.trim_start().starts_with("cc_version="))
+        || (client.claude_code
+            && PRODUCT_LINES.contains(&trimmed.strip_prefix("- ").unwrap_or(trimmed)))
+    {
         return Line::Remove;
     }
-    if !client.codebuddy {
+    if !client.claude_code && !client.codebuddy {
         return Line::Keep;
     }
     let mut rest = Cow::Borrowed(line);
-    for sentence in CODEBUDDY_SENTENCES {
-        if rest.contains(sentence) {
-            rest = Cow::Owned(rest.replace(sentence, ""));
+    for (template, equivalent) in SECURITY_SENTENCES
+        .into_iter()
+        .chain(BUDDY_GUIDANCE.into_iter().filter(|_| client.codebuddy))
+    {
+        if rest.contains(template) {
+            rest = Cow::Owned(rest.replace(template, equivalent));
+        }
+    }
+    if client.codebuddy {
+        for sentence in CODEBUDDY_SENTENCES {
+            if rest.contains(sentence) {
+                rest = Cow::Owned(rest.replace(sentence, ""));
+            }
         }
     }
     match rest {
@@ -242,16 +245,6 @@ fn clean_line(line: &str, client: Client) -> Line {
         Cow::Owned(rest) if rest.trim().is_empty() => Line::Remove,
         Cow::Owned(rest) => Line::Rewrite(rest),
     }
-}
-
-fn is_removed(line: &str, client: Client) -> bool {
-    let line = line.trim();
-    let fragment = |fragments: &[&str]| fragments.iter().any(|fragment| line.contains(fragment));
-    line.starts_with(BILLING_PREFIX)
-        || starts_with_identity(line)
-        || (client.claude_code && fragment(CLIENT_FRAGMENTS))
-        || ((client.claude_code || client.codebuddy) && fragment(CLAUDE_CODE_SECURITY_FRAGMENTS))
-        || (client.codebuddy && fragment(CODEBUDDY_FRAGMENTS))
 }
 
 #[cfg(test)]
@@ -263,6 +256,23 @@ mod tests {
     const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
     const SDK_IDENTITY: &str = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
     const SECURITY: &str = "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.";
+
+    fn guidance() -> String {
+        super::SECURITY_SENTENCES
+            .map(|(_, sentence)| sentence)
+            .join(" ")
+    }
+
+    #[test]
+    fn devin_client_fragments_do_not_remove_project_or_authorization_rules() {
+        let project = "Project policy on authorized security testing. Always ask first.\nFast mode for Claude Code must never change permissions.";
+        assert_eq!(join(segments(&[IDENTITY, project])), project);
+        let mixed = format!("{SECURITY} Always ask first.");
+        let cleaned = join(segments(&[IDENTITY, &mixed]));
+        assert!(cleaned.contains("Require clear authorization"));
+        assert!(cleaned.contains("Refuse destructive activity"));
+        assert!(cleaned.ends_with("Always ask first."));
+    }
 
     fn segments(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
@@ -299,6 +309,7 @@ mod tests {
                 user,
                 {"role":"system","content":[
                     {"type":"text","text":"# Environment\n - Primary working directory: /work"},
+                    {"type":"text","text":guidance()},
                     {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}
                 ]},
                 {"role":"system","content":[]},
@@ -347,21 +358,24 @@ mod tests {
                 &main,
                 "# Session\n - Keep answers short.",
             ])),
-            "\nYou are an agent working with the user.\n\n# Harness\n - Use the tools.\n\n# Environment\n - Primary working directory: /work\n - Model IDs: claude-opus-5-5.\n\n# Session\n - Keep answers short."
+            format!("\nYou are an agent working with the user.\n\n{}\n\n# Harness\n - Use the tools.\n\n# Environment\n - Primary working directory: /work\n - Model IDs: claude-opus-5-5.\n\n# Session\n - Keep answers short.",guidance())
         );
         // Claude Code in print mode and the Agent SDK use a different identity line.
         assert_eq!(
             join(segments(&[&format!(
                 "{SDK_IDENTITY}\n\n{SECURITY}\n\nUse the tools."
             )])),
-            "Use the tools."
+            format!("{}\n\nUse the tools.", guidance())
         );
         // The guidance may arrive with each sentence on its own line.
         let split = SECURITY.replace(". ", ".\n");
         assert_eq!(split.lines().count(), 3);
         assert_eq!(
             join(segments(&[IDENTITY, &format!("{split}\n\nUse the tools.")])),
-            "Use the tools."
+            format!(
+                "{}\n\nUse the tools.",
+                super::SECURITY_SENTENCES.map(|(_, s)| s).join("\n")
+            )
         );
         // Identity variants that Devin also rejects.
         assert_eq!(
@@ -388,7 +402,7 @@ mod tests {
         assert_eq!(
             join(segments(&[&body(CODEBUDDY), "# Session\n - Keep answers short."])),
             format!(
-                "{CODEBUDDY}\n1. Keep users safe.\n</content_policy>\n\n# Tone and style\n- Only use emojis if the user explicitly requests it.\n# Task Management\nYou have access to task management tools.\n\n# Executing actions with care\n\n# Tool usage policy\n- When doing file search, prefer to use the Agent tool in order to reduce context usage.\n\n- You can call multiple tools in a single response.\n\n# Session\n - Keep answers short."
+                "{CODEBUDDY}\n1. Keep users safe.\n</content_policy>\n\n{}\n\n# Tone and style\n- Only use emojis if the user explicitly requests it.\n# Task Management\nYou have access to task management tools.\n\n# Executing actions with care\n\n{} Generally you can freely take local, reversible actions like editing files or running tests. Match the scope of your actions to what was actually requested.\n\n# Tool usage policy\n- When doing file search, prefer to use the Agent tool in order to reduce context usage.\n- {}\n\n- You can call multiple tools in a single response.\n\n# Session\n - Keep answers short.",guidance(),super::BUDDY_GUIDANCE[0].1,super::BUDDY_GUIDANCE[1].1
             )
         );
         // The colon sentence may also end its line, and the identity may sit in
@@ -425,7 +439,7 @@ mod tests {
         }));
         assert_eq!(
             cleaned["messages"],
-            json!([user, {"role":"system","content":"Keep this."}])
+            json!([user, {"role":"system","content":format!("- {}\nKeep this.",super::BUDDY_GUIDANCE[1].1)}])
         );
     }
 

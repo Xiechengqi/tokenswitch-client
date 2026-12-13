@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -37,15 +37,156 @@ pub(in crate::proxy) struct OutputTools {
     pub single_call: bool,
 }
 
-/// Cleans Claude Code system messages in `source` in place, then converts it.
+pub(in crate::proxy) struct Normalized {
+    pub input: Value,
+    images: BTreeMap<String, Vec<Value>>,
+}
+
+impl Normalized {
+    pub fn retained_bytes(&self) -> usize {
+        std::iter::once(&self.input)
+            .chain(self.images.values().flatten())
+            .map(super::super::request_memory::retained_json_bytes)
+            .sum()
+    }
+}
+
+/// Keep media tied to the call ID before shared bridges split it into a
+/// separate user message. Never infer a tool association from user text.
+fn take_tool_images(
+    images: &mut BTreeMap<String, Vec<Value>>,
+    item: &mut Value,
+    id_field: &str,
+    payload: &str,
+) -> Result<(), ProxyError> {
+    use super::super::tool_media::{extract_tool_media, ToolMediaScope};
+    let Some(value) = item.get(payload) else {
+        return Ok(());
+    };
+    let extracted = extract_tool_media(value, ToolMediaScope::AllSupported);
+    let value = if let Some(extracted) = extracted {
+        let id = item[id_field]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ProxyError::bad_request("Devin tool image requires a call ID"))?;
+        let parts = extracted
+            .media
+            .iter()
+            .map(|part| {
+                part.to_chat_part()
+                    .filter(|part| part["type"] == "image_url")
+                    .ok_or_else(|| ProxyError::bad_request("unsupported Devin tool result media"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if parts.len() > 32 || images.insert(decode_tool_id(id), parts).is_some() {
+            return Err(ProxyError::bad_request(
+                "duplicate or excessive Devin tool images",
+            ));
+        }
+        extracted.sanitized
+    } else if value.is_array() || value.is_object() {
+        value.clone()
+    } else {
+        return Ok(());
+    };
+    // Preserve business JSON even when the bridge expects only text parts.
+    let text = match value.as_array() {
+        Some(parts)
+            if !parts.is_empty()
+                && parts.iter().all(|v| {
+                    matches!(
+                        v["type"].as_str(),
+                        Some("text" | "input_text" | "output_text")
+                    ) && v["text"].is_string()
+                }) =>
+        {
+            parts
+                .iter()
+                .filter_map(|v| v["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        _ => super::super::tool_media::sanitized_tool_text(&value),
+    };
+    item[payload] = Value::String(text);
+    Ok(())
+}
+
+fn validate_user_content(item: &Value) -> Result<(), ProxyError> {
+    if item["role"] == "user"
+        && item["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|p| {
+                matches!(
+                    p["type"].as_str(),
+                    Some(
+                        "document"
+                            | "input_file"
+                            | "file"
+                            | "input_audio"
+                            | "audio"
+                            | "video"
+                            | "input_video"
+                    )
+                )
+            })
+        })
+    {
+        return Err(ProxyError::bad_request("unsupported Devin user media"));
+    }
+    Ok(())
+}
+
 pub(in crate::proxy) fn normalize(
     source: &mut Value,
     route: ProxyRoute,
-) -> Result<Value, ProxyError> {
+) -> Result<Normalized, ProxyError> {
     if !source.is_object() {
         return Err(ProxyError::bad_request(
             "Devin request must be a JSON object",
         ));
+    }
+    let claude_effort = (route == ProxyRoute::ClaudeMessages).then(|| claude_effort(source));
+    let mut images = BTreeMap::new();
+    if matches!(
+        route,
+        ProxyRoute::ClaudeMessages | ProxyRoute::CodexChatCompletions
+    ) {
+        let mut leading = true;
+        for message in source
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            validate_user_content(message)?;
+            if route == ProxyRoute::ClaudeMessages {
+                if message["role"] == "user" {
+                    for block in message
+                        .get_mut("content")
+                        .and_then(Value::as_array_mut)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if block["type"] == "tool_result" {
+                            take_tool_images(&mut images, block, "tool_use_id", "content")?;
+                        }
+                    }
+                }
+            } else {
+                match message["role"].as_str() {
+                    Some("system" | "developer") => {
+                        if !leading {
+                            message["role"] = json!("user");
+                        }
+                    }
+                    Some("tool") => {
+                        leading = false;
+                        take_tool_images(&mut images, message, "tool_call_id", "content")?;
+                    }
+                    _ => leading = false,
+                }
+            }
+        }
     }
     let mut result = match route {
         ProxyRoute::ClaudeMessages => {
@@ -79,15 +220,48 @@ pub(in crate::proxy) fn normalize(
             }
         }
     }
-    if route == ProxyRoute::ClaudeMessages {
-        let effort = source
-            .pointer("/output_config/effort")
-            .or_else(|| source.get("output_effort"));
-        if let Some(effort) = effort {
-            result["reasoning_effort"] = effort.clone();
+    if let Some(effort) = claude_effort {
+        // The generic bridge supplies a synthetic default and discards per-turn
+        // directives. Devin must use the actual control, or the catalog default.
+        if let Some(reasoning) = result.get_mut("reasoning").and_then(Value::as_object_mut) {
+            reasoning.remove("effort");
+        }
+        result["reasoning_effort"] = effort;
+    }
+    Ok(Normalized {
+        input: result,
+        images,
+    })
+}
+
+fn claude_effort(body: &Value) -> Value {
+    let thinking = body.pointer("/thinking/type").and_then(Value::as_str);
+    if thinking == Some("disabled") {
+        return json!("none");
+    }
+    if thinking != Some("between_tools") {
+        if let Some(control) = body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter(|m| m["role"] == "system")
+            .filter_map(|m| m.pointer("/output_config/effort")?.as_str())
+            .find_map(crate::domain::devin::catalog::canonical_effort)
+        {
+            return json!(control);
         }
     }
-    Ok(result)
+    [
+        "/output_config/effort",
+        "/output_effort",
+        "/reasoning_effort",
+        "/thinking/budget_tokens",
+    ]
+    .into_iter()
+    .find_map(|path| body.pointer(path).filter(|v| !v.is_null()))
+    .cloned()
+    .unwrap_or(Value::Null)
 }
 
 fn omit_optional_cached_web_search(body: &mut Value) {
@@ -112,14 +286,18 @@ fn omit_optional_cached_web_search(body: &mut Value) {
 }
 
 pub(in crate::proxy) fn prepare(
-    mut input: Value,
+    normalized: Normalized,
     source: &Value,
     route: ProxyRoute,
     account: &PreparedDevinAccount,
     requested_model: &str,
     scope: &str,
-    start_session_turn: impl FnOnce() -> (uuid::Uuid, u32),
+    start_session_turn: impl FnOnce(&str) -> Result<(uuid::Uuid, u32), ProxyError>,
 ) -> Result<PreparedRequest, ProxyError> {
+    let Normalized {
+        mut input,
+        images: mut tool_images,
+    } = normalized;
     let stream = source["stream"].as_bool().unwrap_or(false);
     let compact = route == ProxyRoute::CodexResponsesCompact
         || super::super::codex_compaction::body_has_compaction_trigger(&input);
@@ -160,6 +338,22 @@ pub(in crate::proxy) fn prepare(
     let single_call = input["parallel_tool_calls"] == false;
     // Reuse the existing Responses conversion for namespace, custom and built-in client tools.
     let mut lowered = input;
+    // Keep original Responses input for previous_response_id replay.
+    for item in lowered["input"].as_array_mut().into_iter().flatten() {
+        validate_user_content(item)?;
+        if matches!(
+            item["type"].as_str(),
+            Some(
+                "function_call_output"
+                    | "custom_tool_call_output"
+                    | "apply_patch_call_output"
+                    | "local_shell_call_output"
+            )
+        ) {
+            take_tool_images(&mut tool_images, item, "call_id", "output")?;
+            transforms::normalize_responses_tool_result_error(item);
+        }
+    }
     transforms::normalize_grok_responses_tool_compatibility(&mut lowered)
         .map_err(|error| ProxyError::bad_request(error.to_string()))?;
     if let Some(object) = lowered.as_object_mut() {
@@ -231,7 +425,7 @@ pub(in crate::proxy) fn prepare(
             "content":"Summarize the conversation for the assistant that will continue it. Preserve user goals, constraints, decisions, files, code identifiers, tool results, and unresolved work. Output only the summary."
         }));
     }
-    let (mut system, prompts) = prompts(messages, images)?;
+    let (mut system, prompts) = prompts(messages, images, tool_images)?;
     let (definitions, output_tools) =
         tool_definitions(&base_chat, &output_tool_context, compact, single_call)?;
     if single_call && !definitions.is_empty() {
@@ -242,7 +436,7 @@ pub(in crate::proxy) fn prepare(
     }
     let temperature = number_control(&base_chat, "temperature", 2.0)?.unwrap_or(1.0);
     let top_p = number_control(&base_chat, "top_p", 1.0)?.unwrap_or(f64::from(0.95_f32));
-    let (session_id, turn) = start_session_turn();
+    let (session_id, turn) = start_session_turn(&uid)?;
     let mut tail = prompts.iter().rev();
     let boundary = if tail.next().is_some_and(|prompt| prompt.source == 1)
         && (turn == 0 || tail.next().is_none_or(|prompt| prompt.source != 1))
@@ -300,23 +494,19 @@ pub(in crate::proxy) fn input_items(input: Value) -> Result<Vec<Value>, ProxyErr
     }
 }
 
-fn model_for_request(
-    catalog: &DevinCatalog,
+pub(in crate::proxy) fn requested_effort(
     input: &Value,
-    requested: &str,
-) -> Result<(String, String, bool, u64), ProxyError> {
-    let (model, explicit) = catalog
-        .resolve(requested)
-        .map_err(|error| ProxyError::bad_request(error.to_string()))?;
+) -> Result<Option<&'static str>, ProxyError> {
     let effort = input
         .pointer("/reasoning/effort")
-        .or_else(|| input.get("reasoning_effort"))
+        .filter(|v| !v.is_null())
+        .or_else(|| input.get("reasoning_effort").filter(|v| !v.is_null()))
         .or_else(|| input.pointer("/reasoning/budget_tokens"));
     let effort = match effort {
-        Some(Value::String(value)) => Some(match value.as_str() {
-            "off" | "disabled" => "none",
-            other => other,
-        }),
+        Some(Value::String(value)) => Some(
+            crate::domain::devin::catalog::canonical_effort(value)
+                .ok_or_else(|| ProxyError::bad_request("invalid Devin reasoning effort"))?,
+        ),
         Some(Value::Number(budget)) => Some(match budget.as_u64() {
             Some(0) => "none",
             Some(1..=4096) => "low",
@@ -327,6 +517,25 @@ fn model_for_request(
         Some(Value::Null) | None => None,
         _ => return Err(ProxyError::bad_request("invalid Devin reasoning effort")),
     };
+    Ok(effort)
+}
+
+fn model_for_request(
+    catalog: &DevinCatalog,
+    input: &Value,
+    requested: &str,
+) -> Result<(String, String, bool, u64), ProxyError> {
+    let (model, explicit) = catalog.resolve(requested).map_err(|error| {
+        if catalog.stale() {
+            ProxyError {
+                status: http::StatusCode::SERVICE_UNAVAILABLE,
+                message: "Devin model discovery is temporarily unavailable".into(),
+            }
+        } else {
+            ProxyError::bad_request(error.to_string())
+        }
+    })?;
+    let effort = requested_effort(input)?;
     let uid = model
         .uid(explicit.or(effort))
         .map_err(|error| ProxyError::bad_request(error.to_string()))?;
@@ -383,11 +592,13 @@ fn append_segment(
 fn prompts(
     messages: Vec<Value>,
     accepts_images: bool,
+    mut tool_images: BTreeMap<String, Vec<Value>>,
 ) -> Result<(String, Vec<wire::Prompt>), ProxyError> {
     let mut system = Vec::new();
     let mut prompts: Vec<wire::Prompt> = Vec::new();
     let mut seen_calls = BTreeSet::new();
     let mut resolved_calls = BTreeSet::new();
+    let mut image_count = 0usize;
     for message in messages {
         let role = message["role"].as_str().unwrap_or("user");
         let (text, images) = content(&message["content"], accepts_images)?;
@@ -398,8 +609,12 @@ fn prompts(
                         "Devin instructions must contain text",
                     ));
                 }
-                system.push(text);
-                continue;
+                if prompts.is_empty() {
+                    system.push(text);
+                    continue;
+                }
+                // A later directive belongs at this point in the transcript.
+                1
             }
             "user" => 1,
             "assistant" => 2,
@@ -424,7 +639,15 @@ fn prompts(
                     "Devin tool result has no unresolved matching call",
                 ));
             }
+            if let Some(parts) = tool_images.remove(&upstream_id) {
+                let (_, images) = content(&Value::Array(parts), accepts_images)?;
+                prompt.images.extend(images);
+            }
             prompt.result_id = upstream_id;
+        }
+        image_count += prompt.images.len();
+        if image_count > 32 {
+            return Err(ProxyError::bad_request("too many Devin images"));
         }
         if source == 2 {
             prompt.thinking = message["reasoning_content"]
@@ -481,6 +704,9 @@ fn prompts(
         }
         prompts.push(prompt);
     }
+    if !tool_images.is_empty() {
+        return Err(ProxyError::bad_request("unmatched Devin tool result image"));
+    }
     if prompts.is_empty() {
         return Err(ProxyError::bad_request(
             "Devin requires a conversation input",
@@ -522,6 +748,7 @@ fn content(value: &Value, accepts_images: bool) -> Result<(String, Vec<wire::Ima
                             mime,
                             "image/png" | "image/jpeg" | "image/gif" | "image/webp"
                         ) || data.is_empty()
+                            || data.len() > 16 * 1024 * 1024
                             || STANDARD.decode(data).is_err()
                         {
                             return Err(ProxyError::bad_request("invalid Devin image input"));

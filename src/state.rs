@@ -1286,6 +1286,7 @@ impl RouterRegistrationFlight {
 
 const DEVIN_LOGIN_TTL_MS: i64 = 5 * 60_000;
 const DEVIN_CATALOG_TTL_MS: i64 = 5 * 60_000;
+const DEVIN_CATALOG_MAX_AGE_MS: i64 = 24 * 60 * 60_000;
 
 #[derive(Debug)]
 struct DevinLoginFlow {
@@ -1326,9 +1327,94 @@ impl DevinAccountVersion {
 
 #[derive(Debug)]
 struct DevinCatalogEntry {
+    failures: u8,
+    forced_retry_at_ms: i64,
     catalog: Arc<crate::domain::devin::catalog::DevinCatalog>,
     expires_at_ms: i64,
     fetched_at: tokio::time::Instant,
+}
+
+impl DevinCatalogEntry {
+    fn usable_until(&self) -> i64 {
+        self.catalog
+            .observed_at_ms
+            .map_or(self.expires_at_ms, |at| {
+                at.saturating_add(DEVIN_CATALOG_MAX_AGE_MS)
+            })
+    }
+
+    fn snapshot(&self, now: i64, force: bool) -> Arc<crate::domain::devin::catalog::DevinCatalog> {
+        use crate::domain::devin::catalog::STALE_SOURCE;
+        // A failed manual refresh is visible to its caller, but does not shorten
+        // the original five-minute freshness window for generation.
+        if self.failures > 0
+            && self
+                .catalog
+                .observed_at_ms
+                .is_some_and(|at| force || at.saturating_add(DEVIN_CATALOG_TTL_MS) <= now)
+        {
+            let mut snapshot = (*self.catalog).clone();
+            snapshot.source = STALE_SOURCE;
+            Arc::new(snapshot)
+        } else {
+            self.catalog.clone()
+        }
+    }
+
+    fn degraded(previous: Option<&Self>, now: i64, rate_limited: bool) -> Self {
+        use crate::domain::devin::catalog::DevinCatalog;
+        let failures = previous.map_or(1, |entry| entry.failures.saturating_add(1));
+        let backoff = (15_000_i64 << (failures - 1).min(5)).min(DEVIN_CATALOG_TTL_MS);
+        let catalog = previous
+            .filter(|entry| entry.usable_until() > now && entry.catalog.observed_at_ms.is_some())
+            .map(|entry| entry.catalog.clone())
+            .unwrap_or_else(|| Arc::new(DevinCatalog::fallback()));
+        let fresh_until = catalog
+            .observed_at_ms
+            .map_or(now, |at| at.saturating_add(DEVIN_CATALOG_TTL_MS));
+        Self {
+            failures,
+            forced_retry_at_ms: if rate_limited {
+                now.saturating_add(backoff)
+            } else {
+                0
+            },
+            catalog,
+            expires_at_ms: now.saturating_add(backoff).max(fresh_until),
+            fetched_at: tokio::time::Instant::now(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn devin_catalog_staleness_and_backoff_are_bounded_by_original_observation() {
+    use crate::domain::devin::catalog::{DevinCatalog, LIVE_SOURCE, STALE_SOURCE, STATIC_SOURCE};
+    let at = 1_800_000_000_000;
+    // A successful empty response supersedes all previously known UIDs.
+    let mut entry = DevinCatalogEntry {
+        catalog: Arc::new(DevinCatalog::from_wire(&[], at).unwrap()),
+        failures: 0,
+        forced_retry_at_ms: 0,
+        expires_at_ms: at + DEVIN_CATALOG_TTL_MS,
+        fetched_at: tokio::time::Instant::now(),
+    };
+    let failed = DevinCatalogEntry::degraded(Some(&entry), at + 1, false);
+    assert_eq!(failed.snapshot(at + 2, false).source, LIVE_SOURCE);
+    assert_eq!(failed.snapshot(at + 2, true).source, STALE_SOURCE);
+    let mut now = at + DEVIN_CATALOG_TTL_MS;
+    for delay in [15, 30, 60, 120, 240, 300, 300] {
+        entry = DevinCatalogEntry::degraded(Some(&entry), now, true);
+        let catalog = entry.snapshot(now, false);
+        assert_eq!(catalog.source, STALE_SOURCE);
+        assert_eq!(catalog.observed_at_ms, Some(at));
+        assert!(catalog.models().next().is_none());
+        assert_eq!(entry.expires_at_ms, now + delay * 1000);
+        now = entry.expires_at_ms;
+    }
+    let cold = DevinCatalogEntry::degraded(Some(&entry), at + DEVIN_CATALOG_MAX_AGE_MS, false);
+    assert_eq!(cold.catalog.source, STATIC_SOURCE);
+    assert!(cold.catalog.observed_at_ms.is_none());
 }
 
 pub(crate) struct PreparedDevinAccount {
@@ -16646,6 +16732,7 @@ impl ServerStateInner {
         &self,
         version: &DevinAccountVersion,
     ) -> anyhow::Result<()> {
+        self.devin_catalogs.lock().await.remove(version);
         self.mutate_accounts_immediate(|store| {
             if version.matches(store) {
                 if let Some(account) = store
@@ -16662,9 +16749,26 @@ impl ServerStateInner {
         .await
     }
 
+    pub(crate) async fn devin_quota_delay(
+        &self,
+        version: &DevinAccountVersion,
+        period: Option<&str>,
+    ) -> Option<u64> {
+        let now = crate::infra::time::now_ms() as i64;
+        let store = self.accounts.read().await;
+        if !version.matches(&store) {
+            return None;
+        }
+        let account = store.find_for_provider(ProviderType::DevinOAuth, Some(&version.id))?;
+        let until = crate::domain::accounts::store::devin_quota_deadline(account, now, period)?;
+        Some((until.saturating_sub(now) as u64).div_ceil(1000))
+    }
+
     pub(crate) async fn limit_devin_account(&self, version: &DevinAccountVersion, seconds: u64) {
         let now = crate::infra::time::now_ms() as i64;
-        let until = now.saturating_add(seconds.clamp(1, 3600) as i64 * 1000);
+        let until = now.saturating_add(
+            seconds.clamp(1, crate::domain::devin::MAX_RETRY_SECONDS) as i64 * 1000,
+        );
         if let Err(error) = self
             .mutate_accounts_immediate(|store| {
                 if version.matches(store) {
@@ -16692,7 +16796,7 @@ impl ServerStateInner {
         force_catalog_refresh: bool,
     ) -> Result<PreparedDevinAccount, crate::proxy::ProxyError> {
         use crate::clients::oauth::devin::{DevinAuthClient, DevinAuthError};
-        use crate::domain::devin::{self, catalog::DevinCatalog};
+        use crate::domain::devin;
         use crate::proxy::ProxyError;
         use http::StatusCode;
 
@@ -16753,9 +16857,12 @@ impl ServerStateInner {
             .get(&version)
             .filter(|entry| {
                 entry.expires_at_ms > now
-                    && (!force_catalog_refresh || entry.fetched_at >= catalog_requested_at)
+                    && entry.usable_until() > now
+                    && (!force_catalog_refresh
+                        || entry.forced_retry_at_ms > now
+                        || entry.fetched_at >= catalog_requested_at)
             })
-            .map(|entry| entry.catalog.clone());
+            .map(|entry| entry.snapshot(now, force_catalog_refresh));
         let catalog = if let Some(cached) = cached {
             cached
         } else {
@@ -16764,8 +16871,8 @@ impl ServerStateInner {
             let client = client.fixture_rpc_origin(Some(&rpc_origin));
             let deadline =
                 tokio::time::timeout(timeout, client.models(&session, &fingerprint)).await;
-            let (catalog, ttl) = match deadline {
-                Ok(Ok(catalog)) => (catalog, DEVIN_CATALOG_TTL_MS),
+            let (fresh, rate_limited) = match deadline {
+                Ok(Ok(catalog)) => (Some(catalog), false),
                 Ok(Err(DevinAuthError::Status(StatusCode::UNAUTHORIZED))) => {
                     // Apply only to the observed generation so a concurrent login cannot be invalidated.
                     drop(guard);
@@ -16777,14 +16884,7 @@ impl ServerStateInner {
                         message: "Devin session was rejected; authorize the account again".into(),
                     });
                 }
-                Ok(Err(DevinAuthError::Status(StatusCode::TOO_MANY_REQUESTS))) => {
-                    drop(guard);
-                    self.limit_devin_account(&version, 15).await;
-                    return Err(ProxyError::rate_limited(
-                        "Devin limited model discovery",
-                        15,
-                    ));
-                }
+                Ok(Err(DevinAuthError::Status(StatusCode::TOO_MANY_REQUESTS))) => (None, true),
                 Ok(Err(DevinAuthError::Status(StatusCode::FORBIDDEN))) => {
                     self.devin_catalogs.lock().await.remove(&version);
                     return Err(ProxyError {
@@ -16792,42 +16892,41 @@ impl ServerStateInner {
                         message: "Devin denied model discovery".into(),
                     });
                 }
-                Ok(Err(DevinAuthError::Transport)) | Err(_) => (DevinCatalog::fallback(), 15_000),
-                Ok(Err(DevinAuthError::Status(status))) if status.is_server_error() => {
-                    (DevinCatalog::fallback(), 15_000)
+                Ok(Err(DevinAuthError::Transport)) | Err(_) => (None, false),
+                Ok(Err(DevinAuthError::Status(status)))
+                    if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT =>
+                {
+                    (None, false)
                 }
                 Ok(Err(error)) => return Err(ProxyError::bad_gateway(error)),
             };
             if !self.devin_account_is_current(&version).await {
                 return Err(ProxyError::conflict("Devin Account binding changed"));
             }
-            let catalog = Arc::new(catalog);
             let now = crate::infra::time::now_ms() as i64;
             let mut cache = self.devin_catalogs.lock().await;
-            let keep_live_catalog = catalog.observed_at_ms.is_none()
-                && cache.get(&version).is_some_and(|entry| {
-                    entry.expires_at_ms > now && entry.catalog.observed_at_ms.is_some()
-                });
-            if !keep_live_catalog {
-                cache.retain(|key, entry| key.id != version.id && entry.expires_at_ms > now);
-                if cache.len() >= 32 {
-                    if let Some(evict) = cache
-                        .iter()
-                        .min_by_key(|(_, entry)| entry.expires_at_ms)
-                        .map(|(key, _)| key.clone())
-                    {
-                        cache.remove(&evict);
-                    }
+            let entry = match fresh {
+                Some(catalog) => DevinCatalogEntry {
+                    failures: 0,
+                    forced_retry_at_ms: 0,
+                    catalog: Arc::new(catalog),
+                    expires_at_ms: now.saturating_add(DEVIN_CATALOG_TTL_MS),
+                    fetched_at: tokio::time::Instant::now(),
+                },
+                None => DevinCatalogEntry::degraded(cache.get(&version), now, rate_limited),
+            };
+            cache.retain(|key, entry| key.id != version.id && entry.usable_until() > now);
+            if cache.len() >= 32 {
+                if let Some(evict) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.fetched_at)
+                    .map(|(key, _)| key.clone())
+                {
+                    cache.remove(&evict);
                 }
-                cache.insert(
-                    version.clone(),
-                    DevinCatalogEntry {
-                        catalog: catalog.clone(),
-                        expires_at_ms: now.saturating_add(ttl),
-                        fetched_at: tokio::time::Instant::now(),
-                    },
-                );
             }
+            let catalog = entry.snapshot(now, force_catalog_refresh);
+            cache.insert(version.clone(), entry);
             catalog
         };
         drop(guard);
