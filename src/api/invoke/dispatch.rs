@@ -77,13 +77,17 @@ async fn web_invoke_dispatch(
     match command {
         "get_build_info" => {
             let mut response = json!(build_info());
-            if state.market_workspace.access().1.is_some() { return Ok(response); }
+            if state.market_workspace.access().1.is_some() {
+                return Ok(response);
+            }
             response["processId"] = json!(std::process::id());
             response["processInstanceId"] = json!(state.process_instance_id.clone());
             Ok(response)
         }
         "get_admin_version_info" => {
-            if state.market_workspace.access().1.is_some() { return Ok(json!({"build":build_info()})); }
+            if state.market_workspace.access().1.is_some() {
+                return Ok(json!({"build":build_info()}));
+            }
             let check_remote = args
                 .get("checkRemote")
                 .and_then(Value::as_bool)
@@ -100,9 +104,7 @@ async fn web_invoke_dispatch(
                     .await?;
             Ok(json!(response.0))
         }
-        "get_server_store_authority" => {
-            crate::api::server_store::authority_snapshot(state).await
-        }
+        "get_server_store_authority" => crate::api::server_store::authority_snapshot(state).await,
         "request_server_store_activation" => {
             let restart = args.get("restart").and_then(Value::as_bool).unwrap_or(true);
             crate::api::server_store::request_activation(state, headers, restart).await
@@ -140,9 +142,12 @@ async fn web_invoke_dispatch(
                 crate::api::settings::save_upgrade_policy(state, headers.clone(), policy).await?
             ))
         }
-        "get_provider_request_defaults" => {
-            Ok(json!(state.config.read().await.provider_request_defaults.clone()))
-        }
+        "get_provider_request_defaults" => Ok(json!(state
+            .config
+            .read()
+            .await
+            .provider_request_defaults
+            .clone())),
         "save_provider_request_defaults" => {
             let value = web_arg_value(&args, "defaults")?;
             let defaults = serde_json::from_value::<
@@ -223,7 +228,15 @@ async fn web_invoke_dispatch(
             let mut settings = store.settings_for_frontend(&config);
             if config.workspace.is_some() {
                 if let Some(object) = settings.as_object_mut() {
-                    object.retain(|k,_| matches!(k.as_str(), "oauthQuotaRefreshIntervalMinutes" | "oauthQuotaRefreshTimeoutSeconds" | "language" | "shareRouterDomain"));
+                    object.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "oauthQuotaRefreshIntervalMinutes"
+                                | "oauthQuotaRefreshTimeoutSeconds"
+                                | "language"
+                                | "shareRouterDomain"
+                        )
+                    });
                 }
             }
             Ok(settings)
@@ -276,9 +289,12 @@ async fn web_invoke_dispatch(
             crate::api::debug::generate_debug_token(state, ttl_hours).await
         }
         "revoke_debug_token" => crate::api::debug::revoke_debug_token(state).await,
-        "get_provider_health_check_config" => {
-            Ok(json!(state.config.read().await.provider_health_check.clone()))
-        }
+        "get_provider_health_check_config" => Ok(json!(state
+            .config
+            .read()
+            .await
+            .provider_health_check
+            .clone())),
         "save_provider_health_check_config" => {
             let value = web_arg_value(&args, "config")?;
             let config = serde_json::from_value::<
@@ -300,9 +316,19 @@ async fn web_invoke_dispatch(
         "save_settings" => {
             let patch =
                 ui_settings::settings_patch_from_args(&args).map_err(ApiError::bad_request)?;
-            if state.market_workspace.access().1.is_some() && !patch.as_object().is_some_and(|obj| obj.keys().all(|key|
-                matches!(key.as_str(), "oauthQuotaRefreshIntervalMinutes" | "oauthQuotaRefreshTimeoutSeconds"))) {
-                return Err(ApiError::forbidden("only workspace quota preferences can be changed"));
+            if state.market_workspace.access().1.is_some()
+                && !patch.as_object().is_some_and(|obj| {
+                    obj.keys().all(|key| {
+                        matches!(
+                            key.as_str(),
+                            "oauthQuotaRefreshIntervalMinutes" | "oauthQuotaRefreshTimeoutSeconds"
+                        )
+                    })
+                })
+            {
+                return Err(ApiError::forbidden(
+                    "only workspace quota preferences can be changed",
+                ));
             }
             let updates_log_config = patch.get("logConfig").is_some();
             state
@@ -366,7 +392,9 @@ async fn web_invoke_dispatch(
             require_provider_write_contract(state, headers)?;
             let input: RebindCustomProviderBundleRequest =
                 serde_json::from_value(args.clone()).map_err(ApiError::bad_request)?;
-            Ok(json!(rebind_custom_provider_bundle_action(state, input).await?))
+            Ok(json!(
+                rebind_custom_provider_bundle_action(state, input).await?
+            ))
         }
         "delete_provider_bundle" => {
             require_provider_write_contract(state, headers)?;
@@ -429,10 +457,7 @@ async fn web_invoke_dispatch(
                 crate::domain::providers::registry::ProviderKey::new(app, provider_id)
                     .map_err(ApiError::bad_request)?;
             let snapshot = state
-                .coding_plan_quota_snapshot(
-                    provider_key,
-                    command == "refresh_coding_plan_quota",
-                )
+                .coding_plan_quota_snapshot(provider_key, command == "refresh_coding_plan_quota")
                 .await
                 .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
@@ -468,10 +493,7 @@ async fn web_invoke_dispatch(
                 crate::domain::providers::registry::ProviderKey::new(app, provider_id)
                     .map_err(ApiError::bad_request)?;
             let snapshot = state
-                .ollama_cloud_snapshot(
-                    provider_key,
-                    command == "refresh_provider_account_usage",
-                )
+                .ollama_cloud_snapshot(provider_key, command == "refresh_provider_account_usage")
                 .await
                 .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;
@@ -732,7 +754,13 @@ async fn web_invoke_dispatch(
             Ok(Value::Array(
                 shares
                     .iter()
-                    .map(|share| web_share_json(&config, share))
+                    .map(|share| {
+                        if command == "list_shares" {
+                            web_share_status_json(&config, share)
+                        } else {
+                            web_share_json(&config, share)
+                        }
+                    })
                     .collect::<Result<Vec<_>, _>>()?,
             ))
         }
@@ -748,67 +776,131 @@ async fn web_invoke_dispatch(
         }
         "get_share_account_reset_details" => {
             let id = web_arg_share_id(&args)?;
-            let revision = web_optional_u64(&args, &["expectedConfigRevision"]).ok_or_else(||ApiError::bad_request("expectedConfigRevision is required"))?;
-            state.read_share_account_reset(&id, revision, None).await.map_err(ApiError::account_quota_preview)
+            let revision = web_optional_u64(&args, &["expectedConfigRevision"])
+                .ok_or_else(|| ApiError::bad_request("expectedConfigRevision is required"))?;
+            state
+                .read_share_account_reset(&id, revision, None)
+                .await
+                .map_err(ApiError::account_quota_preview)
         }
         "preview_share_account_reset" => {
             let id = web_arg_share_id(&args)?;
             let revision = web_optional_u64(&args, &["expectedConfigRevision"])
                 .ok_or_else(|| ApiError::bad_request("expectedConfigRevision is required"))?;
-            let policies = args.get("policies").map(|value| serde_json::from_value(value.clone()))
-                .transpose().map_err(ApiError::bad_request)?.unwrap_or_default();
-            state.preview_share_account_reset(&id, revision, policies).await
+            let policies = args
+                .get("policies")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(ApiError::bad_request)?
+                .unwrap_or_default();
+            state
+                .preview_share_account_reset(&id, revision, policies)
+                .await
                 .map_err(ApiError::account_quota_preview)
         }
         "get_share_quota_conversion" => {
-            let id=web_arg_share_id(&args)?;
-            let operation=web_arg_string_any(&args,&["operationId"])?;
-            state.share_quota_conversion_result(&id,&operation).await.map_err(ApiError::value_quota_preview)
+            let id = web_arg_share_id(&args)?;
+            let operation = web_arg_string_any(&args, &["operationId"])?;
+            state
+                .share_quota_conversion_result(&id, &operation)
+                .await
+                .map_err(ApiError::value_quota_preview)
         }
         "prepare_share_quota_history" => {
-            let id=web_arg_share_id(&args)?;
-            let revision=web_optional_u64(&args,&["expectedConfigRevision"]).ok_or_else(||ApiError::bad_request("expectedConfigRevision is required"))?;
-            let emails=serde_json::from_value(args.get("emails").cloned().ok_or_else(||ApiError::bad_request("emails are required"))?).map_err(ApiError::bad_request)?;
-            state.prepare_share_quota_history(&id,revision,emails,args.get("restart").and_then(Value::as_bool).unwrap_or(false)).await.map_err(ApiError::value_quota_preview)
+            let id = web_arg_share_id(&args)?;
+            let revision = web_optional_u64(&args, &["expectedConfigRevision"])
+                .ok_or_else(|| ApiError::bad_request("expectedConfigRevision is required"))?;
+            let emails = serde_json::from_value(
+                args.get("emails")
+                    .cloned()
+                    .ok_or_else(|| ApiError::bad_request("emails are required"))?,
+            )
+            .map_err(ApiError::bad_request)?;
+            state
+                .prepare_share_quota_history(
+                    &id,
+                    revision,
+                    emails,
+                    args.get("restart")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                )
+                .await
+                .map_err(ApiError::value_quota_preview)
         }
         "preview_share_capabilities" => {
-            let id=web_arg_share_id(&args)?;
-            let mut input=args.clone(); input.as_object_mut().unwrap().remove("shareId");
-            state.preview_share_permissions(&id,input).await.map_err(ApiError::value_quota)
+            let id = web_arg_share_id(&args)?;
+            let mut input = args.clone();
+            input.as_object_mut().unwrap().remove("shareId");
+            state
+                .preview_share_permissions(&id, input)
+                .await
+                .map_err(ApiError::value_quota)
         }
         "preview_share_value_quota" => {
-            let id=web_arg_share_id(&args)?;
-            let revision=web_optional_u64(&args,&["expectedConfigRevision"]).ok_or_else(||ApiError::bad_request("expectedConfigRevision is required"))?;
-            let policies=args.get("policies").map(|value|serde_json::from_value(value.clone())).transpose().map_err(ApiError::bad_request)?.unwrap_or_default();
-            state.preview_share_value_quota(&id,revision,policies).await.map_err(ApiError::value_quota_preview)
+            let id = web_arg_share_id(&args)?;
+            let revision = web_optional_u64(&args, &["expectedConfigRevision"])
+                .ok_or_else(|| ApiError::bad_request("expectedConfigRevision is required"))?;
+            let policies = args
+                .get("policies")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(ApiError::bad_request)?
+                .unwrap_or_default();
+            state
+                .preview_share_value_quota(&id, revision, policies)
+                .await
+                .map_err(ApiError::value_quota_preview)
         }
         "get_share_value_quota_status" => {
-            let id=web_arg_share_id(&args)?;
-            let mut response=json!({"items":state.value_quota_statuses(&id).await.map_err(ApiError::internal)?});
+            let id = web_arg_share_id(&args)?;
+            let mut response =
+                json!({"items":state.value_quota_statuses(&id).await.map_err(ApiError::internal)?});
             // Without a committed ledger there is nothing to diagnose; the rows
             // already say `unavailable`, so the status call itself succeeds.
             match state.value_quota_diagnostics(&id) {
-                Ok(diagnostics)=>response["diagnostics"]=diagnostics,
-                Err(error)=>tracing::debug!(%error,share_id=%id,"USD quota diagnostics are unavailable"),
+                Ok(diagnostics) => response["diagnostics"] = diagnostics,
+                Err(error) => {
+                    tracing::debug!(%error,share_id=%id,"USD quota diagnostics are unavailable")
+                }
             }
             Ok(response)
         }
         "edit_share_value_quota_usage" => {
-            let id=web_arg_share_id(&args)?;
-            let revision=web_optional_u64(&args,&["expectedConfigRevision"]).ok_or_else(||ApiError::bad_request("expectedConfigRevision is required"))?;
-            let edits=serde_json::from_value(args.get("edits").cloned().ok_or_else(||ApiError::bad_request("edits are required"))?).map_err(ApiError::bad_request)?;
-            let actor=state.config_snapshot().await.owner.email.unwrap_or_else(||"server-admin".into());
-            state.apply_share_value_usage_edits(&id,revision,edits,&actor).await.map_err(ApiError::value_usage_edit)?;
-            Ok(json!({"ok":true,"items":state.value_quota_edit_statuses(&id).await.map_err(ApiError::value_quota)?}))
+            let id = web_arg_share_id(&args)?;
+            let revision = web_optional_u64(&args, &["expectedConfigRevision"])
+                .ok_or_else(|| ApiError::bad_request("expectedConfigRevision is required"))?;
+            let edits = serde_json::from_value(
+                args.get("edits")
+                    .cloned()
+                    .ok_or_else(|| ApiError::bad_request("edits are required"))?,
+            )
+            .map_err(ApiError::bad_request)?;
+            let actor = state
+                .config_snapshot()
+                .await
+                .owner
+                .email
+                .unwrap_or_else(|| "server-admin".into());
+            state
+                .apply_share_value_usage_edits(&id, revision, edits, &actor)
+                .await
+                .map_err(ApiError::value_usage_edit)?;
+            Ok(
+                json!({"ok":true,"items":state.value_quota_edit_statuses(&id).await.map_err(ApiError::value_quota)?}),
+            )
         }
         "get_share_detail" => {
             let id = web_arg_share_id(&args)?;
-            state.refresh_share_account_quota(&id).await.map_err(ApiError::internal)?;
+            state
+                .refresh_share_account_quota(&id)
+                .await
+                .map_err(ApiError::internal)?;
             let share = state.shares.read().await.get(&id).cloned();
             let config = state.config_snapshot().await;
             share
                 .as_ref()
-                .map(|share| web_share_json(&config, share))
+                .map(|share| web_share_status_json(&config, share))
                 .transpose()
                 .map(|share| json!(share))
         }
@@ -943,20 +1035,27 @@ async fn web_invoke_dispatch(
         "validate_provider_bundle_draft" => {
             require_provider_write_contract(state, headers)?;
             let request = serde_json::from_value(args).map_err(ApiError::bad_request)?;
-            let validation = state.validate_provider_bundle_draft(request).await
-                .map_err(ApiError::provider_write)?.map_err(map_provider_command_error)?;
+            let validation = state
+                .validate_provider_bundle_draft(request)
+                .await
+                .map_err(ApiError::provider_write)?
+                .map_err(map_provider_command_error)?;
             Ok(json!(validation))
         }
         "get_provider_bundle_share_preflight" => {
             let id = web_arg_string_any(&args, &["id", "bundleId"])?;
-            let preflight = state.provider_bundle_share_preflight(&id).await
+            let preflight = state
+                .provider_bundle_share_preflight(&id)
+                .await
                 .ok_or_else(|| ApiError::not_found("Provider Bundle not found"))?;
             Ok(json!(preflight))
         }
         "save_provider_bundle_share" => {
             let operator = share_usage_operator(state, headers).await;
-            let saved =
-                Box::pin(web_save_provider_bundle_share_with_sync(state, &args, operator)).await?;
+            let saved = Box::pin(web_save_provider_bundle_share_with_sync(
+                state, &args, operator,
+            ))
+            .await?;
             match saved {
                 Some((share, router_sync)) => {
                     let mut value = web_share_json(&state.config_snapshot().await, &share)?;
@@ -1001,9 +1100,7 @@ async fn web_invoke_dispatch(
             Ok(json!(response.tunnels))
         }
         "get_client_tunnel" => Ok(web_client_tunnel_state(state).await),
-        "get_client_tunnel_status" => {
-            Ok(web_client_tunnel_state(state).await["status"].clone())
-        }
+        "get_client_tunnel_status" => Ok(web_client_tunnel_state(state).await["status"].clone()),
         "get_share_health_status" => Ok(web_share_health_status(state).await),
         "check_client_tunnel_subdomain" => {
             let subdomain = web_arg_string_any(&args, &["subdomain", "tunnelSubdomain"])?;
@@ -1143,7 +1240,10 @@ async fn web_invoke_dispatch(
         "get_proxy_status" => {
             let mut status = web_proxy_status_json(state).await;
             if state.market_workspace.access().1.is_some() {
-                if let Some(obj) = status.as_object_mut() { obj.remove("address"); obj.remove("port"); }
+                if let Some(obj) = status.as_object_mut() {
+                    obj.remove("address");
+                    obj.remove("port");
+                }
             }
             Ok(status)
         }
@@ -1235,19 +1335,42 @@ async fn web_invoke_dispatch(
         "auth_get_checkin" | "auth_set_checkin_policy" | "auth_checkin" => {
             let id = web_arg_string(&args, "accountId")?;
             let mut input = args.clone();
-            if let Some(object) = input.as_object_mut() { object.remove("accountId"); }
+            if let Some(object) = input.as_object_mut() {
+                object.remove("accountId");
+            }
             let response = match command {
                 "auth_get_checkin" => {
                     let input = serde_json::from_value(input).map_err(ApiError::bad_request)?;
-                    account_checkin(State(state.clone()), headers.clone(), Path(id), Query(input)).await?.0
+                    account_checkin(
+                        State(state.clone()),
+                        headers.clone(),
+                        Path(id),
+                        Query(input),
+                    )
+                    .await?
+                    .0
                 }
                 "auth_set_checkin_policy" => {
                     let input = serde_json::from_value(input).map_err(ApiError::bad_request)?;
-                    set_account_checkin_policy(State(state.clone()), headers.clone(), Path(id), Json(input)).await?.0
+                    set_account_checkin_policy(
+                        State(state.clone()),
+                        headers.clone(),
+                        Path(id),
+                        Json(input),
+                    )
+                    .await?
+                    .0
                 }
                 _ => {
                     let input = serde_json::from_value(input).map_err(ApiError::bad_request)?;
-                    run_account_checkin(State(state.clone()), headers.clone(), Path(id), Json(input)).await?.0
+                    run_account_checkin(
+                        State(state.clone()),
+                        headers.clone(),
+                        Path(id),
+                        Json(input),
+                    )
+                    .await?
+                    .0
                 }
             };
             Ok(json!(response))
@@ -1943,7 +2066,9 @@ async fn web_invoke_dispatch(
             Ok(json!(results))
         }
         "fetch_saved_provider_models" => web_fetch_saved_provider_models(state, &args).await,
-        "fetch_oauth_model_menu" => providers::model_menu::web_fetch_oauth_model_menu(state, args).await,
+        "fetch_oauth_model_menu" => {
+            providers::model_menu::web_fetch_oauth_model_menu(state, args).await
+        }
         "fetch_devin_account_models" => web_fetch_devin_account_models(state, &args).await,
         "fetch_buddy_account_models" => web_fetch_buddy_account_models(state, &args).await,
         "fetch_opencode_zen_models" => web_fetch_opencode_zen_models(state, &args).await,

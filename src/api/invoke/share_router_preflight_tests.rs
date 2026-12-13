@@ -642,6 +642,35 @@ async fn every_share_upsert_entry_point_checks_the_market_before_persisting() {
 }
 
 #[tokio::test]
+async fn share_read_reports_snapshot_sync_without_changing_export() {
+    let state = fixture_state("share-read-sync").await;
+    let mut share = create_bundle_share(&state).await;
+    let config = state.config_snapshot().await;
+    let local = web_share_status_json(&config, &share).unwrap();
+    assert_eq!(local["routerSync"]["status"], "local_only");
+    assert!(web_share_json(&config, &share)
+        .unwrap()
+        .get("routerSync")
+        .is_none());
+
+    let (url, _router) = spawn_mock_router().await;
+    register_router(&state, &url).await;
+    let registered = state.config_snapshot().await;
+    share.router_synced_revision = share.config_revision;
+    share.router_last_sync_error = None;
+    let synced = web_share_status_json(&registered, &share).unwrap();
+    assert_eq!(synced["routerSync"]["status"], "synced");
+    share.config_revision += 1;
+    let pending = web_share_status_json(&registered, &share).unwrap();
+    assert_eq!(pending["routerSync"]["status"], "pending");
+    share.router_synced_revision = share.config_revision;
+    share.router_last_sync_error = Some("retrying".into());
+    let retry = web_share_status_json(&registered, &share).unwrap();
+    assert_eq!(retry["routerSync"]["status"], "pending");
+    assert_eq!(retry["routerSync"]["message"], "retrying");
+}
+
+#[tokio::test]
 async fn public_upsert_publishes_only_after_local_durability() {
     let state = fixture_state("share-upsert-persist-first").await;
     let share = create_bundle_share(&state).await;

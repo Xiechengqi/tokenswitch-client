@@ -988,15 +988,16 @@ pub(in crate::api) async fn stored_router_sync_report(
     state: &ServerState,
     share_id: &str,
 ) -> RouterSyncReport {
-    if !state
-        .config_snapshot()
-        .await
-        .has_registered_router_identity()
-    {
+    let config = state.config_snapshot().await;
+    let shares = state.shares.read().await;
+    share_sync_snapshot(&config, shares.get(share_id))
+}
+
+fn share_sync_snapshot(config: &ServerConfig, share: Option<&Share>) -> RouterSyncReport {
+    if !config.has_registered_router_identity() {
         return RouterSyncReport::new(RouterSyncReport::LOCAL_ONLY);
     }
-    let shares = state.shares.read().await;
-    let Some(share) = shares.get(share_id) else {
+    let Some(share) = share else {
         return RouterSyncReport::new(RouterSyncReport::PENDING);
     };
     if share.router_last_sync_error.is_none()
@@ -3215,6 +3216,18 @@ pub(in crate::api) fn web_share_with_grant_permissions(share: &Share) -> Result<
             serde_json::to_value(grants).map_err(ApiError::internal)?,
         );
     }
+    Ok(value)
+}
+
+/// Read the sync state from the same snapshot as the share, without a
+/// per-row lookup. Export payloads and immediate save receipts retain their
+/// existing formats. Only a live save can report a coded rejection.
+pub(in crate::api) fn web_share_status_json(
+    config: &ServerConfig,
+    share: &Share,
+) -> Result<Value, ApiError> {
+    let mut value = web_share_json(config, share)?;
+    value["routerSync"] = json!(share_sync_snapshot(config, Some(share)));
     Ok(value)
 }
 
