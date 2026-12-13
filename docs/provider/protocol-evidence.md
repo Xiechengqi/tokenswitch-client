@@ -1,5 +1,35 @@
 # Protocol evidence policy
 
+## 2026-12-12 · OpenAI OAuth Banked Reset 截止时间
+
+本次只读核对 `codex2api@f673d80d` 的 `proxy/usage_wham.go` 与 `admin/auto_reset_credits.go`。`EffectiveConsumableUntil` 优先使用 `consumable_until`，兼容 `expires_at`。`CLIProxyAPI@60c4f9a73` 未发现对应的临期兑换流程。外仓仅用于核对字段和行为，不参与构建、测试或运行。
+
+[本仓 Banked Reset 控制面](codex-oauth.md) 使用账号和工作区授权、本地定时计划以及已有兑换账本。3 分钟默认提前量、同名字段冲突处理、跨入口保护与未知结果对账均由本仓定义。验收采用合成明细及本地回环，真实扣券和真实上游仍为 `live_pending`。
+
+## 2026-12-12 · OpenCode Zen 单条公开通道
+
+本次只读核对 zen-gate 的 `58fa1b7bd98662696ff92777c3c7e4957058b111`。参考点为 `internal/lane/catalog.go` 的目录、`messages.go` 和 `toolresult_wire_test.go` 的图片与工具结果、`stream.go` 的推理字段与计量、`internal/gateway/capsprobe.go` 的逐操作检测。Server 继续使用本仓 Registry、协议转换、请求预算和正式转发器。外仓不进入构建、自动测试或运行时。未引入多账号、API Key 转发、出口切换或自动模型替换。
+
+只读查询公开 `/zen/v1/models` 时，HY4 Flash Free、DeepSeek V4.1 Flash Free 等有 PNG 输入声明。此观察只证明目录形状。当前查询的免费 Chat 条目只见 reasoning_content 或缺省映射，其他别名仅有本地协议夹具。已有 Router 连接清单要求正推理档位，未将缺省档位或 none 填入该清单。
+
+[OpenCode Zen 运行边界](opencode-zen.md) 记录了冷却归因、真实成功恢复、逐段计量、受限 JSON 兼容、显式工具往返和 PNG 检测。离线测试使用仓内回环服务及合成内容，真实上游能力和 Router 端到端验收继续标记为 `live_pending`。
+
+## 2026-12-12 · OpenAI 续轮、模型档位与公开 API
+
+核对 CLIProxyAPI@60c4f9a73 的 Codex executor、WebSocket 请求和工具转换，codex2api@f673d80d 的 Responses、图片和流处理，以及本地 Codex Rust 客户端 640a5d9 的 `protocol/src/openai_models/reasoning_effort.rs`、模型消息和 `core/src/tools/hosted_spec.rs`。这些仓库只用于本次只读协议比对。
+
+Server 在同一权限作用域展开工具历史，父响应不可恢复时明确要求重发历史。模型档位依赖绑定账号目录、服务端身份和客户端版本。搜索声明、选择器、最终传输和资源计价共用实际出站类型。固定 API Key 的连接和图片沿用公开 API 协议，独立于 OAuth 身份和连接池。计数通过本地分词与媒体估值完成。
+
+本地合成用例覆盖目录条件请求、权限与计价、续轮冲突、严格模式、API Key 握手回退、图片结果和会话隔离。真实模型、公开 API、工具账单及第三方客户端兼容性仍为 `live_pending`。
+
+## 2026-12-12 · Grok OAuth 单账号推理、续接与媒体
+
+本次只读核对 `grok2api@83e5579c` 的 CLI 适配器、工具声明、历史项和工具状态，以及 `sub2api@b0d971761` 的搜索计数、上游错误、媒体和语音处理。参考仓库不参与 Server 的构建、测试或运行。
+
+Server 沿用签名用户、Share 和绑定账号，按实际出站凭据隔离刷新和能力写入。搜索限制在出站前校验，工具事件按调用与条目身份关联。模型和推理可显式选择 unified 身份。语音检查只读端点状态或完成握手。视频内容下载复核任务归属并限制目标域名。
+
+本地加密历史和摘要使用 Server 的进程密钥。压缩消耗一次普通 Responses 推理，原生远程压缩保持关闭。回环测试只验证协议、错误、状态边界与隔离。真实 CLI 身份、OAuth 权益、图片、视频、语音及原生远程压缩仍需分别验收。详见 [Grok OAuth 单账号反代](grok-oauth.md)。
+
 ## 2026-12-12 · Claude OAuth 请求、Thread 与增量解码
 
 只读核对 CLIProxyAPI@60c4f9a7395c 中的 claude_executor_request.go、claude_executor_cloaking.go、claude_executor.go 和 Claude/OpenAI Responses 转换器。参考范围是缓存顺序、工具来源标识、搜索域名列表及工具选择语义。外部仓库不参与构建、审计或运行。
@@ -10,6 +40,10 @@ Server 使用本地模型能力表、现有 Thread 快照和 2.1.321 托管基�
 
 ## 2026-12-12 · Buddy 固定账号恢复、导入与三协议回执
 
+本次增量对照下文三个只读提交。参照 Hub 的固定账号和工具往返、cli2api 的目录与错误分类、WorkBuddy Switch 的站点及官方明细扫描。外部项目不参与构建和验证。Server 复用账号实例及令牌代次校验，目录、生成、管理和后台额度读取只恢复实际遭拒的凭据。迟到的 401 可以沿用同账号的新凭据，不能再次旋转或越过账号重建。HTTP 错误体含生成证据或疑似截断的结构化响应时禁止重放。目录的明确拒绝和解析失败撤销旧快照及其使用资格，后续临时故障也不能恢复这些快照。
+
+[回环测试](../../src/proxy/forwarder/buddy_recovery_tests.rs) 检查两产品三协议的流式与非流式 401、过期凭据、目录失效及 Responses 缺少完整历史时的上游请求次数。[协议适配](../../src/proxy/codebuddy_runtime.rs) 仅在工具声明和结果能无歧义配对时调整顺序。[登录与账单测试](../../src/clients/oauth/codebuddy.rs) 覆盖凭据封装、域名、过期时间、官方明细去重和游标停滞。公共模型列表按实际默认档位展示。管理端可见但不可选的候选不构成授权证据。相关行为仅有本地夹具验证，双产品双站继续等待真实回执。
+
 目录、套餐和官方用量读取保留上游业务拒绝。席位超限 `12005`、授权过期 `11212`、试用过期 `11216` 与生成请求使用同一恢复资格判定。只有尚未识别业务拒绝的 HTTP 401 可以触发一次同账号刷新。刷新接口的 `12153/invalid_grant` 使用既有重新登录状态。控制面回环测试在目录及额度入口记录实际刷新次数和最终账号状态。HTTP 错误诊断保留状态和业务码，嵌套的授权拒绝优先于同一响应中的成功码，目录收到明确授权拒绝后终止旧缓存回退。
 
 导入对照 `cli2api@3f16ad219d7b` 的 `internal/providers/workbuddy/import.go`、`workbuddy2api-hub@f918305ccd23` 的 `wb_accounts.py`，以及 `workbuddy-switch@22b318c1f44b` 的原生 OAuth 与账号导出。官方 `exportType` 与 Hub `format` 声明须与账号容器一致。Hub 的 `realm` 和登录 `platform` 与显式站点、产品交叉核对，生成 `product` 独立于登录来源。WorkBuddy Switch 的 `variant=cn/ai` 也须与所选站点相符，Hub 标记为 API Key 的条目在订阅导入时拒绝。旧裸数组、无标签包、扁平与嵌套行继续走同一预览及原子导入路径。
@@ -17,6 +51,14 @@ Server 使用本地模型能力表、现有 Thread 快照和 2.1.321 托管基�
 本轮分别核对生成身份与模型编码。Hub `wb_identity.py` 的独立 CLI 2.168.2 按逻辑轮次关联 root。cli2api `headers.go` 的桌面内置 CLI 2.176.0 将 conversation-request 绑定至 session，`mapping.go` 对不同模型分别写入顶层或嵌套 effort。Server 的固定账号工具回环核对 CLI 2.142.0、每次生成的请求 ID 关系，以及绑定目录默认档位的顶层编码。以上为独立版本的源码与本地夹具证据。候选版本需在同一产品、站点和账号取得原生登录后目录、文本生成、工具往返的真实观测，reasoning 另按同模型比较。当前四组新身份与编码均待真站取证。
 
 schema 4 / harness 5 将三种公开推理协议的六个请求摘要、路由和终态绑定至同站回执。既有四摘要 v3 作为历史合同。两产品的国内、国际真实验收分别维持 `live_pending`。[私有回执采集与复核](../acceptance/real-acceptance-runbook.md)
+
+## 2026-12-12 · Muse Code 订阅观测和网页任务恢复
+
+只读核对 `CLIProxyAPI@60c4f9a7395c` 的设备授权轮询、Meta Responses 订阅事件与错误、搜索工具规则、模型目录和 CLI 配置条件请求。Server 只公开五个已有型号的参考能力，正向权限记录要求实际响应型号与出站型号一致。仅将可信的周窗口和短窗口数值写入账号，订阅事件不交付给 Share。设备授权和签发状态分开处理。配套 Router 限定两个路径前缀下的四组 CLI 方法与端点。[认证客户端](../../src/clients/oauth/muse.rs) · [模型及错误分类](../../src/domain/muse.rs) · [代理响应](../../src/proxy/muse.rs)
+
+对照 `muse2api@ba547d04a54c` 的多语言用量、网页新消息和媒体归属场景。Server 的浏览器子进程通过提交确认、消息与附件基线和输入摘要约束新输出。状态查询仅恢复已记录的线程。图片、编辑、视频使用原始请求的计量尝试，媒体结果和待结算标记在同一事务提交。核对主账本后再确认回执。旧任务缺少原请求时不补造计量。[网页执行器](../../src/clients/muse_web/browser.py) · [任务库](../../src/repository/muse_jobs.rs) · [回执与账号状态](../../src/state/muse_web.rs)
+
+[本地传输对照](../../tests/muse/transport.rs) 以独立进程比较 360 个回环请求，包含并发、空闲断开、换钥与正向代理变更。一次采样的共享客户端、HTTP/1.1 短连接、隔离池分别建立 156、360、48 条连接，三组读取失败均为零，首个响应块耗时中位数分别为 1787、1605、1034 微秒，峰值常驻内存分别为 10644、10648、10456 KiB。默认按账号、代次和用途隔离，最多保留 32 个客户端，每个主机最多两条空闲连接，空闲 60 秒。回环结果只反映本次本机 HTTP 环境。真实订阅权益、工具证明、官网页面、跨网络稳定性和付费扣额仍需实测。
 
 ## 2026-12-11 · Muse Code 订阅与 muse.ai 会话
 
@@ -55,6 +97,14 @@ The historical official Codex CLI 0.170.0 real HY4/DeepSeek receipts are recorde
 设备授权与 Hosted 原生 Messages/Responses 的真实权益仍为 `live_pending`。同账号、同模型的原生对照可用 `OLLAMA_API_KEY` 与 `OLLAMA_LIVE_MODEL` 运行 `cargo test ollama_hosted_native_live -- --ignored`。上游接受性独立于本地 Chat 桥的双轮工具合同。
 
 The Antigravity entries record research and implementation before retirement. See the [current Antigravity status](antigravity-oauth.md).
+
+## 2026-12-12 · Kiro forwarding reliability
+
+The same read-only `kiro.rs@63bec3c` tree supplies protocol evidence. The account and model capacity distinction comes from `src/kiro/endpoint/mod.rs`. The model fallback limits, historical placeholders and UTF-8 name limits come from `src/anthropic/converter.rs`. The request-scoped search declarations and empty continuations are described in `responses.rs` and `websearch_loop.rs`. The stream settlement and inert compaction evidence comes from `handlers.rs` and `responses_compaction.rs` in that directory.
+
+The Server keeps the bound catalog authoritative. It shares one recovery across discovery, inference, hosted rounds and MCP and checks the accepted credential generation again before sending. An explicit model capacity error carries a retry hint without an account cooldown. Internal stream usage follows validated EventStream frames, independently of Chat usage visibility. The loopback tests in `src/proxy/forwarder/kiro_reliability_tests.rs` cover those paths, the item-only search declaration and an unexpected summary tool call.
+
+Live acceptance requires V2 of the scoped receipt. Its digest uses `tokenswitch-client:kiro-real-scope:v2` and harness revision 2. The required sets extend the frozen V1 sets using `receiptV2` in `assets/contract/kiro-wire-protocol.json`. Replace `compact_zero_upstream` and `compact_rejection` with the V2 additions and set `compactRuntime` to `dedicated_summary_round`. The old V1 contract is accepted only in fixture mode. No auth kind or region has been promoted by this update.
 
 ## 2026-12-11 · Single-account Kiro forwarding
 
@@ -4010,7 +4060,7 @@ Client 在账号额度刷新时保存有效的周期日期。订阅信息按本�
 
 Server 注册了 `claude.devin_oauth` 和 `codex.devin_oauth` 两个 Profile，共用 `special.devin_oauth`，每个 Provider 显式绑定一个 Account。Web 使用授权中心的 Devin 一次性码流程，也可导入已有 CLI 会话。在换码和会话导入后通过 `/v3/self` 核对身份，按用户与组织保存 Account。配额读取独立更新日周窗口。上游拒绝现有会话时，已绑定的 Account 显示重新授权，重新授权流程核对原账号和凭据版本。
 
-`cmd/fetch_devin_models/main.go` 提供 `GetCliModelConfigs` 的一元协议证据。Server 用当前绑定账号读取并短时缓存响应，仅暴露目录中出现的模型和推理档位。上游返回的空目录直接保留。连接故障或服务端暂时错误时可返回已标注来源的内置 SWE-2 条目，真实模型权限由上游生成结果确认。模型目录、Provider 测试和 Share 请求都从同一绑定读取。
+`cmd/fetch_devin_models/main.go` 提供 `GetCliModelConfigs` 的一元协议证据。Server 用当前绑定账号读取并短时缓存响应，仅暴露目录中出现的模型和推理档位。上游返回的空目录直接保留。暂时故障时优先返回同版本账号目录并保留原始时间，缺少可用历史时使用明确标注的内置模型，真实模型权限由上游生成结果确认。模型目录、Provider 测试和 Share 请求都从同一绑定读取。
 
 供应商编辑页从同一账号目录获取原始模型 UID，可按名称和档位选择，也可手动输入。查询以账号和授权世代隔离，共用 Server 的五分钟缓存，并支持显式刷新。临时刷新故障时保留仍有效的实时缓存供转发使用。Claude 和 Codex 的全局固定模型默认 `swe-2-1-max`，Provider 连通性探测默认 `swe-2-1-low`。固定 Share 的健康探测采用实际固定路由，Client 的独立测试结果只有匹配该路由时才用于 Share 健康判断。两端展示目录使用同一 Devin SVG 图形。
 
@@ -4091,7 +4141,7 @@ SWE-2.1 的官方发布说明列出的入口为 Devin Desktop、Cloud 和 CLI。
 
 上游匹配并不按字面子串：身份行改成小写、在句尾追加内容或放进段落中间，仍会被拒；改写措辞或截短后可通过。因此按整行移除，不做局部替换或混淆。按 CLIProxyAPI 的规则移除这些行后，`-p` 首轮（12 个工具）和带 `role: "system"` 消息的后续轮（23 个工具）均返回 200。交互模式首轮（30 个工具）原样发送仍返回 403（`05fb31d9-81fd-45dd-9a94-3d572be56458`），移除后返回 200；保留原始流式、思考和输出参数时同样完成 SSE。所有重放都经过生产 Client，`role: "system"` 消息按 Messages 转换成为用户轮次。 [CLIProxyAPI 系统提示清理](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/helps/devin_wire.go#L620-L673) [CLIProxyAPI 调用位置](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor.go#L515-L518)
 
-Client 在 Devin 请求中按行移除以下内容，适用于所有 Devin 路由，只匹配 Claude Code 实际发送的原文（区分大小写）：
+2026-12-10 版本在 Devin 请求中按行移除以下内容。当前实现收窄了匹配范围并保留安全约束，见下文 2026-12-12 记录。
 
 - 以计费头 `x-anthropic-billing-header:`、`You are Claude Code` 或 `You are a Claude agent, built on Anthropic's Claude Agent SDK` 开头的行。最后一项是 CLIProxyAPI 规则之外的补充，对应 `-p` 和 Agent SDK 的身份行。计费头不算身份行。
 - 含有 `Claude Code is available as a CLI` 或 `Fast mode for Claude Code` 的行。Fast mode 行单独发送时不触发拒绝，移除它与 CLIProxyAPI 一致，也属于上面返回 200 的已验证组合。
@@ -4139,6 +4189,21 @@ Client 的处理：
 
 签名 Share fixture 对该 `Read` 句返回 MCP 配置拒绝，对四处 CodeBuddy 内容返回内容策略拒绝。WorkBuddy 形态的 Chat Completions 请求在两种响应模式下都返回 200；去掉改写时同一测试复现 403 `tokenswitch_devin_tool_configuration_rejected`。部署后的真实 WorkBuddy 验收为 `live_pending`。
 
+### Devin 目录、结算和客户端兼容性（2026-12-12）
+
+只读核对 CLIProxyAPI v8.1.23 的提交 `60c4f9a73`，重点查看 Devin executor、`helps/devin_quota.go`、`helps/devin_wire.go`、`helps/devin_apply_patch_diagnostic.go` 及流式签名用例。以下缓存、重试和校验边界是本项目实现选择。
+
+- 目录按账号、实例、身份代次和凭据代次隔离。正常有效期 5 分钟。超时、网络故障、408、429 和 5xx 按 15、30、60、120、240、300 秒退避。历史目录最多保留 24 小时，保留原时间并标记来源。空列表覆盖旧结果，401 和 403 停止降级。无历史时可尝试 `swe-2-high`、`swe-2-1-low` 和 `swe-2-1-max`，不向 Codex 声明已获得这些权限。
+- 生成按实际 UID 计费。显式 UID 优先，组名可带冒号或括号档位。缺少同档时仅在同组的已公布档位中选最接近项，距离相同取较低档。Claude 的逐轮档位在协议转换前读取。固定模型和独立测试模型继续分别选择。
+- 高需求只在对应 Share、绑定版本和 UID 上短暂退避。账号限流优先读取 Retry-After 秒数或日期，其次使用仍有效且已耗尽的日周窗口。拒绝异常远期重置。HTTP 401 仍要求原账号重新授权。策略拒绝不触发账号切换。
+- 仅在连接未建立、未收到数据帧且明确暂不可用、或完整空终态明确报告零工作量时允许一次同字节重试。已知用量在首批失败时也进入结算。终态仍要求完整 Connect 尾帧和 HTTP EOF。诊断只含受限模型标识、请求关联摘要、会话来源、轮次、时延、停止原因和用量来源。
+- Claude 流仅在识别到完整签名边界后提前释放后续文本。未知签名继续暂存。工具结果图片按调用 ID 绑定并随原始历史回放。只有原始声明的自定义 apply_patch 可以接收完整裸补丁。结构化操作另作字段校验。工具调用全部等到完整终态再发布。
+- 客户端模板兼容限定在已识别的身份行和固定句子。保留授权、安全、可逆性和项目约束。后置开发者指令留在原会话位置。代理不改变 Codex 审批策略或沙箱配置。
+
+远程已部署 Share 上，Claude Code 2.1.329 的单轮文本和读取临时文件后的两次请求均为 200 并正常结束。把安全说明按候选实现等义转换后重放，真实 Messages 流返回 200 和 message_stop。Codex 0.177.3 在临时只读环境的默认审批提示下收到内容策略 403。保留开发者提示、移除工具声明仍能复现。单独修改产品介绍与终端格式说明没有解决问题。临时配置禁止提权请求并保留只读沙箱后，单轮和文件回传均成功。未更改用户常驻配置。该对照只能确定请求模板的影响，不能推断具体上游规则。
+
+另在远程用户主机上运行候选测试程序。两个已安装 CLI 均通过签名 Share 和模拟 Connect 的流式验证。此项不代表候选程序已接入生产账号或完成部署。
+
 ### Devin 上游会话与轮次（2026-12-09）
 
 CLIProxyAPI 优先取调用方的会话标识。已有 UUID 可直接用于 Devin，其他会话字符串确定性映射为 UUID，缺少标识时才生成随机值。`GetChatMessage` 的字段 15.1 和 16 分别携带会话 UUID 和 cascade UUID。字段 15.2 从零递增，字段 15.4 标记用户轮次边界。Codex CLI 0.175.0 会同时发送 `session-id` 和 `thread-id`。 [CLIProxyAPI 会话解析](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor.go#L3348-L3386) [Devin 轮次与边界](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/helps/devin_wire.go#L477-L512) [Codex 请求头](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/codex-api/src/requests/headers.rs#L27-L35)
@@ -4164,3 +4229,17 @@ Qoder、Kiro、Amazon Q 和 Copilot 的模型探测经原生转发器，要求�
 - 顶层自动缓存与显式断点共用四个位置，Thread 额外占一个位置。SSE 工具名还原按完整事件处理，可跨多个 data 行。
 - Sonnet 5.5 和 Haiku 5.5 的目录值都是 1M 上下文和 128K 输出。Sonnet 的关闭思考表示为 between_tools，Haiku 支持 disabled。两者仅在 adaptive 模式补充历史绑定。两种模型有各自的真实验收 operation，初始状态均为 live_pending。
 - Chat 和 Responses 对 Sonnet、Haiku、Opus 5.5、Fable 5.2、Opus 4.8、Sonnet 与 Opus 4.6 以及 `claude-haiku-4-5-20251001` 使用 `output_config.format` 传递 JSON Schema。这些是已核对的本地转换。刷新端点返回结构化 `account_on_hold` 后，现有账号代次校验保护 `needs_relogin` 的持久化和重新授权。
+
+## 2026-12-12 Trae 单账号反代复核
+
+只读参考 trae2api-hub 1.9.0，提交 `f34ece19720407525738a2537fb012eadedb170f`。`trae_proxy.py` 的 SHA-256 为 `40b5488a068709ddc935a56742b3ffce8a6dd688adbdb5a06283662aab10cb82`，`trae_catalog.py` 为 `4bb2b6b715b0a8ebd4c459b97d481acac575b5905c349211e99bf62df92c7ad9`。
+
+参考实现提供了原生推理枚举、SOLO 分组线索、内嵌图片和按行聚合工具的样例。Hub 使用 0.1.61，本服务使用 0.1.52。参考 mock 无法证明同一账户、客户端版本和 function 的真实接受性。服务端保留既有默认协议，新增本地操作者探针和限时逐模型记录，目录仍须实时复核。未采用静态模型授权或 EOF 推断成功。新增的反例、回环上游与离线验收脚本均在本仓独立构造。真实授权、令牌续期、图像理解、模型组与流格式仍为 `live_pending`。当前合同见 [Trae 单账号反代第 10 节](trae-solo.md)。
+
+## 2026-12-12 · Agent 客户端按接口复核
+
+本次只使用回环测试上游和隔离的临时状态。以下结果只能作为 fixture 证据，不能推断真实供应商、不同客户端版本或其他账号可用。
+
+- OpenAI OAuth 的 Codex 接口。签名 Share 回归 `codex_share_catalog_native_preserves_rows_scopes_and_conditional_responses` 使用 `client_version=0.175.0`。测试覆盖账号目录隔离、条件请求、筛选与原始字段保留。没有启动该版本 CLI，也没有验证生成。
+- Claude OAuth 的 Messages 接口。`claude_unsigned_blank_thinking_history_survives_parallel_tools_and_repeated_sessions` 使用 Claude Code 2.1.329 形状的请求头和合成会话，验证普通响应、流式终态及带历史工具块的连续轮次。没有验证真实上游接受性或工具执行。
+- Devin OAuth 的 Messages、Responses 和 Chat Completions 接口。已安装的 Pi Agent 1.7.0 在独立目录、空环境、禁用工具和扩展的离线模式下，使用假密钥和显式模型分别完成一次请求。进程内测试网关签名，Server 走真实 Share 入口和 Devin 适配器，本地 Connect 上游返回分片文本。三次均以 SSE 成功结束，CLI 解码出的多字节文本与预期一致。没有经过独立 Router、真实 Devin 或真实授权用户，没有验证模型发现、工具或多轮。回归为 `released_pi_cli_streams_through_signed_devin_share`。
