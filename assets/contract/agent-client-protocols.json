@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "note": "Ingress protocols to check. These are candidates only. No Provider compatibility or Agent detection is inferred here.",
+  "apps": { "messages": "claude", "responses": "codex", "chat": "codex", "generateContent": "gemini" },
+  "clients": {
+    "claude-code": ["messages"],
+    "codex": ["responses"],
+    "pi": ["messages", "responses", "chat", "generateContent"],
+    "opencode": ["messages", "responses", "chat", "generateContent"],
+    "workbuddy": ["chat"],
+    "codebuddy": ["chat"],
+    "grok": ["messages", "responses"],
+    "gemini-cli": ["generateContent"],
+    "agy": ["chat", "generateContent"]
+  }
+}

@@ -148,11 +148,53 @@ export function auditAgentClients(document, { familyKeys, routerAgentKeys = ROUT
   return { families: keys.length, routerMapped: routerKeys.size };
 }
 
+export const CAPABILITIES = [
+  "model_catalog", "basic_generation", "streaming", "tool_calling", "tool_result",
+  "multi_turn", "session_resume", "image_input", "reasoning",
+];
+
+// More specific evidence wins. Then prefer recent reviews and compare
+// numeric version components so that 1.10.0 sorts ahead of 1.9.0.
+const compareVersion = new Intl.Collator("en", { numeric: true });
+const specificity = (entry) => Number(!!entry.site) + Number(!!entry.profileId) + Number(!!entry.minClientVersion);
+export function compareReviews(a, b) {
+  return specificity(b) - specificity(a) ||
+    b.verifiedAt.localeCompare(a.verifiedAt) ||
+    compareVersion.compare(b.clientVersion, a.clientVersion) ||
+    STATUSES.indexOf(b.status) - STATUSES.indexOf(a.status) ||
+    JSON.stringify(a).localeCompare(JSON.stringify(b), "en");
+}
+
+export function providerSurfaces(root = repoRoot) {
+  const registry = readJson(root, "assets/contract/provider-registry.json");
+  const profiles = new Map(registry.profiles.map((p) => [p.profileId, p]));
+  return registry.families.flatMap(({ familyId, surfaces }) =>
+    surfaces.flatMap(({ app, profileId }) => {
+      const profile = profiles.get(profileId);
+      assert.equal(profile?.app, app, profileId);
+      if (profile.creationPolicy !== "create_allowed") return [];
+      return [{ familyId, app, profileId, providerType: profile.compatibilityProviderType ?? null }];
+    }),
+  );
+}
+
+export function auditProtocols(protocols, clients) {
+  assert.equal(protocols.schemaVersion, 1);
+  assert.deepEqual(protocols.apps, { messages: "claude", responses: "codex", chat: "codex", generateContent: "gemini" });
+  assert.deepEqual(Object.keys(protocols.clients).sort(), clients.families.map((f) => f.key).filter((k) => k !== "other").sort());
+  for (const [key, values] of Object.entries(protocols.clients)) {
+    assert(Array.isArray(values) && new Set(values).size === values.length, key);
+    for (const protocol of values) assert(Object.hasOwn(protocols.apps, protocol), key);
+  }
+}
+
 export function auditProviderClientCompatibility(
   document,
-  { clients, requirements, functionNames, headings },
+  { clients, requirements, functionNames, headings, surfaces = providerSurfaces(),
+    protocols = readJson(repoRoot, "assets/contract/agent-client-protocols.json") },
 ) {
-  assert.equal(document.schemaVersion, 1);
+  assert.equal(document.schemaVersion, 2);
+  auditProtocols(protocols, clients);
   assert.deepEqual(document.statuses, STATUSES);
   assert.deepEqual(document.verificationLevels, VERIFICATION_LEVELS);
   assertDocReference(
@@ -165,6 +207,8 @@ export function auditProviderClientCompatibility(
   const clientKeys = new Set(clients.families.map((family) => family.key));
   const seen = new Set();
   const allowed = new Set([
+    "familyId", "profileId", "protocol", "site", "minClientVersion",
+    "publicLimitations", "capabilities",
     "providerType",
     "surface",
     "client",
@@ -188,7 +232,26 @@ export function auditProviderClientCompatibility(
       typeof entry.clientVersion === "string" && VERSION_PATTERN.test(entry.clientVersion),
       `${where} clientVersion must be a stored version string`,
     );
-    const identity = [entry.providerType, entry.surface, entry.client, entry.clientVersion].join("\u0000");
+    const binding = surfaces.find((s) => s.familyId === entry.familyId && s.app === entry.surface);
+    assert(binding && binding.providerType === entry.providerType, `${where} familyId / providerType mismatch`);
+    if ("profileId" in entry) assert.equal(entry.profileId, binding.profileId, `${where} profileId mismatch`);
+    assert(protocols.clients[entry.client].includes(entry.protocol) && protocols.apps[entry.protocol] === entry.surface,
+      `${where} protocol mismatch`);
+    if ("site" in entry) {
+      assert(["cn", "intl"].includes(entry.site) && ["workbuddy_oauth", "codebuddy_oauth"].includes(entry.providerType), `${where} site`);
+    }
+    if ("minClientVersion" in entry) {
+      assert(typeof entry.minClientVersion === "string" && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(entry.minClientVersion), `${where} minClientVersion`);
+    }
+    assert(Array.isArray(entry.capabilities) && entry.capabilities.every((key) => CAPABILITIES.includes(key))
+      && new Set(entry.capabilities).size === entry.capabilities.length, `${where} capabilities`);
+    assertLocalized(entry.publicLimitations, `${where}.publicLimitations`);
+    assert.deepEqual(Object.keys(entry.publicLimitations).sort(), ["en", "zh"]);
+    for (const value of Object.values(entry.publicLimitations)) {
+      assert(value.length <= 200 && !/https?:|@|[\r\n<>]|\b[\da-f]{8}-[\da-f-]{27}\b/i.test(value), `${where} unsafe publicLimitations`);
+    }
+    const identity = [entry.familyId, entry.surface, entry.profileId, entry.site, entry.minClientVersion,
+      entry.protocol, entry.client, entry.clientVersion].join("\u0000");
     assert(!seen.has(identity), `${where} is listed twice`);
     seen.add(identity);
     assert(STATUSES.includes(entry.status), `${where} status is unknown`);
@@ -230,12 +293,12 @@ export function renderProviderClientCompatibility(document, clients) {
     "",
     `Source: \`${compatibilityPath}\`. States and promotion rules: \`${document.authority}\`.`,
     "",
-    "| ProviderType | App | Client | Version | Status | Verification | Verified | Limitations |",
+    "| Family / ProviderType | App / protocol | Client | Version | Status | Verification | Verified | Limitations |",
     "| --- | --- | --- | --- | --- | --- | --- | --- |",
   ];
   for (const entry of document.entries) {
     lines.push(
-      `| \`${entry.providerType}\` | ${entry.surface} | ${cell(names.get(entry.client))} | ${entry.clientVersion} | ${entry.status} | ${entry.verificationLevel} | ${entry.verifiedAt} | ${cell(entry.limitations.en)} |`,
+      `| \`${entry.familyId} / ${entry.providerType}\` | ${entry.surface} / ${entry.protocol} | ${cell(names.get(entry.client))} | ${entry.clientVersion} | ${entry.status} | ${entry.verificationLevel} | ${entry.verifiedAt} | ${cell(entry.limitations.en)} |`,
     );
   }
   lines.push("");
@@ -249,6 +312,8 @@ export function auditAll(root = repoRoot) {
   const compatibilitySummary = auditProviderClientCompatibility(compatibility, {
     clients,
     requirements: readJson(root, requirementsPath),
+    surfaces: providerSurfaces(root),
+    protocols: readJson(root, "assets/contract/agent-client-protocols.json"),
     functionNames: rustFunctionNames(root),
     headings: docHeadingReader(root),
   });

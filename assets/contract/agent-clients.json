@@ -69,7 +69,7 @@
     },
     {
       "key": "pi",
-      "displayName": "Pi",
+      "displayName": "Pi Agent",
       "routerAgentKey": "pi",
       "detection": {
         "en": "User-Agent product pi/<version> together with x-stainless-lang js.",

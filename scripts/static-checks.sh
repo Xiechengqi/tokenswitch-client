@@ -43,6 +43,7 @@ for (const file of [
   'assets/contract/web-session-registry-manifest.json',
   'assets/contract/provider-coverage.json',
   'assets/contract/agent-clients.json',
+  'assets/contract/agent-client-protocols.json',
   'assets/contract/provider-client-compatibility.json',
   'assets/contract/qoder-cli-oracle.json',
   'assets/contract/qoder-capability-extension.json',
@@ -71,7 +72,11 @@ done
 echo "== provider audits =="
 node scripts/audit/audit-value-metering.mjs --check
 node scripts/generate-provider-presentation.mjs --check
-node scripts/generate-agent-client-compatibility.mjs --check
+agent_export=()
+if [[ -n "${TOKENSWITCH_ROUTER_CHECKOUT:-}" ]]; then
+  agent_export=(--export-router "$TOKENSWITCH_ROUTER_CHECKOUT")
+fi
+node scripts/generate-agent-client-compatibility.mjs --check "${agent_export[@]}"
 node scripts/generate-provider-docs.mjs --check
 node scripts/generate-docs-visuals.mjs --check
 # Validate generated source fingerprints before the longer receipt fixtures.

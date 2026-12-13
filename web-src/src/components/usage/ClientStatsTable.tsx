@@ -8,6 +8,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { AgentClientName } from "@/components/AgentClientName";
 import { agentClientLabel } from "@/lib/agentClients";
 import { useClientUsage } from "@/lib/query/usage";
 import type { ClientUsage, UsageFilters, UsageRangeSelection } from "@/types/usage";
@@ -60,7 +61,7 @@ export function ClientStatsTable({ range, filters, refreshIntervalMs, compact = 
             <TableRow><TableCell colSpan={columns} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>
           ) : rows.map((row) => (
             <TableRow key={`${row.clientFamily}:${row.clientVersion ?? ""}`}>
-              <TableCell className="whitespace-nowrap font-medium">{agentClientLabel(row.clientFamily, row.clientVersion, names)}</TableCell>
+              <TableCell className="whitespace-nowrap font-medium"><AgentClientName family={row.clientFamily ?? ""} label={agentClientLabel(row.clientFamily, row.clientVersion, names)} /></TableCell>
               <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.requestCount, locale)}</TableCell>
               <TableCell className="text-right tabular-nums">{row.metrics.successCount + row.metrics.failureCount > 0 ? `${row.metrics.successRate.toFixed(1)}%` : "-"}</TableCell>
               <TableCell className="max-w-[320px] text-xs text-muted-foreground"><FailureSummary row={row} locale={locale} /></TableCell>

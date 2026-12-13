@@ -8,31 +8,36 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { auditAll, compareReviews, providerSurfaces } from "./audit/audit-provider-client-compatibility.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const read = (name) => JSON.parse(readFileSync(path.join(root, name), "utf8"));
 const hash = (value) => createHash("sha256").update(value).digest("hex");
-const clients = read("assets/contract/agent-clients.json");
-const compatibility = read("assets/contract/provider-client-compatibility.json");
-
+const { clients, compatibility } = auditAll();
+const protocols = read("assets/contract/agent-client-protocols.json");
+const surfaces = providerSurfaces();
 const families = clients.families
   .filter((family) => family.key !== "other")
-  .map(({ key, displayName, routerAgentKey }) => ({ key, displayName, agentKey: routerAgentKey ?? null }));
-const familyKeys = new Set(families.map((family) => family.key));
-const entries = compatibility.entries.map((entry) => {
-  assert(familyKeys.has(entry.client), `unknown client ${entry.client}`);
-  assert(/^[a-z0-9_]+$/.test(entry.providerType), `providerType ${entry.providerType}`);
-  return {
-    providerType: entry.providerType,
-    app: entry.surface,
-    client: entry.client,
-    clientVersion: entry.clientVersion,
-    status: entry.status,
-    verificationLevel: entry.verificationLevel,
-    ...(entry.verifiedAt ? { verifiedAt: entry.verifiedAt } : {}),
-  };
-});
-const payload = { schemaVersion: 1, families, entries };
+  .map(({ key, displayName, routerAgentKey }) => ({
+    key, displayName, agentKey: routerAgentKey ?? null, protocols: protocols.clients[key],
+  }));
+const entries = compatibility.entries.map((entry) => ({
+  familyId: entry.familyId,
+  providerType: entry.providerType,
+  app: entry.surface,
+  profileId: entry.profileId,
+  protocol: entry.protocol,
+  site: entry.site,
+  minClientVersion: entry.minClientVersion,
+  client: entry.client,
+  clientVersion: entry.clientVersion,
+  status: entry.status,
+  verificationLevel: entry.verificationLevel,
+  verifiedAt: entry.verifiedAt,
+  capabilities: entry.capabilities,
+  publicLimitations: { en: entry.publicLimitations.en, zh: entry.publicLimitations.zh },
+})).sort(compareReviews);
+const payload = { schemaVersion: 2, families, protocols: protocols.apps, surfaces, entries };
 const catalogVersion = hash(JSON.stringify(payload));
 const catalog = `${JSON.stringify({ ...payload, catalogVersion }, null, 2)}\n`;
 

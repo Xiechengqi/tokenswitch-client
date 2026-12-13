@@ -2,11 +2,12 @@
 
 本文说明 Agent 客户端（Claude Code、Codex、WorkBuddy 等）与 Provider 类型之间的兼容性如何记录、观测和维护。客户端指发出请求的 Agent 程序，与请求使用的 App 入口（`claude`、`codex`）不是一回事：WorkBuddy 经 Chat Completions 调用时走 `codex` 入口，但它的提示词和工具模板与 Codex CLI 完全不同，上游的拒绝也因此不同。
 
-## 两类数据
+## 数据来源
 
 | 数据 | 来源 | 作用 |
 | --- | --- | --- |
 | 兼容性合同 | `assets/contract/provider-client-compatibility.json`，由人审核 | 记录某客户端版本在某 Provider 的某入口上有什么证据、已知限制和回归测试 |
+| 协议候选 | `assets/contract/agent-client-protocols.json` | 按入口列出可安排验证的客户端和协议组合。没有适用记录时显示待验证 |
 | 运行观测 | Usage 记录中的 `clientFamily` / `clientVersion`、`GET /web-api/usage/clients` 聚合与指标 `tokenswitch_provider_client_outcome_total` | 按客户端和版本统计实际请求的结果，用于发现新版本带来的回归；Web 的 Usage “客户端”页签、客户端筛选和 Provider 编辑页的“Agent 客户端”卡片使用同一聚合，未记录客户端的旧记录归为 `unrecorded` |
 
 运行观测只用于发现问题，不会自动提升合同中的状态。合同中的条目只能由人基于证据修改，并由 `scripts/audit/audit-provider-client-compatibility.mjs` 校验。
@@ -52,6 +53,32 @@
 - 一个条目只对应一个客户端版本。新版本验证后新增条目，旧条目保留，便于对比回归。
 - 单个账号、单个站点的结论不外推到其他站点或同 Adapter 的其他 Provider；共用 Adapter 的 Provider 只能按其自身证据定级。
 
+## 供应商与接口匹配
+
+兼容性合同 v2 以 `familyId`、`surface`、`protocol`、`client` 和 `clientVersion` 定位一项审核结果。`providerType` 与 Registry 的对应关系由审计核对。可选的 `profileId`、`site`、`minClientVersion` 进一步限定范围。后者指部署的 TokenSwitch Client 版本。没有可靠的站点或构建信息时，限定记录只作条件说明。WorkBuddy 中国站的验证不能替代国际站验收。
+
+- Client 列表只取 `enabledApps`。新建、复制和编辑按当前草稿中启用的接口与 Profile 预览。仅保存过的供应商可以查询自己的近期观测。已停用的接口不会因保留旧配置而进入统计。
+- Router 按 Share 的绑定 ID 找当前接口。旧数据没有 family 时，只允许在 Registry 中由 App 与 ProviderType 唯一确定的组合。通用的 `claude`、`codex` 类型不能推断官方 API Key。未绑定、身份冲突、已停用或未开放的接口不进支持统计。
+- 每个接口按客户端和协议保留最具体的记录，再按验证日期、新版本和更保守的结论排序。旧记录仍可展开。摘要按客户端去重，跨协议出现不同结论时提示部分支持。只有本地测试的客户端单列。已知问题或不支持的记录单独出现在详情里。
+- `capabilities` 只列当前证据直接覆盖的能力。模型目录、生成、流式、工具调用与回传、多轮、会话恢复、图片输入和推理分别审核。未列出代表没有在这一条记录中确认。
+- `publicLimitations` 是面向用户的中英文简短说明。公开导出只读取允许公开的字段，保留内部 `limitations`、证据、测试名和回执在工程记录中。
+
+协议候选按客户端公开的接入方式维护。Pi 的依据包括 `earendil-works/pi@e3cbc23cd206efce6f294a36ca6f618f39189a71` 的 `packages/ai/src/types.ts` 第 67–80 行和已安装的 1.7.0 版本。OpenCode 的依据包括 `anomalyco/opencode@ea5c269094dd28e5269497f21c37d666747f0b41` 的 `packages/ai/src/protocols/`。协议目录不参与请求检测或选路，更新时无需访问其他仓库。
+
+## 离线复核与真实验收
+
+`node scripts/clients/compatibility-matrix.mjs` 列出所有可创建的供应商接口、候选协议和已有记录。可传入一个或多个 family ID 过滤，`--json` 输出机器可读清单，`--test-names` 输出合同引用的回归测试。没有证据时保持 `unverified`。
+
+以下命令使用本机单独安装的 Pi CLI。测试建立隔离目录、签名入口与回环上游，关闭工具和扩展。未安装 Pi 时去掉 `--include-ignored`，并把该项标为未执行。
+
+```bash
+mapfile -t tests < <(node scripts/clients/compatibility-matrix.mjs --test-names)
+test "${#tests[@]}" -gt 0 && RUST_MIN_STACK=67108864 TOKENSWITCH_TEST_PI_CLI="$(command -v pi)" \
+  cargo test --locked --offline --lib -- --include-ignored --test-threads=3 "${tests[@]}"
+```
+
+真实验收分别记录 Share Owner、授权用户和统一 API 的实际访问结果。先检查模型目录和显式模型，再检查基础生成、流式终态、工具回传、多轮与恢复。对比全局和独立策略下的固定上游、白名单与黑名单。未取得凭据、账号权限或测试额度的组合保持待验证。真实回执只保存脱敏摘要，入表前仍需人工审核。
+
 ## 维护
 
 1. 修改 `assets/contract/provider-client-compatibility.json` 或 `agent-clients.json`。
@@ -71,11 +98,18 @@
 
 记录证据时不写入上游返回的原始拒绝消息，只记录长度与摘要；不记录凭据、Share 密钥或完整的原始 `User-Agent`。
 
-## Router 展示
+## 发布与 Router 展示
 
-- 兼容性合同的公开投影由 `scripts/generate-agent-client-compatibility.mjs` 生成：Server 内为 `assets/generated/agent-client-compatibility.json`，发布时用 `--export-router <Router checkout>` 写入 Router 的 `frontend/lib/generated/agent-client-compatibility.json`，`--check` 校验同步。投影只含 Provider 类型、App、客户端、版本、状态、验证级别和日期；证据、测试、`receipt` 与 `limitations` 是工程记录，不对买家公开。
-- Router 的共享市场卡片按 Share 各 App 的 `providerType` 列出 `supported` / `partial` 的客户端，租用确认的技术明细列出每个 App 的全部条目。没有 `providerType` 或没有条目时不显示，展示不影响租用。
-- Router 宣告 `shareRequestClientIdentityV1` 后，Server 在 Share 请求日志中附 `clientFamily` / `clientVersion`；未宣告时省略。Router 校验格式后存入 `share_request_logs`，并在请求记录中显示。
+发布时显式指定目标 Router 工作目录。Client 与 Router 的日常构建独立运行。双仓发布校验也可以设置 `TOKENSWITCH_ROUTER_CHECKOUT` 后运行 `scripts/static-checks.sh`。当指定工作目录时，过期的 Router 投影会使检查失败。
+
+```bash
+node scripts/generate-agent-client-compatibility.mjs --export-router "$TOKENSWITCH_ROUTER_CHECKOUT"
+node scripts/generate-agent-client-compatibility.mjs --check --export-router "$TOKENSWITCH_ROUTER_CHECKOUT"
+```
+
+两个生成目标为 Client 的 `assets/generated/agent-client-compatibility.json` 和 Router 的 `frontend/lib/generated/agent-client-compatibility.json`。两端均从本地投影加载，目录校验和覆盖候选协议、Registry 的身份对应和审核记录。Router 的 Share 编辑、查看、市场卡片和租用确认使用同一套规则。模型限制依据最近已发布的策略显示，Share 接口开关立即反映当前草稿。租用确认只在当前列表与报价接口匹配时读取展示数据，兼容性不会写入报价。
+
+Router 宣告 `shareRequestClientIdentityV1` 后，Server 在 Share 请求日志中附 `clientFamily` 和 `clientVersion`。未宣告时省略。日志与兼容性摘要共用本地图标，使用请求自报信息不会改变审核结论。
 
 ## 回滚边界
 

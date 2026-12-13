@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "authority": "docs/provider/agent-client-compatibility.md",
   "note": "Reviewed compatibility of agent clients with Provider types. Each entry records what evidence exists for one client version on one App surface. Runtime Usage observations are separate and never promote an entry.",
   "statuses": ["supported", "partial", "known_issue", "unsupported"],
@@ -10,6 +10,10 @@
       "surface": "claude",
       "client": "claude-code",
       "clientVersion": "2.1.341",
+      "familyId": "family.devin_oauth",
+      "protocol": "messages",
+      "capabilities": ["basic_generation"],
+      "publicLimitations": {"en": "Interactive and print requests replayed. Acceptance with the deployed CLI is pending.", "zh": "交互和打印模式已重放，部署后的真实 CLI 待验收。"},
       "status": "supported",
       "verificationLevel": "replay_verified",
       "verifiedAt": "2026-12-10",
@@ -32,6 +36,10 @@
       "surface": "codex",
       "client": "codex",
       "clientVersion": "0.175.0",
+      "familyId": "family.devin_oauth",
+      "protocol": "responses",
+      "capabilities": ["basic_generation", "tool_calling", "tool_result", "multi_turn"],
+      "publicLimitations": {"en": "Use Codex 0.170.0 or later. Title requests on 0.169.0 can be rejected.", "zh": "建议使用 Codex 0.170.0 及以上版本，0.169.0 的标题请求可能被拒绝。"},
       "status": "supported",
       "verificationLevel": "live_verified",
       "verifiedAt": "2026-12-09",
@@ -56,6 +64,10 @@
       "surface": "codex",
       "client": "workbuddy",
       "clientVersion": "5.11.3",
+      "familyId": "family.devin_oauth",
+      "protocol": "chat",
+      "capabilities": ["basic_generation"],
+      "publicLimitations": {"en": "Chat Completions only. Replay covered the embedded CLI, not the desktop app.", "zh": "仅覆盖 Chat Completions，已重放内置 CLI 请求，桌面应用待验收。"},
       "status": "supported",
       "verificationLevel": "replay_verified",
       "verifiedAt": "2026-12-10",
@@ -76,6 +88,10 @@
       "surface": "claude",
       "client": "claude-code",
       "clientVersion": "2.1.327",
+      "familyId": "family.opencode_zen",
+      "protocol": "messages",
+      "capabilities": ["basic_generation", "tool_calling"],
+      "publicLimitations": {"en": "Controlled upstream only. Live generation and tool use are pending.", "zh": "仅通过受控上游验证，真实生成和工具调用待验证。"},
       "status": "partial",
       "verificationLevel": "controlled_verified",
       "verifiedAt": "2026-11-19",
@@ -96,6 +112,10 @@
       "surface": "codex",
       "client": "codex",
       "clientVersion": "0.170.0",
+      "familyId": "family.opencode_zen",
+      "protocol": "responses",
+      "capabilities": ["basic_generation", "streaming", "tool_calling", "tool_result", "multi_turn", "session_resume"],
+      "publicLimitations": {"en": "Only HY4 and DeepSeek free models were tested. Media is unverified.", "zh": "仅验证 HY4 和 DeepSeek 免费模型，媒体能力待验证。"},
       "status": "partial",
       "verificationLevel": "live_verified",
       "verifiedAt": "2026-11-20",
@@ -123,6 +143,11 @@
       "surface": "codex",
       "client": "codex",
       "clientVersion": "0.161.0",
+      "familyId": "family.workbuddy_oauth",
+      "protocol": "responses",
+      "site": "cn",
+      "capabilities": [],
+      "publicLimitations": {"en": "One China account, synthetic comparison only. International accounts are unverified.", "zh": "仅在一个中国站账号做合成请求对照，国际站待验证。"},
       "status": "supported",
       "verificationLevel": "replay_verified",
       "verifiedAt": "2026-11-05",
@@ -143,6 +168,11 @@
       "surface": "claude",
       "client": "claude-code",
       "clientVersion": "2.1.305",
+      "familyId": "family.workbuddy_oauth",
+      "protocol": "messages",
+      "site": "cn",
+      "capabilities": [],
+      "publicLimitations": {"en": "One China account, synthetic comparison only. International accounts are unverified.", "zh": "仅在一个中国站账号做合成请求对照，国际站待验证。"},
       "status": "supported",
       "verificationLevel": "replay_verified",
       "verifiedAt": "2026-11-04",
@@ -163,6 +193,10 @@
       "surface": "codex",
       "client": "codex",
       "clientVersion": "0.161.0",
+      "familyId": "family.codebuddy_oauth",
+      "protocol": "responses",
+      "capabilities": [],
+      "publicLimitations": {"en": "Adapter tests only. No live CodeBuddy account was verified.", "zh": "仅覆盖适配器测试，尚未验证真实 CodeBuddy 账号。"},
       "status": "supported",
       "verificationLevel": "fixture_verified",
       "verifiedAt": "2026-11-05",
@@ -182,6 +216,10 @@
       "surface": "claude",
       "client": "claude-code",
       "clientVersion": "2.1.305",
+      "familyId": "family.codebuddy_oauth",
+      "protocol": "messages",
+      "capabilities": [],
+      "publicLimitations": {"en": "Adapter tests only. No live CodeBuddy account was verified.", "zh": "仅覆盖适配器测试，尚未验证真实 CodeBuddy 账号。"},
       "status": "supported",
       "verificationLevel": "fixture_verified",
       "verifiedAt": "2026-11-04",
@@ -194,6 +232,166 @@
       "limitations": {
         "en": "CodeBuddy shares the Buddy adapter, so the billing metadata is removed the same way, but no CodeBuddy account has confirmed upstream acceptance.",
         "zh": "CodeBuddy 与 WorkBuddy 共用 Buddy Adapter，同样移除 billing 元数据；但尚无 CodeBuddy 账号确认上游接受性。"
+      }
+    },
+    {
+      "familyId": "family.openai_oauth",
+      "providerType": "codex_oauth",
+      "surface": "codex",
+      "client": "codex",
+      "clientVersion": "0.175.0",
+      "protocol": "responses",
+      "capabilities": [
+        "model_catalog"
+      ],
+      "publicLimitations": {
+        "en": "Signed Share model catalog test only. Generation and the live CLI are unverified.",
+        "zh": "仅覆盖签名 Share 的模型目录，生成和真实 CLI 仍待验证。"
+      },
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-12",
+      "tests": [
+        "codex_share_catalog_native_preserves_rows_scopes_and_conditional_responses"
+      ],
+      "evidence": [
+        {
+          "doc": "docs/provider/protocol-evidence.md",
+          "heading": "## 2026-12-12 · Agent 客户端按接口复核"
+        }
+      ],
+      "limitations": {
+        "en": "A synthetic client_version query checked account isolation, filtering, ETag and returned rows. This does not verify Codex CLI inference.",
+        "zh": "使用合成客户端版本查询检验账号隔离、筛选、ETag 与目录行，未验证真实 Codex CLI 推理。"
+      }
+    },
+    {
+      "familyId": "family.claude_oauth",
+      "providerType": "claude_oauth",
+      "surface": "claude",
+      "client": "claude-code",
+      "clientVersion": "2.1.329",
+      "protocol": "messages",
+      "capabilities": [
+        "basic_generation",
+        "streaming",
+        "multi_turn"
+      ],
+      "publicLimitations": {
+        "en": "Synthetic session history with a local upstream. Live Claude Code and tool execution are unverified.",
+        "zh": "仅覆盖本地上游的合成会话，真实 Claude Code 和工具执行待验证。"
+      },
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-12",
+      "tests": [
+        "claude_unsigned_blank_thinking_history_survives_parallel_tools_and_repeated_sessions"
+      ],
+      "evidence": [
+        {
+          "doc": "docs/provider/protocol-evidence.md",
+          "heading": "## 2026-12-12 · Agent 客户端按接口复核"
+        }
+      ],
+      "limitations": {
+        "en": "Native request headers and synthetic messages exercised JSON, SSE and follow-up history. No production account was used.",
+        "zh": "使用原生请求头和合成消息验证 JSON、流式与连续会话，未使用生产账号。"
+      }
+    },
+    {
+      "familyId": "family.devin_oauth",
+      "providerType": "devin_oauth",
+      "surface": "claude",
+      "client": "pi",
+      "clientVersion": "1.7.0",
+      "protocol": "messages",
+      "capabilities": [
+        "basic_generation",
+        "streaming"
+      ],
+      "publicLimitations": {
+        "en": "Installed Pi with an explicit model and a local upstream. Tools, multi-turn and live Devin remain unverified.",
+        "zh": "真实 Pi 指定模型连接本地上游。工具、多轮与真实 Devin 待验证。"
+      },
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-12",
+      "tests": [
+        "released_pi_cli_streams_through_signed_devin_share"
+      ],
+      "evidence": [
+        {
+          "doc": "docs/provider/protocol-evidence.md",
+          "heading": "## 2026-12-12 · Agent 客户端按接口复核"
+        }
+      ],
+      "limitations": {
+        "en": "Pi 1.7.0 printed the expected split UTF-8 text via a signed in-process Share and the local Connect fixture. No live Router or Devin.",
+        "zh": "Pi 1.7.0 经进程内签名 Share 和本地 Connect 上游正确输出分片 UTF-8 文本，未使用独立 Router 或真实 Devin。"
+      }
+    },
+    {
+      "familyId": "family.devin_oauth",
+      "providerType": "devin_oauth",
+      "surface": "codex",
+      "client": "pi",
+      "clientVersion": "1.7.0",
+      "protocol": "responses",
+      "capabilities": [
+        "basic_generation",
+        "streaming"
+      ],
+      "publicLimitations": {
+        "en": "Installed Pi with an explicit model and a local upstream. Tools, multi-turn and live Devin remain unverified.",
+        "zh": "真实 Pi 指定模型连接本地上游。工具、多轮与真实 Devin 待验证。"
+      },
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-12",
+      "tests": [
+        "released_pi_cli_streams_through_signed_devin_share"
+      ],
+      "evidence": [
+        {
+          "doc": "docs/provider/protocol-evidence.md",
+          "heading": "## 2026-12-12 · Agent 客户端按接口复核"
+        }
+      ],
+      "limitations": {
+        "en": "Pi 1.7.0 printed the expected split UTF-8 text via a signed in-process Share and the local Connect fixture. No live Router or Devin.",
+        "zh": "Pi 1.7.0 经进程内签名 Share 和本地 Connect 上游正确输出分片 UTF-8 文本，未使用独立 Router 或真实 Devin。"
+      }
+    },
+    {
+      "familyId": "family.devin_oauth",
+      "providerType": "devin_oauth",
+      "surface": "codex",
+      "client": "pi",
+      "clientVersion": "1.7.0",
+      "protocol": "chat",
+      "capabilities": [
+        "basic_generation",
+        "streaming"
+      ],
+      "publicLimitations": {
+        "en": "Installed Pi with an explicit model and a local upstream. Tools, multi-turn and live Devin remain unverified.",
+        "zh": "真实 Pi 指定模型连接本地上游。工具、多轮与真实 Devin 待验证。"
+      },
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-12",
+      "tests": [
+        "released_pi_cli_streams_through_signed_devin_share"
+      ],
+      "evidence": [
+        {
+          "doc": "docs/provider/protocol-evidence.md",
+          "heading": "## 2026-12-12 · Agent 客户端按接口复核"
+        }
+      ],
+      "limitations": {
+        "en": "Pi 1.7.0 printed the expected split UTF-8 text via a signed in-process Share and the local Connect fixture. No live Router or Devin.",
+        "zh": "Pi 1.7.0 经进程内签名 Share 和本地 Connect 上游正确输出分片 UTF-8 文本，未使用独立 Router 或真实 Devin。"
       }
     }
   ]

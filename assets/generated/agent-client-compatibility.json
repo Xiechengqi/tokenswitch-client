@@ -1,134 +1,794 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "families": [
     {
       "key": "claude-code",
       "displayName": "Claude Code",
-      "agentKey": "claude-code"
+      "agentKey": "claude-code",
+      "protocols": [
+        "messages"
+      ]
     },
     {
       "key": "codex",
       "displayName": "Codex",
-      "agentKey": "codex"
+      "agentKey": "codex",
+      "protocols": [
+        "responses"
+      ]
     },
     {
       "key": "workbuddy",
       "displayName": "WorkBuddy",
-      "agentKey": null
+      "agentKey": null,
+      "protocols": [
+        "chat"
+      ]
     },
     {
       "key": "codebuddy",
       "displayName": "CodeBuddy Code",
-      "agentKey": null
+      "agentKey": null,
+      "protocols": [
+        "chat"
+      ]
     },
     {
       "key": "opencode",
       "displayName": "OpenCode",
-      "agentKey": "opencode"
+      "agentKey": "opencode",
+      "protocols": [
+        "messages",
+        "responses",
+        "chat",
+        "generateContent"
+      ]
     },
     {
       "key": "grok",
       "displayName": "Grok CLI",
-      "agentKey": "grok"
+      "agentKey": "grok",
+      "protocols": [
+        "messages",
+        "responses"
+      ]
     },
     {
       "key": "gemini-cli",
       "displayName": "Gemini CLI",
-      "agentKey": null
+      "agentKey": null,
+      "protocols": [
+        "generateContent"
+      ]
     },
     {
       "key": "pi",
-      "displayName": "Pi",
-      "agentKey": "pi"
+      "displayName": "Pi Agent",
+      "agentKey": "pi",
+      "protocols": [
+        "messages",
+        "responses",
+        "chat",
+        "generateContent"
+      ]
     },
     {
       "key": "agy",
       "displayName": "Antigravity CLI",
-      "agentKey": "agy"
+      "agentKey": "agy",
+      "protocols": [
+        "chat",
+        "generateContent"
+      ]
+    }
+  ],
+  "protocols": {
+    "messages": "claude",
+    "responses": "codex",
+    "chat": "codex",
+    "generateContent": "gemini"
+  },
+  "surfaces": [
+    {
+      "familyId": "family.claude_oauth",
+      "app": "claude",
+      "profileId": "claude.official_oauth",
+      "providerType": "claude_oauth"
+    },
+    {
+      "familyId": "family.anthropic_api_key",
+      "app": "claude",
+      "profileId": "claude.anthropic_api_key",
+      "providerType": "claude"
+    },
+    {
+      "familyId": "family.openai_oauth",
+      "app": "claude",
+      "profileId": "claude.openai_oauth",
+      "providerType": "codex_oauth"
+    },
+    {
+      "familyId": "family.openai_oauth",
+      "app": "codex",
+      "profileId": "codex.openai_oauth",
+      "providerType": "codex_oauth"
+    },
+    {
+      "familyId": "family.muse_oauth",
+      "app": "claude",
+      "profileId": "claude.muse_oauth",
+      "providerType": "muse_oauth"
+    },
+    {
+      "familyId": "family.muse_oauth",
+      "app": "codex",
+      "profileId": "codex.muse_oauth",
+      "providerType": "muse_oauth"
+    },
+    {
+      "familyId": "family.muse_oauth",
+      "app": "gemini",
+      "profileId": "gemini.muse_oauth",
+      "providerType": "muse_oauth"
+    },
+    {
+      "familyId": "family.muse_web",
+      "app": "claude",
+      "profileId": "claude.muse_web",
+      "providerType": "muse_web"
+    },
+    {
+      "familyId": "family.muse_web",
+      "app": "codex",
+      "profileId": "codex.muse_web",
+      "providerType": "muse_web"
+    },
+    {
+      "familyId": "family.grok_oauth",
+      "app": "claude",
+      "profileId": "claude.grok_oauth",
+      "providerType": "grok_oauth"
+    },
+    {
+      "familyId": "family.grok_oauth",
+      "app": "codex",
+      "profileId": "codex.grok_oauth",
+      "providerType": "grok_oauth"
+    },
+    {
+      "familyId": "family.kimi_code",
+      "app": "claude",
+      "profileId": "claude.kimi_code",
+      "providerType": "kimi_code"
+    },
+    {
+      "familyId": "family.kimi_code",
+      "app": "codex",
+      "profileId": "codex.kimi_code",
+      "providerType": "kimi_code"
+    },
+    {
+      "familyId": "family.devin_oauth",
+      "app": "claude",
+      "profileId": "claude.devin_oauth",
+      "providerType": "devin_oauth"
+    },
+    {
+      "familyId": "family.devin_oauth",
+      "app": "codex",
+      "profileId": "codex.devin_oauth",
+      "providerType": "devin_oauth"
+    },
+    {
+      "familyId": "family.qoder_cosy",
+      "app": "claude",
+      "profileId": "claude.qoder_cosy",
+      "providerType": "qoder_cosy"
+    },
+    {
+      "familyId": "family.qoder_cosy",
+      "app": "codex",
+      "profileId": "codex.qoder_cosy",
+      "providerType": "qoder_cosy"
+    },
+    {
+      "familyId": "family.codebuddy_oauth",
+      "app": "claude",
+      "profileId": "claude.codebuddy_oauth",
+      "providerType": "codebuddy_oauth"
+    },
+    {
+      "familyId": "family.codebuddy_oauth",
+      "app": "codex",
+      "profileId": "codex.codebuddy_oauth",
+      "providerType": "codebuddy_oauth"
+    },
+    {
+      "familyId": "family.workbuddy_oauth",
+      "app": "claude",
+      "profileId": "claude.workbuddy_oauth",
+      "providerType": "workbuddy_oauth"
+    },
+    {
+      "familyId": "family.workbuddy_oauth",
+      "app": "codex",
+      "profileId": "codex.workbuddy_oauth",
+      "providerType": "workbuddy_oauth"
+    },
+    {
+      "familyId": "family.opencode_zen",
+      "app": "claude",
+      "profileId": "claude.opencode_zen",
+      "providerType": "opencode_zen"
+    },
+    {
+      "familyId": "family.opencode_zen",
+      "app": "codex",
+      "profileId": "codex.opencode_zen",
+      "providerType": "opencode_zen"
+    },
+    {
+      "familyId": "family.trae_solo",
+      "app": "claude",
+      "profileId": "claude.trae_solo",
+      "providerType": "trae_solo"
+    },
+    {
+      "familyId": "family.trae_solo",
+      "app": "codex",
+      "profileId": "codex.trae_solo",
+      "providerType": "trae_solo"
+    },
+    {
+      "familyId": "family.trae_raw_chat",
+      "app": "claude",
+      "profileId": "claude.trae_raw_chat",
+      "providerType": "trae_raw_chat"
+    },
+    {
+      "familyId": "family.trae_raw_chat",
+      "app": "codex",
+      "profileId": "codex.trae_raw_chat",
+      "providerType": "trae_raw_chat"
+    },
+    {
+      "familyId": "family.trae_raw_chat_intl",
+      "app": "claude",
+      "profileId": "claude.trae_raw_chat_intl",
+      "providerType": "trae_raw_chat_intl"
+    },
+    {
+      "familyId": "family.trae_raw_chat_intl",
+      "app": "codex",
+      "profileId": "codex.trae_raw_chat_intl",
+      "providerType": "trae_raw_chat_intl"
+    },
+    {
+      "familyId": "family.kiro_oauth",
+      "app": "claude",
+      "profileId": "claude.kiro_oauth",
+      "providerType": "kiro_oauth"
+    },
+    {
+      "familyId": "family.kiro_oauth",
+      "app": "codex",
+      "profileId": "codex.kiro_oauth",
+      "providerType": "kiro_oauth"
+    },
+    {
+      "familyId": "family.amazon_q_oauth",
+      "app": "claude",
+      "profileId": "claude.amazon_q_oauth",
+      "providerType": "amazon_q_oauth"
+    },
+    {
+      "familyId": "family.amazon_q_oauth",
+      "app": "codex",
+      "profileId": "codex.amazon_q_oauth",
+      "providerType": "amazon_q_oauth"
+    },
+    {
+      "familyId": "family.ollama_cloud",
+      "app": "claude",
+      "profileId": "claude.ollama_cloud",
+      "providerType": "ollama_cloud"
+    },
+    {
+      "familyId": "family.ollama_cloud",
+      "app": "codex",
+      "profileId": "codex.ollama_cloud",
+      "providerType": "ollama_cloud"
+    },
+    {
+      "familyId": "family.ollama_device",
+      "app": "claude",
+      "profileId": "claude.ollama_device",
+      "providerType": "ollama_cloud"
+    },
+    {
+      "familyId": "family.ollama_device",
+      "app": "codex",
+      "profileId": "codex.ollama_device",
+      "providerType": "ollama_cloud"
+    },
+    {
+      "familyId": "family.github_copilot",
+      "app": "claude",
+      "profileId": "claude.github_copilot",
+      "providerType": "github_copilot"
+    },
+    {
+      "familyId": "family.github_copilot",
+      "app": "codex",
+      "profileId": "codex.github_copilot",
+      "providerType": "github_copilot"
+    },
+    {
+      "familyId": "family.deepseek_account",
+      "app": "claude",
+      "profileId": "claude.deepseek_account",
+      "providerType": "deepseek_account"
+    },
+    {
+      "familyId": "family.aws_bedrock_aksk",
+      "app": "claude",
+      "profileId": "claude.aws_bedrock_aksk",
+      "providerType": "aws_bedrock"
+    },
+    {
+      "familyId": "family.aws_bedrock_api_key",
+      "app": "claude",
+      "profileId": "claude.aws_bedrock_api_key",
+      "providerType": "aws_bedrock"
+    },
+    {
+      "familyId": "family.openrouter",
+      "app": "claude",
+      "profileId": "claude.openrouter",
+      "providerType": "openrouter"
+    },
+    {
+      "familyId": "family.openrouter",
+      "app": "codex",
+      "profileId": "codex.openrouter",
+      "providerType": "openrouter"
+    },
+    {
+      "familyId": "family.nvidia",
+      "app": "claude",
+      "profileId": "claude.nvidia",
+      "providerType": "nvidia"
+    },
+    {
+      "familyId": "family.nvidia",
+      "app": "codex",
+      "profileId": "codex.nvidia",
+      "providerType": "nvidia"
+    },
+    {
+      "familyId": "family.deepseek_api",
+      "app": "claude",
+      "profileId": "claude.deepseek_api",
+      "providerType": "deepseek_api"
+    },
+    {
+      "familyId": "family.deepseek_api",
+      "app": "codex",
+      "profileId": "codex.deepseek_api",
+      "providerType": "deepseek_api"
+    },
+    {
+      "familyId": "family.openai_api_key",
+      "app": "codex",
+      "profileId": "codex.openai_api_key",
+      "providerType": "codex"
+    },
+    {
+      "familyId": "family.gemini_api_key",
+      "app": "gemini",
+      "profileId": "gemini.google_api_key",
+      "providerType": "gemini"
+    },
+    {
+      "familyId": "family.kimi_coding_api_key",
+      "app": "claude",
+      "profileId": "claude.kimi_coding_api_key",
+      "providerType": "claude"
+    },
+    {
+      "familyId": "family.kimi_coding_api_key",
+      "app": "codex",
+      "profileId": "codex.kimi_coding_api_key",
+      "providerType": "codex"
+    },
+    {
+      "familyId": "family.zhipu_glm_cn",
+      "app": "claude",
+      "profileId": "claude.zhipu_glm_cn",
+      "providerType": "claude"
+    },
+    {
+      "familyId": "family.zhipu_glm_cn",
+      "app": "codex",
+      "profileId": "codex.zhipu_glm_cn",
+      "providerType": "codex"
+    },
+    {
+      "familyId": "family.zhipu_glm_global",
+      "app": "claude",
+      "profileId": "claude.zhipu_glm_global",
+      "providerType": "claude"
+    },
+    {
+      "familyId": "family.zhipu_glm_global",
+      "app": "codex",
+      "profileId": "codex.zhipu_glm_global",
+      "providerType": "codex"
+    },
+    {
+      "familyId": "family.bailian_coding_plan_cn",
+      "app": "claude",
+      "profileId": "claude.bailian_coding_plan_cn",
+      "providerType": "claude"
+    },
+    {
+      "familyId": "family.bailian_coding_plan_cn",
+      "app": "codex",
+      "profileId": "codex.bailian_coding_plan_cn",
+      "providerType": "codex"
+    },
+    {
+      "familyId": "family.bailian_coding_plan_global",
+      "app": "claude",
+      "profileId": "claude.bailian_coding_plan_global",
+      "providerType": "claude"
+    },
+    {
+      "familyId": "family.bailian_coding_plan_global",
+      "app": "codex",
+      "profileId": "codex.bailian_coding_plan_global",
+      "providerType": "codex"
+    },
+    {
+      "familyId": "family.minimax_cn",
+      "app": "claude",
+      "profileId": "claude.minimax_cn",
+      "providerType": "claude"
+    },
+    {
+      "familyId": "family.minimax_cn",
+      "app": "codex",
+      "profileId": "codex.minimax_cn",
+      "providerType": "codex"
+    },
+    {
+      "familyId": "family.minimax_global",
+      "app": "claude",
+      "profileId": "claude.minimax_global",
+      "providerType": "claude"
+    },
+    {
+      "familyId": "family.minimax_global",
+      "app": "codex",
+      "profileId": "codex.minimax_global",
+      "providerType": "codex"
+    },
+    {
+      "familyId": "family.volcengine_coding_plan",
+      "app": "claude",
+      "profileId": "claude.volcengine_coding_plan",
+      "providerType": "claude"
+    },
+    {
+      "familyId": "family.volcengine_coding_plan",
+      "app": "codex",
+      "profileId": "codex.volcengine_coding_plan",
+      "providerType": "codex"
+    },
+    {
+      "familyId": "family.xiaomi_mimo_token_plan",
+      "app": "claude",
+      "profileId": "claude.xiaomi_mimo_token_plan",
+      "providerType": "claude"
+    },
+    {
+      "familyId": "family.xiaomi_mimo_token_plan",
+      "app": "codex",
+      "profileId": "codex.xiaomi_mimo_token_plan",
+      "providerType": "codex"
+    },
+    {
+      "familyId": "family.xiaomi_mimo_token_plan_sgp",
+      "app": "claude",
+      "profileId": "claude.xiaomi_mimo_token_plan_sgp",
+      "providerType": "claude"
+    },
+    {
+      "familyId": "family.xiaomi_mimo_token_plan_sgp",
+      "app": "codex",
+      "profileId": "codex.xiaomi_mimo_token_plan_sgp",
+      "providerType": "codex"
+    },
+    {
+      "familyId": "family.custom_http",
+      "app": "claude",
+      "profileId": "claude.custom_http",
+      "providerType": null
+    },
+    {
+      "familyId": "family.custom_http",
+      "app": "codex",
+      "profileId": "codex.custom_http",
+      "providerType": null
+    },
+    {
+      "familyId": "family.custom_http",
+      "app": "gemini",
+      "profileId": "gemini.custom_http",
+      "providerType": null
     }
   ],
   "entries": [
     {
-      "providerType": "devin_oauth",
-      "app": "claude",
-      "client": "claude-code",
-      "clientVersion": "2.1.341",
+      "familyId": "family.workbuddy_oauth",
+      "providerType": "workbuddy_oauth",
+      "app": "codex",
+      "protocol": "responses",
+      "site": "cn",
+      "client": "codex",
+      "clientVersion": "0.161.0",
       "status": "supported",
       "verificationLevel": "replay_verified",
-      "verifiedAt": "2026-12-10"
+      "verifiedAt": "2026-11-05",
+      "capabilities": [],
+      "publicLimitations": {
+        "en": "One China account, synthetic comparison only. International accounts are unverified.",
+        "zh": "仅在一个中国站账号做合成请求对照，国际站待验证。"
+      }
     },
     {
+      "familyId": "family.workbuddy_oauth",
+      "providerType": "workbuddy_oauth",
+      "app": "claude",
+      "protocol": "messages",
+      "site": "cn",
+      "client": "claude-code",
+      "clientVersion": "2.1.305",
+      "status": "supported",
+      "verificationLevel": "replay_verified",
+      "verifiedAt": "2026-11-04",
+      "capabilities": [],
+      "publicLimitations": {
+        "en": "One China account, synthetic comparison only. International accounts are unverified.",
+        "zh": "仅在一个中国站账号做合成请求对照，国际站待验证。"
+      }
+    },
+    {
+      "familyId": "family.claude_oauth",
+      "providerType": "claude_oauth",
+      "app": "claude",
+      "protocol": "messages",
+      "client": "claude-code",
+      "clientVersion": "2.1.329",
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-12",
+      "capabilities": [
+        "basic_generation",
+        "streaming",
+        "multi_turn"
+      ],
+      "publicLimitations": {
+        "en": "Synthetic session history with a local upstream. Live Claude Code and tool execution are unverified.",
+        "zh": "仅覆盖本地上游的合成会话，真实 Claude Code 和工具执行待验证。"
+      }
+    },
+    {
+      "familyId": "family.devin_oauth",
+      "providerType": "devin_oauth",
+      "app": "claude",
+      "protocol": "messages",
+      "client": "pi",
+      "clientVersion": "1.7.0",
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-12",
+      "capabilities": [
+        "basic_generation",
+        "streaming"
+      ],
+      "publicLimitations": {
+        "en": "Installed Pi with an explicit model and a local upstream. Tools, multi-turn and live Devin remain unverified.",
+        "zh": "真实 Pi 指定模型连接本地上游。工具、多轮与真实 Devin 待验证。"
+      }
+    },
+    {
+      "familyId": "family.devin_oauth",
       "providerType": "devin_oauth",
       "app": "codex",
+      "protocol": "chat",
+      "client": "pi",
+      "clientVersion": "1.7.0",
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-12",
+      "capabilities": [
+        "basic_generation",
+        "streaming"
+      ],
+      "publicLimitations": {
+        "en": "Installed Pi with an explicit model and a local upstream. Tools, multi-turn and live Devin remain unverified.",
+        "zh": "真实 Pi 指定模型连接本地上游。工具、多轮与真实 Devin 待验证。"
+      }
+    },
+    {
+      "familyId": "family.devin_oauth",
+      "providerType": "devin_oauth",
+      "app": "codex",
+      "protocol": "responses",
+      "client": "pi",
+      "clientVersion": "1.7.0",
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-12",
+      "capabilities": [
+        "basic_generation",
+        "streaming"
+      ],
+      "publicLimitations": {
+        "en": "Installed Pi with an explicit model and a local upstream. Tools, multi-turn and live Devin remain unverified.",
+        "zh": "真实 Pi 指定模型连接本地上游。工具、多轮与真实 Devin 待验证。"
+      }
+    },
+    {
+      "familyId": "family.openai_oauth",
+      "providerType": "codex_oauth",
+      "app": "codex",
+      "protocol": "responses",
       "client": "codex",
       "clientVersion": "0.175.0",
-      "status": "supported",
-      "verificationLevel": "live_verified",
-      "verifiedAt": "2026-12-09"
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-12",
+      "capabilities": [
+        "model_catalog"
+      ],
+      "publicLimitations": {
+        "en": "Signed Share model catalog test only. Generation and the live CLI are unverified.",
+        "zh": "仅覆盖签名 Share 的模型目录，生成和真实 CLI 仍待验证。"
+      }
     },
     {
+      "familyId": "family.devin_oauth",
       "providerType": "devin_oauth",
       "app": "codex",
+      "protocol": "chat",
       "client": "workbuddy",
       "clientVersion": "5.11.3",
       "status": "supported",
       "verificationLevel": "replay_verified",
-      "verifiedAt": "2026-12-10"
+      "verifiedAt": "2026-12-10",
+      "capabilities": [
+        "basic_generation"
+      ],
+      "publicLimitations": {
+        "en": "Chat Completions only. Replay covered the embedded CLI, not the desktop app.",
+        "zh": "仅覆盖 Chat Completions，已重放内置 CLI 请求，桌面应用待验收。"
+      }
     },
     {
-      "providerType": "opencode_zen",
+      "familyId": "family.devin_oauth",
+      "providerType": "devin_oauth",
       "app": "claude",
+      "protocol": "messages",
       "client": "claude-code",
-      "clientVersion": "2.1.327",
-      "status": "partial",
-      "verificationLevel": "controlled_verified",
-      "verifiedAt": "2026-11-19"
+      "clientVersion": "2.1.341",
+      "status": "supported",
+      "verificationLevel": "replay_verified",
+      "verifiedAt": "2026-12-10",
+      "capabilities": [
+        "basic_generation"
+      ],
+      "publicLimitations": {
+        "en": "Interactive and print requests replayed. Acceptance with the deployed CLI is pending.",
+        "zh": "交互和打印模式已重放，部署后的真实 CLI 待验收。"
+      }
     },
     {
+      "familyId": "family.devin_oauth",
+      "providerType": "devin_oauth",
+      "app": "codex",
+      "protocol": "responses",
+      "client": "codex",
+      "clientVersion": "0.175.0",
+      "status": "supported",
+      "verificationLevel": "live_verified",
+      "verifiedAt": "2026-12-09",
+      "capabilities": [
+        "basic_generation",
+        "tool_calling",
+        "tool_result",
+        "multi_turn"
+      ],
+      "publicLimitations": {
+        "en": "Use Codex 0.170.0 or later. Title requests on 0.169.0 can be rejected.",
+        "zh": "建议使用 Codex 0.170.0 及以上版本，0.169.0 的标题请求可能被拒绝。"
+      }
+    },
+    {
+      "familyId": "family.opencode_zen",
       "providerType": "opencode_zen",
       "app": "codex",
+      "protocol": "responses",
       "client": "codex",
       "clientVersion": "0.170.0",
       "status": "partial",
       "verificationLevel": "live_verified",
-      "verifiedAt": "2026-11-20"
+      "verifiedAt": "2026-11-20",
+      "capabilities": [
+        "basic_generation",
+        "streaming",
+        "tool_calling",
+        "tool_result",
+        "multi_turn",
+        "session_resume"
+      ],
+      "publicLimitations": {
+        "en": "Only HY4 and DeepSeek free models were tested. Media is unverified.",
+        "zh": "仅验证 HY4 和 DeepSeek 免费模型，媒体能力待验证。"
+      }
     },
     {
-      "providerType": "workbuddy_oauth",
-      "app": "codex",
-      "client": "codex",
-      "clientVersion": "0.161.0",
-      "status": "supported",
-      "verificationLevel": "replay_verified",
-      "verifiedAt": "2026-11-05"
-    },
-    {
-      "providerType": "workbuddy_oauth",
+      "familyId": "family.opencode_zen",
+      "providerType": "opencode_zen",
       "app": "claude",
+      "protocol": "messages",
       "client": "claude-code",
-      "clientVersion": "2.1.305",
-      "status": "supported",
-      "verificationLevel": "replay_verified",
-      "verifiedAt": "2026-11-04"
+      "clientVersion": "2.1.327",
+      "status": "partial",
+      "verificationLevel": "controlled_verified",
+      "verifiedAt": "2026-11-19",
+      "capabilities": [
+        "basic_generation",
+        "tool_calling"
+      ],
+      "publicLimitations": {
+        "en": "Controlled upstream only. Live generation and tool use are pending.",
+        "zh": "仅通过受控上游验证，真实生成和工具调用待验证。"
+      }
     },
     {
+      "familyId": "family.codebuddy_oauth",
       "providerType": "codebuddy_oauth",
       "app": "codex",
+      "protocol": "responses",
       "client": "codex",
       "clientVersion": "0.161.0",
       "status": "supported",
       "verificationLevel": "fixture_verified",
-      "verifiedAt": "2026-11-05"
+      "verifiedAt": "2026-11-05",
+      "capabilities": [],
+      "publicLimitations": {
+        "en": "Adapter tests only. No live CodeBuddy account was verified.",
+        "zh": "仅覆盖适配器测试，尚未验证真实 CodeBuddy 账号。"
+      }
     },
     {
+      "familyId": "family.codebuddy_oauth",
       "providerType": "codebuddy_oauth",
       "app": "claude",
+      "protocol": "messages",
       "client": "claude-code",
       "clientVersion": "2.1.305",
       "status": "supported",
       "verificationLevel": "fixture_verified",
-      "verifiedAt": "2026-11-04"
+      "verifiedAt": "2026-11-04",
+      "capabilities": [],
+      "publicLimitations": {
+        "en": "Adapter tests only. No live CodeBuddy account was verified.",
+        "zh": "仅覆盖适配器测试，尚未验证真实 CodeBuddy 账号。"
+      }
     }
   ],
-  "catalogVersion": "c05b1de0df2deae6f2960e9604129752c1cb5a07fab323ecb21b4fb45cef1f07"
+  "catalogVersion": "d445728c94ca91b838d8ddf58d06de311831ca21cad45052212b4702d4f33a0a"
 }

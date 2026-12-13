@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { compatibilityMatrix } from "../clients/compatibility-matrix.mjs";
 
 import {
   ROUTER_AGENT_KEYS,
   auditAgentClients,
   auditAll,
+  compareReviews,
   auditProviderClientCompatibility,
   docHeadingReader,
   loadAgentClients,
@@ -57,6 +59,15 @@ test("agent client registry must follow the Rust families and Router keys", () =
 test("compatibility entries must reference real providers, clients, tests and evidence", () => {
   for (const [mutate, pattern] of [
     [(doc) => { doc.entries[0].providerType = "devin"; }, /providerType/],
+    [(doc) => { doc.entries[0].familyId = "family.claude_oauth"; }, /familyId/],
+    [(doc) => { doc.entries[0].profileId = "codex.devin_oauth"; }, /profileId/],
+    [(doc) => { doc.entries[0].site = "cn"; }, /site/],
+    [(doc) => { doc.entries[0].protocol = "chat"; }, /protocol/],
+    [(doc) => { doc.entries[0].publicLimitations.zh = "https://private.invalid/"; }, /unsafe/],
+    [(doc) => { doc.entries[0].publicLimitations.en = ""; }, /publicLimitations/],
+    [(doc) => { doc.entries[0].minClientVersion = "1.x"; }, /minClientVersion/],
+    [(doc) => { doc.entries[0].capabilities = ["fake"]; }, /capabilities/],
+    [(doc) => { doc.entries[0].capabilities = ["tool_result", "tool_result"]; }, /capabilities/],
     [(doc) => { doc.entries[0].surface = "gemini"; }, /surface/],
     [(doc) => { doc.entries[0].client = "other"; }, /client/],
     [(doc) => { doc.entries[0].client = "cursor"; }, /client/],
@@ -122,4 +133,22 @@ test("rendered table escapes cell text and keeps every entry", () => {
   const rows = lines.filter((line) => line.startsWith("| `"));
   assert.equal(rows.length, document.entries.length);
   assert(rows[0].endsWith("| a \\| b c |"));
+});
+
+test("order reviews by scope, date and numeric version without hiding regressions", () => {
+  const original = { clientVersion: "1.9.0", verifiedAt: "2026-11-30", status: "supported" };
+  const upgrade = { ...original, clientVersion: "1.10.0", status: "known_issue" };
+  const newer = { ...original, verifiedAt: "2026-12-01", status: "unsupported" };
+  const scoped = { ...original, site: "cn" };
+  const expected = [scoped, newer, upgrade, original];
+  assert.deepEqual([original, newer, scoped, upgrade].sort(compareReviews), expected);
+  assert.deepEqual([...expected].reverse().sort(compareReviews), expected);
+});
+
+test("the offline verification matrix covers every record and leaves candidates unverified", () => {
+  const rows = compatibilityMatrix();
+  assert.equal(rows.reduce((sum, row) => sum + row.evidence.length, 0), loadProviderClientCompatibility().entries.length);
+  assert(rows.some((row) => row.familyId === "family.openai_oauth" && row.client === "pi" && !row.evidence.length));
+  assert(rows.some((row) => row.familyId === "family.devin_oauth" && row.client === "pi" && row.evidence.length));
+  assert(!rows.some((row) => row.familyId === "family.antigravity_oauth" || row.client === "other"));
 });
