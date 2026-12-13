@@ -13,6 +13,7 @@ import {
 } from "@/lib/api/share";
 import {
   buildShareUserGrants,
+  isValidShareEmail,
   normalizeShareEmails,
   sharePolicyKey,
 } from "@/utils/shareFormUtils";
@@ -344,6 +345,118 @@ function expiresAt(draft: ProviderBundleShareDraft): string {
   return new Date(anchor + preset.seconds * 1000).toISOString();
 }
 
+// These checks and conversions depend only on the draft. The editor runs
+// them before the first Provider write, including on a binding confirmation.
+export function prepareBundleShare(draft: ProviderBundleShareDraft) {
+  if (
+    Object.values(draft.userGrants).some((grant) => grant.active !== false && !isValidShareEmail(grant.email))
+  ) {
+    throw new Error(i18n.t("share.validation.invalidEmail"));
+  }
+  if (
+    (capabilityIntent(draft.capabilityPolicy) !== capabilityIntent(draft.baseline?.capabilityPolicy) ||
+      (!!draft.capabilityPolicy?.allowedOperations.length &&
+        capabilityQuotaContext(draft.capabilityPolicy, draft.userGrants, Number(draft.tokenLimit)) !==
+          capabilityQuotaContext(
+            draft.baseline?.capabilityPolicy,
+            draft.baseline?.userGrants ?? {},
+            Number(draft.baseline?.tokenLimit ?? -1),
+          ))) &&
+    (!draft.capabilityConsent ||
+      draft.capabilityConsentScope !==
+        capabilityQuotaContext(draft.capabilityPolicy, draft.userGrants, Number(draft.tokenLimit)))
+  ) {
+    throw new Error(i18n.t("providerEdit.grantPreview"));
+  }
+  const subdomain = draft.subdomain.trim();
+  if (subdomain && !isValidShareSlug(subdomain) && (draft.enabled || draft.baseline)) {
+    throw new Error(i18n.t("share.validation.invalidShareSlug"));
+  }
+  const tokenLimit = shareLimitValue(draft.tokenLimit, UNLIMITED_TOKEN_LIMIT, draft.baseline?.tokenLimit);
+  const parallelLimit = shareLimitValue(
+    draft.parallelLimit,
+    UNLIMITED_PARALLEL_LIMIT,
+    draft.baseline?.parallelLimit,
+  );
+  const expiry = expiresAt(draft);
+  const userGrants = Object.keys(draft.userGrants).length ? draft.userGrants : undefined;
+  const userGrantEdits = draft.baseline
+    ? changedBundleUserGrants(
+        draft.baseline.userGrants,
+        draft.userGrants,
+        draft.baseline.grantCapabilityPolicy,
+      )
+    : undefined;
+  const allowedUsageEmails = new Set(
+    Object.values(draft.userGrants)
+      .filter((grant) => grant.active !== false && grant.manager !== "routerShareMarket")
+      .map((grant) => grant.email.trim().toLowerCase()),
+  );
+  const userUsageEdits = Object.fromEntries(
+    Object.entries(draft.userUsageEdits).filter(([email]) =>
+      allowedUsageEmails.has(email.trim().toLowerCase()),
+    ),
+  );
+  for (const email of Object.keys(userUsageEdits)) {
+    const grant = draft.userGrants[email.trim().toLowerCase()] ?? draft.userGrants[email];
+    if (grant?.valueQuotaMalformed) throw new MalformedValueQuotaGrantError(grant.email);
+  }
+  if (!draft.baseline) {
+    const flagged = Object.values(draft.userGrants).find(
+      (grant) => grant.active !== false && grant.valueQuotaMalformed,
+    );
+    if (flagged) throw new MalformedValueQuotaGrantError(flagged.email);
+  }
+  const bankedResetExpiryLeadMinutes = limitValue(draft.bankedResetExpiryLeadMinutes, 60);
+  if (bankedResetExpiryLeadMinutes < 10 || bankedResetExpiryLeadMinutes > 7 * 24 * 60) {
+    throw new Error("Banked Reset lead time must be between 10 and 10080 minutes");
+  }
+  const initializations = Object.fromEntries(
+    Object.entries(draft.userValueUsageInitializations).filter(
+      ([email]) => allowedUsageEmails.has(email) && !!draft.userGrants[email]?.policy.valueQuota,
+    ),
+  );
+  const conversions = Object.fromEntries(
+    Object.entries(draft.userGrants).flatMap(([email, grant]) => {
+      if (!allowedUsageEmails.has(email) || !grant.quotaUnitConversion) return [];
+      if (grant.quotaUnitConversionPolicy !== sharePolicyKey(grant.policy))
+        throw new Error("quota_conversion_preview_stale");
+      delete userUsageEdits[email];
+      return [[email, grant.quotaUnitConversion]];
+    }),
+  );
+  const baseline = draft.baseline;
+  const grantEdits = baseline?.grantCapabilityPolicy
+    ? grantCapabilityEdits(baseline.userGrants, draft.userGrants)
+    : {};
+  const changesPermissions = Object.keys(grantEdits).length > 0;
+  const changesCoverage =
+    baseline?.grantCapabilityPolicy &&
+    Object.entries(baseline.userGrants).some(
+      ([email, grant]) =>
+        grant.active !== false &&
+        grant.manager !== "routerShareMarket" &&
+        !!grant.policy.allowedOperations?.length &&
+        (tokenLimit !== (Number(baseline.tokenLimit) || -1) || !!userGrantEdits?.[email]?.policy),
+    );
+  return {
+    subdomain,
+    tokenLimit,
+    parallelLimit,
+    expiry,
+    userGrants,
+    userGrantEdits,
+    userUsageEdits,
+    bankedResetExpiryLeadMinutes,
+    initializations,
+    conversions,
+    baseline,
+    grantEdits,
+    changesPermissions,
+    changesCoverage,
+  };
+}
+
 export type BundleShareSaveAttempt = {
   draft: ProviderBundleShareDraft;
   providerRevision: number;
@@ -391,60 +504,7 @@ export async function saveBundleShare(
   }
   if (retry) retry.attempt.current = undefined;
 
-  if ((capabilityIntent(draft.capabilityPolicy)!==capabilityIntent(draft.baseline?.capabilityPolicy) ||
-      !!draft.capabilityPolicy?.allowedOperations.length && capabilityQuotaContext(draft.capabilityPolicy,draft.userGrants,Number(draft.tokenLimit))!==capabilityQuotaContext(draft.baseline?.capabilityPolicy,draft.baseline?.userGrants??{},Number(draft.baseline?.tokenLimit??-1))) && (!draft.capabilityConsent || draft.capabilityConsentScope!==capabilityQuotaContext(draft.capabilityPolicy,draft.userGrants,Number(draft.tokenLimit)))) {
-    throw new Error(i18n.language.startsWith("zh")?"请先确认扩展能力与额度覆盖预览":"Confirm the capability and quota coverage preview first");
-  }
-  const subdomain = draft.subdomain.trim();
-  if (draft.enabled && subdomain && !isValidShareSlug(subdomain)) {
-    throw new Error("Share slug is invalid");
-  }
-  const tokenLimit = shareLimitValue(draft.tokenLimit, UNLIMITED_TOKEN_LIMIT, draft.baseline?.tokenLimit);
-  const parallelLimit = shareLimitValue(
-    draft.parallelLimit,
-    UNLIMITED_PARALLEL_LIMIT,
-    draft.baseline?.parallelLimit,
-  );
-  const expiry = expiresAt(draft);
-  const userGrants = Object.keys(draft.userGrants).length
-    ? draft.userGrants
-    : undefined;
-  const userGrantEdits = draft.baseline
-    ? changedBundleUserGrants(draft.baseline.userGrants, draft.userGrants, draft.baseline.grantCapabilityPolicy)
-    : undefined;
-  const allowedUsageEmails = new Set(
-    Object.values(draft.userGrants)
-      .filter(
-        (grant) =>
-          grant.active !== false && grant.manager !== "routerShareMarket",
-      )
-      .map((grant) => grant.email.trim().toLowerCase()),
-  );
-  const userUsageEdits = Object.fromEntries(
-    Object.entries(draft.userUsageEdits).filter(([email]) =>
-      allowedUsageEmails.has(email.trim().toLowerCase()),
-    ),
-  );
-  for (const email of Object.keys(userUsageEdits)) {
-    const grant = draft.userGrants[email.trim().toLowerCase()] ?? draft.userGrants[email];
-    if (grant?.valueQuotaMalformed) throw new MalformedValueQuotaGrantError(grant.email);
-  }
-  if (!draft.baseline) {
-    const flagged = Object.values(draft.userGrants).find((grant) => grant.active !== false && grant.valueQuotaMalformed);
-    if (flagged) throw new MalformedValueQuotaGrantError(flagged.email);
-  }
-  const bankedResetExpiryLeadMinutes = limitValue(
-    draft.bankedResetExpiryLeadMinutes,
-    60,
-  );
-  if (
-    bankedResetExpiryLeadMinutes < 10 ||
-    bankedResetExpiryLeadMinutes > 7 * 24 * 60
-  ) {
-    throw new Error(
-      "Banked Reset lead time must be between 10 and 10080 minutes",
-    );
-  }
+  const { subdomain, tokenLimit, parallelLimit, expiry, userGrants, userGrantEdits, userUsageEdits, bankedResetExpiryLeadMinutes, initializations, conversions, baseline, grantEdits, changesPermissions, changesCoverage } = prepareBundleShare(draft);
   if (draft.enabled) {
     assertSession();
     const preflight = await shareApi.preflightProviderBundleShare(bundleId);
@@ -454,20 +514,6 @@ export async function saveBundleShare(
       }), 400, { code: "tokenswitch_share_credential_source_mismatch", details: preflight.details ?? { reason: preflight.reason } });
     }
   }
-  const initializations = Object.fromEntries(Object.entries(draft.userValueUsageInitializations).filter(([email]) =>
-    allowedUsageEmails.has(email) && !!draft.userGrants[email]?.policy.valueQuota));
-  const conversions = Object.fromEntries(Object.entries(draft.userGrants).flatMap(([email, grant]) => {
-    if (!allowedUsageEmails.has(email) || !grant.quotaUnitConversion) return [];
-    if (grant.quotaUnitConversionPolicy !== sharePolicyKey(grant.policy)) throw new Error("quota_conversion_preview_stale");
-    delete userUsageEdits[email];
-    return [[email, grant.quotaUnitConversion]];
-  }));
-  const baseline = draft.baseline;
-  const grantEdits = baseline?.grantCapabilityPolicy ? grantCapabilityEdits(baseline.userGrants, draft.userGrants) : {};
-  const changesPermissions = Object.keys(grantEdits).length > 0;
-  const changesCoverage = baseline?.grantCapabilityPolicy && Object.entries(baseline.userGrants).some(([email, grant]) =>
-    grant.active !== false && grant.manager !== "routerShareMarket" && !!grant.policy.allowedOperations?.length
-      && (tokenLimit !== (Number(baseline.tokenLimit) || -1) || !!userGrantEdits?.[email]?.policy));
   let consent = draft.capabilityConsent;
   if (baseline && (changesPermissions || changesCoverage)) {
     assertSession();

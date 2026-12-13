@@ -55,6 +55,70 @@ function typeInto(input: HTMLInputElement, value: string) {
 }
 
 describe("Provider Bundle share user grants", () => {
+  it("batches every editable match across pages and drops selected rows when filtering", async () => {
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const grants: ShareUserGrantMap = {};
+    for (let i = 0; i < 31; i++) {
+      const email = (i === 30 ? "other" : "match") + i + "@example.com";
+      grants[email] = {
+        active: true,
+        email,
+        role: "shareto",
+        revision: 1,
+        manager: i === 1 ? "routerShareMarket" : "owner",
+        valueQuotaMalformed: i === 2,
+        policy: { parallelLimit: 2, tokenPeriod: "lifetime" },
+      };
+    }
+    const protectedEmails = new Set(["match3@example.com"]);
+    let latest = grants;
+    function Harness() {
+      const [current, setCurrent] = useState(grants);
+      latest = current;
+      return (
+        <ShareUserGrantsEditor
+          value={current}
+          ownerEmail=""
+          defaultPolicy={{ tokenPeriod: "lifetime" }}
+          protectedEmails={protectedEmails}
+          onChange={setCurrent}
+        />
+      );
+    }
+    try {
+      await act(async () => {
+        root.render(<Harness />);
+      });
+      const search = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+      const selectAll = () => container.querySelector<HTMLButtonElement>('thead button[role="checkbox"]')!;
+      expect(container.querySelectorAll("tbody tr")).toHaveLength(25);
+      await act(async () => findButton(i18n.t("share.userLimit.batchEdit")).click());
+      await act(async () => selectAll().click());
+      await act(async () => typeInto(search, "MATCH"));
+      expect(selectAll().getAttribute("aria-checked")).toBe("false");
+      await act(async () => selectAll().click());
+      await act(async () => findButton(i18n.t("common.next")).click());
+      expect(container.querySelectorAll("tbody tr")).toHaveLength(5);
+      expect(selectAll().getAttribute("aria-checked")).toBe("true");
+      await act(async () => findButton(i18n.t("share.userLimit.batchEditSelected", { count: 27 })).click());
+      await act(async () =>
+        document.querySelector<HTMLButtonElement>("#share-user-batch-parallel-enabled")!.click(),
+      );
+      await act(async () =>
+        typeInto(document.querySelector<HTMLInputElement>("#share-user-batch-parallel")!, "19"),
+      );
+      await act(async () => findButton(i18n.t("share.userLimit.batchApply", { count: 27 })).click());
+      for (const [email, grant] of Object.entries(latest)) {
+        const excluded = ["other30", "match1", "match2", "match3"].includes(email.split("@")[0]);
+        expect(grant.policy.parallelLimit, email).toBe(excluded ? 2 : 19);
+      }
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
   it("batch edits only opted-in fields despite unequal usage and preserves staged calibration", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);

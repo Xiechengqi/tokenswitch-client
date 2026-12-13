@@ -450,11 +450,37 @@ export function ShareUserGrantsEditor({
         }),
     [value],
   );
+  const [filters, setFilters] = useState({ email: "", role: "all", unit: "all", expiry: "all" });
+  const [page, setPage] = useState(1);
+  const pageSize = 25;
+  const updateFilter = (key: keyof typeof filters, term: string) => {
+    setFilters((current) => ({ ...current, [key]: term }));
+    setPage(1);
+    setSelectedEmails(new Set());
+  };
+  const matchingGrants = useMemo(() => {
+    const search = filters.email.trim().toLowerCase();
+    const now = Date.now();
+    return grants.filter((grant) => {
+      const role = grant.manager === "routerShareMarket" ? "market" : grant.role;
+      const unit = grant.valueQuotaMalformed ? "unknown" : grant.policy.valueQuota ? "usd" : "token";
+      const expiry = grant.policy.expiresAt != null && grant.policy.expiresAt <= now ? "expired" : "active";
+      return (
+        grant.email.toLowerCase().includes(search) &&
+        (filters.role === "all" || filters.role === role) &&
+        (filters.unit === "all" || filters.unit === unit) &&
+        (filters.expiry === "all" || filters.expiry === expiry)
+      );
+    });
+  }, [grants, filters]);
+  const pages = Math.max(1, Math.ceil(matchingGrants.length / pageSize));
+  const currentPage = Math.min(page, pages);
+  const visibleGrants = matchingGrants.slice((currentPage - 1) * pageSize, currentPage * pageSize);
   const selectableEmails = useMemo(
-    () => grants
-      .filter((grant) => !protectedEmails?.has(grant.email) && !grant.valueQuotaMalformed)
-      .map((grant) => grant.email),
-    [grants, protectedEmails],
+    () => matchingGrants
+      .filter(grant => grant.manager !== "routerShareMarket" && !protectedEmails?.has(grant.email) && !grant.valueQuotaMalformed)
+      .map(grant => grant.email),
+    [matchingGrants, protectedEmails],
   );
   const selectableEmailKey = selectableEmails.join("\0");
   const selectedEditableEmails = new Set(
@@ -1052,7 +1078,7 @@ export function ShareUserGrantsEditor({
       : undefined;
 
   return (
-    <div className="space-y-3 md:col-span-2">
+    <div className="min-w-0 space-y-3 md:col-span-2">
       <ShareSubheading
         title={t("share.userLimit.title")}
         description={freeAccess ? t("share.userLimit.publicHint") : t("share.userLimit.privateHint")}
@@ -1104,21 +1130,49 @@ export function ShareUserGrantsEditor({
           unavailable:valueStatus.diagnostics.unavailableAttempts,gaps:valueStatus.diagnostics.coverageGaps,checkpoints:valueStatus.diagnostics.dailyCheckpoints})}</p>
         {valueStatus.diagnostics.capacityWarning ? <p className="mt-1 text-destructive" role="status">{t("share.userLimit.valueQuota.capacityWarning")}</p>:null}
       </details>:null}
-      {/* Narrow screens scroll the table sideways rather than crushing its columns. */}
-      <div className="w-full overflow-hidden rounded-md border border-border-default">
-        <Table className="w-full min-w-[46rem]">
-          <TableHeader>
+      <div className="grid min-w-0 grid-cols-2 gap-2 md:grid-cols-[minmax(0,2fr)_repeat(3,minmax(0,1fr))]">
+        <Input type="search" value={filters.email} aria-label={t("providerEdit.findEmail")}
+          placeholder={t("providerEdit.findEmail")} onChange={e=>updateFilter("email",e.target.value)}
+          className="col-span-2 min-w-0 md:col-span-1" />
+        {([
+          ["role", ["owner","shareto","market"]],
+          ["unit", ["token","usd"]],
+          ["expiry", ["active","expired"]],
+        ] as const).map(([key, options]) => (
+          <Select key={key} value={filters[key]} onValueChange={next=>updateFilter(key,next)}>
+            <SelectTrigger className="min-w-0" aria-label={t("providerEdit."+key)}><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">{t("providerEdit."+key)}</SelectItem>
+              {options.map(option=><SelectItem key={option} value={option}>{t("providerEdit."+option)}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        ))}
+      </div>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <span role="status">{t("providerEdit.results",{count:matchingGrants.length,total:grants.length})}</span>
+        {selecting && <span>{t("providerEdit.matching",{count:selectableEmails.length})}</span>}
+        {pages > 1 && <div className="flex items-center gap-2">
+          <Button type="button" size="sm" variant="outline" disabled={currentPage===1} onClick={()=>setPage(currentPage-1)}>{t("common.previous")}</Button>
+          <span className="tabular-nums">{currentPage} / {pages}</span>
+          <Button type="button" size="sm" variant="outline" disabled={currentPage>=pages} onClick={()=>setPage(currentPage+1)}>{t("common.next")}</Button>
+        </div>}
+      </div>
+      <div className="w-full min-w-0 overflow-hidden rounded-md border border-border-default">
+        <Table className="w-full min-w-0 sm:min-w-[46rem] max-sm:block">
+          <TableHeader className={selecting ? "max-sm:block max-sm:[&_th:not(:first-child)]:hidden" : "max-sm:sr-only"}>
             <TableRow>
               {selecting ? (
-                <TableHead className="h-9 w-10 px-3">
+                <TableHead className="h-9 px-3 sm:w-10">
                   <Checkbox
                     checked={allSelected ? true : someSelected ? "indeterminate" : false}
                     disabled={disabled || selectableEmails.length === 0}
                     aria-label={t("share.userLimit.selectAll")}
+                    title={t("providerEdit.matching",{count:selectableEmails.length})}
                     onCheckedChange={(checked) =>
                       setSelectedEmails(new Set(checked === true ? selectableEmails : []))
                     }
                   />
+                  <span className="ml-2 sm:hidden">{t("share.userLimit.selectAll")}</span>
                 </TableHead>
               ) : null}
               <TableHead className="h-9 w-[28%] px-3">{t("share.userLimit.email")}</TableHead>
@@ -1129,8 +1183,8 @@ export function ShareUserGrantsEditor({
               <TableHead className="h-9 w-20 px-3"><span className="sr-only">{t("share.userLimit.actions")}</span></TableHead>
             </TableRow>
           </TableHeader>
-          <TableBody>
-            {grants.map((grant) => {
+          <TableBody className="max-sm:block">
+            {visibleGrants.map((grant) => {
               const malformed = !!grant.valueQuotaMalformed;
               const stored = grant;
               const enforcedPolicy = grant.policy;
@@ -1143,12 +1197,12 @@ export function ShareUserGrantsEditor({
               const correctable = !!rowStatus && (!!usdLimit || rowStatus.meteringStatus !== "scheduled") && !!shareId && configRevision != null
                 && !disabled && grant.manager !== "routerShareMarket" && !protectedEmails?.has(grant.email);
               return (
-              <TableRow key={grant.email}>
+              <TableRow key={grant.email} className="max-sm:grid max-sm:grid-cols-2 max-sm:py-2 max-sm:[&>td]:border-0 max-sm:[&>td]:min-w-0 max-sm:[&>td]:whitespace-normal max-sm:[&>td]:[overflow-wrap:anywhere]">
                 {selecting ? (
-                  <TableCell className="w-10 px-3 py-2">
+                  <TableCell className="w-10 px-3 py-2 max-sm:z-10 max-sm:col-start-1 max-sm:row-start-1">
                     {malformed ? null : <Checkbox
                       checked={selectedEmails.has(grant.email)}
-                      disabled={disabled || protectedEmails?.has(grant.email)}
+                      disabled={disabled || grant.manager === "routerShareMarket" || protectedEmails?.has(grant.email)}
                       aria-label={t("share.userLimit.selectUser", {
                         email: grant.email,
                       })}
@@ -1163,7 +1217,7 @@ export function ShareUserGrantsEditor({
                     />}
                   </TableCell>
                 ) : null}
-                <TableCell className="px-3 py-2 align-top">
+                <TableCell className={"px-3 py-2 align-top max-sm:col-span-2 "+(selecting?"max-sm:row-start-1 max-sm:pl-12":"")}>
                   <div className="flex min-w-0 flex-wrap items-start gap-2">
                     <span className="min-w-0 whitespace-normal break-all">{grant.email}</span>
                     {grantCapabilities && grant.manager !== "routerShareMarket" && !!grant.policy.allowedOperations?.length ? (
@@ -1177,13 +1231,13 @@ export function ShareUserGrantsEditor({
                     ) : null}
                   </div>
                 </TableCell>
-                <TableCell className="px-3 py-2">{displayLimit(grant.policy.parallelLimit, unlimited)}</TableCell>
+                <TableCell className="px-3 py-2"><span className="block text-xs text-muted-foreground sm:hidden">{t("share.parallelLimit")}</span>{displayLimit(grant.policy.parallelLimit, unlimited)}</TableCell>
                 <TableCell className="px-3 py-2 align-top">
-                  {malformed ? "—" : <>{usdLimit ? t("share.userLimit.valueQuota.equivalentAmount", { amount: valueLimitLabel(usdLimit) }) : enforcedPolicy.tokenLimit == null ? unlimited : exactTokens(enforcedPolicy.tokenLimit)} · {periodLabels[enforcedPolicy.tokenPeriod]}</>}
+                  <span className="block text-xs text-muted-foreground sm:hidden">{t("share.userLimit.quota")}</span>{malformed ? "—" : <>{usdLimit ? t("share.userLimit.valueQuota.equivalentAmount", { amount: valueLimitLabel(usdLimit) }) : enforcedPolicy.tokenLimit == null ? unlimited : exactTokens(enforcedPolicy.tokenLimit)} · {periodLabels[enforcedPolicy.tokenPeriod]}</>}
                   {scheduled ? <ShareValueScheduledLine limitMicros={scheduled.policy.valueQuota!.limitUsdMicros} effectiveFromMs={scheduled.effectiveFromMs} /> : null}
                 </TableCell>
                 <TableCell className="px-3 py-2 align-top">
-                  {malformed ? <p className="whitespace-normal text-[11px] text-destructive" role="status">{t("share.userLimit.valueQuota.malformed")}</p> : usdLimit ? <>
+                  <span className="block text-xs text-muted-foreground sm:hidden">{t("share.userLimit.used")}</span>{malformed ? <p className="whitespace-normal text-[11px] text-destructive" role="status">{t("share.userLimit.valueQuota.malformed")}</p> : usdLimit ? <>
                     {/* The correction toggle below is the one reconcile control. */}
                     <ShareValueUsageCell status={rowStatus} limitMicros={usdLimit} stale={valueStatus.stale} />
                     {correctable && rowStatus ? <ShareValueUsageCorrection key={grant.email} shareId={shareId!} revision={configRevision!} grant={grant} status={rowStatus}
@@ -1204,10 +1258,10 @@ export function ShareUserGrantsEditor({
                     </div>
                   ) : null}
                 </TableCell>
-                <TableCell className="px-3 py-2">{displayExpiry(grant.policy.expiresAt, permanent, i18n.language)}</TableCell>
-                <TableCell className="px-3 py-2">
+                <TableCell className="px-3 py-2"><span className="block text-xs text-muted-foreground sm:hidden">{t("share.expiration")}</span>{displayExpiry(grant.policy.expiresAt, permanent, i18n.language)}</TableCell>
+                <TableCell className="px-3 py-2 max-sm:col-span-2">
                   <div className="flex justify-end gap-1">
-                    {!protectedEmails?.has(grant.email) && !malformed ? (
+                    {grant.manager !== "routerShareMarket" && !protectedEmails?.has(grant.email) && !malformed ? (
                       <Button
                         type="button"
                         variant="ghost"
@@ -1220,7 +1274,7 @@ export function ShareUserGrantsEditor({
                         <Pencil className="h-4 w-4" />
                       </Button>
                     ) : null}
-                    {grant.role !== "owner" && !protectedEmails?.has(grant.email) ? (
+                    {grant.role !== "owner" && grant.manager !== "routerShareMarket" && !protectedEmails?.has(grant.email) ? (
                       <Button
                         type="button"
                         variant="ghost"
