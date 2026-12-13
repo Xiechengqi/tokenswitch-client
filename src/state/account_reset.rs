@@ -284,7 +284,7 @@ fn preview_account_reset_status(facts: PreviewCycleFacts) -> (Option<&'static st
     (reason, status)
 }
 
-fn codex_credit_identity(account: &Account, accounts: &AccountStore) -> Option<String> {
+pub(super) fn codex_credit_identity(account: &Account, accounts: &AccountStore) -> Option<String> {
     use crate::domain::sharing::subscription_identity::SubscriptionIdentityKey;
     let identity = SubscriptionIdentityKey::CodexOAuth {
         subject: verified_openai_subject(account)?,
@@ -865,6 +865,36 @@ impl ServerStateInner {
                 dispatch: true,
                 status: ResetCreditStatus::Dispatched,
             })
+        })
+        .await?
+        .map_err(anyhow::Error::msg)
+    }
+
+    /// Only legal before the first POST has been attempted. The caller still
+    /// holds both account consumption locks and owns the original request ID.
+    pub(super) async fn cancel_unsent_credit(
+        &self,
+        prepared: &PreparedResetCredit,
+    ) -> anyhow::Result<()> {
+        let _workspace = self.codex_workspace_rebind_transactions.lock().await;
+        self.recover_pending_codex_workspace_rebind_transaction("Unsent reset credit")?;
+        self.verify_reset_restore_fence().await?;
+        let _quota = self.share_quota_mutations.lock().await;
+        self.try_mutate_shares_in_workspace_transaction(|shares| {
+            let ledger = &mut shares.quota_cycle_ledger;
+            if !ledger
+                .operations
+                .get(&prepared.operation_id)
+                .is_some_and(|op| {
+                    op.request_id == prepared.request_id
+                        && op.status == ResetCreditStatus::Dispatched
+                })
+            {
+                return Err("reset_operation_changed");
+            }
+            ledger.operations.remove(&prepared.operation_id);
+            ledger.revision = ledger.revision.saturating_add(1);
+            Ok(())
         })
         .await?
         .map_err(anyhow::Error::msg)

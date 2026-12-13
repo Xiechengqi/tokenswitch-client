@@ -78,7 +78,7 @@ pub(crate) async fn fetch_reset_credit_details(
     .await
 }
 
-async fn fetch_reset_credit_details_from_url(
+pub(crate) async fn fetch_reset_credit_details_from_url(
     http: &reqwest::Client,
     url: &str,
     access_token: &str,
@@ -109,11 +109,55 @@ async fn fetch_reset_credit_details_from_url(
     .map_err(reset_credit_details_body_error)?;
     let value =
         serde_json::from_slice::<Value>(&body).map_err(|_| ResetCreditDetailsError::InvalidJson)?;
+    if !matches_detail_scope(&value, workspace_id, 0) {
+        return Err(ResetCreditDetailsError::MissingFields);
+    }
     let parsed = parse_reset_credit_details(&value)?;
     parsed
         .has_signal()
         .then_some(parsed)
         .ok_or(ResetCreditDetailsError::MissingFields)
+}
+
+// A workspace echoed in the detail envelope or on an individual voucher
+// must agree with the authenticated request. Absent echoes are common.
+fn matches_detail_scope(value: &Value, workspace: Option<&str>, depth: u8) -> bool {
+    if value.get("detailsStale").is_some_and(|flag| flag != false)
+        || value
+            .get("detailsAvailable")
+            .is_some_and(|flag| flag != true)
+    {
+        return false;
+    }
+    if depth > 5 {
+        return false;
+    }
+    if let Some(items) = value.as_array() {
+        return items
+            .iter()
+            .all(|v| matches_detail_scope(v, workspace, depth + 1));
+    }
+    [
+        "workspace_id",
+        "workspaceId",
+        "chatgpt_account_id",
+        "chatgptAccountId",
+    ]
+    .into_iter()
+    .filter_map(|key| value.get(key))
+    .all(|id| id.as_str().is_some_and(|s| Some(s.trim()) == workspace))
+        && [
+            "credits",
+            "items",
+            "remainingCredits",
+            "remaining_credits",
+            "rate_limit_reset_credits",
+            "rateLimitResetCredits",
+            "data",
+        ]
+        .into_iter()
+        .filter_map(|key| value.get(key))
+        .all(|v| matches_detail_scope(v, workspace, depth + 1))
 }
 
 pub(crate) fn codex_authenticated_get(
@@ -186,18 +230,6 @@ pub(crate) enum BankedResetActionError {
     ResponseTooLarge,
     UpstreamHttp(u16, String),
     InvalidJson,
-}
-
-impl BankedResetActionError {
-    pub(crate) fn message(&self) -> String {
-        match self {
-            Self::Timeout => "upstream request timed out".to_string(),
-            Self::RequestFailed => "upstream request failed".to_string(),
-            Self::ResponseTooLarge => "upstream response body is too large".to_string(),
-            Self::UpstreamHttp(status, body) => format!("upstream returned {status}: {body}"),
-            Self::InvalidJson => "upstream returned invalid json".to_string(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -344,6 +376,12 @@ async fn request_upstream_json(
             ))
         };
     }
+    if status.as_u16() == 401 {
+        return Err(BankedResetActionError::UpstreamHttp(
+            401,
+            "Unauthorized".into(),
+        ));
+    }
     let value =
         serde_json::from_slice::<Value>(&body).map_err(|_| BankedResetActionError::InvalidJson)?;
     if status.is_success()
@@ -434,7 +472,7 @@ pub(crate) async fn consume_reset_credit_with_request_id(
     .await
 }
 
-async fn consume_reset_credit_from_url(
+pub(crate) async fn consume_reset_credit_from_url(
     http: &reqwest::Client,
     url: &str,
     access_token: &str,
@@ -595,11 +633,22 @@ fn confirmed_shared_weekly_receipt(raw: &Value) -> bool {
         })
 }
 
+#[cfg(test)]
 pub(crate) fn select_auto_reset_credit(
     snapshot: &Value,
     workspace_id: &str,
     now_ms: i64,
     lead_minutes: u32,
+) -> Option<AutoResetCreditCandidate> {
+    select_unspent_reset_credit(snapshot, workspace_id, now_ms, lead_minutes, |_| true)
+}
+
+pub(crate) fn select_unspent_reset_credit(
+    snapshot: &Value,
+    workspace_id: &str,
+    now_ms: i64,
+    lead_minutes: u32,
+    unused: impl Fn(&str) -> bool,
 ) -> Option<AutoResetCreditCandidate> {
     if lead_minutes == 0
         || snapshot
@@ -634,10 +683,11 @@ pub(crate) fn select_auto_reset_credit(
         .filter(|credit| credit.get("idAvailable").and_then(Value::as_bool) == Some(true))
         .filter_map(|credit| {
             let credit_id = credit.get("id")?.as_str()?.trim();
-            if credit_id.is_empty() {
+            if credit_id.is_empty() || !unused(credit_id) {
                 return None;
             }
-            let expires_at_ms = credit.get("expiresAt").and_then(timestamp_to_millis)?;
+            let deadline = credit_deadline(credit.as_object()?).0?;
+            let expires_at_ms = timestamp_to_millis(&Value::String(deadline))?;
             (expires_at_ms > now_ms && expires_at_ms <= deadline_ms).then(|| {
                 AutoResetCreditCandidate {
                     credit_id: credit_id.to_string(),
@@ -672,7 +722,13 @@ pub(crate) fn parse_reset_credit_details(
         .enumerate()
         .map(|(index, value)| normalize_credit(value, index))
         .collect::<Vec<_>>();
+    let mut ids = std::collections::BTreeSet::new();
     let details_complete = envelope.list_present
+        && normalized
+            .iter()
+            .flatten()
+            .filter(|credit| credit.value["idAvailable"] == true)
+            .all(|credit| ids.insert(credit.value["id"].as_str()))
         && normalized
             .iter()
             .all(|credit| credit.as_ref().is_some_and(|credit| credit.complete));
@@ -768,8 +824,20 @@ struct NormalizedCredit {
 
 fn normalize_credit(value: &Value, index: usize) -> Option<NormalizedCredit> {
     let object = value.as_object()?;
+    for aliases in [
+        &["id", "credit_id", "creditId"][..],
+        &["reset_type", "resetType"][..],
+        &["status", "state"][..],
+    ] {
+        let mut values = aliases.iter().filter_map(|key| object.get(*key));
+        if let Some(first) = values.next() {
+            if values.any(|other| other != first) {
+                return None;
+            }
+        }
+    }
     let upstream_id = string_field(object, &["id", "credit_id", "creditId"]);
-    let id_available = upstream_id.is_some();
+    let id_available = upstream_id.is_some() && object.get("idAvailable").is_none_or(|v| v == true);
     let id = upstream_id.unwrap_or_else(|| format!("credit-{}", index + 1));
     let raw_reset_type = string_field(object, &["reset_type", "resetType", "type"])
         .map(|value| value.to_ascii_lowercase());
@@ -792,10 +860,9 @@ fn normalize_credit(value: &Value, index: usize) -> Option<NormalizedCredit> {
     };
     let (granted_at, granted_at_valid) =
         normalize_optional_timestamp_field(object, &["granted_at", "grantedAt", "created_at"]);
-    let (expires_at, expires_at_valid) = normalize_optional_timestamp_field(
-        object,
-        &["expires_at", "expiresAt", "expire_at", "expireAt"],
-    );
+    // Publish the effective deadline in the existing field for every reader,
+    // including Share summaries. A malformed preferred value cannot fall back.
+    let (expires_at, expires_at_valid) = credit_deadline(object);
     let title = string_field(object, &["title"]);
     let description = string_field(object, &["description"]);
     Some(NormalizedCredit {
@@ -829,6 +896,35 @@ fn string_field(object: &Map<String, Value>, keys: &[&str]) -> Option<String> {
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     })
+}
+
+fn credit_deadline(object: &Map<String, Value>) -> (Option<String>, bool) {
+    for keys in [
+        &["consumable_until", "consumableUntil"][..],
+        &["expires_at", "expiresAt", "expire_at", "expireAt"][..],
+    ] {
+        let mut deadline = None;
+        for raw in keys
+            .iter()
+            .filter_map(|key| object.get(*key))
+            .filter(|v| !v.is_null())
+        {
+            let Some(normalized) = normalize_timestamp(raw) else {
+                return (None, false);
+            };
+            if deadline
+                .as_ref()
+                .is_some_and(|previous| previous != &normalized)
+            {
+                return (None, false);
+            }
+            deadline = Some(normalized);
+        }
+        if deadline.is_some() {
+            return (deadline, true);
+        }
+    }
+    (None, true)
 }
 
 fn normalize_optional_timestamp_field(
@@ -1290,6 +1386,55 @@ mod tests {
             "available_count":0,"credit_id":"","redeem_request_id":"request","remaining_credits":[],"shared_weekly_confirmed":false})).unwrap();
         assert_eq!(old.status(), Confirmed);
         assert!(old.evidence.received_at_ms.is_none());
+    }
+
+    #[test]
+    fn banked_reset_effective_deadline_preserves_provenance_and_fails_closed() {
+        let now = 1_800_000_000_000i64;
+        let snapshot = |extra: Value| {
+            let mut credit =
+                json!({"id":"credit-a","reset_type":"codex_rate_limits","status":"available"});
+            credit
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            merge_reset_credit_snapshot(
+                None,
+                parse_reset_credit_details(&json!({"credits":[credit]})),
+                None,
+                Some("workspace"),
+                now,
+            )
+        };
+        for field in [
+            "consumable_until",
+            "consumableUntil",
+            "expires_at",
+            "expiresAt",
+            "expire_at",
+            "expireAt",
+        ] {
+            let mut extra = json!({field:now+180_000});
+            if field.starts_with("consumable") {
+                extra["expires_at"] = json!(now + 600_000);
+            }
+            let result = snapshot(extra);
+            assert_eq!(
+                timestamp_to_millis(&result["nextExpiresAt"]),
+                Some(now + 180_000)
+            );
+            assert!(select_auto_reset_credit(&result, "workspace", now, 3).is_some());
+            assert!(select_auto_reset_credit(&result, "workspace", now + 180_000, 3).is_none());
+        }
+        for extra in [
+            json!({"consumableUntil":"bad","expiresAt":now+1}),
+            json!({"consumable_until":now+1,"consumableUntil":now+2}),
+            json!({"expiresAt":now+1,"expires_at":now+2}),
+            json!({"idAvailable":false,"expires_at":now+1}),
+        ] {
+            let status = snapshot(extra);
+            assert!(select_auto_reset_credit(&status, "workspace", now, 3).is_none());
+        }
     }
 
     #[test]

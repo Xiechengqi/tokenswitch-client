@@ -2137,10 +2137,9 @@ pub async fn forward_codex_alpha_search(
         .get_or_insert_with(crate::infra::time::now_ms);
     let _share_invocation_guard = if let Some(share_id) = request_context.share_id.as_deref() {
         Some(
-            validate_and_acquire_share_invocation_value_operation(
+            validate_and_acquire_codex_value_operation(
                 &state,
                 share_id,
-                AppKind::Codex,
                 request_context.user_email.as_deref(),
             )
             .await?
@@ -2942,6 +2941,9 @@ async fn forward_with_attempt_inner(
                 .map_err(share_rejection_to_proxy_error)?;
             if let Some(error) = ProxyError::retired_provider(invocation.provider_type) {
                 return Err(error);
+            }
+            if app == AppKind::Codex && invocation.provider_type == ProviderType::CodexOAuth {
+                legacy_share_reset(&state, &share_id).await;
             }
             request_context.share_name = Some(invocation.share_name);
             Some(guard)
@@ -9060,10 +9062,9 @@ pub async fn forward_images_generations(
         return muse_web::create(state, headers, body, "image", request_context).await;
     }
     let share_invocation_guard = if let Some(share_id) = request_context.share_id.clone() {
-        let (share_name, guard) = validate_and_acquire_share_invocation_value_operation(
+        let (share_name, guard) = validate_and_acquire_codex_value_operation(
             &state,
             &share_id,
-            AppKind::Codex,
             request_context.user_email.as_deref(),
         )
         .await?;
@@ -9178,10 +9179,9 @@ pub async fn forward_images_edits(
         return muse_web::create(state, headers, body, "edit", request_context).await;
     }
     let share_invocation_guard = if let Some(share_id) = request_context.share_id.clone() {
-        let (share_name, guard) = validate_and_acquire_share_invocation_value_operation(
+        let (share_name, guard) = validate_and_acquire_codex_value_operation(
             &state,
             &share_id,
-            AppKind::Codex,
             request_context.user_email.as_deref(),
         )
         .await?;
@@ -14883,6 +14883,11 @@ async fn bridge_responses_websocket_inner(
                                 Some(authorization_from_owned_headers(&headers).unwrap_or("")),
                             )
                             .await?;
+                        }
+                        if starts_response && matches!(mode, ResponsesWebsocketMode::Codex) {
+                            if let Some(share_id) = request_context.share_id.as_deref() {
+                                legacy_share_reset(state,share_id).await;
+                            }
                         }
                         let previous_response_cache_scope = if starts_response
                             && matches!(mode, ResponsesWebsocketMode::Codex)
@@ -28946,6 +28951,28 @@ fn account_concurrency_proxy_error(
     )
 }
 
+async fn legacy_share_reset(state: &ServerState, share_id: &str) {
+    if let Err(error) = Box::pin(state.maybe_auto_consume_banked_reset_for_share(share_id)).await {
+        tracing::warn!(share_id, %error, "Share-scoped automatic Codex banked reset failed");
+    }
+}
+
+async fn validate_and_acquire_codex_value_operation(
+    state: &ServerState,
+    share_id: &str,
+    email: Option<&str>,
+) -> Result<(String, ShareInFlightGuard), ProxyError> {
+    let result = validate_and_acquire_share_invocation_value_operation(
+        state,
+        share_id,
+        AppKind::Codex,
+        email,
+    )
+    .await?;
+    legacy_share_reset(state, share_id).await;
+    Ok(result)
+}
+
 async fn validate_and_acquire_share_invocation_value_operation(
     state: &ServerState,
     share_id: &str,
@@ -28962,14 +28989,7 @@ async fn validate_and_acquire_share_invocation_value_operation(
         )
         .await
         .map_err(share_rejection_to_proxy_error)?;
-    if app == AppKind::Codex {
-        if let Err(error) = state
-            .maybe_auto_consume_banked_reset_for_share(share_id)
-            .await
-        {
-            tracing::warn!(share_id, %error, "Share-scoped automatic Codex banked reset failed");
-        }
-    }
+
     Ok((invocation.share_name, guard))
 }
 
@@ -28992,18 +29012,7 @@ pub(crate) async fn validate_and_acquire_share_invocation(
         Ok(result) => result,
         Err(rejection) => return Err(share_rejection_to_proxy_error(rejection)),
     };
-    if app == AppKind::Codex {
-        if let Err(error) = state
-            .maybe_auto_consume_banked_reset_for_share(share_id)
-            .await
-        {
-            tracing::warn!(
-                share_id,
-                error = %error,
-                "Share-scoped automatic Codex banked reset failed"
-            );
-        }
-    }
+    // Shared by catalog, input-token and asset reads. Validation never redeems a credit.
     Ok((invocation.share_name, guard))
 }
 

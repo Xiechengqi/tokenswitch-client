@@ -2151,30 +2151,14 @@ async fn web_invoke_dispatch(
         | "clear_claude_onboarding_skip" => Ok(Value::Null),
         "codex_referral_eligibility" => {
             Box::pin(async {
-            let provider_id = web_optional_string_any(&args, &["providerId", "provider_id"])
-                .ok_or_else(|| ApiError::bad_request("providerId is required"))?;
-            let expected_revision = codex_provider_expected_revision(&args)?;
-            let mut target =
-                prepare_codex_provider_control_target(state, &provider_id, expected_revision)
-                    .await?;
-            let timeout = codex_control_timeout(state).await;
-            let mut result = crate::clients::oauth::codex_referrals::query_eligibility(
-                &target.session_key,
-                target.access_token()?,
-                &target.workspace_id,
-                timeout,
-            )
-            .await
-            .map_err(map_referral_error)?;
-            if result.unauthorized() {
-                target = refresh_codex_provider_control_target(
-                    state,
-                    &provider_id,
-                    expected_revision,
-                    &target,
-                )
-                .await?;
-                result = crate::clients::oauth::codex_referrals::query_eligibility(
+                let provider_id = web_optional_string_any(&args, &["providerId", "provider_id"])
+                    .ok_or_else(|| ApiError::bad_request("providerId is required"))?;
+                let expected_revision = codex_provider_expected_revision(&args)?;
+                let mut target =
+                    prepare_codex_provider_control_target(state, &provider_id, expected_revision)
+                        .await?;
+                let timeout = codex_control_timeout(state).await;
+                let mut result = crate::clients::oauth::codex_referrals::query_eligibility(
                     &target.session_key,
                     target.access_token()?,
                     &target.workspace_id,
@@ -2182,41 +2166,40 @@ async fn web_invoke_dispatch(
                 )
                 .await
                 .map_err(map_referral_error)?;
-            }
-            serde_json::to_value(result).map_err(ApiError::bad_request)
+                if result.unauthorized() {
+                    target = refresh_codex_provider_control_target(
+                        state,
+                        &provider_id,
+                        expected_revision,
+                        &target,
+                    )
+                    .await?;
+                    result = crate::clients::oauth::codex_referrals::query_eligibility(
+                        &target.session_key,
+                        target.access_token()?,
+                        &target.workspace_id,
+                        timeout,
+                    )
+                    .await
+                    .map_err(map_referral_error)?;
+                }
+                serde_json::to_value(result).map_err(ApiError::bad_request)
             })
             .await
         }
         "codex_referral_tracking" => {
             Box::pin(async {
-            let provider_id = web_optional_string_any(&args, &["providerId", "provider_id"])
-                .ok_or_else(|| ApiError::bad_request("providerId is required"))?;
-            let expected_revision = codex_provider_expected_revision(&args)?;
-            let limit = web_optional_u64(&args, &["limit"])
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(100);
-            let mut target =
-                prepare_codex_provider_control_target(state, &provider_id, expected_revision)
-                    .await?;
-            let timeout = codex_control_timeout(state).await;
-            let mut result = crate::clients::oauth::codex_referrals::query_tracking(
-                &target.session_key,
-                target.access_token()?,
-                &target.workspace_id,
-                limit,
-                timeout,
-            )
-            .await
-            .map_err(map_referral_error)?;
-            if result.unauthorized() {
-                target = refresh_codex_provider_control_target(
-                    state,
-                    &provider_id,
-                    expected_revision,
-                    &target,
-                )
-                .await?;
-                result = crate::clients::oauth::codex_referrals::query_tracking(
+                let provider_id = web_optional_string_any(&args, &["providerId", "provider_id"])
+                    .ok_or_else(|| ApiError::bad_request("providerId is required"))?;
+                let expected_revision = codex_provider_expected_revision(&args)?;
+                let limit = web_optional_u64(&args, &["limit"])
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(100);
+                let mut target =
+                    prepare_codex_provider_control_target(state, &provider_id, expected_revision)
+                        .await?;
+                let timeout = codex_control_timeout(state).await;
+                let mut result = crate::clients::oauth::codex_referrals::query_tracking(
                     &target.session_key,
                     target.access_token()?,
                     &target.workspace_id,
@@ -2225,42 +2208,43 @@ async fn web_invoke_dispatch(
                 )
                 .await
                 .map_err(map_referral_error)?;
-            }
-            serde_json::to_value(result).map_err(ApiError::bad_request)
+                if result.unauthorized() {
+                    target = refresh_codex_provider_control_target(
+                        state,
+                        &provider_id,
+                        expected_revision,
+                        &target,
+                    )
+                    .await?;
+                    result = crate::clients::oauth::codex_referrals::query_tracking(
+                        &target.session_key,
+                        target.access_token()?,
+                        &target.workspace_id,
+                        limit,
+                        timeout,
+                    )
+                    .await
+                    .map_err(map_referral_error)?;
+                }
+                serde_json::to_value(result).map_err(ApiError::bad_request)
             })
             .await
         }
         "codex_referral_send" => {
             Box::pin(async {
-            let provider_id = web_optional_string_any(&args, &["providerId", "provider_id"])
-                .ok_or_else(|| ApiError::bad_request("providerId is required"))?;
-            let expected_revision = codex_provider_expected_revision(&args)?;
-            let emails =
-                web_optional_deserialize::<Vec<String>>(&args, "emails")?.unwrap_or_default();
-            let emails = crate::clients::oauth::codex_referrals::normalize_referral_emails(&emails)
-                .map_err(map_referral_error)?;
-            let mut target =
-                prepare_codex_provider_control_target(state, &provider_id, expected_revision)
-                    .await?;
-            let timeout = codex_control_timeout(state).await;
-            let mut result = crate::clients::oauth::codex_referrals::send_invites(
-                &target.session_key,
-                target.access_token()?,
-                &target.workspace_id,
-                &emails,
-                timeout,
-            )
-            .await
-            .map_err(map_referral_error)?;
-            if result.unauthorized() {
-                target = refresh_codex_provider_control_target(
-                    state,
-                    &provider_id,
-                    expected_revision,
-                    &target,
-                )
-                .await?;
-                result = crate::clients::oauth::codex_referrals::send_invites(
+                let provider_id = web_optional_string_any(&args, &["providerId", "provider_id"])
+                    .ok_or_else(|| ApiError::bad_request("providerId is required"))?;
+                let expected_revision = codex_provider_expected_revision(&args)?;
+                let emails =
+                    web_optional_deserialize::<Vec<String>>(&args, "emails")?.unwrap_or_default();
+                let emails =
+                    crate::clients::oauth::codex_referrals::normalize_referral_emails(&emails)
+                        .map_err(map_referral_error)?;
+                let mut target =
+                    prepare_codex_provider_control_target(state, &provider_id, expected_revision)
+                        .await?;
+                let timeout = codex_control_timeout(state).await;
+                let mut result = crate::clients::oauth::codex_referrals::send_invites(
                     &target.session_key,
                     target.access_token()?,
                     &target.workspace_id,
@@ -2269,210 +2253,228 @@ async fn web_invoke_dispatch(
                 )
                 .await
                 .map_err(map_referral_error)?;
-            }
-            serde_json::to_value(result).map_err(ApiError::bad_request)
+                if result.unauthorized() {
+                    target = refresh_codex_provider_control_target(
+                        state,
+                        &provider_id,
+                        expected_revision,
+                        &target,
+                    )
+                    .await?;
+                    result = crate::clients::oauth::codex_referrals::send_invites(
+                        &target.session_key,
+                        target.access_token()?,
+                        &target.workspace_id,
+                        &emails,
+                        timeout,
+                    )
+                    .await
+                    .map_err(map_referral_error)?;
+                }
+                serde_json::to_value(result).map_err(ApiError::bad_request)
+            })
+            .await
+        }
+        "get_codex_banked_reset_policy" | "set_codex_banked_reset_policy" => {
+            Box::pin(async {
+                require_web_admin_session(state, headers).await?;
+                let provider_id = web_arg_string_any(&args, &["providerId"])?;
+                let revision = codex_provider_expected_revision(&args)?;
+                let account_id = web_optional_string_any(&args, &["accountId"]);
+                let target = resolve_codex_control_account(
+                    state,
+                    Some(&provider_id),
+                    Some(revision),
+                    account_id.as_deref(),
+                )
+                .await?;
+                let control = target.reset_control(Some(provider_id), Some(revision));
+                let result = if command == "set_codex_banked_reset_policy" {
+                    let change: crate::state::ResetPolicyChange =
+                        serde_json::from_value(args.clone()).map_err(ApiError::bad_request)?;
+                    if !(1..=10080).contains(&change.lead_minutes) {
+                        return Err(ApiError::bad_request(
+                            "leadMinutes must be between 1 and 10080",
+                        ));
+                    }
+                    state.set_codex_reset_policy(&control, change).await
+                } else {
+                    state.codex_reset_policy(&control).await
+                };
+                result.map_err(|e| ApiError::conflict(e.to_string()))
             })
             .await
         }
         "codex_banked_reset_status" => {
             Box::pin(async {
-            let provider_id = web_optional_string_any(&args, &["providerId", "provider_id"]);
-            let expected_revision =
-                web_optional_u64(&args, &["expectedRevision", "expected_revision"]);
-            let account_id = web_optional_string_any(&args, &["accountId", "account_id"]);
-            let mut target = resolve_codex_control_account(
-                state,
-                provider_id.as_deref(),
-                expected_revision,
-                account_id.as_deref(),
-            )
-            .await?;
-            let account_id = target.account.id.clone();
-            if provider_id
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|value| !value.is_empty())
-            {
-                state
-                    .refresh_managed_account_if_needed_for_generation(
-                        ProviderType::CodexOAuth,
-                        &account_id,
-                        target.account.auth_identity_generation,
-                    )
-                    .await
-                    .map_err(crate::api::providers::map_managed_account_refresh_error)?;
-                target = resolve_codex_control_account(
-                    state,
-                    provider_id.as_deref(),
-                    expected_revision,
-                    Some(account_id.as_str()),
-                )
-                .await?;
-                state
-                    .refresh_codex_quota_for_account(
-                        &account_id,
-                        target.account.auth_identity_generation,
-                        web_optional_bool(&args, &["force"]).unwrap_or(false),
-                    )
-                    .await
-                    .map_err(|error| ApiError::bad_gateway(error.to_string()))?;
-            } else {
-                let _response = account_quota(
-                    State(state.clone()),
-                    headers.clone(),
-                    Path(account_id.clone()),
-                    Query(AccountQuotaQuery {
-                        refresh: Some(true),
-                        force: web_optional_bool(&args, &["force"]),
-                    }),
-                )
-                .await?
-                .0;
-            }
-            let account = state
-                .find_account_by_id(&account_id)
-                .await
-                .ok_or_else(|| ApiError::not_found("codex oauth account not found"))?;
-            Ok(
-                crate::clients::oauth::quota::codex_banked_reset_status_snapshot(
-                    &account,
-                    crate::infra::time::now_ms() as i64,
-                ),
-            )
-            })
-            .await
-        }
-        "preview_codex_reset_reconciliation" | "apply_codex_reset_reconciliation" => Box::pin(async {
-            let provider = web_optional_string_any(&args, &["providerId"]);
-            let account = web_optional_string_any(&args, &["accountId"]);
-            let target = resolve_codex_control_account(state, provider.as_deref(), web_optional_u64(&args,&["expectedRevision"]),account.as_deref()).await?;
-            let id = web_optional_string_any(&args, &["operationId"]);
-            let decision = if command == "apply_codex_reset_reconciliation" {
-                Some((web_arg_string_any(&args, &["fingerprint"])?, web_arg_string_any(&args, &["evidence"])?, share_usage_operator(state, headers).await.unwrap_or_else(|| "authenticated-server-admin".into())))
-            } else { None };
-            if id.is_none() && decision.is_none() {
-                return state.reset_operations_for_account(&target.account.id).await.map_err(ApiError::bad_request);
-            }
-            let effective = args.get("effectiveAtMs").filter(|v|!v.is_null()).map(|v|v.as_i64().ok_or_else(||ApiError::bad_request("effectiveAtMs must be UTC milliseconds"))).transpose()?;
-            state.reconcile_reset_operation(&target.account.id, id.ok_or_else(|| ApiError::bad_request("operationId is required"))?,
-                effective, web_optional_u64(&args,&["offset"]).unwrap_or(0) as usize, decision)
-                .await.map_err(|error| {
-                    if error.is::<crate::state::QuotaPreviewConflict>() { ApiError::account_quota_preview(error) }
-                    else { ApiError::conflict(error.to_string()) }
-                })
-        }).await,
-        "get_codex_banked_reset_operation" => {
-            let id = web_optional_string_any(&args, &["operationId", "operation_id"])
-                .ok_or_else(|| ApiError::bad_request("operationId is required"))?;
-            let shares = state.shares.read().await;
-            let operation = shares.quota_cycle_ledger.operations.get(&id)
-                .ok_or_else(|| ApiError::not_found("reset operation not found"))?;
-            Ok(json!({"operationId":operation.operation_id,"requestId":operation.request_id,
-                "status":operation.status,"confirmedAtMs":operation.confirmed_at_ms,
-                "receipt":operation.result.as_deref().and_then(|value| serde_json::from_str::<Value>(value).ok()),
-                "recoveryRequired":shares.quota_cycle_ledger.redeem_recovery_required,
-                "readOnly":true}))
-        }
-        "codex_banked_reset_consume" => {
-            Box::pin(async {
-            let provider_id = web_optional_string_any(&args, &["providerId", "provider_id"]);
-            let expected_revision =
-                web_optional_u64(&args, &["expectedRevision", "expected_revision"]);
-            let account_id = web_optional_string_any(&args, &["accountId", "account_id"]);
-            let credit_id =
-                web_optional_string_any(&args, &["creditId", "credit_id"]).unwrap_or_default();
-            let operation_id = web_optional_string_any(&args, &["operationId", "operation_id"]);
-            let initial = resolve_codex_control_account(
-                state,
-                provider_id.as_deref(),
-                expected_revision,
-                account_id.as_deref(),
-            )
-            .await?;
-            let account_id = initial.account.id.clone();
-            let (outcome, auth_identity_generation) = {
-                let _process_lock = state.lock_codex_banked_reset(&account_id).await;
-                let _file_lock = state
-                    .acquire_codex_banked_reset_file_lock(&account_id)
-                    .await
-                    .map_err(ApiError::bad_gateway)?;
+                let provider_id = web_optional_string_any(&args, &["providerId", "provider_id"]);
+                let expected_revision =
+                    web_optional_u64(&args, &["expectedRevision", "expected_revision"]);
+                let account_id = web_optional_string_any(&args, &["accountId", "account_id"]);
                 let mut target = resolve_codex_control_account(
                     state,
                     provider_id.as_deref(),
                     expected_revision,
-                    Some(account_id.as_str()),
+                    account_id.as_deref(),
                 )
                 .await?;
-                ensure_codex_control_identity_unchanged(&initial, &target)?;
-                let http = state.http_client().await;
-                let timeout_ms = state.oauth_quota_refresh_timeout_ms().await;
-                let timeout = std::time::Duration::from_millis(timeout_ms.max(1_000) as u64);
-                if credit_id.is_empty() && operation_id.is_none() {
-                    return Err(ApiError::bad_request("operationId is required when the upstream selects the credit"));
-                }
-                let operation_id = operation_id.unwrap_or_else(crate::domain::sharing::quota_cycle::opaque_id);
-                let prepared = prepare_codex_control_credit(state, &mut target, provider_id.as_deref(),
-                    expected_revision, &credit_id, &operation_id).await?;
-                if !prepared.dispatch {
-                    let mut response = prepared.response(true);
-                    if prepared.status == crate::domain::sharing::quota_cycle::ResetCreditStatus::Confirmed {
-                        response["quotaRefreshPending"] = json!(state.redemption_window_pending(&prepared.operation_id).await);
-                    }
-                    return Ok(response);
-                }
-                let redeem_request_id = prepared.request_id;
-                let mut result = crate::clients::oauth::codex_reset_credits::consume_reset_credit_with_request_id(
-                    &http,
-                    target.access_token()?,
-                    Some(&target.workspace_id),
-                    &credit_id,
-                    &redeem_request_id,
-                    timeout,
-                )
-                .await;
-                if matches!(
-                    result,
-                    Err(crate::clients::oauth::codex_reset_credits::BankedResetActionError::UpstreamHttp(401, _))
-                ) {
+                let account_id = target.account.id.clone();
+                if provider_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|value| !value.is_empty())
+                {
                     state
-                        .refresh_managed_account_now_for_generation(
+                        .refresh_managed_account_if_needed_for_generation(
                             ProviderType::CodexOAuth,
                             &account_id,
                             target.account.auth_identity_generation,
                         )
                         .await
                         .map_err(crate::api::providers::map_managed_account_refresh_error)?;
-                    let refreshed = resolve_codex_control_account(
+                    target = resolve_codex_control_account(
                         state,
                         provider_id.as_deref(),
                         expected_revision,
                         Some(account_id.as_str()),
                     )
                     .await?;
-                    ensure_codex_control_identity_unchanged(&target, &refreshed)?;
-                    target = refreshed;
-                    result = crate::clients::oauth::codex_reset_credits::consume_reset_credit_with_request_id(
-                        &http,
-                        target.access_token()?,
-                        Some(&target.workspace_id),
-                        &credit_id,
-                        &redeem_request_id,
-                        timeout,
+                    state
+                        .refresh_codex_quota_for_account(
+                            &account_id,
+                            target.account.auth_identity_generation,
+                            web_optional_bool(&args, &["force"]).unwrap_or(false),
+                        )
+                        .await
+                        .map_err(|error| ApiError::bad_gateway(error.to_string()))?;
+                } else {
+                    let _response = account_quota(
+                        State(state.clone()),
+                        headers.clone(),
+                        Path(account_id.clone()),
+                        Query(AccountQuotaQuery {
+                            refresh: Some(true),
+                            force: web_optional_bool(&args, &["force"]),
+                        }),
                     )
-                    .await;
+                    .await?
+                    .0;
                 }
-                let outcome = state.finish_codex_reset_credit(&prepared.operation_id, result.as_ref().ok(), &account_id)
-                    .await.map_err(ApiError::internal)?;
-                if let Err(error) = result { tracing::warn!(error=%error.message(), "Codex reset outcome awaits reconciliation"); }
-                (outcome, target.account.auth_identity_generation)
-            };
-            let mut response = outcome.response(false);
-            if outcome.status == crate::domain::sharing::quota_cycle::ResetCreditStatus::Confirmed {
-                let refreshed = state.refresh_codex_quota_for_account(&account_id, auth_identity_generation, true).await;
-                response["quotaRefreshPending"] = json!(refreshed.is_err() || state.redemption_window_pending(&outcome.operation_id).await);
-                if let Err(error) = refreshed { tracing::warn!(%error, "confirmed reset awaits quota refresh"); }
-            }
-            Ok(response)
+                let account = state
+                    .find_account_by_id(&account_id)
+                    .await
+                    .ok_or_else(|| ApiError::not_found("codex oauth account not found"))?;
+                Ok(
+                    crate::clients::oauth::quota::codex_banked_reset_status_snapshot(
+                        &account,
+                        crate::infra::time::now_ms() as i64,
+                    ),
+                )
+            })
+            .await
+        }
+        "preview_codex_reset_reconciliation" | "apply_codex_reset_reconciliation" => {
+            Box::pin(async {
+                let provider = web_optional_string_any(&args, &["providerId"]);
+                let account = web_optional_string_any(&args, &["accountId"]);
+                let target = resolve_codex_control_account(
+                    state,
+                    provider.as_deref(),
+                    web_optional_u64(&args, &["expectedRevision"]),
+                    account.as_deref(),
+                )
+                .await?;
+                let id = web_optional_string_any(&args, &["operationId"]);
+                let decision = if command == "apply_codex_reset_reconciliation" {
+                    Some((
+                        web_arg_string_any(&args, &["fingerprint"])?,
+                        web_arg_string_any(&args, &["evidence"])?,
+                        share_usage_operator(state, headers)
+                            .await
+                            .unwrap_or_else(|| "authenticated-server-admin".into()),
+                    ))
+                } else {
+                    None
+                };
+                if id.is_none() && decision.is_none() {
+                    return state
+                        .reset_operations_for_account(&target.account.id)
+                        .await
+                        .map_err(ApiError::bad_request);
+                }
+                let effective = args
+                    .get("effectiveAtMs")
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        v.as_i64().ok_or_else(|| {
+                            ApiError::bad_request("effectiveAtMs must be UTC milliseconds")
+                        })
+                    })
+                    .transpose()?;
+                state
+                    .reconcile_reset_operation(
+                        &target.account.id,
+                        id.ok_or_else(|| ApiError::bad_request("operationId is required"))?,
+                        effective,
+                        web_optional_u64(&args, &["offset"]).unwrap_or(0) as usize,
+                        decision,
+                    )
+                    .await
+                    .map_err(|error| {
+                        if error.is::<crate::state::QuotaPreviewConflict>() {
+                            ApiError::account_quota_preview(error)
+                        } else {
+                            ApiError::conflict(error.to_string())
+                        }
+                    })
+            })
+            .await
+        }
+        "get_codex_banked_reset_operation" => {
+            let id = web_optional_string_any(&args, &["operationId", "operation_id"])
+                .ok_or_else(|| ApiError::bad_request("operationId is required"))?;
+            let shares = state.shares.read().await;
+            let operation = shares
+                .quota_cycle_ledger
+                .operations
+                .get(&id)
+                .ok_or_else(|| ApiError::not_found("reset operation not found"))?;
+            Ok(
+                json!({"operationId":operation.operation_id,"requestId":operation.request_id,
+                "status":operation.status,"confirmedAtMs":operation.confirmed_at_ms,
+                "receipt":operation.result.as_deref().and_then(|value| serde_json::from_str::<Value>(value).ok()),
+                "recoveryRequired":shares.quota_cycle_ledger.redeem_recovery_required,
+                "readOnly":true}),
+            )
+        }
+        "codex_banked_reset_consume" => {
+            Box::pin(async {
+                let provider_id = web_optional_string_any(&args, &["providerId", "provider_id"]);
+                let expected_revision =
+                    web_optional_u64(&args, &["expectedRevision", "expected_revision"]);
+                let account_id = web_optional_string_any(&args, &["accountId", "account_id"]);
+                let credit_id =
+                    web_optional_string_any(&args, &["creditId", "credit_id"]).unwrap_or_default();
+                let operation_id = web_optional_string_any(&args, &["operationId", "operation_id"]);
+                let initial = resolve_codex_control_account(
+                    state,
+                    provider_id.as_deref(),
+                    expected_revision,
+                    account_id.as_deref(),
+                )
+                .await?;
+                if credit_id.is_empty() && operation_id.is_none() {
+                    return Err(ApiError::bad_request(
+                        "operationId is required when the upstream selects the credit",
+                    ));
+                }
+                let operation_id =
+                    operation_id.unwrap_or_else(crate::domain::sharing::quota_cycle::opaque_id);
+                let control = initial.reset_control(provider_id, expected_revision);
+                state
+                    .consume_manual_credit(control, &credit_id, &operation_id)
+                    .await
+                    .map_err(|error| ApiError::conflict(error.to_string()))
             })
             .await
         }
@@ -2485,45 +2487,6 @@ async fn web_invoke_dispatch(
     }
 }
 
-async fn prepare_codex_control_credit(
-    state: &ServerState,
-    target: &mut CodexControlTarget,
-    provider_id: Option<&str>,
-    expected_revision: Option<u64>,
-    credit_id: &str,
-    operation_id: &str,
-) -> Result<crate::state::PreparedResetCredit, ApiError> {
-    if let Some(previous) = state
-        .replay_codex_reset_credit(&target.account, target.incarnation, credit_id, operation_id)
-        .await
-        .map_err(|error| ApiError::conflict(error.to_string()))?
-    {
-        return Ok(previous);
-    }
-    state
-        .refresh_managed_account_if_needed_for_generation(
-            ProviderType::CodexOAuth,
-            &target.account.id,
-            target.account.auth_identity_generation,
-        )
-        .await
-        .map_err(crate::api::providers::map_managed_account_refresh_error)?;
-    let refreshed = resolve_codex_control_account(
-        state,
-        provider_id,
-        expected_revision,
-        Some(&target.account.id),
-    )
-    .await?;
-    ensure_codex_control_identity_unchanged(target, &refreshed)?;
-    refreshed.access_token()?;
-    *target = refreshed;
-    state
-        .prepare_codex_reset_credit(&target.account, target.incarnation, credit_id, operation_id)
-        .await
-        .map_err(|error| ApiError::conflict(error.to_string()))
-}
-
 #[derive(Debug, Clone)]
 struct CodexControlTarget {
     incarnation: u64,
@@ -2533,6 +2496,20 @@ struct CodexControlTarget {
 }
 
 impl CodexControlTarget {
+    fn reset_control(
+        &self,
+        provider_id: Option<String>,
+        revision: Option<u64>,
+    ) -> crate::state::ResetControl {
+        crate::state::ResetControl {
+            account_id: self.account.id.clone(),
+            incarnation: self.incarnation,
+            generation: self.account.auth_identity_generation,
+            workspace: self.workspace_id.clone(),
+            provider: provider_id.filter(|id| !id.trim().is_empty()).zip(revision),
+        }
+    }
+
     fn access_token(&self) -> Result<&str, ApiError> {
         self.account
             .access_token
@@ -2732,23 +2709,6 @@ async fn resolve_codex_control_account(
         ));
     }
     codex_control_target(account.clone(), &accounts)
-}
-
-fn ensure_codex_control_identity_unchanged(
-    before: &CodexControlTarget,
-    after: &CodexControlTarget,
-) -> Result<(), ApiError> {
-    if before.incarnation != after.incarnation
-        || before.account.id != after.account.id
-        || before.account.auth_identity_generation != after.account.auth_identity_generation
-        || before.workspace_id != after.workspace_id
-    {
-        return Err(ApiError::conflict_code(
-            "tokenswitch_provider_account_identity_stale",
-            "OpenAI OAuth account identity changed while consuming a reset credit",
-        ));
-    }
-    Ok(())
 }
 
 fn codex_control_target(

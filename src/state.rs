@@ -28,10 +28,6 @@ use crate::clients::oauth::codebuddy::{
 use crate::clients::oauth::codex_device::{
     CodexDeviceFlowStore, CodexDevicePollLease, CodexDevicePollResult, PendingCodexDeviceFlow,
 };
-use crate::clients::oauth::codex_reset_credits::{
-    select_auto_reset_credit, stable_auto_reset_redeem_request_id, AutoResetCreditCandidate,
-    BankedResetActionError,
-};
 use crate::clients::oauth::copilot_device;
 use crate::clients::oauth::grok_device::{
     GrokDeviceFlowStore, GrokDevicePollLease, GrokDevicePollResult, PendingGrokDeviceFlow,
@@ -162,6 +158,9 @@ pub use account_checkin::spawn_account_checkin;
 pub(crate) use account_checkin::CheckinControlError;
 mod antigravity_retirement;
 mod background;
+mod codex_banked_reset;
+pub use codex_banked_reset::spawn_codex_banked_resets;
+pub(crate) use codex_banked_reset::{ResetControl, ResetPolicyChange};
 mod codex_quota;
 mod codex_refresh_claim;
 mod grok_media_resident;
@@ -439,20 +438,6 @@ fn share_model_cooldown_key(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CodexAutoResetContext {
-    account_incarnation: u64,
-    share_id: String,
-    share_revision: u64,
-    provider_id: String,
-    provider_revision: u64,
-    runtime_fingerprint: String,
-    account_id: String,
-    auth_identity_generation: u64,
-    workspace_id: String,
-    candidate: AutoResetCreditCandidate,
-}
-
 pub(crate) struct CodexBankedResetFileLock {
     file: std::fs::File,
 }
@@ -463,46 +448,6 @@ impl Drop for CodexBankedResetFileLock {
     }
 }
 
-fn ensure_codex_auto_reset_account_matches(
-    context: &CodexAutoResetContext,
-    account: &Account,
-) -> anyhow::Result<()> {
-    if account.provider_type != ProviderType::CodexOAuth
-        || account.id != context.account_id
-        || account.auth_identity_generation != context.auth_identity_generation
-        || effective_codex_workspace_id(account).as_deref() != Some(context.workspace_id.as_str())
-    {
-        anyhow::bail!("Codex OAuth account identity changed before banked reset consume");
-    }
-    Ok(())
-}
-
-async fn consume_auto_reset_credit(
-    http: &reqwest::Client,
-    account: &Account,
-    context: &CodexAutoResetContext,
-    redeem_request_id: &str,
-    timeout: Duration,
-) -> Result<
-    crate::clients::oauth::codex_reset_credits::ConsumeResetCreditResult,
-    BankedResetActionError,
-> {
-    let access_token = account
-        .access_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or(BankedResetActionError::RequestFailed)?;
-    crate::clients::oauth::codex_reset_credits::consume_reset_credit_with_request_id(
-        http,
-        access_token,
-        Some(&context.workspace_id),
-        &context.candidate.credit_id,
-        redeem_request_id,
-        timeout,
-    )
-    .await
-}
 #[cfg(test)]
 pub(crate) async fn install_openai_test_jwk(jwk: jsonwebtoken::jwk::Jwk) {
     crate::clients::oauth::openai_jwks::install_test_jwk(jwk).await;
@@ -1150,6 +1095,7 @@ pub struct ServerStateInner {
     managed_account_refreshes: ManagedAccountRefreshCoordinator,
     pub account_refresh_locks: AccountRefreshLocks,
     codex_banked_reset_locks: AccountRefreshLocks,
+    codex_reset_runtime: codex_banked_reset::ResetRuntime,
     buddy_checkin_locks: AccountRefreshLocks,
     native_refresh_receipt_journal: Mutex<NativeRefreshReceiptJournal>,
     pub account_in_flight: Arc<AccountInFlightTracker>,
@@ -6871,185 +6817,6 @@ impl ServerStateInner {
         .context("join Codex banked reset file lock task")?
     }
 
-    pub(crate) async fn maybe_auto_consume_banked_reset_for_share(
-        self: &Arc<Self>,
-        share_id: &str,
-    ) -> anyhow::Result<bool> {
-        let Some(initial) = self.codex_auto_reset_context(share_id).await else {
-            return Ok(false);
-        };
-        let _process_lock = self.lock_codex_banked_reset(&initial.account_id).await;
-        let _file_lock = self
-            .acquire_codex_banked_reset_file_lock(&initial.account_id)
-            .await?;
-        let Some(current) = self.codex_auto_reset_context(share_id).await else {
-            return Ok(false);
-        };
-        if current != initial {
-            return Ok(false);
-        }
-
-        let operation_id = stable_auto_reset_redeem_request_id(
-            &current.share_id,
-            &current.runtime_fingerprint,
-            &current.workspace_id,
-            &current.candidate.credit_id,
-        );
-        let timeout_ms = self.oauth_quota_refresh_timeout_ms().await;
-        let timeout = Duration::from_millis(timeout_ms.max(1_000) as u64);
-        let http = self.http_client().await;
-        let mut account = self
-            .find_account_for_provider(ProviderType::CodexOAuth, &current.account_id)
-            .await
-            .context("bound Codex OAuth account disappeared before reset consume")?;
-        ensure_codex_auto_reset_account_matches(&current, &account)?;
-        let prepared = self
-            .prepare_codex_reset_credit(
-                &account,
-                current.account_incarnation,
-                &current.candidate.credit_id,
-                &operation_id,
-            )
-            .await?;
-        if !prepared.dispatch {
-            // Never repeat an uncertain consume. A confirmed receipt can be
-            // refreshed read-only without spending another credit.
-            if prepared.status == crate::domain::sharing::quota_cycle::ResetCreditStatus::Confirmed
-            {
-                self.refresh_codex_quota_for_account(
-                    &current.account_id,
-                    current.auth_identity_generation,
-                    true,
-                )
-                .await
-                .unwrap_or_else(
-                    |error| tracing::warn!(%error, "confirmed reset replay awaits quota refresh"),
-                );
-            }
-            return Ok(false);
-        }
-        let redeem_request_id = prepared.request_id;
-        let mut result =
-            consume_auto_reset_credit(&http, &account, &current, &redeem_request_id, timeout).await;
-        if matches!(result, Err(BankedResetActionError::UpstreamHttp(401, _))) {
-            self.refresh_managed_account_now_for_generation(
-                ProviderType::CodexOAuth,
-                &current.account_id,
-                current.auth_identity_generation,
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("Codex OAuth refresh failed: {error:?}"))?;
-            let Some(after_refresh) = self.codex_auto_reset_context(share_id).await else {
-                return Ok(false);
-            };
-            if after_refresh != current {
-                return Ok(false);
-            }
-            account = self
-                .find_account_for_provider(ProviderType::CodexOAuth, &current.account_id)
-                .await
-                .context("bound Codex OAuth account disappeared after reset auth refresh")?;
-            ensure_codex_auto_reset_account_matches(&current, &account)?;
-            result =
-                consume_auto_reset_credit(&http, &account, &current, &redeem_request_id, timeout)
-                    .await;
-        }
-        let outcome = self
-            .finish_codex_reset_credit(
-                &prepared.operation_id,
-                result.as_ref().ok(),
-                &current.account_id,
-            )
-            .await?;
-        let result = result.map_err(|error| anyhow::anyhow!(error.message()))?;
-        if outcome.status != crate::domain::sharing::quota_cycle::ResetCreditStatus::Confirmed {
-            return Ok(false);
-        }
-        if let Err(error) = self
-            .refresh_codex_quota_for_account(
-                &current.account_id,
-                current.auth_identity_generation,
-                true,
-            )
-            .await
-        {
-            tracing::warn!(%error, operation_id=%prepared.operation_id, "confirmed automatic reset awaits quota refresh");
-        }
-        tracing::info!(
-            share_id = %current.share_id,
-            provider_id = %current.provider_id,
-            account_id = %current.account_id,
-            redeem_request_id = %result.redeem_request_id,
-            windows_reset = ?result.windows_reset,
-            "automatically consumed a Share-scoped Codex banked reset credit"
-        );
-        Ok(true)
-    }
-
-    async fn codex_auto_reset_context(&self, share_id: &str) -> Option<CodexAutoResetContext> {
-        let share = self.shares.read().await.get(share_id).cloned()?;
-        if !share.enabled || share.status != "active" || !share.auto_consume_banked_reset {
-            return None;
-        }
-        let provider_id = share
-            .bindings
-            .iter()
-            .find(|binding| binding.app == AppKind::Codex)
-            .map(|binding| binding.provider_id.clone())
-            .or_else(|| (share.app == AppKind::Codex).then(|| share.provider_id.clone()))?;
-        let providers = self.providers.read().await;
-        let provider = providers
-            .providers
-            .iter()
-            .find(|provider| {
-                provider.app == AppKind::Codex
-                    && provider.provider.id == provider_id
-                    && provider.provider_type == ProviderType::CodexOAuth
-                    && surface_enabled(&provider.provider)
-            })?
-            .clone();
-        let runtime_fingerprint = providers
-            .runtime_plan(AppKind::Codex, &provider_id)?
-            .runtime_fingerprint
-            .clone();
-        drop(providers);
-        let (ProviderType::CodexOAuth, account_id) = managed_account_binding(&provider)? else {
-            return None;
-        };
-        let accounts = self.accounts.read().await;
-        let account_incarnation = accounts.account_incarnation(account_id)?;
-        let account = accounts
-            .find_for_provider(ProviderType::CodexOAuth, Some(account_id))?
-            .clone();
-        drop(accounts);
-        if account.needs_relogin {
-            return None;
-        }
-        let workspace_id = effective_codex_workspace_id(&account)?;
-        let snapshot = crate::clients::oauth::quota::codex_banked_reset_status_snapshot(
-            &account,
-            crate::infra::time::now_ms() as i64,
-        );
-        let candidate = select_auto_reset_credit(
-            &snapshot,
-            &workspace_id,
-            crate::infra::time::now_ms() as i64,
-            share.banked_reset_expiry_lead_minutes,
-        )?;
-        Some(CodexAutoResetContext {
-            account_incarnation,
-            share_id: share.id,
-            share_revision: share.config_revision,
-            provider_id,
-            provider_revision: provider.resource.revision,
-            runtime_fingerprint,
-            account_id: account.id,
-            auth_identity_generation: account.auth_identity_generation,
-            workspace_id,
-            candidate,
-        })
-    }
-
     pub(crate) async fn refresh_bound_account_quota_for_generation(
         self: &Arc<Self>,
         provider_type: ProviderType,
@@ -7248,10 +7015,26 @@ impl ServerStateInner {
         auth_identity_generation: u64,
         force: bool,
     ) -> anyhow::Result<()> {
-        self.refresh_managed_account_if_needed_for_generation(
+        self.refresh_bound_codex_quota(account_id, auth_identity_generation, force, None)
+            .await
+    }
+
+    async fn refresh_bound_codex_quota(
+        self: &Arc<Self>,
+        account_id: &str,
+        auth_identity_generation: u64,
+        force: bool,
+        expected_incarnation: Option<u64>,
+    ) -> anyhow::Result<()> {
+        self.refresh_managed_account_inner(
             ProviderType::CodexOAuth,
             account_id,
-            auth_identity_generation,
+            Some(auth_identity_generation),
+            false,
+            expected_incarnation.map_or(
+                ManagedAccountRefreshAccess::BoundAccount,
+                ManagedAccountRefreshAccess::BoundIncarnation,
+            ),
         )
         .await
         .map_err(|error| anyhow::anyhow!("Codex quota token refresh failed: {error:?}"))?;
@@ -7268,7 +7051,9 @@ impl ServerStateInner {
             .cloned()
             .context("Codex OAuth account disappeared before quota refresh")?;
         drop(accounts);
-        if account_before_refresh.auth_identity_generation != auth_identity_generation {
+        if account_before_refresh.auth_identity_generation != auth_identity_generation
+            || expected_incarnation.is_some_and(|i| i != incarnation)
+        {
             anyhow::bail!("Codex OAuth account identity changed before quota refresh");
         }
         let now = crate::infra::time::now_ms() as i64;
@@ -7292,10 +7077,12 @@ impl ServerStateInner {
             && account_has_refresh_token(&active_account)
         {
             _refresh_guard.release();
-            self.refresh_managed_account_now_for_generation(
+            self.refresh_managed_account_inner(
                 ProviderType::CodexOAuth,
                 account_id,
-                auth_identity_generation,
+                Some(auth_identity_generation),
+                true,
+                ManagedAccountRefreshAccess::BoundIncarnation(incarnation),
             )
             .await
             .map_err(|error| anyhow::anyhow!("Codex quota OAuth recovery failed: {error:?}"))?;
@@ -7849,6 +7636,7 @@ impl ServerStateInner {
             managed_account_refreshes: ManagedAccountRefreshCoordinator::default(),
             account_refresh_locks: AccountRefreshLocks::default(),
             codex_banked_reset_locks: AccountRefreshLocks::default(),
+            codex_reset_runtime: Default::default(),
             buddy_checkin_locks: AccountRefreshLocks::default(),
             native_refresh_receipt_journal: Mutex::new(NativeRefreshReceiptJournal::default()),
             account_in_flight: Arc::new(AccountInFlightTracker::default()),
@@ -10003,6 +9791,9 @@ impl ServerStateInner {
     }
 
     pub(crate) fn emit_oauth_quota_updated_event(&self, account: &Account, success: bool) {
+        if account.provider_type == ProviderType::CodexOAuth && success {
+            self.codex_reset_runtime.wake.notify_one();
+        }
         self.emit_event(
             ServerEvent::new("oauth-quota-updated", "quota")
                 .auth_provider(oauth_quota_auth_provider_label(account.provider_type))
@@ -32731,7 +32522,7 @@ mod tests {
         fs::remove_dir_all(config_dir).unwrap();
     }
 
-    fn active_codex_test_account(
+    pub(super) fn active_codex_test_account(
         account_id: &str,
         workspace_id: &str,
     ) -> crate::domain::accounts::store::UpsertAccountInput {
@@ -32754,7 +32545,7 @@ mod tests {
         .unwrap()
     }
 
-    fn active_codex_test_provider(provider_id: &str, account_id: &str) -> Provider {
+    pub(super) fn active_codex_test_provider(provider_id: &str, account_id: &str) -> Provider {
         Provider {
             id: provider_id.to_string(),
             name: provider_id.to_string(),
@@ -37854,7 +37645,7 @@ mod tests {
         assert!(orphan.get("clientVersion").is_none());
     }
 
-    fn test_state() -> ServerState {
+    pub(super) fn test_state() -> ServerState {
         // Restart tests keep this directory after dropping the first state and its lock.
         test_state_at(create_test_config_dir("state-test"))
     }
@@ -38072,7 +37863,11 @@ mod tests {
         drop(recovered);
     }
 
-    fn test_state_at(config_dir: PathBuf) -> ServerState {
+    pub(super) async fn isolate_reset_test_http(state: &ServerState) {
+        *state.http_client.write().await = crate::infra::http::loopback_http_fixture_client();
+    }
+
+    pub(super) fn test_state_at(config_dir: PathBuf) -> ServerState {
         try_test_state_at(config_dir).unwrap()
     }
 
@@ -40850,7 +40645,7 @@ mod tests {
         assert!(tracker.get("share-0", "runtime", "model", 3_000).is_none());
     }
 
-    fn share(id: &str, auto_start: bool, enabled: bool, status: &str) -> Share {
+    pub(super) fn share(id: &str, auto_start: bool, enabled: bool, status: &str) -> Share {
         Share {
             id: id.to_string(),
             capacity_pool_id: format!("cp-{id}"),

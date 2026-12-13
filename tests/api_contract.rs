@@ -12043,6 +12043,8 @@ async fn codex_provider_control_commands_require_expected_revision() {
             json!({"emails": ["recipient@example.com"]}),
         ),
         ("codex_banked_reset_status", json!({})),
+        ("get_codex_banked_reset_policy", json!({})),
+        ("set_codex_banked_reset_policy", json!({})),
         (
             "codex_banked_reset_consume",
             json!({"creditId": "credit-a"}),
@@ -12066,6 +12068,95 @@ async fn codex_provider_control_commands_require_expected_revision() {
             "{command}"
         );
     }
+}
+
+#[tokio::test]
+async fn codex_banked_reset_policy_commands_require_admin_and_both_revisions() {
+    let state = test_state();
+    state.mutate_accounts_immediate(|accounts|{
+        let mut input=test_account_input("policy-account",ProviderType::CodexOAuth);
+        input.profile=Some(json!({
+            "verifiedOpenAiClaims":{"subject":"policy-subject","chatgpt_account_id":"workspace"},
+            "codexWorkspaceProvenance":{"workspaceId":"workspace","source":"test_fixture"}
+        }));
+        accounts.upsert(input);
+    }).await.unwrap();
+    let stored = state
+        .upsert_provider_command(
+            AppKind::Codex,
+            Provider {
+                id: "reset-policy".into(),
+                name: "Reset policy".into(),
+                settings_config: json!({}),
+                category: None,
+                meta: Some(ProviderMeta {
+                    provider_type: Some("codex_oauth".into()),
+                    auth_binding: Some(AuthBinding {
+                        source: Some("account".into()),
+                        auth_provider: Some("codex_oauth".into()),
+                        account_id: Some("policy-account".into()),
+                        auth_identity_generation: Some(1),
+                    }),
+                    ..Default::default()
+                }),
+                extra: Default::default(),
+            },
+            Some(ProfileId::parse("codex.openai_oauth").unwrap()),
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let app = app_router(state);
+    let token = setup_and_login(&app).await;
+    let target = json!({"providerId":"reset-policy","accountId":"policy-account","expectedRevision":stored.resource.revision});
+    let get = "/web-api/invoke/get_codex_banked_reset_policy";
+    let set = "/web-api/invoke/set_codex_banked_reset_policy";
+    let request = |uri: &str, body: Value, auth: bool| {
+        app.clone().oneshot(json_request(
+            Method::POST,
+            uri,
+            body,
+            auth.then_some(token.as_str()),
+        ))
+    };
+    for path in [get, set] {
+        assert_eq!(
+            request(path, target.clone(), false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let response = request(get, target.clone(), true).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut policy = json_body(response).await;
+    assert_eq!(policy["mode"], "disabled");
+    assert_eq!(policy["leadMinutes"], 3);
+    assert_eq!(policy["workspaceId"], "workspace");
+    policy
+        .as_object_mut()
+        .unwrap()
+        .extend(target.as_object().unwrap().clone());
+    policy["mode"] = json!("before_expiry");
+    for invalid in [0, 10081] {
+        policy["leadMinutes"] = json!(invalid);
+        assert_eq!(
+            request(set, policy.clone(), true).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    policy["leadMinutes"] = json!(1);
+    let response = request(set, policy.clone(), true).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = json_body(response).await;
+    assert_eq!(updated["mode"], "before_expiry");
+    assert_eq!(updated["leadMinutes"], 1);
+    assert_eq!(updated["policyRevision"], 1);
+    assert_eq!(
+        request(set, policy, true).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
 }
 
 #[tokio::test]

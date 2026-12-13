@@ -208,6 +208,16 @@ fn outbound_client_builder_for_proxy(
 }
 
 #[cfg(test)]
+pub(crate) fn loopback_http_fixture_client() -> reqwest::Client {
+    // Plain HTTP fixtures use 127.0.0.1. Prevent any fallback to HTTPS
+    // production endpoints, including OAuth recovery and quota probes.
+    direct_client_builder()
+        .proxy(reqwest::Proxy::https("http://127.0.0.1:1").unwrap())
+        .build()
+        .unwrap()
+}
+
+#[cfg(test)]
 pub(crate) fn test_outbound_client_builder_with_proxy(
     value: &str,
 ) -> anyhow::Result<reqwest::ClientBuilder> {
