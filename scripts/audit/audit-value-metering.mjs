@@ -57,7 +57,7 @@ const pairs = registry.profiles.flatMap(profile => {
     registry.customPolicies.find(policy => policy.customPolicyId === binding.customPolicyId).allowedDriverIds;
   return drivers.filter(driverId => strategy.has(driverId)).map(driverId => ({
     profileId: profile.profileId, driverId, strategy: strategy.get(driverId),
-    transports: driverId === "oauth.openai_codex" || driverId === "oauth.grok_responses" ? ["http", "sse", "websocket"] :
+    transports: driverId === "oauth.openai_codex" || driverId === "oauth.grok_responses" || profile.profileId === "codex.openai_api_key" ? ["http", "sse", "websocket"] :
       ["http", "sse"],
     acceptance: "live_pending",
   }));

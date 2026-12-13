@@ -68,10 +68,12 @@ pub fn price_resources(
             return Ok(total);
         }
         let base = key.split('/').next().ok_or(ValueError::UsageUnavailable)?;
-        let rate = rates
-            .get(key)
-            .or_else(|| rates.get(base))
-            .ok_or(ValueError::PriceUnavailable)?;
+        let rate = if key.contains("/codex-v1/") {
+            rates.get(key).filter(|rate| rate.as_str() != "0")
+        } else {
+            rates.get(key).or_else(|| rates.get(base))
+        }
+        .ok_or(ValueError::PriceUnavailable)?;
         unsigned_decimal(rate)?
             .checked_mul(i128::from(*count))
             .and_then(|amount| total.checked_add(amount))
@@ -82,6 +84,14 @@ pub fn price_resources(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResourcePlan {
+    /// Set by the authoritative Share admission, never read from a client request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_tool_billing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft_limit: bool,
+    /// Executable limits and price dimensions derived from the final outbound request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_tools: Option<super::codex_tools::HostedToolRequest>,
     /// Gemini explicitly requests only text output; image understanding stays
     /// available even on image-capable models.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -110,6 +120,8 @@ pub struct ResourcePlan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResourceUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_receipt: Option<super::codex_tools::HostedToolReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_id: Option<String>,
     pub quantities: BTreeMap<String, u64>,
@@ -310,6 +322,7 @@ mod tests {
             ..Default::default()
         };
         let mut usage = ResourceUsage {
+            codex_receipt: None,
             response_id: None,
             quantities: BTreeMap::from([
                 ("audio.input_token".into(), 60),

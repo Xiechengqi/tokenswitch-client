@@ -29,6 +29,159 @@ struct PermissionRow {
     available: bool,
     selected: bool,
     needs_reconfirm: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    codex_billing: Vec<CodexBillingCoverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usd_available: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexBillingCoverage {
+    app: String,
+    binding: String,
+    status: &'static str,
+    routes: Vec<String>,
+}
+
+fn codex_billing_coverage(
+    runtime: &crate::domain::providers::runtime::ProviderRuntimePlan,
+    app: AppKind,
+    op: ShareOperation,
+    binding: String,
+    store_scope: &str,
+    snapshot: Option<&PricingSnapshot>,
+    negotiated: bool,
+) -> CodexBillingCoverage {
+    use crate::domain::usage::value_pricing::codex_tools::verification_key;
+    let mut result = CodexBillingCoverage {
+        app: app_name(app),
+        binding,
+        status: "price",
+        routes: Vec::new(),
+    };
+    if !negotiated {
+        result.status = "upgrade";
+        return result;
+    }
+    if op.resource() == "tool.code_execution" {
+        result.status = "container";
+        return result;
+    }
+    let Some(snapshot) = snapshot else {
+        return result;
+    };
+    use crate::domain::providers::{
+        model::DEFAULT_CODEX_IMAGE_RESPONSES_MODEL, runtime::RuntimeModelPolicy,
+    };
+    use crate::domain::usage::value_pricing::codex_tools::{image_model, OUTBOUND_WEB_SEARCH};
+    let fixed = match &runtime.model_policy {
+        RuntimeModelPolicy::Single { upstream_model } => Some(upstream_model.as_str()),
+        _ => None,
+    };
+    let native_images = runtime
+        .driver_options
+        .get("codexImageTransport")
+        .is_some_and(|v| v == "images");
+    let image_driver = fixed
+        .or_else(|| {
+            runtime
+                .driver_options
+                .get("codexImageResponsesModel")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or(DEFAULT_CODEX_IMAGE_RESPONSES_MODEL);
+    let prefix = format!("{}/codex-v1/", op.resource());
+    let mut priced = false;
+    for (name, model) in &snapshot.models {
+        for (key, rate) in &model.resources {
+            let Some(tail) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some((surface, variant)) = tail.split_once('/') else {
+                continue;
+            };
+            let verified = |key: &str| {
+                model
+                    .resources
+                    .get(&verification_key(&result.binding, key))
+                    .is_some_and(|v| v == "0")
+            };
+            let is_image = matches!(
+                op,
+                ShareOperation::ImageEdit | ShareOperation::ImageGenerate
+            );
+            let execution_model = match surface {
+                "http" | "ws" => fixed,
+                "images" if is_image && native_images => variant.split('/').next(),
+                "images-bridge" if is_image && !native_images => Some(image_driver),
+                _ => continue,
+            };
+            if rate == "0"
+                || execution_model.is_some_and(|m| {
+                    snapshot.exact_aliases.get(m).map_or(m, String::as_str) != name
+                })
+            {
+                continue;
+            }
+            if surface != "images" && model.supported_tiers().next().is_none() {
+                continue;
+            }
+            let mut covered = verified(key);
+            match op {
+                ShareOperation::ImageEdit => {
+                    let Some((image, input)) = variant.split_once("/reference/") else {
+                        continue;
+                    };
+                    if !image_model(image)
+                        || !matches!(input, "high/plain" | "high/mask" | "low/plain" | "low/mask")
+                    {
+                        continue;
+                    }
+                    let output = format!("{prefix}{surface}/{image}/1024x1024/medium");
+                    if model.resources.get(&output).is_none_or(|r| r == "0") {
+                        continue;
+                    }
+                    covered &= verified(&output);
+                }
+                ShareOperation::ImageGenerate
+                    if !variant
+                        .strip_suffix("/1024x1024/medium")
+                        .is_some_and(image_model) =>
+                {
+                    continue
+                }
+                ShareOperation::WebSearch if variant != OUTBOUND_WEB_SEARCH => continue,
+                ShareOperation::FileSearch
+                    if !variant.split_once('/').is_some_and(|(scope, id)| {
+                        scope == store_scope
+                            && id.len() == 64
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    }) =>
+                {
+                    continue
+                }
+                _ => {}
+            }
+            priced = true;
+            if covered && result.routes.len() < 32 {
+                let route = format!("{name} · {surface}");
+                if !result.routes.contains(&route) {
+                    result.routes.push(route);
+                }
+            }
+        }
+    }
+    result.status = if !result.routes.is_empty() {
+        "ready"
+    } else if priced {
+        "verification"
+    } else {
+        "price"
+    };
+    result
 }
 
 struct GrantProposal {
@@ -305,14 +458,74 @@ impl ServerStateInner {
                 .as_ref()
                 .and_then(|map| map.get(email));
             unavailable = bindings_unavailable(&draft, &terms, &providers);
+            let usd = eligible_bindings(&draft, &terms, &providers).any(|b| {
+                providers
+                    .runtime_plan(b.app, &b.provider_id)
+                    .is_some_and(|p| p.driver_id.as_str() == "oauth.openai_codex")
+            });
+            let snapshot = if usd && ready {
+                tariff(&self.config_dir, &config, &draft)?
+            } else {
+                None
+            };
+            let negotiated = usd && self.codex_tools_negotiated(&config).await;
+            let store_scope =
+                crate::domain::usage::value_pricing::codex_tools::store_scope(share_id, email);
             for operation in ShareOperation::ALL {
                 let bindings = available_bindings(&draft, &terms, &providers, &accounts, operation);
                 let selected = saved.is_some_and(|p| p.allowed_operations.contains(&operation));
                 if selected || !bindings.is_empty() {
                     let approved = saved.and_then(|p| p.operation_bindings.get(&operation));
+                    let mut codex_billing = Vec::new();
+                    let mut available = !bindings.is_empty();
+                    if usd
+                        && crate::domain::usage::value_pricing::codex_tools::billed_operation(
+                            &operation,
+                        )
+                    {
+                        for binding in &bindings {
+                            let Some(source) = draft
+                                .bindings
+                                .iter()
+                                .find(|b| app_name(b.app) == binding.app)
+                            else {
+                                continue;
+                            };
+                            let Some(runtime) =
+                                providers.runtime_plan(source.app, &source.provider_id)
+                            else {
+                                continue;
+                            };
+                            if runtime.driver_id.as_str() != "oauth.openai_codex" {
+                                continue;
+                            }
+                            let id = config
+                                .registered_router_identity()
+                                .map(|i| i.installation_id.as_str())
+                                .unwrap_or_default();
+                            let fingerprint =
+                                crate::domain::usage::value_pricing::codex_tools::billing_binding(
+                                    id,
+                                    &binding_fingerprint(&runtime),
+                                );
+                            codex_billing.push(codex_billing_coverage(
+                                &runtime,
+                                source.app,
+                                operation,
+                                fingerprint,
+                                &store_scope,
+                                snapshot.as_ref().map(|(_, s)| s.as_ref()),
+                                negotiated,
+                            ));
+                        }
+                        available = bindings.len() > codex_billing.len()
+                            || codex_billing.iter().any(|b| b.status == "ready");
+                    }
                     rows.push(PermissionRow {
                         operation,
                         available: !bindings.is_empty(),
+                        usd_available: (!codex_billing.is_empty()).then_some(available),
+                        codex_billing,
                         selected,
                         needs_reconfirm: selected
                             && bindings

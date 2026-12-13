@@ -677,7 +677,7 @@ fn value_quota_v8_upgrade_preserves_evidence_and_derives_the_original_account_cl
         .unwrap();
     tx.commit().unwrap();
     // Recreate the published v8 layout without touching its migration/checksum.
-    conn.execute_batch("DROP INDEX value_quota_status_time_idx;
+    conn.execute_batch("DROP TABLE value_quota_tool_charges; DROP INDEX value_quota_status_time_idx;
         DROP INDEX value_quota_uncompacted_time_idx;
         DROP INDEX quota_facts_account_idx;
         ALTER TABLE quota_metering_facts DROP COLUMN account_started_at_ms;
@@ -755,6 +755,7 @@ fn value_quota_no_output_guard_log_and_materialization_exclude_input_estimates()
                     ..Default::default()
                 }),
                 resources: Some(crate::domain::usage::value_pricing::ResourceUsage {
+                    codex_receipt: None,
                     response_id: None,
                     quantities: BTreeMap::from([("image.output".into(), 1)]),
                     source: "upstream.protocol".into(),

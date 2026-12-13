@@ -129,6 +129,9 @@ fn zero_quantity_audio_dimensions_price_through_the_normal_text_path() {
     ]);
     let a = Admission {
         resource_plan: Some(crate::domain::usage::value_pricing::ResourcePlan {
+            codex_tools: None,
+            soft_limit: false,
+            codex_tool_billing: false,
             text_output_only: false,
             gemini_image_input: false,
             invalid_reason: None,
@@ -146,6 +149,7 @@ fn zero_quantity_audio_dimensions_price_through_the_normal_text_path() {
     evidence::record_admission(&tx, &a, true).unwrap();
     let mut log = unpriced_log(&scope, "audio-zero", "model", Some((100, 50)));
     log.value_resources = Some(crate::domain::usage::value_pricing::ResourceUsage {
+        codex_receipt: None,
         response_id: None,
         quantities: zero,
         source: "upstream.protocol".into(),
@@ -245,6 +249,7 @@ fn capture_never_downgrades_a_not_sent_fact_and_counts_post_cutoff_rejections() 
     let mut resource = unpriced_log(&scope, "hole-resource", "model", None);
     resource.status_code = 429;
     resource.value_resources = Some(crate::domain::usage::value_pricing::ResourceUsage {
+        codex_receipt: None,
         response_id: None,
         quantities: BTreeMap::from([("tool.web_search".into(), 1)]),
         source: "upstream.protocol".into(),

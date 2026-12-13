@@ -247,6 +247,9 @@ pub struct CapabilityRejection {
 impl CapabilityRejection {
     pub fn from_message(message: &str) -> Option<Self> {
         let code = match message {
+            detailed if detailed.starts_with("CAPABILITY_REQUEST_INVALID: ") => {
+                "CAPABILITY_REQUEST_INVALID"
+            }
             "SHARE_CAPABILITY_DISABLED" => "SHARE_CAPABILITY_DISABLED",
             "CAPABILITY_NOT_SUPPORTED" => "CAPABILITY_NOT_SUPPORTED",
             "CAPABILITY_CONTEXT_REQUIRED" => "CAPABILITY_CONTEXT_REQUIRED",

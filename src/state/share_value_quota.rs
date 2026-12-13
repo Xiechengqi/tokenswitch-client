@@ -1318,6 +1318,38 @@ impl ServerStateInner {
             .and_then(|s| email.and_then(|e| s.user_grants.get(&e.to_ascii_lowercase())))
             .is_some_and(|g| g.active && g.policy.value_quota.is_some())
     }
+    pub(super) async fn codex_tools_negotiated(&self, config: &ServerConfig) -> bool {
+        self.router_quota_capability
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|(base, id, at, c)| {
+                c.grant_capabilities
+                    && c.codex_hosted_tools
+                    && at.elapsed() < Duration::from_secs(300)
+                    && config.router_api_base() == Some(base.as_str())
+                    && config
+                        .registered_router_identity()
+                        .is_some_and(|i| i.installation_id == *id)
+            })
+    }
+
+    pub(crate) async fn share_uses_codex_tool_billing(&self, context: &UsageLogContext) -> bool {
+        let (Some(id), Some(email)) = (&context.share_id, &context.user_email) else {
+            return false;
+        };
+        self.shares
+            .read()
+            .await
+            .get(id)
+            .filter(|s| s.grant_capabilities.is_some())
+            .and_then(|s| s.user_grants.get(&email.to_ascii_lowercase()))
+            .is_some_and(|g| {
+                g.active
+                    && g.manager != ShareGrantManager::RouterShareMarket
+                    && g.policy.value_quota.is_some()
+            })
+    }
     /// Market seats bind money to the price: an unpriced model is refused
     /// before send. Owner-managed grants meter it as an explicit $0 attempt.
     pub(crate) async fn share_value_quota_requires_price(
@@ -1815,8 +1847,14 @@ impl ServerStateInner {
             None => serde_json::json!({}),
         };
         if self.resource_value_router_negotiated().await {
-            payload["supportedTariffPolicies"] =
-                serde_json::json!(["api-equivalent-v1", "api-equivalent-v2"]);
+            let mut policies = vec!["api-equivalent-v1", "api-equivalent-v2"];
+            if self
+                .codex_tools_negotiated(&self.config_snapshot().await)
+                .await
+            {
+                policies.push(crate::domain::usage::value_pricing::codex_tools::POLICY);
+            }
+            payload["supportedTariffPolicies"] = serde_json::json!(policies);
         }
         let request =
             client::signed_canonical_request(identity, "share_value_pricing_fetch", payload)?;
@@ -2250,7 +2288,19 @@ impl ServerStateInner {
         };
         let config_dir = self.config_dir.clone();
         let model = model.to_owned();
-        let quantities = plan.quantities.clone();
+        let mut plan = plan.clone();
+        if self.share_uses_codex_tool_billing(context).await
+            && (!self.codex_tools_negotiated(&config).await
+                || crate::domain::usage::value_pricing::codex_tools::activate(
+                    &mut plan,
+                    share_id,
+                    email,
+                    &scope.installation_id,
+                )
+                .is_err())
+        {
+            return false;
+        }
         let tier = crate::domain::usage::value_pricing::canonical_service_tier(
             context.effective_service_tier.as_deref(),
         )
@@ -2260,15 +2310,15 @@ impl ServerStateInner {
             else {
                 return false;
             };
-            snapshot.schema_version == 2
-                && snapshot.model(&model).is_ok_and(|price| {
-                    price.supports_tier(tier)
-                        && crate::domain::usage::value_pricing::price_resources(
-                            &price.resources,
-                            &quantities,
-                        )
-                        .is_ok()
-                })
+            let price=if plan.codex_tool_billing {
+                snapshot.models.get(snapshot.exact_aliases.get(&model).unwrap_or(&model)).map(|price| &**price)
+            }else{snapshot.model(&model).ok()};
+            snapshot.schema_version == 2 && price.is_some_and(|price| {
+                price.supports_tier(tier)
+                    && crate::domain::usage::value_pricing::price_resources(&price.resources,&plan.quantities).is_ok()
+                    && plan.codex_tools.as_ref().and_then(|t|t.verified_binding.as_ref()).is_none_or(|binding|
+                        plan.quantities.keys().all(|key|price.resources.get(&crate::domain::usage::value_pricing::codex_tools::verification_key(binding,key)).is_some_and(|v|v=="0")))
+            })
         })
         .await
         .unwrap_or(false)
@@ -2298,6 +2348,7 @@ impl ServerStateInner {
         // gate is released before any upstream I/O or response body lifetime.
         let usage = self.usage.read().await;
         let _admission = self.shares_persistence.gate.lock().await;
+        let codex_tools_negotiated = self.codex_tools_negotiated(&config).await;
         let grant_capabilities;
         {
             let shares = self.shares.read().await;
@@ -2344,6 +2395,7 @@ impl ServerStateInner {
                             )?;
                         // Only executable controls survive continuation. Prior
                         // understanding inputs are not a new audio/image debit.
+                        crate::domain::usage::value_pricing::codex_tools::inherit(plan, &inherited);
                         let inherited_resources = inherited
                             .operations
                             .iter()
@@ -2374,6 +2426,48 @@ impl ServerStateInner {
                 },
                 &config,
             )?;
+            let personal_usd = grant_capabilities
+                && context
+                    .user_email
+                    .as_ref()
+                    .and_then(|e| share.user_grants.get(&e.to_ascii_lowercase()))
+                    .is_some_and(|g| {
+                        g.active
+                            && g.manager != ShareGrantManager::RouterShareMarket
+                            && g.policy.value_quota.is_some()
+                    });
+            if let Some(plan) = resource_plan.as_mut().filter(|_| personal_usd) {
+                // All new attempts sharing this allowance allocate from the same balance.
+                let mut executing_codex = false;
+                for binding in &share.bindings {
+                    if providers
+                        .runtime_plan(binding.app, &binding.provider_id)
+                        .is_some_and(|runtime| runtime.driver_id.as_str() == "oauth.openai_codex")
+                    {
+                        plan.soft_limit |= codex_tools_negotiated;
+                        executing_codex |= context.quota_app == Some(binding.app);
+                    }
+                }
+                if executing_codex
+                    && plan
+                        .operations
+                        .iter()
+                        .any(crate::domain::usage::value_pricing::codex_tools::billed_operation)
+                {
+                    anyhow::ensure!(codex_tools_negotiated, "CAPABILITY_UPGRADE_REQUIRED");
+                    let installation = &config
+                        .registered_router_identity()
+                        .context("CAPABILITY_UPGRADE_REQUIRED")?
+                        .installation_id;
+                    crate::domain::usage::value_pricing::codex_tools::activate(
+                        plan,
+                        share_id,
+                        context.user_email.as_deref().unwrap_or_default(),
+                        installation,
+                    )
+                    .map_err(|reason| anyhow::anyhow!("CAPABILITY_REQUEST_INVALID: {reason}"))?;
+                }
+            }
             if let Some(plan) = resource_plan
                 .as_ref()
                 .filter(|_| has_operation_policy && !context.is_health_check)
@@ -2888,6 +2982,7 @@ impl ServerStateInner {
                 )
             })?;
         let identity = grant_scope(&config, share_id, email, &grant)?;
+        let include_absorbed = self.codex_tools_negotiated(&config).await;
         let dir = self.config_dir.clone();
         tokio::task::spawn_blocking(move || {
             let now = now_ms_i64();
@@ -2908,7 +3003,18 @@ impl ServerStateInner {
                 Some(data.unpriced),
                 now,
             );
-            Ok(serde_json::json!({"scope":identity,"status":status,"rows":data.rows}))
+            let mut rows = serde_json::to_value(data.rows)?;
+            if !include_absorbed {
+                for row in rows
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_object_mut)
+                {
+                    row.remove("absorbedPicos");
+                }
+            }
+            Ok(serde_json::json!({"scope":identity,"status":status,"rows":rows}))
         })
         .await
         .context("quota breakdown task failed")?

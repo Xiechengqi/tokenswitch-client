@@ -29082,6 +29082,12 @@ pub(super) fn value_quota_proxy_error(error: anyhow::Error) -> ProxyError {
     use crate::domain::usage::value_pricing::{
         ValueError, ValueQuotaRejection, ValueQuotaRejectionKind,
     };
+    if let Some(reason) = error
+        .to_string()
+        .strip_prefix("CAPABILITY_REQUEST_INVALID: ")
+    {
+        return ProxyError::bad_request(format!("CAPABILITY_REQUEST_INVALID: {reason}"));
+    }
     if let Some(rejection) =
         crate::domain::sharing::capabilities::CapabilityRejection::from_message(&error.to_string())
     {

@@ -317,7 +317,8 @@
       "strategy": "http",
       "transports": [
         "http",
-        "sse"
+        "sse",
+        "websocket"
       ],
       "acceptance": "live_pending"
     },

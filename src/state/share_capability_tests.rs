@@ -567,6 +567,7 @@ async fn capability_token_usage_shows_native_counts_without_inventing_usd_or_reu
     );
     log.apply_context(context.clone());
     log.value_resources = Some(ResourceUsage {
+        codex_receipt: None,
         response_id: Some("token-resource-response".into()),
         quantities: BTreeMap::from([("tool.web_search".into(), 2)]),
         source: "upstream.protocol".into(),

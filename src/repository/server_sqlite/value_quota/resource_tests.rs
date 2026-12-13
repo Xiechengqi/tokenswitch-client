@@ -36,6 +36,9 @@ fn resource_admission<'a>(
         attribution: None,
         policy_epoch: "epoch",
         resource_plan: Some(crate::domain::usage::value_pricing::ResourcePlan {
+            codex_tools: None,
+            soft_limit: false,
+            codex_tool_billing: false,
             text_output_only: false,
             gemini_image_input: false,
             invalid_reason: None,
@@ -217,6 +220,7 @@ fn estimated_resources_keep_the_bound_until_trusted_evidence_arrives() {
     ] {
         log.usage_revision = revision;
         log.value_resources = Some(ResourceUsage {
+            codex_receipt: None,
             response_id: None,
             quantities: BTreeMap::from([("image.output".into(), count)]),
             source: "upstream.protocol".into(),
@@ -264,6 +268,7 @@ fn unexpected_unpriced_market_resources_retain_risk_and_fence_only_their_window(
     log.request_kind = RequestKind::Image;
     log.attempt_count = 1;
     log.value_resources = Some(ResourceUsage {
+        codex_receipt: None,
         response_id: None,
         quantities: BTreeMap::from([("tool.web_search".into(), 1)]),
         source: "upstream.protocol".into(),
@@ -349,6 +354,7 @@ fn unexpected_unpriced_owner_resources_charge_priced_dimensions_with_a_reason() 
     log.attempt_count = 1;
     log.image_count = Some(1);
     log.value_resources = Some(ResourceUsage {
+        codex_receipt: None,
         response_id: None,
         quantities: BTreeMap::from([("tool.web_search".into(), 1)]),
         source: "upstream.protocol".into(),
@@ -397,6 +403,86 @@ fn pending_log_does_not_disarm_body_terminal_settlement() {
     assert_eq!(status.metering_status, "pending");
     assert_eq!(status.used_picos, "10000000");
 }
+#[test]
+fn muse_original_media_receipt_settles_each_reserved_attempt_once() {
+    use crate::domain::{
+        providers::model::ProviderType,
+        usage::{
+            store::{InferenceOperation, RequestKind},
+            value_pricing::{ResourceUsage, RESOURCE_ESTIMATE_VERSION},
+        },
+    };
+    for (operation, kind, resource, count, cost) in [
+        (
+            InferenceOperation::ImageGeneration,
+            RequestKind::Image,
+            "image.output",
+            1,
+            "1000000000",
+        ),
+        (
+            InferenceOperation::VideoGeneration,
+            RequestKind::Video,
+            "video.output_millisecond",
+            3750,
+            "3750000000",
+        ),
+    ] {
+        let (mut conn, scope, window, quota, revision) = resource_fixture();
+        let tx = conn.transaction().unwrap();
+        admit_in_tx(
+            &tx,
+            &resource_admission(
+                &scope,
+                &window,
+                &quota,
+                &revision,
+                "generation",
+                (resource, count * 2),
+                false,
+            ),
+        )
+        .unwrap();
+        resource_tasks::attach_task_in_tx(&tx, "generation", "1", "muse-job", i64::MAX).unwrap();
+        tx.commit().unwrap();
+
+        let tx = conn.transaction().unwrap();
+        let mut log = log_for(&scope, "generation");
+        log.provider_type = ProviderType::MuseWeb;
+        log.operation = operation;
+        log.request_kind = kind;
+        log.attempt_count = 1;
+        log.media_task_id = Some("muse-job".into());
+        log.media_status = Some("completed".into());
+        log.usage_revision = 1;
+        log.value_resources = Some(ResourceUsage {
+            codex_receipt: None,
+            response_id: None,
+            quantities: BTreeMap::from([(resource.into(), count)]),
+            source: "muse_web_result".into(),
+            estimated: false,
+            version: RESOURCE_ESTIMATE_VERSION.into(),
+        });
+        let task_status = || {
+            tx.query_row(
+                "SELECT status FROM value_async_tasks WHERE task_id='muse-job'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let mut foreign = log.clone();
+        foreign.user_email = Some("foreign@example.test".into());
+        assert!(settle_usage_log(&tx, &foreign).is_err());
+        assert_eq!(task_status(), "pending");
+        for _ in 0..2 {
+            settle_usage_log(&tx, &log).unwrap();
+            assert_eq!(task_status(), "completed");
+            assert_eq!(status_in_tx(&tx, &scope, &window).unwrap().used_picos, cost);
+        }
+    }
+}
+
 #[test]
 fn async_task_polling_survives_reopen_deduplicates_and_preserves_original_owner() {
     use crate::domain::usage::store::{InferenceOperation, RequestKind};
@@ -544,6 +630,7 @@ fn capability_partial_prices_charge_known_text_and_resources_independently() {
     let mut log = unpriced_log(&scope, "partial-prices", "model", Some((10, 2)));
     log.effective_service_tier = Some("standard".into());
     log.value_resources = Some(ResourceUsage {
+        codex_receipt: None,
         response_id: None,
         quantities: BTreeMap::from([("image.output".into(), 2), ("tool.web_search".into(), 1)]),
         source: "upstream.protocol".into(),
@@ -593,4 +680,337 @@ fn capability_resource_price_survives_a_missing_text_tariff() {
     assert_eq!(amount, "1000000000");
     assert_eq!(status, "conservative");
     assert!(reason.is_some());
+}
+
+const SEARCH_PRICE: &str = "tool.web_search/codex-v1/http/web_search";
+const TEST_BINDING: &str = "fixture-binding";
+
+fn hosted_fixture(
+    key: &str,
+    rate: &str,
+    limit: &str,
+) -> (Connection, Scope, Window, ValueQuota, String) {
+    use crate::domain::usage::value_pricing::codex_tools::verification_key;
+    let (mut conn, scope, w, mut quota, revision) = resource_fixture();
+    quota.limit_usd_micros = limit.into();
+    let json: String = conn
+        .query_row(
+            "SELECT payload_json FROM value_pricing_snapshots WHERE revision=?1",
+            [revision],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut snapshot: PricingSnapshot = serde_json::from_str(&json).unwrap();
+    let prices = &mut snapshot.models.get_mut("model").unwrap().resources;
+    prices.insert(key.into(), rate.into());
+    prices.insert(verification_key(TEST_BINDING, key), "0".into());
+    let id = snapshot.revision().unwrap();
+    let tx = conn.transaction().unwrap();
+    install_in_tx(&tx, &scope, &id, &snapshot, 1).unwrap();
+    tx.commit().unwrap();
+    (conn, scope, w, quota, id)
+}
+
+fn hosted_admission<'a>(
+    scope: &'a Scope,
+    w: &'a Window,
+    quota: &'a ValueQuota,
+    revision: &'a str,
+    id: &'a str,
+    key: &str,
+    n: u64,
+) -> Admission<'a> {
+    let mut a = resource_admission(scope, w, quota, revision, id, (key, n), false);
+    let plan = a.resource_plan.as_mut().unwrap();
+    plan.codex_tool_billing = true;
+    plan.codex_tools = Some(
+        crate::domain::usage::value_pricing::codex_tools::HostedToolRequest {
+            verified_binding: Some(TEST_BINDING.into()),
+            ..Default::default()
+        },
+    );
+    a
+}
+
+fn hosted_observation<'a>(
+    scope: &'a Scope,
+    id: &'a str,
+    rev: u64,
+    key: &str,
+    count: u64,
+    complete: bool,
+) -> Observation<'a> {
+    use crate::domain::usage::value_pricing::{
+        codex_tools::HostedToolReceipt, ResourceUsage, RESOURCE_ESTIMATE_VERSION,
+    };
+    Observation {
+        request_id: id,
+        attempt_id: "1",
+        scope,
+        effective_model: "model",
+        effective_tier: "standard",
+        reported_model: None,
+        observed_tier: None,
+        usage_revision: rev,
+        synthetic: false,
+        tokens: Some(Default::default()),
+        resources: Some(ResourceUsage {
+            source: "upstream.protocol".into(),
+            version: RESOURCE_ESTIMATE_VERSION.into(),
+            response_id: None,
+            quantities: BTreeMap::from([(key.into(), count)]),
+            estimated: false,
+            codex_receipt: Some(HostedToolReceipt {
+                inventory_complete: complete,
+                ..Default::default()
+            }),
+        }),
+        outcome: if complete {
+            ObservedOutcome::Final
+        } else {
+            ObservedOutcome::Interrupted
+        },
+    }
+}
+
+fn tool_amounts(tx: &Transaction<'_>, id: &str) -> (String, String) {
+    tx.query_row("SELECT t.gross_picos,a.usage_picos FROM value_quota_tool_charges t JOIN value_quota_attempts a USING(request_id,attempt_id) WHERE request_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap()
+}
+
+#[test]
+fn hosted_image_usage_without_an_output_waits_then_estimates_and_accepts_a_correction() {
+    use crate::domain::usage::value_pricing::ResourceUsageObserver;
+    let key = "image.output/codex-v1/http/gpt-image-2/1024x1024/medium";
+    let (mut conn, scope, window, quota, revision) = hosted_fixture(key, "200000000000", "30000");
+    let tx = conn.transaction().unwrap();
+    let id = "missing-image";
+    admit_in_tx(
+        &tx,
+        &hosted_admission(&scope, &window, &quota, &revision, id, key, 1),
+    )
+    .unwrap();
+    let mut observer = ResourceUsageObserver::default();
+    observer.observe(&serde_json::json!({"response":{"tool_usage":{"image_gen":{"images":1}}}}));
+    assert!(observer.has_positive_usage());
+    let terminal = serde_json::json!({"type":"response.completed","response":{"output":[],"usage":{"input_tokens":0,"output_tokens":0}}});
+    observer.observe(&terminal);
+    let mut log = unpriced_log(&scope, id, "model", Some((0, 0)));
+    log.value_resources = observer.usage();
+    settle_log_in_tx(&tx, &log, false).unwrap();
+    assert_eq!(attempt_state(&tx, id).1, "pending");
+    assert_eq!(tool_amounts(&tx, id), ("0".into(), "0".into()));
+    settle_outcome_in_tx(&tx, id, "1", AttemptOutcome::Unknown, false).unwrap();
+    assert_eq!(
+        tool_amounts(&tx, id),
+        ("200000000000".into(), "30000000000".into())
+    );
+
+    let mut corrected = ResourceUsageObserver::default();
+    corrected.observe(&terminal);
+    log.value_resources = corrected.usage();
+    log.usage_revision += 1;
+    settle_log_in_tx(&tx, &log, false).unwrap();
+    assert_eq!(attempt_state(&tx, id).1, "observed");
+    assert_eq!(tool_amounts(&tx, id), ("0".into(), "0".into()));
+}
+
+#[test]
+fn hosted_value_quota_spends_remaining_once_and_never_collects_absorbed_usage_after_a_raise() {
+    let key = "image.output/codex-v1/images/gpt-image-2/1024x1024/medium";
+    let (mut conn, scope, w, quota, rev) = hosted_fixture(key, "200000000000", "30000");
+    let raised = ValueQuota {
+        limit_usd_micros: "1030000".into(),
+        ..quota.clone()
+    };
+    let tx = conn.transaction().unwrap();
+    let a = hosted_admission(&scope, &w, &quota, &rev, "edit", key, 1);
+    assert_eq!(admit_in_tx(&tx, &a).unwrap().reserved_picos, 30_000_000_000);
+    assert_eq!(
+        admit_in_tx(
+            &tx,
+            &Admission {
+                request_id: "busy",
+                ..a.clone()
+            }
+        )
+        .unwrap_err()
+        .downcast_ref::<ValueQuotaRejection>()
+        .unwrap()
+        .kind,
+        ValueQuotaRejectionKind::Busy
+    );
+    let receipt = hosted_observation(&scope, "edit", 1, key, 1, true);
+    assert!(settle_in_tx(&tx, &receipt).unwrap());
+    assert!(!settle_in_tx(&tx, &receipt).unwrap());
+    assert_eq!(
+        tool_amounts(&tx, "edit"),
+        ("200000000000".into(), "30000000000".into())
+    );
+    assert_eq!(
+        admit_in_tx(
+            &tx,
+            &Admission {
+                request_id: "empty",
+                ..a.clone()
+            }
+        )
+        .unwrap_err()
+        .downcast_ref::<ValueQuotaRejection>()
+        .unwrap()
+        .kind,
+        ValueQuotaRejectionKind::Exhausted
+    );
+    let used = unsigned_decimal(&status_in_tx(&tx, &scope, &w).unwrap().used_picos).unwrap();
+    assert_eq!(raised.limit_picos().unwrap() - used, 1_000_000_000_000);
+    assert!(settle_in_tx(
+        &tx,
+        &Observation {
+            usage_revision: 2,
+            ..receipt.clone()
+        }
+    )
+    .unwrap());
+    assert_eq!(tool_amounts(&tx, "edit").1, "30000000000");
+    compact_in_tx(&tx, 2, 3).unwrap();
+    let evidence: String = tx
+        .query_row(
+            "SELECT evidence_json FROM value_quota_tool_charges WHERE request_id='edit'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&evidence).unwrap()["quantities"][key],
+        1
+    );
+}
+
+#[test]
+fn hosted_value_quota_partial_receipts_expire_once_and_late_receipts_refund_only_real_debits() {
+    let (mut conn, scope, w, q, rev) = hosted_fixture(SEARCH_PRICE, "10000000000", "30000");
+    let tx = conn.transaction().unwrap();
+    let a = hosted_admission(&scope, &w, &q, &rev, "search", SEARCH_PRICE, 20);
+    admit_in_tx(&tx, &a).unwrap();
+    let partial = hosted_observation(&scope, "search", 1, SEARCH_PRICE, 1, false);
+    assert!(settle_in_tx(&tx, &partial).unwrap());
+    assert_eq!(tool_amounts(&tx, "search").0, "10000000000");
+    settle_outcome_in_tx(&tx, "search", "1", AttemptOutcome::Unknown, false).unwrap();
+    assert_eq!(
+        tool_amounts(&tx, "search"),
+        ("200000000000".into(), "30000000000".into())
+    );
+    let stale = hosted_observation(&scope, "search", 2, SEARCH_PRICE, 0, false);
+    settle_in_tx(&tx, &stale).unwrap();
+    assert_eq!(tool_amounts(&tx, "search").0, "200000000000");
+    settle_in_tx(
+        &tx,
+        &hosted_observation(&scope, "search", 3, SEARCH_PRICE, 8, true),
+    )
+    .unwrap();
+    assert_eq!(
+        tool_amounts(&tx, "search"),
+        ("80000000000".into(), "30000000000".into())
+    );
+    let correction: (String, String) = tx.query_row(
+        "SELECT before_picos,after_picos FROM value_quota_receipt_corrections WHERE request_id='search' AND to_revision=3",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(correction, ("30000000000".into(), "30000000000".into()));
+    settle_in_tx(
+        &tx,
+        &hosted_observation(&scope, "search", 4, SEARCH_PRICE, 1, true),
+    )
+    .unwrap();
+    assert_eq!(
+        tool_amounts(&tx, "search"),
+        ("10000000000".into(), "10000000000".into())
+    );
+    settle_in_tx(
+        &tx,
+        &hosted_observation(&scope, "search", 5, SEARCH_PRICE, 0, true),
+    )
+    .unwrap();
+    assert_eq!(tool_amounts(&tx, "search"), ("0".into(), "0".into()));
+}
+
+#[test]
+fn hosted_value_quota_requires_exact_price_and_binding_before_send_and_gates_replay() {
+    let (mut conn, scope, w, q, rev) = hosted_fixture(SEARCH_PRICE, "10000000000", "30000");
+    let tx = conn.transaction().unwrap();
+    let a = hosted_admission(&scope, &w, &q, &rev, "replay", SEARCH_PRICE, 1);
+    let mut wrong = a.clone();
+    wrong
+        .resource_plan
+        .as_mut()
+        .unwrap()
+        .codex_tools
+        .as_mut()
+        .unwrap()
+        .verified_binding = Some("other".into());
+    assert!(admit_in_tx(&tx, &wrong)
+        .unwrap_err()
+        .to_string()
+        .contains("not verified"));
+    wrong.resource_plan.as_mut().unwrap().quantities =
+        BTreeMap::from([(SEARCH_PRICE.replace("/http/", "/ws/"), 1)]);
+    assert!(admit_in_tx(&tx, &wrong)
+        .unwrap_err()
+        .downcast_ref::<PriceRejection>()
+        .is_some());
+    admit_in_tx(&tx, &a).unwrap();
+    let retry = Admission {
+        attempt_id: "2",
+        ..a.clone()
+    };
+    assert!(admit_in_tx(&tx, &retry)
+        .unwrap_err()
+        .to_string()
+        .contains("replay"));
+    settle_outcome_in_tx(&tx, "replay", "1", AttemptOutcome::NotSent, true).unwrap();
+    admit_in_tx(&tx, &retry).unwrap();
+    settle_outcome_in_tx(&tx, "replay", "2", AttemptOutcome::Unknown, false).unwrap();
+    assert!(admit_in_tx(
+        &tx,
+        &Admission {
+            attempt_id: "3",
+            ..a
+        }
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("replay"));
+}
+
+#[test]
+fn overlapping_hosted_and_plain_attempts_allocate_the_same_window_once() {
+    let (mut conn, scope, w, q, rev) = hosted_fixture(SEARCH_PRICE, "10000000000", "30000");
+    let tx = conn.transaction().unwrap();
+    let a = hosted_admission(&scope, &w, &q, &rev, "one", SEARCH_PRICE, 1);
+    admit_in_tx(&tx, &a).unwrap();
+    let mut plain = resource_admission(&scope, &w, &q, &rev, "text", (SEARCH_PRICE, 0), true);
+    plain.resource_plan.as_mut().unwrap().quantities.clear();
+    plain.resource_plan.as_mut().unwrap().soft_limit = true;
+    admit_in_tx(&tx, &plain).unwrap();
+    settle_in_tx(
+        &tx,
+        &hosted_observation(&scope, "one", 1, SEARCH_PRICE, 2, true),
+    )
+    .unwrap();
+    let o = Observation {
+        resources: None,
+        tokens: Some(ValueTokens {
+            output: 20_000,
+            ..Default::default()
+        }),
+        ..hosted_observation(&scope, "text", 1, SEARCH_PRICE, 0, true)
+    };
+    settle_in_tx(&tx, &o).unwrap();
+    assert_eq!(
+        tool_amounts(&tx, "text"),
+        ("20000000000".into(), "10000000000".into())
+    );
+    assert_eq!(
+        status_in_tx(&tx, &scope, &w).unwrap().used_picos,
+        "30000000000"
+    );
 }

@@ -1,0 +1,739 @@
+//! Frozen Share prices for bounded Codex hosted operations. The signed exact
+//! qualifier identifies the tool contract and the payer of an existing store.
+use super::{ResourcePlan, ResourceUsage, ValueTokens, RESOURCE_ESTIMATE_VERSION};
+use crate::domain::{
+    sharing::{capabilities::ShareOperation, capability_intent::declared_tools},
+    usage::store::InferenceOperation,
+};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+pub const POLICY: &str = "codex-hosted-tools-v1";
+const FAMILY: &str = "codex-v1";
+const MAX_CALLS: u64 = 2;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostedToolRequest {
+    pub quantities: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub surface: String,
+    #[serde(default)]
+    pub max_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+pub(crate) fn billed_operation(op: &ShareOperation) -> bool {
+    matches!(
+        op,
+        ShareOperation::WebSearch
+            | ShareOperation::FileSearch
+            | ShareOperation::ImageGenerate
+            | ShareOperation::ImageEdit
+            | ShareOperation::CodeExecution
+    )
+}
+
+fn hosted(tool: &Value) -> bool {
+    tool["type"].as_str().is_some_and(|s| {
+        s.starts_with("web_search")
+            || matches!(s, "image_generation" | "file_search" | "code_interpreter")
+    })
+}
+
+/// Applies to the actual outbound request. Lower caller limits are preserved.
+pub(crate) fn set_defaults(body: &mut Value) -> bool {
+    let has_image = declared_tools(body).any(|t| t["type"] == "image_generation");
+    if !has_image && !declared_tools(body).any(hosted) && !body["previous_response_id"].is_string()
+    {
+        return false;
+    }
+    let maximum = if has_image { 1 } else { MAX_CALLS };
+    if body
+        .get("max_tool_calls")
+        .is_none_or(|v| v.as_u64().is_some_and(|n| n > maximum))
+    {
+        body["max_tool_calls"] = json!(maximum);
+    }
+    fn image_defaults(group: &mut Value) {
+        if let Some(tools) = group.get_mut("tools").and_then(Value::as_array_mut) {
+            for t in tools.iter_mut().filter(|t| t["type"] == "image_generation") {
+                for (key, value) in [
+                    ("model", "gpt-image-2"),
+                    ("size", "1024x1024"),
+                    ("quality", "medium"),
+                ] {
+                    if t.get(key).is_none() {
+                        t[key] = json!(value);
+                    }
+                }
+            }
+        }
+    }
+    image_defaults(body);
+    if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+        for group in items.iter_mut().filter(|v| v["type"] == "additional_tools") {
+            image_defaults(group);
+        }
+    }
+    true
+}
+
+fn dimensions(value: &Value) -> Result<(usize, usize), &'static str> {
+    if value.get("file_id").is_some_and(|id| !id.is_null()) {
+        return Err("reference image file IDs cannot be measured");
+    }
+    let url = value
+        .as_str()
+        .or_else(|| value.get("image_url").and_then(Value::as_str))
+        .ok_or("reference image must be materialized before billing")?;
+    let (prefix, data) = url
+        .split_once(',')
+        .filter(|(p, _)| p.starts_with("data:image/") && p.ends_with(";base64"))
+        .ok_or("reference image dimensions unavailable")?;
+    if !matches!(
+        prefix,
+        "data:image/png;base64" | "data:image/jpeg;base64" | "data:image/webp;base64"
+    ) {
+        return Err("unsupported reference image format");
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(
+            data.get(..data.len().min(262144))
+                .ok_or("invalid image encoding")?,
+        )
+        .map_err(|_| "invalid image encoding")?;
+    let format = imagesize::image_type(&bytes).map_err(|_| "invalid reference image header")?;
+    if !matches!(
+        (prefix, format),
+        ("data:image/png;base64", imagesize::ImageType::Png)
+            | ("data:image/jpeg;base64", imagesize::ImageType::Jpeg)
+            | ("data:image/webp;base64", imagesize::ImageType::Webp)
+    ) {
+        return Err("reference image type differs from its media type");
+    }
+    let size =
+        imagesize::blob_size(&bytes).map_err(|_| "cannot verify reference image dimensions")?;
+    if size.width == 0 || size.height == 0 || size.width > 1024 || size.height > 1024 {
+        return Err("reference image exceeds the 1024 by 1024 billing tier");
+    }
+    Ok((size.width, size.height))
+}
+pub(crate) fn image_model(model: &str) -> bool {
+    model.starts_with("gpt-image-")
+        && model.len() < 64
+        && model.len() > "gpt-image-".len()
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+}
+
+/// OAuth accepts versioned selectors but only this tool name reaches the
+/// upstream. Preview must check exactly the same tariff as admission.
+pub(crate) const OUTBOUND_WEB_SEARCH: &str = "web_search";
+
+pub(crate) fn search_variant(kind: &str) -> bool {
+    matches!(
+        kind,
+        OUTBOUND_WEB_SEARCH
+            | "web_search_2025_08_26"
+            | "web_search_preview"
+            | "web_search_preview_2025_03_11"
+    )
+}
+
+fn image_plan(
+    body: &Value,
+    tool: &Value,
+    operation: InferenceOperation,
+    direct: bool,
+    q: &mut BTreeMap<String, u64>,
+) -> Result<(), &'static str> {
+    let model = tool["model"]
+        .as_str()
+        .filter(|m| image_model(m))
+        .ok_or("image tool model not resolved")?;
+    if tool["size"] != "1024x1024"
+        || tool["quality"] != "medium"
+        || tool
+            .get("partial_images")
+            .is_some_and(|v| v.as_u64() != Some(0))
+        || body.get("n").is_some_and(|v| v.as_u64() != Some(1))
+    {
+        return Err("USD image tier requires one 1024x1024 medium image without partial previews");
+    }
+    if body
+        .get("previous_response_id")
+        .is_some_and(|v| !v.is_null())
+        || body.get("conversation").is_some_and(|v| !v.is_null())
+        || body.pointer("/prompt/id").is_some()
+    {
+        return Err("inherited image input cannot be measured");
+    }
+    let mut reference = None;
+    let mut add = |v: &Value| {
+        if reference.is_some() {
+            return Err("the edit tier supports one reference image");
+        }
+        reference = Some(dimensions(v)?);
+        Ok(())
+    };
+    if direct {
+        if let Some(images) = body.get("images").and_then(Value::as_array) {
+            for image in images {
+                add(image)?;
+            }
+        }
+    } else if let Some(items) = body.get("input").and_then(Value::as_array) {
+        for item in items {
+            if matches!(
+                item["type"].as_str(),
+                Some("image_generation_call" | "item_reference" | "input_file")
+            ) || item.as_str().is_some()
+            {
+                return Err("unmeasured image history");
+            }
+            if item["type"] == "input_image" {
+                add(item)?;
+            }
+            // Responses can carry reference images inside the output of client tools.
+            // Inspect protocol content parts only. Function arguments and textual JSON are opaque.
+            let output = match item["type"].as_str() {
+                Some(
+                    "function_call_output" | "custom_tool_call_output" | "computer_call_output",
+                ) => item.get("output"),
+                _ => None,
+            };
+            let parts = item
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .chain(output.and_then(Value::as_array).into_iter().flatten())
+                .chain(output.filter(|value| value.is_object()));
+            for part in parts {
+                match part["type"].as_str() {
+                    Some("input_image" | "computer_screenshot") => add(part)?,
+                    Some("input_file" | "item_reference" | "image_generation_call") => {
+                        return Err("unmeasured image file")
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if tool
+        .get("background")
+        .is_some_and(|b| b != "auto" && b != "opaque")
+    {
+        return Err("the USD image tier requires an opaque or default background");
+    }
+    if let Some(mask) = tool.get("input_image_mask").or_else(|| body.get("mask")) {
+        if Some(dimensions(mask)?) != reference {
+            return Err("mask and reference must have matching dimensions");
+        }
+    }
+    if (operation == InferenceOperation::ImageEdit || tool["action"] == "edit")
+        && reference.is_none()
+    {
+        return Err("one reference image is required");
+    }
+    q.insert(format!("image.output/{FAMILY}/{model}/1024x1024/medium"), 1);
+    if reference.is_some() {
+        let fidelity = match tool.get("input_fidelity").and_then(Value::as_str) {
+            None | Some("high") => "high",
+            Some("low") => "low",
+            _ => return Err("unsupported reference fidelity"),
+        };
+        let mask = if tool
+            .get("input_image_mask")
+            .or_else(|| body.get("mask"))
+            .is_some()
+        {
+            "mask"
+        } else {
+            "plain"
+        };
+        q.insert(
+            format!("image.output/{FAMILY}/{model}/reference/{fidelity}/{mask}"),
+            1,
+        );
+    }
+    Ok(())
+}
+
+pub fn inspect(body: &Value, operation: InferenceOperation) -> Option<HostedToolRequest> {
+    let direct = matches!(
+        operation,
+        InferenceOperation::ImageEdit | InferenceOperation::ImageGeneration
+    ) && body.get("tools").is_none();
+    let tools: Vec<_> = declared_tools(body).filter(|t| hosted(t)).collect();
+    if !direct && tools.is_empty() {
+        return None;
+    }
+    let mut result = HostedToolRequest::default();
+    let mut run = || -> Result<(), &'static str> {
+        if direct {
+            return image_plan(body, body, operation, true, &mut result.quantities);
+        }
+        // An opaque shared call count cannot prove separate per-tool ceilings.
+        if declared_tools(body).any(|tool| {
+            matches!(tool["type"].as_str(), Some("namespace" | "allowed_tools"))
+                && !crate::domain::sharing::capability_intent::operations(
+                    tool,
+                    InferenceOperation::Unknown,
+                )
+                .is_empty()
+        }) {
+            return Err("declare billable hosted tools at the response level");
+        }
+        if tools.len() != 1 {
+            return Err("USD hosted tools require one bounded tool type per response");
+        }
+        let limit = body["max_tool_calls"]
+            .as_u64()
+            .filter(|n| (1..=MAX_CALLS).contains(n))
+            .ok_or("hosted tool call limit is unavailable")?;
+        let tool = tools[0];
+        let kind = tool["type"].as_str().unwrap_or_default();
+        if kind == "image_generation" {
+            if limit != 1 {
+                return Err("image tool requires one call per response");
+            }
+            return image_plan(body, tool, operation, false, &mut result.quantities);
+        }
+        let key =
+            match kind {
+                kind if search_variant(kind) => {
+                    format!("tool.web_search/{FAMILY}/{kind}")
+                }
+                "file_search" => {
+                    let ids = tool["vector_store_ids"]
+                        .as_array()
+                        .filter(|ids| ids.len() == 1)
+                        .ok_or("file search requires one owner-funded existing vector store")?;
+                    let id = ids[0]
+                        .as_str()
+                        .filter(|id| {
+                            id.starts_with("vs_")
+                                && (4..=256).contains(&id.len())
+                                && id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        })
+                        .ok_or("invalid vector store")?;
+                    format!(
+                        "tool.file_search/{FAMILY}/{}",
+                        hex::encode(Sha256::digest(id.as_bytes()))
+                    )
+                }
+                "code_interpreter" => return Err(
+                    "Codex OAuth does not attest container billing intervals, expiry and release",
+                ),
+                _ => return Err("unknown search tool tariff"),
+            };
+        result.quantities.insert(key, limit);
+        Ok(())
+    };
+    if let Err(reason) = run() {
+        result.blocked = Some(reason.into());
+    }
+    Some(result)
+}
+
+/// A continuation may inherit a known search declaration. Rebind its price
+/// to this generation's transport and its actual outbound shared call limit.
+pub fn inherit(plan: &mut ResourcePlan, prior: &ResourcePlan) {
+    let Some(current) = plan.codex_tools.as_mut() else {
+        return;
+    };
+    if !prior.operations.iter().any(billed_operation) {
+        return;
+    }
+    let Some((old, limit)) = prior.codex_tools.as_ref().zip(current.max_calls) else {
+        current.blocked = Some("inherited hosted tool limits cannot be verified".into());
+        return;
+    };
+    if old.quantities.len() != 1 || !prior.codex_tool_billing {
+        current.blocked =
+            Some("inherited image inputs or tool declarations cannot be measured".into());
+        return;
+    }
+    let (key, _) = old.quantities.first_key_value().expect("checked length");
+    if !key.starts_with("tool.web_search/") && !key.starts_with("tool.file_search/") {
+        current.blocked = Some("start a new image request with an explicit reference".into());
+        return;
+    }
+    let key = key.replacen(
+        &format!("/codex-v1/{}/", old.surface),
+        &format!("/codex-v1/{}/", current.surface),
+        1,
+    );
+    if !current.quantities.is_empty() && !current.quantities.contains_key(&key) {
+        current.blocked =
+            Some("a change of hosted tool variant requires a new response context".into());
+        return;
+    }
+    current.quantities.insert(key, limit);
+}
+
+pub fn activate(
+    plan: &mut ResourcePlan,
+    share: &str,
+    email: &str,
+    installation: &str,
+) -> Result<(), String> {
+    let Some(tools) = &mut plan.codex_tools else {
+        return Err("No bounded billing contract for inherited or implicit hosted tools".into());
+    };
+    if let Some(reason) = &tools.blocked {
+        return Err(reason.clone());
+    }
+    if tools.quantities.is_empty() {
+        return Err("No bounded billing contract for the requested hosted tool".into());
+    }
+    for key in plan.quantities.keys() {
+        let base = key.split('/').next().unwrap_or(key);
+        if !tools
+            .quantities
+            .keys()
+            .any(|k| k.split('/').next() == Some(base))
+        {
+            return Err("Unbounded additional resource in hosted tool request".into());
+        }
+    }
+    plan.quantities = tools
+        .quantities
+        .iter()
+        .map(|(key, n)| {
+            if key.starts_with("tool.file_search/") {
+                let (prefix, store) = key.rsplit_once('/').expect("qualified store price");
+                (
+                    format!("{prefix}/{}/{store}", store_scope(share, email)),
+                    *n,
+                )
+            } else {
+                (key.clone(), *n)
+            }
+        })
+        .collect();
+    let binding = plan
+        .binding_fingerprint
+        .as_deref()
+        .ok_or("Missing Codex runtime binding")?;
+    tools.verified_binding = Some(billing_binding(installation, binding));
+    plan.codex_tool_billing = true;
+    Ok(())
+}
+
+pub fn store_scope(share: &str, email: &str) -> String {
+    let hash = Sha256::digest(format!("{share}\n{}", email.to_ascii_lowercase()));
+    hex::encode(&hash[..16])
+}
+
+/// The administrator copies this public identifier from the grant preview.
+pub fn billing_binding(installation: &str, fingerprint: &str) -> String {
+    hex::encode(Sha256::digest(format!("{installation}\n{fingerprint}")))
+}
+
+/// Signed v2 snapshots carry attestations as reserved, zero-valued metadata.
+/// A positive price on a billing dimension never implies verified limits.
+pub fn verification_key(binding: &str, key: &str) -> String {
+    let dimension = key.split('/').next().unwrap_or(key);
+    let digest = hex::encode(Sha256::digest(format!("{binding}\n{key}")));
+    format!("{dimension}/codex-verified-v1/{digest}")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostedToolReceipt {
+    pub inventory_complete: bool,
+    pub driver: Option<ValueTokens>,
+    pub image_tokens: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_usage_reported: bool,
+    pub search_actions: Option<u64>,
+}
+
+impl HostedToolReceipt {
+    pub(super) fn observe_image_usage(&mut self, usage: &Value) {
+        if let Some(tokens) = usage["input_tokens"]
+            .as_u64()
+            .zip(usage["output_tokens"].as_u64())
+        {
+            self.image_tokens = Some(tokens);
+        }
+        self.image_usage_reported |= ["images", "input_tokens", "output_tokens", "total_tokens"]
+            .iter()
+            .any(|field| usage[field].as_u64().is_some_and(|n| n > 0));
+    }
+
+    pub(crate) fn has_image_usage(&self) -> bool {
+        self.image_usage_reported
+            || self
+                .image_tokens
+                .is_some_and(|(input, output)| input > 0 || output > 0)
+    }
+
+    pub fn quantities(&self, raw: &ResourceUsage, plan: &ResourcePlan) -> ResourceUsage {
+        let mut receipt = self.clone();
+        // Image work can be reported even when the terminal output list is empty.
+        // Without a counted result, neither output nor reference costs are known.
+        if receipt.has_image_usage()
+            && raw
+                .quantities
+                .get("image.output")
+                .copied()
+                .unwrap_or_default()
+                == 0
+            && plan
+                .quantities
+                .keys()
+                .any(|key| key.starts_with("image.output/"))
+        {
+            receipt.inventory_complete = false;
+        }
+        let mut quantities = BTreeMap::new();
+        for key in plan.quantities.keys() {
+            let base = key.split('/').next().unwrap_or(key);
+            let count = if base == "tool.web_search" {
+                self.search_actions
+            } else {
+                raw.quantities.get(base).copied()
+            };
+            if let Some(count) = count.or_else(|| receipt.inventory_complete.then_some(0)) {
+                quantities.insert(key.clone(), count);
+            }
+        }
+        ResourceUsage {
+            response_id: raw.response_id.clone(),
+            quantities,
+            estimated: raw.estimated,
+            source: "upstream.protocol".into(),
+            version: RESOURCE_ESTIMATE_VERSION.into(),
+            codex_receipt: Some(receipt),
+        }
+    }
+}
+
+/// Dedicated Images validates the output separately (its parser supports
+/// much larger frames than the general streaming usage observer).
+pub(crate) fn image_receipt(response: &Value, count: usize, direct: bool) -> ResourceUsage {
+    let usage = &response["usage"];
+    let image = if direct {
+        usage
+    } else {
+        &response["tool_usage"]["image_gen"]
+    };
+    let mut receipt = HostedToolReceipt {
+        inventory_complete: true,
+        driver: if direct { None } else { driver_tokens(usage) },
+        ..Default::default()
+    };
+    receipt.observe_image_usage(image);
+    ResourceUsage {
+        response_id: response["id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(str::to_owned),
+        quantities: BTreeMap::from([("image.output".into(), count as u64)]),
+        source: "upstream.image".into(),
+        estimated: false,
+        version: RESOURCE_ESTIMATE_VERSION.into(),
+        codex_receipt: Some(receipt),
+    }
+}
+
+pub(crate) fn driver_tokens(usage: &Value) -> Option<ValueTokens> {
+    let raw = usage.get("input_tokens")?.as_u64()?;
+    let cached = usage
+        .pointer("/input_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(ValueTokens {
+        fresh_input: raw.checked_sub(cached)?,
+        output: usage.get("output_tokens")?.as_u64()?,
+        cache_read: cached,
+        ..Default::default()
+    })
+}
+pub fn price_driver(
+    model: &super::ExecutionModelPrice,
+    tier: &str,
+    tokens: &ValueTokens,
+) -> Result<super::PricedValue, super::ValueError> {
+    match model.price_or_highest_tier(tier, tokens) {
+        Err(super::ValueError::PriceUnavailable) if tokens.cache_read > 0 => {
+            let fresh = ValueTokens {
+                fresh_input: tokens.raw_input()?,
+                output: tokens.output,
+                ..Default::default()
+            };
+            let mut price = model.price_or_highest_tier(tier, &fresh)?;
+            price.conservative_cache_ttl = true;
+            Ok(price)
+        }
+        result => result,
+    }
+}
+pub fn request_plan(body: &Value, operation: InferenceOperation, surface: &str) -> ResourcePlan {
+    let mut plan = super::resource_request_plan(body, operation);
+    plan.codex_tools = inspect(body, operation).or_else(|| {
+        body["previous_response_id"]
+            .is_string()
+            .then(HostedToolRequest::default)
+    });
+    if let Some(tools) = &mut plan.codex_tools {
+        tools.surface = surface.into();
+        tools.max_calls = body["max_tool_calls"]
+            .as_u64()
+            .filter(|n| (1..=MAX_CALLS).contains(n));
+        tools.quantities = std::mem::take(&mut tools.quantities)
+            .into_iter()
+            .map(|(key, n)| {
+                (
+                    key.replacen("/codex-v1/", &format!("/codex-v1/{surface}/"), 1),
+                    n,
+                )
+            })
+            .collect();
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::usage::value_pricing::ResourceUsageObserver;
+    const PNG:&str="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    #[test]
+    fn search_actions_deduplicate_stream_and_summary_and_require_complete_inventory() {
+        assert_eq!(verification_key(&"a".repeat(64),"tool.web_search/codex-v1/http/web_search"),"tool.web_search/codex-verified-v1/b44bd4059dfdfacec290de1e143066533c136ea93b92d63fb5d032c363feb180");
+        let body = json!({"tools":[{"type":"web_search"}],"max_tool_calls":2});
+        let mut plan = request_plan(&body, InferenceOperation::Responses, "ws");
+        plan.binding_fingerprint = Some("ws".into());
+        activate(&mut plan, "s", "u", "i").unwrap();
+        let key = plan.quantities.first_key_value().unwrap().0;
+        let search = json!({"id":"s","type":"web_search_call","status":"completed","action":{"type":"search"}});
+        let nav = json!({"id":"n","type":"web_search_call","status":"completed","action":{"type":"open_page"}});
+        let mut observer = ResourceUsageObserver::default();
+        for item in [&search, &search, &nav] {
+            observer.observe(&json!({"type":"response.output_item.done","item":item}));
+        }
+        let partial = observer.usage().unwrap();
+        assert!(!partial.codex_receipt.as_ref().unwrap().inventory_complete);
+        observer.observe(&json!({"type":"response.completed","response":{"output":[search,nav],"usage":{"input_tokens":6,"output_tokens":2,"input_tokens_details":{"cached_tokens":4}}}}));
+        let raw = observer.usage().unwrap();
+        let receipt = raw.codex_receipt.as_ref().unwrap();
+        assert!(receipt.inventory_complete);
+        assert_eq!(receipt.quantities(&raw, &plan).quantities[key], 1);
+        assert_eq!(receipt.driver.unwrap().fresh_input, 2);
+        let mut empty = ResourceUsageObserver::default();
+        empty.observe(
+            &json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+        );
+        let raw = empty.usage().unwrap();
+        assert_eq!(
+            raw.codex_receipt
+                .as_ref()
+                .unwrap()
+                .quantities(&raw, &plan)
+                .quantities[key],
+            0
+        );
+        let mut truncated = ResourceUsageObserver::default();
+        truncated.observe(
+            &json!({"type":"response.done","response":{"status":"incomplete","output":[]}}),
+        );
+        assert!(!truncated
+            .usage()
+            .and_then(|r| r.codex_receipt)
+            .is_some_and(|r| r.inventory_complete));
+    }
+
+    #[test]
+    fn images_require_bounded_materialized_inputs_and_refuse_mixed_tools() {
+        let mut body = json!({"tools":[{"type":"image_generation","action":"edit","input_image_mask":{"image_url":PNG}}],"input":[{"role":"user","content":[{"type":"input_image","image_url":PNG}]}]});
+        set_defaults(&mut body);
+        let plan = request_plan(&body, InferenceOperation::Responses, "http")
+            .codex_tools
+            .unwrap();
+        assert!(plan.blocked.is_none());
+        assert_eq!(plan.quantities.len(), 2);
+        assert!(plan
+            .quantities
+            .keys()
+            .any(|k| k.ends_with("/reference/high/mask")));
+        for (field, value) in [
+            ("partial_images", json!(1)),
+            ("size", json!("auto")),
+            ("quality", json!("high")),
+        ] {
+            let mut bad = body.clone();
+            bad["tools"][0][field] = value;
+            assert!(inspect(&bad, InferenceOperation::Responses)
+                .unwrap()
+                .blocked
+                .is_some());
+        }
+        let mut from_tool = body.clone();
+        from_tool["input"] = json!([{"type":"custom_tool_call_output","call_id":"f","output":[{"type":"input_image","image_url":PNG}]}]);
+        assert!(inspect(&from_tool, InferenceOperation::Responses)
+            .unwrap()
+            .blocked
+            .is_none());
+        from_tool["input"][0]["output"][0]["file_id"] = json!("file_unmeasured");
+        assert!(inspect(&from_tool, InferenceOperation::Responses)
+            .unwrap()
+            .blocked
+            .is_some());
+        body["input"][0]["content"][0]["image_url"] = json!("https://example.invalid/image");
+        assert!(inspect(&body, InferenceOperation::Responses)
+            .unwrap()
+            .blocked
+            .is_some());
+        body["tools"] = json!([{"type":"web_search"},{"type":"image_generation"}]);
+        assert!(inspect(&body, InferenceOperation::Responses)
+            .unwrap()
+            .blocked
+            .is_some());
+        assert!(inspect(
+            &json!({"tools":[{"type":"code_interpreter"}],"max_tool_calls":2}),
+            InferenceOperation::Responses
+        )
+        .unwrap()
+        .blocked
+        .unwrap()
+        .contains("container"));
+    }
+
+    #[test]
+    fn scoped_store_and_continuation_use_this_generations_verified_route() {
+        let mut body = json!({"tools":[{"type":"file_search","vector_store_ids":["vs_example"]}]});
+        set_defaults(&mut body);
+        let mut prior = request_plan(&body, InferenceOperation::Responses, "ws");
+        prior.binding_fingerprint = Some("oauth".into());
+        activate(&mut prior, "share", "OWNER@Example.Test", "install").unwrap();
+        let key = prior.quantities.keys().next().unwrap();
+        assert!(key.contains(&store_scope("share", "owner@example.test")));
+        assert!(!key.contains("vs_example"));
+        let mut next = json!({"previous_response_id":"resp1","max_tool_calls":1});
+        set_defaults(&mut next);
+        let mut plan = request_plan(&next, InferenceOperation::Responses, "http");
+        inherit(&mut plan, &prior);
+        plan.binding_fingerprint = prior.binding_fingerprint.clone();
+        activate(&mut plan, "share", "owner@example.test", "install").unwrap();
+        assert_eq!(plan.quantities[&key.replace("/ws/", "/http/")], 1);
+        assert_ne!(
+            store_scope("other", "owner@example.test"),
+            store_scope("share", "owner@example.test")
+        );
+    }
+}

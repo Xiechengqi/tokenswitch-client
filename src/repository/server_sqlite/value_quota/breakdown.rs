@@ -5,6 +5,8 @@ use super::*;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ModelCharge {
     model: String,
+    #[serde(skip_serializing_if = "is_zero", serialize_with = "decimal")]
+    absorbed_picos: i128,
     attempts: u64,
     unconfirmed_attempts: u64,
     #[serde(serialize_with = "decimal")]
@@ -15,6 +17,10 @@ pub(crate) struct ModelCharge {
     conservative_picos: i128,
     #[serde(serialize_with = "decimal")]
     partial_picos: i128,
+}
+
+fn is_zero(n: &i128) -> bool {
+    *n == 0
 }
 
 fn decimal<S: serde::Serializer>(n: &i128, s: S) -> Result<S::Ok, S::Error> {
@@ -61,7 +67,7 @@ pub(crate) fn read(dir: &Path, scope: &Scope, window: &Window) -> anyhow::Result
     {
         let mut query = tx.prepare(&format!(
             "SELECT a.effective_model,a.metering_status,a.usage_picos,
-            a.pending_risk_picos,a.settlement_version,a.evidence_due_ms IS NOT NULL {from}"
+            a.pending_risk_picos,a.settlement_version,a.evidence_due_ms IS NOT NULL,(SELECT t.gross_picos FROM value_quota_tool_charges t WHERE t.request_id=a.request_id AND t.attempt_id=a.attempt_id) {from}"
         ))?;
         let mut rows = query.query(params![
             key,
@@ -80,6 +86,14 @@ pub(crate) fn read(dir: &Path, scope: &Scope, window: &Window) -> anyhow::Result
                 model,
                 ..Default::default()
             });
+            if let Some(gross) = row.get::<_, Option<String>>(6)? {
+                let gross = unsigned_decimal(&gross)?;
+                ensure!(gross >= amount, "tool debit exceeds gross");
+                group.absorbed_picos = group
+                    .absorbed_picos
+                    .checked_add(gross - amount)
+                    .context("tool charge overflow")?;
+            }
             group.attempts += 1;
             group.unconfirmed_attempts += u64::from(incomplete);
             let category = match (state.as_str(), version, incomplete) {

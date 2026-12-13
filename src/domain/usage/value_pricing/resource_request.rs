@@ -326,15 +326,18 @@ pub fn resource_request_plan(body: &Value, operation: InferenceOperation) -> Res
 /// and the number of retained IDs are bounded independently of response size.
 #[derive(Debug, Clone, Default)]
 pub struct ResourceUsageObserver {
+    codex_receipt: Option<super::codex_tools::HostedToolReceipt>,
     response_id: Option<String>,
     quantities: BTreeMap<String, u64>,
     items: BTreeMap<String, String>,
+    search_ids: std::collections::BTreeSet<String>,
     overflow: bool,
 }
 impl ResourceUsageObserver {
     pub fn replace_usage(&mut self, usage: Option<ResourceUsage>) {
         *self = Self::default();
         if let Some(usage) = usage {
+            self.codex_receipt = usage.codex_receipt;
             self.response_id = usage.response_id;
             self.quantities = usage.quantities;
             self.overflow = usage.estimated;
@@ -364,6 +367,47 @@ impl ResourceUsageObserver {
             .get("response")
             .or_else(|| value.get("message"))
             .unwrap_or(value);
+        let completed = matches!(
+            value["type"].as_str(),
+            Some("response.completed" | "response.done")
+        ) && root.get("status").is_none_or(|s| s == "completed")
+            || root["object"] == "response" && root["status"] == "completed";
+        if completed || root.get("usage").is_some() && root.get("output").is_some() {
+            let receipt = self.codex_receipt.get_or_insert_with(Default::default);
+            receipt.inventory_complete |= completed
+                && root
+                    .get("output")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        items.iter().all(|item| {
+                            item["type"].as_str().is_some_and(|kind| {
+                                !kind.ends_with("_call")
+                                    || item["id"].as_str().is_some_and(|id| !id.is_empty())
+                                        && item.get("status").is_none_or(|s| s == "completed")
+                                        && (kind != "web_search_call"
+                                            || matches!(
+                                                item.pointer("/action/type")
+                                                    .and_then(Value::as_str),
+                                                Some("search" | "open_page" | "find_in_page")
+                                            ))
+                            })
+                        })
+                    });
+            if let Some(tokens) = root
+                .get("usage")
+                .and_then(super::codex_tools::driver_tokens)
+            {
+                receipt.driver = Some(tokens);
+            }
+        }
+        if let Some(image) = root
+            .pointer("/tool_usage/image_gen")
+            .filter(|v| v.is_object())
+        {
+            self.codex_receipt
+                .get_or_insert_with(Default::default)
+                .observe_image_usage(image);
+        }
         // Native Images terminals report one result directly, while JSON uses
         // data[]. Partial frames never count and cumulative counters deduplicate.
         if matches!(
@@ -375,6 +419,9 @@ impl ResourceUsageObserver {
             .is_some_and(|image| !image.is_empty())
         {
             self.counter("image.output", 1);
+            self.codex_receipt
+                .get_or_insert_with(Default::default)
+                .inventory_complete = true;
         }
         if let Some(data) = root.get("data").and_then(Value::as_array) {
             let count = data
@@ -388,6 +435,9 @@ impl ResourceUsageObserver {
                 .count();
             if count > 0 {
                 self.counter("image.output", count as u64);
+                self.codex_receipt
+                    .get_or_insert_with(Default::default)
+                    .inventory_complete = count == data.len();
             }
         }
         if let Some(id) = root
@@ -473,6 +523,18 @@ impl ResourceUsageObserver {
                 || final_item && entry.get("status").is_none()
             {
                 self.item(id, resource);
+                if resource == "tool.web_search" && !self.overflow {
+                    let receipt = self.codex_receipt.get_or_insert_with(Default::default);
+                    if entry.pointer("/action/type").and_then(Value::as_str) == Some("search") {
+                        self.search_ids.insert(id.to_owned());
+                    }
+                    receipt.search_actions = Some(
+                        receipt
+                            .search_actions
+                            .unwrap_or_default()
+                            .max(self.search_ids.len() as u64),
+                    );
+                }
             }
         }
         // Anthropic's cumulative server_tool_use counters remain preferred;
@@ -595,10 +657,19 @@ impl ResourceUsageObserver {
         }
     }
     pub fn has_positive_usage(&self) -> bool {
-        !self.items.is_empty() || self.quantities.values().any(|count| *count > 0)
+        !self.items.is_empty()
+            || self.quantities.values().any(|count| *count > 0)
+            || self
+                .codex_receipt
+                .as_ref()
+                .is_some_and(|r| r.has_image_usage())
     }
     pub fn usage(&self) -> Option<ResourceUsage> {
-        if self.quantities.is_empty() && self.items.is_empty() && self.response_id.is_none() {
+        if self.quantities.is_empty()
+            && self.items.is_empty()
+            && self.response_id.is_none()
+            && self.codex_receipt.is_none()
+        {
             return None;
         }
         let mut quantities = self.quantities.clone();
@@ -611,6 +682,7 @@ impl ResourceUsageObserver {
             *old = (*old).max(count);
         }
         Some(ResourceUsage {
+            codex_receipt: self.codex_receipt.clone(),
             response_id: self.response_id.clone(),
             quantities,
             source: "upstream.protocol".into(),
@@ -623,6 +695,11 @@ impl ResourceUsageObserver {
             .iter()
             .map(|(k, v)| k.capacity() + v.capacity() + 64)
             .sum::<usize>()
+            + self
+                .search_ids
+                .iter()
+                .map(|id| id.capacity() + 48)
+                .sum::<usize>()
             + self.quantities.len() * 192
     }
 }

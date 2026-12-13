@@ -131,7 +131,7 @@ config → providers → accounts → usage → shares → ui_settings → sessi
 
 ### 7.1 SQLite schema 与不变量
 
-实现见 `src/repository/server_sqlite.rs`，当前 schema version 为 11。历史迁移保留各自 checksum，并通过独立迁移追加。启动恢复、有界缓存及按需读取见 [启动恢复与历史用量](startup-recovery.md)。
+实现见 `src/repository/server_sqlite.rs`，当前 schema version 为 12。历史迁移保留各自 checksum，并通过独立迁移追加。启动恢复、有界缓存及按需读取见 [启动恢复与历史用量](startup-recovery.md)。
 
 - `providers` 主键为 `(app, provider_id)`，保留 revision、credential generation 和原始 S2 密文 record；
 - `accounts` 主键为 `(provider_type, account_id)`，保留 auth identity/token refresh generation 和原始字段级密文；
@@ -142,6 +142,7 @@ config → providers → accounts → usage → shares → ui_settings → sessi
 - v3 `value_quota_*` 保存 USD 等值额度的执行价目快照、请求预占及尝试结算；这是使用限额账本，不是平台资金；
 - v4 `market_settlement_requests/market_settlement_receipts` 保存原市场 entitlement 的完整 admission／最终消费证据和不可变撤权回执，独立于展示日志保留；`market_settlement_ack_outbox` 在网络确认与 Share 标记持久化之间提供崩溃重试。真实归档起点及升级／ACK 规则见 [Share 市场退租](../share/market-termination.md)；
 - v11 `evidence_based_value_settlement` 给 `value_quota_attempts` 增加 `settlement_version/evidence_due_ms`，并新增 `value_quota_legacy_credits`、`value_quota_receipt_corrections`，用于基于证据的额度结算与回执更正；
+- v12 `value_quota_tool_charges` 按 request/attempt 保存软限额的原窗口、额度、计量与实扣上限，以及工具估价、独立回执和缺失部分。主账本与检查点的 `usage_picos` 仍表示实扣；
 - `legacy_blobs` 保存原始加密 JSON/JSONL 字节，供一个发布窗口内精确 DB→legacy 回滚；`accounts.key` **不进入 SQLite**，回滚仍必须同时持有数据目录根密钥。
 
 所有时间写入 SQLite 时使用 Unix 毫秒并限制在 signed 64-bit 范围。所有 generation

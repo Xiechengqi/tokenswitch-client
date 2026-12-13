@@ -22,6 +22,7 @@ mod reprice;
 mod resource_tasks;
 pub(crate) mod retention;
 mod tariff;
+mod tool_charges;
 pub(crate) use reprice::{reprice_due, reprice_page};
 pub(crate) use resource_tasks::attach_task;
 pub(crate) use tariff::{activate_due_tariff, model_coverage, schedule_tariff};
@@ -1703,6 +1704,17 @@ fn admit_versioned_in_tx(
                 .unwrap_or(0),
         });
     }
+    // A transport disconnect is ambiguous even if no output reached the client.
+    // A retry can change route or remove tools, so check the original attempt.
+    if a.enforce {
+        let ambiguous:bool=tx.query_row("SELECT EXISTS(
+            SELECT 1 FROM value_quota_tool_charges t JOIN value_quota_attempts a USING(request_id,attempt_id)
+            LEFT JOIN value_quota_revisions r ON r.request_id=a.request_id AND r.attempt_id=a.attempt_id AND r.usage_revision=a.usage_revision
+            WHERE t.request_id=?1 AND a.scope=?2 AND t.evidence_json IS NOT NULL AND
+            (a.metering_status!='observed' OR t.gross_picos!='0' OR COALESCE(json_extract(r.observation_json,'$.outcome'),'') NOT IN ('notSent','upstreamError','free'))
+        )",params![a.request_id,key],|r|r.get(0))?;
+        ensure!(!ambiguous,"CAPABILITY_REQUEST_INVALID: previous hosted generation may have executed; automatic replay is unavailable");
+    }
     if a.enforce {
         let expired = {
             let mut q = tx.prepare("SELECT request_id,attempt_id FROM value_quota_attempts WHERE scope=?1 AND metering_status='pending' AND evidence_due_ms<=?2")?;
@@ -1761,6 +1773,50 @@ fn admit_versioned_in_tx(
             None
         }
     };
+    if let Some(plan) = a
+        .resource_plan
+        .as_ref()
+        .filter(|p| p.codex_tool_billing && a.enforce)
+    {
+        let exact = snapshot
+            .exact_aliases
+            .get(a.effective_model)
+            .map(String::as_str)
+            .unwrap_or(a.effective_model);
+        let model = snapshot.models.get(exact).ok_or_else(|| {
+            tariff::price_rejection(
+                tx,
+                a.scope,
+                a.pricing_revision,
+                a.effective_model,
+                a.effective_tier,
+                "model_unpriced",
+                Some(plan),
+            )
+        })?;
+        crate::domain::usage::value_pricing::price_resources(&model.resources, &plan.quantities)
+            .map_err(|_| {
+                tariff::price_rejection(
+                    tx,
+                    a.scope,
+                    a.pricing_revision,
+                    a.effective_model,
+                    a.effective_tier,
+                    "resource_unpriced",
+                    Some(plan),
+                )
+            })?;
+        let binding = plan
+            .codex_tools
+            .as_ref()
+            .and_then(|t| t.verified_binding.as_deref())
+            .context("CAPABILITY_REQUEST_INVALID: missing Codex tool binding")?;
+        for key in plan.quantities.keys() {
+            let marker =
+                crate::domain::usage::value_pricing::codex_tools::verification_key(binding, key);
+            ensure!(model.resources.get(&marker).is_some_and(|v|v=="0"),"CAPABILITY_REQUEST_INVALID: the administrator has not verified the execution limit for {key} on this model and binding");
+        }
+    }
     if let Some(model) = model {
         if let Some(plan) = &a.resource_plan {
             if plan.requires_v2 {
@@ -1927,6 +1983,29 @@ fn admit_versioned_in_tx(
             })?
         ],
     )?;
+    if let Some(plan) = a.resource_plan.as_ref().filter(|p| {
+        a.enforce && a.scope.entitlement_id.is_none() && (p.soft_limit || p.codex_tool_billing)
+    }) {
+        let (resources, text) = if plan.codex_tool_billing {
+            let model = model.context("hosted tool tariff unavailable")?;
+            (
+                crate::domain::usage::value_pricing::price_resources(
+                    &model.resources,
+                    &plan.quantities,
+                )?,
+                if plan.text_tokens {
+                    model
+                        .price_or_highest_tier(a.effective_tier, &a.estimate.tokens())?
+                        .usage_picos
+                } else {
+                    0
+                },
+            )
+        } else {
+            (0, 0)
+        };
+        tool_charges::admit(tx, a, resources, text, plan.codex_tool_billing)?;
+    }
     if let Some(trial) = trial {
         let marker = MarketTrialAttempt {
             request_id: a.request_id.into(),
@@ -2435,7 +2514,15 @@ fn classify_log(
         .and_then(|meta| meta.resource_plan.as_ref())
         .is_some_and(|plan| !plan.text_tokens);
     let evidence_only = meta.is_some_and(|m| m.evidence_only);
-    let tokens = if evidence_only && log.usage_estimated {
+    let hosted_text = meta
+        .and_then(|m| m.resource_plan.as_ref())
+        .is_some_and(|p| p.codex_tool_billing && p.text_tokens);
+    let tokens = if hosted_text {
+        log.value_resources
+            .as_ref()
+            .and_then(|u| u.codex_receipt.as_ref())
+            .and_then(|r| r.driver)
+    } else if evidence_only && log.usage_estimated {
         None
     } else if resource_only {
         Some(ValueTokens::default())
@@ -2448,12 +2535,22 @@ fn classify_log(
         || log.processed_tokens() > 0
         || log.raw_input_tokens.unwrap_or(0) > 0
         || log.total_tokens.unwrap_or(0) > 0
-        || log
-            .value_resources
-            .as_ref()
-            .is_some_and(|usage| usage.quantities.values().any(|quantity| *quantity > 0))
+        || log.value_resources.as_ref().is_some_and(|usage| {
+            usage.quantities.values().any(|quantity| *quantity > 0)
+                || usage
+                    .codex_receipt
+                    .as_ref()
+                    .is_some_and(|r| r.has_image_usage())
+        })
         || log.image_count.unwrap_or(0) > 0
         || log.video_duration_seconds.unwrap_or(0) > 0;
+    let partial = || {
+        if hosted_text {
+            tokens
+        } else {
+            Some(partial_tokens(log, meta))
+        }
+    };
     let uncertain_tokens =
         tokens.or_else(|| (!log.usage_estimated && has_usage).then(|| partial_tokens(log, meta)));
     let tier = canonical_service_tier(
@@ -2466,7 +2563,7 @@ fn classify_log(
         return (
             ObservedOutcome::InProgress,
             if evidence_only {
-                (evidence_ok && tier.is_some()).then(|| partial_tokens(log, meta))
+                (evidence_ok && tier.is_some()).then(partial).flatten()
             } else {
                 tokens.filter(|_| evidence_ok)
             },
@@ -2498,11 +2595,7 @@ fn classify_log(
         || log.failure_kind.as_deref() == Some("upstream_outcome_unknown")
     {
         if evidence_only && evidence_ok && tier.is_some() && has_usage {
-            return (
-                ObservedOutcome::Interrupted,
-                Some(partial_tokens(log, meta)),
-                observed_tier,
-            );
+            return (ObservedOutcome::Interrupted, partial(), observed_tier);
         }
         return (
             ObservedOutcome::Unknown,
@@ -2526,16 +2619,18 @@ fn classify_log(
                 .filter(|p| !p.quantities.is_empty())
             {
                 let receipt = resource_usage_for_log(log, meta, ObservedOutcome::Final);
-                if plan.quantities.keys().any(|key| {
-                    !receipt
+                if plan.codex_tool_billing
+                    && !receipt
                         .as_ref()
-                        .is_some_and(|r| r.quantities.contains_key(key))
-                }) {
-                    return (
-                        ObservedOutcome::Interrupted,
-                        Some(partial_tokens(log, meta)),
-                        observed_tier,
-                    );
+                        .and_then(|r| r.codex_receipt.as_ref())
+                        .is_some_and(|r| r.inventory_complete)
+                    || plan.quantities.keys().any(|key| {
+                        !receipt
+                            .as_ref()
+                            .is_some_and(|r| r.quantities.contains_key(key))
+                    })
+                {
+                    return (ObservedOutcome::Interrupted, partial(), observed_tier);
                 }
             }
         }
@@ -2546,27 +2641,15 @@ fn classify_log(
                 observed_tier,
             ),
             Some(tokens) => (ObservedOutcome::Final, Some(tokens), None),
-            None if evidence_only => (
-                ObservedOutcome::Interrupted,
-                Some(partial_tokens(log, meta)),
-                observed_tier,
-            ),
+            None if evidence_only => (ObservedOutcome::Interrupted, partial(), observed_tier),
             None => (ObservedOutcome::Unknown, uncertain_tokens, observed_tier),
         };
     }
     if log.is_streaming {
-        return (
-            ObservedOutcome::Interrupted,
-            Some(partial_tokens(log, meta)),
-            observed_tier,
-        );
+        return (ObservedOutcome::Interrupted, partial(), observed_tier);
     }
     if evidence_only {
-        return (
-            ObservedOutcome::Interrupted,
-            Some(partial_tokens(log, meta)),
-            observed_tier,
-        );
+        return (ObservedOutcome::Interrupted, partial(), observed_tier);
     }
     (ObservedOutcome::Unknown, uncertain_tokens, observed_tier)
 }
@@ -2576,7 +2659,18 @@ pub(super) fn settle_usage_log(
     tx: &Transaction<'_>,
     log: &crate::domain::usage::store::UsageLog,
 ) -> anyhow::Result<()> {
-    settle_log_in_tx(tx, log, false).map(|_| ())
+    settle_log_in_tx(tx, log, false)?;
+    // Muse stores the original generation log in its durable outbox. The normal
+    // ledger path above has already checked the scope and settled this attempt.
+    if log.provider_type.as_str() == "muse_web" {
+        if let (Some(task), Some(status)) = (&log.media_task_id, log.media_status.as_deref()) {
+            if matches!(status, "completed" | "cancelled" | "interrupted" | "failed") {
+                tx.execute("UPDATE value_async_tasks SET status=? WHERE task_id=? AND request_id=? AND attempt_id=? AND status='pending'",
+                    params![if status=="completed"{"completed"}else{"failed"},task,log.request_id,log.attempt_count.max(1).to_string()])?;
+            }
+        }
+    }
+    Ok(())
 }
 fn settle_log_in_tx(
     tx: &Transaction<'_>,
@@ -2625,6 +2719,10 @@ fn settle_log_in_tx(
     let meta = read_attempt_meta(tx, &log.request_id, &attempt)?;
     let (outcome, tokens, observed_tier) =
         classify_log(log, &model, &tier, meta.as_ref(), force_terminal);
+    let hosted = meta
+        .as_ref()
+        .and_then(|m| m.resource_plan.as_ref())
+        .filter(|p| p.codex_tool_billing);
     // revision 0 is reserved for the pre-send admission marker.
     let mut usage_revision = log
         .usage_revision
@@ -2637,7 +2735,9 @@ fn settle_log_in_tx(
         tx,
         &Observation {
             resources: if matches!(outcome, ObservedOutcome::Free | ObservedOutcome::NoOutput)
-                || (meta.as_ref().is_some_and(|m| m.evidence_only) && tokens.is_none())
+                || (hosted.is_none()
+                    && meta.as_ref().is_some_and(|m| m.evidence_only)
+                    && tokens.is_none())
             {
                 None
             } else {
@@ -2665,6 +2765,42 @@ fn resource_usage_for_log(
     use crate::domain::usage::value_pricing::{ResourceUsage, RESOURCE_ESTIMATE_VERSION};
     let meta = meta?;
     let plan = meta.resource_plan.as_ref()?;
+    if plan.codex_tool_billing {
+        if let Some(raw) = &log.value_resources {
+            let mut usage = raw
+                .codex_receipt
+                .clone()
+                .unwrap_or_default()
+                .quantities(raw, plan);
+            if !log.usage_estimated && log.image_count.is_some_and(|n| n > 0) {
+                for key in plan
+                    .quantities
+                    .keys()
+                    .filter(|k| k.starts_with("image.output/"))
+                {
+                    let n = usage.quantities.entry(key.clone()).or_default();
+                    *n = (*n).max(u64::from(log.image_count.unwrap_or(0)));
+                }
+            }
+            return Some(usage);
+        }
+        if let Some(count) = log.image_count.filter(|n| *n > 0 && !log.usage_estimated) {
+            return Some(ResourceUsage {
+                codex_receipt: None,
+                response_id: None,
+                quantities: plan
+                    .quantities
+                    .keys()
+                    .filter(|k| k.starts_with("image.output/"))
+                    .map(|k| (k.clone(), u64::from(count)))
+                    .collect(),
+                source: "upstream.image".into(),
+                estimated: false,
+                version: RESOURCE_ESTIMATE_VERSION.into(),
+            });
+        }
+        return None;
+    }
     let partial = meta.evidence_only;
     if partial
         && (outcome == ObservedOutcome::Unknown
@@ -2749,6 +2885,7 @@ fn resource_usage_for_log(
         return None;
     }
     Some(ResourceUsage {
+        codex_receipt: None,
         response_id: None,
         quantities,
         source: if estimated {
@@ -2848,6 +2985,7 @@ fn write_settlement(
     risk: i128,
     unpriced: Option<&str>,
 ) -> anyhow::Result<()> {
+    let amount = tool_charges::debit(tx, request_id, attempt_id, old, amount)?;
     // Persist the trial high-water in this same transaction, before a crash
     // can separate ledger settlement from the entitlement mirror. A later
     // genuine lower settlement corrects the periodic meter, never reopens
@@ -2928,7 +3066,15 @@ fn settle_unconfirmed(
     let deadline = due.unwrap_or_else(|| now.saturating_add(EVIDENCE_GRACE_MS));
     let waiting = !expired && enforced == Some(true) && old.8 == "pending" && now < deadline;
     let previous = unsigned_decimal(&old.5)?;
-    let amount = verified_amount.max(previous);
+    let amount = tool_charges::unconfirmed_amount(
+        tx,
+        request,
+        attempt,
+        verified_amount,
+        previous,
+        !waiting,
+    )?;
+
     let risk = if waiting {
         previous
             .checked_add(unsigned_decimal(&old.7)?)
@@ -3025,6 +3171,10 @@ fn settle_in_tx(tx: &Transaction<'_>, o: &Observation<'_>) -> anyhow::Result<boo
     // New attempts retain the minimal tariff and aliases independently of the
     // catalog/report retention. Old compacted rows still need their snapshot.
     if evidence_only
+        && !meta
+            .as_ref()
+            .and_then(|m| m.resource_plan.as_ref())
+            .is_some_and(|p| p.codex_tool_billing)
         && matches!(
             o.outcome,
             ObservedOutcome::NoOutput | ObservedOutcome::Unknown
@@ -3087,9 +3237,6 @@ fn settle_in_tx(tx: &Transaction<'_>, o: &Observation<'_>) -> anyhow::Result<boo
         if was_unconfirmed && !incomplete {
             tx.execute("UPDATE value_quota_attempts SET evidence_due_ms=NULL WHERE request_id=?1 AND attempt_id=?2",params![o.request_id,o.attempt_id])?;
         }
-        if (was_unconfirmed || replaces_legacy) && !incomplete && !o.synthetic {
-            record_receipt_correction(tx, o, &old, revision, 0, &digest)?;
-        }
         write_settlement(
             tx,
             o.request_id,
@@ -3103,6 +3250,9 @@ fn settle_in_tx(tx: &Transaction<'_>, o: &Observation<'_>) -> anyhow::Result<boo
             0,
             unpriced,
         )?;
+        if (was_unconfirmed || replaces_legacy) && !incomplete && !o.synthetic {
+            record_receipt_correction(tx, o, &old, revision, &digest)?;
+        }
         return Ok(true);
     }
     let (tariff, aliases) =
@@ -3144,7 +3294,7 @@ fn settle_in_tx(tx: &Transaction<'_>, o: &Observation<'_>) -> anyhow::Result<boo
     let reserved = meta.as_ref().map(AttemptMeta::reserved).unwrap_or(0);
     let old_amount = unsigned_decimal(&old.5)?;
     let plan = meta.as_ref().and_then(|meta| meta.resource_plan.as_ref());
-    if o.outcome == ObservedOutcome::NoOutput {
+    if o.outcome == ObservedOutcome::NoOutput && !plan.is_some_and(|p| p.codex_tool_billing) {
         let amount = no_output_picos(&old.3, &old.2, meta.as_ref(), old_amount);
         write_settlement(
             tx,
@@ -3168,7 +3318,8 @@ fn settle_in_tx(tx: &Transaction<'_>, o: &Observation<'_>) -> anyhow::Result<boo
             .any(|key| !proven_resources.is_some_and(|usage| usage.quantities.contains_key(key)))
     });
     let partial_charge = |o: &Observation<'_>| -> anyhow::Result<i128> {
-        if !reported_matches || o.tokens.is_none() {
+        if !reported_matches || (o.tokens.is_none() && !plan.is_some_and(|p| p.codex_tool_billing))
+        {
             return Ok(0);
         }
         let resources = o.resources.as_ref().filter(|usage| !usage.estimated);
@@ -3194,6 +3345,9 @@ fn settle_in_tx(tx: &Transaction<'_>, o: &Observation<'_>) -> anyhow::Result<boo
         text.checked_add(media)
             .context("value quota arithmetic overflow")
     };
+    if let Some(plan) = plan.filter(|p| p.codex_tool_billing) {
+        tool_charges::update_evidence(tx, o, plan, &tariff, reported_matches)?;
+    }
     let original = o;
     let priced_only;
     let mut resource_unpriced = false;
@@ -3249,6 +3403,12 @@ fn settle_in_tx(tx: &Transaction<'_>, o: &Observation<'_>) -> anyhow::Result<boo
             })
         } else {
             o.tokens.as_ref().and_then(|tokens| {
+                if plan.is_some_and(|p| p.codex_tool_billing) {
+                    return crate::domain::usage::value_pricing::codex_tools::price_driver(
+                        &tariff, tier, tokens,
+                    )
+                    .ok();
+                }
                 tariff
                     .price_text_with_resources(tier, tokens, o.resources.as_ref())
                     .ok()
@@ -3303,6 +3463,11 @@ fn settle_in_tx(tx: &Transaction<'_>, o: &Observation<'_>) -> anyhow::Result<boo
     };
     if evidence_only
         && (o.outcome == ObservedOutcome::Interrupted
+            || (plan.is_some_and(|p| p.codex_tool_billing)
+                && matches!(
+                    o.outcome,
+                    ObservedOutcome::Unknown | ObservedOutcome::NoOutput
+                ))
             || (o.outcome != ObservedOutcome::Free
                 && o.outcome != ObservedOutcome::InProgress
                 && (!reported_matches
@@ -3339,7 +3504,14 @@ fn settle_in_tx(tx: &Transaction<'_>, o: &Observation<'_>) -> anyhow::Result<boo
     let (amount, state) = match o.outcome {
         ObservedOutcome::InProgress => (
             if evidence_only {
-                old_amount.max(partial_charge(o)?)
+                tool_charges::unconfirmed_amount(
+                    tx,
+                    o.request_id,
+                    o.attempt_id,
+                    partial_charge(o)?,
+                    old_amount,
+                    false,
+                )?
             } else {
                 price(o.effective_tier).map_or(old_amount, |p| p.usage_picos)
             },
@@ -3401,9 +3573,6 @@ fn settle_in_tx(tx: &Transaction<'_>, o: &Observation<'_>) -> anyhow::Result<boo
     if was_unconfirmed && !incomplete {
         tx.execute("UPDATE value_quota_attempts SET evidence_due_ms=NULL WHERE request_id=?1 AND attempt_id=?2",params![o.request_id,o.attempt_id])?;
     }
-    if (was_unconfirmed || replaces_legacy) && !incomplete && !o.synthetic {
-        record_receipt_correction(tx, o, &old, revision, amount, &digest)?;
-    }
     write_settlement(
         tx,
         o.request_id,
@@ -3417,6 +3586,9 @@ fn settle_in_tx(tx: &Transaction<'_>, o: &Observation<'_>) -> anyhow::Result<boo
         risk,
         unpriced,
     )?;
+    if (was_unconfirmed || replaces_legacy) && !incomplete && !o.synthetic {
+        record_receipt_correction(tx, o, &old, revision, &digest)?;
+    }
     Ok(true)
 }
 fn record_receipt_correction(
@@ -3424,12 +3596,12 @@ fn record_receipt_correction(
     o: &Observation<'_>,
     old: &AttemptStateRow,
     revision: i64,
-    amount: i128,
     digest: &str,
 ) -> anyhow::Result<()> {
     tx.execute("INSERT INTO value_quota_receipt_corrections(request_id,attempt_id,old_digest,new_digest,before_picos,after_picos,from_revision,to_revision,recorded_at_ms)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT DO NOTHING",
-        params![o.request_id,o.attempt_id,old.6,digest,old.5,amount.to_string(),old.4,revision,now_ms()])?;
+        SELECT request_id,attempt_id,?3,?4,?5,usage_picos,?6,?7,?8 FROM value_quota_attempts
+        WHERE request_id=?1 AND attempt_id=?2 ON CONFLICT DO NOTHING",
+        params![o.request_id,o.attempt_id,old.6,digest,old.5,old.4,revision,now_ms()])?;
     Ok(())
 }
 

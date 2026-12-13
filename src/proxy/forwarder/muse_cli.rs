@@ -206,6 +206,7 @@ pub(crate) async fn forward(
                     "tool.web_fetch"
                 };
                 ctx.value_resources = Some(crate::domain::usage::value_pricing::ResourceUsage {
+                    codex_receipt: None,
                     response_id: None,
                     quantities: [(key.into(), 1)].into(),
                     source: "muse_cli_result".into(),

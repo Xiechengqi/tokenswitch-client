@@ -424,6 +424,7 @@ pub(super) async fn create(
                 if let Some((dimension, quantity)) = measure {
                     ctx.value_resources =
                         Some(crate::domain::usage::value_pricing::ResourceUsage {
+                            codex_receipt: None,
                             response_id: None,
                             quantities: [(dimension.into(), quantity)].into(),
                             source: "muse_web_result".into(),

@@ -168,8 +168,22 @@ pub(super) fn observe(tx: &Transaction<'_>, log: &UsageLog) -> anyhow::Result<()
         }
         tx.execute("INSERT INTO share_capability_contexts VALUES(?1,?2,?3,?4,?5) ON CONFLICT(scope,binding,response_id) DO UPDATE SET plan_json=excluded.plan_json,expires_at_ms=MAX(expires_at_ms,excluded.expires_at_ms)",params![scope,binding,id,serde_json::to_string(&combined)?,(log.created_at_ms.min(i64::MAX as u128) as i64).saturating_add(86400000)])?;
     }
-    for (resource, count) in &usage.quantities {
-        if *count == 0 {
+    // A positive image usage block proves the tool ran even if the output
+    // count is missing. It can quarantine an unplanned tool without pricing a quantity.
+    let image_activity = usage
+        .codex_receipt
+        .as_ref()
+        .filter(|r| {
+            r.has_image_usage() && usage.quantities.get("image.output").copied().unwrap_or(0) == 0
+        })
+        .map(|_| ("image.output", None));
+    for (resource, count) in usage
+        .quantities
+        .iter()
+        .map(|(key, count)| (key.as_str(), Some(*count)))
+        .chain(image_activity)
+    {
+        if count == Some(0) {
             continue;
         }
         let base = resource.split('/').next().unwrap_or(resource);
@@ -182,16 +196,26 @@ pub(super) fn observe(tx: &Transaction<'_>, log: &UsageLog) -> anyhow::Result<()
                 "audio.output_millisecond" => Some(ShareOperation::AudioGenerate),
                 _ => None,
             });
-        if op.is_some_and(|op| {
-            !plan
-                .operations
-                .iter()
-                .any(|allowed| allowed.resource() == op.resource())
-        }) || op.is_some()
-            && !plan
+        let over_bound = plan.codex_tool_billing
+            && plan
                 .quantities
-                .keys()
-                .any(|key| key.split('/').next() == Some(base))
+                .iter()
+                .filter(|(key, _)| key.split('/').next() == Some(base))
+                .map(|(_, q)| *q)
+                .max()
+                .is_some_and(|max| count.is_some_and(|n| n > max));
+        if over_bound
+            || op.is_some_and(|op| {
+                !plan
+                    .operations
+                    .iter()
+                    .any(|allowed| allowed.resource() == op.resource())
+            })
+            || op.is_some()
+                && !plan
+                    .quantities
+                    .keys()
+                    .any(|key| key.split('/').next() == Some(base))
         {
             tx.execute(
                 "INSERT OR IGNORE INTO share_capability_incidents VALUES(?1,?2,?3,?4,?5)",
@@ -290,12 +314,13 @@ fn metering_attempts(
           (SELECT r.observation_json FROM value_quota_revisions r
             WHERE r.request_id=a.request_id AND r.attempt_id=a.attempt_id
             ORDER BY usage_revision DESC LIMIT 1),
-          u.payload_json,a.quota_enforced,a.policy_epoch,a.effective_model,a.settlement_version,a.evidence_due_ms
+          u.payload_json,a.quota_enforced,a.policy_epoch,a.effective_model,a.settlement_version,a.evidence_due_ms,t.gross_picos,t.missing_tool_picos,CASE WHEN t.evidence_json IS NOT NULL THEN t.quoted_picos END,t.evidence_json
         FROM attempts c
         LEFT JOIN value_quota_attempts a
           ON a.request_id=c.request_id AND a.attempt_id=CAST(c.attempt AS TEXT)
           AND json_extract(a.scope,'$.routerUrl')=?1 AND json_extract(a.scope,'$.installationId')=?2
           AND json_extract(a.scope,'$.shareId')=?3 AND json_extract(a.scope,'$.email')=json_extract(c.scope,'$[3]')
+        LEFT JOIN value_quota_tool_charges t ON t.request_id=a.request_id AND t.attempt_id=a.attempt_id
         LEFT JOIN usage_records u ON u.request_id=c.request_id
         ORDER BY CASE WHEN ?4 IS NOT NULL THEN -c.attempt ELSE c.admitted_at_ms END DESC LIMIT ?5"
     )?;
@@ -327,11 +352,16 @@ fn metering_attempts(
                 r.get::<_, Option<String>>(15)?,
                 r.get::<_, Option<i64>>(16)?,
                 r.get::<_, Option<i64>>(17)?,
+                r.get::<_, Option<String>>(18)?,
+                r.get::<_, Option<String>>(19)?,
+                r.get::<_, Option<String>>(20)?,
+                r.get::<_, Option<String>>(21)?,
             ))
         },
     )?;
     rows.map(|row| {
-        let (request,attempt,scope,plan,at,amount,risk,status,revision,unpriced,tariff,observation,usage_log,enforced,epoch,model,version,evidence_due)=row?;
+        let (request,attempt,scope,plan,at,amount,risk,status,revision,unpriced,tariff,observation,usage_log,enforced,epoch,model,version,evidence_due,gross,missing,quote,tool_evidence)=row?;
+        let absorbed=match (&gross,&amount){(Some(g),Some(a))=>{let loss=crate::domain::usage::value_pricing::unsigned_decimal(g)?-crate::domain::usage::value_pricing::unsigned_decimal(a)?; ensure!(loss>=0,"tool debit exceeds usage");Some(loss.to_string())},_=>None};
         let scope:Value=serde_json::from_str(&scope)?;
         let observation:Option<Value>=observation.as_deref().map(serde_json::from_str).transpose()?;
         let tariff:Option<Value>=tariff.as_deref().map(serde_json::from_str).transpose()?;
@@ -347,6 +377,19 @@ fn metering_attempts(
             .and_then(|log|log.get("valueResources"));
         let resources=observation.as_ref().and_then(|o|o.get("resources")).or(logged_resources);
         let quantities=resources.and_then(|resources|resources.get("quantities")).cloned();
+        let plan:Value=serde_json::from_str(&plan)?;
+        let fallback=evidence_due.is_some() && status.as_deref()==Some("conservative") && tool_evidence.is_some() && missing.as_deref().is_some_and(|v|v!="0");
+        let evidence:Option<Value>=tool_evidence.as_deref().map(serde_json::from_str).transpose()?;
+        let mut quantities=quantities;
+        if let Some(known)=evidence.as_ref().and_then(|v|v.get("quantities")).and_then(Value::as_object){
+            let mut counts=known.clone();
+            if fallback && evidence.as_ref().and_then(|v|v.pointer("/receipt/inventoryComplete")).and_then(Value::as_bool)!=Some(true){
+                for (key,bound) in plan["quantities"].as_object().into_iter().flatten(){
+                    if counts.get(key).and_then(Value::as_u64).unwrap_or(0)<bound.as_u64().unwrap_or(0){counts.insert(key.clone(),bound.clone());}
+                }
+            }
+            quantities=Some(Value::Object(counts));
+        } else if fallback { quantities=Some(plan["quantities"].clone()); }
         let mut dimensions=Vec::new();
         if let Some(quantities)=quantities.as_ref().and_then(Value::as_object) {
             for (dimension,quantity) in quantities {
@@ -367,10 +410,9 @@ fn metering_attempts(
             (Some("conservative"),Some(1),_) => Some("legacy"),
             _ => None,
         };
-        let plan: Value = serde_json::from_str(&plan)?;
         let operations = plan["operations"].as_array().cloned().unwrap_or_default();
         Ok(serde_json::json!({"requestId":request,"attempt":attempt,"scope":scope[3],
-            "chargeMode":mode,"settlementBasis":basis,"model":model,"operations":operations,"admittedAtMs":at,"settledPicos":amount,"pendingRiskPicos":risk,"meteringStatus":status.unwrap_or_else(||"not_in_usd_ledger".into()),"pricingRevision":revision,"unpricedReason":unpriced,"dimensions":dimensions,"estimated":resources.and_then(|resources|resources.get("estimated")).cloned().unwrap_or(Value::Null)}))
+            "chargeMode":mode,"settlementBasis":basis,"model":model,"operations":operations,"admittedAtMs":at,"settledPicos":amount,"grossPicos":gross,"quotedPicos":quote,"fallbackPicos":if fallback {missing} else {None},"absorbedPicos":absorbed,"pendingRiskPicos":risk,"meteringStatus":status.unwrap_or_else(||"not_in_usd_ledger".into()),"pricingRevision":revision,"unpricedReason":unpriced,"dimensions":dimensions,"estimated":if fallback{Value::Bool(true)}else{resources.and_then(|resources|resources.get("estimated")).cloned().unwrap_or(Value::Null)}}))
     }).collect()
 }
 
@@ -414,6 +456,7 @@ mod tests {
         log.user_email = Some("user@example.test".into());
         log.created_at_ms = 100;
         log.value_resources = Some(ResourceUsage {
+            codex_receipt: None,
             response_id: Some("response-1".into()),
             quantities: BTreeMap::from([("tool.web_search".into(), 2)]),
             source: "upstream.protocol".into(),
@@ -447,6 +490,19 @@ mod tests {
                 .get::<_, u32>(0))
                 .unwrap(),
             0
+        );
+        log.value_resources.as_mut().unwrap().codex_receipt = Some(
+            crate::domain::usage::value_pricing::codex_tools::HostedToolReceipt {
+                image_usage_reported: true,
+                ..Default::default()
+            },
+        );
+        observe(&tx, &log).unwrap();
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM share_capability_incidents", [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            1
         );
         log.value_resources
             .as_mut()

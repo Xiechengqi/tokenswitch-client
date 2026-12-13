@@ -1023,6 +1023,7 @@ struct NegotiatedShareCapabilities {
     buddy_quota_presentation: bool,
     devin_plan_period: bool,
     resource_value_quotas: bool,
+    codex_hosted_tools: bool,
     quota_unit_conversion: bool,
     unpriced_fields: bool,
     share_capabilities: bool,
@@ -20269,6 +20270,11 @@ impl ServerStateInner {
                         buddy_quota_presentation: capability.buddy_quota_presentation(),
                         devin_plan_period: capability.devin_plan_period(),
                         resource_value_quotas: capability.resource_value_quotas(),
+                        codex_hosted_tools: capability.resource_value_quotas()
+                            && capability
+                                .capabilities
+                                .iter()
+                                .any(|c| c == "codexHostedToolsV1"),
                         quota_unit_conversion: capability.quota_unit_conversion(),
                         unpriced_fields: capability.value_quota_unpriced(),
                         share_capabilities: capability.share_contract_version >= 13
