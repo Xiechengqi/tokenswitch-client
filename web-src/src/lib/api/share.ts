@@ -207,7 +207,7 @@ export interface ShareRecord {
   routerSyncedDescriptorGeneration: number;
   routerSyncedDescriptorFingerprint?: string | null;
   routerLastSyncError?: string | null;
-  /** Where this save stands on the Router; only on Share save responses. */
+  /** Server-reported sync status on save, list and detail responses. Older servers may omit it. */
   routerSync?: ShareRouterSync;
   allowPersonalCredits: boolean;
   autoConsumeBankedReset: boolean;
@@ -772,6 +772,11 @@ async function getClientTunnelStatus(): Promise<ShareTunnelStatus> {
 }
 
 export interface RequestMeteringEvidence {
+  grossPicos?: string | null;
+  quotedPicos?: string | null;
+  fallbackPicos?: string | null;
+  absorbedPicos?: string | null;
+  settlementBasis?: "legacy" | "awaiting" | "incomplete" | null;
   requestId: string;
   attempt: number;
   chargeMode: "debited" | "estimate" | "none" | "unknown";
@@ -786,6 +791,15 @@ export interface RequestMeteringEvidence {
   dimensions: { dimension: string; quantity: number; amountPicos?: string | null; pricing: string }[];
 }
 
+function validToolCharge(row: RequestMeteringEvidence): boolean {
+  if (row.grossPicos == null) return row.absorbedPicos == null && row.fallbackPicos == null && row.quotedPicos == null;
+  const amount = (v: unknown): v is string => typeof v === "string" && /^(0|[1-9]\d{0,38})$/.test(v);
+  return amount(row.grossPicos) && amount(row.settledPicos) && amount(row.absorbedPicos)
+    && BigInt(row.settledPicos) + BigInt(row.absorbedPicos) === BigInt(row.grossPicos)
+    && (row.quotedPicos == null || amount(row.quotedPicos))
+    && (row.fallbackPicos == null || amount(row.fallbackPicos) && BigInt(row.fallbackPicos) <= BigInt(row.grossPicos));
+}
+
 export const shareApi = {
   requestMetering: async (shareId: string, requestId: string, signal?: AbortSignal) => {
     const token = readToken();
@@ -795,7 +809,7 @@ export const shareApi = {
     );
     if (token !== readToken() || router !== readRouterAccessToken()) throw new DOMException("Sign-in session changed", "AbortError");
     if (response?.shareId !== shareId || response.requestId !== requestId || !Array.isArray(response.rows)
-      || response.rows.length > 100 || response.rows.some(row => !row || row.requestId !== requestId || !Number.isInteger(row.attempt)
+      || response.rows.length > 100 || response.rows.some(row => !row || !validToolCharge(row) || row.requestId !== requestId || !Number.isInteger(row.attempt)
         || !["debited", "estimate", "none", "unknown"].includes(row.chargeMode) || !Array.isArray(row.operations) || !Array.isArray(row.dimensions))) {
       throw new Error("Invalid request metering response");
     }

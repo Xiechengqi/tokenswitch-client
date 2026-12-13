@@ -2,6 +2,14 @@ import { OPERATION_LABELS, SHARE_OPERATIONS, type CapabilityConsent, type ShareO
 import type { ShareUserGrantMap, ShareUserPolicy } from "./api/share";
 import i18n from "@/i18n";
 
+export type CodexBilling = { app: string; binding: string; status: "ready" | "upgrade" | "container" | "price" | "verification"; routes: string[] };
+function validCodexBilling(rows: CodexBilling[] | undefined) {
+  return rows === undefined || Array.isArray(rows) && rows.length <= 3 && rows.every(row =>
+    row && typeof row.app === "string" && typeof row.binding === "string" && /^[a-f0-9]{64}$/.test(row.binding)
+    && ["ready", "upgrade", "container", "price", "verification"].includes(row.status)
+    && Array.isArray(row.routes) && row.routes.length <= 32 && row.routes.every(route => typeof route === "string"));
+}
+
 export type GrantCapabilityEdit = { operations: ShareOperation[]; reconfirm?: ShareOperation[]; expectedRevision: number };
 type QuotaEdits = Record<string, { expectedRevision: number; policy: ShareUserPolicy | null }>;
 export type GrantPreviewInput = {
@@ -18,7 +26,7 @@ export type GrantPreview = {
   subject?: string;
   ready: boolean;
   unavailable: boolean;
-  rows: { operation: ShareOperation; available: boolean; selected: boolean; needsReconfirm: boolean }[];
+  rows: { operation: ShareOperation; available: boolean; selected: boolean; needsReconfirm: boolean; usdAvailable?: boolean; codexBilling?: CodexBilling[] }[];
   requiredAcknowledgements?: { condition: string; scope: string; operation: ShareOperation }[];
   previewCredential?: string;
   expiresAt?: number;
@@ -31,7 +39,7 @@ export function parseGrantPreview(raw: unknown, shareId: string, input: GrantPre
     || typeof preview.ready !== "boolean" || typeof preview.unavailable !== "boolean"
     || !Array.isArray(preview.rows) || preview.rows.length > SHARE_OPERATIONS.length
     || preview.rows.some(row => !row || !SHARE_OPERATIONS.includes(row.operation)
-      || typeof row.available !== "boolean" || typeof row.selected !== "boolean" || typeof row.needsReconfirm !== "boolean")
+      || typeof row.available !== "boolean" || typeof row.selected !== "boolean" || typeof row.needsReconfirm !== "boolean" || row.usdAvailable !== undefined && typeof row.usdAvailable !== "boolean" || !validCodexBilling(row.codexBilling))
     || preview.requiredAcknowledgements && (!Array.isArray(preview.requiredAcknowledgements)
       || preview.requiredAcknowledgements.some(a => !a || typeof a.scope !== "string" || typeof a.condition !== "string"
         || !SHARE_OPERATIONS.includes(a.operation)))) {

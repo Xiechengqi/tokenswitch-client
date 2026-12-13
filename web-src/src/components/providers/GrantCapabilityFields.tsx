@@ -46,7 +46,7 @@ export function GrantCapabilityFields({ shareId, revision, email, operations, re
   const preview = result?.preview;
   const reportedRows = preview?.rows ?? [];
   const rows = [...reportedRows, ...operations.filter(operation => !reportedRows.some(row => row.operation === operation))
-    .map(operation => ({ operation, selected: true, available: false, needsReconfirm: false }))];
+    .map(operation => ({ operation, selected: true, available: false, needsReconfirm: false, usdAvailable: undefined, codexBilling: undefined }))];
   if (preview?.ready && !preview.unavailable && !rows.length && !operations.length) return null;
   const unavailable = !!result && (!preview?.ready || preview.unavailable);
 
@@ -63,6 +63,7 @@ export function GrantCapabilityFields({ shareId, revision, email, operations, re
         </p>
       )}
       {rows.map(row => {
+        const available = (quota === "usd" ? row.usdAvailable : undefined) ?? row.available;
         const checked = operations.includes(row.operation);
         const controlId = id + "-" + row.operation;
         return (
@@ -70,15 +71,19 @@ export function GrantCapabilityFields({ shareId, revision, email, operations, re
             <div className="flex min-h-9 items-center justify-between gap-3">
               <Label htmlFor={controlId}>{grantMediaOperationLabel(row.operation)}</Label>
               <Switch id={controlId} checked={checked}
-                disabled={disabled || (!checked && (!preview?.ready || unavailable || !row.available))}
+                disabled={disabled || (!checked && (!preview?.ready || unavailable || !available))}
                 onCheckedChange={enabled => onChange(enabled ? [...operations, row.operation] : operations.filter(op => op !== row.operation))} />
             </div>
+            {quota === "usd" && row.codexBilling?.map(entry => <div key={entry.binding + entry.app} className="break-all text-xs text-muted-foreground">
+              <p>{entry.app} · {t(`share.grantMedia.billing.${entry.status}`)} {entry.routes.join(", ")}</p>
+              {entry.status !== "container" && <details><summary className="cursor-pointer">{t("share.grantMedia.billing.binding")}</summary><code>{entry.binding}</code></details>}
+            </div>)}
             {checked && row.needsReconfirm && !unavailable && !reconfirm.includes(row.operation) && (
               <button type="button" className="text-xs underline" disabled={disabled} onClick={() => onReconfirm(row.operation)}>
                 {t("share.grantMedia.reconfirm", "Entry points changed. Confirm to allow.")}
               </button>
             )}
-            {result && checked && !row.available && <p className="text-xs text-muted-foreground">{t("share.grantMedia.remove", "Unavailable. You can remove permission.")}</p>}
+            {result && checked && !available && <p className="text-xs text-muted-foreground">{t("share.grantMedia.remove", "Unavailable. You can remove permission.")}</p>}
           </div>
         );
       })}

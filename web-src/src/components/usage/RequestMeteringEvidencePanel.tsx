@@ -52,9 +52,11 @@ export function RequestMeteringEvidencePanel({ shareId, requestId }: { shareId: 
         ) : !report.rows.length ? <p>{t("share.grantMedia.noEvidence", "No metering evidence is available.")}</p> : report.rows.map(row => (
           <div key={row.attempt} className="space-y-1">
             <p className="font-medium">{t("share.grantMedia.attempt", { count: row.attempt, defaultValue: "Attempt {{count}}" })} · {messages(row)}</p>
+            {row.grossPicos != null && <p>{t("share.grantMedia.gross", { amount: amount(row.grossPicos) })} · {t("share.grantMedia.absorbed", { amount: amount(row.absorbedPicos) })}</p>}
+            {row.fallbackPicos != null && <p>{t("share.grantMedia.fallback", {amount: amount(row.fallbackPicos)})}</p>}
             {!!row.operations.length && <p>{row.operations.map(grantMediaOperationLabel).join(zh ? "、" : ", ")}</p>}
             {row.unpricedReason && <p>{t("share.grantMedia.unpriced", "Contains unpriced usage")}</p>}
-            {row.estimated && <p>{t("share.grantMedia.estimatedQuantity", "Contains estimated resource quantities")}</p>}
+            {row.estimated && row.fallbackPicos == null && <p>{t("share.grantMedia.estimatedQuantity", "Contains estimated resource quantities")}</p>}
             {row.chargeMode === "debited" && row.pendingRiskPicos && row.pendingRiskPicos !== "0" && <p>
               {t("share.grantMedia.reserve", { amount: amount(row.pendingRiskPicos), defaultValue: "Pending reservation {{amount}}" })}
             </p>}
