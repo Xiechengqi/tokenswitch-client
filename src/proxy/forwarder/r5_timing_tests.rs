@@ -1644,3 +1644,120 @@ async fn public_gemini_checkpoints_belong_to_one_candidate_and_resume_only_on_re
         }
     }
 }
+
+#[tokio::test]
+async fn gemini_router_finishes_on_first_stop_without_losing_late_usage() {
+    for (custom, cancel, reason) in [
+        (true, false, "STOP"),
+        (false, false, "MAX_TOKENS"),
+        (true, true, "STOP"),
+    ] {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sent = calls.clone();
+        let app = axum::Router::new().fallback(axum::routing::post(move || {
+            sent.fetch_add(1, Ordering::SeqCst);
+            let gate = gate.clone();
+            async move {
+                let wire = async_stream::stream! {
+                    let prefix = json!({"candidates":[{"index":0,"content":{"parts":[{"text":"first"}]}}],"usageMetadata":{"promptTokenCount":5}});
+                    yield Ok::<Bytes,std::io::Error>(Bytes::from(format!("data: {prefix}\n\n")));
+                    gate.notified().await;
+                    let last = json!({"candidates":[{"index":0,"finishReason":reason}]});
+                    yield Ok(Bytes::from(format!("data: {last}\r\n\r\n")));
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let usage = json!({"usageMetadata":{"candidatesTokenCount":2,"totalTokenCount":7}});
+                    yield Ok(Bytes::from(format!("data: {usage}\n\n")));
+                };
+                Response::builder().header(CONTENT_TYPE, "text/event-stream").body(Body::from_stream(wire)).unwrap()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = forwarder_test_state(&format!("gemini-share-{custom}-{cancel}"));
+        let id = install_native_gemini_fixture(&state, endpoint, custom).await;
+        let (path, input) = r5_timing_input(ProxyRoute::Gemini, "fixture-model", true);
+        install_bound_test_share(
+            &state,
+            "fixture-share",
+            AppKind::Gemini,
+            ProviderType::Gemini,
+            &id,
+        )
+        .await;
+        let headers = test_share_headers("fixture-share");
+        let resp = Box::pin(forward_for_test_surface(
+            state.clone(),
+            ProxyRoute::Gemini,
+            id,
+            path,
+            headers,
+            input,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut stream = resp.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("first"));
+        if !cancel {
+            release.notify_one();
+            let mut received = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(part) = stream.next().await {
+                    received.extend_from_slice(&part.unwrap());
+                    if String::from_utf8_lossy(&received).contains(reason) {
+                        return;
+                    }
+                }
+                panic!("Router did not receive the terminal event");
+            })
+            .await
+            .unwrap();
+        }
+        // The Router drops the HTTP body on finishReason and never polls for EOF.
+        drop(stream);
+        let usage = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let usage = state.usage_snapshot().await;
+                if usage.logs.iter().any(|log| {
+                    matches!(
+                        log.stream_status.as_deref(),
+                        Some("completed" | "incomplete" | "client_cancelled")
+                    )
+                }) {
+                    return usage;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(usage.logs.len(), 1);
+        let log = &usage.logs[0];
+        assert_eq!(
+            log.stream_status.as_deref(),
+            Some(if cancel {
+                "client_cancelled"
+            } else if reason == "STOP" {
+                "completed"
+            } else {
+                "incomplete"
+            })
+        );
+        if !cancel {
+            assert_eq!(
+                (log.raw_input_tokens, log.output_tokens, log.total_tokens),
+                (Some(5), Some(2), Some(7))
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+}

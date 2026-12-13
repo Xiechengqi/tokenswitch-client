@@ -33,6 +33,18 @@ sha256sum target/x86_64-unknown-linux-musl/alpine/tokenswitch-client
 
 观测 `/metrics` 下的 `tokenswitch_edge_active`、`tokenswitch_edge_rejected_total`、`tokenswitch_edge_pressure_deferrals_total`、`tokenswitch_edge_headroom_bytes`、`tokenswitch_edge_memory_full_avg60` 和 `tokenswitch_edge_tunnel_rejections_total`。同步检查 `/proc/meminfo`、进程的 RssAnon、VmHWM、VmSwap、cgroup 事件及内核 OOM 记录。LXC 的虚拟 MemAvailable、同组交换量与独立内核整机读数各有口径。`/ready` 只证明本地就绪，还需经 Router 完成一次签名请求和逐笔确认。
 
+### Gemini 原生流式计量
+
+Router 分享路径收到 Gemini 结束帧就会关闭转发。公开 API Key 和自定义 Gemini 原生接口可能在结束帧之后单独报告用量。Client 继续实时发送之前的完整事件，暂存从首个结束帧开始的字节，到上游结束并完成用量结算后才返回暂存部分。直连调用仍即时收到原生事件。上游迟迟不结束时，分享调用看到结束帧的时间会推迟，原有流超时仍生效。
+
+暂存与未成帧数据共用已有的计量缓冲区。末尾总长最多为两个事件上限加 8 字节，Alpine 档为 524,296 字节。超限或同一候选出现冲突内容会产生流错误。已交付正文后应核对流终态和账本，HTTP 200 本身不足以确认成功。Router 仍只向下游交付截至其识别的首个结束帧的字节，之后的候选或引用不会因此变得可见。验证时需包含末帧携带用量、用量另帧晚到、提前取消、重启和逐笔确认。
+
+### 流式失败与核账
+
+HTTP 头已发出后，若转发层同时报告明确的流失败和 4xx 或 5xx 终态，审计与用量收尾应沿用这个错误。范围包括转换、协议、内存容量、上游、传输和超时。下游收到错误帧即关闭也要保留失败。单独的旧尝试错误码不得覆盖本次成功，正常取消与明确的 Provider 专用错误仍走既有处理。
+
+上游未报告输出量时，本地可记录空值，当前分享日志协议使用无符号整数，导出会写 0。核账要分别保存本地原值、传输值、用量状态、流终态、修订号及 ACK。特别是 `parse_error`，即使同步完成，也不能据此断言实际输出为零或将其记作正常成功交易。
+
 ### 从旧版本升级历史库
 
 首次使用本档启动时，Client 会在可写 SQLite 库上一次性建立 `usage_provider_statistics_idx_v2`。该索引从既有记录自动计算，避免读取 Provider 统计时按历史逐条加载 JSON。索引保留原有状态码、时间范围和大整数耗时。安装时先留出索引、排序临时文件和 WAL 的空间，按实际数据量评估首次启动时间。停机升级前要保存匹配备份。原有索引和扩展校验值不变。回退只允许使用支持当前数据库基础版本的程序，索引会继续占用磁盘并随写入更新。

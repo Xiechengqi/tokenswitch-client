@@ -29,6 +29,15 @@ use copilot_item_ids::CopilotItemIds;
 #[path = "stream_transforms/codex_phase_tests.rs"]
 mod codex_phase_tests;
 
+// The Router stops polling the response at the first Gemini terminal event.
+// Keep just the terminal and its bounded suffix in the existing metered buffer.
+// inspected excludes a partial event. Each complete event is checked only once.
+#[derive(Debug)]
+struct GeminiRouterTail {
+    inspected: usize,
+    limit: usize,
+}
+
 #[derive(Debug)]
 pub(super) struct StreamEventTransformer {
     upstream: Option<UpstreamFormat>,
@@ -40,6 +49,7 @@ pub(super) struct StreamEventTransformer {
     bridged_chat_terminal: Option<super::openai_chat_compat::ChatStreamTerminal>,
     copilot_items: Option<CopilotItemIds>,
     gemini_terminal: Option<GeminiStreamTerminalState>,
+    gemini_router_tail: Option<GeminiRouterTail>,
 }
 
 impl StreamEventTransformer {
@@ -276,18 +286,28 @@ impl StreamEventTransformer {
                 && upstream == Some(UpstreamFormat::OpenAiResponses))
             .then(CopilotItemIds::new),
             gemini_terminal: None,
+            gemini_router_tail: None,
         }
     }
 
-    pub(super) fn validate_public_gemini(&mut self) {
+    pub(super) fn validate_public_gemini(&mut self, router_event_limit: Option<usize>) {
         self.gemini_terminal = Some(GeminiStreamTerminalState::default());
+        self.gemini_router_tail = router_event_limit.map(|limit| GeminiRouterTail {
+            inspected: 0,
+            // Allow a maximum sized terminal and a separate usage event, with CRLFs.
+            limit: limit.saturating_mul(2).saturating_add(8),
+        });
     }
 
     // Keep native SSE fields and framing intact. Inspect complete events before
     // returning their bytes, including when a JSON payload spans network reads.
     fn native_gemini_bytes(&mut self, chunk: Bytes, finish: bool) -> Result<Bytes, ProxyError> {
         self.buffer.extend_from_slice(&chunk);
-        let mut consumed = 0;
+        let mut consumed = self
+            .gemini_router_tail
+            .as_ref()
+            .map_or(0, |tail| tail.inspected);
+        let mut hold_from = (consumed > 0).then_some(0);
         let terminal = self
             .gemini_terminal
             .as_mut()
@@ -316,8 +336,28 @@ impl StreamEventTransformer {
                 let value: Value = serde_json::from_str(&payload)
                     .map_err(|_| ProxyError::bad_gateway("invalid Gemini SSE JSON"))?;
                 terminal.observe_native_wire(&value)?;
+                if self.gemini_router_tail.is_some()
+                    && hold_from.is_none()
+                    && super::terminal_detector::gemini_terminal(&value)
+                {
+                    hold_from = Some(consumed);
+                }
             }
             consumed += end + delimiter;
+        }
+        if let (Some(tail), Some(start)) = (&mut self.gemini_router_tail, hold_from) {
+            if self.buffer.len() - start > tail.limit {
+                return Err(ProxyError {
+                    status: axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    message: format!("Gemini SSE terminal suffix exceeded {} bytes", tail.limit),
+                });
+            }
+            if finish {
+                tail.inspected = 0;
+            } else {
+                tail.inspected = consumed - start;
+                consumed = start;
+            }
         }
         if consumed == 0 {
             return Ok(Bytes::new());
@@ -7225,6 +7265,74 @@ mod tests {
         }
     }
 
+    fn native_gemini_stream(router_limit: Option<usize>) -> StreamEventTransformer {
+        use crate::domain::providers::model::{AppKind, ProviderType};
+        let stored = fixture_stored_provider(AppKind::Gemini, ProviderType::Gemini);
+        let mut stream = StreamEventTransformer::new(
+            &stored,
+            ProxyRoute::Gemini,
+            transforms::ResponsesToolContext::default(),
+        );
+        stream.validate_public_gemini(router_limit);
+        stream
+    }
+
+    #[test]
+    fn gemini_router_tail_preserves_framing_at_every_split() {
+        let prefix = "id: a\r\ndata: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"text\":\"中\"}]}}]}\r\n\r\n";
+        let tail = "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\"}]}\n\ndata: {\"usageMetadata\":{\"candidatesTokenCount\":2}}\n\n";
+        let wire = [prefix, tail].concat();
+        for split in 0..=wire.len() {
+            let mut stream = native_gemini_stream(Some(256));
+            let mut sent = Vec::new();
+            for bytes in [&wire.as_bytes()[..split], &wire.as_bytes()[split..]] {
+                sent.extend_from_slice(&stream.push(Bytes::copy_from_slice(bytes)).unwrap());
+            }
+            assert_eq!(sent, prefix.as_bytes(), "split={split}");
+            assert_eq!(stream.finish().unwrap().as_ref(), tail.as_bytes());
+            assert!(stream.finish().unwrap().is_empty());
+        }
+        let mut direct = native_gemini_stream(None);
+        assert_eq!(direct.push(Bytes::from(wire.clone())).unwrap(), wire);
+        assert!(direct.finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn gemini_router_tail_validates_late_candidates_and_bounds_the_entire_suffix() {
+        let stop = Bytes::from_static(
+            b"data: {\"candidates\":[{\"index\":0,\"finish_reason\":\"STOP\"}]}\n\n",
+        );
+        let other = Bytes::from_static(
+            b"data: {\"candidates\":[{\"index\":1,\"finishReason\":\"STOP\"}]}\n\n",
+        );
+        let conflict = Bytes::from_static(
+            b"data: {\"candidates\":[{\"index\":0,\"finishReason\":\"MAX_TOKENS\"}]}\n\n",
+        );
+        let mut stream = native_gemini_stream(Some(128));
+        assert!(stream.push(stop.clone()).unwrap().is_empty());
+        assert!(stream.push(other.clone()).unwrap().is_empty());
+        assert_eq!(
+            stream.finish().unwrap().as_ref(),
+            [stop.as_ref(), other.as_ref()].concat()
+        );
+
+        let mut stream = native_gemini_stream(Some(128));
+        assert!(stream.push(stop.clone()).unwrap().is_empty());
+        assert_eq!(
+            stream.push(conflict).unwrap_err().status,
+            axum::http::StatusCode::BAD_GATEWAY
+        );
+
+        let mut stream = native_gemini_stream(Some(64));
+        assert!(stream.push(stop.clone()).unwrap().is_empty());
+        let padding = format!(":{}", " ".repeat(2 * 64 + 8 - stop.len() - 1));
+        assert!(stream.push(Bytes::from(padding)).unwrap().is_empty());
+        assert_eq!(
+            stream.push(Bytes::from_static(b"x")).unwrap_err().status,
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
     fn responses_transformer() -> StreamEventTransformer {
         StreamEventTransformer {
             upstream: Some(UpstreamFormat::OpenAiResponses),
@@ -7238,6 +7346,7 @@ mod tests {
             bridged_chat_terminal: None,
             copilot_items: None,
             gemini_terminal: None,
+            gemini_router_tail: None,
         }
     }
 
@@ -9131,6 +9240,7 @@ mod tests {
             bridged_chat_terminal: None,
             copilot_items: None,
             gemini_terminal: None,
+            gemini_router_tail: None,
         };
         let output = transformer
             .push(Bytes::from_static(

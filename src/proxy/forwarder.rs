@@ -6142,7 +6142,14 @@ async fn forward_with_attempt_inner(
                     adapter_request.downstream_include_usage,
                 );
             if public_gemini_generation {
-                stream_transform.validate_public_gemini();
+                // Only a Router share can stop polling at finishReason. Local callers
+                // still see every native event immediately, including before EOF.
+                stream_transform.validate_public_gemini(
+                    request_context
+                        .share_id
+                        .as_ref()
+                        .map(|_| terminal_detector.max_event_bytes()),
+                );
             }
             let transform_component = if (public_gemini_generation
                 || stream_transform.bridges_chat()
@@ -46402,14 +46409,13 @@ mod tests {
         address
     }
 
-    async fn run_codex_http_fallback_single_provider_case(
+    async fn prepare_codex_http_fallback_single_provider_case(
         case: &str,
         behavior: TestCodexWebSocketBehavior,
         first_event_timeout: Option<Duration>,
         idle_timeout: Option<Duration>,
     ) -> (
-        Vec<Value>,
-        Option<CloseCode>,
+        std::net::SocketAddr,
         TestCodexUpstream,
         TestCodexUpstream,
         tokio::task::JoinHandle<()>,
@@ -46449,6 +46455,29 @@ mod tests {
             idle_timeout,
         )
         .await;
+        (bridge_address, primary, fallback, bridge_server)
+    }
+
+    async fn run_codex_http_fallback_single_provider_case(
+        case: &str,
+        behavior: TestCodexWebSocketBehavior,
+        first_event_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
+    ) -> (
+        Vec<Value>,
+        Option<CloseCode>,
+        TestCodexUpstream,
+        TestCodexUpstream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (bridge_address, primary, fallback, bridge_server) =
+            prepare_codex_http_fallback_single_provider_case(
+                case,
+                behavior,
+                first_event_timeout,
+                idle_timeout,
+            )
+            .await;
         let (events, close_code) = send_test_bridge_request_with_close(bridge_address, case).await;
         (events, close_code, primary, fallback, bridge_server)
     }
@@ -57397,14 +57426,20 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
 
     #[tokio::test]
     async fn codex_http_fallback_error_done_terminates_without_waiting_for_eof() {
-        let (events, _, primary, fallback, bridge_server) = tokio::time::timeout(
-            Duration::from_millis(500),
-            run_codex_http_fallback_single_provider_case(
-                "fallback-error-done-stall",
+        let case = "fallback-error-done-stall";
+        let (bridge_address, primary, fallback, bridge_server) =
+            prepare_codex_http_fallback_single_provider_case(
+                case,
                 TestCodexWebSocketBehavior::CloseSizeThenHttpErrorDoneThenStall,
                 Some(Duration::from_secs(5)),
                 Some(Duration::from_secs(5)),
-            ),
+            )
+            .await;
+        // Count the whole bridge request. Creating a fresh SQLite store and
+        // persisting both accounts can exceed this deadline on a busy disk.
+        let (events, _) = tokio::time::timeout(
+            Duration::from_millis(500),
+            send_test_bridge_request_with_close(bridge_address, case),
         )
         .await
         .expect("error + [DONE] must terminate before the stalled upstream idle timeout");

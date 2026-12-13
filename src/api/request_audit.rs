@@ -326,7 +326,11 @@ impl RequestAuditLifecycle {
             .as_deref()
             .map(|request_id| self.audit.take_request_details(request_id))
             .unwrap_or_default();
-        let stream_error = details.stream_error;
+        let stream_error = if self.streaming && self.status.is_success() {
+            terminal_stream_error(&details)
+        } else {
+            details.stream_error
+        };
         let usage_outcome_unknown = details.usage_outcome_unknown == Some(true);
         // An SSE consumer may close immediately after reading the final error event.
         let finish = if finish == RequestFinish::DownstreamCancelled
@@ -504,6 +508,31 @@ fn usage_app_kind(app: &str) -> Option<AppKind> {
         "gemini" => Some(AppKind::Gemini),
         _ => None,
     }
+}
+
+// A stream can fail after its 200 headers. The forwarding path has already
+// recorded the terminal status before it yields the error frame. Keep that
+// result when the response body finishes or is dropped on the last frame.
+// An upstream status alone can describe a prior attempt, so require both
+// the explicit stream failure and a matching error-class HTTP status.
+fn terminal_stream_error(
+    details: &crate::logging::AuditRequestDetails,
+) -> Option<crate::logging::AuditStreamError> {
+    if details.stream_error.is_some() {
+        return details.stream_error;
+    }
+    let code = match details.stream_status.as_deref()? {
+        "transform_error" => "transform_error",
+        "protocol_error" => "protocol_error",
+        "memory_capacity" => "memory_capacity",
+        "upstream_error" => "upstream_error",
+        "transport_error" => "transport_error",
+        "timeout" => "timeout",
+        _ => return None,
+    };
+    let status = StatusCode::from_u16(details.upstream_status?).ok()?;
+    (status.is_client_error() || status.is_server_error())
+        .then_some(crate::logging::AuditStreamError { status, code })
 }
 
 fn semantic_terminal_status(
@@ -1107,6 +1136,101 @@ mod tests {
         drop(audit);
         drop(state);
         std::fs::remove_dir_all(directory).unwrap();
+        std::fs::remove_dir_all(state_directory).unwrap();
+    }
+
+    #[test]
+    fn stream_failure_requires_terminal_evidence_and_preserves_specific_errors() {
+        use crate::logging::{AuditRequestDetails, AuditStreamError};
+        let mut details = AuditRequestDetails {
+            upstream_status: Some(502),
+            ..Default::default()
+        };
+        for name in ["streaming", "client_cancelled", "completed", "incomplete"] {
+            details.stream_status = Some(name.into());
+            assert!(terminal_stream_error(&details).is_none());
+        }
+        details.stream_status = Some("protocol_error".into());
+        for status in [None, Some(200), Some(101), Some(302)] {
+            details.upstream_status = status;
+            assert!(terminal_stream_error(&details).is_none());
+        }
+        details.upstream_status = Some(502);
+        details.stream_error = Some(AuditStreamError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "typed_rejection",
+        });
+        let typed = terminal_stream_error(&details).unwrap();
+        assert_eq!(typed.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(typed.code, "typed_rejection");
+    }
+
+    #[test]
+    fn stream_failures_after_headers_survive_eof_and_immediate_disconnect() {
+        use crate::logging::AuditRequestDetails;
+
+        let (state, state_directory) = test_state("late-stream-error");
+        for (name, upstream, expected) in [
+            ("transform_error", 502, 502),
+            ("protocol_error", 502, 502),
+            ("protocol_error", 413, 413),
+            ("memory_capacity", 503, 503),
+            ("upstream_error", 502, 502),
+            ("timeout", 504, 504),
+        ] {
+            for finish in [RequestFinish::Completed, RequestFinish::DownstreamCancelled] {
+                let directory = test_dir(name);
+                std::fs::create_dir_all(&directory).unwrap();
+                let audit =
+                    crate::logging::AuditLog::new(&directory, "boot-a".to_string()).unwrap();
+                let mut accepted = AuditEvent::new("inference.request.accepted");
+                accepted.request_id = Some("request-a".to_string());
+                audit.emit(accepted).unwrap().unwrap();
+                audit.register_request("request-a");
+                audit.enrich_request(
+                    "request-a",
+                    AuditRequestDetails {
+                        stream_status: Some(name.into()),
+                        upstream_status: Some(upstream),
+                        ..Default::default()
+                    },
+                );
+                let lifecycle = RequestAuditLifecycle {
+                    state: state.clone(),
+                    audit: audit.clone(),
+                    audit_admitted: true,
+                    request_id: Some("request-a".into()),
+                    share_id: None,
+                    user_email: None,
+                    transport_request_id: "transport-a".into(),
+                    app: "gemini",
+                    surface: "gemini",
+                    operation: "generate_content",
+                    route: "/v1beta/models/*".into(),
+                    method: "POST".into(),
+                    status: StatusCode::OK,
+                    error_code: None,
+                    retryable: false,
+                    streaming: true,
+                    started: Instant::now(),
+                    started_at_ms: crate::infra::time::now_ms(),
+                    finished: Arc::new(AtomicBool::new(false)),
+                };
+                lifecycle.finish(finish);
+                lifecycle.finish(RequestFinish::Completed);
+                let events = audit.read_batch(None, 10).unwrap().events;
+                assert_eq!(events.len(), 2);
+                let terminal = &events[1];
+                assert_eq!(terminal.status_code, Some(expected), "{name} {finish:?}");
+                assert_eq!(terminal.stream_status.as_deref(), Some(name));
+                assert_eq!(terminal.error_code.as_deref(), Some(name));
+                assert_ne!(terminal.outcome.as_deref(), Some("completed"));
+                drop(lifecycle);
+                drop(audit);
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+        drop(state);
         std::fs::remove_dir_all(state_directory).unwrap();
     }
 
