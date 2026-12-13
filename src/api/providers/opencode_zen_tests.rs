@@ -265,6 +265,20 @@ async fn zen_formal_probe_regression() {
         );
         assert!(matches!(checked.result.retry_after_seconds, Some(1..=4)));
         assert_eq!(checked.result.retry_count, 0);
+        if message.contains("cooling down") {
+            assert!(checked.snapshot.is_none());
+            let usage = state.usage_snapshot().await;
+            let last = usage
+                .provider_health
+                .get(execution.stored.app, &execution.stored.provider.id)
+                .unwrap();
+            assert_eq!(last.consecutive_failures, 1);
+            assert_eq!(last.error_category.as_deref(), Some("rateLimit"));
+        } else {
+            let last = checked.snapshot.as_ref().unwrap();
+            assert!(!last.confirmation_pending);
+            assert!((1000..=4000).contains(&(last.stale_at_ms - last.checked_at_ms)));
+        }
         assert!(checked.result.message.contains(message));
         assert!(!checked.result.message.contains("private-upstream-body"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before + 1);
@@ -332,4 +346,210 @@ async fn opencode_zen_free_limit_maps_to_specific_web_diagnostic() {
     assert_eq!(result.error_category.as_deref(), Some("zenFreeUsageLimit"));
     assert_eq!(result.retry_after_seconds, Some(43200));
     assert!(!result.success);
+    for status in [401, 403] {
+        response.outcome = ProviderOperationOutcome::Auth;
+        response.network_status_code = Some(status);
+        response.network_error = Some(format!("OpenCode Zen upstream forbidden: HTTP {status}"));
+        let result = crate::api::invoke::handlers::map_provider_test_to_stream_check_result(
+            &response,
+            &Default::default(),
+        );
+        assert_eq!(result.error_category.as_deref(), Some("upstream"));
+    }
+}
+
+#[tokio::test]
+async fn opencode_zen_manual_tool_probe_uses_two_formal_turns_without_changing_health() {
+    use crate::proxy::opencode_zen as zen;
+    let _lock = zen::CATALOG_TEST_LOCK.lock().await;
+    zen::clear_catalog();
+    zen::store_catalog(
+        vec!["chat-free".into()],
+        chrono::Utc::now().timestamp_millis(),
+    );
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    let app=axum::Router::new().fallback(axum::routing::post(move |body:Bytes|{
+        count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+        async move{
+            let sent:Value=serde_json::from_slice(&body).unwrap();
+            let messages=sent["messages"].as_array().unwrap();
+            let (msg,reason)=if let Some(result)=messages.iter().find(|m|m["role"]=="tool"){
+                assert_eq!(result["tool_call_id"],"c123");
+                (json!({"role":"assistant","content":result["content"]}),"stop")
+            }else{
+                let prompt=messages.iter().find(|m|m["role"]=="user").unwrap()["content"].to_string();
+                let token=prompt.split("with token ").nth(1).unwrap().split('.').next().unwrap();
+                let args=json!({"token":token});
+                (json!({"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"c123","function":{"name":"echo_probe","arguments":args.to_string()}}]}),"tool_calls")
+            };
+            Json(json!({"id":"chat-probe","object":"chat.completion","model":"chat-free","choices":[{"index":0,"message":msg,"finish_reason":reason}],"usage":{"prompt_tokens":20,"completion_tokens":12}}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = provider_api_test_state("zen-manual-roundtrip");
+    for app in [AppKind::Claude, AppKind::Codex] {
+        let execution = install_zen_test_execution(&state, app, &origin, true).await;
+        let mut store = state.providers_snapshot().await;
+        std::sync::Arc::make_mut(&mut store.runtime_index)
+            .insert_plan_for_test((*execution.plan).clone());
+        state.replace_provider_store_for_test(store).await;
+        let result = zen_tool_probe::run(&state, &execution.stored, &Default::default(), false)
+            .await
+            .unwrap();
+        assert_eq!(result["success"], true, "{app:?} {result}");
+        assert_eq!(result["modelUsed"], "chat-free");
+        assert!(state
+            .usage_snapshot()
+            .await
+            .provider_health
+            .get(app, &execution.stored.provider.id)
+            .is_none());
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    server.abort();
+    zen::clear_catalog();
+}
+
+#[tokio::test]
+async fn opencode_zen_image_invoke_sends_both_cards_once_without_changing_health() {
+    use crate::proxy::opencode_zen as zen;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let _lock = zen::CATALOG_TEST_LOCK.lock().await;
+    zen::clear_catalog();
+    zen::store_catalog_payload(&json!([{
+        "id":"chat-free", "cost":{"input":0,"output":0},
+        "api":{"chat-completions":{"base_url":"https://opencode.ai/inference/openai/v1"}},
+        "modalities":{"input":["text","image/png"]}
+    }]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = axum::Router::new().fallback(axum::routing::post(move |Json(sent): Json<Value>| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async move {
+            assert_eq!(sent["model"], "chat-free");
+            assert_eq!(sent["max_completion_tokens"], 512);
+            // Derive the answer only from the forwarded pixels, in wire order.
+            let mut answer = String::new();
+            for message in sent["messages"].as_array().unwrap() {
+                for part in message["content"].as_array().into_iter().flatten() {
+                    if part["type"] != "image_url" {
+                        continue;
+                    }
+                    assert_eq!(message["role"], "user");
+                    let data = part["image_url"]["url"].as_str().unwrap()
+                        .strip_prefix("data:image/png;base64,").unwrap();
+                    let raw = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+                    let image = image::load_from_memory_with_format(&raw, image::ImageFormat::Png)
+                        .unwrap().to_rgb8();
+                    for i in 0..6 {
+                        answer.push(match image.get_pixel(i * 64 + 32, 48).0 {
+                            [255, 0, 0] => 'R',
+                            [0, 180, 0] => 'G',
+                            [0, 0, 255] => 'B',
+                            [255, 255, 0] => 'Y',
+                            _ => panic!("unexpected color in diagnostic"),
+                        });
+                    }
+                }
+            }
+            assert_eq!(answer.len(), 12);
+            Json(json!({"id":"chat-probe","object":"chat.completion","model":"chat-free",
+                "choices":[{"index":0,"message":{"role":"assistant","content":answer},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":20,"completion_tokens":12}}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = provider_api_test_state("zen-manual-png");
+    for app in [AppKind::Claude, AppKind::Codex] {
+        let execution = install_zen_test_execution(&state, app, &origin, true).await;
+        let mut store = state.providers_snapshot().await;
+        Arc::make_mut(&mut store.runtime_index).insert_plan_for_test((*execution.plan).clone());
+        state.replace_provider_store_for_test(store).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-tokenswitch-web-user-email",
+            "owner@example.com".parse().unwrap(),
+        );
+        let invoke = |headers, tools| {
+            let args = json!({"appType":app.as_str(),"providerId":execution.stored.provider.id,
+                "zenImageProbe":true, "zenToolProbe":tools});
+            Box::pin(crate::api::web_invoke_compat(
+                State(state.clone()),
+                headers,
+                Path("model_test_provider".into()),
+                Bytes::from(args.to_string()),
+            ))
+        };
+        assert!(invoke(HeaderMap::new(), false).await.is_err());
+        assert!(invoke(headers.clone(), true).await.is_err());
+        let Json(result) = invoke(headers, false).await.unwrap();
+        assert_eq!(result["success"], true, "{app:?} {result}");
+        assert_eq!(result["modelUsed"], "chat-free");
+        assert!(state
+            .usage_snapshot()
+            .await
+            .provider_health
+            .get(app, &execution.stored.provider.id)
+            .is_none());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    server.abort();
+    zen::clear_catalog();
+}
+
+#[tokio::test]
+async fn opencode_zen_probe_preserves_late_sse_rejection() {
+    use crate::proxy::opencode_zen as zen;
+    let _lock = zen::CATALOG_TEST_LOCK.lock().await;
+    zen::clear_catalog();
+    zen::store_catalog(
+        vec!["chat-free".into()],
+        chrono::Utc::now().timestamp_millis(),
+    );
+    let app = axum::Router::new().fallback(axum::routing::post(|| async {
+        let frames = concat!(
+            "data: {\"id\":\"c\",\"model\":\"chat-free\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+            "event: error\ndata: {\"error\":{\"type\":\"rate_limit_error\",\"message\":\"private-marker\"}}\n\n"
+        );
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .header("retry-after", "17")
+            .body(Body::from(frames))
+            .unwrap()
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = provider_api_test_state("zen-late-429");
+    let app = AppKind::Codex;
+    let execution = install_zen_test_execution(&state, app, &origin, true).await;
+    let result = test_provider_inner(
+        &state,
+        execution,
+        &TestProviderQuery {
+            app,
+            model: None,
+            network: Some(true),
+            timeout_ms: Some(5_000),
+            test_prompt: None,
+            stream: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!result.ok);
+    assert_eq!(result.network_status_code, Some(429), "{}", result.message);
+    assert_eq!(result.retry_after_seconds, Some(17));
+    assert!(result.message.contains("SSE mapped to HTTP 429"));
+    assert!(!result.message.contains("private-marker"));
+    server.abort();
+    zen::clear_catalog();
 }

@@ -75,6 +75,23 @@ pub(super) async fn read_document(
                     message: "OpenCode Zen stream deadline exceeded".into(),
                 })?;
             let Some(chunk) = chunk else {
+                let _json = budget
+                    .reserve(
+                        RequestMemoryComponent::TransportPending,
+                        decoder.json_workspace(),
+                    )
+                    .map_err(|e| e.into_proxy_error())?;
+                decoder.finish_json(usage)?;
+                if decoder.semantic && first_token_ms.is_none() {
+                    *first_token_ms = Some(started.elapsed().as_millis());
+                }
+                retained
+                    .resize(
+                        decoder
+                            .retained_bytes()
+                            .saturating_add(usage.retained_bytes()),
+                    )
+                    .map_err(|e| e.into_proxy_error())?;
                 break;
             };
             let chunk = chunk?;

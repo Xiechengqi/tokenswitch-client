@@ -606,6 +606,14 @@ async fn probe_provider_and_record_locked(
     })
 }
 
+fn local_zen_probe(provider: &StoredProvider, result: &StreamCheckResult) -> bool {
+    provider.provider_type == crate::domain::providers::model::ProviderType::OpenCodeZen
+        && matches!(
+            result.error_category.as_deref(),
+            Some("zenLocalCooldown" | "zenLocalCapacity")
+        )
+}
+
 pub(crate) async fn record_probe_observation(
     state: &ServerState,
     provider: &StoredProvider,
@@ -613,35 +621,70 @@ pub(crate) async fn record_probe_observation(
     result: &StreamCheckResult,
     source: &str,
 ) -> anyhow::Result<Option<ProviderHealthSnapshot>> {
+    if local_zen_probe(provider, result) {
+        // No upstream observation. Keep the last real timestamp and failure streak.
+        return Ok(None);
+    }
+    use crate::domain::health::ObservationPolicy;
+    let mut policy = ObservationPolicy::Standard;
+    if !result.success
+        && provider.provider_type == crate::domain::providers::model::ProviderType::OpenCodeZen
+    {
+        let Some(plan) = state
+            .provider_runtime_plan(provider.app, &provider.provider.id)
+            .await
+        else {
+            return Ok(None);
+        };
+        let scoped = result.error_category.as_deref() == Some("zenRequestGate");
+        let passthrough = matches!(plan.model_policy, RuntimeModelPolicy::Passthrough { .. });
+        let upstream = result.message.starts_with("OpenCode Zen upstream ");
+        let lane = upstream && matches!(result.http_status, Some(401 | 403));
+        let limited = upstream && result.http_status == Some(429);
+        if lane || limited || passthrough {
+            policy = ObservationPolicy::Limited {
+                seconds: result.retry_after_seconds.unwrap_or(if lane || limited {
+                    30
+                } else {
+                    60
+                }),
+                isolated: scoped || (passthrough && !lane),
+            };
+        }
+    }
     let status = match result.status {
         HealthStatus::Operational => ProviderHealthStatus::Healthy,
         HealthStatus::Degraded => ProviderHealthStatus::Degraded,
         HealthStatus::Failed => ProviderHealthStatus::Unhealthy,
     };
     state
-        .record_provider_health_observation(ProviderHealthObservation {
-            app: provider.app,
-            provider_id: provider.provider.id.clone(),
-            provider_revision: result
-                .provider_revision
-                .unwrap_or(provider.resource.revision),
-            runtime_fingerprint: runtime_fingerprint.to_string(),
-            status,
-            checked_at_ms: u128::try_from(result.tested_at)
-                .unwrap_or_default()
-                .saturating_mul(1_000),
-            source: source.to_string(),
-            status_code: result.http_status,
-            latency_ms: result.response_time_ms,
-            model: (!result.model_used.trim().is_empty()).then(|| result.model_used.clone()),
-            error_category: result.error_category.clone(),
-            error_message: (!result.success).then(|| redact_provider_test_error(&result.message)),
-            transient_failure: !result.success
-                && result
-                    .error_category
-                    .as_deref()
-                    .is_some_and(is_transient_probe_category),
-        })
+        .record_health_with_policy(
+            ProviderHealthObservation {
+                app: provider.app,
+                provider_id: provider.provider.id.clone(),
+                provider_revision: result
+                    .provider_revision
+                    .unwrap_or(provider.resource.revision),
+                runtime_fingerprint: runtime_fingerprint.to_string(),
+                status,
+                checked_at_ms: u128::try_from(result.tested_at)
+                    .unwrap_or_default()
+                    .saturating_mul(1_000),
+                source: source.to_string(),
+                status_code: result.http_status,
+                latency_ms: result.response_time_ms,
+                model: (!result.model_used.trim().is_empty()).then(|| result.model_used.clone()),
+                error_category: result.error_category.clone(),
+                error_message: (!result.success)
+                    .then(|| redact_provider_test_error(&result.message)),
+                transient_failure: !result.success
+                    && result
+                        .error_category
+                        .as_deref()
+                        .is_some_and(is_transient_probe_category),
+            },
+            policy,
+        )
         .await
 }
 
@@ -1003,18 +1046,24 @@ async fn check_share_binding_group(
         ProviderProbeTarget::ShareRoute,
     )
     .await?;
-    let Some(snapshot) = probe
-        .snapshot
-        .as_ref()
-        .filter(|_| probe.probe_support == ProviderProbeSupport::Supported)
-    else {
-        anyhow::bail!(
-            "Provider runtime changed or became unsupported during Router model health batch"
-        );
+    let local = local_zen_probe(&provider, &probe.result);
+    let current = if local {
+        state
+            .provider_runtime_plan(provider.app, &provider.provider.id)
+            .await
+            .is_some_and(|p| {
+                p.provider_revision == provider.resource.revision
+                    && p.health_fingerprint() == expected_health_fingerprint
+            })
+    } else {
+        probe
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.runtime_fingerprint == expected_health_fingerprint)
     };
     anyhow::ensure!(
-        snapshot.runtime_fingerprint == expected_health_fingerprint,
-        "Provider runtime changed during Router model health batch"
+        current && probe.probe_support == ProviderProbeSupport::Supported,
+        "Provider runtime changed or became unsupported during Router model health batch"
     );
     let result = probe.result;
 
@@ -1197,7 +1246,21 @@ fn existing_cycle_result_from_usage(
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
-            retry_after_seconds: None,
+            retry_after_seconds: (provider.provider_type
+                == crate::domain::providers::model::ProviderType::OpenCodeZen
+                && matches!(snapshot.status_code, Some(401 | 403 | 429))
+                && snapshot
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.starts_with("OpenCode Zen upstream ")))
+            .then(|| {
+                snapshot
+                    .stale_at_ms
+                    .saturating_sub(now_ms())
+                    .div_ceil(1000)
+                    .min(86400) as u64
+            })
+            .filter(|s| *s > 0),
         });
     }
     let log = log?;
@@ -1275,7 +1338,10 @@ fn exact_cycle_result_from_log(
         output_tokens: 0,
         cache_read_tokens: 0,
         cache_creation_tokens: 0,
-        retry_after_seconds: None,
+        retry_after_seconds: evidence
+            .retry_at_s
+            .and_then(|until| u64::try_from(until.saturating_sub(seconds_from_ms(now_ms()))).ok())
+            .filter(|seconds| *seconds > 0),
     })
 }
 
@@ -1624,6 +1690,9 @@ fn health_usage_log(
     );
     log.provider_health_fingerprint = health_fingerprint.map(str::to_string);
     log.provider_health_result = Some(UsageProviderHealthResult {
+        retry_at_s: result
+            .retry_after_seconds
+            .map(|seconds| result.tested_at.saturating_add(seconds.min(86_400) as i64)),
         status: match result.status {
             HealthStatus::Operational => "operational",
             HealthStatus::Degraded => "degraded",

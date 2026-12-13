@@ -58,6 +58,20 @@ pub enum ProviderProbeSupport {
     Unsupported,
 }
 
+/// Scheduling policy is independent of the immutable raw probe outcome.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum ObservationPolicy {
+    #[default]
+    Standard,
+    // A short-lived rejection may only apply to part of a binding.
+    Limited {
+        seconds: u64,
+        isolated: bool,
+    },
+    // A successful user generation can repair a probe failure on the same binding.
+    LiveRecovery,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderHealthObservation {
     pub app: AppKind,
@@ -159,13 +173,36 @@ impl ProviderHealthStore {
     }
 
     pub fn record(&mut self, observation: ProviderHealthObservation) -> ProviderHealthSnapshot {
+        self.record_with_policy(observation, ObservationPolicy::Standard)
+    }
+
+    pub(crate) fn record_with_policy(
+        &mut self,
+        observation: ProviderHealthObservation,
+        policy: ObservationPolicy,
+    ) -> ProviderHealthSnapshot {
         debug_assert_ne!(observation.status, ProviderHealthStatus::Unknown);
         let key = provider_health_key(observation.app, &observation.provider_id);
         if let Some(existing) = self.snapshots.get(&key) {
             if existing.checked_at_ms > observation.checked_at_ms {
                 return existing.clone();
             }
+            // A short-lived live recovery is stronger than another transient
+            // probe failure. Keep the immutable probe result in its own log.
+            if existing.source == "zen-live"
+                && existing.status.is_success()
+                && existing.provider_revision == observation.provider_revision
+                && existing.runtime_fingerprint == observation.runtime_fingerprint
+                && existing.model == observation.model
+                && existing.stale_at_ms > observation.checked_at_ms
+                && !observation.status.is_success()
+                && observation.transient_failure
+                && !matches!(observation.status_code, Some(401 | 403 | 429))
+            {
+                return existing.clone();
+            }
             if !observation.status.is_success()
+                && matches!(policy, ObservationPolicy::Standard)
                 && observation.transient_failure
                 && existing.confirmation_pending
                 && existing.provider_revision == observation.provider_revision
@@ -194,14 +231,15 @@ impl ProviderHealthStore {
         } else {
             0
         };
-        let consecutive_failures = if successful {
-            0
-        } else {
-            previous
-                .map(|snapshot| snapshot.consecutive_failures)
-                .unwrap_or_default()
-                .saturating_add(1)
-        };
+        let consecutive_failures =
+            if successful || matches!(policy, ObservationPolicy::Limited { isolated: true, .. }) {
+                0
+            } else {
+                previous
+                    .map(|snapshot| snapshot.consecutive_failures)
+                    .unwrap_or_default()
+                    .saturating_add(1)
+            };
         let confirmation_pending =
             !successful && observation.transient_failure && consecutive_failures < 2;
         let effective_available = if successful {
@@ -213,6 +251,17 @@ impl ProviderHealthStore {
                 .map(|snapshot| snapshot.effective_available)
                 .unwrap_or(true)
         };
+        let (ttl, effective_available, confirmation_pending) = match policy {
+            ObservationPolicy::Limited { seconds, isolated } => {
+                (u128::from(seconds.clamp(1, 86_400)) * 1000, isolated, false)
+            }
+            ObservationPolicy::LiveRecovery => (600_000, true, false),
+            ObservationPolicy::Standard => (
+                PROVIDER_HEALTH_STALE_AFTER_MS,
+                effective_available,
+                confirmation_pending,
+            ),
+        };
         let snapshot = ProviderHealthSnapshot {
             app: observation.app,
             provider_id: observation.provider_id,
@@ -220,9 +269,7 @@ impl ProviderHealthStore {
             runtime_fingerprint: observation.runtime_fingerprint,
             status: observation.status,
             checked_at_ms: observation.checked_at_ms,
-            stale_at_ms: observation
-                .checked_at_ms
-                .saturating_add(PROVIDER_HEALTH_STALE_AFTER_MS),
+            stale_at_ms: observation.checked_at_ms.saturating_add(ttl),
             source: observation.source,
             status_code: observation.status_code,
             latency_ms: observation.latency_ms,
@@ -533,6 +580,38 @@ mod tests {
             error_message: (!status.is_success()).then(|| "failed".to_string()),
             transient_failure: !status.is_success(),
         }
+    }
+
+    #[test]
+    fn zen_active_recovery_does_not_suppress_rejections_or_extend_on_transient_failures() {
+        let mut store = ProviderHealthStore::default();
+        let mut live = observation(ProviderHealthStatus::Healthy, 1000);
+        live.source = "zen-live".into();
+        let recovered = store.record_with_policy(live, ObservationPolicy::LiveRecovery);
+        let transient = store.record(observation(ProviderHealthStatus::Unhealthy, 5000));
+        assert_eq!(transient.checked_at_ms, recovered.checked_at_ms);
+        assert_eq!(transient.stale_at_ms, 601000);
+        let mut limit = observation(ProviderHealthStatus::Unhealthy, 6000);
+        limit.status_code = Some(429);
+        let limited = store.record_with_policy(
+            limit.clone(),
+            ObservationPolicy::Limited {
+                seconds: 3,
+                isolated: false,
+            },
+        );
+        assert!(!limited.confirmation_pending && !limited.effective_available);
+        assert_eq!(limited.stale_at_ms, 9000);
+        limit.checked_at_ms = 9100;
+        let isolated = store.record_with_policy(
+            limit,
+            ObservationPolicy::Limited {
+                seconds: 3,
+                isolated: true,
+            },
+        );
+        assert_eq!(isolated.consecutive_failures, 0);
+        assert!(isolated.effective_available);
     }
 
     #[test]

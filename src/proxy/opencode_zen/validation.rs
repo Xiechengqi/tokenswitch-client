@@ -20,10 +20,7 @@ fn function(call: &Value, chat: bool) -> bool {
     };
     string(call, if chat { "id" } else { "call_id" })
         && string(function, "name")
-        && function
-            .get("arguments")
-            .and_then(Value::as_str)
-            .is_some_and(|s| serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object()))
+        && super::tool_history::object_arguments(&function["arguments"])
 }
 fn usage(value: &Value, wire: ZenWire) -> bool {
     let Some(usage) = value.get("usage").filter(|v| !v.is_null()) else {
@@ -256,6 +253,12 @@ pub(in crate::proxy) fn client_tools(
         if let Some(function) = message.get("function_call").filter(|v| !v.is_null()) {
             check(function.get("name").and_then(Value::as_str))?;
         }
+    }
+    if value["type"] == "response.output_item.done"
+        && value["item"]["type"] == "function_call"
+        && !function(&value["item"], false)
+    {
+        return Err(invalid());
     }
     let item = |item: &Value| {
         if matches!(

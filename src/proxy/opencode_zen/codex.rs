@@ -453,6 +453,14 @@ impl ChatToolCalls {
                 ));
             }
             super::aggregate::collect_chat_tool_deltas(&mut self.calls, &calls)?;
+            // Reject impossible prefixes immediately, even if no terminal ever arrives.
+            for call in self.calls.values() {
+                if let Some(prefix) = call["function"]["name"].as_str() {
+                    if prefix.len() > 256 || !allowed.iter().any(|n| n.starts_with(prefix)) {
+                        return Err(invalid_tool_output());
+                    }
+                }
+            }
         }
         let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) else {
             return Ok(());
@@ -479,6 +487,7 @@ impl ChatToolCalls {
                 .filter(|name| allowed.contains(*name))
                 .ok_or_else(invalid_tool_output)?;
             if !ids.insert(id.to_string())
+                || !super::tool_history::object_arguments(&call["function"]["arguments"])
                 || (self.exec_name.as_deref() == Some(name)
                     && !call["function"]["arguments"]
                         .as_str()

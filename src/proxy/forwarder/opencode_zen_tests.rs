@@ -736,6 +736,26 @@ fn opencode_zen_continuation_uses_remaining_budget_and_rejects_tools() {
     .unwrap();
     let payload: Value = serde_json::from_slice(&prepared.body).unwrap();
     assert_eq!(payload["max_completion_tokens"], 900);
+    let mut admitted = admitted;
+    admitted.context_window = Some(1200);
+    let mut request =
+        zen::prepare_for_model(&request, ProxyRoute::CodexChatCompletions, &admitted, None)
+            .unwrap();
+    let mut near_limit = first.clone();
+    near_limit["usage"]["prompt_tokens"] = json!(800);
+    assert!(zen::prepare_continuation(
+        &mut request,
+        &admitted,
+        zen::ContinuationKind::MaxTokens,
+        &near_limit,
+        tokio::time::Instant::now() + Duration::from_secs(10)
+    )
+    .is_none());
+    let mut refused =
+        json!({"choices":[{"message":{"content":"extra","refusal":"no"},"finish_reason":"stop"}]});
+    assert!(
+        zen_merge_continuation(&first, &mut refused, zen::ContinuationKind::MaxTokens).is_err()
+    );
     let mut tool = json!({"choices":[{"message":{"content":"","tool_calls":[{"id":"bad"}]}}]});
     assert!(zen_merge_continuation(&first, &mut tool, zen::ContinuationKind::MaxTokens).is_err());
 }

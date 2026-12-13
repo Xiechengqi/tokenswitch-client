@@ -1817,6 +1817,17 @@ async fn web_invoke_dispatch(
         "model_test_provider" => {
             let stored = web_resolve_stored_provider(state, &args).await?;
             let config = web_provider_health_check_config(state).await;
+            let images = args.get("zenImageProbe").and_then(Value::as_bool) == Some(true);
+            let tools = args.get("zenToolProbe").and_then(Value::as_bool) == Some(true);
+            if images && tools {
+                return Err(ApiError::bad_request("Choose one OpenCode Zen diagnostic"));
+            }
+            if images || tools {
+                return Box::pin(providers::zen_tool_probe::run(
+                    state, &stored, &config, images,
+                ))
+                .await;
+            }
             let probe = crate::api::provider_health_scheduler::probe_provider_and_record(
                 state,
                 &stored,

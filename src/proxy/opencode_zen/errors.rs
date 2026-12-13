@@ -11,7 +11,7 @@ pub(in crate::proxy) struct UpstreamFailure {
 #[derive(Default)]
 pub(super) struct ResponseHints {
     request_id: Option<String>,
-    retry_after: Option<u64>,
+    pub(super) retry_after: Option<u64>,
 }
 
 impl From<&HeaderMap> for ResponseHints {
@@ -85,11 +85,18 @@ impl ResponseHints {
         let category = if request_gate {
             Some("free_lane_gate")
         } else {
-            match kind {
-                "FreeUsageLimitError" => Some("free_usage_limit"),
-                "FreeTierError" => Some("free_tier_gate"),
-                _ => fallback_category.or(parameter),
-            }
+            [kind, code]
+                .into_iter()
+                .find_map(|field| match field {
+                    "FreeUsageLimitError" => Some("free_usage_limit"),
+                    "FreeTierError" => Some("free_tier_gate"),
+                    "RegionError" | "unsupported_country" | "region_not_supported" => {
+                        Some("region_rejected")
+                    }
+                    _ => None,
+                })
+                .or(fallback_category)
+                .or(parameter)
         };
         let class = if request_gate {
             "request_gate"
@@ -154,7 +161,11 @@ impl ResponseHints {
                     | "FreeUsageLimitError"
                     | "FreeTierError" => StatusCode::TOO_MANY_REQUESTS,
                     "authentication_error" | "invalid_api_key" => StatusCode::UNAUTHORIZED,
-                    "permission_error" | "permission_denied" => StatusCode::FORBIDDEN,
+                    "permission_error"
+                    | "permission_denied"
+                    | "RegionError"
+                    | "unsupported_country"
+                    | "region_not_supported" => StatusCode::FORBIDDEN,
                     "overloaded_error" => StatusCode::SERVICE_UNAVAILABLE,
                     _ if parameter_category(code).is_some() => StatusCode::BAD_REQUEST,
                     _ => return None,
@@ -172,35 +183,25 @@ pub(in crate::proxy) fn http_failure(
 ) -> UpstreamFailure {
     let bytes = body.unwrap_or_default();
     let parsed = serde_json::from_slice::<Value>(bytes).ok();
-    let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase();
-    let category = if lower.contains("freeusagelimiterror") {
-        Some("free_usage_limit")
-    } else if lower.contains("freetiererror") {
-        Some("free_tier_gate")
-    } else if lower.trim_start().starts_with("<!doctype html")
-        || lower.trim_start().starts_with("<html")
-    {
-        Some("front_proxy_refused")
-    } else if ["regionerror", "unsupported_country", "region_not_supported"]
-        .iter()
-        .any(|s| lower.contains(s))
-    {
-        Some("region_rejected")
-    } else {
-        None
-    };
-    ResponseHints::from(headers).failure(
-        status,
-        parsed
-            .as_ref()
-            .and_then(|v| v.get("error"))
-            .unwrap_or(&Value::Null),
-        category,
-        false,
-    )
+    // Diagnostic prose and arbitrary request identifiers are not evidence of a
+    // quota, region or access restriction. Only decode typed fields.
+    let detail = parsed
+        .as_ref()
+        .map(|doc| doc.get("error").unwrap_or(doc))
+        .unwrap_or(&Value::Null);
+    let start = bytes.trim_ascii_start();
+    let category = (start
+        .get(..14)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"<!doctype html"))
+        || start
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"<html")))
+    .then_some("front_proxy_refused");
+    ResponseHints::from(headers).failure(status, detail, category, false)
 }
 
 pub(in crate::proxy) struct Generation {
+    pub(in crate::proxy) plain_reasoning: Option<super::catalog::PlainReasoningField>,
     pub(in crate::proxy) origin: String,
     pub(in crate::proxy) model: String,
     pub(in crate::proxy) profile: LaneProfile,
@@ -218,4 +219,19 @@ impl Generation {
             &failure.error,
         );
     }
+}
+
+#[test]
+fn zen_error_categories_do_not_trust_unstructured_text_or_request_ids() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-request-id", "FreeTierError".parse().unwrap());
+    let error = http_failure(
+        StatusCode::TOO_MANY_REQUESTS,
+        &headers,
+        Some(br#"{"error":{"message":"RegionError FreeUsageLimitError private"}} "#),
+    );
+    assert!(!error.error.message.contains("category="));
+    assert!(!error.error.message.contains("private"));
+    let error = http_failure(StatusCode::FORBIDDEN, &headers, Some(b" <HTML>private"));
+    assert!(error.error.message.contains("category=front_proxy_refused"));
 }

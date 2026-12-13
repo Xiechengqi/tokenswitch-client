@@ -139,6 +139,44 @@ impl ChatCallIndices {
     }
 }
 
+// These two optional input shapes are never a fallback for an arbitrary
+// model. The admission snapshot must name the precise Chat field. No signed,
+// encrypted or untyped object is turned into replayable reasoning.
+fn map_plain_reasoning(delta: &mut Value, field: Option<super::catalog::PlainReasoningField>) {
+    use super::catalog::PlainReasoningField::*;
+    let Some(field) = field else { return };
+    let Some(map) = delta.as_object_mut() else {
+        return;
+    };
+    let raw = map.remove(match field {
+        Thinking => "thinking",
+        ReasoningDetails => "reasoning_details",
+    });
+    if crate::proxy::chat_reasoning::select_fields(map).is_some_and(|(_, s)| !s.trim().is_empty()) {
+        return;
+    }
+    let Some(raw) = raw else { return };
+    let text = match field {
+        Thinking => raw.as_str().map(str::to_owned),
+        ReasoningDetails => raw.as_array().and_then(|parts| {
+            if parts.len() > 128 {
+                return None;
+            }
+            let mut s = String::new();
+            for part in parts {
+                if part["type"] != "reasoning.text" || part.as_object()?.len() != 2 {
+                    return None;
+                }
+                s.push_str(part["text"].as_str()?);
+            }
+            Some(s)
+        }),
+    };
+    if let Some(text) = text.filter(|s| !s.is_empty()) {
+        map.insert("reasoning_content".into(), Value::String(text));
+    }
+}
+
 pub(in crate::proxy) struct ZenStream {
     wire: ZenWire,
     pending: Vec<u8>,
@@ -153,15 +191,18 @@ pub(in crate::proxy) struct ZenStream {
     client_tools: Option<std::collections::BTreeSet<String>>,
     chat_tool_calls: Option<super::codex::ChatToolCalls>,
     finish_reason: Option<String>,
+    counters: super::usage::Counters,
     chat_usage_tail: bool,
     done: bool,
     terminal_candidate: bool,
+    pub(in crate::proxy) output: super::evidence::Output,
     pub(in crate::proxy) semantic: bool,
     pub(in crate::proxy) incomplete: bool,
     timing: Option<crate::proxy::request_timing::ForwardTiming>,
     aggregation: Option<super::aggregate::ZenAggregation>,
     aggregate_input_bytes: usize,
     preamble: Option<SsePreamble>,
+    json_body: Option<bool>,
     hints: super::errors::ResponseHints,
     generation: Option<super::errors::Generation>,
 }
@@ -195,18 +236,21 @@ impl ZenStream {
             tool_names: BTreeMap::new(),
             call_indices: Default::default(),
             client_tools: None,
-            chat_tool_calls: (wire == ZenWire::Chat && matches!(route, ProxyRoute::CodexResponses | ProxyRoute::ClaudeMessages))
+            chat_tool_calls: (wire == ZenWire::Chat)
                 .then(Default::default),
             finish_reason: None,
+            counters: Default::default(),
             chat_usage_tail: false,
             done: false,
             terminal_candidate: false,
+            output: Default::default(),
             semantic: false,
             incomplete: false,
             timing,
             aggregation: None,
             aggregate_input_bytes: 0,
             preamble: None,
+            json_body: None,
             hints: Default::default(),
             generation: None,
         }
@@ -299,6 +343,15 @@ impl ZenStream {
     }
 
     pub(in crate::proxy) fn working_bytes(&self, incoming: &[u8]) -> usize {
+        // JSON is parsed once at EOF. Only reserve buffer growth here, so
+        // byte-at-a-time JSON does not rescan the entire document per chunk.
+        if self.json_body == Some(true) && !incoming.is_empty() {
+            return self
+                .pending
+                .len()
+                .saturating_add(incoming.len())
+                .saturating_mul(2);
+        }
         // A final byte may complete a large event accumulated over many tiny
         // chunks. Reserve its parser workspace before allocating the JSON tree.
         crate::proxy::request_memory::json_parse_working_bytes(&self.pending)
@@ -336,6 +389,32 @@ impl ZenStream {
     ) -> Result<Bytes, ProxyError> {
         if let Some(error) = self.take_deferred_error() {
             return Err(error);
+        }
+        if self.json_body.is_none() {
+            match chunk.iter().position(|b| !b.is_ascii_whitespace()) {
+                Some(pos) if pos + self.pending.len() <= 8192 => {
+                    self.json_body = Some(chunk[pos] == b'{');
+                    self.pending.clear();
+                }
+                None if self.pending.len() + chunk.len() <= 8192 => {
+                    self.pending.extend_from_slice(chunk);
+                    return Ok(Bytes::new());
+                }
+                _ => {
+                    return Err(ProxyError::bad_gateway(
+                        "OpenCode Zen response preamble exceeds limit",
+                    ))
+                }
+            }
+        }
+        if self.json_body == Some(true) {
+            if self.pending.len().saturating_add(chunk.len()) > EVENT_LIMIT {
+                return Err(ProxyError::bad_gateway(
+                    "OpenCode Zen JSON body exceeds limit",
+                ));
+            }
+            self.pending.extend_from_slice(chunk);
+            return Ok(Bytes::new());
         }
         if let Some(preamble) = &mut self.preamble {
             if preamble.saw_data(chunk)? {
@@ -430,6 +509,8 @@ impl ZenStream {
         if !value.is_object() {
             return Err(ProxyError::bad_gateway("OpenCode Zen invalid SSE document"));
         }
+        let complete_tail = super::usage::has_token_pair(&value["usage"]);
+        let counters = self.counters.normalize(self.wire, &mut value);
         if let Some(failure) = self.hints.stream_failure(event, &value) {
             // Failed generations can report their only counters in the error
             // frame. Malformed counters must not mask its status or retry hint.
@@ -441,7 +522,7 @@ impl ZenStream {
             .filter(|doc| doc.get("usage").is_some())
             .unwrap_or(&value);
             if let Some(reported) = document.get("usage").filter(|v| !v.is_null()) {
-                if super::validation::stream_usage(document).is_ok() {
+                if counters.is_ok() && super::validation::stream_usage(document).is_ok() {
                     if let Some(observer) = usage {
                         observer.observe_json(document);
                     }
@@ -459,9 +540,36 @@ impl ZenStream {
             }
             return Err(failure.error);
         }
+        if let Err(error) = counters {
+            if let Some(observer) = usage {
+                observer.mark_parse_error()
+            }
+            return Err(error);
+        }
         super::validation::stream_usage(&value)?;
         match self.wire {
             ZenWire::Chat => {
+                let choices = value["choices"]
+                    .as_array()
+                    .ok_or_else(|| ProxyError::bad_gateway("OpenCode Zen missing Chat choices"))?;
+                if choices.len() > 1
+                    || choices.first().is_some_and(|c| {
+                        c.get("index").is_some_and(|i| i.as_u64() != Some(0))
+                            || !c["delta"].is_object()
+                            || c["delta"].get("role").is_some_and(|v| v != "assistant")
+                            || !c["delta"]["function_call"].is_null()
+                            || c["finish_reason"] == "function_call"
+                            || ["content", "refusal"].iter().any(|k| {
+                                c["delta"]
+                                    .get(k)
+                                    .is_some_and(|v| !v.is_null() && !v.is_string())
+                            })
+                    })
+                {
+                    return Err(ProxyError::bad_gateway(
+                        "OpenCode Zen invalid single Chat choice or delta",
+                    ));
+                }
                 if let Some(delta) = value.pointer_mut("/choices/0/delta") {
                     if let Some(calls) = delta.get_mut("tool_calls").filter(|v| !v.is_null()) {
                         for call in calls.as_array_mut().ok_or_else(|| {
@@ -479,6 +587,10 @@ impl ZenStream {
                             "OpenCode Zen invalid plain reasoning delta",
                         ));
                     }
+                    map_plain_reasoning(
+                        delta,
+                        self.generation.as_ref().and_then(|g| g.plain_reasoning),
+                    );
                     if let Some(key) = delta
                         .as_object()
                         .and_then(crate::proxy::chat_reasoning::select_fields)
@@ -494,7 +606,10 @@ impl ZenStream {
                         fields.insert("reasoning_content".into(), text);
                     }
                 }
-                if value.pointer("/choices/0/delta/function_call").is_some() {
+                if value
+                    .pointer("/choices/0/delta/function_call")
+                    .is_some_and(|v| !v.is_null())
+                {
                     return Err(ProxyError::bad_gateway(
                         "OpenCode Zen returned an unsupported legacy function delta",
                     ));
@@ -555,9 +670,7 @@ impl ZenStream {
                             .as_array()
                             .is_some_and(|choices| choices.len() == 1)
                             && value.pointer("/choices/0/index").and_then(Value::as_u64) == Some(0)
-                            && ["prompt_tokens", "completion_tokens"]
-                                .iter()
-                                .all(|key| value["usage"][*key].as_u64().is_some());
+                            && complete_tail;
                         if previous != reason || self.chat_usage_tail || !empty_delta || !usage_tail
                         {
                             return Err(ProxyError::bad_gateway(
@@ -577,6 +690,17 @@ impl ZenStream {
                 }
             }
             ZenWire::Responses => {
+                let normalized;
+                let raw =
+                    if value.pointer("/response/usage").is_some() || value.get("usage").is_some() {
+                        normalized = format!(
+                            "{}data: {value}\n\n",
+                            event.map(|e| format!("event: {e}\n")).unwrap_or_default()
+                        );
+                        normalized.as_bytes()
+                    } else {
+                        raw
+                    };
                 let batch = self.responses.push_normalized(raw).map_err(|_| {
                     ProxyError::bad_gateway("OpenCode Zen invalid Responses stream")
                 })?;
@@ -711,6 +835,7 @@ impl ZenStream {
                 }
             }
         }
+        self.output.observe(self.wire, &value);
         restore_tool_names(&mut value, &self.rename);
         if let Some(aggregation) = &mut self.aggregation {
             aggregation.observe(&value, event)?;
@@ -721,6 +846,29 @@ impl ZenStream {
             .unwrap_or_default();
         self.transformer
             .push(Bytes::from(format!("{prefix}data: {value}\n\n")))
+    }
+
+    pub(in crate::proxy) fn json_workspace(&self) -> usize {
+        if self.json_body == Some(true) {
+            self.working_bytes(&[]).saturating_mul(3)
+        } else {
+            0
+        }
+    }
+
+    pub(in crate::proxy) fn finish_json(
+        &mut self,
+        usage: &mut StreamUsageAccumulator,
+    ) -> Result<Bytes, ProxyError> {
+        if self.json_body != Some(true) {
+            return Ok(Bytes::new());
+        }
+        self.json_body = Some(false);
+        self.preamble = None;
+        let doc = serde_json::from_slice(&std::mem::take(&mut self.pending))
+            .map_err(|_| ProxyError::bad_gateway("OpenCode Zen invalid JSON body"))?;
+        let events = super::json_body::events(doc, self.wire)?;
+        self.push_observed(&events, Some(usage))
     }
 
     pub(in crate::proxy) fn finish(&mut self) -> Result<Bytes, ProxyError> {
@@ -777,6 +925,11 @@ impl ZenStream {
         }
         if self.aggregation.is_some() {
             return Ok(Bytes::new());
+        }
+        if !self.incomplete && !self.output.present() {
+            return Err(ProxyError::bad_gateway(
+                "OpenCode Zen finished without a visible answer or tool call",
+            ));
         }
         let tail = self.transformer.finish()?;
         let mut output = std::mem::take(&mut self.held);
@@ -993,6 +1146,101 @@ mod tests {
             true,
             None,
         )
+    }
+    #[test]
+    fn zen_plain_reasoning_aliases_are_explicit_exclusive_and_reject_signed_data() {
+        use super::super::catalog::PlainReasoningField::*;
+        let mut delta =
+            json!({"thinking":"plain","tool_calls":[{"function":{"arguments":"opaque"}}]});
+        map_plain_reasoning(&mut delta, None);
+        assert!(delta["reasoning_content"].is_null());
+        map_plain_reasoning(&mut delta, Some(Thinking));
+        assert_eq!(delta["reasoning_content"], "plain");
+        assert_eq!(delta["tool_calls"][0]["function"]["arguments"], "opaque");
+        let mut delta = json!({"reasoning_details":[{"type":"reasoning.text","text":"one"},{"type":"reasoning.text","text":"two"}]});
+        map_plain_reasoning(&mut delta, Some(ReasoningDetails));
+        assert_eq!(delta["reasoning_content"], "onetwo");
+        for part in [
+            json!({"type":"reasoning.text","text":"private","signature":"opaque"}),
+            json!({"type":"reasoning.encrypted","text":"private"}),
+        ] {
+            let mut data = json!({"reasoning_details":[part]});
+            map_plain_reasoning(&mut data, Some(ReasoningDetails));
+            assert_eq!(data, json!({}));
+        }
+    }
+    #[test]
+    fn zen_single_json_waits_for_clean_eof_in_all_protocols_and_modes() {
+        for wire in [ZenWire::Chat, ZenWire::Messages, ZenWire::Responses] {
+            for route in [
+                ProxyRoute::CodexChatCompletions,
+                ProxyRoute::ClaudeMessages,
+                ProxyRoute::CodexResponses,
+            ] {
+                for buffered in [true, false] {
+                    let mut d = decoder(wire, route);
+                    if buffered {
+                        d = d.with_aggregation();
+                    }
+                    let mut usage = StreamUsageAccumulator::new(wire.semantics());
+                    for byte in format!(" \n{}", document(wire)).as_bytes() {
+                        assert!(d.push(&[*byte]).unwrap().is_empty());
+                    }
+                    let prefix = d.finish_json(&mut usage).unwrap();
+                    if buffered {
+                        assert!(prefix.is_empty());
+                        let result = d.finish_document().unwrap();
+                        validate_json(&result, wire).unwrap();
+                        assert!(result.to_string().contains("hello世界"));
+                    } else {
+                        let bytes = [prefix, d.finish().unwrap()].concat();
+                        assert!(
+                            String::from_utf8_lossy(&bytes).contains("hello世界"),
+                            "{wire:?} {route:?}"
+                        );
+                    }
+                    assert_eq!(usage.snapshot().usage.output_tokens, Some(2));
+                }
+            }
+        }
+    }
+    #[test]
+    fn zen_single_json_rejects_trailing_data_oversize_and_preserves_errors() {
+        let wire = ZenWire::Chat;
+        let make = || decoder(wire, ProxyRoute::CodexChatCompletions);
+        let mut usage = StreamUsageAccumulator::new(wire.semantics());
+        let mut d = make();
+        d.push(format!("{} garbage", document(wire)).as_bytes())
+            .unwrap();
+        assert!(d.finish_json(&mut usage).is_err());
+        let mut d = make();
+        d.push(b"{").unwrap();
+        assert!(d.push(&vec![b' '; EVENT_LIMIT]).is_err());
+        let mut d = make();
+        d.push(br#"{"error":{"code":"rate_limit_exceeded","message":"private detail"}}"#)
+            .unwrap();
+        let e = d.finish_json(&mut usage).unwrap_err();
+        assert_eq!(e.status.as_u16(), 429);
+        assert!(!e.message.contains("private detail"));
+    }
+    #[test]
+    fn zen_regular_chat_tool_is_assembled_before_release_on_every_surface() {
+        for route in [
+            ProxyRoute::CodexChatCompletions,
+            ProxyRoute::ClaudeMessages,
+            ProxyRoute::CodexResponses,
+        ] {
+            let mut d = decoder(ZenWire::Chat, route)
+                .with_client_tools(["lookup".to_owned()].into_iter().collect());
+            let bytes=d.push(frame(json!({"id":"c","model":"test-free","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t","type":"function","function":{"name":"lookup","arguments":"[1]"}}]}}]})).as_bytes()).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("lookup"));
+            assert!(d
+                .push(
+                    frame(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))
+                        .as_bytes()
+                )
+                .is_err());
+        }
     }
     #[test]
     fn zen_nonstream_aggregation_preserves_all_protocols_and_requires_clean_eof() {

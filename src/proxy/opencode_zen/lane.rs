@@ -93,6 +93,8 @@ fn key(origin: &str, model: Option<&str>, profile: Option<LaneProfile>) -> Strin
 #[derive(Clone)]
 struct Cooldown {
     until: Instant,
+    started: Instant,
+    model_key: String,
     scope: CooldownScope,
     request_id: String,
     upstream_request_id: String,
@@ -230,6 +232,8 @@ impl CooldownBook {
             index,
             Cooldown {
                 until,
+                started: now,
+                model_key: key(origin, Some(model), None),
                 scope,
                 request_id,
                 upstream_request_id,
@@ -237,6 +241,33 @@ impl CooldownBook {
             },
         );
     }
+}
+
+pub(super) fn active_for(model: &str) -> Vec<Value> {
+    let now = Instant::now();
+    let wall = chrono::Utc::now().timestamp_millis();
+    let model_key = key(super::ORIGIN, Some(model), None);
+    let origin_key = key(super::ORIGIN, None, None);
+    let book = COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner());
+    // Summarize profiles without disclosing hashes, tools or request IDs.
+    let mut scopes = BTreeMap::new();
+    for (k, entry) in &book.entries {
+        if entry.until <= now || (k != &origin_key && entry.model_key != model_key) {
+            continue;
+        }
+        let latest = scopes.entry(entry.scope.label()).or_insert(entry);
+        if latest.until < entry.until {
+            *latest = entry;
+        }
+    }
+    scopes
+        .into_values()
+        .map(|e| {
+            serde_json::json!({"scope":e.scope.label(),"cause":e.cause,
+        "startedAtMs":wall-now.saturating_duration_since(e.started).as_millis() as i64,
+        "untilMs":wall+e.until.duration_since(now).as_millis() as i64})
+        })
+        .collect()
 }
 
 pub(in crate::proxy) fn check(
@@ -259,13 +290,16 @@ pub(in crate::proxy) async fn acquire(
     if tokio::time::Instant::now() >= deadline {
         return Err(ProxyError {
             status: http::StatusCode::GATEWAY_TIMEOUT,
-            message: "OpenCode Zen admission deadline exceeded".into(),
+            message: "OpenCode Zen admission deadline exceeded; category=local_capacity".into(),
         });
     }
     check(origin, model, profile)?;
-    let queue = QUEUED
-        .try_acquire()
-        .map_err(|_| ProxyError::rate_limited("OpenCode Zen admission queue is full", 1))?;
+    let queue = QUEUED.try_acquire().map_err(|_| {
+        ProxyError::rate_limited(
+            "OpenCode Zen admission queue is full; category=local_capacity",
+            1,
+        )
+    })?;
     let active = ACTIVE.get_or_init(|| {
         let limit = std::env::var("TOKENSWITCH_ZEN_MAX_CONCURRENCY")
             .ok()
@@ -278,7 +312,7 @@ pub(in crate::proxy) async fn acquire(
         .await
         .map_err(|_| ProxyError {
             status: http::StatusCode::GATEWAY_TIMEOUT,
-            message: "OpenCode Zen admission deadline exceeded".into(),
+            message: "OpenCode Zen admission deadline exceeded; category=local_capacity".into(),
         })?
         .map_err(|_| ProxyError::bad_gateway("OpenCode Zen admission is unavailable"))?;
     drop(queue);

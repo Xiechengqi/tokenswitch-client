@@ -1,0 +1,296 @@
+//! One accumulator per upstream generation. Normalize on the Zen boundary so
+//! client frames, documents, logs and attempt evidence observe the same counters.
+use super::ZenWire;
+use crate::proxy::ProxyError;
+use serde_json::Value;
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Counters {
+    input: Option<u64>,
+    output: Option<u64>,
+    total: Option<u64>,
+    read: Option<u64>,
+    written: Option<u64>,
+    reasoning: Option<u64>,
+    five: Option<u64>,
+    hour: Option<u64>,
+}
+
+fn invalid() -> ProxyError {
+    ProxyError::bad_gateway("OpenCode Zen inconsistent or invalid usage counters")
+}
+
+fn take(u: &mut Value, keys: &[&str]) -> Result<Option<u64>, ProxyError> {
+    let mut n = None;
+    for k in keys {
+        let (map, field) = match k.split_once('.') {
+            Some((parent, field)) => {
+                let Some(m) = u.get_mut(parent).filter(|v| !v.is_null()) else {
+                    continue;
+                };
+                (m, field)
+            }
+            None => (&mut *u, *k),
+        };
+        if let Some(value) = map.as_object_mut().ok_or_else(invalid)?.remove(field) {
+            let v = value.as_u64().ok_or_else(invalid)?;
+            if n.replace(v).is_some_and(|old| old != v) {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(n)
+}
+
+fn project(u: &mut Value, key: &str, n: Option<u64>) {
+    if let Some(n) = n {
+        if let Some((parent, field)) = key.split_once('.') {
+            u[parent][field] = n.into()
+        } else {
+            u[key] = n.into()
+        }
+    }
+}
+
+const INPUT: &[&str] = &[
+    "prompt_tokens",
+    "input_tokens",
+    "inputTokens",
+    "promptTokens",
+];
+const OUTPUT: &[&str] = &[
+    "completion_tokens",
+    "output_tokens",
+    "completionTokens",
+    "outputTokens",
+];
+pub(super) fn has_token_pair(u: &Value) -> bool {
+    [INPUT, OUTPUT]
+        .iter()
+        .all(|keys| keys.iter().any(|k| u.get(*k).is_some_and(Value::is_u64)))
+}
+
+impl Counters {
+    pub fn normalize(&mut self, wire: ZenWire, v: &mut Value) -> Result<(), ProxyError> {
+        let doc = match wire {
+            ZenWire::Messages if v.pointer("/message/usage").is_some() => &mut v["message"],
+            ZenWire::Responses if v.pointer("/response/usage").is_some() => &mut v["response"],
+            _ => v,
+        };
+        let Some(u) = doc.get_mut("usage").filter(|u| !u.is_null()) else {
+            return Ok(());
+        };
+        if !u.is_object() {
+            return Err(invalid());
+        }
+        let mut next = *self;
+        let input = take(u, INPUT)?;
+        let output = take(u, OUTPUT)?;
+        let total = take(u, &["total_tokens", "totalTokens"])?;
+        let read = take(
+            u,
+            &[
+                "cache_read_tokens",
+                "cacheReadTokens",
+                "cached_tokens",
+                "cachedTokens",
+                "cache_read_input_tokens",
+                "cacheReadInputTokens",
+                "prompt_cache_hit_tokens",
+                "prompt_tokens_details.cached_tokens",
+                "input_tokens_details.cached_tokens",
+            ],
+        )?;
+        let writes = take(
+            u,
+            &[
+                "cache_write_tokens",
+                "cacheWriteTokens",
+                "cache_creation_input_tokens",
+                "cacheCreationInputTokens",
+                "cache_creation_tokens",
+                "cacheCreationTokens",
+                "cache_write_input_tokens",
+                "cacheWriteInputTokens",
+                "prompt_cache_write_tokens",
+                "prompt_tokens_details.cache_write_tokens",
+                "input_tokens_details.cache_write_tokens",
+                "prompt_tokens_details.cache_creation_tokens",
+                "prompt_tokens_details.cached_creation_tokens",
+                "input_tokens_details.cache_creation_tokens",
+            ],
+        )?;
+        let reasoning = take(
+            u,
+            &[
+                "reasoning_tokens",
+                "completion_tokens_details.reasoning_tokens",
+                "output_tokens_details.reasoning_tokens",
+            ],
+        )?;
+        next.input = next.input.max(input);
+        next.output = next.output.max(output);
+        next.read = next.read.max(read);
+        next.reasoning = next.reasoning.max(reasoning);
+        let five = take(u, &["cache_creation.ephemeral_5m_input_tokens"])?;
+        let hour = take(u, &["cache_creation.ephemeral_1h_input_tokens"])?;
+        // Reject contradictions within a single report before applying the
+        // high-water marks. Later SSE frames may repeat smaller snapshots.
+        if let Some((n, (a, b))) = writes.zip(five.zip(hour)) {
+            if a.checked_add(b) != Some(n) {
+                return Err(invalid());
+            }
+        }
+        if wire != ZenWire::Messages {
+            if let Some((n, (i, o))) = total.zip(input.zip(output)) {
+                if i.checked_add(o) != Some(n) {
+                    return Err(invalid());
+                }
+            }
+        }
+        next.five = next.five.max(five);
+        next.hour = next.hour.max(hour);
+        let detail = next
+            .five
+            .zip(next.hour)
+            .map(|(a, b)| a.checked_add(b).ok_or_else(invalid))
+            .transpose()?;
+        next.written = next.written.max(writes).max(detail);
+        let cache = next
+            .read
+            .unwrap_or(0)
+            .checked_add(next.written.unwrap_or(0))
+            .ok_or_else(invalid)?;
+        let exclusive = wire == ZenWire::Messages;
+        if (!exclusive && next.input.is_some_and(|n| cache > n))
+            || next.output.zip(next.reasoning).is_some_and(|(n, r)| r > n)
+            || detail.zip(next.written).is_some_and(|(d, n)| d != n)
+        {
+            return Err(invalid());
+        }
+        next.total = next.total.max(total);
+        if let Some((i, o)) = next.input.zip(next.output) {
+            let actual = i
+                .checked_add(o)
+                .and_then(|v| v.checked_add(if exclusive { cache } else { 0 }))
+                .ok_or_else(invalid)?;
+            if next.total.is_some_and(|n| n > actual) {
+                return Err(invalid());
+            }
+            if next.total.is_some() {
+                next.total = Some(actual)
+            }
+        }
+        let (ik, ok, rk, wk, tk) = match wire {
+            ZenWire::Chat => (
+                "prompt_tokens",
+                "completion_tokens",
+                "prompt_tokens_details.cached_tokens",
+                "prompt_tokens_details.cache_write_tokens",
+                "completion_tokens_details.reasoning_tokens",
+            ),
+            ZenWire::Responses => (
+                "input_tokens",
+                "output_tokens",
+                "input_tokens_details.cached_tokens",
+                "input_tokens_details.cache_write_tokens",
+                "output_tokens_details.reasoning_tokens",
+            ),
+            ZenWire::Messages => (
+                "input_tokens",
+                "output_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+                "reasoning_tokens",
+            ),
+        };
+        project(u, ik, next.input);
+        project(u, ok, next.output);
+        project(u, rk, next.read);
+        project(u, wk, next.written);
+        project(u, tk, next.reasoning);
+        project(u, "total_tokens", next.total);
+        project(u, "cache_creation.ephemeral_5m_input_tokens", next.five);
+        project(u, "cache_creation.ephemeral_1h_input_tokens", next.hour);
+        for key in [
+            "prompt_tokens_details",
+            "input_tokens_details",
+            "completion_tokens_details",
+            "output_tokens_details",
+        ] {
+            if let Some(m) = u.get(key).filter(|v| !v.is_null()) {
+                if !m.is_object()
+                    || [
+                        "audio_tokens",
+                        "accepted_prediction_tokens",
+                        "rejected_prediction_tokens",
+                    ]
+                    .iter()
+                    .any(|k| m.get(*k).is_some_and(|v| !v.is_u64()))
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn zen_counters_accumulate_split_aliases_without_reset_or_double_count() {
+        let mut c = Counters::default();
+        let mut start = json!({"usage":{"promptTokens":11,"cached_tokens":5,"cacheCreationTokens":2,"completion_tokens":0}});
+        c.normalize(ZenWire::Chat, &mut start).unwrap();
+        let mut second = json!({"usage":{"output_tokens":7,"reasoning_tokens":3,"totalTokens":18}});
+        c.normalize(ZenWire::Chat, &mut second).unwrap();
+        let mut tail = json!({"usage":{"prompt_tokens":0,"completion_tokens":2,"total_tokens":2}});
+        c.normalize(ZenWire::Chat, &mut tail).unwrap();
+        assert_eq!(tail, second);
+        assert_eq!(
+            tail["usage"],
+            json!({"prompt_tokens":11,"completion_tokens":7,"total_tokens":18,
+            "prompt_tokens_details":{"cached_tokens":5,"cache_write_tokens":2},
+            "completion_tokens_details":{"reasoning_tokens":3}})
+        );
+        let mut nested = json!({"response":{"usage":{"inputTokens":5,"output_tokens":2,"cache_read_input_tokens":3}}});
+        Counters::default()
+            .normalize(ZenWire::Responses, &mut nested)
+            .unwrap();
+        assert_eq!(
+            nested["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+            3
+        );
+        let mut claude = json!({"message":{"usage":{"input_tokens":1,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":7}}}});
+        Counters::default()
+            .normalize(ZenWire::Messages, &mut claude)
+            .unwrap();
+        assert_eq!(
+            claude["message"]["usage"]["cache_creation_input_tokens"],
+            12
+        );
+    }
+    #[test]
+    fn zen_counters_reject_conflicts_overflow_and_invalid_cache_values() {
+        for usage in [
+            json!({"prompt_tokens":1,"input_tokens":2}),
+            json!({"completion_tokens":-1}),
+            json!({"input_tokens":u64::MAX,"output_tokens":1}),
+            json!({"input_tokens":3,"cached_tokens":4}),
+            json!({"prompt_tokens_details":"oops"}),
+            json!({"completion_tokens":0,"reasoning_tokens":1}),
+            json!({"completion_tokens":0,"prompt_tokens":1,"total_tokens":3}),
+            json!({"completion_tokens":1,"prompt_tokens":2,"total_tokens":1}),
+            json!({"cache_creation_input_tokens":1,"cache_creation":{"ephemeral_5m_input_tokens":1,"ephemeral_1h_input_tokens":1}}),
+        ] {
+            assert!(Counters::default()
+                .normalize(ZenWire::Chat, &mut json!({"usage":usage}))
+                .is_err());
+        }
+    }
+}

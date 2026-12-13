@@ -2015,7 +2015,11 @@ async fn unfiltered_models_in_store(
                 object: "model",
                 owned_by: owned_by.clone(),
                 reasoning_efforts: (!efforts.is_empty()).then_some(efforts),
-                input_modalities: Some(vec!["text".to_string()]),
+                input_modalities: Some(if model.effective_capabilities["images"] == true {
+                    vec!["text".into(), "image".into()]
+                } else {
+                    vec!["text".into()]
+                }),
                 context_window: model.context_window,
                 supports_tools: Some(model.capabilities.tools != Some(false)),
                 max_output_tokens: model.max_output_tokens,

@@ -245,13 +245,24 @@ fn provider_test_error_category(response: &TestProviderResponse) -> Option<Strin
             .as_deref()
             .unwrap_or(&response.message);
         for (marker, category) in [
+            ("category=free_lane_gate", "zenRequestGate"),
+            ("category=region_rejected", "zenRegionRejected"),
+            ("category=front_proxy_refused", "zenFrontProxyRefused"),
+            ("category=local_capacity", "zenLocalCapacity"),
             ("category=free_usage_limit", "zenFreeUsageLimit"),
             ("category=free_tier_gate", "zenFreeTierGate"),
             ("category=local_cooldown", "zenLocalCooldown"),
         ] {
-            if detail.contains(marker) {
+            if detail.split("; ").any(|field| field == marker) {
                 return Some(category.into());
             }
+        }
+        // This lane has no per-provider credentials to repair. Preserve
+        // upstream access refusals as such in the Router health projection.
+        if matches!(response.network_status_code, Some(401 | 403))
+            && detail.starts_with("OpenCode Zen upstream ")
+        {
+            return Some("upstream".into());
         }
     }
     if response.network_stream_completed == Some(false)
@@ -457,7 +468,7 @@ pub(in crate::api) async fn web_fetch_opencode_zen_models(
     )
     .await
     .map_err(ApiError::bad_gateway)?;
-    serde_json::to_value(catalog).map_err(ApiError::internal)
+    serde_json::to_value(catalog.with_observations()).map_err(ApiError::internal)
 }
 
 pub(in crate::api) async fn web_fetch_models_for_config(

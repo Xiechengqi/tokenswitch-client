@@ -13885,6 +13885,15 @@ impl ServerStateInner {
         &self,
         observation: crate::domain::health::ProviderHealthObservation,
     ) -> anyhow::Result<Option<crate::domain::health::ProviderHealthSnapshot>> {
+        self.record_health_with_policy(observation, Default::default())
+            .await
+    }
+
+    pub(crate) async fn record_health_with_policy(
+        &self,
+        observation: crate::domain::health::ProviderHealthObservation,
+        policy: crate::domain::health::ObservationPolicy,
+    ) -> anyhow::Result<Option<crate::domain::health::ProviderHealthSnapshot>> {
         let event_app = observation.app;
         let event_provider_id = observation.provider_id.clone();
         let providers = self.providers.read().await;
@@ -13910,7 +13919,21 @@ impl ServerStateInner {
         let failure_kind = observation.error_category.clone();
         let error_message = observation.error_message.clone();
         let transient_failure = observation.transient_failure;
-        let snapshot = candidate.record(observation);
+        if matches!(
+            policy,
+            crate::domain::health::ObservationPolicy::LiveRecovery
+        ) && !previous.as_ref().is_some_and(|old| {
+            old.status == crate::domain::health::ProviderHealthStatus::Unhealthy
+                && old.runtime_fingerprint == observation.runtime_fingerprint
+                && old.provider_revision == observation.provider_revision
+                && old.model == observation.model
+                && old.checked_at_ms <= observation.checked_at_ms
+                && (old.stale_at_ms <= observation.checked_at_ms
+                    || !matches!(old.status_code, Some(401 | 403 | 429)))
+        }) {
+            return Ok(None);
+        }
+        let snapshot = candidate.record_with_policy(observation, policy);
         let config_dir = self.config_dir.clone();
         let candidate = tokio::task::spawn_blocking(move || {
             candidate.save(&config_dir)?;

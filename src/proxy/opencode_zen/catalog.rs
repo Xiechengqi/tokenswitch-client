@@ -90,11 +90,22 @@ pub struct ZenModelCapabilities {
     pub reasoning_efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat_reasoning_content: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) plain_reasoning_field: Option<PlainReasoningField>,
     pub structured_output: Option<bool>,
     pub temperature: Option<bool>,
     pub top_p: Option<bool>,
     pub top_k: Option<bool>,
     pub input_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub png_input: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::proxy) enum PlainReasoningField {
+    Thinking,
+    ReasoningDetails,
 }
 
 impl ZenModelCapabilities {
@@ -189,11 +200,23 @@ fn declared_capabilities(row: &Value, endpoint: Option<CatalogEndpoint>) -> ZenM
                 .and_then(|a| a.pointer("/compatibility/reasoning_field"))
                 .and_then(Value::as_str)
                 == Some("reasoning_content"),
+        plain_reasoning_field: match api
+            .and_then(|a| a.pointer("/compatibility/reasoning_field"))
+            .and_then(Value::as_str)
+        {
+            Some("thinking") => Some(PlainReasoningField::Thinking),
+            Some("reasoning_details") => Some(PlainReasoningField::ReasoningDetails),
+            _ => None,
+        },
         structured_output: c.get("structured_output").and_then(Value::as_bool),
         temperature: c.get("temperature").and_then(Value::as_bool),
         top_p: c.get("top_p").and_then(Value::as_bool),
         top_k: c.get("top_k").and_then(Value::as_bool),
         input_modalities,
+        png_input: row
+            .pointer("/modalities/input")
+            .and_then(Value::as_array)
+            .is_some_and(|v| v.iter().any(|s| s == "image/png")),
     }
 }
 
@@ -235,6 +258,16 @@ impl CatalogModel {
     }
 
     fn view(&self, stale: bool) -> ZenModelView {
+        let mut effective = self.capabilities.effective(stale);
+        if !stale && self.unavailable_reason().is_none() && self.capabilities.png_input {
+            if let Some(until) = self
+                .endpoint
+                .and_then(|endpoint| super::media::expires(&self.id, endpoint))
+            {
+                effective["images"] = json!(true);
+                effective["imageExpiresAtMs"] = json!(until);
+            }
+        }
         ZenModelView {
             id: self.id.clone(),
             upstream_model: self.id.clone(),
@@ -249,7 +282,7 @@ impl CatalogModel {
             context_window: self.context_window,
             max_output_tokens: self.max_output_tokens,
             capabilities: self.capabilities.clone(),
-            effective_capabilities: self.capabilities.effective(stale),
+            effective_capabilities: effective,
         }
     }
 }
@@ -352,7 +385,29 @@ pub(in crate::proxy) struct ZenAdmission {
     pub max_output_tokens: Option<u64>,
 }
 
+impl ZenAdmission {
+    pub(in crate::proxy) fn extra_plain_reasoning(&self) -> Option<PlainReasoningField> {
+        if self.stale
+            || self.endpoint != CatalogEndpoint::Chat
+            || self.capabilities.reasoning != Some(true)
+        {
+            return None;
+        }
+        self.capabilities.plain_reasoning_field
+    }
+}
+
 impl ZenModelCatalogView {
+    /// Include traffic history only in authenticated administration views.
+    pub(crate) fn with_observations(mut self) -> Self {
+        for m in &mut self.models {
+            if let Some(wire) = m.protocol.filter(|_| m.selectable) {
+                m.effective_capabilities["observations"] = super::evidence::view(&m.id, wire);
+            }
+        }
+        self
+    }
+
     pub(crate) fn cli_connections(
         &self,
         app: crate::domain::providers::model::AppKind,
@@ -847,10 +902,33 @@ async fn refresh_model_catalog_at(
         return cached().ok_or_else(|| "OpenCode Zen catalog refresh is cooling down".into());
     }
     LAST_ATTEMPT.store(now, Ordering::Relaxed);
-    match fetch_catalog(client, origin).await {
+    // Cancellation drops the single-flight guard. Reserve the cooldown before
+    // the first await so the next queued caller cannot immediately start over.
+    RETRY_AT.store(now.saturating_add(REFRESH_INTERVAL_MS), Ordering::Relaxed);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut result = fetch_catalog(client, origin, deadline).await;
+    if result
+        .as_ref()
+        .is_err_and(|e| e.transient && e.retry_after.is_none())
+        && cached().is_none()
+        && deadline.saturating_duration_since(tokio::time::Instant::now())
+            > std::time::Duration::from_secs(1)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        result = fetch_catalog(client, origin, deadline).await;
+    }
+    match result {
         Ok(s) => {
             RETRY_AT.store(0, Ordering::Relaxed);
             LAST_FAILED.store(false, Ordering::Relaxed);
+            super::media::retain_current(|model, endpoint| {
+                s.models.iter().any(|row| {
+                    row.id == model
+                        && row.unavailable_reason().is_none()
+                        && row.endpoint == Some(endpoint)
+                        && row.capabilities.png_input
+                })
+            });
             let view = s.view();
             *CATALOG.lock().unwrap_or_else(|p| p.into_inner()) = Some(s.clone());
             GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -862,40 +940,66 @@ async fn refresh_model_catalog_at(
             Ok(view)
         }
         Err(e) => {
+            super::media::invalidate();
             LAST_FAILED.store(true, Ordering::Relaxed);
-            RETRY_AT.store(now_ms() + REFRESH_INTERVAL_MS, Ordering::Relaxed);
-            cached().ok_or(e)
+            let wait = e.retry_after.unwrap_or_default().min(86_400) as i64 * 1000;
+            RETRY_AT.store(now_ms() + REFRESH_INTERVAL_MS.max(wait), Ordering::Relaxed);
+            cached().ok_or(e.message)
         }
     }
 }
 
-async fn fetch_catalog(client: &reqwest::Client, origin: &str) -> Result<CatalogSnapshot, String> {
+struct CatalogFailure {
+    message: String,
+    transient: bool,
+    retry_after: Option<u64>,
+}
+impl From<String> for CatalogFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            transient: false,
+            retry_after: None,
+        }
+    }
+}
+async fn fetch_catalog(
+    client: &reqwest::Client,
+    origin: &str,
+    deadline: tokio::time::Instant,
+) -> Result<CatalogSnapshot, CatalogFailure> {
     let session = session_for_conversation("catalog:opencode-zen");
     let mut request = client
         .get(format!("{origin}{CATALOG_PATH}"))
-        .timeout(std::time::Duration::from_secs(15));
+        .timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
     for (name, value) in gateway_headers(&session, false) {
         if name != "content-type" {
             request = request.header(name, value);
         }
     }
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| "OpenCode Zen catalog transport failed".to_string())?;
+    let mut response = request.send().await.map_err(|_| CatalogFailure {
+        message: "OpenCode Zen catalog transport failed".into(),
+        transient: true,
+        retry_after: None,
+    })?;
     if !response.status().is_success() {
-        return Err(format!(
-            "OpenCode Zen catalog {}: HTTP {}",
-            super::classify_upstream_status(response.status().as_u16()),
-            response.status().as_u16()
-        ));
+        let status = response.status();
+        return Err(CatalogFailure {
+            message: format!(
+                "OpenCode Zen catalog {}: HTTP {}",
+                super::classify_upstream_status(status.as_u16()),
+                status.as_u16()
+            ),
+            transient: status.is_server_error(),
+            retry_after: super::errors::ResponseHints::from(response.headers()).retry_after,
+        });
     }
     let bytes = crate::infra::http::read_response_body_limited(&mut response, MAX_BYTES)
         .await
         .map_err(|_| "OpenCode Zen catalog body invalid or exceeds 1 MiB".to_string())?;
     let payload = serde_json::from_slice(&bytes)
         .map_err(|_| "OpenCode Zen catalog invalid JSON".to_string())?;
-    parse_catalog(&payload, now_ms())
+    parse_catalog(&payload, now_ms()).map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -1223,7 +1327,7 @@ mod tests {
         while let Some(result) = requests.next().await {
             assert!(result.is_err());
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         // A failed forced refresh marks even a fresh saved snapshot stale, retains
         // its time and contents, and the next caller obeys the same backoff.
         store_catalog_payload(&json!([zero_model("big-pickle")]));
@@ -1242,9 +1346,51 @@ mod tests {
                 .unwrap()
                 .stale
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         clear_catalog();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn zen_catalog_never_retries_rejections_or_retry_after_and_honors_the_deadline() {
+        use std::sync::{atomic::AtomicUsize, Arc};
+        let _lock = CATALOG_TEST_LOCK.lock().await;
+        for (status, seconds) in [(429, None), (503, Some(120)), (403, None)] {
+            clear_catalog();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let router = axum::Router::new().fallback(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let mut response = http::Response::builder().status(status);
+                    if let Some(wait) = seconds {
+                        response = response.header("retry-after", wait.to_string())
+                    }
+                    response.body(axum::body::Body::empty()).unwrap()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+            let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let before = now_ms();
+            for force in [false, true] {
+                assert!(refresh_model_catalog_at(
+                    &reqwest::Client::builder().no_proxy().build().unwrap(),
+                    &directory,
+                    force,
+                    &origin
+                )
+                .await
+                .is_err());
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(RETRY_AT.load(Ordering::Relaxed) >= before + seconds.unwrap_or(30) * 1000);
+            server.abort();
+        }
+        clear_catalog();
     }
 
     #[tokio::test]

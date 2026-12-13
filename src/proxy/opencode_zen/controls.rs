@@ -135,9 +135,9 @@ fn select_effort<'a>(
                 "cannot disable reasoning with the fixed upstream effort suffix",
             ));
         }
-        if admitted.stale {
-            return Err(catalog_unavailable());
-        }
+    }
+    if admitted.stale {
+        return Err(catalog_unavailable());
     }
     if effort == "none"
         && matches!(
@@ -145,7 +145,7 @@ fn select_effort<'a>(
             ProxyRoute::CodexResponses | ProxyRoute::CodexChatCompletions
         )
     {
-        if !admitted.stale && caps.can_disable_codex_reasoning(admitted.endpoint.wire()) {
+        if caps.can_disable_codex_reasoning(admitted.endpoint.wire()) {
             return Ok(selection);
         }
         return Err(parameter_error(
@@ -153,7 +153,7 @@ fn select_effort<'a>(
             "has no reviewed reasoning-disable mapping for the resolved model",
         ));
     }
-    if route == ProxyRoute::CodexResponses && (admitted.stale || caps.reasoning != Some(true)) {
+    if route == ProxyRoute::CodexResponses && caps.reasoning != Some(true) {
         return Err(parameter_error(
             "reasoning.effort",
             "requires a current reasoning capability for the resolved model",
@@ -197,7 +197,9 @@ fn select_effort<'a>(
 }
 
 fn require(supported: Option<bool>, stale: bool, parameter: &str) -> Result<(), ProxyError> {
-    if supported != Some(true) || stale {
+    if stale {
+        Err(catalog_unavailable())
+    } else if supported != Some(true) {
         Err(unsupported(parameter))
     } else {
         Ok(())
@@ -754,7 +756,7 @@ pub(super) fn apply(
     source: &Value,
     controls: Map<String, Value>,
     wire: ZenWire,
-) {
+) -> Result<(), ProxyError> {
     let map = converted
         .as_object_mut()
         .expect("validated converted request");
@@ -769,7 +771,10 @@ pub(super) fn apply(
             let choice = map
                 .entry("tool_choice")
                 .or_insert_with(|| json!({"type":"auto"}));
-            choice["disable_parallel_tool_use"] = json!(!parallel);
+            choice
+                .as_object_mut()
+                .ok_or_else(|| unsupported("tool_choice"))?
+                .insert("disable_parallel_tool_use".into(), json!(!parallel));
         }
     }
     // Shared general-purpose transforms intentionally do not all preserve
@@ -795,13 +800,18 @@ pub(super) fn apply(
             .and_then(|t| t.get("strict").or_else(|| t.pointer("/function/strict")))
             .cloned();
         if let Some(strict) = explicit {
-            if let Some(function) = tool.get_mut("function") {
-                function["strict"] = strict;
+            let target = if tool.get("function").is_some() {
+                &mut tool["function"]
             } else {
-                tool["strict"] = strict;
-            }
+                tool
+            };
+            target
+                .as_object_mut()
+                .ok_or_else(|| unsupported("tools.strict"))?
+                .insert("strict".into(), strict);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -848,11 +858,13 @@ mod tests {
                 reasoning_toggle: Some(true),
                 reasoning_efforts: vec!["low".into(), "high".into()],
                 chat_reasoning_content: endpoint.wire() == ZenWire::Chat,
+                plain_reasoning_field: None,
                 structured_output: Some(true),
                 temperature: Some(true),
                 top_p: Some(true),
                 top_k: Some(true),
                 input_modalities: vec!["text".into()],
+                png_input: false,
             },
         }
     }

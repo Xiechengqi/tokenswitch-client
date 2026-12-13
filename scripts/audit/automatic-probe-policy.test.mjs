@@ -10,7 +10,7 @@ test("Server and Web automatic probes retain the fixed Codex, Claude, Gemini ord
 });
 
 test("the editor shows automatic selection without a manual App control", () => {
-  const editor = read("web-src/src/server/providers/bundles/ProviderBundleEditor.tsx");
+  const editor = ["ProviderBundleEditor", "ProviderDiagnosticsSection"].map(name => read(`web-src/src/server/providers/bundles/${name}.tsx`)).join("\n");
   assert.match(editor, /automaticBundleProbeApp\(draft\.surfaces\)/);
   assert.match(editor, /providerBundle\.automaticProbeHint/);
   assert.doesNotMatch(editor, /(?:Tabs|Select)[^>]*value=\{draft\.testApp\}/);

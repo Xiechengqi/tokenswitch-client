@@ -1,6 +1,7 @@
 pub(in crate::api) mod gemini_catalog;
 pub(in crate::api) mod http_catalog;
 pub(in crate::api) mod model_menu;
+pub(in crate::api) mod zen_tool_probe;
 
 use super::*;
 use crate::domain::providers::registry::ProviderKey;
@@ -1686,6 +1687,70 @@ impl Drop for ProbeTaskAbortGuard {
     }
 }
 
+async fn forwarded_probe_call(
+    state: &ServerState,
+    route: proxy::ProxyRoute,
+    execution: proxy::provider_ops::ProviderExecution,
+    gemini_path: Option<String>,
+    body: Bytes,
+    permit: Option<proxy::opencode_zen::media::Permit>,
+) -> Result<
+    (
+        u16,
+        Bytes,
+        Option<String>,
+        Option<proxy::opencode_zen::evidence::ProbeOutput>,
+    ),
+    proxy::ProxyError,
+> {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-tokenswitch-health-check", HeaderValue::from_static("1"));
+    // Separate polling tasks keep the HTTP control-plane, inference and stream
+    // drain frames from accumulating on the same worker stack. One timeout
+    // still covers both phases, and drop aborts every outstanding task.
+
+    let call =
+        proxy::forward_provider_test(state.clone(), route, execution, gemini_path, headers, body);
+    let mut forwarding = tokio::spawn(async move {
+        match permit {
+            Some(permit) => permit.scope(call).await,
+            None => call.await,
+        }
+    });
+    let _forward_owner = ProbeTaskAbortGuard(forwarding.abort_handle());
+    let response = (&mut forwarding)
+        .await
+        .map_err(|_| proxy::ProxyError::bad_gateway("Provider probe forwarding task failed"))??;
+    let status = response.status().as_u16();
+    let actual_model = response
+        .extensions()
+        .get::<proxy::ProviderTestActualModel>()
+        .map(|model| model.0.clone());
+    let zen = response
+        .extensions()
+        .get::<proxy::opencode_zen::evidence::ProbeReceipt>()
+        .cloned();
+    let mut draining = tokio::spawn(async move {
+        axum::body::to_bytes(
+            response.into_body(),
+            PROVIDER_TEST_RESPONSE_BODY_LIMIT_BYTES,
+        )
+        .await
+    });
+    let _body_owner = ProbeTaskAbortGuard(draining.abort_handle());
+    let body = (&mut draining)
+        .await
+        .map_err(|_| proxy::ProxyError::bad_gateway("Provider probe response task failed"))?
+        .map_err(|_| {
+            proxy::ProxyError::bad_gateway(
+                "Provider probe response exceeded its bound or could not be read",
+            )
+        })?;
+    // Read the typed driver verdict after draining, even when 200 was already committed.
+    let zen_text = zen.map(|receipt| receipt.take()).transpose()?;
+    Ok((status, body, actual_model, zen_text))
+}
+
 async fn test_forwarded_provider_inner(
     state: &ServerState,
     execution: proxy::provider_ops::ProviderExecution,
@@ -1774,47 +1839,14 @@ async fn test_forwarded_provider_inner(
         .map(std::time::Duration::from_millis)
         .unwrap_or_else(|| execution.request_timeout());
     let started = std::time::Instant::now();
-    let mut headers = HeaderMap::new();
-    headers.insert("x-tokenswitch-health-check", HeaderValue::from_static("1"));
-    // Separate polling tasks keep the HTTP control-plane, inference and stream
-    // drain frames from accumulating on the same worker stack. One timeout
-    // still covers both phases, and drop aborts every outstanding task.
-    let call = async {
-        let mut forwarding = tokio::spawn(proxy::forward_provider_test(
-            state.clone(),
-            route,
-            execution,
-            gemini_path,
-            headers,
-            Bytes::from(probe.body_json()),
-        ));
-        let _forward_owner = ProbeTaskAbortGuard(forwarding.abort_handle());
-        let response = (&mut forwarding).await.map_err(|_| {
-            proxy::ProxyError::bad_gateway("Provider probe forwarding task failed")
-        })??;
-        let status = response.status().as_u16();
-        let actual_model = response
-            .extensions()
-            .get::<proxy::ProviderTestActualModel>()
-            .map(|model| model.0.clone());
-        let mut draining = tokio::spawn(async move {
-            axum::body::to_bytes(
-                response.into_body(),
-                PROVIDER_TEST_RESPONSE_BODY_LIMIT_BYTES,
-            )
-            .await
-        });
-        let _body_owner = ProbeTaskAbortGuard(draining.abort_handle());
-        let body = (&mut draining)
-            .await
-            .map_err(|_| proxy::ProxyError::bad_gateway("Provider probe response task failed"))?
-            .map_err(|_| {
-                proxy::ProxyError::bad_gateway(
-                    "Provider probe response exceeded its bound or could not be read",
-                )
-            })?;
-        Ok::<_, proxy::ProxyError>((status, body, actual_model))
-    };
+    let call = forwarded_probe_call(
+        state,
+        route,
+        execution,
+        gemini_path,
+        Bytes::from(probe.body_json()),
+        None,
+    );
     report.network_checked = true;
     match tokio::time::timeout(timeout, call).await {
         Err(_) => {
@@ -1824,22 +1856,36 @@ async fn test_forwarded_provider_inner(
         }
         Ok(Err(error)) => {
             report.retry_after_seconds = error.retry_after_seconds();
-            report.outcome = provider_test_outcome(
-                true,
-                Some(error.status.as_u16()),
-                Some(error.client_message()),
-            );
+            report.outcome =
+                if report.driver_id == "special.opencode_zen" && error.status.as_u16() == 429 {
+                    // Opaque upstream IDs must never decide whether a quota is exhausted.
+                    ProviderOperationOutcome::RateLimit
+                } else {
+                    provider_test_outcome(
+                        true,
+                        Some(error.status.as_u16()),
+                        Some(error.client_message()),
+                    )
+                };
             report.network_status_code = Some(error.status.as_u16());
             report.message = redact_provider_test_error(error.client_message());
         }
-        Ok(Ok((status, body, actual_model))) => {
+        Ok(Ok((status, body, actual_model, zen_text))) => {
             report.network_status_code = Some(status);
             report.actual_model = actual_model;
             if !(200..300).contains(&status) {
                 report.message = redact_provider_test_error(&String::from_utf8_lossy(&body));
                 report.outcome = provider_test_outcome(true, Some(status), Some(&report.message));
             } else {
-                let complete = if strict_text_probe {
+                let complete = if report.driver_id == "special.opencode_zen" {
+                    zen_text.is_some_and(|out| out.text && !out.tool)
+                        && report.actual_model.is_some()
+                        && if stream {
+                            forwarded_probe_stream_completed(stored.app, &body, output_token_limit)
+                        } else {
+                            serde_json::from_slice::<Value>(&body).is_ok()
+                        }
+                } else if strict_text_probe {
                     report.actual_model.is_some()
                         && strict_text_probe_completed(stored.app, &body, stream)
                 } else if stream {

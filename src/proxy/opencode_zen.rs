@@ -12,8 +12,12 @@ use serde_json::{Map, Value};
 
 mod claude;
 mod codex;
+pub(crate) mod evidence;
+pub(crate) mod media;
 pub(crate) mod runtime;
 mod tool_aliases;
+mod tool_history;
+mod tool_validation;
 pub(crate) mod transport;
 
 pub const WIRE_PROFILE: &str = "opencode-1.19.5-bun-1.4.4-v1";
@@ -753,6 +757,7 @@ pub struct PreparedUpstream {
     pub stream: bool,
     pub wire: ZenWire,
     pub(super) lane_profile: LaneProfile,
+    pub(super) output_limit: Option<u64>,
     /// Client-declared names on the sent wire, excluding injected placeholders.
     pub client_tool_names: std::collections::BTreeSet<String>,
     pub(super) response_tools: super::transforms::ResponsesToolContext,
@@ -846,6 +851,7 @@ fn prepare_upstream_at(
         stream,
         wire,
         lane_profile,
+        output_limit: requested_limit(&body),
         client_tool_names,
         response_tools: Default::default(),
         codex_exec_tool: None,
@@ -854,9 +860,8 @@ fn prepare_upstream_at(
     })
 }
 
-/// This reviewed lane publishes text/tools only. Reject unsupported payloads
-/// before generic converters could drop or reshape them into empty text.
-pub(super) fn validate_source_request(request: &Value) -> Result<(), super::ProxyError> {
+/// Reject unsupported payloads before generic converters could drop or reshape them.
+pub(super) fn validate_source_request(request: &Value) -> Result<media::Images, super::ProxyError> {
     if request
         .get("store")
         .is_some_and(|v| !v.is_null() && !v.is_boolean())
@@ -897,59 +902,7 @@ pub(super) fn validate_source_request(request: &Value) -> Result<(), super::Prox
             ));
         }
     }
-    validate_media(request)
-}
-
-fn validate_media(request: &Value) -> Result<(), super::ProxyError> {
-    fn media(value: &Value) -> bool {
-        match value {
-            Value::Array(items) => items.iter().any(media),
-            Value::Object(map) => {
-                if map.get("type").and_then(Value::as_str).is_some_and(|kind| {
-                    matches!(
-                        kind,
-                        "tool_use" | "function_call" | "custom_tool_call" | "tool_search_call"
-                    )
-                }) {
-                    // Caller-defined tool arguments are opaque JSON, including
-                    // objects whose own fields happen to resemble media parts.
-                    return false;
-                }
-                // Responses puts tool result parts in output, unlike Messages' content.
-                if matches!(
-                    map.get("type").and_then(Value::as_str),
-                    Some("function_call_output" | "custom_tool_call_output" | "tool_search_output")
-                ) && map.get("output").is_some_and(media)
-                {
-                    return true;
-                }
-                map.get("type").and_then(Value::as_str).is_some_and(|kind| {
-                    matches!(
-                        kind,
-                        "image"
-                            | "image_url"
-                            | "input_image"
-                            | "audio"
-                            | "input_audio"
-                            | "file"
-                            | "input_file"
-                            | "document"
-                            | "video"
-                            | "input_video"
-                    )
-                }) || ["messages", "input", "content", "system"]
-                    .iter()
-                    .any(|key| map.get(*key).is_some_and(media))
-            }
-            _ => false,
-        }
-    }
-    if media(request) {
-        return Err(super::ProxyError::bad_request(
-            "OpenCode Zen media input has no reviewed capability receipt",
-        ));
-    }
-    Ok(())
+    media::Images::scan(request)
 }
 
 /// Convert from the actual ingress protocol, never infer it from optional fields.
@@ -959,9 +912,17 @@ pub(super) fn prepare_for_route(
     route: super::ProxyRoute,
     endpoint: CatalogEndpoint,
 ) -> Result<PreparedUpstream, super::ProxyError> {
-    prepare_for_route_inner(requested, route, endpoint, None, None)
+    prepare_for_route_inner(
+        requested,
+        route,
+        endpoint,
+        None,
+        None,
+        validate_source_request(requested)?,
+    )
 }
 
+#[cfg(test)]
 pub(super) fn prepare_for_model(
     requested: &Value,
     route: super::ProxyRoute,
@@ -974,6 +935,24 @@ pub(super) fn prepare_for_model(
         admitted.endpoint,
         Some(admitted),
         fixed_codex,
+        validate_source_request(requested)?,
+    )
+}
+
+pub(super) fn prepare_validated(
+    requested: &Value,
+    route: super::ProxyRoute,
+    admitted: &catalog::ZenAdmission,
+    fixed_codex: Option<FixedCodexModel<'_>>,
+    images: media::Images,
+) -> Result<PreparedUpstream, super::ProxyError> {
+    prepare_for_route_inner(
+        requested,
+        route,
+        admitted.endpoint,
+        Some(admitted),
+        fixed_codex,
+        images,
     )
 }
 
@@ -983,8 +962,9 @@ fn prepare_for_route_inner(
     endpoint: CatalogEndpoint,
     admitted: Option<&catalog::ZenAdmission>,
     fixed_codex: Option<FixedCodexModel<'_>>,
+    images: media::Images,
 ) -> Result<PreparedUpstream, super::ProxyError> {
-    validate_source_request(requested)?;
+    images.authorize(requested["model"].as_str().unwrap_or_default(), admitted)?;
     if tool_choice_rejected(requested) {
         return Err(super::ProxyError {
             status: http::StatusCode::FORBIDDEN,
@@ -1016,12 +996,20 @@ fn prepare_for_route_inner(
     let mapped_controls = admitted
         .map(|admitted| controls::translate(control_source, route, admitted, fixed_codex))
         .transpose()?;
+    tool_history::validate(&bridge_request, route)?;
+    if route == super::ProxyRoute::ClaudeMessages {
+        tool_history::order_claude_results(&mut bridge_request);
+    }
     if admitted.is_some() {
+        tool_validation::validate(&bridge_request)?;
         if let Some(map) = bridge_request.as_object_mut() {
             for key in controls::KEYS {
                 map.remove(*key);
             }
         }
+    }
+    if !images.is_empty() && route == super::ProxyRoute::CodexChatCompletions {
+        media::lift_chat_results(&mut bridge_request)?;
     }
     let bridge = &bridge_request;
     let response_tools = t::responses_tool_context(if source == F::OpenAiResponses {
@@ -1047,7 +1035,7 @@ fn prepare_for_route_inner(
     }
     .map_err(|error| super::ProxyError::bad_request(error.to_string()))?;
     // A common transform can lift media from a tool result into a user message.
-    validate_media(&converted)?;
+    images.verify_bridge(&converted)?;
     if target == F::OpenAiChat
         && source == F::OpenAiResponses
         && admitted.is_some()
@@ -1076,11 +1064,15 @@ fn prepare_for_route_inner(
     converted[key] = Value::from(limit);
     // Client bookkeeping and active cache hints do not belong on the Zen wire.
     strip_client_transport_hints(&mut converted);
-    let mut adaptations =
-        mapped_controls.map_or_else(RequestAdaptations::default, |(controls, adaptations)| {
-            controls::apply(&mut converted, bridge, controls, endpoint.wire());
-            adaptations
-        });
+    if admitted.is_some() {
+        tool_validation::normalize(&mut converted, endpoint.wire())?;
+    }
+    let mut adaptations = if let Some((controls, adaptations)) = mapped_controls {
+        controls::apply(&mut converted, bridge, controls, endpoint.wire())?;
+        adaptations
+    } else {
+        RequestAdaptations::default()
+    };
     adaptations.omitted_plain_reasoning = omitted_plain_reasoning;
     let exec = if codex_exec {
         let name = response_tools
@@ -1111,6 +1103,7 @@ fn prepare_for_route_inner(
     if admitted.is_some()
         && prepared.wire == ZenWire::Chat
         && !prepared.stream
+        && images.is_empty()
         && allows_continuation(requested)
     {
         prepared.continuation = Some(converted);
@@ -1413,6 +1406,7 @@ pub(super) fn prepare_continuation(
     }
     // Reuse the validated Chat request before tool renames and system shaping.
     // Use the actual usage receipt to authorize only the remaining output.
+    let original_bytes = prepared.body.len() as u64;
     let mut next = prepared.continuation.take()?;
     let used = payload.pointer("/usage/completion_tokens")?.as_u64()?;
     let remaining = requested_limit(&next)?.saturating_sub(used).min(8192);
@@ -1426,7 +1420,22 @@ pub(super) fn prepare_continuation(
     }
     next["messages"] = messages;
     next["max_completion_tokens"] = remaining.into();
-    prepare_upstream_at(&next, admitted.endpoint).ok()
+    let prepared = prepare_upstream_at(&next, admitted.endpoint).ok()?;
+    // The first input receipt includes the preamble and tools. Charge the
+    // actual extra bytes conservatively, including escaping and separators.
+    if let Some(context) = admitted.context_window {
+        let bytes = prepared.body.len() as u64;
+        let input = payload
+            .pointer("/usage/prompt_tokens")
+            .and_then(Value::as_u64)
+            .map_or(bytes, |reported| {
+                reported.saturating_add(bytes.saturating_sub(original_bytes))
+            });
+        if input.saturating_add(remaining).saturating_add(256) > context {
+            return None;
+        }
+    }
+    Some(prepared)
 }
 
 fn requested_limit(requested: &Value) -> Option<u64> {
@@ -1767,7 +1776,10 @@ pub fn continuation_kind(payload: &Value) -> Option<ContinuationKind> {
         .and_then(Value::as_array)
         .is_some_and(|calls| !calls.is_empty())
         || choice.get("finish_reason").and_then(Value::as_str) == Some("tool_calls");
-    if has_tools {
+    if has_tools
+        || !message["function_call"].is_null()
+        || message["refusal"].as_str().is_some_and(|r| !r.is_empty())
+    {
         return None;
     }
     let text = message
@@ -1823,7 +1835,9 @@ pub fn continuation_messages(
 mod catalog;
 mod controls;
 pub(super) mod errors;
+mod json_body;
 mod lane;
+mod usage;
 mod validation;
 pub(super) use catalog::CatalogEndpoint;
 #[cfg(test)]
@@ -1846,8 +1860,9 @@ pub(super) use validation::{client_tools as validate_client_tools, validate as v
 pub(super) fn catalog_unavailable() -> super::ProxyError {
     super::ProxyError {
         status: http::StatusCode::SERVICE_UNAVAILABLE,
-        message: "OpenCode Zen catalog is temporarily unavailable for fixed-model Codex Responses"
-            .into(),
+        message:
+            "OpenCode Zen catalog is temporarily unavailable for the requested model or capability"
+                .into(),
     }
 }
 

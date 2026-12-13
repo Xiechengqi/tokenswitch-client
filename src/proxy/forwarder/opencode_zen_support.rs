@@ -156,7 +156,7 @@ async fn forward_opencode_zen_inner(
             "OpenCode Zen requires explicit history and store=false",
         ));
     }
-    zen::validate_source_request(&requested)?;
+    let images = zen::validate_source_request(&requested)?;
     if zen::tool_choice_rejected(&requested) {
         return Err(ProxyError {
             status: http::StatusCode::FORBIDDEN,
@@ -164,8 +164,10 @@ async fn forward_opencode_zen_inner(
         });
     }
     let client = state.http_client().await;
+    let remaining = first_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let catalog_deadline = first_deadline - (remaining / 5).min(Duration::from_secs(2));
     let catalog = tokio::time::timeout_at(
-        total_deadline,
+        catalog_deadline,
         zen::refresh_model_catalog(&client, &state.config_dir, false),
     )
     .await
@@ -173,21 +175,15 @@ async fn forward_opencode_zen_inner(
         status: StatusCode::GATEWAY_TIMEOUT,
         message: "OpenCode Zen catalog deadline exceeded".into(),
     })?
-    .map_err(|error| {
-        if fixed_codex.is_some() {
-            zen::catalog_unavailable()
-        } else {
-            ProxyError::bad_gateway(error)
-        }
-    })?;
+    .map_err(|_| zen::catalog_unavailable())?;
     let admitted = catalog.admit(&model).map_err(|error| {
-        if fixed_codex.is_some() && catalog.stale {
+        if catalog.stale {
             zen::catalog_unavailable()
         } else {
             ProxyError::bad_request(error)
         }
     })?;
-    let mut prepared = zen::prepare_for_model(&requested, route, &admitted, fixed_codex)?;
+    let mut prepared = zen::prepare_validated(&requested, route, &admitted, fixed_codex, images)?;
     let include_usage = requested
         .pointer("/stream_options/include_usage")
         .and_then(Value::as_bool)
@@ -212,6 +208,17 @@ async fn forward_opencode_zen_inner(
         zen::runtime::ensure(&state.config_dir, first_deadline).await?;
     }
     let wire = prepared.wire;
+    let invocation = zen::evidence::Invocation {
+        model: model.clone(),
+        wire,
+        endpoint: admitted.endpoint,
+        probe: request_context.is_health_check,
+        public: origin == zen::ORIGIN,
+        result: Default::default(),
+    };
+    let receipt = invocation.result.clone();
+    observe_provider_test_model(&model);
+    let mut output = zen::evidence::Output::default();
     let tool_context = std::mem::take(&mut prepared.response_tools);
     let metadata = routed_model_metadata(
         routed.requested_model.as_deref().unwrap_or(&model),
@@ -307,6 +314,7 @@ async fn forward_opencode_zen_inner(
         }
     };
     let generation = |profile| zen::errors::Generation {
+        plain_reasoning: admitted.extra_plain_reasoning(),
         origin: origin.to_owned(),
         model: model.clone(),
         profile,
@@ -390,7 +398,8 @@ async fn forward_opencode_zen_inner(
                 ),
             }
         }
-        if wire == zen::ZenWire::Chat
+        if !invocation.probe
+            && wire == zen::ZenWire::Chat
             && guard.usage.snapshot().response_model.model.as_deref()
                 == Some(zen::base_model_id(&model))
             && !guard.usage.snapshot().response_model.conflict
@@ -496,6 +505,22 @@ async fn forward_opencode_zen_inner(
                         let second = observer.finish_with_status();
                         let first = guard.usage.snapshot();
                         let mut merged = second.clone();
+                        let first_model = &first.response_model;
+                        if merged.response_model.model.is_none() {
+                            merged.response_model.model = first_model.model.clone();
+                        } else if merged.response_model.model != first_model.model {
+                            merged.response_model.conflict = true;
+                        }
+                        merged.response_model.service_tier_conflict |= first_model
+                            .service_tier_conflict
+                            || first_model
+                                .service_tier
+                                .as_ref()
+                                .zip(merged.response_model.service_tier.as_ref())
+                                .is_some_and(|(a, b)| a != b);
+                        if merged.response_model.service_tier.is_none() {
+                            merged.response_model.service_tier = first_model.service_tier.clone()
+                        }
                         merged.usage = zen_add_usage(first.usage, second.usage);
                         merged.parse_error |= first.parse_error;
                         merged.streamed_text_bytes = merged
@@ -521,6 +546,19 @@ async fn forward_opencode_zen_inner(
                             })?;
                         let (mut continued, memory) = document?;
                         zen_validate_json(&continued, wire)?;
+                        if !zen::evidence::matches_model(&second, &model)
+                            || second.parse_error
+                            || second.response_model.service_tier_conflict
+                            || second
+                                .usage
+                                .output_tokens
+                                .zip(continuation.output_limit)
+                                .is_some_and(|(used, limit)| used > limit)
+                        {
+                            return Err(ProxyError::bad_gateway(
+                                "OpenCode Zen continuation model or usage mismatch",
+                            ));
+                        }
                         zen::validate_client_tools(&continued, &continuation.client_tool_names)?;
                         zen_merge_continuation(&payload, &mut continued, kind)?;
                         std::mem::swap(&mut continued["usage"], &mut payload["usage"]);
@@ -557,6 +595,12 @@ async fn forward_opencode_zen_inner(
         }
         zen_validate_json(&payload, wire)?;
         let incomplete = zen_json_incomplete(&payload, wire);
+        output.observe(wire, &payload);
+        if !incomplete && !output.present() {
+            return Err(ProxyError::bad_gateway(
+                "OpenCode Zen finished without a visible answer or tool call",
+            ));
+        }
         zen::restore_tool_names(&mut payload, &prepared.rename);
         let converted = zen::convert_response(&payload, wire, route, &tool_context)?;
         let encoded = serde_json::to_vec(&converted)
@@ -581,6 +625,16 @@ async fn forward_opencode_zen_inner(
         }
     };
     if let Some(json) = json {
+        invocation
+            .completed(
+                &state,
+                &execution,
+                &guard.usage.snapshot(),
+                output,
+                incomplete,
+                guard.first_token_ms,
+            )
+            .await;
         finish_translated_stream(&mut guard, Default::default()).await;
         if incomplete {
             state
@@ -600,6 +654,7 @@ async fn forward_opencode_zen_inner(
         }
         return Ok(super::value_metering::series_response(
             Response::builder()
+                .extension(receipt)
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(json))
                 .map_err(|e| ProxyError::bad_gateway(e.to_string()))?,
@@ -672,7 +727,12 @@ async fn forward_opencode_zen_inner(
                         }
                     }
                 }
-                Ok(None) => decoder.finish().map(|bytes| (bytes, true)),
+                Ok(None) => budget.reserve(RequestMemoryComponent::TransportPending,decoder.json_workspace())
+                    .map_err(|e|e.into_proxy_error()).and_then(|_json|{
+                        let prefix=decoder.finish_json(&mut guard.usage)?;
+                        let tail=decoder.finish()?;
+                        Ok((if prefix.is_empty(){tail}else{Bytes::from([prefix.as_ref(),tail.as_ref()].concat())},true))
+                    }),
                 Ok(Some(Err(error))) => Err(error),
                 Err(_) => Err(ProxyError { status: StatusCode::GATEWAY_TIMEOUT, message: "OpenCode Zen stream deadline exceeded".to_string() }),
             };
@@ -688,6 +748,7 @@ async fn forward_opencode_zen_inner(
             match result {
                 Err(error) => {
                     if let Some(t) = timing.get() { t.observe_terminal(TimingResult::Failed); }
+                    invocation.result.finish(Err(ProxyError{status:error.status,message:error.message.clone()}));
                     let error = match error.retry_after_seconds().filter(|_| emitted) {
                         Some(seconds) => ProxyError { status: error.status, message: format!("{}; Retry-After={seconds}", error.client_message()) },
                         None => error,
@@ -701,6 +762,9 @@ async fn forward_opencode_zen_inner(
                     if done {
                         let outcome = decoder.chat_outcome();
                         let failure = outcome.failure;
+                        if failure.is_none() {
+                            invocation.completed(&state,&execution,&guard.usage.snapshot(),decoder.output,decoder.incomplete,guard.first_token_ms).await;
+                        }
                         finish_translated_stream(&mut guard, outcome).await;
                         if decoder.incomplete && failure.is_none() {
                             state.update_usage_log(&request_id, |log| { log.stream_status = Some("incomplete".to_string()); log.reset_router_sync_state(); }).await.ok();
@@ -724,6 +788,7 @@ async fn forward_opencode_zen_inner(
     let first = stream.next().await.transpose()?;
     let stream = futures_util::stream::iter(first.map(Ok)).chain(stream);
     Response::builder()
+        .extension(receipt)
         .header(CONTENT_TYPE, "text/event-stream")
         .header(CACHE_CONTROL, "no-cache, no-transform")
         .body(Body::from_stream(stream))
@@ -795,6 +860,24 @@ fn zen_merge_continuation(
     next: &mut Value,
     kind: super::opencode_zen::ContinuationKind,
 ) -> Result<(), ProxyError> {
+    if next["model"] != first["model"]
+        || !matches!(
+            next.pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str),
+            Some("stop" | "length")
+        )
+        || next
+            .pointer("/choices/0/message/refusal")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        || next
+            .pointer("/choices/0/message/function_call")
+            .is_some_and(|v| !v.is_null())
+    {
+        return Err(ProxyError::bad_gateway(
+            "OpenCode Zen continuation cannot be joined",
+        ));
+    }
     if next
         .pointer("/choices/0/message/tool_calls")
         .and_then(Value::as_array)

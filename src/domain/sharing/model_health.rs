@@ -624,6 +624,7 @@ mod tests {
         );
         log.provider_health_fingerprint = Some(plan.health_fingerprint());
         log.provider_health_result = Some(crate::domain::usage::store::UsageProviderHealthResult {
+            retry_at_s: None,
             status: "operational".into(),
             http_status: Some(200),
         });
@@ -677,6 +678,7 @@ mod tests {
         assert_eq!(result.status_code, Some(200));
         usage.logs[0].provider_health_result =
             Some(crate::domain::usage::store::UsageProviderHealthResult {
+                retry_at_s: None,
                 status: "failed".into(),
                 http_status: Some(429),
             });
@@ -745,6 +747,7 @@ mod tests {
         failed.created_at_ms -= 2000;
         failed.provider_health_result =
             Some(crate::domain::usage::store::UsageProviderHealthResult {
+                retry_at_s: None,
                 status: "failed".into(),
                 http_status: Some(429),
             });

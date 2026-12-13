@@ -748,6 +748,7 @@ async fn share_router_runtime_reports_health_for_requested_share_binding() {
     manual.provider_health_fingerprint = Some(plan.health_fingerprint());
     manual.provider_health_result = Some(
         tokenswitch_client::domain::usage::store::UsageProviderHealthResult {
+            retry_at_s: None,
             status: "operational".into(),
             http_status: Some(200),
         },
