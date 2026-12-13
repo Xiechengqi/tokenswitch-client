@@ -1,5 +1,7 @@
 """One isolated Muse Web operation over stdin/stdout. Only the server owns the pipe."""
 import base64
+import hashlib
+import select
 import json
 import re
 import os
@@ -57,18 +59,29 @@ def inspect_quota(page):
 
 
 def quota_observation(text):
-    text = unicodedata.normalize("NFKC", text)
-    # Extra token balances can appear even when weekly usage is unavailable.
-    weekly_panel = re.split(r"(?im)^\s*(?:(?:additional|extra)\s+tokens|(?:額外|额外)(?:的)?(?:符元|符記|代幣|代币|令牌|憑證|凭证|tokens))", text, maxsplit=1)[0]
-    weekly = re.search(r"(?:weekly (?:usage|limit)|本周用量|每[週周](?:用量|上限|限額|限额))[^%]{0,85}?(\d+(?:\.\d+)?)\s*%", weekly_panel, re.I)
-    if not weekly:
-        weekly = re.search(r"(\d+(?:\.\d+)?)\s*%\s*(?:used\b|已(?:使)?用)", weekly_panel, re.I)
-    tier = re.search(r"(?im)^(?:current plan|subscription plan|当前套餐|目前方案)[ ：:\t]*([^\n]{1,48})$", text)
+    text = unicodedata.normalize("NFKC", text or "")
+    panel = re.split(r"(?im)^\s*(?:usage|用量|使用量)\s*$", text, maxsplit=1)[-1]
+    panel = re.split(r"(?im)^\s*(?:language|语言|語言|appearance|外观|外觀)\s*$", panel, maxsplit=1)[0]
+    sections = re.split(r"(?im)^[ \t]*(?:(?:additional|extra)\s+tokens|(?:額外|额外)(?:的)?(?:符元|符記|代幣|代币|令牌|憑證|凭证|tokens))", panel, maxsplit=1)
+    weekly, extra = sections[0], sections[1] if len(sections) == 2 else ""
+
+    def percent(block):
+        pattern = r"(?<![-.\d])(\d+(?:\.\d+)?)\s*%"
+        match = re.search(r"(?:已(?:使)?用|weekly usage[: ]*|每(?:星期|週|周)用量[: ]*)\s*" + pattern, block, re.I)
+        if not match:
+            match = re.search(pattern + r"\s*(?:used\b|已(?:使)?用)", block, re.I)
+        if match and 0 <= float(match[1]) <= 100:
+            return float(match[1])
+        return None
+
+    tier = re.search(r"(?im)^(?:current plan|subscription plan|当前套餐|目前方案)[ :\t]*([^\n]{1,48})$", weekly)
     if not tier:
-        tier = re.search(r"(?im)^([^\n]{1,40}(?: plan|方案|計劃|计划))$", text)
-    percent = float(weekly[1]) if weekly else None
-    return {"weeklyUsedPercent": percent if percent is not None and 0 <= percent <= 100 else None,
-            "plan": tier[1].strip() if tier else None}
+        tier = re.search(r"(?im)^([^\n]{1,40}(?: plan|方案|計劃|计划))$", weekly)
+    reset = re.search(r"(?i)(?:weekly (?:usage|limit) resets? (?:on|at) |每(?:星期|週|周)[^\n]{0,20}?[於于]\s*)([\w ,:/.-]{1,40}?)(?=重[置設设]|\n|$)", weekly)
+    balance = re.search(r"(?i)(?:剩[余餘]\s*[\d,.]+[ \w]{0,15}|[\d,.]+[KMBT]?\s+tokens?\s+left)", extra)
+    return {"weeklyUsedPercent": percent(weekly), "plan": tier[1].strip() if tier else None,
+            "resetText": reset[1].strip() if reset else None, "extraUsedPercent": percent(extra),
+            "balance": balance[0].strip() if balance else None}
 
 
 def thread_id(page):
@@ -89,8 +102,103 @@ def cancelled():
     return sys.stdin.readline().strip() == "cancel"
 
 
+USER = '[class*="chat-user-bubble"], [data-message-author-role="user"]'
+ATTACHMENT = '[data-testid^="hatch-chat-attachment-presentation-"]'
+MEDIA = f':is({ATTACHMENT},{BUBBLE}) :is(img,video):not(form *, {USER.split(",")[0]} *, [data-message-author-role="user"] *)'
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def fingerprint(text):
+    return digest(" ".join(text.split()).encode())
+
+
+def checkpoint(page, prompt, references):
+    replies = page.locator(BUBBLE).all_inner_texts()
+    sources = page.locator(MEDIA).evaluate_all("(els) => els.map(e=>e.currentSrc||e.src||'')")
+    if len(sources) > 256 or len(replies) > 256:
+        raise WebError(409, "Muse thread has too much prior history")
+    return {"messages": len(replies), "users": page.locator(USER).count(),
+            "previous": [fingerprint(t) for t in replies],
+            "media": [fingerprint(src) for src in sources if src],
+            "inputs": [digest(f["buffer"]) for f in references],
+            "prompt": fingerprint(prompt), "thread": thread_id(page)}
+
+
+def owns_turn(prompts, baseline):
+    return (bool(baseline) and bool(prompts)
+            and len(prompts) == baseline.get("users", 0) + 1
+            and fingerprint(prompts[-1]) == baseline.get("prompt"))
+
+
+def before_send(command, baseline):
+    emit(submitting=True, baseline=baseline)
+    if command.get("confirmSubmit"):
+        ready, _, _ = select.select([sys.stdin], [], [], 20)
+        if not ready or sys.stdin.readline().strip() != "submit":
+            raise WebError(409, "Muse submission was not confirmed")
+
+
+def references(command, page):
+    images = command.get("images") or ([command["image"]] if command.get("image") else [])
+    files = [{"name": f"reference-{i}." + item["mime"].split("/")[1], "mimeType": item["mime"],
+              "buffer": base64.b64decode(item["data"], validate=True)} for i, item in enumerate(images)]
+    if files:
+        upload = page.locator('input[type="file"]').first
+        if len(files) > 1 and not upload.evaluate("el => el.multiple"):
+            raise WebError(422, "Muse composer does not support multiple references")
+        upload.set_input_files(files)
+        page.wait_for_function("""count => {
+            const input=document.querySelector('input[type=file]');
+            const pending=document.querySelector('[aria-busy=true],[data-uploading=true],[role=progressbar]');
+            const previews=document.querySelectorAll('form img,[data-testid*=composer] img,[data-testid*=upload-preview]');
+            return !pending && (previews.length >= count || input?.files?.length===count);
+        }""", arg=len(files), timeout=30000)
+        page.wait_for_timeout(350)
+        page.locator('[data-uploading=true]:visible,[role=progressbar]:visible').first.wait_for(state="hidden", timeout=30000)
+    return files
+
+
+def read_asset(media, is_video, baseline):
+    candidate = media.evaluate("""el=>{
+        if (el.closest('video,[data-testid*=poster],[data-testid*=thumbnail-video],[data-media-type=video]') && el.tagName==='IMG') return null;
+        const original=el.dataset.originalSrc||el.dataset.originalUrl||el.closest('a[download]')?.href;
+        const src=el.currentSrc||el.src;
+        if (!original && (el.matches('[data-thumbnail=true]') || /[?&](?:thumbnail|thumb)=/.test(src))) return null;
+        return {src,url:original||src,durationMs:Number.isFinite(el.duration)&&el.duration>0?Math.round(el.duration*1000):null};
+    }""")
+    if not candidate or not candidate["url"] or any(fingerprint(candidate[k]) in baseline["media"] for k in ("src","url")):
+        return None
+    result = media.evaluate("""async (element, [source,limit]) => {
+        const url = new URL(source, location.href);
+        if (url.origin !== location.origin || !['https:', 'blob:'].includes(url.protocol)) return null;
+        const response = await fetch(url, {redirect:'error',signal:AbortSignal.timeout(15000)});
+        if (!response.ok || +response.headers.get('content-length') > limit) return null;
+        const reader=response.body.getReader(), parts=[]; let size=0;
+        for (;;) { const {done,value}=await reader.read(); if(done) break;
+            size+=value.length; if(size>limit){await reader.cancel();return null;} parts.push(value); }
+        const mime=response.headers.get('content-type')?.split(';')[0];
+        if(!['image/png','image/jpeg','image/webp','video/mp4','video/webm'].includes(mime)) return null;
+        const data=new Uint8Array(await new Blob(parts).arrayBuffer());
+        let raw=''; for(let i=0;i<data.length;i+=32768) raw+=String.fromCharCode(...data.subarray(i,i+32768));
+        return {mime,data:btoa(raw)};
+    }""", [candidate["url"], MAX_MEDIA])
+    if not result or not result["mime"].startswith("video/" if is_video else "image/"):
+        return None
+    data = base64.b64decode(result["data"], validate=True)
+    valid = {"image/png": data.startswith(b"\x89PNG\r\n\x1a\n"), "image/jpeg": data.startswith(b"\xff\xd8\xff"),
+             "image/webp": data.startswith(b"RIFF") and data[8:12] == b"WEBP",
+             "video/mp4": data[4:8] == b"ftyp", "video/webm": data.startswith(b"\x1aE\xdf\xa3")}
+    if not valid[result["mime"]] or digest(data) in baseline["inputs"]:
+        return None
+    return {**result, "durationMs": candidate["durationMs"]}
+
+
 def run(context, command):
     info = session(context)
+    emit(authenticated=True)
     if info.get("vm_state") in ("SLEEPING","STOPPED","SUSPENDED","IDLE","HIBERNATED","PAUSED"):
         wake = context.request.post(ORIGIN + "/api/hatch/vm/wake", data={
             "vm_id":info["vm_id"],"retry_count":0,"connect_attempt_id":str(uuid.uuid4())
@@ -103,6 +211,7 @@ def run(context, command):
             time.sleep(1)
         else:
             raise WebError(503, "Muse Web workspace is starting")
+    emit(workspace=True)
     emit(session=cookie_snapshot(context))
     page = context.new_page()
     page.route("**/*", lambda route: route.continue_() if trusted_browser_url(route.request.url) else route.abort())
@@ -113,81 +222,109 @@ def run(context, command):
     if thread and thread_id(page) != thread:
         raise WebError(409, "Muse thread is no longer available")
     if action == "quota":
-        return inspect_quota(page)
+        observation = inspect_quota(page)
+        emit(ready=True)
+        return observation
     if action == "cancel":
-        if thread and page.locator(STOP).count():
+        if (thread and owns_turn(page.locator(USER).all_inner_texts(), command.get("baseline"))
+                and page.locator(STOP).first.is_visible()):
             page.locator(STOP).first.click(timeout=5000)
-        return {}
+            page.locator(STOP).first.wait_for(state="hidden", timeout=5000)
+            return {"stopped": True}
+        return {"stopped": False}
     if cancelled():
         raise WebError(409, "Muse media task cancelled")
     if not thread:
         composer = page.locator("textarea:visible").last
         composer.wait_for(timeout=30000)
-        if command.get("image"):
-            image = command["image"]
-            data = base64.b64decode(image["data"], validate=True)
-            page.locator('input[type="file"]').first.set_input_files({
-                "name":"reference." + image["mime"].split("/")[1], "mimeType":image["mime"], "buffer":data})
+        emit(ready=True)
+        files = references(command, page)
         composer.fill(command["prompt"])
         send = page.locator('[data-testid="hatch-composer-send-button"]:visible,[data-testid="composer-send-button"]:visible')
+        if send.count():
+            send.last.click(trial=True, timeout=15000)
         if cancelled():
             raise WebError(409, "Muse media task cancelled")
-        emit(submitting=True)
+        baseline = checkpoint(page, command["prompt"], files)
+        before_send(command, baseline)
         if send.count():
             send.last.click(timeout=15000)
         else:
             composer.press("Enter")
+    else:
+        emit(ready=True)
+        baseline = command.get("baseline")
+        if not baseline:
+            raise WebError(409, "Muse thread lacks submission evidence")
     deadline = time.monotonic() + (180 if action == "text" else 480)
-    previous, stable, checkpoint = "", 0, thread
+    first_byte = time.monotonic() + 60
+    previous, stable, saved = "", 0, thread
+    emitted, sequence = "", 0
+    candidate_since = None
     while time.monotonic() < deadline:
         if cancelled():
             stop = page.locator(STOP).first
-            if stop.count() and stop.is_visible():
+            if (saved and thread_id(page) == saved and owns_turn(page.locator(USER).all_inner_texts(), baseline)
+                    and stop.is_visible()):
                 stop.click(timeout=5000)
             raise WebError(409, "Muse media task cancelled")
-        if not checkpoint:
-            checkpoint = thread_id(page)
-            if checkpoint:
-                emit(thread=checkpoint)
-        bubble = page.locator(BUBBLE).last
-        if not page.locator(STOP).first.is_visible():
-            if action == "text":
-                if not bubble.count():
-                    page.wait_for_timeout(650)
-                    continue
-                text = bubble.inner_text().strip()
-                if len(text) > 1024 * 1024:
+        current = thread_id(page)
+        if saved and current != saved:
+            raise WebError(409, "Muse thread changed while reading the result")
+        if current and not saved and current != baseline.get("thread"):
+            saved = current
+            emit(thread=saved)
+        prompts = page.locator(USER).all_inner_texts()
+        # On reload, a second identical user prompt is a different turn.
+        advanced = owns_turn(prompts, baseline)
+        if not thread and saved and not prompts and baseline["users"] == 0:
+            advanced = True
+        busy = page.locator(STOP).first.is_visible()
+        if advanced:
+            replies = page.locator(BUBBLE)
+            n = replies.count()
+            fresh = n > baseline["messages"]
+            if action == "text" and fresh:
+                text = replies.last.inner_text().strip()
+                if len(text.encode()) > 1024 * 1024:
                     raise WebError(502, "Muse reply exceeded the text limit")
-                stable = stable + 1 if text == previous else 0
-                if stable >= 3 and text:
-                    return {"text":text}
-                previous = text
-            else:
+                if text and fingerprint(text) not in baseline["previous"]:
+                    if not text.startswith(emitted):
+                        raise WebError(502, "Muse rewrote already delivered text")
+                    stable = stable + 1 if text == previous and not busy else 0
+                    if command.get("stream") and previous and text.startswith(previous) and len(previous) > len(emitted):
+                        sequence += 1
+                        emit(delta=previous[len(emitted):], sequence=sequence)
+                        emitted = previous
+                    if stable >= 6:
+                        return {"text": text}
+                    previous = text
+            elif action != "text" and not busy and saved:
+                # Limit selection to the new assistant turn or its separate media presentation.
                 selector = "video" if action == "video" else "img"
-                attachment = '[data-testid^="hatch-chat-attachment-presentation-"]'
-                result_selector = f':is({attachment}, {BUBBLE}) {selector}:not(form *, [class*="chat-user-bubble"] *, [class*="group/msg"] *)'
-                media = page.locator(result_selector).last
-                if media.count():
-                    result = media.evaluate("""async (element, limit) => {
-                        const url = new URL(element.currentSrc || element.src, location.href);
-                        if (url.origin !== location.origin || !['https:', 'blob:'].includes(url.protocol)) return null;
-                        const response = await fetch(url, {redirect:'error'});
-                        if (!response.ok || +response.headers.get('content-length') > limit) return null;
-                        const reader=response.body.getReader(), parts=[]; let size=0;
-                        for (;;) { const {done,value}=await reader.read(); if(done) break;
-                            size+=value.length; if(size>limit){await reader.cancel();return null;} parts.push(value); }
-                        const mime=response.headers.get('content-type')?.split(';')[0];
-                        if(!['image/png','image/jpeg','image/webp','video/mp4','video/webm'].includes(mime)) return null;
-                        const data=new Uint8Array(await new Blob(parts).arrayBuffer());
-                        let raw=''; for(let i=0;i<data.length;i+=32768) raw+=String.fromCharCode(...data.subarray(i,i+32768));
-                        return {mime, data:btoa(raw),
-                                durationMs: Number.isFinite(element.duration) && element.duration>0
-                                  ? Math.round(element.duration*1000) : null};
-                    }""", MAX_MEDIA)
-                    if result and result["mime"].startswith(("video/" if action == "video" else "image/")):
-                        if not command.get("image") or command["image"]["data"] != result["data"]:
-                            return result
-        page.wait_for_timeout(650)
+                targets = page.locator(MEDIA).all()
+                for target in reversed(targets):
+                    if not target.evaluate("(e,tag)=>e.tagName.toLowerCase()===tag", selector):
+                        continue
+                    if not target.evaluate("""(e,[bubble,user,count])=>{
+                        const owner=e.closest(bubble);
+                        const all=Array.from(document.querySelectorAll(bubble));
+                        const lastUser=Array.from(document.querySelectorAll(user)).at(-1);
+                        if (lastUser && !(lastUser.compareDocumentPosition(e)&4)) return false;
+                        if (owner) return all.indexOf(owner)>=count;
+                        return !!lastUser && !e.closest('[class*="group/msg"]');
+                    }""", [BUBBLE, USER, baseline["messages"]]):
+                        continue
+                    if candidate_since is None:
+                        candidate_since = time.monotonic()
+                    if time.monotonic() - candidate_since < 0.75:
+                        break
+                    result = read_asset(target, action == "video", baseline)
+                    if result:
+                        return result
+        if action == "text" and not previous and time.monotonic() > first_byte:
+            raise WebError(504, "Muse Web did not begin a new reply")
+        page.wait_for_timeout(300 if action == "text" else 500)
     raise WebError(504, "Muse generation is still unfinished")
 
 

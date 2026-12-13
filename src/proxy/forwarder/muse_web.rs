@@ -69,24 +69,55 @@ pub(super) async fn chat_transport(
     accounts: &AccountStore,
     body: &Bytes,
 ) -> reqwest::Response {
-    let result:Result<(&str,String),ProxyError>=async {
-        let (_,account)=MuseScope::capture(execution,accounts,context)?;
-        let doc:Value=serde_json::from_slice(body).map_err(|_|ProxyError::bad_request("Invalid Muse Web request"))?;
-        let prompt=prompt_from_chat(&doc)?;
-        let reply=state.run_muse_browser(&account,json!({"action":"text","prompt":prompt}),None,None).await.map_err(failure)?;
-        let text=reply["text"].as_str().ok_or_else(||ProxyError::bad_gateway("Muse Web returned no text"))?;
-        let id=format!("chatcmpl-{}",uuid::Uuid::new_v4());
-        let model="muse-chat";
-        let created=crate::infra::time::now_ms()/1000;
-        if doc["stream"]==true {
-            let mut data=String::new();
-            for (delta,finish) in [(json!({"role":"assistant","content":text}),Value::Null),(json!({}),json!("stop"))]{
-                let frame=json!({"id":id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
-                data.push_str(&format!("data: {frame}\n\n"));
-            }
-            data.push_str("data: [DONE]\n\n");Ok(("text/event-stream",data))
+    let request = (|| {
+        let (_, account) = MuseScope::capture(execution, accounts, context)?;
+        let doc: Value = serde_json::from_slice(body)
+            .map_err(|_| ProxyError::bad_request("Invalid Muse Web request"))?;
+        let prompt = prompt_from_chat(&doc)?;
+        Ok::<_, ProxyError>((account, prompt, doc["stream"] == true))
+    })();
+    let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let model = "muse-chat";
+    let created = crate::infra::time::now_ms() / 1000;
+    let result=async{
+        let (account,prompt,streaming)=request?;
+        let command=json!({"action":"text","prompt":prompt,"stream":streaming});
+        if streaming {
+            // Keep the browser future inside the response body. Dropping the stream drops
+            // the child and its locks, and a slow reader cannot build an unbounded queue.
+            let state=state.clone();
+            let frames=async_stream::stream! {
+                let (tx,mut rx)=tokio::sync::mpsc::channel(4);
+                let run=state.run_muse_browser_stream(&account,command,None,None,Some(tx));
+                tokio::pin!(run);
+                let mut first=true;
+                let mut finished=None;
+                loop{
+                    tokio::select!{
+                        reply=&mut run, if finished.is_none()=>{finished=Some(reply);}
+                        delta=rx.recv()=>{
+                            let Some(delta)=delta else{break};
+                            let mut content=json!({"content":delta});
+                            if first{content["role"]=json!("assistant");first=false;}
+                            let frame=json!({"id":id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[{"index":0,"delta":content,"finish_reason":null}]});
+                            yield Ok::<_,std::io::Error>(Bytes::from(format!("data: {frame}\n\n")));
+                        }
+                    }
+                }
+                let reply=match finished{Some(v)=>v,None=>run.await};
+                if let Err(error)=reply {
+                    let frame=json!({"error":{"code":"muse_web_failed","message":error.message,"status":error.status}});
+                    yield Ok(Bytes::from(format!("data: {frame}\n\n")));
+                }else{
+                    let frame=json!({"id":id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                    yield Ok(Bytes::from(format!("data: {frame}\n\ndata: [DONE]\n\n")));
+                }
+            };
+            Ok::<_,ProxyError>(("text/event-stream",reqwest::Body::wrap_stream(frames)))
         }else{
-            Ok(("application/json",json!({"id":id,"object":"chat.completion","model":model,"created":created,"choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}]}).to_string()))
+            let reply=state.run_muse_browser(&account,command,None,None).await.map_err(failure)?;
+            let text=reply["text"].as_str().ok_or_else(||ProxyError::bad_gateway("Muse Web returned no text"))?;
+            Ok(("application/json",reqwest::Body::from(json!({"id":id,"object":"chat.completion","model":model,"created":created,"choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}]}).to_string())))
         }
     }.await;
     let (status, mime, body) = match result {
@@ -94,7 +125,7 @@ pub(super) async fn chat_transport(
         Err(e) => (
             e.status,
             "application/json",
-            json!({"error":{"message":e.message}}).to_string(),
+            reqwest::Body::from(json!({"error":{"message":e.message}}).to_string()),
         ),
     };
     http::Response::builder()
@@ -106,7 +137,17 @@ pub(super) async fn chat_transport(
 }
 
 fn public_job(job: &Job) -> Value {
-    json!({"id":job.id,"request_id":job.id,"object":job.kind,"status":job.status})
+    let mut result = json!({"id":job.id,"request_id":job.id,"object":job.kind,"status":job.status});
+    if job.status == "completed" {
+        result["url"] = json!(format!("/v1/muse/media/{}/content", job.id));
+    }
+    if job.status == "cancelled" {
+        result["upstream_stop_confirmed"] = json!(job.stopped);
+    }
+    if job.legacy {
+        result["metering"] = json!("verification_required");
+    }
+    result
 }
 fn missing() -> ProxyError {
     ProxyError::not_found("Muse media task was not found")
@@ -144,8 +185,15 @@ fn media_data(value: &Value, kind: &str) -> Result<(String, Vec<u8>), ProxyError
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|_| ProxyError::bad_gateway("Invalid Muse media"))?;
-    if bytes.is_empty() {
-        return Err(ProxyError::bad_gateway("Empty Muse media"));
+    let valid = match mime {
+        "video/mp4" => bytes.get(4..8) == Some(b"ftyp"),
+        "video/webm" => bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+        _ => image::guess_format(&bytes).is_ok_and(|format| format.to_mime_type() == mime),
+    };
+    if !valid {
+        return Err(ProxyError::bad_gateway(
+            "Muse media type does not match its content",
+        ));
     }
     Ok((mime.into(), bytes))
 }
@@ -156,7 +204,7 @@ async fn media_input(headers: &HeaderMap, body: Bytes, kind: &str) -> Result<Val
         ));
     }
     let mut doc: Value = if let Some(content_type) = optional_header(headers, "content-type")
-        .filter(|value| kind == "edit" && value.starts_with("multipart/form-data"))
+        .filter(|value| value.starts_with("multipart/form-data"))
     {
         let boundary = multer::parse_boundary(content_type)
             .map_err(|_| ProxyError::bad_request("Invalid multipart image edit"))?;
@@ -171,12 +219,10 @@ async fn media_input(headers: &HeaderMap, body: Bytes, kind: &str) -> Result<Val
             .map_err(|_| ProxyError::bad_request("Invalid multipart image edit"))?
         {
             let name = field.name().unwrap_or("").to_owned();
-            if name == "image" || name == "image[]" {
-                if !doc["image"].is_null() {
-                    return Err(ProxyError::bad_request(
-                        "Muse Web accepts a single edit image",
-                    ));
-                }
+            if matches!(
+                name.as_str(),
+                "image" | "image[]" | "input_reference" | "reference_images"
+            ) {
                 let mime = field
                     .content_type()
                     .map(ToString::to_string)
@@ -185,7 +231,16 @@ async fn media_input(headers: &HeaderMap, body: Bytes, kind: &str) -> Result<Val
                     .bytes()
                     .await
                     .map_err(|_| ProxyError::bad_request("Invalid edit image"))?;
-                doc["image"] = json!(format!("data:{mime};base64,{}", STANDARD.encode(bytes)));
+                if doc["images"].is_null() {
+                    doc["images"] = json!([]);
+                }
+                let files = doc["images"]
+                    .as_array_mut()
+                    .ok_or_else(|| ProxyError::bad_request("Invalid reference images"))?;
+                files.push(json!(format!(
+                    "data:{mime};base64,{}",
+                    STANDARD.encode(bytes)
+                )));
             } else {
                 doc[name] = json!(field
                     .text()
@@ -204,12 +259,39 @@ async fn media_input(headers: &HeaderMap, body: Bytes, kind: &str) -> Result<Val
         .filter(|s| !s.is_empty() && s.len() <= 64 * 1024)
         .ok_or_else(|| ProxyError::bad_request("Muse media requires a prompt of at most 64 KiB"))?
         .to_owned();
+    let fields = doc
+        .as_object()
+        .ok_or_else(|| ProxyError::bad_request("Invalid Muse media request"))?;
+    if fields.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "prompt"
+                | "model"
+                | "image"
+                | "images"
+                | "reference_images"
+                | "input_reference"
+                | "n"
+                | "response_format"
+                | "async"
+                | "stream"
+        )
+    }) {
+        return Err(ProxyError::bad_request("Unsupported Muse media option. Size, duration, masks and quality overrides are unavailable"));
+    }
     if doc.get("n").is_some_and(|n| n != 1 && n != "1")
-        || doc.get("mask").is_some()
-        || doc["stream"] == true
+        || doc
+            .get("stream")
+            .is_some_and(|s| s != false && s != "false")
+        || doc
+            .get("response_format")
+            .is_some_and(|v| v != "url" && v != "b64_json")
+        || doc
+            .get("async")
+            .is_some_and(|v| !v.is_boolean() && v != "true" && v != "false")
     {
         return Err(ProxyError::bad_request(
-            "Muse Web supports one unmasked media result per request",
+            "Muse supports one result, optional async and url or b64_json format",
         ));
     }
     let instruction = match kind {
@@ -218,25 +300,49 @@ async fn media_input(headers: &HeaderMap, body: Bytes, kind: &str) -> Result<Val
         _ => "Generate an image",
     };
     let mut command = json!({"action":kind,"prompt":format!("{instruction}: {prompt}")});
-    if kind == "edit" {
-        let image = doc["image"].take();
-        let data = image
-            .as_str()
-            .or_else(|| image["image_url"].as_str())
-            .ok_or_else(|| ProxyError::bad_request("Muse Web requires an inline edit image"))?;
-        let (mime, payload) = data
-            .strip_prefix("data:")
-            .and_then(|s| s.split_once(";base64,"))
-            .ok_or_else(|| ProxyError::bad_request("Muse Web requires an inline edit image"))?;
-        let value = json!({"mime":mime,"data":payload});
-        let (_, bytes) = media_data(&value, "image")
-            .map_err(|_| ProxyError::bad_request("Invalid Muse edit image"))?;
-        if image::guess_format(&bytes).is_err() {
-            return Err(ProxyError::bad_request("Unrecognized edit image format"));
+    let mut images = Vec::new();
+    for field in ["image", "images", "input_reference", "reference_images"] {
+        let Some(value) = doc.get_mut(field).map(Value::take) else {
+            continue;
+        };
+        let inputs = match value {
+            Value::Array(items) => items,
+            v => vec![v],
+        };
+        for image in inputs {
+            if images.len() == 4 {
+                return Err(ProxyError::bad_request(
+                    "Muse accepts up to four reference images",
+                ));
+            }
+            let data = image
+                .as_str()
+                .or_else(|| image["image_url"].as_str())
+                .ok_or_else(|| ProxyError::bad_request("Muse requires inline reference images"))?;
+            let (mime, payload) = data
+                .strip_prefix("data:")
+                .and_then(|s| s.split_once(";base64,"))
+                .ok_or_else(|| ProxyError::bad_request("Muse requires inline reference images"))?;
+            let image = json!({"mime":mime,"data":payload});
+            media_data(&image, "image")
+                .map_err(|_| ProxyError::bad_request("Invalid Muse reference image"))?;
+            images.push(image);
         }
-        command["image"] = value;
     }
-    Ok(json!({"model":doc["model"],"response_format":doc["response_format"],"command":command}))
+    if kind == "edit" && images.is_empty() {
+        return Err(ProxyError::bad_request(
+            "Muse requires an inline edit image",
+        ));
+    }
+    if !images.is_empty() {
+        command["images"] = Value::Array(images);
+    }
+    let mut input =
+        json!({"model":doc["model"],"response_format":doc["response_format"],"command":command});
+    if doc["async"] == true || doc["async"] == "true" {
+        input["async"] = json!(true);
+    }
+    Ok(input)
 }
 
 pub(super) async fn bound_to_share(state: &ServerState, share_id: Option<&str>) -> bool {
@@ -288,6 +394,7 @@ pub(super) async fn create(
     .await?;
     let (scope, account) = MuseScope::capture(&execution, &accounts, &ctx)?;
     let mut input = media_input(&headers, body, kind).await?;
+    let asynchronous = kind == "video" || input["async"] == true;
     let digest = hex::encode(Sha256::digest(
         serde_json::to_vec(&input).expect("media request"),
     ));
@@ -333,7 +440,11 @@ pub(super) async fn create(
                 .await
                 .map_err(job_error)?
                 .ok_or_else(missing)?;
-            if kind != "video" && job.status == "completed" {
+            state
+                .reconcile_muse_jobs(Some(job.id.clone()))
+                .await
+                .map_err(job_error)?;
+            if !asynchronous && job.status == "completed" {
                 return image_response(&jobs, &owner, &job, input["response_format"].as_str())
                     .await;
             }
@@ -345,6 +456,9 @@ pub(super) async fn create(
             return Ok((status, axum::Json(public_job(&job))).into_response());
         }
         ctx.request_id.get_or_insert_with(|| job.id.clone());
+        ctx.attempt_count = Some(1);
+        ctx.media_task_id = Some(job.id.clone());
+        ctx.usage_state = Some(crate::domain::usage::store::UsageState::NotApplicable);
         let payload = serde_json::to_vec(&json!({"model":model,"n":1})).unwrap();
         let admit = async {
             let (name, share_guard) = validate_and_acquire_share_invocation_value_operation(
@@ -364,6 +478,32 @@ pub(super) async fn create(
             let attempt =
                 super::super::value_metering::admit(&state, &execution, &ctx, &model, &payload)
                     .await?;
+            let original = super::super::usage::prepare_usage_log(
+                &state,
+                &execution.stored,
+                200,
+                0,
+                UsageModelMetadata {
+                    model: Some(model.clone()),
+                    actual_model: Some(model.clone()),
+                    ..Default::default()
+                },
+                TokenUsage::default(),
+                ctx.clone(),
+            )
+            .await;
+            jobs.bind(job.id.clone(), original.clone())
+                .await
+                .map_err(job_error)?;
+            if asynchronous {
+                let mut pending = original;
+                pending.status_code = 202;
+                pending.media_status = Some("in_progress".into());
+                pending.usage_state = crate::domain::usage::store::UsageState::Pending;
+                pending.outcome = crate::domain::usage::store::UsageOutcome::Pending;
+                pending.completed_at_ms = 0;
+                state.push_usage_log(pending).await.map_err(job_error)?;
+            }
             Ok::<_, ProxyError>((share_guard, account_guard, attempt))
         }
         .await;
@@ -380,115 +520,149 @@ pub(super) async fn create(
         let command = input["command"].take();
         let db = jobs.clone();
         let id = job.id.clone();
+        let owner_for_worker = owner.clone();
         let worker = async move {
             let _guards = (account_guard, share_guard);
-            let started = Instant::now();
-            let work = async {
-                revalidate_execution_before_account_lease(
-                    &state,
-                    &execution,
-                    ctx.share_id.as_deref(),
-                    AppKind::Codex,
-                )
-                .await?;
-
-                let result = state
-                    .run_muse_browser(&account, command, Some(&id), attempt.as_ref())
-                    .await
-                    .map_err(failure)?;
-                revalidate_execution_before_account_lease(
-                    &state,
-                    &execution,
-                    ctx.share_id.as_deref(),
-                    AppKind::Codex,
-                )
-                .await?;
-                let media = media_data(&result, kind)?;
-                state
-                    .check_muse_media_access(
-                        ctx.share_id.as_deref().ok_or_else(missing)?,
-                        &ctx,
-                        &model,
-                        &execution.plan,
+            let result = match revalidate_execution_before_account_lease(
+                &state,
+                &execution,
+                ctx.share_id.as_deref(),
+                AppKind::Codex,
+            )
+            .await
+            {
+                Ok(_) => state
+                    .run_muse_browser(
+                        &account,
+                        command,
+                        Some(&id),
+                        Some((&ctx, &execution.plan, &model, attempt)),
                     )
                     .await
-                    .map_err(value_quota_proxy_error)?;
-                let measure = if kind == "video" {
-                    result["durationMs"]
-                        .as_u64()
-                        .filter(|n| *n > 0)
-                        .map(|n| ("video.output_millisecond", n))
-                } else {
-                    Some(("image.output", 1))
-                };
-                if let Some((dimension, quantity)) = measure {
-                    ctx.value_resources =
-                        Some(crate::domain::usage::value_pricing::ResourceUsage {
-                            codex_receipt: None,
-                            response_id: None,
-                            quantities: [(dimension.into(), quantity)].into(),
-                            source: "muse_web_result".into(),
-                            estimated: false,
-                            version: crate::domain::usage::value_pricing::RESOURCE_ESTIMATE_VERSION
-                                .into(),
-                        });
-                }
-                Ok::<_, ProxyError>(media)
-            }
-            .await;
-            let (data, error) = match work {
-                Ok(data) => (Some(data), None),
-                Err(error) => (None, Some(error)),
+                    .map_err(failure),
+                Err(e) => Err(e),
             };
-            let saved = db.finish(id.clone(), data).await.map_err(job_error);
-            let error = match saved.as_deref() {
-                Err(_) => Some(ProxyError::bad_gateway("Could not persist Muse media task")),
-                Ok("cancelled") => Some(ProxyError::conflict("Muse media task was cancelled")),
-                _ => error,
-            };
-            let status = error.as_ref().map_or(StatusCode::OK, |e| e.status);
-            ctx.media_task_id = Some(id);
-            ctx.media_status = Some(saved.unwrap_or_else(|_| "interrupted".into()));
-            if let Some(attempt) = attempt.as_ref() {
-                attempt.mark_upstream_status(status.as_u16());
-            }
-            log_usage(
+            complete(
                 &state,
-                &execution.stored,
-                status.as_u16(),
-                started.elapsed().as_millis(),
-                UsageModelMetadata {
-                    model: Some(model.clone()),
-                    actual_model: Some(model),
-                    ..Default::default()
-                },
-                TokenUsage::default(),
-                ctx.clone(),
+                &db,
+                &execution,
+                &ctx,
+                &owner_for_worker,
+                &id,
+                kind,
+                result,
             )
-            .await;
-            record_share_invocation_result(
-                &state,
-                ctx.share_id.as_deref(),
-                ctx.user_email.as_deref(),
-                ctx.started_at_ms,
-                TokenUsage::default(),
-            )
-            .await;
-            if let Some(error) = error {
-                Err(error)
-            } else {
-                Ok(())
-            }
+            .await
         };
-        if kind == "video" {
+        if asynchronous {
             tokio::spawn(worker);
             return Ok((StatusCode::ACCEPTED, axum::Json(public_job(&job))).into_response());
         }
-        worker.await?;
+        if let Err(error) = worker.await {
+            let pending = jobs
+                .get(owner.clone(), job.id.clone(), false)
+                .await
+                .map_err(job_error)?;
+            if let Some((pending, _)) =
+                pending.filter(|(j, _)| j.status == "in_progress" && j.thread.is_some())
+            {
+                return Ok((StatusCode::ACCEPTED, axum::Json(public_job(&pending))).into_response());
+            }
+            return Err(error);
+        }
         image_response(&jobs, &owner, &job, input["response_format"].as_str()).await
     })
     .await
     .map_err(|_| ProxyError::bad_gateway("Muse media worker stopped"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete(
+    state: &ServerState,
+    db: &Jobs,
+    execution: &ProviderExecution,
+    ctx: &UsageLogContext,
+    owner: &str,
+    id: &str,
+    kind: &str,
+    reply: Result<Value, ProxyError>,
+) -> Result<(), ProxyError> {
+    let result = async {
+        let result = reply?;
+        let accounts = revalidate_execution_before_account_lease(
+            state,
+            execution,
+            ctx.share_id.as_deref(),
+            AppKind::Codex,
+        )
+        .await?;
+        if MuseScope::capture(execution, &accounts, ctx)?.0.owner() != owner {
+            return Err(missing());
+        }
+        let model = if kind == "video" {
+            "muse-video"
+        } else {
+            "muse-image"
+        };
+        ProxyError::check_requested_model(&execution.plan.model_policy, Some(model))?;
+        state
+            .check_muse_media_access(
+                ctx.share_id.as_deref().ok_or_else(missing)?,
+                ctx,
+                model,
+                &execution.plan,
+            )
+            .await
+            .map_err(value_quota_proxy_error)?;
+        Ok((
+            media_data(&result, kind)?,
+            result["durationMs"]
+                .as_u64()
+                .filter(|ms| *ms > 0 && *ms <= 86_400_000),
+        ))
+    }
+    .await;
+    let (data, duration, error) = match result {
+        Ok((data, duration)) => (Some(data), duration, None),
+        Err(error) => {
+            if db.discard_unsubmitted(id.into()).await.map_err(job_error)? {
+                state
+                    .reconcile_muse_jobs(Some(id.into()))
+                    .await
+                    .map_err(job_error)?;
+                return Err(error);
+            }
+            if matches!(error.status.as_u16(), 429 | 502 | 503 | 504)
+                && db
+                    .get(owner.into(), id.into(), false)
+                    .await
+                    .map_err(job_error)?
+                    .is_some_and(|(j, _)| j.thread.is_some() && j.status == "in_progress")
+            {
+                db.release_resume(id.into()).await.map_err(job_error)?;
+                return Err(error);
+            }
+            (None, None, Some(error))
+        }
+    };
+    let status = db
+        .finish(id.into(), data, duration)
+        .await
+        .map_err(job_error)?;
+    state
+        .reconcile_muse_jobs(Some(id.into()))
+        .await
+        .map_err(job_error)?;
+    if status == "cancelled" {
+        return Err(ProxyError::conflict("Muse media task was cancelled"));
+    }
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if status != "completed" {
+        return Err(ProxyError::conflict("Muse media task is no longer active"));
+    }
+    Ok(())
 }
 
 async fn image_response(
@@ -561,7 +735,15 @@ pub(crate) async fn lookup(
         .check_muse_media_access(share, &ctx, model, &execution.plan)
         .await
         .map_err(value_quota_proxy_error)?;
+    ProxyError::check_requested_model(&execution.plan.model_policy, Some(model))?;
     if operation == "content" {
+        if job.status != "completed" {
+            return Err(missing());
+        }
+        state
+            .reconcile_muse_jobs(Some(id.clone()))
+            .await
+            .map_err(job_error)?;
         let (mime, data) = jobs
             .content(owner, id)
             .await
@@ -584,18 +766,22 @@ pub(crate) async fn lookup(
         {
             job.status = "cancelled".into();
             if let Some(thread) = &job.thread {
-                let _ = state
+                let confirmation = state
                     .run_muse_browser(
                         &account,
-                        json!({"action":"cancel","thread":thread}),
+                        json!({"action":"cancel","thread":thread,"baseline":job.baseline}),
                         None,
                         None,
                     )
                     .await;
+                if confirmation.is_ok_and(|v| v["stopped"] == true) {
+                    jobs.confirm_stop(id.clone()).await.map_err(job_error)?;
+                    job.stopped = true;
+                }
             }
         } else {
             job = jobs
-                .get(owner, id, false)
+                .get(owner, id.clone(), false)
                 .await
                 .map_err(job_error)?
                 .ok_or_else(missing)?
@@ -603,35 +789,44 @@ pub(crate) async fn lookup(
         }
     } else if job.status == "in_progress" && job.thread.is_some() {
         let (live, claimed) = jobs
-            .get(owner, id.clone(), true)
+            .get(owner.clone(), id.clone(), true)
             .await
             .map_err(job_error)?
             .ok_or_else(missing)?;
         job = live;
-        if !claimed {
+        if claimed {
+            let kind = job.kind.clone();
+            let thread = job.thread.clone();
+            let baseline = job.baseline.clone();
+            tokio::spawn(async move {
+                let result = state
+                    .run_muse_browser(
+                        &account,
+                        json!({"action":kind,"thread":thread,"baseline":baseline}),
+                        Some(&id),
+                        None,
+                    )
+                    .await
+                    .map_err(failure);
+                if let Err(error) =
+                    complete(&state, &jobs, &execution, &ctx, &owner, &id, &kind, result).await
+                {
+                    tracing::debug!(
+                        status = error.status.as_u16(),
+                        "Muse thread recovery did not deliver a result"
+                    );
+                }
+            });
             return Ok(axum::Json(public_job(&job)).into_response());
         }
-        let kind = job.kind.clone();
-        let thread = job.thread.clone();
-        tokio::spawn(async move {
-            let result = state
-                .run_muse_browser(
-                    &account,
-                    json!({"action":kind,"thread":thread}),
-                    Some(&id),
-                    None,
-                )
-                .await;
-            if result
-                .as_ref()
-                .is_err_and(|e| matches!(e.status, 429 | 503 | 504))
-            {
-                let _ = jobs.release_resume(id).await;
-            } else {
-                let data = result.ok().and_then(|value| media_data(&value, &kind).ok());
-                let _ = jobs.finish(id, data).await;
-            }
-        });
+    }
+    // A worker can finish between the first read and the conditional
+    // resume/cancel. Reconcile the exact terminal state being delivered.
+    if job.status != "in_progress" {
+        state
+            .reconcile_muse_jobs(Some(id))
+            .await
+            .map_err(job_error)?;
     }
     Ok(axum::Json(public_job(&job)).into_response())
 }

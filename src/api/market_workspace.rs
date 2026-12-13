@@ -371,6 +371,7 @@ fn inference_path(route: &str) -> bool {
             | "/v1/muse/media/:id"
             | "/v1/muse/media/:id/content"
             | "/v1/videos/:id/content"
+            | "/v1/videos"
             | "/v1/videos/generations"
             | "/videos/generations"
             | "/v1/videos/:request_id"

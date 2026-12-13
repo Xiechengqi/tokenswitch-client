@@ -1390,21 +1390,53 @@ async fn web_invoke_dispatch(
             let input = serde_json::from_value(json!({
                 "providerType": "muse_web",
                 "accessToken": cookie,
-            })).map_err(ApiError::bad_request)?;
+            }))
+            .map_err(ApiError::bad_request)?;
             let account = upsert_account(State(state.clone()), headers.clone(), Json(input))
-                .await?.0.account;
+                .await?
+                .0
+                .account;
             web_managed_auth_account_by_id(state, &account.id, "muse_web").await
+        }
+        "muse_recheck_subscription" => {
+            require_web_admin_session(state, headers).await?;
+            let id = web_arg_string_any(&args, &["accountId"])?;
+            let generation = web_optional_u64(&args, &["authIdentityGeneration"])
+                .ok_or_else(|| ApiError::bad_request("authIdentityGeneration is required"))?;
+            let account = state
+                .find_account_for_provider(ProviderType::MuseOAuth, &id)
+                .await
+                .filter(|a| a.auth_identity_generation == generation)
+                .ok_or_else(|| ApiError::conflict("Muse account changed"))?;
+            crate::api::accounts::ensure_managed_account_outbound_allowed(state, &account).await?;
+            if !crate::clients::oauth::muse::can_mint(&account, crate::infra::time::now_ms() as i64)
+            {
+                return Err(ApiError::conflict(
+                    "Sign in with Meta to renew the device grant",
+                ));
+            }
+            state
+                .refresh_active_account_now_for_generation(ProviderType::MuseOAuth, &id, generation)
+                .await
+                .map_err(crate::api::accounts::map_account_managed_refresh_error)?;
+            web_managed_auth_account_by_id(state, &id, "muse_oauth").await
         }
         "muse_web_quota" => {
             require_web_admin_session(state, headers).await?;
             let id = web_arg_string_any(&args, &["accountId"])?;
-            let account = state.find_account_for_provider(ProviderType::MuseWeb, &id).await
+            let account = state
+                .find_account_for_provider(ProviderType::MuseWeb, &id)
+                .await
                 .ok_or_else(|| ApiError::not_found("Muse Web account not found"))?;
-            state.run_muse_browser(&account, json!({"action": "quota"}), None, None).await
-                .map_err(|error| ApiError::new(
-                    StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
-                    error.message,
-                ))
+            state
+                .run_muse_browser(&account, json!({"action": "quota"}), None, None)
+                .await
+                .map_err(|error| {
+                    ApiError::new(
+                        StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                        error.message,
+                    )
+                })
         }
         "devin_import_session" => {
             let id = devin::import_session(
@@ -1412,7 +1444,8 @@ async fn web_invoke_dispatch(
                 headers,
                 &web_arg_string_any(&args, &["sessionToken"])?,
                 web_optional_string_any(&args, &["accountId"]).as_deref(),
-            ).await?;
+            )
+            .await?;
             web_managed_auth_account_by_id(state, &id, "devin_oauth").await
         }
         "auth_submit_oauth_code" => {
@@ -1420,34 +1453,34 @@ async fn web_invoke_dispatch(
             let provider_label = managed_auth_provider_label(provider_type);
             if provider_type == ProviderType::DevinOAuth {
                 let id = devin::complete_login(
-                    state, headers,
+                    state,
+                    headers,
                     &web_arg_string_any(&args, &["deviceCode", "state"])?,
                     &web_arg_string_any(&args, &["code"])?,
-                ).await?;
+                )
+                .await?;
                 return web_managed_auth_account_by_id(state, &id, provider_label).await;
             }
             if provider_type.is_trae() {
-                let callback_url = web_arg_string_any(
-                    &args,
-                    &["callbackUrl", "callback_url", "code"],
-                )?;
+                let callback_url =
+                    web_arg_string_any(&args, &["callbackUrl", "callback_url", "code"])?;
                 let response = complete_trae_login(
                     State(state.clone()),
                     headers.clone(),
                     Json(CompleteTraeLoginRequest {
-                        flow_id: web_arg_string_any(&args, &["deviceCode", "device_code", "flowId", "flow_id"] )?,
+                        flow_id: web_arg_string_any(
+                            &args,
+                            &["deviceCode", "device_code", "flowId", "flow_id"],
+                        )?,
                         provider_type: Some(provider_type),
                         callback_url,
                     }),
                 )
                 .await?
                 .0;
-                let account = web_managed_auth_account_by_id(
-                    state,
-                    &response.account.id,
-                    provider_label,
-                )
-                .await?;
+                let account =
+                    web_managed_auth_account_by_id(state, &response.account.id, provider_label)
+                        .await?;
                 return Ok(account);
             }
             let session_id = web_optional_string_any(&args, &["sessionId", "session_id"]);

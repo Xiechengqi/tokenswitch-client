@@ -2013,6 +2013,10 @@ impl AccountStore {
             .iter_mut()
             .find(|item| item.id == account_id)?;
         account.last_refresh_error = Some(error);
+        if account.provider_type == ProviderType::MuseOAuth && kind == OAuthErrorKind::AccessDenied
+        {
+            account.entitlement_status = Some("subscription_required".into());
+        }
         if kind == OAuthErrorKind::InvalidGrant {
             account.refresh_consecutive_failures =
                 account.refresh_consecutive_failures.saturating_add(1);

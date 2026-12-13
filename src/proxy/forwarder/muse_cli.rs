@@ -47,29 +47,30 @@ pub(crate) async fn forward(
         &accounts,
         &state.account_in_flight.snapshot(),
     )?;
-    let model = match &execution.plan.model_policy {
-        crate::domain::providers::runtime::RuntimeModelPolicy::Single { upstream_model } => {
-            upstream_model.as_str()
-        }
-        _ => crate::domain::muse::CODE_MODELS
-            .iter()
-            .copied()
-            .find(|id| {
-                ProxyError::check_requested_model(&execution.plan.model_policy, Some(id)).is_ok()
-            })
-            .unwrap_or(""),
-    };
-    if action == "models" {
-        let now = current_time_ms() as i64;
-        let rows = crate::domain::muse::CODE_MODELS.iter().copied().filter(|id|{
-            let allowed=match &execution.plan.model_policy{
-                crate::domain::providers::runtime::RuntimeModelPolicy::Single {upstream_model} => upstream_model==id,
-                policy => ProxyError::check_requested_model(policy,Some(id)).is_ok(),
+    let now = current_time_ms() as i64;
+    let visible = crate::domain::muse::CODE_MODELS
+        .iter()
+        .filter(|m| {
+            let allowed = match &execution.plan.model_policy {
+                crate::domain::providers::runtime::RuntimeModelPolicy::Single {
+                    upstream_model,
+                } => upstream_model == m.id,
+                policy => ProxyError::check_requested_model(policy, Some(m.id)).is_ok(),
             };
-            allowed && crate::domain::muse::model_observation(&account,id,now)!=Some(crate::domain::accounts::capability_evidence::AccountCapabilityObservationState::Unsupported)
-        }).map(|id|json!({"id":id,"object":"model","owned_by":"meta","metadata":{"muse-code":{"tool_call":true,"is_hidden":false}}})).collect::<Vec<_>>();
+            allowed && crate::domain::muse::available(&account, m.id, now)
+        })
+        .collect::<Vec<_>>();
+    if action == "models" {
+        let rows = visible.iter().map(|m|json!({"id":m.id,"object":"model","owned_by":"meta","metadata":{"muse-code":m.metadata()}})).collect::<Vec<_>>();
         return Ok(axum::Json(json!({"object":"list","data":rows})).into_response());
     }
+    let model = visible
+        .first()
+        .ok_or_else(|| ProxyError {
+            status: StatusCode::FORBIDDEN,
+            message: "No permitted Muse model".into(),
+        })?
+        .id;
     if body.len() > 64 * 1024 {
         return Err(ProxyError::bad_request(
             "Muse utility request exceeds 64 KiB",
@@ -129,11 +130,14 @@ pub(crate) async fn forward(
         }
         _ => return Err(ProxyError::not_found("Unknown Muse endpoint")),
     };
-    let client = state.web_session_http_client().await;
+
     ctx.request_id
         .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
     let charge=serde_json::to_vec(&json!({"model":model,"tools":[{"type":if action=="search"{"web_search"}else{"web_fetch"}}]})).unwrap();
     for retry in 0..2 {
+        let client = state
+            .muse_client(&account, "utilities")
+            .map_err(|_| ProxyError::bad_gateway("Muse transport configuration unavailable"))?;
         ctx.attempt_count = Some(retry + 1);
         let token = account
             .access_token
@@ -148,7 +152,13 @@ pub(crate) async fn forward(
         let request = if let Some(doc) = &payload {
             client.post(url.clone()).json(doc)
         } else {
-            client.get(url.clone())
+            let mut request = client.get(url.clone());
+            for name in ["if-none-match", "if-modified-since"] {
+                if let Some(value) = headers.get(name) {
+                    request = request.header(name, value);
+                }
+            }
+            request
         };
         super::super::value_metering::mark_sent(&attempt);
         let started = Instant::now();
@@ -181,13 +191,74 @@ pub(crate) async fn forward(
             account = refreshed;
             continue;
         }
+        let mut output_headers = HeaderMap::new();
+        if action == "config" && (status.is_success() || status == StatusCode::NOT_MODIFIED) {
+            if let Ok(reply) = &response {
+                for name in ["etag", "last-modified", "expires", "cache-control"] {
+                    if let Some(v) = reply.headers().get(name) {
+                        output_headers.insert(name, v.clone());
+                    }
+                }
+                let policy = output_headers
+                    .get("cache-control")
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|item| {
+                        !item.is_empty()
+                            && !item.eq_ignore_ascii_case("private")
+                            && !item.eq_ignore_ascii_case("public")
+                            && !item.to_ascii_lowercase().starts_with("s-maxage")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut cache = String::from("private");
+                if !policy.is_empty() {
+                    cache.push_str(", ");
+                    cache.push_str(&policy);
+                }
+                output_headers.insert(
+                    "cache-control",
+                    http::HeaderValue::from_str(&cache)
+                        .unwrap_or_else(|_| http::HeaderValue::from_static("private")),
+                );
+            }
+            if status == StatusCode::NOT_MODIFIED {
+                return Ok((status, output_headers).into_response());
+            }
+        }
+        let mut error_body = None;
         let reply = async {
             let mut response = response
                 .map_err(|_| ProxyError::bad_gateway("Muse utility service is unreachable"))?;
             if !status.is_success() {
+                let bytes =
+                    crate::infra::http::read_response_body_limited(&mut response, 128 * 1024)
+                        .await
+                        .unwrap_or_default();
+                let doc = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let failure = super::super::muse::ModelObservation {
+                    state: state.clone(),
+                    account: account.clone(),
+                    model: String::new(),
+                }
+                .error(
+                    &doc,
+                    Some(status.as_u16()),
+                    response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|h| h.to_str().ok()),
+                )
+                .await;
+                if let Some(delay) = failure.retry {
+                    output_headers.insert("retry-after", delay.into());
+                }
+                error_body = Some(json!({"error":failure.public()}));
                 return Err(ProxyError {
                     status,
-                    message: format!("Muse {action} returned {status}"),
+                    message: failure.code.into(),
                 });
             }
             let bytes =
@@ -239,7 +310,15 @@ pub(crate) async fn forward(
             .await;
         }
         return Ok(super::super::value_metering::response(
-            axum::Json(reply?).into_response(),
+            (
+                status,
+                output_headers,
+                axum::Json(match error_body {
+                    Some(body) => body,
+                    None => reply?,
+                }),
+            )
+                .into_response(),
             attempt,
         ));
     }

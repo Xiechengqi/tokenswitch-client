@@ -26,6 +26,8 @@ pub(crate) struct DeviceFlow {
     pub expires_ms: i64,
     pub next_poll_ms: i64,
     interval: i64,
+    pub pending_reason: &'static str,
+    transient_delay: i64,
     pub completed: Option<UpsertAccountInput>,
 }
 
@@ -88,7 +90,9 @@ fn internal(message: &'static str) -> AccountRefreshFailure {
     AccountRefreshFailure::bad_gateway(message)
 }
 
-async fn request(req: RequestBuilder) -> Result<(StatusCode, Value), AccountRefreshFailure> {
+async fn request(
+    req: RequestBuilder,
+) -> Result<(StatusCode, Value, Option<i64>), AccountRefreshFailure> {
     let mut res = req
         .header("Accept", "application/json")
         .timeout(Duration::from_secs(30))
@@ -105,7 +109,11 @@ async fn request(req: RequestBuilder) -> Result<(StatusCode, Value), AccountRefr
     } else {
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
-    Ok((status, body))
+    Ok((
+        status,
+        body,
+        super::refresh::parse_retry_after_ms(res.headers()),
+    ))
 }
 
 fn denied(status: StatusCode) -> AccountRefreshFailure {
@@ -163,7 +171,8 @@ async fn start_at(
     now: i64,
     authorize: &str,
 ) -> Result<(DeviceCode, DeviceFlow), AccountRefreshFailure> {
-    let (status, body) = request(client.post(authorize).form(&[("client_id", CLIENT_ID)])).await?;
+    let (status, body, _) =
+        request(client.post(authorize).form(&[("client_id", CLIENT_ID)])).await?;
     if !status.is_success() {
         return Err(denied(status));
     }
@@ -194,6 +203,8 @@ async fn start_at(
             expires_ms: now + 1000 * expires,
             next_poll_ms: now + 1000 * interval,
             interval,
+            pending_reason: "authorization_pending",
+            transient_delay: 0,
             completed: None,
         },
     ))
@@ -207,12 +218,20 @@ pub(crate) fn device_token(account: &Account) -> Option<&str> {
     nonempty(account.raw.as_ref()?.get("museDeviceAccessToken"))
 }
 
+pub(crate) fn can_mint(account: &Account, now: i64) -> bool {
+    device_token(account).is_some_and(|s| s.starts_with("dca:"))
+        && device_expiry(account).is_none_or(|expiry| expiry > now)
+}
+pub(crate) fn device_expiry(account: &Account) -> Option<i64> {
+    account.raw.as_ref()?["museDeviceExpiresAtMs"].as_i64()
+}
+
 async fn mint_at(
     client: &Client,
     endpoint: &str,
     dca: &str,
 ) -> Result<AccountRefreshUpdate, AccountRefreshFailure> {
-    let (status, body) = request(
+    let (status, body, retry_after_ms) = request(
         client
             .post(endpoint)
             .bearer_auth(dca)
@@ -220,7 +239,9 @@ async fn mint_at(
     )
     .await?;
     if !status.is_success() {
-        return Err(denied(status));
+        let mut failure = denied(status);
+        failure.retry_after_ms = retry_after_ms;
+        return Err(failure);
     }
     if body["is_subs_active"] == false
         || body["require_payment"] == true && nonempty(body.get("api_key")).is_none()
@@ -256,6 +277,19 @@ pub(crate) async fn refresh(
     account: &Account,
     now: i64,
 ) -> Result<AccountRefreshUpdate, AccountRefreshFailure> {
+    if account.entitlement_status.as_deref() == Some("pending_key") {
+        if let Some(delay) = account
+            .profile
+            .as_ref()
+            .and_then(|p| p["nextMintAtMs"].as_i64())
+            .map(|v| v.saturating_sub(now))
+            .filter(|d| *d > 0)
+        {
+            let mut failure = denied(StatusCode::TOO_MANY_REQUESTS);
+            failure.retry_after_ms = Some(delay);
+            return Err(failure);
+        }
+    }
     let dca = device_token(account).ok_or_else(|| denied(StatusCode::UNAUTHORIZED))?;
     if account
         .raw
@@ -299,19 +333,45 @@ async fn poll_at(
     if flow.next_poll_ms > now {
         return Ok(None);
     }
+    let started = std::time::Instant::now();
     flow.next_poll_ms = now + 1000 * flow.interval;
-    let (status, body) = request(client.post(token).form(&[
+    let reply = request(client.post(token).form(&[
         ("client_id", CLIENT_ID),
         ("device_code", flow.code.as_str()),
         ("grant_type", DEVICE_GRANT),
     ]))
-    .await?;
+    .await;
+    // The interval and Retry-After start at the response, including a slow
+    // network failure. Keep the original device authorization deadline.
+    let received = now.saturating_add(started.elapsed().as_millis() as i64);
+    if received >= flow.expires_ms {
+        return Err(denied(StatusCode::UNAUTHORIZED));
+    }
+    flow.next_poll_ms = received.saturating_add(1000 * flow.interval);
+    let (status, body, retry) = reply.unwrap_or((StatusCode::BAD_GATEWAY, Value::Null, None));
+    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+        flow.pending_reason = if status.as_u16() == 429 {
+            "rate_limited"
+        } else {
+            "temporarily_unavailable"
+        };
+        flow.transient_delay = (flow.transient_delay * 2).clamp(2, 60);
+        flow.next_poll_ms = received.saturating_add(
+            retry
+                .unwrap_or(0)
+                .max(1000 * flow.interval.max(flow.transient_delay)),
+        );
+        return Ok(None);
+    }
+    flow.transient_delay = 0;
+    flow.pending_reason = "authorization_pending";
     if !status.is_success() || body.get("error").is_some() {
         match nonempty(body.get("error")) {
             Some("authorization_pending") => return Ok(None),
             Some("slow_down") => {
+                flow.pending_reason = "slow_down";
                 flow.interval = (flow.interval + 5).min(300);
-                flow.next_poll_ms = now + flow.interval * 1000;
+                flow.next_poll_ms = received.saturating_add(flow.interval * 1000);
                 return Ok(None);
             }
             Some("access_denied") => {
@@ -360,7 +420,11 @@ async fn poll_at(
         Err(failure) if failure.kind == OAuthErrorKind::AccessDenied => {
             input.entitlement_status = Some("subscription_required".into());
         }
-        Err(_) => {}
+        Err(error) => {
+            let failed_at = now.saturating_add(started.elapsed().as_millis() as i64);
+            input.profile = Some(json!({"source":"muse_code_key","observedAtMs":failed_at,
+                "nextMintAtMs":failed_at.saturating_add(error.retry_after_ms.unwrap_or(5000).max(1000))}));
+        }
     }
     flow.completed = Some(input.clone());
     Ok(Some(input))
@@ -405,15 +469,17 @@ mod tests {
                 .is_none());
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let account = poll_at(&http, &mut flow, 7000, &token, &key)
+        let next = flow.next_poll_ms;
+        assert!(next >= 7000);
+        let account = poll_at(&http, &mut flow, next, &token, &key)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(account.entitlement_status.as_deref(), Some("pending_key"));
         assert!(account.access_token.is_none());
-        assert_eq!(account.raw.unwrap()["museDeviceExpiresAtMs"], 307000);
+        assert_eq!(account.raw.unwrap()["museDeviceExpiresAtMs"], next + 300000);
         assert_eq!(
-            poll_at(&http, &mut flow, 7001, &token, &key)
+            poll_at(&http, &mut flow, next + 1, &token, &key)
                 .await
                 .unwrap()
                 .unwrap()
@@ -424,6 +490,73 @@ mod tests {
         assert!(poll_at(&http, &mut flow, 120000, &token, &key)
             .await
             .is_err());
+        task.abort();
+    }
+    #[tokio::test]
+    async fn muse_transient_poll_preserves_handle_and_honors_retry_after() {
+        use axum::response::IntoResponse;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = Router::new()
+            .route(
+                "/token",
+                post(move || {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        match n {
+                            0 => StatusCode::BAD_GATEWAY.into_response(),
+                            1 => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "11")])
+                                .into_response(),
+                            _ => Json(json!({"access_token":"dca:grant"})).into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/key",
+                post(|| async { Json(json!({"api_key":"ready","is_subs_active":true})) }),
+            );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", socket.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let client = crate::infra::http::direct_client_builder().build().unwrap();
+        let mut flow = DeviceFlow {
+            code: Zeroizing::new("private-code".into()),
+            expires_ms: 90000,
+            next_poll_ms: 0,
+            interval: 1,
+            transient_delay: 0,
+            pending_reason: "authorization_pending",
+            completed: None,
+        };
+        for send in [true, false, true, false] {
+            let now = flow.next_poll_ms - i64::from(!send);
+            assert!(poll_at(
+                &client,
+                &mut flow,
+                now,
+                &format!("{origin}/token"),
+                &format!("{origin}/key")
+            )
+            .await
+            .unwrap()
+            .is_none());
+        }
+        assert_eq!(flow.pending_reason, "rate_limited");
+        let next = flow.next_poll_ms;
+        assert!(next >= 13000);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let done = poll_at(
+            &client,
+            &mut flow,
+            next,
+            &format!("{origin}/token"),
+            &format!("{origin}/key"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(done.access_token.as_deref(), Some("ready"));
         task.abort();
     }
     #[tokio::test]
@@ -446,6 +579,8 @@ mod tests {
                 expires_ms: 60000,
                 next_poll_ms: 1,
                 interval: 1,
+                pending_reason: "authorization_pending",
+                transient_delay: 0,
                 completed: None,
             };
             let error = poll_at(

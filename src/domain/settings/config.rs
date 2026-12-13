@@ -410,7 +410,7 @@ impl RequestBodyLimits {
             | "/images/generations"
             | "/v1/images/edits"
             | "/images/edits" => self.image_bytes,
-            "/v1/videos/generations" | "/videos/generations" => self.media_bytes,
+            "/v1/videos" | "/v1/videos/generations" | "/videos/generations" => self.media_bytes,
             _ => self.default_bytes,
         }
     }
@@ -1080,7 +1080,11 @@ mod tests {
         ] {
             assert_eq!(limits.for_path(path), 3, "{path}");
         }
-        for path in ["/v1/videos/generations", "/videos/generations"] {
+        for path in [
+            "/v1/videos",
+            "/v1/videos/generations",
+            "/videos/generations",
+        ] {
             assert_eq!(limits.for_path(path), 2, "{path}");
         }
         for path in ["/v1/responses", "/v1/messages?beta=true", "/v1beta/models"] {

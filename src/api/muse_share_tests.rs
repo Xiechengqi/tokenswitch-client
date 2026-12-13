@@ -101,6 +101,15 @@ async fn muse_signed_share_uses_only_inference_key_and_one_renewal() {
         if doc["model"]=="muse-wonder-1.0" {
             return (StatusCode::FORBIDDEN,Json(json!({"error":{"code":"model_access_denied"}}))).into_response();
         }
+        if matches!(doc["input"].as_str(),Some("in-band"|"in-band-401"|"refusal"|"substitute")){
+            let event=match doc["input"].as_str().unwrap(){
+                "refusal"=>json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"declined"}]}]}}),
+                "substitute"=>json!({"type":"response.completed","response":{"model":"muse-ember-1.1","status":"completed","output":[]}}),
+                _=>json!({"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":4,"output_tokens":1,"total_tokens":5},"error":{"code":if doc["input"]=="in-band"{429}else{401},"retry_after":12,"message":"private_muse_body"}}}),
+            };
+            let receipt=json!({"type":"response.subscription_usage","subscription":{"tier":"private_muse_plan","weekly":{"used_percent":0},"window":{"used_percent":45,"window_duration_mins":300}}});
+            return ([(axum::http::header::CONTENT_TYPE,"text/event-stream")],format!("data: {event}\n\ndata: {receipt}\n\n")).into_response();
+        }
         match doc["input"].as_str() {
             Some("burst")=>return (StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":{"code":"rate_limit_exceeded"}}))).into_response(),
             Some("exhausted")=>return (StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":{"message":"Subscription quota exhausted","resets_at":chrono::Utc::now().timestamp()+60}}))).into_response(),
@@ -141,15 +150,34 @@ async fn muse_signed_share_uses_only_inference_key_and_one_renewal() {
             "/muse-code/config",
             get(|headers: HeaderMap| async move {
                 assert_eq!(headers[AUTHORIZATION], "Bearer renewed");
-                Json(json!({"channel":"public"}))
+                if headers.get("if-none-match").is_some_and(|v| v == "fixture") {
+                    return (
+                        StatusCode::NOT_MODIFIED,
+                        [
+                            ("etag", "fixture"),
+                            ("cache-control", "public, max-age=10"),
+                            ("x-private", "hidden"),
+                        ],
+                    )
+                        .into_response();
+                }
+                Json(json!({"channel":"public"})).into_response()
             }),
         )
         .route(
             "/muse-code/search",
             post(|headers: HeaderMap, Json(doc): Json<Value>| async move {
                 assert_eq!(headers[AUTHORIZATION], "Bearer renewed");
+                if doc["query"] == "rate" {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "13")],
+                        Json(json!({"error":{"message":"private_cli_error"}})),
+                    )
+                        .into_response();
+                }
                 assert_eq!(doc["query"], "fixture");
-                Json(json!({"results":[]}))
+                Json(json!({"results":[]})).into_response()
             }),
         )
         .route(
@@ -218,6 +246,7 @@ async fn muse_signed_share_uses_only_inference_key_and_one_renewal() {
             token: "catalog-admin".into(),
         })
         .await;
+    let stale = state.find_account_by_id("muse-bound").await.unwrap();
     let input = json!({"model":"muse-spark-1.3","input":"hello"});
     let (one, two) = tokio::join!(
         invoke(
@@ -239,6 +268,118 @@ async fn muse_signed_share_uses_only_inference_key_and_one_renewal() {
     assert_eq!(one["id"], two["id"]);
     assert_ne!(one["id"], "upstream-id");
     assert_eq!(one["usage"]["total_tokens"], 5);
+    // An upstream substitution and late receipts from the pre-renewal key
+    // must not grant or revoke a model on the current key.
+    let replacement = invoke(
+        &state,
+        "/v1/responses",
+        "muse-codex",
+        json!({"model":"muse-spark-1.2","input":"substitute"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(replacement["model"], "muse-ember-1.1");
+    state
+        .observe_muse_model(&stale, "muse-spark-1.2", false)
+        .await;
+    state
+        .observe_muse_subscription(&stale, &json!({"weekly":{"used_percent":99}}), None)
+        .await;
+    let current = state.find_account_by_id("muse-bound").await.unwrap();
+    assert_ne!(current.quota_percent, Some(99.0));
+    for id in ["muse-spark-1.2", "muse-ember-1.1"] {
+        assert_eq!(
+            crate::domain::muse::model_observation(
+                &current,
+                id,
+                crate::infra::time::now_ms() as i64
+            ),
+            None
+        );
+    }
+    for (path, input, status) in [
+        ("/v1/responses", "in-band", StatusCode::TOO_MANY_REQUESTS),
+        ("/v1/responses", "in-band-401", StatusCode::UNAUTHORIZED),
+        ("/muse-code/search", "rate", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"model":"muse-spark-1.3","input":input,"query":input}).to_string(),
+            ))
+            .unwrap();
+        let response = app_router(state.clone())
+            .oneshot(router_ingress_request(request, "muse-errors", Some("muse-codex")).await)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers().get("retry-after").unwrap(),
+            if input == "rate" { "13" } else { "12" }
+        );
+        let error = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&error).contains("private_"));
+    }
+    assert_eq!(mints.load(Ordering::SeqCst), 1);
+    let quota = state.find_account_by_id("muse-bound").await.unwrap();
+    assert!(quota.rate_limited_until.is_none());
+    assert_eq!(quota.quota_percent, Some(0.0));
+    let summary = crate::api::map_managed_auth_account(&quota, "muse_oauth", None);
+    assert_eq!(summary["museCredentials"]["canInfer"], true);
+    assert_eq!(summary["museCredentials"]["canReissue"], true);
+    assert_eq!(summary["museQuota"]["tiers"][1]["utilization"], 45.0);
+    assert!(!summary.to_string().contains("dca:fixture"));
+    assert!(!summary.to_string().contains("private_muse_plan"));
+    assert_eq!(quota.quota.unwrap().tiers[1].utilization, Some(45.0));
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"model":"muse-spark-1.3","input":"in-band","stream":true}).to_string(),
+        ))
+        .unwrap();
+    let response = app_router(state.clone())
+        .oneshot(router_ingress_request(request, "muse-failed", Some("muse-codex")).await)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let error = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let wire = String::from_utf8_lossy(&error);
+    assert!(
+        wire.contains("response.failed")
+            && wire.contains("rate_limit_exceeded")
+            && !wire.contains("private_"),
+        "{wire}"
+    );
+    let request = Request::builder()
+        .uri("/muse-code/config")
+        .header("if-none-match", "fixture")
+        .body(Body::empty())
+        .unwrap();
+    let response = app_router(state.clone())
+        .oneshot(router_ingress_request(request, "muse-config", Some("muse-codex")).await)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(response.headers()["etag"], "fixture");
+    assert_eq!(response.headers()["cache-control"], "private, max-age=10");
+    assert!(response.headers().get("x-private").is_none());
+    let refusal = invoke(
+        &state,
+        "/v1/responses",
+        "muse-codex",
+        json!({"model":"muse-spark-1.3","input":"refusal"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(refusal["output"][0]["content"][0]["refusal"], "declined");
     let fragmented = invoke(
         &state,
         "/v1/responses",
@@ -519,6 +660,43 @@ async fn muse_signed_share_uses_only_inference_key_and_one_renewal() {
             .as_deref(),
         Some("active")
     );
+    for (id, raw) in [
+        ("key-only", json!({"museScopePrivateKey":"key-only"})),
+        (
+            "expired-grant",
+            json!({"museScopePrivateKey":"expired-grant","museDeviceAccessToken":"dca:fixture","museDeviceExpiresAtMs":1,"testMuseMintUrl":format!("{origin}/key")}),
+        ),
+    ] {
+        let account = state
+            .mutate_accounts_immediate(move |store| {
+                store.upsert(
+                    serde_json::from_value(json!({
+                        "id":id,"providerType":"muse_oauth","accessToken":"renewed","raw":raw
+                    }))
+                    .unwrap(),
+                )
+            })
+            .await
+            .unwrap();
+        install_muse_share(
+            &state,
+            id,
+            AppKind::Codex,
+            ProviderType::MuseOAuth,
+            &account.id,
+            account.auth_identity_generation,
+            &origin,
+        )
+        .await;
+        invoke(
+            &state,
+            "/v1/responses",
+            id,
+            json!({"model":"muse-spark-1.3","input":"hello"}),
+            StatusCode::OK,
+        )
+        .await;
+    }
     assert_eq!(mints.load(Ordering::SeqCst), 2);
     server.abort();
 }
@@ -714,6 +892,14 @@ async fn muse_web_share_media_and_session_lifecycle() {
     let snapshot = request_json(&state, quota, StatusCode::OK).await;
     assert_eq!(snapshot["account"]["quotaPercent"], 0.0);
     assert!(!snapshot.to_string().contains("hatch_sess"));
+    let current = state.find_account_by_id("web-account").await.unwrap();
+    let summary = crate::api::map_managed_auth_account(&current, "muse_web", None);
+    assert_eq!(summary["museHealth"]["authentication"], "valid");
+    assert_eq!(summary["museQuota"]["tiers"][0]["utilization"], 0.0);
+    assert_eq!(summary["museQuota"]["extra"]["extraUsedPercent"], 7.25);
+    assert_eq!(summary["museQuota"]["extra"]["resetText"], "10月30日");
+    assert_eq!(summary["museQuota"]["extra"]["balance"], "剩餘 20 億個憑證");
+    assert!(!summary.to_string().contains("hatch_sess"));
     let catalog = signed_catalog_get(&state, "web-a", "/v1/models", StatusCode::OK).await;
     assert!(catalog.to_string().contains("muse-chat"), "{catalog}");
     async fn submit(
@@ -756,6 +942,25 @@ async fn muse_web_share_media_and_session_lifecycle() {
             .as_deref(),
         Some("hatch_sess=rotated")
     );
+    let stream_req=Request::builder().method("POST").uri("/v1/chat/completions").header("content-type","application/json")
+        .body(Body::from(json!({"model":"muse-chat","stream":true,"messages":[{"role":"user","content":"ping"}]}).to_string())).unwrap();
+    let response = app_router(state.clone())
+        .oneshot(router_ingress_request(stream_req, "muse-web-stream", Some("web-a")).await)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    use futures_util::StreamExt as _;
+    let mut stream = response.into_body().into_data_stream();
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("fixture "));
+    let mut rest = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        rest.extend_from_slice(&chunk.unwrap());
+    }
+    assert!(
+        String::from_utf8_lossy(&rest).contains("answer")
+            && String::from_utf8_lossy(&rest).contains("[DONE]")
+    );
     let prompt = json!({"prompt":"picture","response_format":"url"});
     let picture = submit(
         &state,
@@ -775,6 +980,66 @@ async fn muse_web_share_media_and_session_lifecycle() {
     .await;
     assert_eq!(picture["id"], again["id"]);
     let content = picture["data"][0]["url"].as_str().unwrap();
+    let db = state.config_dir.join("muse-media.sqlite");
+    let original: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT original FROM submission WHERE id=? AND settled=1",
+            [picture["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let log: crate::domain::usage::store::UsageLog = serde_json::from_str(&original).unwrap();
+    let prior = state
+        .usage_snapshot()
+        .await
+        .request_detail(&log.request_id)
+        .unwrap();
+    assert_eq!(prior.image_count, Some(1));
+    assert_eq!(prior.value_resources.unwrap().quantities["image.output"], 1);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE submission SET settled=0 WHERE id=?",
+            [picture["id"].as_str().unwrap()],
+        )
+        .unwrap();
+    state.reconcile_muse_jobs(None).await.unwrap();
+    let after = state
+        .usage_snapshot()
+        .await
+        .request_detail(&log.request_id)
+        .unwrap();
+    assert_eq!(prior.usage_revision, after.usage_revision);
+    let invalid = submit(
+        &state,
+        "/v1/images/generations",
+        "bad-size",
+        json!({"prompt":"picture","size":"1024x1024"}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(invalid.to_string().contains("media"));
+    let async_image = submit(
+        &state,
+        "/v1/images/generations",
+        "async",
+        json!({"prompt":"draw","async":true}),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let path = format!("/v1/muse/media/{}", async_image["id"].as_str().unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let status = signed_catalog_get(&state, "web-a", &path, StatusCode::OK).await;
+            if status["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
     signed_catalog_get(&state, "web-b", content, StatusCode::NOT_FOUND).await;
     let req = Request::builder().uri(content).body(Body::empty()).unwrap();
     let res = app_router(state.clone())
@@ -787,7 +1052,7 @@ async fn muse_web_share_media_and_session_lifecycle() {
             .await
             .unwrap()
             .as_ref(),
-        b"fixture"
+        b"\x89PNG\r\n\x1a\nfixture"
     );
     submit(
         &state,
@@ -810,7 +1075,7 @@ async fn muse_web_share_media_and_session_lifecycle() {
         .unwrap();
     let video = submit(
         &state,
-        "/v1/videos/generations",
+        "/v1/videos",
         "video",
         json!({"prompt":"hold"}),
         StatusCode::ACCEPTED,
@@ -875,14 +1140,29 @@ async fn muse_web_share_media_and_session_lifecycle() {
     .await;
     assert_eq!(cancelled["status"], "cancelled");
     signed_catalog_get(&state, "web-b", &path, StatusCode::NOT_FOUND).await;
-    // Simulate restart after the checkpoint. Recovery may only read the original thread.
-    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+    // Simulate a fresh process after a transient read failure. The failed
+    // generation cannot be resubmitted or charged against the status request.
+    let resumed = submit(
+        &state,
+        "/v1/videos",
+        "recoverable",
+        json!({"prompt":"recoverable"}),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let id = resumed["id"].as_str().unwrap();
+    let path = format!("/v1/videos/{id}");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
-            if let Some(guard) = state
-                .account_refresh_locks
-                .try_lock(ProviderType::MuseWeb, &account.id)
-            {
-                drop(guard);
+            let released: bool = rusqlite::Connection::open(&db)
+                .unwrap()
+                .query_row(
+                    "SELECT process='' AND thread IS NOT NULL FROM jobs WHERE id=?",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if released {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -912,6 +1192,46 @@ async fn muse_web_share_media_and_session_lifecycle() {
     })
     .await
     .unwrap();
+    let original: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT original FROM submission WHERE id=? AND settled=1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let original: crate::domain::usage::store::UsageLog = serde_json::from_str(&original).unwrap();
+    let usage = state
+        .usage_snapshot()
+        .await
+        .request_detail(&original.request_id)
+        .unwrap();
+    assert_eq!(usage.media_task_id.as_deref(), Some(id));
+    assert_eq!(usage.attempt_count, 1);
+    assert_eq!(usage.media_status.as_deref(), Some("completed"));
+    assert_eq!(
+        usage.value_resources.unwrap().quantities["video.output_millisecond"],
+        3750
+    );
+    assert_eq!(usage.video_duration_seconds, Some(4));
+    let again = submit(
+        &state,
+        "/v1/videos",
+        "recoverable",
+        json!({"prompt":"recoverable"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(again["id"], id);
+    assert_eq!(
+        state
+            .usage_snapshot()
+            .await
+            .request_detail(&original.request_id)
+            .unwrap()
+            .usage_revision,
+        usage.usage_revision
+    );
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute(

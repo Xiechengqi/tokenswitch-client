@@ -1374,7 +1374,9 @@ fn legacy_router_ingress_body_limit(path: &str) -> usize {
         "/v1/images/generations" | "/images/generations" | "/v1/images/edits" | "/images/edits" => {
             proxy::CODEX_IMAGES_REQUEST_BODY_LIMIT_BYTES
         }
-        "/v1/videos/generations" | "/videos/generations" => proxy::MEDIA_REQUEST_BODY_LIMIT_BYTES,
+        "/v1/videos" | "/v1/videos/generations" | "/videos/generations" => {
+            proxy::MEDIA_REQUEST_BODY_LIMIT_BYTES
+        }
         _ => proxy::LEGACY_REQUEST_BODY_LIMIT_BYTES,
     }
 }

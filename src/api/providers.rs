@@ -3386,10 +3386,13 @@ pub(in crate::api) async fn fetch_provider_catalog(
         ProviderType::MuseOAuth | ProviderType::MuseWeb
     ) {
         let web = stored.provider_type == ProviderType::MuseWeb;
-        let ids = if web {
-            crate::domain::muse::WEB_MODELS
+        let ids: Vec<_> = if web {
+            crate::domain::muse::WEB_MODELS.to_vec()
         } else {
             crate::domain::muse::CODE_MODELS
+                .iter()
+                .map(|m| m.id)
+                .collect()
         };
         let account =
             if let Some((kind, id, generation)) = execution.managed_account_identity_target() {
@@ -3410,7 +3413,7 @@ pub(in crate::api) async fn fetch_provider_catalog(
             && proxy::ProxyError::check_requested_model(&execution.plan.model_policy,Some(id)).is_ok()
             && observed(id)!=Some(crate::domain::accounts::capability_evidence::AccountCapabilityObservationState::Unsupported))
             .map(|id| FetchedProviderModel {id:id.into(),upstream_model:id.into(),display_name:None,
-                raw:json!({"id":id,"accountObservation":observed(id),"capabilities":{"tools":!web,"supportsImages":false}})}).collect();
+                raw:json!({"id":id,"accountObservation":observed(id),"capabilities":{"tools":!web,"supportsImages":!web},"metadata":{"muse-code":crate::domain::muse::code_model(id).map(|m|m.metadata())}})}).collect();
         return Ok(ProviderModelsFetchResult {
             url: "local://muse/catalog".into(),
             source: Some("muse_reference_catalog".into()),

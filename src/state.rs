@@ -1428,6 +1428,64 @@ pub(crate) struct PreparedDevinAccount {
 
 pub type ServerState = Arc<ServerStateInner>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GrokBearerDigest([u8; 32]);
+
+impl GrokBearerDigest {
+    fn from_account(account: &Account) -> Option<Self> {
+        let bearer = account.access_token.as_deref()?.trim();
+        (!bearer.is_empty()).then(|| Self(Sha256::digest(bearer.as_bytes()).into()))
+    }
+}
+
+impl std::fmt::Debug for GrokBearerDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Non-secret snapshot of the bearer actually used by this attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GrokWireCredential {
+    pub(crate) identity: u64,
+    incarnation: u64,
+    token: u64,
+    bearer: GrokBearerDigest,
+}
+
+impl GrokWireCredential {
+    pub(crate) fn capture(
+        accounts: &AccountStore,
+        id: &str,
+        identity: u64,
+        bearer: Option<&str>,
+    ) -> Option<Self> {
+        let account = accounts.find_for_provider(ProviderType::GrokOAuth, Some(id))?;
+        if account.auth_identity_generation != identity
+            || account.access_token.as_deref()?.trim() != bearer?
+        {
+            return None;
+        }
+        Some(Self {
+            identity,
+            incarnation: accounts.account_incarnation(id)?,
+            token: account.token_refresh_generation,
+            bearer: GrokBearerDigest::from_account(account)?,
+        })
+    }
+
+    fn matches(self, accounts: &AccountStore, id: &str) -> bool {
+        accounts.account_incarnation(id) == Some(self.incarnation)
+            && accounts
+                .find_for_provider(ProviderType::GrokOAuth, Some(id))
+                .is_some_and(|account| {
+                    account.auth_identity_generation == self.identity
+                        && account.token_refresh_generation == self.token
+                        && GrokBearerDigest::from_account(account) == Some(self.bearer)
+                })
+    }
+}
+
 /// Identity of the credential used on the wire. Contains no bearer.
 pub(crate) struct GrokCatalogHint {
     app: AppKind,
@@ -1803,18 +1861,25 @@ fn record_managed_refresh_terminal_audit(
 enum ManagedAccountRefreshAccess {
     BoundAccount,
     BoundIncarnation(u64),
-    RejectedMuseKey {
+    RejectedCredential {
         incarnation: u64,
         token_generation: u64,
+        grok_bearer: Option<GrokBearerDigest>,
     },
     BoundKimi(crate::proxy::kimi_runtime::KimiCredentialScope),
     ActiveAccount,
 }
 
 impl ManagedAccountRefreshAccess {
+    fn superseded(&self, account: &Account) -> bool {
+        matches!(self, Self::RejectedCredential { token_generation, grok_bearer, .. }
+            if *token_generation != account.token_refresh_generation
+                || grok_bearer.is_some_and(|digest| GrokBearerDigest::from_account(account) != Some(digest)))
+    }
+
     fn flight_key(&self) -> &str {
         match self {
-            Self::BoundAccount | Self::BoundIncarnation(_) | Self::RejectedMuseKey { .. } => {
+            Self::BoundAccount | Self::BoundIncarnation(_) | Self::RejectedCredential { .. } => {
                 "bound"
             }
             Self::BoundKimi(credential) => credential.fingerprint(),
@@ -2001,7 +2066,7 @@ fn ensure_managed_account_refresh_access(
     access: &ManagedAccountRefreshAccess,
 ) -> Result<(), ManagedAccountRefreshError> {
     if let ManagedAccountRefreshAccess::BoundIncarnation(expected)
-    | ManagedAccountRefreshAccess::RejectedMuseKey {
+    | ManagedAccountRefreshAccess::RejectedCredential {
         incarnation: expected,
         ..
     } = access
@@ -12101,7 +12166,9 @@ impl ServerStateInner {
         };
         let muse_client;
         let http = if account.provider_type == ProviderType::MuseOAuth {
-            muse_client = self.web_session_http_client().await;
+            muse_client = self.muse_client(account, "issuance").map_err(|_| {
+                AccountRefreshFailure::bad_gateway("Muse transport configuration unavailable")
+            })?;
             &muse_client
         } else {
             http
@@ -14323,6 +14390,11 @@ impl ServerStateInner {
         let update_failure_kind = failure_kind.clone();
         match self
             .update_usage_log(&request_id, |log| {
+                // A media submission accepts a task. HTTP completion, late cancellation
+                // or a lost response must never replace the worker's durable outcome.
+                if log.provider_type == ProviderType::MuseWeb && log.media_task_id.is_some() {
+                    return;
+                }
                 // The DeepSeek driver settles generation independently of the downstream HTTP
                 // body. A 200 header or a later client disconnect cannot replace its known outcome.
                 if log.provider_type == ProviderType::DeepSeekAccount
@@ -14538,9 +14610,10 @@ impl ServerStateInner {
             account_id,
             Some(generation),
             true,
-            ManagedAccountRefreshAccess::RejectedMuseKey {
+            ManagedAccountRefreshAccess::RejectedCredential {
                 incarnation,
                 token_generation,
+                grok_bearer: None,
             },
         )
         .await
@@ -14603,13 +14676,21 @@ impl ServerStateInner {
         if !force && !account_needs_native_refresh(&account, now) {
             return Ok(());
         }
-        if let ManagedAccountRefreshAccess::RejectedMuseKey {
-            token_generation, ..
-        } = &access
+        if provider_type == ProviderType::MuseOAuth
+            && matches!(
+                access,
+                ManagedAccountRefreshAccess::RejectedCredential { .. }
+            )
+            && account.entitlement_status.as_deref() == Some("subscription_required")
         {
-            if account.token_refresh_generation != *token_generation {
-                return Ok(());
-            }
+            return Err(ManagedAccountRefreshError::Refresh {
+                status_code: 403,
+                message: "Muse subscription required".into(),
+                retry_after_ms: None,
+            });
+        }
+        if access.superseded(&account) {
+            return Ok(());
         }
         // Bind the owner of an in-flight refresh to the account instance it read.
         let access = if access == ManagedAccountRefreshAccess::BoundAccount {
@@ -14735,6 +14816,7 @@ impl ServerStateInner {
                         account.auth_identity_generation,
                         account.token_refresh_generation,
                     ) == refresh_generation
+                        && !access.superseded(account)
                 })
                 .cloned()
         };
@@ -14844,6 +14926,9 @@ impl ServerStateInner {
             provider_type,
             expected_auth_identity_generation,
         )?;
+        if access.superseded(&account) {
+            return Ok(());
+        }
         if let Some(failure) = refresh_guard.coalesced_native_failure_for(&account) {
             return Err(ManagedAccountRefreshError::Refresh {
                 status_code: failure.status_code,

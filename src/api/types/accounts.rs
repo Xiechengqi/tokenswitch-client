@@ -755,6 +755,8 @@ pub(in crate::api) struct CancelMuseDeviceLoginResponse {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct PollMuseDeviceLoginResponse {
+    pub(in crate::api) expires_at_ms: i64,
+    pub(in crate::api) retry_reason: Option<String>,
     pub(in crate::api) ok: bool,
     pub(in crate::api) pending: bool,
     pub(in crate::api) message: String,

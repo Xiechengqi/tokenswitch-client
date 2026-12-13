@@ -8,7 +8,7 @@ use crate::state::{ServerEvent, ServerState};
 
 use super::streaming::StreamUsageResult;
 
-pub(super) async fn log_usage(
+pub(super) async fn prepare_usage_log(
     state: &ServerState,
     stored: &StoredProvider,
     status_code: u16,
@@ -16,7 +16,7 @@ pub(super) async fn log_usage(
     model: UsageModelMetadata,
     usage: TokenUsage,
     context: UsageLogContext,
-) -> String {
+) -> UsageLog {
     let mut log = UsageLog::new(
         stored.app,
         stored.provider.id.clone(),
@@ -56,6 +56,28 @@ pub(super) async fn log_usage(
             .or_else(|| log.account_ref.clone());
     }
     log.apply_context(context);
+    log
+}
+
+pub(super) async fn log_usage(
+    state: &ServerState,
+    stored: &StoredProvider,
+    status_code: u16,
+    duration_ms: u128,
+    model: UsageModelMetadata,
+    usage: TokenUsage,
+    context: UsageLogContext,
+) -> String {
+    let log = prepare_usage_log(
+        state,
+        stored,
+        status_code,
+        duration_ms,
+        model,
+        usage,
+        context,
+    )
+    .await;
     let request_id = log.request_id.clone();
     let account_ref = stored
         .provider

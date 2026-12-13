@@ -208,6 +208,15 @@ pub fn account_has_refresh_token(account: &Account) -> bool {
 }
 
 pub fn account_needs_native_refresh(account: &Account, now_ms: i64) -> bool {
+    if account.provider_type == ProviderType::MuseOAuth {
+        return !account.needs_relogin
+            && account
+                .access_token
+                .as_deref()
+                .is_none_or(|key| key.trim().is_empty())
+            && super::muse::can_mint(account, now_ms)
+            && account.entitlement_status.as_deref() != Some("subscription_required");
+    }
     !account.needs_relogin
         && provider_native_refresh_available(account.provider_type)
         && account_has_refresh_token(account)
@@ -1310,7 +1319,7 @@ fn oauth_endpoint_fallback_allowed(error: &AccountRefreshFailure) -> bool {
     error.kind == OAuthErrorKind::Network && error.endpoint_fallback_safe
 }
 
-fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<i64> {
+pub(super) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<i64> {
     const MAX_RETRY_AFTER_MS: i64 = 24 * 60 * 60 * 1_000;
     if let Some(value) = headers
         .get("retry-after-ms")

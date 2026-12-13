@@ -4064,6 +4064,14 @@ async fn forward_with_attempt_inner(
         let muse_request = if execution.driver_is("oauth.muse_responses") {
             let (scope, account) =
                 super::muse::MuseScope::capture(&execution, &accounts_for_lease, &request_context)?;
+            if final_model.as_deref().is_some_and(|id| {
+                !crate::domain::muse::available(&account, id, crate::infra::time::now_ms() as i64)
+            }) {
+                return Err(ProxyError {
+                    status: StatusCode::FORBIDDEN,
+                    message: "model_access_denied".into(),
+                });
+            }
             let upstream_body = scope.prepare(&adapter_request.body)?;
             let key = bearer_token_from_owned_headers(&target_headers)
                 .filter(|s| !s.starts_with("dca:"))
@@ -4073,9 +4081,15 @@ async fn forward_with_attempt_inner(
         } else {
             None
         };
-        let http_client = state
-            .provider_http_client(execution.plan.driver_id.as_str())
-            .await;
+        let http_client = if let Some((_, account, _, _)) = &muse_request {
+            state
+                .muse_client(account, "inference")
+                .map_err(|_| ProxyError::bad_gateway("Muse transport configuration unavailable"))?
+        } else {
+            state
+                .provider_http_client(execution.plan.driver_id.as_str())
+                .await
+        };
         // Tier handling is value-quota only: the raw tier stays raw in the
         // context/usage log, and one shared function canonicalizes it.
         let value_facts = value_metering.then(|| {
@@ -4322,6 +4336,8 @@ async fn forward_with_attempt_inner(
                 return Err(ProxyError::bad_gateway(error));
             }
         };
+        // A failed stream may contain a 401 after the upstream already executed the request.
+        let muse_in_band = muse_request.is_some() && upstream.status().is_success();
         if let Some((scope, account, _, _)) = muse_request {
             let observation = super::muse::ModelObservation {
                 state: state.clone(),
@@ -4376,7 +4392,7 @@ async fn forward_with_attempt_inner(
         ) {
             clear_rejected_kimi_thinking_replay(&state, kimi_thinking_replay.as_ref()).await;
         }
-        if status == StatusCode::UNAUTHORIZED {
+        if status == StatusCode::UNAUTHORIZED && !muse_in_band {
             let releases_account_lease = execution
                 .managed_account_identity_target()
                 .filter(|_| supports_forced_auth_refresh(route, &execution))
@@ -21556,7 +21572,8 @@ fn upstream_rate_limit_until(
         return None;
     }
     if provider_type == ProviderType::MuseOAuth {
-        return crate::domain::muse::quota_reset_ms(body, now);
+        // The Muse decoder already checked the exact credential generation and reset window.
+        return None;
     }
     if provider_type == ProviderType::CodexOAuth {
         return codex::rate_limit_until(status, headers, body, now);

@@ -3806,6 +3806,37 @@ pub(in crate::api) fn map_managed_auth_account(
             "kind": expiry_kind,
         }
     });
+    if account.provider_type == ProviderType::MuseOAuth {
+        let now = crate::infra::time::now_ms() as i64;
+        summary["museCredentials"] = json!({
+            "canInfer":!account.needs_relogin && account.access_token.as_deref().is_some_and(|s|!s.trim().is_empty() && !s.starts_with("dca:")),
+            "canReissue":!account.needs_relogin && crate::clients::oauth::muse::can_mint(account,now),
+            "expiresAtMs":crate::clients::oauth::muse::device_expiry(account),
+            "issuanceFailed":account.last_refresh_error.is_some()
+        });
+    }
+    if matches!(
+        account.provider_type,
+        ProviderType::MuseOAuth | ProviderType::MuseWeb
+    ) {
+        let quota = crate::api::types::account_quota_public_view(account, account.quota.as_ref());
+        let tiers = quota.as_ref().map(|q| {
+            q.tiers
+                .iter()
+                .filter(|t| matches!(t.name.as_str(), "weekly" | "window"))
+                .map(|t| json!({"name":t.name,"utilization":t.utilization,"resetsAt":t.resets_at}))
+                .collect::<Vec<_>>()
+        });
+        let extra=quota.as_ref().and_then(|q|q.extra_usage.as_ref()).map(|v|json!({
+            "resetText":v["resetText"].as_str(),"balance":v["balance"].as_str(),"extraUsedPercent":v["extraUsedPercent"].as_f64()
+        }));
+        summary["museQuota"] =
+            json!({"tiers":tiers,"extra":extra,"observedAtMs":account.quota_refreshed_at});
+        if let Some(health) = account.profile.as_ref().and_then(|p| p.get("museHealth")) {
+            summary["museHealth"] = json!({"authentication":health["authentication"].as_str(),
+                "workspace":health["workspace"].as_str(),"page":health["page"].as_str(),"observedAtMs":health["observedAtMs"].as_i64()});
+        }
+    }
     if account.provider_type == ProviderType::DevinOAuth {
         summary["requiresReauthorization"] = json!(!account_is_authenticated(account));
         summary["displayName"] = account
@@ -4285,6 +4316,9 @@ pub(in crate::api) async fn web_managed_auth_poll_for_account(
             )
             .await?
             .0;
+            if response.pending && args["detailed"] == true {
+                return Ok(json!(response));
+            }
             if response.pending {
                 return Ok(Value::Null);
             }

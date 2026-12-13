@@ -1,5 +1,6 @@
 //! Muse Responses continuations belong to one Share, account and user.
 use super::{provider_ops::ProviderExecution, sse_transport::SseEventDecoder, ProxyError};
+use crate::domain::muse::MuseError;
 use crate::domain::{
     accounts::store::{Account, AccountStore},
     usage::store::UsageLogContext,
@@ -7,7 +8,7 @@ use crate::domain::{
 use bytes::Bytes;
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::Sha256;
 use std::io;
 
@@ -127,7 +128,47 @@ impl MuseScope {
                 }
             }
         }
+        if let Some(include) = doc.get_mut("include").and_then(Value::as_array_mut) {
+            include.retain(|v| {
+                !matches!(
+                    v.as_str(),
+                    Some("output.encrypted_content" | "web_search_call.results")
+                )
+            });
+        }
+        fn clean_search(tools: &mut Value) {
+            for tool in tools.as_array_mut().into_iter().flatten() {
+                if tool["type"] == "namespace" {
+                    if let Some(children) = tool.get_mut("tools") {
+                        clean_search(children);
+                    }
+                } else if tool["type"] == "web_search" {
+                    if let Some(map) = tool.as_object_mut() {
+                        map.remove("search_content_types");
+                    }
+                }
+            }
+        }
+        if let Some(tools) = doc.get_mut("tools") {
+            clean_search(tools);
+        }
         if let Some(map) = doc.as_object_mut() {
+            if let Some(retention) = map
+                .get("prompt_cache_retention")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                map.insert("prompt_cache_retention".into(), json!(retention));
+            } else {
+                map.remove("prompt_cache_retention");
+            }
+            if let Some(effort) = map.remove("reasoning_effort").filter(|e| e.is_string()) {
+                if let Some(reasoning) = map.entry("reasoning").or_insert(json!({})).as_object_mut()
+                {
+                    reasoning.entry("effort").or_insert(effort);
+                }
+            }
             for key in ["stream_options", "client_metadata", "generate"] {
                 map.remove(key);
             }
@@ -144,6 +185,10 @@ impl MuseScope {
         Ok(())
     }
     fn protect_response(&self, doc: &mut Value) -> Result<(), ProxyError> {
+        if let Some(fields) = doc.as_object_mut() {
+            fields.remove("subscription");
+            fields.remove("subscription_usage");
+        }
         self.field(doc, "id", "response", false)?;
         self.field(doc, "previous_response_id", "response", false)?;
         if let Some(items) = doc["output"].as_array_mut() {
@@ -174,6 +219,126 @@ pub(super) struct ModelObservation {
     pub(super) model: String,
 }
 
+impl ModelObservation {
+    async fn success(&self, doc: &Value) {
+        if doc["model"].as_str() == Some(&self.model) {
+            self.state
+                .observe_muse_model(&self.account, &self.model, true)
+                .await;
+        }
+    }
+    pub(super) async fn error(
+        &self,
+        doc: &Value,
+        status: Option<u16>,
+        retry: Option<&str>,
+    ) -> MuseError {
+        let failure = MuseError::parse(doc, status, retry, crate::infra::time::now_ms() as i64);
+        if failure.code == "model_access_denied" {
+            self.state
+                .observe_muse_model(&self.account, &self.model, false)
+                .await;
+        }
+        if failure.reset.is_some() {
+            self.state
+                .observe_muse_subscription(&self.account, &Value::Null, failure.reset)
+                .await;
+        }
+        failure
+    }
+}
+fn rejected(error: &MuseError, usage: &Value) -> reqwest::Response {
+    let mut res = http::Response::builder()
+        .status(error.status)
+        .header("content-type", "application/json");
+    if let Some(delay) = error.retry {
+        res = res.header("retry-after", delay.to_string());
+    }
+    res.body(json!({"error":error.public(),"usage":usage}).to_string())
+        .unwrap()
+        .into()
+}
+fn safe_usage(doc: &Value) -> Value {
+    let usage = doc.pointer("/response/usage").unwrap_or(&doc["usage"]);
+    let mut safe = Value::Null;
+    for name in ["input_tokens", "output_tokens", "total_tokens"] {
+        if let Some(n) = usage[name].as_u64() {
+            safe[name] = json!(n);
+        }
+    }
+    for (section, name) in [
+        ("input_tokens_details", "cached_tokens"),
+        ("output_tokens_details", "reasoning_tokens"),
+    ] {
+        if let Some(n) = usage[section][name].as_u64() {
+            safe[section][name] = json!(n);
+        }
+    }
+    safe
+}
+
+/// Only complete a known prefix. A terminal-only message is handled by the
+/// ordinary Responses bridge, which also owns tool calls and refusal parts.
+#[derive(Default)]
+struct TextPrefixes {
+    parts: std::collections::HashMap<(u64, u64), String>,
+    bytes: usize,
+}
+impl TextPrefixes {
+    fn observe(&mut self, event: &Value) -> io::Result<Vec<Bytes>> {
+        let mut out = Vec::new();
+        let index = event["output_index"].as_u64().unwrap_or(0);
+        match event["type"].as_str() {
+            Some("response.output_text.delta") => {
+                if let Some(delta) = event["delta"].as_str().filter(|s| !s.is_empty()) {
+                    self.bytes = self.bytes.saturating_add(delta.len());
+                    if self.bytes > DOCUMENT_LIMIT || self.parts.len() > 4096 {
+                        return Err(io::Error::other("Muse text prefix limit exceeded"));
+                    }
+                    self.parts
+                        .entry((index, event["content_index"].as_u64().unwrap_or(0)))
+                        .or_default()
+                        .push_str(delta);
+                }
+            }
+            Some("response.output_item.done") => self.complete(index, &event["item"], &mut out),
+            Some("response.completed" | "response.incomplete") => {
+                for (i, item) in event["response"]["output"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    self.complete(i as u64, item, &mut out);
+                }
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+    fn complete(&mut self, index: u64, item: &Value, out: &mut Vec<Bytes>) {
+        if item["type"] != "message" {
+            return;
+        }
+        for (i, part) in item["content"].as_array().into_iter().flatten().enumerate() {
+            let Some(prefix) = self.parts.remove(&(index, i as u64)) else {
+                continue;
+            };
+            let Some(delta) = part["text"]
+                .as_str()
+                .and_then(|t| t.strip_prefix(&prefix))
+                .filter(|d| !d.is_empty())
+            else {
+                continue;
+            };
+            let frame = json!({"type":"response.output_text.delta","output_index":index,"content_index":i,"item_id":item["id"],"delta":delta});
+            out.push(Bytes::from(format!(
+                "event: response.output_text.delta\ndata: {frame}\n\n"
+            )));
+        }
+    }
+}
+
 pub(super) async fn normalize_response(
     mut response: reqwest::Response,
     scope: MuseScope,
@@ -187,41 +352,14 @@ pub(super) async fn normalize_response(
             .await
             .unwrap_or_default();
         let doc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let code = doc.pointer("/error/code").and_then(Value::as_str);
-        if status == http::StatusCode::FORBIDDEN
-            && matches!(
-                code,
-                Some("model_access_denied" | "model_not_available" | "no_model_access")
+        let failure = observation
+            .error(
+                &doc,
+                Some(status.as_u16()),
+                retry.as_ref().and_then(|v| v.to_str().ok()),
             )
-        {
-            observation
-                .state
-                .observe_muse_model(&observation.account, &observation.model, false)
-                .await;
-        }
-        let now = crate::infra::time::now_ms() as i64;
-        let reset = (status == http::StatusCode::TOO_MANY_REQUESTS)
-            .then(|| crate::domain::muse::quota_reset_ms(&body, now))
-            .flatten();
-        let category = match (status.as_u16(), reset) {
-            (401, _) => "unauthorized",
-            (403, _) => "access_denied",
-            (429, _) if crate::domain::muse::subscription_quota(&doc["error"]) => {
-                "subscription_quota_exhausted"
-            }
-            (429, _) => "rate_limit_exceeded",
-            _ => "upstream_error",
-        };
-        let mut res = http::Response::builder()
-            .status(status)
-            .header("content-type", "application/json");
-        if let Some(value) = retry {
-            res = res.header("retry-after", value);
-        } else if let Some(reset) = reset {
-            res = res.header("retry-after", ((reset - now + 999) / 1000).to_string());
-        }
-        let error = serde_json::json!({"error":{"code":category,"message":category,"resets_at":reset.map(|ts|ts/1000)}});
-        return Ok(res.body(error.to_string()).unwrap().into());
+            .await;
+        return Ok(rejected(&failure, &safe_usage(&doc)));
     }
     let is_sse = response
         .headers()
@@ -245,6 +383,14 @@ pub(super) async fn normalize_response(
             })?;
         let mut doc: Value = serde_json::from_slice(&bytes)
             .map_err(|_| ProxyError::bad_gateway("Invalid Muse Responses document"))?;
+        if doc["status"] == "failed"
+            || matches!(doc["type"].as_str(), Some("response.failed" | "error"))
+        {
+            return Ok(rejected(
+                &observation.error(&doc, None, None).await,
+                &safe_usage(&doc),
+            ));
+        }
         if matches!(
             doc["type"].as_str(),
             Some("response.completed" | "response.incomplete" | "response.done")
@@ -259,10 +405,7 @@ pub(super) async fn normalize_response(
             ));
         }
         scope.protect_response(&mut doc)?;
-        observation
-            .state
-            .observe_muse_model(&observation.account, &observation.model, true)
-            .await;
+        observation.success(&doc).await;
         return Ok(normalized
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&doc).expect("json document"))
@@ -282,28 +425,48 @@ pub(super) async fn normalize_response(
     let body = async_stream::try_stream! {
         let mut items = super::forwarder::CodexCompletedOutputPatcher::default();
         let mut retained_item_bytes = 0usize;
+        let mut prefixes=TextPrefixes::default();
         'frames: loop {
             let chunk = source.next().await.transpose().map_err(|_| io::Error::other("Muse stream interrupted"))?;
             let events = match chunk.as_ref() {
                 Some(data) => decoder.push(data),
                 None => decoder.finish(),
             }.map_err(io::Error::other)?;
+            // Examine all subscription receipts already in this batch without waiting past a terminal.
+            let mut frames=Vec::new();
             for event in events {
-                if !event.has_data || event.data == b"[DONE]" || event.event.as_deref() == Some("response.subscription_usage") {
+                if !event.has_data || event.data == b"[DONE]"{continue;}
+                let value=serde_json::from_slice::<Value>(&event.data);
+                if event.event.as_deref()==Some("response.subscription_usage") ||
+                   value.as_ref().is_ok_and(|v|v["type"]=="response.subscription_usage" ||
+                       (v["type"].is_null() && v["subscription"].is_object())){
+                    if let Ok(v)=value{
+                        if v["subscription"].is_object(){
+                            observation.state.observe_muse_subscription(&observation.account,&v["subscription"],None).await;
+                        }
+                    }
                     continue;
                 }
-                let mut value: Value = serde_json::from_slice(&event.data).map_err(io::Error::other)?;
+                frames.push((event,value));
+            }
+            for (event,value) in frames{
+                let mut value=value.map_err(io::Error::other)?;
+                if let Some(fields)=value.as_object_mut(){fields.remove("subscription");fields.remove("subscription_usage");}
                 let mut kind = value["type"].as_str().or(event.event.as_deref()).unwrap_or("").to_owned();
-                if kind == "response.subscription_usage" || (kind.is_empty() && value["subscription"].is_object()) { continue; }
+                if matches!(kind.as_str(),"error"|"response.failed") || value["response"]["status"]=="failed" {
+                    let failure=observation.error(&value,None,None).await;
+                    let usage=safe_usage(&value);
+                    let doc=json!({"type":"response.failed","response":{"status":"failed","error":failure.public(),"usage":usage}});
+                    if streaming{yield Bytes::from(format!("event: response.failed\ndata: {doc}\n\n"));}
+                    else {yield Bytes::from(doc.to_string());}
+                    break 'frames;
+                }
                 if kind == "response.done" {
                     kind = match value["response"]["status"].as_str() {
                         Some("completed") => "response.completed",
                         Some("incomplete") => "response.incomplete",
                         _ => Err(io::Error::other("Invalid Muse response.done status"))?,
                     }.to_owned();
-                }
-                if matches!(kind.as_str(), "error" | "response.failed") {
-                    Err(io::Error::other("Muse generation failed"))?;
                 }
                 if kind.is_empty() || !kind.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
                     Err(io::Error::other("Invalid Muse event name"))?;
@@ -323,9 +486,10 @@ pub(super) async fn normalize_response(
                     if !doc["response"]["output"].is_array() || doc["response"]["status"].as_str()!=kind.strip_prefix("response.") {
                         Err(io::Error::other("Invalid Muse terminal response"))?;
                     }
-                    observation.state.observe_muse_model(&observation.account,&observation.model,true).await;
+                    observation.success(&doc["response"]).await;
                 }
                 if streaming {
+                    for frame in prefixes.observe(&doc)?{yield frame;}
                     yield Bytes::from(format!("event: {kind}\ndata: {doc}\n\n"));
                 } else if terminal {
                     yield Bytes::from(serde_json::to_vec(&doc["response"]).map_err(io::Error::other)?);
@@ -341,6 +505,13 @@ pub(super) async fn normalize_response(
         let document = body.next().await.and_then(Result::ok).ok_or_else(|| {
             ProxyError::bad_gateway("Muse stream did not produce a valid terminal response")
         })?;
+        let result: Value = serde_json::from_slice(&document)
+            .map_err(|_| ProxyError::bad_gateway("Invalid Muse result"))?;
+        if result["type"] == "response.failed" {
+            let failure =
+                MuseError::parse(&result, None, None, crate::infra::time::now_ms() as i64);
+            return Ok(rejected(&failure, &safe_usage(&result)));
+        }
         return Ok(normalized
             .body(document)
             .expect("fixed response headers")
@@ -350,4 +521,45 @@ pub(super) async fn normalize_response(
         .body(reqwest::Body::wrap_stream(body))
         .unwrap()
         .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn muse_partial_delta_completes_only_the_missing_suffix() {
+        let mut prefixes = TextPrefixes::default();
+        let item = json!({"type":"message","id":"msg","content":[{"type":"output_text","text":"one two"}]});
+        prefixes
+            .observe(&json!({"type":"response.output_text.delta","delta":"one"}))
+            .unwrap();
+        let frames = prefixes
+            .observe(&json!({"type":"response.output_item.done","item":item}))
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(std::str::from_utf8(&frames[0])
+            .unwrap()
+            .contains("\" two\""));
+        assert!(prefixes
+            .observe(&json!({"type":"response.completed","response":{"output":[item]}}))
+            .unwrap()
+            .is_empty());
+    }
+    #[test]
+    fn muse_request_preserves_explicit_options_and_cleans_only_unsupported_search_fields() {
+        let scope = MuseScope([9; 32]);
+        let request = json!({"input":"query","reasoning_effort":"high","prompt_cache_retention":" 24h ",
+     "include":["reasoning.encrypted_content","output.encrypted_content","web_search_call.results"],
+     "tools":[{"type":"web_search_preview","search_content_types":["text"]},{"type":"namespace","name":"custom","tools":[{"type":"web_search","search_content_types":["image"],"filters":{"allowed_domains":["example.com"]}}]}]});
+        let raw = scope.prepare(&Bytes::from(request.to_string())).unwrap();
+        let doc: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(doc["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(doc["reasoning"]["effort"], "high");
+        assert_eq!(doc["prompt_cache_retention"], "24h");
+        assert_eq!(doc["tools"][0], request["tools"][0]);
+        assert_eq!(
+            doc["tools"][1]["tools"][0],
+            json!({"type":"web_search","filters":{"allowed_domains":["example.com"]}})
+        );
+    }
 }

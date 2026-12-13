@@ -14,6 +14,14 @@ const MAX_LINE: usize = 34 * 1024 * 1024;
 pub(crate) struct Receipt {
     #[serde(default)]
     pub submitting: bool,
+    pub authenticated: Option<bool>,
+    pub workspace: Option<bool>,
+    pub ready: Option<bool>,
+    pub baseline: Option<Value>,
+    pub sequence: Option<u64>,
+    pub delta: Option<String>,
+    #[serde(skip)]
+    pub confirm: Option<tokio::sync::oneshot::Sender<()>>,
     pub session: Option<Session>,
     pub thread: Option<String>,
     pub result: Option<Value>,
@@ -87,35 +95,62 @@ pub(crate) async fn run(
             .write_all(b"\n")
             .await
             .map_err(|_| Failure::new(502, "Muse worker input closed"))?;
-        let read_stdout = async {
-            let mut result = None;
-            let mut failure = None;
-            while let Some(line) = next_line(&mut stdout).await? {
-                let mut receipt: Receipt = serde_json::from_slice(&line)
-                    .map_err(|_| Failure::new(502, "Invalid Muse worker response"))?;
-                if let Some(message) = receipt.error.take() {
-                    failure = Some(Failure::new(receipt.status.unwrap_or(502), message));
+        let mut result = None;
+        let mut failure = None;
+        let mut cancelling = false;
+        loop {
+            let next = next_line(&mut stdout);
+            tokio::pin!(next);
+            let line = tokio::select! {
+                line=&mut next=>line?,
+                _=cancel.changed(), if !cancelling=>{
+                    cancelling=true;
+                    let _=stdin.write_all(b"cancel\n").await;
+                    tokio::time::timeout(Duration::from_secs(5),next).await.map_err(|_|Failure::new(409,"Muse cancellation timed out"))??
                 }
-                if let Some(value) = receipt.result.take() {
-                    result = Some(value);
-                }
-                if receipt.submitting || receipt.thread.is_some() || receipt.session.is_some() {
-                    progress
-                        .send(receipt)
-                        .await
-                        .map_err(|_| Failure::new(409, "Muse operation was cancelled"))?;
-                }
+            };
+            let Some(line) = line else { break };
+            let mut receipt: Receipt = serde_json::from_slice(&line)
+                .map_err(|_| Failure::new(502, "Invalid Muse worker response"))?;
+            if let Some(message) = receipt.error.take() {
+                failure = Some(Failure::new(receipt.status.unwrap_or(502), message));
             }
-            Ok::<_, Failure>((result, failure))
-        };
-        tokio::pin!(read_stdout);
-        let (result, failure) = tokio::select! {
-            done=&mut read_stdout=>done?,
-            _=cancel.changed()=>{
-                let _=stdin.write_all(b"cancel\n").await;
-                read_stdout.await?
+            if let Some(value) = receipt.result.take() {
+                result = Some(value);
             }
-        };
+            let confirm = if receipt.submitting && command["confirmSubmit"] == true {
+                let (send, recv) = tokio::sync::oneshot::channel();
+                receipt.confirm = Some(send);
+                Some(recv)
+            } else {
+                None
+            };
+            if receipt.authenticated.is_some()
+                || receipt.workspace.is_some()
+                || receipt.ready.is_some()
+                || receipt.submitting
+                || receipt.thread.is_some()
+                || receipt.session.is_some()
+                || receipt.delta.is_some()
+            {
+                progress
+                    .send(receipt)
+                    .await
+                    .map_err(|_| Failure::new(409, "Muse operation was cancelled"))?;
+            }
+            if let Some(confirm) = confirm {
+                confirm
+                    .await
+                    .map_err(|_| Failure::new(409, "Muse submission was not confirmed"))?;
+                if cancelling || *cancel.borrow() {
+                    return Err(Failure::new(409, "Muse task cancelled"));
+                }
+                stdin
+                    .write_all(b"submit\n")
+                    .await
+                    .map_err(|_| Failure::new(502, "Muse worker input closed"))?;
+            }
+        }
         if !child.wait().await.is_ok_and(|status| status.success()) {
             return Err(Failure::new(502, "Muse worker exited unexpectedly"));
         }

@@ -696,7 +696,10 @@ fn canonical_route(path: &str) -> &str {
         "/gemini/v1/*path"
     } else if path.starts_with("/v1/images/files/") {
         "/v1/images/files/:token"
-    } else if matches!(path, "/v1/videos/generations" | "/videos/generations") {
+    } else if matches!(
+        path,
+        "/v1/videos" | "/v1/videos/generations" | "/videos/generations"
+    ) {
         path
     } else if path.starts_with("/v1/muse/media/") {
         if path.ends_with("/content") {
@@ -790,7 +793,7 @@ fn inference_route_info(path: &str) -> Option<InferenceRouteInfo> {
         "/v1/images/edits" | "/images/edits" => {
             ("codex", "openai", "image_edit", InferenceSurface::OpenAi)
         }
-        "/v1/videos/generations" | "/videos/generations" => (
+        "/v1/videos" | "/v1/videos/generations" | "/videos/generations" => (
             "codex",
             "openai",
             "video_generation",

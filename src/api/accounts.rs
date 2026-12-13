@@ -2069,11 +2069,15 @@ pub(in crate::api) async fn poll_muse_device_login(
     )
     .await;
     let retry_after_secs = ((flow.next_poll_ms - now_ms() as i64).max(1) as u64).div_ceil(1000);
+    let expires_at_ms = flow.expires_ms;
+    let retry_reason = Some(flow.pending_reason.to_owned());
     drop(flow);
     let account_input = match result {
         Ok(Some(input)) => input,
         Ok(None) => {
             return Ok(Json(PollMuseDeviceLoginResponse {
+                expires_at_ms,
+                retry_reason,
                 ok: true,
                 pending: true,
                 message: "Waiting for Muse authorization".into(),
@@ -2106,6 +2110,8 @@ pub(in crate::api) async fn poll_muse_device_login(
     )
     .await?;
     Ok(Json(PollMuseDeviceLoginResponse {
+        expires_at_ms,
+        retry_reason: None,
         ok: true,
         pending: false,
         message: account.entitlement_status.clone().unwrap_or_default(),
@@ -3660,6 +3666,13 @@ pub(in crate::api) async fn refresh_account(
         }));
     }
 
+    if existing.provider_type == ProviderType::MuseOAuth
+        && !crate::clients::oauth::muse::can_mint(&existing, now_ms() as i64)
+    {
+        return Err(ApiError::conflict(
+            "Muse device authorization is required to renew this key",
+        ));
+    }
     if provider_native_refresh_available(existing.provider_type) {
         ensure_managed_account_outbound_allowed(&state, &existing).await?;
         state
@@ -3739,7 +3752,9 @@ pub(in crate::api) fn account_refresh_api_error(error: AccountRefreshFailure) ->
     .with_retry_after_ms(error.retry_after_ms)
 }
 
-fn map_account_managed_refresh_error(error: crate::state::ManagedAccountRefreshError) -> ApiError {
+pub(in crate::api) fn map_account_managed_refresh_error(
+    error: crate::state::ManagedAccountRefreshError,
+) -> ApiError {
     use crate::state::ManagedAccountRefreshError;
 
     match error {
@@ -3803,7 +3818,7 @@ pub(in crate::api) async fn account_refresh_plan(
         .ok_or_else(|| ApiError::not_found("account not found"))?;
     let spec = oauth_provider_spec(account.provider_type);
     let refresh_request = if account.provider_type == ProviderType::MuseOAuth {
-        Some(OAuthHttpRequest {
+        crate::clients::oauth::muse::can_mint(&account,now_ms() as i64).then_some(OAuthHttpRequest {
             method: "POST",
             url: crate::clients::oauth::muse::KEY.into(),
             headers: vec![],
@@ -3850,7 +3865,14 @@ pub(in crate::api) async fn account_refresh_plan(
         token_expires_soon(&account, now_ms() as i64)
     };
     let message = if account.provider_type == ProviderType::MuseOAuth {
-        "A missing or rejected Muse inference key can be reissued using the bound account's device grant".to_string()
+        if refresh_request.is_none() {
+            "Muse requires device authorization to issue another inference key"
+        } else if account.entitlement_status.as_deref() == Some("subscription_required") {
+            "Refresh manually after activating the Muse subscription"
+        } else {
+            "Muse can reissue an inference key with the bound device grant"
+        }
+        .to_string()
     } else if account.provider_type == ProviderType::KiroOAuth {
         "Kiro native refresh is dynamic and selected by authMethod; API key credentials do not refresh".to_string()
     } else if account.provider_type == ProviderType::GitHubCopilot {
@@ -4177,7 +4199,7 @@ fn ensure_quota_refresh_lock_matches_account(
     ))
 }
 
-async fn ensure_managed_account_outbound_allowed(
+pub(in crate::api) async fn ensure_managed_account_outbound_allowed(
     state: &ServerState,
     account: &Account,
 ) -> Result<(), ApiError> {

@@ -1055,6 +1055,9 @@ pub fn spawn_value_quota_sweeper(state: ServerState) {
             }
             let now = tokio::time::Instant::now();
             let stale_before = if now >= next_full_sweep {
+                if let Err(error) = state.reconcile_muse_jobs(None).await {
+                    tracing::warn!(%error,"Muse media receipts still pending");
+                }
                 next_full_sweep = now + Duration::from_secs(300);
                 state.value_quota_stale_before_ms(now_ms_i64()).await
             } else {
