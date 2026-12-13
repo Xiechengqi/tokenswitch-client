@@ -51,14 +51,23 @@ export async function streamCheckAllProviders(
   });
 }
 
+/** Zen diagnostics may send extra model requests. Only a manual test selects one. */
+export type ZenDiagnostic = "tools" | "images";
+
 /**
  * 真实模型测试（单个供应商）
  */
 export async function modelTestProvider(
   appType: AppId,
   providerId: string,
+  zenDiagnostic?: ZenDiagnostic,
 ): Promise<StreamCheckResult> {
-  return invokeCommand("model_test_provider", { appType, providerId });
+  return invokeCommand("model_test_provider", {
+    appType,
+    providerId,
+    ...(zenDiagnostic === "images" && { zenImageProbe: true }),
+    ...(zenDiagnostic === "tools" && { zenToolProbe: true }),
+  });
 }
 
 /**

@@ -13,7 +13,7 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 function fixture(accountId: string, id = "hy3"): BuddyAccountModels {
   return { providerType: "workbuddy_oauth", accountId, authIdentityGeneration: 1,
-    models: [{ id, upstreamModel: id, displayName: `Model ${id}` }], source: "fixture", stale: false, fetchedAtMs: 1 };
+    models: [{ id, upstreamModel: id, displayName: `Model ${id}`, raw: { capabilities: { selectable: true, reasoningCapabilityKnown: true, reasoning: false } } }], source: "fixture", stale: false, fetchedAtMs: 1 };
 }
 
 function Harness({ account = "a", initial = "auto", product = "workbuddy_oauth", generation = 1 }: {
@@ -86,6 +86,24 @@ describe("Buddy model selection", () => {
     } finally { await view.close(); }
   });
 
+  it("disables unroutable models and auto while retaining the existing draft", async () => {
+    mocks.fetch.mockResolvedValue({ ...fixture("a"), models: [
+      { id: "unknown", upstreamModel: "unknown", raw: { capabilities: { selectable: false, unavailableReason: "unknown_reasoning_capability" } } },
+      { id: "ambiguous", upstreamModel: "ambiguous", raw: { capabilities: { selectable: false, unavailableReason: "missing_reasoning_default" } } },
+    ] });
+    const view = await mount();
+    try {
+      await view.render({ initial: "ambiguous" });
+      expect(view.container.textContent).toContain(i18n.t("buddyModels.noEligible"));
+      expect(view.container.textContent).toContain(i18n.t("buddyModels.missingDefault"));
+      await act(async () => view.container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("buddyModels.choose")}"]`)!.click());
+      const options = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+      expect(options).toHaveLength(3);
+      expect(options.every(option => option.disabled)).toBe(true);
+      expect(view.container.querySelector<HTMLInputElement>("input")!.value).toBe("ambiguous");
+    } finally { await view.close(); }
+  });
+
   it("loads automatically without changing auto and saves a real ID only when selected", async () => {
     const view = await mount();
     try {
@@ -132,6 +150,24 @@ describe("Buddy model selection", () => {
       expect(mocks.fetch.mock.lastCall?.[1]).toBe(true);
       expect(view.container.textContent).toContain(i18n.t("buddyModels.missing"));
       expect(view.container.querySelector<HTMLInputElement>("input")!.value).toBe("old-model");
+    } finally { await view.close(); }
+  });
+
+  it.each(["codebuddy_oauth", "workbuddy_oauth"])("removes cached candidates after a rejected %s refresh without changing the draft", async (product) => {
+    const view = await mount();
+    try {
+      await view.render({ product, initial: "hy3" });
+      expect(view.container.querySelector("output")!.textContent).toContain("hy3");
+      mocks.fetch.mockRejectedValueOnce(new Error("denied"));
+      await act(async () => view.container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("buddyModels.refresh")}"]`)!.click());
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(view.container.textContent).toContain("denied");
+      expect(view.container.querySelector("output")!.textContent).toBe("[]");
+      expect(view.container.querySelector<HTMLInputElement>("input")!.value).toBe("hy3");
+      await act(async () => view.container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("buddyModels.choose")}"]`)!.click());
+      const options = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+      expect(options).toHaveLength(1);
+      expect(options[0].disabled).toBe(true);
     } finally { await view.close(); }
   });
 

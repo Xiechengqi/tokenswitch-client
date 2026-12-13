@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { providersApi } from "@/lib/api/providers";
@@ -36,6 +36,18 @@ export function ZenUpstreamModelInput({ catalog, ...input }: ModelInputProps & {
   const models = catalog.data?.models ?? [];
   const selectedId = input.value.trim().replace(/\([^()]+\)$/, "");
   const selected = models.find((m) => m.id === selectedId);
+  const capabilities = selected?.effectiveCapabilities;
+  const observations = capabilities?.observations;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    setNow(Date.now());
+    if (!observations && !capabilities?.imageExpiresAtMs) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [observations, capabilities?.imageExpiresAtMs]);
+  const recent = observations?.history.filter((entry) => entry.expiresAtMs > now) ?? [];
+  const current = recent.filter((row, i) => recent.findIndex((r) => r.operation === row.operation) === i);
+  const images = !catalog.data?.stale && !catalog.error && capabilities?.images && (capabilities.imageExpiresAtMs ?? 0) > now;
   const missing = input.value.trim() && catalog.data && !catalog.error && !catalog.data.stale && !selected;
   const selectedEfforts = !catalog.data?.stale && !catalog.error
     ? selected?.effectiveCapabilities?.reasoningEfforts ?? [] : [];
@@ -51,6 +63,7 @@ export function ZenUpstreamModelInput({ catalog, ...input }: ModelInputProps & {
       detail: <span className="block text-xs text-muted-foreground">
         {m.unavailableReason ? reason(m.unavailableReason)
           : m.contextWindow ? t("zenModels.context", { count: m.contextWindow }) : null}
+        {m.selectable && m.protocol ? <span> · {m.protocol}</span> : null}
         {m.pricingSource === "legacy_id" ? <span className="block">{t("zenModels.legacy")}</span> : null}
       </span>,
     }))}>
@@ -63,6 +76,22 @@ export function ZenUpstreamModelInput({ catalog, ...input }: ModelInputProps & {
       {catalog.data && !catalog.isFetching && !models.some((m) => m.selectable) ? <span className="block">{t("zenModels.empty")}</span> : null}
     </div>
     {selected?.selectable ? <div className="space-y-1 text-xs text-muted-foreground">
+      {selected.protocol ? <p>{t("zenModels.protocol", { protocol: selected.protocol })}</p> : null}
+      {selected.capabilities?.inputModalities.includes("image")
+        ? <p>{t(images ? "zenModels.images" : "zenModels.imagesPending")}</p> : null}
+      {observations?.cooldowns.filter((entry) => entry.untilMs > now).map((entry) =>
+        <p key={entry.scope} className="text-amber-700">{t(`zenModels.${entry.scope}`, {
+          time: new Date(entry.untilMs).toLocaleString(),
+        })}</p>
+      )}
+      {observations ? <div>
+        <p>{t("zenModels.observations")} · {observations.version}</p>
+        {current.length === 0 ? <p>{t("zenModels.unverified")}</p> : null}
+        {current.map((entry) => <p key={entry.operation}>
+          {t(`zenModels.${entry.operation}`)} · {t(`zenModels.${entry.source}`)} · {new Date(entry.atMs).toLocaleString()}
+          {entry.firstTokenMs != null ? ` · ${t("zenModels.firstToken", { ms: entry.firstTokenMs })}` : null}
+        </p>)}
+      </div> : null}
       {selected.maxOutputTokens ? <p>{t("zenModels.output", { count: selected.maxOutputTokens })}</p> : null}
       {selectedEfforts.length > 0 ? <p>{t("zenModels.efforts", { values: selectedEfforts.join(", ") })}</p> : null}
       {!catalog.data?.stale && !catalog.error && selected.effectiveCapabilities?.structuredOutput

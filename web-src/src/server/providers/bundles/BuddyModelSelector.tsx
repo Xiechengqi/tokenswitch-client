@@ -32,7 +32,11 @@ export function useBuddyModelCatalog(
     refetchOnWindowFocus: false,
   });
   return {
-    supported, ready, data: query.data, error: query.error, isFetching: query.isFetching,
+    supported, ready,
+    // A failed refetch can retain old React Query data. Only the server can
+    // authorize a stale snapshot for the current account and generation.
+    data: query.error ? undefined : query.data,
+    error: query.error, isFetching: query.isFetching,
     refresh: async () => {
       if (!supported || !ready || query.isFetching) return;
       const pending = { scope };
@@ -48,9 +52,20 @@ export type BuddyModelCatalogControl = ReturnType<typeof useBuddyModelCatalog>;
 
 type BuddyModel = BuddyAccountModels["models"][number];
 
+export function isSelectableBuddyModel(model: BuddyModel) {
+  const caps = model.raw?.capabilities;
+  return caps?.selectable ?? (caps?.reasoningCapabilityKnown === true
+    && (caps.reasoning === false || Boolean(caps.reasoningDefault)));
+}
+
 function BuddyReasoningDefault({ model, stale }: { model?: BuddyModel; stale?: boolean }) {
   const { t } = useTranslation();
   const caps = model?.raw?.capabilities;
+  if (model && !isSelectableBuddyModel(model)) {
+    return <span className="block text-xs text-amber-700">
+      {t(caps?.unavailableReason === "missing_reasoning_default" ? "buddyModels.missingDefault" : "buddyModels.reasoningUnknown")}
+    </span>;
+  }
   return <span className="block text-xs text-muted-foreground">
     {caps?.reasoningCapabilityKnown === true && caps.reasoning === false
       ? t("buddyModels.reasoningNone")
@@ -74,6 +89,7 @@ export function BuddyUpstreamModelInput({ catalog, ...input }: ModelInputProps &
     return <Input {...field} onChange={(event) => onValueChange(event.target.value)} />;
   }
   const models = catalog.data?.models ?? [];
+  const canAutoSelect = models.some(isSelectableBuddyModel);
   const selected = input.value.trim();
   const options = [
     { id: "auto", upstreamModel: "auto", displayName: t("buddyModels.auto"), raw: undefined },
@@ -85,6 +101,7 @@ export function BuddyUpstreamModelInput({ catalog, ...input }: ModelInputProps &
     labels={{ choose: t("buddyModels.choose"), search: t("buddyModels.search"), refresh: t("buddyModels.refresh"), noMatch: t("buddyModels.noMatch") }}
     options={options.map((model) => ({
       id: model.id, name: model.displayName || model.id,
+      disabled: model.id === "auto" ? !canAutoSelect : !isSelectableBuddyModel(model),
       detail: model.id !== "auto" ? <>
         <span className="block text-xs text-muted-foreground">
           {t(model.raw?.capabilities?.images === true ? "buddyModels.imageInput"
@@ -104,7 +121,7 @@ export function BuddyUpstreamModelInput({ catalog, ...input }: ModelInputProps &
           {t(catalog.data.stale ? "buddyModels.stale" : "buddyModels.updated", {
             time: new Date(catalog.data.fetchedAtMs).toLocaleString(),
           })}
-          {!models.length ? <span className="block text-amber-700">{t("buddyModels.empty")}</span> : null}
+          {!canAutoSelect ? <span className="block text-amber-700">{t(models.length ? "buddyModels.noEligible" : "buddyModels.empty")}</span> : null}
         </> : null}
     </div>
     {missing ? <p className="text-xs text-amber-700">{t("buddyModels.missing")}</p> : null}

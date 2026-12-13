@@ -26,6 +26,7 @@ export function useDevinModelCatalog(
     staleTime: CATALOG_TTL_MS,
     refetchInterval: ({ state }) => {
       if (!active || state.status !== "success") return false;
+      if (state.data?.stale) return 30_000;
       const observed = state.data?.fetchedAtMs ?? state.dataUpdatedAt;
       return Math.max(15_000, observed + CATALOG_TTL_MS - Date.now());
     },
@@ -54,10 +55,12 @@ export function DevinModelInput({ catalog, ...input }: ModelInputProps & {
 }) {
   const { t } = useTranslation();
   const { data } = catalog;
-  const models = catalog.error || data?.stale ? [] : data?.models ?? [];
+  const cached = data?.stale && data.source === "devin_cached_model_configs" && data.fetchedAtMs != null;
+  const models = catalog.error || (data?.stale && !cached) ? [] : data?.models ?? [];
   const status = !catalog.ready ? t("devinOauth.models.selectAccount")
     : catalog.isFetching ? t("devinOauth.models.loading")
     : catalog.error ? t("devinOauth.models.failed", { message: catalog.error.message })
+    : cached ? t("devinOauth.models.cached", { time: new Date(data.fetchedAtMs!).toLocaleString() })
     : data?.stale ? t("devinOauth.models.unavailable")
     : data && !models.length ? t("devinOauth.models.empty")
     : data?.fetchedAtMs != null ? t("devinOauth.models.updated", { time: new Date(data.fetchedAtMs).toLocaleTimeString() })

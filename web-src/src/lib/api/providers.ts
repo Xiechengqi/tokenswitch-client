@@ -33,7 +33,18 @@ export interface ZenModelCatalog {
       topP: boolean | null; topK: boolean | null; inputModalities: string[];
     };
     effectiveCapabilities?: {
-      text: boolean; tools: boolean; images: false; reasoningEfforts: string[];
+      text: boolean; tools: boolean; images: boolean; reasoningEfforts: string[];
+      imageExpiresAtMs?: number;
+      observations?: {
+        version: string;
+        history: Array<{
+          operation: "text" | "tool_call" | "tool_roundtrip"; source: "traffic" | "probe";
+          atMs: number; expiresAtMs: number; firstTokenMs: number | null;
+        }>;
+        cooldowns: Array<{
+          scope: "public_lane" | "model" | "request_profile"; cause: string; startedAtMs: number; untilMs: number;
+        }>;
+      };
       structuredOutput: boolean; verification: "fixture_verified"; liveState: "live_pending";
     };
   }>;
@@ -106,6 +117,8 @@ export interface BuddyAccountModels {
   models: Array<{ id: string; upstreamModel: string; displayName?: string;
     raw?: { capabilities?: { images?: boolean; reasoning?: boolean;
       reasoningCapabilityKnown?: boolean; reasoningEfforts?: string[];
+      selectable?: boolean;
+      unavailableReason?: "unknown_reasoning_capability" | "missing_reasoning_default" | null;
       reasoningDefault?: string | null; reasoningDefaultSource?: string | null;
       reasoningPolicy?: "buddy_upstream_default_v1" } } }>;
   source: string;

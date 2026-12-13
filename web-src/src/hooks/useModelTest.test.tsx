@@ -169,3 +169,20 @@ describe("model test quota and rate limit feedback", () => {
     expect(mocks.warning).not.toHaveBeenCalled();
   });
 });
+
+it.each(["zenRequestGate", "zenLocalCapacity", "zenRegionRejected", "zenFrontProxyRefused"])(
+  "shows an independent diagnostic for %s", async (errorCategory) => {
+    await run({ ...failed, errorCategory });
+    expect(mocks.warning.mock.calls[0][0]).toBe(i18n.t(`streamCheck.${errorCategory}`, { providerName: "OpenCode Zen/Codex" }));
+    expect(mocks.warning.mock.calls[0][0]).not.toContain("streamCheck.");
+    expect(mocks.warning.mock.calls[0][1].description).toContain(failed.message);
+  },
+);
+it.each(["tools", "images"] as const)(
+  "requests the Zen %s diagnostic only when explicitly selected",
+  async (diagnostic) => {
+    mocks.testProvider.mockResolvedValue(failed);
+    await act(async () => { await modelTest.testProvider("zen", "Zen", diagnostic); });
+    expect(mocks.testProvider).toHaveBeenCalledExactlyOnceWith("codex", "zen", diagnostic);
+  },
+);

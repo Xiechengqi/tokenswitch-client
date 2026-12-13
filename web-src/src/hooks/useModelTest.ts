@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import {
   modelTestProvider,
   type StreamCheckResult,
+  type ZenDiagnostic,
 } from "@/lib/api/model-test";
 import type { AppId } from "@/lib/api";
 
@@ -21,11 +22,14 @@ export function useModelTest(appId: AppId) {
     async (
       providerId: string,
       providerName: string,
+      zenDiagnostic?: ZenDiagnostic,
     ): Promise<StreamCheckResult | null> => {
       setTestingIds((prev) => new Set(prev).add(providerId));
 
       try {
-        const result = await modelTestProvider(appId, providerId);
+        const result = zenDiagnostic
+          ? await modelTestProvider(appId, providerId, zenDiagnostic)
+          : await modelTestProvider(appId, providerId);
         const retryHint = typeof result.retryAfterSeconds === "number" &&
           Number.isFinite(result.retryAfterSeconds) && result.retryAfterSeconds > 0
           ? t("streamCheck.retryAt", {
@@ -69,6 +73,15 @@ export function useModelTest(appId: AppId) {
               closeButton: true,
             },
           );
+        } else if (
+          result.errorCategory === "zenRequestGate" || result.errorCategory === "zenLocalCapacity" ||
+          result.errorCategory === "zenRegionRejected" || result.errorCategory === "zenFrontProxyRefused"
+        ) {
+          toast.warning(t(`streamCheck.${result.errorCategory}`, { providerName }), {
+            description: [retryHint, result.message].filter(Boolean).join("\n"),
+            duration: 10000,
+            closeButton: true,
+          });
         } else if (
           result.errorCategory === "zenFreeUsageLimit" ||
           result.errorCategory === "zenFreeTierGate"

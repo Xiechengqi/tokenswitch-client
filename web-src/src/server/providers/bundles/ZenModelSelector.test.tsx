@@ -176,3 +176,29 @@ it("hides optional capability menus when a cached catalog is stale", async () =>
     expect(view.container.querySelector<HTMLInputElement>("input")!.value).toBe("big-pickle");
   } finally { await view.close(); }
 });
+
+it("shows fresh operation evidence and scoped cooldowns without promoting expired results", async () => {
+  const data = fixture();
+  const now = Date.now();
+  data.models[0].effectiveCapabilities = {
+    text: true, tools: true, images: false, reasoningEfforts: [], structuredOutput: false,
+    verification: "fixture_verified", liveState: "live_pending",
+    observations: {
+      version: "test-profile",
+      history: [
+        { operation: "tool_call", source: "traffic", atMs: now, expiresAtMs: now + 60000, firstTokenMs: 721 },
+        { operation: "tool_roundtrip", source: "probe", atMs: 0, expiresAtMs: 1, firstTokenMs: 345 },
+      ],
+      cooldowns: [{ scope: "request_profile", cause: "free_lane_gate", startedAtMs: now, untilMs: now + 60000 }],
+    },
+  };
+  mocks.fetch.mockResolvedValue(data);
+  const view = await mount({ initial: "big-pickle" });
+  try {
+    const text = view.container.textContent;
+    expect(text).toContain(i18n.t("zenModels.tool_call"));
+    expect(text).toContain(i18n.t("zenModels.firstToken", { ms: 721 }));
+    expect(text).not.toContain(i18n.t("zenModels.tool_roundtrip"));
+    expect(text).toContain(i18n.t("zenModels.request_profile", { time: new Date(now + 60000).toLocaleString() }));
+  } finally { await view.close(); }
+});
