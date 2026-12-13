@@ -9,6 +9,7 @@ vi.mock("@/lib/runtime", () => ({
 }));
 
 import {
+  codexBankedResetApi,
   consumeCodexBankedReset,
   getCodexBankedResetStatus,
   parseResetBoundaryUtc,
@@ -20,6 +21,17 @@ beforeEach(() => {
 });
 
 describe("Codex Banked Reset API", () => {
+  it("checks the persisted account, workspace, identity and both revisions for automatic redemption", async () => {
+    const target = { providerId: "p", accountId: "a", expectedRevision: 17 };
+    const policy = { accountId: "a", workspaceId: "w", identity: "owner", policyRevision: 2 };
+    await codexBankedResetApi.getPolicy(target);
+    await codexBankedResetApi.setPolicy(target, policy, "before_expiry", 3);
+    expect(runtimeMocks.invokeCommand.mock.calls).toEqual([
+      ["get_codex_banked_reset_policy", target],
+      ["set_codex_banked_reset_policy", { ...target, ...policy, mode: "before_expiry", leadMinutes: 3 }],
+    ]);
+  });
+
   it("retains exact UTC milliseconds and rejects invalid calendar dates and ambiguous time zones", () => {
     expect(parseResetBoundaryUtc("2026-11-29T00:55:32.776Z")).toBe(Date.UTC(2026, 10, 29, 0, 55, 32, 776));
     expect(parseResetBoundaryUtc("2026-11-29T01:00:17Z")).toBe(Date.UTC(2026, 10, 29, 1, 0, 17));

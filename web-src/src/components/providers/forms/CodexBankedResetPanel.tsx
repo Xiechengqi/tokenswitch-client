@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { Gift, Loader2, RefreshCw, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
+import { CodexResetSchedule } from "./CodexResetSchedule";
 import { ResetBoundaryReconciliation } from "./ResetBoundaryReconciliation";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import {
@@ -51,7 +52,10 @@ export const CodexBankedResetPanel: React.FC<CodexBankedResetPanelProps> = ({
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
   const [selectedCreditId, setSelectedCreditId] = React.useState<string>("");
-  const [consumeConfirmOpen, setConsumeConfirmOpen] = React.useState(false);
+  const [confirmation, setConfirmation] = React.useState<{
+    credit: string;
+    scope: string;
+  } | null>(null);
 
   const target = React.useMemo<CodexBankedResetTarget>(
     () => ({ accountId, providerId, expectedRevision }),
@@ -93,6 +97,7 @@ export const CodexBankedResetPanel: React.FC<CodexBankedResetPanelProps> = ({
       return status;
     },
     onSuccess: (status, target) => {
+      void queryClient.invalidateQueries({ queryKey: ["codex_reset_policy"] });
       queryClient.setQueryData(
         resetQueryKey(target.control, target.workspaceId),
         status,
@@ -142,6 +147,7 @@ export const CodexBankedResetPanel: React.FC<CodexBankedResetPanelProps> = ({
       }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey }),
+        queryClient.invalidateQueries({ queryKey: ["codex_reset_policy"] }),
         queryClient.invalidateQueries({ queryKey: ["codex_reset_operations", target] }),
         queryClient.invalidateQueries({ queryKey: ["codex_oauth", "quota", accountId ?? "default"] }),
       ]);
@@ -169,18 +175,22 @@ export const CodexBankedResetPanel: React.FC<CodexBankedResetPanelProps> = ({
   );
   const usesAutomaticSelection = consumeCreditId === "";
 
+  // A scheduled redemption may refresh this list while the dialog is open.
+  // Never silently confirm a different voucher or a different workspace.
+  const scope = JSON.stringify([queryKey, statusQuery.data?.workspaceId]);
+  const matchesConfirmation = confirmation !== null &&
+    confirmation.scope === scope && confirmation.credit === consumeCreditId;
+  React.useEffect(() => {
+    if (confirmation && !matchesConfirmation) setConfirmation(null);
+  }, [confirmation, matchesConfirmation]);
+
   const handleConsume = () => {
-    if (consumeCreditId === null) return;
-    setConsumeConfirmOpen(true);
+    if (consumeCreditId !== null) setConfirmation({ credit: consumeCreditId, scope });
   };
 
   const handleConsumeConfirm = () => {
-    if (consumeCreditId === null) {
-      setConsumeConfirmOpen(false);
-      return;
-    }
-    consumeMutation.mutate(consumeCreditId);
-    setConsumeConfirmOpen(false);
+    if (matchesConfirmation) consumeMutation.mutate(confirmation.credit);
+    setConfirmation(null);
   };
 
   const consumeMessage = (code?: string | null) => {
@@ -345,9 +355,12 @@ export const CodexBankedResetPanel: React.FC<CodexBankedResetPanelProps> = ({
           </Button>
         </div>
       )}
+      {providerId && expectedRevision != null && (
+        <CodexResetSchedule key={JSON.stringify(queryKey)} target={target} workspaceId={workspaceId} />
+      )}
       <ResetBoundaryReconciliation key={JSON.stringify(queryKey)} target={target} />
       <ConfirmDialog
-        isOpen={consumeConfirmOpen}
+        isOpen={matchesConfirmation}
         title={t("codexBankedReset.useReset")}
         message={t(
           usesAutomaticSelection
@@ -358,7 +371,7 @@ export const CodexBankedResetPanel: React.FC<CodexBankedResetPanelProps> = ({
         cancelText={t("common.cancel")}
         variant="destructive"
         onConfirm={handleConsumeConfirm}
-        onCancel={() => setConsumeConfirmOpen(false)}
+        onCancel={() => setConfirmation(null)}
       />
     </section>
   );

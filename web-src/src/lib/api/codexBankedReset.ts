@@ -78,6 +78,24 @@ export async function consumeCodexBankedReset(
   );
 }
 
+export interface CodexResetPolicy {
+  accountId: string;
+  workspaceId: string;
+  identity: string;
+  policyRevision: number;
+  mode: "inherit_share" | "before_expiry" | "disabled";
+  leadMinutes: number;
+  legacyShareEnabled: boolean;
+  providerEnabled: boolean;
+  nextExecutionAtMs: number | null;
+  nextCheckAtMs: number | null;
+  lastExecutionAtMs: number | null;
+  lastStatus: ResetOperationSummary["status"] | null;
+  needsReconcile: boolean;
+  quotaRefreshPending: boolean;
+  retrying: boolean;
+}
+
 export interface ResetOperationSummary {
   operationId: string;
   createdAtMs: number;
@@ -131,6 +149,23 @@ type StoredBoundary = {
 };
 
 export const codexBankedResetApi = {
+  getPolicy: (target: CodexBankedResetTarget) =>
+    invokeCommand<CodexResetPolicy>("get_codex_banked_reset_policy", { ...target }),
+  setPolicy: (
+    target: CodexBankedResetTarget,
+    current: Pick<CodexResetPolicy, "accountId" | "workspaceId" | "identity" | "policyRevision">,
+    mode: "before_expiry" | "disabled",
+    leadMinutes: number,
+  ) =>
+    invokeCommand<CodexResetPolicy>("set_codex_banked_reset_policy", {
+      ...target,
+      accountId: current.accountId,
+      workspaceId: current.workspaceId,
+      identity: current.identity,
+      policyRevision: current.policyRevision,
+      mode,
+      leadMinutes,
+    }),
   getReceipt: (operationId: string) =>
     invokeCommand<{ receipt?: StoredBoundary | null }>("get_codex_banked_reset_operation", { operationId }),
   listOperations: (target: CodexBankedResetTarget) =>
