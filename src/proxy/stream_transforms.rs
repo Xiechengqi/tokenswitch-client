@@ -10867,6 +10867,31 @@ mod tests {
     }
 
     #[test]
+    fn claude_allowed_tools_restores_a_unique_bare_stream_name() {
+        let mut input = json!({"input":"hello","tools":[
+            {"type":"namespace","name":"mail","tools":[{"type":"function","name":"lookup"}]},
+            {"type":"function","name":"skip"}],
+            "tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"lookup"}]}});
+        let mut context = transforms::responses_tool_context(&input);
+        let body = transforms::openai_to_claude_oauth(&mut input, &mut context).unwrap();
+        assert_eq!(body["tools"][0]["name"], "mail__lookup");
+        assert!(context.tool_kind("skip").is_none());
+        let mut state = AnthropicResponsesState::new(context);
+        let frames=[
+            json!({"type":"message_start","message":{"id":"msg","model":"claude","usage":{"input_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call1","name":"lookup","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}),
+            json!({"type":"message_stop"})
+        ].into_iter().flat_map(|event|state.transform(&event)).collect::<Vec<_>>();
+        for event_type in ["response.output_item.added", "response.output_item.done"] {
+            assert!(frames.iter().any(|f|matches!(&f.payload,transforms::StreamPayload::Json(payload)
+                if payload["type"]==event_type && payload["item"]["namespace"]=="mail" && payload["item"]["name"]=="lookup")));
+        }
+    }
+
+    #[test]
     fn anthropic_stream_restores_namespace_and_tool_search_items() {
         let context = transforms::responses_tool_context(&json!({
             "tools": [

@@ -1,3 +1,4 @@
+mod claude_compression;
 mod devin;
 pub(crate) mod muse_cli;
 pub(crate) mod muse_web;
@@ -3891,7 +3892,9 @@ async fn forward_with_attempt_inner(
                 } else {
                     None
                 }
-                .ok_or_else(super::claude_thread_profile::unavailable)?;
+                .ok_or_else(|| {
+                    super::claude_thread_profile::conflict("explicit session or scope unavailable")
+                })?;
                 use sha2::Digest as _;
                 let durable_scope = hex::encode(sha2::Sha256::digest(
                     serde_json::to_vec(&(&durable_scope, &url, &adapter_request.model))
@@ -3910,9 +3913,13 @@ async fn forward_with_attempt_inner(
                             attempt_context.request_memory().cloned(),
                         )
                         .await?
-                        .ok_or_else(super::claude_thread_profile::unavailable)?;
+                        .ok_or_else(|| {
+                            super::claude_thread_profile::conflict(
+                                "snapshot missing, expired or conflicting",
+                            )
+                        })?;
                     if loaded.profile.policy != policy {
-                        return Err(super::claude_thread_profile::unavailable());
+                        return Err(super::claude_thread_profile::conflict("policy changed"));
                     }
                     let (cached, charge) = state.claude_thread_alias_lookup_with(
                         scope.as_ref().expect("validated scope"),
@@ -3931,12 +3938,16 @@ async fn forward_with_attempt_inner(
                     _claude_previous_alias_memory = charge;
                     match &cached {
                         claude_thread_alias::ClaudeThreadAliasLookup::Conflicted => {
-                            return Err(super::claude_thread_profile::unavailable())
+                            return Err(super::claude_thread_profile::conflict(
+                                "ambiguous tool aliases",
+                            ))
                         }
                         claude_thread_alias::ClaudeThreadAliasLookup::Ready(aliases)
                             if aliases != &loaded.profile.aliases =>
                         {
-                            return Err(super::claude_thread_profile::unavailable())
+                            return Err(super::claude_thread_profile::conflict(
+                                "tool alias mismatch",
+                            ))
                         }
                         _ => {}
                     }
@@ -3953,7 +3964,9 @@ async fn forward_with_attempt_inner(
                             .iter()
                             .any(|beta| !restored.contains(beta.as_str()))
                     {
-                        return Err(super::claude_thread_profile::unavailable());
+                        return Err(super::claude_thread_profile::conflict(
+                            "required beta missing from snapshot",
+                        ));
                     }
                     replace_or_push_owned_header(
                         &mut target_headers,
@@ -3985,7 +3998,9 @@ async fn forward_with_attempt_inner(
                         .iter()
                         .any(|beta| !declared.contains(beta))
                     {
-                        return Err(super::claude_thread_profile::unavailable());
+                        return Err(super::claude_thread_profile::conflict(
+                            "required beta missing from outgoing headers",
+                        ));
                     }
                     claude_thread_alias_write = Some(ClaudeThreadAliasWrite {
                         scope,
@@ -5188,7 +5203,8 @@ async fn forward_with_attempt_inner(
                 first_byte: execution.stream_first_byte_timeout(),
                 idle: execution.stream_idle_timeout(),
             };
-            let inner = if stored.provider_type == ProviderType::ClaudeOAuth
+            let bedrock_response = super::bedrock::is_profile(&stored);
+            let mut inner = if stored.provider_type == ProviderType::ClaudeOAuth
                 && route == ProxyRoute::ClaudeMessages
             {
                 match prepare_claude_streaming_response(
@@ -5258,16 +5274,12 @@ async fn forward_with_attempt_inner(
                         return Err(error);
                     }
                 }
-            } else {
-                upstream.bytes_stream().boxed()
-            };
-            let bedrock_response = super::bedrock::is_profile(&stored);
-            let mut inner = if bedrock_response {
+            } else if bedrock_response {
                 content_type = Some("text/event-stream".to_string());
                 response_headers.remove(CONTENT_ENCODING);
                 response_headers.remove(CONTENT_LENGTH);
                 normalize_bedrock_stream(
-                    inner,
+                    upstream.bytes_stream().boxed(),
                     adapter_request
                         .actual_model
                         .as_deref()
@@ -5277,7 +5289,10 @@ async fn forward_with_attempt_inner(
                     attempt_context.request_memory(),
                 )?
             } else {
-                inner.map_err(StreamReadError::Upstream).boxed()
+                upstream
+                    .bytes_stream()
+                    .map_err(StreamReadError::Upstream)
+                    .boxed()
             };
             let mut pending_chunk: Option<Bytes> = None;
             let mut sse_error_detector = claude_sse_error_detector_for(&stored, route);
@@ -34265,10 +34280,11 @@ struct StreamTimeoutConfig {
 }
 
 struct PreparedStreamingResponse {
-    inner: BoxStream<'static, Result<Bytes, reqwest::Error>>,
+    inner: BoxStream<'static, Result<Bytes, StreamReadError>>,
     decoded: bool,
 }
 
+#[derive(Debug)]
 enum StreamingResponsePreparationError {
     Memory(ProxyError),
     Transport(StreamReadError),
@@ -34341,112 +34357,28 @@ async fn prepare_claude_streaming_response(
                     .boxed()
             };
             return Ok(PreparedStreamingResponse {
-                inner,
+                inner: inner.map_err(StreamReadError::Upstream).boxed(),
                 decoded: false,
             });
         }
     }
 
-    let mut wire_body = prefix;
-    let wire_memory = request_memory
-        .map(|budget| {
-            budget
-                .reserve(RequestMemoryComponent::TransportPending, wire_body.len())
-                .map_err(|error| {
-                    StreamingResponsePreparationError::Memory(error.into_proxy_error())
-                })
-        })
-        .transpose()?;
-    if let Some(remainder) = prefetched_remainder {
-        if remainder.len() > decoded_limit.saturating_sub(wire_body.len()) {
-            return Err(StreamingResponsePreparationError::Protocol(
-                ProxyError::bad_gateway(format!(
-                    "compressed upstream SSE response exceeds the {decoded_limit} byte limit"
-                )),
-            ));
-        }
-        if let Some(reservation) = wire_memory.as_ref() {
-            reservation
-                .resize(wire_body.len().saturating_add(remainder.len()))
-                .map_err(|error| {
-                    StreamingResponsePreparationError::Memory(error.into_proxy_error())
-                })?;
-        }
-        wire_body.extend_from_slice(&remainder);
-    }
-    loop {
-        let next = next_stream_chunk_for_preparation(
-            &mut inner,
-            first_event_deadline,
-            timeouts,
-            wire_body.is_empty(),
-        )
-        .await
-        .map_err(StreamingResponsePreparationError::Transport)?;
-        let Some(chunk) = next else {
-            break;
-        };
-        if chunk.len() > decoded_limit.saturating_sub(wire_body.len()) {
-            return Err(StreamingResponsePreparationError::Protocol(
-                ProxyError::bad_gateway(format!(
-                    "compressed upstream SSE response exceeds the {decoded_limit} byte limit"
-                )),
-            ));
-        }
-        if let Some(reservation) = wire_memory.as_ref() {
-            reservation
-                .resize(wire_body.len().saturating_add(chunk.len()))
-                .map_err(|error| {
-                    StreamingResponsePreparationError::Memory(error.into_proxy_error())
-                })?;
-        }
-        wire_body.extend_from_slice(&chunk);
-    }
-
-    let effective_decoded_limit = request_memory
-        .map(RequestMemoryBudget::remaining_bytes)
-        .map_or(decoded_limit, |remaining| decoded_limit.min(remaining));
-    let decoded = match decode_response_body_for_proxy_with_limit(
-        response_headers,
-        Bytes::from(wire_body),
-        effective_decoded_limit,
-    ) {
-        Ok(decoded) => decoded,
-        Err(error)
-            if effective_decoded_limit < decoded_limit
-                && error.status == StatusCode::BAD_GATEWAY
-                && error
-                    .client_message()
-                    .starts_with("decoded upstream response body exceeds") =>
-        {
-            let budget = request_memory.expect("reduced decode limit requires request budget");
-            return Err(StreamingResponsePreparationError::Memory(
-                budget
-                    .reject(
-                        RequestMemoryComponent::DecodedBody,
-                        effective_decoded_limit.saturating_add(1),
-                    )
-                    .into_proxy_error(),
-            ));
-        }
-        Err(error) => return Err(StreamingResponsePreparationError::Protocol(error)),
-    };
-    if decoded.preserve_content_encoding {
-        return Err(StreamingResponsePreparationError::Protocol(
-            ProxyError::bad_gateway(
-                "unsupported, truncated, or invalid compressed upstream SSE response",
-            ),
-        ));
-    }
-    let body = match request_memory {
-        Some(budget) => budget
-            .retain_bytes(RequestMemoryComponent::DecodedBody, decoded.body)
-            .map_err(|error| StreamingResponsePreparationError::Memory(error.into_proxy_error()))?,
-        None => decoded.body,
-    };
-    drop(wire_memory);
+    let codings = super::request_governance::checked_response_codings(response_headers, &prefix)
+        .map_err(StreamingResponsePreparationError::Protocol)?;
+    let wire = stream::iter(
+        [Some(Bytes::from(prefix)), prefetched_remainder]
+            .into_iter()
+            .flatten()
+            .filter(|chunk| !chunk.is_empty())
+            .map(Ok),
+    )
+    .chain(inner)
+    .boxed();
+    // The existing first-event and idle deadlines now guard the decoded stream.
+    let inner = claude_compression::decode(wire, codings, decoded_limit, request_memory.cloned())
+        .map_err(StreamingResponsePreparationError::Memory)?;
     Ok(PreparedStreamingResponse {
-        inner: stream::once(async move { Ok::<Bytes, reqwest::Error>(body) }).boxed(),
+        inner,
         decoded: true,
     })
 }
@@ -34488,6 +34420,7 @@ enum StreamTimeoutKind {
     Idle,
 }
 
+#[derive(Debug)]
 enum StreamReadError {
     Upstream(reqwest::Error),
     Normalization(ProxyError),
@@ -38621,8 +38554,15 @@ mod tests {
                 1024 * 1024,
                 None,
             )
+            .await
+            .expect("prepare stream")
+            .inner
+            .try_collect::<Vec<_>>()
             .await,
-            Err(StreamingResponsePreparationError::Protocol(_))
+            Err(StreamReadError::Normalization(ProxyError {
+                status: StatusCode::BAD_GATEWAY,
+                ..
+            }))
         ));
         server.abort();
 
@@ -38643,8 +38583,15 @@ mod tests {
                 1024,
                 None,
             )
+            .await
+            .expect("prepare stream")
+            .inner
+            .try_collect::<Vec<_>>()
             .await,
-            Err(StreamingResponsePreparationError::Protocol(_))
+            Err(StreamReadError::Normalization(ProxyError {
+                status: StatusCode::BAD_GATEWAY,
+                ..
+            }))
         ));
         server.abort();
     }
@@ -38698,10 +38645,14 @@ mod tests {
             1024 * 1024,
             Some(&budget),
         )
+        .await
+        .expect("prepare stream")
+        .inner
+        .try_collect::<Vec<_>>()
         .await;
         assert!(matches!(
             result,
-            Err(StreamingResponsePreparationError::Memory(ref error))
+            Err(StreamReadError::Normalization(ref error))
                 if error.is_request_memory_exhausted()
         ));
         assert!(budget.is_exhausted());

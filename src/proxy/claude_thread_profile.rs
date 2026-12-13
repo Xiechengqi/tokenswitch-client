@@ -37,6 +37,14 @@ pub(crate) fn unavailable() -> ProxyError {
     }
 }
 
+/// Static cause labels only. Never include a session key or upstream content.
+pub(super) fn conflict(reason: &'static str) -> ProxyError {
+    ProxyError {
+        status: axum::http::StatusCode::CONFLICT,
+        message: format!("Claude Thread protocol state conflict ({reason}). Replay the full conversation with thread create"),
+    }
+}
+
 pub(crate) fn policy() -> String {
     let mut digest = Sha256::new();
     digest.update(crate::domain::claude_cli::CLAUDE_WIRE_PROFILE.id.as_bytes());

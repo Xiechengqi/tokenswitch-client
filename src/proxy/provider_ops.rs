@@ -441,13 +441,24 @@ impl ProviderExecution {
             )?
         };
         request.claude_tool_name_map = contract.tool_name_map;
+        // Only the evaluated Claude contract can supply this value. A generic
+        // request or account header must never override the managed identity.
+        let contract_user_agent = contract
+            .headers
+            .iter()
+            .find(|(name, _)| *name == "user-agent")
+            .map(|(_, value)| value.clone());
         for (name, value) in contract.headers {
             replace_header(&mut headers, name, &value);
         }
         let materialized_auth = self.materialize_auth(accounts)?;
         self.apply_auth(&mut headers, &mut endpoint, &materialized_auth)?;
         apply_account_header_overrides(&mut headers, &stored, accounts)?;
-        self.finalize_outbound_identity(&mut headers)?;
+        super::outbound_identity::finalize_with_claude_contract(
+            &self.plan,
+            &mut headers,
+            contract_user_agent,
+        )?;
         Ok(PreparedProviderRequest {
             adapter_request: request,
             endpoint,

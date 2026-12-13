@@ -28,6 +28,18 @@ pub(crate) fn reconcile_forced_tool_choice(body: &mut Value) {
 
 pub(crate) fn normalize_anthropic_cache_control(body: &mut Value, inject_defaults: bool) {
     normalize_with_defaults(body, inject_defaults.then_some("5m"));
+    // Only the final wire layout is authoritative. Earlier passes may still
+    // lose billing markers or move leading system turns.
+    let mut narrower = false;
+    for path in collect_cache_paths(body) {
+        if let Some(cc) = cache_control_mut(body, path).and_then(Value::as_object_mut) {
+            if cc.get("scope").and_then(Value::as_str) != Some("global") {
+                narrower = true;
+            } else if narrower {
+                cc.remove("scope");
+            }
+        }
+    }
 }
 
 pub(super) fn normalize_with_defaults(body: &mut Value, default_ttl: Option<&str>) {
@@ -51,6 +63,13 @@ pub(super) fn normalize_with_defaults(body: &mut Value, default_ttl: Option<&str
     }
     enforce_cache_control_limit(body, limit);
     normalize_cache_control_ttls(body);
+}
+
+pub(super) fn has_global_cache_prefix(body: &Value) -> bool {
+    collect_cache_paths(body).into_iter().any(|path| {
+        !matches!(path, CachePath::Tool(_))
+            && cache_control(body, path).is_some_and(|cc| cc["scope"] == "global")
+    })
 }
 
 pub(crate) fn has_extended_cache_ttl(body: &Value) -> bool {
@@ -152,11 +171,11 @@ fn inject_default_breakpoints(body: &mut Value, limit: usize, ttl: &str) {
         return;
     }
     // An injected short breakpoint ahead of a caller's long one would shorten it.
-    let long_message = paths.iter().copied().any(|p| {
+    let protected_message = paths.iter().copied().any(|p| {
         matches!(p, CachePath::Message(_, _))
-            && cache_control(body, p).is_some_and(|c| c["ttl"] == "1h")
+            && cache_control(body, p).is_some_and(|c| c["ttl"] == "1h" || c["scope"] == "global")
     });
-    if !long_message
+    if !protected_message
         && !paths
             .iter()
             .any(|path| matches!(path, CachePath::System(_)))
@@ -177,7 +196,9 @@ fn inject_default_breakpoints(body: &mut Value, limit: usize, ttl: &str) {
     let has_system = body["system"]
         .as_array()
         .is_some_and(|blocks| blocks.iter().any(cacheable_system_block));
-    if !long_message && !has_system && !paths.iter().any(|path| matches!(path, CachePath::Tool(_)))
+    if !protected_message
+        && !has_system
+        && !paths.iter().any(|path| matches!(path, CachePath::Tool(_)))
     {
         if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
             if let Some(tool) = tools
@@ -194,10 +215,23 @@ fn inject_default_breakpoints(body: &mut Value, limit: usize, ttl: &str) {
     if collect_cache_paths(body).len() >= limit {
         return;
     }
+    // A marker may follow a global prefix, but must not break that prefix
+    // when the final cached turn is an assistant message.
+    let last_global = paths.iter().rev().find_map(|&path| match path {
+        CachePath::Message(index, _)
+            if cache_control(body, path).is_some_and(|cc| cc["scope"] == "global") =>
+        {
+            Some(index)
+        }
+        _ => None,
+    });
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
-    for message in messages.iter_mut().rev() {
+    for (index, message) in messages.iter_mut().enumerate().rev() {
+        if last_global.is_some_and(|global| index < global) {
+            return;
+        }
         let role = message.get("role").and_then(Value::as_str);
         if role == Some("assistant") {
             continue;
@@ -722,6 +756,55 @@ mod tests {
             body["system"][0]["cache_control"],
             ephemeral_cache_control()
         );
+    }
+
+    #[test]
+    fn global_scope_uses_final_order_without_widening_or_losing_options() {
+        let global =
+            json!({"type":"ephemeral","scope":"global","ttl":"5m","evict_on_complete":true});
+        let mut body = json!({
+            "tools":[{"cache_control":global}],
+            "system":[{"cache_control":{"type":"ephemeral","scope":"organization"}}],
+            "messages":[{"role":"user","content":[{"type":"text","text":"a","cache_control":global},{"type":"text","text":"b"}]}],
+            "cache_control":global
+        });
+        normalize_anthropic_cache_control(&mut body, true);
+        assert_eq!(body["tools"][0]["cache_control"], global);
+        assert_eq!(body["system"][0]["cache_control"]["scope"], "organization");
+        for cc in [
+            &body["messages"][0]["content"][0]["cache_control"],
+            &body["cache_control"],
+        ] {
+            assert_eq!(
+                cc,
+                &json!({"type":"ephemeral","ttl":"5m","evict_on_complete":true})
+            );
+        }
+        let once = body.clone();
+        normalize_anthropic_cache_control(&mut body, true);
+        assert_eq!(body, once);
+        let mut protected = json!({"thread":{"type":"create"},"system":[{"type":"text","text":"s"}],
+            "messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"hello","cache_control":global}]}]});
+        normalize_anthropic_cache_control(&mut protected, true);
+        assert_eq!(
+            protected["messages"][1]["content"][0]["cache_control"],
+            global
+        );
+        assert_eq!(count(&protected), 1);
+        protected["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"later"}));
+        normalize_anthropic_cache_control(&mut protected, true);
+        assert_eq!(
+            protected["messages"][1]["content"][0]["cache_control"],
+            global
+        );
+        assert_eq!(
+            protected["messages"][2]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(count(&protected), 2);
     }
 
     #[test]

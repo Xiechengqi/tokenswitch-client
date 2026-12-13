@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) fn incomplete_stop_reason(reason: Option<&str>) -> bool {
     matches!(

@@ -7,6 +7,14 @@ pub(super) fn finalize_headers(
     plan: &ProviderRuntimePlan,
     headers: &mut Vec<(String, String)>,
 ) -> Result<(), ProxyError> {
+    finalize_with_claude_contract(plan, headers, None)
+}
+
+pub(super) fn finalize_with_claude_contract(
+    plan: &ProviderRuntimePlan,
+    headers: &mut Vec<(String, String)>,
+    contract_user_agent: Option<String>,
+) -> Result<(), ProxyError> {
     match plan.outbound_identity_policy {
         OutboundIdentityPolicy::ServerIdentity => {
             set_user_agent(headers, crate::provider_identity::server_user_agent());
@@ -29,7 +37,7 @@ pub(super) fn finalize_headers(
             if family == ManagedIdentityFamily::GeminiCli {
                 return Err(ProxyError::bad_request("Gemini CLI identity is retired"));
             }
-            finalize_managed_identity(family, headers);
+            finalize_managed_identity(family, headers, contract_user_agent);
         }
         OutboundIdentityPolicy::ManagedVersion { .. } => {
             return Err(ProxyError::bad_request("Antigravity OAuth is retired"))
@@ -39,10 +47,14 @@ pub(super) fn finalize_headers(
     Ok(())
 }
 
-fn finalize_managed_identity(family: ManagedIdentityFamily, headers: &mut Vec<(String, String)>) {
+fn finalize_managed_identity(
+    family: ManagedIdentityFamily,
+    headers: &mut Vec<(String, String)>,
+    contract_user_agent: Option<String>,
+) {
     match family {
         ManagedIdentityFamily::ClaudeCode => {
-            set_user_agent(headers, crate::domain::claude_cli::claude_cli_user_agent());
+            set_user_agent(headers, contract_user_agent.unwrap_or_else(crate::domain::claude_cli::claude_cli_user_agent));
         }
         ManagedIdentityFamily::CodexCli => {
             crate::codex_identity::finalize_owned_headers(headers);

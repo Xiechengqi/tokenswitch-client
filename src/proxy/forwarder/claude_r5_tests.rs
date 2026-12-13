@@ -80,6 +80,9 @@ async fn claude_r5_probe(
                     "nested":{"type":"function_call","name":alias}}}]);
                 message["stop_reason"] = json!("tool_use");
             }
+            if body.pointer("/thread/type").and_then(Value::as_str)==Some("continue") {
+                message["id"]=json!("msg_signed_second");
+            }
             let streaming = body["stream"] == true;
             capture.lock().unwrap().push((headers, body));
             if streaming {
@@ -291,6 +294,13 @@ async fn claude_r5_cache_betas_and_two_turn_alias_keep_business_payload_opaque()
             }
         }
         let followup = &observed[2].1;
+        // Billing CCH depends on the whole body. The cacheable prefix after
+        // billing should stay stable when the same client submits a tool result.
+        assert_eq!(
+            observed[1].1["system"].as_array().unwrap()[1..],
+            followup["system"].as_array().unwrap()[1..]
+        );
+        assert_eq!(observed[1].1["tools"], followup["tools"]);
         assert_eq!(followup["tools"][0]["name"], alias);
         assert_eq!(followup["messages"][1]["content"][0]["name"], alias);
         assert_eq!(followup["messages"][1]["content"][0]["input"], input_value);
@@ -448,6 +458,88 @@ async fn claude_native_messages_preserve_safeguard_results_in_json_and_terminal_
             .unwrap()
             .split(',')
             .any(|beta| beta.trim() == "dangerous-tool-use-2026-09-03"));
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn claude_thread_signed_followup_uses_create_betas_and_native_software_headers() {
+    for streaming in [false, true] {
+        let mut reply = claude_r5_fixture()["nativeResponse"].clone();
+        reply["id"] = json!("msg_signed_first");
+        reply["model"] = json!("claude-opus-5-5");
+        reply["content"] = json!([{"type":"text","text":"ok"}]);
+        let (url, observed, server) = claude_r5_probe(reply, false).await;
+        let name = format!("claude-signed-thread-{streaming}");
+        let state = forwarder_test_state(&name);
+        let provider = install_claude_oauth_forwarder_test_provider(&state, &name, url).await;
+        install_bound_test_share(
+            &state,
+            &name,
+            AppKind::Claude,
+            ProviderType::ClaudeOAuth,
+            &provider,
+        )
+        .await;
+        let mut headers = deepseek_forwarder_headers(&name, "test-signed-session");
+        headers.extend(claude_r5_native_headers());
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.345 (external, cli)"),
+        );
+        headers.insert(
+            "x-stainless-package-version",
+            HeaderValue::from_static("0.130.0"),
+        );
+        let mut input = json!({"stream":streaming,"model":"claude-opus-5-5","max_tokens":128,
+            "metadata":{"session_id":"test-signed-session"},"thread":{"type":"create"},
+            "messages":[{"role":"user","content":"start"}]});
+        for turn in 0..2 {
+            if turn == 1 {
+                input["thread"] =
+                    json!({"type":"continue","previous_message_id":"msg_signed_first"});
+                input["messages"] = json!([{"role":"assistant","content":[{"type":"thinking","thinking":"past","signature":"intact"}]},
+                    {"role":"user","content":"next"}]);
+            }
+            let response = forward(
+                state.clone(),
+                ProxyRoute::ClaudeMessages,
+                None,
+                headers.clone(),
+                Bytes::from(input.to_string()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = collect_response_body(response).await;
+            if streaming {
+                let events = claude_r5_events(&bytes);
+                assert!(events.iter().any(|e| e["type"] == "message_stop"));
+                assert!(!events.iter().any(|e| e["type"] == "error"));
+            }
+        }
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.len(), 2);
+        let beta = &observed[0].0["anthropic-beta"];
+        assert_eq!(beta, &observed[1].0["anthropic-beta"]);
+        assert!(beta
+            .to_str()
+            .unwrap()
+            .contains("thinking-binding-controls-2026-08-01"));
+        assert!(observed[0].1.get("thinking").is_none());
+        assert_eq!(
+            observed[1].1["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block"
+        );
+        assert_eq!(
+            observed[1].1["messages"][0]["content"][0]["signature"],
+            "intact"
+        );
+        for (actual, _) in observed.iter() {
+            for key in ["user-agent", "x-stainless-package-version"] {
+                assert_eq!(actual[key], headers[key]);
+            }
+        }
         server.abort();
     }
 }

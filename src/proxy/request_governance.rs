@@ -159,21 +159,17 @@ pub(super) fn decode_response_body_for_proxy(
     }
 }
 
-pub(super) fn decode_response_body_for_proxy_with_limit(
+pub(super) fn checked_response_codings(
     headers: &HeaderMap,
-    body: Bytes,
-    decoded_limit: usize,
-) -> Result<ResponseDecodeResult, ProxyError> {
-    if body.len() > decoded_limit {
-        return Err(decoded_response_body_too_large(decoded_limit));
-    }
+    prefix: &[u8],
+) -> Result<Vec<String>, ProxyError> {
     if response_content_encoding_header_invalid(headers) {
         return Err(ProxyError::bad_gateway(
             "invalid upstream response content-encoding header",
         ));
     }
     let declared_codings = content_encoding_tokens(headers);
-    let sniffed_codings = sniff_response_coding(&body);
+    let sniffed_codings = sniff_response_coding(prefix);
     if declared_codings.is_none()
         && sniffed_codings.is_some()
         && !extended_response_decoding_enabled()
@@ -182,12 +178,7 @@ pub(super) fn decode_response_body_for_proxy_with_limit(
             "headerless compressed upstream response decoding is disabled",
         ));
     }
-    let Some(codings) = declared_codings.or(sniffed_codings) else {
-        return Ok(ResponseDecodeResult {
-            body,
-            preserve_content_encoding: false,
-        });
-    };
+    let codings = declared_codings.or(sniffed_codings).unwrap_or_default();
     if codings.len() > MAX_CONTENT_CODING_LAYERS {
         return Err(ProxyError::bad_gateway(format!(
             "upstream response content-encoding exceeds the {MAX_CONTENT_CODING_LAYERS} layer limit"
@@ -200,6 +191,24 @@ pub(super) fn decode_response_body_for_proxy_with_limit(
         return Err(ProxyError::bad_gateway(
             "unsupported upstream response content-encoding",
         ));
+    }
+    Ok(codings)
+}
+
+pub(super) fn decode_response_body_for_proxy_with_limit(
+    headers: &HeaderMap,
+    body: Bytes,
+    decoded_limit: usize,
+) -> Result<ResponseDecodeResult, ProxyError> {
+    if body.len() > decoded_limit {
+        return Err(decoded_response_body_too_large(decoded_limit));
+    }
+    let codings = checked_response_codings(headers, &body)?;
+    if codings.is_empty() {
+        return Ok(ResponseDecodeResult {
+            body,
+            preserve_content_encoding: false,
+        });
     }
     match decode_content_codings_bounded(body.clone(), &codings, decoded_limit) {
         Ok(decoded) => Ok(ResponseDecodeResult {

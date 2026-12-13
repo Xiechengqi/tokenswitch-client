@@ -2,6 +2,76 @@
 use super::ProxyError;
 use serde_json::{json, Value};
 
+/// Validate before an OAuth rewrite can move a system instruction into history.
+/// Directive blocks in message content have independent capability gates.
+pub(super) fn prepare_instructions_and_search(body: &mut Value) -> Result<(), ProxyError> {
+    let text_block = |block: &Value| block["type"] == "text" && block["text"].is_string();
+    match &body["system"] {
+        Value::Null | Value::String(_) => {}
+        Value::Array(blocks) => {
+            if let Some(index) = blocks.iter().position(|block| !text_block(block)) {
+                return Err(ProxyError::bad_request(format!(
+                    "system.{index} must be a text block for Claude OAuth"
+                )));
+            }
+        }
+        block if text_block(block) => {}
+        _ => {
+            return Err(ProxyError::bad_request(
+                "Claude OAuth system must contain text or text blocks",
+            ))
+        }
+    }
+    if body["model"]
+        .as_str()
+        .and_then(crate::domain::claude_models::claude_model_capability)
+        .is_some_and(|m| !m.mid_conversation_system)
+    {
+        let mut history = false;
+        for (index, turn) in body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            match turn["role"].as_str() {
+                Some("user" | "assistant") => history = true,
+                Some("system" | "developer")
+                    if history
+                        && (turn["content"].is_string()
+                            || turn["content"].as_array().is_some_and(|blocks| {
+                                blocks.iter().any(|block| block["type"] == "text")
+                            })) =>
+                {
+                    return Err(ProxyError::bad_request(format!(
+                        "messages.{index}.role: selected Claude model does not support mid-conversation system text"
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+    for tool in body
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let builtin = tool["type"]
+            .as_str()
+            .and_then(|kind| kind.strip_prefix("web_search_"))
+            .is_some_and(|date| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()));
+        if builtin {
+            for key in ["allowed_domains", "blocked_domains"] {
+                if tool[key].as_array().is_some_and(Vec::is_empty) {
+                    tool.as_object_mut().unwrap().remove(key);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn is_unsigned_blank_thinking(block: &Value) -> bool {
     block.get("type").and_then(Value::as_str) == Some("thinking")
         && block
@@ -58,7 +128,7 @@ pub(crate) fn strip_unsigned_blank_thinking(body: &mut Value) -> Result<usize, P
     Ok(removed)
 }
 
-pub(crate) fn apply_preserved_thinking_binding(body: &mut Value) -> bool {
+pub(super) fn may_apply_preserved_thinking_binding(body: &Value) -> bool {
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -87,6 +157,13 @@ pub(crate) fn apply_preserved_thinking_binding(body: &mut Value) -> bool {
         {
             return false;
         }
+    }
+    true
+}
+
+pub(crate) fn apply_preserved_thinking_binding(body: &mut Value) -> bool {
+    if !may_apply_preserved_thinking_binding(body) {
+        return false;
     }
     let signed = body
         .get("messages")

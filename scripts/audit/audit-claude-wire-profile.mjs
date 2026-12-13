@@ -168,6 +168,16 @@ for (const beta of required280Betas) {
     fail(`2.1.280 beta ${beta} is not paired across contract and runtime`);
   }
 }
+const provenanceBeta = "tool-provenance-2026-10-26";
+const messageMatrix = profile.betaMatrices.messages;
+if (
+  !messageMatrix.shapeGated.includes(provenanceBeta) ||
+  !oauthSource.includes(provenanceBeta) ||
+  messageMatrix.shapeRules?.toolProvenance?.countTokens !== false ||
+  JSON.stringify(profile.betaMatrices.countTokens).includes(provenanceBeta)
+) {
+  fail("tool provenance must remain scoped to Messages");
+}
 const opus55 = profile?.modelCatalog?.capabilitiesByModel?.["claude-opus-5-5"];
 if (
   !profile?.modelCatalog?.models?.includes("claude-opus-5-5") ||

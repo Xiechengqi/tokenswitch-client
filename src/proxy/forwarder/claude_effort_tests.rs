@@ -213,9 +213,12 @@ async fn claude_share_effort_preserved_after_located_tool_repair() {
                 body.pointer("/messages/0/content").and_then(Value::as_str) == Some("after start");
             let ambiguous =
                 body.pointer("/messages/0/content").and_then(Value::as_str) == Some("ambiguous");
+            let extra_model = body["messages"][2]["content"][1]["model"] == "foreign";
             capture.lock().unwrap().push(body);
-            if invalid_signature {
-                let message = if ambiguous {
+            if invalid_signature || extra_model {
+                let message = if extra_model {
+                    "messages.2.content.1.tool_use.model: Extra inputs are not permitted"
+                } else if ambiguous {
                     "invalid signature"
                 } else {
                     "messages.2.content.1.tool_use.extra_content: Extra inputs are not permitted"
@@ -253,8 +256,13 @@ async fn claude_share_effort_preserved_after_located_tool_repair() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let share_id = "claude-effort-retry";
     let state = claude_effort_share(share_id, url).await;
-    for streaming in [false, true] {
-        let body = json!({
+    for (streaming, field) in [
+        (false, "extra_content"),
+        (true, "extra_content"),
+        (false, "model"),
+        (true, "model"),
+    ] {
+        let mut body = json!({
             "model":"claude-fable-5-2", "metadata":{"session_id":"effort-retry"}, "max_tokens":64, "stream":streaming,
             "thinking":{"type":"between_tools"}, "output_config":{"effort":"low"},
             "messages":[{"role":"user","content":"first"},
@@ -262,7 +270,13 @@ async fn claude_share_effort_preserved_after_located_tool_repair() {
                 {"role":"assistant","content":[{"type":"thinking","thinking":"past","signature":"test-signature"},{"type":"tool_use","id":"toolu_one","name":"Read","input":{"p":"a"},"extra_content":{"google":{"thought_signature":"foreign"}}}]},
                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_one","content":"ok"}]}]
         });
-        let id = format!("effort-retry-{streaming}");
+        if field == "model" {
+            let tool = &mut body["messages"][2]["content"][1];
+            tool.as_object_mut().unwrap().remove("extra_content");
+            tool["model"] = json!("foreign");
+            tool["input"]["model"] = json!("business");
+        }
+        let id = format!("effort-retry-{streaming}-{field}");
         assert_eq!(
             assert_claude_share_effort(&state, share_id, &id, &body, Some("low"), Some("low"))
                 .await,
@@ -275,7 +289,7 @@ async fn claude_share_effort_preserved_after_located_tool_repair() {
         expected["messages"][2]["content"][1]
             .as_object_mut()
             .unwrap()
-            .remove("extra_content");
+            .remove(field);
         assert_eq!(expected["messages"], attempts[1]["messages"]);
         assert_eq!(expected["thinking"], attempts[1]["thinking"]);
         for wire in attempts.drain(..) {

@@ -114,6 +114,8 @@ Claude OAuth 模型发现不调用 Anthropic，也不会为了列模型刷新 to
 - `claude-opus-4-8`
 - `claude-sonnet-5`
 - `claude-opus-5-5`
+- `claude-sonnet-5-5`
+- `claude-haiku-5-5`
 
 Share 响应同时公开 `source=claude_code_wire_profile`、`stale=false` 和 capture 的 `fetchedAtMs`。更新 Claude Code wire profile 时必须一起 review capture、Rust 常量、beta 矩阵、endpoint identity 和模型目录，不能只改 User-Agent 字符串。
 
@@ -121,11 +123,19 @@ Share 响应同时公开 `source=claude_code_wire_profile`、`stale=false` 和 c
 
 客户端分类采用 fail-closed 多信号：精确 Claude CLI User-Agent、`x-app=cli|cli-bg`、metadata/session 关系和 beta/body profile 必须共同成立，才进入 Native CLI、SDK CLI、VSCode 或 helper 最小修改路径。UA 或 billing 单信号不能伪装成 native；不确定请求按第三方 Anthropic 客户端处理。确认的 native/helper 请求不会被补入 `tools: []`、默认 `max_tokens` 或 identity block；必要的 signed-history thinking binding、schema 校验、失效搜索引用清理、credential-scoped beta 与最终 CCH 仍生效。可用 `TOKENSWITCH_CLAUDE_NATIVE_PASSTHROUGH=disabled` 强制回到第三方规范化路径。
 
+原生推理请求通过多信号分类后，只有一个合法的 User-Agent、公开版本达到托管基线、与 billing 声明相符且无管理员版本覆盖时，才沿用客户端的 CLI 和 Stainless 软件版本。否则统一使用托管软件头。平台及重试字段沿用原有白名单。普通客户端、OAuth 刷新与账号资料请求不能改变这项决策。
+
 确认的 native 请求若在历史开头带 system/developer 文本 turn，会把可提升的文本块移到顶层 `system`，但同一原消息上的 `output_config` 等消息级字段及非文本内容块必须留在原位置；纯文本且无其他字段的原消息才可删除。混合消息拆分在最终 CCH 前完成，避免努力档位或未来扩展块因文本提升而静默丢失。该本地保真规则不表示 Anthropic 已验证接受所有未来块形状；未获支持的形状仍由上游判定。
 
 Claude OAuth 出站 Messages/count_tokens 会在最终 CCH 之前，仅对历史 `tool_use.id` 与 `tool_result.tool_use_id` 的非空、非 `[A-Za-z0-9_-]` 字符串建立请求内确定性别名；相同原 ID 的调用和结果共用别名，已有合法 ID 保持原字节且占用其名字空间，别名碰撞顺延到未使用值。其他 `id` 字段及空值不据此改写。该局部修复针对推荐参考的 Claude 工具 ID 约束，不把外部项目的 Devin 编码/还原协议迁入本 Server；真实 OAuth 接受性仍待 receipt。
 
 Messages beta 由确定顺序的 capability engine 生成，未知客户端 beta 不透传。2.1.280 新增的 per-turn control/timing、mid-conversation tool changes、inline tools、system clear-at、dangerous tool safeguards、thinking binding/resumption 和 prompt cache eviction 均按模型能力、正文形状或显式请求 gate；Opus 5.5 自动启用 per-turn control，timing 只在顶层/消息级 `output_config.timing` 或显式请求时启用。Opus 5.5 的 OpenAI ingress reasoning 转换也读取同一 capability registry：显式 disabled/none 会收敛为 adaptive/low，避免发送该模型拒绝的 `thinking.type=disabled`。`thinking-display-updates-2026-08-18` 只在 `thinking.display="updates"` 时加入并与 redact beta 互斥。普通工具数组不触发 advanced-tool-use；只有审计过的 regex/BM25 tool-search 类型或 `defer_loading=true`（含 `custom.defer_loading`）才加入。Advisor 只识别精确的 `tools[].type=advisor_20260301`。普通 OAuth Messages 不再无条件获得 fallback-credit；只有显式 beta、有效 `fallback_credit_token` 或已获准保留的 OAuth `fallbacks` 才加入。服务端不会主动开启 model fallback：数组和 `default` 分别要求客户端显式请求匹配的 server-side-fallback beta；错配和 `count_tokens` fallback 字段均在最终 CCH 前移除。`count_tokens` 使用独立小集合，不继承 generation-only beta。模型目录、发现 metadata、reasoning 转换和 beta engine 共用 versioned capability registry；未知模型不乐观注入 model-gated beta。可用 `TOKENSWITCH_CLAUDE_BETA_PROFILE=minimal` 回退到最小服务端 profile，不改变账号绑定。
+
+常规第三方 Messages 加入 `tool-provenance-2026-10-26`。原生客户端只在明确请求时携带，辅助请求、探测及 CountTokens 排除该标识。禁用思考、已知不支持 effort 的模型和辅助请求不附加 effort beta。第三方 Messages 未指定输出上限时使用当前模型目录的值，例如 Haiku 4.5 为 64,000。内置网页搜索工具会清理空域名列表，保留非空限制。顶层 system 非文本块或已知模型不支持的对话中途系统文本会在出站前返回带位置的 400。
+
+支持保留签名历史的模型在 Thread 创建时预留 thinking binding beta。首次请求没有签名历史时不会因此注入 thinking。后续使用创建时成功的 beta 快照，旧快照缺少必要能力时返回 409 和静态原因，调用方可用完整历史重新创建 Thread。
+
+最终缓存检查在计费块清理与系统指令调整之后、CCH 之前执行。按 tools、system、messages、顶层自动缓存的顺序，`scope=global` 只保留在连续前缀。后续冲突断点仅移除 scope。缓存驱逐判断只读协议字段，不扫描工具参数。OpenCode 等客户端应使用独立的显式会话标识区分同首句的会话与子会话。
 
 顶层自动缓存和 tools、system、messages 中的显式标记共用 4 个缓存断点。Thread 请求预留一个位置。最后可缓存块已有标记时合并同一位置的设置，再按上游次序规范化 TTL。`TOKENSWITCH_CLAUDE_CACHE_REWRITE=disabled` 可关闭最终的缓存规范化。Provider 的可选缓存注入也使用这套预算。
 
@@ -136,6 +146,8 @@ Claude OAuth 的 `count_tokens` 先校验会话，再从正文去掉 `metadata` 
 第三方请求的默认 tool 缓存断点只落在最后一个非 deferred tool；`defer_loading=true` 与 `custom.defer_loading=true` 都不接收自动注入。若全部工具都 deferred，则不注入 tool 断点，仍可在最近 user message 注入滚动断点。客户端显式提供的 tool 缓存标记不会因本规则被改写或删除。当前 Responses `tool_search` 仍经兼容式 `tool_search` 函数桥，不等同于上游原生 tool-search；显式 `execution=server` 等非客户端执行的声明与历史调用/结果会在 Responses→Anthropic 转换前返回 400，不能伪装成客户端可执行函数。缺省 execution 的既有兼容形状和显式 `client` 保持。原生开关、模型/credential 能力与请求内固定决策须另行差分和真实接受性验证后才能开放。
 
 请求类别 cache matrix 进一步区分 main、subagent、probe/title helper、native helper 与 `count_tokens`：main native 保留 extended profile；subagent 默认回到 5m，但 body/header 明确请求 1h 时保留；probe/helper 总是抑制 1h；`count_tokens` 不发 generation-only extended TTL。判断只扫描受支持的 cache-control 位置，不把历史正文中的任意同名字段当成 TTL 请求。
+
+Claude OAuth 兼容转换支持 Chat 和 Responses 的 `allowed_tools`，仅向上游声明白名单内可表达的工具。空列表、缺失声明、歧义选择或无法表达的模式返回 400。Responses 历史按筛选前的完整声明解析，直接声明优先，只有唯一且类型匹配的子工具可恢复缺失的 namespace。JSON 和 SSE 响应共用筛选后的映射。此路径没有新增可创建的 Provider 或绑定。
 
 OpenAI Chat/Responses 转 Claude 时，只有 `response_format=json_object|json_schema` 或 Responses `text.format` 会加入 Claude-scoped structured-output system instruction，并保留已有 operator instructions；普通 text 请求不改写。OpenAI Chat 流转 Anthropic 时，tool/text/reasoning block 采用严格单开块状态机，交错内容与后续 tool 在当前 tool 结束后按序释放。Claude 流转 OpenAI Chat 时，usage 从 `message_start` 与多个 `message_delta` 按字段合并；原始下游明确 `stream_options.include_usage=true` 才在 finish 后、`[DONE]` 前得到唯一 `choices: []` usage tail，显式零和 cache read/write 均保留。失败前局部 usage 仍由 server-side accumulator 写入失败记录，不重复计费。
 
@@ -176,7 +188,7 @@ Anthropic 的主动 `/api/oauth/usage` 响应不保证包含 Fable 独立周窗�
 
 Claude 429 不再默认升级为账号 cooldown：明确 unified 5h/7d `rejected` 会通过 AccountStore CAS 写当前账号 cooldown；只有 Fable 请求同时满足 `7d_oi=rejected` 且 5h/7d 均为 `allowed` 或 `allowed_warning`，才归为 Fable-only，并写入只阻断 Fable family 的账号 `claude_fable_7d_oi` capacity-pool marker；存在 Share 时同时写当前 Share+model cooldown。它不会阻断同账号的 Sonnet/Opus 等共享窗口模型。`unified=rejected` 或 `7d_oi=rejected` 但共享窗口缺失/不明确时保守归为账号 cooldown。普通 `Retry-After` 和未知 429 只写当前 Share+model cooldown；Fast credits/entitlement refusal 不写任何 cooldown。解析支持 RFC3339、epoch seconds、epoch milliseconds 和 HTTP-date，并对异常未来时间应用全局上限。429 不 replay、不换账号、不换 Provider、不换模型。
 
-统一响应解码支持 gzip/x-gzip、deflate、brotli 和 zstd，支持逗号分隔或重复 `Content-Encoding` 的最多 4 层堆叠；无 header 时只对强 gzip/zstd magic 做 sniff。每层和最终 body 均受累计大小限制。成功、错误、SSE 和 `count_tokens` 共用该治理入口；解码后失效的 `Content-Encoding`/`Content-Length` 不会继续透传。普通无压缩 SSE 只预读足够判断 magic 的最多 4 字节后继续增量转发，因此仍保留首事件、idle timeout 和客户端取消语义；只有明确压缩或强 magic 命中的 SSE 才在 64 MiB 上限内缓冲解码，截断、未知编码或解压超限返回不含上游正文的 `502`，不会透明重放。可用 `TOKENSWITCH_RESPONSE_EXTENDED_DECODING=disabled` 关闭 br/zstd/magic 扩展，gzip/x-gzip/deflate 的既有显式编码解码仍保留。
+统一响应解码支持 gzip/x-gzip、deflate、brotli 和 zstd，支持逗号分隔或重复 `Content-Encoding` 的最多 4 层堆叠；无 header 时只对强 gzip/zstd magic 做 sniff。每层和最终 body 均受累计大小限制。成功、错误、SSE 和 `count_tokens` 共用该治理入口；解码后失效的 `Content-Encoding`/`Content-Length` 不会继续透传。普通无压缩 SSE 只预读足够判断 magic 的最多 4 字节后继续增量转发，因此仍保留首事件、idle timeout 和客户端取消语义；压缩 SSE 采用按需增量解码，传输层和逐层输出均受累计上限及请求内存预算约束。普通事件可先交付，完成终态的分块等待压缩尾部检查。未知编码、截断或超限在发送响应前返回错误，流开始后按现有失败终态处理，不公布成功快照，不透明重放。可用 `TOKENSWITCH_RESPONSE_EXTENDED_DECODING=disabled` 关闭 br/zstd/magic 扩展，gzip/x-gzip/deflate 的既有显式编码解码仍保留。
 
 高风险行为按 wire profile 独立回滚：CCH、beta profile、native passthrough、cache rewrite、扩展响应解码、setup-token、dateline 和 tool alias 均有单独开关。Claude 429 scope classifier 不提供会重新启用“普通 429 写账号 cooldown”的 legacy 开关，因为该旧行为会在单账号场景错误阻断其他模型；必要时只能回滚完整版本。TLS/header-order 模拟因没有可重复拒绝证据而未实现，也没有伪造一个无效开关。
 
@@ -186,7 +198,7 @@ Claude 429 不再默认升级为账号 cooldown：明确 unified 5h/7d `rejected
 | --- | --- | --- | --- |
 | 建连失败 | 最多重放 1 次 | 有界重放 | 原 Provider、原账号 |
 | 401 且账号支持刷新 | 强制刷新后重放 1 次 | 强制刷新后重放 1 次 | 原 Provider、原账号 |
-| HTTP 400 或流开头的 `invalid_request_error` 明确指向历史 assistant `tool_use` 的异源签名字段 | 只移除被拒绝的字段并重放 1 次 | 不适用 | 原 Provider、原账号 |
+| HTTP 400 或流开头的 `invalid_request_error` 明确指向历史 assistant `tool_use` 的异源签名字段，或明确拒绝额外的 `tool_use.model` 字段 | 只移除被拒绝的字段并重放 1 次 | 不适用 | 原 Provider、原账号 |
 | header/首事件超时 | 不重放 | 有界重放 | 不跨账号 |
 | 响应 body 读取失败 | 不重放 | 有界重放 | 不跨账号 |
 | 429 / 529 | 不重放 | 不重放 | 原 Provider、原账号 |
@@ -239,7 +251,7 @@ Prometheus 标签禁止包含账号 ID、Provider ID 或 request ID；这些实�
 
 ## 真实账号验收
 
-真实验收分为 `oauth_inference`、`max_5x_plan`、`max_20x_plan`、`fable_5_1`、`opus_5_5` 和 `fable_5_2` 六个互相独立的 operation。`claude-oauth-real.mjs` 仍可先做低成本 probe，但 probe 输出不能提升 live 状态：
+真实验收分为 `oauth_inference`、`max_5x_plan`、`max_20x_plan`、`fable_5_1`、`opus_5_5`、`fable_5_2`、`sonnet_5_5` 和 `haiku_5_5` 八个互相独立的 operation。`claude-oauth-real.mjs` 仍可先做低成本 probe，但 probe 输出不能提升 live 状态：
 
 ```bash
 SERVER_URL='https://server.example.com' \
@@ -276,13 +288,13 @@ CLAUDE_OAUTH_INFERENCE_REAL_RECEIPT_FILE='/private/claude-oauth-inference.json' 
 node scripts/smoke/claude-real-receipt.mjs --operation oauth_inference
 ```
 
-其他 operation 使用 `.env.example` 中各自的 Max 5x、Max 20x、Fable 5.1、Opus 5.5 和 Fable 5.2 变量。validator 先核对当前 Git commit、唯一 Claude OAuth Account generation、`oauth.claude_messages` Provider、明确 Share binding 和精确模型；计划 operation 还会强制刷新并绑定 fresh canonical plan projection。`oauth_inference` 因要求同账号首次 401 恢复，Max 5x/20x 与 Fable 5.1/5.2 因要求套餐或刷新证据，均只接受控制面明确投影为 `refreshable_oauth` 且持有 refresh token 的 Account；验收开始和结束都复核，缺能力字段或凭据丢失即失败。Opus 5.5 没有上述恢复/套餐检查，仍可用 `access_only_setup_token` 单独验收，不能把其他 operation 的凭据门槛无条件套给它。Fable 5.1/5.2 分别要求精确模型及独立 receipt，使用明确的 Max 20x 测试账号；不能由普通模型、另一个 Fable 版本或仅有计划解析结果替代，也不据此判定其他套餐没有模型权益。
+其他 operation 使用 `.env.example` 中各自的 Max 5x、Max 20x、Fable 5.1、Opus 5.5、Fable 5.2、Sonnet 5.5 和 Haiku 5.5 变量。validator 先核对当前 Git commit、唯一 Claude OAuth Account generation、`oauth.claude_messages` Provider、明确 Share binding 和精确模型；计划 operation 还会强制刷新并绑定 fresh canonical plan projection。`oauth_inference` 因要求同账号首次 401 恢复，Max 5x/20x 与 Fable 5.1/5.2 因要求套餐或刷新证据，均只接受控制面明确投影为 `refreshable_oauth` 且持有 refresh token 的 Account；验收开始和结束都复核，缺能力字段或凭据丢失即失败。Opus 5.5、Sonnet 5.5 和 Haiku 5.5 可分别使用 `access_only_setup_token` 验收，各自需要精确模型和独立回执。Fable 5.1/5.2 分别要求精确模型及独立 receipt，使用明确的 Max 20x 测试账号；不能由普通模型、另一个 Fable 版本或仅有计划解析结果替代，也不据此判定其他套餐没有模型权益。
 
-Share 控制面投影的 `bindings` 已包含 `share.app` 主条目，不把主字段再当作额外绑定。六项 validator 均要求 Claude App 在原始 `bindings` 中恰好一条匹配所选 Provider，并核对主字段与其对应的唯一条目一致；Share 还须明确 `enabled=true/status=active`。重复、冲突或停用时在模型目录请求前失败关闭。此项只约束验收证据，不改变生产 Share 路由，也不使控制面多次读取成为原子快照。
+Share 控制面投影的 `bindings` 已包含 `share.app` 主条目，不把主字段再当作额外绑定。每项 validator 均要求 Claude App 在原始 `bindings` 中恰好一条匹配所选 Provider，并核对主字段与其对应的唯一条目一致；Share 还须明确 `enabled=true/status=active`。重复、冲突或停用时在模型目录请求前失败关闭。此项只约束验收证据，不改变生产 Share 路由，也不使控制面多次读取成为原子快照。
 
-六项 validator 还要求控制面按真实 `ProviderView` 明确给出顶层 `revision` 与 runtime `providerRevision`：两者均为非负安全整数且相等；Share `configRevision` 也必须明确为非负安全整数，runtime `runtimeFingerprint` 必须是非空白字符串。旧 mock 的虚构顶层 `providerRevision`、缺失或冲突的真实两份 revision 不能补齐 receipt 作用域；字段不完整时在模型目录请求前拒绝。此检查只保证本地证据作用域的字段完整性，不证明厂商接受性或跨 API 原子快照。
+每项 validator 还要求控制面按真实 `ProviderView` 明确给出顶层 `revision` 与 runtime `providerRevision`：两者均为非负安全整数且相等；Share `configRevision` 也必须明确为非负安全整数，runtime `runtimeFingerprint` 必须是非空白字符串。旧 mock 的虚构顶层 `providerRevision`、缺失或冲突的真实两份 revision 不能补齐 receipt 作用域；字段不完整时在模型目录请求前拒绝。此检查只保证本地证据作用域的字段完整性，不证明厂商接受性或跨 API 原子快照。
 
-六项 receipt 的 `recordedAt` 均须在最终接受时仍处于 24 小时窗口；Max 5x、Max 20x、Fable 5.1/5.2 的 canonical plan `observedAt` 还须处于 15 分钟窗口。validator 在末次 Account/Provider/Share 复核后，以同一时刻再次检查两类证据，期间过期即拒绝。Opus 5.5 和普通 OAuth inference 不会被套上套餐时间门槛。这只是私有验收时效规则，不改变生产 Claude wire，也不是跨 API 原子快照。
+各项 receipt 的 `recordedAt` 均须在最终接受时仍处于 24 小时窗口；Max 5x、Max 20x、Fable 5.1/5.2 的 canonical plan `observedAt` 还须处于 15 分钟窗口。validator 在末次 Account/Provider/Share 复核后，以同一时刻再次检查两类证据，期间过期即拒绝。Opus 5.5、Sonnet 5.5、Haiku 5.5 和普通 OAuth inference 无需检查套餐采样时间。这只是私有验收时效规则，不改变生产 Claude wire，也不是跨 API 原子快照。
 
 私有 receipt 在任何控制面请求前由只读描述符限量读取；读取前后还比较同一文件的 dev/inode、链接数、大小、权限及纳秒级 mtime/ctime。普通等长原位改写即使发生在首次读取后、EOF 检查前，也会失败关闭。这是文件快照稳定性门槛，不保证元数据可复原的并发对手面前具有原子视图，也不证明部署 commit 与本地 HEAD 一致。
 
@@ -290,11 +302,11 @@ Share 控制面投影的 `bindings` 已包含 `share.app` 主条目，不把主�
 
 最终文件复核还会通过 `O_NOFOLLOW` 只读描述符重新读取至多 1 MiB 的完整 receipt 原始字节及 EOF，并与最初验收的字节逐一比较；读前、读后及配置路径的文件身份也继续复核。各 operation 的对抗 fixture 在控制面请求期间等长改写文件、让末次元数据读取返回旧值时，旧流程会错误接受，现在全部脱敏拒绝。元数据伪装只用于验证内容不能由元数据替代，并不表示普通用户能恢复真实 `ctime`；末次检查后的并发变化及跨 API 原子性仍不由此保证，离线 fixture 也不能提升真实 Anthropic 接受性。
 
-六项模型目录验收都以 `app=claude`、`expectedShareId` 与 `expectedProviderId` 请求签名 Router ingress 的 `/v1/models`。Server 先按实际签名 Share 选择 Provider，再拒绝与所选 operation 预期不符的目录；普通 `providerId` 查询参数不承担选择作用。此门槛只证明目录路由绑定，静态 Claude 模型目录命中不等于订阅 entitlement，也不使目录与后续请求成为原子快照。
+各项模型目录验收都以 `app=claude`、`expectedShareId` 与 `expectedProviderId` 请求签名 Router ingress 的 `/v1/models`。Server 先按实际签名 Share 选择 Provider，再拒绝与所选 operation 预期不符的目录；普通 `providerId` 查询参数不承担选择作用。此门槛只证明目录路由绑定，静态 Claude 模型目录命中不等于订阅 entitlement，也不使目录与后续请求成为原子快照。
 
-六项私有 validator 还要求初次目录明确为 `source=claude_code_wire_profile`、`stale=false`，且 `fetchedAtMs` 为有效的正整数 capture 时间；末次 Account/Provider/Share 绑定复核后，经同一签名 Share/Provider 栅栏再读取目录。两次完整 `data` 的所有模型 ID 均须为非空字符串、无首尾空白且唯一，选定模型各恰好出现一次；目录按 ID 确定性排序后计算摘要，因此纯行重排可接受，能力字段等内容变化仍拒绝。两次来源、stale、capture 时间与摘要须相同；模型增删或元数据漂移会拒绝 receipt。静态 capture 时间不套用动态目录 TTL；本检查只保证一次验收内的目录稳定性，目录摘要不写入现有 schema-v1 receipt，也不能证明真实 Anthropic entitlement 或跨 API 原子性。
+各项私有 validator 还要求初次目录明确为 `source=claude_code_wire_profile`、`stale=false`，且 `fetchedAtMs` 为有效的正整数 capture 时间；末次 Account/Provider/Share 绑定复核后，经同一签名 Share/Provider 栅栏再读取目录。两次完整 `data` 的所有模型 ID 均须为非空字符串、无首尾空白且唯一，选定模型各恰好出现一次；目录按 ID 确定性排序后计算摘要，因此纯行重排可接受，能力字段等内容变化仍拒绝。两次来源、stale、capture 时间与摘要须相同；模型增删或元数据漂移会拒绝 receipt。静态 capture 时间不套用动态目录 TTL；本检查只保证一次验收内的目录稳定性，目录摘要不写入现有 schema-v1 receipt，也不能证明真实 Anthropic entitlement 或跨 API 原子性。
 
-六个 operation 分别判断输入并维持独立 receipt。输入不全时 validator 输出 `blocked_inputs/live_pending`；fixture 模式只能验证合同并输出 `contract_verified/live_pending`。任何一个 operation 的通过都不能提升其他项，也绝不能把 SKIP、fixture 或 probe 结果记为真实通过。
+八个 operation 分别判断输入并维持独立 receipt。输入不全时 validator 输出 `blocked_inputs/live_pending`；fixture 模式只能验证合同并输出 `contract_verified/live_pending`。任何一个 operation 的通过都不能提升其他项，也绝不能把 SKIP、fixture 或 probe 结果记为真实通过。
 
 ## 非目标与剩余外部风险
 
@@ -305,25 +317,25 @@ Share 控制面投影的 `bindings` 已包含 `share.app` 主条目，不把主�
 
 ## 流式 message_delta 的结构边界（2026-10-10）
 
-Claude OAuth 流只有在 `message_start`、至少一条含对象 `delta` 且 usage 合法的 `message_delta`、`message_stop` 满足既有顺序时才可记为完成。缺 `delta` 或其值为 `null`、字符串、数组均在检查阶段失败；空对象 `{}` 仍兼容已有 usage-only 形状。此处仅加固本地成功门槛，不改变出站请求或推断真实厂商支持范围；五项 operation receipt 与续线程/beta 验收仍待独立证据。
+Claude OAuth 流只有在 `message_start`、至少一条含对象 `delta` 且 usage 合法的 `message_delta`、`message_stop` 满足既有顺序时才可记为完成。缺 `delta` 或其值为 `null`、字符串、数组均在检查阶段失败；空对象 `{}` 仍兼容已有 usage-only 形状。此处仅加固本地成功门槛，不改变出站请求或推断真实厂商支持范围；各项 operation receipt 与续线程/beta 验收仍待独立证据。
 
 ## SSE 本地协议错误的回显边界（2026-10-10）
 
-流式检查器拒绝事件名与 `data.type` 不一致、未知事件先于 `message_start`、内容块 delta 类型不兼容等畸形流时，本地 502 诊断不回显上游提供的未知事件名或类型。已知协议类型仍用于定位结构错误；正常上游 `error` 事件按原语义处理。此项只防止本地协议诊断成为上游文本回显通道，不修改 Claude OAuth 出站 wire 或五项真实验收状态。
+流式检查器拒绝事件名与 `data.type` 不一致、未知事件先于 `message_start`、内容块 delta 类型不兼容等畸形流时，本地 502 诊断不回显上游提供的未知事件名或类型。已知协议类型仍用于定位结构错误；正常上游 `error` 事件按原语义处理。此项只防止本地协议诊断成为上游文本回显通道，不修改 Claude OAuth 出站 wire 或各项真实验收状态。
 
 ## SSE 检查器失败状态锁存（2026-10-10）
 
-一次 `push` 或 `finish` 已因协议或容量错误失败后，同一 `AnthropicSseInspector` 不得再被迟到事件修复为成功；成功终态后又发现冲突帧，也不得让 `finish` 洗白该错误。第一次错误保留原分类，后续调用返回固定本地错误且不再暴露成功终态或 message ID。正常消息、上游 `error` 事件和出站 Claude OAuth 请求不变。该离线状态机约束不构成真实订阅账号验收，五项 operation receipt 与续线程/beta 仍待证。
+一次 `push` 或 `finish` 已因协议或容量错误失败后，同一 `AnthropicSseInspector` 不得再被迟到事件修复为成功；成功终态后又发现冲突帧，也不得让 `finish` 洗白该错误。第一次错误保留原分类，后续调用返回固定本地错误且不再暴露成功终态或 message ID。正常消息、上游 `error` 事件和出站 Claude OAuth 请求不变。该离线状态机约束不构成真实订阅账号验收，各项 operation receipt 与续线程/beta 仍待证。
 
 ## 终止原因的类型与后续内容栅栏（2026-10-10）
 
-流式 `message_delta.delta.stop_reason` 显式为非空字符串时，检查器记住其值；随后任何 `content_block_start/delta/stop` 都作为本地协议错误拒绝，第二个不同终止原因也拒绝。缺省或 `null` 不打开此栅栏，保留 usage-only delta 后继续内容的既有兼容；`stop_sequence` 只校验字符串或 `null`，不据离线 fixture 限定厂商停止原因枚举。非流式 Messages JSON 共用字段类型校验。Claude OAuth HTTP 回环确认迟到内容不能记为成功或 completed 用量；此项不改变出站请求、CL-N7/CL-N8 或五项真实 receipt 的 `live_pending` 状态。
+流式 `message_delta.delta.stop_reason` 显式为非空字符串时，检查器记住其值；随后任何 `content_block_start/delta/stop` 都作为本地协议错误拒绝，第二个不同终止原因也拒绝。缺省或 `null` 不打开此栅栏，保留 usage-only delta 后继续内容的既有兼容；`stop_sequence` 只校验字符串或 `null`，不据离线 fixture 限定厂商停止原因枚举。非流式 Messages JSON 共用字段类型校验。Claude OAuth HTTP 回环确认迟到内容不能记为成功或 completed 用量；此项不改变出站请求、CL-N7/CL-N8 或各项真实 receipt 的 `live_pending` 状态。
 
 ## 本地转发时间观察（2026-10-27）
 
 Claude OAuth 的 Messages、Chat、Responses、Gemini 流/非流和独立 `count_tokens` 路径接入共享 request/attempt 观察器。HTTP 从转发入口开始，API 收包和鉴权不在该时段；既有 `first_token_ms`、deadline、用量、重试和提交判定保持。准入、发出、headers、首语义内容、body handoff、终态和末次已核算 request owner 释放分别观测，取消到释放也独立计时。HTTP body handoff 只表示框架交出正文，不代表 socket 写成功或客户端已消费。
 
-首语义内容排除空 block、ping、签名、usage 与停止原因；有效零 `count_tokens` 仍算结果。`max_tokens`、`pause_turn` 和 `model_context_window_exceeded` 仅将当前 attempt 观察为 incomplete。指标标签使用固定 Provider/surface/phase/result，不含账号、模型、会话、正文或工具参数。JSON 生成响应复用既有语义/usage 解析结果；非权威观察失败不新增响应拒绝。此观察器不构成厂商接受性或性能提升证据，五项真实 operation 继续分别保持 `live_pending`。
+首语义内容排除空 block、ping、签名、usage 与停止原因；有效零 `count_tokens` 仍算结果。`max_tokens`、`pause_turn` 和 `model_context_window_exceeded` 仅将当前 attempt 观察为 incomplete。指标标签使用固定 Provider/surface/phase/result，不含账号、模型、会话、正文或工具参数。JSON 生成响应复用既有语义/usage 解析结果；非权威观察失败不新增响应拒绝。此观察器不构成厂商接受性或性能提升证据，八项真实 operation 继续分别保持 `live_pending`。
 
 ## 2026-11-27 R6 Advisor 归属研究结论
 

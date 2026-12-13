@@ -281,7 +281,6 @@ impl GenericForwardingAdapter {
                     )
                 })
                 .unwrap_or_default();
-        let custom_tool_names = responses_tool_context.custom_tool_names();
         let oauth_count = route == Some(ProxyRoute::ClaudeCountTokens)
             && stored.provider_type == ProviderType::ClaudeOAuth;
         let cache_config = cache_injection_config(stored);
@@ -348,7 +347,7 @@ impl GenericForwardingAdapter {
             upstream_stream_requested: stream_requested,
             downstream_include_usage,
             upstream_headers,
-            custom_tool_names,
+            custom_tool_names: responses_tool_context.custom_tool_names(),
             responses_tool_context,
             claude_tool_name_map: Default::default(),
         })
@@ -1396,20 +1395,20 @@ fn transform_body_for_upstream_with_context(
             transforms::anthropic_to_gemini_native(&input)
         }
         (AppKind::Codex, UpstreamFormat::AnthropicMessages) => {
-            if input.get("messages").is_some() {
+            if stored.provider_type == ProviderType::ClaudeOAuth {
+                if input.get("messages").is_none() {
+                    super::claude_oauth::apply_responses_default_max_tokens(&mut input);
+                }
+                transforms::openai_to_claude_oauth(&mut input, tool_context)
+            } else if input.get("messages").is_some() {
                 if stored.provider_type == ProviderType::KiroOAuth {
                     transforms::openai_chat_to_kiro(&input)
-                } else if stored.provider_type == ProviderType::ClaudeOAuth {
-                    transforms::openai_chat_to_claude_oauth(&input)
                 } else {
                     transforms::openai_chat_to_anthropic(&input)
                 }
             } else {
                 if stored.provider_type == ProviderType::KiroOAuth {
                     transforms::openai_responses_to_kiro(&input)
-                } else if stored.provider_type == ProviderType::ClaudeOAuth {
-                    super::claude_oauth::apply_responses_default_max_tokens(&mut input);
-                    transforms::openai_responses_to_claude_oauth(&input)
                 } else {
                     transforms::openai_responses_to_anthropic(&input)
                 }

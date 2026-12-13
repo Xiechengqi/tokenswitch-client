@@ -234,7 +234,8 @@
     },
     "nativePassthrough": {
       "environment": "TOKENSWITCH_CLAUDE_NATIVE_PASSTHROUGH",
-      "default": true
+      "default": true,
+      "softwareHeaders": "confirmed_native_at_or_above_profile_without_operator_override_or_billing_version_conflict"
     },
     "betaProfile": {
       "environment": "TOKENSWITCH_CLAUDE_BETA_PROFILE",
@@ -293,7 +294,6 @@
         "context-management-2025-06-27",
         "prompt-caching-scope-2026-01-05",
         "thinking-token-count-2026-05-13",
-        "effort-2025-11-24",
         "extended-cache-ttl-2025-04-11"
       ],
       "shapeGated": [
@@ -305,8 +305,10 @@
         "mid-conversation-tool-changes-2026-07-01",
         "inline-tools-2026-09-15",
         "advisor-tool-2026-03-01",
+        "tool-provenance-2026-10-26",
         "advanced-tool-use-2025-11-20",
         "mid-conversation-system-clear-at-2026-08-21",
+        "effort-2025-11-24",
         "dangerous-tool-use-2026-09-03",
         "fallback-credit-2026-06-01",
         "structured-outputs-2025-12-15",
@@ -319,6 +321,11 @@
         "afk-mode-2026-01-31"
       ],
       "shapeRules": {
+        "toolProvenance": {
+          "thirdParty": "ordinary_nonempty_messages",
+          "native": "explicit_non_helper_messages",
+          "countTokens": false
+        },
         "thinkingDisplayUpdates": {
           "path": "thinking.display",
           "equals": "updates",
@@ -345,7 +352,7 @@
         "prompt-caching-2024-07-31",
         "token-efficient-tools-2025-02-19"
       ],
-      "orderedAssembly": "2.1.321: thinking-token-count after advisor; effort before safeguards; mid-conversation-system explicit only; thread beta body-gated; quota probe omits CLI/thinking-token-count"
+      "orderedAssembly": "Normal Messages order advisor, tool-provenance and thinking-token-count before effort. Thread create reserves eligible thinking binding. Helpers and probes omit tool-provenance."
     },
     "countTokens": {
       "always": [

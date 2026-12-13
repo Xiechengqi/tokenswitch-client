@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+mod claude_tools;
+pub(super) use claude_tools::convert as openai_to_claude_oauth;
 mod codex_chat_tools;
 mod openai_wire;
 pub(super) use codex_chat_tools::DeclaredChatTools;
@@ -1172,43 +1174,9 @@ mod claude_fable52_tests {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn openai_chat_to_claude_oauth(input: &Value) -> Result<Value, TransformError> {
-    let mut output = openai_chat_to_anthropic_with_policy(input, AnthropicTarget::ClaudeOAuth)?;
-    preserve_claude_tool_strictness(input, &mut output);
-    Ok(output)
-}
-
-fn preserve_claude_tool_strictness(input: &Value, output: &mut Value) {
-    let strict: HashMap<&str, bool> = input
-        .get("tools")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|tool| {
-            let function = tool.get("function").unwrap_or(tool);
-            Some((
-                function.get("name")?.as_str()?,
-                function
-                    .get("strict")
-                    .or_else(|| tool.get("strict"))?
-                    .as_bool()?,
-            ))
-        })
-        .collect();
-    for tool in output
-        .get_mut("tools")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(value) = tool
-            .get("name")
-            .and_then(Value::as_str)
-            .and_then(|name| strict.get(name))
-        {
-            tool["strict"] = json!(value);
-        }
-    }
+    openai_to_claude_oauth(&mut input.clone(), &mut responses_tool_context(input))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1415,11 +1383,9 @@ pub fn openai_responses_to_anthropic(input: &Value) -> Result<Value, TransformEr
     openai_responses_to_anthropic_with_policy(input, AnthropicTarget::Generic)
 }
 
+#[cfg(test)]
 pub(crate) fn openai_responses_to_claude_oauth(input: &Value) -> Result<Value, TransformError> {
-    let mut output =
-        openai_responses_to_anthropic_with_policy(input, AnthropicTarget::ClaudeOAuth)?;
-    preserve_claude_tool_strictness(input, &mut output);
-    Ok(output)
+    openai_to_claude_oauth(&mut input.clone(), &mut responses_tool_context(input))
 }
 
 fn openai_responses_to_anthropic_with_policy(

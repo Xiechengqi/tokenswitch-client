@@ -217,6 +217,20 @@ pub fn claude_stainless_runtime_version() -> String {
         .unwrap_or_else(|| CLAUDE_WIRE_PROFILE.node_version.to_string())
 }
 
+/// Only the inference path may pass a confirmed native client's software
+/// headers. An operator override or a stale version keeps the managed set.
+pub(crate) fn accepted_native_version(user_agent: &str) -> Option<String> {
+    let identity = claude_cli_identity();
+    if identity.source != "wire_profile"
+        || identity.override_conflict
+        || identity.stale_override_rejected
+    {
+        return None;
+    }
+    claude_cli_version_from_user_agent(user_agent)
+        .filter(|version| public_cli_version_at_least_profile(version))
+}
+
 fn claude_cli_version_from_user_agent(user_agent: &str) -> Option<String> {
     if user_agent.len() > 512 || !user_agent.bytes().all(|byte| matches!(byte, 0x20..=0x7e)) {
         return None;

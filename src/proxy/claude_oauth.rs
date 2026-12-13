@@ -41,6 +41,7 @@ const EXTENDED_CACHE_TTL_BETA: &str = "extended-cache-ttl-2025-04-11";
 const TOKEN_COUNTING_BETA: &str = "token-counting-2024-11-01";
 const REDACT_THINKING_BETA: &str = "redact-thinking-2026-02-12";
 const THINKING_DISPLAY_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
+const TOOL_PROVENANCE_BETA: &str = "tool-provenance-2026-10-26";
 const THINKING_TOKEN_COUNT_BETA: &str = "thinking-token-count-2026-05-13";
 const PROMPT_CACHING_SCOPE_BETA: &str = "prompt-caching-scope-2026-01-05";
 const MID_CONVERSATION_SYSTEM_BETA: &str = "mid-conversation-system-2026-04-07";
@@ -159,6 +160,12 @@ impl ClaudeBodyRetryStage {
         let field = parts.next()?;
         let field = field.strip_prefix("tool_use.").unwrap_or(field);
         let (field, rejected_path) = match field {
+            "model"
+                if reason.starts_with("extra inputs are not permitted")
+                    || reason.starts_with("unexpected field") =>
+            {
+                ("model", "/model")
+            }
             "signature" => ("signature", "/signature"),
             "thoughtSignature" => ("thoughtSignature", "/thoughtSignature"),
             "thought_signature" => ("thought_signature", "/thought_signature"),
@@ -320,6 +327,7 @@ fn apply_forward_contract_inner(
         // A native client may replay history from Kimi or another Provider.
         // Client identity is not proof that every thinking block is native.
         // Run for Messages and CountTokens before identity/cache rewrites and CCH.
+        super::claude_compat::prepare_instructions_and_search(&mut value)?;
         let removed = super::claude_compat::strip_unsigned_blank_thinking(&mut value)?;
         if removed > 0 {
             crate::metrics::record_claude_optional_rewrite("unsigned_blank_thinking");
@@ -420,12 +428,6 @@ fn apply_forward_contract_inner(
         {
             strip_extended_cache_ttls(&mut value);
         }
-        if feature_enabled(CLAUDE_CACHE_REWRITE_ENV, true) {
-            normalize_anthropic_cache_control(
-                &mut value,
-                !client_class.is_confirmed_native() && !is_count_tokens,
-            );
-        }
         if client_class.is_confirmed_native()
             && !is_count_tokens
             && hoist_leading_text_system_messages(&mut value)
@@ -439,6 +441,13 @@ fn apply_forward_contract_inner(
             super::claude_compat::apply_preserved_thinking_binding(&mut value);
             super::claude_compat::validate_tool_schemas(&mut value)?;
             super::claude_compat::strip_orphaned_search_citations(&mut value, false);
+        }
+        remove_billing_cache_control(&mut value);
+        if feature_enabled(CLAUDE_CACHE_REWRITE_ENV, true) {
+            normalize_anthropic_cache_control(
+                &mut value,
+                !client_class.is_confirmed_native() && !is_count_tokens,
+            );
         }
         value = finalize_claude_cch(value);
         *body = Bytes::from(serde_json::to_vec(&value).map_err(|error| {
@@ -480,6 +489,8 @@ fn apply_forward_contract_inner(
             .filter(|_| !is_count_tokens)
             .and_then(reasoning_effort_for_diagnostics),
         tool_name_map,
+        // A continuation cannot add a declared capability, even if that
+        // capability would be omitted by the current request's shape gates.
         thread_declared_betas: if thread_mode.is_some() {
             requested_anthropic_betas(client_headers, &internal_betas)
                 .into_iter()
@@ -1263,6 +1274,24 @@ fn claude_forward_headers(
         return headers;
     }
 
+    let native_software = client_headers
+        .get("user-agent")
+        .filter(|_| client_headers.get_all("user-agent").iter().count() == 1)
+        .and_then(|ua| ua.to_str().ok())
+        .and_then(crate::domain::claude_cli::accepted_native_version)
+        .is_some_and(|version| {
+            body.and_then(|b| b.pointer("/system/0/text"))
+                .and_then(Value::as_str)
+                .and_then(|text| text.strip_prefix(BILLING_PREFIX))
+                .and_then(|billing| {
+                    billing
+                        .split(';')
+                        .find_map(|part| part.trim().strip_prefix("cc_version="))
+                })
+                .is_none_or(|declared| {
+                    declared == version || declared.starts_with(&format!("{version}."))
+                })
+        });
     const PASSTHROUGH: &[&str] = &[
         "user-agent",
         "x-app",
@@ -1277,6 +1306,18 @@ fn claude_forward_headers(
         "x-stainless-async",
     ];
     for &name in PASSTHROUGH {
+        if !native_software
+            && matches!(
+                name,
+                "user-agent"
+                    | "x-stainless-package-version"
+                    | "x-stainless-runtime"
+                    | "x-stainless-runtime-version"
+                    | "x-stainless-lang"
+            )
+        {
+            continue;
+        }
         let Some(value) = client_headers
             .get(name)
             .and_then(|value| value.to_str().ok())
@@ -1499,7 +1540,8 @@ fn normalize_claude_code_identity(mut body: Value, billing_header: &str) -> Valu
 
     let add_identity_breakpoint = body.pointer("/cache_control/type").and_then(Value::as_str)
         != Some("ephemeral")
-        && !has_extended_cache_ttl(&body);
+        && !has_extended_cache_ttl(&body)
+        && !super::anthropic_cache_control::has_global_cache_prefix(&body);
     let is_claude_code_system = system_matches_claude_code_template(&body);
     let mut existing_system = if is_claude_code_system {
         None
@@ -1581,6 +1623,7 @@ fn ensure_claude_tools_array(body: &mut Value) {
 }
 
 fn ensure_claude_defaults(body: &mut Value) {
+    let default_tokens = body_model_capability(body).map_or(128_000, |m| m.max_output_tokens);
     let thinking_uses_context_management = body
         .pointer("/thinking/type")
         .and_then(Value::as_str)
@@ -1590,7 +1633,7 @@ fn ensure_claude_defaults(body: &mut Value) {
     };
     object
         .entry("max_tokens".to_string())
-        .or_insert_with(|| serde_json::json!(128_000));
+        .or_insert_with(|| Value::from(default_tokens));
     if thinking_uses_context_management {
         object
             .entry("context_management".to_string())
@@ -1892,6 +1935,9 @@ fn build_anthropic_beta_value_for_class(
             if body.is_some_and(body_has_advisor_tool) {
                 push_beta(&mut betas, ADVISOR_TOOL_BETA);
             }
+            if body.is_some_and(normal_messages_request) {
+                push_beta(&mut betas, TOOL_PROVENANCE_BETA);
+            }
             push_beta(&mut betas, THINKING_TOKEN_COUNT_BETA);
             if body.is_some_and(body_has_advanced_tool_use) {
                 push_beta(&mut betas, ADVANCED_TOOL_USE_BETA);
@@ -1904,7 +1950,9 @@ fn build_anthropic_beta_value_for_class(
             {
                 push_beta(&mut betas, MID_CONVERSATION_SYSTEM_CLEAR_AT_BETA);
             }
-            push_beta(&mut betas, EFFORT_BETA);
+            if body.is_none_or(body_supports_effort_beta) {
+                push_beta(&mut betas, EFFORT_BETA);
+            }
             if requested.iter().any(|beta| beta == DANGEROUS_TOOL_USE_BETA)
                 || body.is_some_and(body_has_safeguards)
             {
@@ -1927,6 +1975,7 @@ fn build_anthropic_beta_value_for_class(
             if requested
                 .iter()
                 .any(|beta| beta == THINKING_BINDING_CONTROLS_BETA)
+                || body.is_some_and(thread_may_bind_thinking)
                 || body.is_some_and(body_has_thinking_block_binding)
                 || body.is_some_and(|value| {
                     body_model_uses_progress_display(value)
@@ -2053,6 +2102,14 @@ fn native_passthrough_betas(
             SERVER_SIDE_FALLBACK_ARRAY_BETA | SERVER_SIDE_FALLBACK_DEFAULT_BETA => body
                 .and_then(body_server_side_fallback_beta)
                 .is_some_and(|required| required == beta),
+            TOOL_PROVENANCE_BETA => {
+                client_class != ClaudeClientClass::NativeHelper
+                    && body.is_some_and(normal_messages_request)
+            }
+            EFFORT_BETA => {
+                client_class != ClaudeClientClass::NativeHelper
+                    && body.is_none_or(body_supports_effort_beta)
+            }
             ADVANCED_TOOL_USE_BETA => body.is_some_and(body_has_advanced_tool_use),
             MID_CONVERSATION_TOOL_CHANGES_BETA => {
                 body.is_some_and(body_model_supports_mid_conversation_tool_changes)
@@ -2086,7 +2143,7 @@ fn native_passthrough_betas(
         if body.is_some_and(|value| value.get("thread").is_some_and(Value::is_object)) {
             push_beta(&mut betas, MESSAGE_THREADS_BETA);
         }
-        if body.is_some_and(body_has_thinking_block_binding) {
+        if body.is_some_and(|b| body_has_thinking_block_binding(b) || thread_may_bind_thinking(b)) {
             push_beta(&mut betas, THINKING_BINDING_CONTROLS_BETA);
         }
     }
@@ -2253,6 +2310,7 @@ fn native_beta_allowed(beta: &str, operation: ClaudeBetaOperation) -> bool {
                 | EXTENDED_CACHE_TTL_BETA
                 | REDACT_THINKING_BETA
                 | THINKING_DISPLAY_UPDATES_BETA
+                | TOOL_PROVENANCE_BETA
                 | THINKING_TOKEN_COUNT_BETA
                 | PROMPT_CACHING_SCOPE_BETA
                 | MID_CONVERSATION_SYSTEM_BETA
@@ -2509,21 +2567,46 @@ fn body_has_safeguards(body: &Value) -> bool {
     body.get("safeguards").is_some()
 }
 
+fn normal_messages_request(body: &Value) -> bool {
+    body["messages"]
+        .as_array()
+        .is_some_and(|turns| !turns.is_empty())
+        && !is_quota_probe(body)
+        && !is_claude_probe_or_title_helper(body)
+}
+
+fn body_supports_effort_beta(body: &Value) -> bool {
+    !is_claude_probe_or_title_helper(body)
+        && body.pointer("/thinking/type").and_then(Value::as_str) != Some("disabled")
+        && body_model_capability(body).is_none_or(|m| !m.effort_levels.is_empty())
+}
+
+// A future signed history can require binding even if create omitted thinking.
+// Reserve only the header. Never add a thinking block to the initial request.
+fn thread_may_bind_thinking(body: &Value) -> bool {
+    body.pointer("/thread/type").and_then(Value::as_str) == Some("create")
+        && super::claude_compat::may_apply_preserved_thinking_binding(body)
+}
+
 fn body_has_thinking_block_binding(body: &Value) -> bool {
     body.pointer("/thinking/block_binding").is_some()
 }
 
 fn body_has_prompt_cache_evict(body: &Value) -> bool {
-    fn contains(value: &Value) -> bool {
-        match value {
-            Value::Object(object) => {
-                object.contains_key("evict_on_complete") || object.values().any(contains)
-            }
-            Value::Array(items) => items.iter().any(contains),
-            _ => false,
-        }
-    }
-    contains(body)
+    let marked = |block: &Value| block.pointer("/cache_control/evict_on_complete").is_some();
+    marked(body)
+        || ["system", "tools"].iter().any(|key| {
+            body[*key]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(marked))
+        })
+        || body["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(marked))
+            })
+        })
 }
 
 fn body_server_side_fallback_beta(body: &Value) -> Option<&'static str> {
@@ -3145,7 +3228,7 @@ mod tests {
             "safeguards":{"type":"dangerous_tool_use"}, "diagnostics":{}, "thread":{"type":"create"},
             "system":[{"type":"text","text":"prompt","cache_control":{"type":"ephemeral","ttl":"1h"}}]
         });
-        let expected = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,dangerous-tool-use-2026-09-03,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,message-threads-2026-08-12";
+        let expected = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,dangerous-tool-use-2026-09-03,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,message-threads-2026-08-12";
         assert_eq!(
             build_anthropic_beta_value(
                 &HeaderMap::new(),
@@ -5130,10 +5213,9 @@ mod tests {
         assert!(native_body.get("tools").is_none());
         assert!(native_body.get("max_tokens").is_none());
         assert!(native_body.get("thinking").is_none());
-        assert!(native
-            .headers
-            .iter()
-            .any(|(name, value)| { *name == "x-stainless-package-version" && value == "0.112.1" }));
+        assert!(native.headers.iter().any(|(name, value)| {
+            *name == "x-stainless-package-version" && value == claude_stainless_package_version()
+        }));
 
         let helper_beta = "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05";
         let mut helper_url = "https://api.anthropic.com/v1/messages".to_string();
@@ -6213,5 +6295,163 @@ mod tests {
                 .unwrap()
                 .contains(&format!("cch={expected_signature};"))
         );
+    }
+}
+
+#[cfg(test)]
+mod claude_wire_regression {
+    use super::*;
+    use serde_json::json;
+
+    fn forward(
+        input: &Value,
+        headers: &HeaderMap,
+        count: bool,
+    ) -> Result<(Value, ClaudeForwardContract), ProxyError> {
+        let mut bytes = Bytes::from(input.to_string());
+        let contract = apply_forward_contract_inner(
+            &mut "https://api.anthropic.com/v1/messages".to_string(),
+            &mut bytes,
+            headers,
+            "account",
+            false,
+            None,
+            count,
+        )?;
+        Ok((serde_json::from_slice(&bytes).unwrap(), contract))
+    }
+    fn beta(c: &ClaudeForwardContract, name: &str) -> bool {
+        c.headers
+            .iter()
+            .any(|(k, v)| *k == "anthropic-beta" && v.split(',').any(|b| b == name))
+    }
+
+    #[test]
+    fn model_repair_requires_an_exact_rejected_field_and_never_walks_input() {
+        let mut body = json!({"model":"keep","messages":[{"role":"assistant","content":[
+            {"type":"tool_use","model":"foreign","input":{"model":"keep","signature":"keep"}},
+            {"type":"server_tool_use","model":"keep"},
+            {"type":"thinking","signature":"keep","model":"keep"},
+            {"type":"tool_use","model":"keep","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","model":"keep"}]}]});
+        let wire = body.to_string();
+        for path in [
+            "0.content.0.input.model",
+            "0.content.1.model",
+            "0.content.2.model",
+            "1.content.0.model",
+            "9.content.3.model",
+        ] {
+            assert!(ClaudeBodyRetryStage::from_rejection(
+                &format!("messages.{path}: Extra inputs are not permitted"),
+                wire.as_bytes()
+            )
+            .is_none());
+        }
+        assert!(ClaudeBodyRetryStage::from_rejection(
+            "messages.0.content.0.model: invalid signature",
+            wire.as_bytes()
+        )
+        .is_none());
+        let stage = ClaudeBodyRetryStage::from_rejection(
+            "messages.0.content.0.tool_use.model: Extra inputs are not permitted",
+            wire.as_bytes(),
+        )
+        .unwrap();
+        let mut expected = body.clone();
+        expected["messages"][0]["content"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
+        assert!(stage.repair(&mut body));
+        assert_eq!(body, expected);
+        assert!(!stage.repair(&mut body));
+    }
+
+    #[test]
+    fn final_cache_order_search_and_operation_boundaries() {
+        let input = json!({"model":"claude-opus-5-5","system":[{"type":"text","text":"keep","cache_control":{"type":"ephemeral","scope":"global"}}],
+           "tools":[{"type":"web_search_20250305","name":"web_search","allowed_domains":[],"blocked_domains":["example.org"]},
+                    {"name":"custom","allowed_domains":[],"input_schema":{"type":"object"}}],
+           "messages":[{"role":"user","content":[{"type":"text","text":"first","cache_control":{"type":"ephemeral"}}]},
+            {"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"custom",
+                "input":{"cache_control":{"evict_on_complete":true,"scope":"global"}},"cache_control":{"type":"ephemeral","scope":"global"}}]}]});
+        for count in [false, true] {
+            let (body, c) = forward(&input, &HeaderMap::new(), count).unwrap();
+            assert_eq!(beta(&c, TOOL_PROVENANCE_BETA), !count);
+            assert!(!beta(&c, PROMPT_CACHING_EVICT_BETA));
+            assert!(body["tools"][0].get("allowed_domains").is_none());
+            assert_eq!(
+                body["tools"][0]["blocked_domains"],
+                input["tools"][0]["blocked_domains"]
+            );
+            assert_eq!(body["tools"][1]["allowed_domains"], json!([]));
+            let system = body["system"].as_array().unwrap();
+            assert_eq!(system.last().unwrap()["cache_control"]["scope"], "global");
+            assert!(system[..system.len() - 1]
+                .iter()
+                .all(|block| block.get("cache_control").is_none()));
+            assert!(body
+                .pointer("/messages/1/content/0/cache_control/scope")
+                .is_none());
+            assert_eq!(
+                body["messages"][1]["content"][0]["input"],
+                input["messages"][1]["content"][0]["input"]
+            );
+            let mut normalized = body.clone();
+            normalize_anthropic_cache_control(&mut normalized, !count);
+            assert_eq!(body, normalized);
+        }
+    }
+
+    #[test]
+    fn known_model_capabilities_and_system_paths() {
+        let mut input = json!({"model":"claude-haiku-4-5-20251001","messages":[{"role":"user","content":"hello"}]});
+        let (body, c) = forward(&input, &HeaderMap::new(), false).unwrap();
+        assert_eq!(body["max_tokens"], 64000);
+        assert!(!beta(&c, EFFORT_BETA));
+        input["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"system","content":"instructions"}));
+        for count in [true, false] {
+            let error = forward(&input, &HeaderMap::new(), count).err().unwrap();
+            assert!(error.message.contains("messages.1.role"));
+        }
+        input["model"] = json!("claude-opus-5-5");
+        assert!(forward(&input, &HeaderMap::new(), false).is_ok());
+        input["system"] = json!([{"type":"image","source":{}}]);
+        assert!(forward(&input, &HeaderMap::new(), false)
+            .err()
+            .unwrap()
+            .message
+            .contains("system.0"));
+    }
+
+    #[test]
+    fn opencode_dates_and_session_headers_do_not_cross_explicit_bindings() {
+        let mut ids = std::collections::BTreeSet::new();
+        for session in ["root-session", "other-session", "child-session"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-opencode-session-id", "untrusted".parse().unwrap());
+            headers.insert("x-claude-code-session-id", session.parse().unwrap());
+            headers.insert(
+                "user-agent",
+                "claude-cli/2.1.345 (external, cli)".parse().unwrap(),
+            );
+            for date in ["2026-12-12", "2026-12-13"] {
+                let input = json!({"model":"claude-opus-5-5","system":format!("Today is {date}"),
+                  "messages":[{"role":"user","content":"same opening"}]});
+                let (body, c) = forward(&input, &headers, false).unwrap();
+                assert_eq!(c.session_id.as_deref(), Some(session));
+                assert!(c
+                    .headers
+                    .iter()
+                    .any(|(k, v)| *k == "user-agent" && v == &claude_cli_user_agent()));
+                assert!(body["system"].to_string().contains(date));
+                ids.insert(body["metadata"]["user_id"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(ids.len(), 3);
     }
 }

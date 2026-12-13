@@ -275,7 +275,7 @@ pub(crate) fn thread_mode_from_value(
     value: &Value,
 ) -> Result<Option<ClaudeThreadMode>, ProxyError> {
     match value.pointer("/thread/type").and_then(Value::as_str) {
-        Some("create") => Ok(Some(ClaudeThreadMode::Create)),
+        Some("create") if value.pointer("/thread/previous_message_id").is_none() => Ok(Some(ClaudeThreadMode::Create)),
         Some("continue") => {
             let previous_message_id = value
                 .pointer("/thread/previous_message_id")
@@ -293,7 +293,10 @@ pub(crate) fn thread_mode_from_value(
                 needs_state,
             }))
         }
-        _ => Ok(None),
+        _ if value["thread"].is_null() => Ok(None),
+        _ => Err(ProxyError::bad_request(
+            "Claude thread requires type create without previous_message_id or type continue with previous_message_id",
+        )),
     }
 }
 
@@ -907,6 +910,19 @@ mod tests {
             .status,
             axum::http::StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn claude_thread_rejects_inconsistent_operation_before_snapshot_lookup() {
+        use serde_json::json;
+        for thread in [
+            json!({"type":"create","previous_message_id":"msg_old"}),
+            json!({"previous_message_id":"msg_old"}),
+            json!({"type":"resume"}),
+            json!("create"),
+        ] {
+            assert!(thread_mode_from_value(&json!({"thread":thread})).is_err());
+        }
     }
 
     #[test]
