@@ -4,6 +4,7 @@ use super::{
     openai_tool_arguments_to_string, unwrap_custom_tool_input, HistoricalToolNames,
     ResponsesToolKind, ResponsesToolSpec, TransformError, CHAT_TOOL_NAME_MAX_LEN,
 };
+use crate::domain::usage::value_pricing::codex_tools::search_variant;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -88,6 +89,52 @@ struct PendingCall {
     explicit: bool,
 }
 
+fn hosted_chat_tool(tool: &Value) -> bool {
+    super::super::codex_hosted_images::is_tool(tool)
+        || tool["type"].as_str().is_some_and(|kind| {
+            search_variant(kind) || matches!(kind, "file_search" | "code_interpreter")
+        })
+}
+
+fn search_from_chat_options(options: &Value) -> Result<Value, TransformError> {
+    let options = options
+        .as_object()
+        .ok_or_else(|| TransformError::new("web_search_options must be an object"))?;
+    let mut search = json!({"type":"web_search"});
+    for (field, value) in options {
+        match field.as_str() {
+            "search_context_size" if matches!(value.as_str(), Some("low" | "medium" | "high")) => {
+                search[field] = value.clone();
+            }
+            "user_location" if value.is_null() => {}
+            "user_location" if value["type"] == "approximate" => {
+                let fields = value["approximate"].as_object().ok_or_else(|| {
+                    TransformError::new(
+                        "web_search_options.user_location.approximate must be an object",
+                    )
+                })?;
+                if !fields.iter().all(|(k, v)| {
+                    matches!(k.as_str(), "city" | "country" | "region" | "timezone")
+                        && v.is_string()
+                }) {
+                    return Err(TransformError::new(
+                        "unsupported approximate search location",
+                    ));
+                }
+                let mut location = fields.clone();
+                location.insert("type".into(), json!("approximate"));
+                search[field] = Value::Object(location);
+            }
+            _ => {
+                return Err(TransformError::new(format!(
+                    "unsupported web_search_options.{field}"
+                )))
+            }
+        }
+    }
+    Ok(search)
+}
+
 pub(super) struct ChatWireTools {
     names: HistoricalToolNames,
     pub(super) declared: DeclaredChatTools,
@@ -170,7 +217,7 @@ impl ChatWireTools {
     ) -> Result<(), TransformError> {
         let mut tools = Vec::new();
         for tool in input["tools"].as_array().into_iter().flatten() {
-            if super::super::codex_hosted_images::is_tool(tool) {
+            if hosted_chat_tool(tool) {
                 tools.push(tool.clone());
                 continue;
             }
@@ -191,6 +238,17 @@ impl ChatWireTools {
             };
             wire["name"] = Value::from(self.names.get(&id).expect("declared alias"));
             tools.push(wire);
+        }
+        if let Some(options) = input.get("web_search_options").filter(|v| !v.is_null()) {
+            if tools
+                .iter()
+                .any(|tool| tool["type"].as_str().is_some_and(search_variant))
+            {
+                return Err(TransformError::new(
+                    "declare web search once using tools or web_search_options",
+                ));
+            }
+            tools.push(search_from_chat_options(options)?);
         }
         if !tools.is_empty() {
             out.insert("tools".into(), Value::Array(tools));
@@ -214,7 +272,7 @@ impl ChatWireTools {
                     choices
                         .iter()
                         .map(|item| {
-                            if super::super::codex_hosted_images::is_tool(item) {
+                            if hosted_chat_tool(item) {
                                 if !out.get("tools").and_then(Value::as_array).is_some_and(
                                     |tools| tools.iter().any(|tool| tool["type"] == item["type"]),
                                 ) {

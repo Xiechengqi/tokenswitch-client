@@ -161,18 +161,7 @@ pub(in crate::api) async fn codex_share_manifest(
                 .data
                 .into_iter()
                 .filter(|m| fixed.as_ref().is_none_or(|id| id == &m.id))
-                .map(|m| {
-                    let slug = m.id.clone();
-                    let mut entry = Entry::from(m);
-                    let effort = runtime
-                        .catalog
-                        .capabilities
-                        .get(&slug)
-                        .and_then(|cap| cap.upstream_default_reasoning_effort().ok().flatten());
-                    entry.efforts = effort.into_iter().map(str::to_owned).collect();
-                    entry.default_effort = effort.map(str::to_owned);
-                    (slug, entry)
-                })
+                .map(|m| (m.id.clone(), Entry::from(m)))
                 .collect();
             (entries, catalog.source)
         } else {
@@ -281,7 +270,7 @@ fn devin_entries(
                     efforts: effort
                         .map(|v| vec![v.to_owned()])
                         .unwrap_or_else(|| model.reasoning_efforts()),
-                    default_effort: Some(effort.unwrap_or("low").into()),
+                    default_effort: effort.or_else(|| model.default_effort()).map(str::to_owned),
                     images: model.images,
                     context: model.context_window,
                     tools: Some(true),

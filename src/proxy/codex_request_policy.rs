@@ -9,6 +9,9 @@ use super::ProxyError;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CodexRequestIntent {
+    pub native_responses: bool,
+    pub strict_compatibility: bool,
+    pub parent_present: bool,
     pub requested_reasoning_effort: Option<String>,
     pub client_service_tier: Option<String>,
 }
@@ -32,6 +35,9 @@ pub(crate) fn extract_intent_from_bytes(body: &[u8]) -> CodexRequestIntent {
 
 pub(crate) fn extract_intent(body: &Value) -> CodexRequestIntent {
     CodexRequestIntent {
+        native_responses: body.get("messages").is_none() && body.get("contents").is_none(),
+        strict_compatibility: false,
+        parent_present: !body["previous_response_id"].is_null(),
         requested_reasoning_effort: last_configuration_effort(body)
             .or_else(|| reasoning_effort(body)),
         client_service_tier: service_tier(body),
@@ -92,7 +98,19 @@ pub(crate) fn apply(
         ));
     }
     let normalize_effort = |effort: String| -> Result<String, ProxyError> {
-        let normalized = codex_models::normalize_reasoning_effort(model, &effort);
+        let normalized = codex_models::resolve_effort(capability.as_ref(), &effort);
+        if matches!(normalized.as_str(), "persistent" | "disabled") {
+            if intent.native_responses
+                && capability
+                    .as_ref()
+                    .is_some_and(|cap| codex_models::supports_persistent(provider, cap))
+            {
+                return Ok("disabled".to_string());
+            }
+            return Err(ProxyError::bad_request(format!(
+                "reasoning effort '{normalized}' is unsupported by model '{model}'"
+            )));
+        }
         // New native models advertise an explicit effort/update contract. Legacy
         // snapshots keep their existing wire behavior until an account manifest
         // advertises this capability.
@@ -104,9 +122,7 @@ pub(crate) fn apply(
             .and_then(|cap| cap.supports_reasoning_effort_updates)
             == Some(true);
         let supported = declared_levels.map(|levels| levels.contains(&normalized));
-        if (normalized == "persistent" && supported != Some(true))
-            || (enforce_levels && supported == Some(false))
-        {
+        if enforce_levels && supported == Some(false) {
             return Err(ProxyError::bad_request(format!(
                 "reasoning effort '{normalized}' is unsupported by model '{model}'"
             )));
@@ -186,6 +202,18 @@ pub(crate) fn apply(
         }
     };
 
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let source = if last_configuration_effort(body).is_some() {
+            "configuration_update"
+        } else if requested_reasoning_effort.is_some() {
+            "explicit"
+        } else if effective_reasoning_effort.is_some() {
+            "translated"
+        } else {
+            "unknown"
+        };
+        tracing::debug!(effort_source = source, "Codex reasoning selection");
+    }
     Ok(CodexRequestPolicyMetadata {
         requested_reasoning_effort,
         effective_reasoning_effort,

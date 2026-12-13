@@ -2,6 +2,9 @@
 enum CodexR6Behavior {
     Complete,
     ToolComplete,
+    HostedSearch {
+        fallback: bool,
+    },
     Window(CodexWindowReply),
     Billing {
         code: &'static str,
@@ -193,6 +196,7 @@ impl CodexR6Fixture {
                 if matches!(
                     behavior,
                     CodexR6Behavior::Fallback
+                        | CodexR6Behavior::HostedSearch { fallback: true }
                         | CodexR6Behavior::Window(CodexWindowReply {
                             wire: CodexWindowWire::Fallback,
                             ..
@@ -226,7 +230,7 @@ impl CodexR6Fixture {
                                 json!({"type":"response.created","response":{"id":"resp_billing"}}),
                                 codex_billing_fixture_event(code, failed),
                             ],
-                            _ => vec![json!({"type":"response.created","response":{"id":id,"status":"in_progress"}}), codex_r6_completed_for_behavior(&id, behavior)],
+                            _ => vec![json!({"type":"response.created","response":{"id":id,"status":"in_progress"}}), codex_r6_completed_for_behavior(&id, behavior, index)],
                         };
                         for event in events {
                             if socket.send(AxumWsMessage::Text(event.to_string())).await.is_err() { return; }
@@ -287,7 +291,7 @@ impl CodexR6Fixture {
                         [(CONTENT_TYPE, "text/event-stream")],
                         format!(
                             "event: response.completed\ndata: {}\n\ndata: [DONE]\n\n",
-                            codex_r6_completed_for_behavior("resp_r6_http", behavior)
+                            codex_r6_completed_for_behavior("resp_r6_http", behavior, call)
                         ),
                     )
                         .into_response(),
@@ -296,10 +300,36 @@ impl CodexR6Fixture {
         });
         let app = axum::Router::new().fallback_service(route);
         let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = forwarder_test_state(name);
+        let hosted = matches!(behavior, CodexR6Behavior::HostedSearch { .. });
+        if hosted {
+            crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+        }
+        let endpoint = format!("http://{upstream_address}");
         let (state, execution) =
-            codex_bridge_test_context(name, format!("http://{upstream_address}")).await;
+            codex_bridge_test_context_with_state(state, name, endpoint.clone()).await;
+        if hosted {
+            let dir = state.config_dir.clone();
+            state
+                .try_mutate_providers_immediate(move |providers| providers.promote_to_s2(&dir))
+                .await
+                .unwrap()
+                .unwrap();
+            state
+                .override_provider_runtime_endpoint_for_test(
+                    AppKind::Codex,
+                    &execution.stored.provider.id,
+                    endpoint,
+                )
+                .await
+                .unwrap();
+        }
         let mut providers = state.providers.read().await.clone();
-        let mut plan = execution.plan.as_ref().clone();
+        let mut plan = providers
+            .runtime_plan(AppKind::Codex, &execution.stored.provider.id)
+            .unwrap()
+            .as_ref()
+            .clone();
         plan.driver_options.insert(
             "testCodexWebsocketUrl".into(),
             json!(format!("ws://{upstream_address}/responses")),
@@ -309,14 +339,16 @@ impl CodexR6Fixture {
             ProviderExecution::from_store(&providers, execution.stored.clone()).unwrap();
         state.replace_provider_store_for_test(providers).await;
         let share_id = format!("{name}-share");
-        install_bound_test_share(
-            &state,
-            &share_id,
-            AppKind::Codex,
-            ProviderType::CodexOAuth,
-            &execution.stored.provider.id,
-        )
-        .await;
+        if !hosted {
+            install_bound_test_share(
+                &state,
+                &share_id,
+                AppKind::Codex,
+                ProviderType::CodexOAuth,
+                &execution.stored.provider.id,
+            )
+            .await;
+        }
         let bound_state = state.clone();
         let bound_share = share_id.clone();
         let bound_provider = execution.stored.provider.id.clone();
@@ -379,13 +411,15 @@ impl CodexR6Fixture {
     }
 
     async fn turn(&self, beta: Option<&str>, previous: Option<&str>, trace: &str) -> Vec<Value> {
-        self.turn_with_exclude(beta, None, previous, trace).await
+        self.turn_with_exclude(beta, None, None, previous, trace)
+            .await
     }
 
     async fn turn_with_exclude(
         &self,
         beta: Option<&str>,
         exclude: Option<&str>,
+        stream_fields: Option<&str>,
         previous: Option<&str>,
         trace: &str,
     ) -> Vec<Value> {
@@ -397,13 +431,15 @@ impl CodexR6Fixture {
             body["tools"] = json!([{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}]);
         }
 
-        self.send_turn(beta, exclude, trace, body).await
+        self.send_turn(beta, exclude, stream_fields, trace, body)
+            .await
     }
 
     async fn send_turn(
         &self,
         beta: Option<&str>,
         exclude: Option<&str>,
+        stream_fields: Option<&str>,
         trace: &str,
         body: Value,
     ) -> Vec<Value> {
@@ -434,6 +470,12 @@ impl CodexR6Fixture {
             headers.insert(
                 super::super::codex_negotiation::EXCLUDE_HEADER,
                 HeaderValue::from_str(exclude).unwrap(),
+            );
+        }
+        if let Some(fields) = stream_fields {
+            headers.insert(
+                super::super::codex_negotiation::STREAM_HEADER,
+                HeaderValue::from_str(fields).unwrap(),
             );
         }
         let scope = UsageLogContext {
@@ -573,7 +615,7 @@ async fn codex_r6_native_entry_rejects_known_continuation_with_changed_handshake
     );
     assert_eq!(
         second.last().unwrap()["error"]["code"],
-        "response_context_unavailable"
+        "previous_response_not_found"
     );
     assert!(!second
         .iter()
@@ -583,7 +625,7 @@ async fn codex_r6_native_entry_rejects_known_continuation_with_changed_handshake
         1,
         "changed continuation must not submit another generation"
     );
-    let third = fixture.turn(Some("feature-a"), Some(id), "third").await;
+    let third = fixture.turn(Some("feature-a"), None, "third").await;
     assert_eq!(third.last().unwrap()["type"], "response.completed");
     let observations = fixture.observations.lock().unwrap();
     assert_eq!(observations[0].connection, observations[1].connection);
@@ -592,18 +634,29 @@ async fn codex_r6_native_entry_rejects_known_continuation_with_changed_handshake
 #[tokio::test]
 async fn codex_r6_native_exclusion_changes_and_omission_have_distinct_handshakes() {
     let fixture = CodexR6Fixture::new("r6-codex-exclude-ws").await;
-    for (index, exclude) in [
-        Some(" tools, usage.attribution, tools "),
-        Some("usage.attribution,tools"),
-        None,
-        Some("  "),
-        Some("tools"),
+    for (index, (exclude, stream_fields)) in [
+        (Some(" tools, usage.attribution, tools "), None),
+        (Some("usage.attribution,tools"), None),
+        (None, None),
+        (Some("  "), Some("  ")),
+        (Some("tools"), None),
+        (Some("tools"), Some("Delta.Sequence_Number")),
+        (
+            Some("tools"),
+            Some("delta.sequence_number,delta.sequence_number"),
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         let events = fixture
-            .turn_with_exclude(None, exclude, None, &format!("trace-{index}"))
+            .turn_with_exclude(
+                None,
+                exclude,
+                stream_fields,
+                None,
+                &format!("trace-{index}"),
+            )
             .await;
         assert_eq!(events.last().unwrap()["type"], "response.completed");
         assert_eq!(
@@ -632,9 +685,22 @@ async fn codex_r6_native_exclusion_changes_and_omission_have_distinct_handshakes
             Some("tools,usage.attribution"),
             None,
             None,
+            Some("tools"),
+            Some("tools"),
             Some("tools")
         ]
     );
+    for (index, observation) in observations.iter().enumerate() {
+        assert_eq!(
+            observation
+                .headers
+                .get("x-codex-exclude-stream-fields")
+                .map(|value| value.to_str().unwrap()),
+            (index >= 5).then_some("delta.sequence_number"),
+        );
+    }
+    assert_ne!(observations[4].connection, observations[5].connection);
+    assert_eq!(observations[5].connection, observations[6].connection);
     assert_eq!(observations[0].connection, observations[1].connection);
     assert_eq!(observations[2].connection, observations[3].connection);
     assert_ne!(observations[0].connection, observations[2].connection);
@@ -728,6 +794,7 @@ async fn codex_r6_fallback_preserves_final_negotiation_and_root_usage() {
         .turn_with_exclude(
             Some("feature-a"),
             Some("tools, usage.attribution"),
+            Some("Delta.Sequence_Number"),
             None,
             "fallback-trace",
         )
@@ -746,6 +813,10 @@ async fn codex_r6_fallback_preserves_final_negotiation_and_root_usage() {
     let last = &observations[0];
     assert_eq!(last.transport, "http");
     assert_eq!(last.headers["x-codex-exclude"], "tools,usage.attribution");
+    assert_eq!(
+        last.headers["x-codex-exclude-stream-fields"],
+        "delta.sequence_number"
+    );
     assert_eq!(last.headers["x-codex-beta-features"], "feature-a");
 }
 
@@ -849,6 +920,7 @@ async fn codex_r6_same_account_401_rebuild_keeps_exclusion_and_final_handshake_k
                 .turn_with_exclude(
                     Some("feature-a"),
                     Some(" usage.attribution, tools "),
+                    Some("Delta.Sequence_Number"),
                     None,
                     "refresh-trace",
                 )
@@ -862,6 +934,7 @@ async fn codex_r6_same_account_401_rebuild_keeps_exclusion_and_final_handshake_k
                 .turn_with_exclude(
                     Some("feature-a"),
                     Some("tools,usage.attribution"),
+                    Some("Delta.Sequence_Number"),
                     None,
                     "another-trace",
                 )
@@ -881,6 +954,10 @@ async fn codex_r6_same_account_401_rebuild_keeps_exclusion_and_final_handshake_k
             );
             for headers in handshakes.iter() {
                 assert_eq!(headers["x-codex-exclude"], "tools,usage.attribution");
+                assert_eq!(
+                    headers["x-codex-exclude-stream-fields"],
+                    "delta.sequence_number"
+                );
             }
             assert_ne!(
                 handshakes[0]["authorization"],
@@ -892,6 +969,10 @@ async fn codex_r6_same_account_401_rebuild_keeps_exclusion_and_final_handshake_k
             headers.insert(
                 "x-codex-exclude",
                 HeaderValue::from_static(" usage.attribution, tools "),
+            );
+            headers.insert(
+                "x-codex-exclude-stream-fields",
+                HeaderValue::from_static("Delta.Sequence_Number"),
             );
             let response = forward_with_attempt(
                 fixture.state.clone(),
@@ -915,6 +996,10 @@ async fn codex_r6_same_account_401_rebuild_keeps_exclusion_and_final_handshake_k
             assert_eq!(observations.len(), 2);
             for entry in observations.iter() {
                 assert_eq!(entry.headers["x-codex-exclude"], "tools,usage.attribution");
+                assert_eq!(
+                    entry.headers["x-codex-exclude-stream-fields"],
+                    "delta.sequence_number"
+                );
             }
             assert_eq!(
                 observations[1].headers["authorization"],
@@ -926,10 +1011,20 @@ async fn codex_r6_same_account_401_rebuild_keeps_exclusion_and_final_handshake_k
     }
 }
 
-fn codex_r6_completed_for_behavior(id: &str, behavior: CodexR6Behavior) -> Value {
+fn codex_r6_completed_for_behavior(
+    id: &str,
+    behavior: CodexR6Behavior,
+    generation: usize,
+) -> Value {
     let mut event = codex_r6_completed(id);
     if matches!(behavior, CodexR6Behavior::ToolComplete) {
         event["response"]["output"].as_array_mut().unwrap().insert(0,json!({"id":"fc_lookup","type":"function_call","call_id":"call_lookup","name":"lookup","arguments":"{\"id\":\"business-id\"}","status":"completed"}));
+    }
+    if matches!(behavior, CodexR6Behavior::HostedSearch { .. }) && generation == 2 {
+        let output = event["response"]["output"].as_array_mut().unwrap();
+        for id in ["ws_first", "ws_second"] {
+            output.push(json!({"type":"web_search_call","id":id,"status":"completed","action":{"type":"search","query":"example"}}));
+        }
     }
     event
 }
@@ -991,7 +1086,13 @@ async fn codex_r6_exclusion_preserves_generated_tools_and_usage_on_all_transport
         codex_r6_assert_tool_and_usage(&response);
     }
     let events = fixture
-        .turn_with_exclude(None, Some("tools,usage.attribution"), None, "tool-trace")
+        .turn_with_exclude(
+            None,
+            Some("tools,usage.attribution"),
+            None,
+            None,
+            "tool-trace",
+        )
         .await;
     codex_r6_assert_tool_and_usage(&events.last().unwrap()["response"]);
 }
@@ -1342,4 +1443,271 @@ async fn codex_assert_window_reply(
         );
     }
     assert_eq!(fixture.observations.lock().unwrap().len(), 1, "{name}");
+}
+
+async fn install_hosted_search_fixture(
+    state: &ServerState,
+    share_id: &str,
+    app: AppKind,
+    provider_id: &str,
+    model: &str,
+    surface: &str,
+    store: Option<&str>,
+) -> crate::repository::server_sqlite::value_quota::Scope {
+    use crate::domain::sharing::capabilities::{
+        OperationBinding, ShareCapabilityPolicy, ShareOperation,
+    };
+    use crate::domain::sharing::capability_intent::{
+        binding_fingerprint, grant_binding_fingerprint,
+    };
+    use crate::domain::usage::value_pricing::{codex_tools, PricingSnapshot};
+    use crate::repository::server_sqlite::value_quota as ledger;
+
+    record_share_router_capabilities(
+        state,
+        14,
+        &[
+            "usdEquivalentQuotaV1",
+            "resourceValueQuotaV2",
+            "shareGrantCapabilitiesV1",
+            "codexHostedToolsV1",
+        ],
+    )
+    .await;
+    let runtime = state
+        .providers_snapshot()
+        .await
+        .runtime_plan(app, provider_id)
+        .unwrap();
+    let config = state.config_snapshot().await;
+    let scope = ledger::Scope {
+        router_url: config.router_api_base().unwrap().into(),
+        installation_id: config
+            .registered_router_identity()
+            .unwrap()
+            .installation_id
+            .clone(),
+        share_id: share_id.into(),
+        email: "owner@example.com".into(),
+        entitlement_id: None,
+    };
+    let binding =
+        codex_tools::billing_binding(&scope.installation_id, &binding_fingerprint(&runtime));
+    let (op, price) = match store {
+        Some(id) => {
+            use sha2::{Digest, Sha256};
+            let user = codex_tools::store_scope(share_id, &scope.email);
+            let index = hex::encode(Sha256::digest(id.as_bytes()));
+            (
+                ShareOperation::FileSearch,
+                format!("tool.file_search/codex-v1/{surface}/{user}/{index}"),
+            )
+        }
+        None => (
+            ShareOperation::WebSearch,
+            format!("tool.web_search/codex-v1/{surface}/web_search"),
+        ),
+    };
+    let tariff: PricingSnapshot = serde_json::from_value(json!({
+        "schemaVersion":2, "tariffPolicyId":"api-equivalent-v2", "currency":"USD", "exactAliases":{},
+        "models":{(model):{
+            "contextInputBasis":"rawInput", "longContextThreshold":null, "longContextInclusive":false,
+            "rates":{"standard/base":{"input":"1000000", "output":"1000000", "cacheRead":null,
+                "cacheWrite5m":null, "cacheWrite1h":null, "cacheWritePolicy":"unavailable"}},
+            "resources":{(price.clone()):"10000000000", (codex_tools::verification_key(&binding,&price)):"0"}
+        }}
+    })).unwrap();
+    let revision = tariff.revision().unwrap();
+    ledger::install_snapshot(&state.config_dir, &scope, &revision, &tariff, 1).unwrap();
+    ledger::activate_snapshot(&state.config_dir, &scope, &revision).unwrap();
+    let mut share = bound_test_share(share_id, app, ProviderType::CodexOAuth, provider_id);
+    share.tunnel_subdomain = Some(share_id.into());
+    let fingerprint = grant_binding_fingerprint(&share, app, &runtime);
+    let grant = share.user_grants.get_mut(&scope.email).unwrap();
+    grant.policy.value_quota = Some(
+        serde_json::from_value(
+            json!({"limitUsdMicros":"10000", "tariffPolicyId":"api-equivalent-v2"}),
+        )
+        .unwrap(),
+    );
+    grant.policy.allowed_operations = Some(vec![op]);
+    share.grant_capabilities = Some(BTreeMap::from([(
+        scope.email.clone(),
+        ShareCapabilityPolicy {
+            allowed_operations: vec![op],
+            operation_bindings: BTreeMap::from([(
+                op,
+                vec![OperationBinding {
+                    app: app.as_str().into(),
+                    fingerprint,
+                }],
+            )]),
+            ..Default::default()
+        },
+    )]));
+    state
+        .mutate_shares_immediate(move |store| store.shares.push(share))
+        .await
+        .unwrap();
+    scope
+}
+
+#[tokio::test]
+async fn codex_search_grant_preview_requires_the_actual_outbound_tariff() {
+    use crate::domain::usage::value_pricing::codex_tools::verification_key;
+    use crate::repository::server_sqlite::value_quota as ledger;
+    let fixture = CodexR6Fixture::with_behavior(
+        "search-price-preview",
+        CodexR6Behavior::HostedSearch { fallback: false },
+    )
+    .await;
+    let state = &fixture.state;
+    state
+        .configure_value_quota_router_for_test("search-price-preview")
+        .await;
+    let scope = install_hosted_search_fixture(
+        state,
+        &fixture.share_id,
+        AppKind::Codex,
+        &fixture.execution.stored.provider.id,
+        "gpt-5.4",
+        "ws",
+        None,
+    )
+    .await;
+    let config_revision = state
+        .shares
+        .read()
+        .await
+        .get(&fixture.share_id)
+        .unwrap()
+        .config_revision;
+    let input = json!({"expectedConfigRevision":config_revision,"subject":scope.email});
+    let preview = || async {
+        let result = state
+            .preview_share_permissions(&fixture.share_id, input.clone())
+            .await
+            .unwrap();
+        result["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["operation"] == "tool.web_search")
+            .unwrap()
+            .clone()
+    };
+    let actual = preview().await;
+    assert_eq!(actual["usdAvailable"], true, "{actual}");
+    let binding = actual["codexBilling"][0]["binding"].as_str().unwrap();
+    // A verified legacy price alone cannot fund the normalized web_search.
+    let (_, current) = ledger::capability_snapshot(&state.config_dir, &scope)
+        .unwrap()
+        .unwrap();
+    let mut changed = (*current).clone();
+    let legacy = "tool.web_search/codex-v1/ws/web_search_preview";
+    changed.models.get_mut("gpt-5.4").unwrap().resources = BTreeMap::from([
+        (legacy.to_owned(), "10000000000".to_owned()),
+        (verification_key(binding, legacy), "0".to_owned()),
+    ]);
+    let revision = changed.revision().unwrap();
+    ledger::install_snapshot(&state.config_dir, &scope, &revision, &changed, 2).unwrap();
+    ledger::activate_snapshot(&state.config_dir, &scope, &revision).unwrap();
+    let old = preview().await;
+    assert_eq!(old["usdAvailable"], false, "{old}");
+    assert_eq!(old["codexBilling"][0]["status"], "price");
+    assert!(fixture.observations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hosted_search_native_and_handshake_fallback_price_the_actual_transport() {
+    for (surface, behavior) in [
+        ("ws", CodexR6Behavior::HostedSearch { fallback: false }),
+        ("http", CodexR6Behavior::HostedSearch { fallback: true }),
+    ] {
+        let fixture =
+            CodexR6Fixture::with_behavior(&format!("hosted-search-{surface}"), behavior).await;
+        let state = &fixture.state;
+        state
+            .configure_value_quota_router_for_test("hosted-search")
+            .await;
+        let scope = install_hosted_search_fixture(
+            state,
+            &fixture.share_id,
+            AppKind::Codex,
+            &fixture.execution.stored.provider.id,
+            "gpt-5.4",
+            surface,
+            None,
+        )
+        .await;
+        if surface == "ws" {
+            let update =
+                json!({"type":"session.update","session":{"tools":[{"type":"web_search"}]}});
+            let rejected = fixture
+                .send_turn(None, None, None, "session-search", update)
+                .await;
+            assert!(
+                rejected.iter().any(|e| e["type"] == "error"),
+                "{rejected:?}"
+            );
+            assert!(fixture.observations.lock().unwrap().is_empty());
+        }
+        let request = json!({"type":"response.create","model":"gpt-5.4","input":"hello","tools":[{"type":"web_search"}]});
+        for (trace, debit, absorbed) in [
+            ("unused-search", "3000000", None),
+            ("two-searches", "10000000000", Some("10006000000")),
+        ] {
+            let events = fixture
+                .send_turn(None, None, None, trace, request.clone())
+                .await;
+            assert!(
+                events.iter().any(|e| e["type"] == "response.completed"),
+                "{surface}: {events:?}"
+            );
+            let report = state
+                .value_quota_breakdown(&scope.share_id, &scope.email)
+                .await
+                .unwrap();
+            assert_eq!(
+                report["rows"][0]["confirmedPicos"], debit,
+                "{surface}: {report}"
+            );
+            assert_eq!(
+                report["rows"][0]["absorbedPicos"].as_str(),
+                absorbed,
+                "{surface}: {report}"
+            );
+        }
+        let events = fixture
+            .send_turn(None, None, None, "exhausted", request)
+            .await;
+        assert!(
+            events.iter().any(|e| e["type"] == "error"),
+            "{surface}: {events:?}"
+        );
+        {
+            let requests = fixture.observations.lock().unwrap();
+            assert_eq!(requests.len(), 2, "{surface}");
+            for request in requests.iter() {
+                assert_eq!(request.transport, surface);
+                assert_eq!(request.body["max_tool_calls"], 2);
+            }
+        }
+        record_share_router_capabilities(
+            state,
+            14,
+            &[
+                "usdEquivalentQuotaV1",
+                "resourceValueQuotaV2",
+                "shareGrantCapabilitiesV1",
+            ],
+        )
+        .await;
+        let legacy = state
+            .value_quota_breakdown(&scope.share_id, &scope.email)
+            .await
+            .unwrap();
+        assert_eq!(legacy["rows"][0]["confirmedPicos"], "10000000000");
+        assert!(legacy["rows"][0].get("absorbedPicos").is_none());
+    }
 }

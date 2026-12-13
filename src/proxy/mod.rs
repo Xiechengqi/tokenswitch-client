@@ -20,12 +20,14 @@ pub(crate) mod claude_thread_profile;
 pub(crate) mod codebuddy;
 pub(crate) mod codebuddy_runtime;
 mod codex_compaction;
+mod codex_compat;
 mod codex_hosted_images;
 mod codex_http;
 mod codex_metadata;
 pub(crate) mod codex_models;
 mod codex_negotiation;
 mod codex_request_policy;
+mod codex_tools;
 mod copilot_model_map;
 mod copilot_optimizer;
 pub(crate) mod deepseek;
@@ -55,6 +57,7 @@ mod kiro_prompt_cache;
 mod ollama;
 mod openai_capacity_shed;
 mod openai_chat_compat;
+pub(crate) mod openai_estimate;
 pub(crate) mod opencode_zen;
 mod outbound_identity;
 pub(crate) mod outbound_request;
@@ -239,6 +242,8 @@ impl ProxyError {
     const CONCURRENCY_PREFIX: &'static str = "[CC_CONCURRENCY:";
     const USER_IDENTITY_REQUIRED_PREFIX: &'static str = "[CC_USER_IDENTITY_REQUIRED] ";
     const PROTOCOL_INCOMPATIBLE_PREFIX: &'static str = "[CC_PROTOCOL_INCOMPATIBLE] ";
+    const CODEX_PARENT_UNAVAILABLE_PREFIX: &'static str = "[CODEX_PARENT_UNAVAILABLE] ";
+    const CODEX_UNSUPPORTED_PREFIX: &'static str = "[CODEX_UNSUPPORTED] ";
     const RESPONSE_CONTEXT_UNAVAILABLE_PREFIX: &'static str = "[CC_RESPONSE_CONTEXT_UNAVAILABLE] ";
     const REQUEST_MEMORY_EXHAUSTED_PREFIX: &'static str = "[CC_REQUEST_MEMORY_EXHAUSTED] ";
 
@@ -298,6 +303,13 @@ impl ProxyError {
         Self {
             status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
             message: format!("{}{}", Self::PROTOCOL_INCOMPATIBLE_PREFIX, message.into()),
+        }
+    }
+
+    pub(super) fn codex_parent_unavailable() -> Self {
+        Self {
+            status: axum::http::StatusCode::CONFLICT,
+            message: format!("{}Previous response not found. Resend the full conversation without previous_response_id.", Self::CODEX_PARENT_UNAVAILABLE_PREFIX),
         }
     }
 
@@ -472,6 +484,12 @@ impl ProxyError {
     }
 
     pub fn client_message(&self) -> &str {
+        if self
+            .message_without_retry_metadata()
+            .starts_with(Self::CODEX_UNSUPPORTED_PREFIX)
+        {
+            return "Codex cannot honor the requested fields in strict compatibility mode";
+        }
         if let Some(rejection) = self.devin_rejection() {
             return rejection.client_message();
         }
@@ -500,11 +518,24 @@ impl ProxyError {
             .or_else(|| message.strip_prefix(Self::CURSOR_CONTINUATION_CLAIM_CAPACITY_PREFIX))
             .or_else(|| message.strip_prefix(Self::USER_IDENTITY_REQUIRED_PREFIX))
             .or_else(|| message.strip_prefix(Self::PROTOCOL_INCOMPATIBLE_PREFIX))
+            .or_else(|| message.strip_prefix(Self::CODEX_PARENT_UNAVAILABLE_PREFIX))
             .or_else(|| message.strip_prefix(Self::RESPONSE_CONTEXT_UNAVAILABLE_PREFIX))
             .or_else(|| message.strip_prefix(Self::CAPACITY_SHED_PREFIX))
             .or_else(|| message.strip_prefix(Self::CODEX_LIMIT_PREFIX))
             .or_else(|| message.strip_prefix(Self::REQUEST_MEMORY_EXHAUSTED_PREFIX))
             .unwrap_or(message)
+    }
+
+    pub fn error_details(&self) -> Option<serde_json::Value> {
+        if let Some(fields) = self
+            .message_without_retry_metadata()
+            .strip_prefix(Self::CODEX_UNSUPPORTED_PREFIX)
+        {
+            return Some(
+                serde_json::json!({"fields":fields.split(',').collect::<Vec<_>>(),"upstreamSent":false}),
+            );
+        }
+        self.price_details()
     }
 
     pub fn price_details(&self) -> Option<serde_json::Value> {
@@ -599,6 +630,12 @@ impl ProxyError {
     }
 
     pub fn error_code(&self) -> &'static str {
+        if self
+            .message_without_retry_metadata()
+            .starts_with(Self::CODEX_UNSUPPORTED_PREFIX)
+        {
+            return "unsupported_feature";
+        }
         if self.status == axum::http::StatusCode::BAD_REQUEST
             && Some(self.message.as_str()) == GrokError::Context(None).message()
         {
@@ -674,6 +711,9 @@ impl ProxyError {
         }
         if message.starts_with(Self::PROTOCOL_INCOMPATIBLE_PREFIX) {
             return "tokenswitch_protocol_incompatible";
+        }
+        if message.starts_with(Self::CODEX_PARENT_UNAVAILABLE_PREFIX) {
+            return "previous_response_not_found";
         }
         if message.starts_with(Self::RESPONSE_CONTEXT_UNAVAILABLE_PREFIX) {
             return "response_context_unavailable";
@@ -752,10 +792,14 @@ impl ProxyError {
         if self.concurrency_metadata().is_some() {
             return "concurrency_limit_error";
         }
-        if message.starts_with(Self::PROTOCOL_INCOMPATIBLE_PREFIX) {
+        if message.starts_with(Self::PROTOCOL_INCOMPATIBLE_PREFIX)
+            || message.starts_with(Self::CODEX_UNSUPPORTED_PREFIX)
+        {
             return "invalid_request_error";
         }
-        if message.starts_with(Self::RESPONSE_CONTEXT_UNAVAILABLE_PREFIX) {
+        if message.starts_with(Self::RESPONSE_CONTEXT_UNAVAILABLE_PREFIX)
+            || message.starts_with(Self::CODEX_PARENT_UNAVAILABLE_PREFIX)
+        {
             return "invalid_request_error";
         }
         if message.starts_with(Self::TOOL_JSON_INVALID_PREFIX)
@@ -813,6 +857,7 @@ impl ProxyError {
             || message.starts_with(Self::USER_IDENTITY_REQUIRED_PREFIX)
             || message.starts_with(Self::PROTOCOL_INCOMPATIBLE_PREFIX)
             || message.starts_with(Self::RESPONSE_CONTEXT_UNAVAILABLE_PREFIX)
+            || message.starts_with(Self::CODEX_PARENT_UNAVAILABLE_PREFIX)
         {
             return false;
         }
@@ -834,6 +879,7 @@ impl ProxyError {
     pub fn error_param(&self) -> Option<&'static str> {
         let message = self.message_without_retry_metadata();
         if message.starts_with(Self::RESPONSE_CONTEXT_UNAVAILABLE_PREFIX)
+            || message.starts_with(Self::CODEX_PARENT_UNAVAILABLE_PREFIX)
             || message.starts_with(Self::CURSOR_RESPONSE_STATE_LOST_PREFIX)
         {
             return Some("previous_response_id");

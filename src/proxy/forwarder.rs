@@ -1,9 +1,11 @@
 mod claude_compression;
+mod codex_continuation;
 mod devin;
 pub(crate) mod grok_resources;
 pub(crate) mod grok_voice;
 pub(crate) mod muse_cli;
 pub(crate) mod muse_web;
+mod openai_key;
 use super::sse_transport::replace_first_sse_data_payload;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
@@ -1917,6 +1919,7 @@ pub(crate) async fn forward_codex_models_manifest(
     headers: HeaderMap,
     execution: ProviderExecution,
     access: CodexManifestAccess,
+    downstream_version: Option<&str>,
 ) -> Result<Response, ProxyError> {
     ensure_codex_oauth_surface(&execution)?;
     let request_context = request_context_from_headers(&headers);
@@ -1948,6 +1951,8 @@ pub(crate) async fn forward_codex_models_manifest(
         }
     );
     let mut request_headers = headers.clone();
+    let project =
+        project || downstream_version.is_some_and(|v| !super::codex_models::modern_modes(v));
     if project {
         request_headers.remove("if-none-match");
     }
@@ -2030,7 +2035,9 @@ pub(crate) async fn forward_codex_models_manifest(
                 &decoded.body,
                 request_started,
             )?;
-            if project {
+            let changed =
+                super::codex_models::project_modes(&mut manifest, &version, downstream_version);
+            if project || changed {
                 manifest["models"]
                     .as_array_mut()
                     .expect("validated Codex manifest")
@@ -2196,6 +2203,12 @@ pub async fn forward_codex_alpha_search(
     plan.operations.sort();
     plan.operations.dedup();
     plan.quantities.entry("tool.web_search".into()).or_insert(8);
+    if state.share_uses_codex_tool_billing(&request_context).await {
+        plan.codex_tools=Some(crate::domain::usage::value_pricing::codex_tools::HostedToolRequest{
+            blocked:Some("alpha search has no verified upper limit; send a bounded web_search tool on /v1/responses".into()),
+            ..Default::default()
+        });
+    }
     loop {
         let context =
             materialize_codex_auth_context(&state, &execution, &headers, endpoint.clone()).await?;
@@ -2528,6 +2541,8 @@ async fn summarize_codex_overflow(
     let intent = super::codex_request_policy::CodexRequestIntent {
         requested_reasoning_effort: request_context.requested_reasoning_effort.clone(),
         client_service_tier: request_context.client_service_tier.clone(),
+        native_responses: true,
+        ..Default::default()
     };
     let (summary_body, policy_metadata) = match super::codex_request_policy::apply_to_bytes(
         &summary_body,
@@ -3014,6 +3029,10 @@ async fn forward_with_attempt_inner(
             gemini_path.as_deref(),
             &body,
         )?;
+        if route == ProxyRoute::ClaudeCountTokens && execution.driver_is("oauth.openai_codex") {
+            return super::openai_estimate::response(body, &execution.plan.model_policy, true)
+                .await;
+        }
         if share_invocation_guard.is_some() {
             begin_share_quota_usage(&state, app, &mut request_context).await?;
         }
@@ -3113,7 +3132,12 @@ async fn forward_with_attempt_inner(
         audit_forward_attempt(&state, route, &request_context, &stored, &attempt_context);
         kiro_provider::enforce_disabled_compaction_contract(stored.provider_type, route, &body)?;
         let codex_request_intent = if execution.driver_is("oauth.openai_codex") {
-            super::codex_request_policy::extract_intent_from_bytes(&body)
+            let mut intent = super::codex_request_policy::extract_intent_from_bytes(&body);
+            intent.native_responses = matches!(
+                route,
+                ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact
+            );
+            intent
         } else {
             super::codex_request_policy::CodexRequestIntent::default()
         };
@@ -3305,6 +3329,20 @@ async fn forward_with_attempt_inner(
                 ))
                 .map_err(|error| error.into_proxy_error())?;
         }
+        let codex_compatibility = if execution.driver_is("oauth.openai_codex")
+            && matches!(
+                route,
+                ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact
+            ) {
+            let strict = super::codex_compat::strict(&headers)?;
+            super::codex_compat::enabled(strict).then(|| (body.clone(), strict))
+        } else {
+            None
+        };
+        let api_key_session = (route == ProxyRoute::CodexChatCompletions
+            && openai_key::enabled(&execution))
+        .then(|| openai_key::session(&headers, &body))
+        .flatten();
         let mut copilot_inference_plan = None;
         let adapter_request = if execution.driver_is("special.copilot") {
             use crate::domain::accounts::copilot::CopilotEndpoint;
@@ -3390,6 +3428,14 @@ async fn forward_with_attempt_inner(
             )?
         };
         let mut adapter_request = adapter_request;
+        if let Some(seed) = api_key_session {
+            openai_key::insert_cache_key(
+                &execution,
+                &request_context,
+                &seed,
+                &mut adapter_request.body,
+            )?;
+        }
         let codex_responses_lite_requested = execution.driver_is("oauth.openai_codex")
             && matches!(
                 route,
@@ -3420,15 +3466,24 @@ async fn forward_with_attempt_inner(
             None
         };
         let mut codex_previous_response_context_injected = false;
-        if let Some(scope) = codex_previous_scope.as_ref() {
+        if codex_request_intent.parent_present {
             let (mut value, _parsed_memory) = parse_previous_response_working_value(
                 &adapter_request.body,
                 attempt_context.request_memory(),
             )?;
             let (previous_response_id, _id_memory) =
                 owned_previous_response_id_with_memory(&value, attempt_context.request_memory())?;
+            if !codex_continuation::has_parent(&value)?
+                && attempt_context.codex_body_override.is_none()
+            {
+                state.record_previous_response_context_unavailable();
+                return Err(ProxyError::codex_parent_unavailable());
+            }
             if previous_response_id.is_some() {
-                let requires_history = requires_previous_response_tool_context(&value);
+                let Some(scope) = codex_previous_scope.as_ref() else {
+                    state.record_previous_response_context_unavailable();
+                    return Err(ProxyError::codex_parent_unavailable());
+                };
                 let expansion = inject_previous_response_context_with_memory(
                     &state,
                     scope,
@@ -3436,20 +3491,17 @@ async fn forward_with_attempt_inner(
                     &mut value,
                     attempt_context.request_memory(),
                 )?;
-                if expansion.injected {
-                    codex_previous_response_context_injected = true;
-                    let (encoded, output_memory) = encode_previous_response_working_value(
-                        &value,
-                        attempt_context.request_memory(),
-                    )?;
-                    adapter_request.body = Bytes::from(encoded);
-                    // Replace the old wire charge only after its allocation is
-                    // gone. The new guard follows the existing HTTP lifecycle.
-                    normalized_body_memory = output_memory;
-                } else if requires_history {
+                if !expansion.injected {
                     state.record_previous_response_context_unavailable();
-                    return Err(ProxyError::response_context_unavailable());
+                    return Err(ProxyError::codex_parent_unavailable());
                 }
+                codex_previous_response_context_injected = true;
+                let (encoded, output_memory) = encode_previous_response_working_value(
+                    &value,
+                    attempt_context.request_memory(),
+                )?;
+                adapter_request.body = Bytes::from(encoded);
+                normalized_body_memory = output_memory;
             }
         }
         execution.enforce_model_policy(&mut adapter_request)?;
@@ -3688,6 +3740,9 @@ async fn forward_with_attempt_inner(
                     codex_responses_lite,
                     &codex_request_intent,
                 )?;
+                if let Some((raw, strict)) = codex_compatibility {
+                    super::codex_compat::check_bytes(&raw, &adapter_request.body, strict)?;
+                }
                 apply_codex_policy_metadata(&mut request_context, metadata);
                 if route == ProxyRoute::CodexResponses {
                     if let Some(scope) = codex_previous_scope.clone() {
@@ -3718,6 +3773,11 @@ async fn forward_with_attempt_inner(
             }
             refresh_execution_managed_account_if_needed(&state, &execution).await?;
             let accounts = accounts_snapshot_for_execution_auth(&state, &execution).await?;
+            if execution.driver_is("oauth.openai_codex")
+                && state.share_uses_codex_tool_billing(&request_context).await
+            {
+                adapter_request.body = codex_billed_tool_body(&adapter_request.body)?;
+            }
             if execution.driver_is("oauth.openai_codex")
                 && matches!(
                     route,
@@ -3796,6 +3856,13 @@ async fn forward_with_attempt_inner(
                     replace_or_push_header(
                         &mut target_headers,
                         super::codex_negotiation::EXCLUDE_HEADER,
+                        exclude,
+                    );
+                }
+                if let Some(exclude) = super::codex_negotiation::stream_exclusions(&headers)? {
+                    replace_or_push_header(
+                        &mut target_headers,
+                        super::codex_negotiation::STREAM_HEADER,
                         exclude,
                     );
                 }
@@ -3896,7 +3963,7 @@ async fn forward_with_attempt_inner(
             .await;
             if codex_previous_response_context_injected && final_scope != codex_previous_scope {
                 state.record_previous_response_context_unavailable();
-                return Err(ProxyError::response_context_unavailable());
+                return Err(ProxyError::codex_parent_unavailable());
             }
             if let Some(write) = codex_previous_response_cache_write.as_mut() {
                 if let Some(final_scope) = final_scope {
@@ -4152,7 +4219,9 @@ async fn forward_with_attempt_inner(
                     .map(|facts| facts.estimate)
                     .unwrap_or_default(),
                 value_text_capable,
-                serde_json::from_slice(&adapter_request.body).ok().map(|body| { let mut plan = crate::domain::usage::value_pricing::resource_request_plan(&body, request_context.operation); plan.binding_fingerprint = Some(crate::domain::sharing::capability_intent::binding_fingerprint(&execution.plan)); plan }),
+                serde_json::from_slice(&adapter_request.body).ok().map(|body| { let mut plan = if execution.driver_is("oauth.openai_codex") {
+                    crate::domain::usage::value_pricing::codex_tools::request_plan(&body, request_context.operation,"http")
+                } else {crate::domain::usage::value_pricing::resource_request_plan(&body, request_context.operation)}; plan.binding_fingerprint = Some(crate::domain::sharing::capability_intent::binding_fingerprint(&execution.plan)); plan }),
             )
             .await
             .map_err(|error| {
@@ -8133,9 +8202,12 @@ pub(crate) async fn forward_admitted_responses_ws(
     drop(providers);
     let stored = execution.runtime_stored_view();
     ensure_managed_credential_persistence_available(&state, &execution)?;
-    if !execution.driver_is("oauth.openai_codex") && !execution.driver_is("oauth.grok_responses") {
+    if !execution.driver_is("oauth.openai_codex")
+        && !execution.driver_is("oauth.grok_responses")
+        && !openai_key::enabled(&execution)
+    {
         return Err(ProxyError::bad_request(
-            "responses websocket is only available for codex_oauth or grok_oauth providers",
+            "responses websocket requires OpenAI OAuth, OpenAI API Key or Grok OAuth",
         ));
     }
     if execution.driver_is("oauth.grok_responses") {
@@ -8167,7 +8239,9 @@ pub(crate) async fn forward_admitted_responses_ws(
             ));
         }
     }
-    let ws_mode = if execution.driver_is("oauth.grok_responses") {
+    let ws_mode = if openai_key::enabled(&execution) {
+        ResponsesWebsocketMode::OpenAiKey
+    } else if execution.driver_is("oauth.grok_responses") {
         ResponsesWebsocketMode::Grok
     } else {
         ResponsesWebsocketMode::Codex
@@ -8177,8 +8251,12 @@ pub(crate) async fn forward_admitted_responses_ws(
     } else {
         None
     };
+    let strict_compatibility =
+        matches!(ws_mode, ResponsesWebsocketMode::Codex) && super::codex_compat::strict(&headers)?;
     let client_headers = if matches!(ws_mode, ResponsesWebsocketMode::Codex) {
         codex_responses_client_headers(&headers)?
+    } else if ws_mode == ResponsesWebsocketMode::OpenAiKey {
+        Vec::new()
     } else {
         let mut forwarded = Vec::new();
         append_codex_client_request_headers_owned(&mut forwarded, &headers, false);
@@ -8211,6 +8289,7 @@ pub(crate) async fn forward_admitted_responses_ws(
         if let Err(error) = bridge_responses_websocket(
             socket,
             ResponsesWebsocketBridgeOptions {
+                strict_compatibility,
                 headers: target.headers,
                 connect_timeout: request_timeout,
                 first_byte_timeout,
@@ -8655,34 +8734,23 @@ fn inject_previous_response_context_with_memory(
                         .map_err(|error| error.into_proxy_error())
                 })
                 .transpose()?;
-            let mut seen = current
-                .into_iter()
-                .flatten()
-                .filter_map(replayable_tool_item_key)
-                .collect::<BTreeSet<_>>();
-            let mut injected =
-                Vec::with_capacity(cached.len().saturating_add(current.map_or(0, Vec::len)));
-            for item in cached {
-                if let Some(item) = replayable_cached_input_item(item) {
-                    if replayable_tool_item_key(&item).is_none_or(|key| seen.insert(key)) {
-                        injected.push(item);
-                    }
-                }
-            }
-            Ok::<_, ProxyError>((injected, memory))
+            let items = cached
+                .iter()
+                .filter_map(replayable_cached_input_item)
+                .collect::<Vec<_>>();
+            Ok::<_, ProxyError>((items, memory))
         })
         .items
         .transpose()?;
-    let Some((mut injected, memory)) = prepared else {
+    let Some((injected, memory)) = prepared else {
         return Ok(no_injection());
     };
     if injected.is_empty() {
         return Ok(no_injection());
     }
-    if let Some(Value::Array(current)) = body.get_mut("input") {
-        injected.append(current);
-    }
-    body["input"] = Value::Array(injected);
+    codex_continuation::merge(body, injected).inspect_err(|_| {
+        state.record_previous_response_context_unavailable();
+    })?;
     Ok(PreviousResponseInjection {
         injected: true,
         _memory: memory,
@@ -8695,22 +8763,36 @@ fn requires_previous_response_tool_context(body: &Value) -> bool {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let calls = items
-        .iter()
-        .filter_map(|item| {
-            let item_type = item.get("type")?.as_str()?;
-            codex_tool_call_context_type(item_type)
-                .then_some(item_type)
-                .zip(opaque_nonblank_call_id(item))
-        })
-        .collect::<BTreeSet<_>>();
-    items.iter().any(|item| {
-        item.get("type")
-            .and_then(Value::as_str)
-            .and_then(codex_tool_call_type_for_output)
-            .zip(opaque_nonblank_call_id(item))
-            .is_some_and(|pair| !calls.contains(&pair))
-    })
+    let mut calls = BTreeSet::new();
+    for item in items {
+        let Some(kind) = item["type"].as_str() else {
+            continue;
+        };
+        if codex_tool_call_context_type(kind) {
+            let Some(id) = opaque_nonblank_call_id(item) else {
+                return true;
+            };
+            calls.insert((kind, id));
+        } else if let Some(call) = codex_tool_call_type_for_output(kind) {
+            // Named function results are self-contained wire items. Without a
+            // call_id they never participate in cache storage or ID matching.
+            if kind == "function_call_output"
+                && item.get("call_id").is_none()
+                && item["name"]
+                    .as_str()
+                    .is_some_and(|name| !name.trim().is_empty())
+            {
+                continue;
+            }
+            let Some(id) = opaque_nonblank_call_id(item) else {
+                return true;
+            };
+            if !calls.contains(&(call, id)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn opaque_nonblank_call_id(item: &Value) -> Option<&str> {
@@ -8746,6 +8828,9 @@ fn sanitize_replayable_tool_item(item: &Value) -> Option<Value> {
 fn strip_previous_response_sensitive_fields(item: &mut serde_json::Map<String, Value>) {
     item.remove("encrypted_content");
     item.remove("encryptedContent");
+    item.remove("encrypted_function_args");
+    item.remove("encrypted_function_arguments");
+    item.remove("encryptedFunctionArgs");
     for value in item.values_mut() {
         strip_previous_response_sensitive_value(value);
     }
@@ -9234,7 +9319,7 @@ pub async fn forward_images_generations(
             grok_request_memory.expect("Grok image requests initialize request memory"),
         )
         .await
-    } else if execution.driver_is("oauth.openai_codex") {
+    } else if execution.driver_is("oauth.openai_codex") || openai_key::enabled(&execution) {
         let prepared = codex_images_generation_request(&body)?;
         forward_codex_images_request(
             state,
@@ -9351,7 +9436,7 @@ pub async fn forward_images_edits(
             grok_request_memory.expect("Grok image requests initialize request memory"),
         )
         .await
-    } else if execution.driver_is("oauth.openai_codex") {
+    } else if execution.driver_is("oauth.openai_codex") || openai_key::enabled(&execution) {
         let prepared = codex_images_edit_request(&headers, body).await?;
         forward_codex_images_request(
             state,
@@ -11004,11 +11089,20 @@ async fn forward_codex_images_request(
         adapter_request.body = body;
         apply_codex_policy_metadata(&mut request_context, metadata);
     }
+    if execution.driver_is("oauth.openai_codex")
+        && state.share_uses_codex_tool_billing(&request_context).await
+    {
+        adapter_request.body = codex_billed_tool_body(&adapter_request.body)?;
+    }
     // Continue from the policy's final body, never the original prepared body.
     adapter_request.body =
         super::remote_image::inline_codex_images_endpoint_images(&adapter_request.body).await?;
     if prepared.transport == CodexImageTransport::Images {
-        adapter_request.body = codex_images_direct_body(&adapter_request.body, prepared.operation)?;
+        adapter_request.body = codex_images_direct_body(
+            &adapter_request.body,
+            prepared.operation,
+            openai_key::enabled(&execution),
+        )?;
     }
     prepared.body = adapter_request.body.clone();
     let public_origin = if prepared.response_format == "url" {
@@ -11068,6 +11162,12 @@ async fn forward_codex_images_request(
             serde_json::from_slice(&adapter_request.body)
                 .ok()
                 .map(|mut body: Value| {
+                    if openai_key::enabled(&execution) {
+                        return crate::domain::usage::value_pricing::resource_request_plan(
+                            &body,
+                            request_context.operation,
+                        );
+                    }
                     if prepared.transport == CodexImageTransport::Responses {
                         // Prices for a dedicated image operation use its validated
                         // tool dimensions, alongside the actual text-driver price.
@@ -11078,9 +11178,14 @@ async fn forward_codex_images_request(
                         }
                         body["n"] = json!(1);
                     }
-                    crate::domain::usage::value_pricing::resource_request_plan(
+                    crate::domain::usage::value_pricing::codex_tools::request_plan(
                         &body,
                         request_context.operation,
+                        if prepared.transport == CodexImageTransport::Responses {
+                            "images-bridge"
+                        } else {
+                            "images"
+                        },
                     )
                 });
         if let Some(plan) = resource_plan.as_mut() {
@@ -11540,13 +11645,15 @@ async fn send_codex_images_attempt(
     let accounts = accounts_snapshot_for_execution_auth(state, execution).await?;
     let adapter = adapters::adapter_for(AppKind::Codex, stored.provider_type);
     let mut target_headers = adapter.build_headers(AppKind::Codex, stored, &accounts)?;
-    append_codex_oauth_session_headers(&mut target_headers, session_id);
+    if !openai_key::enabled(execution) {
+        append_codex_oauth_session_headers(&mut target_headers, session_id);
+        crate::codex_identity::finalize_headers(&mut target_headers);
+    }
     replace_or_push_header(
         &mut target_headers,
         "accept-encoding",
         "identity".to_string(),
     );
-    crate::codex_identity::finalize_headers(&mut target_headers);
     let mut target_headers = owned_headers(target_headers);
     let mut url = execution.resolve_endpoint(ProxyRoute::CodexResponses, None, adapter_request)?;
     url = codex_images_upstream_endpoint(&url, prepared)?;
@@ -11565,11 +11672,13 @@ async fn send_codex_images_attempt(
         crate::metrics::record_codex_metadata_decision(body_decision.as_str());
         crate::metrics::record_codex_metadata_decision(header_decision.as_str());
     }
-    super::codex_http::finalize_routing_hint(
-        &mut target_headers,
-        &body,
-        super::codex_http::routing_hint_enabled(&execution.plan.driver_options),
-    );
+    if !openai_key::enabled(execution) {
+        super::codex_http::finalize_routing_hint(
+            &mut target_headers,
+            &body,
+            super::codex_http::routing_hint_enabled(&execution.plan.driver_options),
+        );
+    }
     target_headers.retain(|(name, _)| !name.eq_ignore_ascii_case(ACCEPT.as_str()));
     target_headers.push((ACCEPT.as_str().to_string(), "text/event-stream".to_string()));
     let access_token = bearer_token_from_owned_headers(&target_headers).map(str::to_string);
@@ -11984,7 +12093,7 @@ fn codex_images_common_options(
     if let Some(n) = codex_image_integer_field(value, "n")? {
         if n != 1 {
             return Err(ProxyError::bad_request(
-                "Codex OAuth image bridge currently supports exactly n=1",
+                "Images requests currently support exactly n=1",
             ));
         }
     }
@@ -12430,6 +12539,8 @@ fn codex_images_response_stream(
             };
             match terminal {
                 Ok(completion) => {
+                    let usage=lifecycle.finish_usage();
+                    if let Some(raw)=lifecycle.raw_observed.as_mut(){raw.resources=Some(completion.resources.clone());}
                     let rendered = render_codex_images_completion(
                         &state,
                         &prepared,
@@ -12445,7 +12556,6 @@ fn codex_images_response_stream(
                             if lifecycle.first_token_ms.is_none() {
                                 lifecycle.first_token_ms = Some(started.elapsed().as_millis());
                             }
-                            let usage = lifecycle.finish_usage();
                             lifecycle
                                 .finish(
                                     status_code,
@@ -12464,7 +12574,6 @@ fn codex_images_response_stream(
                             return;
                         }
                         Err(error) => {
-                            let usage = lifecycle.finish_usage();
                             lifecycle
                                 .finish(
                                     error.status_code,
@@ -12667,6 +12776,7 @@ struct CodexImagePartial {
 }
 
 struct CodexImagesCompletion {
+    resources: crate::domain::usage::value_pricing::ResourceUsage,
     results: Vec<CodexImageResult>,
     created_at: i64,
     usage: Option<Value>,
@@ -13003,6 +13113,11 @@ impl CodexImagesResponseParser {
             .filter(|usage| usage.is_object())
             .cloned();
         Ok(CodexImagesProtocolEvent::Completed(CodexImagesCompletion {
+            resources: crate::domain::usage::value_pricing::codex_tools::image_receipt(
+                response,
+                results.len(),
+                false,
+            ),
             results,
             created_at,
             usage,
@@ -13618,6 +13733,7 @@ fn codex_image_format_from_mime(mime_type: &str) -> Result<&'static str, CodexIm
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResponsesWebsocketMode {
+    OpenAiKey,
     Codex,
     Grok,
 }
@@ -13632,6 +13748,7 @@ fn responses_websocket_http_replay_allowed(
 }
 
 struct ResponsesWebsocketBridgeOptions<'a> {
+    strict_compatibility: bool,
     headers: Vec<(String, String)>,
     connect_timeout: Duration,
     first_byte_timeout: Option<Duration>,
@@ -13680,12 +13797,17 @@ struct WebsocketGenerationFacts {
 }
 
 impl WebsocketGenerationFacts {
-    fn from_body(body: &Value, body_len: usize, operation: InferenceOperation) -> Self {
-        use crate::domain::usage::value_pricing::{resource_request_plan, RiskEstimate};
+    fn from_body(
+        body: &Value,
+        body_len: usize,
+        operation: InferenceOperation,
+        surface: &str,
+    ) -> Self {
+        use crate::domain::usage::value_pricing::{codex_tools::request_plan, RiskEstimate};
 
         Self {
             estimate: RiskEstimate::from_request(body_len, Some(body)),
-            resources: resource_request_plan(body, operation),
+            resources: request_plan(body, operation, surface),
             model: codex_model_from_value(body),
             service_tier: body
                 .get("service_tier")
@@ -13992,8 +14114,18 @@ impl ResponsesWebsocketUsageTurn {
         if self.request_context.share_id.is_none() {
             return Ok(());
         }
-        let facts =
-            WebsocketGenerationFacts::from_body(body, body_len, self.request_context.operation);
+        let mut facts = WebsocketGenerationFacts::from_body(
+            body,
+            body_len,
+            self.request_context.operation,
+            "ws",
+        );
+        if self.stored.provider_type == ProviderType::Codex {
+            facts.resources = crate::domain::usage::value_pricing::resource_request_plan(
+                body,
+                self.request_context.operation,
+            );
+        }
         self.admit_generation_with_facts(facts).await
     }
 
@@ -14523,6 +14655,9 @@ async fn prepare_responses_websocket_target_with_client_headers(
     let accounts = accounts_snapshot_for_execution_auth(state, execution).await?;
     let adapter = adapters::adapter_for(stored.app, stored.provider_type);
     let mut headers = adapter.build_headers(stored.app, &stored, &accounts)?;
+    if mode == ResponsesWebsocketMode::OpenAiKey {
+        return openai_key::websocket_target(execution, &accounts, owned_headers(headers));
+    }
     append_codex_oauth_session_headers(&mut headers, session_id);
     if matches!(mode, ResponsesWebsocketMode::Codex) {
         crate::codex_identity::finalize_headers(&mut headers);
@@ -14668,6 +14803,7 @@ async fn bridge_responses_websocket_inner(
     timing_slot: TimingSlot,
 ) -> Result<(), ProxyError> {
     let ResponsesWebsocketBridgeOptions {
+        strict_compatibility,
         mut headers,
         connect_timeout,
         first_byte_timeout,
@@ -14705,6 +14841,7 @@ async fn bridge_responses_websocket_inner(
     let mut active_usage_turn: Option<ResponsesWebsocketUsageTurn> = None;
     let mut capability_session_operations = std::collections::BTreeSet::new();
     let mut capability_session_invalid_control = None;
+    let mut session_hosted_tools = false;
     let mut codex_session_model = single_upstream_model.clone();
     let mut active_attempt = ForwardAttemptContext {
         timing: timing_slot.clone(),
@@ -14886,6 +15023,13 @@ async fn bridge_responses_websocket_inner(
                                     .flatten()
                             });
                         let raw_starts_response = original_response_body.is_some();
+                        if mode == ResponsesWebsocketMode::OpenAiKey {
+                            if let Err(error) = openai_key::validate_turn(original_response_body.as_ref(), entry.as_ref()) {
+                                downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await
+                                    .map_err(|error| ProxyError::bad_gateway(error.to_string()))?;
+                                continue;
+                            }
+                        }
                         if let Err(error) = check_websocket_model_admission(
                             state, &execution, &message, original_response_body.as_ref(), codex_session_model.as_deref(),
                         ).await {
@@ -14904,7 +15048,7 @@ async fn bridge_responses_websocket_inner(
                             });
                             if mismatch {
                                 state.record_previous_response_context_unavailable();
-                                let error = ProxyError::response_context_unavailable();
+                                let error = ProxyError::codex_parent_unavailable();
                                 downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error)))
                                     .await.map_err(|error| ProxyError::bad_gateway(error.to_string()))?;
                                 continue;
@@ -15047,6 +15191,23 @@ async fn bridge_responses_websocket_inner(
                             None
                         };
                         let mut previous_context_wire_memory = None;
+                        if matches!(mode, ResponsesWebsocketMode::Codex) {
+                            if let Some(body) = original_response_body.as_ref() {
+                                let error = match codex_continuation::has_parent(body) {
+                                    Ok(true) if previous_response_cache_scope.is_none() => {
+                                        state.record_previous_response_context_unavailable();
+                                        Some(ProxyError::codex_parent_unavailable())
+                                    }
+                                    Err(error) => Some(error),
+                                    _ => None,
+                                };
+                                if let Some(error) = error {
+                                    downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await
+                                        .map_err(|error| ProxyError::bad_gateway(error.to_string()))?;
+                                    continue;
+                                }
+                            }
+                        }
                         if let Some(scope) = previous_response_cache_scope.as_ref() {
                             previous_context_wire_memory = match inject_previous_response_context_into_websocket_message_with_memory(
                                 state,
@@ -15070,13 +15231,28 @@ async fn bridge_responses_websocket_inner(
                                         &mut active_usage_turn,
                                     ).await;
                                 }
+                                Err(error) if error.status.is_client_error() => {
+                                    downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await
+                                        .map_err(|error| ProxyError::bad_gateway(error.to_string()))?;
+                                    continue;
+                                }
                                 Err(error) => return Err(error),
                             };
                         }
-                        if let Some(raw)=websocket_message_payload(&message) {
-                            if let Ok(value)=serde_json::from_slice::<Value>(raw) {
-                                if let Some(session)=value.get("session") {
-                                    capability_session_operations.extend(crate::domain::sharing::capability_intent::operations(session,InferenceOperation::Responses));
+                        if let Some(raw) = websocket_message_payload(&message) {
+                            if let Ok(frame) = serde_json::from_slice::<Value>(raw) {
+                                if let Some(session) = frame.get("session").filter(|_| frame["type"] == "session.update") {
+                                    let ops = crate::domain::sharing::capability_intent::operations(session, InferenceOperation::Responses);
+                                    if matches!(mode, ResponsesWebsocketMode::Codex) && ops.iter().any(crate::domain::usage::value_pricing::codex_tools::billed_operation) {
+                                        if state.share_uses_codex_tool_billing(&request_context).await {
+                                            let error = ProxyError::bad_request("CAPABILITY_REQUEST_INVALID: declare paid tools on response.create");
+                                            downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await.map_err(|e| ProxyError::bad_gateway(e.to_string()))?;
+                                            continue;
+                                        }
+                                        // The upstream may retain this setting even if a later update is rejected.
+                                        session_hosted_tools = true;
+                                    }
+                                    capability_session_operations.extend(ops);
                                     capability_session_invalid_control = capability_session_invalid_control.or_else(|| crate::domain::sharing::capability_intent::invalid_control(session).map(str::to_owned));
                                 }
                             }
@@ -15086,10 +15262,11 @@ async fn bridge_responses_websocket_inner(
                                 codex_session_model = Some(model);
                             }
                         }
-                        let intent = original_response_body
+                        let mut intent = original_response_body
                             .as_ref()
                             .map(super::codex_request_policy::extract_intent)
                             .unwrap_or_default();
+                        intent.strict_compatibility = strict_compatibility;
                         let metadata_scope = if starts_response
                             && matches!(mode, ResponsesWebsocketMode::Codex)
                         {
@@ -15124,7 +15301,29 @@ async fn bridge_responses_websocket_inner(
                         } else {
                             (message, None)
                         };
+                        if matches!(mode, ResponsesWebsocketMode::Codex) && super::codex_compat::enabled(strict_compatibility) {
+                            if let Some(raw) = original_response_body.as_ref() {
+                                let wire = responses_websocket_http_body(&message)?;
+                                if let Err(error) = super::codex_compat::check(raw, &wire, strict_compatibility) {
+                                    if let Some(timing) = timing_slot.get() {
+                                        timing.finish(TimingResult::Failed);
+                                    }
+                                    downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await
+                                        .map_err(|error| ProxyError::bad_gateway(error.to_string()))?;
+                                    continue;
+                                }
+                            }
+                        }
                         let mut message = message;
+                        let billed_turn = starts_response && matches!(mode, ResponsesWebsocketMode::Codex) && state.share_uses_codex_tool_billing(&request_context).await;
+                        if billed_turn {
+                            if session_hosted_tools {
+                                let error=ProxyError::bad_request("CAPABILITY_REQUEST_INVALID: use a new connection and declare paid tools on response.create");
+                                downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await.map_err(|err|ProxyError::bad_gateway(err.to_string()))?;
+                                continue;
+                            }
+                            message=codex_billed_tool_frame(message)?;
+                        }
                         if starts_response {
                             let grok_reasoning_retry_memory = if matches!(mode, ResponsesWebsocketMode::Grok)
                             {
@@ -15227,7 +15426,7 @@ async fn bridge_responses_websocket_inner(
                             let requested_response_body = original_response_body
                                 .as_ref()
                                 .unwrap_or(&effective_response_body);
-                            if matches!(mode, ResponsesWebsocketMode::Codex) {
+                            if matches!(mode, ResponsesWebsocketMode::Codex | ResponsesWebsocketMode::OpenAiKey) {
                                 if let Some(model) = codex_model_from_value(&effective_response_body) {
                                     codex_session_model = Some(model);
                                 }
@@ -15597,11 +15796,23 @@ async fn bridge_responses_websocket_inner(
                         }
                         if starts_response {
                             if let (Some(turn), Some(body)) = (active_usage_turn.as_mut(), active_response_body.as_ref()) {
-                                capability_session_operations.extend(crate::domain::sharing::capability_intent::operations(body,request_context.operation));
+                                // Paid tools declared on response.create belong to this turn. Explicit
+                                // continuations recover their controls from the admitted response ID.
+                                if !billed_turn {
+                                    capability_session_operations.extend(crate::domain::sharing::capability_intent::operations(body,request_context.operation));
+                                }
                                 turn.inherited_operations=capability_session_operations.iter().copied().collect();
                                 turn.inherited_invalid_control=capability_session_invalid_control.clone();
-                                turn.admit_generation(body, websocket_message_payload_len(&message)).await?;
+                                if let Err(error)=turn.admit_generation(body, websocket_message_payload_len(&message)).await {
+                                    let frame=websocket_proxy_error_body(&error);
+                                    return terminate_responses_websocket_with_error(&mut downstream,&mut output_patcher,mode,state,&execution,
+                                        &mut pending_lifecycle_messages,error,Some("admission"),frame,None,&mut active_usage_turn).await;
+                                }
                             }
+                        }
+                        // A failed socket write can still have reached the upstream.
+                        if starts_response && mode == ResponsesWebsocketMode::OpenAiKey {
+                            response_create_committed = true;
                         }
                         let send_result = {
                             let _account_read_guard = if starts_response {
@@ -16316,7 +16527,7 @@ async fn bridge_responses_websocket_inner(
                                 }
                             }
                         }
-                        if matches!(mode, ResponsesWebsocketMode::Codex) {
+                        if matches!(mode, ResponsesWebsocketMode::Codex | ResponsesWebsocketMode::OpenAiKey) {
                             if semantic_observation == Some(SemanticObservation::Control) {
                                 let value = serde_json::from_slice::<Value>(websocket_message_payload(&message).expect("control payload"))
                                     .expect("classified control JSON");
@@ -16770,7 +16981,7 @@ async fn bridge_responses_websocket_inner(
                         let terminal = semantic_terminal.is_some()
                             || (semantic_observation.is_none()
                                 && responses_websocket_response_is_terminal(&message));
-                        if matches!(mode, ResponsesWebsocketMode::Codex) && response_in_flight && terminal {
+                        if matches!(mode, ResponsesWebsocketMode::Codex | ResponsesWebsocketMode::OpenAiKey) && response_in_flight && terminal {
                                 if let (Some(entry), Some(id)) =
                                     (entry.as_mut(), codex_interrupt.response_id())
                                 {
@@ -16956,7 +17167,7 @@ async fn bridge_responses_websocket_inner(
                 }
     }
 
-    if !response_in_flight && !codex_interrupt.awaiting_ack() {
+    if !response_in_flight && !codex_interrupt.awaiting_ack() && !session_hosted_tools {
         if let (Some(pool_key), Some(entry)) = (pool_key, entry.take()) {
             responses_websocket_pool()
                 .lock()
@@ -17574,10 +17785,15 @@ async fn connect_responses_websocket(
 }
 
 fn websocket_connect_fallback_source(
-    _mode: ResponsesWebsocketMode,
+    mode: ResponsesWebsocketMode,
     error: &TungsteniteError,
 ) -> Option<&'static str> {
     match responses_websocket_http_error(error) {
+        Some((
+            StatusCode::UPGRADE_REQUIRED | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_FOUND,
+            _,
+            _,
+        )) if mode == ResponsesWebsocketMode::OpenAiKey => Some("handshake_unsupported"),
         Some((status, _, _)) if status.is_server_error() => Some("handshake_server_error"),
         Some(_) => None,
         None => Some("connect_transport"),
@@ -17776,6 +17992,14 @@ fn run_codex_websocket_http_fallback<'a>(
                     timing
                 });
             let stored = execution.runtime_stored_view();
+            let bounded = match active_usage_turn.as_ref() {
+                Some(turn) if codex_interrupts => {
+                    state
+                        .share_uses_codex_tool_billing(&turn.request_context)
+                        .await
+                }
+                _ => false,
+            };
             let prepared_request = prepare_codex_http_fallback_target_with_client_headers(
                 state,
                 execution,
@@ -17784,6 +18008,7 @@ fn run_codex_websocket_http_fallback<'a>(
                 grok_turn_index,
                 intent,
                 client_headers,
+                bounded,
             )
             .await
             .and_then(|target| {
@@ -17869,11 +18094,27 @@ fn run_codex_websocket_http_fallback<'a>(
             }
             let send_timing = timing.clone();
             if let Some(turn) = active_usage_turn.as_mut() {
-                if let Some(facts) = generation_facts {
-                    turn.admit_generation_with_facts(facts).await?;
+                let admission = if let Some(facts) = generation_facts {
+                    turn.admit_generation_with_facts(facts).await
                 } else {
                     turn.admit_generation(response_body, fallback_body_len)
-                        .await?;
+                        .await
+                };
+                if let Err(error) = admission {
+                    let code = error.error_code();
+                    return terminate_codex_http_fallback_with_error(
+                        downstream,
+                        state,
+                        execution,
+                        output_patcher,
+                        source,
+                        Vec::new(),
+                        error,
+                        code,
+                        Some("admission"),
+                        active_usage_turn,
+                    )
+                    .await;
                 }
             }
             let send_future = async move {
@@ -18907,10 +19148,12 @@ async fn prepare_codex_http_fallback_target(
         grok_turn_index,
         intent,
         &[],
+        false,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // Keep the fallback bound to the current turn and its admission policy.
 async fn prepare_codex_http_fallback_target_with_client_headers(
     state: &ServerState,
     execution: &ProviderExecution,
@@ -18919,9 +19162,13 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
     grok_turn_index: Option<u64>,
     intent: &super::codex_request_policy::CodexRequestIntent,
     client_headers: &[(String, String)],
+    bounded: bool,
 ) -> Result<PreparedCodexHttpFallbackTarget, ProxyError> {
     let stored = execution.runtime_stored_view();
     let grok = execution.driver_is("oauth.grok_responses");
+    if openai_key::enabled(execution) {
+        return openai_key::http_fallback(state, execution, response_body).await;
+    }
     let responses_lite_requested = !grok && codex_responses_lite_requested_value(response_body);
     let adapter = adapters::adapter_for(AppKind::Codex, stored.provider_type);
     let body = serde_json::to_vec(response_body)
@@ -19004,7 +19251,13 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
             false,
             responses_lite,
         );
+        if bounded {
+            crate::domain::usage::value_pricing::codex_tools::set_defaults(&mut body_value);
+        }
         normalize_codex_parallel_tool_calls_for_tools(&mut body_value, responses_lite);
+        if super::codex_compat::enabled(intent.strict_compatibility) {
+            super::codex_compat::check(response_body, &body_value, intent.strict_compatibility)?;
+        }
         adapter_request.body =
             serde_json::to_vec(&body_value)
                 .map(Bytes::from)
@@ -19085,6 +19338,7 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
             &body,
             adapter_request.body.len(),
             InferenceOperation::Responses,
+            "http",
         );
         (scope, Some(facts))
     } else {
@@ -19454,7 +19708,7 @@ fn inject_previous_response_context_into_websocket_message_with_memory(
     } else {
         &mut frame
     };
-    let requires_history = requires_previous_response_tool_context(target);
+    let requires_history = codex_continuation::has_parent(target)?;
     let expansion = inject_previous_response_context_with_memory(
         state,
         scope,
@@ -19465,7 +19719,7 @@ fn inject_previous_response_context_into_websocket_message_with_memory(
     if !expansion.injected {
         if requires_history {
             state.record_previous_response_context_unavailable();
-            return Err(ProxyError::response_context_unavailable());
+            return Err(ProxyError::codex_parent_unavailable());
         }
         return Ok(None);
     }
@@ -19518,6 +19772,7 @@ async fn prepare_codex_responses_websocket_request(
     };
     insert_codex_prompt_cache_key(target, prompt_cache_key);
     let responses_lite_requested = codex_responses_lite_requested_value(target);
+    super::codex_tools::normalize(target)?;
     sanitize_codex_oauth_request_body(target);
     super::tool_schema::normalize_codex_tool_schemas(target);
     normalize_codex_oauth_include(target);
@@ -21305,6 +21560,9 @@ fn transform_responses_websocket_request(
     single_upstream_model: Option<&str>,
     grok_reasoning_capability: Option<&super::grok::GrokReasoningCapability>,
 ) -> Result<Option<String>, ProxyError> {
+    if mode == ResponsesWebsocketMode::OpenAiKey {
+        return openai_key::native_frame(text, single_upstream_model).map(Some);
+    }
     if matches!(mode, ResponsesWebsocketMode::Codex)
         && serde_json::from_str::<Value>(text)
             .ok()
@@ -21512,6 +21770,14 @@ fn websocket_proxy_error_body(error: &ProxyError) -> String {
         "type": "error",
         "error": {"message": error.client_message(), "type": error.error_type(), "code": error.error_code()}
     });
+    if let Some(details) = error.error_details() {
+        value["status"] = json!(error.status.as_u16());
+        value["error"]["details"] = details;
+    }
+    if error.error_code() == "previous_response_not_found" {
+        value["status"] = json!(409);
+        value["error"]["param"] = json!("previous_response_id");
+    }
     if error.error_code() == "provider_requested_model_filtered" {
         value["error"]["details"] = json!({"scope":"provider","upstreamSent":false});
     }
@@ -31941,15 +32207,25 @@ fn codex_scoped_cache_key(
     context: &UsageLogContext,
     seed: Option<&str>,
 ) -> Option<String> {
-    use sha2::{Digest, Sha256};
     let (ProviderType::CodexOAuth, account, generation) =
         execution.managed_account_identity_target()?
     else {
         return None;
     };
+    scoped_cache_key(execution, context, seed?, account, generation)
+}
+
+fn scoped_cache_key(
+    execution: &ProviderExecution,
+    context: &UsageLogContext,
+    seed: &str,
+    account: &str,
+    generation: u64,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
     let share = context.share_id.as_deref()?.trim();
     let principal = context.user_email.as_deref()?.trim().to_ascii_lowercase();
-    let seed = validated_session_id(seed?)?;
+    let seed = validated_session_id(seed)?;
     if share.is_empty() || principal.is_empty() || principal.len() > 320 {
         return None;
     }
@@ -32101,6 +32377,9 @@ fn codex_responses_client_headers(client: &HeaderMap) -> Result<Vec<(String, Str
             exclude,
         ));
     }
+    if let Some(exclude) = super::codex_negotiation::stream_exclusions(client)? {
+        forwarded.push((super::codex_negotiation::STREAM_HEADER.to_string(), exclude));
+    }
     Ok(forwarded)
 }
 
@@ -32109,6 +32388,7 @@ fn codex_client_headers_from_owned(headers: &[(String, String)]) -> Vec<(String,
         .iter()
         .filter(|(name, _)| {
             name.eq_ignore_ascii_case(super::codex_negotiation::EXCLUDE_HEADER)
+                || name.eq_ignore_ascii_case(super::codex_negotiation::STREAM_HEADER)
                 || CODEX_ALLOWED_CLIENT_REQUEST_HEADERS
                     .iter()
                     .any(|allowed| name.eq_ignore_ascii_case(allowed))
@@ -32157,6 +32437,7 @@ pub(super) fn normalize_codex_oauth_responses_body_bytes(
         status: StatusCode::BAD_REQUEST,
         message: format!("invalid codex oauth responses body: {error}"),
     })?;
+    super::codex_tools::normalize(&mut value)?;
     value = normalize_codex_oauth_responses_body(value, prompt_cache_key, image_tool_strip_policy);
     super::codex_request_policy::validate_output_budget(&value)?;
     serde_json::to_vec(&value)
@@ -32261,7 +32542,9 @@ pub(super) fn normalize_codex_oauth_compact_body_bytes(body: &Bytes) -> Result<B
     })?;
     if let Some(object) = value.as_object_mut() {
         object.remove("prompt_cache_key");
+        object.remove("stream_options");
     }
+    super::codex_tools::normalize(&mut value)?;
     sanitize_codex_oauth_request_body(&mut value);
     super::codex_request_policy::validate_output_budget(&value)?;
     super::tool_schema::normalize_codex_tool_schemas(&mut value);
@@ -32366,17 +32649,17 @@ fn normalize_codex_oauth_responses_body(
 }
 
 fn normalize_codex_oauth_include(body: &mut Value) {
-    let requested_search_sources =
-        body.get("include")
-            .and_then(Value::as_array)
-            .is_some_and(|include| {
-                include
-                    .iter()
-                    .any(|item| item.as_str() == Some("web_search_call.action.sources"))
-            });
     let mut include = vec![Value::String("reasoning.encrypted_content".to_string())];
-    if requested_search_sources {
-        include.push(Value::String("web_search_call.action.sources".to_string()));
+    if let Some(items) = body.get("include").and_then(Value::as_array) {
+        for field in [
+            "web_search_call.action.sources",
+            "web_search_call.results",
+            "output.encrypted_content",
+        ] {
+            if items.iter().any(|item| item.as_str() == Some(field)) {
+                include.push(Value::String(field.to_owned()));
+            }
+        }
     }
     body["include"] = Value::Array(include);
 }
@@ -32400,7 +32683,44 @@ pub(super) fn normalize_codex_parallel_tool_calls_for_tools(
     }
 }
 
+fn codex_billed_tool_body(bytes: &Bytes) -> Result<Bytes, ProxyError> {
+    let mut body: Value =
+        serde_json::from_slice(bytes).map_err(|e| ProxyError::bad_request(e.to_string()))?;
+    if !crate::domain::usage::value_pricing::codex_tools::set_defaults(&mut body) {
+        return Ok(bytes.clone());
+    }
+    serde_json::to_vec(&body)
+        .map(Bytes::from)
+        .map_err(|e| ProxyError::bad_request(e.to_string()))
+}
+
+fn codex_billed_tool_frame(message: TungsteniteMessage) -> Result<TungsteniteMessage, ProxyError> {
+    let binary = matches!(message, TungsteniteMessage::Binary(_));
+    let mut frame: Value = serde_json::from_slice(match &message {
+        TungsteniteMessage::Text(s) => s.as_bytes(),
+        TungsteniteMessage::Binary(b) => b.as_slice(),
+        _ => return Ok(message),
+    })
+    .map_err(|e| ProxyError::bad_request(e.to_string()))?;
+    let target = if frame.get("response").is_some() {
+        &mut frame["response"]
+    } else {
+        &mut frame
+    };
+    if !crate::domain::usage::value_pricing::codex_tools::set_defaults(target) {
+        return Ok(message);
+    }
+    if binary {
+        Ok(TungsteniteMessage::Binary(
+            serde_json::to_vec(&frame).map_err(|e| ProxyError::bad_request(e.to_string()))?,
+        ))
+    } else {
+        Ok(TungsteniteMessage::Text(frame.to_string()))
+    }
+}
+
 fn sanitize_codex_oauth_request_body(body: &mut Value) {
+    super::codex_compaction::normalize_string_input(body);
     super::codex_request_policy::normalize_output_budget(body);
     move_codex_reasoning_effort_alias(body);
 
@@ -32440,6 +32760,31 @@ fn sanitize_codex_oauth_request_body(body: &mut Value) {
 
     let mut valid_function_names = BTreeSet::new();
     let mut valid_namespace_functions = BTreeSet::new();
+    for tool in body["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "additional_tools")
+        .flat_map(|item| item["tools"].as_array().into_iter().flatten())
+    {
+        match tool["type"].as_str() {
+            Some("function") => {
+                if let Some(name) = normalized_codex_tool_name(&tool["name"]) {
+                    valid_function_names.insert(name);
+                }
+            }
+            Some("namespace") => {
+                if let Some(ns) = tool["name"].as_str() {
+                    for child in tool["tools"].as_array().into_iter().flatten() {
+                        if let Some(name) = normalized_codex_tool_name(&child["name"]) {
+                            valid_namespace_functions.insert((ns.to_owned(), name));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
         let mut normalized_tools = Vec::with_capacity(tools.len());
         for tool in std::mem::take(tools) {
@@ -32549,7 +32894,15 @@ fn sanitize_codex_oauth_request_body(body: &mut Value) {
                     }
                     return Some(Value::Object(normalized));
                 }
-                return Some(serde_json::json!({"type": choice_type, "name": name}));
+                let mut selector = serde_json::json!({"type": choice_type, "name": name});
+                if let Some(namespace) = object
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    selector["namespace"] = Value::String(namespace.to_owned());
+                }
+                return Some(selector);
             }
             Some(choice.clone())
         }
@@ -32660,8 +33013,19 @@ fn is_codex_oauth_server_item_id(id: &str) -> bool {
 
 fn strip_codex_oauth_unsupported_responses_fields(body: &mut Value) {
     if let Some(object) = body.as_object_mut() {
+        let sequential = object
+            .get("stream_options")
+            .and_then(|v| v.get("reasoning_summary_delivery"))
+            .and_then(Value::as_str)
+            == Some("sequential_cutoff");
         for field in CODEX_OAUTH_UNSUPPORTED_RESPONSES_FIELDS {
             object.remove(*field);
+        }
+        if sequential {
+            object.insert(
+                "stream_options".into(),
+                json!({"reasoning_summary_delivery":"sequential_cutoff"}),
+            );
         }
     }
 }
@@ -32727,19 +33091,18 @@ fn normalized_codex_tool_name(value: &Value) -> Option<String> {
 }
 
 fn codex_oauth_hosted_tool_type(tool_type: &str) -> bool {
-    matches!(
-        tool_type,
-        "image_generation"
-            | "web_search"
-            | "web_search_preview"
-            | "file_search"
-            | "computer"
-            | "computer_use_preview"
-            | "code_interpreter"
-            | "mcp"
-            | "local_shell"
-            | "tool_search"
-    )
+    crate::domain::usage::value_pricing::codex_tools::search_variant(tool_type)
+        || matches!(
+            tool_type,
+            "image_generation"
+                | "file_search"
+                | "computer"
+                | "computer_use_preview"
+                | "code_interpreter"
+                | "mcp"
+                | "local_shell"
+                | "tool_search"
+        )
 }
 
 fn codex_image_tool_strip_policy(stored: &StoredProvider) -> CodexImageToolStripPolicy {
@@ -35334,9 +35697,9 @@ fn select_share_image_generation_execution(
     share_id: &str,
 ) -> Result<(ProviderExecution, Option<String>), ProxyError> {
     let selection = select_share_execution(providers, shares, accounts, AppKind::Codex, share_id)?;
-    if !codex_image_generation_provider(&selection.0.stored) {
+    if !openai_key::enabled(&selection.0) && !codex_image_generation_provider(&selection.0.stored) {
         return Err(ProxyError::bad_request(
-            "image generation requires a grok_oauth provider or codex_oauth provider with image generation enabled",
+            "image generation requires OpenAI API Key, grok_oauth or codex_oauth with image generation enabled",
         ));
     }
     Ok(selection)
@@ -35629,6 +35992,7 @@ mod tests {
     include!("forwarder/codex_tool_result_error_tests.rs");
     include!("forwarder/codex_r4_tests.rs");
     include!("forwarder/codex_r6_tests.rs");
+    include!("forwarder/openai_key_tests.rs");
     include!("forwarder/codex62_tests.rs");
     include!("forwarder/codex63_tests.rs");
     include!("forwarder/codex_wire_tests.rs");
@@ -41428,7 +41792,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.status, StatusCode::CONFLICT);
-        assert_eq!(error.error_code(), "response_context_unavailable");
+        assert_eq!(error.error_code(), "previous_response_not_found");
     }
 
     #[test]
@@ -41486,7 +41850,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.status, StatusCode::CONFLICT);
-        assert_eq!(error.error_code(), "response_context_unavailable");
+        assert_eq!(error.error_code(), "previous_response_not_found");
     }
 
     #[test]
@@ -42580,6 +42944,25 @@ mod tests {
         }
     }
 
+    fn bound_test_share(
+        share_id: &str,
+        app: AppKind,
+        provider_type: ProviderType,
+        provider_id: &str,
+    ) -> crate::domain::sharing::shares::Share {
+        serde_json::from_value(json!({
+            "id": share_id,
+            "app": app,
+            "providerId": provider_id,
+            "providerType": provider_type.as_str(),
+            "ownerEmail": "owner@example.com",
+            "enabled": true,
+            "status": "active",
+            "bindings": [{"app": app, "providerId": provider_id, "providerType": provider_type.as_str()}],
+            "userGrants": {"owner@example.com": {"email": "owner@example.com", "role": "owner", "active": true}}
+        })).unwrap()
+    }
+
     async fn install_bound_test_share(
         state: &ServerState,
         share_id: &str,
@@ -42587,35 +42970,9 @@ mod tests {
         provider_type: ProviderType,
         provider_id: &str,
     ) {
-        let share_id = share_id.to_string();
-        let provider_id = provider_id.to_string();
+        let share = bound_test_share(share_id, app, provider_type, provider_id);
         state
-            .mutate_shares_immediate(move |shares| {
-                shares.shares.push(
-                    serde_json::from_value(json!({
-                        "id": share_id,
-                        "app": app,
-                        "providerId": provider_id,
-                        "providerType": provider_type.as_str(),
-                        "ownerEmail": "owner@example.com",
-                        "enabled": true,
-                        "status": "active",
-                        "bindings": [{
-                            "app": app,
-                            "providerId": provider_id,
-                            "providerType": provider_type.as_str()
-                        }],
-                        "userGrants": {
-                            "owner@example.com": {
-                                "email": "owner@example.com",
-                                "role": "owner",
-                                "active": true
-                            }
-                        }
-                    }))
-                    .unwrap(),
-                );
-            })
+            .mutate_shares_immediate(move |shares| shares.shares.push(share))
             .await
             .unwrap();
     }
@@ -44866,6 +45223,7 @@ mod tests {
                         let bridge = bridge_responses_websocket(
                             socket,
                             ResponsesWebsocketBridgeOptions {
+                                strict_compatibility: false,
                                 headers: target_headers,
                                 connect_timeout: Duration::from_secs(1),
                                 first_byte_timeout: Some(Duration::from_secs(1)),
@@ -46810,6 +47168,7 @@ mod tests {
                         let _ = bridge_responses_websocket(
                             socket,
                             ResponsesWebsocketBridgeOptions {
+                                strict_compatibility: false,
                                 headers: upstream_headers,
                                 connect_timeout: Duration::from_secs(1),
                                 first_byte_timeout: first_event_timeout,
@@ -50502,7 +50861,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
 
         let prepared = apply_codex_alpha_search_policy(&body, &execution).unwrap();
         let value: Value = serde_json::from_slice(&prepared).unwrap();
-        assert_eq!(value.pointer("/reasoning/effort"), Some(&json!("max")));
+        assert_eq!(value.pointer("/reasoning/effort"), Some(&json!("xhigh")));
         assert!(value.get("reasoning_effort").is_none());
         assert!(value.get("serviceTier").is_none());
         assert_eq!(value.get("service_tier"), Some(&json!("priority")));
@@ -51169,7 +51528,7 @@ data: {"type":"response.completed","response":{"created_at":1800000000,"output":
             "input": [
                 {
                     "type": "function_call",
-                    "call_id": "call-duplicate",
+                    "call_id": "call-new",
                     "name": "current"
                 },
                 {"role": "user", "content": "continue"}
@@ -51184,16 +51543,16 @@ data: {"type":"response.completed","response":{"created_at":1800000000,"output":
         ));
 
         let input = body["input"].as_array().unwrap();
-        assert_eq!(input.len(), 4);
-        assert_eq!(input[0]["call_id"], json!("call-cached"));
-        assert_eq!(input[0].get("id"), None);
-        assert_eq!(input[0]["metadata"]["nested"][0]["safe"], json!(true));
-        let cached_item = serde_json::to_string(&input[0]).unwrap();
+        assert_eq!(input.len(), 5);
+        assert_eq!(input[1]["call_id"], json!("call-cached"));
+        assert_eq!(input[1].get("id"), None);
+        assert_eq!(input[1]["metadata"]["nested"][0]["safe"], json!(true));
+        let cached_item = serde_json::to_string(&input[1]).unwrap();
         assert!(!cached_item.contains("encrypted_content"));
         assert!(!cached_item.contains("encryptedContent"));
-        assert_eq!(input[1]["type"], json!("function_call_output"));
-        assert_eq!(input[2]["name"], json!("current"));
-        assert_eq!(input[3]["role"], json!("user"));
+        assert_eq!(input[2]["type"], json!("function_call_output"));
+        assert_eq!(input[3]["name"], json!("current"));
+        assert_eq!(input[4]["role"], json!("user"));
         assert_eq!(
             input
                 .iter()
@@ -56581,7 +56940,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         );
         let third = &usage.logs[2];
         assert_eq!(third.requested_reasoning_effort.as_deref(), Some("ultra"));
-        assert_eq!(third.effective_reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(third.effective_reasoning_effort.as_deref(), Some("xhigh"));
         assert_eq!(third.reported_model.as_deref(), Some("gpt-5.4-mini"));
         assert_eq!(third.reported_model_mismatch, Some(false));
         assert_eq!(third.client_service_tier.as_deref(), Some("priority"));
@@ -56607,7 +56966,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         assert!(observations[2].get("service_tier").is_none());
         assert_eq!(
             observations[2].pointer("/reasoning/effort"),
-            Some(&json!("max"))
+            Some(&json!("xhigh"))
         );
         drop(observations);
 

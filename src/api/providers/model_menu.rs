@@ -1079,12 +1079,18 @@ fn parse_codex_menu(body: &[u8]) -> Result<(Vec<ModelMenuItem>, bool), ApiError>
         }
     })?;
     let source_empty = manifest.models.is_empty();
+    let modern = proxy::codex_models::modern_modes(&crate::codex_identity::configured_version());
     let models = manifest
         .models
         .into_iter()
         .filter(|row| row.listed)
-        .map(|row| {
+        .map(|mut row| {
             let mut item = ModelMenuItem::new(row.id, row.display_name);
+            if !modern {
+                if let Some(efforts) = row.capabilities.reasoning_efforts.as_mut() {
+                    efforts.retain(|effort| effort != "persistent");
+                }
+            }
             item.codex = Some(Box::new(row.capabilities));
             item
         })

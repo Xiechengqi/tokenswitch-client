@@ -170,6 +170,7 @@ pub(super) fn provider_supports_claude_count_tokens(provider: &StoredProvider) -
         && matches!(
             provider.provider_type,
             ProviderType::Claude
+                | ProviderType::CodexOAuth
                 | ProviderType::ClaudeAuth
                 | ProviderType::ClaudeOAuth
                 | ProviderType::KiroOAuth

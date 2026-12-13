@@ -8,44 +8,61 @@ use super::ProxyError;
 pub(super) const EXCLUDE_HEADER: &str = "x-codex-exclude";
 const MAX_EXCLUDE_BYTES: usize = 1024;
 
-pub(super) fn response_exclusions(client: &HeaderMap) -> Result<Option<String>, ProxyError> {
+pub(super) const STREAM_HEADER: &str = "x-codex-exclude-stream-fields";
+
+fn canonical_exclusions(
+    client: &HeaderMap,
+    header: &'static str,
+    allowed: &[&str],
+) -> Result<Option<String>, ProxyError> {
     let mut bytes = 0usize;
-    let mut tools = false;
-    let mut attribution = false;
-    for value in client.get_all(EXCLUDE_HEADER) {
+    let mut selected = vec![false; allowed.len()];
+    for value in client.get_all(header) {
         bytes = bytes
             .saturating_add(value.as_bytes().len())
             .saturating_add(1);
         if bytes > MAX_EXCLUDE_BYTES {
-            return Err(ProxyError::bad_request(
-                "X-Codex-Exclude exceeds 1024 bytes",
-            ));
+            return Err(ProxyError::bad_request(format!(
+                "{header} exceeds 1024 bytes"
+            )));
         }
         let value = value
             .to_str()
-            .map_err(|_| ProxyError::bad_request("invalid X-Codex-Exclude header"))?;
-        for token in value
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            match token {
-                "tools" => tools = true,
-                "usage.attribution" => attribution = true,
-                _ => {
-                    return Err(ProxyError::bad_request(
-                        "X-Codex-Exclude only supports tools and usage.attribution",
+            .map_err(|_| ProxyError::bad_request(format!("invalid {header} header")))?;
+        for token in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+            let index = allowed
+                .iter()
+                .position(|name| {
+                    *name == token || (header == STREAM_HEADER && name.eq_ignore_ascii_case(token))
+                })
+                .ok_or_else(|| {
+                    ProxyError::bad_request(format!(
+                        "{header} only supports {}",
+                        allowed.join(", ")
                     ))
-                }
-            }
+                })?;
+            selected[index] = true;
         }
     }
-    Ok(match (tools, attribution) {
-        (true, true) => Some("tools,usage.attribution".to_string()),
-        (true, false) => Some("tools".to_string()),
-        (false, true) => Some("usage.attribution".to_string()),
-        (false, false) => None,
-    })
+    let canonical = allowed
+        .iter()
+        .zip(selected)
+        .filter_map(|(name, selected)| selected.then_some(*name))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok((!canonical.is_empty()).then_some(canonical))
+}
+
+pub(super) fn response_exclusions(client: &HeaderMap) -> Result<Option<String>, ProxyError> {
+    canonical_exclusions(client, EXCLUDE_HEADER, &["tools", "usage.attribution"])
+}
+
+pub(super) fn stream_exclusions(client: &HeaderMap) -> Result<Option<String>, ProxyError> {
+    canonical_exclusions(
+        client,
+        STREAM_HEADER,
+        &["delta.sequence_number", "reasoning.added.encrypted_content"],
+    )
 }
 
 fn is_negotiation(name: &str) -> bool {
@@ -56,6 +73,7 @@ fn is_negotiation(name: &str) -> bool {
             | "x-responsesapi-include-timing-metrics"
             | "x-oai-attestation"
             | EXCLUDE_HEADER
+            | STREAM_HEADER
     )
 }
 
@@ -136,6 +154,41 @@ impl CompletedResponseIds {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn codex_stream_exclusions_are_scoped_and_cannot_remove_usage() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            STREAM_HEADER,
+            HeaderValue::from_static("reasoning.added.encrypted_content, Delta.Sequence_Number"),
+        );
+        headers.append(
+            STREAM_HEADER,
+            HeaderValue::from_static("delta.sequence_number"),
+        );
+        let value = stream_exclusions(&headers).unwrap().unwrap();
+        assert_eq!(
+            value,
+            "delta.sequence_number,reasoning.added.encrypted_content"
+        );
+        let base = websocket_cache_key(&["account"], &[]);
+        let negotiated = websocket_cache_key(&["account"], &[(STREAM_HEADER.into(), value)]);
+        assert_eq!(
+            base.split_once(':').unwrap().0,
+            negotiated.split_once(':').unwrap().0
+        );
+        assert_ne!(base, negotiated);
+        for bad in [
+            "usage",
+            "usage.attribution",
+            "tools",
+            "response.completed",
+            &"a".repeat(1025),
+        ] {
+            headers.insert(STREAM_HEADER, HeaderValue::from_str(bad).unwrap());
+            assert!(stream_exclusions(&headers).is_err());
+        }
+    }
 
     #[test]
     fn codex_r6_exclusions_are_bounded_canonical_and_preserve_billing_fields() {

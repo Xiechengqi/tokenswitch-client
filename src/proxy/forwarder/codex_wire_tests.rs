@@ -124,6 +124,166 @@ async fn grant_wire_search(state: &ServerState, app: AppKind, name: &str) {
 }
 
 #[tokio::test]
+async fn hosted_search_signed_http_prices_original_receipts_before_protocol_translation() {
+    let item = json!({"type":"web_search_call","id":"ws_one","status":"completed","action":{"type":"search","query":"sample"}});
+    for (app, path, stream, chat_options) in [
+        (AppKind::Claude, "/v1/messages", true, false),
+        (AppKind::Codex, "/v1/chat/completions", false, false),
+        (AppKind::Codex, "/v1/chat/completions", true, true),
+        (AppKind::Codex, "/v1/responses", false, false),
+    ] {
+        let mut terminal = codex_r6_completed("resp_search");
+        terminal["response"]["output"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, item.clone());
+        let events = [
+            json!({"type":"response.created","response":{"id":"resp_search","model":"gpt-5.4","status":"in_progress"}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            terminal,
+        ];
+        let upstream = spawn_test_overflow_upstream(vec![TestOverflowReply {
+            status: StatusCode::OK,
+            content_type: "text/event-stream",
+            body: events.iter().map(|e| format!("data: {e}\n\n")).collect(),
+        }])
+        .await;
+        let state =
+            codex_wire_share("billed-wire", &format!("http://{}", upstream.address), app).await;
+        let provider = format!("billed-wire-{}-wire-a", app.as_str());
+        let scope = install_hosted_search_fixture(
+            &state,
+            "wire-billed",
+            app,
+            &provider,
+            "gpt-5.4",
+            "http",
+            None,
+        )
+        .await;
+        let mut request =
+            json!({"model":"gpt-5.4", "stream":stream, "tools":[{"type":"web_search"}]});
+        if path == "/v1/responses" {
+            request["input"] = json!("search");
+            // Only the canonical executed variant has a verified price here.
+            request["tools"][0]["type"] = json!("web_search_preview_2025_03_11");
+        } else {
+            request["messages"] = json!([{"role":"user","content":"search"}]);
+            if app == AppKind::Claude {
+                request["tools"] = json!([{"name":"web_search","type":"web_search_20250305"}]);
+                request["max_tokens"] = json!(64);
+            } else if chat_options {
+                request.as_object_mut().unwrap().remove("tools");
+                request["web_search_options"] = json!({"search_context_size":"low","user_location":{"type":"approximate","approximate":{"country":"US"}}});
+                request["max_tool_calls"] = json!(1);
+            }
+        }
+        let response =
+            codex_wire_post_as(&state, "wire-billed", &scope.email, path, request, &[]).await;
+        let status = response.status();
+        let body = collect_response_body(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let report = state
+            .value_quota_breakdown(&scope.share_id, &scope.email)
+            .await
+            .unwrap();
+        assert_eq!(
+            report["rows"][0]["confirmedPicos"], "10000000000",
+            "{path}: {report}"
+        );
+        assert_eq!(
+            report["rows"][0]["absorbedPicos"], "3000000",
+            "{path}: {report}"
+        );
+        let sent = upstream.requests.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body["tools"][0]["type"], "web_search");
+        assert_eq!(
+            sent[0].body["max_tool_calls"],
+            if chat_options { 1 } else { 2 }
+        );
+        if chat_options {
+            assert_eq!(
+                sent[0].body["tools"][0]["user_location"],
+                json!({"type":"approximate","country":"US"})
+            );
+            assert_eq!(sent[0].body["tools"][0]["search_context_size"], "low");
+        }
+    }
+}
+
+#[tokio::test]
+async fn hosted_file_search_only_charges_the_approved_index_on_the_signed_route() {
+    let app = AppKind::Codex;
+    let path = "/v1/responses";
+    let mut terminal = codex_r6_completed("resp_files");
+    terminal["response"]["output"].as_array_mut().unwrap().push(
+        json!({"type":"file_search_call","id":"fs_one","status":"completed","queries":["sample"]}),
+    );
+    let upstream = spawn_test_overflow_upstream(vec![TestOverflowReply {
+        status: StatusCode::OK,
+        content_type: "text/event-stream",
+        body: format!("data: {terminal}\n\n"),
+    }])
+    .await;
+    let state = codex_wire_share("indexed", &format!("http://{}", upstream.address), app).await;
+    let scope = install_hosted_search_fixture(
+        &state,
+        "wire-indexed",
+        app,
+        "indexed-codex-wire-a",
+        "gpt-5.4",
+        "http",
+        Some("vs_owner"),
+    )
+    .await;
+    let request = |store| json!({"model":"gpt-5.4","input":"search","tools":[{"type":"file_search","vector_store_ids":[store]}]});
+    let rejected = codex_wire_post_as(
+        &state,
+        &scope.share_id,
+        &scope.email,
+        path,
+        request("vs_unpriced"),
+        &[],
+    )
+    .await;
+    assert!(!rejected.status().is_success());
+    assert!(upstream.requests.lock().unwrap().is_empty());
+    let response = codex_wire_post_as(
+        &state,
+        &scope.share_id,
+        &scope.email,
+        path,
+        request("vs_owner"),
+        &[],
+    )
+    .await;
+    let status = response.status();
+    let body = collect_response_body(response).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let report = state
+        .value_quota_breakdown(&scope.share_id, &scope.email)
+        .await
+        .unwrap();
+    assert_eq!(
+        report["rows"][0]["confirmedPicos"], "10000000000",
+        "{report}"
+    );
+    assert_eq!(report["rows"][0]["absorbedPicos"], "3000000", "{report}");
+    let sent = upstream.requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].body["tools"][0]["vector_store_ids"],
+        json!(["vs_owner"])
+    );
+}
+
+#[tokio::test]
 async fn codex_wire_search_preserves_limits_and_local_functions() {
     let item = json!({"type":"web_search_call","id":"ws_one","status":"completed","action":{"type":"search","query":"sample","sources":[{"type":"url","url":"https://example.test/p","title":"source"}]}});
     let events = [
@@ -776,4 +936,64 @@ fn codex_wire_chat_allowed_tools_maps_every_typed_selector() {
         output["tool_choice"],
         json!({"type":"allowed_tools","mode":"required","tools":[{"type":"custom","name":output["tools"][1]["name"]},{"type":"function","name":output["tools"][0]["name"]}]})
     );
+}
+
+#[tokio::test]
+async fn codex_wire_estimates_and_strict_rejections_never_start_a_generation() {
+    for app in [AppKind::Claude, AppKind::Codex] {
+        let upstream = spawn_test_overflow_upstream(vec![]).await;
+        let state =
+            codex_wire_share("count-wire", &format!("http://{}", upstream.address), app).await;
+        let (path, body) = if app == AppKind::Claude {
+            (
+                "/v1/messages/count_tokens",
+                json!({"model":"gpt-5.4","messages":[{"role":"user","content":"中文测试"}]}),
+            )
+        } else {
+            (
+                "/v1/responses/input_tokens",
+                json!({"model":"gpt-5.4","input":"中文测试"}),
+            )
+        };
+        let result = codex_wire_post(&state, "wire-a", path, body, &[]).await;
+        let status = result.status();
+        let estimated = result.headers().get("x-tokenswitch-token-count").cloned();
+        let value: Value = serde_json::from_slice(&collect_response_body(result).await).unwrap();
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(estimated.unwrap(), "estimated");
+        assert_eq!(value["estimation_method"], "openai_o200k_base_local");
+        assert!(value["input_tokens"].as_u64().unwrap() > 3);
+        if app == AppKind::Codex {
+            let result = codex_wire_post(
+                &state,
+                "wire-a",
+                "/v1/responses",
+                json!({"model":"gpt-5.4","input":"x","store":true,"temperature":0.1}),
+                &[("x-codex-strict-compatibility", "true")],
+            )
+            .await;
+            assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+            let value: Value =
+                serde_json::from_slice(&collect_response_body(result).await).unwrap();
+            assert_eq!(value["error"]["code"], "unsupported_feature");
+            assert_eq!(
+                value["error"]["details"]["fields"],
+                json!(["temperature", "store"])
+            );
+            let result = codex_wire_post(
+                &state,
+                "wire-a",
+                "/v1/responses",
+                json!({"model":"gpt-5.4","input":"continue","previous_response_id":"missing"}),
+                &[],
+            )
+            .await;
+            assert_eq!(result.status(), StatusCode::CONFLICT);
+            let value: Value =
+                serde_json::from_slice(&collect_response_body(result).await).unwrap();
+            assert_eq!(value["error"]["code"], "previous_response_not_found");
+            assert_eq!(value["error"]["param"], "previous_response_id");
+        }
+        assert!(upstream.requests.lock().unwrap().is_empty());
+    }
 }

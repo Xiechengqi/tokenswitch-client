@@ -67,7 +67,7 @@ impl InferenceApiError {
             limit: concurrency.map(|metadata| metadata.limit),
             request_id,
             param: error.error_param(),
-            price_details: error.price_details(),
+            price_details: error.error_details(),
         }
     }
 
@@ -91,7 +91,10 @@ impl InferenceApiError {
             limit: None,
             request_id,
             param: None,
-            price_details: if error.code == Some("price_unavailable") {
+            price_details: if matches!(
+                error.code,
+                Some("price_unavailable" | "unsupported_feature")
+            ) {
                 error.details.map(|details| *details)
             } else {
                 None
@@ -658,7 +661,7 @@ impl ApiError {
             error_type: Some(error_type),
             retryable: Some(retryable),
             retry_after_seconds,
-            details: error.price_details().map(Box::new),
+            details: error.error_details().map(Box::new),
         }
     }
 

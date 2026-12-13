@@ -535,11 +535,11 @@ async fn codex_hosted_image_share(name: &str, endpoint: String, auto_inject: boo
             &[
                 "usdEquivalentQuotaV1",
                 "resourceValueQuotaV2",
+                "codexHostedToolsV1",
                 "shareGrantCapabilitiesV1",
             ],
         )
         .await;
-        install_codex_hosted_image_tariff(&state, &config);
     }
 
     let mut provider = execution.stored.provider.clone();
@@ -569,6 +569,13 @@ async fn codex_hosted_image_share(name: &str, endpoint: String, auto_inject: boo
         .await
         .runtime_plan(AppKind::Codex, &provider_id)
         .unwrap();
+    if auto_inject {
+        install_codex_hosted_image_tariff(
+            &state,
+            &config,
+            &crate::domain::sharing::capability_intent::binding_fingerprint(&plan),
+        );
+    }
     let share = serde_json::from_value(json!({
         "id":"hosted-image-share", "app":"codex", "ownerEmail":"image-owner@example.test",
         "providerId":execution.stored.provider.id, "providerType":"codex_oauth",
@@ -856,6 +863,7 @@ async fn codex_hosted_image_permission_refusal_is_scoped_to_the_current_credenti
 fn install_codex_hosted_image_tariff(
     state: &ServerState,
     config: &crate::domain::settings::config::ServerConfig,
+    fingerprint: &str,
 ) {
     use crate::domain::usage::value_pricing::PricingSnapshot;
     use crate::repository::server_sqlite::value_quota as ledger;
@@ -867,7 +875,7 @@ fn install_codex_hosted_image_tariff(
         email: "image-owner@example.test".into(),
         entitlement_id: None,
     };
-    let snapshot: PricingSnapshot = serde_json::from_value(json!({
+    let mut snapshot: PricingSnapshot = serde_json::from_value(json!({
         "schemaVersion":2,"tariffPolicyId":"api-equivalent-v2","currency":"USD","exactAliases":{},
         "models":{"gpt-6.2-sol":{"contextInputBasis":"rawInput","longContextThreshold":null,
             "longContextInclusive":false,
@@ -876,6 +884,19 @@ fn install_codex_hosted_image_tariff(
             "resources":{"image.output":"1000000000"}}}
     }))
     .unwrap();
+    use crate::domain::usage::value_pricing::codex_tools::{billing_binding, verification_key};
+    let resources = &mut snapshot.models.get_mut("gpt-6.2-sol").unwrap().resources;
+    let binding = billing_binding(&scope.installation_id, fingerprint);
+    for surface in ["http", "images-bridge"] {
+        for (suffix, price) in [
+            ("1024x1024/medium", "180000000000"),
+            ("reference/high/plain", "19992000000"),
+        ] {
+            let key = format!("image.output/codex-v1/{surface}/gpt-image-2/{suffix}");
+            resources.insert(verification_key(&binding, &key), "0".into());
+            resources.insert(key, price.into());
+        }
+    }
     let revision = snapshot.revision().unwrap();
     ledger::install_snapshot(&state.config_dir, &scope, &revision, &snapshot, 1).unwrap();
     ledger::activate_snapshot(&state.config_dir, &scope, &revision).unwrap();
@@ -915,7 +936,88 @@ async fn codex_hosted_image_auto_injection_uses_fresh_evidence_and_share_tariff(
     assert_eq!(captures.len(), 2);
     assert_eq!(
         captures[1].body["tools"],
-        json!([{"type":"image_generation","action":"generate","output_format":"png"}])
+        json!([{"type":"image_generation","action":"generate","output_format":"png","model":"gpt-image-2","size":"1024x1024","quality":"medium"}])
     );
+    upstream.task.abort();
+}
+
+#[tokio::test]
+async fn hosted_image_edit_completes_with_three_cents_and_projects_the_owner_difference() {
+    use crate::domain::sharing::capabilities::ShareOperation;
+    let payload = format!(
+        "data: {}\n\n",
+        json!({"type":"response.completed","response":{
+        "status":"completed","id":"resp_edit","model":"gpt-6.2-sol",
+        "output":[{"type":"image_generation_call","id":"edit_1","status":"completed","result":CODEX_IMAGES_POLICY_PNG,"output_format":"png"}],
+        "usage":{"input_tokens":3,"output_tokens":5},"tool_usage":{"image_gen":{"input_tokens":2000,"output_tokens":8000}}}})
+    );
+    let upstream = codex_images_policy_upstream(StatusCode::OK, payload).await;
+    let state =
+        codex_hosted_image_share("hosted-three-cents", upstream.endpoint.clone(), true).await;
+    let email = "image-owner@example.test";
+    state
+        .mutate_shares_immediate(|store| {
+            let share = store
+                .shares
+                .iter_mut()
+                .find(|s| s.id == "hosted-image-share")
+                .unwrap();
+            let grant = share.user_grants.get_mut(email).unwrap();
+            grant.policy.value_quota.as_mut().unwrap().limit_usd_micros = "30000".into();
+            grant
+                .policy
+                .allowed_operations
+                .as_mut()
+                .unwrap()
+                .push(ShareOperation::ImageEdit);
+            let policy = share
+                .grant_capabilities
+                .as_mut()
+                .unwrap()
+                .get_mut(email)
+                .unwrap();
+            policy.allowed_operations.push(ShareOperation::ImageEdit);
+            let bindings = policy.operation_bindings[&ShareOperation::ImageGenerate].clone();
+            policy
+                .operation_bindings
+                .insert(ShareOperation::ImageEdit, bindings);
+        })
+        .await
+        .unwrap();
+    let body = json!({"model":"gpt-image-2","prompt":"edit this pixel","image":format!("data:image/png;base64,{CODEX_IMAGES_POLICY_PNG}")});
+    let response =
+        codex_hosted_image_request(&state, "/v1/images/edits", body.clone(), false).await;
+    let status = response.status();
+    let payload = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&payload)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&payload).unwrap()["data"][0]["b64_json"],
+        CODEX_IMAGES_POLICY_PNG
+    );
+    let report = state
+        .value_quota_breakdown("hosted-image-share", email)
+        .await
+        .unwrap();
+    assert_eq!(
+        report["rows"][0]["confirmedPicos"], "30000000000",
+        "{report}"
+    );
+    assert_eq!(
+        report["rows"][0]["absorbedPicos"], "170000000000",
+        "{report}"
+    );
+    let refused = codex_hosted_image_request(&state, "/v1/images/edits", body, false).await;
+    assert_ne!(refused.status(), StatusCode::OK);
+    let calls = upstream.captures.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body["max_tool_calls"], 1);
+    assert_eq!(calls[0].body["tools"][0]["quality"], "medium");
     upstream.task.abort();
 }

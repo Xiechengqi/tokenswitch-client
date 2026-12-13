@@ -17,21 +17,26 @@ pub(crate) struct CompactionNormalization {
     pub removed_duplicates: usize,
 }
 
+pub(super) fn normalize_string_input(body: &mut Value) {
+    if let Some(Value::String(text)) = body.get_mut("input") {
+        let text = std::mem::take(text);
+        let mut item = json!({"type":"message","role":"user","content":[{"type":"input_text"}]});
+        item["content"][0]["text"] = Value::String(text);
+        body["input"] = Value::Array(vec![item]);
+    }
+}
+
 pub(crate) fn normalize_compaction_trigger(
     body: &mut Value,
     mode: CompactionSignalMode,
 ) -> Result<CompactionNormalization, ProxyError> {
+    normalize_string_input(body);
     let object = body
         .as_object_mut()
         .ok_or_else(|| ProxyError::bad_request("Codex Responses body must be a JSON object"))?;
 
     let original_input = object.remove("input").unwrap_or(Value::Array(Vec::new()));
     let mut input = match original_input {
-        Value::String(text) => vec![json!({
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": text}],
-        })],
         Value::Array(items) => items,
         Value::Null => Vec::new(),
         item => vec![item],

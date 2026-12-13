@@ -2574,6 +2574,7 @@ async fn proxy_models_or_manifest(
             state,
             headers,
             CodexModelsManifestQuery {
+                client_version: query.client_version,
                 expected_share_id: query.expected_share_id,
                 expected_provider_id: query.expected_provider_id,
             },
@@ -2598,6 +2599,8 @@ async fn proxy_models_or_manifest(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CodexModelsManifestQuery {
+    #[serde(default, rename = "client_version")]
+    client_version: Option<String>,
     expected_share_id: Option<String>,
     expected_provider_id: Option<String>,
 }
@@ -2651,9 +2654,15 @@ async fn serve_codex_models_manifest(
         )
         .map_err(|error| InferenceApiError::proxy(surface, request_id, error));
     }
-    proxy::forward_codex_models_manifest(state, headers, execution, access)
-        .await
-        .map_err(|error| InferenceApiError::proxy(surface, request_id, error))
+    proxy::forward_codex_models_manifest(
+        state,
+        headers,
+        execution,
+        access,
+        query.client_version.as_deref(),
+    )
+    .await
+    .map_err(|error| InferenceApiError::proxy(surface, request_id, error))
 }
 
 async fn muse_cli(
@@ -2701,6 +2710,19 @@ async fn proxy_responses_input_tokens(
                 proxy::ProxyError::conflict("The bound Provider runtime is unavailable"),
             )
         })?;
+    if plan.driver_id.as_str() == "oauth.openai_codex"
+        || plan.profile_id.as_str() == "codex.openai_api_key"
+    {
+        let decoded = proxy::decode_request_body_for_proxy_with_limit(
+            &headers,
+            body,
+            state.request_body_limits.default_bytes,
+        )
+        .map_err(|e| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id.clone(), e))?;
+        return proxy::openai_estimate::response(decoded, &plan.model_policy, false)
+            .await
+            .map_err(|e| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, e));
+    }
     responses_input_tokens_with_policy(
         &headers,
         body,

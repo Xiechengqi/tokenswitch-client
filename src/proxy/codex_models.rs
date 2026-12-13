@@ -170,6 +170,11 @@ pub(crate) struct ResolvedCodexModelCapability {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_efforts: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_agent_reasoning_effort: Option<String>,
+    // Never retain the catalog's instruction text in the capability cache.
+    #[serde(skip)]
+    pub persistent_budget_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub input_modalities: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tiers: Option<Vec<String>>,
@@ -193,6 +198,10 @@ impl ResolvedCodexModelCapability {
     pub(crate) fn heap_bytes(&self) -> usize {
         let mut bytes = self
             .default_reasoning_effort
+            .as_ref()
+            .map_or(0, String::capacity);
+        bytes += self
+            .multi_agent_reasoning_effort
             .as_ref()
             .map_or(0, String::capacity);
         for values in [
@@ -536,6 +545,71 @@ fn parse_manifest_models(body: &[u8]) -> Option<Vec<ManifestModelCapability>> {
     Some(parse_manifest(body).ok()?.models)
 }
 
+pub(crate) fn modern_modes(version: &str) -> bool {
+    semver::Version::parse(version.trim().trim_start_matches('v'))
+        .is_ok_and(|v| v >= semver::Version::new(0, 177, 0))
+}
+
+fn persistent_budget(model: &Value) -> Option<u64> {
+    model
+        .pointer("/model_messages/persistent_instructions")?
+        .as_str()
+        .filter(|s| !s.trim().is_empty())?;
+    model
+        .pointer("/model_messages/persistent_turn_budget/budget_seconds")?
+        .as_u64()
+        .filter(|n| *n > 0)
+}
+
+fn special_mode(value: &str) -> bool {
+    matches!(value, "persistent" | "ultra" | "disabled")
+}
+
+/// Project the client-facing copy only. The account/version cache has already
+/// captured the upstream's capability evidence before this step.
+pub(super) fn project_modes(manifest: &mut Value, server: &str, downstream: Option<&str>) -> bool {
+    let modern = modern_modes(server) && downstream.is_none_or(modern_modes);
+    let mut changed = false;
+    for model in manifest
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let persistent = modern && persistent_budget(model).is_some();
+        let special_default = model["default_reasoning_level"]
+            .as_str()
+            .is_some_and(|s| special_mode(&s.to_ascii_lowercase()));
+        let Some(levels) = model
+            .get_mut("supported_reasoning_levels")
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        let len = levels.len();
+        levels.retain(|level| {
+            let effort = level["effort"].as_str().unwrap_or_default();
+            !effort.eq_ignore_ascii_case("disabled")
+                && (persistent || !effort.eq_ignore_ascii_case("persistent"))
+        });
+        changed |= levels.len() != len;
+        if special_default {
+            let default = levels
+                .iter()
+                .filter_map(|l| l["effort"].as_str())
+                .find(|s| !special_mode(&s.to_ascii_lowercase()))
+                .map(str::to_owned);
+            if let Some(default) = default {
+                model["default_reasoning_level"] = Value::String(default);
+            } else if let Some(row) = model.as_object_mut() {
+                row.remove("default_reasoning_level");
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn manifest_rows(value: &Value) -> Option<Vec<ManifestModelCapability>> {
     let models = value.get("models")?.as_array()?;
     if models.len() > 512 {
@@ -572,12 +646,21 @@ fn manifest_rows(value: &Value) -> Option<Vec<ManifestModelCapability>> {
             None | Some(Value::Null) => Some(None),
             Some(value) => Some(Some(value.as_bool()?)),
         };
+        let persistent_budget_seconds = persistent_budget(model);
+        let mut reasoning_efforts =
+            parse_capability_values(model, "supported_reasoning_levels", Some("effort"))?;
+        if let Some(levels) = &mut reasoning_efforts {
+            levels.retain(|level| {
+                level != "disabled"
+                    && (level != "persistent" || persistent_budget_seconds.is_some())
+            });
+        }
         let capabilities = ResolvedCodexModelCapability {
-            reasoning_efforts: parse_capability_values(
-                model,
-                "supported_reasoning_levels",
-                Some("effort"),
-            )?,
+            multi_agent_reasoning_effort: optional_text("multi_agent_reasoning_effort")?
+                .filter(|s| valid_capability_token(s, 64))
+                .map(str::to_ascii_lowercase),
+            persistent_budget_seconds,
+            reasoning_efforts,
             input_modalities,
             service_tiers: parse_capability_values(model, "service_tiers", Some("id"))?,
             use_responses_lite: flag("use_responses_lite")?,
@@ -585,7 +668,7 @@ fn manifest_rows(value: &Value) -> Option<Vec<ManifestModelCapability>> {
             max_context_window: limit("max_context_window")?,
             max_output_tokens: limit("max_output_tokens")?,
             default_reasoning_effort: optional_text("default_reasoning_level")?
-                .filter(|s| valid_capability_token(s, 64))
+                .filter(|s| valid_capability_token(s, 64) && !special_mode(&s.to_ascii_lowercase()))
                 .map(str::to_ascii_lowercase),
             supports_search_tool: flag("supports_search_tool")?,
             supports_reasoning_effort_updates: flag("supports_reasoning_effort_updates")?,
@@ -740,13 +823,45 @@ fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_string()).collect()
 }
 
-pub(crate) fn normalize_reasoning_effort(_model: &str, effort: &str) -> String {
+pub(super) fn resolve_effort(
+    capability: Option<&ResolvedCodexModelCapability>,
+    effort: &str,
+) -> String {
     let effort = effort.trim().to_ascii_lowercase();
-    if effort == "ultra" {
-        "max".to_string()
-    } else {
-        effort
+    if effort != "ultra" {
+        return effort;
     }
+    let Some(cap) = capability else {
+        return "max".into();
+    };
+    let Some(levels) = &cap.reasoning_efforts else {
+        return "max".into();
+    };
+    if let Some(preferred) = cap
+        .multi_agent_reasoning_effort
+        .as_ref()
+        .filter(|level| !special_mode(level) && levels.contains(level))
+    {
+        return preferred.clone();
+    }
+    levels
+        .iter()
+        .find(|s| s.as_str() == "max")
+        .or_else(|| levels.iter().rev().find(|s| !special_mode(s)))
+        .cloned()
+        .unwrap_or_else(|| "medium".into())
+}
+
+pub(super) fn supports_persistent(
+    provider: &StoredProvider,
+    cap: &ResolvedCodexModelCapability,
+) -> bool {
+    cap.persistent_budget_seconds.is_some()
+        && cap
+            .reasoning_efforts
+            .as_ref()
+            .is_some_and(|levels| levels.iter().any(|s| s == "persistent"))
+        && manifest_model_scope(provider).is_some_and(|scope| modern_modes(&scope.client_version))
 }
 
 fn normalize_model_id(model: &str) -> String {
@@ -876,10 +991,10 @@ mod tests {
 
     #[test]
     fn preserves_wire_reasoning_effort_except_for_ultra() {
-        assert_eq!(normalize_reasoning_effort("gpt-5.6-sol", "ultra"), "max");
-        assert_eq!(normalize_reasoning_effort("gpt-5.6-luna", "ultra"), "max");
-        assert_eq!(normalize_reasoning_effort("gpt-5.5", "max"), "max");
-        assert_eq!(normalize_reasoning_effort("vendor/model", "max"), "max");
+        assert_eq!(resolve_effort(None, "ultra"), "max");
+        assert_eq!(resolve_effort(None, " ULTRA "), "max");
+        assert_eq!(resolve_effort(None, "max"), "max");
+        assert_eq!(resolve_effort(None, "xhigh"), "xhigh");
         assert_eq!(BUILTIN_CODEX_MODELS[0].input_modalities, ["text", "image"]);
         assert_eq!(BUILTIN_CODEX_MODELS[0].id, "gpt-6.2-sol");
         assert!(BUILTIN_CODEX_MODELS[0].reasoning_efforts.contains(&"max"));
@@ -999,14 +1114,27 @@ mod tests {
             crate::proxy::codex_request_policy::apply(body, &provider, Some(model), false, &intent)
         };
         assert!(apply(&mut original.clone()).is_err());
-        update_manifest_models(&provider,br#"{"models":[{"slug":"gpt-6.3-astra","supported_reasoning_levels":[{"effort":"persistent"}],"supports_reasoning_effort_updates":true}]}"#);
+        update_manifest_models(&provider,br#"{"models":[{"slug":"gpt-6.3-astra","model_messages":{"persistent_instructions":"test","persistent_turn_budget":{"budget_seconds":600}},"supported_reasoning_levels":[{"effort":"persistent"}],"supports_reasoning_effort_updates":true}]}"#);
         let mut body = original.clone();
         let policy = apply(&mut body).unwrap();
-        assert_eq!(body, original);
+        assert_eq!(body["input"][0]["reasoning"]["effort"], "disabled");
         assert_eq!(
-            policy.effective_reasoning_effort.as_deref(),
+            policy.requested_reasoning_effort.as_deref(),
             Some("persistent")
         );
+        assert_eq!(
+            policy.effective_reasoning_effort.as_deref(),
+            Some("disabled")
+        );
+        let mut baseline = json!({"input":"x","reasoning":{"effort":"disabled"}});
+        assert_eq!(
+            apply(&mut baseline)
+                .unwrap()
+                .effective_reasoning_effort
+                .as_deref(),
+            Some("disabled")
+        );
+        assert!(apply(&mut json!({"messages":[],"reasoning":{"effort":"disabled"}})).is_err());
         assert!(update_manifest_models_for_version(
             &provider,
             &crate::codex_identity::configured_version(),
@@ -1015,6 +1143,26 @@ mod tests {
         )
         .is_err());
         assert!(apply(&mut body).is_ok());
+    }
+
+    #[test]
+    fn codex_modes_project_by_version_and_resolve_ultra() {
+        let mut raw = json!({"models":[{"slug":"m","multi_agent_reasoning_effort":"xhigh",
+            "supported_reasoning_levels":[{"effort":"xhigh"},{"effort":"max"},{"effort":"persistent"},{"effort":"ultra"}],
+            "default_reasoning_level":"persistent",
+            "model_messages":{"persistent_instructions":"p","persistent_turn_budget":{"budget_seconds":60}}}]});
+        let cap = manifest_rows(&raw).unwrap().remove(0).capabilities;
+        assert_eq!(resolve_effort(Some(&cap), "ultra"), "xhigh");
+        assert!(project_modes(&mut raw, "0.177.1", Some("0.176.0")));
+        assert_eq!(
+            raw["models"][0]["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(raw["models"][0]["default_reasoning_level"], "xhigh");
+        assert!(!project_modes(&mut raw, "0.177.1", Some("0.176.0")));
     }
 
     #[test]

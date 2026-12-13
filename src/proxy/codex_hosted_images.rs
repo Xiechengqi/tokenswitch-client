@@ -182,11 +182,17 @@ pub(super) async fn auto_inject(
     {
         return None;
     }
+    let bounded = state.share_uses_codex_tool_billing(context).await;
     let scope = CodexImageScope::new(
         &execution.plan,
         accounts,
         CodexImageOperation::HostedHttp,
-        &[model, "", "generate", ""],
+        &[
+            model,
+            if bounded { "gpt-image-2" } else { "" },
+            "generate",
+            "",
+        ],
     )?;
     if scope.observed(accounts, now) != Some(Observation::Supported) {
         return None;
@@ -194,7 +200,17 @@ pub(super) async fn auto_inject(
     let model = model.to_owned();
     let tools = body.get_mut("tools")?.as_array_mut()?;
     tools.push(json!({"type":"image_generation","action":"generate","output_format":"png"}));
-    let mut plan = resource_request_plan(body, context.operation);
+    let old_limit = body.get("max_tool_calls").cloned();
+    let mut plan = if bounded {
+        crate::domain::usage::value_pricing::codex_tools::set_defaults(body);
+        crate::domain::usage::value_pricing::codex_tools::request_plan(
+            body,
+            context.operation,
+            "http",
+        )
+    } else {
+        resource_request_plan(body, context.operation)
+    };
     plan.binding_fingerprint =
         Some(crate::domain::sharing::capability_intent::binding_fingerprint(&execution.plan));
     if state.codex_chat_image_priced(context, &model, &plan).await {
@@ -203,6 +219,13 @@ pub(super) async fn auto_inject(
             .or_insert(Value::Bool(false));
         Some(scope)
     } else {
+        if bounded {
+            if let Some(old) = old_limit {
+                body["max_tool_calls"] = old;
+            } else {
+                body.as_object_mut()?.remove("max_tool_calls");
+            }
+        }
         body.get_mut("tools")?.as_array_mut()?.pop();
         None
     }

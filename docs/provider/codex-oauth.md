@@ -8,7 +8,7 @@
 
 冷启动客户端版本为 `0.177.1`。管理员可用 `TOKENSWITCH_CODEX_CLIENT_VERSION` 固定到 `0.169.0` 及以上版本。配置优先于后台稳定版同步，目录 query、Version 和 User-Agent 使用服务端身份。文本和图片生成的默认文本驱动均为 `gpt-6.2-sol`。
 
-6.3 的兼容默认值包括 272000 上下文、文本和图片输入、`priority`、Responses Lite 和按序的 `configuration_update`。音频、最大上下文、默认推理档位、输出上限及高级档位以账号 manifest 实际字段为准。客户端显式 `ultra` 保留在 requested effort，现有出站协议发送 `max`。`persistent` 需要目录明确声明。仅带 `previous_response_id` 的续轮会保留未知的 effective effort。完整历史则按最后一项推理更新计量，HTTP 回退使用该次出站请求的最终档位。
+6.3 的兼容默认值包括 272000 上下文、文本和图片输入、`priority`、Responses Lite 和按序的 `configuration_update`。音频、最大上下文、默认推理档位、输出上限及高级档位以账号 manifest 实际字段为准。客户端显式 `ultra` 保留在 requested effort。出站优先用目录中受支持的 `multi_agent_reasoning_effort`，其次用 `max`，再取最后一个普通档。已知列表无普通档时尝试 `medium`，仍需通过模型校验。没有档位证据时沿用 `max`。`persistent` 仅供原生 Responses 使用，要求服务端身份至少为 0.177.0，且账号目录同时声明该档、非空指令和正数秒预算。出站值为 `disabled`，同样受能力校验。旧版客户端看不到 `persistent` 选项，投影后的目录使用独立 ETag。没有档位证据的续轮保留未知的 effective effort。完整历史则按最后一项推理更新计量，HTTP 回退使用该次出站请求的最终档位。
 
 HTTP 400 明确拒绝请求模型时，用量日志记录上游结构化原因、实发版本，以及同账号同版本的近期目录是否包含该 slug。可用 `expectedShareId` 和 `expectedProviderId` 在相同 Share 上重新获取目录进行核对。金额配额按执行模型查找 Router 提供的价格。Market 缺价时在生成前拒绝，自管 Share 遵循 `unpricedUsage`。本仓回环测试覆盖上述协议，真实账号授权和高级能力的接受性为 `live_pending`。
 
@@ -30,7 +30,22 @@ HTTP 400 明确拒绝请求模型时，用量日志记录上游结构化原因�
 
 单账号边界用于避免重复执行、重复计费、会话漂移，以及 OAuth token、workspace、WebSocket 连接或 prompt cache identity 在账号之间串用。
 
+## 客户端协商与本地计数
+
+- 原生 OAuth Responses 支持按需返回 `output.encrypted_content`、`web_search_call.results` 和 `web_search_call.action.sources`。保留 `reasoning.encrypted_content`。流选项只转发显式的 `reasoning_summary_delivery=sequential_cutoff`，compact 去掉流选项。
+- `X-Codex-Exclude-Stream-Fields` 允许 `delta.sequence_number` 和 `reasoning.added.encrypted_content`。各协商头上限为 1 KiB。不同的协商值隔离 WebSocket 连接，401 重建和 HTTP 回退沿用规范化值。根用量不允许裁剪。
+- 原生 OAuth Responses 传 `X-Codex-Strict-Compatibility: true` 可将采样项、存储、服务档位、返回字段等已识别的有损变化转成 400 `unsupported_feature`。客户端可查看 `error.details.fields`。默认继续兼容转换。调试日志只列字段名，另记录档位来源和同一次尝试中实际观测到的发送、响应头与首个语义事件的时间差。
+- OAuth 和固定 OpenAI API Key 的 `/v1/responses/input_tokens`、Claude 绑定 OpenAI OAuth 的 `/v1/messages/count_tokens` 使用本地 o200k_base。估算包含文本、工具和结构化输出，图片和文件等采用固定估值，长文本分块。结果含 `estimated=true` 和 `estimation_method=openai_o200k_base_local`。计数走签名、Share 与模型检查，不发生成请求，不用于扣费。
+
+## 固定 OpenAI API Key 的边界
+
+固定 `codex.openai_api_key` 通过公开 Responses 端点处理 WebSocket。连接只服务当前下游，逐轮检查绑定、模型、权限与额度。父 ID 必须来自这条连接的近期成功轮次。仅在提交生成之前的握手失败且没有父 ID 时允许回退 HTTP，写入失败后不重放。Chat 已有的 `prompt_cache_key` 原样保留，缺失时只根据显式会话与已验证身份生成隔离摘要。单次请求 ID 不参与生成。
+
+图片生成和编辑走公开 Images 接口，使用绑定的 API Key。复用图片输入限制、每次一张、Share 授权、资源计量、JSON 与 SSE 结果处理。不会发出 ChatGPT 账号身份头。自定义兼容供应商保持原有协议。真实上游验收状态为 `live_pending`。
+
 ## Messages、Chat 与 Responses 兼容
+
+- OAuth 将受支持的网页搜索版本统一为 `web_search`，同时处理 `additional_tools` 和工具选择器。保留联网开关、索引模式、搜索范围、位置和内容类型。无法表达的限制在生成前拒绝。历史搜索记录不会启用工具。命名空间只在当前声明能唯一定位时补齐，同名顶层声明优先，歧义需要客户端指定命名空间。
 
 - Messages 通过 `web_search_20250305` 或 `web_search_20260209` 声明托管搜索。桥接按声明名称绑定强制选择，传递允许域和位置，请求来源并在 JSON、SSE 中还原工具名。普通函数可以使用 `web_search` 名称。一次声明多个托管搜索或指定无法执行的 `max_uses`、`blocked_domains`、`allowed_callers` 会在发送前返回 400。托管搜索需要调用者在该绑定上已获 Web Search 授权。
 - Chat 的 `response_format.json_schema` 和 Messages 的 `output_config.format` 转成 Responses 的 `text.format`。保留显式 `strict: false`。Messages 缺省名称为 `structured_output`，缺省严格模式为 `true`。上游对子 schema 关键词的限制只应用在 schema 节点，业务属性名、默认值与示例按原样传递。
@@ -109,6 +124,17 @@ Banked Reset 与 Referral 是两套独立的 ChatGPT 能力。历史提交 `ed8d
 
 Grok OAuth 没有对应的 Banked Reset credit 协议。TokenRouter 也明确标记 xAI 未开放 reset-credit 接口；Grok 的“重置”只表示 weekly/monthly billing period 及请求限流的 `resetsAt` 倒计时。Server 已将 weekly、monthly、credits、on-demand、prepaid 和 spending-limit quota 投影到通用 Provider footer，因此不能为 Grok 复用 OpenAI 的 `/rate-limit-reset-credits/consume`、按钮或 Share 自动消费策略。
 
+### 到期前自动重置
+
+在已保存的 OpenAI OAuth 供应商编辑页打开 Banked Reset。新账号默认关闭。开启时确认真实扣券，提前时间默认为 3 分钟，范围为 1 到 10080 的整数。策略立即保存到账号，同一账号、已验证用户和工作区的 Claude、Codex 入口以及关联 Share 共用。普通令牌轮换保留授权，身份或工作区变化、删除后重建账号须重新授权。至少一个已启用的供应商须明确绑定该账号。停用全部绑定、需要重新登录、凭据持久化异常时暂停执行。
+
+服务运行期间，无需活跃 Share、用户请求或额度耗尽。调度器复用正常配额快照，在无明细时查询绑定账号，正常每 30 分钟补查。每 30 秒的本地检查不固定请求上游。默认到期前 5 分钟预检，前 3 分钟进入执行窗口。自定义提前时间时在执行前 2 分钟预检，最迟在到期前 5 分钟预检。启动时已进入窗口会立即补查。调度按最早截止时间排序，最多并行检查 4 个账号。
+
+- 优先读取 `consumable_until` 或 `consumableUntil`，缺失时兼容 `expires_at`、`expiresAt`、`expire_at` 和 `expireAt`。归一化后的 `expiresAt` 供界面、Share 摘要和选券共用。同一时间的别名冲突、时间无效或已到期均不自动消费。
+- 在进程锁和账号文件锁内重新查询上游。只允许当前工作区完整、新鲜的 `available`、`codex_rate_limits` 且有真实 ID 的券。每轮只用一张，先选最早截止的券。手动或自动确认后 3 分钟内不会再自动兑换。只有手动确认可让上游选券。
+- 使用既有兑换账本先落盘再发送。401 仅允许原身份刷新一次并复用已落盘的请求 ID，自动路径重新核实同一张券。超时、断网、无法确认的回执或未完成的发送阻止后续兑换，进入历史兑换对账。明确拒绝会记账并刷新。确认后强制刷新原账号，失败时先重查额度，重启后可从已确认的回执与配额采样时间恢复。跟随账号重置周期的 Share 沿用既有周期投影，独立美元和 Token 额度不变。
+- 管理命令 `get_codex_banked_reset_policy`、`set_codex_banked_reset_policy` 均要求管理员会话和已保存的 `providerId`、`expectedRevision`。保存另核对 `accountId`、`workspaceId`、`identity`、`policyRevision`。控制面显示预计执行或检查时间、最近兑换和待核对状态。显示的时间是计划值，实际执行取决于服务运行状态和上游明细。
+
 ## Provider 与账号固定
 
 一次 Share 请求按以下顺序解析执行身份：
@@ -129,14 +155,14 @@ models manifest、alpha search、Provider 网络测试、模型发现、Images�
 
 ## Share 执行策略
 
-OpenAI OAuth 的消耗策略保存在 Share，而不是账号池或全局调度器中。Bundle Share 和单 Provider Share 都可独立配置：
+Bundle Share 和单 Provider Share 均保留以下执行策略。
 
 - `allowPersonalCredits`：正常 Codex 使用窗口耗尽时，仅当固定账号存在可用 personal credits 且未达到 overage limit，当前 Share 才继续可用。其他 Share 不继承该开关。
-- `autoConsumeBankedReset`：当前 Share 的固定账号存在 fresh、workspace 精确匹配、`available`、`codex_rate_limits` 且带真实 credit id 的临期券时，才允许自动消费。
-- `bankedResetExpiryLeadMinutes`：临期窗口为 10 到 10080 分钟，默认 60；候选按最早到期选择。
+- `autoConsumeBankedReset` 仅在升级前已有账号的 `inherit_share` 模式生效。保留旧 Share 的显式授权，真实用量请求可触发同一套实时校验。模型目录、输入计数和媒体读取不触发兑换。
+- `bankedResetExpiryLeadMinutes` 仅供旧 Share 路径使用，范围 10 到 10080 分钟，默认 60。
 - `previousResponseCacheEnabled`：只为当前 Share 和签名用户展开可重放的工具上下文。
 
-自动 Reset 在 quota 阻断判定前运行，但不会扫描账号。不可逆消费前会重读 Share revision/policy、Codex binding、RuntimePlan fingerprint、账号 identity generation、verified workspace 和候选 credit。手动与自动路径共用账号进程锁及 `<config-dir>/.codex-banked-reset-locks/` 文件锁；自动请求 ID 由 Share/runtime/workspace/credit 稳定派生，手动请求则在锁内只生成一次随机 ID，两者在 401 refresh 后都复用原 ID，成功后强制刷新同一账号 quota。任一重读不一致都停止消费，不尝试其他账号。
+账号设为 `before_expiry` 时，只有独立调度可以自动兑换。明确关闭会保存 `disabled`，阻止全部自动入口。两者均覆盖旧 Share 设置，手动入口继续保留。三种入口共用账号进程锁、`<config-dir>/.codex-banked-reset-locks/` 文件锁及按额度来源和券指纹去重的账本。旧 Share 在发送前还要复核 Share 版本、绑定和运行时指纹。
 
 模型容量类 429 只为当前 Share 的 `(share, runtime fingerprint, lowercase model)` 写入五分钟 cooldown；明确 `usage_limit_reached` 或已耗尽的 Codex window 仍标记固定账号级 cooldown。模型 cooldown 不切模型，账号 cooldown 不换号，两者都不触发 Provider failover。
 
@@ -163,10 +189,11 @@ Codex 429 继续按证据决定作用域：`usage_limit_reached` 或已耗尽的
 OpenAI OAuth 上游最终会删除不支持的 `previous_response_id`。Share 显式开启续传缓存后，Server 会在最终 body 清洗前尝试展开本地上下文，并在成功 `response.completed` 后记录下一轮所需的工具项：
 
 - namespace 为 Share id、规范化签名 principal、Provider id/revision、RuntimePlan fingerprint、Account id/进程内实例/身份与刷新代次、凭据摘要、verified workspace 和 response id；缺 principal 时禁用，不创建匿名共享空间。同 workspace 下更换账号或同代次直接变更凭据不会复用旧工具上下文；摘要不保留明文凭据。
-- `previous_response_id` 是不透明身份，读取时保留客户端原文；缓存键只接受非空、长度至多 512 字节且无首尾空白的精确 ID，不把 `" resp"` 与 `"resp"` 合并。上游返回的 ID 也不裁剪后入库。带未配对 tool output 的无效/未命中 ID 仍在发网前按下述 `response_context_unavailable` 失败关闭。
+- `previous_response_id` 是不透明身份，读取时保留客户端原文；缓存键只接受非空、长度至多 512 字节且无首尾空白的精确 ID，不把 `" resp"` 与 `"resp"` 合并。上游返回的 ID 也不裁剪后入库。空白、超长或类型错误的 ID 会在生成前被拒绝。
 - HTTP 在最终 OAuth Authorization 确定后复核作用域：已注入历史上下文而身份漂移时发网前返回 409；不依赖旧上下文的成功请求只在最终凭据作用域写入。WebSocket 每轮核对连接 Authorization 与当前账号，不一致时要求重连。
-- 只缓存 tool call 和 tool call output，要求非空 `call_id` 并删除上游 server item `id`；message、reasoning、`encrypted_content`、image 和 web-search 内容都不缓存。
-- 当前 input 已有同一 `(type, call_id)` 时不重复注入。普通 continuation 的 cache miss 保持原有清洗/转发行为；只有请求同时携带 `previous_response_id` 和当前未配对 tool output、因而确实依赖旧 call context 时，cache miss 才在下游提交前返回稳定 `409 invalid_request_error`，`code=response_context_unavailable`、`param=previous_response_id`。
+- 只缓存带非空 `call_id` 的工具调用与结果，删除上游条目 `id`。`function_call_output` 如果只有非空 `name` 并且省略 `call_id`，会原样转发，不参与配对或缓存。消息、推理、`encrypted_content`、图片和网页搜索内容均不缓存。
+- 字符串输入转换为用户消息，原文保留。工具历史完整重合时只保留一份。部分重放、同一 ID 对应不同调用、重复项、结果在调用之前或缺少配对时，Server 要求客户端重新发送完整历史。
+- OAuth 请求携带有效的父 ID 时，只有能恢复对应作用域的工具快照才会继续。缓存未启用、过期、跨身份、仅有文本历史或恢复冲突时，返回 HTTP 409 或同轮 WebSocket 错误帧，错误码为 `previous_response_not_found`，参数为 `previous_response_id`。客户端应移除父 ID 后带完整历史重发。
 - 工具 `call_id` 同样是不透明身份：只用裁剪结果判断是否全空，缓存、注入、判重和缺历史判断均保留原始字节；`" call-a "` 与 `"call-a"` 不合并。工具结果还须匹配对应调用类型，单有相同 ID 的另一种工具调用不构成可续链的配对。`tool_search_output` 与兼容的 `tool_search_call_output` 都只匹配 `tool_search_call`；带 `previous_response_id` 却缺历史调用时，两种结果均在 HTTP/WS 发网前按 409 失败关闭。
 - HTTP 非流聚合、SSE、WebSocket 和 WS 到 HTTP fallback 共用该语义；只有 completed 写入，failed/incomplete/error 清空当前轮状态。
 - TTL 为 10 分钟；单条最多 8 MiB、200 items，全进程最多 64 MiB、2000 条，并按最近最少使用淘汰。expired、按条目/字节淘汰和 oversized/item-limit 拒绝会留下最多 2 分钟、全进程最多 4000 个且带完整 scope 的 tombstone；Prometheus 同时发布 current/high-water entries/bytes、tombstone、hit/miss/expiry/eviction/rejection 和 required-context-unavailable 统计。
@@ -177,7 +204,7 @@ OpenAI OAuth 上游最终会删除不支持的 `previous_response_id`。Share �
 
 - Responses/Chat 请求先执行 Codex body sanitizer、model capability 和官方 CLI identity contract。最终出站契约始终覆盖为 `store=false`，OpenAI OAuth Responses（包括 compact body-signal）上游始终使用 `stream=true`，不信任 Claude/Codex/Gemini 入站适配器或客户端传入的这两个字段。
 - 客户端 `stream=true` 时继续得到协议转换后的 SSE；客户端 `stream=false` 时，Server 增量消费同一上游 SSE，在收到合法终止事件后聚合为单个 Responses JSON 文档。终止事件中的 usage 同时写入本地日志和 Router 同步；解析错误、缺终止事件、上游失败、超时或断流也各自写入一条终态日志并完成 Share/Provider outcome 收尾，不把“上游必须流”误报成“客户端请求了流”。
-- FAST 完全由 Provider 的 `codexFastMode` 控制：客户端的 `service_tier`/`serviceTier` 不能开启或关闭它。推理等级仍由客户端选择，OpenAI `reasoning.effort`/`reasoning_effort`、Claude `output_config.effort`/`thinking.effort` 和 Gemini `generationConfig.thinkingConfig.thinkingLevel` 的显式值均记录为 requested effort，转换后的最终出站值记录为 effective effort；`low`、`medium`、`high`、`xhigh`、`max` 保持不变，仅把非 wire 别名 `ultra` 规范为 `max`。
+- FAST 完全由 Provider 的 `codexFastMode` 控制：客户端的 `service_tier`/`serviceTier` 不能开启或关闭它。推理等级仍由客户端选择，OpenAI `reasoning.effort`/`reasoning_effort`、Claude `output_config.effort`/`thinking.effort` 和 Gemini `generationConfig.thinkingConfig.thinkingLevel` 的显式值均记录为 requested effort，转换后的最终出站值记录为 effective effort；`low`、`medium`、`high`、`xhigh`、`max` 保持不变，`ultra` 与 `persistent` 按本文开头的档位规则转换。
 - 首次 401 只允许对原账号强制 refresh 一次，再以同一 Provider、账号、workspace、session 和请求 body 重放。
 - 第二次 401、429、403、5xx、网络错误或流内错误都不能切换 Provider/账号。
 - `server_is_overloaded` / `slow_down` 是请求级容量降载，不是账号故障。HTTP SSE、下游非流聚合、Images 和 WS→HTTP fallback 在尚未向下游提交业务输出时，允许对同一 binding 做有界重试（最多再发两次，含短抖动，仍受总 retry 预算约束）。Share pin 禁止换号，但不禁止这条同账号重试。重试成功不得留下第一次失败的 Provider outcome；用尽后也不得因此写入账号 cooldown。
@@ -276,7 +303,7 @@ Codex Responses WebSocket 会有界保留闲置的上游物理 WS，供后续下
 
 R6 的缓存身份由最终握手快照生成：完成账号覆盖、客户端协商合并、metadata 清洗和 routing hint 移除后，再按进程、Provider/runtime、Share/已认证用户、session、endpoint、凭据/workspace/CLI 身份及协商值隔离。Header 名与顺序归一化；beta、turn-state、timing-metrics、attestation、响应裁剪参与协商身份，逐轮 `x-client-request-id` 与 `x-codex-turn-metadata` 不导致连接碎片。正常建连、目标重建和同账号 401 刷新共用此边界。
 
-每个缓存 socket 仅保留至多 32 个成功 response ID 的 SHA-256 摘要。客户端引用仍在缓存中的同作用域 ID，但更改协商条件时，在上下文注入和生成提交前返回 `409 response_context_unavailable`，保留原连接；过期、已淘汰或未知 ID 不因本机制获得远程续接能力。原有 `previous_response_id` 清理与可选本地工具上下文策略继续适用。
+每个缓存 socket 仅保留至多 32 个成功 response ID 的 SHA-256 摘要。客户端引用仍在缓存中的同作用域 ID，但更改协商条件时，在上下文注入和生成提交前返回 `409 previous_response_not_found`，保留原连接；过期、已淘汰或未知 ID 不因本机制获得远程续接能力。原有 `previous_response_id` 清理与可选本地工具上下文策略继续适用。
 
 仅 managed Codex Responses 生成支持 `X-Codex-Exclude` 的受限集合 `tools`、`usage.attribution`：合并多值、去空白/重复并输出固定顺序；空白等同省略，总大小最多 1 KiB；未知项和 `usage` 等宽裁剪在发包前拒绝。HTTP、WS、同账号重建和 WS→HTTP 共用规范值，根 usage 的 token 与本地计量仍保留。账号 extra headers 不可覆盖此协商；models/search 与普通 OpenAI-compatible Provider 不接入该头。R6 当前回归与 review 状态见增强总账 §24.2，所有真实厂商接受性仍为 `live_pending`。
 

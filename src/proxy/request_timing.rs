@@ -170,6 +170,20 @@ impl Timeline {
                 state.cancelled = Some(Instant::now());
             }
             state.result = Some(result);
+            if self.provider_type == "codex_oauth" && self.scope == "attempt" {
+                let elapsed = |from: Milestone, to: Milestone| -> Option<u64> {
+                    Some(
+                        state.milestones[to as usize]?
+                            .checked_sub(state.milestones[from as usize]?)?
+                            .as_millis() as u64,
+                    )
+                };
+                tracing::debug!(surface=self.surface, result=result.as_str(),
+                    send_to_headers_ms=?elapsed(Milestone::SendStarted,Milestone::Headers),
+                    send_to_first_semantic_ms=?elapsed(Milestone::SendStarted,Milestone::FirstSemantic),
+                    headers_to_first_semantic_ms=?elapsed(Milestone::Headers,Milestone::FirstSemantic),
+                    "Codex upstream attempt timing");
+            }
             crate::metrics::record_forward_timeline(
                 self.provider_type,
                 self.surface,

@@ -5,14 +5,19 @@ fn configure_codex_images_adapter(
     prepared: &mut CodexImagesPreparedRequest,
     request: &mut adapters::AdapterRequest,
 ) -> Result<(), ProxyError> {
-    prepared.transport = execution
-        .plan
-        .driver_options
-        .get("codexImageTransport")
-        .map(|value| serde_json::from_value(value.clone()))
-        .transpose()
-        .map_err(|_| ProxyError::bad_request("invalid codexImageTransport"))?
-        .unwrap_or_default();
+    let public_api = openai_key::enabled(execution);
+    prepared.transport = if public_api {
+        CodexImageTransport::Images
+    } else {
+        execution
+            .plan
+            .driver_options
+            .get("codexImageTransport")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .map_err(|_| ProxyError::bad_request("invalid codexImageTransport"))?
+            .unwrap_or_default()
+    };
     if prepared.transport == CodexImageTransport::Responses {
         let configured = execution
             .plan
@@ -56,7 +61,12 @@ fn configure_codex_images_adapter(
             .and_then(Value::as_str)
             .ok_or_else(|| ProxyError::bad_request("Codex Images image model is missing"))?
             .to_string();
-        prepared.actual_model_source = "codex_images_direct".to_string();
+        prepared.actual_model_source = if public_api {
+            "openai_api_key_images"
+        } else {
+            "codex_images_direct"
+        }
+        .to_string();
         // The direct operation's model is an image model. Text single-model policy
         // remains unchanged for text requests and never rewrites an image model.
         request.model = Some(prepared.actual_model.clone());
@@ -70,6 +80,7 @@ fn configure_codex_images_adapter(
 fn codex_images_direct_body(
     body: &Bytes,
     operation: CodexImagesOperation,
+    public_api: bool,
 ) -> Result<Bytes, ProxyError> {
     let source: Value =
         serde_json::from_slice(body).map_err(|error| ProxyError::bad_request(error.to_string()))?;
@@ -95,7 +106,11 @@ fn codex_images_direct_body(
         .ok_or_else(|| ProxyError::bad_request("Codex Images prompt is missing"))?;
     target.insert("prompt".to_string(), prompt);
     target.insert("stream".to_string(), json!(true));
-    target.insert("response_format".to_string(), json!("b64_json"));
+    // GPT Image models on the public API always return base64. The
+    // optional URL presentation is handled by the downstream adapter.
+    if !public_api {
+        target.insert("response_format".to_string(), json!("b64_json"));
+    }
     target.insert("n".to_string(), json!(1));
     if operation == CodexImagesOperation::Edit {
         let images: Vec<Value> = content
@@ -253,6 +268,11 @@ impl CodexImagesResponseParser {
         }
         Ok(Some(CodexImagesProtocolEvent::Completed(
             CodexImagesCompletion {
+                resources: crate::domain::usage::value_pricing::codex_tools::image_receipt(
+                    value,
+                    results.len(),
+                    true,
+                ),
                 results,
                 created_at: self.created_at,
                 usage: value

@@ -174,7 +174,9 @@ async fn codex63_bound_turns_meter_updates_and_parent_only_on_ws_and_fallback() 
             "input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning_effort":"ultra"}],
             "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
             "parallel_tool_calls":true});
-        let events = fixture.send_turn(None, None, "astra-first", first).await;
+        let events = fixture
+            .send_turn(None, None, None, "astra-first", first)
+            .await;
         assert_eq!(
             events.last().unwrap()["type"],
             "response.completed",
@@ -183,7 +185,21 @@ async fn codex63_bound_turns_meter_updates_and_parent_only_on_ws_and_fallback() 
         let id = events.last().unwrap()["response"]["id"].as_str().unwrap();
         let next = json!({"type":"response.create","model":ASTRA63,"previous_response_id":id,"input":"continue",
             "client_metadata":{(CODEX_RESPONSES_LITE_WS_METADATA):"true"},"parallel_tool_calls":true});
-        let events = fixture.send_turn(None, None, "astra-next", next).await;
+        let events = fixture
+            .send_turn(None, None, None, "astra-next", next.clone())
+            .await;
+        assert_eq!(
+            events.last().unwrap()["error"]["code"],
+            "previous_response_not_found",
+            "{events:?}"
+        );
+        assert_eq!(fixture.observations.lock().unwrap().len(), 1);
+        let mut full = next;
+        full.as_object_mut().unwrap().remove("previous_response_id");
+        full["input"] = json!([{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"continue"}]);
+        let events = fixture
+            .send_turn(None, None, None, "astra-full", full)
+            .await;
         assert_eq!(
             events.last().unwrap()["type"],
             "response.completed",

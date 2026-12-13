@@ -351,7 +351,7 @@ fn codex_r4_websocket_context_capacity_keeps_original_frame_and_scope_miss_contr
     )
     .unwrap_err();
     assert_eq!(error.status, StatusCode::CONFLICT);
-    assert_eq!(error.error_code(), "response_context_unavailable");
+    assert_eq!(error.error_code(), "previous_response_not_found");
     assert_eq!(message, original);
     assert_eq!(parent.snapshot().used_bytes, 0);
     assert_eq!(

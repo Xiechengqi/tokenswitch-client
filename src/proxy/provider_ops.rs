@@ -1845,7 +1845,7 @@ mod tests {
             body["instructions"],
             "  Keep caller policy.\n\nKeep spacing.  "
         );
-        assert_eq!(body.pointer("/reasoning/effort"), Some(&json!("max")));
+        assert_eq!(body.pointer("/reasoning/effort"), Some(&json!("xhigh")));
         assert!(!request.stream_requested);
         assert!(request.upstream_stream_requested);
     }

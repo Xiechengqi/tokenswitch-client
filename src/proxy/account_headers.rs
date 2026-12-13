@@ -50,7 +50,10 @@ pub(super) fn account_header_override_blocked(name: &str, provider_type: Provide
     if provider_type == ProviderType::CodexOAuth
         && matches!(
             normalized.as_str(),
-            "x-openai-internal-codex-responses-lite" | "x-codex-exclude"
+            "x-openai-internal-codex-responses-lite"
+                | "x-codex-exclude"
+                | "x-codex-exclude-stream-fields"
+                | "x-codex-strict-compatibility"
         )
     {
         return true;

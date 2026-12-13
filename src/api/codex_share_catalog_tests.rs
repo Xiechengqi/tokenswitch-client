@@ -67,7 +67,16 @@ fn menu_slugs(menu: &Value) -> Vec<&str> {
 }
 
 async fn conditional_menu(state: &ServerState, share: &str, etag: Option<&str>) -> Response {
-    let mut request = Request::builder().uri(SHARE_MENU_PATH);
+    conditional_menu_at(state, share, etag, "/v1/models?client_version=0.177.1").await
+}
+
+async fn conditional_menu_at(
+    state: &ServerState,
+    share: &str,
+    etag: Option<&str>,
+    path: &str,
+) -> Response {
+    let mut request = Request::builder().uri(path);
     if let Some(etag) = etag {
         request = request.header("if-none-match", etag);
     }
@@ -400,7 +409,7 @@ async fn codex63_signed_discovery_uses_only_visible_account_rows_and_exact_slugs
                 }
                 Json(json!({"models":[
                     {"slug":"gpt-6.3-astra","display_name":"Astra","input_modalities":["text","image","audio"],"default_reasoning_level":"medium",
-                     "context_window":272000,"max_context_window":872000,"base_instructions":"private instructions","supported_reasoning_levels":[{"effort":"max"},{"effort":"persistent"}]},
+                     "context_window":272000,"max_context_window":872000,"base_instructions":"private instructions","model_messages":{"persistent_instructions":"private persistent","persistent_turn_budget":{"budget_seconds":600}},"supported_reasoning_levels":[{"effort":"max"},{"effort":"persistent"}]},
                     {"slug":"gpt-5.5","display_name":"Astra","input_modalities":["text"],"supported_reasoning_levels":[]},
                     {"slug":"hidden","visibility":"hide"},{"slug":"audio-only","input_modalities":["audio"]}
                 ]})).into_response()
@@ -566,7 +575,9 @@ async fn codex_share_catalog_native_preserves_rows_scopes_and_conditional_respon
                 return (StatusCode::NOT_MODIFIED,[("etag","\"upstream\"")]).into_response();
             }
             ([("etag","\"upstream\"")],Json(json!({"extra":{"version":7},"models":[
-                {"slug":format!("private-{account}"),"visibility":"list","new_capability":{"arbitrary":true}},
+                {"slug":format!("private-{account}"),"visibility":"list","new_capability":{"arbitrary":true},
+                 "supported_reasoning_levels":[{"effort":"medium"},{"effort":"persistent"}],
+                 "model_messages":{"persistent_instructions":"test","persistent_turn_budget":{"budget_seconds":60}}},
                 {"slug":"shared","visibility":"hide","new_capability":"preserved"}]}))).into_response()
         }
     }));
@@ -598,6 +609,23 @@ async fn codex_share_catalog_native_preserves_rows_scopes_and_conditional_respon
     }
     assert_eq!(
         conditional_menu(&state, "alpha", Some("\"upstream\""))
+            .await
+            .status(),
+        StatusCode::NOT_MODIFIED
+    );
+    let old = conditional_menu_at(&state, "alpha", Some("\"upstream\""), SHARE_MENU_PATH).await;
+    assert_eq!(old.status(), StatusCode::OK);
+    let etag = old.headers()["etag"].to_str().unwrap().to_owned();
+    assert_ne!(etag, "\"upstream\"");
+    let old: Value =
+        serde_json::from_slice(&axum::body::to_bytes(old.into_body(), 65536).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        old["models"][0]["supported_reasoning_levels"],
+        json!([{"effort":"medium"}])
+    );
+    assert_eq!(
+        conditional_menu_at(&state, "alpha", Some(&etag), SHARE_MENU_PATH)
             .await
             .status(),
         StatusCode::NOT_MODIFIED
