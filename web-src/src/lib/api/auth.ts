@@ -65,6 +65,18 @@ export interface DeepSeekAccountStatus {
 
 export interface ManagedAuthAccount {
   entitlementStatus?: string | null;
+  museCredentials?: {
+    canInfer: boolean;
+    canReissue: boolean;
+    expiresAtMs: number | null;
+    issuanceFailed: boolean;
+  };
+  museHealth?: { authentication: string; workspace: string; page: string; observedAtMs?: number };
+  museQuota?: {
+    observedAtMs?: number;
+    tiers?: Array<{ name: string; utilization?: number; resetsAt?: number }>;
+    extra?: { resetText?: string; balance?: string; extraUsedPercent?: number };
+  };
   id: string;
   provider: ManagedAuthProvider;
   authIdentityGeneration: number;
@@ -376,18 +388,32 @@ export async function authSubmitOauthCallback(
   });
 }
 
+export interface MusePollPending {
+  pending: true;
+  expiresAtMs: number;
+  retryAfterSecs: number;
+  retryReason: "authorization_pending" | "slow_down" | "temporarily_unavailable" | "rate_limited";
+}
+
 export async function authPollForAccount(
   authProvider: ManagedAuthProvider,
   deviceCode: string,
   githubDomain?: string,
   flowState?: string | null,
+  onPending?: (pending: MusePollPending) => void,
 ): Promise<ManagedAuthAccount | null> {
-  return invokeCommand<ManagedAuthAccount | null>("auth_poll_for_account", {
+  const result = await invokeCommand<ManagedAuthAccount | MusePollPending | null>("auth_poll_for_account", {
+    ...(onPending && authProvider === "muse_oauth" ? { detailed: true } : {}),
     authProvider,
     deviceCode,
     githubDomain: githubDomain || null,
     flowState: flowState || null,
   });
+  if (result && "pending" in result) {
+    onPending?.(result);
+    return null;
+  }
+  return result;
 }
 
 export async function authCancelLogin(

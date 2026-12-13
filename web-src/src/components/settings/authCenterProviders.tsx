@@ -165,7 +165,7 @@ export function getAuthCenterProviders(
     {
       providerType: "trae_solo", value: "trae_solo",
       icon: <Sparkles className="h-5 w-5" />, title: "Trae CN Solo",
-      description: t("settings.authCenter.trae_solo", { defaultValue: "国内 SOLO 账号，支持原生工具调用。" }),
+      description: t("traeOauth.soloCapabilities", { defaultValue: "国内 SOLO 支持原生工具。仅已验证的账号和模型可在用户消息中使用内嵌图片。" }),
       content: <TraeOAuthSection authProvider="trae_solo" showLoggedInAccounts />,
     },
     {

@@ -70,11 +70,9 @@ const CodeBuddyOauthQuotaFooter: React.FC<CodeBuddyOauthQuotaFooterProps> = ({
           today: usage!.usageToday!.toFixed(2),
           month: usage!.usageThisMonth!.toFixed(2),
         })
-      : usage
-        ? t("provider.codeBuddyUsageUnavailable", {
-            defaultValue: "官方用量暂不可用",
-          })
-        : null;
+      : usage?.status === "partial" ? t("provider.codeBuddyUsagePartial")
+      : usage?.status === "stalled" ? t("provider.codeBuddyUsageStalled")
+      : usage ? t("provider.codeBuddyUsageUnavailable") : null;
   const usageSummary = usageText ? (
     <span className="text-xs text-muted-foreground" title={usage?.error}>
       {usageText}

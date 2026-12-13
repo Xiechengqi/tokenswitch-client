@@ -111,7 +111,7 @@ export interface SubscriptionQuota {
   unobservedTiers?: QuotaTierHint[];
   extraUsage: ExtraUsage | null;
   providerUsage?: {
-    status?: "complete" | "unavailable";
+    status?: "complete" | "partial" | "stalled" | "unavailable";
     usageToday?: number;
     usage7Days?: number;
     usageThisMonth?: number;

@@ -161,8 +161,8 @@ export function useManagedAuth(
 
       // Add a small buffer on top of GitHub's suggested interval to avoid
       // hitting slow_down responses too aggressively during device polling.
-      const interval = Math.max((response.interval || 5) + 3, 8) * 1000;
-      const expiresAt = Date.now() + response.expires_in * 1000;
+      let interval = Math.max((response.interval || 5) + 3, 8) * 1000;
+      let expiresAt = Date.now() + response.expires_in * 1000;
 
       const pollOnce = async () => {
         if (!isCurrentOperation(generation)) return;
@@ -170,7 +170,7 @@ export function useManagedAuth(
         const isCurrentPoll = () =>
           isCurrentOperation(generation) &&
           pollingGenerationRef.current === pollingGeneration;
-        if (Date.now() > expiresAt) {
+        if (Date.now() >= expiresAt) {
           if (retireOperation(generation) === null) return;
           stopPolling();
           setPollingState("error");
@@ -184,6 +184,13 @@ export function useManagedAuth(
             response.device_code,
             githubDomain,
             response.state,
+            ...(authProvider === "muse_oauth" ? [
+              (pending: authApi.MusePollPending) => {
+                if (!isCurrentPoll()) return;
+                expiresAt = Math.min(expiresAt, pending.expiresAtMs);
+                interval = Math.max(1000, pending.retryAfterSecs * 1000);
+              },
+            ] as const : []),
           );
           pollRequestRef.current = request;
           const newAccount = await request;
@@ -203,7 +210,11 @@ export function useManagedAuth(
         } catch (e) {
           if (!isCurrentPoll()) return;
           const errorMessage = e instanceof Error ? e.message : String(e);
-          if (
+          const status = Number((e as { status?: number } | null)?.status);
+          if (authProvider === "muse_oauth" &&
+              (e instanceof TypeError || status === 408 || status === 429 || status >= 500)) {
+            interval = Math.min(60_000, interval * 2);
+          } else if (
             !errorMessage.includes("pending") &&
             !errorMessage.includes("slow_down")
           ) {
@@ -218,7 +229,7 @@ export function useManagedAuth(
         if (!isCurrentPoll()) return;
         pollingIntervalRef.current = setTimeout(() => {
           void pollOnce();
-        }, interval);
+        }, Math.max(0, Math.min(interval, expiresAt - Date.now())));
       };
 
       resumePollingRef.current = () => void pollOnce();

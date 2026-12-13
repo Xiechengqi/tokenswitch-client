@@ -91,6 +91,18 @@ describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s quota", (prod
     } finally { await view.close(); }
   });
 
+  it.each([["stalled", "Official usage scan stalled"], ["partial", "Official usage is incomplete"]] as const)(
+    "keeps package information and hides partial totals for %s scans", async (status, label) => {
+      mocks.quota!.providerUsage = { ...mocks.quota!.providerUsage, status };
+      const view = await render(product);
+      try {
+        expect(view.container.textContent).toContain("0.5/500 credits");
+        expect(view.container.textContent).toContain(label);
+        expect(view.container.textContent).not.toContain("today 0.45");
+      } finally { await view.close(); }
+    },
+  );
+
   it("keeps missing usage unknown and still displays a valid package snapshot", async () => {
     mocks.quota!.providerUsage = { status: "complete", usageToday: 0.45 };
     const view = await render(product);

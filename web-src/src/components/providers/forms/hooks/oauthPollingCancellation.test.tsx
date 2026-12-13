@@ -84,6 +84,35 @@ afterEach(async () => {
 
 describe("OAuth polling cancellation", () => {
 
+  it("keeps the Muse grant alive over network errors and respects server slowdown", async () => {
+    vi.useFakeTimers();
+    let latest!: ReturnType<typeof useManagedAuth>;
+    function Harness() {
+      latest = useManagedAuth("muse_oauth");
+      return null;
+    }
+    apiMocks.authPollForAccount
+      .mockImplementationOnce(async (...args: unknown[]) => {
+        (args[4] as (value: unknown) => void)({
+          pending: true, retryReason: "slow_down", retryAfterSecs: 15, expiresAtMs: Date.now() + 90_000,
+        });
+        return null;
+      })
+      .mockRejectedValueOnce(new TypeError("network offline"))
+      .mockResolvedValueOnce({ id: "muse" });
+    await act(async () => {
+      root.render(<QueryClientProvider client={queryClient}><Harness /></QueryClientProvider>);
+    });
+    await act(async () => { latest.addAccount(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(14_999); });
+    expect(apiMocks.authPollForAccount).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(apiMocks.authPollForAccount).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(apiMocks.authPollForAccount).toHaveBeenCalledTimes(3);
+    expect(latest.error).toBeNull();
+  });
+
   async function startTraeLogin() {
     let latest!: ReturnType<typeof useManagedAuth>;
     function Harness() {
