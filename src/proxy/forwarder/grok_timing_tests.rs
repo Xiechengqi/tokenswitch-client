@@ -740,7 +740,11 @@ async fn grok_core03_media_json_edit_video_submission_and_status_preserve_respon
             "complete",
         ),
     ] {
-        let body = Bytes::from_static(br#"{"model":"grok-imagine-video","prompt":"fixture"}"#);
+        let body = if path == "/images/edits" {
+            Bytes::from_static(br#"{"model":"grok-imagine","prompt":"fixture","image":{"type":"image_url","url":"https://example.com/source.png"}}"#)
+        } else {
+            Bytes::from_static(br#"{"model":"grok-imagine-video","prompt":"fixture"}"#)
+        };
         let memory = GrokMediaRequestMemory::new(1024 * 1024, body.len()).unwrap();
         let slot = memory.timing.clone();
         let response = forward_grok_media_with_execution(

@@ -1,5 +1,8 @@
 #![allow(clippy::items_after_test_module)]
 
+pub(super) mod compat;
+pub(super) mod errors;
+pub(super) mod media;
 use std::collections::BTreeSet;
 
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -347,6 +350,7 @@ pub(super) struct GrokResponsesSseInspector {
     passthrough_tail: Vec<u8>,
     completed_searches: BTreeSet<String>,
     search_observation_pending: bool,
+    pub(super) terminal_search: Option<bool>,
     quality_observer: GrokQualityObserver,
 }
 
@@ -368,6 +372,7 @@ impl GrokResponsesSseInspector {
             passthrough_tail: Vec::new(),
             completed_searches: BTreeSet::new(),
             search_observation_pending: false,
+            terminal_search: None,
             quality_observer: GrokQualityObserver::new(true),
         }
     }
@@ -498,6 +503,11 @@ impl GrokResponsesSseInspector {
         if let Some(value) = grok_sse_json_payload(event) {
             let previous_count = self.completed_searches.len();
             observe_completed_searches(&value, &mut self.completed_searches, self.hosted_tools);
+            if grok_response_is_completed(&value) {
+                self.terminal_search =
+                    compat::search_counts(value.get("response").unwrap_or(&value).get("usage"))
+                        .map(|(web, x, _)| web > 0 || x > 0);
+            }
             self.quality_observer.observe_value(&value);
             if self.completed_searches.len() > previous_count {
                 self.search_observation_pending = true;
@@ -550,11 +560,13 @@ const LEGACY_X_SEARCH_NAMES: [&str; 5] = [
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct HostedSearchTools {
     declared: [bool; LEGACY_X_SEARCH_NAMES.len()],
+    pub(super) view_image: bool,
 }
 
 impl HostedSearchTools {
     pub(super) fn new(context: &super::transforms::ResponsesToolContext) -> Self {
         Self {
+            view_image: context.tool_kind("view_image").is_some(),
             declared: LEGACY_X_SEARCH_NAMES.map(|name| context.tool_kind(name).is_some()),
         }
     }
@@ -569,6 +581,8 @@ impl HostedSearchTools {
         let call_id = item
             .get("call_id")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| item["id"].as_str())
             .unwrap_or_default();
         let custom = item["type"] == "custom_tool_call";
         if custom && call_id.starts_with("xs_") {
@@ -601,6 +615,11 @@ pub(super) fn grok_response_has_completed_search(body: &[u8], tools: HostedSearc
     };
     if !grok_response_is_completed(&value) {
         return false;
+    }
+    if let Some((web, x, _)) =
+        compat::search_counts(value.get("response").unwrap_or(&value).get("usage"))
+    {
+        return web > 0 || x > 0;
     }
     let mut completed = BTreeSet::new();
     observe_completed_searches(&value, &mut completed, tools);
@@ -748,7 +767,7 @@ fn grok_sse_event_is_private_control(event: &[u8]) -> bool {
         })
 }
 
-fn grok_sse_json_payload(event: &[u8]) -> Option<Value> {
+pub(super) fn grok_sse_json_payload(event: &[u8]) -> Option<Value> {
     let event = std::str::from_utf8(event).ok()?;
     let mut data = Vec::new();
     let mut declared_events = Vec::new();
@@ -948,6 +967,20 @@ pub(super) fn set_forward_contract_turn_index(
     }
 }
 
+pub(super) fn apply_inference_identity(headers: &mut Vec<(String, String)>) {
+    let (version, agent, mode) = crate::domain::grok_cli::inference_identity();
+    headers.retain(|(name, _)| {
+        !["x-grok-client-version", "user-agent", "x-grok-client-mode"]
+            .iter()
+            .any(|h| name.eq_ignore_ascii_case(h))
+    });
+    headers.push(("x-grok-client-version".into(), version));
+    headers.push(("user-agent".into(), agent));
+    if let Some(mode) = mode {
+        headers.push(("x-grok-client-mode".into(), mode.into()));
+    }
+}
+
 pub(super) fn apply_cli_identity_headers(
     headers: &mut Vec<(String, String)>,
     turn_index: Option<u64>,
@@ -1059,7 +1092,13 @@ pub(super) fn apply_forward_contract_with_reasoning_capability(
             "x-grok-client-identifier",
             GROK_CLI_CLIENT_IDENTIFIER.to_string(),
         ));
-        headers.push(("x-grok-client-version", grok_cli_version()));
+        let (version, agent, mode) = crate::domain::grok_cli::inference_identity();
+        headers.retain(|(name, _)| *name != "user-agent");
+        headers.push(("user-agent", agent));
+        headers.push(("x-grok-client-version", version));
+        if let Some(mode) = mode {
+            headers.push(("x-grok-client-mode", mode.into()));
+        }
         headers.push((
             "x-authenticateresponse",
             "authenticate-response".to_string(),
@@ -1369,12 +1408,18 @@ fn patch_grok_request_value(
     _route: ProxyRoute,
     reasoning_capability: Option<&GrokReasoningCapability>,
 ) -> Result<super::protocol_compat::TransformPlan, ProxyError> {
+    if super::grok_resources::has_local_input(value) {
+        return Err(ProxyError::protocol_incompatible(
+            "Unresolved local Grok continuation",
+        ));
+    }
+    let history_changed = compat::prepare_history(value)?;
     let tool_compatibility = super::transforms::normalize_grok_responses_tool_compatibility(value)
         .map_err(|error| ProxyError::protocol_incompatible(error.to_string()))?;
     let (normalized, mut protocol_transform) =
         super::protocol_compat::normalize_grok_responses_request(value)
             .map_err(|error| ProxyError::protocol_incompatible(error.client_message()))?;
-    if tool_compatibility {
+    if tool_compatibility || history_changed {
         protocol_transform.fidelity = super::protocol_compat::TransformFidelity::DeclaredLossy;
     }
     *value = normalized;
@@ -1413,6 +1458,7 @@ fn patch_grok_request_value(
         sanitize_reasoning(object, &model, reasoning_capability);
         sanitize_tools(object)?;
     }
+    compat::alias_image_tool(value)?;
     if store_false {
         strip_server_item_ids(value);
     }
@@ -1650,11 +1696,14 @@ pub(super) fn image_edit_body(headers: &HeaderMap, body: Bytes) -> Result<Bytes,
     {
         return multipart_image_edit_body(&content_type, &body);
     }
-    let output = serde_json::from_slice::<Value>(&body).map_err(|error| {
-        ProxyError::bad_request(format!("Grok image edit JSON body is invalid: {error}"))
-    })?;
-    if let Some(object) = output.as_object() {
-        for field in ["quality", "size", "style", "mask"] {
+    let mut output = serde_json::from_slice::<Value>(&body)
+        .map_err(|_| ProxyError::bad_request("Invalid Grok image edit JSON"))?;
+    {
+        let object = output
+            .as_object_mut()
+            .ok_or_else(|| ProxyError::bad_request("Grok image edit body must be an object"))?;
+        media::normalize_edit_images(object)?;
+        for field in ["quality", "size", "style", "mask", "mask_image_url"] {
             if object.contains_key(field) {
                 return Err(ProxyError::bad_request(format!(
                     "Grok direct-XAI image edit does not support {field}"
@@ -1702,9 +1751,9 @@ fn multipart_image_edit_body(content_type: &str, body: &[u8]) -> Result<Bytes, P
                 .ok_or_else(|| {
                     ProxyError::bad_request("multipart image part is missing Content-Type")
                 })?;
-            if image_urls.len() >= 3 {
+            if image_urls.len() >= media::MAX_EDIT_IMAGES {
                 return Err(ProxyError::bad_request(
-                    "multipart image edit accepts at most 3 images",
+                    "multipart image edit accepts at most 5 images",
                 ));
             }
             let detected_mime = super::remote_image::validate_image_bytes(
@@ -1714,7 +1763,10 @@ fn multipart_image_edit_body(content_type: &str, body: &[u8]) -> Result<Bytes, P
             )?;
             let data_url = format!("data:{};base64,{}", detected_mime, STANDARD.encode(data));
             image_urls.push(json!({"type": "image_url", "url": data_url}));
-        } else if name == "mask" {
+        } else if matches!(
+            name.as_str(),
+            "mask" | "mask_image_url" | "image_url" | "image_urls"
+        ) {
             return Err(ProxyError::bad_request(
                 "Grok direct-XAI image edit does not support mask input",
             ));
@@ -2306,6 +2358,8 @@ fn sanitize_tools(object: &mut Map<String, Value>) -> Result<(), ProxyError> {
     };
     if should_drop_choice {
         object.remove("tool_choice");
+    } else if tool_choice.is_none() && crate::domain::grok_cli::unified() {
+        object.insert("tool_choice".to_owned(), json!("auto"));
     }
     Ok(())
 }
@@ -2645,10 +2699,18 @@ fn sanitize_external_web_access(object: &mut Map<String, Value>) -> Result<(), P
     // only reviewed control paths. A same-named schema property is user data.
     remove_enabled_control(object, "request")?;
     if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
+        let mut has_search = false;
         for (index, tool) in tools.iter_mut().enumerate() {
             if tool.get("type").and_then(Value::as_str) == Some("web_search") {
+                if has_search {
+                    return Err(ProxyError::protocol_incompatible(
+                        "Declare Grok web search only once",
+                    ));
+                }
+                has_search = true;
                 if let Some(tool) = tool.as_object_mut() {
                     remove_enabled_control(tool, &format!("tools[{index}]"))?;
+                    compat::normalize_search(tool)?;
                 }
             }
         }
@@ -3044,8 +3106,9 @@ mod tests {
                     .find_map(|(key, value)| (*key == name).then_some(value.as_str()))
             };
 
-            let expected_user_agent = grok_cli_user_agent();
-            let expected_version = grok_cli_version();
+            let (expected_version, expected_user_agent, mode) =
+                crate::domain::grok_cli::inference_identity();
+            assert_eq!(header("x-grok-client-mode"), mode);
             assert_eq!(header("user-agent"), Some(expected_user_agent.as_str()));
             assert_eq!(
                 header("x-grok-client-identifier"),
@@ -3699,13 +3762,16 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
 
-        let four = [
-            ("image", "image/png", png),
-            ("image", "image/png", png),
-            ("image", "image/png", png),
-            ("image", "image/png", png),
-        ];
-        let (headers, body) = multipart(&four);
+        let (headers, body) = multipart(&[("image", "image/png", png); 5]);
+        let converted = image_edit_body(&headers, body).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&converted).unwrap()["image_urls"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        let (headers, body) = multipart(&[("image", "image/png", png); 6]);
         assert_eq!(
             image_edit_body(&headers, body).unwrap_err().status,
             StatusCode::BAD_REQUEST

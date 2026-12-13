@@ -139,16 +139,18 @@ impl ResponsesToolContext {
     }
 
     pub(super) fn requires_grok_emulation(&self) -> bool {
-        self.chat_name_to_spec.values().any(|spec| {
-            matches!(
-                spec.kind,
-                ResponsesToolKind::Namespace
-                    | ResponsesToolKind::Custom
-                    | ResponsesToolKind::ToolSearch
-                    | ResponsesToolKind::ApplyPatch
-                    | ResponsesToolKind::LocalShell
-            )
-        })
+        self.web_search_requested
+            || self.tool_kind("view_image").is_some()
+            || self.chat_name_to_spec.values().any(|spec| {
+                matches!(
+                    spec.kind,
+                    ResponsesToolKind::Namespace
+                        | ResponsesToolKind::Custom
+                        | ResponsesToolKind::ToolSearch
+                        | ResponsesToolKind::ApplyPatch
+                        | ResponsesToolKind::LocalShell
+                )
+            })
     }
 
     pub(super) fn web_search_requested(&self) -> bool {
@@ -828,12 +830,9 @@ fn normalize_grok_response_tool(
             }
         })]),
         "web_search_preview" | "web_search_preview_2025_03_11" | "web_search_2025_08_26" => {
-            let mut normalized = json!({"type": "web_search"});
-            // Preserve this permission control until the Grok wire boundary
-            // validates it. Dropping false here would silently broaden access.
-            if let Some(control) = object.get("external_web_access") {
-                normalized["external_web_access"] = control.clone();
-            }
+            // Keep restrictions through additional_tools merging and Grok wire validation.
+            let mut normalized = tool.clone();
+            normalized["type"] = json!("web_search");
             Ok(vec![normalized])
         }
         _ => Ok(vec![tool.clone()]),
@@ -920,6 +919,7 @@ fn normalize_grok_tool_choice(
 }
 
 pub(crate) fn restore_grok_responses_tool_items(value: &mut Value, context: &ResponsesToolContext) {
+    super::grok::compat::restore_native(value, super::grok::HostedSearchTools::new(context));
     restore_grok_responses_tool_items_inner(value, context);
 }
 
@@ -960,8 +960,10 @@ fn restore_grok_responses_tool_items_inner(value: &mut Value, context: &Response
                     return;
                 }
             }
-            for child in object.values_mut() {
-                restore_grok_responses_tool_items_inner(child, context);
+            for field in ["item", "response", "output"] {
+                if let Some(child) = object.get_mut(field) {
+                    restore_grok_responses_tool_items_inner(child, context);
+                }
             }
         }
         _ => {}
@@ -1681,6 +1683,15 @@ fn openai_chat_to_responses_inner(
         output.insert("reasoning".to_string(), json!({"effort": effort.clone()}));
     }
     if let Some(codex) = codex {
+        copy_value(input, &mut output, "max_tool_calls");
+        if let Some(items) = output.get_mut("include").and_then(Value::as_array_mut) {
+            items.retain(|item| {
+                !matches!(
+                    item.as_str(),
+                    Some("web_search_call.results" | "output.encrypted_content")
+                )
+            });
+        }
         codex.map_declarations(input, &mut output)?;
     } else {
         if let Some(tools) = openai_chat_tools_to_responses(input.get("tools")) {
@@ -2130,8 +2141,22 @@ pub(super) fn responses_to_messages_with_provider_tools(
     let mut web_search_requests = 0_u64;
     let mut x_search_requests = 0_u64;
     let mut saw_client_tool = false;
+    let mut searches = HashSet::new();
     if let Some(output) = input.get("output").and_then(Value::as_array) {
         for item in output {
+            if let Some(kind) = grok_search.and_then(|tools| tools.kind(item)) {
+                let id = item["call_id"]
+                    .as_str()
+                    .or_else(|| item["id"].as_str())
+                    .filter(|s| !s.is_empty());
+                if item["status"]
+                    .as_str()
+                    .is_some_and(|s| !matches!(s, "completed" | "done" | "succeeded"))
+                    || id.is_some_and(|id| !searches.insert((kind, id)))
+                {
+                    continue;
+                }
+            }
             match item.get("type").and_then(Value::as_str) {
                 Some("message") => {
                     if let Some(items) = item.get("content").and_then(Value::as_array) {
@@ -2175,13 +2200,12 @@ pub(super) fn responses_to_messages_with_provider_tools(
         }
     }
     let mut usage = anthropic_usage_from_openai_usage(input.get("usage"));
-    let hosted_search_requests = web_search_requests.saturating_add(x_search_requests);
-    if hosted_search_requests > 0 {
-        usage["server_tool_use"] = json!({
-            "web_search_requests": hosted_search_requests,
-            "x_search_requests": x_search_requests
-        });
-    }
+    super::grok::compat::set_search_usage(
+        &mut usage,
+        grok_search.and_then(|_| super::grok::compat::search_counts(input.get("usage"))),
+        web_search_requests,
+        x_search_requests,
+    );
     Ok(json!({
         "id": input.get("id").and_then(Value::as_str).unwrap_or("resp"),
         "type": "message",
@@ -7561,7 +7585,7 @@ fn anthropic_tools_to_openai_responses(tools: Option<&Value>) -> Option<Value> {
     ))
 }
 
-fn anthropic_function_to_responses(tool: &Value) -> Value {
+pub(super) fn anthropic_function_to_responses(tool: &Value) -> Value {
     let mut output = Map::new();
     output.insert("type".to_string(), json!("function"));
     output.insert(

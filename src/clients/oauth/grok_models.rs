@@ -468,6 +468,68 @@ pub(crate) async fn refresh_model_menu(
     .await
 }
 
+#[derive(Clone, Copy)]
+struct RefreshResult {
+    revision: u64,
+    outcome: &'static str,
+    status: Option<u16>,
+    at: i64,
+}
+
+fn refresh_results() -> &'static Mutex<BTreeMap<[u8; 32], RefreshResult>> {
+    static RESULTS: OnceLock<Mutex<BTreeMap<[u8; 32], RefreshResult>>> = OnceLock::new();
+    RESULTS.get_or_init(Default::default)
+}
+
+fn result_key(scope: &GrokModelCatalogScope) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for field in [
+        &scope.app,
+        &scope.provider_id,
+        &scope.runtime_fingerprint,
+        &scope.account_id,
+    ] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    for generation in [
+        scope.account_incarnation,
+        scope.provider_revision,
+        scope.auth_identity_generation,
+        scope.token_refresh_generation,
+    ] {
+        hash.update(generation.to_be_bytes());
+    }
+    hash.update(scope.request_identity_fingerprint);
+    hash.finalize().into()
+}
+
+/// Read-only projection: a stale catalog cannot assert model availability.
+pub(crate) async fn diagnostics(scope: &GrokModelCatalogScope, mapped: Option<&str>) -> Value {
+    let result = refresh_results()
+        .lock()
+        .await
+        .get(&result_key(scope))
+        .copied();
+    let entries = cache().lock().await;
+    let cached = entries.get(scope);
+    let fresh = cached.filter(|c| c.fetched_at.elapsed() < c.fresh_for);
+    let model = mapped.map(crate::domain::providers::model_routing::normalize_grok_model);
+    let available = model
+        .as_ref()
+        .and_then(|id| fresh.map(|c| c.models.contains(id)));
+    let capability = model.as_ref().and_then(|id| fresh?.capabilities.get(id));
+    serde_json::json!({
+        "state":if fresh.is_some(){"fresh"}else if cached.is_some(){"stale"}else{"missing"},
+        "fetchedAtMs":cached.map(|c|c.fetched_at_ms),"modelCount":cached.map(|c|c.models.len()),
+        "lastRefresh":result.map(|r|serde_json::json!({"result":r.outcome,"status":r.status,"atMs":r.at})),
+        "configuredModel":mapped,"effectiveModel":model,"modelAvailable":available,
+        "mappingMismatch":available==Some(false),
+        "capabilities":capability.map(|c|serde_json::json!({"contextWindow":c.context_window,"maxOutputTokens":c.max_completion_tokens,
+            "reasoningEfforts":c.reasoning_efforts,"reasoningDefault":c.default_reasoning_effort,"supportsBackendSearch":c.supports_backend_search}))
+    })
+}
+
 async fn fetch_catalog_inner(
     http: &reqwest::Client,
     scope: &GrokModelCatalogScope,
@@ -476,6 +538,59 @@ async fn fetch_catalog_inner(
     ttl: Duration,
     timeout: Duration,
     force_refresh: bool,
+) -> Result<GrokModelCatalog, GrokModelCatalogFailure> {
+    let revision = REQUEST_REVISION.fetch_add(1, Ordering::Relaxed);
+    let result = fetch_catalog_attempt(
+        http,
+        scope,
+        access_token,
+        url,
+        ttl,
+        timeout,
+        force_refresh,
+        revision,
+    )
+    .await;
+    let (outcome, status) = match &result {
+        Ok(c) if c.source == "cache_fresh" => return result,
+        Ok(c) => (c.source, None),
+        Err(e) => ("failed", Some(e.status_code)),
+    };
+    let mut results = refresh_results().lock().await;
+    let key = result_key(scope);
+    if results.get(&key).is_none_or(|old| old.revision < revision) {
+        results.insert(
+            key,
+            RefreshResult {
+                revision,
+                outcome,
+                status,
+                at: chrono::Utc::now().timestamp_millis(),
+            },
+        );
+        if results.len() > MAX_CACHED_CATALOGS {
+            if let Some(key) = results
+                .iter()
+                .min_by_key(|(_, v)| v.revision)
+                .map(|(k, _)| *k)
+            {
+                results.remove(&key);
+            }
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_catalog_attempt(
+    http: &reqwest::Client,
+    scope: &GrokModelCatalogScope,
+    access_token: &str,
+    url: &str,
+    ttl: Duration,
+    timeout: Duration,
+    force_refresh: bool,
+    request_revision: u64,
 ) -> Result<GrokModelCatalog, GrokModelCatalogFailure> {
     let access_token = access_token.trim();
     if access_token.is_empty() {
@@ -492,9 +607,8 @@ async fn fetch_catalog_inner(
             return Ok(catalog_from_cache(cached, "cache_fresh", false));
         }
     }
-    let request_revision = REQUEST_REVISION.fetch_add(1, Ordering::Relaxed);
 
-    let version = crate::domain::grok_cli::grok_cli_version();
+    let (version, user_agent, mode) = crate::domain::grok_cli::inference_identity();
     crate::domain::grok_cli::trace_outbound("models", url, Some(&version));
     let mut request = http
         .get(url)
@@ -505,7 +619,7 @@ async fn fetch_catalog_inner(
         })
         .bearer_auth(access_token)
         .header("Accept", "application/json")
-        .header("User-Agent", crate::domain::grok_cli::grok_cli_user_agent())
+        .header("User-Agent", user_agent)
         .header(
             "x-xai-token-auth",
             crate::domain::grok_cli::GROK_CLI_TOKEN_AUTH,
@@ -514,7 +628,11 @@ async fn fetch_catalog_inner(
             "x-grok-client-identifier",
             crate::domain::grok_cli::GROK_CLI_CLIENT_IDENTIFIER,
         )
-        .header("x-grok-client-version", version);
+        .header("x-grok-client-version", version)
+        .header("x-authenticateresponse", "authenticate-response");
+    if let Some(mode) = mode {
+        request = request.header("x-grok-client-mode", mode);
+    }
     if let Some(etag) = previous.as_ref().and_then(|cached| cached.etag.as_deref()) {
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
@@ -930,6 +1048,40 @@ mod tests {
             request_revision: 1,
             _memory: None,
         }
+    }
+
+    #[tokio::test]
+    async fn grok_diagnostics_isolate_credentials_and_never_assert_stale_availability() {
+        let key = scope("diagnostic-projection", 1);
+        let model = Some("grok-resident-model");
+        assert_eq!(diagnostics(&key, model).await["state"], "missing");
+        cache().lock().await.insert(key.clone(), resident_catalog());
+        let fresh = diagnostics(&key, model).await;
+        assert_eq!(fresh["modelAvailable"], true);
+        assert_eq!(
+            diagnostics(&key, Some("grok-missing")).await["mappingMismatch"],
+            true
+        );
+        cache().lock().await.get_mut(&key).unwrap().fresh_for = Duration::ZERO;
+        refresh_results().lock().await.insert(
+            result_key(&key),
+            RefreshResult {
+                revision: 1,
+                outcome: "failed",
+                status: Some(503),
+                at: 42,
+            },
+        );
+        let stale = diagnostics(&key, model).await;
+        assert_eq!(stale["state"], "stale");
+        assert!(stale["modelAvailable"].is_null());
+        assert_eq!(stale["mappingMismatch"], false);
+        assert_eq!(stale["lastRefresh"]["status"], 503);
+        let mut rotated = key.clone();
+        rotated.request_identity_fingerprint = [2; 32];
+        assert!(diagnostics(&rotated, model).await["lastRefresh"].is_null());
+        cache().lock().await.remove(&key);
+        refresh_results().lock().await.remove(&result_key(&key));
     }
 
     #[test]

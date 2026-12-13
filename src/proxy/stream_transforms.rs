@@ -23,6 +23,7 @@ use super::{ProxyError, ProxyRoute};
 const MAX_STREAM_TRANSFORM_SSE_EVENT_BYTES: usize = 128 * 1024 * 1024;
 
 mod copilot_item_ids;
+mod grok_calls;
 use copilot_item_ids::CopilotItemIds;
 
 #[cfg(test)]
@@ -53,6 +54,12 @@ pub(super) struct StreamEventTransformer {
 }
 
 impl StreamEventTransformer {
+    pub(super) fn store_grok_response(&mut self, write: Box<super::grok_resources::Write>) {
+        let mut state = GrokResponsesToolsState::new(self.responses_tool_context.clone());
+        state.write = Some(write);
+        self.bridge = Some(StreamBridgeState::GrokResponsesTools(state));
+    }
+
     pub(super) fn bridges_chat(&self) -> bool {
         self.upstream == Some(UpstreamFormat::OpenAiChat) && self.bridge.is_some()
     }
@@ -145,8 +152,7 @@ impl StreamEventTransformer {
             .then(|| super::grok::HostedSearchTools::new(&responses_tool_context));
         let bridge = match (upstream, downstream) {
             (Some(UpstreamFormat::OpenAiResponses), UpstreamFormat::OpenAiResponses)
-                if stored.provider_type == ProviderType::GrokOAuth
-                    && responses_tool_context.requires_grok_emulation() =>
+                if stored.provider_type == ProviderType::GrokOAuth =>
             {
                 Some(StreamBridgeState::GrokResponsesTools(
                     GrokResponsesToolsState::new(responses_tool_context.clone()),
@@ -367,7 +373,68 @@ impl StreamEventTransformer {
         Ok(Bytes::from(std::mem::replace(&mut self.buffer, pending)))
     }
 
+    // Native SSE retains comments, event IDs, line endings, and the original bytes
+    // of non-tool events. Only hosted tool envelopes require rewriting.
+    fn native_grok(&self) -> bool {
+        matches!(&self.bridge,Some(StreamBridgeState::GrokResponsesTools(state)) if state.write.is_none() && !state.context.requires_grok_emulation())
+    }
+
+    fn native_grok_bytes(&mut self, chunk: Bytes, finish: bool) -> Result<Bytes, ProxyError> {
+        let Some(StreamBridgeState::GrokResponsesTools(state)) = &mut self.bridge else {
+            unreachable!()
+        };
+        self.buffer.extend_from_slice(&chunk);
+        let mut offset = 0;
+        let mut out = Vec::new();
+        while offset < self.buffer.len() {
+            let pending = &self.buffer[offset..];
+            let (end, delimiter) = match super::sse_transport::next_event_boundary(pending) {
+                Some(pair) => pair,
+                None if finish => (pending.len(), 0),
+                None if pending.len() <= MAX_STREAM_TRANSFORM_SSE_EVENT_BYTES => break,
+                None => return Err(stream_transform_sse_event_too_large()),
+            };
+            if end > MAX_STREAM_TRANSFORM_SSE_EVENT_BYTES {
+                return Err(stream_transform_sse_event_too_large());
+            }
+            let event = &pending[..end];
+            let full = &pending[..end + delimiter];
+            offset += full.len();
+            let Some(mut value) = super::grok::grok_sse_json_payload(event) else {
+                out.extend_from_slice(full);
+                continue;
+            };
+            let tools = super::grok::HostedSearchTools::new(&state.context);
+            if !state.indices.normalize(&mut value, tools) {
+                if state.indices.overflow {
+                    return Err(grok_tool_limit_error());
+                }
+                continue;
+            }
+            if !state.indices.native_items(&mut value, tools) {
+                out.extend_from_slice(full);
+                continue;
+            }
+            let payload = value.to_string();
+            if event.starts_with(b"{") {
+                out.extend_from_slice(payload.as_bytes());
+            } else {
+                let edited = super::sse_transport::replace_first_sse_data_payload(
+                    std::str::from_utf8(event).expect("decoded JSON"),
+                    &payload,
+                );
+                out.extend_from_slice(edited.as_bytes());
+            }
+            out.extend_from_slice(&pending[end..end + delimiter]);
+        }
+        self.buffer.drain(..offset);
+        Ok(Bytes::from(out))
+    }
+
     pub(super) fn push(&mut self, chunk: Bytes) -> Result<Bytes, ProxyError> {
+        if self.native_grok() {
+            return self.native_grok_bytes(chunk, false);
+        }
         if let Some(items) = &mut self.copilot_items {
             return items.push(chunk);
         }
@@ -389,6 +456,9 @@ impl StreamEventTransformer {
     }
 
     pub(super) fn finish(&mut self) -> Result<Bytes, ProxyError> {
+        if self.native_grok() {
+            return self.native_grok_bytes(Bytes::new(), true);
+        }
         if let Some(items) = &mut self.copilot_items {
             return items.finish();
         }
@@ -525,6 +595,10 @@ impl StreamEventTransformer {
 
 type GeminiStreamTerminalState = super::gemini_semantics::GeminiTerminal;
 
+fn grok_tool_limit_error() -> ProxyError {
+    ProxyError::bad_gateway("Grok tool state exceeds limit")
+}
+
 fn stream_transform_sse_event_too_large() -> ProxyError {
     crate::metrics::record_stream_transform_protocol_error("event_too_large");
     ProxyError {
@@ -577,19 +651,30 @@ impl StreamBridgeState {
             Self::ChatAnthropic(state) => state.retained_bytes(),
             Self::GeminiAnthropic(state) => state.retained_bytes(),
             Self::GeminiOpenAi(state) => state.retained_bytes(),
-            Self::ResponsesChat(state) => state.retained_bytes(),
-            Self::ResponsesAnthropic(state) => state.retained_bytes(),
+            Self::ResponsesChat(state) => state
+                .retained_bytes()
+                .saturating_add(state.grok_calls.as_ref().map_or(0, |v| v.retained_bytes())),
+            Self::ResponsesAnthropic(state) => state
+                .retained_bytes()
+                .saturating_add(state.grok_calls.as_ref().map_or(0, |v| v.retained_bytes())),
             Self::ChatResponses(state) => state.retained_bytes(),
             Self::AnthropicResponses(state) => state.retained_bytes(),
             Self::ToGemini(state) => state.retained_bytes(),
-            Self::GrokResponsesTools(_) | Self::AnthropicChat(_) => 0,
+            Self::GrokResponsesTools(state) => state.retained_bytes(),
+            Self::AnthropicChat(_) => 0,
         }
     }
 
     fn transform(&mut self, input: &Value) -> Result<Vec<StreamFrame>, ProxyError> {
         Ok(match self {
             Self::GrokResponsesTools(state) => state.transform(input),
-            Self::ResponsesAnthropic(state) => state.transform(input),
+            Self::ResponsesAnthropic(state) => {
+                let frames = state.transform(input);
+                if state.grok_calls.as_ref().is_some_and(|c| c.overflow) {
+                    return Err(grok_tool_limit_error());
+                }
+                frames
+            }
             Self::ChatAnthropic(state) => return state.transform(input),
             Self::GeminiAnthropic(state) => {
                 let frames = state.transform(input);
@@ -599,7 +684,13 @@ impl StreamBridgeState {
                 frames
             }
             Self::GeminiOpenAi(state) => return state.transform(input),
-            Self::ResponsesChat(state) => return state.transform_with_hosted_images(input),
+            Self::ResponsesChat(state) => {
+                let frames = state.transform_with_hosted_images(input)?;
+                if state.grok_calls.as_ref().is_some_and(|c| c.overflow) {
+                    return Err(grok_tool_limit_error());
+                }
+                frames
+            }
             Self::AnthropicChat(state) => state.transform(input),
             Self::ChatResponses(state) => state.transform(input),
             Self::AnthropicResponses(state) => state.transform(input),
@@ -630,8 +721,14 @@ impl StreamBridgeState {
 
     fn finish_eof(&mut self) -> Result<Vec<StreamFrame>, ProxyError> {
         if let Self::GrokResponsesTools(state) = self {
-            let frames = state.finish_stream();
+            let mut frames = state.finish_stream();
             if state.completed {
+                if let (Some(write), Some(mut terminal)) =
+                    (state.write.as_mut(), state.pending_store_terminal.take())
+                {
+                    write.stream(&mut terminal)?;
+                    frames.push(StreamFrame::json(*terminal));
+                }
                 return Ok(frames);
             }
         }
@@ -679,6 +776,9 @@ impl StreamBridgeState {
 pub(super) struct GrokResponsesToolsState {
     context: transforms::ResponsesToolContext,
     calls: BTreeMap<i64, GrokEmulatedToolCall>,
+    indices: grok_calls::GrokCalls,
+    write: Option<Box<super::grok_resources::Write>>,
+    pending_store_terminal: Option<Box<Value>>,
     completed: bool,
 }
 
@@ -690,21 +790,104 @@ struct GrokEmulatedToolCall {
     call_id: String,
     arguments: String,
     added_event: Value,
+    args_sent: bool,
 }
 
 impl GrokResponsesToolsState {
     pub(super) fn new(context: transforms::ResponsesToolContext) -> Self {
         Self {
             context,
+            indices: Default::default(),
+            write: None,
+            pending_store_terminal: None,
             calls: BTreeMap::new(),
             completed: false,
         }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.calls.values().fold(
+            self.indices
+                .retained_bytes()
+                .saturating_add(self.context.retained_bytes())
+                .saturating_add(self.write.as_ref().map_or(0, |w| w.retained_bytes()))
+                .saturating_add(
+                    self.pending_store_terminal
+                        .as_deref()
+                        .map_or(0, retained_json_bytes),
+                ),
+            |sum, call| {
+                sum.saturating_add(std::mem::size_of::<GrokEmulatedToolCall>() + 64)
+                    .saturating_add(call.name.capacity())
+                    .saturating_add(call.call_id.capacity())
+                    .saturating_add(call.item_id.capacity())
+                    .saturating_add(call.arguments.capacity())
+                    .saturating_add(retained_json_bytes(&call.added_event))
+            },
+        )
     }
 
     pub(super) fn transform(&mut self, input: &Value) -> Vec<StreamFrame> {
         if self.completed {
             return Vec::new();
         }
+        let mut normalized = input.clone();
+        let tools = super::grok::HostedSearchTools::new(&self.context);
+        if !self.indices.normalize(&mut normalized, tools) {
+            if self.indices.overflow {
+                return self.fail_limit();
+            }
+            return Vec::new();
+        }
+        self.indices.native_items(&mut normalized, tools);
+        if tools.view_image {
+            super::grok::compat::restore_view_names(&mut normalized);
+        }
+        let input = &normalized;
+        let mut frames = self.transform_normalized(input);
+        if let Some(write) = self.write.as_mut() {
+            // A late transport failure or a conflicting terminal invalidates the turn.
+            // Defer both publication and the success frame until verified EOF.
+            if matches!(frames.last().map(|f|&f.payload), Some(transforms::StreamPayload::Json(v)) if v["type"] == "response.completed")
+            {
+                if let Some(StreamFrame {
+                    payload: transforms::StreamPayload::Json(event),
+                    ..
+                }) = frames.pop()
+                {
+                    self.pending_store_terminal = Some(Box::new(event));
+                }
+            }
+            for frame in &mut frames {
+                if let transforms::StreamPayload::Json(event) = &mut frame.payload {
+                    if write.stream(event).is_err() {
+                        self.pending_store_terminal = None;
+                        self.completed = true;
+                        return vec![StreamFrame::json(
+                            json!({"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"Grok response storage failed"}}}),
+                        )];
+                    }
+                }
+            }
+        }
+        // The WS path has no SSE bridge reservation. Bound accumulated arguments
+        // there too, and never emit a truncated client tool call.
+        if self.retained_bytes() > 16 * 1024 * 1024 {
+            return self.fail_limit();
+        }
+        frames
+    }
+
+    fn fail_limit(&mut self) -> Vec<StreamFrame> {
+        self.pending_store_terminal = None;
+        self.finish_stream();
+        self.completed = true;
+        vec![StreamFrame::json(
+            json!({"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"Grok tool state exceeds limit"}}}),
+        )]
+    }
+
+    fn transform_normalized(&mut self, input: &Value) -> Vec<StreamFrame> {
         match input.get("type").and_then(Value::as_str) {
             Some("response.output_item.added") => self.output_item_added(input),
             Some("response.function_call_arguments.delta") => self.arguments_delta(input),
@@ -717,10 +900,44 @@ impl GrokResponsesToolsState {
                 if restored.get("type").and_then(Value::as_str) == Some("response.done") {
                     restored["type"] = Value::String("response.completed".to_string());
                 }
+                let mut frames = Vec::new();
+                if restored["type"] == "response.completed" {
+                    if let Some(items) = restored
+                        .pointer_mut("/response/output")
+                        .and_then(Value::as_array_mut)
+                    {
+                        for item in items {
+                            if item["type"] != "function_call" {
+                                continue;
+                            }
+                            let Some(index) = self.indices.item_index(item) else {
+                                continue;
+                            };
+                            let Some(call) = self.calls.get(&index) else {
+                                continue;
+                            };
+                            if item["arguments"].as_str().is_none_or(str::is_empty) {
+                                item["arguments"] = json!(call.arguments);
+                            }
+                            for (field, original) in [
+                                ("id", &call.item_id),
+                                ("call_id", &call.call_id),
+                                ("name", &call.name),
+                            ] {
+                                if item[field].as_str().is_none_or(str::is_empty) {
+                                    item[field] = json!(original);
+                                }
+                            }
+                            let done = json!({"type":"response.output_item.done","output_index":index,"item":item});
+                            frames.extend(self.output_item_done(&done));
+                        }
+                    }
+                }
                 transforms::restore_grok_responses_tool_items(&mut restored, &self.context);
-                self.calls.clear();
+                self.finish_stream();
                 self.completed = true;
-                vec![StreamFrame::json(restored)]
+                frames.push(StreamFrame::json(restored));
+                frames
             }
             _ => vec![StreamFrame::json(input.clone())],
         }
@@ -740,10 +957,9 @@ impl GrokResponsesToolsState {
         if kind == transforms::ResponsesToolKind::Function {
             return vec![StreamFrame::json(input.clone())];
         }
-        let index = input
-            .get("output_index")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let Some(index) = input["output_index"].as_i64() else {
+            return Vec::new();
+        };
         let call_id = item
             .get("call_id")
             .or_else(|| item.get("id"))
@@ -755,9 +971,13 @@ impl GrokResponsesToolsState {
             .and_then(Value::as_str)
             .unwrap_or("fc_tool")
             .to_string();
+        if self.calls.contains_key(&index) {
+            return Vec::new();
+        }
         self.calls.insert(
             index,
             GrokEmulatedToolCall {
+                args_sent: false,
                 kind,
                 name: name.to_string(),
                 item_id: item_id.clone(),
@@ -784,10 +1004,9 @@ impl GrokResponsesToolsState {
     }
 
     fn arguments_delta(&mut self, input: &Value) -> Vec<StreamFrame> {
-        let index = input
-            .get("output_index")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let Some(index) = input["output_index"].as_i64() else {
+            return Vec::new();
+        };
         let Some(call) = self.calls.get_mut(&index) else {
             return vec![StreamFrame::json(input.clone())];
         };
@@ -802,14 +1021,17 @@ impl GrokResponsesToolsState {
     }
 
     fn arguments_done(&mut self, input: &Value) -> Vec<StreamFrame> {
-        let index = input
-            .get("output_index")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let Some(index) = input["output_index"].as_i64() else {
+            return Vec::new();
+        };
         let Some(call) = self.calls.get_mut(&index) else {
             return vec![StreamFrame::json(input.clone())];
         };
-        if let Some(arguments) = input.get("arguments").and_then(Value::as_str) {
+        if let Some(arguments) = input
+            .get("arguments")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             call.arguments = arguments.to_string();
         }
         if call.kind == transforms::ResponsesToolKind::Namespace {
@@ -818,6 +1040,10 @@ impl GrokResponsesToolsState {
         if call.kind != transforms::ResponsesToolKind::Custom {
             return Vec::new();
         }
+        if call.args_sent {
+            return Vec::new();
+        }
+        call.args_sent = true;
         let custom_input = custom_tool_input_from_function_arguments(&call.arguments);
         let mut frames = Vec::new();
         if !custom_input.is_empty() {
@@ -838,12 +1064,26 @@ impl GrokResponsesToolsState {
     }
 
     fn output_item_done(&mut self, input: &Value) -> Vec<StreamFrame> {
-        let index = input
-            .get("output_index")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let Some(index) = input["output_index"].as_i64() else {
+            return Vec::new();
+        };
+        let mut frames = Vec::new();
+        if self.calls.get(&index).is_some_and(|call| {
+            call.kind == transforms::ResponsesToolKind::Custom && !call.args_sent
+        }) {
+            let mut args = json!({"output_index":index});
+            if let Some(arguments) = input
+                .pointer("/item/arguments")
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+            {
+                args["arguments"] = arguments.clone();
+            }
+            frames.extend(self.arguments_done(&args));
+        }
         let Some(call) = self.calls.remove(&index) else {
-            return vec![StreamFrame::json(input.clone())];
+            let mut restored = input.clone();
+            transforms::restore_grok_responses_tool_items(&mut restored, &self.context);
+            return vec![StreamFrame::json(restored)];
         };
         let arguments = input
             .pointer("/item/arguments")
@@ -851,7 +1091,6 @@ impl GrokResponsesToolsState {
             .filter(|arguments| !arguments.is_empty())
             .unwrap_or(&call.arguments)
             .to_string();
-        let mut frames = Vec::new();
         if matches!(
             call.kind,
             transforms::ResponsesToolKind::ApplyPatch | transforms::ResponsesToolKind::LocalShell
@@ -880,6 +1119,7 @@ impl GrokResponsesToolsState {
 
     fn finish_stream(&mut self) -> Vec<StreamFrame> {
         self.calls.clear();
+        self.indices = Default::default();
         Vec::new()
     }
 }
@@ -900,6 +1140,7 @@ fn custom_tool_input_from_function_arguments(arguments: &str) -> String {
 struct ResponsesAnthropicState {
     codex_search_name: Option<std::sync::Arc<str>>,
     grok_search: Option<super::grok::HostedSearchTools>,
+    grok_calls: Option<Box<grok_calls::GrokCalls>>,
     next_block_index: u64,
     message_started: bool,
     text_block: Option<BlockState>,
@@ -1036,6 +1277,23 @@ impl ResponsesAnthropicState {
     }
 
     fn transform(&mut self, input: &Value) -> Vec<StreamFrame> {
+        let mut decoded;
+        let input = if let Some(tools) = self.grok_search {
+            decoded = input.clone();
+            if !self
+                .grok_calls
+                .get_or_insert_with(Default::default)
+                .normalize_for(&mut decoded, tools, true)
+            {
+                return Vec::new();
+            }
+            if tools.view_image {
+                super::grok::compat::restore_view_names(&mut decoded);
+            }
+            &decoded
+        } else {
+            input
+        };
         if self.completed {
             return Vec::new();
         }
@@ -1580,15 +1838,13 @@ impl ResponsesAnthropicState {
                 .as_ref()
                 .or_else(|| response.get("usage")),
         );
-        let hosted_search_requests = self
-            .web_search_requests
-            .saturating_add(self.x_search_requests);
-        if hosted_search_requests > 0 {
-            usage["server_tool_use"] = json!({
-                "web_search_requests": hosted_search_requests,
-                "x_search_requests": self.x_search_requests
-            });
-        }
+        super::grok::compat::set_search_usage(
+            &mut usage,
+            self.grok_search
+                .and_then(|_| super::grok::compat::search_counts(response.get("usage"))),
+            self.web_search_requests,
+            self.x_search_requests,
+        );
         frames.push(StreamFrame::event(
             "message_delta",
             json!({
@@ -1692,7 +1948,12 @@ impl ResponsesAnthropicState {
             return Vec::new();
         };
         let arguments = self.pending_tool_arguments.remove(&output_index);
-        if name == "attachment_search" {
+        if name == "attachment_search"
+            || (self.grok_search.is_some()
+                && item["status"]
+                    .as_str()
+                    .is_some_and(|s| !matches!(s, "completed" | "done" | "succeeded")))
+        {
             self.pending_custom_inputs.remove(&output_index);
             mark_response_item_emitted(
                 &mut self.completed_tool_items,
@@ -4356,6 +4617,7 @@ impl ChatAnthropicState {
 struct ResponsesChatState {
     declared: transforms::DeclaredChatTools,
     grok_search: Option<super::grok::HostedSearchTools>,
+    grok_calls: Option<Box<grok_calls::GrokCalls>>,
     grok_hosted_ids: BTreeSet<String>,
     response_id: String,
     model: String,
@@ -4378,6 +4640,7 @@ impl Default for ResponsesChatState {
         Self {
             declared: Default::default(),
             grok_search: None,
+            grok_calls: None,
             grok_hosted_ids: BTreeSet::new(),
             response_id: String::new(),
             model: String::new(),
@@ -4640,6 +4903,23 @@ impl ResponsesChatState {
     }
 
     fn transform(&mut self, input: &Value) -> Vec<StreamFrame> {
+        let mut decoded;
+        let input = if let Some(tools) = self.grok_search {
+            decoded = input.clone();
+            if !self
+                .grok_calls
+                .get_or_insert_with(Default::default)
+                .normalize(&mut decoded, tools)
+            {
+                return Vec::new();
+            }
+            if tools.view_image {
+                super::grok::compat::restore_view_names(&mut decoded);
+            }
+            &decoded
+        } else {
+            input
+        };
         if self.completed {
             return Vec::new();
         }
@@ -8289,6 +8569,90 @@ mod tests {
     }
 
     #[test]
+    fn grok_native_sse_preserves_fields_and_never_exposes_private_search_inputs() {
+        use crate::domain::providers::model::{AppKind, ProviderType};
+        let stored = fixture_stored_provider(AppKind::Codex, ProviderType::GrokOAuth);
+        let mut stream = StreamEventTransformer::new(
+            &stored,
+            ProxyRoute::CodexResponses,
+            transforms::ResponsesToolContext::default(),
+        );
+        let original=": heartbeat\r\n\r\nid: a\r\nretry: 150\r\ndata: { \"type\":\"response.output_text.delta\", \"delta\":\"hello\" }\r\n\r\n";
+        let mut data = original.to_string();
+        for (index, (id, kind)) in [
+            ("xs_private", "x_search"),
+            ("as_private", "attachment_search"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item_id = format!("item{index}");
+            for event in [
+                json!({"type":"response.output_item.added","item":{"id":item_id,"type":"custom_tool_call","call_id":id,"name":kind}}),
+                json!({"type":"response.custom_tool_call_input.delta","item_id":item_id,"delta":"sensitive"}),
+                json!({"type":"response.output_item.done","item":{"id":item_id,"type":"custom_tool_call","input":"sensitive"}}),
+            ] {
+                data.push_str(&format!("id: event{index}\r\ndata: {event}\r\n\r\n"));
+            }
+        }
+        let mut out = Vec::new();
+        for part in data.as_bytes().chunks(3) {
+            out.extend(stream.push(Bytes::copy_from_slice(part)).unwrap());
+        }
+        out.extend(stream.finish().unwrap());
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(original));
+        assert_eq!(out.matches("id: event").count(), 4);
+        assert_eq!(out.matches("x_search_call").count(), 2);
+        assert_eq!(out.matches("file_search_call").count(), 2);
+        assert!(!out.contains("sensitive") && !out.contains("custom_tool_call"));
+    }
+
+    #[test]
+    fn grok_store_waits_for_eof_and_discards_aborted_streams() {
+        use crate::domain::providers::model::{AppKind, ProviderType};
+        use crate::proxy::grok_resources;
+        use std::sync::Arc;
+        let stored = fixture_stored_provider(AppKind::Codex, ProviderType::GrokOAuth);
+        let store = Arc::new(grok_resources::Resources::default());
+        for eof in [false, true] {
+            let mut stream = StreamEventTransformer::new(
+                &stored,
+                ProxyRoute::CodexResponses,
+                transforms::ResponsesToolContext::default(),
+            );
+            let write = grok_resources::prepare(
+                &store,
+                [4; 32],
+                &mut json!({"store":true,"input":"query"}),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            stream.store_grok_response(write);
+            let created = json!({"type":"response.created","response":{"id":"resp_upstream"}});
+            let out = stream
+                .push(Bytes::from(format!("data: {created}\n\n")))
+                .unwrap();
+            let created = crate::proxy::grok::grok_sse_json_payload(&out).unwrap();
+            let id = created["response"]["id"].as_str().unwrap();
+            assert!(id.starts_with("resp_tsgr_"));
+            let done = json!({"type":"response.completed","response":{"id":"resp_upstream","status":"completed","output":[]}});
+            assert!(stream
+                .push(Bytes::from(format!("data: {done}\n\ndata: [DONE]\n\n")))
+                .unwrap()
+                .is_empty());
+            assert!(store.lookup([4; 32], id, false).is_err());
+            if eof {
+                let terminal = stream.finish().unwrap();
+                assert!(std::str::from_utf8(&terminal).unwrap().contains(id));
+            }
+            drop(stream);
+            assert_eq!(store.lookup([4; 32], id, false).is_ok(), eof);
+        }
+    }
+
+    #[test]
     fn grok_oauth_responses_chat_stream_has_strict_created() {
         use crate::domain::providers::model::{AppKind, ProviderType};
 
@@ -11802,7 +12166,7 @@ mod tests {
         Bytes::from(result)
     }
 
-    trait FramePayloadExt {
+    pub(super) trait FramePayloadExt {
         fn payload_json(&self) -> &Value;
     }
 

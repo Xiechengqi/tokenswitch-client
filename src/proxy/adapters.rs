@@ -1395,6 +1395,8 @@ fn transform_body_for_upstream_with_context(
         (AppKind::Claude, UpstreamFormat::OpenAiResponses) => {
             if stored.provider_type == ProviderType::CodexOAuth {
                 transforms::anthropic_to_codex_oauth_responses(&input, tool_context)
+            } else if stored.provider_type == ProviderType::GrokOAuth {
+                super::grok::compat::messages_request(&input, tool_context)
             } else {
                 transforms::anthropic_to_openai_responses(&input)
             }
@@ -1451,6 +1453,8 @@ fn transform_body_for_upstream_with_context(
                 Ok(input)
             } else if stored.provider_type == ProviderType::CodexOAuth {
                 transforms::codex_chat_request(input, tool_context)
+            } else if stored.provider_type == ProviderType::GrokOAuth {
+                super::grok::compat::chat_request(&input)
             } else {
                 transforms::openai_chat_to_responses(&input)
             }
@@ -1562,8 +1566,7 @@ fn transform_response_for_downstream(
     let cross_protocol = upstream_format != downstream_format;
     let restore_grok_tools = stored.provider_type == ProviderType::GrokOAuth
         && upstream_format == UpstreamFormat::OpenAiResponses
-        && downstream_format == UpstreamFormat::OpenAiResponses
-        && responses_tool_context.requires_grok_emulation();
+        && downstream_format == UpstreamFormat::OpenAiResponses;
     if upstream_format == downstream_format && !restore_grok_tools {
         return if downstream_format == UpstreamFormat::OpenAiChat {
             super::openai_chat_compat::normalize_chat_completion_bytes(body, "passthrough")
@@ -1605,6 +1608,9 @@ fn transform_response_for_downstream(
 
     let grok_search = (stored.provider_type == ProviderType::GrokOAuth)
         .then(|| super::grok::HostedSearchTools::new(responses_tool_context));
+    if grok_search.is_some_and(|s| s.view_image) {
+        super::grok::compat::restore_view_names(&mut input);
+    }
     let transformed = match (upstream_format, downstream_format) {
         (UpstreamFormat::OpenAiResponses, UpstreamFormat::AnthropicMessages) => {
             transforms::responses_to_messages_with_provider_tools(
@@ -2265,7 +2271,7 @@ fn should_use_codex_custom_prefix_join(base_trimmed: &str) -> bool {
     lower.contains("chatgpt.com/backend-api/codex") || lower.ends_with("/openai")
 }
 
-fn join_upstream_url(base_url: &str, path: &str) -> String {
+pub(super) fn join_upstream_url(base_url: &str, path: &str) -> String {
     if uses_codex_openai_upstream_join(path)
         && should_use_codex_custom_prefix_join(base_url.trim_end_matches('/'))
     {
@@ -7310,6 +7316,46 @@ mod tests {
             Some("ping")
         );
         assert!(request.stream_requested);
+    }
+
+    #[test]
+    fn grok_search_permissions_survive_chat_and_messages_adapters() {
+        let convert = |app, route, mut fields: Value| -> Result<Value, ProxyError> {
+            fields["messages"] = json!([{"role":"user","content":"hello"}]);
+            let stored = stored_provider(app, ProviderType::GrokOAuth, json!({"env":{}}));
+            let mut request = adapter_for(app, ProviderType::GrokOAuth)
+                .transform_request_for_route(
+                    Bytes::from(fields.to_string()),
+                    &stored,
+                    route,
+                    None,
+                )?;
+            super::super::grok::patch_grok_request_body(&mut request.body, route)?;
+            Ok(serde_json::from_slice(&request.body).unwrap())
+        };
+        let chat = |fields| convert(AppKind::Codex, ProxyRoute::CodexChatCompletions, fields);
+        let messages = |fields| convert(AppKind::Claude, ProxyRoute::ClaudeMessages, fields);
+        let restricted = json!({"allowed_domains":["example.com"]});
+        let mapped = chat(json!({"web_search_options":{"filters":restricted}})).unwrap();
+        assert_eq!(mapped["tools"][0]["filters"], restricted);
+        assert!(
+            chat(json!({"tools":[{"type":"web_search_preview","external_web_access":false}]}))
+                .is_err()
+        );
+        assert!(
+            chat(json!({"tools":[{"type":"web_search"}],"web_search_options":restricted})).is_err()
+        );
+        let mapped=messages(json!({"tools":[{"type":"web_search_20250305","name":"find","blocked_domains":["example.com"]}],"tool_choice":{"type":"tool","name":"find"}})).unwrap();
+        assert_eq!(
+            mapped["tools"][0]["filters"]["excluded_domains"],
+            json!(["example.com"])
+        );
+        assert_eq!(mapped["tool_choice"]["type"], "web_search");
+        assert!(messages(json!({"tools":[{"type":"web_search_20250305","name":"web_search","external_web_access":false}]})).is_err());
+        let mapped =
+            messages(json!({"tools":[{"name":"web_search","input_schema":{"type":"object"}}]}))
+                .unwrap();
+        assert_eq!(mapped["tools"][0]["type"], "function");
     }
 
     #[test]

@@ -383,10 +383,21 @@ async fn grok_r6_upstream_errors_do_not_replay_or_infer_model_permissions() {
         let captured = identity.lock().unwrap();
         let captured = captured.as_ref().unwrap();
         assert_eq!(captured["x-grok-client-identifier"], "grok-shell");
-        assert_eq!(
-            captured["x-grok-client-version"],
-            crate::domain::grok_cli::grok_cli_version()
-        );
+        if crate::domain::grok_cli::unified() {
+            assert_eq!(captured["x-grok-client-version"], "2.0.15");
+            assert_eq!(captured["user-agent"], "Cursor-CLI/unknown");
+            assert_eq!(captured["x-grok-client-mode"], "headless");
+        } else {
+            assert_eq!(
+                captured["x-grok-client-version"],
+                crate::domain::grok_cli::grok_cli_version()
+            );
+            assert_eq!(
+                captured["user-agent"],
+                crate::domain::grok_cli::grok_cli_user_agent()
+            );
+            assert!(!captured.contains_key("x-grok-client-mode"));
+        }
         assert!(!captured.contains_key("x-grok-conv-group-id"));
         assert!(!captured.contains_key("x-grok-transient-retry"));
         assert!(!captured.contains_key("idempotency-key"));

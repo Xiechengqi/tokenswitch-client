@@ -39,6 +39,7 @@ pub(crate) struct ProviderExecution {
     pub stored: StoredProvider,
     pub plan: Arc<ProviderRuntimePlan>,
     pub quota_source_fence: Option<crate::domain::sharing::quota_cycle::QuotaSourceFence>,
+    pub grok_wire: Option<crate::state::GrokWireCredential>,
     pub codex_quota_target: Option<(crate::domain::accounts::codex_quota::CodexQuotaTarget, i64)>,
 }
 
@@ -138,6 +139,7 @@ impl ProviderExecution {
             plan,
             quota_source_fence: None,
             codex_quota_target: None,
+            grok_wire: None,
         })
     }
 
@@ -1523,6 +1525,7 @@ mod tests {
         ProviderExecution {
             quota_source_fence: None,
             codex_quota_target: None,
+            grok_wire: None,
             stored: StoredProvider {
                 app: AppKind::Codex,
                 provider: Provider {
@@ -1611,6 +1614,7 @@ mod tests {
         ProviderExecution {
             quota_source_fence: None,
             codex_quota_target: None,
+            grok_wire: None,
             stored,
             plan: Arc::new(plan),
         }
@@ -1646,6 +1650,7 @@ mod tests {
         let execution = ProviderExecution {
             quota_source_fence: None,
             codex_quota_target: None,
+            grok_wire: None,
             stored: StoredProvider {
                 app: AppKind::Codex,
                 provider: Provider {

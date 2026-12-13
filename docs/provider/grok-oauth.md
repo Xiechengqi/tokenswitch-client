@@ -20,7 +20,7 @@ HTTP 四入口及 WebSocket 共用按协议路径的请求清理。只有请求 
 
 [R6 Grok 证据与操作身份矩阵](../../assets/contract/r6-grok.json) 分开记录七类操作、两个推荐仓的提交态摘要、GR-01 回归及 GR-02/03 的门禁取舍。GR-02 保留有明确最低版本拒绝证据的 1.0.13 lineage，不把另一生成 origin 的 Build 1.0.60 或 group header 当成当前账号接受性证明。GR-03 保留未知 429 的账号级 cooldown，不因错误文本提到某个模型而猜测其他模型仍获准。新增正式路径反例验证此类错误只有一次提交、不会转账号/plane、不要求重新登录。
 
-这两项为 `reviewed_gated_no_wire_delta`：完成当前政策复核和误触发保护，**没有启用新 Build 身份或模型级 cooldown**。若未来取得精确绑定/操作的独立真实证据，应按专项计划继续验证后启用；本地反例不能替代该证据。
+上述 R6 决策保留默认身份与账号级冷却。可选的 unified 身份需单独进行固定账号验收。
 
 当前 direct OAuth 收到 429 时优先采信有效的 `Retry-After`。否则读取 requests 和 tokens 各自的 remaining 和 reset。已耗尽窗口按最晚恢复时间写入该账号。某个已耗尽窗口缺期限时用通用 reset，再回落 60 秒。没有明确耗尽维度时取观测到的最早有效 reset。支持相对秒、带单位时长、epoch 秒或毫秒、RFC3339。账号截止时间限于 1 秒到 8 天，身份换代后的旧请求不能写入，同一身份的短期限不能覆盖更长冷却。[429 回环](../../src/proxy/forwarder/grok_r6_tests.rs)
 
@@ -29,7 +29,7 @@ HTTP 四入口及 WebSocket 共用按协议路径的请求清理。只有请求 
 
 - 文本入口使用 Router Share URL 下的 `POST /v1/responses` 和 `POST /v1/chat/completions`。
 - Responses WebSocket 使用同一 Share URL 下的 `GET /v1/responses`。
-- 媒体入口包括图片生成/编辑和视频生成/状态查询；这些能力按账号 fail closed。
+- 媒体入口包括图片生成/编辑和视频生成/状态查询/内容下载；这些能力按账号 fail closed。
 - 模型目录通过同一 Share URL 下的 `GET /v1/models` 返回，并附带 Grok catalog 的来源、新鲜度和 capability manifest v2。
 - 三项私有真实验收的目录请求额外带可选 `expectedShareId/expectedProviderId`。Server 在读取目录前将它们与 Router 签名 Share 和实际选中的 Provider 核对；仅有 `providerId` 查询声明不能证明目录属于所选绑定。普通客户端无需这两个参数。
 - Models、Responses HTTP/WS、Chat 和媒体入口都要求 Router 签名验证且必须携带 Share 身份。Server 不接受本地推理 token，也不提供 Provider 专属公开路径。
@@ -43,7 +43,7 @@ HTTP 四入口及 WebSocket 共用按协议路径的请求清理。只有请求 
 支持浏览器 PKCE、device code 和显式粘贴 `~/.grok/auth.json` 三种导入方式。Server 不自动扫描或写入宿主机用户目录。
 
 - 授权请求使用固定 loopback callback `http://127.0.0.1:56121/callback`、96 字节 PKCE verifier、nonce，以及 `openid profile email offline_access grok-cli:access api:access conversations:read conversations:write workspaces:read workspaces:write` scopes。
-- Device start/poll 使用与数据面相同的 Grok CLI version，并发送 `x-grok-client-surface: ui`；poll 与普通 code exchange/refresh 复用受策略约束的 token URL。
+- Device start/poll 使用标准 Grok CLI version，并发送 `x-grok-client-surface: ui`；poll 与普通 code exchange/refresh 复用受策略约束的 token URL。
 - Device start 的 2xx 响应只有在 `device_code`、`user_code` 和 `verification_uri` 去除首尾空白后均非空时才被接受；空的 `verification_uri_complete` 会被省略。缺失或为零的 poll interval/expires-in 分别按 5 秒/30 分钟归一化，并限制在 5 分钟/30 分钟上限内。
 - 新登录、device flow 和 auth.json 导入都必须提供已签名 ID token。Server 通过 xAI OIDC discovery/JWKS 严格校验 ES256、EC P-256 JWK、`kid`、issuer、audience、expiry/nbf 和登录 nonce。
 - 本地账号 ID 从已验证的 `sub` 稳定派生。email、display name、token 文本和未验证 profile 字段都不是 principal。
@@ -76,11 +76,13 @@ HTTP 和 SSE 共用同一份 Grok request contract：
 - OpenAI Chat Completions 先无损规范化为 Responses，请求上游固定使用 Grok CLI `/v1/responses`；非流式和 SSE 再恢复为 Chat contract。Grok 数据面不再向上游发送 `/v1/chat/completions`。
 - Provider 的 single-model policy 先决定候选上游模型，默认 `grok-4.6`；随后由 Grok contract 对候选别名做最终规范化，例如 `grok-composer` 变为 `grok-composer-2.5-fast`。
 - 出站使用 `Authorization: Bearer`、`x-xai-token-auth`、`x-grok-client-identifier`、`x-grok-client-version`、`x-authenticateresponse`、Grok CLI User-Agent 和稳定的 `x-grok-conv-id`。根据 2026-10-25 用户报告的上游明确版本拒绝（最低要求 `1.0.13`），默认 version/User-Agent 更新为 `1.0.13` / `grok-shell/1.0.13 (linux; x86_64)`。`x-grok-conv-group-id` 仍未启用，必须单独完成固定账号接受性验收。
-- 账号 `extraHeaders` 不能覆盖 Authorization、`x-xai-token-auth`、`x-authenticateresponse`、整个 `x-grok-*` 代理身份命名空间、accept/content-type 或 hop-by-hop header；发现冲突配置时请求 fail closed，而不是静默采用账号值。该约束不代表 Server 已发送或获准发送参考项目的 client-mode/group/session 等新增头。
+- 账号 `extraHeaders` 不能覆盖 Authorization、`x-xai-token-auth`、`x-authenticateresponse`、整个 `x-grok-*` 代理身份命名空间、accept/content-type 或 hop-by-hop header；发现冲突配置时请求 fail closed，而不是静默采用账号值。可选 client-mode 由 Server 身份配置决定。
 - Responses body 会清理不受支持的字段，并校验 reasoning、tool 和 `encrypted_content` 形状。有精确 fresh catalog capability 时，HTTP、WebSocket 与 WS→HTTP fallback 的 effort 只接受该模型有序菜单中的 `none|minimal|low|medium|high|xhigh|max`；显式 `supports_reasoning_effort=false` 会删除 effort，但保留独立的 summary 控制。没有 fresh capability 时沿用既有保守静态判断，stale catalog 不能扩大权限。Codex Responses Lite 的 `additional_tools` 接受可选的规范 `role=developer`，随后把工具提升到 xAI 顶层 tools；完全相同的声明会去重，同名不同定义、其他 role、未知字段或无法无损映射的工具仍在本地 `422` fail closed。
 - 最终 Grok 工具清理会将缺失、`null` 或空数组的 `tools` 与孤立的 `tool_choice` 一起省略；对象型强制选择必须匹配清理后保留的工具类型，函数选择还必须精确匹配已声明函数名，否则省略无效选择。普通 `auto|none|required`、合法函数和 hosted 工具选择保持原有行为。HTTP Responses、Chat 转换、WebSocket `response.create` 及其 HTTP fallback 使用同一请求准备规则；不凭空注入工具。
 - Claude Messages 的客户端 function tools 会转换为 xAI Responses 的扁平声明（顶层 `name` / `description` / `parameters`），Anthropic hosted web search 会转换为 xAI `web_search`，不会把 Chat Completions 专用的嵌套 `function` 对象发给 xAI。
-- 普通 Responses HTTP/WS body 的 `prompt_cache_key` 由 Server 强制绑定到隔离后的 conversation id，客户端值不能覆盖。远程 `/responses/compact` 的 POST 和支持 WebSocket 升级的 GET 别名在固定绑定解析后返回 HTTP 422（`tokenswitch_protocol_incompatible`），上游提交次数为零。普通 `/responses` 仍接受经过校验的历史 compaction item。
+- 普通 Responses HTTP/WS body 的 `prompt_cache_key` 由 Server 绑定到隔离后的 conversation id。HTTP 压缩和本地历史续接遵循下文的作用域。WebSocket 压缩仍返回 422。
+- `agent_message` 只接受可见文本，按用户上下文提交。工具输出可包含文本和图片。声明、强制选择和历史记录中的 `view_image` 使用同一出站别名，返回时恢复原名。别名碰撞会在本地拒绝。
+- 上游明确返回 HTTP 400 且错误包含 `[input_too_large]` 时，返回 `context_length_exceeded`。窗口大小取自唯一的有效正整数头或可核对的 token 数值，缺失时省略 `x-grok-context-window`。该错误不会触发请求重放。
 - 首次 401 允许对原账号强制 refresh 一次，再用新 Authorization 重放原请求；第二次 401 直接返回并只冷却原账号。
 - 429、403、5xx、网络错误或流内错误都不能触发跨 Provider/账号重放。
 - SSE 已向下游提交业务事件后不会透明重放完整请求。
@@ -98,7 +100,8 @@ Grok Responses 以 `web_search_call`、`x_search_call` 和 custom 调用的 `xs_
 - 流式和非流式桥都输出 Anthropic `server_tool_use`，随后输出匹配的 `web_search_tool_result` 或 `x_search_tool_result`。
 - 事件缺失 `output_index` 时按 item id 关联 added/done/input 事件，避免把并行搜索结果附着到错误 content block。
 - `url_citation` annotation 转为 `citations_delta` 或非流式 citation content，保留 URL、标题和可用的文本位置。
-- `usage.server_tool_use.web_search_requests` 记录 hosted search 总数，`x_search_requests` 单独记录 X 搜索数。
+- `web_search` 及其预览别名保留 `allowed_domains` 或 `excluded_domains`，支持顶层及 `filters` 两种位置，每次最多 5 个域名。混用两种限制、声明冲突或未知过滤条件会在本地拒绝。Chat Completions 的 `web_search_options` 和 Claude Messages 的托管搜索经过同一校验。Claude 的 `blocked_domains` 映射为 `excluded_domains`，客户端声明的普通同名函数仍由客户端执行。
+- 优先读取终态 `usage.server_side_tool_usage_details`，显式零也生效。Anthropic `web_search_requests` 合计 Web 与 X，`x_search_requests` 单列 X，文档搜索单列。缺少上游计数时以完成的搜索项为准。
 - Hosted search 已由上游完成，不把 Anthropic `stop_reason` 改成 `tool_use`；只有需要下游执行的普通 function call 才使用该终态。
 - 搜索能力证据和质量指标的 SSE 旁路观察遵守主 Responses transport 的声明事件/JSON `type` 一致性：冲突声明、伪 liveness 和未知 SSE 字段不产生证据。`response.done` 不是本 Server 的成功终态，`response.completed` 若携带失败状态也不能提升为成功；已见失败/完成终态后，迟到帧不会改写旁路观察。合法 `response.output_item.done` 的已完成 hosted search 先只作为候选；只有整条上游流到达 EOF、主 Responses 检查器确认成功终态且本地转换/容量检查通过，才持久化搜索能力证据。失败或中断流不会因早期工具完成事件获得能力证据；响应成功记账仍由主语义门禁判定。
 - Grok SSE 即使已看到 `response.completed`，仍继续读取上游到真正的 EOF。后续冲突帧或传输错误会使整条流失败；搜索能力证据和 SSE 质量指标都只在主语义成功结束、尾部转换与容量检查通过后提交，不把先到的完成事件当作最终成功。该等待仅针对 Grok Responses SSE，不改变其他 Provider 的终态读取策略。
@@ -157,9 +160,19 @@ GR-N1 在 Grok Responses 的 HTTP JSON、SSE 和原生 WebSocket rail 上记录�
 
 `anomalous_dump` 仅表示流中出现单个至少 1024 字符的可见 bulk fragment，供后续人工评估；它不是厂商错误信号。所有分类都在原响应旁路完成，SSE 字节保持不变，不 hold、不自动重试、不切换账号、不写 cooldown，也不改变成功/失败或 terminal 语义。只有未来真实 receipt 给出明确且可复现的厂商失败码后，才可另行评审同账号、pre-commit、共享预算内的一次恢复；本指标本身不得成为恢复条件。
 
-GR-05 的 remote compaction 保持运行时禁用。当前公开推理路由仅转发请求中的合法历史项；保存、按 ID 取回和删除响应以及代理端生成摘要均未开放。只有固定 OAuth rail 的真实上游 receipt 能证明协议存在且完成独立的 scope、AEAD、TTL、失败语义与降级评审后才可另行设计；当前不采用 Grok Web Cookie、跨账号 cache，也不采用 sub2api 的账号池、商业路由或 fallback 逻辑。
+## 本地压缩与响应存取
+
+`POST /v1/responses/compact` 要求非空的结构化 `input` 数组和非流式请求。Server 通过同一账号的普通 `/v1/responses` 生成一次无工具摘要，按上游报告的 token 用量记账。返回的 `compaction` 项以 `tsgc.v1.` 开头，下一轮在本地校验和解密后作为不可信的历史上下文使用。摘要可能省略细节。GR-05 的原生 xAI remote compaction 保持运行时禁用，真实能力凭证需单独验收。此功能不采用 Grok Web Cookie 或跨账号缓存。
+
+显式 `store: true` 的 HTTP Responses 请求会在本地保存输入与完成的响应，上游收到 `store: false`。JSON 响应和正常结束的 SSE 使用 `resp_tsgr_` 前缀的本地 ID。使用 `GET /v1/responses/{id}` 读取，`DELETE /v1/responses/{id}` 删除，或将 ID 作为后续请求的 `previous_response_id`。WebSocket 可以消费本地历史，原生连接的存储语义保持独立。
+
+历史和摘要使用 XChaCha20-Poly1305 加密，绑定签名用户、Share 配置版本、Provider 及运行时、账号实例和身份代次。显式会话标识须保持一致，续接时还要核对实际模型。凭据正常刷新可延续会话。有效期为 30 分钟，重启后失效，多副本需要固定实例。响应缓存最多 256 项、合计 32 MiB、单项 2 MiB，达到上限时先淘汰最旧记录。超限、过期、篡改或作用域不符时不会切换到其他账号重试。
 
 ## 媒体能力
+
+`GET /v1/videos/{id}/content` 先复核与创建任务相同的用户、Share、Provider 和账号绑定，再查询任务。未完成时返回 409。仅从 `https://vidgen.x.ai` 的标准端口下载 MP4，检查所有解析地址并固定公网地址，禁用重定向，下载请求不携带账号凭据。响应上限 256 MiB，不在本地归档。
+
+管理员可调用 `POST /api/providers/{id}/inference-test`，将 `operation` 设为 `voice_probe` 或 `realtime_probe`。前者只读取自定义声音列表端点的状态，后者只尝试实时语音 WebSocket 握手。成功不能证明语音生成权益。探测不会开放 Share 音频入口、读取声音列表内容或自动写入能力授权。
 
 图片生成、图片编辑和视频生成分别对应 `image_generation`、`image_edit`、`video_generation`。每个入口都须满足以下条件。
 
@@ -171,11 +184,11 @@ Provider 管理页可对已经开启的单项能力发起真实媒体测试；�
 
 成功的真实上游响应会把 `supported` evidence 持久化到绑定账号。媒体策略检查发生在 credential refresh 和上游访问之前。Provider 关闭时返回 `403 grok_media_disabled_by_provider`，旧 Share 全局开关关闭时返回 `403 grok_media_disabled_by_share`，v14 用户缺少操作权限时返回 `403 SHARE_CAPABILITY_DISABLED`。
 
-媒体首次 401 同样只允许原账号强刷一次。视频创建成功后，request id 的 durable binding 写入 `grok-media-tasks.json`，固定创建请求 id、Provider、账号、`authIdentityGeneration`、Share、runtime、用户命名空间、TTL 和 `upstreamPlane`；它不是账号调度机制。schema v1/v2 兼容迁移到当前 schema v3，历史任务缺少创建请求 id 时保持 `None`；历史任务只有一个 direct-XAI endpoint，因此精确迁移为 `xai` plane。未知 schema/plane fail closed。状态查询只读取创建时的 binding，Provider 重绑、身份代际、runtime 或 plane 变化均返回 `409`，重启后不会丢失有效绑定；新任务的状态记录通过 `parentRequestId` 关联创建记录。
+媒体首次 401 同样只允许原账号强刷一次。视频创建成功后，request id 的 durable binding 写入 `grok-media-tasks.json`，固定创建请求 id、Provider、账号、`authIdentityGeneration`、Share、runtime、用户命名空间、TTL 和 `upstreamPlane`；它不是账号调度机制。schema v1 至 v3 兼容迁移到当前 schema v4，历史任务缺少创建请求 id 时保持 `None`；历史任务只有一个 direct-XAI endpoint，因此精确迁移为 `xai` plane。未知 schema/plane fail closed。状态查询只读取创建时的 binding，Provider 重绑、身份代际、runtime 或 plane 变化均返回 `409`，重启后不会丢失有效绑定；新任务的状态记录通过 `parentRequestId` 关联创建记录。
 
-媒体请求复用文本/WS 的 CLI identity family；客户端显式提供的 `x-grok-conv-id` 在 Share/user 边界内做同样的命名空间隔离。媒体 POST 的 wire body 和逐层 gzip/deflate 解码结果都使用 32 MiB 硬上限，避免 Axum 默认 2 MiB 误拒合法图片，同时阻止压缩膨胀绕过内存边界。媒体上游 wire response 和逐层解压结果使用 64 MiB 硬上限，避免 base64 图片响应形成无界内存读取。视频状态 request id 只接受 1-128 字节 ASCII 字母、数字、`-` 和 `_`，禁止把路径、query 或 fragment 注入固定上游 URL。
+媒体请求沿用标准 Grok CLI 身份；客户端显式提供的 `x-grok-conv-id` 在 Share/user 边界内做同样的命名空间隔离。媒体 POST 的 wire body 和逐层 gzip/deflate 解码结果都使用 32 MiB 硬上限，避免 Axum 默认 2 MiB 误拒合法图片，同时阻止压缩膨胀绕过内存边界。媒体上游 wire response 和逐层解压结果使用 64 MiB 硬上限，避免 base64 图片响应形成无界内存读取。视频状态 request id 只接受 1-128 字节 ASCII 字母、数字、`-` 和 `_`，禁止把路径、query 或 fragment 注入固定上游 URL。
 
-Grok 图片是 direct-XAI 实验能力，不代表 Build OAuth 官方保证。图片 multipart edit 最多接受 3 张图，每张都复用统一 image primitive 校验非空、大小、允许 MIME 和 magic bytes；声明 MIME 不匹配、未知签名、超数量以及未经验证的 `mask`/`quality`/`size`/`style` 均在出站前返回 4xx，不再静默丢弃。Multipart 使用标准 MIME 解析识别媒体类型与大小写不敏感的 `boundary` 参数；伪 multipart 类型不能携带有效 boundary 混入。分片只把完整分隔行识别为 boundary，图片内容中的同名普通字节和图片末尾换行原样保留；文本字段可以不带 `Content-Type`，缺少结束边界则失败关闭。LF-only 与 CRLF 头部都按最早出现的空行结束，避免把后续图片二进制中的 CRLFCRLF 当作头部分隔符。`Content-Disposition` 仅承认 `form-data`，字段名按引号与转义规则解析；`attachment`、引号内分号和重复 `name` 不能冒充真实图片字段。图片请求强制 `Accept-Encoding: identity`。成功响应拿到 headers 后，SSE 立即提交 `: connected` 并按完整事件边界转发，JSON 先提交合法空白、完整缓冲并校验一个 JSON 文档；两种模式空闲时都每 15 秒发送心跳，且逐块执行 64 MiB 上限。首个 comment/空白提交后 wire status 固定为 `200`，后续读失败、超限或 JSON 无效只能返回流内 error，不能透明换 Provider 或替换 HTTP 状态；Provider/Share 终态记账仍使用实际结果，客户端必须消费完整 Body。
+Grok 图片是 direct-XAI 实验能力，不代表 Build OAuth 官方保证。图片编辑通过 JSON 或 multipart 接收 1 到 5 张图。JSON 支持 HTTPS URL 和校验后的 data URI，多个图片来源字段同时出现时会拒绝。multipart 上传的每张图都复用统一 image primitive 校验非空、大小、允许 MIME 和 magic bytes；声明 MIME 不匹配、未知签名、超数量以及未经验证的 `mask`/`quality`/`size`/`style` 均在出站前返回 4xx，不再静默丢弃。Multipart 使用标准 MIME 解析识别媒体类型与大小写不敏感的 `boundary` 参数；伪 multipart 类型不能携带有效 boundary 混入。分片只把完整分隔行识别为 boundary，图片内容中的同名普通字节和图片末尾换行原样保留；文本字段可以不带 `Content-Type`，缺少结束边界则失败关闭。LF-only 与 CRLF 头部都按最早出现的空行结束，避免把后续图片二进制中的 CRLFCRLF 当作头部分隔符。`Content-Disposition` 仅承认 `form-data`，字段名按引号与转义规则解析；`attachment`、引号内分号和重复 `name` 不能冒充真实图片字段。图片请求强制 `Accept-Encoding: identity`。成功响应拿到 headers 后，SSE 立即提交 `: connected` 并按完整事件边界转发，JSON 先提交合法空白、完整缓冲并校验一个 JSON 文档；两种模式空闲时都每 15 秒发送心跳，且逐块执行 64 MiB 上限。首个 comment/空白提交后 wire status 固定为 `200`，后续读失败、超限或 JSON 无效只能返回流内 error，不能透明换 Provider 或替换 HTTP 状态；Provider/Share 终态记账仍使用实际结果，客户端必须消费完整 Body。
 
 媒体请求进入与文本相同的 Usage/Router request-log 管道，但 `requestKind=image|video`、`operation` 和媒体元数据独立记录，`usageState=not_applicable`，不会伪造 token，也不会把无 token 标为 `missing` 或 `transform_error`。图片/视频记录可携带 task/status、视频 duration/resolution/aspect ratio 和有界错误信息；不保存 prompt、原始图片字节、Authorization、token 或上游私有 URL。Router 侧 Text/Image/Video 三个 Tab 读取同一 request-log 接口；Image Tab 仅按相同 canonical request id 关联 Router 已有的受控预览结果。
 
@@ -222,9 +235,14 @@ GR-N3 的本地 fixture 已覆盖菜单顺序/去重、minimal/max、default mem
 
 ## 运行配置与观测
 
+Provider 检查的 Grok 报告附带 `endpoints` 和 `catalog`。目录状态区分 `fresh`、`stale` 和 `missing`，最近刷新结果按账号凭据和运行时隔离。仅新鲜目录可以判定固定模型是否缺失。检查不会返回令牌、原始响应体或签名下载地址。
+
+推理、媒体、目录和 WebSocket 握手按实际发送的令牌、账号实例和代次核对凭据。过时的 401 不会重复刷新当前令牌。旧凭据的响应也不能修改新凭据的授权、冷却或能力证据。明确的账号级 429 仍按账号处理。
+
 | 变量 | 作用 |
 | --- | --- |
 | `TOKENSWITCH_CLIENT_XAI_CLIENT_ID` | 覆盖 xAI public client id；通常留空 |
+| `TOKENSWITCH_GROK_CLI_PROFILE` | 默认留空。设为 `unified` 时目录、HTTP 和 WS 推理使用 `2.0.15`、`Cursor-CLI/unknown` 和 `headless`。有工具且未指定选择时使用 `auto`。OAuth、账单和媒体仍使用标准身份 |
 | `TOKENSWITCH_GROK_CLI_VERSION` | CLI SemVer，最低及默认均为 `1.0.13`。低版本与无效值回落至默认 |
 | `TOKENSWITCH_GROK_CLI_USER_AGENT` | 完整 CLI User-Agent 覆盖。以 `grok-shell/` 开头时，版本须和出站版本一致 |
 | `TOKENSWITCH_GROK_MODELS_TTL_SECONDS` | 模型目录缓存 TTL，默认 300 秒，范围 1-86400 秒 |
@@ -304,7 +322,7 @@ GR-N4 的历史记录保留当时默认 `0.2.111` 与参考 Build `1.0.40` 的�
 
 - 不实现多账号调度、轮询、权重、健康 failover 或 quota spillover。
 - 不实现 grok.com Web cookie 反代，不迁移 Grok Web、Tauri、Skill、MCP 或 Desktop 行为。
-- 不启用 remote compaction；本地 reasoning replay 不是远程压缩、摘要服务或跨账号历史。
+- 原生 remote compaction 保持关闭。推理历史重放与本地摘要各自维护独立的作用域与有效期。
 - 不因参考项目使用 Build `1.0.40` 或 `x-grok-conv-group-id` 就更新生产身份；GR-N4 在固定账号证据齐备前保持 `live_pending`。
 - 不允许生产配置任意 OAuth、WebSocket、models 或 inference upstream。
 - 本地 mock 测试不能证明真实 xAI OAuth、订阅权限、模型、媒体、WebSocket 和限流语义可用。

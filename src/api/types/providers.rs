@@ -459,6 +459,8 @@ pub(in crate::api) enum GrokProbeCapabilityStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct GrokProviderReconciliationReport {
+    pub(in crate::api) catalog: Option<serde_json::Value>,
+    pub(in crate::api) endpoints: serde_json::Value,
     pub(in crate::api) read_only: bool,
     pub(in crate::api) binding_status_before: GrokBindingStatus,
     pub(in crate::api) binding_status_after: GrokBindingStatus,

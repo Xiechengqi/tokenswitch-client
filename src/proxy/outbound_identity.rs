@@ -61,7 +61,15 @@ fn finalize_managed_identity(
         }
         ManagedIdentityFamily::GeminiCli => {} // Serialized legacy policy, never finalized.
         ManagedIdentityFamily::GrokCli => {
-            set_user_agent(headers, crate::domain::grok_cli::grok_cli_user_agent());
+            let headless = headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("x-grok-client-mode") && value == "headless"
+            });
+            let user_agent = if headless {
+                crate::domain::grok_cli::inference_identity().1
+            } else {
+                crate::domain::grok_cli::grok_cli_user_agent()
+            };
+            set_user_agent(headers, user_agent);
         }
         ManagedIdentityFamily::KimiCli => {
             set_user_agent(

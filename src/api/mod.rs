@@ -858,6 +858,10 @@ fn inference_router(state: ServerState) -> Router<ServerState> {
             post(proxy_codex_responses).get(proxy_codex_responses_ws),
         )
         .route(
+            "/v1/responses/:id",
+            get(proxy_response_resource).delete(proxy_response_resource),
+        )
+        .route(
             "/v1/responses/compact",
             post(proxy_codex_responses_compact).get(proxy_codex_responses_compact_ws),
         )
@@ -933,6 +937,10 @@ fn inference_router(state: ServerState) -> Router<ServerState> {
             post(proxy_images_edits).layer(DefaultBodyLimit::max(limits.image_bytes)),
         )
         .route(
+            "/v1/videos",
+            post(proxy_grok_videos_generations).layer(DefaultBodyLimit::max(limits.media_bytes)),
+        )
+        .route(
             "/v1/videos/generations",
             post(proxy_grok_videos_generations).layer(DefaultBodyLimit::max(limits.media_bytes)),
         )
@@ -945,7 +953,7 @@ fn inference_router(state: ServerState) -> Router<ServerState> {
             get(muse_media_status).delete(muse_media_cancel),
         )
         .route("/v1/muse/media/:id/content", get(muse_media_content))
-        .route("/v1/videos/:id/content", get(muse_media_content))
+        .route("/v1/videos/:id/content", get(proxy_video_content))
         .route(
             "/v1/videos/:request_id",
             get(proxy_grok_video_status).delete(muse_media_cancel),
@@ -7213,6 +7221,35 @@ async fn proxy_grok_videos_generations(
     )
     .await
     .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error))
+}
+
+async fn proxy_response_resource(
+    State(state): State<ServerState>,
+    method: Method,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, InferenceApiError> {
+    let request = inference_request_id(&headers);
+    proxy::lookup_grok_response(state, headers, id, method == Method::DELETE)
+        .await
+        .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request, error))
+}
+
+async fn proxy_video_content(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, InferenceApiError> {
+    let request = inference_request_id(&headers);
+    proxy::forward_grok_media(
+        state,
+        Method::GET,
+        format!("/videos/{id}/content"),
+        headers,
+        Bytes::new(),
+    )
+    .await
+    .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request, error))
 }
 
 async fn muse_media_content(

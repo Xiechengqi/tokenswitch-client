@@ -694,6 +694,10 @@ fn canonical_route(path: &str) -> &str {
         "/gemini/v1beta/*path"
     } else if path.starts_with("/gemini/v1/") {
         "/gemini/v1/*path"
+    } else if path.starts_with("/v1/responses/")
+        && !matches!(path, "/v1/responses/compact" | "/v1/responses/input_tokens")
+    {
+        "/v1/responses/:id"
     } else if path.starts_with("/v1/images/files/") {
         "/v1/images/files/:token"
     } else if matches!(
@@ -769,6 +773,12 @@ fn inference_route_info(path: &str) -> Option<InferenceRouteInfo> {
             "codex",
             "openai",
             "responses_compact",
+            InferenceSurface::OpenAi,
+        ),
+        "/v1/responses/:id" => (
+            "codex",
+            "openai",
+            "response_resource",
             InferenceSurface::OpenAi,
         ),
         "/v1/responses/input_tokens" | "/responses/input_tokens" => (

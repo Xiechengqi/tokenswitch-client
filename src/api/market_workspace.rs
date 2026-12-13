@@ -350,6 +350,7 @@ fn inference_path(route: &str) -> bool {
             | "/codex/v1/responses/compact"
             | "/backend-api/codex/responses"
             | "/backend-api/codex/responses/compact"
+            | "/v1/responses/:id"
             | "/v1/responses/input_tokens"
             | "/responses/input_tokens"
             | "/alpha/search"

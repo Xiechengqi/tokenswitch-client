@@ -1,5 +1,7 @@
 mod claude_compression;
 mod devin;
+pub(crate) mod grok_resources;
+pub(crate) mod grok_voice;
 pub(crate) mod muse_cli;
 pub(crate) mod muse_web;
 use super::sse_transport::replace_first_sse_data_payload;
@@ -2951,7 +2953,7 @@ async fn forward_with_attempt_inner(
             None
         };
         let accounts_for_selection = state.accounts_snapshot().await;
-        let execution = if let Some(execution) = attempt_context.execution.clone() {
+        let mut execution = if let Some(execution) = attempt_context.execution.clone() {
             if let Some(share_id) = request_context.share_id.as_deref() {
                 let shares = state.shares.read().await;
                 ensure_execution_matches_share_binding(&execution, &shares, app, share_id)?;
@@ -2995,9 +2997,14 @@ async fn forward_with_attempt_inner(
                 "The Muse profile does not support this operation",
             ));
         }
-        if execution.driver_is("oauth.grok_responses") {
-            super::grok::ensure_route_supported(route)?;
-        }
+        // A local Grok compaction is a single normal inference on the bound account.
+        let grok_inference_route = if execution.driver_is("oauth.grok_responses")
+            && route == ProxyRoute::CodexResponsesCompact
+        {
+            ProxyRoute::CodexResponses
+        } else {
+            route
+        };
         if route == ProxyRoute::Gemini {
             validate_gemini_action(&execution.stored, gemini_path.as_deref())?;
         }
@@ -3565,6 +3572,27 @@ async fn forward_with_attempt_inner(
             adapter_request.body =
                 super::remote_image::inline_codex_remote_images(&adapter_request.body).await?;
         }
+        let mut grok_resource = grok_resources::prepare(
+            &state,
+            &execution,
+            &headers,
+            route,
+            &mut adapter_request,
+            attempt_context.request_memory(),
+        )
+        .await?;
+        let _grok_resource_memory = grok_resource
+            .as_ref()
+            .zip(attempt_context.request_memory())
+            .map(|(write, budget)| {
+                budget
+                    .reserve(
+                        RequestMemoryComponent::NormalizedBody,
+                        write.retained_bytes(),
+                    )
+                    .map_err(|e| e.into_proxy_error())
+            })
+            .transpose()?;
         let grok_contract = if execution.driver_is("oauth.grok_responses") {
             refresh_execution_managed_account_if_needed(&state, &execution).await?;
             let cli_profile = grok_cli_profile(&execution);
@@ -3579,7 +3607,7 @@ async fn forward_with_attempt_inner(
             let contract = match super::grok::apply_forward_contract_with_reasoning_capability(
                 &mut adapter_request.body,
                 &headers,
-                route,
+                grok_inference_route,
                 request_context.session_id.as_deref(),
                 preserved_session_id,
                 tenant_scope.as_deref(),
@@ -3678,7 +3706,8 @@ async fn forward_with_attempt_inner(
                     }
                 }
             }
-            let mut url = execution.resolve_endpoint(route, gemini_path, &adapter_request)?;
+            let mut url =
+                execution.resolve_endpoint(grok_inference_route, gemini_path, &adapter_request)?;
             if execution.driver_is("oauth.grok_responses") {
                 url = super::grok::chat_upstream_url(&url, grok_cli_profile(&execution));
             }
@@ -3844,6 +3873,8 @@ async fn forward_with_attempt_inner(
                 );
             }
             if execution.driver_is("oauth.grok_responses") {
+                execution.grok_wire =
+                    Some(require_grok_wire(&execution, &accounts, &target_headers)?);
                 grok_catalog_hint = crate::state::GrokCatalogHint::capture(
                     &execution.plan,
                     &accounts,
@@ -5337,12 +5368,14 @@ async fn forward_with_attempt_inner(
                         )),
                     )
                 });
-            let grok_search_identity = execution.managed_account_identity_target().and_then(
-                |(provider_type, account_id, auth_identity_generation)| {
-                    (provider_type == ProviderType::GrokOAuth)
-                        .then(|| (account_id.to_string(), auth_identity_generation))
-                },
-            );
+            let grok_search_identity =
+                execution
+                    .managed_account_identity_target()
+                    .and_then(|(_, account_id, _)| {
+                        execution
+                            .grok_wire
+                            .map(|wire| (account_id.to_string(), wire))
+                    });
             let mandatory_semantic_contract = bedrock_response
                 || execution.plan.coding_plan.is_some()
                 || matches!(
@@ -6174,6 +6207,9 @@ async fn forward_with_attempt_inner(
                     adapter_request.responses_tool_context.clone(),
                     adapter_request.downstream_include_usage,
                 );
+            if let Some(write) = grok_resource.take() {
+                stream_transform.store_grok_response(write);
+            }
             if public_gemini_generation {
                 // Only a Router share can stop polling at finishReason. Local callers
                 // still see every native event immediately, including before EOF.
@@ -7425,6 +7461,22 @@ async fn forward_with_attempt_inner(
         let (rewritten, grok_version_gate_rewritten) =
             maybe_rewrite_grok_cli_version_gate_body(status, &stored, bytes);
         bytes = rewritten;
+        let mut grok_context_window = None;
+        if stored.provider_type == ProviderType::GrokOAuth && status == StatusCode::BAD_REQUEST {
+            let class = super::classify_grok_error(status, &response_headers, &bytes);
+            if let super::GrokError::Context(limit) = class {
+                let error = json!({"error": {
+                    "message": class.message(),
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded",
+                    "param": "input"
+                }});
+                bytes = Bytes::from(error.to_string());
+                preserve_content_encoding = false;
+                content_type = Some("application/json".into());
+                grok_context_window = limit;
+            }
+        }
         if version_gate_rewritten || grok_version_gate_rewritten {
             preserve_content_encoding = false;
         }
@@ -7971,6 +8023,17 @@ async fn forward_with_attempt_inner(
         if let Some(error) = claude_thread_commit_error {
             return Err(error);
         }
+        let bytes = if let Some(write) = grok_resource.filter(|_| status.is_success()) {
+            preserve_content_encoding = false;
+            content_type = Some("application/json".into());
+            retain_request_bytes(
+                write.json(&bytes)?,
+                attempt_context.request_memory(),
+                RequestMemoryComponent::NormalizedEvent,
+            )?
+        } else {
+            bytes
+        };
         let mut response = Response::new(Body::from(bytes));
         *response.status_mut() = status;
         if let Some(content_type) = content_type {
@@ -7984,6 +8047,11 @@ async fn forward_with_attempt_inner(
             }
         }
         copy_safe_upstream_response_headers(&response_headers, &mut response);
+        if let Some(window) = grok_context_window {
+            response
+                .headers_mut()
+                .insert("x-grok-context-window", HeaderValue::from(window));
+        }
         return Ok(super::value_metering::response(
             response,
             value_attempt_guard,
@@ -8072,6 +8140,7 @@ pub(crate) async fn forward_admitted_responses_ws(
     }
     if execution.driver_is("oauth.grok_responses") {
         super::grok::ensure_route_supported(ingress_route)?;
+        request_context.session_id = grok_resources::session(&headers);
         ensure_grok_account_capability(&state, &execution, GrokAccountCapability::Websocket)
             .await?;
     }
@@ -8824,7 +8893,10 @@ async fn forward_grok_media_for_test_surface(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    super::grok::validate_media_request(&method, &upstream_path)?;
+    let content_path = upstream_path
+        .strip_suffix("/content")
+        .filter(|_| method == Method::GET);
+    super::grok::validate_media_request(&method, content_path.unwrap_or(&upstream_path))?;
     let wire_body_len = body.len();
     let mut request_memory =
         GrokMediaRequestMemory::new(state.request_body_limits.memory_budget_bytes, wire_body_len)?;
@@ -8846,23 +8918,24 @@ async fn forward_grok_media_for_test_surface(
         .share_id
         .clone()
         .unwrap_or_else(|| format!("test-share:{provider_id}"));
-    let sticky_media_binding =
-        if let Some(task_id) = super::grok::video_task_id_from_request(&upstream_path, &body) {
-            Some(
-                state
-                    .grok_media_task_binding(
-                        &test_share_id,
-                        request_context.user_email.as_deref(),
-                        GrokMediaTaskKind::VideoGeneration,
-                        &task_id,
-                    )
-                    .await
-                    .map_err(grok_media_task_store_error)?
-                    .ok_or_else(|| grok_media_task_not_found(&task_id))?,
-            )
-        } else {
-            None
-        };
+    let sticky_media_binding = if let Some(task_id) =
+        super::grok::video_task_id_from_request(content_path.unwrap_or(&upstream_path), &body)
+    {
+        Some(
+            state
+                .grok_media_task_binding(
+                    &test_share_id,
+                    request_context.user_email.as_deref(),
+                    GrokMediaTaskKind::VideoGeneration,
+                    &task_id,
+                )
+                .await
+                .map_err(grok_media_task_store_error)?
+                .ok_or_else(|| grok_media_task_not_found(&task_id))?,
+        )
+    } else {
+        None
+    };
     let accounts = state.accounts_snapshot().await;
     let providers = state.providers.read().await;
     let snapshot = state.account_in_flight.snapshot();
@@ -8941,7 +9014,10 @@ pub async fn forward_grok_media(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    super::grok::validate_media_request(&method, &upstream_path)?;
+    let content_path = upstream_path
+        .strip_suffix("/content")
+        .filter(|_| method == Method::GET);
+    super::grok::validate_media_request(&method, content_path.unwrap_or(&upstream_path))?;
     let wire_body_len = body.len();
     let mut request_memory =
         GrokMediaRequestMemory::new(state.request_body_limits.memory_budget_bytes, wire_body_len)?;
@@ -8965,8 +9041,21 @@ pub async fn forward_grok_media(
         .ok_or_else(|| ProxyError::bad_request("Video requests require a Router Share binding"))?;
     if muse_web::bound_to_share(&state, Some(share_id)).await {
         if method == Method::GET {
-            let id = upstream_path.trim_start_matches("/videos/").to_owned();
-            return muse_web::lookup(state, headers, id, "status").await;
+            let id = content_path
+                .unwrap_or(&upstream_path)
+                .trim_start_matches("/videos/")
+                .to_owned();
+            return muse_web::lookup(
+                state,
+                headers,
+                id,
+                if content_path.is_some() {
+                    "content"
+                } else {
+                    "status"
+                },
+            )
+            .await;
         }
         return muse_web::create(state, headers, body, "video", request_context).await;
     }
@@ -8983,23 +9072,24 @@ pub async fn forward_grok_media(
     } else {
         None
     };
-    let sticky_media_binding =
-        if let Some(task_id) = super::grok::video_task_id_from_request(&upstream_path, &body) {
-            Some(
-                state
-                    .grok_media_task_binding(
-                        share_id,
-                        request_context.user_email.as_deref(),
-                        GrokMediaTaskKind::VideoGeneration,
-                        &task_id,
-                    )
-                    .await
-                    .map_err(grok_media_task_store_error)?
-                    .ok_or_else(|| grok_media_task_not_found(&task_id))?,
-            )
-        } else {
-            None
-        };
+    let sticky_media_binding = if let Some(task_id) =
+        super::grok::video_task_id_from_request(content_path.unwrap_or(&upstream_path), &body)
+    {
+        Some(
+            state
+                .grok_media_task_binding(
+                    share_id,
+                    request_context.user_email.as_deref(),
+                    GrokMediaTaskKind::VideoGeneration,
+                    &task_id,
+                )
+                .await
+                .map_err(grok_media_task_store_error)?
+                .ok_or_else(|| grok_media_task_not_found(&task_id))?,
+        )
+    } else {
+        None
+    };
     let shares = state.shares.read().await.clone();
     let accounts_for_selection = state.accounts_snapshot().await;
     let providers = state.providers.read().await;
@@ -9401,7 +9491,7 @@ async fn forward_grok_media_with_execution(
 #[allow(clippy::too_many_arguments)]
 async fn forward_grok_media_with_execution_inner(
     state: ServerState,
-    execution: ProviderExecution,
+    mut execution: ProviderExecution,
     method: Method,
     upstream_path: String,
     headers: HeaderMap,
@@ -9412,6 +9502,15 @@ async fn forward_grok_media_with_execution_inner(
     share_invocation_guard: Option<ShareInFlightGuard>,
     mut request_memory: GrokMediaRequestMemory,
 ) -> Result<Response, ProxyError> {
+    let download = method == Method::GET && upstream_path.ends_with("/content");
+    let upstream_path = if download {
+        if sticky_media_binding.is_none() {
+            return Err(ProxyError::bad_request("Missing Grok video binding"));
+        }
+        upstream_path.strip_suffix("/content").unwrap().to_string()
+    } else {
+        upstream_path
+    };
     let mut value_attempt = None;
     let stored = execution.runtime_stored_view();
     let started = Instant::now();
@@ -9513,14 +9612,15 @@ async fn forward_grok_media_with_execution_inner(
     if request_context.operation == InferenceOperation::VideoStatus {
         request_context.media_task_id = upstream_path.rsplit('/').next().map(str::to_string);
     }
-    if request_context.operation != InferenceOperation::VideoStatus {
+    if download || request_context.operation != InferenceOperation::VideoStatus {
         ensure_grok_media_policy(&state, &execution, share_id.as_deref(), capability).await?;
     }
     let provider_probe = request_context.is_health_check
         && share_id
             .as_deref()
             .is_some_and(|share_id| share_id.starts_with("test-share:"));
-    if !provider_probe && request_context.operation != InferenceOperation::VideoStatus {
+    if !provider_probe && (download || request_context.operation != InferenceOperation::VideoStatus)
+    {
         ensure_grok_account_capability(&state, &execution, capability).await?;
     }
     if let Err(error) = refresh_execution_managed_account_if_needed(&state, &execution).await {
@@ -9585,6 +9685,7 @@ async fn forward_grok_media_with_execution_inner(
         execution.apply_auth(&mut target_headers, &mut url, &materialized_auth)?;
         apply_account_header_overrides(&mut target_headers, &stored, &accounts)?;
         execution.finalize_outbound_identity(&mut target_headers)?;
+        execution.grok_wire = Some(require_grok_wire(&execution, &accounts, &target_headers)?);
 
         let mut request = http_client
             .request(method.clone(), &url)
@@ -9677,13 +9778,14 @@ async fn forward_grok_media_with_execution_inner(
         }
         let retry_wait = timing.as_ref().map(|timing| timing.wait(WaitKind::Retry));
         drop(upstream);
-        if let Err(error) = state
-            .refresh_managed_account_now_for_generation(
-                provider_type,
-                account_id,
-                expected_generation,
-            )
-            .await
+        if let Err(error) = refresh_wire_credential(
+            &state,
+            &execution,
+            provider_type,
+            account_id,
+            expected_generation,
+        )
+        .await
         {
             mark_managed_account_auth_cooldown(
                 &state,
@@ -9889,7 +9991,7 @@ async fn forward_grok_media_with_execution_inner(
     }
     let mut preserve_content_encoding = decoded.preserve_content_encoding;
     let (mut response_body, version_gate_rewritten) =
-        maybe_rewrite_grok_cli_version_gate_body(status, &stored, decoded.body);
+        rewrite_grok_cli_version_gate_for_transport(status, &stored, decoded.body, "media");
     if version_gate_rewritten {
         preserve_content_encoding = false;
     }
@@ -10068,19 +10170,38 @@ async fn forward_grok_media_with_execution_inner(
         provider_outcome_from_status(status_code),
     )
     .await;
+    // The status request can succeed while the result is pending or its URL is invalid.
+    // Preserve the upstream task state and report the actual download outcome to the caller.
+    let content = if download && status.is_success() {
+        Some(
+            super::grok::media::download(
+                &response_body,
+                upstream_path.trim_start_matches("/videos/"),
+                (account_in_flight_guard, share_invocation_guard),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let download_error = content.as_ref().and_then(|r| r.as_ref().err());
     request_context.stream_status = request_context.media_status.clone();
-    request_context.error_message =
-        (!status.is_success()).then(|| format!("Grok media upstream returned HTTP {status_code}"));
+    request_context.error_message = download_error.map(|e| e.message.clone()).or_else(|| {
+        (!status.is_success()).then(|| format!("Grok media upstream returned HTTP {status_code}"))
+    });
     log_usage(
         &state,
         &stored,
-        status_code,
+        download_error.map_or(status_code, |e| e.status.as_u16()),
         started.elapsed().as_millis(),
         media_model,
         TokenUsage::default(),
         request_context,
     )
     .await;
+    if let Some(response) = content {
+        return Ok(super::value_metering::response(response?, value_attempt));
+    }
     let mut response = Response::new(Body::from(response_body));
     *response.status_mut() = status;
     if let Some(content_type) = content_type {
@@ -14411,6 +14532,7 @@ async fn prepare_responses_websocket_target_with_client_headers(
     let mut headers = owned_headers(headers);
     if matches!(mode, ResponsesWebsocketMode::Grok) {
         super::grok::apply_cli_identity_headers(&mut headers, grok_turn_index);
+        super::grok::apply_inference_identity(&mut headers);
     }
     let mut ws_url = if matches!(mode, ResponsesWebsocketMode::Grok) {
         grok_responses_websocket_url(execution)
@@ -14818,6 +14940,28 @@ async fn bridge_responses_websocket_inner(
                                 timing.mark(Milestone::Admission);
                             }
                         }
+                        let message = if let Some(body) = original_response_body.as_ref().filter(|body| {
+                            matches!(mode, ResponsesWebsocketMode::Grok)
+                                && super::grok_resources::has_local_input(body)
+                        }) {
+                            match grok_resources::expand_ws(
+                                state,
+                                &execution,
+                                &request_context,
+                                body,
+                                single_upstream_model.as_deref(),
+                                matches!(message, AxumWsMessage::Binary(_)),
+                            ).await {
+                                Ok(message) => message,
+                                Err(error) => {
+                                    downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error)))
+                                        .await.map_err(|e| ProxyError::bad_gateway(e.to_string()))?;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            message
+                        };
                         let grok_reasoning_capability = if raw_starts_response
                             && matches!(mode, ResponsesWebsocketMode::Grok)
                         {
@@ -15096,8 +15240,7 @@ async fn bridge_responses_websocket_inner(
                                 .await?;
                             }
                             let grok_tool_context = matches!(mode, ResponsesWebsocketMode::Grok)
-                                .then(|| transforms::responses_tool_context(requested_response_body))
-                                .filter(transforms::ResponsesToolContext::requires_grok_emulation);
+                                .then(|| transforms::responses_tool_context(requested_response_body));
                             output_patcher.begin_response(
                                 previous_response_cache_scope.map(|scope| {
                                     PreviousResponseCacheWriteContext::from_body(
@@ -16291,8 +16434,7 @@ async fn bridge_responses_websocket_inner(
                             }
                             output_patcher.begin_response(
                                 None,
-                                Some(transforms::responses_tool_context(&retry_body))
-                                    .filter(transforms::ResponsesToolContext::requires_grok_emulation),
+                                Some(transforms::responses_tool_context(&retry_body)),
                             );
                             active_response_body = Some(retry_body);
                             response_repeat_tracker = Some(ResponsesRepeatTracker::default());
@@ -17247,6 +17389,16 @@ async fn connect_responses_websocket(
         }
         let wait = timing.as_ref().map(|timing| timing.wait(WaitKind::Headers));
         if matches!(mode, ResponsesWebsocketMode::Grok) {
+            execution.grok_wire =
+                wire_grok_credential(execution, &state.accounts_snapshot().await, headers);
+            if execution.grok_wire.is_none() {
+                return Err(ResponsesWebsocketConnectFailure {
+                    error: ProxyError::conflict(
+                        "Grok WebSocket credentials changed before handshake",
+                    ),
+                    fallback_source: None,
+                });
+            }
             crate::domain::grok_cli::trace_outbound(
                 "ws_handshake",
                 ws_url,
@@ -17338,13 +17490,14 @@ async fn connect_responses_websocket(
                     .request_memory()
                     .and_then(RequestMemoryBudget::timing);
                 let retry_wait = timing.as_ref().map(|timing| timing.wait(WaitKind::Retry));
-                let refresh_result = state
-                    .refresh_managed_account_now_for_generation(
-                        provider_type,
-                        account_id,
-                        expected_generation,
-                    )
-                    .await;
+                let refresh_result = refresh_wire_credential(
+                    state,
+                    execution,
+                    provider_type,
+                    account_id,
+                    expected_generation,
+                )
+                .await;
                 drop(retry_wait);
                 if let Err(error) = refresh_result {
                     mark_managed_account_auth_cooldown(
@@ -17500,6 +17653,7 @@ struct CodexHttpRelayPolicy {
 struct PreparedCodexHttpFallbackTarget {
     codex_policy: Option<super::codex_request_policy::CodexRequestPolicyMetadata>,
     grok_catalog_hint: Option<crate::state::GrokCatalogHint>,
+    grok_wire: Option<crate::state::GrokWireCredential>,
     http_client: reqwest::Client,
     url: String,
     headers: Vec<(String, String)>,
@@ -17648,6 +17802,7 @@ fn run_codex_websocket_http_fallback<'a>(
                 if let Some(turn) = active_usage_turn.as_mut() {
                     turn.codex_hosted_image_scope = target.codex_hosted_image_scope.take();
                 }
+                execution.grok_wire = target.grok_wire;
                 let grok_catalog_hint = target.grok_catalog_hint.take();
                 let codex_policy = target.codex_policy.take();
                 let request = build_codex_http_fallback_request(target)?;
@@ -17818,6 +17973,7 @@ fn run_codex_websocket_http_fallback<'a>(
             }
             let status = upstream.status();
             let response_headers = upstream.headers().clone();
+            maybe_update_grok_entitlement(state, execution, &response_headers).await;
             if status == StatusCode::UNAUTHORIZED && !attempt_context.auth_refresh_attempted() {
                 let Some((provider_type, account_id, expected_generation)) =
                     execution.managed_account_identity_target()
@@ -17878,13 +18034,14 @@ fn run_codex_websocket_http_fallback<'a>(
                 };
                 *attempt_context = next_attempt;
                 drop(upstream);
-                let refresh_result = state
-                    .refresh_managed_account_now_for_generation(
-                        provider_type,
-                        account_id,
-                        expected_generation,
-                    )
-                    .await;
+                let refresh_result = refresh_wire_credential(
+                    state,
+                    execution,
+                    provider_type,
+                    account_id,
+                    expected_generation,
+                )
+                .await;
                 if let Err(error) = refresh_result {
                     mark_managed_account_auth_cooldown(
                         state,
@@ -18171,11 +18328,17 @@ fn run_codex_websocket_http_fallback<'a>(
                     provider_outcome_from_status(status.as_u16()),
                 )
                 .await;
-                let message = if execution.driver_is("oauth.grok_responses")
-                    && is_grok_cli_version_gate_message(&upstream_error_message(&body))
-                {
+                let class = if execution.driver_is("oauth.grok_responses") {
+                    super::classify_grok_error(status, &response_headers, &body)
+                } else {
+                    super::GrokError::Other
+                };
+                let context_error = matches!(class, super::GrokError::Context(_));
+                let message = if context_error {
+                    class.message().unwrap().to_string()
+                } else if class == super::GrokError::Version {
                     record_grok_cli_version_gate(&stored, "websocket_http_fallback");
-                    grok_cli_version_gate_admin_message()
+                    grok_cli_version_gate_admin_message("websocket_http_fallback")
                 } else {
                     format!(
                         "Responses HTTP fallback upstream returned HTTP {}",
@@ -18194,7 +18357,11 @@ fn run_codex_websocket_http_fallback<'a>(
                     source,
                     Vec::new(),
                     error,
-                    "upstream_http_error",
+                    if context_error {
+                        "context_length_exceeded"
+                    } else {
+                        "upstream_http_error"
+                    },
                     None,
                     active_usage_turn,
                 )
@@ -18939,6 +19106,9 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
     Ok(PreparedCodexHttpFallbackTarget {
         codex_policy,
         grok_catalog_hint,
+        grok_wire: grok
+            .then(|| require_grok_wire(execution, &accounts, &headers))
+            .transpose()?,
         http_client: state.http_client().await,
         url,
         headers,
@@ -20858,11 +21028,18 @@ async fn responses_websocket_connect_error(
         let stored = execution.runtime_stored_view();
         maybe_update_grok_entitlement(state, execution, &headers).await;
         maybe_mark_grok_cooldown(state, execution, status, &headers, &body).await;
-        if is_grok_cli_version_gate_message(&upstream_error_message(&body)) {
+        let class = super::classify_grok_error(status, &headers, &body);
+        if let super::GrokError::Context(_) = class {
+            return ProxyError {
+                status,
+                message: class.message().unwrap().to_owned(),
+            };
+        }
+        if class == super::GrokError::Version {
             record_grok_cli_version_gate(&stored, "websocket_handshake");
             return ProxyError {
                 status,
-                message: grok_cli_version_gate_admin_message(),
+                message: grok_cli_version_gate_admin_message("websocket_handshake"),
             };
         }
     }
@@ -21496,6 +21673,20 @@ async fn mark_managed_account_auth_cooldown(
     else {
         return;
     };
+    if provider_type == ProviderType::GrokOAuth {
+        if let Some(wire) = execution.grok_wire {
+            state
+                .mark_grok_cooldown(
+                    requested_account_id,
+                    wire,
+                    (crate::infra::time::now_ms() as i64)
+                        .saturating_add(DEFAULT_UPSTREAM_AUTH_FAILURE_COOLDOWN_MS),
+                    format!("Grok OAuth authentication rejected ({source})"),
+                )
+                .await;
+        }
+        return;
+    }
     mark_managed_account_auth_cooldown_for_target(
         state,
         provider_type,
@@ -21595,6 +21786,51 @@ fn upstream_rate_limit_until(
     Some(super::bounded_upstream_rate_limit_until(now, until))
 }
 
+fn require_grok_wire(
+    execution: &ProviderExecution,
+    accounts: &AccountStore,
+    headers: &[(String, String)],
+) -> Result<crate::state::GrokWireCredential, ProxyError> {
+    wire_grok_credential(execution, accounts, headers)
+        .ok_or_else(|| ProxyError::conflict("Grok credential changed before request"))
+}
+
+fn wire_grok_credential(
+    execution: &ProviderExecution,
+    accounts: &AccountStore,
+    headers: &[(String, String)],
+) -> Option<crate::state::GrokWireCredential> {
+    let (ProviderType::GrokOAuth, id, identity) = execution.managed_account_identity_target()?
+    else {
+        return None;
+    };
+    crate::state::GrokWireCredential::capture(
+        accounts,
+        id,
+        identity,
+        bearer_token_from_owned_headers(headers),
+    )
+}
+
+async fn refresh_wire_credential(
+    state: &ServerState,
+    execution: &ProviderExecution,
+    provider_type: ProviderType,
+    id: &str,
+    generation: u64,
+) -> Result<(), ManagedAccountRefreshError> {
+    if provider_type == ProviderType::GrokOAuth {
+        let wire = execution
+            .grok_wire
+            .ok_or(ManagedAccountRefreshError::IdentityChanged { provider_type })?;
+        state.refresh_rejected_grok_credential(id, wire).await
+    } else {
+        state
+            .refresh_managed_account_now_for_generation(provider_type, id, generation)
+            .await
+    }
+}
+
 async fn maybe_mark_grok_cooldown(
     state: &ServerState,
     execution: &ProviderExecution,
@@ -21605,27 +21841,26 @@ async fn maybe_mark_grok_cooldown(
     if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return;
     }
-    let Some((ProviderType::GrokOAuth, account_id, auth_identity_generation)) =
+    let Some((ProviderType::GrokOAuth, account_id, _)) =
         execution.managed_account_identity_target()
     else {
         return;
     };
-    if status == StatusCode::FORBIDDEN && super::grok::is_content_refusal(headers, body) {
+    if !matches!(
+        super::classify_grok_error(status, headers, body),
+        super::GrokError::Authentication | super::GrokError::Forbidden
+    ) {
         return;
     }
     let now = crate::infra::time::now_ms() as i64;
     let Some((until, message)) = super::grok::parse_cooldown_until_ms(status, headers, now) else {
         return;
     };
-    state
-        .mark_account_rate_limited_until_if_current(
-            account_id,
-            ProviderType::GrokOAuth,
-            auth_identity_generation,
-            until,
-            Some(message),
-        )
-        .await;
+    if let Some(wire) = execution.grok_wire {
+        state
+            .mark_grok_cooldown(account_id, wire, until, message)
+            .await;
+    }
 }
 
 async fn maybe_update_grok_entitlement(
@@ -21633,7 +21868,7 @@ async fn maybe_update_grok_entitlement(
     execution: &ProviderExecution,
     headers: &HeaderMap,
 ) {
-    let Some((ProviderType::GrokOAuth, account_id, auth_identity_generation)) =
+    let Some((ProviderType::GrokOAuth, account_id, _)) =
         execution.managed_account_identity_target()
     else {
         return;
@@ -21643,16 +21878,17 @@ async fn maybe_update_grok_entitlement(
     if subscription_level.is_none() && entitlement_status.is_none() {
         return;
     }
-    state
-        .update_account_entitlement_snapshot_if_current(
-            account_id,
-            ProviderType::GrokOAuth,
-            auth_identity_generation,
-            subscription_level,
-            entitlement_status,
-            crate::infra::time::now_ms() as i64,
-        )
-        .await;
+    if let Some(wire) = execution.grok_wire {
+        state
+            .update_grok_entitlement(
+                account_id,
+                wire,
+                subscription_level,
+                entitlement_status,
+                crate::infra::time::now_ms() as i64,
+            )
+            .await;
+    }
 }
 
 #[path = "forwarder/opencode_zen_document.rs"]
@@ -29432,24 +29668,32 @@ fn maybe_rewrite_grok_cli_version_gate_body(
     stored: &StoredProvider,
     body: Bytes,
 ) -> (Bytes, bool) {
+    rewrite_grok_cli_version_gate_for_transport(status, stored, body, "http")
+}
+
+fn rewrite_grok_cli_version_gate_for_transport(
+    status: StatusCode,
+    stored: &StoredProvider,
+    body: Bytes,
+    transport: &'static str,
+) -> (Bytes, bool) {
     if stored.provider_type != ProviderType::GrokOAuth
         || !(status.is_client_error() || status.is_server_error())
     {
         return (body, false);
     }
-    let upstream_message = upstream_error_message(&body);
-    if !is_grok_cli_version_gate_message(&upstream_message) {
+    if super::classify_grok_error(status, &HeaderMap::new(), &body) != super::GrokError::Version {
         return (body, false);
     }
 
-    record_grok_cli_version_gate(stored, "http");
-    let admin_message = grok_cli_version_gate_admin_message();
+    record_grok_cli_version_gate(stored, transport);
+    let admin_message = grok_cli_version_gate_admin_message(transport);
     let bytes = rewrite_error_message_body(&body, &admin_message, "grok_cli_version_gate")
         .unwrap_or_else(|| Bytes::from(admin_message));
     (bytes, true)
 }
 
-fn is_grok_cli_version_gate_message(message: &str) -> bool {
+pub(super) fn is_grok_cli_version_gate_message(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("x-grok-client-version")
         || message.contains("grok-shell@latest")
@@ -29467,20 +29711,33 @@ fn is_grok_cli_version_gate_message(message: &str) -> bool {
             .any(|marker| message.contains(marker)))
 }
 
+fn grok_version_for_transport(transport: &str) -> String {
+    if transport == "media" {
+        crate::domain::grok_cli::grok_cli_version()
+    } else {
+        crate::domain::grok_cli::inference_identity().0
+    }
+}
+
 fn record_grok_cli_version_gate(stored: &StoredProvider, transport: &'static str) {
     tracing::error!(
         provider_id = %stored.provider.id,
-        cli_version = %crate::domain::grok_cli::grok_cli_version(),
+        cli_version = %grok_version_for_transport(transport),
         transport,
-        "Grok OAuth upstream rejected the advertised Grok CLI version; set TOKENSWITCH_GROK_CLI_VERSION or TOKENSWITCH_GROK_CLI_USER_AGENT to a currently accepted value"
+        "Grok OAuth upstream rejected the configured CLI profile"
     );
     crate::metrics::record_grok_cli_version_gate();
 }
 
-fn grok_cli_version_gate_admin_message() -> String {
+fn grok_cli_version_gate_admin_message(transport: &str) -> String {
+    let setting = if transport != "media" && crate::domain::grok_cli::unified() {
+        "TOKENSWITCH_GROK_CLI_PROFILE or select the standard profile with TOKENSWITCH_GROK_CLI_VERSION"
+    } else {
+        "TOKENSWITCH_GROK_CLI_VERSION and TOKENSWITCH_GROK_CLI_USER_AGENT"
+    };
     format!(
-        "Grok OAuth upstream rejected the advertised Grok CLI version (currently {}). tokenswitch-client admin: bump TOKENSWITCH_GROK_CLI_VERSION or TOKENSWITCH_GROK_CLI_USER_AGENT to a currently accepted Grok CLI identity.",
-        crate::domain::grok_cli::grok_cli_version()
+        "Grok OAuth upstream rejected the advertised Grok CLI version (currently {}). The tokenswitch-client admin should review {setting}.",
+        grok_version_for_transport(transport)
     )
 }
 
@@ -29839,18 +30096,22 @@ async fn record_grok_capability_evidence(
     execution: &ProviderExecution,
     capability: GrokAccountCapability,
 ) {
-    let Some((ProviderType::GrokOAuth, account_id, auth_identity_generation)) =
+    let Some((ProviderType::GrokOAuth, account_id, _)) =
         execution.managed_account_identity_target()
     else {
         return;
     };
+    let Some(wire) = execution.grok_wire else {
+        return;
+    };
     if let Err(error) = state
-        .record_grok_capability_evidence_if_current(
+        .observe_grok_credential(
             account_id,
-            ProviderType::GrokOAuth,
-            auth_identity_generation,
+            wire,
             capability,
+            crate::domain::accounts::capability_evidence::AccountCapabilityObservationState::Supported,
             "upstream_success",
+            None,
         )
         .await
     {
@@ -29872,22 +30133,22 @@ async fn record_grok_media_capability_observation(
     let Some((observation_state, reason)) = grok_media_capability_observation(status, body) else {
         return;
     };
-    let Some((ProviderType::GrokOAuth, account_id, auth_identity_generation)) =
+    let Some((ProviderType::GrokOAuth, account_id, _)) =
         execution.managed_account_identity_target()
     else {
         return;
     };
+    let Some(wire) = execution.grok_wire else {
+        return;
+    };
     if let Err(error) = state
-        .record_grok_capability_observation_if_current(
+        .observe_grok_credential(
             account_id,
+            wire,
             capability,
-            crate::state::CurrentAccountCapabilityObservation {
-                provider_type: ProviderType::GrokOAuth,
-                auth_identity_generation,
-                state: observation_state,
-                source: "media_response",
-                reason: Some(reason),
-            },
+            observation_state,
+            "media_response",
+            Some(reason),
         )
         .await
     {
@@ -30083,6 +30344,7 @@ async fn next_unauthorized_attempt(
         } else {
             force_refresh_execution_auth(
                 state,
+                execution,
                 provider_type,
                 account_id,
                 expected_generation,
@@ -30131,6 +30393,7 @@ async fn next_unauthorized_attempt(
 
 async fn force_refresh_execution_auth(
     state: &ServerState,
+    execution: &ProviderExecution,
     provider_type: ProviderType,
     account_id: &str,
     expected_auth_identity_generation: u64,
@@ -30148,14 +30411,15 @@ async fn force_refresh_execution_auth(
             .map(|_| ())
             .map_err(copilot_upstream_auth_error_to_proxy_error)
     } else {
-        state
-            .refresh_managed_account_now_for_generation(
-                provider_type,
-                account_id,
-                expected_auth_identity_generation,
-            )
-            .await
-            .map_err(managed_account_refresh_error_to_proxy_error)
+        refresh_wire_credential(
+            state,
+            execution,
+            provider_type,
+            account_id,
+            expected_auth_identity_generation,
+        )
+        .await
+        .map_err(managed_account_refresh_error_to_proxy_error)
     }
 }
 
@@ -32842,7 +33106,7 @@ struct StreamForwardState {
     codex_pending_function_call_patcher: CodexPendingFunctionCallPatcher,
     codex_custom_tool_stream_patcher: CodexCustomToolStreamPatcher,
     grok_responses_sse: Option<Box<super::grok::GrokResponsesSseInspector>>,
-    grok_search_identity: Option<(String, u64)>,
+    grok_search_identity: Option<(String, crate::state::GrokWireCredential)>,
     grok_search_observed: bool,
     grok_search_evidence_recorded: bool,
     grok_reasoning_replay: Option<grok_provider::ReplayStreamWrite>,
@@ -33498,7 +33762,11 @@ impl StreamForwardState {
     }
 
     async fn commit_grok_search_observation(&mut self) {
-        if !self.grok_search_observed
+        if !self
+            .grok_responses_sse
+            .as_ref()
+            .and_then(|observer| observer.terminal_search)
+            .unwrap_or(self.grok_search_observed)
             || self.grok_search_evidence_recorded
             || self.pending_grok_stream_error.is_some()
             || !matches!(
@@ -33510,18 +33778,18 @@ impl StreamForwardState {
         {
             return;
         }
-        let Some((account_id, auth_identity_generation)) = self.grok_search_identity.as_ref()
-        else {
+        let Some((account_id, wire)) = self.grok_search_identity.as_ref() else {
             return;
         };
         match self
             .state
-            .record_grok_capability_evidence_if_current(
+            .observe_grok_credential(
                 account_id,
-                ProviderType::GrokOAuth,
-                *auth_identity_generation,
+                *wire,
                 GrokAccountCapability::Search,
+                crate::domain::accounts::capability_evidence::AccountCapabilityObservationState::Supported,
                 "responses_search_completed",
+                None,
             )
             .await
         {
@@ -35732,6 +36000,7 @@ mod tests {
         let target = PreparedCodexHttpFallbackTarget {
             codex_policy: None,
             grok_catalog_hint: None,
+            grok_wire: None,
             http_client: reqwest::Client::new(),
             url: "https://example.invalid/v1/responses".to_string(),
             headers: vec![
@@ -42496,7 +42765,16 @@ mod tests {
             );
         }
         std::sync::Arc::make_mut(&mut providers.runtime_index).insert_plan_for_test(plan);
-        let execution = ProviderExecution::from_store(&providers, stored).unwrap();
+        let mut execution = ProviderExecution::from_store(&providers, stored).unwrap();
+        let account = accounts
+            .find_for_provider(ProviderType::GrokOAuth, Some(&account_id))
+            .unwrap();
+        execution.grok_wire = crate::state::GrokWireCredential::capture(
+            &accounts,
+            &account_id,
+            account.auth_identity_generation,
+            account.access_token.as_deref(),
+        );
         state.replace_provider_store_for_test(providers).await;
         execution
     }
@@ -44830,6 +45108,7 @@ mod tests {
                 plan,
                 quota_source_fence: None,
                 codex_quota_target: None,
+                grok_wire: None,
             },
         )
     }

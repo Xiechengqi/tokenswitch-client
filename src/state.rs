@@ -352,6 +352,7 @@ impl ClaudeQuotaObservationCommit {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg(test)]
 pub(crate) struct CurrentAccountCapabilityObservation {
     pub provider_type: ProviderType,
     pub auth_identity_generation: u64,
@@ -1085,6 +1086,7 @@ pub struct ServerStateInner {
     device_flow_principals: RwLock<DeviceFlowPrincipalStore>,
     pub(crate) kimi_model_catalogs: crate::proxy::kimi_runtime::KimiModelCatalogCache,
     pub(crate) kimi_thinking_replays: crate::proxy::kimi_runtime::KimiThinkingReplayCache,
+    pub(crate) grok_resources: Arc<crate::proxy::grok_resources::Resources>,
     pub(crate) grok_reasoning_replays: crate::proxy::grok_replay::GrokReplayCache,
     pub(crate) qoder_runtime: crate::proxy::qoder_runtime::QoderRuntimeCache,
     pub(crate) codebuddy_runtime: crate::proxy::codebuddy_runtime::CodeBuddyRuntimeCache,
@@ -7710,6 +7712,7 @@ impl ServerStateInner {
             device_flow_principals: RwLock::new(DeviceFlowPrincipalStore::default()),
             kimi_model_catalogs: crate::proxy::kimi_runtime::KimiModelCatalogCache::default(),
             kimi_thinking_replays: crate::proxy::kimi_runtime::KimiThinkingReplayCache::default(),
+            grok_resources: Default::default(),
             grok_reasoning_replays: crate::proxy::grok_replay::GrokReplayCache::default(),
             qoder_runtime: crate::proxy::qoder_runtime::QoderRuntimeCache::default(),
             codebuddy_runtime: crate::proxy::codebuddy_runtime::CodeBuddyRuntimeCache::default(),
@@ -15506,7 +15509,7 @@ impl ServerStateInner {
             account_id,
             rate_limited_until,
             message,
-            Some((provider_type, auth_identity_generation)),
+            Some((provider_type, auth_identity_generation, None)),
             None,
         )
         .await
@@ -15525,8 +15528,29 @@ impl ServerStateInner {
             account_id,
             rate_limited_until,
             message,
-            Some((provider_type, auth_identity_generation)),
+            Some((provider_type, auth_identity_generation, None)),
             Some(rejected_access_token),
+        )
+        .await
+    }
+
+    pub(crate) async fn mark_grok_cooldown(
+        self: &Arc<Self>,
+        id: &str,
+        credential: GrokWireCredential,
+        until: i64,
+        message: String,
+    ) -> Option<Account> {
+        self.mark_account_rate_limited_until_matching(
+            id,
+            until,
+            Some(message),
+            Some((
+                ProviderType::GrokOAuth,
+                credential.identity,
+                Some(credential),
+            )),
+            None,
         )
         .await
     }
@@ -15536,7 +15560,7 @@ impl ServerStateInner {
         account_id: &str,
         rate_limited_until: i64,
         message: Option<String>,
-        expected_identity: Option<(ProviderType, u64)>,
+        expected_identity: Option<(ProviderType, u64, Option<GrokWireCredential>)>,
         rejected_access_token: Option<&str>,
     ) -> Option<Account> {
         let (before, account) = self
@@ -15546,13 +15570,15 @@ impl ServerStateInner {
                     .iter()
                     .find(|account| account.id == account_id)
                     .cloned();
-                let matches_expected_identity =
-                    expected_identity.is_none_or(|(provider_type, auth_identity_generation)| {
-                        before.as_ref().is_some_and(|account| {
-                            account.provider_type == provider_type
-                                && account.auth_identity_generation == auth_identity_generation
-                        })
-                    });
+                let matches_expected_identity = expected_identity.is_none_or(
+                    |(provider_type, auth_identity_generation, wire)| {
+                        wire.is_none_or(|w| w.matches(accounts, account_id))
+                            && before.as_ref().is_some_and(|account| {
+                                account.provider_type == provider_type
+                                    && account.auth_identity_generation == auth_identity_generation
+                            })
+                    },
+                );
                 let matches_rejected_token =
                     rejected_access_token.is_none_or(|rejected_access_token| {
                         before.as_ref().is_some_and(|account| {
@@ -15768,7 +15794,29 @@ impl ServerStateInner {
             subscription_level,
             entitlement_status,
             updated_at_ms,
-            Some((provider_type, auth_identity_generation)),
+            Some((provider_type, auth_identity_generation, None)),
+        )
+        .await
+    }
+
+    pub(crate) async fn update_grok_entitlement(
+        self: &Arc<Self>,
+        id: &str,
+        credential: GrokWireCredential,
+        level: Option<String>,
+        status: Option<String>,
+        now: i64,
+    ) -> Option<Account> {
+        self.update_account_entitlement_snapshot_matching(
+            id,
+            level,
+            status,
+            now,
+            Some((
+                ProviderType::GrokOAuth,
+                credential.identity,
+                Some(credential),
+            )),
         )
         .await
     }
@@ -15779,21 +15827,23 @@ impl ServerStateInner {
         subscription_level: Option<String>,
         entitlement_status: Option<String>,
         updated_at_ms: i64,
-        expected_identity: Option<(ProviderType, u64)>,
+        expected_identity: Option<(ProviderType, u64, Option<GrokWireCredential>)>,
     ) -> Option<Account> {
         if subscription_level.is_none() && entitlement_status.is_none() {
             return None;
         }
         let account = self
             .mutate_accounts(|accounts| {
-                let matches_expected_identity =
-                    expected_identity.is_none_or(|(provider_type, auth_identity_generation)| {
-                        accounts.accounts.iter().any(|account| {
-                            account.id == account_id
-                                && account.provider_type == provider_type
-                                && account.auth_identity_generation == auth_identity_generation
-                        })
-                    });
+                let matches_expected_identity = expected_identity.is_none_or(
+                    |(provider_type, auth_identity_generation, wire)| {
+                        wire.is_none_or(|w| w.matches(accounts, account_id))
+                            && accounts.accounts.iter().any(|account| {
+                                account.id == account_id
+                                    && account.provider_type == provider_type
+                                    && account.auth_identity_generation == auth_identity_generation
+                            })
+                    },
+                );
                 matches_expected_identity
                     .then(|| {
                         accounts.update_entitlement_snapshot(
@@ -15915,11 +15965,12 @@ impl ServerStateInner {
             crate::domain::accounts::capability_evidence::AccountCapabilityObservationState::Supported,
             source,
             None,
-            Some((provider_type, auth_identity_generation)),
+            Some((provider_type, auth_identity_generation,None)),
         )
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn record_grok_capability_observation_if_current(
         &self,
         account_id: &str,
@@ -15935,6 +15986,31 @@ impl ServerStateInner {
             Some((
                 observation.provider_type,
                 observation.auth_identity_generation,
+                None,
+            )),
+        )
+        .await
+    }
+
+    pub(crate) async fn observe_grok_credential(
+        &self,
+        id: &str,
+        credential: GrokWireCredential,
+        capability: crate::domain::accounts::store::GrokAccountCapability,
+        state: crate::domain::accounts::capability_evidence::AccountCapabilityObservationState,
+        source: &'static str,
+        reason: Option<&'static str>,
+    ) -> anyhow::Result<bool> {
+        self.record_grok_capability_observation_matching(
+            id,
+            capability,
+            state,
+            source,
+            reason,
+            Some((
+                ProviderType::GrokOAuth,
+                credential.identity,
+                Some(credential),
             )),
         )
         .await
@@ -15947,12 +16023,12 @@ impl ServerStateInner {
         state: crate::domain::accounts::capability_evidence::AccountCapabilityObservationState,
         source: &'static str,
         reason: Option<&'static str>,
-        expected_identity: Option<(ProviderType, u64)>,
+        expected_identity: Option<(ProviderType, u64, Option<GrokWireCredential>)>,
     ) -> anyhow::Result<bool> {
         let Some(account) = self.find_account_by_id(account_id).await else {
             return Ok(false);
         };
-        if expected_identity.is_some_and(|(provider_type, auth_identity_generation)| {
+        if expected_identity.is_some_and(|(provider_type, auth_identity_generation, _)| {
             account.provider_type != provider_type
                 || account.auth_identity_generation != auth_identity_generation
         }) {
@@ -15980,12 +16056,13 @@ impl ServerStateInner {
         }
         let account_id = account_id.to_string();
         self.mutate_accounts_immediate(move |accounts| {
-            if expected_identity.is_some_and(|(provider_type, auth_identity_generation)| {
-                accounts
-                    .find_for_provider(provider_type, Some(&account_id))
-                    .is_none_or(|account| {
-                        account.auth_identity_generation != auth_identity_generation
-                    })
+            if expected_identity.is_some_and(|(provider_type, auth_identity_generation, wire)| {
+                wire.is_some_and(|w| !w.matches(accounts, &account_id))
+                    || accounts
+                        .find_for_provider(provider_type, Some(&account_id))
+                        .is_none_or(|account| {
+                            account.auth_identity_generation != auth_identity_generation
+                        })
             }) {
                 return false;
             }

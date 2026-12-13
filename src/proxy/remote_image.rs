@@ -427,7 +427,9 @@ fn require_http_image_url(value: &str) -> Result<(), ProxyError> {
     Ok(())
 }
 
-async fn validate_and_pin_url(url: &Url) -> Result<Option<(String, SocketAddr)>, ProxyError> {
+pub(super) async fn validate_and_pin_url(
+    url: &Url,
+) -> Result<Option<(String, SocketAddr)>, ProxyError> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(invalid_image(format!(
             "image URL scheme must be http/https: {}",

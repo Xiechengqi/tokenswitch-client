@@ -14,6 +14,27 @@ pub const GROK_CLI_TOKEN_AUTH: &str = "xai-grok-cli";
 #[cfg(test)]
 pub(crate) static GROK_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+pub(crate) fn unified() -> bool {
+    std::env::var("TOKENSWITCH_GROK_CLI_PROFILE").is_ok_and(|v| v.trim() == "unified")
+}
+
+/// Authentication, quota and media keep their independent identity contracts.
+pub(crate) fn inference_identity() -> (String, String, Option<&'static str>) {
+    identity_for_mode(unified())
+}
+
+fn identity_for_mode(unified: bool) -> (String, String, Option<&'static str>) {
+    if unified {
+        (
+            "2.0.15".to_owned(),
+            "Cursor-CLI/unknown".to_owned(),
+            Some("headless"),
+        )
+    } else {
+        (grok_cli_version(), grok_cli_user_agent(), None)
+    }
+}
+
 pub fn grok_cli_version() -> String {
     std::env::var("TOKENSWITCH_GROK_CLI_VERSION")
         .ok()
@@ -110,6 +131,19 @@ mod tests {
                 std::env::remove_var(self.name);
             }
         }
+    }
+
+    #[test]
+    fn grok_unified_inference_profile_selects_a_consistent_identity() {
+        assert_eq!(
+            identity_for_mode(true),
+            (
+                "2.0.15".into(),
+                "Cursor-CLI/unknown".into(),
+                Some("headless")
+            )
+        );
+        assert_eq!(identity_for_mode(false).2, None);
     }
 
     #[tokio::test]

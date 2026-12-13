@@ -67,12 +67,35 @@ pub(in crate::api) async fn test_provider_inference(
 ) -> Result<Json<ProviderInferenceTestResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let operation = input.operation.trim().to_ascii_lowercase();
+    if matches!(operation.as_str(), "voice_probe" | "realtime_probe") {
+        let execution = resolve_provider_execution_by_key(&state, AppKind::Codex, &id).await?;
+        ensure_stored_provider_outbound_allowed(&state, &execution.stored).await?;
+        let started = std::time::Instant::now();
+        let realtime = operation == "realtime_probe";
+        let status_code = proxy::grok_voice_probe(&state, &execution, realtime)
+            .await
+            .map_err(ApiError::proxy)?;
+        let ok = if realtime {
+            status_code == 101
+        } else {
+            (200..300).contains(&status_code)
+        };
+        return Ok(Json(ProviderInferenceTestResponse {
+            ok,
+            operation,
+            status_code,
+            latency_ms: started.elapsed().as_millis() as u64,
+            content_type: None,
+            body_text: "Endpoint check only. Audio generation and subscription entitlement remain unverified.".to_owned(),
+            body_truncated: false,
+        }));
+    }
     if !matches!(
         operation.as_str(),
         "image_generation" | "image_edit" | "video_generation"
     ) {
         return Err(ApiError::bad_request(
-            "operation must be image_generation, image_edit, or video_generation",
+            "operation must be image_generation, image_edit, video_generation, voice_probe or realtime_probe",
         ));
     }
     let execution = resolve_provider_execution_by_key(&state, AppKind::Codex, &id).await?;
@@ -1577,9 +1600,21 @@ pub(in crate::api) async fn test_provider_inner(
                     .await
                     {
                         Ok(body) => {
-                            grok_model_rejected = grok_probe_model_rejected(status, body.as_ref());
+                            let class = if execution.driver_is("oauth.grok_responses") {
+                                proxy::classify_grok_error(
+                                    response.status(),
+                                    response.headers(),
+                                    &body,
+                                )
+                            } else {
+                                proxy::GrokError::Other
+                            };
+                            grok_model_rejected = class.message().is_none()
+                                && grok_probe_model_rejected(status, body.as_ref());
                             network_error =
-                                Some(redact_provider_test_error(&String::from_utf8_lossy(&body)));
+                                Some(class.message().map(str::to_owned).unwrap_or_else(|| {
+                                    redact_provider_test_error(&String::from_utf8_lossy(&body))
+                                }));
                         }
                         Err(error) => network_error = Some(error),
                     }
@@ -2945,6 +2980,7 @@ fn deepseek_provider_test_response(
 
 #[derive(Debug, Clone)]
 struct GrokReconciliationSnapshot {
+    catalog: Option<serde_json::Value>,
     binding_status: GrokBindingStatus,
     credential_action: GrokCredentialAction,
     credential_reason: String,
@@ -2979,10 +3015,12 @@ async fn grok_reconciliation_snapshot(
                 observed_auth_identity_generation: None,
                 token_refresh_generation: None,
                 capability_evidence: None,
+                catalog: None,
             });
         }
     };
-    let Some(account) = state.find_account_by_id(account_id).await else {
+    let accounts = state.accounts_snapshot().await;
+    let Some(account) = accounts.accounts.iter().find(|a| a.id == account_id) else {
         return Some(GrokReconciliationSnapshot {
             binding_status: GrokBindingStatus::MissingAccount,
             credential_action: GrokCredentialAction::Relogin,
@@ -2991,6 +3029,7 @@ async fn grok_reconciliation_snapshot(
             observed_auth_identity_generation: None,
             token_refresh_generation: None,
             capability_evidence: None,
+            catalog: None,
         });
     };
     let binding_status = if account.provider_type != ProviderType::GrokOAuth {
@@ -3002,17 +3041,33 @@ async fn grok_reconciliation_snapshot(
     };
     let now_ms = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
     let (credential_action, credential_reason) =
-        grok_credential_reconciliation(&account, binding_status, now_ms);
+        grok_credential_reconciliation(account, binding_status, now_ms);
     let capability_evidence =
         crate::domain::accounts::capability_evidence::account_capability_projections(
-            &account, now_ms,
+            account, now_ms,
         )
         .into_iter()
         .find(|projection| {
             projection.capability
                 == crate::domain::accounts::capability_evidence::GROK_CODE_PLAN_CAPABILITY
         });
+    let mapped = match &execution.plan.model_policy {
+        crate::domain::providers::runtime::RuntimeModelPolicy::Single { upstream_model } => {
+            Some(upstream_model.as_str())
+        }
+        _ => None,
+    };
+    let catalog = match accounts
+        .account_incarnation(account_id)
+        .and_then(|incarnation| grok_model_catalog_scope(execution, account, incarnation).ok())
+    {
+        Some(scope) if binding_status == GrokBindingStatus::Current => {
+            Some(crate::clients::oauth::grok_models::diagnostics(&scope, mapped).await)
+        }
+        _ => None,
+    };
     Some(GrokReconciliationSnapshot {
+        catalog,
         binding_status,
         credential_action,
         credential_reason: credential_reason.to_string(),
@@ -3126,6 +3181,13 @@ fn grok_reconciliation_report(
             .zip(after.token_refresh_generation)
             .is_some_and(|(before, after)| after > before);
     Some(GrokProviderReconciliationReport {
+        catalog: after.catalog.clone(),
+        endpoints: serde_json::json!({
+            "models":crate::clients::oauth::grok_models::GROK_MODELS_URL,
+            "responses":format!("{}/responses",crate::domain::grok_cli::GROK_CLI_BASE_URL),
+            "websocket":"wss://api.x.ai/v1/responses","media":crate::proxy::grok_fixed_api_base_url(),
+            "cliVersion":crate::domain::grok_cli::inference_identity().0,
+        }),
         read_only,
         binding_status_before: before.binding_status,
         binding_status_after: after.binding_status,
@@ -4545,12 +4607,16 @@ pub(in crate::api) async fn fetch_bound_grok_model_catalog(
             &scope,
         )
         .await?;
+        let credentials = state.accounts_snapshot().await;
+        let wire = crate::state::GrokWireCredential::capture(
+            &credentials,
+            account_id,
+            expected_generation,
+            account.access_token.as_deref().map(str::trim),
+        )
+        .ok_or_else(|| ApiError::conflict("Grok credential changed during model discovery"))?;
         state
-            .refresh_managed_account_now_for_generation(
-                ProviderType::GrokOAuth,
-                account_id,
-                expected_generation,
-            )
+            .refresh_rejected_grok_credential(account_id, wire)
             .await
             .map_err(map_managed_account_refresh_error)?;
         ensure_stored_provider_outbound_allowed(state, &execution.stored).await?;

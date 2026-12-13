@@ -42,7 +42,11 @@ mod muse;
 pub(crate) mod responses_estimate;
 pub(crate) use gemini_semantics::gemini_rpc_status;
 mod grok;
+pub(crate) use grok::errors::{classify_grok_error, GrokError};
 pub(crate) mod grok_replay;
+pub(crate) mod grok_resources;
+pub(crate) use forwarder::grok_resources::lookup as lookup_grok_response;
+pub(crate) use forwarder::grok_voice::probe as grok_voice_probe;
 mod grok_timing;
 pub(crate) mod kimi;
 pub(crate) mod kimi_runtime;
@@ -595,6 +599,11 @@ impl ProxyError {
     }
 
     pub fn error_code(&self) -> &'static str {
+        if self.status == axum::http::StatusCode::BAD_REQUEST
+            && Some(self.message.as_str()) == GrokError::Context(None).message()
+        {
+            return "context_length_exceeded";
+        }
         if self.status == axum::http::StatusCode::FORBIDDEN
             && self.message == Self::REQUEST_MODEL_REJECTION
         {
