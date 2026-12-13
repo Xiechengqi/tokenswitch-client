@@ -22100,10 +22100,12 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
             Some(value_base_attempt.saturating_add(recovery_attempt.attempt()));
         let runtime = match codebuddy_provider::prepare_runtime(&state, &execution, &bound).await {
             Ok(runtime) => runtime,
-            Err(error)
-                if error.can_refresh_credentials()
-                    && !recovery_attempt.auth_refresh_attempted() =>
-            {
+            Err(
+                error @ CodeBuddyRuntimeError::Upstream {
+                    rejected: Some(rejected),
+                    ..
+                },
+            ) if !recovery_attempt.auth_refresh_attempted() => {
                 if !advance_audited_attempt(
                     &state,
                     route,
@@ -22122,7 +22124,7 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
                 let retry_wait = previous_timing
                     .as_ref()
                     .map(|previous| previous.wait(WaitKind::Retry));
-                recover_codebuddy_auth(&state, &execution, None).await?;
+                recover_codebuddy_auth(&state, &execution, rejected, None).await?;
                 advance_attempt_binding_after_token_refresh(
                     &state,
                     &execution,
@@ -22333,11 +22335,11 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
             Err(CodeBuddyForwardAttemptError::Upstream(error))
                 if error.is_authentication_failure()
                     && !recovery_attempt.auth_refresh_attempted()
+                    && !raw_usage.has_billable_evidence()
                     && (!value_metering
-                        || (!raw_usage.has_billable_evidence()
-                            && value_attempt_guard
-                                .as_ref()
-                                .is_some_and(|g| g.proves_no_usage()))) =>
+                        || value_attempt_guard
+                            .as_ref()
+                            .is_some_and(|g| g.proves_no_usage())) =>
             {
                 settle_value_attempt_before_retry(&mut value_attempt_guard).await;
                 if !advance_audited_attempt(
@@ -22358,7 +22360,16 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
                 let retry_wait = previous_timing
                     .as_ref()
                     .map(|previous| previous.wait(WaitKind::Retry));
-                recover_codebuddy_auth(&state, &execution, Some(&runtime)).await?;
+                recover_codebuddy_auth(
+                    &state,
+                    &execution,
+                    crate::state::BuddyRejectedCredential {
+                        incarnation: runtime.account_incarnation,
+                        token_generation: runtime.token_refresh_generation,
+                    },
+                    Some(&runtime.scope),
+                )
+                .await?;
                 advance_attempt_binding_after_token_refresh(
                     &state,
                     &execution,
@@ -22498,7 +22509,7 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
             Err(CodeBuddyForwardAttemptError::Upstream(error))
                 if error.is_authentication_failure()
                     && !recovery_attempt.auth_refresh_attempted()
-                    && (!value_metering || !raw_usage.has_billable_evidence()) =>
+                    && !raw_usage.has_billable_evidence() =>
             {
                 if let Some(guard) = &value_attempt_guard {
                     guard.mark_upstream_error();
@@ -22522,7 +22533,16 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
                 let retry_wait = previous_timing
                     .as_ref()
                     .map(|previous| previous.wait(WaitKind::Retry));
-                recover_codebuddy_auth(&state, &execution, Some(&runtime)).await?;
+                recover_codebuddy_auth(
+                    &state,
+                    &execution,
+                    crate::state::BuddyRejectedCredential {
+                        incarnation: runtime.account_incarnation,
+                        token_generation: runtime.token_refresh_generation,
+                    },
+                    Some(&runtime.scope),
+                )
+                .await?;
                 advance_attempt_binding_after_token_refresh(
                     &state,
                     &execution,
@@ -22788,9 +22808,6 @@ async fn send_codebuddy_generation(
     }
     let mut response = response;
     let status = response.status();
-    if let Some(guard) = value_attempt_guard {
-        guard.mark_upstream_status(status.as_u16());
-    }
     if !status.is_success() {
         let (body, _body_memory) = read_response_body_limited_with_memory(
             &mut response,
@@ -22810,13 +22827,23 @@ async fn send_codebuddy_generation(
             .map_err(|error| CodeBuddyForwardAttemptError::Proxy(error.into_proxy_error()))?;
         // HTTP errors can still report billable usage. Preserve that evidence
         // before converting their body to a client-safe error.
-        if let Ok(value) = serde_json::from_slice::<Value>(&body) {
-            raw_usage.observe_json(&value);
+        let value = serde_json::from_slice::<Value>(&body).ok();
+        if let Some(value) = &value {
+            raw_usage.observe_json(value);
         }
-        return Err(CodeBuddyForwardAttemptError::Upstream(
-            super::codebuddy::CodeBuddyUpstreamError::from_status_body(status.as_u16(), &body)
-                .with_retry_after(response.headers()),
-        ));
+        let error = super::codebuddy::CodeBuddyUpstreamError::from_status_value(
+            status.as_u16(),
+            &body,
+            value.as_ref(),
+        )
+        .with_retry_after(response.headers());
+        // Only a fully read rejection without generation evidence proves no usage.
+        if !raw_usage.has_billable_evidence() && !error.uncertain_generation {
+            if let Some(guard) = value_attempt_guard {
+                guard.mark_upstream_status(status.as_u16());
+            }
+        }
+        return Err(CodeBuddyForwardAttemptError::Upstream(error));
     }
 
     let mut inner = response.bytes_stream().boxed();
@@ -22955,7 +22982,8 @@ async fn codebuddy_next_wire_chunk(
 async fn recover_codebuddy_auth(
     state: &ServerState,
     execution: &ProviderExecution,
-    runtime: Option<&super::codebuddy_runtime::PreparedCodeBuddyRuntime>,
+    rejected: crate::state::BuddyRejectedCredential,
+    scope: Option<&super::codebuddy_runtime::CodeBuddyRuntimeScope>,
 ) -> Result<(), ProxyError> {
     let (provider_type, account_id, expected_generation) = execution
         .managed_account_identity_target()
@@ -22965,13 +22993,11 @@ async fn recover_codebuddy_auth(
             "CodeBuddy managed account binding has the wrong provider type",
         ));
     }
-    if let Some(runtime) = runtime {
-        state
-            .invalidate_codebuddy_runtime_scope(&runtime.scope)
-            .await;
+    if let Some(scope) = scope {
+        state.invalidate_codebuddy_runtime_scope(scope).await;
     }
     state
-        .refresh_managed_account_now_for_generation(provider_type, account_id, expected_generation)
+        .refresh_rejected_buddy_credential(provider_type, account_id, expected_generation, rejected)
         .await
         .map_err(managed_account_refresh_error_to_proxy_error)
 }
@@ -23573,10 +23599,12 @@ async fn forward_trae_metered(
     request_context.requested_reasoning_effort =
         super::trae::requested_effort_for_diagnostics(&canonical_chat_request);
 
-    let mut auth_recovery_attempted = false;
+    use sha2::Digest as _;
+    let mut retry_incarnation = None;
+    let mut rejected_request = None;
     loop {
         request_context.effective_reasoning_effort = None;
-        if auth_recovery_attempted {
+        if retry_incarnation.is_some() {
             if let Some(previous) = timing.get() {
                 if let Some(next) = timing.begin_for_driver(
                     stored.provider_type,
@@ -23599,16 +23627,28 @@ async fn forward_trae_metered(
                 &execution.plan.runtime_fingerprint,
                 account_id,
                 expected_identity_generation,
+                retry_incarnation,
                 execution.request_timeout(),
             )
             .await
         {
             Ok(runtime) => runtime,
-            Err(error) if error.is_authentication_failure() && !auth_recovery_attempted => {
+            Err(TraeRuntimeError::Upstream {
+                rejected: Some(rejected),
+                ..
+            }) if retry_incarnation.is_none() => {
                 super::value_metering::authentication_rejected(value_attempt).await;
-                auth_recovery_attempted = true;
+                retry_incarnation = Some(rejected.incarnation);
                 let _retry_wait = timing.get().map(|timing| timing.wait(WaitKind::Retry));
-                recover_trae_auth(&state, &execution, None).await?;
+                state
+                    .refresh_rejected_trae_credential(
+                        provider_type,
+                        account_id,
+                        expected_identity_generation,
+                        rejected,
+                    )
+                    .await
+                    .map_err(managed_account_refresh_error_to_proxy_error)?;
                 continue;
             }
             Err(error) => {
@@ -23754,8 +23794,18 @@ async fn forward_trae_metered(
             .await;
         }
 
-        request_context.attempt_count = Some(u32::from(auth_recovery_attempted).saturating_add(1));
+        request_context.attempt_count =
+            Some(u32::from(retry_incarnation.is_some()).saturating_add(1));
         let value_payload = serde_json::to_vec(&payload).map_err(ProxyError::bad_gateway)?;
+        // Catalog refresh may alter native reasoning names, the model's
+        // function or its wire dialect. Never switch any of them on replay.
+        if let Some((digest, lines)) = rejected_request {
+            if sha2::Sha256::digest(&value_payload) != digest || capability.solo.lines != lines {
+                return Err(ProxyError::conflict(
+                    "Trae model contract changed during credential recovery",
+                ));
+            }
+        }
         *value_attempt = super::value_metering::admit(
             &state,
             &execution,
@@ -23780,12 +23830,14 @@ async fn forward_trae_metered(
         {
             Ok(wire) => wire,
             Err(TraeForwardAttemptError::Upstream(error))
-                if error.is_authentication_failure() && !auth_recovery_attempted =>
+                if error.is_authentication_failure() && retry_incarnation.is_none() =>
             {
                 super::value_metering::authentication_rejected(value_attempt).await;
-                auth_recovery_attempted = true;
+                retry_incarnation = Some(runtime.account_incarnation);
+                rejected_request =
+                    Some((sha2::Sha256::digest(&value_payload), capability.solo.lines));
                 let _retry_wait = timing.get().map(|timing| timing.wait(WaitKind::Retry));
-                recover_trae_auth(&state, &execution, Some(&runtime)).await?;
+                recover_trae_auth(&state, &execution, &runtime).await?;
                 continue;
             }
             Err(TraeForwardAttemptError::Upstream(error)) => {
@@ -23843,9 +23895,17 @@ async fn forward_trae_metered(
                     let reservation = trae_reserve(
                         request_memory.as_ref(),
                         RequestMemoryComponent::NormalizedEvent,
-                        retained_json_bytes(&canonical).saturating_mul(2),
+                        retained_json_bytes(&canonical)
+                            .saturating_mul(2)
+                            .saturating_add(
+                                adapter_request.responses_tool_context.retained_bytes(),
+                            ),
                     )?;
-                    Some((canonical.clone(), reservation))
+                    Some((
+                        canonical.clone(),
+                        adapter_request.responses_tool_context.clone(),
+                        reservation,
+                    ))
                 } else {
                     None
                 };
@@ -23865,21 +23925,15 @@ async fn forward_trae_metered(
                     request_memory,
                 })
                 .await?;
-                if let (Some(continuation), Some((canonical, _snapshot_memory))) =
+                if let (Some(continuation), Some((canonical, tools, _snapshot_memory))) =
                     (&continuation, cache_snapshot)
                 {
-                    continuation.store(&canonical)?;
+                    continuation.store(&canonical, &tools)?;
                 }
                 return Ok(response);
             }
-            Err(TraeForwardAttemptError::Upstream(error))
-                if error.is_authentication_failure() && !auth_recovery_attempted =>
-            {
-                super::value_metering::authentication_rejected(value_attempt).await;
-                auth_recovery_attempted = true;
-                let _retry_wait = timing.get().map(|timing| timing.wait(WaitKind::Retry));
-                recover_trae_auth(&state, &execution, Some(&runtime)).await?;
-            }
+            // The aggregate has already observed semantic output. A late
+            // authentication error must never replay generation.
             Err(TraeForwardAttemptError::Upstream(error)) => {
                 let error = error.into_proxy_error();
                 record_qoder_nonstream_failure(
@@ -24019,11 +24073,6 @@ async fn send_trae_generation(
     if let Some(timing) = &forward_timing {
         timing.mark(Milestone::Headers);
     }
-    if !trae_runtime_is_current(state, execution, runtime).await {
-        return Err(TraeForwardAttemptError::Proxy(ProxyError::conflict(
-            "Trae Provider or bound account changed while inference was starting",
-        )));
-    }
     let mut response = response;
     let status = response.status();
     if !status.is_success() {
@@ -24048,11 +24097,25 @@ async fn send_trae_generation(
         ));
     }
 
+    if !trae_runtime_is_current(state, execution, runtime).await {
+        return Err(TraeForwardAttemptError::Proxy(ProxyError::conflict(
+            "Trae Provider or bound account changed while inference was starting",
+        )));
+    }
     let mut inner = response.bytes_stream().boxed();
     let mut decoder = if protocol.raw {
         super::trae::TraeSseDecoder::with_raw(model_id, tool_contract, simulate_tools)
     } else {
-        super::trae::TraeSseDecoder::with_contract(model_id, tool_contract)
+        let mut decoder = super::trae::TraeSseDecoder::with_contract(model_id, tool_contract);
+        if runtime
+            .catalog
+            .capabilities
+            .get(model_id)
+            .is_some_and(|cap| cap.solo.lines)
+        {
+            decoder.enable_verified_lines();
+        }
+        decoder
     };
     decoder
         .attach_memory(request_memory.cloned())
@@ -24071,7 +24134,13 @@ async fn send_trae_generation(
         let timeout = Some(timeout.map_or(remaining, |timeout| timeout.min(remaining)));
         let next = trae_next_wire_chunk(&mut inner, timeout, forward_timing.as_ref()).await?;
         let Some(chunk) = next else {
-            let tail = decoder.finish_classified().map_err(map_trae_decode_error)?;
+            let tail = decoder.finish_classified().map_err(|error| {
+                if decoder.has_semantic_output() {
+                    TraeForwardAttemptError::Proxy(error.into_proxy_error())
+                } else {
+                    map_trae_decode_error(error)
+                }
+            })?;
             observe_trae_canonical(&mut timing_detector, &tail);
             if !trae_runtime_is_current(state, execution, runtime).await {
                 return Err(TraeForwardAttemptError::Proxy(ProxyError::conflict(
@@ -24087,9 +24156,13 @@ async fn send_trae_generation(
             });
         };
         received_chunk = true;
-        let canonical = decoder
-            .push_classified(chunk)
-            .map_err(map_trae_decode_error)?;
+        let canonical = decoder.push_classified(chunk).map_err(|error| {
+            if decoder.has_semantic_output() {
+                TraeForwardAttemptError::Proxy(error.into_proxy_error())
+            } else {
+                map_trae_decode_error(error)
+            }
+        })?;
         observe_trae_canonical(&mut timing_detector, &canonical);
         if !canonical.is_empty() {
             if !trae_runtime_is_current(state, execution, runtime).await {
@@ -24162,7 +24235,7 @@ async fn trae_runtime_is_current(
 async fn recover_trae_auth(
     state: &ServerState,
     execution: &ProviderExecution,
-    runtime: Option<&super::trae_runtime::PreparedTraeRuntime>,
+    runtime: &super::trae_runtime::PreparedTraeRuntime,
 ) -> Result<(), ProxyError> {
     let (provider_type, account_id, expected_generation) = execution
         .managed_account_identity_target()
@@ -24172,11 +24245,17 @@ async fn recover_trae_auth(
             "Trae managed account binding has the wrong provider type",
         ));
     }
-    if let Some(runtime) = runtime {
-        state.invalidate_trae_runtime_scope(&runtime.scope).await;
-    }
+    state.invalidate_trae_runtime_scope(&runtime.scope).await;
     state
-        .refresh_managed_account_now_for_generation(provider_type, account_id, expected_generation)
+        .refresh_rejected_trae_credential(
+            provider_type,
+            account_id,
+            expected_generation,
+            crate::state::TraeRejectedCredential {
+                incarnation: runtime.account_incarnation,
+                token_generation: runtime.token_refresh_generation,
+            },
+        )
         .await
         .map_err(managed_account_refresh_error_to_proxy_error)
 }
@@ -24199,6 +24278,7 @@ fn trae_runtime_error_to_proxy_error(error: TraeRuntimeError) -> ProxyError {
             status_code,
             message,
             retryable,
+            ..
         } => {
             let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
             ProxyError {
@@ -24328,7 +24408,9 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
         RequestMemoryComponent::StreamRetainedState,
         stream_transform.retained_bytes(),
     )?;
+    let mut delivery = TraeDelivery::new(route, adapter_request.downstream_include_usage);
     let first_transformed = trae_transform(
+        &delivery,
         &mut stream_transform,
         first_canonical.clone(),
         wire.decoder.is_terminal(),
@@ -24338,6 +24420,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
     if wire.decoder.is_terminal() && stream_transform.chat_outcome().failure.is_none() {
         trae_store_continuation(
             continuation.as_ref(),
+            &adapter_request.responses_tool_context,
             &wire.decoder,
             request_memory.as_ref(),
         )?;
@@ -24406,6 +24489,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
                 TokenUsage::default(),
                 Some("streaming"),
             ).await;
+            delivery.observe(&first_transformed);
             yield Ok::<Bytes, std::io::Error>(first_transformed);
         }
         if wire.decoder.is_terminal() {
@@ -24438,11 +24522,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
                     Err(error) => {
                         let error = error.into_proxy_error();
                         if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
-                        if let Some(frame) = finish_qoder_stream_failure(
-                            &mut interrupt_guard,
-                            route,
-                            &error,
-                        ).await {
+                        if let Some(frame) = delivery.failed(&mut interrupt_guard, &error).await {
                             yield Ok(frame);
                         }
                         return;
@@ -24453,11 +24533,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
                     Err(error) => {
                         let error = error.into_proxy_error();
                         if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
-                        if let Some(frame) = finish_qoder_stream_failure(
-                            &mut interrupt_guard,
-                            route,
-                            &error,
-                        ).await {
+                        if let Some(frame) = delivery.failed(&mut interrupt_guard, &error).await {
                             yield Ok(frame);
                         }
                         return;
@@ -24465,11 +24541,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
                 },
                 Err(TraeForwardAttemptError::Proxy(error)) => {
                     if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
-                        if let Some(frame) = finish_qoder_stream_failure(
-                        &mut interrupt_guard,
-                        route,
-                        &error,
-                    ).await {
+                        if let Some(frame) = delivery.failed(&mut interrupt_guard, &error).await {
                         yield Ok(frame);
                     }
                     return;
@@ -24477,11 +24549,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
                 Err(TraeForwardAttemptError::Upstream(error)) => {
                     let error = error.into_proxy_error();
                     if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
-                        if let Some(frame) = finish_qoder_stream_failure(
-                        &mut interrupt_guard,
-                        route,
-                        &error,
-                    ).await {
+                        if let Some(frame) = delivery.failed(&mut interrupt_guard, &error).await {
                         yield Ok(frame);
                     }
                     return;
@@ -24492,11 +24560,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
                     "Trae Provider or bound account changed during inference",
                 );
                 if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
-                        if let Some(frame) = finish_qoder_stream_failure(
-                    &mut interrupt_guard,
-                    route,
-                    &error,
-                ).await {
+                        if let Some(frame) = delivery.failed(&mut interrupt_guard, &error).await {
                     yield Ok(frame);
                 }
                 return;
@@ -24506,6 +24570,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
                 interrupt_guard.usage.push(&canonical);
             }
             let transformed = match trae_transform(
+                &delivery,
                 &mut stream_transform,
                 canonical,
                 wire.decoder.is_terminal(),
@@ -24515,9 +24580,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
                 Ok(transformed) => transformed,
                 Err(error) => {
                     if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
-                        if let Some(frame) = finish_qoder_stream_failure(
-                        &mut interrupt_guard, route, &error,
-                    ).await {
+                        if let Some(frame) = delivery.failed(&mut interrupt_guard, &error).await {
                         yield Ok(frame);
                     }
                     return;
@@ -24525,12 +24588,10 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
             };
             if wire.decoder.is_terminal() && stream_transform.chat_outcome().failure.is_none() {
                 if let Err(error) = trae_store_continuation(
-                    _continuation.as_ref(), &wire.decoder, request_memory.as_ref(),
+                    _continuation.as_ref(), &adapter_request.responses_tool_context, &wire.decoder, request_memory.as_ref(),
                 ) {
                     if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
-                        if let Some(frame) = finish_qoder_stream_failure(
-                        &mut interrupt_guard, route, &error,
-                    ).await {
+                        if let Some(frame) = delivery.failed(&mut interrupt_guard, &error).await {
                         yield Ok(frame);
                     }
                     return;
@@ -24557,6 +24618,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
                         Some("streaming"),
                     ).await;
                 }
+                delivery.observe(&transformed);
                 yield Ok(transformed);
             }
             if wire.decoder.is_terminal() {

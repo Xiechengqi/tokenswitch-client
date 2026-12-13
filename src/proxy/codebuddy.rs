@@ -42,12 +42,64 @@ pub struct CodeBuddyUpstreamError {
     pub code: Option<i64>,
     pub message: String,
     pub retry_after_seconds: Option<u64>,
+    pub(super) uncertain_generation: bool,
+}
+
+fn buddy_http_generation_evidence(value: &Value, depth: u8) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .any(|item| buddy_http_generation_evidence(item, depth - 1)),
+        Value::Object(object) => {
+            [
+                "choices",
+                "output",
+                "content",
+                "delta",
+                "tool_calls",
+                "function_call",
+                "usage",
+                "reasoning",
+                "reasoning_content",
+            ]
+            .iter()
+            .any(|key| object.get(*key).is_some_and(|v| !v.is_null()))
+                || ["data", "error", "details", "message"]
+                    .iter()
+                    .filter_map(|key| object.get(*key))
+                    .any(|item| buddy_http_generation_evidence(item, depth - 1))
+        }
+        // Opaque encoded sub-envelopes cannot prove a request was free.
+        Value::String(s) => s.trim_start().starts_with(['{', '[']),
+        _ => false,
+    }
 }
 
 impl CodeBuddyUpstreamError {
+    #[cfg(test)]
     pub fn from_status_body(status: u16, body: &[u8]) -> Self {
-        let value = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
-        let code = buddy_business_code(&value);
+        let value = serde_json::from_slice::<Value>(body).ok();
+        Self::from_status_value(status, body, value.as_ref())
+    }
+
+    pub(super) fn from_status_value(status: u16, body: &[u8], parsed: Option<&Value>) -> Self {
+        // Error bodies can include partial tool calls or usage without text.
+        // Keep HTML login responses and empty HTTP 401s recoverable.
+        let uncertain_generation = match parsed {
+            Some(value) => !value.is_object() || buddy_http_generation_evidence(value, 7),
+            None => {
+                let trimmed = body.trim_ascii_start();
+                trimmed.starts_with(b"{")
+                    || trimmed.starts_with(b"[")
+                    || trimmed.starts_with(b"data:")
+                    || trimmed.starts_with(b"event:")
+            }
+        };
+        let value = parsed.unwrap_or(&Value::Null);
+        let code = buddy_business_code(value);
         let message = value
             .get("msg")
             .or_else(|| value.get("message"))
@@ -68,6 +120,7 @@ impl CodeBuddyUpstreamError {
             status,
             code,
             message,
+            uncertain_generation,
             retry_after_seconds: None,
         }
     }
@@ -119,6 +172,7 @@ impl CodeBuddyUpstreamError {
                 .as_u16(),
             code,
             message,
+            uncertain_generation: false,
             retry_after_seconds: None,
         })
     }
@@ -138,7 +192,7 @@ impl CodeBuddyUpstreamError {
     }
 
     pub fn is_authentication_failure(&self) -> bool {
-        buddy_can_refresh_after_response(self.status, self.code)
+        !self.uncertain_generation && buddy_can_refresh_after_response(self.status, self.code)
     }
 
     pub fn is_rate_limited(&self) -> bool {
@@ -1705,6 +1759,25 @@ mod tests {
             decoder.finish_classified().is_err(),
             "liveness alone cannot finish a choice"
         );
+    }
+
+    #[test]
+    fn buddy_uncertain_auth_error_bodies_block_replay() {
+        for body in [
+            r#"{"data":{"error":{"usage":{"total_tokens":1}}}}"#,
+            r#"{"data":{"message":{"content":"partial"}}}"#,
+            r#"{"error":{"details":{"delta":{"function_call":{"name":"run"}}}}}"#,
+            r#"{"data":{"reasoning":"partial"}}"#,
+            r#"{"choices":[{"message":{"tool_calls":[{"id":"call"}]}}]}"#,
+            r#"{"data":{"message":"{\"output\":1}"}}"#,
+            r#"{"usage":"#,
+            "data: [DONE]",
+        ] {
+            assert!(
+                !CodeBuddyUpstreamError::from_status_body(401, body.as_bytes())
+                    .is_authentication_failure()
+            );
+        }
     }
 
     #[test]

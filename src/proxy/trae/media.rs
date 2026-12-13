@@ -181,3 +181,154 @@ fn validate_gemini_part(part: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+
+const IMAGE_LIMIT: usize = 5 * 1024 * 1024;
+const REQUEST_LIMIT: usize = 2 * IMAGE_LIMIT;
+const IMAGE_COUNT: usize = 8;
+
+#[derive(Default, PartialEq)]
+pub(crate) struct Images {
+    bytes: usize,
+    order: Vec<[u8; 32]>,
+}
+impl Images {
+    fn inline(&mut self, mime: &str, data: &str, user: bool) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        if !user {
+            return Err("Trae SOLO accepts images only in user messages".into());
+        }
+        let limit = IMAGE_LIMIT.min(REQUEST_LIMIT - self.bytes);
+        if self.order.len() >= IMAGE_COUNT || data.len() > 4 * limit.div_ceil(3) {
+            return Err("Trae SOLO image count or size limit exceeded".into());
+        }
+        let mut decoder = base64::read::DecoderReader::new(
+            data.as_bytes(),
+            &base64::engine::general_purpose::STANDARD,
+        );
+        let mut header = [0; 12];
+        let mut buf = [0; 8192];
+        let mut size = 0;
+        loop {
+            let len = decoder
+                .read(&mut buf)
+                .map_err(|_| "invalid Trae SOLO image base64")?;
+            if len == 0 {
+                break;
+            }
+            if size < header.len() {
+                let n = len.min(header.len() - size);
+                header[size..size + n].copy_from_slice(&buf[..n]);
+            }
+            size += len;
+            if size > limit {
+                return Err("Trae SOLO image exceeds decoded byte limit".into());
+            }
+        }
+        if size < 12
+            || data.bytes().any(|c| c.is_ascii_whitespace())
+            || !match mime {
+                "image/png" => header.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "image/jpeg" => header.starts_with(b"\xff\xd8\xff"),
+                "image/gif" => header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a"),
+                "image/webp" => header.starts_with(b"RIFF") && header[8..] == *b"WEBP",
+                _ => false,
+            }
+        {
+            return Err("unsupported Trae SOLO image MIME or mismatched signature".into());
+        }
+        self.order.push(Sha256::digest(data.as_bytes()).into());
+        self.bytes += size;
+        Ok(())
+    }
+    fn block(&mut self, part: &Value, user: bool) -> Result<(), String> {
+        match part["type"].as_str() {
+            Some("image_url" | "input_image") => {
+                let url = part
+                    .pointer("/image_url/url")
+                    .or_else(|| part.get("image_url"))
+                    .and_then(Value::as_str)
+                    .and_then(|url| url.strip_prefix("data:"))
+                    .and_then(|s| s.split_once(";base64,"))
+                    .ok_or("Trae SOLO requires an inline image")?;
+                self.inline(url.0, url.1, user)?;
+            }
+            Some("image") => {
+                let src = &part["source"];
+                if src["type"] != "base64" {
+                    return Err("Trae SOLO requires an inline image".into());
+                }
+                self.inline(
+                    src["media_type"].as_str().unwrap_or_default(),
+                    src["data"].as_str().unwrap_or_default(),
+                    user,
+                )?;
+            }
+            Some("tool_result" | "function_call_output" | "custom_tool_call_output") => {
+                for child in part
+                    .get("output")
+                    .or_else(|| part.get("content"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    self.block(child, false)?;
+                }
+            }
+            _ => {}
+        }
+        if let Some(src) = part.get("inlineData").or_else(|| part.get("inline_data")) {
+            self.inline(
+                src.get("mimeType")
+                    .or_else(|| src.get("mime_type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                src["data"].as_str().unwrap_or_default(),
+                user,
+            )?;
+        }
+        if part
+            .get("fileData")
+            .or_else(|| part.get("file_data"))
+            .is_some()
+        {
+            return Err("Trae SOLO requires an inline image".into());
+        }
+        if let Some(response) = part
+            .get("functionResponse")
+            .or_else(|| part.get("function_response"))
+        {
+            for child in response["parts"].as_array().into_iter().flatten() {
+                self.block(child, false)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_solo_media(value: &Value) -> Result<Images, String> {
+    let mut images = Images::default();
+    for key in ["messages", "input", "contents", "system"] {
+        let Some(field) = value.get(key) else {
+            continue;
+        };
+        let items = field
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(field));
+        for item in items {
+            let user = key != "system" && item["role"] == "user";
+            images.block(item, user)?;
+            for part in item
+                .get("content")
+                .or_else(|| item.get("parts"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                images.block(part, user)?;
+            }
+        }
+    }
+    Ok(images)
+}

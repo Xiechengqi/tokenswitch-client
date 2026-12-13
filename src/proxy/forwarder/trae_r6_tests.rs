@@ -62,6 +62,22 @@ async fn trae_r6_origin_mode(
                     return (StatusCode::UNAUTHORIZED,axum::Json(json!({"code":401,"message":"synthetic token expired"}))).into_response();
                 }
             }
+            if mode == "refusal" {
+                return (StatusCode::UNAUTHORIZED,axum::Json(json!({"error":{"code":4015,"message":"do not reflect"}}))).into_response();
+            }
+            if mode == "late" {
+                let stream=async_stream::stream!{
+                    yield Ok::<_,std::convert::Infallible>(Bytes::from_static(b"event: output\ndata: {\"response\":\"partial\"}\n\n"));
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                    yield Ok(Bytes::from_static(b"event: error\ndata: {\"code\":1001}\n\n"));
+                };
+                return ([(CONTENT_TYPE,"text/event-stream")],Body::from_stream(stream)).into_response();
+            }
+            if mode == "custom" {
+                let name=captured.lock().unwrap()[0]["tools"][0]["function"]["name"].clone();
+                let output=if index==0{json!({"tool_calls":[{"id":"call_first","function_call":{"name":name,"arguments":json!({"input":"status"}).to_string()}}]})}else{json!({"response":"ack"})};
+                return ([(CONTENT_TYPE,"text/event-stream")],format!("event: output\ndata: {output}\n\nevent: done\ndata: {{}}\n\n")).into_response();
+            }
             if mode == "dialect" {
                 assert_eq!(headers.get("x-ide-version").and_then(|v|v.to_str().ok()),Some(crate::domain::trae::TRAE_IDE_VERSION));
                 return ([(CONTENT_TYPE,"text/event-stream")],TRAE_R6_REFERENCE_DIALECT).into_response();
@@ -415,4 +431,304 @@ async fn trae_r6_solo_function_entitlement_and_image_boundaries_stay_closed() {
             }
         }
     }
+}
+
+fn trae_json_frames(body: &[u8]) -> Vec<Value> {
+    std::str::from_utf8(body)
+        .unwrap()
+        .lines()
+        .filter_map(|s| s.strip_prefix("data:"))
+        .filter(|s| s.trim() != "[DONE]")
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn trae_namespace_custom_tool_continuation_matches_explicit_history() {
+    let route = ProxyRoute::CodexResponses;
+    for stream in [true, false] {
+        let (origin, captured, _, server) = trae_r6_origin_mode("custom").await;
+        let state = forwarder_test_state("trae-custom-context");
+        let id = r5_timing_install_trae(&state, ProviderType::TraeSolo, route.app(), &origin).await;
+        let tools = json!([{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}]);
+        let user = json!({"role":"user","content":[{"type":"input_text","text":"test"}]});
+        let first = json!({"model":TRAE_R6_MODEL,"input":[user],"tools":tools,"stream":stream});
+        let send = |input: Value| {
+            trae_r6_forward(
+                state.clone(),
+                route,
+                &id,
+                None,
+                Bytes::from(input.to_string()),
+            )
+        };
+        let bytes = collect_response_body(send(first).await.unwrap()).await;
+        let reply: Value = if stream {
+            let frames = trae_json_frames(&bytes);
+            frames.last().unwrap()["response"].clone()
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        assert_eq!(reply.get("usage"), Some(&Value::Null), "{reply}");
+        let call = &reply["output"][0];
+        assert_eq!(call["type"], "custom_tool_call", "{reply}");
+        assert_eq!(call["namespace"], "functions");
+        assert_eq!(call["name"], "exec");
+        assert_eq!(call["input"], "status");
+        let result =
+            json!({"type":"custom_tool_call_output","call_id":call["call_id"],"output":"done"});
+        for follow in [
+            json!({"model":TRAE_R6_MODEL,"input":[result],"tools":tools,"previous_response_id":reply["id"]}),
+            json!({"model":TRAE_R6_MODEL,"input":[user,call,result],"tools":tools}),
+        ] {
+            let next = collect_response_body(send(follow).await.unwrap()).await;
+            assert!(String::from_utf8_lossy(&next).contains("ack"));
+        }
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1]["messages"], sent[2]["messages"]);
+        assert_eq!(sent[1]["messages"][2]["tool_call_id"], "call_first");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn trae_no_replay_after_output_or_business_refusal_and_no_failed_cache_entry() {
+    let route = ProxyRoute::CodexResponses;
+    for (mode, stream) in [("late", true), ("late", false), ("refusal", true)] {
+        let (origin, sent, refreshes, server) = trae_r6_origin_mode(mode).await;
+        let state = forwarder_test_state("trae-failure");
+        let id = r5_timing_install_trae(&state, ProviderType::TraeSolo, route.app(), &origin).await;
+        let (path, body) = trae_r6_input(route, stream, "omitted");
+        let result = trae_r6_forward(state.clone(), route, &id, path, body).await;
+        if mode == "late" && stream {
+            let frames = trae_json_frames(&collect_response_body(result.unwrap()).await);
+            let failed = frames.last().unwrap();
+            assert_eq!(failed["type"], "response.failed");
+            assert!(frames[0]["response"]["id"].is_string());
+            assert_eq!(failed["response"]["id"], frames[0]["response"]["id"]);
+            assert_eq!(failed["response"]["model"], frames[0]["response"]["model"]);
+            for (i, v) in frames.iter().enumerate() {
+                assert_eq!(v["sequence_number"], i);
+            }
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.status,
+                if mode == "late" {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+            assert!(!error.message.contains("do not reflect"));
+        }
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+        assert_eq!(state.previous_response_cache_stats().current_entries, 0);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn trae_stale_401_waiters_reuse_rotated_credential_and_reject_recreated_account() {
+    let kind = ProviderType::TraeSolo;
+    let (origin, _, refreshes, server) = trae_r6_origin_mode("401").await;
+    let state = forwarder_test_state("trae-rejected-generation");
+    r5_timing_install_trae(&state, kind, AppKind::Codex, &origin).await;
+    let (account, instance) = state
+        .find_account_for_provider_with_incarnation(kind, "r5-trae-account")
+        .await
+        .unwrap();
+    let rejected = crate::state::TraeRejectedCredential {
+        incarnation: instance,
+        token_generation: account.token_refresh_generation,
+    };
+    let renew = |r| {
+        state.refresh_rejected_trae_credential(
+            kind,
+            &account.id,
+            account.auth_identity_generation,
+            r,
+        )
+    };
+    let (a, b) = tokio::join!(renew(rejected), renew(rejected));
+    a.unwrap();
+    b.unwrap();
+    renew(rejected).await.unwrap();
+    assert!(renew(crate::state::TraeRejectedCredential {
+        incarnation: instance + 1,
+        ..rejected
+    })
+    .await
+    .is_err());
+    let updated = state
+        .find_account_for_provider(kind, &account.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        updated.token_refresh_generation,
+        account.token_refresh_generation + 1
+    );
+    assert_eq!(
+        updated.refresh_token.as_deref(),
+        Some("synthetic-refresh-rotated")
+    );
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn trae_chat_usage_is_a_separate_opt_in_frame() {
+    let route = ProxyRoute::CodexChatCompletions;
+    let (origin, _, server) = trae_r6_origin().await;
+    let state = forwarder_test_state("trae-usage");
+    let id = r5_timing_install_trae(&state, ProviderType::TraeSolo, route.app(), &origin).await;
+    for enabled in [true, false] {
+        let request = json!({"model":TRAE_R6_MODEL,"stream":true,"messages":[{"role":"user","content":"hi"}],"stream_options":{"include_usage":enabled}});
+        let response = trae_r6_forward(
+            state.clone(),
+            route,
+            &id,
+            None,
+            Bytes::from(request.to_string()),
+        )
+        .await
+        .unwrap();
+        let body = collect_response_body(response).await;
+        let frames = trae_json_frames(&body);
+        let usage = frames.iter().filter(|f| f.get("usage").is_some()).count();
+        assert_eq!(usage, usize::from(enabled), "{frames:?}");
+        if enabled {
+            assert_eq!(frames.last().unwrap()["choices"], json!([]));
+            assert_eq!(frames.last().unwrap()["usage"]["total_tokens"], 5);
+        }
+    }
+    server.abort();
+}
+
+// A child process isolates the trusted deployment setting from parallel
+// default-deny tests. No credential or test bypass enters the runtime parser.
+#[tokio::test]
+async fn trae_verified_group_images_and_lines_reach_all_public_clients() {
+    use crate::domain::trae::{
+        evidence::*, TraeAccountProfile, TRAE_CHAT_PATH, TRAE_MODEL_DETAIL_PATH,
+    };
+    use axum::response::IntoResponse;
+    let row = json!({"name":"VerifiedAgent","display_name":"Verified Agent","status":true,"selectable":true,"multimodal":true});
+    if std::env::var_os("TRAE_OFFLINE_CHILD").is_none() {
+        let profile = TraeAccountProfile::parse(Some(
+            &json!({"uid":"fixture-uid","machineId":"fixture-machine","deviceId":"fixture-device"}),
+        ))
+        .unwrap();
+        let receipt = Receipt {
+            binding: binding(&profile, "r5-trae-account", 1),
+            model: "VerifiedAgent".into(),
+            function: Function::SoloAgentRemote,
+            row_sha256: row_digest(&row),
+            observed_at_ms: crate::infra::time::now_ms() as i64,
+            lines: true,
+            images: true,
+            stream_sha256: "c".repeat(64),
+        };
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("trae_verified_group_images_and_lines_reach_all_public_clients")
+            .env("TRAE_OFFLINE_CHILD", "1")
+            .env(
+                "TOKENSWITCH_TRAE_SOLO_RECEIPTS",
+                serde_json::to_string(&[receipt]).unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    const PNG:&str="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let app = axum::Router::new().fallback(axum::routing::any(
+        move |method: http::Method, uri: http::Uri, headers: HeaderMap, body: Bytes| {
+            let row = row.clone();
+            let seen = seen.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Cloud-IDE-JWT synthetic-access");
+                assert_eq!(
+                    headers["x-ide-version"],
+                    crate::domain::trae::TRAE_IDE_VERSION
+                );
+                match uri.path() {
+                    TRAE_MODEL_DETAIL_PATH => {
+                        axum::Json(json!({"config_info_list":[]})).into_response()
+                    }
+                    GROUPS_PATH => {
+                        assert_eq!(method, http::Method::GET);
+                        assert_eq!(uri.query(), Some("functions=solo_agent_remote"));
+                        axum::Json(json!({"data":{"list":[{"function":AGENT,"models":[row]}]}}))
+                            .into_response()
+                    }
+                    TRAE_CHAT_PATH => {
+                        let payload: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(payload["function"], AGENT);
+                        assert_eq!(payload["config_name"], "VerifiedAgent");
+                        assert!(payload["messages"].to_string().contains(PNG));
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        (
+                            [(CONTENT_TYPE, "text/event-stream")],
+                            TRAE_R6_REFERENCE_DIALECT,
+                        )
+                            .into_response()
+                    }
+                    _ => panic!("unexpected Trae fixture operation"),
+                }
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for route in [
+        ProxyRoute::CodexResponses,
+        ProxyRoute::CodexChatCompletions,
+        ProxyRoute::ClaudeMessages,
+    ] {
+        let state = forwarder_test_state("trae-verified-rail");
+        let id = r5_timing_install_trae(&state, ProviderType::TraeSolo, route.app(), &origin).await;
+        for stream in [false, true] {
+            let mut request =
+                json!({"model":"VerifiedAgent","stream":stream,"function":"caller_override"});
+            let url = format!("data:image/png;base64,{PNG}");
+            match route {
+                ProxyRoute::CodexResponses => {
+                    request["input"] =
+                        json!([{"role":"user","content":[{"type":"input_image","image_url":url}]}])
+                }
+                ProxyRoute::CodexChatCompletions => {
+                    request["messages"] = json!([{"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]}])
+                }
+                _ => {
+                    request["max_tokens"] = json!(128);
+                    request["messages"] = json!([{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}}]}]);
+                }
+            }
+            let response = trae_r6_forward(
+                state.clone(),
+                route,
+                &id,
+                None,
+                Bytes::from(request.to_string()),
+            )
+            .await
+            .unwrap();
+            let bytes = collect_response_body(response).await;
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("fixture") && text.contains("reply"), "{text}");
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    server.abort();
 }

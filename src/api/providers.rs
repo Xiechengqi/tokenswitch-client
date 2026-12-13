@@ -4132,13 +4132,17 @@ pub(super) async fn bound_buddy_runtime(
             .await
         {
             Ok(runtime) => return Ok(runtime),
-            Err(error) if error.can_refresh_credentials() && !recovery_attempted => {
+            Err(crate::state::CodeBuddyRuntimeError::Upstream {
+                rejected: Some(rejected),
+                ..
+            }) if !recovery_attempted => {
                 recovery_attempted = true;
                 state
-                    .refresh_managed_account_now_for_generation(
+                    .refresh_rejected_buddy_credential(
                         provider_type,
                         account_id,
                         expected_generation,
+                        rejected,
                     )
                     .await
                     .map_err(map_managed_account_refresh_error)?;
@@ -4180,6 +4184,12 @@ pub(in crate::api) fn buddy_catalog_models(
                                 "reasoningDefault": capability.default_reasoning_effort,
                                 "reasoningDefaultSource": capability.reasoning_default_source.map(|source| source.as_str()),
                                 "reasoningCapabilityKnown": capability.reasoning_capability_known,
+                                "selectable": capability.upstream_default_reasoning_effort().is_ok(),
+                                "unavailableReason": if !capability.reasoning_capability_known {
+                                    Some("unknown_reasoning_capability")
+                                } else if capability.upstream_default_reasoning_effort().is_err() {
+                                    Some("missing_reasoning_default")
+                                } else { None },
                                 "reasoningPolicy": "buddy_upstream_default_v1",
                                 "contextWindow": capability.context_window,
                                 "maxInputTokens": capability.max_input_tokens,
@@ -4271,7 +4281,7 @@ async fn fetch_trae_provider_models(
         .filter(|value| *value > 0)
         .map(std::time::Duration::from_millis)
         .unwrap_or_else(|| execution.request_timeout());
-    let mut recovery_attempted = false;
+    let mut retry_incarnation = None;
     let runtime = loop {
         match state
             .prepare_trae_runtime(
@@ -4281,18 +4291,23 @@ async fn fetch_trae_provider_models(
                 &execution.plan.runtime_fingerprint,
                 account_id,
                 expected_generation,
+                retry_incarnation,
                 timeout,
             )
             .await
         {
             Ok(runtime) => break runtime,
-            Err(error) if error.is_authentication_failure() && !recovery_attempted => {
-                recovery_attempted = true;
+            Err(crate::state::TraeRuntimeError::Upstream {
+                rejected: Some(rejected),
+                ..
+            }) if retry_incarnation.is_none() => {
+                retry_incarnation = Some(rejected.incarnation);
                 state
-                    .refresh_managed_account_now_for_generation(
+                    .refresh_rejected_trae_credential(
                         provider_type,
                         account_id,
                         expected_generation,
+                        rejected,
                     )
                     .await
                     .map_err(map_managed_account_refresh_error)?;
@@ -4321,7 +4336,9 @@ async fn fetch_trae_provider_models(
                             "capabilities": {
                                 "stream": true,
                                 "tools": capability.supports_tools,
-                                "channelAcceptsImages": provider_type != ProviderType::TraeSolo,
+                                "channelAcceptsImages": provider_type != ProviderType::TraeSolo || capability.solo.images,
+                                "soloFunction": (provider_type == ProviderType::TraeSolo).then(|| capability.solo.function.name()),
+                                "inlineUserImagesOnly": capability.solo.images,
                                 "images": capability.supports_images,
                                 "toolMode": if provider_type == ProviderType::TraeSolo { "native" } else { "prompt_emulation_opt_in" },
                                 "structuredOutput": false,
@@ -10465,3 +10482,7 @@ fn deepseek_provider_test_runtime_capacity_is_service_unavailable() {
     assert_eq!(status, Some(503));
     assert_eq!(message, "DeepSeek local runtime capacity is exhausted");
 }
+
+#[cfg(test)]
+#[path = "providers/trae_probe.rs"]
+mod trae_probe;

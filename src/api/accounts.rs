@@ -3995,8 +3995,8 @@ pub(in crate::api) async fn account_quota(
     // The account may have been refreshed by the background worker between the
     // initial lookup and lock acquisition. Re-read it and apply cooldown to the
     // latest persisted state while holding the per-account refresh lock.
-    let mut active_account = state
-        .find_account_by_id(&id)
+    let (mut active_account, quota_incarnation) = state
+        .quota_account_snapshot(&id)
         .await
         .ok_or_else(|| ApiError::not_found("account not found"))?;
     ensure_quota_refresh_lock_matches_account(existing.provider_type, &active_account)?;
@@ -4070,11 +4070,7 @@ pub(in crate::api) async fn account_quota(
         let recovery_auth_identity_generation = active_account.auth_identity_generation;
         quota_refresh_guard.release();
         state
-            .refresh_active_account_now_for_generation(
-                active_account.provider_type,
-                &active_account.id,
-                recovery_auth_identity_generation,
-            )
+            .recover_quota_credential(&active_account, quota_incarnation, true)
             .await
             .map_err(map_account_managed_refresh_error)?;
         quota_refresh_guard = state
@@ -4082,9 +4078,13 @@ pub(in crate::api) async fn account_quota(
             .lock(existing.provider_type, &existing.id)
             .await;
         active_account = state
-            .find_account_by_id(&id)
+            .quota_account_snapshot(&id)
             .await
-            .filter(|account| account.auth_identity_generation == recovery_auth_identity_generation)
+            .filter(|(account, incarnation)| {
+                account.auth_identity_generation == recovery_auth_identity_generation
+                    && *incarnation == quota_incarnation
+            })
+            .map(|(account, _)| account)
             .ok_or_else(|| ApiError::not_found("account not found"))?;
         ensure_quota_refresh_lock_matches_account(existing.provider_type, &active_account)?;
         ensure_managed_account_outbound_allowed(&state, &active_account).await?;
@@ -4101,7 +4101,7 @@ pub(in crate::api) async fn account_quota(
     match quota_result {
         Ok(QuotaRefreshResult::Updated { update, message }) => {
             let account = state
-                .commit_account_quota_refresh_update(&active_account, update)
+                .commit_quota_observation(&active_account, update, quota_incarnation, None)
                 .await
                 .map_err(map_account_write_error)?
                 .map_err(map_quota_commit_skip)?;
@@ -4163,9 +4163,10 @@ pub(in crate::api) async fn account_quota(
             update.quota_next_refresh_at = next_refresh_at;
             update.last_refresh_error = Some(error.message.clone());
             let updated = state
-                .commit_account_quota_refresh_failure(
+                .commit_quota_observation(
                     &active_account,
                     update,
+                    quota_incarnation,
                     error.upstream_status,
                 )
                 .await

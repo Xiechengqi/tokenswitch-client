@@ -248,26 +248,32 @@ pub(super) fn buddy_share_models(
     let owner = model_owner(&execution.stored);
     let data = visible
         .into_iter()
-        .map(|(id, cap)| OpenAiModel {
-            route_details: super::types::ModelRouteDetails {
-                selection: cap.is_none().then_some("request_dependent"),
-                ..Default::default()
-            },
-            id,
-            object: "model",
-            owned_by: owner.clone(),
-            gemini_methods: None,
-            reasoning_efforts: cap.map(|c| c.reasoning_efforts.clone()),
-            input_modalities: cap.map(|c| {
-                if c.supports_images {
-                    vec!["text".into(), "image".into()]
-                } else {
-                    vec!["text".into()]
-                }
-            }),
-            context_window: cap.and_then(|c| c.context_window),
-            supports_tools: cap.map(|c| c.supports_tools),
-            max_output_tokens: cap.and_then(|c| c.max_output_tokens),
+        .map(|(id, cap)| {
+            // The menu describes what this binding can actually emit. Aliases
+            // inherit their target's policy, while auto is request-dependent.
+            let effort = cap.and_then(|c| c.upstream_default_reasoning_effort().ok().flatten());
+            OpenAiModel {
+                route_details: super::types::ModelRouteDetails {
+                    upstream_default_reasoning_effort: effort.map(str::to_owned),
+                    selection: cap.is_none().then_some("request_dependent"),
+                    ..Default::default()
+                },
+                id,
+                object: "model",
+                owned_by: owner.clone(),
+                gemini_methods: None,
+                reasoning_efforts: cap.map(|_| effort.into_iter().map(str::to_owned).collect()),
+                input_modalities: cap.map(|c| {
+                    if c.supports_images {
+                        vec!["text".into(), "image".into()]
+                    } else {
+                        vec!["text".into()]
+                    }
+                }),
+                context_window: cap.and_then(|c| c.context_window),
+                supports_tools: cap.map(|c| c.supports_tools),
+                max_output_tokens: cap.and_then(|c| c.max_output_tokens),
+            }
         })
         .collect();
     OpenAiModelsResponse {

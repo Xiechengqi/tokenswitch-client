@@ -419,13 +419,17 @@ pub(in crate::api) async fn web_fetch_buddy_account_models(
             .await
         {
             Ok(catalog) => break catalog,
-            Err(error) if error.can_refresh_credentials() && !recovery_attempted => {
+            Err(crate::state::CodeBuddyRuntimeError::Upstream {
+                rejected: Some(rejected),
+                ..
+            }) if !recovery_attempted => {
                 recovery_attempted = true;
                 state
-                    .refresh_managed_account_now_for_generation(
+                    .refresh_rejected_buddy_credential(
                         input.provider_type,
                         &input.account_id,
                         input.auth_identity_generation,
+                        rejected,
                     )
                     .await
                     .map_err(map_managed_account_refresh_error)?;

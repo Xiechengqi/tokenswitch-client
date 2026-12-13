@@ -4,8 +4,10 @@ mod contract;
 mod controls;
 mod media;
 mod raw;
+mod wire;
 pub(super) use contract::TraeToolContract;
 pub(super) use controls::TraeSourceControls;
+pub(super) use media::validate_solo_media;
 pub(super) use raw::build_raw_payload;
 
 use bytes::Bytes;
@@ -14,7 +16,7 @@ use serde_json::{json, Map, Value};
 
 use super::trae_runtime::TraeModelCapability;
 use super::ProxyError;
-use crate::domain::trae::TRAE_FUNCTION;
+use crate::domain::trae::failure::{business_code, classify};
 
 const MAX_SSE_EVENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ERROR_MESSAGE_BYTES: usize = 2_048;
@@ -56,8 +58,13 @@ pub fn build_trae_payload(
         .cloned()
         .ok_or_else(|| "Trae canonical Chat request must be an object".to_string())?;
 
-    reject_images(&payload, "Trae Solo")?;
-    normalize_messages(&mut payload)?;
+    if capability.solo.images && capability.supports_images == Some(true) {
+        media::validate_solo_media(canonical)?;
+        normalize_messages_with_images(&mut payload, true)?;
+    } else {
+        reject_images(&payload, "Trae Solo")?;
+        normalize_messages(&mut payload)?;
+    }
     normalize_tool_choice(&mut payload)?;
     normalize_tools(&mut payload)?;
     normalize_generation_controls(&mut payload, capability)?;
@@ -72,7 +79,7 @@ pub fn build_trae_payload(
     );
     payload.insert(
         "function".to_string(),
-        Value::String(TRAE_FUNCTION.to_string()),
+        Value::String(capability.solo.function.name().into()),
     );
     payload.insert("stream".to_string(), Value::Bool(true));
     Ok(Value::Object(payload))
@@ -545,7 +552,7 @@ pub(super) fn wire_effort_for_diagnostics(payload: &Value, raw: bool) -> Option<
         payload.get("reasoning_effort_level")
     };
     let effort = value.and_then(Value::as_str)?;
-    matches!(effort, "low" | "medium" | "high" | "xhigh").then(|| effort.to_string())
+    normalize_reasoning_level(effort).filter(|level| level != "none")
 }
 
 fn apply_reasoning_fields(
@@ -601,7 +608,13 @@ fn apply_reasoning_fields(
         })?;
     payload.insert(
         "reasoning_effort_level".to_string(),
-        Value::String(selected),
+        Value::String(
+            capability
+                .native_efforts
+                .get(&selected)
+                .cloned()
+                .unwrap_or(selected),
+        ),
     );
     Ok(())
 }
@@ -657,7 +670,7 @@ fn requested_max_mode(payload: &Map<String, Value>) -> Result<bool, String> {
     }
 }
 
-fn normalize_reasoning_level(value: &str) -> Option<String> {
+pub(super) fn normalize_reasoning_level(value: &str) -> Option<String> {
     let key = value.trim().to_ascii_lowercase().replace([' ', '_'], "-");
     let normalized = match key.as_str() {
         "none" | "off" | "disabled" => "none",
@@ -680,51 +693,28 @@ pub struct TraeUpstreamError {
 impl TraeUpstreamError {
     pub fn from_status_body(status: u16, body: &[u8]) -> Self {
         let value = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
-        let code = recursive_business_code(&value, 0);
-        let message = extract_error_message(&value).unwrap_or_else(|| {
-            let text = String::from_utf8_lossy(body);
-            let lower = text.to_ascii_lowercase();
-            if lower.contains("<html") || lower.contains("<!doctype") {
-                format!("Trae upstream returned HTTP {status} with an HTML error page")
-            } else {
-                format!("Trae upstream returned HTTP {status}")
-            }
-        });
         Self {
             status,
-            code,
-            message,
+            code: business_code(&value),
+            message: format!("Trae upstream returned HTTP {status}"),
         }
     }
 
     fn from_event(value: &Value) -> Self {
-        let code = recursive_business_code(value, 0);
-        let message = extract_error_message(value)
-            .unwrap_or_else(|| "Trae stream returned an upstream error".to_string());
-        let status = code
-            .as_deref()
-            .map(status_for_code)
-            .unwrap_or(axum::http::StatusCode::BAD_GATEWAY)
-            .as_u16();
         Self {
-            status,
-            code,
-            message,
+            status: 200,
+            code: business_code(value),
+            message: "Trae stream returned an upstream error".to_string(),
         }
     }
 
     pub fn downstream_status(&self) -> axum::http::StatusCode {
-        self.code
-            .as_deref()
-            .map(status_for_code)
-            .unwrap_or_else(|| {
-                axum::http::StatusCode::from_u16(self.status)
-                    .unwrap_or(axum::http::StatusCode::BAD_GATEWAY)
-            })
+        axum::http::StatusCode::from_u16(classify(self.status, self.code.as_deref()).status)
+            .unwrap_or(axum::http::StatusCode::BAD_GATEWAY)
     }
 
     pub fn is_authentication_failure(&self) -> bool {
-        self.status == 401 || self.code.as_deref() == Some("1001")
+        self.downstream_status() == axum::http::StatusCode::UNAUTHORIZED
     }
 
     pub fn into_proxy_error(self) -> ProxyError {
@@ -735,16 +725,6 @@ impl TraeUpstreamError {
                 None => self.message,
             },
         }
-    }
-}
-
-fn status_for_code(code: &str) -> axum::http::StatusCode {
-    match code.trim() {
-        "1001" => axum::http::StatusCode::UNAUTHORIZED,
-        "1005" | "4008" | "4011" => axum::http::StatusCode::TOO_MANY_REQUESTS,
-        "4001" | "4023" => axum::http::StatusCode::BAD_REQUEST,
-        "4015" | "4019" => axum::http::StatusCode::FORBIDDEN,
-        _ => axum::http::StatusCode::BAD_GATEWAY,
     }
 }
 
@@ -771,7 +751,7 @@ impl From<ProxyError> for TraeSseDecodeError {
 
 #[derive(Debug)]
 pub struct TraeSseDecoder {
-    wire: super::sse_transport::SseEventDecoder,
+    wire: wire::Wire,
     contract: Option<TraeToolContract>,
     raw: bool,
     markers: Option<raw::ToolMarkers>,
@@ -802,7 +782,7 @@ struct AggregatedToolCall {
 impl TraeSseDecoder {
     pub fn new(fallback_model: impl Into<String>) -> Self {
         Self {
-            wire: super::sse_transport::SseEventDecoder::new(MAX_SSE_EVENT_BYTES),
+            wire: wire::Wire::named(),
             contract: None,
             raw: false,
             markers: None,
@@ -816,7 +796,7 @@ impl TraeSseDecoder {
             content: String::new(),
             reasoning_content: String::new(),
             tool_calls: BTreeMap::new(),
-            finish_reason: "stop".to_string(),
+            finish_reason: String::new(),
             usage: None,
             saw_done: false,
             complete: false,
@@ -827,6 +807,20 @@ impl TraeSseDecoder {
         let mut decoder = Self::new(model);
         decoder.contract = Some(contract);
         decoder
+    }
+
+    pub(crate) fn enable_verified_lines(&mut self) {
+        self.wire = wire::Wire::Lines(Vec::new());
+    }
+
+    pub(super) fn has_semantic_output(&self) -> bool {
+        !self.content.is_empty()
+            || !self.reasoning_content.is_empty()
+            || !self.tool_calls.is_empty()
+            || self
+                .markers
+                .as_ref()
+                .is_some_and(|m| m.retained_bytes() > 0)
     }
 
     pub(super) fn with_raw(model: &str, contract: TraeToolContract, simulation: bool) -> Self {
@@ -973,10 +967,7 @@ impl TraeSseDecoder {
             return Err(ProxyError::bad_gateway("Trae SSE response exceeds the limit").into());
         }
         let _working = self.working_memory(chunk.len())?;
-        let events = self
-            .wire
-            .push(&chunk)
-            .map_err(|error| ProxyError::bad_gateway(format!("invalid Trae SSE: {error}")))?;
+        let events = self.wire.decode(Some(&chunk))?;
         let mut output = Vec::new();
         for event in events {
             self.decode_event(event, &mut output)?;
@@ -989,10 +980,7 @@ impl TraeSseDecoder {
             return Err(ProxyError::bad_gateway("Trae SSE was finalized more than once").into());
         }
         let _working = self.working_memory(0)?;
-        let events = self
-            .wire
-            .finish()
-            .map_err(|error| ProxyError::bad_gateway(format!("invalid Trae SSE: {error}")))?;
+        let events = self.wire.decode(None)?;
         let mut output = Vec::new();
         for event in events {
             self.decode_event(event, &mut output)?;
@@ -1002,11 +990,29 @@ impl TraeSseDecoder {
                 ProxyError::bad_gateway("Trae SSE ended without exactly one done event").into(),
             );
         }
+        if matches!(self.wire, wire::Wire::Lines(_)) && !self.has_semantic_output() {
+            return Err(
+                ProxyError::bad_gateway("Trae data lines ended without semantic output").into(),
+            );
+        }
         self.validate_tool_calls()?;
-        self.complete = true;
+        if !self.tool_calls.is_empty() {
+            let mut calls = self.final_tool_calls();
+            for (call, index) in calls.iter_mut().zip(self.tool_calls.keys()) {
+                call["index"] = json!(index);
+            }
+            append_sse_json(&mut output, &self.chunk(json!({"tool_calls":calls}), None))?;
+            if output.len() > MAX_SSE_EVENT_BYTES {
+                return Err(
+                    ProxyError::bad_gateway("Trae verified tool frame exceeds the limit").into(),
+                );
+            }
+        }
         append_sse_json(&mut output, &self.terminal_chunk())?;
         output.extend_from_slice(b"data: [DONE]\n\n");
-        self.retain_output(output).map_err(Into::into)
+        let bytes = self.retain_output(output)?;
+        self.complete = true;
+        Ok(bytes)
     }
 
     pub fn into_chat_completion(self) -> Result<Value, ProxyError> {
@@ -1077,16 +1083,33 @@ impl TraeSseDecoder {
         }
         let data = std::str::from_utf8(&event.data)
             .map_err(|_| ProxyError::bad_gateway("Trae SSE event is not UTF-8"))?;
-        if self.raw && data.trim() == "[DONE]" {
+        let lines = matches!(self.wire, wire::Wire::Lines(_));
+        if (self.raw || lines) && data.trim() == "[DONE]" {
             return self.consume_done(&json!({}), output);
         }
-        let value = serde_json::from_str::<Value>(data).map_err(|error| {
-            ProxyError::bad_gateway(format!("invalid Trae SSE {name} event: {error}"))
-        })?;
-        if name != "error" && recursive_business_code(&value, 0).is_some() {
+        let value = serde_json::from_str::<Value>(data)
+            .map_err(|error| ProxyError::bad_gateway(format!("invalid Trae SSE event: {error}")))?;
+        if name != "error"
+            && (business_code(&value).is_some()
+                || value
+                    .get("error")
+                    .is_some_and(|v| !v.is_null() && v != false && v != ""))
+        {
             return Err(TraeSseDecodeError::Upstream(TraeUpstreamError::from_event(
                 &value,
             )));
+        }
+        // Only locally parsed text markers can create raw_chat calls. The
+        // shared SOLO aggregator accepts both an object and an array.
+        if self.raw
+            && value.get("tool_calls").is_some_and(|calls| {
+                !calls.is_null() && !calls.as_array().is_some_and(Vec::is_empty)
+            })
+        {
+            return Err(ProxyError::bad_gateway(
+                "Trae raw_chat native tools have no reviewed contract",
+            )
+            .into());
         }
         match name {
             "progress_notice" => {
@@ -1100,17 +1123,36 @@ impl TraeSseDecoder {
                 Ok(())
             }
             "metadata" => self.consume_metadata(&value),
-            "output" | "message" if self.raw => {
-                if value
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .is_some_and(|calls| !calls.is_empty())
-                {
-                    return Err(ProxyError::bad_gateway(
-                        "Trae raw_chat native tools have no reviewed contract",
-                    )
-                    .into());
+            "line" if lines => {
+                if value.as_str().is_some_and(|s| {
+                    s.starts_with("Processing_") && s.len() <= MAX_ERROR_MESSAGE_BYTES
+                }) {
+                    return Ok(());
                 }
+                if ![
+                    "response",
+                    "reasoning_content",
+                    "tool_calls",
+                    "finish_reason",
+                    "usage",
+                    "token_usage",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "total_tokens",
+                    "prompt_tokens_details",
+                    "completion_tokens_details",
+                    "reasoning_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                ]
+                .iter()
+                .any(|k| value.get(k).is_some())
+                {
+                    return Err(ProxyError::bad_gateway("unknown Trae line payload").into());
+                }
+                self.consume_output(&value, output)
+            }
+            "output" | "message" if self.raw => {
                 if let Some(text) = value.get("response").and_then(Value::as_str) {
                     if let Some(markers) = &mut self.markers {
                         let deltas = markers.feed(text, false)?;
@@ -1132,10 +1174,7 @@ impl TraeSseDecoder {
             "error" => Err(TraeSseDecodeError::Upstream(TraeUpstreamError::from_event(
                 &value,
             ))),
-            _ => Err(ProxyError::bad_gateway(format!(
-                "Trae SSE emitted unsupported event {name:?}"
-            ))
-            .into()),
+            _ => Err(ProxyError::bad_gateway("Trae SSE emitted an unsupported event").into()),
         }
     }
 
@@ -1172,6 +1211,7 @@ impl TraeSseDecoder {
         let object = value
             .as_object()
             .ok_or_else(|| ProxyError::bad_gateway("Trae output must be an object"))?;
+        self.consume_embedded_usage(value)?;
         let mut delta = Map::new();
         if let Some(response) = object.get("response") {
             let response = response
@@ -1196,18 +1236,36 @@ impl TraeSseDecoder {
                 );
             }
         }
-        if let Some(reason) = object.get("finish_reason").filter(|value| !value.is_null()) {
-            self.finish_reason =
-                required_nonempty_string(reason, "Trae finish_reason")?.to_string();
-        }
+        self.consume_finish_reason(object)?;
         if let Some(calls) = object.get("tool_calls").filter(|value| !value.is_null()) {
-            let canonical = self.merge_tool_calls(calls)?;
-            if !canonical.is_empty() {
-                delta.insert("tool_calls".to_string(), Value::Array(canonical));
-            }
+            self.merge_tool_calls(calls)?;
         }
         if !delta.is_empty() {
             append_sse_json(output, &self.chunk(Value::Object(delta), None))?;
+        }
+        Ok(())
+    }
+
+    fn consume_finish_reason(
+        &mut self,
+        object: &Map<String, Value>,
+    ) -> Result<(), TraeSseDecodeError> {
+        if let Some(reason) = object.get("finish_reason").filter(|value| !value.is_null()) {
+            let reason = required_nonempty_string(reason, "Trae finish_reason")?;
+            if !self.finish_reason.is_empty() && self.finish_reason != reason {
+                return Err(ProxyError::bad_gateway("Trae conflicting finish reasons").into());
+            }
+            self.finish_reason = reason.to_string();
+        }
+        Ok(())
+    }
+
+    fn consume_embedded_usage(&mut self, value: &Value) -> Result<(), TraeSseDecodeError> {
+        self.consume_usage(value)?;
+        for key in ["usage", "token_usage"] {
+            if let Some(usage) = value.get(key).filter(|v| !v.is_null()) {
+                self.consume_usage(usage)?;
+            }
         }
         Ok(())
     }
@@ -1258,41 +1316,58 @@ impl TraeSseDecoder {
                 }
             }
         }
-        let prompt = usage["prompt_tokens"].as_u64().unwrap_or(0);
-        let completion = usage["completion_tokens"].as_u64().unwrap_or(0);
-        let sum = prompt
-            .checked_add(completion)
-            .filter(|sum| *sum <= i64::MAX as u64)
-            .ok_or_else(|| ProxyError::bad_gateway("Trae usage total overflows"))?;
-        usage["prompt_tokens"] = json!(prompt);
-        usage["completion_tokens"] = json!(completion);
-        if !object.contains_key("total_tokens") {
-            usage["total_tokens"] = json!(sum);
+        if usage.as_object().is_none_or(Map::is_empty) {
+            return Ok(());
         }
-        let cached = usage["cache_read_input_tokens"]
-            .as_u64()
-            .or_else(|| {
-                usage
-                    .pointer("/prompt_tokens_details/cached_tokens")
-                    .and_then(Value::as_u64)
-            })
-            .unwrap_or(0);
-        let reasoning = usage["reasoning_tokens"]
-            .as_u64()
-            .or_else(|| {
-                usage
-                    .pointer("/completion_tokens_details/reasoning_tokens")
-                    .and_then(Value::as_u64)
-            })
-            .unwrap_or(0);
-        if cached > prompt || reasoning > completion {
-            return Err(ProxyError::bad_gateway(
-                "Trae usage detail exceeds its inclusive token count",
-            )
-            .into());
+        let prompt = usage["prompt_tokens"].as_u64();
+        let completion = usage["completion_tokens"].as_u64();
+        if let (Some(input), Some(output)) = (prompt, completion) {
+            let total = input
+                .checked_add(output)
+                .filter(|total| *total <= i64::MAX as u64)
+                .ok_or_else(|| ProxyError::bad_gateway("Trae usage total overflows"))?;
+            if !object.contains_key("total_tokens")
+                && (object.contains_key("prompt_tokens")
+                    || object.contains_key("completion_tokens"))
+            {
+                usage["total_tokens"] = json!(total);
+            }
         }
-        usage["prompt_tokens_details"] = json!({"cached_tokens":cached});
-        usage["completion_tokens_details"] = json!({"reasoning_tokens":reasoning});
+        for (parent, flat, detail, key) in [
+            (
+                prompt,
+                "cache_read_input_tokens",
+                "prompt_tokens_details",
+                "cached_tokens",
+            ),
+            (
+                completion,
+                "reasoning_tokens",
+                "completion_tokens_details",
+                "reasoning_tokens",
+            ),
+        ] {
+            let flat_n = object.get(flat).and_then(Value::as_u64);
+            let detail_n = object
+                .get(detail)
+                .and_then(|v| v.get(key))
+                .and_then(Value::as_u64);
+            if flat_n.zip(detail_n).is_some_and(|(a, b)| a != b) {
+                return Err(ProxyError::bad_gateway("Trae usage details conflict").into());
+            }
+            if let Some(n) = flat_n.or(detail_n).or_else(|| usage[detail][key].as_u64()) {
+                if parent.is_some_and(|limit| n > limit) {
+                    return Err(ProxyError::bad_gateway(
+                        "Trae usage detail exceeds its inclusive token count",
+                    )
+                    .into());
+                }
+                usage[detail] = json!({key:n});
+                if usage.get(flat).is_some() {
+                    usage[flat] = json!(n);
+                }
+            }
+        }
         self.usage = Some(usage);
         Ok(())
     }
@@ -1314,9 +1389,10 @@ impl TraeSseDecoder {
         let object = value
             .as_object()
             .ok_or_else(|| ProxyError::bad_gateway("Trae done must be an object"))?;
-        if let Some(reason) = object.get("finish_reason").filter(|value| !value.is_null()) {
-            self.finish_reason =
-                required_nonempty_string(reason, "Trae done finish_reason")?.to_string();
+        self.consume_embedded_usage(value)?;
+        self.consume_finish_reason(object)?;
+        if self.finish_reason.is_empty() {
+            self.finish_reason = "stop".into();
         }
         if !self.tool_calls.is_empty()
             && !matches!(self.finish_reason.as_str(), "stop" | "tool_calls")
@@ -1326,8 +1402,10 @@ impl TraeSseDecoder {
             )
             .into());
         }
-        let mut empty_argument_deltas = Vec::new();
-        for (index, call) in &mut self.tool_calls {
+        if self.finish_reason == "tool_calls" && self.tool_calls.is_empty() {
+            return Err(ProxyError::bad_gateway("Trae tool finish has no calls").into());
+        }
+        for call in self.tool_calls.values_mut() {
             if call.arguments.is_empty() {
                 if !self
                     .contract
@@ -1339,17 +1417,7 @@ impl TraeSseDecoder {
                     );
                 }
                 call.arguments = "{}".to_string();
-                empty_argument_deltas.push(json!({
-                    "index": index,
-                    "function": {"arguments": "{}"},
-                }));
             }
-        }
-        if !empty_argument_deltas.is_empty() {
-            append_sse_json(
-                output,
-                &self.chunk(json!({"tool_calls": empty_argument_deltas}), None),
-            )?;
         }
         self.validate_tool_calls()?;
         if !self.tool_calls.is_empty() {
@@ -1359,10 +1427,10 @@ impl TraeSseDecoder {
         Ok(())
     }
 
-    fn merge_tool_calls(&mut self, value: &Value) -> Result<Vec<Value>, TraeSseDecodeError> {
+    fn merge_tool_calls(&mut self, value: &Value) -> Result<(), TraeSseDecodeError> {
         let items = match value {
-            Value::Array(items) => items.clone(),
-            Value::Object(_) => vec![value.clone()],
+            Value::Array(items) => items.as_slice(),
+            Value::Object(_) => std::slice::from_ref(value),
             _ => {
                 return Err(ProxyError::bad_gateway(
                     "Trae output tool_calls must be an object or array",
@@ -1370,23 +1438,23 @@ impl TraeSseDecoder {
                 .into())
             }
         };
-        let mut canonical = Vec::with_capacity(items.len());
-        for (position, item) in items.into_iter().enumerate() {
+        for (position, item) in items.iter().enumerate() {
             let mut item = item
                 .as_object()
                 .cloned()
                 .ok_or_else(|| ProxyError::bad_gateway("Trae tool call must be an object"))?;
-            let index = item
-                .get("index")
-                .and_then(integer_value)
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(position);
+            let index = match item.get("index") {
+                None => position,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| ProxyError::bad_gateway("invalid Trae tool index"))?,
+            };
             if index >= MAX_TOOL_CALLS {
                 return Err(
                     ProxyError::bad_gateway("Trae tool call index exceeds the limit").into(),
                 );
             }
-            item.insert("index".to_string(), Value::from(index));
             for field in ["id", "type"] {
                 if item.get(field).and_then(Value::as_str) == Some("") {
                     item.remove(field);
@@ -1435,10 +1503,8 @@ impl TraeSseDecoder {
                 function.get("arguments"),
                 "Trae tool function arguments",
             )?;
-            item.insert("function".to_string(), Value::Object(function));
-            canonical.push(Value::Object(item));
         }
-        Ok(canonical)
+        Ok(())
     }
 
     fn validate_tool_calls(&self) -> Result<(), TraeSseDecodeError> {
@@ -1581,72 +1647,6 @@ fn required_nonempty_string<'a>(value: &'a Value, field: &str) -> Result<&'a str
         .ok_or_else(|| ProxyError::bad_gateway(format!("{field} must be a non-empty string")))
 }
 
-fn recursive_business_code(value: &Value, depth: usize) -> Option<String> {
-    if depth > 6 {
-        return None;
-    }
-    if let Some(code) = value
-        .get("code")
-        .or_else(|| value.get("Code"))
-        .and_then(json_scalar_string)
-    {
-        if !code.is_empty() && code != "0" {
-            return Some(code);
-        }
-    }
-    match value {
-        Value::Object(object) => ["data", "error", "details", "message"]
-            .iter()
-            .filter_map(|key| object.get(*key))
-            .find_map(|child| {
-                recursive_business_code(child, depth + 1).or_else(|| {
-                    child
-                        .as_str()
-                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                        .and_then(|parsed| recursive_business_code(&parsed, depth + 1))
-                })
-            }),
-        Value::Array(values) => values
-            .iter()
-            .find_map(|value| recursive_business_code(value, depth + 1)),
-        _ => None,
-    }
-}
-
-fn json_scalar_string(value: &Value) -> Option<String> {
-    match value {
-        Value::String(value) => Some(value.trim().to_string()),
-        Value::Number(value) => Some(value.to_string()),
-        _ => None,
-    }
-}
-
-fn extract_error_message(value: &Value) -> Option<String> {
-    ["/message", "/msg", "/error/message", "/data/message"]
-        .iter()
-        .find_map(|pointer| value.pointer(pointer).and_then(Value::as_str))
-        .map(sanitize_error_message)
-        .filter(|message| !message.is_empty())
-}
-
-fn sanitize_error_message(value: &str) -> String {
-    let mut output = value
-        .chars()
-        .filter(|character| !character.is_control() || *character == ' ')
-        .take(MAX_ERROR_MESSAGE_BYTES)
-        .collect::<String>();
-    if output.is_empty() {
-        output = "Trae upstream error".to_string();
-    }
-    output
-}
-
-fn integer_value(value: &Value) -> Option<i64> {
-    value
-        .as_i64()
-        .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1663,6 +1663,8 @@ mod tests {
             prompt_max_tokens: None,
             supports_tools: true,
             supports_reasoning: true,
+            native_efforts: BTreeMap::new(),
+            solo: Default::default(),
             reasoning_efforts: vec![
                 "low".to_string(),
                 "medium".to_string(),
@@ -1705,7 +1707,7 @@ mod tests {
             &capability(),
         )
         .unwrap();
-        assert_eq!(payload["function"], TRAE_FUNCTION);
+        assert_eq!(payload["function"], crate::domain::trae::TRAE_FUNCTION);
         assert_eq!(payload["stream"], true);
         assert_eq!(payload["config_name"], "DeepSeek-V4-Pro-Official");
         assert_eq!(payload["reasoning_effort_level"], "xhigh");
@@ -1854,10 +1856,11 @@ mod tests {
                 "data: {\"finish_reason\":\"tool_calls\"}\n\n"
             ).as_bytes()))
             .unwrap();
-        let first = String::from_utf8(first.to_vec()).unwrap();
-        assert!(first.contains("\"arguments\":\"{}\""));
-
-        decoder.finish_classified().unwrap();
+        assert!(first.is_empty());
+        let last = decoder.finish_classified().unwrap();
+        assert!(std::str::from_utf8(&last)
+            .unwrap()
+            .contains("\"arguments\":\"{}\""));
         let response = decoder.into_chat_completion().unwrap();
         assert_eq!(
             response.pointer("/choices/0/message/tool_calls/0/function/arguments"),

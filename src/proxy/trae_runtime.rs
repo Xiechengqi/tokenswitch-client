@@ -12,7 +12,9 @@ use crate::infra::resident_memory::{
 };
 
 mod lease;
+mod sources;
 use lease::CatalogEpoch;
+pub(crate) use sources::parse_sources;
 
 const MAX_RUNTIME_ENTRIES: usize = 128;
 const MAX_ACTIVE_CATALOG_FLIGHTS: usize = 64;
@@ -84,6 +86,7 @@ pub struct TraeModelCapability {
     pub id: String,
     pub display_name: String,
     pub supports_images: Option<bool>,
+    pub(crate) solo: crate::domain::trae::evidence::Admission,
     pub context_window: Option<u64>,
     pub context_window_max: Option<u64>,
     pub max_output_tokens: Option<u64>,
@@ -91,6 +94,7 @@ pub struct TraeModelCapability {
     pub supports_tools: bool,
     pub supports_reasoning: bool,
     pub reasoning_efforts: Vec<String>,
+    pub(crate) native_efforts: BTreeMap<String, String>,
     pub reasoning_default: Option<String>,
     pub reasoning_type: Option<String>,
     pub max_mode: bool,
@@ -160,6 +164,15 @@ impl TraeModelCatalog {
             requested = stripped.trim();
         }
         if requested.eq_ignore_ascii_case("auto") {
+            if self
+                .capabilities
+                .get(TRAE_DEFAULT_MODEL)
+                .is_some_and(|cap| {
+                    cap.solo.function == crate::domain::trae::evidence::Function::SoloAgentRemote
+                })
+            {
+                return Err("Trae SOLO agent models require an explicit exact selector".into());
+            }
             requested = TRAE_DEFAULT_MODEL;
         }
         if requested.is_empty() {
@@ -172,6 +185,11 @@ impl TraeModelCatalog {
         let case_matches = self
             .enabled_models
             .iter()
+            .filter(|candidate| {
+                self.capabilities
+                    .get(*candidate)
+                    .is_none_or(|cap| cap.solo.expires_at == 0)
+            })
             .filter(|candidate| candidate.to_ascii_lowercase() == lowercase)
             .collect::<Vec<_>>();
         if case_matches.len() == 1 {
@@ -181,6 +199,11 @@ impl TraeModelCatalog {
         let canonical_matches = self
             .enabled_models
             .iter()
+            .filter(|candidate| {
+                self.capabilities
+                    .get(*candidate)
+                    .is_none_or(|cap| cap.solo.expires_at == 0)
+            })
             .filter(|candidate| canonical_model_id(candidate) == canonical)
             .collect::<Vec<_>>();
         if canonical_matches.len() == 1 {
@@ -193,6 +216,10 @@ impl TraeModelCatalog {
 
     fn is_fresh(&self, now_ms: i64) -> bool {
         self.expires_at_ms > now_ms
+            && self
+                .capabilities
+                .values()
+                .all(|c| c.solo.expires_at == 0 || c.solo.expires_at > now_ms)
     }
 
     fn is_usable_stale(&self, now_ms: i64) -> bool {
@@ -294,7 +321,13 @@ impl TraeRuntimeCache {
         lease::prune(&mut self.epochs.lock().unwrap_or_else(|e| e.into_inner()));
         catalogs
             .get(scope)
-            .filter(|catalog| catalog.is_usable_stale(now_ms))
+            .filter(|catalog| {
+                catalog.is_usable_stale(now_ms)
+                    && catalog
+                        .capabilities
+                        .values()
+                        .all(|c| c.solo.expires_at == 0)
+            })
             .map(TraeModelCatalog::as_stale)
     }
 
@@ -396,6 +429,15 @@ fn catalog_bytes(scope: &TraeRuntimeScope, fetched: &FetchedTraeModelCatalog) ->
                         .reasoning_efforts
                         .iter()
                         .map(String::capacity)
+                        .sum::<usize>(),
+                )
+                .saturating_add(
+                    value
+                        .native_efforts
+                        .iter()
+                        .map(|(key, wire)| {
+                            node_bytes::<String, String>(key.capacity() + wire.capacity())
+                        })
                         .sum::<usize>(),
                 )
                 .saturating_add(value.reasoning_default.as_ref().map_or(0, String::capacity))
@@ -562,44 +604,34 @@ fn parse_model_capability(
             }
         }
     }
-    let (mut reasoning_efforts, mut reasoning_default) =
-        parse_reasoning_effort_config(object.get("reasoning_effort_config"))?;
-    if reasoning_efforts.is_empty() {
-        let values = object
-            .get("reasoning_effort_options")
-            .and_then(Value::as_array)
-            .map(|values| values.as_slice())
-            .unwrap_or(&[]);
-        (reasoning_efforts, reasoning_default) = parse_reasoning_option_list(
-            values,
-            object
-                .get("default_reasoning_effort")
-                .and_then(Value::as_str),
-        );
-    }
+    let mut levels = parse_efforts(object)?;
     let contact_reasoning = parse_contact_reasoning(object.get("display_contact_config"));
-    let supports_reasoning = !reasoning_efforts.is_empty()
-        || reasoning_type
-            .as_deref()
-            .is_some_and(|value| value != "disabled")
-        || display_reasoning
-        || contact_reasoning;
-    if reasoning_efforts.is_empty() && supports_reasoning {
-        reasoning_efforts = vec!["low".to_string(), "high".to_string(), "xhigh".to_string()];
-        reasoning_default = Some("high".to_string());
+    let disabled = levels.disabled || reasoning_type.as_deref() == Some("disabled");
+    let supports_reasoning = !disabled
+        && (!levels.native.is_empty()
+            || reasoning_type.is_some()
+            || display_reasoning
+            || contact_reasoning);
+    if disabled {
+        levels = Efforts::default();
+    } else if !levels.declared && supports_reasoning {
+        levels.options = vec!["low".into(), "high".into(), "xhigh".into()];
+        levels.default = Some("high".into());
     }
     Ok(TraeModelCapability {
         id: id.to_string(),
         display_name: display_name.to_string(),
         supports_images: Some(false),
+        solo: Default::default(),
         context_window,
         context_window_max,
         max_output_tokens,
         prompt_max_tokens,
         supports_tools: true,
         supports_reasoning,
-        reasoning_efforts,
-        reasoning_default,
+        reasoning_efforts: levels.options,
+        native_efforts: levels.native,
+        reasoning_default: levels.default,
         reasoning_type,
         max_mode: display_max_mode
             || dollar_max
@@ -608,77 +640,86 @@ fn parse_model_capability(
     })
 }
 
-fn parse_reasoning_effort_config(
-    value: Option<&Value>,
-) -> Result<(Vec<String>, Option<String>), String> {
-    let Some(value) = value.filter(|value| !value.is_null()) else {
-        return Ok((Vec::new(), None));
+#[derive(Default)]
+struct Efforts {
+    declared: bool,
+    disabled: bool,
+    options: Vec<String>,
+    native: BTreeMap<String, String>,
+    default: Option<String>,
+}
+
+fn config_object<'a>(
+    value: Option<&'a Value>,
+    decoded: &'a mut Value,
+) -> Result<Option<&'a Map<String, Value>>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
     };
-    let owned;
-    let value = if let Some(encoded) = value.as_str() {
-        owned = serde_json::from_str::<Value>(encoded)
-            .map_err(|_| "Trae reasoning_effort_config is not valid JSON".to_string())?;
-        &owned
+    let value = if let Some(text) = value.as_str() {
+        *decoded = serde_json::from_str(text).map_err(|_| "invalid Trae model capability JSON")?;
+        &*decoded
     } else {
         value
     };
-    let object = value
+    value
         .as_object()
-        .ok_or_else(|| "Trae reasoning_effort_config must be an object".to_string())?;
-    if !optional_bool(object.get("support_thinking"), "support_thinking")?.unwrap_or(false) {
-        return Ok((Vec::new(), None));
-    }
-    let values = object
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|values| values.as_slice())
-        .unwrap_or(&[]);
-    let (options, default) =
-        parse_reasoning_option_list(values, object.get("default_level").and_then(Value::as_str));
-    if options.is_empty() || default.is_none() {
-        return Err("Trae reasoning effort config is incomplete".to_string());
-    }
-    Ok((options, default))
+        .map(Some)
+        .ok_or_else(|| "invalid Trae model capability object".into())
 }
 
-fn parse_reasoning_option_list(
-    values: &[Value],
-    default: Option<&str>,
-) -> (Vec<String>, Option<String>) {
-    let mut options = Vec::new();
-    for value in values {
-        let Some(value) = value.as_str().and_then(normalize_reasoning_level) else {
-            continue;
-        };
-        if !options.contains(&value) {
-            options.push(value);
+fn parse_efforts(object: &Map<String, Value>) -> Result<Efforts, String> {
+    let mut decoded = Value::Null;
+    let config = config_object(object.get("reasoning_effort_config"), &mut decoded)?;
+    let mut features = Value::Null;
+    let flags = config_object(object.get("features"), &mut features)?;
+    let flag = flags
+        .and_then(|f| f.get("reasoning"))
+        .and_then(|r| r.get("enable"));
+    let mut levels = Efforts::default();
+    for enabled in [
+        config.and_then(|c| c.get("support_thinking")),
+        object.get("support_thinking"),
+        flag,
+    ] {
+        if optional_bool(enabled, "support_thinking")? == Some(false) {
+            levels.disabled = true;
+            return Ok(levels);
         }
     }
-    if options.is_empty() {
-        return (options, None);
-    }
-    let default = default
-        .and_then(normalize_reasoning_level)
-        .filter(|default| options.contains(default))
-        .or_else(|| {
-            options
-                .iter()
-                .find(|value| value.as_str() == "medium")
-                .cloned()
-        })
-        .or_else(|| options.first().cloned());
-    (options, default)
-}
-
-fn normalize_reasoning_level(value: &str) -> Option<String> {
-    let normalized = match value.trim().to_ascii_lowercase().as_str() {
-        "minimal" | "min" | "low" => "low",
-        "medium" | "med" | "default" => "medium",
-        "high" => "high",
-        "xhigh" | "extra_high" | "extra-high" | "max" => "xhigh",
-        _ => return None,
+    let options = config
+        .and_then(|c| c.get("options"))
+        .or_else(|| object.get("reasoning_effort_options"));
+    let Some(options) = options.filter(|v| !v.is_null()) else {
+        return Ok(levels);
     };
-    Some(normalized.to_string())
+    levels.declared = true;
+    let values = options.as_array().ok_or("invalid Trae reasoning options")?;
+    for value in values {
+        let native = value.as_str().ok_or("invalid Trae effort option")?;
+        // Only recognized exact spellings may reach the wire. Do not invent
+        // a neighbouring level when an explicit directory omits a setting.
+        let canonical = match native {
+            "light" | "low" | "minimal" | "min" => "low",
+            "medium" | "med" | "default" => "medium",
+            "high" => "high",
+            "xhigh" | "extra_high" | "extra-high" | "max" => "xhigh",
+            _ => continue,
+        };
+        if !levels.native.contains_key(canonical) {
+            levels.options.push(canonical.into());
+            levels.native.insert(canonical.into(), native.into());
+        } else if native == canonical {
+            levels.native.insert(canonical.into(), native.into());
+        }
+    }
+    levels.default = config
+        .and_then(|c| c.get("default_level"))
+        .or_else(|| object.get("default_reasoning_effort"))
+        .and_then(Value::as_str)
+        .and_then(super::trae::normalize_reasoning_level)
+        .filter(|v| levels.native.contains_key(v));
+    Ok(levels)
 }
 
 fn parse_contact_reasoning(value: Option<&Value>) -> bool {
@@ -922,6 +963,7 @@ pub(crate) fn raw_passthrough_capability(model: &str) -> Result<TraeModelCapabil
         id: model.into(),
         display_name: model.into(),
         supports_images: None,
+        solo: Default::default(),
         context_window: None,
         context_window_max: None,
         max_output_tokens: None,
@@ -929,6 +971,7 @@ pub(crate) fn raw_passthrough_capability(model: &str) -> Result<TraeModelCapabil
         supports_tools: false,
         supports_reasoning: true,
         reasoning_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+        native_efforts: BTreeMap::new(),
         reasoning_default: None,
         reasoning_type: None,
         max_mode: false,
@@ -991,6 +1034,13 @@ pub(crate) fn parse_trae_raw_catalog(value: &Value) -> Result<FetchedTraeModelCa
                     .filter_map(|path| entry.pointer(path).and_then(Value::as_bool))
                     .reduce(|a, b| a || b)
             };
+        let levels = parse_efforts(entry.as_object().ok_or("invalid Trae raw model")?)?;
+        if levels.disabled || levels.declared {
+            capability.supports_reasoning = !levels.disabled && !levels.options.is_empty();
+            capability.reasoning_efforts = levels.options;
+            capability.native_efforts = levels.native;
+            capability.reasoning_default = levels.default;
+        }
         capability.max_output_tokens = positive_u64(entry.get("max_tokens"));
         capability.context_window = positive_u64(entry.get("context_window"));
         fetched.enabled_models.push(id.into());

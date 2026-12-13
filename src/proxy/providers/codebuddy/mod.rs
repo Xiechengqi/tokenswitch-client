@@ -159,11 +159,17 @@ pub(crate) fn prepare_generation(
         })
         .transpose()
         .map_err(|error| GenerationPreparationError::FailBeforeCommit(error.into_proxy_error()))?;
-    let model_id = runtime::resolve_codebuddy_model_id(
+    let has_tools = runtime::buddy_requires_tools(&canonical.body).map_err(|message| {
+        GenerationPreparationError::Direct(ProxyError::bad_request(
+            message.replace("CodeBuddy", product),
+        ))
+    })?;
+    let model_id = runtime::select_buddy_model(
         prepared_runtime.profile.site,
         &canonical.requested_model,
         &prepared_runtime.catalog,
         &canonical.body,
+        has_tools,
     )
     .map_err(|error| {
         let error = error.strip_prefix("Buddy ").map_or_else(
@@ -194,11 +200,6 @@ pub(crate) fn prepare_generation(
                 "{product} live catalog has no capability record for enabled model {model_id}"
             )))
         })?;
-    let has_tools = canonical
-        .body
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| !tools.is_empty());
     if has_tools && !capability.supports_tools {
         return Err(GenerationPreparationError::FailBeforeCommit(
             ProxyError::bad_request(format!(
@@ -370,6 +371,33 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn buddy_no_tool_turn_admits_text_models_and_rejects_missing_named_tools() {
+        let runtime = prepared_runtime(CodeBuddySite::Intl, "default-model", false, false).await;
+        for requested in ["auto", "default-model"] {
+            for choice in [json!("none"), json!({"type":"none"})] {
+                let request = canonical(
+                    requested,
+                    json!({"tools":[{"type":"function","function":{"name":"lookup"}}],"tool_choice":choice}),
+                );
+                let payload = prepare_generation(&runtime, &request, None)
+                    .unwrap()
+                    .payload;
+                assert!(payload.get("tools").is_none() && payload.get("tool_choice").is_none());
+            }
+            for choice in [
+                json!("required"),
+                json!({"type":"function","function":{"name":"lookup"}}),
+            ] {
+                let request = canonical(requested, json!({"tools":[],"tool_choice":choice}));
+                assert!(matches!(
+                    prepare_generation(&runtime, &request, None),
+                    Err(GenerationPreparationError::Direct(_))
+                ));
+            }
+        }
     }
 
     #[tokio::test]

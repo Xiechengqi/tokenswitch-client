@@ -445,63 +445,35 @@ impl TraeClientError {
     }
 
     fn upstream(status: StatusCode, operation: &str, body: &[u8]) -> Self {
-        let terminal = !(status == StatusCode::REQUEST_TIMEOUT
-            || status == StatusCode::TOO_MANY_REQUESTS
-            || status.is_server_error());
-        let api_status = match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => StatusCode::UNAUTHORIZED,
-            StatusCode::TOO_MANY_REQUESTS => StatusCode::TOO_MANY_REQUESTS,
-            _ => StatusCode::BAD_GATEWAY,
-        };
-        Self {
-            status: api_status,
-            upstream_status: Some(status),
-            terminal,
-            message: format!(
-                "Trae {operation} failed with upstream HTTP {}: {}",
-                status.as_u16(),
-                public_error_body(body)
-            ),
-            business_code: extract_business_code(body),
-        }
+        let code = serde_json::from_slice::<Value>(body)
+            .ok()
+            .as_ref()
+            .and_then(crate::domain::trae::failure::business_code);
+        Self::rejected(operation, Some(status), code)
     }
 
-    fn business(operation: &str, code: String, message: &str) -> Self {
-        let status = match code.as_str() {
-            "1001" => StatusCode::UNAUTHORIZED,
-            "1005" | "4008" | "4011" => StatusCode::TOO_MANY_REQUESTS,
-            "4001" => StatusCode::BAD_REQUEST,
-            _ => StatusCode::BAD_GATEWAY,
-        };
+    fn rejected(operation: &str, http: Option<StatusCode>, code: Option<String>) -> Self {
+        let raw = http.map_or(200, |s| s.as_u16());
+        let failure = crate::domain::trae::failure::classify(raw, code.as_deref());
+        let reason = code.as_deref().map_or_else(
+            || format!("upstream HTTP {raw}"),
+            |c| format!("business code {c}"),
+        );
         Self {
-            status,
-            upstream_status: None,
-            terminal: true,
-            message: format!(
-                "Trae {operation} failed with business code {code}: {}",
-                sanitized_message(message)
-            ),
-            business_code: Some(code),
+            status: StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_GATEWAY),
+            upstream_status: http,
+            terminal: !failure.transient,
+            message: format!("Trae {operation} failed with {reason}"),
+            business_code: code,
         }
     }
 
     pub(crate) fn is_authentication_failure(&self) -> bool {
         self.status == StatusCode::UNAUTHORIZED
-            || matches!(
-                self.upstream_status,
-                Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            )
-            || self.business_code.as_deref() == Some("1001")
     }
 
     pub(crate) fn is_transient(&self) -> bool {
         !self.terminal
-            || matches!(
-                self.upstream_status,
-                Some(status) if status == StatusCode::REQUEST_TIMEOUT
-                    || status == StatusCode::TOO_MANY_REQUESTS
-                    || status.is_server_error()
-            )
     }
 }
 
@@ -1099,15 +1071,23 @@ pub(crate) async fn fetch_intl_advisory_models(
         if matches!(
             status,
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-        ) {
+        ) && serde_json::from_slice::<Value>(&body)
+            .ok()
+            .as_ref()
+            .and_then(crate::domain::trae::failure::business_code)
+            .is_none()
+        {
             continue;
         }
         if status != StatusCode::OK {
             return Err(TraeClientError::upstream(
                 status,
                 "international model directory",
-                &[],
+                &body,
             ));
+        }
+        if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+            ensure_success_envelope(&value, "international model directory")?;
         }
         return parse_intl_advisory_models(&body);
     }
@@ -1243,10 +1223,10 @@ fn validate_runtime_account(account: &Account) -> Result<TraeAccountProfile, Tra
         )));
     }
     if account.needs_relogin {
-        return Err(TraeClientError::business(
+        return Err(TraeClientError::rejected(
             "runtime preparation",
-            "1001".to_string(),
-            "account requires login",
+            None,
+            Some("1001".into()),
         ));
     }
     TraeAccountProfile::parse(account.profile.as_ref()).map_err(TraeClientError::bad_request)
@@ -1625,14 +1605,8 @@ async fn execute_bounded_with(
 }
 
 fn ensure_success_envelope(value: &Value, operation: &str) -> Result<(), TraeClientError> {
-    let code = value
-        .get("Code")
-        .or_else(|| value.get("code"))
-        .and_then(value_code);
-    if let Some(code) = code.filter(|code| code != "0") {
-        let message =
-            string_at(value, &["/Message", "/message", "/Msg", "/msg"]).unwrap_or_default();
-        return Err(TraeClientError::business(operation, code, &message));
+    if let Some(code) = crate::domain::trae::failure::business_code(value) {
+        return Err(TraeClientError::rejected(operation, None, Some(code)));
     }
     Ok(())
 }
@@ -1695,22 +1669,6 @@ fn timestamp_ms_at(value: &Value, pointers: &[&str]) -> Option<i64> {
     })
 }
 
-fn value_code(value: &Value) -> Option<String> {
-    match value {
-        Value::String(value) => Some(value.trim().to_string()),
-        Value::Number(value) => Some(value.to_string()),
-        _ => None,
-    }
-}
-
-fn extract_business_code(body: &[u8]) -> Option<String> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    value
-        .get("Code")
-        .or_else(|| value.get("code"))
-        .and_then(value_code)
-}
-
 fn random_secret() -> String {
     let mut bytes = [0_u8; 32];
     OsRng.fill_bytes(&mut bytes);
@@ -1736,27 +1694,6 @@ fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
         == 0
 }
 
-fn public_error_body(body: &[u8]) -> String {
-    let value = String::from_utf8_lossy(body);
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return "empty response".to_string();
-    }
-    let lowercase = trimmed.to_ascii_lowercase();
-    if lowercase.contains("<html") || lowercase.contains("<!doctype") {
-        return "upstream HTML error page".to_string();
-    }
-    sanitized_message(trimmed)
-}
-
-fn sanitized_message(message: &str) -> String {
-    let message = message.trim();
-    if message.is_empty() {
-        return "unspecified upstream error".to_string();
-    }
-    message.chars().take(512).collect()
-}
-
 fn trae_refresh_exchange_failure(
     error: TraeClientError,
 ) -> crate::clients::oauth::refresh::AccountRefreshFailure {
@@ -1773,7 +1710,10 @@ fn trae_refresh_exchange_failure(
             endpoint_fallback_safe: false,
         };
     }
-    if error.upstream_status.is_none() && error.status == StatusCode::BAD_GATEWAY && error.terminal
+    if error.business_code.is_none()
+        && error.upstream_status.is_none()
+        && error.status == StatusCode::BAD_GATEWAY
+        && error.terminal
     {
         return crate::clients::oauth::refresh::AccountRefreshFailure::outcome_unknown(
             error.message,
@@ -2196,4 +2136,112 @@ mod tests {
         assert_eq!(callback.path(), "/authorize");
         assert!(callback.query().is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn trae_nested_refusals_never_refresh_or_reuse_stale_catalog() {
+    for http in [401, 403, 429, 500] {
+        for (code, status) in [
+            (4001, 400),
+            (1005, 429),
+            (4008, 429),
+            (4011, 429),
+            (4015, 403),
+            (4019, 403),
+            (4023, 400),
+            (3003, 502),
+        ] {
+            let body=serde_json::to_vec(&serde_json::json!({"code":http,"error":{"details":[{"message":format!(r#"{{"Code":{code}}}"#)}]},"message":"secret"})).unwrap();
+            let error =
+                TraeClientError::upstream(StatusCode::from_u16(http).unwrap(), "test", &body);
+            assert_eq!(error.status.as_u16(), status);
+            assert!(!error.is_authentication_failure() && !error.is_transient());
+            assert!(!error.message.contains("secret"));
+            let failure = trae_refresh_exchange_failure(error);
+            assert!(!failure.immediate_relogin && !failure.retryable);
+        }
+    }
+    assert!(
+        TraeClientError::upstream(StatusCode::UNAUTHORIZED, "test", br#"{"code":401}"#)
+            .is_authentication_failure()
+    );
+    assert!(TraeClientError::upstream(StatusCode::TOO_MANY_REQUESTS, "test", b"").is_transient());
+    assert!(
+        !TraeClientError::upstream(StatusCode::FORBIDDEN, "test", b"").is_authentication_failure()
+    );
+}
+
+pub(crate) async fn fetch_model_sources(
+    http: &reqwest::Client,
+    account: &Account,
+    request_timeout: Duration,
+) -> Result<crate::domain::trae::evidence::Directory, TraeClientError> {
+    use crate::domain::trae::evidence::*;
+    let start = tokio::time::Instant::now();
+    let base = fetch_model_detail(http, account, request_timeout).await?;
+    let mut sources = Directory {
+        base,
+        groups: None,
+        receipts: Vec::new(),
+    };
+    if account.provider_type != ProviderType::TraeSolo {
+        return Ok(sources);
+    }
+    let Ok(input) = std::env::var("TOKENSWITCH_TRAE_SOLO_RECEIPTS") else {
+        return Ok(sources);
+    };
+    let profile = validate_runtime_account(account)?;
+    let binding = binding(&profile, &account.id, account.auth_identity_generation);
+    sources.receipts = admitted(&input, &binding, crate::infra::time::now_ms() as i64);
+    if sources
+        .receipts
+        .iter()
+        .any(|r| r.function == Function::SoloAgentRemote)
+    {
+        let timeout = request_timeout
+            .checked_sub(start.elapsed())
+            .ok_or_else(|| TraeClientError::bad_gateway("Trae model catalog deadline expired"))?;
+        sources.groups = Some(fetch_solo_groups(http, account, timeout).await?);
+    }
+    Ok(sources)
+}
+
+pub(crate) async fn fetch_solo_groups(
+    http: &reqwest::Client,
+    account: &Account,
+    timeout: Duration,
+) -> Result<Value, TraeClientError> {
+    use crate::domain::trae::evidence::{AGENT, GROUPS_PATH};
+    if account.provider_type != ProviderType::TraeSolo {
+        return Err(TraeClientError::bad_request(
+            "SOLO group lookup requires a SOLO account",
+        ));
+    }
+    let profile = validate_runtime_account(account)?;
+    let endpoint = TraeRuntimeEndpoints::for_account(account)?.agent_url(GROUPS_PATH)?;
+    let request = solo_request(
+        http.get(endpoint).query(&[("functions", AGENT)]),
+        &profile,
+        required_access_token(account)?,
+        false,
+    );
+    let (status, body) = execute_bounded_with(
+        request,
+        "SOLO model groups",
+        timeout,
+        MAX_RUNTIME_RESPONSE_BODY_BYTES,
+    )
+    .await?;
+    if status != StatusCode::OK {
+        return Err(TraeClientError::upstream(
+            status,
+            "SOLO model groups",
+            &body,
+        ));
+    }
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|_| TraeClientError::protocol("invalid SOLO model groups response"))?;
+    ensure_success_envelope(&value, "SOLO model groups")?;
+    Ok(value)
 }

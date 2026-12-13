@@ -1254,7 +1254,10 @@ async fn web_invoke_dispatch(
         }
         "auth_import_buddy" => {
             let input = serde_json::from_value(args.clone()).map_err(ApiError::bad_request)?;
-            let response = import_buddy_credentials(State(state.clone()), headers.clone(), Json(input)).await?.0;
+            let response =
+                import_buddy_credentials(State(state.clone()), headers.clone(), Json(input))
+                    .await?
+                    .0;
             Ok(json!(response))
         }
         "auth_start_login" => {

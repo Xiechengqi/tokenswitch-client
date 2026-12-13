@@ -17,7 +17,7 @@ mod reasoning;
 mod resident;
 
 pub(crate) use claude::transform_buddy_claude_request;
-pub(crate) use codex::normalize_buddy_codex_instructions;
+pub(crate) use codex::{normalize_buddy_codex_instructions, validate_buddy_response_history};
 pub(crate) use images::{has_image_input, validate_buddy_source_images};
 pub use reasoning::BuddyReasoningDefaultSource;
 pub(crate) use reasoning::{clear_buddy_reasoning_controls, requested_buddy_reasoning_effort};
@@ -812,6 +812,17 @@ pub fn resolve_codebuddy_model_id(
     catalog: &FetchedCodeBuddyModelCatalog,
     request: &Value,
 ) -> Result<String, String> {
+    let has_tools = buddy_requires_tools(request)?;
+    select_buddy_model(site, requested, catalog, request, has_tools)
+}
+
+pub(crate) fn select_buddy_model(
+    site: CodeBuddySite,
+    requested: &str,
+    catalog: &FetchedCodeBuddyModelCatalog,
+    request: &Value,
+    has_tools: bool,
+) -> Result<String, String> {
     requested_buddy_reasoning_effort(request)?;
     let requested = normalized_model_selector(requested);
     if requested.is_empty() {
@@ -822,10 +833,6 @@ pub fn resolve_codebuddy_model_id(
             CodeBuddySite::Intl => "default-model",
             CodeBuddySite::Cn => "default",
         };
-        let has_tools = request
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| !tools.is_empty());
         let has_images = images::has_image_input(request);
         return std::iter::once(default_model)
             .chain(catalog.preferred_models.iter().map(String::as_str))
@@ -935,201 +942,127 @@ fn canonicalize_codebuddy_assistant_reasoning(message: &mut Map<String, Value>) 
     }
 }
 
-/// CodeBuddy rejects a subsequent request with business code 11148 when an
-/// interrupted historical assistant tool call is replayed without one exact
-/// contiguous result for every call. Preserve complete rounds byte-for-byte,
-/// but remove only the unusable protocol portion of incomplete history. This
-/// never invents a tool result or changes tool output content.
-/// Merge adjacent pure declarations only when their complete results follow;
-/// never combine text or reasoning histories.
-fn merge_codebuddy_split_tool_calls(messages: &mut Vec<Value>) {
-    fn pure(value: &Value) -> bool {
-        let Some(object) = value.as_object() else {
-            return false;
-        };
-        object.get("role").and_then(Value::as_str) == Some("assistant")
-            && object.iter().all(|(key, value)| match key.as_str() {
+const MAX_BUDDY_HISTORY_CALLS: usize = 128;
+
+fn codebuddy_tool_round_is_complete(
+    calls: &std::collections::BTreeSet<&str>,
+    results: &std::collections::BTreeSet<&str>,
+) -> Result<bool, String> {
+    if results.len() > MAX_BUDDY_HISTORY_CALLS || calls.len() > MAX_BUDDY_HISTORY_CALLS {
+        return Err("Buddy historical tool batch exceeds 128 calls or results".into());
+    }
+    Ok(!calls.is_empty() && calls == results)
+}
+
+// Tool IDs are opaque. Trimming before comparison could validate a pair
+// that still carries two different IDs in the outgoing messages.
+fn buddy_history_id(value: Option<&Value>) -> Result<&str, String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| "Buddy historical tool call or result has no ID".into())
+}
+
+/// Find the shortest complete batch. Only pure function declarations can move
+/// past results. Instructions, prose and reasoning are hard boundaries.
+fn buddy_tool_batch_len(messages: &[Value]) -> Result<usize, String> {
+    let mut calls = std::collections::BTreeSet::new();
+    let mut results = std::collections::BTreeSet::new();
+    let mut movable = true;
+    for (index, message) in messages.iter().enumerate() {
+        let object = message
+            .as_object()
+            .ok_or("Buddy tool history must contain objects")?;
+        let role = codebuddy_message_role(object);
+        if role.eq_ignore_ascii_case("tool") {
+            let id = buddy_history_id(object.get("tool_call_id"))?;
+            if !results.insert(id) {
+                return Err("Buddy historical tool result ID is duplicated".into());
+            }
+        } else if role.eq_ignore_ascii_case("assistant") {
+            let pure = object.iter().all(|(key, value)| match key.as_str() {
                 "role" | "tool_calls" => true,
-                "content" => value.is_null() || value.as_str() == Some(""),
+                "content" => {
+                    value.is_null()
+                        || value.as_str() == Some("")
+                        || value.as_array().is_some_and(Vec::is_empty)
+                }
                 _ => false,
-            })
-            && object
+            });
+            if index > 0 && (!movable || !pure) {
+                break;
+            }
+            movable = pure;
+            let declared = object
                 .get("tool_calls")
                 .and_then(Value::as_array)
-                .is_some_and(|calls| {
-                    !calls.is_empty()
-                        && calls.iter().all(|call| {
-                            call.as_object().is_some_and(|call| {
-                                codebuddy_nonempty_string(call.get("id")).is_some()
-                                    && codebuddy_tool_call_is_complete(call)
-                            })
-                        })
-                })
-    }
-    let mut source = std::mem::take(messages).into_iter();
-    let mut merged = Vec::with_capacity(source.len());
-    while let Some(mut current) = source.next() {
-        if pure(&current) {
-            let following = source.as_slice();
-            let count = following
-                .iter()
-                .take(128)
-                .take_while(|value| pure(value))
-                .count();
-            if count > 0 {
-                let calls = current["tool_calls"].as_array().expect("validated calls");
-                let all_calls: Vec<_> =
-                    calls
-                        .iter()
-                        .chain(following[..count].iter().flat_map(|value| {
-                            value["tool_calls"].as_array().expect("validated calls")
-                        }))
-                        .collect();
-                let ids: std::collections::BTreeSet<_> = all_calls
-                    .iter()
-                    .filter_map(|call| call.get("id").and_then(Value::as_str))
-                    .collect();
-                let results: Vec<_> = following[count..]
-                    .iter()
-                    .take_while(|value| value.get("role").and_then(Value::as_str) == Some("tool"))
-                    .collect();
-                let result_ids: std::collections::BTreeSet<_> = results
-                    .iter()
-                    .filter_map(|value| value.get("tool_call_id").and_then(Value::as_str))
-                    .collect();
-                // Commit a merge only when the entire resulting batch is complete.
-                // Otherwise a later valid round must not be lost with an earlier
-                // interrupted declaration.
-                if all_calls.len() <= 128
-                    && ids.len() == all_calls.len()
-                    && results.len() == all_calls.len()
-                    && result_ids == ids
-                {
-                    for _ in 0..count {
-                        let mut next = source.next().expect("validated declaration");
-                        current["tool_calls"]
-                            .as_array_mut()
-                            .expect("validated calls")
-                            .append(next["tool_calls"].as_array_mut().expect("validated calls"));
-                    }
+                .filter(|v| !v.is_empty())
+                .ok_or("Buddy tool history has an incomplete declaration")?;
+            if declared.len() > MAX_BUDDY_HISTORY_CALLS.saturating_sub(calls.len()) {
+                return Err("Buddy historical tool batch exceeds 128 calls".into());
+            }
+            for call in declared {
+                let call = call
+                    .as_object()
+                    .ok_or("Buddy historical tool call must be an object")?;
+                let id = buddy_history_id(call.get("id"))?;
+                if !calls.insert(id) || !codebuddy_tool_call_is_complete(call) {
+                    return Err(
+                        "Buddy historical tool call is incomplete or has a duplicate ID".into(),
+                    );
                 }
             }
+        } else {
+            break;
         }
-        merged.push(current);
+        if codebuddy_tool_round_is_complete(&calls, &results)? {
+            return Ok(index + 1);
+        }
     }
-    *messages = merged;
+    Err("Buddy tool history is incomplete or crosses a message boundary, refusing to reorder or discard results".into())
 }
 
 fn repair_codebuddy_tool_history(messages: &mut Vec<Value>) -> Result<(), String> {
-    merge_codebuddy_split_tool_calls(messages);
-    // Do not silently discard a complete tool batch just because an instruction
-    // separates its results. Moving that instruction could change semantics.
-    for (index, message) in messages.iter().enumerate() {
-        let Some(assistant) = message.as_object() else {
-            continue;
-        };
-        if codebuddy_message_role(assistant) != "assistant" || !assistant.contains_key("tool_calls")
-        {
-            continue;
-        }
-        let mut results = Vec::new();
-        let mut separated = false;
-        for next in &messages[index + 1..] {
-            match next.get("role").and_then(Value::as_str) {
-                Some("tool") => results.push(next),
-                Some("system" | "developer") => separated = true,
-                _ => break,
-            }
-        }
-        if separated && codebuddy_tool_round_is_complete_refs(assistant, &results) {
-            return Err("Buddy complete tool results are separated by instructions; refusing to reorder or discard them".into());
-        }
-    }
-    let mut source = std::mem::take(messages).into_iter().peekable();
+    let mut source = std::mem::take(messages).into_iter();
     let mut repaired = Vec::with_capacity(source.len());
-    while let Some(mut current) = source.next() {
-        let Some(message) = current.as_object() else {
-            repaired.push(current);
-            continue;
-        };
-        let role = codebuddy_message_role(message);
-        if role.eq_ignore_ascii_case("tool") {
-            continue;
-        }
-        let has_tool_calls = role.eq_ignore_ascii_case("assistant")
-            && message
-                .get("tool_calls")
-                .is_some_and(|value| !codebuddy_value_is_semantically_empty(value));
-        if !has_tool_calls {
-            repaired.push(current);
+    while let Some(first) = source.as_slice().first() {
+        let is_batch = first.as_object().is_some_and(|object| {
+            let role = codebuddy_message_role(object);
+            role.eq_ignore_ascii_case("tool")
+                || (role.eq_ignore_ascii_case("assistant")
+                    && object
+                        .get("tool_calls")
+                        .is_some_and(|calls| !codebuddy_value_is_semantically_empty(calls)))
+        });
+        if !is_batch {
+            repaired.push(source.next().expect("peeked message"));
             continue;
         }
-        let mut results = Vec::new();
-        while source
-            .peek()
-            .and_then(Value::as_object)
-            .is_some_and(|next| codebuddy_message_role(next).eq_ignore_ascii_case("tool"))
-        {
-            results.push(source.next().expect("peeked tool result"));
-        }
-        if codebuddy_tool_round_is_complete(message, &results) {
-            repaired.push(current);
-            repaired.extend(results);
-        } else {
-            if let Some(assistant) = current.as_object_mut() {
-                assistant.remove("tool_calls");
-            }
-            if codebuddy_message_is_semantic(&current) {
-                repaired.push(current);
+        let count = buddy_tool_batch_len(source.as_slice())?;
+        let start = repaired.len();
+        // Reserve the declaration slot. Move result bodies once, in arrival order.
+        repaired.push(Value::Null);
+        for mut message in source.by_ref().take(count) {
+            if codebuddy_message_role(message.as_object().expect("validated message"))
+                .eq_ignore_ascii_case("tool")
+            {
+                repaired.push(message);
+            } else if repaired[start].is_null() {
+                repaired[start] = message;
+            } else {
+                repaired[start]["tool_calls"]
+                    .as_array_mut()
+                    .expect("validated calls")
+                    .append(
+                        message["tool_calls"]
+                            .as_array_mut()
+                            .expect("validated calls"),
+                    );
             }
         }
     }
     *messages = repaired;
     Ok(())
-}
-
-fn codebuddy_tool_round_is_complete(assistant: &Map<String, Value>, results: &[Value]) -> bool {
-    codebuddy_tool_round_is_complete_refs(assistant, &results.iter().collect::<Vec<_>>())
-}
-
-fn codebuddy_tool_round_is_complete_refs(
-    assistant: &Map<String, Value>,
-    results: &[&Value],
-) -> bool {
-    let Some(calls) = assistant.get("tool_calls").and_then(Value::as_array) else {
-        return false;
-    };
-    if calls.is_empty() || calls.len() != results.len() {
-        return false;
-    }
-    let mut call_ids = std::collections::BTreeSet::new();
-    for call in calls {
-        let Some(call) = call.as_object() else {
-            return false;
-        };
-        let Some(id) = codebuddy_nonempty_string(call.get("id")) else {
-            return false;
-        };
-        if !call_ids.insert(id) || !codebuddy_tool_call_is_complete(call) {
-            return false;
-        }
-    }
-    let mut result_ids = std::collections::BTreeSet::new();
-    for result in results {
-        let Some(result) = result.as_object() else {
-            return false;
-        };
-        let Some(id) = codebuddy_nonempty_string(result.get("tool_call_id")) else {
-            return false;
-        };
-        if !codebuddy_message_role(result).eq_ignore_ascii_case("tool")
-            || !call_ids.contains(id)
-            || !result_ids.insert(id)
-        {
-            return false;
-        }
-    }
-    call_ids == result_ids
 }
 
 fn codebuddy_tool_call_is_complete(call: &Map<String, Value>) -> bool {
@@ -1219,101 +1152,94 @@ fn codebuddy_tool_name_is_safe(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn normalize_codebuddy_tools_and_choice(
-    request: &mut serde_json::Map<String, Value>,
-) -> Result<(), String> {
-    match request.get("tools") {
-        Some(Value::Null) => {
-            request.remove("tools");
-            request.remove("tool_choice");
-            return Ok(());
-        }
-        Some(Value::Array(tools)) if tools.is_empty() => {
-            request.remove("tools");
-            request.remove("tool_choice");
-            return Ok(());
-        }
-        Some(Value::Array(_)) | None => {}
-        Some(_) => return Err("CodeBuddy tools must be an array".to_string()),
-    }
-    let Some(choice) = request.get("tool_choice").cloned() else {
-        return Ok(());
+#[derive(Debug, Clone, Copy)]
+enum BuddyToolChoice {
+    Omit,
+    Keep(Option<&'static str>),
+    Named(usize),
+}
+
+// Admission and payload encoding must agree on the tools available to this turn.
+// Historical calls and results are independent of the current tool choice.
+fn buddy_tool_choice(request: &Map<String, Value>) -> Result<BuddyToolChoice, String> {
+    use BuddyToolChoice::*;
+    let tools = match request.get("tools") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(tools)) => tools.as_slice(),
+        _ => return Err("CodeBuddy tools must be an array".into()),
     };
+    let choice = request.get("tool_choice").unwrap_or(&Value::Null);
     if choice.is_null() {
-        request.remove("tool_choice");
-        return Ok(());
+        return Ok(if tools.is_empty() { Omit } else { Keep(None) });
     }
-    if let Some(choice) = choice.as_str() {
-        return match choice {
-            "none" => {
-                request.remove("tools");
-                request.remove("tool_choice");
-                Ok(())
+    match choice
+        .as_str()
+        .or_else(|| choice.get("type").and_then(Value::as_str))
+    {
+        Some("none") => Ok(Omit),
+        Some("auto") => Ok(if tools.is_empty() {
+            Omit
+        } else {
+            Keep(Some("auto"))
+        }),
+        Some("required") if tools.is_empty() => {
+            Err("CodeBuddy required tool_choice needs a declared tool".into())
+        }
+        Some("required") => Ok(Keep(Some("required"))),
+        _ if choice.is_string() => {
+            Err("CodeBuddy tool_choice string must be none, auto, or required".into())
+        }
+        Some("function") => {
+            let name = codebuddy_nonempty_string(choice.pointer("/function/name"))
+                .ok_or("CodeBuddy named tool_choice is missing function.name")?;
+            if !codebuddy_tool_name_is_safe(name) {
+                return Err("CodeBuddy named tool_choice function.name is unsafe".into());
             }
-            "auto" | "required" => {
-                if !request.contains_key("tools") {
-                    request.remove("tool_choice");
-                }
-                Ok(())
+            let mut matches = tools.iter().enumerate().filter(|(_, tool)| {
+                tool.get("type").and_then(Value::as_str) == Some("function")
+                    && tool.pointer("/function/name").and_then(Value::as_str) == Some(name)
+            });
+            let (index, _) = matches
+                .next()
+                .ok_or("CodeBuddy named tool_choice references unknown function")?;
+            if matches.next().is_some() {
+                return Err("CodeBuddy named tool_choice has duplicate declarations".into());
             }
-            _ => Err("CodeBuddy tool_choice string must be none, auto, or required".to_string()),
-        };
+            Ok(Named(index))
+        }
+        _ => Err("CodeBuddy tool_choice must be none, auto, required, or a named function".into()),
     }
-    let Some(choice) = choice.as_object() else {
-        return Err("CodeBuddy tool_choice must be a string or object".to_string());
-    };
-    match choice.get("type").and_then(Value::as_str) {
-        Some("none") => {
+}
+
+pub(crate) fn buddy_requires_tools(request: &Value) -> Result<bool, String> {
+    let object = request
+        .as_object()
+        .ok_or("CodeBuddy request must be an object")?;
+    Ok(!matches!(buddy_tool_choice(object)?, BuddyToolChoice::Omit))
+}
+
+fn normalize_codebuddy_tools_and_choice(request: &mut Map<String, Value>) -> Result<(), String> {
+    let selection = buddy_tool_choice(request)?;
+    request.remove("tool_choice");
+    let choice = match selection {
+        BuddyToolChoice::Omit => {
             request.remove("tools");
-            request.remove("tool_choice");
-            return Ok(());
+            None
         }
-        Some(kind @ ("auto" | "required")) => {
-            if request.contains_key("tools") {
-                request.insert("tool_choice".to_string(), Value::String(kind.to_string()));
-            } else {
-                request.remove("tool_choice");
-            }
-            return Ok(());
+        BuddyToolChoice::Keep(choice) => choice,
+        BuddyToolChoice::Named(index) => {
+            let tools = request
+                .get_mut("tools")
+                .and_then(Value::as_array_mut)
+                .expect("validated tools");
+            let selected = tools.swap_remove(index);
+            *tools = vec![selected];
+            Some("required")
         }
-        Some("function") => {}
-        _ => return Err("CodeBuddy named tool_choice type must be function".to_string()),
+    };
+    if let Some(choice) = choice {
+        request.insert("tool_choice".into(), Value::String(choice.to_string()));
     }
-    let name = choice
-        .get("function")
-        .and_then(Value::as_object)
-        .and_then(|function| function.get("name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| "CodeBuddy named tool_choice is missing function.name".to_string())?;
-    if !codebuddy_tool_name_is_safe(name) {
-        return Err("CodeBuddy named tool_choice function.name is unsafe".to_string());
-    }
-    let tools = request
-        .get_mut("tools")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| "CodeBuddy named tool_choice requires a tools array".to_string())?;
-    let selected = tools
-        .iter()
-        .position(|tool| {
-            tool.get("type").and_then(Value::as_str) == Some("function")
-                && tool
-                    .get("function")
-                    .and_then(Value::as_object)
-                    .and_then(|function| function.get("name"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|candidate| candidate == name)
-        })
-        .ok_or_else(|| {
-            format!("CodeBuddy named tool_choice references unknown function {name:?}")
-        })?;
-    let selected = tools.swap_remove(selected);
-    *tools = vec![selected];
-    request.insert(
-        "tool_choice".to_string(),
-        Value::String("required".to_string()),
-    );
     Ok(())
 }
 
@@ -1994,7 +1920,7 @@ mod tests {
     }
 
     #[test]
-    fn payload_repairs_only_incomplete_historical_tool_rounds() {
+    fn payload_rejects_incomplete_history_instead_of_discarding_results() {
         let broken_histories = [
             json!([
                 {"role":"user","content":"before"},
@@ -2038,40 +1964,13 @@ mod tests {
             ]),
         ];
         for history in broken_histories {
-            let payload = build_codebuddy_payload(
+            assert!(build_codebuddy_payload(
                 &json!({"messages": history}),
                 "default-model",
                 &text_capability(),
             )
-            .unwrap();
-            let messages = payload["messages"].as_array().unwrap();
-            assert_eq!(
-                messages
-                    .iter()
-                    .filter_map(|message| message.get("role").and_then(Value::as_str))
-                    .collect::<Vec<_>>(),
-                ["system", "user", "user"]
-            );
-            assert!(messages.iter().all(|message| {
-                message.get("tool_calls").is_none() && message.get("tool_call_id").is_none()
-            }));
+            .is_err());
         }
-
-        let preserved = build_codebuddy_payload(
-            &json!({"messages":[
-                {"role":"user","content":"before"},
-                {"role":"assistant","content":"explanation","reasoning_content":"private","tool_calls":[{
-                    "id":"call-unfinished","type":"function","function":{"name":"lookup","arguments":"{}"}
-                }]},
-                {"role":"user","content":"after"}
-            ]}),
-            "default-model",
-            &text_capability(),
-        )
-        .unwrap();
-        assert_eq!(preserved["messages"][2]["content"], "explanation");
-        assert_eq!(preserved["messages"][2]["reasoning"], "private");
-        assert!(preserved["messages"][2].get("tool_calls").is_none());
     }
 
     #[test]
@@ -2189,7 +2088,7 @@ mod tests {
                 &json!({
                     "messages":[{"role":"user","content":"run"}],
                     "tools": tools,
-                    "tool_choice":"required"
+                    "tool_choice":"auto"
                 }),
                 "default-model",
                 &text_capability(),
@@ -2427,6 +2326,52 @@ mod compatibility_increment_tests {
         }
     }
     #[test]
+    fn payload_repairs_only_incomplete_historical_tool_rounds() {
+        let mut complete = vec![
+            json!({"role":"assistant","content":"explain","tool_calls":[call("a")]}),
+            result("a"),
+        ];
+        let unchanged = complete.clone();
+        repair_codebuddy_tool_history(&mut complete).unwrap();
+        assert_eq!(complete, unchanged);
+        let mut different_ids = vec![
+            json!({"role":"assistant","tool_calls":[call("a")]}),
+            result(" a"),
+        ];
+        assert!(repair_codebuddy_tool_history(&mut different_ids).is_err());
+        for mut messages in [
+            vec![
+                result("b"),
+                json!({"role":"assistant","tool_calls":[call("a"),call("b")]}),
+                result("a"),
+            ],
+            vec![
+                json!({"role":"assistant","tool_calls":[call("a")]}),
+                result("b"),
+                json!({"role":"assistant","tool_calls":[call("b")]}),
+                result("a"),
+            ],
+        ] {
+            repair_codebuddy_tool_history(&mut messages).unwrap();
+            assert_eq!(
+                messages,
+                vec![
+                    json!({"role":"assistant","tool_calls":[call("a"),call("b")]}),
+                    result("b"),
+                    result("a")
+                ]
+            );
+        }
+        for role in ["user", "system", "developer"] {
+            let mut messages = vec![
+                result("a"),
+                json!({"role":role,"content":"keep"}),
+                json!({"role":"assistant","tool_calls":[call("a")]}),
+            ];
+            assert!(repair_codebuddy_tool_history(&mut messages).is_err());
+        }
+    }
+    #[test]
     fn buddy_interleaved_instructions_fail_instead_of_losing_complete_results() {
         for role in ["developer", "system"] {
             let mut messages = vec![
@@ -2456,29 +2401,23 @@ mod compatibility_increment_tests {
                 json!({"role":"assistant","tool_calls":[call("b")]}),
                 result("b"),
             ];
-            merge_codebuddy_split_tool_calls(&mut messages);
-            assert_eq!(messages[0], first);
-            assert_eq!(messages.len(), 3);
+            assert!(repair_codebuddy_tool_history(&mut messages).is_err());
         }
         let mut messages = vec![
             json!({"role":"assistant","tool_calls":[call("a")]}),
             json!({"role":"assistant","tool_calls":[call("a")]}),
         ];
-        merge_codebuddy_split_tool_calls(&mut messages);
-        assert_eq!(messages.len(), 2);
+        assert!(repair_codebuddy_tool_history(&mut messages).is_err());
     }
     #[test]
-    fn buddy_interrupted_declaration_never_erases_later_complete_round() {
+    fn buddy_interrupted_declaration_rejects_ambiguous_history() {
         for interrupted in ["interrupted", ""] {
             let mut messages = vec![
                 json!({"role":"assistant","tool_calls":[call(interrupted)]}),
                 json!({"role":"assistant","tool_calls":[call("complete")]}),
                 result("complete"),
             ];
-            repair_codebuddy_tool_history(&mut messages).unwrap();
-            assert_eq!(messages.len(), 2);
-            assert_eq!(messages[0]["tool_calls"], json!([call("complete")]));
-            assert_eq!(messages[1], result("complete"));
+            assert!(repair_codebuddy_tool_history(&mut messages).is_err());
         }
     }
     #[test]

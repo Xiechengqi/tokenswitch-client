@@ -1611,10 +1611,11 @@ fn qoder_request_identity_fingerprint(account: &Account) -> String {
 
 fn codebuddy_client_runtime_error(
     error: crate::clients::oauth::codebuddy::CodeBuddyClientError,
+    credential: Option<BuddyRejectedCredential>,
 ) -> CodeBuddyRuntimeError {
     let status_code = error.upstream_status.unwrap_or(error.status).as_u16();
     CodeBuddyRuntimeError::Upstream {
-        can_refresh_credentials: error.can_refresh_credentials(),
+        rejected: credential.filter(|_| error.can_refresh_credentials()),
         status_code,
         retryable: error.is_transient(),
         message: error.message,
@@ -1685,8 +1686,9 @@ fn codebuddy_request_identity_fingerprint(account: &Account) -> String {
 fn trae_client_runtime_error(
     error: crate::clients::oauth::trae::TraeClientError,
 ) -> TraeRuntimeError {
-    let status_code = error.upstream_status.unwrap_or(error.status).as_u16();
+    let status_code = error.status.as_u16();
     TraeRuntimeError::Upstream {
+        rejected: None,
         status_code,
         retryable: error.is_transient(),
         message: error.message,
@@ -2158,6 +2160,13 @@ impl QoderRuntimeError {
     }
 }
 
+/// The exact credential used on the wire, without retaining the token itself.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BuddyRejectedCredential {
+    pub(crate) incarnation: u64,
+    pub(crate) token_generation: u64,
+}
+
 #[derive(Debug)]
 pub(crate) enum CodeBuddyRuntimeError {
     NotFound,
@@ -2167,19 +2176,20 @@ pub(crate) enum CodeBuddyRuntimeError {
     MemoryCapacity,
     Refresh(ManagedAccountRefreshError),
     Upstream {
-        can_refresh_credentials: bool,
+        rejected: Option<BuddyRejectedCredential>,
         status_code: u16,
         message: String,
         retryable: bool,
     },
 }
 
+#[cfg(test)]
 impl CodeBuddyRuntimeError {
     pub(crate) fn can_refresh_credentials(&self) -> bool {
         matches!(
             self,
             Self::Upstream {
-                can_refresh_credentials: true,
+                rejected: Some(_),
                 ..
             }
         )
@@ -2198,19 +2208,27 @@ pub(crate) enum TraeRuntimeError {
         status_code: u16,
         message: String,
         retryable: bool,
+        rejected: Option<TraeRejectedCredential>,
     },
 }
 
+#[cfg(test)]
 impl TraeRuntimeError {
     pub(crate) fn is_authentication_failure(&self) -> bool {
         matches!(
             self,
             Self::Upstream {
-                status_code: 401,
+                rejected: Some(_),
                 ..
             }
         )
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TraeRejectedCredential {
+    pub incarnation: u64,
+    pub token_generation: u64,
 }
 
 impl From<CopilotUpstreamAuthError> for CopilotModelCatalogError {
@@ -6817,6 +6835,66 @@ impl ServerStateInner {
         .context("join Codex banked reset file lock task")?
     }
 
+    // Capture incarnation in the same read as the credential used on the
+    // wire. A deleted and recreated account may reuse both id and generation.
+    pub(crate) async fn quota_account_snapshot(&self, id: &str) -> Option<(Account, Option<u64>)> {
+        let accounts = self.accounts.read().await;
+        let account = accounts.accounts.iter().find(|account| account.id == id)?;
+        let incarnation =
+            if account.provider_type.is_trae() || account.provider_type.is_buddy_oauth() {
+                Some(accounts.account_incarnation(id)?)
+            } else {
+                None
+            };
+        Some((account.clone(), incarnation))
+    }
+
+    pub(crate) async fn recover_quota_credential(
+        self: &Arc<Self>,
+        expected: &Account,
+        incarnation: Option<u64>,
+        active: bool,
+    ) -> Result<(), ManagedAccountRefreshError> {
+        if expected.provider_type.is_buddy_oauth() {
+            return self
+                .refresh_rejected_buddy_credential(
+                    expected.provider_type,
+                    &expected.id,
+                    expected.auth_identity_generation,
+                    BuddyRejectedCredential {
+                        incarnation: incarnation.ok_or(ManagedAccountRefreshError::NotFound)?,
+                        token_generation: expected.token_refresh_generation,
+                    },
+                )
+                .await;
+        }
+        if expected.provider_type.is_trae() {
+            return self
+                .refresh_rejected_trae_credential(
+                    expected.provider_type,
+                    &expected.id,
+                    expected.auth_identity_generation,
+                    TraeRejectedCredential {
+                        incarnation: incarnation.ok_or(ManagedAccountRefreshError::NotFound)?,
+                        token_generation: expected.token_refresh_generation,
+                    },
+                )
+                .await;
+        }
+        self.refresh_managed_account_inner(
+            expected.provider_type,
+            &expected.id,
+            Some(expected.auth_identity_generation),
+            true,
+            if active {
+                ManagedAccountRefreshAccess::ActiveAccount
+            } else {
+                ManagedAccountRefreshAccess::BoundAccount
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn refresh_bound_account_quota_for_generation(
         self: &Arc<Self>,
         provider_type: ProviderType,
@@ -6844,8 +6922,8 @@ impl ServerStateInner {
             .account_refresh_locks
             .lock(provider_type, account_id)
             .await;
-        let account_before_refresh = self
-            .find_account_for_provider(provider_type, account_id)
+        let (account_before_refresh, quota_incarnation) = self
+            .find_account_for_provider_with_incarnation(provider_type, account_id)
             .await
             .with_context(|| {
                 format!(
@@ -6894,24 +6972,20 @@ impl ServerStateInner {
             && account_has_refresh_token(&active_account)
         {
             refresh_guard.release();
-            self.refresh_managed_account_now_for_generation(
-                provider_type,
-                account_id,
-                auth_identity_generation,
-            )
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "{} quota OAuth recovery failed: {error:?}",
-                    provider_type.as_str()
-                )
-            })?;
+            self.recover_quota_credential(&active_account, Some(quota_incarnation), false)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "{} quota OAuth recovery failed: {error:?}",
+                        provider_type.as_str()
+                    )
+                })?;
             refresh_guard = self
                 .account_refresh_locks
                 .lock(provider_type, account_id)
                 .await;
-            active_account = self
-                .find_account_for_provider(provider_type, account_id)
+            let (recovered, current_incarnation) = self
+                .find_account_for_provider_with_incarnation(provider_type, account_id)
                 .await
                 .with_context(|| {
                     format!(
@@ -6919,7 +6993,11 @@ impl ServerStateInner {
                         provider_type.as_str()
                     )
                 })?;
-            if active_account.auth_identity_generation != auth_identity_generation {
+            active_account = recovered;
+            if active_account.auth_identity_generation != auth_identity_generation
+                || ((provider_type.is_trae() || provider_type.is_buddy_oauth())
+                    && current_incarnation != quota_incarnation)
+            {
                 anyhow::bail!(
                     "{} account identity changed during quota auth recovery",
                     provider_type.as_str()
@@ -6938,7 +7016,13 @@ impl ServerStateInner {
         match result {
             Ok(QuotaRefreshResult::Updated { update, .. }) => {
                 let updated = self
-                    .commit_account_quota_refresh_update(&active_account, update)
+                    .commit_account_quota_refresh_with_incarnation(
+                        &active_account,
+                        update,
+                        (provider_type.is_trae() || provider_type.is_buddy_oauth())
+                            .then_some(quota_incarnation),
+                        false,
+                    )
                     .await?
                     .map_err(|_| {
                         anyhow::anyhow!("{} quota response became stale", provider_type.as_str())
@@ -6985,9 +7069,11 @@ impl ServerStateInner {
                 update.quota_next_refresh_at = Some(next_refresh_at);
                 update.last_refresh_error = Some(diagnostic.clone());
                 let updated = self
-                    .commit_account_quota_refresh_failure(
+                    .commit_quota_observation(
                         &active_account,
                         update,
+                        (provider_type.is_trae() || provider_type.is_buddy_oauth())
+                            .then_some(quota_incarnation),
                         error.upstream_status,
                     )
                     .await?
@@ -14389,6 +14475,73 @@ impl ServerStateInner {
         .await
     }
 
+    pub(crate) async fn refresh_rejected_buddy_credential(
+        self: &Arc<Self>,
+        provider_type: ProviderType,
+        id: &str,
+        generation: u64,
+        rejected: BuddyRejectedCredential,
+    ) -> Result<(), ManagedAccountRefreshError> {
+        if !provider_type.is_buddy_oauth() {
+            return Err(ManagedAccountRefreshError::IdentityChanged { provider_type });
+        }
+        self.refresh_managed_account_inner(
+            provider_type,
+            id,
+            Some(generation),
+            true,
+            ManagedAccountRefreshAccess::RejectedCredential {
+                incarnation: rejected.incarnation,
+                token_generation: rejected.token_generation,
+                grok_bearer: None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn refresh_rejected_grok_credential(
+        self: &Arc<Self>,
+        id: &str,
+        credential: GrokWireCredential,
+    ) -> Result<(), ManagedAccountRefreshError> {
+        self.refresh_managed_account_inner(
+            ProviderType::GrokOAuth,
+            id,
+            Some(credential.identity),
+            true,
+            ManagedAccountRefreshAccess::RejectedCredential {
+                incarnation: credential.incarnation,
+                token_generation: credential.token,
+                grok_bearer: Some(credential.bearer),
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn refresh_rejected_trae_credential(
+        self: &Arc<Self>,
+        provider_type: ProviderType,
+        account_id: &str,
+        generation: u64,
+        rejected: TraeRejectedCredential,
+    ) -> Result<(), ManagedAccountRefreshError> {
+        if !provider_type.is_trae() {
+            return Err(ManagedAccountRefreshError::NotFound);
+        }
+        self.refresh_managed_account_inner(
+            provider_type,
+            account_id,
+            Some(generation),
+            true,
+            ManagedAccountRefreshAccess::RejectedCredential {
+                incarnation: rejected.incarnation,
+                token_generation: rejected.token_generation,
+                grok_bearer: None,
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn renew_rejected_muse_key(
         self: &Arc<Self>,
         account_id: &str,
@@ -14974,16 +15127,22 @@ impl ServerStateInner {
             .await
     }
 
-    pub(crate) async fn commit_account_quota_refresh_failure(
+    pub(crate) async fn commit_quota_observation(
         self: &Arc<Self>,
         expected: &Account,
         update: AccountRefreshUpdate,
+        incarnation: Option<u64>,
         upstream_status: Option<u16>,
     ) -> anyhow::Result<Result<Account, AccountQuotaCommitSkip>> {
         let needs_relogin =
             expected.provider_type == ProviderType::DevinOAuth && upstream_status == Some(401);
-        self.commit_account_quota_refresh_with_incarnation(expected, update, None, needs_relogin)
-            .await
+        self.commit_account_quota_refresh_with_incarnation(
+            expected,
+            update,
+            incarnation,
+            needs_relogin,
+        )
+        .await
     }
 
     async fn commit_account_quota_refresh_with_incarnation(
@@ -18426,6 +18585,62 @@ impl ServerStateInner {
             })
     }
 
+    /// Both callers hold their own scope's discovery lock and have checked
+    /// the account snapshot. A bad authoritative response revokes old leases,
+    /// even if the *next* request fails transiently.
+    async fn apply_buddy_catalog_result(
+        &self,
+        scope: &crate::proxy::codebuddy_runtime::CodeBuddyRuntimeScope,
+        account: &Account,
+        incarnation: u64,
+        site: crate::domain::codebuddy::CodeBuddySite,
+        fetched: Result<
+            (serde_json::Value, String),
+            crate::clients::oauth::codebuddy::CodeBuddyClientError,
+        >,
+    ) -> Result<crate::proxy::codebuddy_runtime::CodeBuddyModelCatalog, CodeBuddyRuntimeError> {
+        use crate::proxy::codebuddy_runtime::parse_buddy_model_catalog;
+        let now = || crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
+        let result = match fetched {
+            Ok((value, _)) => parse_buddy_model_catalog(&value, account.provider_type, site)
+                .map_err(|message| CodeBuddyRuntimeError::Upstream {
+                    rejected: None,
+                    status_code: 502,
+                    message,
+                    retryable: false,
+                }),
+            Err(error) => {
+                let transient = error.is_transient();
+                let failure = codebuddy_client_runtime_error(
+                    error,
+                    Some(BuddyRejectedCredential {
+                        incarnation,
+                        token_generation: account.token_refresh_generation,
+                    }),
+                );
+                if transient {
+                    self.codebuddy_runtime.mark_catalog_stale(scope).await;
+                    return self
+                        .codebuddy_runtime
+                        .stale_catalog(scope, now())
+                        .await
+                        .ok_or(failure);
+                }
+                Err(failure)
+            }
+        };
+        match result {
+            Ok(parsed) => Ok(self
+                .codebuddy_runtime
+                .insert_catalog(scope.clone(), parsed, now())
+                .await),
+            Err(error) => {
+                self.invalidate_codebuddy_runtime_scope(scope).await;
+                Err(error)
+            }
+        }
+    }
+
     /// Read an account catalog for an unsaved management form. This never
     /// creates a Provider and cannot populate a Provider-bound runtime scope.
     pub(crate) async fn prepare_buddy_account_catalog(
@@ -18437,7 +18652,7 @@ impl ServerStateInner {
         force_refresh: bool,
     ) -> Result<crate::proxy::codebuddy_runtime::CodeBuddyModelCatalog, CodeBuddyRuntimeError> {
         use crate::domain::codebuddy::CodeBuddyAccountProfile;
-        use crate::proxy::codebuddy_runtime::{parse_buddy_model_catalog, CodeBuddyRuntimeScope};
+        use crate::proxy::codebuddy_runtime::CodeBuddyRuntimeScope;
         if !provider_type.is_buddy_oauth() {
             return Err(CodeBuddyRuntimeError::InvalidAccount(
                 "Buddy catalog requires a Buddy OAuth account".into(),
@@ -18462,7 +18677,7 @@ impl ServerStateInner {
         }
         if account.needs_relogin {
             return Err(CodeBuddyRuntimeError::Upstream {
-                can_refresh_credentials: false,
+                rejected: None,
                 status_code: 401,
                 message: "Buddy account requires login".into(),
                 retryable: false,
@@ -18531,46 +18746,14 @@ impl ServerStateInner {
                 {
                     return Err(CodeBuddyRuntimeError::IdentityChanged);
                 }
-                match fetched {
-                    Ok((value, _)) => {
-                        let parsed =
-                            match parse_buddy_model_catalog(&value, provider_type, profile.site) {
-                                Ok(parsed) => parsed,
-                                Err(message) => {
-                                    self.invalidate_codebuddy_runtime_scope(&scope).await;
-                                    return Err(CodeBuddyRuntimeError::Upstream {
-                                        can_refresh_credentials: false,
-                                        status_code: 502,
-                                        message,
-                                        retryable: false,
-                                    });
-                                }
-                            };
-                        let fetched_at = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
-                        self.codebuddy_runtime
-                            .insert_catalog(scope.clone(), parsed, fetched_at)
-                            .await
-                    }
-                    Err(error) => {
-                        let transient = error.is_transient();
-                        if !transient {
-                            self.invalidate_codebuddy_runtime_scope(&scope).await;
-                        }
-                        let runtime_error = codebuddy_client_runtime_error(error);
-                        if transient {
-                            self.codebuddy_runtime.mark_catalog_stale(&scope).await;
-                            self.codebuddy_runtime
-                                .stale_catalog(
-                                    &scope,
-                                    crate::infra::time::now_ms().min(i64::MAX as u128) as i64,
-                                )
-                                .await
-                                .ok_or(runtime_error)?
-                        } else {
-                            return Err(runtime_error);
-                        }
-                    }
-                }
+                self.apply_buddy_catalog_result(
+                    &scope,
+                    &account,
+                    incarnation,
+                    profile.site,
+                    fetched,
+                )
+                .await?
             }
         };
         if self.credential_persistence_degraded() {
@@ -18614,9 +18797,7 @@ impl ServerStateInner {
     ) -> Result<crate::proxy::codebuddy_runtime::PreparedCodeBuddyRuntime, CodeBuddyRuntimeError>
     {
         use crate::domain::codebuddy::CodeBuddyAccountProfile;
-        use crate::proxy::codebuddy_runtime::{
-            parse_buddy_model_catalog, CodeBuddyRuntimeScope, PreparedCodeBuddyRuntime,
-        };
+        use crate::proxy::codebuddy_runtime::{CodeBuddyRuntimeScope, PreparedCodeBuddyRuntime};
 
         let provider_type = self
             .providers
@@ -18664,7 +18845,7 @@ impl ServerStateInner {
         }
         if account.needs_relogin {
             return Err(CodeBuddyRuntimeError::Upstream {
-                can_refresh_credentials: false,
+                rejected: None,
                 status_code: 401,
                 message: "CodeBuddy account requires login".to_string(),
                 retryable: false,
@@ -18685,7 +18866,7 @@ impl ServerStateInner {
             })?
             .to_string();
         let base_url = crate::clients::oauth::codebuddy::runtime_base_url(&account)
-            .map_err(codebuddy_client_runtime_error)?;
+            .map_err(|error| codebuddy_client_runtime_error(error, None))?;
         let request_identity_fingerprint = codebuddy_request_identity_fingerprint(&account);
         let scope = CodeBuddyRuntimeScope::derive(
             app.as_str(),
@@ -18735,53 +18916,28 @@ impl ServerStateInner {
                     request_timeout,
                 )
                 .await;
-                match fetched {
-                    Ok((value, _)) => {
-                        let parsed = parse_buddy_model_catalog(&value, provider_type, profile.site)
-                            .map_err(|message| CodeBuddyRuntimeError::Upstream {
-                                can_refresh_credentials: false,
-                                status_code: 502,
-                                message,
-                                retryable: false,
-                            })?;
-                        if !self
-                            .codebuddy_runtime_snapshot_matches(
-                                app,
-                                provider_id,
-                                provider_revision,
-                                runtime_fingerprint,
-                                &account,
-                                account_incarnation,
-                                &request_identity_fingerprint,
-                            )
-                            .await
-                        {
-                            return Err(CodeBuddyRuntimeError::IdentityChanged);
-                        }
-                        self.codebuddy_runtime
-                            .insert_catalog(scope.clone(), parsed, now_ms)
-                            .await
-                    }
-                    Err(error) => {
-                        let auth_failure = error.is_authentication_failure();
-                        let transient = error.is_transient();
-                        let runtime_error = codebuddy_client_runtime_error(error);
-                        if auth_failure {
-                            self.invalidate_codebuddy_runtime_scope(&scope).await;
-                        }
-                        if transient {
-                            if let Some(stale) =
-                                self.codebuddy_runtime.stale_catalog(&scope, now_ms).await
-                            {
-                                stale
-                            } else {
-                                return Err(runtime_error);
-                            }
-                        } else {
-                            return Err(runtime_error);
-                        }
-                    }
+                if !self
+                    .codebuddy_runtime_snapshot_matches(
+                        app,
+                        provider_id,
+                        provider_revision,
+                        runtime_fingerprint,
+                        &account,
+                        account_incarnation,
+                        &request_identity_fingerprint,
+                    )
+                    .await
+                {
+                    return Err(CodeBuddyRuntimeError::IdentityChanged);
                 }
+                self.apply_buddy_catalog_result(
+                    &scope,
+                    &account,
+                    account_incarnation,
+                    profile.site,
+                    fetched,
+                )
+                .await?
             }
         };
 
@@ -18981,12 +19137,11 @@ impl ServerStateInner {
         runtime_fingerprint: &str,
         account_id: &str,
         expected_auth_identity_generation: u64,
+        expected_incarnation: Option<u64>,
         request_timeout: Duration,
     ) -> Result<crate::proxy::trae_runtime::PreparedTraeRuntime, TraeRuntimeError> {
         use crate::domain::trae::TraeAccountProfile;
-        use crate::proxy::trae_runtime::{
-            parse_trae_model_catalog, PreparedTraeRuntime, TraeRuntimeScope,
-        };
+        use crate::proxy::trae_runtime::{parse_sources, PreparedTraeRuntime, TraeRuntimeScope};
 
         let provider_type = self
             .find_account_by_id(account_id)
@@ -19011,10 +19166,15 @@ impl ServerStateInner {
             return Err(TraeRuntimeError::IdentityChanged);
         }
 
-        self.refresh_managed_account_if_needed_for_generation(
+        self.refresh_managed_account_inner(
             provider_type,
             account_id,
-            expected_auth_identity_generation,
+            Some(expected_auth_identity_generation),
+            false,
+            expected_incarnation.map_or(
+                ManagedAccountRefreshAccess::BoundAccount,
+                ManagedAccountRefreshAccess::BoundIncarnation,
+            ),
         )
         .await
         .map_err(TraeRuntimeError::Refresh)?;
@@ -19022,11 +19182,14 @@ impl ServerStateInner {
             .find_account_for_provider_with_incarnation(provider_type, account_id)
             .await
             .ok_or(TraeRuntimeError::NotFound)?;
-        if account.auth_identity_generation != expected_auth_identity_generation {
+        if account.auth_identity_generation != expected_auth_identity_generation
+            || expected_incarnation.is_some_and(|id| id != account_incarnation)
+        {
             return Err(TraeRuntimeError::IdentityChanged);
         }
         if account.needs_relogin {
             return Err(TraeRuntimeError::Upstream {
+                rejected: None,
                 status_code: 401,
                 message: "Trae account requires login".to_string(),
                 retryable: false,
@@ -19091,7 +19254,7 @@ impl ServerStateInner {
                 {
                     return Err(TraeRuntimeError::IdentityChanged);
                 }
-                let fetched = crate::clients::oauth::trae::fetch_model_detail(
+                let fetched = crate::clients::oauth::trae::fetch_model_sources(
                     &self.http_client().await,
                     &account,
                     request_timeout,
@@ -19099,16 +19262,13 @@ impl ServerStateInner {
                 .await;
                 match fetched {
                     Ok(value) => {
-                        let parsed = if provider_type == ProviderType::TraeRaw {
-                            crate::proxy::trae_runtime::parse_trae_raw_catalog(&value)
-                        } else {
-                            parse_trae_model_catalog(&value)
-                        };
+                        let parsed = parse_sources(value, provider_type == ProviderType::TraeRaw);
                         let parsed = match parsed {
                             Ok(parsed) => parsed,
                             Err(message) => {
                                 self.invalidate_trae_runtime_scope(&scope).await;
                                 return Err(TraeRuntimeError::Upstream {
+                                    rejected: None,
                                     status_code: 502,
                                     message,
                                     retryable: false,
@@ -19134,10 +19294,18 @@ impl ServerStateInner {
                             .map_err(|_| TraeRuntimeError::Capacity)?
                     }
                     Err(error) => {
-                        let auth_failure = error.is_authentication_failure();
                         let transient = error.is_transient();
-                        let runtime_error = trae_client_runtime_error(error);
-                        if auth_failure {
+                        let rejected = error.is_authentication_failure();
+                        let mut runtime_error = trae_client_runtime_error(error);
+                        if let TraeRuntimeError::Upstream { rejected: slot, .. } =
+                            &mut runtime_error
+                        {
+                            *slot = rejected.then_some(TraeRejectedCredential {
+                                incarnation: account_incarnation,
+                                token_generation: account.token_refresh_generation,
+                            });
+                        }
+                        if !transient {
                             self.invalidate_trae_runtime_scope(&scope).await;
                         }
                         if transient {

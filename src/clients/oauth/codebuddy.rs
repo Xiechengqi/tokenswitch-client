@@ -476,9 +476,10 @@ impl CodeBuddyClientError {
         let business_code = serde_json::from_slice::<Value>(body)
             .ok()
             .and_then(|value| buddy_business_code(&value));
-        let authorization_denied =
-            business_code.map(buddy_business_status) == Some(StatusCode::UNAUTHORIZED);
-        let terminal = authorization_denied
+        let business_status = business_code.map(buddy_business_status);
+        let authorization_denied = business_status == Some(StatusCode::UNAUTHORIZED);
+        // An explicit vendor rejection outranks a transient HTTP wrapper.
+        let terminal = business_status.is_some_and(|s| s.is_client_error())
             || !matches!(
                 status,
                 StatusCode::REQUEST_TIMEOUT
@@ -610,14 +611,15 @@ async fn start_login_with_endpoints(
     if !status.is_success() {
         return Err(CodeBuddyClientError::upstream(status, "auth state", &body));
     }
-    let (code, message, data) = parse_envelope(&body, "auth state")?;
+    let (code, message, envelope) = parse_envelope(&body, "auth state", endpoints.site)?;
     if code != 0 {
         return Err(CodeBuddyClientError::business("auth state", code, &message));
     }
-    let upstream_state = string_at(&data, &["/state", "/oauthState"])
+    let data = &envelope["data"];
+    let upstream_state = string_at(data, &["/state", "/oauthState"])
         .ok_or_else(|| CodeBuddyClientError::protocol("CodeBuddy auth state is missing state"))?;
     let auth_url = string_at(
-        &data,
+        data,
         &["/authUrl", "/authorizationUrl", "/authorizeUrl", "/url"],
     )
     .ok_or_else(|| CodeBuddyClientError::protocol("CodeBuddy auth state is missing authUrl"))?;
@@ -839,7 +841,7 @@ where
             "CodeBuddy refresh receipt has an unreadable business code",
         ));
     }
-    let business_code = buddy_refresh_response_code(&value);
+    let business_code = buddy_identity_response_code(&value);
     let business_message = string_at(
         &value,
         &["/msg", "/message", "/error/message", "/data/message"],
@@ -852,8 +854,7 @@ where
             &business_message,
         ));
     }
-    let token_value = value.get("data").unwrap_or(&value);
-    let token_value = token_value.pointer("/token").unwrap_or(token_value);
+    let token_value = buddy_token_object(&value).map_err(AccountRefreshFailure::outcome_unknown)?;
     let new_access_token =
         string_at(token_value, &["/accessToken", "/access_token"]).ok_or_else(|| {
             AccountRefreshFailure::outcome_unknown(
@@ -862,9 +863,8 @@ where
         })?;
     let new_refresh_token = string_at(token_value, &["/refreshToken", "/refresh_token"])
         .unwrap_or_else(|| refresh_token.to_string());
-    let expires_at = i64_at(token_value, &["/expiresIn", "/expires_in"])
-        .filter(|seconds| *seconds > 0)
-        .map(|seconds| now_ms.saturating_add(seconds.saturating_mul(1_000)));
+    let expires_at =
+        buddy_token_expiry(token_value, now_ms).map_err(AccountRefreshFailure::outcome_unknown)?;
     let receipt = AccountRefreshUpdate {
         access_token: Some(new_access_token),
         refresh_token: Some(new_refresh_token),
@@ -877,7 +877,7 @@ where
         raw: Some(json!({
             "codeBuddyRefreshReceipt": {
                 "site": profile.site.as_str(),
-                "domain": string_at(token_value, &["/domain"])
+                "domain": buddy_token_domain(&value, profile.site)
                     .unwrap_or_else(|| profile.domain.clone()),
                 "receivedAtMs": now_ms
             }
@@ -1384,7 +1384,7 @@ async fn fetch_official_usage_inner(
         .ok_or_else(|| CodeBuddyClientError::bad_gateway("CodeBuddy usage range underflow"))?;
     use chrono::TimeZone;
     let mut cursor = range_start.and_hms_opt(0, 0, 0).unwrap();
-    let range_end = today.and_hms_opt(23, 59, 59).unwrap();
+    let range_end = today.and_hms_milli_opt(23, 59, 59, 999).unwrap();
     let mut page_number = 1_usize;
     let mut fetched_raw = 0_usize;
     let mut reported_total = 0_usize;
@@ -1398,9 +1398,10 @@ async fn fetch_official_usage_inner(
         .unwrap_or(today);
     let month_start = today.with_day(1).unwrap_or(today);
     let mut models = BTreeMap::<String, (usize, f64)>::new();
-    let mut details = Vec::new();
+    // Pages can arrive in either order. Keep a bounded top 100 by time and ID.
+    let mut details = BTreeMap::new();
 
-    loop {
+    let scan_status = loop {
         let response = billing
             .fetch_with_limit(
                 CODEBUDDY_USAGE_PATH,
@@ -1446,6 +1447,13 @@ async fn fetch_official_usage_inner(
                 .ok_or_else(|| {
                     CodeBuddyClientError::protocol("CodeBuddy usage timestamp is invalid")
                 })?;
+            let request_id = projected["requestId"].as_str().unwrap_or_default();
+            let request_time = projected["requestTime"].as_str().unwrap_or_default();
+            let key = (request_id.to_string(), request_time.to_string());
+            // A backend ignoring the cursor can repeat an entire saturated page.
+            if timestamp < cursor && seen.contains(&key) {
+                continue;
+            }
             if timestamp < cursor || timestamp > range_end {
                 return Err(CodeBuddyClientError::protocol(
                     "CodeBuddy usage row is outside the requested window",
@@ -1460,9 +1468,7 @@ async fn fetch_official_usage_inner(
             if !date.is_some_and(|date| date >= range_start && date <= today) {
                 continue;
             }
-            let request_id = projected["requestId"].as_str().unwrap_or_default();
-            let request_time = projected["requestTime"].as_str().unwrap_or_default();
-            if !seen.insert((request_id.to_string(), request_time.to_string())) {
+            if !seen.insert(key) {
                 continue;
             }
             let credit = projected["credit"].as_f64().unwrap_or(0.0);
@@ -1485,37 +1491,45 @@ async fn fetch_official_usage_inner(
             let model_entry = models.entry(model).or_default();
             model_entry.0 = model_entry.0.saturating_add(1);
             model_entry.1 += credit;
-            if details.len() < CODEBUDDY_USAGE_DETAIL_LIMIT {
+            let order = (timestamp, request_id.to_string());
+            if details.len() < CODEBUDDY_USAGE_DETAIL_LIMIT
+                || details
+                    .first_key_value()
+                    .is_some_and(|(oldest, _)| &order > oldest)
+            {
+                if details.len() == CODEBUDDY_USAGE_DETAIL_LIMIT {
+                    details.pop_first();
+                }
                 let mut safe = projected;
-                safe.as_object_mut()
-                    .map(|object| object.remove("requestDate"));
-                details.push(safe);
+                if let Some(object) = safe.as_object_mut() {
+                    object.remove("requestDate");
+                }
+                details.insert(order, safe);
             }
         }
         // The upstream can cap both total and rows at 3000 and ignore pageNum.
         // Only an unsaturated time window proves exhaustion; total is advisory.
         if rows.len() < CODEBUDDY_USAGE_PAGE_SIZE {
-            if page_total > rows.len() {
-                return Err(CodeBuddyClientError::protocol(
-                    "CodeBuddy usage returned a short nonterminal window",
-                ));
-            }
-            break;
+            break if page_total > rows.len() {
+                "partial"
+            } else {
+                "complete"
+            };
         }
-        let next = latest.ok_or_else(|| {
-            CodeBuddyClientError::protocol("CodeBuddy usage window has no timestamp")
-        })?;
-        // Inclusive second precision preserves boundary records. A saturated
-        // second cannot be safely skipped, even if every row is a duplicate.
-        let next = next.with_nanosecond(0).unwrap();
-        if next <= cursor || page_number >= CODEBUDDY_USAGE_MAX_PAGES {
-            return Err(CodeBuddyClientError::protocol(
-                "CodeBuddy official usage scan is incomplete: stalled window or safety limit",
-            ));
+        // Keep inclusive second precision. A saturated second is not safe to skip.
+        let Some(next) = latest.and_then(|time| time.with_nanosecond(0)) else {
+            break "stalled";
+        };
+        if next <= cursor {
+            break "stalled";
+        }
+        if page_number >= CODEBUDDY_USAGE_MAX_PAGES {
+            break "partial";
         }
         cursor = next;
-        page_number = page_number.saturating_add(1);
-    }
+        page_number += 1;
+    };
+    let details = details.into_values().rev().collect::<Vec<_>>();
     let models = models
         .into_iter()
         .map(|(model, (request_count, credit))| {
@@ -1523,7 +1537,7 @@ async fn fetch_official_usage_inner(
         })
         .collect::<Vec<_>>();
     Ok(json!({
-        "status": "complete",
+        "status": scan_status,
         "rangeStart": range_start.to_string(),
         "rangeEnd": today.to_string(),
         "reportedTotal": reported_total,
@@ -1772,12 +1786,13 @@ async fn fetch_current_account_identity(
     if !status.is_success() {
         return Err(codebuddy_refresh_rejection(status, None, ""));
     }
-    let (code, message, data) = parse_envelope(&body, "refresh identity validation")
-        .map_err(codebuddy_refresh_client_failure)?;
+    let (code, message, envelope) =
+        parse_envelope(&body, "refresh identity validation", profile.site)
+            .map_err(codebuddy_refresh_client_failure)?;
     if code != 0 {
         return Err(codebuddy_refresh_rejection(status, Some(code), &message));
     }
-    let identity = identity_value(&data);
+    let identity = identity_value(&envelope["data"]);
     let uid = string_at(identity, &["/uid", "/userId", "/user_id", "/sub"]).ok_or_else(|| {
         AccountRefreshFailure::parse("CodeBuddy refresh identity response is missing stable uid")
     })?;
@@ -1805,7 +1820,7 @@ async fn fetch_current_account_identity(
             "CodeBuddy refresh config response is not valid JSON: {error}"
         ))
     })?;
-    if let Some(code) = buddy_business_code(&config) {
+    if let Some(code) = buddy_refresh_response_code(&config) {
         if code != 0 {
             let message =
                 string_at(&config, &["/msg", "/message", "/error/message"]).unwrap_or_default();
@@ -1931,6 +1946,94 @@ fn codebuddy_refresh_rejection(
     }
 }
 
+// A receipt is one credential, never a mix of nested access and outer refresh tokens.
+const BUDDY_TOKEN_PATHS: &[&str] = &[
+    "",
+    "/token",
+    "/data",
+    "/data/token",
+    "/data/data",
+    "/data/data/token",
+];
+
+fn buddy_token_object(value: &Value) -> Result<&Value, &'static str> {
+    let mut selected = None;
+    for item in BUDDY_TOKEN_PATHS
+        .iter()
+        .filter_map(|path| value.pointer(path))
+    {
+        let mut present = false;
+        for (camel, snake) in [
+            ("accessToken", "access_token"),
+            ("refreshToken", "refresh_token"),
+        ] {
+            let left = item.get(camel).filter(|v| !v.is_null());
+            let right = item.get(snake).filter(|v| !v.is_null());
+            if left.zip(right).is_some_and(|(a, b)| a != b)
+                || left.or(right).is_some_and(|v| !v.is_string())
+            {
+                return Err("Buddy receipt has invalid or conflicting credential fields");
+            }
+            present |= left.or(right).is_some();
+        }
+        if present && selected.replace(item).is_some() {
+            return Err("Buddy receipt has multiple credential objects");
+        }
+    }
+    // The caller distinguishes a missing login credential from an uncertain rotation.
+    Ok(selected.unwrap_or(value))
+}
+
+fn buddy_token_domain(value: &Value, site: CodeBuddySite) -> Option<String> {
+    let mut selected = None;
+    for item in BUDDY_TOKEN_PATHS
+        .iter()
+        .filter_map(|path| value.pointer(path))
+    {
+        if validate_buddy_identity_domain(site, item).is_err() {
+            // Persist a safe invalid marker with rotated credentials. The post-journal
+            // validation must still fail if interrupted and resumed from the receipt.
+            return Some("invalid".into());
+        }
+        if let Some(domain) = string_at(item, &["/domain"]) {
+            selected = site.canonical_token_domain(&domain);
+        }
+    }
+    selected
+}
+
+fn buddy_token_expiry(value: &Value, now_ms: i64) -> Result<Option<i64>, &'static str> {
+    let read = |keys: [&str; 2]| -> Result<Option<i64>, &'static str> {
+        let mut value_seen = None;
+        for key in keys {
+            if value.pointer(key).is_some_and(|v| !v.is_null()) {
+                let raw = i64_at(value, &[key]).ok_or("Buddy receipt has an invalid expiry")?;
+                if value_seen.replace(raw).is_some_and(|old| old != raw) {
+                    return Err("Buddy receipt has conflicting expiry aliases");
+                }
+            }
+        }
+        Ok(value_seen)
+    };
+    let relative = read(["/expiresIn", "/expires_in"])?
+        .filter(|s| *s > 0)
+        .map(|s| {
+            s.checked_mul(1000)
+                .and_then(|ms| now_ms.checked_add(ms))
+                .ok_or("Buddy expiry is out of range")
+        })
+        .transpose()?;
+    let absolute = read(["/expiresAt", "/expires_at"])?
+        .filter(|n| *n > 0)
+        .map(|n| if n < 10_000_000_000 { n * 1000 } else { n });
+    // When both are present, local clock skew must not extend token life.
+    let expiry = relative.into_iter().chain(absolute).min();
+    if expiry.is_some_and(|at| chrono::DateTime::from_timestamp_millis(at).is_none()) {
+        return Err("Buddy expiry is out of range");
+    }
+    Ok(expiry)
+}
+
 async fn poll_token(
     flow: &PendingCodeBuddyLoginFlow,
     now_ms: i64,
@@ -1947,7 +2050,7 @@ async fn poll_token(
             &body,
         ));
     }
-    let (code, message, data) = parse_envelope(&body, "auth token poll")?;
+    let (code, message, envelope) = parse_envelope(&body, "auth token poll", flow.endpoints.site)?;
     if code == TOKEN_PENDING_CODE {
         return Ok(None);
     }
@@ -1958,7 +2061,7 @@ async fn poll_token(
             &message,
         ));
     }
-    let token_data = data.pointer("/token").unwrap_or(&data);
+    let token_data = buddy_token_object(&envelope).map_err(CodeBuddyClientError::protocol)?;
     let access_token =
         string_at(token_data, &["/accessToken", "/access_token"]).ok_or_else(|| {
             CodeBuddyClientError::protocol("CodeBuddy token response is missing accessToken")
@@ -1967,8 +2070,9 @@ async fn poll_token(
         string_at(token_data, &["/refreshToken", "/refresh_token"]).ok_or_else(|| {
             CodeBuddyClientError::protocol("CodeBuddy token response is missing refreshToken")
         })?;
-    let expires_in = i64_at(token_data, &["/expiresIn", "/expires_in"]);
-    let domain = string_at(token_data, &["/domain"]).unwrap_or_else(|| {
+    let expires_at_ms =
+        buddy_token_expiry(token_data, now_ms).map_err(CodeBuddyClientError::protocol)?;
+    let domain = buddy_token_domain(&envelope, flow.endpoints.site).unwrap_or_else(|| {
         // A test transport override must never become credential routing data.
         buddy_product_policy(flow.endpoints.provider_type, flow.endpoints.site)
             .ok()
@@ -1993,9 +2097,7 @@ async fn poll_token(
             .unwrap_or_else(|| "Bearer".to_string()),
         domain,
         scopes: scopes_at(token_data),
-        expires_at_ms: expires_in
-            .filter(|seconds| *seconds > 0)
-            .map(|seconds| now_ms.saturating_add(seconds.saturating_mul(1_000))),
+        expires_at_ms,
     }))
 }
 
@@ -2030,7 +2132,8 @@ async fn poll_account(
             &body,
         ));
     }
-    let (code, message, data) = parse_envelope(&body, "login account poll")?;
+    let (code, message, envelope) =
+        parse_envelope(&body, "login account poll", flow.endpoints.site)?;
     if code == ACCOUNT_PENDING_CODE {
         return Ok(None);
     }
@@ -2041,7 +2144,7 @@ async fn poll_account(
             &message,
         ));
     }
-    let identity = identity_value(&data);
+    let identity = identity_value(&envelope["data"]);
     let uid = string_at(identity, &["/uid", "/userId", "/user_id", "/sub"]).ok_or_else(|| {
         CodeBuddyClientError::protocol("CodeBuddy login account response is missing stable uid")
     })?;
@@ -2087,7 +2190,7 @@ async fn fetch_enterprise_identity(
             "CodeBuddy config response is not valid JSON: {error}"
         ))
     })?;
-    if let Some(code) = i64_at(&value, &["/code"]) {
+    if let Some(code) = buddy_refresh_response_code(&value) {
         if code != 0 {
             let message = string_at(&value, &["/msg", "/message"]).unwrap_or_default();
             return Err(CodeBuddyClientError::business(
@@ -2209,9 +2312,61 @@ async fn execute_bounded_with_timeout_and_limit(
     Ok((status, body.to_vec()))
 }
 
+/// Check only reviewed identity fields, never arbitrary nested model or user text.
+fn validate_buddy_identity_domain(
+    site: CodeBuddySite,
+    value: &Value,
+) -> Result<(), CodeBuddyClientError> {
+    let Some(domain) = value.get("domain").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    if domain.as_str().is_some_and(|domain| {
+        domain.trim().is_empty() || site.canonical_token_domain(domain).is_some()
+    }) {
+        return Ok(());
+    }
+    Err(CodeBuddyClientError::protocol(format!(
+        "Buddy identity domain is outside the selected {} site",
+        site.as_str()
+    )))
+}
+
+// Token and identity endpoints have a few fixed wrappers beyond the common
+// vendor envelope. Do not broaden the generation error parser to tool data.
+fn buddy_identity_response_code(value: &Value) -> Option<i64> {
+    let wrappers = std::iter::once(value).chain(
+        [
+            "/token",
+            "/data/token",
+            "/data/data/token",
+            "/data/account",
+            "/data/user",
+            "/data/accounts/0",
+            "/data/users/0",
+        ]
+        .into_iter()
+        .filter_map(|path| value.pointer(path)),
+    );
+    // A known rejection on a credential or account also outranks a pending
+    // outer state. Keep unknown nonzero codes for the strict refresh path.
+    let mut fallback = None;
+    for wrapper in wrappers {
+        if let Some(code) = buddy_business_code(wrapper)
+            .filter(|code| buddy_business_status(*code).is_client_error())
+        {
+            return Some(code);
+        }
+        if fallback.is_none_or(|code| code == 0) {
+            fallback = buddy_refresh_response_code(wrapper).or(fallback);
+        }
+    }
+    fallback
+}
+
 fn parse_envelope(
     body: &[u8],
     operation: &str,
+    site: CodeBuddySite,
 ) -> Result<(i64, String, Value), CodeBuddyClientError> {
     let value: Value = serde_json::from_slice(body).map_err(|error| {
         CodeBuddyClientError::protocol(format!(
@@ -2223,9 +2378,17 @@ fn parse_envelope(
             "CodeBuddy {operation} response is missing business code"
         ))
     })?;
+    let code = buddy_identity_response_code(&value).unwrap_or(code);
     let message = string_at(&value, &["/msg", "/message", "/error/message"]).unwrap_or_default();
-    let data = value.get("data").cloned().unwrap_or(Value::Null);
-    Ok((code, message, data))
+    if code == 0 {
+        let data = &value["data"];
+        validate_buddy_identity_domain(site, &value)?;
+        validate_buddy_identity_domain(site, data)?;
+        validate_buddy_identity_domain(site, identity_value(data))?;
+    }
+    // Keep the entire receipt so sibling credential objects cannot disappear
+    // before ambiguity and domain checks. Avoid cloning the token payload.
+    Ok((code, message, value))
 }
 
 fn identity_value(data: &Value) -> &Value {
@@ -3073,6 +3236,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buddy_official_usage_short_nonterminal_window_is_partial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(CODEBUDDY_USAGE_PATH,axum::routing::post(||async {
+            axum::Json(json!({"code":0,"data":{"total":2,"data":[{"requestId":"one","credit":1,"requestTime":chrono::Utc::now().timestamp_millis()}]}}))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut account = refresh_account("http://127.0.0.1:1", "uid-1");
+        account.raw.as_mut().unwrap()["testCodeBuddyBillingBaseUrl"] =
+            json!(format!("http://{address}"));
+        let usage = fetch_official_usage(&reqwest::Client::new(), &account, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(usage["status"], "partial");
+        assert_eq!(usage["requestCount"], 1);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn official_usage_deduplicates_and_never_projects_prompt_fields() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -3092,7 +3274,7 @@ mod tests {
                                     "credit": "1.25",
                                     "model":"model-1",
                                     "client":"CLI",
-                                    "requestTime":format!("{today} 12:00:00"),
+                                    "requestTime":format!("{today} 23:59:59.999"),
                                     "input":"prompt-must-not-persist",
                                     "inputTrunc":"prompt-must-not-persist-either"
                                 },
@@ -3101,7 +3283,7 @@ mod tests {
                                     "credit": 1.25,
                                     "model":"model-1",
                                     "client":"CLI",
-                                    "requestTime":format!("{today} 12:00:00"),
+                                    "requestTime":format!("{today} 23:59:59.999"),
                                     "input":"duplicate-prompt"
                                 }
                             ]
@@ -3305,6 +3487,111 @@ mod tests {
     }
 
     #[test]
+    fn buddy_login_rejects_nested_denials_and_site_conflicts_but_preserves_pending() {
+        for pending in [TOKEN_PENDING_CODE, ACCOUNT_PENDING_CODE] {
+            let body = json!({"code":pending}).to_string();
+            assert_eq!(
+                parse_envelope(body.as_bytes(), "login", CodeBuddySite::Cn)
+                    .unwrap()
+                    .0,
+                pending
+            );
+        }
+        let denied = br#"{"code":0,"data":{"code":0},"error":{"code":11212}}"#;
+        assert_eq!(
+            parse_envelope(denied, "login", CodeBuddySite::Cn)
+                .unwrap()
+                .0,
+            11212
+        );
+        for data in [
+            json!({"account":{"uid":"u","error":{"code":11212}}}),
+            json!({"token":{"code":11212,"accessToken":"fixture"}}),
+        ] {
+            for code in [0, TOKEN_PENDING_CODE, ACCOUNT_PENDING_CODE] {
+                let body = json!({"code":code,"data":data});
+                assert_eq!(
+                    parse_envelope(body.to_string().as_bytes(), "login", CodeBuddySite::Cn)
+                        .unwrap()
+                        .0,
+                    11212
+                );
+            }
+        }
+        for domain in ["www.workbuddy.ai", "www.codebuddy.ai", "unreviewed.example"] {
+            let body =
+                json!({"code":0,"data":{"account":{"uid":"fixture","domain":domain}}}).to_string();
+            assert!(parse_envelope(body.as_bytes(), "login", CodeBuddySite::Cn).is_err());
+        }
+        for data in [
+            json!({"uid":"fixture"}),
+            json!({"uid":"fixture","domain":"www.workbuddy.cn"}),
+        ] {
+            let body = json!({"code":0,"data":data}).to_string();
+            assert!(parse_envelope(body.as_bytes(), "login", CodeBuddySite::Cn).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn buddy_nested_receipt_is_journaled_before_account_site_validation() {
+        for domain in ["www.workbuddy.ai", "www.workbuddy.cn"] {
+            let token = json!({
+                "accessToken": "access-next",
+                "refreshToken": "rotation-next",
+                "expiresAt": 1_900_000_000
+            });
+            let (url, _, server) = serve_refresh_fixture_with_identity(
+                StatusCode::OK,
+                json!({"code":0,"data":{"data":token}}),
+                json!({"uid":"uid-1","domain":domain}),
+                "enterprise-1",
+            )
+            .await;
+            let account = refresh_account(&url, "uid-1");
+            let mut journaled = false;
+            let result = refresh_codebuddy_account(
+                &reqwest::Client::new(),
+                &account,
+                1000,
+                &mut |receipt| {
+                    journaled = true;
+                    assert_eq!(receipt.refresh_token.as_deref(), Some("rotation-next"));
+                    assert_eq!(receipt.expires_at, Some(1_900_000_000_000));
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(journaled);
+            assert_eq!(result.is_ok(), domain.ends_with(".ai"), "{domain}");
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn buddy_credentials_reject_ambiguous_wrappers_and_normalize_expiry() {
+        for value in [
+            json!({"accessToken":"first","data":{"accessToken":"second"}}),
+            json!({"data":{"token":{"accessToken":"one","access_token":"two"}}}),
+            json!({"data":{"refreshToken":"outer","token":{"accessToken":"inner"}}}),
+        ] {
+            let mut login = value;
+            login["code"] = json!(0);
+            let (_, _, envelope) =
+                parse_envelope(login.to_string().as_bytes(), "login", CodeBuddySite::Cn).unwrap();
+            assert!(buddy_token_object(&envelope).is_err());
+        }
+        assert_eq!(
+            buddy_token_expiry(&json!({"expiresAt":"1900000000999"}), 1).unwrap(),
+            Some(1900000000999)
+        );
+        assert_eq!(
+            buddy_token_expiry(&json!({"expiresAt":1900000000,"expiresIn":3}), 1000).unwrap(),
+            Some(4000)
+        );
+        assert!(buddy_token_expiry(&json!({"expiresAt":1,"expires_at":2}), 1).is_err());
+    }
+
+    #[test]
     fn nested_nonzero_business_code_is_not_hidden_by_root_success_code() {
         assert_eq!(
             buddy_business_code(&json!({"code": 0, "data": {"error": {"code": 12153}}})),
@@ -3415,9 +3702,14 @@ mod tests {
                 fetch_official_usage(&reqwest::Client::new(), &account, Duration::from_secs(10))
                     .await;
             if stalled {
-                assert!(result.is_err());
+                let value = result.unwrap();
+                assert_eq!(value["status"], "stalled");
+                assert_eq!(value["requestCount"], 3000);
+                assert_eq!(value["requests"][0]["requestId"], "id-2999");
             } else {
                 let value = result.unwrap();
+                assert_eq!(value["requests"][0]["requestId"], "id-4999");
+                assert_eq!(value["requests"][99]["requestId"], "id-4900");
                 assert_eq!(value["status"], "complete");
                 assert_eq!(value["requestCount"], 5000);
                 assert_eq!(value["usageTotal"], 5000.0);

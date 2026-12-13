@@ -215,7 +215,8 @@ impl StreamEventTransformer {
             (Some(UpstreamFormat::OpenAiChat), UpstreamFormat::OpenAiResponses) => {
                 let mut state = ChatResponsesState::new(responses_tool_context.clone());
                 state.filter_is_incomplete = stored.provider_type == ProviderType::QoderCosy;
-                state.stream.omit_unknown_usage = stored.provider_type == ProviderType::KimiCode;
+                state.stream.omit_unknown_usage = stored.provider_type == ProviderType::KimiCode
+                    || stored.provider_type.is_trae();
                 Some(StreamBridgeState::ChatResponses(Box::new(state)))
             }
             (Some(UpstreamFormat::AnthropicMessages), UpstreamFormat::OpenAiResponses) => {

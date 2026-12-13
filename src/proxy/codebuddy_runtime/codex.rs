@@ -33,10 +33,85 @@ pub(super) fn normalize_buddy_codex_instructions_map(input: &mut Map<String, Val
     }
 }
 
+/// The Buddy Chat upstream does not store a Responses conversation.
+pub(crate) fn validate_buddy_response_history(input: &Value) -> Result<(), String> {
+    for field in ["previous_response_id", "conversation"] {
+        if input
+            .get(field)
+            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+        {
+            return Err(format!(
+                "Buddy Responses does not support {field}. Send the full conversation in input."
+            ));
+        }
+    }
+    let items = match input.get("input") {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(item @ Value::Object(_)) => std::slice::from_ref(item),
+        _ => &[],
+    };
+    for item in items {
+        let id =
+            match item.get("type").and_then(Value::as_str) {
+                Some("item_reference") => return Err(
+                    "Buddy Responses cannot resolve item_reference. Send the full item in input."
+                        .into(),
+                ),
+                Some("function_call" | "custom_tool_call") => {
+                    if super::codebuddy_nonempty_string(item.get("name")).is_none() {
+                        return Err("Buddy Responses requires a tool call name".into());
+                    }
+                    item.get("call_id").or_else(|| item.get("id"))
+                }
+                Some("tool_search_call") => item.get("call_id").or_else(|| item.get("id")),
+                // A result's own item ID does not identify the corresponding call.
+                Some("function_call_output" | "custom_tool_call_output" | "tool_search_output") => {
+                    item.get("call_id")
+                }
+                _ => continue,
+            };
+        super::buddy_history_id(id)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn buddy_responses_does_not_synthesize_missing_tool_ids() {
+        for kind in [
+            "function_call",
+            "custom_tool_call",
+            "function_call_output",
+            "custom_tool_call_output",
+            "tool_search_call",
+            "tool_search_output",
+        ] {
+            let mut input = json!({"input":[{"type":kind,"name":"run"}]});
+            assert!(validate_buddy_response_history(&input).is_err());
+            input["input"][0]["id"] = json!("item");
+            assert_eq!(
+                validate_buddy_response_history(&input).is_ok(),
+                !kind.ends_with("_output")
+            );
+            input["input"][0]["call_id"] = json!("a");
+            assert!(validate_buddy_response_history(&input).is_ok());
+        }
+    }
+
+    #[test]
+    fn buddy_responses_rejects_unresolved_items_before_the_chat_bridge() {
+        for item in [
+            json!({"type":"item_reference","id":"remote"}),
+            json!({"type":"function_call","call_id":"a","arguments":"{}"}),
+            json!({"type":"custom_tool_call","call_id":"a","name":""}),
+        ] {
+            assert!(validate_buddy_response_history(&json!({"input":[item]})).is_err());
+        }
+    }
 
     #[test]
     fn buddy_codex_preamble_preserves_context_history_tools_and_behavioral_expectation() {

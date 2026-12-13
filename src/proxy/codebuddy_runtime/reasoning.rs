@@ -122,7 +122,8 @@ pub(crate) fn requested_buddy_reasoning_effort(input: &Value) -> Result<Option<S
             &format!("reasoning.{key}"),
         )?;
     }
-    let flat = string(root.get("reasoning_effort"), "reasoning_effort")?;
+    let flat = string(root.get("reasoning_effort"), "reasoning_effort")?
+        .or(string(root.get("reasoningEffort"), "reasoningEffort")?);
     let output = object(root.get("output_config"), "output_config")?;
     let output_effort = string(output.and_then(|v| v.get("effort")), "output_config.effort")?;
     let thinking = object(root.get("thinking"), "thinking")?;
@@ -201,6 +202,7 @@ pub(crate) fn clear_buddy_reasoning_controls(input: &mut Value) -> Result<Option
     for key in [
         "reasoning",
         "reasoning_effort",
+        "reasoningEffort",
         "thinking",
         "enable_thinking",
         "enable_reasoning",
@@ -266,6 +268,30 @@ mod tests {
                 .capabilities["hy3"]
                 .clone(),
         )
+    }
+
+    #[test]
+    fn buddy_camel_effort_is_diagnostic_only_even_with_competing_aliases() {
+        let mut request = json!({"reasoningEffort":"xhigh"});
+        assert_eq!(
+            clear_buddy_reasoning_controls(&mut request)
+                .unwrap()
+                .as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(request, json!({}));
+        let mut both = json!({"reasoningEffort":"low","reasoning_effort":"high"});
+        assert_eq!(
+            clear_buddy_reasoning_controls(&mut both)
+                .unwrap()
+                .as_deref(),
+            Some("high")
+        );
+        assert_eq!(both, json!({}));
+        assert!(clear_buddy_reasoning_controls(
+            &mut json!({"reasoningEffort":[],"reasoning_effort":"high"})
+        )
+        .is_err());
     }
 
     #[test]

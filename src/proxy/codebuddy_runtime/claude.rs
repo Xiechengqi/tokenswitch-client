@@ -7,7 +7,68 @@ const BUDDY_CODING_IDENTITY: &str = "You are a helpful coding assistant.";
 const CLAUDE_BILLING_HEADER: &str = "x-anthropic-billing-header:";
 
 pub(crate) fn transform_buddy_claude_request(input: &Value) -> Result<Value, TransformError> {
-    let mut chat = transforms::anthropic_to_openai_chat(input)?;
+    // Validate before the shared bridge supplies fallback call IDs. A Claude
+    // user message may contain results followed by the next text instruction.
+    for message in input
+        .get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let mut other_content = false;
+        for block in message
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let field = match block.get("type").and_then(Value::as_str) {
+                Some("tool_result") if !other_content && message["role"] == "user" => "tool_use_id",
+                Some("tool_result") => {
+                    return Err(TransformError::new(
+                        "Buddy tool results must start a user turn",
+                    ))
+                }
+                Some("tool_use") if message["role"] == "assistant" => {
+                    if super::codebuddy_nonempty_string(block.get("name")).is_none() {
+                        return Err(TransformError::new("Buddy tool call requires a name"));
+                    }
+                    "id"
+                }
+                Some("tool_use") => {
+                    return Err(TransformError::new(
+                        "Buddy tool calls require an assistant turn",
+                    ))
+                }
+                _ => {
+                    other_content = true;
+                    continue;
+                }
+            };
+            if super::buddy_history_id(block.get(field)).is_err() {
+                return Err(TransformError::new("Buddy tool call or result has no ID"));
+            }
+        }
+    }
+    if let Some(tools) = input.get("tools").filter(|v| !v.is_null()) {
+        let tools = tools
+            .as_array()
+            .ok_or_else(|| TransformError::new("Buddy tools must be an array"))?;
+        if tools
+            .iter()
+            .any(|tool| super::codebuddy_nonempty_string(tool.get("name")).is_none())
+        {
+            return Err(TransformError::new(
+                "Buddy tool declaration requires a name",
+            ));
+        }
+    }
+    let mut chat = transforms::anthropic_to_openai_chat_preserving_history(input, false)?;
+    if input.get("tool_choice").is_some_and(|v| !v.is_null()) && chat.get("tool_choice").is_none() {
+        return Err(TransformError::new(
+            "Buddy tool_choice requires auto, none, any or a named tool",
+        ));
+    }
     let _ = normalize_claude_cli_preamble_report(&mut chat);
     Ok(chat)
 }
@@ -122,6 +183,36 @@ fn replace_identity_prefix(text: &mut String) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn buddy_claude_never_invents_a_tool_name_or_drops_an_explicit_choice() {
+        for choice in [
+            json!({"type":"tool"}),
+            json!({"type":"unknown"}),
+            json!("tool"),
+        ] {
+            let input = json!({"messages":[],"tool_choice":choice});
+            assert!(transform_buddy_claude_request(&input).is_err());
+        }
+        let input = json!({"messages":[],"tools":[{"input_schema":{}}]});
+        assert!(transform_buddy_claude_request(&input).is_err());
+        let history = json!({"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"a","input":{}}]}]});
+        assert!(transform_buddy_claude_request(&history).is_err());
+    }
+
+    #[test]
+    fn buddy_claude_tool_result_precedes_followup_and_requires_real_ids() {
+        let mut input = serde_json::json!({"messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"find","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"found"},{"type":"text","text":"next"}]}
+        ]});
+        let chat = super::transform_buddy_claude_request(&input).unwrap();
+        assert_eq!(chat["messages"][1]["tool_call_id"], "c");
+        assert_eq!(chat["messages"][1]["content"], "found");
+        assert_eq!(chat["messages"][2]["content"][0]["text"], "next");
+        input["messages"][1]["content"][0]["tool_use_id"] = serde_json::Value::Null;
+        assert!(super::transform_buddy_claude_request(&input).is_err());
+    }
 
     fn source(extra: Value) -> Value {
         let mut input = json!({"model":"claude-opus-5-5",

@@ -75,7 +75,8 @@ async fn prepare_trae_continuation(
         // Credentials are never replayed from this cache. Rebinding/recreation does.
         token_refresh_generation: 0,
         credential_fingerprint: Sha256::digest(
-            serde_json::to_vec(&(provider_type, &profile)).map_err(ProxyError::bad_gateway)?,
+            serde_json::to_vec(&(provider_type, profile.stable_identity_components()))
+                .map_err(ProxyError::bad_gateway)?,
         )
         .into(),
         workspace_id: format!("trae:{}:{}", profile.uid, profile.enterprise_id),
@@ -179,7 +180,11 @@ struct TraeContinuation {
     _memory: Option<RequestMemoryReservation>,
 }
 impl TraeContinuation {
-    fn store(&self, canonical: &Value) -> Result<(), ProxyError> {
+    fn store(
+        &self,
+        canonical: &Value,
+        tools: &super::transforms::ResponsesToolContext,
+    ) -> Result<(), ProxyError> {
         let _working = trae_reserve(
             self.request_memory.as_ref(),
             RequestMemoryComponent::NormalizedEvent,
@@ -190,8 +195,10 @@ impl TraeContinuation {
                 |bytes, item| bytes.saturating_add(retained_json_bytes(item).saturating_mul(2)),
             ),
         )?;
-        let response = super::transforms::openai_chat_response_to_responses(canonical)
-            .map_err(ProxyError::bad_gateway)?;
+        let response = super::transforms::openai_chat_response_to_responses_with_tool_context(
+            canonical, tools,
+        )
+        .map_err(ProxyError::bad_gateway)?;
         if response.get("status").and_then(Value::as_str) != Some("completed") {
             return Ok(());
         }
@@ -238,6 +245,7 @@ fn trae_reserve(
 }
 
 fn trae_transform(
+    delivery: &TraeDelivery,
     transformer: &mut super::stream_transforms::StreamEventTransformer,
     chunk: Bytes,
     terminal: bool,
@@ -257,6 +265,7 @@ fn trae_transform(
     if terminal {
         output = join_bytes(output, transformer.finish()?);
     }
+    let output = delivery.present(output, terminal)?;
     if let Some(resident) = resident {
         resident
             .resize(transformer.retained_bytes())
@@ -271,6 +280,7 @@ fn trae_transform(
 
 fn trae_store_continuation(
     context: Option<&TraeContinuation>,
+    tools: &super::transforms::ResponsesToolContext,
     decoder: &super::trae::TraeSseDecoder,
     memory: Option<&RequestMemoryBudget>,
 ) -> Result<(), ProxyError> {
@@ -280,7 +290,7 @@ fn trae_store_continuation(
             RequestMemoryComponent::NormalizedEvent,
             decoder.retained_bytes().saturating_mul(8),
         )?;
-        context.store(&decoder.snapshot_completion()?)?;
+        context.store(&decoder.snapshot_completion()?, tools)?;
     }
     Ok(())
 }
@@ -291,5 +301,92 @@ fn trae_keepalive_frame(route: ProxyRoute) -> Bytes {
         Bytes::from_static(b": keepalive\n\n")
     } else {
         kiro_provider::downstream_keepalive_frame(route)
+    }
+}
+
+/// Presentation is separate from canonical metering. Only count Responses
+/// frames already yielded to the caller, including on a failed cache write.
+struct TraeDelivery {
+    route: ProxyRoute,
+    include_usage: bool,
+    identity: super::response_semantics::DeliveredResponseIdentity,
+    next_sequence: u64,
+}
+impl TraeDelivery {
+    fn new(route: ProxyRoute, include_usage: bool) -> Self {
+        Self {
+            route,
+            include_usage,
+            identity: Default::default(),
+            next_sequence: 0,
+        }
+    }
+    fn responses(&self) -> bool {
+        matches!(
+            self.route,
+            ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact
+        )
+    }
+    fn observe(&mut self, bytes: &Bytes) {
+        if self.responses() {
+            self.identity.observe(bytes);
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                self.next_sequence += super::sse_transport::lines_with_endings(text)
+                    .filter(|(line, _)| {
+                        line.strip_prefix("data:")
+                            .is_some_and(|data| data.trim() != "[DONE]")
+                    })
+                    .count() as u64;
+            }
+        }
+    }
+
+    // The bridge emits complete, single-line JSON events. Never reparse the
+    // upstream stream here or modify the usage that feeds the accumulator.
+    fn present(&self, bytes: Bytes, terminal: bool) -> Result<Bytes, ProxyError> {
+        let responses = self.responses();
+        if bytes.is_empty()
+            || !(responses || (terminal && self.route == ProxyRoute::CodexChatCompletions))
+        {
+            return Ok(bytes);
+        }
+        let mut sequence = self.next_sequence;
+        let mut output = String::with_capacity(bytes.len());
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| ProxyError::bad_gateway("invalid Trae bridge encoding"))?;
+        for (line, ending) in super::sse_transport::lines_with_endings(text) {
+            if let Some(payload) = line.strip_prefix("data:").filter(|s| s.trim() != "[DONE]") {
+                let mut data: Value = serde_json::from_str(payload)
+                    .map_err(|_| ProxyError::bad_gateway("invalid Trae bridge JSON"))?;
+                let object = data
+                    .as_object_mut()
+                    .ok_or_else(|| ProxyError::bad_gateway("invalid Trae bridge event"))?;
+                if responses {
+                    object.insert("sequence_number".into(), json!(sequence));
+                    sequence += 1;
+                } else if let Some(usage) = object.remove("usage") {
+                    if self.include_usage && !usage.is_null() {
+                        output.push_str(&format!("data: {data}\n\n"));
+                        data["choices"] = json!([]);
+                        data["usage"] = usage;
+                    }
+                }
+                output.push_str("data: ");
+                output.push_str(&data.to_string());
+            } else {
+                output.push_str(line);
+            }
+            output.push_str(ending);
+        }
+        Ok(Bytes::from(output))
+    }
+
+    async fn failed(
+        &self,
+        guard: &mut ShareStreamInterruptGuard,
+        error: &ProxyError,
+    ) -> Option<Bytes> {
+        let frame = finish_bridge_stream_failure(guard, self.route, error, &self.identity).await?;
+        self.present(frame, false).ok()
     }
 }

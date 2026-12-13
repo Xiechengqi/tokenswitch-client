@@ -352,3 +352,7 @@ pub fn trae_account_id_for(
         &hex::encode(digest)[..16]
     ))
 }
+
+pub(crate) mod failure;
+
+pub(crate) mod evidence;

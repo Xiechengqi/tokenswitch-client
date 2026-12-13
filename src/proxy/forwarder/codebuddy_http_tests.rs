@@ -23,6 +23,7 @@ include!("workbuddy_value_tests.rs");
 include!("buddy_reasoning_tests.rs");
 include!("buddy_codex_tests.rs");
 include!("buddy_r6_tests.rs");
+include!("buddy_recovery_tests.rs");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CodeBuddyGenerationReply {
@@ -43,6 +44,7 @@ enum CodeBuddyGenerationReply {
     },
     HttpUnauthorized,
     HttpUnauthorizedWithLimitCode,
+    HttpUnauthorizedWithUsage,
     HttpUnauthorizedWithTerminalCode(i64),
     OversizedHttpUnauthorized,
     LateLicenseRejected,
@@ -89,6 +91,7 @@ struct CodeBuddyFixtureState {
     replies: Arc<Vec<CodeBuddyGenerationReply>>,
     generation_requests: Arc<AtomicUsize>,
     config_requests: Arc<AtomicUsize>,
+    config_unavailable: Arc<AtomicBool>,
     catalog_override: Arc<Mutex<Option<Value>>>,
     refresh_requests: Arc<AtomicUsize>,
     account_requests: Arc<AtomicUsize>,
@@ -104,6 +107,7 @@ impl CodeBuddyFixtureState {
             replies: Arc::new(replies),
             generation_requests: Default::default(),
             config_requests: Default::default(),
+            config_unavailable: Default::default(),
             catalog_override: Default::default(),
             refresh_requests: Default::default(),
             account_requests: Default::default(),
@@ -159,7 +163,7 @@ async fn codebuddy_config(
         Some(site_domain(state.site))
     );
     Response::builder()
-        .status(StatusCode::OK)
+        .status(if state.config_unavailable.load(Ordering::SeqCst) {StatusCode::SERVICE_UNAVAILABLE} else {StatusCode::OK})
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(
             state.catalog_override.lock().unwrap().clone().unwrap_or_else(|| json!({
@@ -612,6 +616,11 @@ async fn codebuddy_generation(
             .status(StatusCode::UNAUTHORIZED)
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(json!({"message": "expired"}).to_string()))
+            .unwrap(),
+        CodeBuddyGenerationReply::HttpUnauthorizedWithUsage => Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"usage":{"prompt_tokens":6,"completion_tokens":3}}).to_string()))
             .unwrap(),
         CodeBuddyGenerationReply::HttpUnauthorizedWithLimitCode => Response::builder()
             .status(StatusCode::UNAUTHORIZED)

@@ -907,8 +907,8 @@ pub(crate) async fn refresh_share_usage_item(
             message: None,
         };
     };
-    let latest_account = state.find_account_by_id(&active_account.id).await;
-    let Some(latest_account) = latest_account.filter(|account| {
+    let latest_account = state.quota_account_snapshot(&active_account.id).await;
+    let Some((latest_account, quota_incarnation)) = latest_account.filter(|(account, _)| {
         account.provider_type == account_provider_type
             && account.auth_identity_generation == expected_generation
     }) else {
@@ -980,11 +980,7 @@ pub(crate) async fn refresh_share_usage_item(
     {
         _refresh_guard.release();
         if let Err(error) = state
-            .refresh_managed_account_now_for_generation(
-                active_account.provider_type,
-                &active_account.id,
-                expected_generation,
-            )
+            .recover_quota_credential(&active_account, quota_incarnation, false)
             .await
         {
             return ControlRefreshShareUsageItem {
@@ -1014,9 +1010,10 @@ pub(crate) async fn refresh_share_usage_item(
             };
         };
         _refresh_guard = guard;
-        let refreshed = state.find_account_by_id(&active_account.id).await;
-        let Some(refreshed) = refreshed.filter(|account| {
-            account.provider_type == account_provider_type
+        let refreshed = state.quota_account_snapshot(&active_account.id).await;
+        let Some((refreshed, _)) = refreshed.filter(|(account, incarnation)| {
+            *incarnation == quota_incarnation
+                && account.provider_type == account_provider_type
                 && account.auth_identity_generation == expected_generation
         }) else {
             return ControlRefreshShareUsageItem {
@@ -1044,11 +1041,17 @@ pub(crate) async fn refresh_share_usage_item(
     match quota_result {
         Ok(QuotaRefreshResult::Updated { update, message }) => {
             let public_message = redact_account_public_diagnostic(&active_account, &message);
-            let (updated, commit_error) =
-                match commit_control_quota_update(state, &active_account, update).await {
-                    Ok(account) => (Some(account), None),
-                    Err(error) => (None, Some(error.to_string())),
-                };
+            let (updated, commit_error) = match commit_control_quota_update(
+                state,
+                &active_account,
+                update,
+                quota_incarnation,
+            )
+            .await
+            {
+                Ok(account) => (Some(account), None),
+                Err(error) => (None, Some(error.to_string())),
+            };
             if let Some(ref account) = updated {
                 if let Err(error) = state
                     .refresh_account_runtime_metadata_if_changed(&account_before_refresh, account)
@@ -1106,7 +1109,8 @@ pub(crate) async fn refresh_share_usage_item(
         }
         Err(error) => {
             let public_error = redact_account_public_diagnostic(&active_account, &error.message);
-            let updated = mark_quota_refresh_error(state, &active_account, &error).await;
+            let updated =
+                mark_quota_refresh_error(state, &active_account, &error, quota_incarnation).await;
             if let Some(updated) = updated {
                 if let Err(sync_error) = state
                     .refresh_account_runtime_metadata_if_changed(&account_before_refresh, &updated)
@@ -1137,6 +1141,7 @@ pub(crate) async fn mark_quota_refresh_error(
     state: &ServerState,
     expected: &Account,
     error: &QuotaRefreshFailure,
+    incarnation: Option<u64>,
 ) -> Option<Account> {
     let next_refresh_at = Some(error.next_refresh_at.unwrap_or_else(|| {
         (now_ms() as i64).saturating_add(crate::clients::oauth::quota::QUOTA_FAILURE_COOLDOWN_MS)
@@ -1144,7 +1149,7 @@ pub(crate) async fn mark_quota_refresh_error(
     let mut update = error.partial_update.as_deref().cloned().unwrap_or_default();
     update.quota_next_refresh_at = next_refresh_at;
     update.last_refresh_error = Some(error.message.clone());
-    commit_control_quota_update(state, expected, update)
+    commit_control_quota_update(state, expected, update, incarnation)
         .await
         .ok()
 }
@@ -1153,9 +1158,10 @@ async fn commit_control_quota_update(
     state: &ServerState,
     expected: &Account,
     update: crate::domain::accounts::store::AccountRefreshUpdate,
+    incarnation: Option<u64>,
 ) -> Result<Account, &'static str> {
     match state
-        .commit_account_quota_refresh_update(expected, update)
+        .commit_quota_observation(expected, update, incarnation, None)
         .await
     {
         Ok(Ok(account)) => Ok(account),

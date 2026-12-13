@@ -326,6 +326,14 @@ async fn buddy_account_catalog_invoke_requires_auth_and_supports_unsaved_forms_w
                     );
                     assert_eq!(body["models"][0]["raw"]["capabilities"]["tools"], true);
                     assert_eq!(
+                        body["models"][0]["raw"]["capabilities"]["selectable"],
+                        false
+                    );
+                    assert_eq!(
+                        body["models"][0]["raw"]["capabilities"]["unavailableReason"],
+                        "unknown_reasoning_capability"
+                    );
+                    assert_eq!(
                         body["models"][0]["raw"]["capabilities"]["images"],
                         site == CodeBuddySite::Cn
                     );
@@ -481,6 +489,8 @@ async fn codebuddy_workbuddy_signed_models_use_live_catalog_and_real_gemini_limi
                     assert_eq!(body["data"].as_array().unwrap().len(), usize::from(!empty));
                     assert!(!body.to_string().contains("configured-decoy"));
                     if !empty {
+                        assert_eq!(body["data"][0]["reasoningEfforts"], json!(["high"]));
+                        assert_eq!(body["data"][0]["upstreamDefaultReasoningEffort"], "high");
                         assert_eq!(body["data"][0]["contextWindow"], 64000);
                         assert_eq!(body["data"][0]["maxOutputTokens"], 8192);
                         assert_eq!(

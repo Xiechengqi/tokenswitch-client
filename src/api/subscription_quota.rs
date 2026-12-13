@@ -227,6 +227,10 @@ fn buddy_official_usage_for_ui(account: &Account, quota: Option<&AccountQuota>) 
         .and_then(|quota| quota.extra_usage.as_ref())
         .and_then(|extra| extra.get("codeBuddyOfficialUsage"))
     {
+        // Partial totals never enter the public summary or appear as complete quota.
+        if let Some(status @ ("partial" | "stalled")) = raw.get("status").and_then(Value::as_str) {
+            usage["status"] = Value::String(status.into());
+        }
         for key in [
             "requests",
             "models",
@@ -731,6 +735,23 @@ mod tests {
                 subscription_quota_from_response(&account, &response, product.as_str());
             assert_eq!(unavailable["providerUsage"]["status"], "unavailable");
             assert!(unavailable["providerUsage"]["usageToday"].is_null());
+            for status in ["partial", "stalled"] {
+                let raw = &mut response
+                    .quota
+                    .as_mut()
+                    .unwrap()
+                    .extra_usage
+                    .as_mut()
+                    .unwrap()["codeBuddyOfficialUsage"];
+                raw["usage7Days"] = json!(1.0);
+                raw["status"] = json!(status);
+                let partial =
+                    subscription_quota_from_response(&account, &response, product.as_str());
+                assert_eq!(partial["providerUsage"]["status"], status);
+                assert!(partial["providerUsage"].get("usageTotal").is_none());
+                assert!(partial["providerUsage"].get("requestCount").is_none());
+                assert_eq!(partial["tiers"], quota["tiers"]);
+            }
         }
     }
 

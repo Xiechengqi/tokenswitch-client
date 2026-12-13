@@ -1583,6 +1583,15 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
     }
     let success_cooldown_ms = state.oauth_quota_refresh_interval_ms().await;
     let account_before_refresh = account.clone();
+    let quota_incarnation =
+        if account.provider_type.is_trae() || account.provider_type.is_buddy_oauth() {
+            let Some(incarnation) = accounts.account_incarnation(&account.id) else {
+                return;
+            };
+            Some(incarnation)
+        } else {
+            None
+        };
     let mut active_account = account;
     let native_refresh_attempted = (
         active_account.auth_identity_generation,
@@ -1614,11 +1623,7 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
         let recovery_auth_identity_generation = active_account.auth_identity_generation;
         _refresh_guard.release();
         if let Err(error) = state
-            .refresh_managed_account_now_for_generation(
-                active_account.provider_type,
-                &active_account.id,
-                recovery_auth_identity_generation,
-            )
+            .recover_quota_credential(&active_account, quota_incarnation, false)
             .await
         {
             tracing::warn!(
@@ -1637,14 +1642,14 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
             return;
         };
         _refresh_guard = guard;
-        let Some(refreshed) =
-            state
-                .find_account_by_id(&active_account.id)
-                .await
-                .filter(|account| {
-                    account.provider_type == locked_provider_type
-                        && account.auth_identity_generation == recovery_auth_identity_generation
-                })
+        let Some((refreshed, _)) = state
+            .quota_account_snapshot(&active_account.id)
+            .await
+            .filter(|(account, incarnation)| {
+                account.provider_type == locked_provider_type
+                    && *incarnation == quota_incarnation
+                    && account.auth_identity_generation == recovery_auth_identity_generation
+            })
         else {
             return;
         };
@@ -1665,7 +1670,7 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
     match quota_result {
         Ok(QuotaRefreshResult::Updated { update, .. }) => {
             let account = match state
-                .commit_account_quota_refresh_update(&active_account, update)
+                .commit_quota_observation(&active_account, update, quota_incarnation, None)
                 .await
             {
                 Ok(Ok(account)) => account,
@@ -1713,9 +1718,10 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
                 );
             }
             let account = match state
-                .commit_account_quota_refresh_failure(
+                .commit_quota_observation(
                     &active_account,
                     update,
+                    quota_incarnation,
                     error.upstream_status,
                 )
                 .await

@@ -443,7 +443,7 @@ fn cached_codebuddy_official_usage(account: &Account, now_ms: i64) -> Option<Val
     let collected_at = usage.get("collectedAt")?.as_i64()?;
     let max_age = match usage.get("status").and_then(Value::as_str) {
         Some("complete") => CODEBUDDY_OFFICIAL_USAGE_CACHE_MS,
-        Some("unavailable") => CODEBUDDY_OFFICIAL_USAGE_FAILURE_CACHE_MS,
+        Some("partial" | "stalled" | "unavailable") => CODEBUDDY_OFFICIAL_USAGE_FAILURE_CACHE_MS,
         _ => return None,
     };
     let age = now_ms.checked_sub(collected_at)?;
@@ -1186,7 +1186,7 @@ fn trae_quota_failure(
     QuotaRefreshFailure {
         status_code: error.status.as_u16(),
         upstream_status,
-        can_refresh_credentials: upstream_status == Some(401),
+        can_refresh_credentials: error.is_authentication_failure(),
         message: crate::logging::redact_sensitive_text(&error.message),
         retryable,
         next_refresh_at: retryable.then_some(now_ms.saturating_add(QUOTA_FAILURE_COOLDOWN_MS)),

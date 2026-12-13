@@ -302,7 +302,7 @@ POST {endpoint}/v2/chat/completions
 
 在注入固定非空 system 前，revision 2 会删除 content 缺失、null、空白字符串或空数组且不承载协议语义的 message，避免上游 `11151`。assistant 的有效 `tool_calls` 与带非空 `tool_call_id` 的 tool result 即使 content 为空也必须保留；清理后为空时只注入固定最小 system，不改写普通 prompt。该差分来自只读 `cli2api@e5893f0`，目标实现采用更严格的 tool-result 保留边界。
 
-2026-09-18 的 CB-N1 在这一步之前增加 CodeBuddy 专属历史 repair【E】：只有 assistant call ID 唯一、function name 合法、arguments 是完整 JSON，且紧随其后的 tool result ID 与 call 集合一一对应时，才原样保留完整轮次。缺 result、孤立 result、重复或错配 ID、截断 arguments 都只从历史中删除不可发送的协议片段；assistant 若仍有正文或 reasoning 则保留。实现不合成 tool result、不修改用户 tool output，也不把任何失败隐藏成成功，用于消除下一轮可复现的 `11148 tool_call_sequence_broken`。
+2026-12-12 更新 CB-N1 的工具历史处理。每批最多 128 个调用及其对应结果。按原始 ID 精确匹配，声明和结果必须各自唯一，函数名合法且 arguments 为完整 JSON。以最短的连续完整批次为界，只合并纯工具声明，保留结果的相对顺序与原始输出。缺失、重复、孤立、跨正文或跨推理内容才可配对的片段在生成前返回 400，调用方可补齐历史再提交。Claude 同一用户轮次的工具结果先于后续文本。Buddy Responses 需要在 `input` 提供完整历史，非空 `previous_response_id`、`conversation` 和依赖远端存储的 `item_reference` 在转发前拒绝。Codex 入口只接受单个候选。
 
 这是反代必须处理的强制项：下游若送来一个不以 system 开头的对话（Anthropic Messages 形态常见——system 是独立顶层字段），实现**必须**合成或前置一条 system 消息，否则请求必然失败。
 
@@ -335,7 +335,7 @@ POST {endpoint}/v2/chat/completions
 - 策略版本进入运行指纹，动态默认值不固化进 Provider 配置。管理 API/模型选择器展示只读默认及非推理/未知状态，auto 使用最终所选模型的默认；Web 不提供手填档位或开关。现有 requested/effective 日志记录客户端意图和实际档位，结构化运行日志记录 defaultEffort / effort / soleEffort / no_reasoning 来源及 stale 标记，不记正文。Server 测试模型复用此策略，保持既有严格终态及探针专用 length 判断。
 - 2026-11-04 WorkBuddy CN 最小对照中，Kimi 完全省略/显式 medium 的 reasoning tokens 为 1/4，DeepSeek 完全省略/显式 high 为 0/29，四次均正常完成。这不能证明省略等于目录默认，也不代表双产品双站完整验收；因此显式发送目录默认，不采纳纯省略策略或未经相应站点/模型验证的额外出站字段。详见 `docs/provider/protocol-evidence.md`。
 - OpenAI named `tool_choice` 会先确认目标函数存在，再把 `tools` 缩减到该函数并映射为上游支持的 `"required"`；缺失/未知函数或畸形类型在发网前失败。
-- `tools: null`/`[]` 会与失去依附的 `tool_choice` 一起删除；`tool_choice: none` 同步删除 tools，`auto`/`required` 仅在非空 tools 存在时保留。named function 继续执行名字格式和声明存在性校验，不能借清理降级为 auto。
+- 本轮选择 `none` 时移除工具声明，历史调用及结果仍须成对保留。空工具列表允许省略选择或设置 `auto`。缺少声明的 `required`、无法唯一匹配的命名函数以及无效选择均返回 400。固定模型与 `auto` 共用这套规则判断本轮工具需求。
 - `stream_options.include_usage=true` 是末帧 usage 的来源；实现若需用量统计必须带上。
 - 回填轮的 assistant / tool 消息带非标准 `messageId`、`model`、`requestModelId`、`requestModelName`、`traceId`、`conversationRequestId`、`agent`。这些**不是必需的**，反代可不透传。
 

@@ -30,6 +30,7 @@ async fn trae_r7_prepared_catalog_transition(change: &str) {
                     &execution.plan.runtime_fingerprint,
                     account_id,
                     generation,
+                    None,
                     Duration::from_secs(2),
                 )
                 .await

@@ -1328,6 +1328,11 @@ fn transform_body_for_upstream_with_context(
         super::ollama::normalize_source(&mut input, stored.app)
             .map_err(|error| ProxyError::bad_request(error.to_string()))?;
     }
+    let solo_images = if stored.provider_type == ProviderType::TraeSolo {
+        Some(super::trae::validate_solo_media(&input).map_err(ProxyError::bad_request)?)
+    } else {
+        None
+    };
     let trae_controls = if stored.provider_type.is_trae() {
         Some(
             super::trae::TraeSourceControls::from_request(stored.app, &input)
@@ -1337,6 +1342,20 @@ fn transform_body_for_upstream_with_context(
         None
     };
     if stored.provider_type.is_buddy_oauth() {
+        if stored.app == AppKind::Codex {
+            if route == Some(ProxyRoute::CodexResponses)
+                || (route.is_none() && input.get("input").is_some())
+            {
+                super::codebuddy_runtime::validate_buddy_response_history(&input)
+                    .map_err(ProxyError::bad_request)?;
+            }
+            if input
+                .get("n")
+                .is_some_and(|n| !n.is_null() && n.as_u64() != Some(1))
+            {
+                return Err(ProxyError::bad_request("Buddy supports only n=1"));
+            }
+        }
         super::codebuddy_runtime::validate_buddy_source_images(stored.app, &input).map_err(
             |error| {
                 ProxyError::bad_request(error.replace(
@@ -1487,6 +1506,13 @@ fn transform_body_for_upstream_with_context(
     if let Some(controls) = trae_controls {
         controls.apply(&mut output);
     }
+    if let Some(expected) = solo_images {
+        if expected != super::trae::validate_solo_media(&output).map_err(ProxyError::bad_request)? {
+            return Err(ProxyError::bad_request(
+                "Trae SOLO image content changed during protocol conversion",
+            ));
+        }
+    }
 
     if let Some(effort) = buddy_requested_effort {
         // Diagnostic only. Model selection and final serialization always use
@@ -1616,6 +1642,12 @@ fn transform_response_for_downstream(
                 responses_tool_context,
                 stored.provider_type == ProviderType::QoderCosy,
             )
+            .map(|mut response| {
+                if stored.provider_type.is_trae() && input.get("usage").is_none() {
+                    response["usage"] = Value::Null;
+                }
+                response
+            })
         }
         (UpstreamFormat::AnthropicMessages, UpstreamFormat::GeminiNative) => {
             transforms::anthropic_response_to_gemini(&input)

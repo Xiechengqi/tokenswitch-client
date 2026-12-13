@@ -1,21 +1,20 @@
 # Trae SOLO / raw_chat 单账号反代
 
-Trae SOLO、CN raw_chat 和 Intl raw_chat 当前开放 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses。下文带日期的早期协议审查记录保留了当时的 Gemini 转换测试。
+Trae SOLO、CN raw_chat 和 Intl raw_chat 当前开放 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses。当前行为以第 10 节为准。后文带日期的协议记录保留了各阶段基线和 Gemini 转换测试。
 
-
-> **状态：本地实现，`fixture_verified / live_pending`。** 本文是 CN SOLO、CN raw_chat、Intl raw_chat 三条单账号通道的权威合同，覆盖固定端点 OAuth/refresh、四协议入口、流式、工具、推理、图片边界、续接与资源预算。第 1–6 节描述 SOLO 基线，第 7 节补充本次三通道增强。仓库尚无真实 Trae 脱敏 receipt，不能据本地 fixture 声称 `live_verified`。不实现 IDE MITM、插件注入、桌面流量劫持、账号池或跨账号回退。
+> **状态：本地实现，`fixture_verified / live_pending`。** 本文是 CN SOLO、CN raw_chat、Intl raw_chat 三条单账号通道的权威合同，覆盖固定端点 OAuth/refresh、三个公开入口、流式、工具、推理、图片边界、续接与资源预算。第 1–6 节描述 SOLO 基线，第 7 节记录三通道的初始实现。仓库尚无真实 Trae 脱敏 receipt，不能据本地 fixture 声称 `live_verified`。不实现 IDE MITM、插件注入、桌面流量劫持、账号池或跨账号回退。
 
 一个 Trae Provider Bundle 固定绑定一个同 ProviderType 的 Account：`trae_solo`、`trae_raw_chat` 或 `trae_raw_chat_intl`。初始请求、refresh、首次 eligible 401 恢复、目录与额度查询始终停留在该账号及其 auth/token generation；任何错误都不能改选账号、Provider 或 host。
 
 ## 1. 身份与固定端点
 
-新增独立 `ProviderType::TraeSolo`（wire id `trae_solo`），不复用 Qoder 或 CodeBuddy 的凭据类型。SOLO 固定中国站点，四个目的地逐字节固定：
+新增独立 `ProviderType::TraeSolo`（wire id `trae_solo`），不复用 Qoder 或 CodeBuddy 的凭据类型。SOLO 使用中国站点，下表列出固定的出站地址。
 
 | Plane | Origin | Path |
 | --- | --- | --- |
 | OAuth | `https://api.trae.com.cn` | `/cloudide/api/v3/trae/oauth/ExchangeToken`、`/cloudide/api/v3/trae/GetUserInfo` |
 | PKCE code exchange | `https://api.trae.cn` | `/trae/api/v3/oauth/ExchangeToken` |
-| Agent | `https://trae-api-cn.mchost.guru` | `/api/agent/v3/llm_utils_chat`、`/api/ide/v1/get_detail_param` |
+| Agent | `https://trae-api-cn.mchost.guru` | `/api/agent/v3/llm_utils_chat`、`/api/ide/v1/get_detail_param`、有绑定验收记录时使用 `/api/remote/v1/models` |
 | Billing | `https://api.trae.cn` | `/trae/api/v2/pay/ide_user_ent_usage` |
 | Browser | `https://www.trae.cn` | `/authorization` |
 
@@ -41,7 +40,7 @@ Refresh 复用现有 managed-account singleflight、durable receipt、CAS 与 ge
 
 ## 3. 数据面合同
 
-Agent 请求固定使用：
+默认的 SOLO Agent 请求使用以下字段。
 
 - `Authorization: Cloud-IDE-JWT {access_token}`、`X-Cloudide-Token`、`X-Ide-Token`；
 - bound UID、machine/device id、`X-App-Id` 与冻结的 IDE/plugin/version 头；
@@ -49,15 +48,15 @@ Agent 请求固定使用：
 - tool 的 `function.parameters` 编码为 JSON 字符串；assistant tool call 用 `function_call`；
 - reasoning 映射为 `reasoning_effort_level`，仅显式 max 模式写 `is_max_mode: 1`。
 
-Claude Messages、OpenAI Chat/Responses 与 Gemini 输入先进入本仓库 canonical chat，再由独立 Trae driver 生成请求；上游始终流式，下游非流式由严格聚合器产生。额外 header 不能覆盖 token、UID、device、app/version 或 host 身份。
+Anthropic Messages 和 OpenAI Chat/Responses 输入先转为统一的 Chat 消息，再由独立 Trae driver 生成请求。上游始终流式，下游非流式由严格聚合器产生。Gemini 仅保留内部转换测试。额外 header 不能覆盖 token、UID、device、app/version 或 host 身份。
 
-响应状态机识别 `metadata`、`output`、`token_usage`、`done`、`error`。只有完整且唯一的 `done` 是成功 terminal；EOF、解码错误、`error`、重复 terminal 与 terminal 后业务数据都失败，绝不合成 `[DONE]`。流一旦向下游提交业务输出便不能 refresh/replay。
+响应状态机识别 `metadata`、`output`、`token_usage`、`done`、`error`。具名 SSE 须收到唯一的 `done` 并正常读到 EOF。提前断流、解码错误、`error`、重复终态与终态后的业务数据都失败。观察到正文、推理或工具输出后，即使尚未向下游提交也不得重放。
 
 业务码至少结构化区分：`1001` 认证、`1005` plan quota、`4008` Solo credits exhausted、`4001` 模型/版本无效、`4011` hard rate limit。只有 HTTP 401 或经 fixture 证实等价的 pre-commit `1001` 可消费一次同账号 refresh/replay 预算；其他业务码不是账号切换信号。
 
 ## 4. 目录、额度与缓存
 
-模型详情只从固定 Agent origin 的 `/api/ide/v1/get_detail_param` 获取，按 App、Provider revision/runtime、Account、auth/token generation、device identity 与 CN site 精确作用域 single-flight 缓存。成功空结果是权威；仅 network/408/429/5xx 可读取完全相同 scope 的有界 stale；401/403、坏 JSON、未知成功结构或 generation drift fail closed。
+SOLO 基础目录从固定 Agent origin 的 `/api/ide/v1/get_detail_param` 获取，按 App、Provider revision/runtime、Account、auth/token generation、device identity 与 CN site 精确作用域 single-flight 缓存。成功空结果是权威；仅 network/408/429/5xx 可读取完全相同 scope 的有界 stale；401/403、坏 JSON、未知成功结构或 generation drift fail closed。
 
 额度只读调用固定 Billing origin 的 `/trae/api/v2/pay/ide_user_ent_usage`。输出仅保留计划名称、Solo entitlement、credits/usage、周期与到期等非敏感投影；不回传 token、UID、机器标识或原始响应，也不实现签到、积分领取或其他运营操作。
 
@@ -75,7 +74,7 @@ SOLO 基线包含一个 family/driver/空 option schema/conformance，以及 Cla
 
 ## 6. 恢复与验收门禁
 
-唯一恢复路径是：首个下游提交前的 eligible auth failure → 强刷同一个 Account → 重新校验 Provider revision、Account identity/token generation、site/device scope → 完整重放一次。第二次认证失败、提交后错误、quota/rate limit、网络错误与任何 scope drift 都终止。
+仅当尚未观察到语义输出且认证失败符合第 10 节条件时，才能恢复一次。同账号并发请求复用已轮换的凭据。重试前重新校验 Provider 版本、账号实例、身份与凭据代次、站点、设备和原始请求。第二次认证失败、额度或速率限制、网络错误和身份变化均终止请求。
 
 离线验收覆盖：官网 callback 格式白名单、PKCE state 精确绑定/TTL/一次性/并发、手动与自动回调、固定 host 与恶意 `api_host`；refresh rotating token/receipt/CAS/身份冲突；三 Surface payload；tool/reasoning；严格 `done`；EOF/error/重复 terminal；同账号单次 401；全部 generation drift；目录空/stale/fail-closed；额度脱敏。
 
@@ -88,11 +87,11 @@ SOLO 基线包含一个 family/driver/空 option schema/conformance，以及 Cla
 
 | 通道 | ProviderType / Driver 后缀 | 鉴权与目录 | 工具 / 图片 |
 | --- | --- | --- | --- |
-| CN SOLO | `trae_solo` | 原冻结协议身份；`get_detail_param` 实时目录 | 原生结构化工具；图片明确拒绝 |
+| CN SOLO | `trae_solo` | 原冻结协议身份；`get_detail_param` 实时目录 | 原生结构化工具。默认拒绝图片，第 10 节说明验收条件 |
 | CN raw_chat | `trae_raw_chat` | `Cloud-IDE-JWT`，UA `Trae CN/3.4.3`，版本码 `20260212`；独立 `model_list` | 可选提示词模拟；保留 image_url |
 | Intl raw_chat | `trae_raw_chat_intl` | Agent `https://core-normal.traeapi.us`；Bearer、UA `TraeClient/TTNet`、版本 `3.6.2` / `20260924`、country `us` | 可选提示词模拟；保留 image_url |
 
-raw_chat 独立 family、driver 和 Claude/Codex profile，使用 `/api/ide/v1/llm_raw_chat`，模型写 `model_name`，生成参数写 `parameters`。CN / Intl 使用不同 ProviderType 与账号 ID 域隔离，既不能替换账号站点，也不能自动从 SOLO 回退 raw_chat。两条 raw 通道采用 passthrough 模型策略，客户端必须提交精确上游模型名；CN 仍必须在该账号的 raw 目录内，精确匹配且不接受 SOLO 的 auto/模糊别名。raw 健康测试也必须在请求或 Provider 中显式配置模型名，不继承 Claude/Codex 的全局默认测试模型。Intl 暂无经过审查的可用实时目录接口，Discovery 明确 unsupported，不采用 CN 目录或静态表冒充可用权限。
+raw_chat 独立 family、driver 和 Claude/Codex profile，使用 `/api/ide/v1/llm_raw_chat`，模型写 `model_name`，生成参数写 `parameters`。CN / Intl 使用不同 ProviderType 与账号 ID 域隔离，既不能替换账号站点，也不能自动从 SOLO 回退 raw_chat。两条 raw 通道采用 passthrough 模型策略，客户端必须提交精确上游模型名；CN 仍必须在该账号的 raw 目录内，精确匹配且不接受 SOLO 的 auto/模糊别名。raw 健康测试也必须在请求或 Provider 中显式配置模型名，不继承 Claude/Codex 的全局默认测试模型。Intl 没有授权目录。诊断菜单只允许选择同一账号和 App 下已通过原生探测的模型，不能借用 CN 权限。
 
 raw OAuth client id 为 `ono9krqynydwx5`。CN OAuth 固定 `https://api.trae.com.cn`，Intl OAuth 固定 `https://grow-normal.trae.ai`，浏览器分别固定 `www.trae.cn` / `www.trae.ai`。旧 Intl 导入账号可通过 raw 的 `devicePrivateKeyPem` 选择性提供 P-256 SEC1/PKCS8 PEM 设备私钥；配置后必须正确签名，否则拒绝，不降级重试。签名为 ECDSA-SHA256 DER/base64，覆盖 METHOD、固定 PATH、client id、refresh token、毫秒整数 timestamp、随机 nonce；设备信息取同一账号的持久化 profile。设备证明 key 的变动推进身份代次；私钥按敏感字段加密落盘，公开 Account 视图同时移除敏感键并清除反射到其他文本中的原值。同 UID/enterprise/machine/device 的重新登录保留已有私钥，换设备不继承。轮换 receipt 仍先于 GetUserInfo 身份闭合持久化，单次恢复只限同账号认证失败。浏览器登录现按第 2 节的官网合同统一使用 IDE PKCE；参考 Hub 未提供对应浏览器登录闭环证据，真实浏览器授权接受性仍待验收。
 
@@ -103,10 +102,10 @@ SOLO 和 raw 共用以下语义：
 - 支持 LF/CRLF/CR、多行 data、传输控制字段、碎片化 UTF-8；SOLO 接受受限的 `Processing_*` 排队通知和空工具身份占位，已确认的非空身份禁止变化。
 - 历史工具结果按精确 call ID 回填 name；孤立结果、重复 ID、缺失回执或冲突名称拒绝。空结果保持为空。缺参数仅在明确空 properties 且无额外约束的零参 Schema 下补 `{}`。
 - 工具调用成功终态统一为 `tool_calls`，严格等待唯一 done 后的 EOF 校验；拒绝 EOF 假成功和重复 finalize。raw 也接受显式 `data: [DONE]`，不把无终态 EOF 合成成功。
-- `max_tokens` / `max_completion_tokens` / `max_output_tokens` 统一映射，冲突、非正数或超过目录上限拒绝；temperature、top_p、stop 有明确验证；n 只允许 1。三个生成入口在通用转换前验证源控制，保留显式别名并删除桥接推导的默认上限/思考档位。不支持的 reasoning 档位、max 模式与 seed（包括 0）拒绝。精确 thinking token budget 没有已审上游语义，Anthropic `thinking.budget_tokens`、`reasoning_budget_tokens` 明确拒绝，调用方应改用 effort/level。`none` / disabled 只省略档位，不能解释为保证关闭模型推理。
+- `max_tokens` / `max_completion_tokens` / `max_output_tokens` 统一映射，冲突、非正数或超过目录上限拒绝；temperature、top_p、stop 有明确验证；n 只允许 1。三个生成入口在通用转换前验证源控制，保留显式别名并删除桥接推导的默认上限/思考档位。不支持的 reasoning 档位、max 模式与 seed（包括 0）拒绝。精确 thinking token budget 没有已审上游语义，Anthropic `thinking.budget_tokens`、`reasoning_budget_tokens` 明确拒绝，调用方应改用 effort/level。R6 起显式 `none` / disabled 会在生成前被拒绝。省略控制时使用上游默认值。
 - 结构化输出没有经过审查的上游证据；显式 `json_object` / `json_schema` 请求返回参数错误。仅支持普通 text；不静默丢弃结构化约束。
 - Anthropic 工具选择必须为 auto/any/none/tool。未知模式、缺名称、非法并行开关、冲突别名与不能保证的 VALIDATED 模式返回 400，不降为 auto。
-- raw 图片保留 HTTP(S) URL 或合法 image MIME/base64 data URI，URL 不允许嵌入凭据，Server 不主动下载媒体。三个生成入口的消息图片与工具回执显式图片块均在转换前验证，base64 使用固定大小缓冲验证；SOLO 图片、文件 ID、非图片媒体明确拒绝。任意工具 JSON/字符串保持不透明，不递归当作媒体解释。
+- raw 图片保留 HTTP(S) URL 或合法 image MIME/base64 data URI，URL 不允许嵌入凭据，Server 不主动下载媒体。三个生成入口的消息图片与工具回执显式图片块均在转换前验证，base64 使用固定大小缓冲验证；SOLO 图片按第 10 节的验收、角色与大小约束处理。文件 ID 和非图片媒体明确拒绝。任意工具 JSON/字符串保持不透明，不递归当作媒体解释。
 - Responses 在通用转换前恢复 `previous_response_id`，缓存保留完整输入消息、成功正文、工具调用及可重放推理摘要，当前 instructions 只作用于本次请求；按调用者/Share、Provider revision/runtime、账号实例和身份代次隔离。使用现有 10 分钟 TTL、2000 项/64 MiB、单项 8 MiB/200 items 上限。Share 需开启 previous-response cache；未知、过期、错作用域、被禁用的引用返回明确冲突。只在严格终态且下游协议转换成功后写缓存，不缓存中断/失败；合法 token 刷新保持同一已确认对话身份。
 - 响应头、错误响应体和排队等待共用首段语义输出总期限，Transport 心跳不延长该期限。提交后每 15 秒发协议兼容心跳；心跳不推进上游 idle deadline。取消下游会释放上游响应、内存预算和在途 guard。缓存、解析、聚合、工具参数及协议转换纳入同一个 RequestMemoryBudget，耗尽返回稳定容量错误，不刷新重试。
 - usage 检查非负整数和 details 范围，归一 prompt/completion/total、cached tokens、reasoning tokens，保留 cache creation 口径。额度、风控、模型错误均不消耗认证刷新预算。
@@ -185,3 +184,50 @@ CN SOLO/model-detail 与 CN raw/model-list 的 prepared catalog 持有独立 epo
 CN 发送前及实际 `mark_sent` 前复核 lease。已发请求继续遵守既有身份、终态、取消与 usage 规则。Intl 没有认证目录，使用单独计费的语法快照和明确模型，不参与 CN epoch，也不继承 CN 权限。固定 Provider/账号/rail/设备及同账号恢复保持原合同。
 
 旧正式路径反例 2 通过 / 4 失败；最终新专项 12/12、Trae 回归 81/81（重叠），严格 all-target Clippy、fmt/include、Phase0 六项和后端审计 2216 项通过。green1 的两个资源 fixture 缺 `display_config`，被目录解析器过滤，排除为产品失败；补全后重新构建验证。输入/二进制/日志摘要和准确 scope 见 `assets/contract/r7-trae.json` 与增强计划 §26.5。R6 的新 SOLO 方言、function 组和受限图片仍按原证据门禁保留；没有 UI 自动化、部署或真实账号操作。
+
+## 10. 单账号反代增强与验收（2026-12-12）
+
+三个公开入口是 Chat Completions、Responses 和 Anthropic Messages。三种 ProviderType 继续各自绑定一个同类型账号。没有启用新的 Gemini 入口。下面的约定取代早期章节中有关工具增量、错误重试、SOLO 图片和模型分组的旧描述。
+
+### 请求、恢复和输出
+
+| 情况 | 当前行为 |
+| --- | --- |
+| HTTP 401 或业务 1001 | 没有优先级更高的拒绝且尚无语义输出时，最多恢复一次。目录和推理共用次数。仅重发同一账号实例、身份代次、模型、function、参数和流格式的请求。并发拒绝复用已轮换的凭据。 |
+| 4001、4023 | 返回 400。 |
+| 1005、4008、4011 | 返回 429。 |
+| 4015、4019 | 返回 403。 |
+| 3003 或未识别的业务错误 | 返回 502。 |
+| 裸 408、429、5xx | 保留暂时性分类。普通目录可以在原有效期限制内使用旧快照。带扩展能力的目录禁用旧快照兜底。 |
+| 已输出内容后失败 | 终止该请求。Responses 的失败事件沿用已发出的 ID、模型和连续序号，失败结果不写入续接缓存。非流式聚合也不会在看到语义输出后重新生成。 |
+
+错误仅检查协议封装里的有限层级。业务拒绝优先于外层 HTTP 状态，禁止据此重放、要求重新登录或沿用旧目录。客户端只收到有限的状态与错误码，不回显上游错误正文。凭据交换仍先持久化轮换结果，再核实用户身份。额度查询按相同的拒绝分类与代次检查恢复。
+
+正文和推理仍按增量发出。SOLO 原生调用和显式开启的 raw 工具模拟都按索引聚合并校验 ID、参数对象、工具选择、数量和终止原因。只有唯一终态与 EOF 均通过后才公开完整工具调用，单个合并后的工具帧最多 2 MiB。若上游给出冲突的结束原因，或 raw 直接发出原生工具对象或非空数组，请求失败。调用方仍需验证参数和执行权限。Responses 的历史恢复使用请求对应的工具映射，保留 namespace 与 custom 类型。账号显示名和邮箱变化不会切断同一稳定身份的续接。
+
+Chat 的流式用量仅在请求指定 `stream_options.include_usage=true` 且观察到用量时返回，位于结束原因和 `[DONE]` 之间，`choices=[]`。内部计量不依赖该开关。Responses 在没有用量时返回 `usage: null`。支持输出事件、终态事件及终态前的独立用量更新，缓存和推理明细按累计值合并。终态之后的业务数据、负数、非整数或超过父项的细分计数均失败。
+
+模型目录声明 `light`、`extra_high` 时，外部 `low`、`xhigh` 映射回对应原生枚举。目录显式关闭思考，或所列可选档位不包含请求值时拒绝请求。目录未给出档位列表时沿用该通道原有的兼容规则。客户端省略控制时不发送档位。Intl 没有已审查的授权目录，继续要求精确上游模型名。
+
+### SOLO 验收记录与能力边界
+
+默认仅使用 `solo_work_lite` 和具名 SSE。扩展能力需要受信任的部署管理员提供本机探针产生的记录。记录的信任边界是进程配置，摘要用于核对内容和版本，没有厂商签名。请勿接受调用方、Provider 表单或目录返回的记录。进程环境变量 `TOKENSWITCH_TRAE_SOLO_RECEIPTS` 是 JSON 数组，默认空，最多 128 条、64 KiB。每条记录绑定账号 ID、稳定身份、身份代次、端点、客户端版本、模型、function 和目录行摘要，有效期 24 小时。重复、过期、目录变更或身份不符的记录不能授权扩展能力。目录与在途请求另受实例、凭据代次和 R7 撤权检查保护。
+
+- 有 agent 记录时才查询同账号 `GET /api/remote/v1/models?functions=solo_agent_remote`。仅接纳当前目录中匹配记录的可用模型。已有 work 模型优先，不按静态名单路由，推理端点仍是 `llm_utils_chat`。数据面拒绝时不试其他分组。
+- 行式 SOLO 按单个 `data:` 行解码，允许按任意字节分片，必须恰好收到一个 `[DONE]` 并正常读到 EOF。未验证时保留具名 SSE，两个解码器不会在生产请求中互相重试。
+- 仅通过视觉挑战且无目录否决的模型允许用户消息携带内嵌 PNG、JPEG、WebP 或 GIF。最多 8 张，单张解码上限 5 MiB，合计 10 MiB。校验 Base64、文件签名、角色与转换前后的顺序，仍受请求体和内存预算约束。禁止远程图片、工具回执图片及其他角色图片。raw 的既有图片策略独立。Registry 保守默认值保持关闭，模型列表通过 `channelAcceptsImages`、`images`、`inlineUserImagesOnly` 展示实际范围。
+
+### 在线验收方法
+
+真实上游仍为 `live_pending`。以下两项只在操作者显式提供测试输入时运行，会消耗模型额度。常规测试不读取现有账号文件。
+
+1. 国内 SOLO 探针使用 `TOKENSWITCH_TRAE_PROBE_REAL=1`、`TOKENSWITCH_TRAE_PROBE_MODEL` 和仅供测试进程使用的 `TOKENSWITCH_TRAE_PROBE_ACCOUNT`。账号 JSON 需包含 `providerType=trae_solo`、`id`、`authIdentityGeneration`、`accessToken` 和 `profile`。其中 `profile` 须包含 `uid`、`machineId`、`deviceId` 和该账号已有的 `enterpriseId`（如有）。通过受控环境注入，避免把凭据写进命令历史。可设置 `TOKENSWITCH_TRAE_PROBE_IMAGES=1` 验证随机色块顺序。执行 `cargo test --locked --lib trae_live_solo_evidence_probe -- --ignored --nocapture`。探针使用固定端点、禁重定向和一次生成，对同一份响应离线检查两种格式，只有唯一解码结果通过随机挑战才输出记录。仅将脱敏记录数组交给服务进程。每个账号与模型只保留一条有效记录。更新进程环境并重启服务后生效，清空该变量并重启即可恢复默认能力。文本探针不会启用图片。
+2. 独立的客户端验收需要三条专用 Share，启用 Responses 缓存及两条 raw 通道的工具模拟。设置 `RUN_REAL=1` 和 `TOKENSWITCH_TRAE_ACCEPTANCE`，后者为以三个 ProviderType 为键的 JSON 对象。每个值提供 `baseUrl`、`token`、`model`，地址为不含 `/v1` 的 HTTPS 或本机回环 Share 前缀。执行 `node scripts/smoke/trae-real.mjs`。18 个组合各做两轮模拟工具回执和一次最终回答，全部完成共 54 次请求。只回传随机测试值，不执行模型产生的命令。缺少开关或输入时以 2 退出。成功仅说明指定 Share 的客户端合同通过，账号绑定、真实续期、上游首段时延和发布验收另行核实。
+
+### 本轮离线回归与整体复核
+
+在 Server 工作树的隔离快照上运行 Trae 专项，101 项通过，真实账号探针 1 项按设计跳过。可使用 `RUST_MIN_STACK=67108864 cargo test --locked --lib -- trae` 和 `node --test scripts/smoke/trae-real.test.mjs` 复验。后者用模拟响应检查全部 54 次请求、失败时停止和错误响应取消。
+
+- 旧实现的两个反例分别是业务拒绝被 HTTP 401 掩盖、工具标识在完整终态前发出。修复后两项均通过。另覆盖显式结束原因冲突及 raw 意外收到原生工具对象或数组。
+- 同账号的并发拒绝、账号删除重建、目录失效、响应中途失败均有回归。对于命名空间内的自定义工具，Responses 流式与非流式测试均核对了显式历史和缓存续接生成的上游消息。
+- 合成验收记录仅注入隔离的测试进程。三个公开入口各以流式和非流式请求经过本地 HTTP 上游，检查模型分组、内嵌图片及行式解码。真实服务的默认设置保持不变。

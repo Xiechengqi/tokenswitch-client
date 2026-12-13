@@ -32,7 +32,7 @@ Claude Messages 和 OpenAI Chat / Responses 的 stream/nonstream 使用共同 ca
 
 账号公开视图新增可选 `displayName`：真实邮箱 → 脱敏手机号 → 昵称/名称 → 本地 ID；`email` 保持邮箱语义。已保存昵称的旧账号无需重新登录。登录/显式导入承载可选手机资料，正常旋转刷新在既有 `/accounts` 身份读取中回填；UID/enterprise 校验成功后才合并非空显示字段，缺失或不可显示字段保留旧资料。显示资料不改变账号 ID、产品/站点身份、认证代次和 Provider/Share 绑定；公开接口不返回原始手机号或完整 profile。
 
-官方 credit 用量与本地 token 计量分开。按站点时区扫描近 31 个自然日，pageNum 固定 1，满 3000 条用最大时间推进 inclusive startTime，以归一时间与 requestId 去重；同秒饱和、窗口停滞、坏行和安全上限均不报 complete。套餐成功而官方明细失败时保留套餐并显示 unavailable。原始 prompt、账号私密字段和凭据不能进入日志或回执。
+官方 credit 用量与本地 token 计量分开。按站点时区扫描近 31 个自然日，固定 `pageNum=1`，满 3000 条用最大时间推进含边界的 `startTime`。以归一时间与 `requestId` 去重，按时间和请求 ID 倒序保留最新 100 条明细。只有确认窗口耗尽才标记 `complete`。管理端对短页缺行或到达页数上限显示 `partial`，同秒饱和或游标无法推进显示 `stalled`，接口失败或坏行显示 `unavailable`。未完整扫描时保留已取得的套餐，隐藏用量总计，Share 公开摘要统一显示用量不可用。原始 prompt、账号私密字段和凭据不能进入日志或回执。
 
 Server / Router 同时展示资源包额度与官方请求汇总，原始数据保留上游官方包名（可含 CodeBuddy），
 各包使用已用/总额。Server Web 摘要按 [CodeBuddy 展示合同](codebuddy-oauth.md#2026-11-03-资源包与官方请求用量展示)
@@ -44,6 +44,12 @@ Server / Router 同时展示资源包额度与官方请求汇总，原始数据�
 不与 Share 本地 Token/USD 配额混用，也不强行对齐不同采集时间的金额。
 Router 新字段须显式协商，旧 reader 省略；具体字段、刷新和回填规则见
 [Buddy 展示合同](codebuddy-oauth.md#2026-11-03-资源包与官方请求用量展示)。
+
+## 2026-12-12 固定账号的认证恢复与模型选择
+
+WorkBuddy 与 CodeBuddy 均按发起登录时的站点验证令牌和账号域名。单次凭据须来自同一对象，别名冲突或多份凭据会被拒绝。有效期同时提供相对秒数与绝对秒或毫秒时间戳时采用较早者。刷新后仍先记录轮换回执，再校验身份。目录、额度与生成的 401 恢复绑定账号实例和令牌代次。其他请求已经换新的凭据可直接复用，重建账号后旧请求失效。含输出、工具调用、用量或无法确认完整性的结构化错误响应不重放。
+
+只有临时故障可以使用同一作用域内未超过 24 小时的旧目录。明确拒绝、协议错误和全部候选均未受审的目录会使旧目录失效。管理端将未知推理能力或缺少唯一默认档位的条目标为不可选。公开目录仅公布固定模型或别名目标的实际默认档位，`auto` 依请求选择。工具轮次与 Responses 历史要求见 [CodeBuddy 协议](codebuddy-oauth.md)。本轮沿用 CLI 2.142.0 及既有刷新来源。新客户端身份、额外模型和按模型改变出站推理编码均待各产品及站点的真实证据。
 
 早期接入参照 `cli2api@fb2eb35`、`workbuddy-switch@22b318c`、`workbuddy-cliproxy@6528fdc`、`codebuddy2openai@8804ad6`。当前复核的提交、出站身份和模型编码依据见[协议证据](protocol-evidence.md)。
 

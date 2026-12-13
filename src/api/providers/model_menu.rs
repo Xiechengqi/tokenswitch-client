@@ -409,6 +409,51 @@ async fn read_model_menu(
             ));
         }
         let key = model_menu_cache_key(&account, identity.incarnation, &version);
+        // The Buddy preview cache already owns freshness, revocation and
+        // coalescing. A second menu TTL could revive an invalidated snapshot.
+        if account.provider_type.is_buddy_oauth() {
+            let provider = account.provider_type;
+            let catalog = match state
+                .prepare_buddy_account_catalog(
+                    provider,
+                    &account.id,
+                    account.auth_identity_generation,
+                    MENU_TIMEOUT,
+                    force_refresh && attempt == 0,
+                )
+                .await
+            {
+                Ok(catalog) => catalog,
+                Err(crate::state::CodeBuddyRuntimeError::Upstream {
+                    rejected: Some(rejected),
+                    ..
+                }) if attempt == 0 && rejected.incarnation == identity.incarnation => {
+                    state
+                        .refresh_rejected_buddy_credential(
+                            provider,
+                            &account.id,
+                            account.auth_identity_generation,
+                            rejected,
+                        )
+                        .await
+                        .map_err(map_managed_account_refresh_error)?;
+                    continue;
+                }
+                Err(error) => return Err(codebuddy_runtime_api_error(error, provider)),
+            };
+            let current = identity.current(state).await?;
+            if current.needs_relogin
+                || model_menu_cache_key(&current, identity.incarnation, &version) != key
+            {
+                continue;
+            }
+            let mut menu = buddy_model_menu(provider, &catalog);
+            validate_menu_items(&mut menu.items)?;
+            return cache
+                .insert(key, menu)
+                .await
+                .ok_or_else(|| menu_unavailable("Model catalog capacity is exhausted"));
+        }
         let before = cache.get(&key).await;
         if !force_refresh {
             if let Some(snapshot) = before.as_ref().filter(|snapshot| {
@@ -555,6 +600,38 @@ fn validate_menu_items(items: &mut [ModelMenuItem]) -> Result<(), ApiError> {
             .filter(|label| !label.trim().is_empty());
     }
     Ok(())
+}
+
+fn buddy_model_menu(
+    provider: ProviderType,
+    catalog: &crate::proxy::codebuddy_runtime::CodeBuddyModelCatalog,
+) -> ModelMenuCatalog {
+    let rows = buddy_catalog_models(provider, catalog)
+        .into_iter()
+        .map(|row| {
+            let selectable = row
+                .raw
+                .pointer("/capabilities/selectable")
+                .and_then(Value::as_bool)
+                == Some(true);
+            let mut item = as_menu_item(row);
+            if !selectable {
+                item.note = Some("not_selectable");
+            }
+            item
+        })
+        .collect();
+    let mut menu = ModelMenuCatalog::observed(
+        rows,
+        if provider == ProviderType::WorkBuddyOAuth {
+            "workbuddy_live_model_catalog"
+        } else {
+            "codebuddy_live_model_catalog"
+        },
+    );
+    menu.stale = catalog.stale;
+    menu.fetched_at_ms = Some(catalog.fetched_at_ms);
+    menu
 }
 
 fn as_menu_item(row: FetchedProviderModel) -> ModelMenuItem {
@@ -795,44 +872,14 @@ async fn fetch_account_catalog(
             }
             Ok(response)
         }
-        provider if provider.is_buddy_oauth() => {
-            let catalog = state
-                .prepare_buddy_account_catalog(
-                    provider,
-                    &account.id,
-                    account.auth_identity_generation,
-                    MENU_TIMEOUT,
-                    true,
-                )
-                .await
-                .map_err(|error| codebuddy_runtime_api_error(error, provider))?;
-            let models = buddy_catalog_models(provider, &catalog)
-                .into_iter()
-                .map(as_menu_item)
-                .collect();
-            let mut response = ModelMenuCatalog::observed(
-                models,
-                if provider == ProviderType::WorkBuddyOAuth {
-                    "workbuddy_live_model_catalog"
-                } else {
-                    "codebuddy_live_model_catalog"
-                },
-            );
-            response.stale = catalog.stale;
-            response.fetched_at_ms = Some(catalog.fetched_at_ms);
-            Ok(response)
-        }
         ProviderType::TraeSolo | ProviderType::TraeRaw => {
-            let value = trae::fetch_model_detail(&http, account, MENU_TIMEOUT)
+            let value = trae::fetch_model_sources(&http, account, MENU_TIMEOUT)
                 .await
-                .map_err(|error| {
-                    upstream_error(Some(error.upstream_status.unwrap_or(error.status)))
-                })?;
-            let catalog = if account.provider_type == ProviderType::TraeSolo {
-                proxy::trae_runtime::parse_trae_model_catalog(&value)
-            } else {
-                proxy::trae_runtime::parse_trae_raw_catalog(&value)
-            }
+                .map_err(|error| upstream_error(Some(error.status)))?;
+            let catalog = proxy::trae_runtime::parse_sources(
+                value,
+                account.provider_type == ProviderType::TraeRaw,
+            )
             .map_err(|_| menu_incomplete())?;
             let rows = catalog
                 .enabled_models
@@ -861,7 +908,7 @@ async fn fetch_account_catalog(
                 {
                     menu_incomplete()
                 } else {
-                    upstream_error(Some(error.upstream_status.unwrap_or(error.status)))
+                    upstream_error(Some(error.status))
                 }
             })?;
             let models = rows
@@ -1164,6 +1211,41 @@ mod tests {
             "accessToken": "fixture-bearer",
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn buddy_menu_separates_visible_diagnostics_from_routable_models() {
+        use crate::domain::codebuddy::CodeBuddySite;
+        use crate::proxy::codebuddy_runtime::{
+            parse_buddy_model_catalog, CodeBuddyRuntimeCache, CodeBuddyRuntimeScope,
+        };
+        for provider in [ProviderType::CodeBuddyOAuth, ProviderType::WorkBuddyOAuth] {
+            let scope = CodeBuddyRuntimeScope::account_preview(
+                provider,
+                "fixture",
+                CodeBuddySite::Cn,
+                "www.codebuddy.cn",
+                1,
+                1,
+                1,
+                "fixture",
+            )
+            .unwrap();
+            let body = json!({"models":[
+                {"id":"hy3","supportsReasoning":false},
+                {"id":"glm-5.2"},
+                {"id":"default","supportsReasoning":true,"reasoning":{"supportedEfforts":["low","high"]}}
+            ]});
+            let parsed = parse_buddy_model_catalog(&body, provider, CodeBuddySite::Cn).unwrap();
+            let catalog = CodeBuddyRuntimeCache::default()
+                .insert_catalog(scope, parsed, 1)
+                .await;
+            let menu = buddy_model_menu(provider, &catalog);
+            assert_eq!(menu.items.len(), 3);
+            for row in menu.items {
+                assert_eq!(row.note, (row.id != "hy3").then_some("not_selectable"));
+            }
+        }
     }
 
     #[test]
