@@ -12,6 +12,8 @@ Kiro OAuth 和 Amazon Q OAuth 使用各自固定账号、产品、凭据、区�
 
 Kiro 在图片去重前按对话轮次配对工具调用和结果。孤立或重复结果里的截图不会挤掉有效截图。工具图片在发给上游的结果文本中标注同一条用户消息里的图片序号。
 
+本地 `count_tokens` 先解码最多 16 KiB 的 base64 前缀读取尺寸，能取得尺寸时继续分块校验全部剩余输入和填充。前缀不足时回退到完整解码。该优化只用于估算，不改变实际推理的图片处理预算。跨请求图片缓存保持关闭，启用前需有真实重复率与处理成本证据。
+
 设置 `TOKENSWITCH_KIRO_IMAGE_REUSE_SAMPLE=1` 后，debug 日志记录处理图片数、重复图片数和重复处理耗时。采样使用进程内随机密钥计算指纹，在最近 256 个指纹中匹配相同绑定与会话内的重复输入。默认关闭，采样状态只保留指纹和计数。
 
 `TOKENSWITCH_KIRO_API_DOMAIN=kiro` 为 Kiro 生成和 MCP 选择 `runtime.{region}.kiro.dev`，为模型目录、配置档案和额度查询选择 `management.{region}.kiro.dev`。默认值为 `amazonaws`，域名族固定于进程生命周期。新域名的真实账号接受性仍为 `live_pending`。

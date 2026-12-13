@@ -414,10 +414,12 @@ fn enhancement_signed_whitespace_and_aggregated_usage_keep_authority() {
         json!({"content":[{"type":"thinking","thinking":" ","signature":"vendor-signed"}]});
     assert!(history_reasoning_content(&[&message]).is_some());
     let mut total = json!({});
+    let mut conflict = false;
     for credits in [0.0, 0.25] {
         client_features::append_usage(
             &mut total,
             &json!({"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":4,"cache_creation_input_tokens":0,"cache_usage_source":"upstream_token_usage","credit_usage":credits,"credit_unit":"credits"}),
+            &mut conflict,
         );
     }
     assert_eq!(total["input_tokens"], 0);
@@ -597,4 +599,207 @@ fn kiro_forwarded_turns_retain_parallel_order_and_isolate_late_receipts() {
     assert!(current["content"].as_str().unwrap().contains("new-A"));
     assert_eq!(current["userInputMessageContext"]["toolResults"], json!([]));
     assert!(!wire.to_string().contains("DUPLICATE") && !wire.to_string().contains("DROP"));
+}
+
+#[test]
+fn kiro_exact_catalog_fallbacks_and_explicit_thinking_disable() {
+    for id in [
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "claude-sonnet-5.5",
+        "claude-opus-5.5",
+        "claude-haiku-5.5",
+    ] {
+        let resolved = model::resolve_catalog_authorized(id, None, CodeWhispererProduct::Kiro);
+        assert_eq!(resolved.context_window, 1_000_000);
+        let mut body = json!({});
+        assert_eq!(
+            resolve_kiro_alias(&format!("{id}-thinking"), &mut body).as_deref(),
+            Some(id)
+        );
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert!(model::additional_request_fields(&body, &resolved)
+            .unwrap()
+            .is_some());
+        body["thinking"]["type"] = json!("disabled");
+        resolve_kiro_alias(&format!("{id}-thinking"), &mut body);
+        assert!(model::additional_request_fields(&body, &resolved)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            model::resolve_catalog_authorized(id, Some(900_000), CodeWhispererProduct::Kiro)
+                .context_window,
+            900_000
+        );
+    }
+    assert_eq!(
+        model::fallback_context_window("gpt-5.6-sol", CodeWhispererProduct::AmazonQ).0,
+        272_000
+    );
+}
+
+#[test]
+fn kiro_quoted_thinking_is_literal_and_signatures_stay_native() {
+    let literal = r#"{"key":"<thinking>literal</thinking>"} `<thinking>inline</thinking>` ```xml
+<thinking>sample</thinking>
+```"#;
+    for split in 0..=literal.len() {
+        let mut parser = response::ThinkingParser::default();
+        let mut chunks = parser.push(&literal[..split], false);
+        chunks.extend(parser.push(&literal[split..], true));
+        assert!(chunks.iter().all(|(private, _)| !private));
+        assert_eq!(
+            chunks.into_iter().map(|(_, text)| text).collect::<String>(),
+            literal
+        );
+    }
+    let bytes = event_stream_bytes(vec![
+        (
+            "reasoningContentEvent",
+            json!({"reasoningContentEvent":{"text":"signed","signature":"native-signature"}}),
+        ),
+        (
+            "assistantResponseEvent",
+            json!({"content":"<thinking>tagged</thinking>visible"}),
+        ),
+    ]);
+    let message = kiro_event_bytes_to_anthropic_json_with_context_window(
+        &bytes,
+        "claude-sonnet-4-8",
+        &KiroToolNameRegistry::default(),
+        KiroPromptCacheUsage::default(),
+        200_000,
+    )
+    .unwrap();
+    assert_eq!(message["content"][0]["thinking"], "signed");
+    assert_eq!(message["content"][0]["signature"], "native-signature");
+    assert_eq!(message["content"][1]["thinking"], "tagged");
+    assert_ne!(message["content"][1]["signature"], "native-signature");
+    let mut builder =
+        SseBuilder::new_with_registry("claude-sonnet-4-8".into(), Default::default(), 200_000);
+    let mut events =
+        builder.reasoning_delta(&json!({"text":"signed","signature":"native-signature"}));
+    events.extend(builder.assistant_delta("<thinking>tagged</thinking>visible"));
+    events.extend(builder.finish_events().unwrap());
+    let wire = String::from_utf8(events.concat()).unwrap();
+    assert_eq!(wire.matches("native-signature").count(), 1);
+    assert!(wire.find("native-signature").unwrap() < wire.find("tagged").unwrap());
+}
+
+#[test]
+fn kiro_tool_choice_history_and_multibyte_names_are_request_scoped() {
+    let name = "查询".repeat(24);
+    let mut body = enhancement_body();
+    body["tools"] = json!([{"name":name},{"name":"fs_append"},{"name":"Read","input_schema":{"properties":{"explanation":{"type":"string"}}}}]);
+    let registry = enhancement_registry(&body, ToolCompatibilityMode::ClaudeCode);
+    assert!(registry.original_names.contains("fs_append"));
+    assert!(registry.upstream_to_original.contains_key("Read"));
+    let short = shorten_tool_name(&name);
+    assert!(short.len() <= 63);
+    assert_eq!(registry.resolve(&short).unwrap(), name);
+    assert!(registry.resolve("historical_only").is_err());
+    body["tool_choice"] = json!({"type":"tool","name":"fs_append"});
+    let selected = enhancement_registry(&body, ToolCompatibilityMode::Raw);
+    assert!(selected.resolve("Read").is_err());
+    let mut builder = SseBuilder::new_with_registry("claude-sonnet-4-8".into(), selected, 200_000);
+    assert!(builder.tool_delta("x", "Read", "{", false).is_err());
+    assert!(builder.finish_events().is_err());
+    body["tool_choice"]["name"] = json!("unknown");
+    assert!(anthropic_to_kiro_request(&body, &test_account(), ToolCompatibilityMode::Raw).is_err());
+    let schema = json!({"properties":{"file_path":{},"nested":{"properties":{"file_path":{}}}}});
+    let wire = tool_bridge::schema_to_kiro("Write", schema);
+    assert!(wire.pointer("/properties/path").is_some());
+    assert!(wire
+        .pointer("/properties/nested/properties/file_path")
+        .is_some());
+}
+
+#[test]
+fn kiro_builtin_wire_aliases_in_schema_variants_remain_client_arguments() {
+    for wrapper in ["oneOf", "anyOf", "allOf"] {
+        let mut body = enhancement_body();
+        let properties = json!({
+            "start_line":{"type":"string"},
+            "offset":{"type":"integer"},
+            "end_line":{"type":"integer"},
+            "limit":{"type":"integer"}
+        });
+        body["tools"] = json!([{"name":"Read","input_schema":{
+            (wrapper):[{"type":"object","properties":properties}]
+        }}]);
+        let registry = enhancement_registry(&body, ToolCompatibilityMode::ClaudeCode);
+        assert_eq!(registry.schemas["Read"]["properties"], properties);
+        assert!(!registry.needs_input_rewrite("Read"));
+    }
+
+    let mut body = enhancement_body();
+    body["tools"] = json!([{"name":"Write","input_schema":{
+        "properties":{"path":{"type":"string"}}
+    }}]);
+    let registry = enhancement_registry(&body, ToolCompatibilityMode::ClaudeCode);
+    assert_eq!(registry.resolve("Write").unwrap(), "Write");
+    assert!(registry.resolve("fs_write").is_err());
+
+    // The same names inside a nested payload are never remapped.
+    let nested = json!({"type":"object","properties":{"path":{},"file_path":{},"explanation":{}}});
+    body["tools"][0]["input_schema"]["properties"] = json!({"file_path":{},"extra":nested});
+    let mapped = enhancement_registry(&body, ToolCompatibilityMode::ClaudeCode);
+    assert_eq!(mapped.schemas["fs_write"]["properties"]["extra"], nested);
+    assert!(mapped.schemas["fs_write"]["properties"]
+        .get("path")
+        .is_some());
+}
+
+#[test]
+fn kiro_credit_conflicts_never_add_mixed_units_or_drop_tokens() {
+    let mut acc = KiroUsageAccumulator::default();
+    let mut total = json!({});
+    let mut conflict = false;
+    for unit in ["credits", "other", "credits"] {
+        acc.apply_event("meteringEvent", &json!({"usage":0.25,"unit":unit}));
+        client_features::append_usage(
+            &mut total,
+            &json!({"input_tokens":1,"credit_usage":0.25,"credit_unit":unit}),
+            &mut conflict,
+        );
+    }
+    assert!(acc.final_usage(0).credit_usage.is_none());
+    assert!(total.get("credit_usage").is_none());
+    assert_eq!(total["input_tokens"], 3);
+}
+
+#[test]
+fn kiro_search_only_accepts_exact_correlated_empty_results_and_respects_reset() {
+    let mut rpc = json!({"id":"abc","jsonrpc":"2.0","error":{"code":-32602,"message":"Tool returned no results"}});
+    assert!(
+        client_features::search_results(rpc.to_string().as_bytes(), "abc")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(client_features::search_results(rpc.to_string().as_bytes(), "other").is_err());
+    rpc["error"]["message"] = json!("Invalid tool parameters provided");
+    assert!(client_features::search_results(rpc.to_string().as_bytes(), "abc").is_err());
+    let body =
+        json!({"tools":[],"input":[{"type":"additional_tools","tools":[{"type":"web_search"}]}]});
+    assert!(client_features::operation(
+        ProviderType::KiroOAuth,
+        ProxyRoute::CodexResponses,
+        body.to_string().as_bytes()
+    )
+    .unwrap()
+    .is_none());
+}
+
+#[test]
+fn kiro_image_estimate_validates_the_tail_after_the_dimension_prefix() {
+    let prefix="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut data = engine.decode(prefix).unwrap();
+    data.resize(48 * 1024, 0);
+    let encoded = engine.encode(&data);
+    let mut block = json!({"source":{"data":encoded}});
+    assert_eq!(count_image_tokens(block.as_object().unwrap()).unwrap(), 85);
+    block["source"]["data"] = json!(format!("{encoded}!!!!"));
+    assert!(count_image_tokens(block.as_object().unwrap()).is_err());
 }

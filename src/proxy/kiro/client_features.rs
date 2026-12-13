@@ -17,17 +17,7 @@ pub(crate) struct SearchPolicy {
 
 impl SearchPolicy {
     pub(crate) fn from_request(request: &Value) -> Result<Self, ProxyError> {
-        let tool = request
-            .get("tools")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|tool| hosted_search(tool))
-            .or_else(|| {
-                request
-                    .get("web_search_options")
-                    .filter(|value| value.is_object())
-            });
+        let tool = search_declaration(request)?;
         let max_uses = tool
             .and_then(|tool| tool.get("max_uses"))
             .map(|value| {
@@ -112,6 +102,24 @@ pub(crate) enum Operation {
     Compact,
 }
 
+fn search_declaration(request: &Value) -> Result<Option<&Value>, ProxyError> {
+    // Share the Responses reset and completed ToolSearch history rules with the adapter.
+    let mut tools = super::super::transforms::response_tools_from_request(request)
+        .into_iter()
+        .filter(|tool| hosted_search(tool));
+    let first = tools.next();
+    if tools.any(|tool| Some(tool) != first) {
+        return Err(ProxyError::bad_request(
+            "Conflicting Kiro hosted search declarations",
+        ));
+    }
+    Ok(first.or_else(|| {
+        request
+            .get("web_search_options")
+            .filter(|value| value.is_object())
+    }))
+}
+
 pub(crate) fn operation(
     provider: ProviderType,
     route: ProxyRoute,
@@ -156,16 +164,7 @@ pub(crate) fn operation(
     {
         return Ok(None);
     }
-    Ok(body
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| tools.iter().any(hosted_search))
-        .then_some(Operation::Search)
-        .or_else(|| {
-            body.get("web_search_options")
-                .filter(|value| value.is_object())
-                .map(|_| Operation::Search)
-        }))
+    Ok(search_declaration(&body)?.map(|_| Operation::Search))
 }
 
 pub(crate) fn hosted_search(tool: &Value) -> bool {
@@ -374,6 +373,7 @@ pub(crate) fn prepare_canonical(
             .as_object_mut()
             .expect("canonical request")
             .remove("tools");
+        request["tool_choice"] = json!({"type":"none"});
         request["thinking"] = json!({"type":"disabled"});
         request
             .as_object_mut()
@@ -401,6 +401,58 @@ pub(crate) fn prepare_canonical(
     Ok(())
 }
 
+fn search_query(input: &Value, depth: usize) -> Option<&str> {
+    if depth > 4 {
+        return None;
+    }
+    match input {
+        Value::String(text) => Some(text.trim()).filter(|t| !t.is_empty()),
+        Value::Array(items) => items.iter().find_map(|item| search_query(item, depth + 1)),
+        Value::Object(_) => ["query", "search_query", "q", "queries", "text", "value"]
+            .iter()
+            .find_map(|key| search_query(input.get(*key)?, depth + 1)),
+        _ => None,
+    }
+}
+
+pub(crate) fn empty_continuation(message: &Value) -> bool {
+    message["stop_reason"] == "end_turn"
+        && message["content"].as_array().is_some_and(|blocks| {
+            !blocks.iter().any(|block| {
+                block["type"] == "tool_use"
+                    || (block["type"] == "text"
+                        && block["text"]
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty()))
+            })
+        })
+}
+
+/// Keep receipts paired by ID. Present names and arguments as historical data
+/// under one inert placeholder if the summary model tried to invoke a tool.
+pub(crate) fn inert_compact_history(body: &mut Value) {
+    for message in body["messages"].as_array_mut().into_iter().flatten() {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        for block in message["content"].as_array_mut().into_iter().flatten() {
+            if block["type"] == "tool_use" {
+                let name = block["name"].take();
+                let input = block["input"].take();
+                block["name"] = json!("tokenswitch_compaction_history");
+                block["input"] = json!({"original_name":name,"arguments":input});
+            }
+        }
+    }
+    if let Some(last) = body["messages"].as_array_mut().and_then(|m| m.last_mut()) {
+        if let Some(text) = last["content"].as_str() {
+            last["content"] = json!(format!(
+                "{text} All historical tools are unavailable. Do not make any tool calls."
+            ));
+        }
+    }
+}
+
 pub(crate) fn search_calls(message: &Value) -> Result<Vec<(String, String)>, ProxyError> {
     let mut calls = Vec::new();
     for tool in message
@@ -414,11 +466,8 @@ pub(crate) fn search_calls(message: &Value) -> Result<Vec<(String, String)>, Pro
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| ProxyError::bad_gateway("Kiro search call has no id"))?;
-        let query = tool
-            .pointer("/input/query")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|query| !query.is_empty() && query.len() <= 4096)
+        let query = search_query(&tool["input"], 0)
+            .filter(|query| query.len() <= 4096)
             .ok_or_else(|| {
                 ProxyError::bad_gateway("Kiro search call has invalid query arguments")
             })?;
@@ -435,6 +484,14 @@ pub(crate) fn search_calls(message: &Value) -> Result<Vec<(String, String)>, Pro
 pub(crate) fn search_results(response: &[u8], request_id: &str) -> Result<Vec<Value>, ProxyError> {
     let response: Value = serde_json::from_slice(response)
         .map_err(|_| ProxyError::bad_gateway("Kiro search returned malformed JSON"))?;
+    if response["id"] == request_id
+        && response["jsonrpc"] == "2.0"
+        && response.get("result").is_none()
+        && response["error"]["code"] == -32602
+        && response["error"]["message"] == "Tool returned no results"
+    {
+        return Ok(Vec::new());
+    }
     if response["id"] != request_id
         || response["jsonrpc"] != "2.0"
         || !response["error"].is_null()
@@ -538,7 +595,7 @@ pub(crate) fn compact_response(message: &Value) -> Result<Value, ProxyError> {
     Ok(response)
 }
 
-pub(crate) fn append_usage(total: &mut Value, usage: &Value) {
+pub(crate) fn append_usage(total: &mut Value, usage: &Value, credit_conflict: &mut bool) {
     for key in [
         "input_tokens",
         "output_tokens",
@@ -563,7 +620,22 @@ pub(crate) fn append_usage(total: &mut Value, usage: &Value) {
             .and_then(Value::as_f64)
             .unwrap_or(0.0)
             + credits;
-        if accumulated.is_finite() && (0.0..=1_000_000_000.0).contains(&accumulated) {
+        let incompatible = total.get("credit_usage").is_some()
+            && (total.get("credit_unit") != usage.get("credit_unit")
+                || total
+                    .get("credit_unit_plural")
+                    .zip(usage.get("credit_unit_plural"))
+                    .is_some_and(|(a, b)| a != b));
+        *credit_conflict |= incompatible
+            || !accumulated.is_finite()
+            || !(0.0..=1_000_000_000.0).contains(&accumulated);
+        if *credit_conflict {
+            if let Some(map) = total.as_object_mut() {
+                for key in ["credit_usage", "credit_unit", "credit_unit_plural"] {
+                    map.remove(key);
+                }
+            }
+        } else {
             total["credit_usage"] = json!(accumulated);
             for key in ["credit_unit", "credit_unit_plural"] {
                 if let Some(value) = usage.get(key) {
@@ -693,22 +765,7 @@ impl BufferedUsage {
                     payload,
                 }) => {
                     self.accumulator.apply_event(&event_type, &payload);
-                    let acc = &self.accumulator;
-                    let value = acc.final_usage(0);
-                    let has_input =
-                        acc.metrics_input_tokens.is_some() || acc.context_input_tokens.is_some();
-                    usage.input_tokens = has_input.then_some(value.input_tokens as u64);
-                    usage.cache_read_tokens = acc.cache_read_tokens.map(|n| n.max(0) as u64);
-                    usage.cache_creation_tokens =
-                        acc.cache_creation_tokens.map(|n| n.max(0) as u64);
-                    usage.raw_input_tokens = usage.input_tokens.map(|n| {
-                        n.saturating_add(usage.cache_read_tokens.unwrap_or(0))
-                            .saturating_add(usage.cache_creation_tokens.unwrap_or(0))
-                    });
-                    usage.output_tokens = acc.output_tokens.map(|n| n.max(0) as u64);
-                    usage.credit_usage = value.credit_usage;
-                    usage.total_tokens = None;
-                    *usage = usage.with_derived_total();
+                    *usage = self.accumulator.verified_usage();
                 }
                 Ok(super::wire::Event::End) | Err(_) => self.stopped = true,
                 _ => {}

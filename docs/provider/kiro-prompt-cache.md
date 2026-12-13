@@ -42,7 +42,9 @@
 
 ## KI-04：真实验收
 
-真实 receipt 必须按 auth kind 与 runtime region 分开，覆盖 `builder_id`、`idc`、`social`、`api_key` × `us-east-1`、`eu-central-1`。每份 receipt 固定当前 target commit、一个 Account auth/token generation、Claude/Codex 两个 Provider revision/runtime、一个 Share revision、签名用户/session、exact model 和两份 fresh catalog；执行 CountTokens 零推理发网、Claude/Codex non-stream/stream、tool namespace、auto/explicit/no-cache、5m/1h、四断点、20-block 边界、最新 user、上游 usage 优先、401/timeout/throttle/代际漂移、Compact 零发网、decoy 和 secret scan。OAuth kind 只允许同账号首次 401 pre-commit 重放，API Key 401 直接终止。
+真实 receipt 必须按 auth kind 与 runtime region 分开，覆盖 `builder_id`、`idc`、`social`、`api_key` × `us-east-1`、`eu-central-1`。每份 receipt 固定当前 target commit、一个 Account auth/token generation、Claude/Codex 两个 Provider revision/runtime、一个 Share revision、签名用户/session、exact model 和两份 fresh catalog；执行 CountTokens 零推理发网、Claude/Codex non-stream/stream、tool namespace、auto/explicit/no-cache、5m/1h、四断点、20-block 边界、最新 user、上游 usage 优先、401/timeout/throttle/代际漂移、Compact 摘要生成与恢复、decoy 和 secret scan。OAuth 只允许在尚未提交输出时按原绑定恢复一次，目录、推理、托管工具和 MCP 共享恢复预算。API Key 401 直接终止。
+
+真实验收使用 schema v2 和 harness revision 2。按 `assets/contract/kiro-wire-protocol.json` 的 `receiptV2` 扩展历史检查集，移除 `compact_zero_upstream` 和 `compact_rejection`。新增证据覆盖目录刷新后的首发身份、模型容量隔离、隐藏用量和取消结算、摘要回放与工具历史恢复、托管搜索空结果。Kiro 的 `compactRuntime` 为 `dedicated_summary_round`，摘要请求禁用可调用工具。Amazon Q 继续禁用 Compact。v1 仅用于历史 fixture。
 
 `scripts/smoke/kiro-real-receipt.mjs` 以 `--auth-kind` 与 `--region` 逐份验证仓库外 `0600` 私有 receipt；还要求公开 Account 投影中的 `kiroCredentialScope.authKind/runtimeRegion` 与所选作用域一致。该投影使用当前认证方式和实际运行区域解析，不公开 profile ARN、原始 profile 或凭据；旧服务缺字段时验收失败关闭。`scripts/audit/kiro-real-receipt.test.mjs` 在 fixture 模式覆盖全部八组及漂移/伪造负例。fixture 只可得到 `contract_verified/live_pending`，不能生成真实通过。当前八份合同 receipt 仍全部为 `null`，全部保持 `live_pending`。
 
@@ -56,7 +58,7 @@
 
 两份目录各自须在接受结束时仍满足五分钟新鲜窗口、最多一分钟的未来时钟偏差。validator 在末次 Account/双 Provider/Share 复核之后，经同一签名 Share 分别重读 Claude、Codex 目录：每份完整 `data` 的所有模型 ID 必须为非空、无首尾空白且唯一，所选模型也须恰好一次；目录来源受限且非 stale。完整 `data` 按模型 ID 排序后计算摘要，末次摘要须与 receipt 绑定的初次摘要相同；纯行顺序变化不算内容漂移，能力字段等内容变化仍会拒绝。两次目录各自的时间戳均在共同接受时刻检查。`kiro_list_available_models` 与 `kiro_account_cache` 之间的合法来源切换不要求字符串相同。取目录时尚未过期但复核期间过期，或目录内容/权威改变，都不能接受该 receipt。这是私有证据门槛，不更改生产目录 TTL，也不是跨 API/上游原子快照。
 
-八份 receipt 的 `recordedAt` 也须在最终接受时仍处于 24 小时窗口。内容校验和末次绑定复核后分别检查，最终与两份目录使用同一接受时刻；任一证据在复核期间过期都拒绝该 auth-kind×region scope。此规则不改变 receipt schema v1/revision 1、KI-N5 计量权威或 Compact/shared cache 的禁用状态。
+八份 receipt 的 `recordedAt` 也须在最终接受时仍处于 24 小时窗口。内容校验和末次绑定复核后分别检查，最终与两份目录使用同一接受时刻；任一证据在复核期间过期都拒绝该 auth-kind×region scope。v2 继续沿用此时效要求，KI-N5 的计量权威保持不变。
 
 私有 receipt 在任何控制面请求前由同一只读描述符限量读取。读取前后核对 dev/inode、链接数、大小、权限及纳秒级 mtime/ctime；普通同 inode 原位改写若改变这些元数据，会在发网前脱敏拒绝。元数据复原或精确并发竞态下的原子文件快照未由此证明，也不构成真实 Kiro 接受性。
 
@@ -86,7 +88,7 @@ EventStream 的上游 `error`/`exception` 帧可带不可信 header 错误码和
 
 EventStream 帧中的未知事件名、重复 header 名与无效 payload 的解析器说明同样属于不可信诊断。客户端仍收到 `KIRO_EVENT_STREAM_INVALID`，但消息只保留固定的“payload 无效”或“重复 header”说明，不回显这些上游字符串；内部 `WireError` 保留原始字段供受控调试。流式与非流式转换使用同一脱敏边界，合法事件和 wire 终态不变。
 
-`endEvent` 是本 Server 的成功终态证据。它可携带空 payload；若携带非空 payload，必须是可解析的 JSON，不能用 CRC 正确但语义畸形的终态结束一次响应。EventStream 解码器在 `feed` 发生结构或容量错误后，后续 `feed` 和 `finish` 都保持同一失败状态，不让结束调用把先前错误洗成成功。此门槛作用于本地流式和非流式转换，不推断厂商新的事件字段或改变 KI-N5 usage shadow、Compact/shared cache disabled 决策。
+`endEvent` 是本 Server 的成功终态证据。它可携带空 payload；若携带非空 payload，必须是可解析的 JSON，不能用 CRC 正确但语义畸形的终态结束一次响应。EventStream 解码器在 `feed` 发生结构或容量错误后，后续 `feed` 和 `finish` 都保持同一失败状态，不让结束调用把先前错误洗成成功。此门槛作用于本地流式和非流式转换，KI-N5 usage shadow 和共享缓存策略保持不变。
 
 流式桥接器收到 `endEvent` 后仍继续读取上游响应体，直到真实 EOF 才发送 Anthropic `message_stop`。同块或后续块出现任何额外 EventStream 帧、截断帧或传输错误，均不能被提前的终态掩盖为成功；非流式路径保持相同的尾随帧拒绝合同。等待 EOF 仍受现有帧间 idle timeout 和请求生命周期内存预算约束。
 
@@ -109,9 +111,9 @@ EventStream 的 16 MiB 帧/待解码缓冲上限约束单个未完成帧，不�
 
 更新前先为计划scratch、新条目与新mutation全部预留。预算或mutation容量不足，整次保持原表、TTL/generation及待持久化删除记录，并返回`local_capacity`的无缓存估算；推理继续，vendor权威usage（含零）仍优先。不能把可选本地估算压力当成账号失败。启动条目未获准时只跳过内存缓存，不删除磁盘证据。默认父预算只观测，可按部署测量启用硬上限。
 
-缓存惰性过期。逻辑稀疏索引估算不是RSS；SQLite/legacy启动解析与连接内部scratch未全部计入。EventStream取消/EOF/截断/idle-timeout测试只观察本地adapter和Bytes所有权，不证明厂商socket或健康分类。contextUsage减输出继续shadow-only，四种认证×两区域的真实receipt继续独立live_pending，shared cache与remote compaction仍禁用。验证范围见计划§20.7。
+缓存惰性过期。逻辑稀疏索引估算不是RSS；SQLite/legacy启动解析与连接内部scratch未全部计入。EventStream取消/EOF/截断/idle-timeout测试只观察本地adapter和Bytes所有权，不证明厂商socket或健康分类。contextUsage减输出继续shadow-only，四种认证×两区域的真实receipt继续独立live_pending，共享缓存仍禁用。Kiro Compact 的验收要求见 KI-04。验证范围见计划§20.7。
 
 
 独立模型目录也接父预算：最多128条，原5分钟fresh/24小时最大stale保持，惰性过期；内部Arc快照共享同一payload和owner。容量压力只跳过缓存，移除同key被替代目录，当前已获取结果仍可返回；控制面Vec/String投影与解析scratch没有完整覆盖。IDE版本只保留一份可选owner，不在压力下复用被取代旧版本。本类十三项新回归包含目录/IDE资源；既定discovery候选不等于允许推理跨区域重放。
 
-CORE-03的Kiro/AmazonQ计时边界见增强计划§20.10.5：流式观察既有builder产生的规范化内容和完整endEvent，初始空块、用量/签名、未知metadata及部分wire不冒充首内容；非流仍在完整缓冲成功解析后才观察。计时不参与Prompt Cache命中、usage优先级、context减输出shadow候选、deadline、恢复或能力决策。本地count_tokens不发上游阶段，HTTP只报告body handoff；取消与末次已核算owner释放独立。真实八路和Compact/shared cache门禁保持原状。
+CORE-03的Kiro/AmazonQ计时边界见增强计划§20.10.5：流式观察既有builder产生的规范化内容和完整endEvent，初始空块、用量/签名、未知metadata及部分wire不冒充首内容；非流仍在完整缓冲成功解析后才观察。计时不参与Prompt Cache命中、usage优先级、context减输出shadow候选、deadline、恢复或能力决策。本地count_tokens不发上游阶段，HTTP只报告body handoff；取消与末次已核算owner释放独立。八路真实验收要求见 KI-04，共享缓存仍禁用。

@@ -42,7 +42,11 @@ pub(super) fn schema_to_kiro(client_name: &str, schema: Value) -> Value {
     let Some(kiro_name) = builtin_name(client_name, ToolCompatibilityMode::ClaudeCode) else {
         return schema;
     };
-    rewrite_schema_keys(schema, |key| outbound_key(kiro_name, key))
+    rewrite_schema_keys(schema, |key| match (kiro_name, key) {
+        ("read_file", "offset") => Some("start_line"),
+        ("read_file", "limit") => Some("end_line"),
+        _ => outbound_key(kiro_name, key),
+    })
 }
 
 pub(super) fn input_to_kiro(client_name: &str, input: Value) -> Value {
@@ -89,6 +93,30 @@ pub(super) fn input_has_key_collision(client_name: &str, input: &Value) -> bool 
         .is_some_and(|object| mapped_keys_collide(kiro_name, object))
 }
 
+/// An argument already named like a wire alias would be renamed on the
+/// return journey. Inspect only the argument object, including a wrapper
+/// accepted by the top-level schema normalizer, never nested data objects.
+pub(super) fn schema_needs_raw(kiro_name: &str, schema: &Value) -> bool {
+    let reserved = |key: &str| {
+        key == "explanation"
+            || (kiro_name == "read_file" && matches!(key, "start_line" | "end_line"))
+            || inbound_key(kiro_name, key).is_some()
+    };
+    schema["properties"]
+        .as_object()
+        .is_some_and(|properties| properties.keys().any(|key| reserved(key)))
+        || schema["required"]
+            .as_array()
+            .is_some_and(|required| required.iter().filter_map(Value::as_str).any(reserved))
+        || ["oneOf", "anyOf", "allOf"].iter().any(|name| {
+            schema[*name].as_array().is_some_and(|branches| {
+                branches
+                    .iter()
+                    .any(|branch| schema_needs_raw(kiro_name, branch))
+            })
+        })
+}
+
 pub(super) fn schema_has_key_collision(client_name: &str, schema: &Value) -> bool {
     let Some(kiro_name) = builtin_name(client_name, ToolCompatibilityMode::ClaudeCode) else {
         return false;
@@ -101,11 +129,7 @@ fn schema_has_key_collision_inner(kiro_name: &str, schema: &Value) -> bool {
         return false;
     };
     if let Some(properties) = object.get("properties").and_then(Value::as_object) {
-        if mapped_keys_collide(kiro_name, properties)
-            || properties
-                .values()
-                .any(|property| schema_has_key_collision_inner(kiro_name, property))
-        {
+        if mapped_keys_collide(kiro_name, properties) {
             return true;
         }
     }
@@ -117,19 +141,16 @@ fn schema_has_key_collision_inner(kiro_name: &str, schema: &Value) -> bool {
             }
         }
     }
-    object
-        .get("items")
-        .is_some_and(|items| schema_has_key_collision_inner(kiro_name, items))
-        || ["oneOf", "anyOf", "allOf"].iter().any(|name| {
-            object
-                .get(*name)
-                .and_then(Value::as_array)
-                .is_some_and(|variants| {
-                    variants
-                        .iter()
-                        .any(|variant| schema_has_key_collision_inner(kiro_name, variant))
-                })
-        })
+    ["oneOf", "anyOf", "allOf"].iter().any(|name| {
+        object
+            .get(*name)
+            .and_then(Value::as_array)
+            .is_some_and(|variants| {
+                variants
+                    .iter()
+                    .any(|variant| schema_has_key_collision_inner(kiro_name, variant))
+            })
+    })
 }
 
 fn mapped_keys_collide(kiro_name: &str, object: &Map<String, Value>) -> bool {
@@ -147,7 +168,13 @@ pub(super) fn input_from_kiro(kiro_name: &str, input: Value) -> Value {
     let start = source.get("start_line").and_then(number_value);
     let end = source.get("end_line").and_then(number_value);
     for (key, value) in source {
-        if key == "explanation"
+        if (key == "explanation"
+            && matches!(
+                (kiro_name, value.as_str()),
+                ("read_file", Some("Mapped from Claude Code Read."))
+                    | ("file_search", Some("Mapped from Claude Code Glob."))
+                    | ("list_directory", Some("Mapped from Claude Code LS."))
+            ))
             || (kiro_name == "read_file" && matches!(key.as_str(), "start_line" | "end_line"))
         {
             continue;
@@ -219,7 +246,8 @@ fn rewrite_schema_keys(mut schema: Value, map: impl Fn(&str) -> Option<&str> + C
             .into_iter()
             .map(|(key, value)| {
                 let mapped = map(&key).unwrap_or(&key).to_string();
-                (mapped, rewrite_schema_keys(value, map))
+                // Built-in aliases apply to the argument object only.
+                (mapped, value)
             })
             .collect();
         object.insert("properties".to_string(), Value::Object(properties));
@@ -232,9 +260,6 @@ fn rewrite_schema_keys(mut schema: Value, map: impl Fn(&str) -> Option<&str> + C
                 }
             }
         }
-    }
-    if let Some(items) = object.remove("items") {
-        object.insert("items".to_string(), rewrite_schema_keys(items, map));
     }
     for combinator in ["oneOf", "anyOf", "allOf"] {
         if let Some(variants) = object.get_mut(combinator).and_then(Value::as_array_mut) {

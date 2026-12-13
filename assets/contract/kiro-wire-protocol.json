@@ -298,15 +298,20 @@
       "monthly_quota_exhausted",
       "overage_limit_exceeded",
       "suspicious_activity_temporary_limit",
+      "account_rate",
+      "suspended",
+      "model_capacity",
+      "service_rate",
       "ordinary_overload"
     ],
+    "kiroClientRetryOnly": ["model_capacity", "service_rate", "ordinary_overload"],
     "crossAccountRecovery": false,
     "retryAfterPrecedence": true
   },
   "providerMetering": {
     "tokenUsageIndependent": true,
     "fields": ["credit_usage", "credit_unit", "credit_unit_plural"],
-    "multipleEventSemantics": "usage_increment_sum_latest_unit",
+    "multipleEventSemantics": "sum_compatible_increments_omit_conflicting_credits",
     "explicitZeroPreserved": true,
     "cacheUsageSourceField": "cache_usage_source",
     "invalidAmountPolicy": "omit_negative_non_finite_or_total_above_1000000000",
@@ -324,6 +329,22 @@
   "acceptance": {
     "localContract": "fixture_verified",
     "realAccount": "live_pending"
+  },
+  "receiptV2": {
+    "receiptSchemaVersion": 2,
+    "harnessRevision": 2,
+    "base": "kiro-reference-delta.json#realAcceptance",
+    "additionalChecks": [
+      "catalog_refresh_first_generation_identity",
+      "model_capacity_no_account_cooldown",
+      "chat_usage_without_client_usage",
+      "cancel_verified_usage",
+      "compact_summary_and_restore",
+      "compact_inert_history_recovery",
+      "hosted_search_empty_result"
+    ],
+    "additionalBodyHashes": ["compact_summary", "compact_continuation", "hosted_search"],
+    "additionalMeasurements": ["compactRuns", "searchRuns"]
   },
   "singleAccountEnhancement": {
     "referenceContract": "kiro-reference-delta.json#singleAccountEnhancement",

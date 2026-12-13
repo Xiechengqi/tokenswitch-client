@@ -144,7 +144,12 @@ pub(crate) fn prepare_canonical_request(
         .requested_model
         .clone()
         .unwrap_or_else(|| routed_model.clone());
-    let actual_model = driver::resolve_model(&routed_model).ok_or_else(|| {
+    let actual_model = if product.provider_type == ProviderType::KiroOAuth {
+        driver::resolve_kiro_alias(&routed_model, &mut request_body)
+    } else {
+        driver::resolve_model(&routed_model)
+    }
+    .ok_or_else(|| {
         ProxyError::bad_request(format!(
             "{} model identifier is invalid: {routed_model}",
             product.label
@@ -190,6 +195,7 @@ pub(crate) fn local_count_tokens_body(
 pub(crate) struct BoundPreparedRequest {
     pub(crate) account_id: String,
     pub(crate) replay_allowed: bool,
+    pub(crate) catalog_refreshed: bool,
     pub(crate) binding: PreparedAccountBinding,
     pub(crate) prepared: driver::KiroPreparedRequest,
     pub(crate) prepared_memory: Option<RequestMemoryReservation>,
@@ -234,6 +240,7 @@ pub(crate) async fn prepare_bound_request(
     ide_version: &str,
     claude_code_tools: bool,
     request_memory: Option<&RequestMemoryBudget>,
+    allow_refresh: bool,
 ) -> Result<BoundPreparedRequest, ProxyError> {
     let product = product_boundary(stored)?;
     execution.materialize_auth(accounts)?;
@@ -262,7 +269,7 @@ pub(crate) async fn prepare_bound_request(
             )))
         }
     };
-    let account = accounts
+    let mut account = accounts
         .find_for_provider(product.provider_type, Some(account_id))
         .cloned()
         .ok_or_else(|| {
@@ -271,11 +278,6 @@ pub(crate) async fn prepare_bound_request(
                 product.provider_type.as_str()
             ))
         })?;
-    let replay_allowed = account
-        .refresh_token
-        .as_deref()
-        .is_some_and(|token| !token.trim().is_empty());
-
     #[cfg(test)]
     let models_endpoint_override = execution
         .plan
@@ -289,8 +291,8 @@ pub(crate) async fn prepare_bound_request(
     #[cfg(not(test))]
     let models_endpoint_override: Option<&str> = None;
 
-    #[cfg(test)]
-    let catalog_model = if models_endpoint_override.is_none() {
+    let mut catalog_refreshed = false;
+    let catalog_model = if cfg!(test) && models_endpoint_override.is_none() {
         Some((actual_model.to_string(), None))
     } else if product.provider_type == ProviderType::AmazonQOAuth {
         state
@@ -307,7 +309,10 @@ pub(crate) async fn prepare_bound_request(
             )
             .await?
     } else {
-        state
+        let incarnation = accounts
+            .account_incarnation(account_id)
+            .ok_or_else(|| ProxyError::conflict("Kiro account binding changed before discovery"))?;
+        let authorized = state
             .kiro_catalog_model(
                 stored.app,
                 &stored.provider.id,
@@ -318,39 +323,18 @@ pub(crate) async fn prepare_bound_request(
                 actual_model,
                 models_endpoint_override,
                 execution.request_timeout(),
+                incarnation,
+                allow_refresh,
             )
-            .await
+            .await?;
+        account = authorized.account;
+        catalog_refreshed = authorized.refreshed;
+        Some((authorized.model_id, authorized.max_input_tokens))
     };
-    #[cfg(not(test))]
-    let catalog_model = if product.provider_type == ProviderType::AmazonQOAuth {
-        state
-            .amazon_q_catalog_model(
-                stored.app,
-                &stored.provider.id,
-                execution.plan.provider_revision,
-                &execution.plan.runtime_fingerprint,
-                account_id,
-                expected_auth_identity_generation,
-                actual_model,
-                models_endpoint_override,
-                execution.request_timeout(),
-            )
-            .await?
-    } else {
-        state
-            .kiro_catalog_model(
-                stored.app,
-                &stored.provider.id,
-                execution.plan.provider_revision,
-                &execution.plan.runtime_fingerprint,
-                account_id,
-                expected_auth_identity_generation,
-                actual_model,
-                models_endpoint_override,
-                execution.request_timeout(),
-            )
-            .await
-    };
+    let replay_allowed = account
+        .refresh_token
+        .as_deref()
+        .is_some_and(|token| !token.trim().is_empty());
     let (catalog_model_id, catalog_max_input_tokens) = catalog_model.ok_or_else(|| {
         ProxyError::bad_request(format!(
             "{} model is not available to the bound account: {actual_model}",
@@ -456,6 +440,7 @@ pub(crate) async fn prepare_bound_request(
     Ok(BoundPreparedRequest {
         account_id: account_id.to_string(),
         replay_allowed,
+        catalog_refreshed,
         binding,
         prepared,
         prepared_memory,
@@ -517,7 +502,9 @@ pub(crate) fn stream_failure_status(error: &std::io::Error) -> StatusCode {
     {
         StatusCode::GATEWAY_TIMEOUT
     } else {
-        StatusCode::BAD_GATEWAY
+        driver::errors::event_code(&error.to_string())
+            .map(driver::errors::event_status)
+            .unwrap_or(StatusCode::BAD_GATEWAY)
     }
 }
 
@@ -549,8 +536,20 @@ pub(crate) async fn handle_subscription_throttle(
     let Some(class) = driver::classify_throttle(status, body) else {
         return false;
     };
-    if class == driver::KiroThrottleClass::OrdinaryOverload {
+    use driver::KiroThrottleClass as Class;
+    if execution.stored.provider_type == ProviderType::AmazonQOAuth
+        && !matches!(class, Class::QuotaExhausted | Class::SuspiciousActivity)
+    {
         return false;
+    }
+    // Returning false delegates to a generic account-wide 429 cooldown.
+    // Service pressure and unknown throttles only carry a client retry hint.
+    if matches!(
+        class,
+        Class::ModelCapacity | Class::ServiceRate | Class::OrdinaryOverload
+    ) {
+        tracing::debug!(?class, "Kiro request throttled without account cooldown");
+        return true;
     }
     let Some((provider_type, account_id, auth_identity_generation)) =
         execution.managed_account_identity_target()

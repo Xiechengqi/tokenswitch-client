@@ -26719,6 +26719,15 @@ async fn finish_qoder_stream_failure(
     route: ProxyRoute,
     error: &ProxyError,
 ) -> Option<Bytes> {
+    finish_bridge_stream_failure(guard, route, error, &Default::default()).await
+}
+
+async fn finish_bridge_stream_failure(
+    guard: &mut ShareStreamInterruptGuard,
+    route: ProxyRoute,
+    error: &ProxyError,
+    identity: &super::response_semantics::DeliveredResponseIdentity,
+) -> Option<Bytes> {
     let memory_exhausted = error.is_request_memory_exhausted();
     let usage_result = std::mem::take(&mut guard.usage).finish_with_status();
     let usage = usage_result.usage;
@@ -26772,7 +26781,7 @@ async fn finish_qoder_stream_failure(
     )
     .await;
     guard.disarm();
-    stream_terminal_error_frame(
+    stream_terminal_error_with_identity(
         route,
         if memory_exhausted {
             error.client_message()
@@ -26780,11 +26789,89 @@ async fn finish_qoder_stream_failure(
             &error.message
         },
         error.status.as_u16(),
+        identity,
     )
 }
 
+// The owner is captured before the first poll. Hand settlement to an owned
+// task before awaiting storage so a dropped body cannot double-charge a Share.
+struct KiroStreamReceipt {
+    state: ServerState,
+    stored: StoredProvider,
+    request_id: Option<String>,
+    status_code: u16,
+    share_id: Option<String>,
+    user_email: Option<String>,
+    quota_started_at_ms: Option<u128>,
+    started: Instant,
+    first_token_ms: Option<u128>,
+    usage: StreamUsageAccumulator,
+    observation: kiro::StreamObservation,
+}
+
+impl KiroStreamReceipt {
+    fn settle(
+        &mut self,
+        status: &'static str,
+        error: Option<&ProxyError>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let id = self.request_id.take()?;
+        let state = self.state.clone();
+        let stored = self.stored.clone();
+        let share = self.share_id.take();
+        let email = self.user_email.take();
+        let started = self.quota_started_at_ms;
+        let duration = self.started.elapsed().as_millis();
+        let first = self.first_token_ms;
+        let code = error.map_or(self.status_code, |e| e.status.as_u16());
+        let failure = error.map(|e| e.client_message().to_owned());
+        let outcome = error.map(kiro_failure_provider_outcome);
+        let mut result = std::mem::take(&mut self.usage).finish_with_status();
+        result.usage = self.observation.snapshot().unwrap_or_default();
+        let usage = result.usage;
+        Some(tokio::spawn(async move {
+            update_stream_usage_result(
+                &state,
+                &stored,
+                &id,
+                code,
+                duration,
+                first,
+                result,
+                Some(status),
+            )
+            .await;
+            if let Some(message) = failure {
+                update_terminal_usage_error(&state, &id, message).await;
+            }
+            record_share_invocation_result(
+                &state,
+                share.as_deref(),
+                email.as_deref(),
+                started,
+                usage,
+            )
+            .await;
+            if status != "client_cancelled" && code != 400 {
+                record_provider_outcome(
+                    &state,
+                    &stored,
+                    outcome.unwrap_or_else(|| ProviderOutcome::from_status(code)),
+                )
+                .await;
+            }
+        }))
+    }
+}
+
+impl Drop for KiroStreamReceipt {
+    fn drop(&mut self) {
+        self.settle("client_cancelled", None);
+    }
+}
+
 async fn finish_kiro_stream_failure(
-    guard: &mut ShareStreamInterruptGuard,
+    guard: &mut KiroStreamReceipt,
     timing: Option<&ForwardTiming>,
     route: ProxyRoute,
     error: &ProxyError,
@@ -26793,42 +26880,36 @@ async fn finish_kiro_stream_failure(
     if let Some(timing) = timing {
         timing.observe_terminal(TimingResult::Failed);
     }
-    let usage_result = std::mem::take(&mut guard.usage).finish_with_status();
-    let usage = usage_result.usage;
-    update_stream_usage_result(
-        &guard.state,
-        &guard.stored,
-        &guard.request_id,
-        error.status.as_u16(),
-        guard.started.elapsed().as_millis(),
-        guard.first_token_ms,
-        usage_result,
-        Some(stream_status),
-    )
-    .await;
-    update_terminal_usage_error(
-        &guard.state,
-        &guard.request_id,
-        error.client_message().to_string(),
-    )
-    .await;
-    record_share_invocation_result(
-        &guard.state,
-        guard.share_id.as_deref(),
-        guard.user_email.as_deref(),
-        guard.quota_started_at_ms,
-        usage,
-    )
-    .await;
-    let outcome = kiro_failure_provider_outcome(error);
-    record_provider_outcome(&guard.state, &guard.stored, outcome).await;
-    guard.disarm();
+    if let Some(task) = guard.settle(stream_status, Some(error)) {
+        if let Err(join_error) = task.await {
+            tracing::error!(%join_error, "Kiro failure settlement interrupted");
+        }
+    }
     let message = if error.is_request_memory_exhausted() {
         error.client_message()
     } else {
         &error.message
     };
     stream_terminal_error_frame(route, message, error.status.as_u16())
+}
+
+async fn apply_kiro_event_failure(
+    state: &ServerState,
+    execution: &ProviderExecution,
+    error: &mut ProxyError,
+) {
+    if let Some(code) = kiro::errors::event_code(&error.message) {
+        error.status = kiro::errors::event_status(code);
+        let body = json!({"reason":code}).to_string();
+        kiro_provider::handle_subscription_throttle(
+            state,
+            execution,
+            error.status,
+            &HeaderMap::new(),
+            body.as_bytes(),
+        )
+        .await;
+    }
 }
 
 fn kiro_failure_provider_outcome(error: &ProxyError) -> ProviderOutcome {
@@ -27432,10 +27513,6 @@ async fn record_kiro_memory_exhaustion(
 include!("forwarder/kiro_client_features.rs");
 
 async fn forward_claude_kiro(options: ClaudeKiroForwardOptions) -> Result<Response, ProxyError> {
-    let state = options.state.clone();
-    let stored = options.stored.clone();
-    let request_context = options.request_context.clone();
-    let started = options.started;
     let operation = kiro::client_features::operation(
         options.stored.provider_type,
         options.route,
@@ -27444,9 +27521,42 @@ async fn forward_claude_kiro(options: ClaudeKiroForwardOptions) -> Result<Respon
     if let Some(operation) = operation {
         return forward_kiro_client_features(options, operation).await;
     }
-    let result = forward_claude_kiro_inner(options).await;
-    if let Err(error) = &result {
-        if error.is_request_memory_exhausted() {
+    forward_claude_kiro_inner(options).await
+}
+
+async fn forward_claude_kiro_inner(
+    mut options: ClaudeKiroForwardOptions,
+) -> Result<Response, ProxyError> {
+    let state = options.state.clone();
+    let stored = options.stored.clone();
+    let request_context = options.request_context.clone();
+    let started = options.started;
+    let mut receipt = options
+        .canonical_override
+        .as_ref()
+        .map(|c| KiroFeatureReceipt::new(&options, c, true));
+    if let Some(receipt) = receipt.as_ref() {
+        options.request_context = receipt.context.as_ref().expect("open receipt").clone();
+        receipt.begin_generation().await;
+    }
+    let mut value_attempt = None;
+    let result = forward_claude_kiro_inner_metered(options, &mut value_attempt, &mut receipt).await;
+    // The buffered receipt owns cancellation and every terminal path after admission.
+    // Only pre-receipt failures need the standalone memory exhaustion record.
+    if let Some(error) = result
+        .as_ref()
+        .err()
+        .filter(|e| e.is_request_memory_exhausted())
+    {
+        if let Some(receipt) = receipt.as_mut() {
+            if let Some(context) = receipt.context.as_mut() {
+                context.stream_status = Some("memory_capacity".into());
+                context.outcome = Some(UsageOutcome::InternalError);
+                context.failure_kind = Some("memory_capacity".into());
+                context.error_message = Some(error.client_message().to_owned());
+            }
+            record_provider_outcome(&state, &stored, capacity_shed_provider_outcome()).await;
+        } else {
             record_kiro_memory_exhaustion(
                 &state,
                 &stored,
@@ -27458,23 +27568,6 @@ async fn forward_claude_kiro(options: ClaudeKiroForwardOptions) -> Result<Respon
             .await;
         }
     }
-    result
-}
-
-async fn forward_claude_kiro_inner(
-    mut options: ClaudeKiroForwardOptions,
-) -> Result<Response, ProxyError> {
-    let mut receipt = options
-        .canonical_override
-        .as_ref()
-        .map(|c| KiroFeatureReceipt::new(&options, c, true));
-    if let Some(receipt) = receipt.as_ref() {
-        options.request_context = receipt.context.as_ref().expect("open receipt").clone();
-        receipt.begin_generation().await;
-    }
-    let mut value_attempt = None;
-    let result =
-        forward_claude_kiro_inner_metered(options, &mut value_attempt, receipt.as_mut()).await;
     if let Some(receipt) = receipt.as_mut() {
         receipt
             .finish(
@@ -27483,7 +27576,9 @@ async fn forward_claude_kiro_inner(
                     .map_or_else(|e| e.status.as_u16(), |r| r.status().as_u16()),
             )
             .await?;
-        settle_value_attempt_before_retry(&mut value_attempt).await;
+        if receipt.supplemental {
+            settle_value_attempt_before_retry(&mut value_attempt).await;
+        }
     }
     result.map(|response| crate::proxy::value_metering::response(response, value_attempt))
 }
@@ -27491,7 +27586,7 @@ async fn forward_claude_kiro_inner(
 async fn forward_claude_kiro_inner_metered(
     options: ClaudeKiroForwardOptions,
     value_attempt: &mut Option<crate::state::ValueAttemptGuard>,
-    mut receipt: Option<&mut KiroFeatureReceipt>,
+    receipt: &mut Option<KiroFeatureReceipt>,
 ) -> Result<Response, ProxyError> {
     let ClaudeKiroForwardOptions {
         state,
@@ -27580,6 +27675,12 @@ async fn forward_claude_kiro_inner_metered(
         return Ok(response);
     }
 
+    if let Some(attempts) = &feature_attempts {
+        let (_, id) = execution
+            .managed_account_target()
+            .ok_or_else(|| ProxyError::conflict("Kiro feature account unavailable"))?;
+        attempts.check_account(&state.accounts_snapshot().await, id)?;
+    }
     refresh_execution_managed_account_if_needed(&state, &execution).await?;
     let binding_accounts = state.accounts_snapshot().await;
     audit_attempt
@@ -27601,6 +27702,11 @@ async fn forward_claude_kiro_inner_metered(
         audit_attempt
             .ensure_binding(&execution, &accounts)
             .map_err(binding_snapshot_error_to_proxy_error)?;
+        if let (Some(attempts), Some((_, id))) =
+            (&feature_attempts, execution.managed_account_target())
+        {
+            attempts.check_account(&accounts, id)?;
+        }
         let bound = match signature_replay.take() {
             Some(previous) => {
                 if !previous.binding.matches(
@@ -27627,6 +27733,10 @@ async fn forward_claude_kiro_inner_metered(
                     &ide_version,
                     claude_code_tools,
                     request_memory.as_ref(),
+                    !audit_attempt.auth_refresh_attempted()
+                        && feature_attempts
+                            .as_ref()
+                            .is_none_or(|a| a.recovery_available()),
                 )
                 .await?
             }
@@ -27634,10 +27744,19 @@ async fn forward_claude_kiro_inner_metered(
         let kiro_provider::BoundPreparedRequest {
             account_id,
             replay_allowed,
+            catalog_refreshed,
             binding,
             mut prepared,
             prepared_memory,
         } = bound;
+        prepared.tool_name_registry.summary_only =
+            feature_attempts.as_ref().is_some_and(|a| a.compact);
+        if catalog_refreshed {
+            if let Some(attempts) = &feature_attempts {
+                attempts.recovery_used.store(true, Ordering::SeqCst);
+            }
+            tracing::debug!(provider_id = %stored.provider.id, "Kiro catalog used same-account recovery");
+        }
         let serialized_body_bytes = serialized_json_bytes(&prepared.body);
         let target_header_bytes = prepared
             .headers
@@ -27688,6 +27807,21 @@ async fn forward_claude_kiro_inner_metered(
             stream_requested,
         )?;
 
+        // Discovery, image conversion and admission may each yield to a control-plane edit.
+        if expected_provider_type == ProviderType::KiroOAuth {
+            let live = revalidate_execution_before_account_lease(
+                &state,
+                &execution,
+                request_context.share_id.as_deref(),
+                route.app(),
+            )
+            .await?;
+            if !binding.matches(&live, expected_provider_type, &account_id) {
+                return Err(ProxyError::conflict(
+                    "Kiro account binding changed before send",
+                ));
+            }
+        }
         let first_frame_timeout = stream_requested
             .then(|| execution.stream_first_byte_timeout())
             .flatten();
@@ -27745,6 +27879,7 @@ async fn forward_claude_kiro_inner_metered(
         if stored.provider_type == ProviderType::KiroOAuth
             && upstream.status() == StatusCode::BAD_REQUEST
             && !signature_retried
+            && !catalog_refreshed
             && !audit_attempt.auth_refresh_attempted()
             && feature_attempts
                 .as_ref()
@@ -27788,6 +27923,7 @@ async fn forward_claude_kiro_inner_metered(
                 signature_replay = Some(kiro_provider::BoundPreparedRequest {
                     account_id,
                     replay_allowed,
+                    catalog_refreshed,
                     binding,
                     prepared,
                     prepared_memory,
@@ -27808,6 +27944,7 @@ async fn forward_claude_kiro_inner_metered(
             stored.provider_type,
             audit_attempt.auth_refresh_attempted(),
             replay_allowed
+                && !catalog_refreshed
                 && !signature_retried
                 && feature_attempts
                     .as_ref()
@@ -27880,7 +28017,7 @@ async fn forward_claude_kiro_inner_metered(
                 }
             }
             Some(AuthRecoveryDecision::ReturnUnauthorized) => {
-                if audit_attempt.auth_refresh_attempted() {
+                if catalog_refreshed || audit_attempt.auth_refresh_attempted() {
                     mark_managed_account_auth_cooldown(
                         &state,
                         &execution,
@@ -27907,6 +28044,7 @@ async fn forward_claude_kiro_inner_metered(
 
     if stream_requested && status.is_success() {
         return forward_claude_kiro_stream(ClaudeKiroStreamOptions {
+            execution: execution.clone(),
             state,
             stored,
             route,
@@ -27935,10 +28073,20 @@ async fn forward_claude_kiro_inner_metered(
         .await;
     }
 
+    if receipt.is_none() && status.is_success() && expected_provider_type == ProviderType::KiroOAuth
+    {
+        *receipt = Some(KiroFeatureReceipt::ordinary(
+            &state,
+            &stored,
+            &request_context,
+            &model_metadata,
+            started,
+        ));
+    }
     let decoded = if let Some(decoded) = predecoded_error {
         decoded
     } else {
-        let transport = match receipt.as_deref_mut() {
+        let transport = match receipt.as_mut() {
             Some(receipt) if status.is_success() => {
                 read_kiro_feature_generation(
                     &mut upstream,
@@ -28022,6 +28170,25 @@ async fn forward_claude_kiro_inner_metered(
             record_provider_outcome(&state, &stored, ProviderOutcome::from_status(status_code))
                 .await;
         }
+        if expected_provider_type == ProviderType::KiroOAuth {
+            let failure = kiro::errors::failure(status, &response_headers, &bytes);
+            let mut response = Response::new(Body::from(
+                kiro::errors::error_body(route, &failure).to_string(),
+            ));
+            *response.status_mut() = status;
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            if let Some(seconds) = failure
+                .retry_after_seconds()
+                .or_else(|| kiro::errors::retry_after(&response_headers))
+            {
+                response
+                    .headers_mut()
+                    .insert("retry-after", HeaderValue::from(seconds));
+            }
+            return Ok(response);
+        }
         let mut response = Response::new(Body::from(bytes));
         *response.status_mut() = status;
         return Ok(response);
@@ -28047,7 +28214,10 @@ async fn forward_claude_kiro_inner_metered(
     ) {
         Ok(message) => message,
         Err(error) => {
-            let proxy_error = ProxyError::kiro_tool_json(error);
+            let mut proxy_error = ProxyError::kiro_tool_json(error);
+            if expected_provider_type == ProviderType::KiroOAuth {
+                apply_kiro_event_failure(&state, &execution, &mut proxy_error).await;
+            }
             if receipt.is_none() {
                 let quota_started_at_ms = request_context.started_at_ms;
                 let share_id = request_context.share_id.clone();
@@ -28074,14 +28244,14 @@ async fn forward_claude_kiro_inner_metered(
                 )
                 .await;
             }
-            record_provider_outcome(
-                &state,
-                &stored,
-                ProviderOutcome::Failure {
-                    status_code: proxy_error.status.as_u16(),
-                },
-            )
-            .await;
+            if proxy_error.status != StatusCode::BAD_REQUEST {
+                record_provider_outcome(
+                    &state,
+                    &stored,
+                    kiro_failure_provider_outcome(&proxy_error),
+                )
+                .await;
+            }
             tracing::warn!(
                 provider_id = %stored.provider.id,
                 error_code = proxy_error.error_code(),
@@ -28095,7 +28265,7 @@ async fn forward_claude_kiro_inner_metered(
         .and_then(Value::as_str)
         == Some("local_prompt_cache_estimate");
     let usage = crate::domain::usage::store::usage_from_json(&message);
-    if let Some(receipt) = receipt.as_deref_mut() {
+    if let Some(receipt) = receipt.as_mut() {
         receipt.usage = usage;
         if let Some(context) = &mut receipt.context {
             context.usage_estimated |= cache_usage_estimated;
@@ -28187,6 +28357,7 @@ async fn forward_claude_kiro_inner_metered(
 }
 
 struct ClaudeKiroStreamOptions {
+    execution: ProviderExecution,
     state: ServerState,
     stored: StoredProvider,
     route: ProxyRoute,
@@ -28217,6 +28388,7 @@ async fn forward_claude_kiro_stream(
     options: ClaudeKiroStreamOptions,
 ) -> Result<Response, ProxyError> {
     let ClaudeKiroStreamOptions {
+        execution,
         state,
         stored,
         route,
@@ -28279,6 +28451,20 @@ async fn forward_claude_kiro_stream(
     let quota_started_at_ms = request_context.started_at_ms;
     let share_id = request_context.share_id.clone();
     let user_email = request_context.user_email.clone();
+    let observation = kiro::StreamObservation::default();
+    let receipt = KiroStreamReceipt {
+        state: state.clone(),
+        stored: stored.clone(),
+        request_id: Some(request_id.clone()),
+        status_code,
+        share_id,
+        user_email,
+        quota_started_at_ms,
+        started,
+        first_token_ms: None,
+        usage: StreamUsageAccumulator::default(),
+        observation: observation.clone(),
+    };
     let stream = Box::pin(kiro::kiro_event_stream_to_claude_sse_with_request_memory(
         upstream.bytes_stream(),
         response_model,
@@ -28289,6 +28475,7 @@ async fn forward_claude_kiro_stream(
         idle_timeout,
         context_window,
         request_memory.clone(),
+        observation,
     ));
     let stream = Box::pin(async_stream::stream! {
         let _account_in_flight_guard = account_in_flight_guard;
@@ -28296,19 +28483,9 @@ async fn forward_claude_kiro_stream(
         let _prepared_memory = prepared_memory;
         let _canonical_memory = canonical_memory;
         let _request_memory_owner = request_memory.clone();
-        let mut interrupt_guard = ShareStreamInterruptGuard {
-            armed: true,
-            state: state.clone(),
-            stored: stored.clone(),
-            request_id: request_id.clone(),
-            status_code,
-            share_id: share_id.clone(),
-            user_email: user_email.clone(),
-                                quota_started_at_ms,
-            started,
-            first_token_ms: None,
-            usage: StreamUsageAccumulator::default(),
-        };
+        let mut interrupt_guard = receipt;
+        let mut terminal = Vec::new();
+        let mut ending = false;
         let mut first_token_ms = None;
         let mut stream_transform = stream_transform;
         let mut stream = stream;
@@ -28347,7 +28524,7 @@ async fn forward_claude_kiro_stream(
                 Err(error) => {
                     let failure_status = kiro_provider::stream_failure_status(&error);
                     let memory_exhausted = kiro::is_request_memory_stream_error(&error);
-                    let proxy_error = if memory_exhausted {
+                    let mut proxy_error = if memory_exhausted {
                         ProxyError::request_memory_exhausted()
                     } else {
                         ProxyError {
@@ -28355,6 +28532,9 @@ async fn forward_claude_kiro_stream(
                             message: error.to_string(),
                         }
                     };
+                    if stored.provider_type == ProviderType::KiroOAuth {
+                        apply_kiro_event_failure(&state, &execution, &mut proxy_error).await;
+                    }
                     let stream_status = if memory_exhausted {
                         "memory_capacity"
                     } else {
@@ -28400,6 +28580,9 @@ async fn forward_claude_kiro_stream(
                     return;
                 }
             }
+            // Keep the metadata/text observations independent of the downstream wire format.
+            ending |= canonical_chunk.starts_with(b"event: message_delta\n");
+            interrupt_guard.usage.push(&canonical_chunk);
             let chunk = match stream_transform.push(canonical_chunk) {
                 Ok(chunk) => chunk,
                 Err(error) => {
@@ -28422,9 +28605,6 @@ async fn forward_claude_kiro_stream(
                     return;
                 }
             };
-            if !chunk.is_empty() {
-                interrupt_guard.usage.push(&chunk);
-            }
             if let Some(memory) = stream_retained_memory.as_ref() {
                 if let Err(error) = memory.resize(
                     stream_transform
@@ -28482,7 +28662,11 @@ async fn forward_claude_kiro_stream(
                 )
                 .await;
             }
-            yield Ok::<Bytes, std::io::Error>(chunk);
+            if ending {
+                terminal.push(chunk);
+            } else {
+                yield Ok::<Bytes, std::io::Error>(chunk);
+            }
         }
         if let Some(memory) = stream_retained_memory.as_ref() {
             if let Err(error) = memory.resize(
@@ -28494,7 +28678,7 @@ async fn forward_claude_kiro_stream(
                 let error = error.into_proxy_error();
                 if let Some(frame) = finish_kiro_stream_failure(
                     &mut interrupt_guard,
-                        timing.as_ref(),
+                    timing.as_ref(),
                     route,
                     &error,
                     "memory_capacity",
@@ -28514,7 +28698,7 @@ async fn forward_claude_kiro_stream(
                 };
                 if let Some(frame) = finish_kiro_stream_failure(
                     &mut interrupt_guard,
-                        timing.as_ref(),
+                    timing.as_ref(),
                     route,
                     &error,
                     stream_status,
@@ -28526,9 +28710,6 @@ async fn forward_claude_kiro_stream(
                 return;
             }
         };
-        if !tail.is_empty() {
-            interrupt_guard.usage.push(&tail);
-        }
         if let Some(memory) = stream_retained_memory.as_ref() {
             if let Err(error) = memory.resize(
                 stream_transform
@@ -28538,7 +28719,7 @@ async fn forward_claude_kiro_stream(
                 let error = error.into_proxy_error();
                 if let Some(frame) = finish_kiro_stream_failure(
                     &mut interrupt_guard,
-                        timing.as_ref(),
+                    timing.as_ref(),
                     route,
                     &error,
                     "memory_capacity",
@@ -28568,31 +28749,17 @@ async fn forward_claude_kiro_stream(
                     return;
                 }
             };
-            yield Ok::<Bytes, std::io::Error>(tail);
+            terminal.push(tail);
         }
-        let usage_result = std::mem::take(&mut interrupt_guard.usage)
-            .finish_with_status();
-        let usage = usage_result.usage;
-        update_stream_usage_result(
-            &state,
-            &stored,
-            &request_id,
-            status_code,
-            started.elapsed().as_millis(),
-            first_token_ms,
-            usage_result,
-            Some("completed"),
-        )
-        .await;
-        record_share_invocation_result(
-            &state,
-            share_id.as_deref(),
-            user_email.as_deref(),
-            quota_started_at_ms,
-            usage,
-        ).await;
-        record_provider_outcome(&state, &stored, ProviderOutcome::from_status(status_code)).await;
-        interrupt_guard.disarm();
+        if let Some(task) = interrupt_guard.settle("completed", None) {
+            if let Err(error) = task.await {
+                yield Err(std::io::Error::other(error));
+                return;
+            }
+        }
+        for chunk in terminal {
+            yield Ok::<Bytes, std::io::Error>(chunk);
+        }
     });
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
@@ -35118,6 +35285,7 @@ mod tests {
     include!("forwarder/kiro_timing_tests.rs");
     include!("forwarder/kiro_image_tests.rs");
     include!("forwarder/kiro_feature_tests.rs");
+    include!("forwarder/kiro_reliability_tests.rs");
     include!("forwarder/kiro_r7_tests.rs");
     include!("forwarder/kimi_r7_tests.rs");
     include!("forwarder/trae_r7_tests.rs");
@@ -42427,6 +42595,7 @@ mod tests {
                 "1.0.0",
                 false,
                 None,
+                true,
             )
             .await
             .unwrap();
@@ -44391,13 +44560,22 @@ mod tests {
             .account_in_flight
             .try_acquire(ProviderType::KiroOAuth, account_id, 1)
             .unwrap();
-        let stored = stored_provider(
-            AppKind::Claude,
-            ProviderType::KiroOAuth,
-            json!({}),
-            Some(account_id),
-        );
+        let provider_id = install_kiro_test_provider(
+            &state,
+            "kiro-stream",
+            format!("http://{address}"),
+            format!("http://{address}/token"),
+        )
+        .await;
+        let providers = state.providers_snapshot().await;
+        let stored = providers
+            .providers
+            .iter()
+            .find(|p| p.provider.id == provider_id)
+            .unwrap()
+            .clone();
         let response = forward_claude_kiro_stream(ClaudeKiroStreamOptions {
+            execution: ProviderExecution::from_store(&providers, stored.clone()).unwrap(),
             state: state.clone(),
             stored,
             route: ProxyRoute::ClaudeMessages,

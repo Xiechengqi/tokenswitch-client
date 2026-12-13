@@ -987,10 +987,9 @@ async fn kiro_signature_replay_changes_only_historical_reasoning() {
         assert_eq!(response.status(), status);
         let bytes = collect_response_body(response).await;
         if status == StatusCode::BAD_REQUEST {
-            assert_eq!(
-                serde_json::from_slice::<Value>(&bytes).unwrap(),
-                json!({"message":"THINKING_SIGNATURE_INVALID"})
-            );
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["error"]["code"], "KIRO_INVALID_REQUEST");
+            assert!(!error.to_string().contains("THINKING_SIGNATURE_INVALID"));
         }
     }
     let error = forward_for_test_surface(

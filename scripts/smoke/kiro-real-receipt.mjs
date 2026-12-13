@@ -28,7 +28,25 @@ const contract = JSON.parse(
     "utf8",
   ),
 );
-const HARNESS_REVISION = 1;
+const wire = JSON.parse(
+  fs.readFileSync(path.join(repoRoot, "assets/contract/kiro-wire-protocol.json"), "utf8"),
+);
+const v2 = wire.receiptV2;
+const historical = contract.realAcceptance;
+const current = {
+  ...historical,
+  receiptSchemaVersion: v2.receiptSchemaVersion,
+  harnessRevision: v2.harnessRevision,
+  requiredChecks: [
+    ...historical.requiredChecks.filter((name) => name !== "compact_zero_upstream"),
+    ...v2.additionalChecks,
+  ],
+  requiredBodyHashes: [
+    ...historical.requiredBodyHashes.filter((name) => name !== "compact_rejection"),
+    ...v2.additionalBodyHashes,
+  ],
+  requiredMeasurements: [...historical.requiredMeasurements, ...v2.additionalMeasurements],
+};
 const RECEIPT_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 const CATALOG_MAX_AGE_MS = 5 * 60 * 1_000;
 const CATALOG_CLOCK_SKEW_MS = 60_000;
@@ -620,7 +638,7 @@ async function validateModel(app, providerId) {
   };
 }
 
-function expectedDecisions() {
+function expectedDecisions(legacy) {
   return {
     sameAccount401:
       authKind === "api_key" ? "terminal_nonrefreshable" : "replayed_once_precommit",
@@ -633,7 +651,7 @@ function expectedDecisions() {
     crossShareFallback: "disabled",
     postCommitReplay: "disabled",
     catalogStale: "same_identity_only",
-    compactRuntime: "disabled",
+    compactRuntime: legacy ? "disabled" : wire.singleAccountEnhancement.kiroCompaction,
     receiptAutoEnablesCompact: "false",
     sharedCacheRuntime: "disabled",
   };
@@ -702,7 +720,7 @@ function validateNamedPasses(receipt, field, required, label) {
   }
 }
 
-function validateReceipt(receipt, context) {
+function validateReceipt(receipt, context, acceptance) {
   const fields = [
     "schemaVersion",
     "providerFamily",
@@ -730,19 +748,18 @@ function validateReceipt(receipt, context) {
     fail("Kiro receipt must be an object");
   }
   if (!sameCanonical(Object.keys(receipt).sort(), [...fields].sort())) {
-    fail("Kiro receipt fields do not match schema version 1");
+    fail("Kiro receipt fields do not match the selected schema");
   }
   if (containsSecret(JSON.stringify(receipt))) {
     fail("Kiro receipt contained secret-like material");
   }
   if (
-    receipt.schemaVersion !== contract.realAcceptance.receiptSchemaVersion ||
+    receipt.schemaVersion !== acceptance.receiptSchemaVersion ||
     receipt.providerFamily !== "kiro" ||
     receipt.authKind !== authKind ||
     receipt.region !== region ||
     receipt.targetCommit !== context.targetCommit ||
-    receipt.harnessRevision !== HARNESS_REVISION ||
-    receipt.harnessRevision !== contract.realAcceptance.harnessRevision ||
+    receipt.harnessRevision !== acceptance.harnessRevision ||
     receipt.model !== model ||
     receipt.userNamespaceDigest !== context.userNamespaceDigest ||
     receipt.sessionDigest !== context.sessionDigest ||
@@ -769,16 +786,16 @@ function validateReceipt(receipt, context) {
   validateNamedPasses(
     receipt,
     "checks",
-    contract.realAcceptance.requiredChecks,
+    acceptance.requiredChecks,
     "check",
   );
   const hashKeys = Object.keys(receipt.bodyHashes || {}).sort();
   if (
-    !sameCanonical(hashKeys, [...contract.realAcceptance.requiredBodyHashes].sort())
+    !sameCanonical(hashKeys, [...acceptance.requiredBodyHashes].sort())
   ) {
     fail("Kiro receipt body hash set is incomplete");
   }
-  for (const name of contract.realAcceptance.requiredBodyHashes) {
+  for (const name of acceptance.requiredBodyHashes) {
     if (!/^[a-f0-9]{64}$/.test(receipt.bodyHashes[name])) {
       fail(`Kiro receipt body hash ${name} is invalid`);
     }
@@ -787,12 +804,12 @@ function validateReceipt(receipt, context) {
   if (
     !sameCanonical(
       measurementKeys,
-      [...contract.realAcceptance.requiredMeasurements].sort(),
+      [...acceptance.requiredMeasurements].sort(),
     )
   ) {
     fail("Kiro receipt measurement set is incomplete");
   }
-  for (const name of contract.realAcceptance.requiredMeasurements) {
+  for (const name of acceptance.requiredMeasurements) {
     if (
       !Number.isSafeInteger(receipt.measurements[name]) ||
       receipt.measurements[name] < 1
@@ -806,9 +823,9 @@ function validateReceipt(receipt, context) {
   if (
     !sameCanonical(
       Object.keys(receipt.decisions || {}).sort(),
-      [...contract.realAcceptance.requiredDecisions].sort(),
+      [...acceptance.requiredDecisions].sort(),
     ) ||
-    !sameCanonical(receipt.decisions, expectedDecisions())
+    !sameCanonical(receipt.decisions, expectedDecisions(acceptance === historical))
   ) {
     fail("Kiro receipt recovery decisions are incomplete");
   }
@@ -838,7 +855,15 @@ async function main() {
   );
   const sessionDigest = digest("tokenswitch-client:kiro-session:v1", sessionId);
   const generations = expectedGenerations(account, binding, userNamespaceDigest);
-  const scopeDigest = digest("tokenswitch-client:kiro-real-scope:v1", {
+  let receipt;
+  try {
+    receipt = JSON.parse(receiptSnapshot);
+  } catch {
+    fail("Kiro receipt file is not valid JSON");
+  }
+  // Historical fixtures remain reproducible but cannot attest to today's live runtime.
+  const acceptance = fixtureMode && receipt?.schemaVersion === 1 ? historical : current;
+  const scopeDigest = digest(`tokenswitch-client:kiro-real-scope:v${acceptance.receiptSchemaVersion}`, {
     authKind,
     region,
     targetCommit,
@@ -851,14 +876,8 @@ async function main() {
     sessionDigest,
     model,
     catalogs,
-    harnessRevision: HARNESS_REVISION,
+    harnessRevision: acceptance.harnessRevision,
   });
-  let receipt;
-  try {
-    receipt = JSON.parse(receiptSnapshot);
-  } catch {
-    fail("Kiro receipt file is not valid JSON");
-  }
   const recordedAt = validateReceipt(receipt, {
     targetCommit,
     userNamespaceDigest,
@@ -866,7 +885,7 @@ async function main() {
     scopeDigest,
     catalogs,
     generations,
-  });
+  }, acceptance);
   const finalAccount = await validateAccount();
   const finalBinding = await validateBinding(finalAccount);
   const finalGenerations = expectedGenerations(finalAccount, finalBinding, userNamespaceDigest);

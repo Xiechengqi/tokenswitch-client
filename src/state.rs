@@ -1045,6 +1045,21 @@ enum AccountShareMetadataRefresh {
     QuotaPresentation,
 }
 
+// Only a successful, identity-checked discovery may supply inference credentials.
+struct KiroCatalogAttempt {
+    incarnation: u64,
+    allow_refresh: bool,
+    refreshed: bool,
+    validated: Option<Account>,
+}
+
+pub(crate) struct KiroAuthorizedModel {
+    pub account: Account,
+    pub model_id: String,
+    pub max_input_tokens: Option<u64>,
+    pub refreshed: bool,
+}
+
 #[derive(Debug)]
 pub struct ServerStateInner {
     self_weak: Weak<ServerStateInner>,
@@ -9289,6 +9304,33 @@ impl ServerStateInner {
         endpoint_override: Option<&str>,
         timeout: std::time::Duration,
     ) -> crate::clients::oauth::kiro_runtime::KiroModelCatalog {
+        self.kiro_model_catalog_inner(
+            app,
+            provider_id,
+            provider_revision,
+            runtime_fingerprint,
+            account_id,
+            expected_auth_identity_generation,
+            endpoint_override,
+            timeout,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn kiro_model_catalog_inner(
+        self: &Arc<Self>,
+        app: AppKind,
+        provider_id: &str,
+        provider_revision: u64,
+        runtime_fingerprint: &str,
+        account_id: &str,
+        expected_auth_identity_generation: u64,
+        endpoint_override: Option<&str>,
+        timeout: std::time::Duration,
+        mut attempt: Option<&mut KiroCatalogAttempt>,
+    ) -> crate::clients::oauth::kiro_runtime::KiroModelCatalog {
         use crate::clients::oauth::kiro_runtime::{
             model_catalog_scoped, unavailable_model_catalog, KiroModelCatalogScope,
         };
@@ -9327,6 +9369,12 @@ impl ServerStateInner {
         else {
             return unavailable_model_catalog("kiro_bound_account_unavailable");
         };
+        if attempt
+            .as_ref()
+            .is_some_and(|a| a.incarnation != account_incarnation)
+        {
+            return unavailable_model_catalog("kiro_bound_account_unavailable");
+        }
         let domain = match crate::domain::providers::kiro::KiroApiDomain::configured() {
             Ok(domain) => domain,
             Err(_) => return unavailable_model_catalog("kiro_api_domain_invalid"),
@@ -9364,7 +9412,13 @@ impl ServerStateInner {
             .refresh_token
             .as_deref()
             .is_some_and(|token| !token.trim().is_empty());
-        if catalog.is_unauthorized() && can_refresh {
+        if catalog.is_unauthorized()
+            && can_refresh
+            && attempt.as_ref().is_none_or(|a| a.allow_refresh)
+        {
+            if let Some(a) = attempt.as_mut() {
+                a.refreshed = true;
+            }
             if let Err(error) = self
                 .refresh_managed_account_now_for_generation(
                     ProviderType::KiroOAuth,
@@ -9443,6 +9497,9 @@ impl ServerStateInner {
         {
             return unavailable_model_catalog("kiro_identity_changed_during_discovery");
         }
+        if let Some(a) = attempt {
+            a.validated = Some(account);
+        }
         catalog
     }
 
@@ -9458,9 +9515,19 @@ impl ServerStateInner {
         model_id: &str,
         endpoint_override: Option<&str>,
         timeout: std::time::Duration,
-    ) -> Option<(String, Option<u64>)> {
+        incarnation: u64,
+        allow_refresh: bool,
+    ) -> Result<KiroAuthorizedModel, crate::proxy::ProxyError> {
+        use crate::proxy::ProxyError;
+        use reqwest::StatusCode;
+        let mut attempt = KiroCatalogAttempt {
+            incarnation,
+            allow_refresh,
+            refreshed: false,
+            validated: None,
+        };
         let catalog = self
-            .kiro_model_catalog(
+            .kiro_model_catalog_inner(
                 app,
                 provider_id,
                 provider_revision,
@@ -9469,13 +9536,64 @@ impl ServerStateInner {
                 expected_auth_identity_generation,
                 endpoint_override,
                 timeout,
+                Some(&mut attempt),
             )
             .await;
-        catalog
+        // An authoritative empty list is different from a failed discovery.
+        if catalog.fetched_at_ms.is_none() {
+            let (status, message) = match (catalog.source, catalog.failure_status) {
+                ("kiro_ide_version_unsupported", _) => (
+                    StatusCode::BAD_GATEWAY,
+                    "Kiro IDE version is no longer supported",
+                ),
+                ("kiro_token_refresh_failed" | "kiro_forced_refresh_failed", _)
+                | (_, Some(StatusCode::UNAUTHORIZED)) => (
+                    StatusCode::UNAUTHORIZED,
+                    "Kiro catalog authentication failed",
+                ),
+                (_, Some(StatusCode::FORBIDDEN)) => {
+                    (StatusCode::FORBIDDEN, "Kiro catalog access denied")
+                }
+                (_, Some(StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT)) => {
+                    (StatusCode::GATEWAY_TIMEOUT, "Kiro catalog timed out")
+                }
+                (_, Some(StatusCode::TOO_MANY_REQUESTS)) => {
+                    (StatusCode::TOO_MANY_REQUESTS, "Kiro catalog rate limited")
+                }
+                ("kiro_model_discovery_transient_without_cache", _) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Kiro catalog temporarily unavailable",
+                ),
+                ("kiro_model_access_unavailable", _) => {
+                    (StatusCode::BAD_GATEWAY, "Kiro catalog rejected the request")
+                }
+                _ => (
+                    StatusCode::CONFLICT,
+                    "Kiro catalog binding unavailable or changed",
+                ),
+            };
+            return Err(ProxyError {
+                status,
+                message: message.into(),
+            });
+        }
+        let account = attempt
+            .validated
+            .ok_or_else(|| ProxyError::conflict("Kiro catalog identity changed"))?;
+        let model = catalog
             .descriptors
-            .iter()
+            .into_iter()
             .find(|model| model.model_id.eq_ignore_ascii_case(model_id))
-            .map(|model| (model.model_id.clone(), model.max_input_tokens))
+            .ok_or_else(|| ProxyError {
+                status: StatusCode::BAD_REQUEST,
+                message: format!("Kiro model is not available to the bound account: {model_id}"),
+            })?;
+        Ok(KiroAuthorizedModel {
+            account,
+            model_id: model.model_id,
+            max_input_tokens: model.max_input_tokens,
+            refreshed: attempt.refreshed,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

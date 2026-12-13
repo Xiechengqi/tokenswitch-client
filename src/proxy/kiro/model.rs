@@ -160,7 +160,9 @@ fn resolve_authorized_model(
             "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna"
         ) {
         KiroReasoningShape::ReasoningEffort
-    } else if supports_claude_reasoning(&lower) {
+    } else if supports_claude_reasoning(&lower)
+        || (product == CodeWhispererProduct::Kiro && claude_55(&lower))
+    {
         KiroReasoningShape::ClaudeOutputConfig
     } else {
         KiroReasoningShape::None
@@ -187,6 +189,15 @@ pub(crate) fn fallback_context_window(
     if product == CodeWhispererProduct::Kiro && mapped == "grok-4.7" {
         return (500_000, KiroCapabilitySource::Static);
     }
+    if product == CodeWhispererProduct::Kiro
+        && (claude_55(&mapped)
+            || matches!(
+                mapped.as_str(),
+                "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna"
+            ))
+    {
+        return (LARGE_CLAUDE_CONTEXT_WINDOW, KiroCapabilitySource::Static);
+    }
     if mapped.starts_with("gpt-") {
         return (GPT_CONTEXT_WINDOW, KiroCapabilitySource::Static);
     }
@@ -207,6 +218,13 @@ pub(crate) fn fallback_context_window(
     (
         DEFAULT_CONTEXT_WINDOW,
         KiroCapabilitySource::ConservativeDefault,
+    )
+}
+
+fn claude_55(model: &str) -> bool {
+    matches!(
+        model,
+        "claude-opus-5.5" | "claude-sonnet-5.5" | "claude-haiku-5.5"
     )
 }
 
@@ -288,7 +306,8 @@ fn normalize_effort(raw: &str, model: &str) -> Result<&'static str, &'static str
     if effort == "none" && !model.starts_with("gpt-") {
         return Ok("high");
     }
-    let supports_xhigh = model.contains("opus-4.7")
+    let supports_xhigh = claude_55(model)
+        || model.contains("opus-4.7")
         || model.contains("opus-4.8")
         || model.contains("fable-5")
         || model.contains("mythos-5")
@@ -336,7 +355,7 @@ mod tests {
         );
         assert_eq!(
             fallback_context_window("gpt-5.6-sol", CodeWhispererProduct::Kiro).0,
-            272_000
+            1_000_000
         );
         assert_eq!(
             fallback_context_window("claude-opus-4.8", CodeWhispererProduct::Kiro).0,

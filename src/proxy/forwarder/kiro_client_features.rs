@@ -1,11 +1,27 @@
 #[derive(Default)]
 struct KiroFeatureAttempts {
+    compact: bool,
+    incarnation: std::sync::OnceLock<u64>,
     generations: std::sync::atomic::AtomicU32,
     recovery_used: AtomicBool,
     output_committed: AtomicBool,
 }
 
 impl KiroFeatureAttempts {
+    // Recreated accounts may have the same id and identity generation. Ordinary
+    // token rotation is allowed, changing the account instance mid-turn is not.
+    fn check_account(&self, accounts: &AccountStore, id: &str) -> Result<(), ProxyError> {
+        let current = accounts
+            .account_incarnation(id)
+            .ok_or_else(|| ProxyError::conflict("Kiro feature account unavailable"))?;
+        if *self.incarnation.get_or_init(|| current) != current {
+            return Err(ProxyError::conflict(
+                "Kiro feature account changed during request",
+            ));
+        }
+        Ok(())
+    }
+
     fn recovery_available(&self) -> bool {
         !self.output_committed.load(Ordering::SeqCst) && !self.recovery_used.load(Ordering::SeqCst)
     }
@@ -25,6 +41,29 @@ struct KiroFeatureReceipt {
 }
 
 impl KiroFeatureReceipt {
+    fn ordinary(
+        state: &ServerState,
+        stored: &StoredProvider,
+        context: &UsageLogContext,
+        model: &UsageModelMetadata,
+        started: Instant,
+    ) -> Self {
+        let attempts = Arc::new(KiroFeatureAttempts::default());
+        attempts
+            .generations
+            .store(context.attempt_count.unwrap_or(1), Ordering::SeqCst);
+        Self {
+            state: state.clone(),
+            stored: stored.clone(),
+            context: Some(context.clone()),
+            model: model.clone(),
+            started,
+            usage: TokenUsage::default(),
+            attempts,
+            supplemental: false,
+        }
+    }
+
     fn new(
         options: &ClaudeKiroForwardOptions,
         canonical: &kiro_provider::CanonicalRequest,
@@ -238,7 +277,10 @@ async fn forward_kiro_client_features(
     mut options: ClaudeKiroForwardOptions,
     operation: kiro::client_features::Operation,
 ) -> Result<Response, ProxyError> {
-    let attempts = Arc::new(KiroFeatureAttempts::default());
+    let attempts = Arc::new(KiroFeatureAttempts {
+        compact: matches!(operation, kiro::client_features::Operation::Compact),
+        ..Default::default()
+    });
     options.feature_attempts = Some(attempts.clone());
     let mut source: Value = serde_json::from_slice(&options.body)
         .map_err(|error| ProxyError::bad_request(error.to_string()))?;
@@ -406,11 +448,14 @@ async fn execute_kiro_client_features(
         .map_err(|error| error.into_proxy_error())?;
     let mut presentation = Vec::new();
     let mut usage = json!({});
+    let mut credit_conflict = false;
     let mut search_ids = std::collections::HashSet::new();
     let mut searches_used = 0;
     let mut emitted = 0;
     let compact = matches!(operation, kiro::client_features::Operation::Compact);
-    for round in 0..=kiro::client_features::MAX_SEARCH_ROUNDS {
+    let attempts = options.feature_attempts.as_ref().expect("feature request");
+    let mut round = 0;
+    while round <= kiro::client_features::MAX_SEARCH_ROUNDS {
         if !compact
             && (round == kiro::client_features::MAX_SEARCH_ROUNDS
                 || searches_used == search_policy.max_uses)
@@ -440,6 +485,7 @@ async fn execute_kiro_client_features(
         })
         .await?;
         let status = response.status();
+        let headers = response.headers().clone();
         let bytes = axum::body::to_bytes(
             response.into_body(),
             PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
@@ -470,32 +516,47 @@ async fn execute_kiro_client_features(
                 "role":"assistant","model":canonical.response_model,"content":[],"usage":{},
                 "stop_reason":"model_context_window_exceeded"})
         } else {
-            return Err(ProxyError {
-                status,
-                message: "Kiro model round failed".into(),
-            });
+            return Err(kiro::errors::failure(status, &headers, &bytes));
         };
-        kiro::client_features::append_usage(&mut usage, &message["usage"]);
+        kiro::client_features::append_usage(&mut usage, &message["usage"], &mut credit_conflict);
         if compact {
-            if round == 0
-                && message["stop_reason"] == "model_context_window_exceeded"
-                && options
-                    .feature_attempts
-                    .as_ref()
-                    .is_some_and(|a| a.recovery_available())
-                && kiro::client_features::bound_compact_tool_outputs(&mut canonical.request_body)
-            {
-                options
-                    .feature_attempts
-                    .as_ref()
-                    .expect("feature request")
-                    .recovery_used
-                    .store(true, Ordering::SeqCst);
-                continue;
+            if attempts.recovery_available() {
+                let retry = match message["stop_reason"].as_str() {
+                    Some("model_context_window_exceeded") => {
+                        kiro::client_features::bound_compact_tool_outputs(
+                            &mut canonical.request_body,
+                        )
+                    }
+                    Some("tool_use") => {
+                        kiro::client_features::inert_compact_history(&mut canonical.request_body);
+                        true
+                    }
+                    _ => false,
+                };
+                if retry {
+                    if let Some(memory) = &retained {
+                        memory
+                            .resize(retained_json_bytes(&canonical.request_body).saturating_mul(2))
+                            .map_err(|e| e.into_proxy_error())?;
+                    }
+                    attempts.recovery_used.store(true, Ordering::SeqCst);
+                    tracing::debug!(reason = ?message["stop_reason"], "Kiro summary recovery");
+                    continue;
+                }
             }
             message["usage"] = usage;
             let response = kiro::client_features::compact_response(&message)?;
             return own_kiro_feature_message(response, response_memory);
+        }
+        if searches_used > 0 && kiro::client_features::empty_continuation(&message) {
+            if attempts.recovery_available() && emitted == 0 {
+                // Retry only the final generation, never execute the MCP call twice.
+                attempts.recovery_used.store(true, Ordering::SeqCst);
+                continue;
+            }
+            return Err(ProxyError::bad_gateway(
+                "Kiro returned an empty search continuation",
+            ));
         }
         let calls = kiro::client_features::search_calls(&message)?;
         if calls.is_empty() || message["stop_reason"] == "refusal" {
@@ -584,6 +645,8 @@ async fn execute_kiro_client_features(
             .expect("canonical messages");
         messages.push(json!({"role":"assistant","content":message["content"]}));
         messages.push(json!({"role":"user","content":results}));
+        round += 1;
+        canonical.request_body["tool_choice"] = json!({"type":"auto"});
         if let Some(memory) = &retained {
             memory
                 .resize(
@@ -620,7 +683,7 @@ async fn execute_kiro_hosted_search(
             options.route.app(),
         )
         .await?;
-        options.execution.materialize_auth(&accounts)?;
+        attempts.check_account(&accounts, account_id)?;
         let account = accounts
             .find_for_provider(provider_type, Some(account_id))
             .ok_or_else(|| ProxyError::bad_request("Kiro bound account is unavailable"))?;
@@ -656,6 +719,7 @@ async fn execute_kiro_hosted_search(
         {
             attempts.recovery_used.store(true, Ordering::SeqCst);
             drop(response);
+            attempts.check_account(&options.state.accounts_snapshot().await, account_id)?;
             options
                 .state
                 .refresh_managed_account_now_for_generation(provider_type, account_id, generation)
@@ -696,18 +760,20 @@ async fn execute_kiro_hosted_search(
                 ProviderOutcome::from_status(status.as_u16()),
             )
             .await;
-            return Err(ProxyError {
+            return Err(kiro::errors::failure(
                 status,
-                message: "Kiro hosted search failed".into(),
-            });
+                &response_headers,
+                &decoded.body,
+            ));
         }
-        revalidate_execution_before_account_lease(
+        let current = revalidate_execution_before_account_lease(
             &options.state,
             &options.execution,
             options.request_context.share_id.as_deref(),
             options.route.app(),
         )
         .await?;
+        attempts.check_account(&current, account_id)?;
         let memory = options
             .request_memory
             .as_ref()

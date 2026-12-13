@@ -167,9 +167,9 @@ function generations(value) {
   };
 }
 
-function scopeDigest(value) {
+function scopeDigest(value, revision = 1) {
   const scopedGenerations = generations(value);
-  return digest("tokenswitch-client:kiro-real-scope:v1", {
+  return digest(`tokenswitch-client:kiro-real-scope:v${revision}`, {
     authKind: value.authKind,
     region: value.region,
     targetCommit,
@@ -182,7 +182,7 @@ function scopeDigest(value) {
     sessionDigest: sessionDigest(value),
     model: value.model,
     catalogs: value.catalogs,
-    harnessRevision: 1,
+    harnessRevision: revision,
   });
 }
 
@@ -558,6 +558,61 @@ async function runFixture(value, options = {}, receiptOverrides = {}) {
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }
+
+function receiptV2(value) {
+  const latest = receipt(value, {
+    schemaVersion: 2,
+    harnessRevision: 2,
+    scopeDigest: scopeDigest(value, 2),
+  });
+  latest.decisions.compactRuntime = "dedicated_summary_round";
+  delete latest.checks.compact_zero_upstream;
+  delete latest.bodyHashes.compact_rejection;
+  for (const name of [
+    "catalog_refresh_first_generation_identity",
+    "model_capacity_no_account_cooldown",
+    "chat_usage_without_client_usage",
+    "cancel_verified_usage",
+    "compact_summary_and_restore",
+    "compact_inert_history_recovery",
+    "hosted_search_empty_result",
+  ]) {
+    latest.checks[name] = "pass";
+  }
+  for (const name of ["compact_summary", "compact_continuation", "hosted_search"]) {
+    latest.bodyHashes[name] = digest("kiro-v2-fixture", name);
+  }
+  latest.measurements.compactRuns = 1;
+  latest.measurements.searchRuns = 1;
+  return latest;
+}
+
+test("Kiro V2 validates summary, search, recovery and metering evidence separately from V1", async (t) => {
+  for (const authKind of authKinds) {
+    for (const region of regions) {
+      await t.test(`${authKind}/${region}`, async () => {
+        const value = fixture(authKind, region);
+        const { result } = await runFixture(value, {}, receiptV2(value));
+        assert.equal(result.code, 0, result.stderr);
+        assert.match(result.stdout, /verificationState=contract_verified/);
+        assert.match(result.stdout, /liveState=live_pending/);
+      });
+    }
+  }
+  const value = fixture("builder_id", "us-east-1");
+  const latest = receiptV2(value);
+  for (const overrides of [
+    { scopeDigest: scopeDigest(value) },
+    { decisions: expectedDecisions(value) },
+    { checks: { ...latest.checks, compact_inert_history_recovery: "missing" } },
+    { bodyHashes: { ...latest.bodyHashes, compact_rejection: digest("old", "compact") } },
+    { measurements: { ...latest.measurements, searchRuns: 0 } },
+  ]) {
+    const { result } = await runFixture(value, {}, { ...latest, ...overrides });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /details redacted/);
+  }
+});
 
 test("Kiro receipt harness reports missing scope inputs without claiming live evidence", async () => {
   const value = fixture("builder_id", "us-east-1");

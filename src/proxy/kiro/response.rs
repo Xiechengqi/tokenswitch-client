@@ -95,37 +95,73 @@ impl StopReason {
 pub(super) struct ThinkingParser {
     pending: String,
     inside: bool,
+    quote: Option<char>,
+    escaped: bool,
+    ticks: usize,
+    previous_word: bool,
 }
 
 impl ThinkingParser {
     pub(super) fn push(&mut self, text: &str, finish: bool) -> Vec<(bool, String)> {
         self.pending.push_str(text);
         let mut output = Vec::new();
-        loop {
-            let tag = if self.inside {
-                "</thinking>"
-            } else {
-                "<thinking>"
-            };
-            if let Some(index) = self.pending.find(tag) {
-                if index > 0 {
-                    output.push((self.inside, self.pending[..index].to_string()));
+        let mut start = 0;
+        let mut cursor = 0;
+        while cursor < self.pending.len() {
+            let rest = &self.pending[cursor..];
+            let ch = rest.chars().next().expect("character boundary");
+            if self.escaped {
+                self.escaped = false;
+            } else if ch == '\u{60}' && self.quote.is_none() {
+                let run = rest.bytes().take_while(|b| *b == 96).count();
+                if !finish && run == rest.len() && run < 3 {
+                    break;
                 }
-                self.pending.drain(..index + tag.len());
-                self.inside = !self.inside;
+                if self.ticks == 0 {
+                    self.ticks = run.min(3);
+                } else if run >= self.ticks {
+                    self.ticks = 0;
+                }
+                cursor += run;
+                self.previous_word = false;
                 continue;
+            } else if self.ticks == 0 {
+                if ch == '\\' {
+                    self.escaped = true;
+                } else if let Some(quote) = self.quote {
+                    if ch == quote || ch == '\n' {
+                        self.quote = None;
+                    }
+                } else if ch == '"' || (ch == '\'' && !self.previous_word) {
+                    self.quote = Some(ch);
+                } else if ch == '<' {
+                    let tag = if self.inside {
+                        "</thinking>"
+                    } else {
+                        "<thinking>"
+                    };
+                    if rest.starts_with(tag) {
+                        if cursor > start {
+                            output.push((self.inside, self.pending[start..cursor].to_string()));
+                        }
+                        self.inside = !self.inside;
+                        cursor += tag.len();
+                        start = cursor;
+                        self.previous_word = false;
+                        continue;
+                    }
+                    if !finish && tag.starts_with(rest) {
+                        break;
+                    }
+                }
             }
-            let held = if finish {
-                0
-            } else {
-                super::marker_suffix_len(&self.pending, tag)
-            };
-            let end = self.pending.len() - held;
-            if end > 0 {
-                output.push((self.inside, self.pending.drain(..end).collect()));
-            }
-            break;
+            cursor += ch.len_utf8();
+            self.previous_word = ch.is_alphanumeric();
         }
+        if cursor > start {
+            output.push((self.inside, self.pending[start..cursor].to_string()));
+        }
+        self.pending.drain(..cursor);
         output
     }
 

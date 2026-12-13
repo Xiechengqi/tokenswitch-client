@@ -2,6 +2,7 @@
 
 pub(crate) mod client_features;
 mod endpoint;
+pub(crate) mod errors;
 pub(crate) mod history;
 mod image;
 use history::{history_reasoning_content, pair_orphaned_tool_uses, preserve_resent_tool_results};
@@ -14,6 +15,7 @@ pub(crate) mod wire;
 use crate::domain::accounts::store::Account;
 use crate::domain::providers::amazon_q::AMAZON_Q_RUNTIME_REGIONS;
 use crate::domain::providers::model::ProviderType;
+use crate::domain::usage::store::TokenUsage;
 use crate::proxy::request_memory::{
     retained_json_bytes, RequestMemoryBudget, RequestMemoryComponent, RequestMemoryError,
     RequestMemoryReservation,
@@ -141,6 +143,10 @@ pub(crate) struct KiroToolNameRegistry {
     schemas: HashMap<String, Value>,
     suppress_thinking: bool,
     tools_disabled: bool,
+    pub(crate) summary_only: bool,
+    enforce_declarations: bool,
+    history_only: HashSet<String>,
+    require_tool: bool,
     allow_clean_eof: bool,
     incremental_tools: bool,
     structured_schema: Option<Value>,
@@ -180,10 +186,18 @@ impl KiroToolNameRegistry {
         if self.original_names.contains(upstream_name) {
             return Ok(upstream_name.to_string());
         }
+        if self.enforce_declarations && self.history_only.contains(upstream_name) {
+            return Err(kiro_wire_contract_error(
+                "Kiro attempted an unavailable historical tool",
+            ));
+        }
         match self.namespaced_children.get(upstream_name) {
             Some(candidates) if candidates.len() == 1 => Ok(candidates[0].clone()),
             Some(candidates) if candidates.len() > 1 => Err(kiro_wire_contract_error(
                 "Kiro returned an ambiguous bare tool name for multiple current request declarations",
+            )),
+            _ if self.enforce_declarations => Err(kiro_wire_contract_error(
+                "Kiro returned a tool outside the current declarations",
             )),
             _ => Ok(upstream_name.to_string()),
         }
@@ -248,6 +262,17 @@ impl KiroToolNameRegistry {
                     .saturating_add(retained_json_bytes(schema))
             }))
             .saturating_add(map_bytes(&self.upstream_to_original))
+            .saturating_add(
+                self.history_only
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>() + 16),
+            )
+            .saturating_add(
+                self.history_only
+                    .iter()
+                    .map(String::capacity)
+                    .sum::<usize>(),
+            )
             .saturating_add(
                 self.original_names
                     .capacity()
@@ -800,6 +825,15 @@ fn anthropic_to_kiro_request_with_catalog(
                             .is_some_and(read_schema_declares_pages)
                 })
             });
+    let kiro = account.product == CodeWhispererProduct::Kiro;
+    let tool_mode = if kiro
+        && tool_mode == ToolCompatibilityMode::ClaudeCode
+        && requires_raw_tools(body, messages)
+    {
+        ToolCompatibilityMode::Raw
+    } else {
+        tool_mode
+    };
     if tool_mode == ToolCompatibilityMode::ClaudeCode
         && contains_colliding_builtin_tool_inputs(messages, raw_read)
     {
@@ -817,12 +851,44 @@ fn anthropic_to_kiro_request_with_catalog(
         choice.as_str() == Some("none")
             || choice.get("type").and_then(Value::as_str) == Some("none")
     });
+    let choice = body.get("tool_choice");
+    let kind = choice.and_then(|v| v.as_str().or_else(|| v["type"].as_str()));
+    tool_name_registry.enforce_declarations = kiro;
+    tool_name_registry.require_tool =
+        kiro && matches!(kind, Some("tool" | "any" | "required" | "function"));
+    let selected;
+    let declarations = if kiro && matches!(kind, Some("tool" | "function")) {
+        let name = choice
+            .and_then(|v| {
+                v["name"]
+                    .as_str()
+                    .or_else(|| v.pointer("/function/name")?.as_str())
+            })
+            .ok_or_else(|| ProxyError::bad_request("Kiro tool_choice requires a name"))?;
+        selected = Value::Array(
+            body["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|tool| tool["name"] == name)
+                .cloned()
+                .collect(),
+        );
+        Some(&selected)
+    } else {
+        body.get("tools").filter(|_| !no_tools)
+    };
     let mut tools = convert_tools(
-        body.get("tools").filter(|_| !no_tools),
+        declarations,
         &mut tool_name_map,
         &mut tool_name_registry,
         tool_mode,
     )?;
+    if tool_name_registry.require_tool && tools.is_empty() {
+        return Err(ProxyError::bad_request(
+            "Kiro tool_choice has no matching declaration",
+        ));
+    }
     let mut names = KiroRequestToolNames {
         product: account.product,
         mode: tool_mode,
@@ -842,7 +908,7 @@ fn anthropic_to_kiro_request_with_catalog(
         results.extend(pair_orphaned_tool_uses(&mut history, &orphaned));
         results
     };
-    add_missing_history_tools(&mut tools, &history);
+    add_missing_history_tools(&mut tools, &history, &mut tool_name_registry.history_only);
     tool_name_registry.configure_response(body);
     if account.product == CodeWhispererProduct::Kiro {
         static POLICY: OnceLock<Result<bool, &'static str>> = OnceLock::new();
@@ -938,6 +1004,26 @@ fn contains_colliding_builtin_tool_inputs(messages: &[Value], raw_read: bool) ->
                 })
             })
     })
+}
+
+pub(crate) fn resolve_kiro_alias(model: &str, body: &mut Value) -> Option<String> {
+    let normalized = model::normalize_known_model(model);
+    if let Some(id) = normalized.as_deref() {
+        let capabilities = model::resolve_catalog_authorized(id, None, CodeWhispererProduct::Kiro);
+        if capabilities.reasoning_shape != model::KiroReasoningShape::None {
+            if model.to_ascii_lowercase().ends_with("-thinking")
+                && body.get("thinking").is_none()
+                && body
+                    .pointer("/output_config/effort")
+                    .and_then(Value::as_str)
+                    != Some("none")
+            {
+                body["thinking"] = json!({"type":"adaptive"});
+            }
+            return normalized;
+        }
+    }
+    resolve_model(model)
 }
 
 pub(crate) fn resolve_model(model: &str) -> Option<String> {
@@ -1064,6 +1150,49 @@ fn looks_uuid_like(input: &str) -> bool {
             .all(|(index, byte)| [8, 13, 18, 23].contains(&index) || byte.is_ascii_hexdigit())
 }
 
+// A single mapping must be lossless for both declarations and historical uses.
+// A literal built-in wire name can otherwise shadow a client tool of the same name.
+fn requires_raw_tools(body: &Value, messages: &[Value]) -> bool {
+    let mut mapped = HashMap::new();
+    let declarations = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    let history = messages
+        .iter()
+        .filter(|msg| msg["role"] == "assistant")
+        .filter_map(|msg| msg["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_use");
+    for tool in declarations.chain(history) {
+        let Some(name) = tool["name"].as_str() else {
+            continue;
+        };
+        let builtin = tool_bridge::builtin_name(name, ToolCompatibilityMode::ClaudeCode);
+        if let Some(kiro_name) = builtin {
+            if tool_bridge::schema_needs_raw(kiro_name, &tool["input_schema"])
+                || tool_bridge::schema_has_key_collision(name, &tool["input_schema"])
+                || tool.pointer("/input/explanation").is_some()
+                || (kiro_name == "read_file"
+                    && ["start_line", "end_line"]
+                        .iter()
+                        .any(|key| tool["input"].get(*key).is_some()))
+            {
+                return true;
+            }
+        }
+        let wire = builtin.unwrap_or(name).to_ascii_lowercase();
+        if mapped
+            .insert(wire, name)
+            .is_some_and(|previous| previous != name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn convert_tools(
     tools: Option<&Value>,
     tool_name_map: &mut HashMap<String, String>,
@@ -1079,10 +1208,6 @@ fn convert_tools(
         let Some(name) = tool.get("name").and_then(Value::as_str) else {
             continue;
         };
-        if tool_mode == ToolCompatibilityMode::ClaudeCode && name.eq_ignore_ascii_case("fs_append")
-        {
-            continue;
-        }
         let tool_mode = if name.eq_ignore_ascii_case("Read")
             && (tool
                 .get("input_schema")
@@ -1112,8 +1237,9 @@ fn convert_tools(
         }
         let mapped_name = map_tool_name(name, tool_name_map, tool_mode);
         if !mapped_names.insert(mapped_name.to_ascii_lowercase()) {
-            tracing::warn!(tool = %name, mapped_tool = %mapped_name, "dropping duplicate Kiro tool after name mapping");
-            continue;
+            return Err(ProxyError::bad_request(
+                "Kiro tool declarations have conflicting wire names",
+            ));
         }
         tool_name_registry.register(&mapped_name, name);
         let mut description = tool
@@ -1351,10 +1477,7 @@ fn shorten_tool_name(name: &str) -> String {
     let hash_hex = format!("{digest:x}");
     let hash_suffix = &hash_hex[..8];
     let prefix_max = TOOL_NAME_MAX_LEN - 1 - 8;
-    let prefix = match name.char_indices().nth(prefix_max) {
-        Some((idx, _)) => &name[..idx],
-        None => name,
-    };
+    let prefix = &name[..name.floor_char_boundary(prefix_max)];
     format!("{prefix}_{hash_suffix}")
 }
 
@@ -1374,7 +1497,7 @@ fn map_tool_name(
     if let Some(mapped) = tool_bridge::map_name(name, tool_mode, tool_name_map) {
         return mapped;
     }
-    if name.chars().count() <= TOOL_NAME_MAX_LEN {
+    if name.len() <= TOOL_NAME_MAX_LEN {
         return name.to_string();
     }
     let short = shorten_tool_name(name);
@@ -1692,7 +1815,11 @@ fn validate_tool_pairing(
     (filtered, unpaired)
 }
 
-fn add_missing_history_tools(tools: &mut Vec<Value>, history: &[Value]) {
+fn add_missing_history_tools(
+    tools: &mut Vec<Value>,
+    history: &[Value],
+    history_only: &mut HashSet<String>,
+) {
     let mut existing_names: HashSet<String> = tools
         .iter()
         .filter_map(|tool| {
@@ -1715,10 +1842,11 @@ fn add_missing_history_tools(tools: &mut Vec<Value>, history: &[Value]) {
                 continue;
             };
             if existing_names.insert(name.to_ascii_lowercase()) {
+                history_only.insert(name.to_owned());
                 missing.push(json!({
                     "toolSpecification": {
                         "name": name,
-                        "description": name,
+                        "description": "Unavailable historical tool. Do not call it.",
                         "inputSchema": {
                             "json": {
                                 "type": "object",
@@ -2228,8 +2356,41 @@ fn canonical_prompt_cache_value(value: &Value) -> Value {
     }
 }
 
+/// Diagnostics only. No content, arguments or digests leave the request.
+#[derive(Default)]
+struct RepeatedText {
+    previous: Option<u64>,
+    run: u32,
+}
+
+impl RepeatedText {
+    fn observe(&mut self, chunk: &str) {
+        use std::hash::{Hash, Hasher};
+        if !tracing::enabled!(tracing::Level::DEBUG) || chunk.len() < 32 {
+            self.previous = None;
+            self.run = 0;
+            return;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        chunk.hash(&mut hasher);
+        let key = hasher.finish();
+        self.run = if self.previous.replace(key) == Some(key) {
+            self.run.saturating_add(1)
+        } else {
+            1
+        };
+        if self.run == 3 {
+            tracing::debug!(
+                bytes = chunk.len(),
+                "Kiro repeated a text fragment three times"
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct SseBuilder {
+    repeated_text: RepeatedText,
     timing: Option<ForwardTiming>,
     message_id: String,
     model: String,
@@ -2239,6 +2400,7 @@ struct SseBuilder {
     thinking_index: Option<i32>,
     thinking_stopped: bool,
     pending_thinking_signature: Option<String>,
+    native_thinking: bool,
     next_index: i32,
     tool_indices: HashMap<String, i32>,
     tool_names: HashMap<String, String>,
@@ -2322,6 +2484,7 @@ impl SseBuilder {
         if self.stop_reason.is_refusal() {
             return out;
         }
+        self.repeated_text.observe(text);
         for (is_thinking, text) in self.thinking_parser.push(text, false) {
             if is_thinking {
                 out.extend(self.thinking_delta(&text));
@@ -2380,10 +2543,17 @@ impl SseBuilder {
         if self.stop_reason.is_refusal() {
             return Vec::new();
         }
+        let mut out = if self.native_thinking {
+            Vec::new()
+        } else {
+            self.stop_thinking_block()
+        };
+        self.native_thinking = true;
         if let Some(signature) = reasoning_signature(payload) {
             self.pending_thinking_signature = Some(signature.to_string());
         }
-        self.thinking_delta(reasoning_text(payload).unwrap_or(""))
+        out.extend(self.emit_thinking_delta(reasoning_text(payload).unwrap_or("")));
+        out
     }
 
     fn redacted_thinking_block(&mut self, data: &str) -> Vec<Bytes> {
@@ -2417,6 +2587,18 @@ impl SseBuilder {
     }
 
     fn thinking_delta(&mut self, text: &str) -> Vec<Bytes> {
+        let mut out = if self.native_thinking {
+            self.stop_thinking_block()
+        } else {
+            Vec::new()
+        };
+        self.native_thinking = false;
+        self.pending_thinking_signature = None;
+        out.extend(self.emit_thinking_delta(text));
+        out
+    }
+
+    fn emit_thinking_delta(&mut self, text: &str) -> Vec<Bytes> {
         if text.is_empty() {
             return Vec::new();
         }
@@ -2582,8 +2764,12 @@ impl SseBuilder {
             ));
         }
         self.output_tokens += estimate_tokens(&name) + estimate_tokens(&input);
-        self.seen_tool_signatures
-            .insert(tool_signature(&name, &parsed_input));
+        if !self
+            .seen_tool_signatures
+            .insert(tool_signature(&name, &parsed_input))
+        {
+            tracing::debug!("Repeated Kiro tool arguments in one generation");
+        }
         out.push(self.observed_sse(
             "content_block_stop",
             json!({"type":"content_block_stop","index":index}),
@@ -2598,6 +2784,14 @@ impl SseBuilder {
             events.extend(self.completed_tool_events(id, kiro_name, name, input)?);
         }
         events.extend(self.final_events());
+        if self.tool_name_registry.require_tool
+            && self.tool_indices.is_empty()
+            && self.stop_reason.finish(false) == "end_turn"
+        {
+            return Err(kiro_wire_contract_error(
+                "Kiro did not invoke the required tool",
+            ));
+        }
         if self.next_index == 0 && !self.tool_errors.is_empty() && !self.stop_reason.is_refusal() {
             return Err(self.tool_errors.remove(0));
         }
@@ -2891,7 +3085,12 @@ impl std::error::Error for KiroToolJsonError {}
 
 impl From<wire::WireError> for KiroToolJsonError {
     fn from(error: wire::WireError) -> Self {
-        let code = error.code();
+        let code = match &error {
+            wire::WireError::Upstream {
+                code: Some(code), ..
+            } => errors::known(code).unwrap_or_else(|| error.code()),
+            _ => error.code(),
+        };
         // AWS diagnostics, event names, and header names are untrusted. They
         // may echo request credentials, so never put them on the client rail.
         let message = match &error {
@@ -2960,6 +3159,16 @@ impl ToolJsonAccumulator {
                 "Kiro toolUseEvent changed the name for a toolUseId",
             ));
         }
+        if tool_name_registry.enforce_declarations
+            && !name.is_empty()
+            && self
+                .pending
+                .get(tool_use_id)
+                .is_none_or(|(existing, _)| existing.is_empty())
+        {
+            // Check the first named fragment before buffering or exposing any arguments.
+            tool_name_registry.resolve(name)?;
+        }
         let buffered_bytes = self.buffered_bytes.saturating_add(input.len());
         if buffered_bytes > self.max_buffered_bytes {
             return Err(KiroToolJsonError::Limit {
@@ -3002,6 +3211,19 @@ impl ToolJsonAccumulator {
                 message: error.to_string(),
             })?
         };
+        if tool_name_registry.needs_input_rewrite(&kiro_name)
+            && (tool_bridge::input_has_key_collision(&original_name, &parsed)
+                || (kiro_name == "read_file"
+                    && [("start_line", "offset"), ("end_line", "limit")]
+                        .iter()
+                        .any(|(wire, client)| {
+                            parsed.get(*wire).is_some() && parsed.get(*client).is_some()
+                        })))
+        {
+            return Err(kiro_wire_contract_error(
+                "Kiro returned conflicting mapped tool arguments",
+            ));
+        }
         self.completed.insert(tool_use_id.to_string());
         Ok(Some((
             tool_use_id.to_string(),
@@ -3310,7 +3532,22 @@ pub(crate) fn kiro_event_stream_to_claude_sse_scoped_with_timeouts_and_context_w
         idle_timeout,
         context_window,
         None,
+        StreamObservation::default(),
     )
+}
+
+// A cancellation can occur inside stream.next(), before another SSE chunk exists.
+#[derive(Default, Clone)]
+pub(crate) struct StreamObservation(std::sync::Arc<std::sync::Mutex<Option<TokenUsage>>>);
+
+impl StreamObservation {
+    pub(crate) fn snapshot(&self) -> Option<TokenUsage> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn observe(&self, usage: TokenUsage) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(usage);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3324,6 +3561,7 @@ pub(crate) fn kiro_event_stream_to_claude_sse_with_request_memory(
     idle_timeout: Option<Duration>,
     context_window: u64,
     request_memory: Option<RequestMemoryBudget>,
+    observation: StreamObservation,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     let prompt_cache_usage = compute_kiro_prompt_cache_usage_with_memory(
         request_body,
@@ -3332,7 +3570,7 @@ pub(crate) fn kiro_event_stream_to_claude_sse_with_request_memory(
     );
     let mut tool_name_registry = tool_name_registry;
     tool_name_registry.configure_response(request_body);
-    kiro_event_stream_to_anthropic_sse(
+    observed_event_stream(
         stream,
         model,
         tool_name_registry,
@@ -3341,9 +3579,11 @@ pub(crate) fn kiro_event_stream_to_claude_sse_with_request_memory(
         idle_timeout,
         context_window,
         request_memory,
+        observation,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn kiro_event_stream_to_anthropic_sse(
     stream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -3354,6 +3594,31 @@ fn kiro_event_stream_to_anthropic_sse(
     idle_timeout: Option<Duration>,
     context_window: u64,
     request_memory: Option<RequestMemoryBudget>,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    observed_event_stream(
+        stream,
+        model,
+        tool_name_registry,
+        prompt_cache_usage,
+        first_frame_deadline,
+        idle_timeout,
+        context_window,
+        request_memory,
+        StreamObservation::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observed_event_stream(
+    stream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    model: String,
+    tool_name_registry: KiroToolNameRegistry,
+    prompt_cache_usage: Result<KiroPromptCacheUsage, std::io::Error>,
+    first_frame_deadline: Option<tokio::time::Instant>,
+    idle_timeout: Option<Duration>,
+    context_window: u64,
+    request_memory: Option<RequestMemoryBudget>,
+    observation: StreamObservation,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let prompt_cache_usage = prompt_cache_usage?;
@@ -3392,13 +3657,12 @@ fn kiro_event_stream_to_anthropic_sse(
             let Some(chunk) = next else {
                 break;
             };
-            let chunk = chunk.map_err(|e| std::io::Error::other(e.to_string()))?;
+            let chunk = chunk.map_err(|_| std::io::Error::other("[KIRO_UPSTREAM_STREAM_ERROR] Kiro transport interrupted"))?;
             if let Some(memory) = stream_memory.as_ref() {
                 memory.preflight_feed(&decoder, chunk.len())?;
             }
-            let frames = decoder
-                .feed(&chunk)
-                .map_err(|error| kiro_stream_io_error(error.into()))?;
+            let mut frames = Vec::new();
+            let decoded = decoder.feed_verified(&chunk, &mut frames);
             if let Some(memory) = stream_memory.as_ref() {
                 memory.after_decode(&decoder, chunk.len(), &frames)?;
             }
@@ -3417,6 +3681,7 @@ fn kiro_event_stream_to_anthropic_sse(
                 }
                 let event = wire::parse_event(frame)
                     .map_err(|error| kiro_stream_io_error(error.into()))?;
+                let is_usage = matches!(&event, wire::Event::Usage { .. });
                 let output = if matches!(&event, wire::Event::End) {
                     saw_end = true;
                     if let Some(timing) = &timing { timing.observe_terminal(TimingResult::Complete); }
@@ -3424,6 +3689,9 @@ fn kiro_event_stream_to_anthropic_sse(
                 } else {
                     process_event_to_sse(&mut builder, event).map_err(kiro_stream_io_error)?
                 };
+                if is_usage {
+                    observation.observe(builder.usage.verified_usage());
+                }
                 if let Some(memory) = stream_memory.as_ref() {
                     memory.after_event(&builder)?;
                 }
@@ -3435,6 +3703,7 @@ fn kiro_event_stream_to_anthropic_sse(
                     yield Ok(bytes);
                 }
             }
+            decoded.map_err(|error| kiro_stream_io_error(error.into()))?;
             if let Some(memory) = stream_memory.as_ref() {
                 memory.release_decoded_frames(&decoder)?;
             }
@@ -3495,6 +3764,7 @@ fn kiro_event_stream_to_anthropic_sse(
         if let Some(memory) = stream_memory.as_ref() {
             memory.after_event(&builder)?;
         }
+        observation.observe(builder.usage.final_usage(builder.output_tokens).tokens());
         for bytes in final_events {
             let bytes = match stream_memory.as_ref() {
                 Some(memory) => memory.retain_output(bytes)?,
@@ -3642,6 +3912,9 @@ fn kiro_event_bytes_to_anthropic_json_with_context_window(
     frames.extend(decoder.finish()?);
     let mut text = String::new();
     let mut thinking = String::new();
+    let mut tagged_thinking = String::new();
+    let mut repeated_text = RepeatedText::default();
+    let mut unexpected_summary_tool = false;
     let mut thinking_parser = response::ThinkingParser::default();
     let mut stop_reason = response::StopReason::default();
     let mut thinking_signature = None;
@@ -3666,9 +3939,10 @@ fn kiro_event_bytes_to_anthropic_json_with_context_window(
                 if stop_reason.is_refusal() {
                     continue;
                 }
+                repeated_text.observe(&chunk);
                 for (is_thinking, text_chunk) in thinking_parser.push(&chunk, false) {
                     if is_thinking {
-                        thinking.push_str(&text_chunk);
+                        tagged_thinking.push_str(&text_chunk);
                     } else {
                         for visible in tool_leak_filter.push_text(&text_chunk, false) {
                             text.push_str(&visible);
@@ -3696,6 +3970,11 @@ fn kiro_event_bytes_to_anthropic_json_with_context_window(
                 if stop_reason.is_refusal() {
                     continue;
                 }
+                if tool_name_registry.summary_only {
+                    // Validate the entire stream before deciding whether recovery is safe.
+                    unexpected_summary_tool = true;
+                    continue;
+                }
                 if tool_name_registry.tools_disabled {
                     return Err(kiro_wire_contract_error(
                         "Kiro returned a tool call while tools are disabled",
@@ -3708,7 +3987,9 @@ fn kiro_event_bytes_to_anthropic_json_with_context_window(
                     Ok(Some((id, kiro_name, name, parsed_input))) => {
                         let parsed_input =
                             tool_name_registry.restore_input(&kiro_name, parsed_input);
-                        seen_tool_signatures.insert(tool_signature(&name, &parsed_input));
+                        if !seen_tool_signatures.insert(tool_signature(&name, &parsed_input)) {
+                            tracing::debug!("Repeated Kiro tool arguments in one generation");
+                        }
                         tools.push((id, name, parsed_input));
                     }
                     Ok(None) => {}
@@ -3739,6 +4020,7 @@ fn kiro_event_bytes_to_anthropic_json_with_context_window(
         && !(tool_name_registry.allow_clean_eof
             && (!text.is_empty()
                 || !thinking.is_empty()
+                || !tagged_thinking.is_empty()
                 || !tools.is_empty()
                 || !tool_accumulator.pending.is_empty()))
     {
@@ -3759,7 +4041,7 @@ fn kiro_event_bytes_to_anthropic_json_with_context_window(
     }
     for (is_thinking, text_chunk) in thinking_parser.push("", true) {
         if is_thinking {
-            thinking.push_str(&text_chunk);
+            tagged_thinking.push_str(&text_chunk);
         } else {
             for visible in tool_leak_filter.push_text(&text_chunk, false) {
                 text.push_str(&visible);
@@ -3778,6 +4060,12 @@ fn kiro_event_bytes_to_anthropic_json_with_context_window(
             "signature": thinking_signature.unwrap_or_else(|| THINKING_SIGNATURE_FALLBACK.to_string())
         }));
     }
+    if !tagged_thinking.is_empty()
+        && !tool_name_registry.suppress_thinking
+        && !stop_reason.is_refusal()
+    {
+        content.push(json!({"type":"thinking","thinking":tagged_thinking,"signature":THINKING_SIGNATURE_FALLBACK}));
+    }
     for data in redacted_thinking
         .into_iter()
         .filter(|_| !tool_name_registry.suppress_thinking && !stop_reason.is_refusal())
@@ -3787,7 +4075,7 @@ fn kiro_event_bytes_to_anthropic_json_with_context_window(
     if !text.is_empty() {
         content.push(json!({"type":"text","text":text}));
     }
-    let mut fallback_output_tokens = estimate_tokens(&format!("{thinking}{text}"));
+    let mut fallback_output_tokens = estimate_tokens(&format!("{thinking}{tagged_thinking}{text}"));
     for (id, name, input) in tools {
         fallback_output_tokens += estimate_tokens(&name)
             + estimate_tokens(&serde_json::to_string(&input).unwrap_or_default());
@@ -3807,10 +4095,16 @@ fn kiro_event_bytes_to_anthropic_json_with_context_window(
         return Err(tool_errors.remove(0));
     }
     let stop_reason_value = stop_reason.finish(
-        content
-            .iter()
-            .any(|v| v.get("type").and_then(|t| t.as_str()) == Some("tool_use")),
+        unexpected_summary_tool
+            || content
+                .iter()
+                .any(|v| v.get("type").and_then(|t| t.as_str()) == Some("tool_use")),
     );
+    if tool_name_registry.require_tool && stop_reason_value == "end_turn" {
+        return Err(kiro_wire_contract_error(
+            "Kiro did not invoke the required tool",
+        ));
+    }
     let usage = usage.final_usage(fallback_output_tokens);
     let mut usage_json = json!({
         "input_tokens": usage.input_tokens,
@@ -3883,6 +4177,22 @@ struct KiroUsage {
 }
 
 impl KiroUsage {
+    fn tokens(&self) -> TokenUsage {
+        let raw = self.input_tokens as u64
+            + self.cache_read_tokens as u64
+            + self.cache_creation_tokens as u64;
+        TokenUsage {
+            input_tokens: Some(self.input_tokens as u64),
+            raw_input_tokens: Some(raw),
+            output_tokens: Some(self.output_tokens as u64),
+            cache_read_tokens: Some(self.cache_read_tokens as u64),
+            cache_creation_tokens: Some(self.cache_creation_tokens as u64),
+            credit_usage: self.credit_usage,
+            ..Default::default()
+        }
+        .with_derived_total()
+    }
+
     fn apply_metering_fields(&self, usage: &mut Value) {
         usage["cache_usage_source"] = json!(self.cache_usage_source);
         if let Some(decision) = self.cache_usage_decision {
@@ -3913,6 +4223,7 @@ struct KiroUsageAccumulator {
     credit_usage: Option<f64>,
     credit_unit: Option<String>,
     credit_unit_plural: Option<String>,
+    credit_conflict: bool,
 }
 
 impl Default for KiroUsageAccumulator {
@@ -3935,6 +4246,7 @@ impl KiroUsageAccumulator {
             credit_usage: None,
             credit_unit: None,
             credit_unit_plural: None,
+            credit_conflict: false,
         }
     }
     fn set_prompt_cache_usage(&mut self, usage: KiroPromptCacheUsage) {
@@ -3970,26 +4282,43 @@ impl KiroUsageAccumulator {
         else {
             return;
         };
-        let next = self.credit_usage.unwrap_or(0.0) + usage;
-        if !next.is_finite() || next > MAX_CREDIT_USAGE {
+        if self.credit_conflict {
             return;
         }
-        self.credit_usage = Some(next);
-        self.credit_unit = metering
+        let next = self.credit_usage.unwrap_or(0.0) + usage;
+        let unit = metering
             .get("unit")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .or_else(|| self.credit_unit.take());
-        self.credit_unit_plural = metering
+            .filter(|s| !s.is_empty());
+        let plural = metering
             .get("unitPlural")
             .or_else(|| metering.get("unit_plural"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .or_else(|| self.credit_unit_plural.take());
+            .filter(|s| !s.is_empty());
+        if !next.is_finite()
+            || next > MAX_CREDIT_USAGE
+            || (self.credit_usage.is_some()
+                && (self.credit_unit.as_deref() != unit
+                    || self
+                        .credit_unit_plural
+                        .as_deref()
+                        .zip(plural)
+                        .is_some_and(|(a, b)| a != b)))
+        {
+            self.credit_conflict = true;
+            self.credit_usage = None;
+            self.credit_unit = None;
+            self.credit_unit_plural = None;
+            tracing::debug!("Omitted Kiro credit total with inconsistent units or range");
+            return;
+        }
+        self.credit_usage = Some(next);
+        self.credit_unit = unit.map(str::to_owned);
+        if let Some(plural) = plural {
+            self.credit_unit_plural = Some(plural.to_owned());
+        }
     }
 
     fn apply_metadata(&mut self, payload: &Value) {
@@ -4096,6 +4425,28 @@ impl KiroUsageAccumulator {
             self.cache_read_tokens = Some(number_field(metrics, READ_KEYS).unwrap_or(0));
             self.cache_creation_tokens = Some(number_field(metrics, CREATION_KEYS).unwrap_or(0));
         }
+    }
+
+    fn verified_usage(&self) -> TokenUsage {
+        let has_input = self.metrics_input_tokens.is_some() || self.context_input_tokens.is_some();
+        let read = self.cache_read_tokens.map(|n| n.max(0) as u64);
+        let write = self.cache_creation_tokens.map(|n| n.max(0) as u64);
+        let raw = self
+            .metrics_input_tokens
+            .or(self.context_input_tokens)
+            .unwrap_or(0)
+            .max(0) as u64;
+        let cached = read.unwrap_or(0) + write.unwrap_or(0);
+        TokenUsage {
+            input_tokens: has_input.then_some(raw.saturating_sub(cached)),
+            raw_input_tokens: has_input.then_some(raw.max(cached)),
+            output_tokens: self.output_tokens.map(|n| n.max(0) as u64),
+            cache_read_tokens: read,
+            cache_creation_tokens: write,
+            credit_usage: self.credit_usage,
+            ..Default::default()
+        }
+        .with_derived_total()
     }
 
     fn final_usage(&self, fallback_output_tokens: i32) -> KiroUsage {
@@ -4372,11 +4723,33 @@ fn count_image_tokens(object: &serde_json::Map<String, Value>) -> Result<u64, Pr
         .and_then(|source| source.get("data"))
         .and_then(Value::as_str)
         .ok_or_else(|| ProxyError::bad_request("Anthropic image block lacks base64 data"))?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data.as_bytes())
-        .map_err(|_| ProxyError::bad_request("Anthropic image source is not valid base64"))?;
-    let dimensions = imagesize::blob_size(&bytes)
-        .map_err(|_| ProxyError::bad_request("Anthropic image dimensions could not be read"))?;
+    // Most image headers fit in this prefix. Still validate the entire input,
+    // including padding and the unused bits of the last quartet.
+    const CHUNK: usize = 16 * 1024;
+    let invalid = || ProxyError::bad_request("Anthropic image source is not valid base64");
+    let encoded = data.as_bytes();
+    let first = &encoded[..encoded.len().min(CHUNK)];
+    let engine = base64::engine::general_purpose::STANDARD;
+    let prefix = engine.decode(first).map_err(|_| invalid())?;
+    let dimensions = if let Ok(size) = imagesize::blob_size(&prefix) {
+        if encoded.len() > CHUNK {
+            if encoded[..encoded.len().saturating_sub(2)].contains(&b'=') {
+                return Err(invalid());
+            }
+            let mut scratch = Vec::with_capacity(CHUNK);
+            for chunk in encoded[CHUNK..].chunks(CHUNK) {
+                scratch.clear();
+                engine
+                    .decode_vec(chunk, &mut scratch)
+                    .map_err(|_| invalid())?;
+            }
+        }
+        size
+    } else {
+        let bytes = engine.decode(encoded).map_err(|_| invalid())?;
+        imagesize::blob_size(&bytes)
+            .map_err(|_| ProxyError::bad_request("Anthropic image dimensions could not be read"))?
+    };
     let tiles = dimensions
         .width
         .saturating_mul(dimensions.height)
@@ -4389,6 +4762,10 @@ fn count_image_tokens(object: &serde_json::Map<String, Value>) -> Result<u64, Pr
 pub(crate) enum KiroThrottleClass {
     QuotaExhausted,
     SuspiciousActivity,
+    AccountRate,
+    Suspended,
+    ModelCapacity,
+    ServiceRate,
     OrdinaryOverload,
 }
 
@@ -4396,6 +4773,27 @@ pub(crate) fn classify_throttle(
     status: reqwest::StatusCode,
     body: &[u8],
 ) -> Option<KiroThrottleClass> {
+    let reason = serde_json::from_slice::<Value>(body)
+        .ok()
+        .as_ref()
+        .and_then(errors::reason);
+    match reason {
+        Some("INSUFFICIENT_MODEL_CAPACITY" | "MODEL_TEMPORARILY_UNAVAILABLE") => {
+            return Some(KiroThrottleClass::ModelCapacity)
+        }
+        Some("TEMPORARILY_SUSPENDED") if matches!(status.as_u16(), 403 | 429) => {
+            return Some(KiroThrottleClass::Suspended)
+        }
+        Some("SERVICE_REQUEST_RATE_EXCEEDED") if status.as_u16() == 429 => {
+            return Some(KiroThrottleClass::ServiceRate)
+        }
+        Some("USER_REQUEST_RATE_EXCEEDED" | "CREDIT_CONSUMPTION_RATE_EXCEEDED")
+            if status.as_u16() == 429 =>
+        {
+            return Some(KiroThrottleClass::AccountRate)
+        }
+        _ => {}
+    }
     let body = String::from_utf8_lossy(body);
     if is_quota_exhausted(&body) {
         Some(KiroThrottleClass::QuotaExhausted)
@@ -4411,8 +4809,13 @@ pub(crate) fn classify_throttle(
 pub(crate) fn throttle_default_cooldown(class: KiroThrottleClass) -> Duration {
     Duration::from_secs(match class {
         KiroThrottleClass::QuotaExhausted => QUOTA_EXHAUSTED_COOLDOWN_SECS as u64,
-        KiroThrottleClass::SuspiciousActivity => ACCOUNT_THROTTLE_COOLDOWN_SECS as u64,
-        KiroThrottleClass::OrdinaryOverload => 60,
+        KiroThrottleClass::SuspiciousActivity | KiroThrottleClass::Suspended => {
+            ACCOUNT_THROTTLE_COOLDOWN_SECS as u64
+        }
+        KiroThrottleClass::ModelCapacity
+        | KiroThrottleClass::ServiceRate
+        | KiroThrottleClass::AccountRate
+        | KiroThrottleClass::OrdinaryOverload => 60,
     })
 }
 
@@ -4433,9 +4836,25 @@ fn is_quota_exhausted(body: &str) -> bool {
 }
 
 fn is_account_throttled(status: reqwest::StatusCode, body: &str) -> bool {
-    status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        && body.contains("suspicious activity")
-        && body.contains("temporary limits")
+    if status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return false;
+    }
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    if parsed
+        .as_ref()
+        .is_some_and(|v| v["reason"].is_string() || v["error"]["reason"].is_string())
+    {
+        return false;
+    }
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v["message"].as_str())
+        .unwrap_or(body)
+        .trim()
+        .to_ascii_lowercase();
+    (message.contains("suspicious activity") && message.contains("temporary limits"))
+        || message.contains("5-minute credit limit exceeded")
+        || message.trim_end_matches('.') == "too many requests, please wait before trying again"
 }
 
 pub(crate) fn is_client_validation_error(body: &[u8]) -> bool {
@@ -5305,7 +5724,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_tool_bridge_dedupes_mapped_names_and_preserves_read_pages() {
+    fn claude_code_tool_bridge_rejects_conflicts_and_preserves_read_pages() {
         let mut tool_name_map = HashMap::new();
         let mut tool_name_registry = KiroToolNameRegistry::default();
         let tools = json!([
@@ -5318,9 +5737,8 @@ mod tests {
             &mut tool_name_map,
             &mut tool_name_registry,
             ToolCompatibilityMode::ClaudeCode,
-        )
-        .unwrap();
-        assert_eq!(converted.len(), 1);
+        );
+        assert!(converted.is_err());
 
         let pages = json!([{
             "name":"Read",

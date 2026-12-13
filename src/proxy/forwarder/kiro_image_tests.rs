@@ -238,6 +238,7 @@ async fn kiro_r5_image_result_rejects_stale_account_and_provider_snapshots() {
             "1.0.0",
             false,
             None,
+            true,
         )
         .await;
         let error = result.err().expect("stale image results must be rejected");

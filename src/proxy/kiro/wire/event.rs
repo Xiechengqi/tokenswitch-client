@@ -62,9 +62,8 @@ pub(crate) fn parse_event(frame: Frame) -> Result<Event, WireError> {
             .unwrap_or_default();
         return Err(WireError::Upstream {
             message_type: message_type.to_string(),
-            code: frame
-                .headers
-                .error_code()
+            code: super::super::errors::reason(&payload)
+                .or_else(|| frame.headers.error_code())
                 .or_else(|| frame.headers.exception_type())
                 .map(str::to_string),
             message: truncate(message, 4096),

@@ -76,10 +76,22 @@ impl EventStreamDecoder {
     }
 
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Frame>, WireError> {
+        let mut frames = Vec::new();
+        self.feed_verified(bytes, &mut frames)?;
+        Ok(frames)
+    }
+
+    /// Keep complete CRC-verified frames even when a later frame in the
+    /// same transport chunk fails. The error remains terminal.
+    pub(in crate::proxy::kiro) fn feed_verified(
+        &mut self,
+        bytes: &[u8],
+        frames: &mut Vec<Frame>,
+    ) -> Result<(), WireError> {
         if let Some(error) = self.failed.clone() {
             return Err(error);
         }
-        let mut frames = self.drain()?;
+        self.drain(frames)?;
         let mut remaining = bytes;
         while !remaining.is_empty() {
             let room = self.max_buffer_length.saturating_sub(self.buffer.len());
@@ -92,16 +104,17 @@ impl EventStreamDecoder {
             let take = remaining.len().min(room);
             self.buffer.extend_from_slice(&remaining[..take]);
             remaining = &remaining[take..];
-            frames.extend(self.drain()?);
+            self.drain(frames)?;
         }
-        Ok(frames)
+        Ok(())
     }
 
     pub(crate) fn finish(&mut self) -> Result<Vec<Frame>, WireError> {
         if let Some(error) = self.failed.clone() {
             return Err(error);
         }
-        let frames = self.drain()?;
+        let mut frames = Vec::new();
+        self.drain(&mut frames)?;
         if self.buffer.is_empty() {
             Ok(frames)
         } else {
@@ -115,11 +128,10 @@ impl EventStreamDecoder {
         self.buffer.capacity()
     }
 
-    fn drain(&mut self) -> Result<Vec<Frame>, WireError> {
-        let mut frames = Vec::new();
+    fn drain(&mut self, frames: &mut Vec<Frame>) -> Result<(), WireError> {
         loop {
             match parse_frame(&self.buffer, self.max_frame_length, self.max_header_length) {
-                Ok(ParseOutcome::Incomplete) => return Ok(frames),
+                Ok(ParseOutcome::Incomplete) => return Ok(()),
                 Ok(ParseOutcome::Complete { frame, consumed }) => {
                     self.buffer.advance(consumed);
                     self.errors = 0;

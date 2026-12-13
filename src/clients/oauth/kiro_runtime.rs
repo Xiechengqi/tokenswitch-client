@@ -405,9 +405,14 @@ pub async fn model_catalog_scoped(
     .await
     {
         Ok(Some(guard)) => guard,
-        _ => {
+        result => {
             return cached_catalog(&cache_key, true).await.unwrap_or_else(|| {
-                unavailable_model_catalog("kiro_model_discovery_transient_without_cache")
+                unavailable_model_catalog_with_status(
+                    "kiro_model_discovery_transient_without_cache",
+                    result
+                        .is_err()
+                        .then_some(reqwest::StatusCode::GATEWAY_TIMEOUT),
+                )
             })
         }
     };
@@ -578,7 +583,12 @@ async fn fetch_models(
         ),
     )
     .await
-    .map_err(|_| ModelDiscoveryFailure::transient("model discovery timed out"))?
+    .map_err(|_| {
+        ModelDiscoveryFailure::transient_with_status(
+            "model discovery timed out",
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
+        )
+    })?
 }
 
 async fn fetch_models_with_profile_fallback(
@@ -748,7 +758,12 @@ async fn fetch_models_request(
         read_models_pages(http, url, host, access_token, machine_id, token_type),
     )
     .await
-    .map_err(|_| ModelDiscoveryFailure::transient("model discovery timed out"))?
+    .map_err(|_| {
+        ModelDiscoveryFailure::transient_with_status(
+            "model discovery timed out",
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
+        )
+    })?
 }
 
 pub(super) fn management_user_agents(version: &str, machine_id: &str) -> (String, String) {

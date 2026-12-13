@@ -3448,26 +3448,25 @@ async fn claude_kiro_managed_account_bridges_non_stream_response() {
     assert_eq!(body["stop_reason"].as_str(), Some("end_turn"));
     assert_eq!(seen.load(Ordering::SeqCst), 1);
 
+    // Declare Read so this case reaches the incomplete JSON check. The same
+    // upstream event must fail earlier when the request did not authorize it.
+    let mut tool_request = json!({
+        "model": "claude-sonnet-4-8",
+        "max_tokens": 64,
+        "stream": false,
+        "tools": [{"name":"Read","input_schema":{"type":"object","properties":{"file_path":{"type":"string"}}}}],
+        "messages": [{"role": "user", "content": "incomplete tool"}]
+    });
     let response = app
+        .clone()
         .oneshot(
-            provider_share_request(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/v1/messages")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::to_vec(&json!({
-                            "model": "claude-sonnet-4-8",
-                            "max_tokens": 64,
-                            "stream": false,
-                            "messages": [{"role": "user", "content": "incomplete tool"}]
-                        }))
-                        .unwrap(),
-                    ))
-                    .unwrap(),
+            provider_share_json_request(
+                Method::POST,
+                "/v1/messages",
                 AppKind::Claude,
                 "kiro-managed",
                 "kiro-managed-incomplete-tool",
+                tool_request.clone(),
             )
             .await,
         )
@@ -3484,6 +3483,27 @@ async fn claude_kiro_managed_account_bridges_non_stream_response() {
     assert_eq!(body["error"]["details"]["retryable"].as_bool(), Some(false));
     assert_eq!(seen.load(Ordering::SeqCst), 2);
 
+    tool_request.as_object_mut().unwrap().remove("tools");
+    let response = app
+        .oneshot(
+            provider_share_json_request(
+                Method::POST,
+                "/v1/messages",
+                AppKind::Claude,
+                "kiro-managed",
+                "kiro-managed-undeclared-tool",
+                tool_request,
+            )
+            .await,
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = json_body(response).await;
+    assert_eq!(body["error"]["code"], "KIRO_EVENT_STREAM_INVALID");
+    assert!(!body.to_string().contains("toolu_incomplete"));
+    assert_eq!(seen.load(Ordering::SeqCst), 3);
+
     let usage = state.usage_snapshot().await;
     let status_codes = usage
         .logs
@@ -3493,7 +3513,11 @@ async fn claude_kiro_managed_account_bridges_non_stream_response() {
         .collect::<Vec<_>>();
     assert_eq!(
         status_codes,
-        vec![StatusCode::OK.as_u16(), StatusCode::BAD_GATEWAY.as_u16()]
+        vec![
+            StatusCode::OK.as_u16(),
+            StatusCode::BAD_GATEWAY.as_u16(),
+            StatusCode::BAD_GATEWAY.as_u16()
+        ]
     );
     upstream_server.abort();
     proxy_server.abort();
