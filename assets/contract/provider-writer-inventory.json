@@ -41,7 +41,7 @@
     },
     {
       "path": "src/infra/backup.rs",
-      "sha256": "5943a9b9c6645ac5bca1f9ca5fd0a026c94a515bfb9b0f3afca74c3c884e9f53"
+      "sha256": "a3f12623bf0cb300aa3e6e21db146175d95857ca003c0a717d5a9abf6dda16d3"
     },
     {
       "path": "src/infra/credentials.rs",
@@ -49,11 +49,11 @@
     },
     {
       "path": "src/repository/server_sqlite.rs",
-      "sha256": "2ace599e22032256865adcb2f5cf7575c6a411701484d9d6b816e88c5e45923b"
+      "sha256": "6085085f054ab7064b84fcca883a11df27552011123cc135155abd41ed3086a0"
     },
     {
       "path": "src/state.rs",
-      "sha256": "6eddcc97834ea0b2d517a03bb2c92e7bc58cb6ba3b26585cfc61181b0465df5d"
+      "sha256": "8c443231f98ce48f7fbec16057fb4b9d8e75b808ef6d40c0c68351653d01be91"
     },
     {
       "path": "src/state/antigravity_retirement.rs",
@@ -328,11 +328,11 @@
     {
       "id": "backup-restore",
       "source": "src/infra/backup.rs::restore_backup_with_validator",
-      "currentBehavior": "stages all files and validates typed stores, matching Account/Provider keys, authenticated S2 credential decryption, reserved sentinels, and Provider RuntimePlan compilation before live replacement; files remain sequentially replaced by the accepted same-installation restore boundary",
+      "currentBehavior": "stages files in a private directory, validates typed stores, matching Account/Provider keys, authenticated S2 credential decryption, reserved sentinels and Provider RuntimePlan compilation, then requires a pre-restore backup and durable rollback journal before replacing live files",
       "targetCommand": "retain same-installation staged schema/key/credential/RuntimePlan preflight",
       "closePhase": "phase-9",
       "closureStatus": "closed",
-      "risk": "an apply-time filesystem failure can require the generated pre-restore snapshot for rollback",
+      "risk": "a pending restore requires recovery of the previous file set under the data directory lock before serving",
       "evidence": [
         "src/infra/backup.rs::restore_backup_with_validator",
         "src/state.rs::validate_server_backup_restore_stage",

@@ -109,7 +109,7 @@ SQLite schema v3 另增 USD 等值 snapshots／coverage／attempts／revisions�
   暴露新的 `backup-*` 目录。SQLite 权威模式同时包含 `server-store.sqlite3` 与 migration marker
 - 创建、列出、裁剪、删除、重命名与恢复由 `ServerState` 的备份协调器串行化，避免保留清理与
   pre-restore 安全备份并发修改同一目录
-- 恢复为两阶段：先 stage 再 validate，校验不过不落地
+- 恢复先按块复制到私有暂存目录并整组验证。替换前必须完成安全备份，保存回退文件和替换清单。数据目录下的 `backups/.restore-pending` 标记一旦存在，下次启动须先在独占锁内恢复原文件组。保留该目录和恢复栅栏供故障恢复，禁止手工删除。
 - quota恢复在覆盖前独立写restore fence，恢复后换同步stream、提高coverage并暂停新用券；缺失历史不计零。当前没有用券reconcile解锁接口，不能删fence绕过。backup/reload已统一reference/provider/workspace/quota→各persistence gate顺序，见账号周期文档。
 - 目录 `0700`、文件 `0600`
 
@@ -137,6 +137,7 @@ config → providers → accounts → usage → shares → ui_settings → sessi
 - `accounts` 主键为 `(provider_type, account_id)`，保留 auth identity/token refresh generation 和原始字段级密文；
 - `provider_accounts`、`shares`、`share_bindings` 使用 foreign key 校验 Provider/Account/Share 图；
 - `usage_records` 以 request id 为主键，按创建时间和 Share 建索引，payload 保留未知扩展字段；可兼容的 `usage_query_schema_v1` 扩展增加派生查询列及 Provider/探测身份/导出序列索引，独立 checksum 与索引在同一事务安装，不提升基础 schema 版本，v10 起的 writer 均可维护这些派生索引；
+- Alpine 档为非探测记录增加 `usage_provider_statistics_idx_v2` 表达式索引。保留原有扩展校验值与旧索引。运行时核对新索引的 SQL 定义，测试检查 SQLite 指令是否直接读取索引中的字段。
 - `quota_usage_entries` 按request/revision保存精简账项、唯一watermark、来源/用户/开始毫秒索引与payload SHA256；metadata digest及完整水位连续性另校验，详情replace不删除精简账；
 - v3 `value_quota_*` 保存 USD 等值额度的执行价目快照、请求预占及尝试结算；这是使用限额账本，不是平台资金；
 - v4 `market_settlement_requests/market_settlement_receipts` 保存原市场 entitlement 的完整 admission／最终消费证据和不可变撤权回执，独立于展示日志保留；`market_settlement_ack_outbox` 在网络确认与 Share 标记持久化之间提供崩溃重试。真实归档起点及升级／ACK 规则见 [Share 市场退租](../share/market-termination.md)；

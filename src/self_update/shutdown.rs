@@ -22,7 +22,8 @@ use crate::self_update::version::{is_containerized, run_command_with_timeout, Se
 pub const SHUTDOWN_LATCH_FILENAME: &str = "shutdown-latch.json";
 /// Environment that shapes how the server binds and where it keeps data. It is
 /// recorded so `resume` can start a standalone process the same way.
-const SERVER_ENV_KEYS: [&str; 5] = [
+const SERVER_ENV_KEYS: [&str; 6] = [
+    "TOKENSWITCH_RESOURCE_PROFILE",
     "TOKENSWITCH_CLIENT_HOST",
     "TOKENSWITCH_CLIENT_PORT",
     "TOKENSWITCH_CLIENT_CONFIG_DIR",

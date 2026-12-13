@@ -92,12 +92,12 @@ use serde_json::Value;
 
 pub(crate) use forwarder::fetch_codex_model_menu_manifest;
 pub use forwarder::forward;
+pub(crate) use forwarder::forward_admitted_responses_ws;
 pub use forwarder::forward_codex_alpha_search;
 pub use forwarder::forward_codex_responses_ws;
 pub use forwarder::forward_grok_media;
 pub(crate) use forwarder::forward_grok_media_provider_test;
 pub(crate) use forwarder::forward_provider_test;
-pub(crate) use forwarder::forward_responses_ws_for_route;
 pub(crate) use forwarder::refresh_codex_model_capabilities;
 pub(crate) use forwarder::ProviderTestActualModel;
 pub(crate) use forwarder::{bind_codex_models_manifest, forward_codex_models_manifest};

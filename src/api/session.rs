@@ -84,8 +84,17 @@ pub(crate) async fn resolve_web_admin_principal(
         }));
     }
 
-    let config = state.config.read().await;
-    if config.verify_api_token(token) {
+    let snapshot = state.config.read().await.credential_snapshot();
+    let Some(hash) = snapshot.auth.api_token_hash.as_deref() else {
+        return Ok(None);
+    };
+    let candidate = snapshot.clone();
+    let token = token.to_owned();
+    if super::edge::hash_work(Some(hash), move || candidate.verify_api_token(&token)).await? {
+        let config = super::edge::recheck(state, &snapshot).await?;
+        if state.market_workspace.management_locked() {
+            return Ok(None);
+        }
         return Ok(Some(WebAdminPrincipal {
             source: WebPrincipalSource::LocalOwner,
             user_email: config
@@ -178,40 +187,12 @@ pub(crate) async fn require_event_session(
     if state.market_workspace.management_locked() {
         return Err(ApiError::forbidden("current tenant required"));
     }
-    if let Some(token) = bearer_token(headers) {
-        if state
-            .web_auth
-            .authenticate_access_token(token)
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            return Ok(());
-        }
-        let config = state.config.read().await;
-        if config.verify_api_token(token) {
-            return Ok(());
-        }
-        return require_session_token(state, token).await;
+    // resolve_web_admin_principal already tried access, session and API
+    // tokens. Do not run a second Argon2 verification for invalid events.
+    if bearer_token(headers).is_some() {
+        return Err(ApiError::unauthorized("invalid bearer token"));
     }
     Err(ApiError::unauthorized("missing bearer token"))
-}
-
-pub(crate) async fn require_session_token(
-    state: &ServerState,
-    token: &str,
-) -> Result<(), ApiError> {
-    if state
-        .sessions
-        .read()
-        .await
-        .iter()
-        .any(|session| session.token == token)
-    {
-        Ok(())
-    } else {
-        Err(ApiError::unauthorized("invalid bearer token"))
-    }
 }
 
 pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {

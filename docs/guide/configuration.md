@@ -14,6 +14,7 @@
 | 监听端口 | `--port` / `TOKENSWITCH_CLIENT_PORT`，默认 `15721` |
 | 配置目录 | `--config-dir` / `TOKENSWITCH_CLIENT_CONFIG_DIR`，默认 `~/.tokenswitch-client` |
 | 静态 Web | 默认使用构建时内嵌到 binary 的 Web UI；`--web-dist-dir` / `TOKENSWITCH_CLIENT_WEB_DIST_DIR` 仅用于开发或调试时覆盖静态目录 |
+| 运行资源档 | `TOKENSWITCH_RESOURCE_PROFILE` 默认为 `default`。显式设置 `alpine-128` 后收紧下列预算与并发。启动读取一次，未知值会阻止启动。详见 [Alpine 实验档](alpine-128.md) |
 | 日志级别 | `--log-level` / `TOKENSWITCH_CLIENT_LOG`，默认 `info` |
 
 ## 2. 日志与审计

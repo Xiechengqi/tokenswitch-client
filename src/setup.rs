@@ -150,7 +150,19 @@ pub async fn complete_setup(
         None
     };
 
-    let mut config = ServerConfig::from_setup(input).map_err(map_setup_error)?;
+    let (mut config, api_token) = crate::api::edge::hash_work(None, move || {
+        let mut config = ServerConfig::from_setup(input)?;
+        let token = if issue_api_token && !dry_run {
+            let token = generate_session_token();
+            config.set_api_token(&token)?;
+            Some(token)
+        } else {
+            None
+        };
+        anyhow::Ok((config, token))
+    })
+    .await?
+    .map_err(map_setup_error)?;
     config.setup_completion_notification = setup_completion_notification;
 
     if dry_run {
@@ -223,6 +235,7 @@ pub async fn complete_setup(
 
     let mut session_token = None;
     if issue_session_token {
+        let _current = crate::api::edge::recheck(state, &final_config).await?;
         let token = generate_session_token();
         state
             .push_session(Session {
@@ -230,18 +243,6 @@ pub async fn complete_setup(
             })
             .await;
         session_token = Some(token);
-    }
-
-    let mut api_token = None;
-    if issue_api_token {
-        let token = generate_session_token();
-        let mut next = state.config.read().await.clone();
-        next.set_api_token(&token).map_err(ApiError::internal)?;
-        state
-            .replace_config(next)
-            .await
-            .map_err(ApiError::internal)?;
-        api_token = Some(token);
     }
 
     let message = if session_token.is_some() {

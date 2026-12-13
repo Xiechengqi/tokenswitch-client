@@ -5,6 +5,30 @@ pub(crate) fn deepseek_hash_v1(data: &[u8]) -> [u8; 32] {
 #[cfg(target_os = "linux")]
 mod codex_server_probe;
 
+pub(crate) fn fixture_password_hash() -> String {
+    let mut config = crate::domain::settings::config::ServerConfig::empty();
+    config.set_password("local-fixture").unwrap();
+    config.auth.password_hash.unwrap()
+}
+
+/// Assemble the real API middleware here so the SSH bridge fixture only
+/// needs to serve the resulting HTTP service.
+pub(crate) fn tunnel_http_fixture_router(finish: bool) -> axum::Router {
+    let app = axum::Router::new().fallback(|| async {
+        (
+            [("content-type", "text/event-stream")],
+            "data: one\n\ndata: done\n\n",
+        )
+    });
+    if finish {
+        app.layer(axum::middleware::from_fn(
+            crate::api::edge::finish_tunnel_http,
+        ))
+    } else {
+        app
+    }
+}
+
 pub(crate) fn signed_share_post(
     secret: &str,
     installation: &str,

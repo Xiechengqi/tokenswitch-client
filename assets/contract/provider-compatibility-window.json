@@ -13,7 +13,7 @@
   "currentSourceEvidence": [
     {
       "path": "src/api/mod.rs",
-      "sha256": "6bd0d9b0d73de51a181b3baea2f3be208cfb61ff970548c4294141257aab04c1"
+      "sha256": "947a9ba44b715abf3c2e889fee36f833177eb149ed122dbb1ff2f062e1e357c8"
     },
     {
       "path": "src/api/providers.rs",

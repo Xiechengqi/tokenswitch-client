@@ -15,22 +15,18 @@ struct SqliteUsageHistory {
 }
 
 pub(super) fn attach(config_dir: &Path, store: &mut UsageStore) -> anyhow::Result<()> {
-    store.history = Some(Arc::new(SqliteUsageHistory {
+    let history = Arc::new(SqliteUsageHistory {
         config_dir: config_dir.into(),
         connection: None,
         retention_cutoff_ms: crate::infra::time::now_ms()
             .saturating_sub(crate::domain::usage::store::USAGE_DETAIL_RETENTION_MS),
         statistics: Mutex::new(BTreeMap::new()),
-    }));
-    let selection = UsageSelection {
-        limit: Some(2048),
-        ..Default::default()
-    };
-    let history = store.history.clone().expect("attached durable history");
-    history.visit(&selection, &mut |log| {
-        store.cache_log(log.clone());
-        Ok(())
-    })?;
+    });
+    store.warm_recent(
+        history.as_ref(),
+        crate::domain::usage::store::UsageCacheLimits::current(),
+    )?;
+    store.history = Some(history);
     Ok(())
 }
 
@@ -42,7 +38,75 @@ fn decode(payload: &str, digest: &str) -> anyhow::Result<UsageLog> {
     serde_json::from_str(payload).context("decode durable Usage record")
 }
 
+/// ACKs change delivery metadata only. Never feed the same observation back
+/// into settlement or advance the export sequence just to publish a receipt.
+pub(crate) fn acknowledge_router_logs(
+    dir: &Path,
+    revisions: &[(String, u64)],
+    at: u128,
+) -> anyhow::Result<Vec<(String, u64)>> {
+    assert_committed(dir)?;
+    let mut connection = open_database(&database_path(dir), false)?;
+    acknowledge_in_connection(&mut connection, revisions, at)
+}
+
+fn acknowledge_in_connection(
+    connection: &mut Connection,
+    revisions: &[(String, u64)],
+    at: u128,
+) -> anyhow::Result<Vec<(String, u64)>> {
+    ensure!(revisions.len() <= 32, "oversized Router ACK page");
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut applied = Vec::new();
+    {
+        let mut read=tx.prepare("SELECT payload_json,payload_sha256 FROM usage_records WHERE request_id=?1 AND usage_revision=?2 AND router_last_synced_at_ms IS NULL")?;
+        let mut write=tx.prepare("UPDATE usage_records SET payload_json=?3,payload_sha256=?4 WHERE request_id=?1 AND usage_revision=?2 AND router_last_synced_at_ms IS NULL")?;
+        for (id, revision) in revisions {
+            let rev = to_sql_u64(*revision)?;
+            let Some((payload, digest)) = read
+                .query_row(params![id, rev], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let mut log = decode(&payload, &digest)?;
+            ensure!(
+                log.request_id == *id
+                    && log.usage_revision == *revision
+                    && log.router_last_synced_at_ms.is_none(),
+                "Router ACK record identity mismatch"
+            );
+            drop(payload);
+            log.acknowledge_router_revision(at);
+            let json = serde_json::to_string(&log)?;
+            ensure!(
+                write.execute(params![id, rev, json, sha256_hex(json.as_bytes())])? == 1,
+                "Router ACK conditional update failed"
+            );
+            applied.push((id.clone(), *revision));
+        }
+    }
+    if !applied.is_empty() {
+        bump_repository_generation(&tx)?;
+    }
+    tx.commit()?;
+    Ok(applied)
+}
+
 impl SqliteUsageHistory {
+    // A live reader can outlast the whole detail retention window. Only a
+    // transactional snapshot pins the cutoff across multiple projections.
+    fn detail_cutoff_ms(&self) -> u128 {
+        if self.is_read_snapshot() {
+            self.retention_cutoff_ms
+        } else {
+            crate::infra::time::now_ms()
+                .saturating_sub(crate::domain::usage::store::USAGE_DETAIL_RETENTION_MS)
+        }
+    }
+
     fn with_connection<T>(
         &self,
         read: impl FnOnce(&Connection) -> anyhow::Result<T>,
@@ -59,7 +123,27 @@ impl SqliteUsageHistory {
     }
 }
 
+// In the bundled SQLite, projecting the virtual columns by name can still
+// execute json_extract against every payload. Unary + preserves the value
+// and storage class, and matches the expressions stored by the Alpine index.
+// In particular, keep the exact latency text for values beyond i64::MAX.
+fn provider_statistics_sql(alpine: bool) -> &'static str {
+    if alpine {
+        "SELECT created_at_ms,+status_code,+duration_ms_text
+         FROM usage_records INDEXED BY usage_provider_statistics_idx_v2
+         WHERE provider_id=?1 AND app=?2 AND is_health_check=0 AND created_at_ms>=?3"
+    } else {
+        "SELECT created_at_ms,status_code,duration_ms_text
+         FROM usage_records INDEXED BY usage_provider_statistics_idx
+         WHERE provider_id=?1 AND app=?2 AND is_health_check=0 AND created_at_ms>=?3"
+    }
+}
+
 impl UsageHistory for SqliteUsageHistory {
+    fn is_read_snapshot(&self) -> bool {
+        self.connection.is_some()
+    }
+
     fn snapshot(&self) -> anyhow::Result<Arc<dyn UsageHistory>> {
         let connection = open_database(&database_path(&self.config_dir), true)?;
         connection.execute_batch("BEGIN DEFERRED;")?;
@@ -95,9 +179,7 @@ impl UsageHistory for SqliteUsageHistory {
             parameters.push(value);
         };
         if !selection.include_expired && !selection.pending_router_sync {
-            let cutoff = if self.connection.is_some() { self.retention_cutoff_ms } else {
-                crate::infra::time::now_ms().saturating_sub(crate::domain::usage::store::USAGE_DETAIL_RETENTION_MS)
-            };
+            let cutoff = self.detail_cutoff_ms();
             add(
                 "created_at_ms >= ?",
                 SqlValue::Integer(i64::try_from(cutoff)?),
@@ -254,15 +336,22 @@ impl UsageHistory for SqliteUsageHistory {
             return Ok(stats.clone());
         }
         let stats = self.with_connection(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT created_at_ms,status_code,duration_ms_text FROM usage_records INDEXED BY usage_provider_statistics_idx
-                 WHERE provider_id=?1 AND app=?2 AND is_health_check=0 AND created_at_ms>=?3")?;
-            let mut rows = statement.query(params![provider_id,app.as_str(),i64::try_from(self.retention_cutoff_ms)?])?;
+            let mut statement =
+                connection.prepare(provider_statistics_sql(crate::infra::edge::enabled()))?;
+            let mut rows = statement.query(params![
+                provider_id,
+                app.as_str(),
+                i64::try_from(self.detail_cutoff_ms())?
+            ])?;
             let mut stats = ProviderUsageStatistics::default();
             while let Some(row) = rows.next()? {
                 let created = u128::try_from(row.get::<_, i64>(0)?)?;
                 let status = u16::try_from(row.get::<_, i64>(1)?)?;
-                let latency = row.get_ref(2)?.as_str()?.parse::<u128>().context("decode Usage latency projection")?;
+                let latency = row
+                    .get_ref(2)?
+                    .as_str()?
+                    .parse::<u128>()
+                    .context("decode Usage latency projection")?;
                 stats.observe(created, status, latency);
             }
             Ok(stats)
@@ -280,14 +369,12 @@ impl UsageHistory for SqliteUsageHistory {
 
     fn request(&self, id: &str) -> anyhow::Result<Option<UsageLog>> {
         self.with_connection(|connection| {
-            let row: Option<(String, String)> = connection
-                .query_row(
-                    "SELECT payload_json,payload_sha256 FROM usage_records WHERE request_id=?1",
-                    [id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            row.map(|(payload, digest)| decode(&payload, &digest))
+            let mut statement = connection.prepare_cached(
+                "SELECT payload_json,payload_sha256 FROM usage_records WHERE request_id=?1",
+            )?;
+            let mut rows = statement.query([id])?;
+            rows.next()?
+                .map(|row| decode(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?))
                 .transpose()
         })
     }
@@ -295,10 +382,23 @@ impl UsageHistory for SqliteUsageHistory {
 
 /// Recover only affected rows. Each batch commits its Usage revision and exact
 /// accounting evidence together and can be resumed after an interrupted boot.
-pub(super) fn recover_interrupted(config_dir: &Path) -> anyhow::Result<()> {
+pub(super) fn recover_interrupted(
+    config_dir: &Path,
+    recovery: UsageRecovery,
+) -> anyhow::Result<()> {
     use crate::domain::usage::store::{UsageOutcome, UsageRecordKind, UsageState};
     let mut connection = open_database(&database_path(config_dir), false)?;
-    quota::reconcile_usage(&mut connection)?;
+    // The startup directory lock excludes competing Client writers. If a
+    // repository generation was missing or changed, take the full path.
+    let verified = crate::infra::edge::enabled()
+        && recovery.generation.is_some()
+        && recovery.generation == usage_generation(&connection)?;
+    if !verified || recovery.attributed {
+        quota::reconcile_usage(&mut connection)?;
+    }
+    if verified && !recovery.pending {
+        return quota::recover_pending(&mut connection);
+    }
     let mut after = String::new();
     let now = crate::infra::time::now_ms();
     let mut sequence = next_export_sequence(&connection)?.saturating_sub(1);

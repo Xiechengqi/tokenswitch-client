@@ -11,6 +11,7 @@ use crate::domain::usage::value_pricing::{
     canonical_service_tier, unsigned_decimal, ExecutionModelPrice, PricingSnapshot, RiskEstimate,
     ValueQuota, ValueQuotaRejection, ValueQuotaRejectionKind, ValueTokens, MAX_OUTPUT_CEILING,
 };
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) mod breakdown;
@@ -666,17 +667,15 @@ type SnapshotKey = (String, String, String);
 /// Parsed+validated snapshots keyed by (router, installation, revision).
 /// The revision is the content hash and install refuses conflicting payloads,
 /// so a cached entry can never disagree with a stored row of the same key.
-fn snapshot_cache() -> &'static Mutex<std::collections::HashMap<SnapshotKey, Arc<PricingSnapshot>>>
-{
-    static CACHE: OnceLock<Mutex<std::collections::HashMap<SnapshotKey, Arc<PricingSnapshot>>>> =
-        OnceLock::new();
+fn snapshot_cache() -> &'static Mutex<HashMap<SnapshotKey, Arc<PricingSnapshot>>> {
+    static CACHE: OnceLock<Mutex<HashMap<SnapshotKey, Arc<PricingSnapshot>>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 fn remember_snapshot(key: SnapshotKey, snapshot: Arc<PricingSnapshot>) {
     let mut cache = snapshot_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.len() >= 32 {
+    if cache.len() >= crate::infra::edge::cap(32, 1) {
         cache.clear();
     }
     cache.insert(key, snapshot);
@@ -692,11 +691,16 @@ fn cached_snapshot(
         installation_id.to_owned(),
         revision.to_owned(),
     );
-    let hit = snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&key)
-        .cloned();
+    let hit = {
+        let mut cache = snapshot_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let hit = cache.get(&key).cloned();
+        // Release the previous tree before reading a different payload.
+        // Outstanding attempts retain their own Arc until they finish.
+        if hit.is_none() && crate::infra::edge::enabled() {
+            cache.clear();
+        }
+        hit
+    };
     if let Some(hit) = hit {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM value_pricing_snapshots WHERE router_url=?1 AND installation_id=?2 AND revision=?3)",
@@ -713,7 +717,22 @@ fn cached_snapshot(
             |r| r.get(0),
         )
         .context("VALUE_QUOTA_SNAPSHOT_UNAVAILABLE")?;
+    // Coalesce concurrent cold parses on small hosts. Never wait for
+    // SQLite while holding either the cache mutex or the parse guard.
+    static PARSE: Mutex<()> = Mutex::new(());
+    let _parse = if crate::infra::edge::enabled() {
+        let guard = PARSE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = snapshot_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(&key) {
+            return Ok(hit.clone());
+        }
+        cache.clear();
+        Some(guard)
+    } else {
+        None
+    };
     let snapshot: PricingSnapshot = serde_json::from_str(&json)?;
+    drop(json);
     ensure!(
         snapshot.revision()? == revision,
         "VALUE_QUOTA_SNAPSHOT_CORRUPT"
@@ -995,6 +1014,7 @@ fn rebuild_checkpoints_in_tx(tx: &Transaction<'_>, scope: &str) -> anyhow::Resul
     Ok(days.len())
 }
 
+#[cfg(test)]
 pub(crate) fn install_snapshot(
     config_dir: &Path,
     scope: &Scope,
@@ -1002,11 +1022,30 @@ pub(crate) fn install_snapshot(
     snapshot: &PricingSnapshot,
     now: i64,
 ) -> anyhow::Result<()> {
+    install_received_snapshot(config_dir, scope, revision, snapshot.clone(), now)
+}
+
+pub(crate) fn install_received_snapshot(
+    config_dir: &Path,
+    scope: &Scope,
+    revision: &str,
+    snapshot: PricingSnapshot,
+    now: i64,
+) -> anyhow::Result<()> {
     assert_committed(config_dir)?;
     let mut connection = open_database(&database_path(config_dir), false)?;
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    install_in_tx(&tx, scope, revision, snapshot, now)?;
+    install_in_tx(&tx, scope, revision, &snapshot, now)?;
     tx.commit()?;
+    // Publish only after commit and move the validated tree into the cache.
+    remember_snapshot(
+        (
+            scope.router_url.clone(),
+            scope.installation_id.clone(),
+            revision.to_owned(),
+        ),
+        Arc::new(snapshot),
+    );
     Ok(())
 }
 #[cfg(test)]
@@ -1079,23 +1118,14 @@ fn install_in_tx(
         "pricing snapshot hash mismatch"
     );
     let payload = serde_json::to_string(snapshot)?;
-    let previous: Option<String> = tx.query_row(
-        "SELECT payload_json FROM value_pricing_snapshots WHERE router_url=?1 AND installation_id=?2 AND revision=?3",
-        params![scope.router_url, scope.installation_id, revision], |r| r.get(0)).optional()?;
-    ensure!(
-        previous.as_ref().is_none_or(|p| p == &payload),
-        "immutable pricing revision conflict"
-    );
-    tx.execute("INSERT OR IGNORE INTO value_pricing_snapshots(router_url,installation_id,revision,payload_json,installed_at_ms) VALUES(?1,?2,?3,?4,?5)",
+    let inserted = tx.execute("INSERT OR IGNORE INTO value_pricing_snapshots(router_url,installation_id,revision,payload_json,installed_at_ms) VALUES(?1,?2,?3,?4,?5)",
         params![scope.router_url,scope.installation_id,revision,payload,now])?;
-    remember_snapshot(
-        (
-            scope.router_url.clone(),
-            scope.installation_id.clone(),
-            revision.to_owned(),
-        ),
-        Arc::new(snapshot.clone()),
-    );
+    if inserted == 0 {
+        let identical: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM value_pricing_snapshots WHERE router_url=?1 AND installation_id=?2 AND revision=?3 AND payload_json=?4)",
+            params![scope.router_url, scope.installation_id, revision, payload], |row| row.get(0))?;
+        ensure!(identical, "immutable pricing revision conflict");
+    }
     Ok(())
 }
 fn next_watermark(tx: &Transaction<'_>) -> anyhow::Result<i64> {
@@ -4011,7 +4041,7 @@ pub(crate) fn diagnostics(dir: &Path, share_id: &str) -> anyhow::Result<serde_js
 pub(crate) fn capability_snapshot(
     config_dir: &Path,
     scope: &Scope,
-) -> anyhow::Result<Option<(String, PricingSnapshot)>> {
+) -> anyhow::Result<Option<(String, Arc<PricingSnapshot>)>> {
     assert_committed(config_dir)?;
     let conn = open_database(&database_path(config_dir), true)?;
     let revision: Option<String> = conn
@@ -4028,7 +4058,7 @@ pub(crate) fn capability_snapshot(
         .map(|revision| {
             let snapshot =
                 cached_snapshot(&conn, &scope.router_url, &scope.installation_id, &revision)?;
-            Ok((revision, snapshot.as_ref().clone()))
+            Ok((revision, snapshot))
         })
         .transpose()
 }
@@ -5258,8 +5288,9 @@ mod tests {
                     context_input_basis: ContextInputBasis::RawInput,
                     long_context_threshold: None,
                     long_context_inclusive: false,
-                    rates: BTreeMap::from([("standard/base".into(), rates)]),
-                },
+                    rates: BTreeMap::from([("standard/base".into(), Box::new(rates))]),
+                }
+                .into(),
             )]),
         };
         let revision = snapshot.revision().unwrap();

@@ -488,10 +488,22 @@ impl RequestBodyLimitsConfig {
         .clamp(MIN_REQUEST_MEMORY_BUDGET_MB, MAX_REQUEST_MEMORY_BUDGET_MB);
         // 媒体档不得低于普通档：否则一个图片请求会比同样大小的文本请求先被拒。
         RequestBodyLimits {
-            default_bytes: mb_to_bytes(default_mb),
-            media_bytes: mb_to_bytes(media_mb.max(default_mb)),
-            image_bytes: mb_to_bytes(image_mb.max(default_mb)),
-            memory_budget_bytes: mb_to_bytes(memory_budget_mb),
+            default_bytes: crate::infra::edge::cap(
+                mb_to_bytes(default_mb),
+                crate::infra::edge::MIB,
+            ),
+            media_bytes: crate::infra::edge::cap(
+                mb_to_bytes(media_mb.max(default_mb)),
+                crate::infra::edge::MIB,
+            ),
+            image_bytes: crate::infra::edge::cap(
+                mb_to_bytes(image_mb.max(default_mb)),
+                crate::infra::edge::MIB,
+            ),
+            memory_budget_bytes: crate::infra::edge::cap(
+                mb_to_bytes(memory_budget_mb),
+                crate::infra::edge::REQUEST_BYTES,
+            ),
         }
     }
 }
@@ -691,6 +703,28 @@ impl ServerConfig {
             .identity
             .as_ref()
             .filter(|identity| identity.is_registered())
+    }
+
+    /// Capture only the credentials and the installation they belong to.
+    /// A fresh salt on every rotation also distinguishes equal passwords.
+    pub(crate) fn credential_snapshot(&self) -> Self {
+        let mut copy = Self::empty();
+        copy.auth.password_hash.clone_from(&self.auth.password_hash);
+        copy.auth
+            .api_token_hash
+            .clone_from(&self.auth.api_token_hash);
+        copy.owner = self.owner.clone();
+        copy.initialized_at_ms = self.initialized_at_ms;
+        copy.workspace = self.workspace.clone();
+        copy
+    }
+
+    pub(crate) fn same_credentials(&self, snapshot: &Self) -> bool {
+        self.auth.password_hash == snapshot.auth.password_hash
+            && self.auth.api_token_hash == snapshot.auth.api_token_hash
+            && self.owner.email == snapshot.owner.email
+            && self.workspace == snapshot.workspace
+            && self.initialized_at_ms == snapshot.initialized_at_ms
     }
 
     pub fn verify_password(&self, password: &str) -> bool {

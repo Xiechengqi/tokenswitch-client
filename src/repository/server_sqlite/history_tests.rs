@@ -31,6 +31,64 @@ fn reader(connection: Arc<Mutex<Connection>>) -> SqliteUsageHistory {
 }
 
 #[test]
+fn ack_page_is_atomic_revision_scoped_and_does_not_reexport() {
+    let mut c = Connection::open_in_memory().unwrap();
+    schema::initialize_schema(&c).unwrap();
+    let first = record("req_one", 11, 10);
+    let second = record("req_two", 12, 12);
+    let tx = c.transaction().unwrap();
+    upsert_usage_row(&tx, &first).unwrap();
+    upsert_usage_row(&tx, &second).unwrap();
+    tx.commit().unwrap();
+    let ids = [
+        (first.request_id.clone(), first.usage_revision),
+        (second.request_id.clone(), second.usage_revision),
+    ];
+    let stale = [(first.request_id.clone(), first.usage_revision + 1)];
+    assert!(acknowledge_in_connection(&mut c, &stale, 40)
+        .unwrap()
+        .is_empty());
+    c.execute(
+        "UPDATE usage_records SET payload_sha256='corrupt' WHERE request_id='req_two'",
+        [],
+    )
+    .unwrap();
+    assert!(acknowledge_in_connection(&mut c, &ids, 41).is_err());
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM usage_records WHERE router_last_synced_at_ms IS NULL",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        2
+    );
+    let tx = c.transaction().unwrap();
+    upsert_usage_row(&tx, &second).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(acknowledge_in_connection(&mut c, &ids, 42).unwrap(), ids);
+    assert!(acknowledge_in_connection(&mut c, &ids, 43)
+        .unwrap()
+        .is_empty());
+    for mut expected in [first, second] {
+        let (json, digest): (String, String) = c
+            .query_row(
+                "SELECT payload_json,payload_sha256 FROM usage_records WHERE request_id=?1",
+                [&expected.request_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let got = decode(&json, &digest).unwrap();
+        expected.acknowledge_router_revision(42);
+        assert_eq!(
+            serde_json::to_vec(&got).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+    }
+    assert_eq!(next_export_sequence(&c).unwrap(), 13);
+}
+
+#[test]
 fn provider_statistics_use_covering_projection_and_revision_replacement() {
     let mut connection = Connection::open_in_memory().unwrap();
     schema::initialize_schema(&connection).unwrap();
@@ -181,4 +239,204 @@ fn control_read_snapshot_preserves_health_and_quota_without_recent_details() {
         snapshot.provider_health.get(AppKind::Codex, "provider"),
         Some(&health)
     );
+}
+
+#[test]
+fn limited_warmup_keeps_cold_history_authoritative_and_checks_digests() {
+    use crate::domain::usage::{query::UsageQuery, store::UsageCacheLimits};
+    let mut connection = Connection::open_in_memory().unwrap();
+    schema::initialize_schema(&connection).unwrap();
+    let transaction = connection.transaction().unwrap();
+    let base = crate::infra::time::now_ms() - 100;
+    for i in (1..=160).rev() {
+        let mut log = record(&format!("req_{i:04}"), i, base + u128::from(i / 2));
+        log.started_at_ms = 1000 - u128::from(i / 2);
+        upsert_usage_row(&transaction, &log).unwrap();
+    }
+    transaction.commit().unwrap();
+    let shared = Arc::new(Mutex::new(connection));
+    let view = Arc::new(reader(shared.clone()));
+    let mut usage = UsageStore::default();
+    usage
+        .warm_recent(view.as_ref(), UsageCacheLimits::EDGE)
+        .unwrap();
+    usage.history = Some(view);
+    assert_eq!(usage.logs.len(), 128);
+    assert_eq!(usage.logs[0].request_id, "req_0033");
+    assert_eq!(usage.logs[127].request_id, "req_0160");
+    assert!(usage.cache_bytes <= 512 * 1024);
+    let older = usage.find_request("req_0001").unwrap().unwrap();
+    assert_eq!(older.router_export_sequence, 1);
+    let query = UsageQuery::default();
+    assert_eq!(
+        usage.query_overview(&query).unwrap().metrics.request_count,
+        160
+    );
+    let (items, next, total) = usage.query_requests(&query, None, 2).unwrap();
+    assert_eq!(total, 160);
+    assert_eq!(items[0].request_id, "req_0001");
+    assert_eq!(items[1].request_id, "req_0003");
+    let (items, _, total) = usage.query_requests(&query, next.as_deref(), 2).unwrap();
+    assert_eq!(total, 160);
+    assert_eq!(items[0].request_id, "req_0002");
+    assert_eq!(items[1].request_id, "req_0005");
+    shared
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE usage_records SET payload_sha256=?1 WHERE request_id='req_0001'",
+            ["0".repeat(64)],
+        )
+        .unwrap();
+    assert!(usage.find_request("req_0001").is_err());
+    assert!(usage.query_overview(&query).is_err());
+}
+
+#[test]
+fn alpine_provider_statistics_never_fetch_the_payload_for_indexed_rows() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA trusted_schema=OFF").unwrap();
+    schema::initialize_schema(&conn).unwrap();
+    let mut log = record("req_extreme", 1, 100);
+    log.duration_ms = u128::MAX;
+    let save = |log: &UsageLog| {
+        let tx = conn.unchecked_transaction().unwrap();
+        upsert_usage_row(&tx, log).unwrap();
+        tx.commit().unwrap();
+    };
+    save(&log);
+    let mut probe = record("req_probe", 2, 101);
+    probe.is_health_check = true;
+    save(&probe);
+    save(&record("req_expired", 3, 99));
+    let mut other = record("req_other", 4, 103);
+    other.provider_id = "other".into();
+    save(&other);
+    let version = || {
+        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = version();
+    schema::install_statistics_index(&conn).unwrap();
+    schema::install_statistics_index(&conn).unwrap();
+    assert_eq!(version(), before);
+    let read = |alpine| {
+        conn.prepare(provider_statistics_sql(alpine))
+            .unwrap()
+            .query_map(params!["provider", "codex", 100], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, u16>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert_eq!(read(true), vec![(100, 200, u128::MAX.to_string())]);
+    assert_eq!(read(false), read(true));
+    log.usage_revision += 1;
+    log.status_code = 503;
+    log.duration_ms = 23;
+    save(&log);
+    assert_eq!(read(true), vec![(100, 503, "23".to_owned())]);
+    assert_eq!(read(false), read(true));
+
+    // EXPLAIN QUERY PLAN alone reports the index even when SQLite reads
+    // payload_json from the table for every row. Inspect the actual program.
+    let table_page: i64 = conn
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name='usage_records'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut explain = conn
+        .prepare(&format!("EXPLAIN {}", provider_statistics_sql(true)))
+        .unwrap();
+    let mut rows = explain.query(params!["provider", "codex", 100]).unwrap();
+    let mut table = None;
+    let mut columns = 0;
+    while let Some(row) = rows.next().unwrap() {
+        let op: String = row.get(1).unwrap();
+        let cursor: i64 = row.get(2).unwrap();
+        let page: i64 = row.get(3).unwrap();
+        if op == "OpenRead" && page == table_page {
+            table = Some(cursor);
+        }
+        if op == "Column" {
+            assert_ne!(
+                Some(cursor),
+                table,
+                "Provider statistics must stay on the index"
+            );
+            columns += 1;
+        }
+        assert!(
+            !matches!(op.as_str(), "PureFunc" | "Function"),
+            "unexpected JSON evaluation in {op}"
+        );
+    }
+    assert!(columns >= 3);
+}
+
+#[test]
+fn alpine_statistics_index_is_atomic_and_rejects_a_conflicting_definition() {
+    let conn = Connection::open_in_memory().unwrap();
+    schema::initialize_schema(&conn).unwrap();
+    conn.execute_batch("DROP INDEX IF EXISTS usage_provider_statistics_idx_v2")
+        .unwrap();
+    {
+        let tx = conn.unchecked_transaction().unwrap();
+        schema::install_statistics_index(&tx).unwrap();
+        tx.rollback().unwrap();
+    }
+    conn.execute_batch(
+        "CREATE INDEX usage_provider_statistics_idx_v2 ON usage_records(created_at_ms)",
+    )
+    .unwrap();
+    let error = schema::install_statistics_index(&conn).unwrap_err();
+    assert!(error.to_string().contains("index definition mismatch"));
+    assert!(conn.prepare(provider_statistics_sql(false)).is_ok());
+}
+
+#[test]
+fn provider_statistics_and_visits_advance_together_outside_a_snapshot() {
+    let dir = std::env::temp_dir().join(format!("tokenswitch-retention-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut db = open_database(&database_path(&dir), false).unwrap();
+    schema::initialize_schema(&db).unwrap();
+    let now = crate::infra::time::now_ms();
+    let expired = now - crate::domain::usage::store::USAGE_DETAIL_RETENTION_MS - 1;
+    let tx = db.transaction().unwrap();
+    upsert_usage_row(&tx, &record("req_expired", 1, expired)).unwrap();
+    upsert_usage_row(&tx, &record("req_current", 2, now)).unwrap();
+    tx.commit().unwrap();
+    // Both readers started while the older request was still visible.
+    let live = SqliteUsageHistory {
+        config_dir: dir.clone(),
+        connection: None,
+        retention_cutoff_ms: expired,
+        statistics: Mutex::new(BTreeMap::new()),
+    };
+    let mut pinned = reader(Arc::new(Mutex::new(db)));
+    pinned.retention_cutoff_ms = expired;
+    let counts = |view: &dyn UsageHistory| {
+        let mut visits = 0;
+        view.visit(&UsageSelection::default(), &mut |_| {
+            visits += 1;
+            Ok(())
+        })
+        .unwrap();
+        let stats = view
+            .provider_statistics(AppKind::Codex, "provider")
+            .unwrap();
+        (visits, stats.requests)
+    };
+    assert_eq!(counts(&pinned), (2, 2));
+    assert_eq!(counts(&live), (1, 1));
+    assert_eq!(counts(live.snapshot().unwrap().as_ref()), (1, 1));
+    drop(pinned);
+    std::fs::remove_dir_all(dir).unwrap();
 }

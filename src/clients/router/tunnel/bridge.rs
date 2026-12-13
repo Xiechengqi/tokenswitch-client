@@ -1,0 +1,587 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use russh::{client, Channel, ChannelId, ChannelMsg};
+use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, Notify, Semaphore, SemaphorePermit};
+use tokio::time::{timeout, timeout_at, Instant};
+
+use super::{connect_local, forward_tcp, SSH_DISCONNECT_TIMEOUT};
+
+type Remote = Channel<client::Msg>;
+const ACTIVE: usize = 2;
+const ADMITTED: usize = ACTIVE + 1;
+const QUEUE_TIMEOUT: Duration = Duration::from_millis(200);
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(360);
+const MAX_PENDING_BYTES: isize = 1024 * 1024 + 64 * 1024;
+
+struct Capacity {
+    admitted: Semaphore,
+    active: Semaphore,
+}
+
+impl Capacity {
+    const fn new() -> Self {
+        Self {
+            admitted: Semaphore::const_new(ADMITTED),
+            active: Semaphore::const_new(ACTIVE),
+        }
+    }
+}
+
+// Shared across Shares and lease generations. Only the local supervisor assigns
+// client-web. Traffic on an unknown tunnel never consumes its reserved capacity.
+static CONTROL: Capacity = Capacity::new();
+static DATA: Capacity = Capacity::new();
+
+pub(super) fn queue(kind: &str, limited: bool) -> (Sender, Receiver) {
+    if !limited {
+        let (tx, rx) = mpsc::unbounded_channel();
+        return (Sender::Standard(tx), Receiver::Standard(rx));
+    }
+    let capacity = if kind == "client-web" {
+        &CONTROL
+    } else {
+        &DATA
+    };
+    limited_queue(capacity)
+}
+
+fn limited_queue(capacity: &'static Capacity) -> (Sender, Receiver) {
+    let (tx, rx) = mpsc::channel(ADMITTED);
+    (
+        Sender::Limited(Ingress {
+            capacity,
+            tx,
+            pending: BTreeMap::new(),
+        }),
+        Receiver::Limited(rx),
+    )
+}
+
+pub(super) enum Sender {
+    Standard(mpsc::UnboundedSender<Remote>),
+    Limited(Ingress),
+}
+
+pub(super) struct Ingress {
+    capacity: &'static Capacity,
+    tx: mpsc::Sender<LimitedForward>,
+    pending: BTreeMap<ChannelId, Weak<Pending>>,
+}
+
+pub(super) enum Receiver {
+    Standard(mpsc::UnboundedReceiver<Remote>),
+    Limited(mpsc::Receiver<LimitedForward>),
+}
+
+pub(super) enum Forward {
+    Standard(Remote),
+    Limited(LimitedForward),
+}
+
+pub(super) struct LimitedForward {
+    remote: Remote,
+    _admission: SemaphorePermit<'static>,
+    active: &'static Semaphore,
+    deadline: Instant,
+    pending: Arc<Pending>,
+}
+
+// russh 0.46 replenishes SSH windows on receipt and uses an unbounded
+// per-channel inbox. Charge the packet as well as its payload. The reader
+// may run between russh enqueueing the packet and invoking Handler::data.
+#[derive(Default)]
+struct Pending {
+    bytes: AtomicIsize,
+    cancel: Notify,
+}
+
+fn charge(len: usize) -> isize {
+    (len + std::mem::size_of::<ChannelMsg>() + 64) as isize
+}
+
+impl Sender {
+    pub(super) fn offer(&mut self, remote: Remote) -> bool {
+        let ingress = match self {
+            Self::Standard(tx) => return tx.send(remote).is_ok(),
+            Self::Limited(ingress) => ingress,
+        };
+        let Ok(admission) = ingress.capacity.admitted.try_acquire() else {
+            metrics::counter!("tokenswitch_edge_tunnel_rejections_total", "reason" => "capacity")
+                .increment(1);
+            return false;
+        };
+        let pending = Arc::new(Pending::default());
+        ingress.pending.retain(|_, owner| owner.strong_count() != 0);
+        ingress
+            .pending
+            .insert(remote.id(), Arc::downgrade(&pending));
+        ingress
+            .tx
+            .try_send(LimitedForward {
+                remote,
+                _admission: admission,
+                active: &ingress.capacity.active,
+                deadline: Instant::now() + QUEUE_TIMEOUT,
+                pending,
+            })
+            .is_ok()
+    }
+
+    pub(super) fn overloaded(&self, id: ChannelId, len: usize) -> bool {
+        let Self::Limited(ingress) = self else {
+            return false;
+        };
+        let Some(pending) = ingress.pending.get(&id).and_then(Weak::upgrade) else {
+            return false;
+        };
+        let bytes = charge(len);
+        let previous = pending.bytes.fetch_add(bytes, Ordering::Relaxed);
+        if previous <= MAX_PENDING_BYTES && previous + bytes > MAX_PENDING_BYTES {
+            metrics::counter!("tokenswitch_edge_tunnel_rejections_total", "reason" => "backlog")
+                .increment(1);
+            pending.cancel.notify_one();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn closed(&mut self, id: ChannelId) {
+        if let Self::Limited(ingress) = self {
+            if let Some(pending) = ingress
+                .pending
+                .remove(&id)
+                .and_then(|owner| owner.upgrade())
+            {
+                pending.cancel.notify_one();
+            }
+        }
+    }
+}
+
+impl Receiver {
+    pub(super) async fn recv(&mut self) -> Option<Forward> {
+        match self {
+            Self::Standard(rx) => rx.recv().await.map(Forward::Standard),
+            Self::Limited(rx) => {
+                let job = rx.recv().await?;
+                (!rx.is_closed()).then_some(Forward::Limited(job))
+            }
+        }
+    }
+}
+
+impl Forward {
+    pub(super) async fn forward(self, local_addr: &str) -> io::Result<()> {
+        let mut bridge = match self {
+            Self::Standard(remote) => return forward_tcp(remote.into_stream(), local_addr).await,
+            Self::Limited(bridge) => bridge,
+        };
+        let result = tokio::select! {
+            biased;
+            _ = bridge.pending.cancel.notified() => return Ok(()),
+            result = async {
+                // timeout_at polls a ready permit even after its deadline if
+                // the accept loop itself was stalled.
+                let _active = match timeout_at(bridge.deadline, bridge.active.acquire()).await {
+                    Ok(Ok(permit)) if Instant::now() < bridge.deadline => permit,
+                    _ => {
+                        metrics::counter!("tokenswitch_edge_tunnel_rejections_total", "reason" => "queue_timeout").increment(1);
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "tunnel bridge queue timeout"));
+                    }
+                };
+                pump(&mut bridge.remote, local_addr, &bridge.pending.bytes, FIRST_BYTE_TIMEOUT, IDLE_TIMEOUT).await
+            } => result,
+        };
+        // On a clean two-way EOF let the peer close first. russh 0.46 drops
+        // its window state on local CLOSE, so an in-flight WINDOW_ADJUST for
+        // the last reply would otherwise kill the entire SSH session.
+        if result.is_ok()
+            && timeout(SSH_DISCONNECT_TIMEOUT, bridge.pending.cancel.notified())
+                .await
+                .is_ok()
+        {
+            return result;
+        }
+        let _ = timeout(SSH_DISCONNECT_TIMEOUT, bridge.remote.close()).await;
+        result
+    }
+}
+
+async fn pump(
+    remote: &mut Remote,
+    local_addr: &str,
+    pending: &AtomicIsize,
+    first_byte: Duration,
+    idle_timeout: Duration,
+) -> io::Result<()> {
+    let mut local = connect_local(local_addr).await?;
+    let (mut local_in, mut local_out) = local.split();
+    let mut remote_out = remote.make_writer();
+    let activity = Notify::new();
+    let download_done = Notify::new();
+    let upload = async {
+        while let Some(message) = remote.wait().await {
+            match message {
+                ChannelMsg::Data { data } => {
+                    local_out.write_all(&data).await?;
+                    pending.fetch_sub(charge(data.len()), Ordering::Relaxed);
+                    if !data.is_empty() {
+                        activity.notify_one();
+                    }
+                }
+                ChannelMsg::ExtendedData { data, .. } => {
+                    pending.fetch_sub(charge(data.len()), Ordering::Relaxed);
+                }
+                ChannelMsg::Eof => break,
+                _ => {}
+            }
+        }
+        local_out.shutdown().await?;
+        // A half-closed channel still receives window notifications. Keep
+        // draining the SSH inbox for the lifetime of a long response.
+        loop {
+            tokio::select! {
+                _ = download_done.notified() => break,
+                packet = remote.wait() => match packet {
+                    None => break,
+                    Some(ChannelMsg::Data { .. } | ChannelMsg::ExtendedData { .. }) => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "tunnel data after EOF"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    };
+    let download = async {
+        let mut buf = [0_u8; 8192];
+        loop {
+            let n = local_in.read(&mut buf).await?;
+            if n == 0 {
+                remote_out.shutdown().await?;
+                download_done.notify_one();
+                return Ok(());
+            }
+            // russh 0.46 ChannelTx wakes itself immediately when the remote
+            // window is empty. Keep the same write future across retries so
+            // partial writes aren't replayed and a slow reader can't spin a CPU.
+            let mut write = std::pin::pin!(remote_out.write_all(&buf[..n]));
+            let mut delay_ms = 1;
+            loop {
+                if let std::task::Poll::Ready(result) = futures_util::poll!(write.as_mut()) {
+                    result?;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                delay_ms = (delay_ms * 2).min(20);
+            }
+            activity.notify_one();
+        }
+    };
+    let watchdog = async {
+        let mut idle = first_byte;
+        while timeout(idle, activity.notified()).await.is_ok() {
+            idle = idle_timeout;
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "idle tunnel bridge",
+        ))
+    };
+    tokio::select! {
+        result = async { tokio::try_join!(upload, download) } => result.map(|_| ()),
+        result = watchdog => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clients::router::tunnel::{accept_loop, TunnelHandler};
+    use async_trait::async_trait;
+    use russh::{keys::key::KeyPair, server};
+    use tokio::net::TcpListener;
+
+    struct Peer;
+
+    #[async_trait]
+    impl server::Handler for Peer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<server::Auth, Self::Error> {
+            Ok(server::Auth::Accept)
+        }
+    }
+
+    async fn session(
+        fwd_tx: Sender,
+    ) -> (client::Handle<TunnelHandler>, server::RunningSession<Peer>) {
+        let (client_io, server_io) = io::duplex(128 * 1024);
+        let config = server::Config {
+            window_size: 2048,
+            keys: vec![KeyPair::generate_ed25519()],
+            ..Default::default()
+        };
+        let handler = TunnelHandler {
+            fwd_tx,
+            expected_fingerprint: None,
+            ssh_addr: "in-memory".into(),
+        };
+        let (client, server) = tokio::join!(
+            client::connect_stream(Arc::new(client::Config::default()), client_io, handler),
+            server::run_stream(Arc::new(config), server_io, Peer),
+        );
+        let mut client = client.unwrap();
+        assert!(client.authenticate_none("fixture").await.unwrap());
+        (client, server.unwrap())
+    }
+
+    async fn open(peer: &server::Handle) -> Channel<server::Msg> {
+        peer.channel_open_forwarded_tcpip("localhost", 23456, "localhost", 12345)
+            .await
+            .unwrap()
+    }
+
+    async fn closed(mut channel: Channel<server::Msg>) {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                match channel.wait().await {
+                    None | Some(ChannelMsg::Close) => break,
+                    Some(ChannelMsg::WindowAdjusted { .. }) => continue,
+                    other => panic!("expected SSH channel close, received {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn independent_http_pools_do_not_pin_both_bridges_after_responses() {
+        // Each Router pool retains its own idle HTTP/1 connection. First
+        // reproduce the old behavior, then exercise the Alpine middleware.
+        for finish in [false, true] {
+            let capacity = if finish {
+                static AFTER: Capacity = Capacity::new();
+                &AFTER
+            } else {
+                static BEFORE: Capacity = Capacity::new();
+                &BEFORE
+            };
+            timeout(Duration::from_secs(5), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap().to_string();
+                let app = crate::test_support::tunnel_http_fixture_router(finish);
+                let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let (tx, rx) = limited_queue(capacity);
+                let (_client, server) = session(tx).await;
+                let peer = server.handle();
+                let run = tokio::spawn(async move { accept_loop(rx, &addr).await });
+                let mut idle = Vec::new();
+                for i in 0..=ACTIVE {
+                    let mut channel = open(&peer).await;
+                    let request = if i == 0 {
+                        "GET /_share-router/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                    } else {
+                        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Tokenswitch-Ingress-Context: fixture\r\n\r\n"
+                    };
+                    channel.data(request.as_bytes()).await.unwrap();
+                    if !finish && i == ACTIVE {
+                        closed(channel).await;
+                        break;
+                    }
+                    let mut bytes = vec![];
+                    let mut buf = [0; 512];
+                    while !bytes.ends_with(b"data: one\n\ndata: done\n\n") {
+                        let n = channel.make_reader().read(&mut buf).await.unwrap();
+                        assert_ne!(n, 0, "response truncated");
+                        bytes.extend_from_slice(&buf[..n]);
+                    }
+                    assert!(bytes.starts_with(b"HTTP/1.1 200"));
+                    if finish {
+                        assert_eq!(channel.make_reader().read(&mut buf).await.unwrap(), 0);
+                        channel.close().await.unwrap();
+                    } else {
+                        idle.push(channel);
+                    }
+                }
+                drop(idle);
+                run.abort();
+                http.abort();
+                let _ = tokio::join!(run, http);
+            }).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn overload_closes_only_excess_channels_and_releases_capacity() {
+        timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let (tx, rx) = queue("share-http", true);
+            let (_client, server) = session(tx).await;
+            let peer = server.handle();
+            let pump = tokio::spawn(async move { accept_loop(rx, &addr).await });
+            let first = open(&peer).await;
+            let (mut local, _) = listener.accept().await.unwrap();
+            let second = open(&peer).await;
+            let (_local2, _) = listener.accept().await.unwrap();
+            let waiting = open(&peer).await;
+            for _ in 0..20 {
+                closed(open(&peer).await).await;
+            }
+
+            let (tx, control_rx) = queue("client-web", true);
+            let (_control_client, control) = session(tx).await;
+            let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let control_addr = control_listener.local_addr().unwrap().to_string();
+            let control_pump =
+                tokio::spawn(async move { accept_loop(control_rx, &control_addr).await });
+            let mut reserved = open(&control.handle()).await;
+            let (mut control_local, _) = control_listener.accept().await.unwrap();
+            control_local.write_all(b"ok").await.unwrap();
+            let mut response = [0; 2];
+            reserved
+                .make_reader()
+                .read_exact(&mut response)
+                .await
+                .unwrap();
+            assert_eq!(&response, b"ok");
+            control_pump.abort();
+            let _ = control_pump.await;
+            closed(waiting).await;
+            // While both slots are in use a second generation must wait,
+            // then close its own channel rather than connect a third bridge.
+            let (tx, next_rx) = queue("share-http", true);
+            let (_new_client, next) = session(tx).await;
+            let addr = listener.local_addr().unwrap().to_string();
+            let pump2 = tokio::spawn(async move { accept_loop(next_rx, &addr).await });
+            closed(open(&next.handle()).await).await;
+            second.close().await.unwrap();
+            let mut active = first;
+            active.data(&b"input"[..]).await.unwrap();
+            active.eof().await.unwrap();
+            let mut data = Vec::new();
+            local.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, b"input");
+            // End exactly on a small SSH window boundary. Its adjustment
+            // must not make the next forwarded connection fail.
+            let reply = vec![123u8; 256 * 1024];
+            local.write_all(&reply).await.unwrap();
+            local.shutdown().await.unwrap();
+            data.clear();
+            active.make_reader().read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, reply);
+            active.close().await.unwrap();
+            let after = open(&peer).await;
+            let _restored = listener.accept().await.unwrap();
+            after.close().await.unwrap();
+            pump.abort();
+            pump2.abort();
+            let _ = tokio::join!(pump, pump2);
+            let _restored_permits = DATA.admitted.acquire_many(ADMITTED as u32).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_loss_releases_silent_bridges_before_reconnecting() {
+        static CAPACITY: Capacity = Capacity::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = limited_queue(&CAPACITY);
+        let (client, server) = session(tx).await;
+        let run = tokio::spawn(async move { accept_loop(rx, &addr).await });
+        let channel = open(&server.handle()).await;
+        let (mut local, _) = listener.accept().await.unwrap();
+        channel.data(&b"in flight"[..]).await.unwrap();
+        local.read_exact(&mut [0; 9]).await.unwrap();
+        client
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(2), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(CAPACITY.admitted.available_permits(), ADMITTED);
+    }
+
+    #[tokio::test]
+    async fn late_start_cannot_bypass_the_deadline_with_a_free_permit() {
+        static CAPACITY: Capacity = Capacity::new();
+        let (tx, mut rx) = limited_queue(&CAPACITY);
+        let (_client, server) = session(tx).await;
+        let channel = open(&server.handle()).await;
+        let mut late = rx.recv().await.unwrap();
+        let Forward::Limited(job) = &mut late else {
+            unreachable!()
+        };
+        job.deadline = Instant::now();
+        let error = late.forward("127.0.0.1:0").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        closed(channel).await;
+    }
+
+    #[tokio::test]
+    async fn silent_connections_time_out_before_and_after_activity() {
+        static CAPACITY: Capacity = Capacity::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, mut rx) = limited_queue(&CAPACITY);
+        let (_client, server) = session(tx).await;
+        let peer = server.handle();
+        let short = Duration::from_millis(20);
+        for started in [false, true] {
+            let channel = open(&peer).await;
+            let Forward::Limited(mut job) = rx.recv().await.unwrap() else {
+                unreachable!()
+            };
+            if started {
+                channel.data(&b"payload"[..]).await.unwrap();
+            }
+            let first = if started { FIRST_BYTE_TIMEOUT } else { short };
+            let result = timeout(
+                Duration::from_secs(2),
+                pump(&mut job.remote, &addr, &job.pending.bytes, first, short),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, if started { "payload" } else { "" }.as_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_consumer_cannot_accumulate_unbounded_packets() {
+        static CAPACITY: Capacity = Capacity::new();
+        timeout(Duration::from_secs(10), async {
+            let (tx, mut rx) = limited_queue(&CAPACITY);
+            let (_client, server) = session(tx).await;
+            let peer = server.handle();
+            let channel = open(&peer).await;
+            let stalled = rx.recv().await.unwrap();
+            let body = vec![0; MAX_PENDING_BYTES as usize];
+            let _ = channel.data(&body[..]).await;
+            closed(channel).await;
+            stalled.forward("127.0.0.1:0").await.unwrap();
+            let next = open(&peer).await;
+            let job = rx.recv().await.unwrap();
+            assert!(job.forward("127.0.0.1:0").await.is_err());
+            closed(next).await;
+            assert_eq!(CAPACITY.admitted.available_permits(), ADMITTED);
+        })
+        .await
+        .unwrap();
+    }
+}

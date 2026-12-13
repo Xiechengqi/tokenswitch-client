@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::web_auth::WebAuthStore;
 
 use serde::{Deserialize, Serialize};
 
@@ -163,22 +164,31 @@ pub(in crate::api) async fn login(
     State(state): State<ServerState>,
     Json(input): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
-    let config = state.config.read().await;
+    let config = state.config.read().await.credential_snapshot();
     if !config.is_initialized() {
         return Err(ApiError::forbidden("setup is required before login"));
     }
     match input.method.as_str() {
         "password" => {
-            if !config.verify_password(input.password.trim()) {
+            let check = config.clone();
+            if !edge::hash_work(config.auth.password_hash.as_deref(), move || {
+                check.verify_password(&input.password)
+            })
+            .await?
+            {
                 return Err(ApiError::unauthorized("invalid password"));
             }
         }
         "api_token" => {
             let api_token = input
                 .api_token
-                .as_deref()
                 .ok_or_else(|| ApiError::bad_request("api token is required"))?;
-            if !config.verify_api_token(api_token) {
+            let check = config.clone();
+            if !edge::hash_work(config.auth.api_token_hash.as_deref(), move || {
+                check.verify_api_token(&api_token)
+            })
+            .await?
+            {
                 return Err(ApiError::unauthorized("invalid api token"));
             }
         }
@@ -196,8 +206,7 @@ pub(in crate::api) async fn login(
         }
         _ => return Err(ApiError::bad_request("unsupported auth method")),
     }
-    drop(config);
-
+    let _current = edge::recheck(&state, &config).await?;
     Ok(Json(issue_login_response(&state).await))
 }
 
@@ -309,10 +318,17 @@ pub(in crate::api) async fn web_password_login(
     State(state): State<ServerState>,
     Json(input): Json<WebPasswordRequest>,
 ) -> Result<Json<crate::domain::web_auth::PasswordLoginResponse>, ApiError> {
-    let config = state.config.read().await.clone();
+    let snapshot = state.config.read().await.credential_snapshot();
+    let check = snapshot.clone();
+    edge::hash_work(snapshot.auth.password_hash.as_deref(), move || {
+        WebAuthStore::check_login(&check, &input.password)
+    })
+    .await?
+    .map_err(map_web_auth_error)?;
+    let _current = edge::recheck(&state, &snapshot).await?;
     state
         .web_auth
-        .login(&config, &input.password)
+        .create_session()
         .map(Json)
         .map_err(map_web_auth_error)
 }
@@ -321,15 +337,25 @@ pub(in crate::api) async fn web_password_setup(
     State(state): State<ServerState>,
     Json(input): Json<WebPasswordRequest>,
 ) -> Result<Json<crate::domain::web_auth::PasswordLoginResponse>, ApiError> {
-    let mut config = state.config.read().await.clone();
-    let response = state
-        .web_auth
-        .setup_password(&mut config, &input.password)
-        .map_err(map_web_auth_error)?;
+    let _setup = state.lock_setup().await;
+    let previous = state.config.read().await.credential_snapshot();
+    let mut next = previous.clone();
+    let mut published = edge::hash_work(None, move || {
+        WebAuthStore::prepare_password(&mut next, &input.password)?;
+        Ok::<_, crate::domain::web_auth::WebAuthError>(next)
+    })
+    .await?
+    .map_err(map_web_auth_error)?;
     state
-        .replace_config(config)
+        .publish_credentials(previous, published.clone())
         .await
         .map_err(ApiError::internal)?;
+    published.remember_local_initialization();
+    let _current = edge::recheck(&state, &published).await?;
+    let response = state
+        .web_auth
+        .create_session()
+        .map_err(map_web_auth_error)?;
     Ok(Json(response))
 }
 
@@ -360,17 +386,23 @@ pub(in crate::api) async fn web_password_change(
     headers: HeaderMap,
     Json(input): Json<WebPasswordChangeRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let previous = state.config.read().await.credential_snapshot();
     require_web_admin_session(&state, &headers).await?;
-    let mut config = state.config.read().await.clone();
+    let mut next = previous.clone();
+    let next = edge::hash_work(previous.auth.password_hash.as_deref(), move || {
+        next.change_password(&input.current_password, &input.new_password)?;
+        anyhow::Ok(next)
+    })
+    .await?
+    .map_err(|error| {
+        map_web_auth_error(crate::domain::web_auth::WebAuthError::Message(
+            error.to_string(),
+        ))
+    })?;
     state
-        .web_auth
-        .change_password(&mut config, &input.current_password, &input.new_password)
-        .map_err(map_web_auth_error)?;
-    state
-        .replace_config(config)
+        .publish_credentials(previous, next)
         .await
         .map_err(ApiError::internal)?;
-    state.clear_sessions().await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -503,8 +535,9 @@ pub(in crate::api) async fn change_password(
     headers: HeaderMap,
     Json(input): Json<ChangePasswordRequest>,
 ) -> Result<Json<ChangePasswordResponse>, ApiError> {
+    let previous = state.config.read().await.credential_snapshot();
     require_session(&state, &headers).await?;
-    set_admin_password(&state, &input.new_password).await?;
+    set_admin_password(&state, previous, input.new_password).await?;
     Ok(Json(ChangePasswordResponse { ok: true }))
 }
 
@@ -513,40 +546,46 @@ pub(in crate::api) async fn web_password_set(
     headers: HeaderMap,
     Json(input): Json<ChangePasswordRequest>,
 ) -> Result<Json<ChangePasswordResponse>, ApiError> {
+    let previous = state.config.read().await.credential_snapshot();
     require_web_admin_session(&state, &headers).await?;
-    set_admin_password(&state, &input.new_password).await?;
+    set_admin_password(&state, previous, input.new_password).await?;
     Ok(Json(ChangePasswordResponse { ok: true }))
 }
 
-async fn set_admin_password(state: &ServerState, new_password: &str) -> Result<(), ApiError> {
-    let mut config = state.config.read().await.clone();
-    config
-        .set_password(new_password)
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+async fn set_admin_password(
+    state: &ServerState,
+    previous: ServerConfig,
+    new_password: String,
+) -> Result<(), ApiError> {
+    let mut next = previous.clone();
+    let next = edge::hash_work(None, move || {
+        next.set_password(&new_password)?;
+        anyhow::Ok(next)
+    })
+    .await?
+    .map_err(|error| ApiError::bad_request(error.to_string()))?;
     state
-        .replace_config(config)
+        .publish_credentials(previous, next)
         .await
-        .map_err(ApiError::internal)?;
-    state.clear_sessions().await;
-    state
-        .web_auth
-        .revoke_all_sessions()
-        .map_err(ApiError::internal)?;
-    Ok(())
+        .map_err(ApiError::internal)
 }
 
 pub(in crate::api) async fn rotate_api_token(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> Result<Json<ApiTokenResponse>, ApiError> {
+    let previous = state.config.read().await.credential_snapshot();
     require_session(&state, &headers).await?;
-    let api_token = generate_session_token();
-    let mut config = state.config.read().await.clone();
-    config
-        .set_api_token(&api_token)
-        .map_err(ApiError::internal)?;
+    let mut next = previous.clone();
+    let (next, api_token) = edge::hash_work(None, move || {
+        let token = generate_session_token();
+        next.set_api_token(&token)?;
+        anyhow::Ok((next, token))
+    })
+    .await?
+    .map_err(ApiError::internal)?;
     state
-        .replace_config(config)
+        .publish_credentials(previous, next)
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(ApiTokenResponse {

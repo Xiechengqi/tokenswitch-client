@@ -42,6 +42,7 @@
 | [configuration.md](guide/configuration.md) | 权威 | **全部**配置项与环境变量、请求体上限、Provider 存储格式迁移 |
 | [router-integration.md](guide/router-integration.md) | 权威 | Router 联调步骤、验收重点、相关 API、排障 |
 | [deployment.md](guide/deployment.md) | 权威 | 生产部署 |
+| [alpine-128.md](guide/alpine-128.md) | 权威 | 单核低内存实验档的运行限制、隔离验证、安装和回退，最低规格待验收 |
 | [data-migration.md](guide/data-migration.md) | 权威 | 数据目录跨环境迁移 |
 | [remote-debugging.md](guide/remote-debugging.md) | 权威 | 远程环境调试 |
 

@@ -155,6 +155,32 @@ impl Default for UsageManifest {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UsageCacheLimits {
+    entries: usize,
+    bytes: usize,
+}
+
+impl UsageCacheLimits {
+    pub(crate) const EDGE: Self = Self {
+        entries: 128,
+        bytes: 512 * 1024,
+    };
+
+    pub(crate) fn current() -> Self {
+        const CACHE_LIMIT: usize = 2048;
+        const CACHE_BYTES: usize = 8 * 1024 * 1024;
+        if crate::infra::edge::enabled() {
+            Self::EDGE
+        } else {
+            Self {
+                entries: CACHE_LIMIT,
+                bytes: CACHE_BYTES,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UsageStore {
@@ -491,6 +517,15 @@ impl UsageLog {
         } else {
             self.total_tokens.unwrap_or(0)
         }
+    }
+
+    pub(crate) fn acknowledge_router_revision(&mut self, at: u128) {
+        self.router_sync_attempt_count = self.router_sync_attempt_count.saturating_add(1);
+        self.router_last_sync_attempt_at_ms = Some(at);
+        self.router_last_synced_at_ms = Some(at);
+        self.router_synced_usage_revision = Some(self.usage_revision);
+        self.router_last_sync_error = None;
+        self.router_next_sync_attempt_at_ms = None;
     }
 
     pub fn reset_router_sync_state(&mut self) {
@@ -1048,44 +1083,95 @@ impl UsageStore {
         Ok(total)
     }
 
-    pub(crate) fn cache_log(&mut self, log: UsageLog) {
-        const CACHE_LIMIT: usize = 2048;
-        const CACHE_BYTES: usize = 8 * 1024 * 1024;
-        if let Some(existing) = self
-            .logs
-            .iter_mut()
-            .find(|old| old.request_id == log.request_id)
-        {
-            self.cache_bytes = self.cache_bytes.saturating_sub(usage_log_bytes(existing));
-            *existing = log;
-            self.cache_bytes = self.cache_bytes.saturating_add(usage_log_bytes(existing));
+    pub(crate) fn warm_recent(
+        &mut self,
+        history: &dyn super::history::UsageHistory,
+        limits: UsageCacheLimits,
+    ) -> anyhow::Result<()> {
+        debug_assert!(self.logs.is_empty());
+        let selection = super::history::UsageSelection {
+            limit: Some(limits.entries),
+            ..Default::default()
+        };
+        // SQLite returns unique records newest first. Reserve before cloning
+        // and reverse once instead of shifting and sorting on every row.
+        history.visit(&selection, &mut |log| {
+            let bytes = self.cache_bytes.saturating_add(usage_log_bytes(log));
+            if bytes <= limits.bytes && self.resize_cache(bytes) {
+                self.logs.push(log.clone());
+            }
+            Ok(())
+        })?;
+        self.logs.reverse();
+        Ok(())
+    }
+
+    fn resize_cache(&mut self, bytes: usize) -> bool {
+        let reserved = if let Some(owner) = self.cache_owner.as_mut() {
+            owner.try_resize(bytes)
         } else {
-            self.cache_bytes = self.cache_bytes.saturating_add(usage_log_bytes(&log));
+            self.cache_owner =
+                crate::infra::resident_memory::process_resident_memory().reserve(bytes);
+            self.cache_owner.is_some()
+        };
+        if reserved {
+            self.cache_bytes = bytes;
+        }
+        reserved
+    }
+
+    pub(crate) fn publish_router_acks(&mut self, revisions: &[(String, u64)], at: u128) {
+        // SQLite is authoritative. Never warm evicted rows to publish an ACK.
+        if self.history.is_none() {
+            return;
+        }
+        for (id, revision) in revisions {
+            if let Some(log) = self.logs.iter().find(|log| {
+                log.request_id == *id
+                    && log.usage_revision == *revision
+                    && log.router_last_synced_at_ms.is_none()
+            }) {
+                let mut updated = log.clone();
+                updated.acknowledge_router_revision(at);
+                self.cache_log(updated, UsageCacheLimits::current());
+            }
+        }
+    }
+
+    fn cache_log(&mut self, log: UsageLog, limits: UsageCacheLimits) {
+        let mut bytes = self.cache_bytes;
+        if let Some(index) = self
+            .logs
+            .iter()
+            .position(|old| old.request_id == log.request_id)
+        {
+            bytes = bytes.saturating_sub(usage_log_bytes(&self.logs.remove(index)));
+        }
+        let size = usage_log_bytes(&log);
+        if size <= limits.bytes {
             let key = (log.created_at_ms, log.request_id.as_str());
             let index = self
                 .logs
                 .partition_point(|old| (old.created_at_ms, old.request_id.as_str()) <= key);
-            self.logs.insert(index, log);
+            // Evict before insertion so a full Vec never doubles capacity.
+            let mut first = 0;
+            while first < index
+                && (self.logs.len() - first >= limits.entries
+                    || bytes.saturating_add(size) > limits.bytes)
+            {
+                bytes = bytes.saturating_sub(usage_log_bytes(&self.logs[first]));
+                first += 1;
+            }
+            if first > 0 {
+                self.logs.drain(..first);
+            }
+            if self.logs.len() < limits.entries && bytes.saturating_add(size) <= limits.bytes {
+                bytes += size;
+                self.logs.insert(index - first, log);
+            }
         }
-        self.logs.sort_by(|a, b| {
-            a.created_at_ms
-                .cmp(&b.created_at_ms)
-                .then(a.request_id.cmp(&b.request_id))
-        });
-        while self.logs.len() > CACHE_LIMIT || self.cache_bytes > CACHE_BYTES {
-            self.cache_bytes = self
-                .cache_bytes
-                .saturating_sub(usage_log_bytes(&self.logs.remove(0)));
-        }
-        let reserved = if let Some(owner) = self.cache_owner.as_mut() {
-            owner.try_resize(self.cache_bytes)
-        } else {
-            self.cache_owner =
-                crate::infra::resident_memory::process_resident_memory().reserve(self.cache_bytes);
-            self.cache_owner.is_some()
-        };
-        if !reserved {
-            self.logs.clear();
+        if !self.resize_cache(bytes) {
+            self.logs = Vec::new();
             self.cache_bytes = 0;
             self.cache_owner = None;
         }
@@ -1093,7 +1179,7 @@ impl UsageStore {
 
     pub fn push(&mut self, log: UsageLog) {
         if self.history.is_some() {
-            self.cache_log(log);
+            self.cache_log(log, UsageCacheLimits::current());
             return;
         }
         // A live authority switch can publish SQL quota metadata before the
@@ -1319,7 +1405,7 @@ impl UsageStore {
     }
 }
 
-fn usage_log_bytes(log: &UsageLog) -> usize {
+pub(super) fn usage_log_bytes(log: &UsageLog) -> usize {
     std::mem::size_of::<UsageLog>().saturating_add(
         crate::infra::resident_memory::serialized_json_bytes(log, usize::MAX).unwrap_or(usize::MAX),
     )
@@ -2936,6 +3022,40 @@ mod tests {
 
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].request_id, "req_in_range");
+    }
+
+    #[test]
+    fn bounded_cache_orders_revisions_and_evicts_oversized_details() {
+        let mut store = UsageStore::default();
+        let limits = UsageCacheLimits {
+            entries: 3,
+            ..UsageCacheLimits::EDGE
+        };
+        for (id, time) in [
+            ("b", 2),
+            ("a", 2),
+            ("c", 3),
+            ("early", 1),
+            ("d", 4),
+            ("c", 5),
+        ] {
+            store.cache_log(persisted_test_log(id, time), limits);
+        }
+        let ids = |s: &UsageStore| {
+            s.logs
+                .iter()
+                .map(|log| log.request_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&store), ["b", "d", "c"]);
+        let mut large = persisted_test_log("d", 6);
+        large.provider_name = "x".repeat(limits.bytes);
+        store.cache_log(large, limits);
+        assert_eq!(ids(&store), ["b", "c"]);
+        assert_eq!(
+            store.cache_bytes,
+            store.logs.iter().map(usage_log_bytes).sum::<usize>()
+        );
     }
 
     #[test]

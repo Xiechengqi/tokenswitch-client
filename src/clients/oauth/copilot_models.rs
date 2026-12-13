@@ -243,7 +243,7 @@ async fn fetch_copilot_models_with_parent(
         });
     }
     let _parsing = memory
-        .parsing(body.len())
+        .parsing(&body)
         .ok_or_else(CopilotModelFetchError::capacity)?;
     let payload =
         serde_json::from_slice::<Value>(&body).map_err(|error| CopilotModelFetchError {

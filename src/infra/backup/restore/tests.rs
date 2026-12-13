@@ -1,0 +1,251 @@
+use std::cell::Cell;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use super::*;
+use crate::infra::storage::write_json_pretty;
+
+thread_local! {
+    static INTERRUPT: Cell<usize> = const { Cell::new(0) };
+    static IO_FAILURE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn interrupt_at_rename() -> io::Result<()> {
+    INTERRUPT.with(|counter| {
+        let remaining = counter.get();
+        if remaining != 0 {
+            counter.set(remaining - 1);
+            if remaining == 1 && IO_FAILURE.with(Cell::take) {
+                return Err(io::Error::other("simulated sync failure"));
+            }
+            assert!(remaining != 1, "simulated loss of process after rename");
+        }
+        Ok(())
+    })
+}
+
+fn interrupt(at: usize, action: impl FnOnce()) {
+    INTERRUPT.with(|counter| counter.set(at));
+    let result = catch_unwind(AssertUnwindSafe(action));
+    let remaining = INTERRUPT.with(|counter| counter.replace(0));
+    assert!(
+        result.is_err() && remaining == 0,
+        "interruption {at} not reached"
+    );
+}
+
+struct Fixture {
+    dir: PathBuf,
+    id: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(generate_backup_id());
+        let usage = dir.join("usage");
+        fs::create_dir_all(&usage).unwrap();
+        let files = [
+            "accounts.key",
+            "server-store.sqlite3",
+            "server-store-migration.json",
+        ];
+        let mut targets = vec![usage.clone()];
+        for name in files {
+            fs::write(dir.join(name), b"restored").unwrap();
+            targets.push(dir.join(name));
+        }
+        fs::write(usage.join("old.json"), b"restored").unwrap();
+        let backup = create_backup(&dir, &targets, None, 3).unwrap();
+        fs::remove_file(dir.join("accounts.key")).unwrap();
+        for name in &files[1..] {
+            fs::write(dir.join(name), b"original").unwrap();
+        }
+        fs::remove_file(usage.join("old.json")).unwrap();
+        fs::write(usage.join("recent.json"), b"original").unwrap();
+        Self { dir, id: backup.id }
+    }
+
+    fn restore(&self) -> anyhow::Result<BackupRestoreResult> {
+        restore_backup(&self.dir, &self.id)
+    }
+
+    fn assert_active(&self, restored: bool) {
+        let dir = &self.dir;
+        let expected = if restored { b"restored" } else { b"original" };
+        for name in ["server-store.sqlite3", "server-store-migration.json"] {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), expected);
+        }
+        assert_eq!(dir.join("accounts.key").is_file(), restored);
+        assert_eq!(dir.join("usage/old.json").is_file(), restored);
+        assert_eq!(dir.join("usage/recent.json").is_file(), !restored);
+        assert!(!restore_pending(dir));
+        assert!(read_manifest(dir, &self.id).is_ok());
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn interruption_at_every_cutover_rename_restores_a_whole_generation() {
+    // Journal activation + new key + three pairs of old/new moves + commit.
+    for at in 1..=9 {
+        let f = Fixture::new();
+        interrupt(at, || {
+            f.restore().unwrap();
+        });
+        assert!(restore_pending(&f.dir));
+        recover_interrupted_restore(&f.dir).unwrap();
+        recover_interrupted_restore(&f.dir).unwrap();
+        f.assert_active(at == 9);
+        assert_eq!(list_backups(&f.dir).unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn failed_install_immediately_rolls_back_under_the_lock() {
+    for at in 2..=8 {
+        let f = Fixture::new();
+        INTERRUPT.with(|counter| counter.set(at));
+        IO_FAILURE.with(|fail| fail.set(true));
+        let error = f.restore().unwrap_err();
+        assert!(error.to_string().contains("simulated sync failure"));
+        assert!(!restore_replacement_not_started(&error));
+        f.assert_active(false);
+        assert_eq!(list_backups(&f.dir).unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn interrupted_rollback_can_be_resumed() {
+    for at in 1..=8 {
+        let f = Fixture::new();
+        interrupt(8, || {
+            f.restore().unwrap();
+        });
+        interrupt(at, || {
+            recover_interrupted_restore(&f.dir).unwrap();
+        });
+        recover_interrupted_restore(&f.dir).unwrap();
+        f.assert_active(false);
+    }
+}
+
+#[test]
+fn recovery_requires_an_intact_journal_and_rollback_set() {
+    let f = Fixture::new();
+    interrupt(8, || {
+        f.restore().unwrap();
+    });
+    let pending = backups_dir(&f.dir).join(PENDING);
+    let path = pending.join(JOURNAL);
+    let valid = fs::read(&path).unwrap();
+    for content in [
+        b"[".as_slice(),
+        b"[]",
+        br#"[{"name":"../x.json","existed":true}]"#,
+    ] {
+        fs::write(&path, content).unwrap();
+        assert!(recover_interrupted_restore(&f.dir).is_err());
+        assert!(restore_pending(&f.dir));
+        assert!(f.restore().is_err());
+    }
+    let mut corrupted: Journal = serde_json::from_slice(&valid).unwrap();
+    corrupted.replacements.remove(0); // Omit a previously absent key.
+    write_json_pretty(&path, &corrupted).unwrap();
+    let error = recover_interrupted_restore(&f.dir).unwrap_err();
+    assert!(error.to_string().contains("journal checksum"));
+    fs::write(path, valid).unwrap();
+    fs::remove_file(pending.join(PREVIOUS).join("server-store.sqlite3")).unwrap();
+    assert!(recover_interrupted_restore(&f.dir).is_err());
+    assert!(restore_pending(&f.dir));
+    assert_eq!(list_backups(&f.dir).unwrap().len(), 2);
+}
+
+#[test]
+fn preflight_rejects_disk_exhaustion_and_truncated_sources() {
+    let f = Fixture::new();
+    let backup = backup_dir(&f.dir, &f.id).unwrap();
+    let mut manifest = read_manifest(&f.dir, &f.id).unwrap();
+    let expected = manifest.files[0].size_bytes;
+    manifest.files[0].size_bytes = u64::MAX;
+    write_json_pretty(&backup.join(BACKUP_MANIFEST_FILE_NAME), &manifest).unwrap();
+    let error = f.restore().unwrap_err();
+    assert!(restore_replacement_not_started(&error));
+    assert!(error.to_string().contains("insufficient space"));
+    f.assert_active(false);
+
+    manifest.files[0].size_bytes = expected;
+    write_json_pretty(&backup.join(BACKUP_MANIFEST_FILE_NAME), &manifest).unwrap();
+    fs::write(backup.join(&manifest.files[0].file_name), []).unwrap();
+    let error = f.restore().unwrap_err();
+    assert!(restore_replacement_not_started(&error));
+    assert!(error.to_string().contains("backup file size mismatch"));
+    f.assert_active(false);
+    assert_eq!(list_backups(&f.dir).unwrap().len(), 1);
+}
+
+#[test]
+fn live_wal_or_failed_rollback_backup_prevents_cutover() {
+    let f = Fixture::new();
+    let wal = f.dir.join("server-store.sqlite3-wal");
+    fs::write(&wal, b"pending frames").unwrap();
+    let error = f.restore().unwrap_err();
+    assert!(restore_replacement_not_started(&error));
+    assert_eq!(fs::read(&wal).unwrap(), b"pending frames");
+    f.assert_active(false);
+    fs::remove_file(wal).unwrap();
+    let source = backup_dir(&f.dir, &f.id)
+        .unwrap()
+        .join("server-store.sqlite3-wal");
+    fs::write(&source, b"untracked frames").unwrap();
+    let error = f.restore().unwrap_err();
+    assert!(restore_replacement_not_started(&error));
+    f.assert_active(false);
+    fs::remove_file(source).unwrap();
+
+    // An unsupported file makes the rollback snapshot incomplete.
+    fs::write(f.dir.join("usage/unsupported.txt"), b"preserve").unwrap();
+    let error = f.restore().unwrap_err();
+    assert!(restore_replacement_not_started(&error));
+    assert!(error.to_string().contains("mandatory pre-restore backup"));
+    f.assert_active(false);
+    assert_eq!(list_backups(&f.dir).unwrap().len(), 1);
+}
+
+#[test]
+fn recovery_never_removes_unknown_staging_contents() {
+    let f = Fixture::new();
+    let stage = backups_dir(&f.dir).join(INACTIVE);
+    fs::create_dir(&stage).unwrap();
+    let unrelated = stage.join("operator-notes");
+    fs::write(&unrelated, b"keep").unwrap();
+    assert!(recover_interrupted_restore(&f.dir).is_err());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+    fs::remove_file(unrelated).unwrap();
+    fs::create_dir(stage.join(INCOMING)).unwrap();
+    fs::write(stage.join(JOURNAL), b"partial").unwrap();
+    recover_interrupted_restore(&f.dir).unwrap();
+    f.assert_active(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_refuses_dangling_markers_and_symlinked_input_files() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    let pending = backups_dir(&f.dir).join(PENDING);
+    symlink("missing", &pending).unwrap();
+    assert!(restore_pending(&f.dir));
+    assert!(recover_interrupted_restore(&f.dir).is_err());
+    fs::remove_file(pending).unwrap();
+    let source = backup_dir(&f.dir, &f.id).unwrap().join("accounts.key");
+    fs::remove_file(&source).unwrap();
+    symlink(f.dir.join("server-store.sqlite3"), source).unwrap();
+    let error = f.restore().unwrap_err();
+    assert!(restore_replacement_not_started(&error));
+    f.assert_active(false);
+}

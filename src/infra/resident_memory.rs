@@ -28,6 +28,35 @@ pub(crate) fn serialized_json_bytes<T: serde::Serialize>(value: &T, limit: usize
     Some(writer.used)
 }
 
+/// Conservative logical parser working set before allocating a Value. JSON
+/// punctuation inside strings is payload, not a collection allocation. Exact
+/// retained capacity replaces this estimate once parsing succeeds.
+pub(crate) fn json_parse_working_bytes(bytes: &[u8]) -> usize {
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut structural = 0usize;
+    for &byte in bytes {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else if byte == b'"' {
+            quoted = true;
+        } else if matches!(byte, b'[' | b'{' | b',' | b':') {
+            structural = structural.saturating_add(1);
+        }
+    }
+    bytes
+        .len()
+        .saturating_mul(2)
+        .saturating_add(structural.saturating_mul(128))
+        .saturating_add(512)
+}
+
 /// An allocation-oriented estimate for retained JSON. Collection indexes are
 /// estimated; allocator slack and library internals still require RSS sampling.
 pub(crate) fn retained_json_bytes(value: &serde_json::Value) -> usize {
@@ -86,6 +115,11 @@ pub(crate) fn process_resident_memory() -> ResidentMemoryBudget {
                         None
                     }
                 });
+            let limit = if super::edge::enabled() {
+                Some(limit.unwrap_or(usize::MAX).min(super::edge::PROCESS_BYTES))
+            } else {
+                limit
+            };
             budget.configure_limit(limit);
             budget
         })

@@ -165,7 +165,8 @@ pub(crate) fn model_coverage(
         }
         None => false,
     };
-    let pending_covers = match pending.as_ref() {
+    // A covered active price never needs a pending model lookup.
+    let pending_covers = match pending.as_ref().filter(|_| !ready) {
         Some(p) => cached_snapshot(&tx, &scope.router_url, &scope.installation_id, &p.revision)?
             .model(model)
             .is_ok_and(|price| {

@@ -585,6 +585,17 @@ async fn run_upgrade(
             "evict staged binary file cache before memory preflight failed"
         );
     }
+    // Do not spawn the staged Client while inference or a password hash is
+    // active. The permit stays with this operation through helper handoff.
+    let _maintenance = match maintenance_window() {
+        Ok(permit) => permit,
+        Err(error) => {
+            cleanup_tmp(target);
+            *handle.failure.lock().await =
+                Some(UpgradeFailureDiagnostic::resource_preflight(&error));
+            return Err(error);
+        }
+    };
     match current_cgroup_memory_preflight() {
         Ok(Some(report)) => {
             let level = if report.oom_kill_count > 0 {
@@ -792,6 +803,26 @@ async fn download_with_progress(
 ) -> Result<u64, SelfUpdateError> {
     let response = request_release_asset(client, url, DOWNLOAD_TIMEOUT, "binary download").await?;
     let total = response.content_length();
+    if crate::infra::edge::enabled() {
+        let parent = target
+            .parent()
+            .ok_or_else(|| SelfUpdateError::Internal("missing staging directory".into()))?;
+        let available =
+            fs2::available_space(parent).map_err(|e| SelfUpdateError::Internal(e.to_string()))?;
+        let installed = std::fs::metadata(crate::self_update::version::BINARY_INSTALL_PATH)
+            .map_err(|e| SelfUpdateError::Internal(e.to_string()))?
+            .len();
+        // Both the staged binary and a fresh rollback copy can coexist.
+        if available
+            < installed
+                .saturating_add(total.unwrap_or(installed))
+                .saturating_add(16 * 1024 * 1024)
+        {
+            return Err(SelfUpdateError::Forbidden(
+                "upgrade deferred: insufficient space for staging and rollback".into(),
+            ));
+        }
+    }
     let mut file = tokio::fs::File::create(target)
         .await
         .map_err(|err| SelfUpdateError::Internal(format!("open staged file failed: {err}")))?;
@@ -943,6 +974,28 @@ struct CgroupMemoryReport {
     oom_kill_count: u64,
 }
 
+fn check_host_memory(available: Option<u64>) -> Result<(), SelfUpdateError> {
+    if available.is_some_and(|n| n >= MIN_UPGRADE_MEMORY_HEADROOM_BYTES) {
+        return Ok(());
+    }
+    Err(SelfUpdateError::Forbidden(
+        "upgrade deferred: require at least 32 MiB of available memory".into(),
+    ))
+}
+
+pub(super) fn maintenance_window() -> Result<Option<crate::infra::edge::Permit>, SelfUpdateError> {
+    use crate::infra::edge::{self, Work};
+    if !edge::enabled() {
+        return Ok(None);
+    }
+    check_host_memory(edge::pressure::available_bytes())?;
+    edge::start(Work::Maintenance).map_err(|_| {
+        SelfUpdateError::Forbidden(
+            "upgrade deferred: Client is busy or under memory pressure".into(),
+        )
+    })
+}
+
 fn current_cgroup_memory_preflight() -> Result<Option<CgroupMemoryReport>, SelfUpdateError> {
     let mount_root = Path::new("/sys/fs/cgroup");
     let cgroup = match std::fs::read_to_string("/proc/self/cgroup") {
@@ -975,24 +1028,7 @@ fn current_cgroup_memory_preflight() -> Result<Option<CgroupMemoryReport>, SelfU
     Ok(most_constrained)
 }
 
-fn cgroup_v2_path(mount_root: &Path, cgroup: &str) -> Option<PathBuf> {
-    let relative = cgroup.lines().find_map(|line| {
-        let mut fields = line.splitn(3, ':');
-        let hierarchy = fields.next()?;
-        let controllers = fields.next()?;
-        let path = fields.next()?;
-        (hierarchy == "0" && controllers.is_empty()).then_some(path)
-    })?;
-    let mut resolved = mount_root.to_path_buf();
-    for component in Path::new(relative).components() {
-        match component {
-            std::path::Component::RootDir => {}
-            std::path::Component::Normal(value) => resolved.push(value),
-            _ => return None,
-        }
-    }
-    Some(resolved)
-}
+use crate::infra::edge::pressure::cgroup_v2_path;
 
 fn cgroup_memory_preflight(root: &Path) -> Result<Option<CgroupMemoryReport>, SelfUpdateError> {
     let max_path = root.join("memory.max");
@@ -1438,6 +1474,13 @@ mod tests {
         assert_eq!(loaded.status, UpgradeStatus::Success);
         assert!(loaded.restart_pending);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn host_preflight_defers_unknown_or_low_available_memory() {
+        assert!(check_host_memory(None).is_err());
+        assert!(check_host_memory(Some(MIN_UPGRADE_MEMORY_HEADROOM_BYTES - 1)).is_err());
+        check_host_memory(Some(MIN_UPGRADE_MEMORY_HEADROOM_BYTES)).unwrap();
     }
 
     #[test]

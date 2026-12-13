@@ -25,6 +25,7 @@ use crate::domain::usage::store::{usage_directory, UsageLog, UsageStore};
 
 pub(crate) mod capability_context;
 mod history;
+pub(crate) use history::acknowledge_router_logs;
 pub(crate) mod market_termination;
 mod payload;
 mod quota;
@@ -418,39 +419,80 @@ pub(crate) fn validate_backup_pair_with_reference_validation(
         fk_error.is_none(),
         "staged SQLite foreign-key graph is invalid"
     );
+    validate_backup_legacy_blobs(&connection, stage_dir, marker.authority)?;
+    validate_authoritative_graph(&connection, stage_dir, validate_references)?;
+    Ok(())
+}
+
+/// Legacy usage files can be larger than the entire runtime memory budget.
+/// Keep the SQLite cursor open for a consistent snapshot while comparing chunks.
+fn validate_backup_legacy_blobs(
+    connection: &Connection,
+    stage_dir: &Path,
+    authority: AuthorityState,
+) -> anyhow::Result<()> {
+    use std::io::Read;
+
     let mut statement = connection.prepare(
-        "SELECT relative_path,sha256,byte_length FROM legacy_blobs ORDER BY relative_path",
+        "SELECT rowid,relative_path,sha256,byte_length FROM legacy_blobs ORDER BY relative_path",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (relative, expected_sha, expected_len) = row?;
-        let payload: Vec<u8> = connection.query_row(
-            "SELECT payload FROM legacy_blobs WHERE relative_path=?1",
-            params![relative],
-            |row| row.get(0),
+    let mut rows = statement.query([])?;
+    let mut payload = [0u8; 8192];
+    let mut source_bytes = [0u8; 8192];
+    while let Some(row) = rows.next()? {
+        let relative: String = row.get(1)?;
+        let expected_sha: String = row.get(2)?;
+        let expected_len: i64 = row.get(3)?;
+        let mut blob = connection.blob_open(
+            rusqlite::DatabaseName::Main,
+            "legacy_blobs",
+            "payload",
+            row.get(0)?,
+            true,
         )?;
         ensure!(
-            i64::try_from(payload.len())? == expected_len && sha256_hex(&payload) == expected_sha,
+            i64::from(blob.size()) == expected_len,
             "staged SQLite legacy blob is corrupt: {relative}"
         );
-        if marker.authority != AuthorityState::Committed {
+        let mut source = if authority == AuthorityState::Committed {
+            None
+        } else {
             let path = stage_dir.join(safe_relative_path(&relative)?);
-            let bytes = fs::read(&path)
-                .with_context(|| format!("read staged SQLite source {}", path.display()))?;
+            Some(
+                fs::File::open(&path)
+                    .with_context(|| format!("read staged SQLite source {}", path.display()))?,
+            )
+        };
+        let mut digest = Sha256::new();
+        loop {
+            let len = blob.read(&mut payload)?;
+            if len == 0 {
+                break;
+            }
+            digest.update(&payload[..len]);
+            if let Some(source) = &mut source {
+                source
+                    .read_exact(&mut source_bytes[..len])
+                    .with_context(|| {
+                        format!("staged SQLite source does not match legacy blob: {relative}")
+                    })?;
+                ensure!(
+                    source_bytes[..len] == payload[..len],
+                    "staged SQLite source does not match legacy blob: {relative}"
+                );
+            }
+        }
+        ensure!(
+            hex::encode(digest.finalize()) == expected_sha,
+            "staged SQLite legacy blob is corrupt: {relative}"
+        );
+        if let Some(mut source) = source {
             ensure!(
-                bytes == payload,
+                source.read(&mut source_bytes[..1])? == 0,
                 "staged SQLite source does not match legacy blob: {relative}"
             );
         }
     }
-    drop(statement);
-    validate_authoritative_graph(&connection, stage_dir, validate_references)?;
     Ok(())
 }
 
@@ -760,9 +802,10 @@ fn load_stores(config_dir: &Path, runtime: bool) -> anyhow::Result<Authoritative
         marker.authority == AuthorityState::Committed,
         "SQLite authority is not committed"
     );
-    verify_committed_database(config_dir, &marker)?;
+    let recovery = verify_committed_database(config_dir, &marker)?;
 
-    history::recover_interrupted(config_dir)?;
+    crate::infra::startup::advance("usage_recovery", 0);
+    history::recover_interrupted(config_dir, recovery)?;
     retire_legacy_sources(config_dir)?;
     let connection = open_database(&database_path(config_dir), true)?;
     let temporary = temporary_materialization_dir(config_dir);
@@ -797,6 +840,7 @@ fn load_stores(config_dir: &Path, runtime: bool) -> anyhow::Result<Authoritative
             UsageStore::from_authoritative_logs(load_usage_logs(&connection)?).0
         };
         let mut recovered = false;
+        crate::infra::startup::advance("quota_load", 0);
         usage.quota_ledger = if runtime {
             quota::load_runtime(config_dir, &connection)?
         } else {
@@ -810,6 +854,7 @@ fn load_stores(config_dir: &Path, runtime: bool) -> anyhow::Result<Authoritative
         }
         usage.set_export_watermark(history::next_export_sequence(&connection)?.saturating_sub(1));
         if runtime {
+            crate::infra::startup::advance("usage_cache", 0);
             history::attach(config_dir, &mut usage)?;
         }
         Ok((
@@ -1207,9 +1252,34 @@ pub(crate) fn checkpoint_authority(config_dir: &Path) -> anyhow::Result<()> {
     checkpoint_database(&connection)
 }
 
-fn verify_committed_database(config_dir: &Path, marker: &MigrationMarker) -> anyhow::Result<()> {
+#[derive(Default)]
+struct UsageRecovery {
+    pending: bool,
+    attributed: bool,
+    generation: Option<String>,
+}
+
+fn usage_generation(connection: &Connection) -> anyhow::Result<Option<String>> {
+    Ok(connection
+        .query_row(
+            "SELECT value FROM meta WHERE key='repository_generation'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn verify_committed_database(
+    config_dir: &Path,
+    marker: &MigrationMarker,
+) -> anyhow::Result<UsageRecovery> {
     let database = database_path(config_dir);
     let connection = open_database(&database, true)?;
+    // integrity_check probes every index. Keep the baseline cache on this
+    // single short-lived verifier, then close it before recovery and prewarm.
+    if crate::infra::edge::enabled() {
+        connection.pragma_update(None, "cache_size", -4096)?;
+    }
     crate::infra::startup::advance("database_integrity", 0);
     connection.progress_handler(
         50_000,
@@ -1247,7 +1317,7 @@ fn verify_committed_database(config_dir: &Path, marker: &MigrationMarker) -> any
     );
     connection.progress_handler(0, None::<fn() -> bool>);
     crate::infra::startup::advance("payload_validation", 0);
-    validate_payload_digests(&connection)?;
+    let recovery = validate_payload_digests(&connection)?;
     let fk_error: Option<(String, i64)> = connection
         .query_row("PRAGMA foreign_key_check", [], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -1257,30 +1327,41 @@ fn verify_committed_database(config_dir: &Path, marker: &MigrationMarker) -> any
         fk_error.is_none(),
         "committed SQLite foreign-key graph is invalid"
     );
-    Ok(())
+    Ok(recovery)
 }
 
-fn validate_payload_digests(connection: &Connection) -> anyhow::Result<()> {
+fn validate_payload_digests(connection: &Connection) -> anyhow::Result<UsageRecovery> {
+    use crate::domain::usage::store::{UsageOutcome, UsageState};
+    let mut recovery = UsageRecovery {
+        generation: usage_generation(connection)?,
+        ..Default::default()
+    };
     quota::validate(connection)?;
     for table in ["providers", "shares", "usage_records"] {
         let mut statement =
             connection.prepare(&format!("SELECT payload_json,payload_sha256 FROM {table}"))?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for (index, row) in rows.enumerate() {
-            let (payload, expected_sha) = row?;
+        let mut rows = statement.query([])?;
+        let mut index = 0usize;
+        while let Some(row) = rows.next()? {
+            let payload = row.get_ref(0)?.as_str()?;
+            let expected_sha = row.get_ref(1)?.as_str()?;
             if index.is_multiple_of(256) {
                 crate::infra::startup::advance("payload_validation", 256);
             }
+            index += 1;
             ensure!(
                 sha256_hex(payload.as_bytes()) == expected_sha,
                 "SQLite {table} payload digest mismatch"
             );
             if table == "usage_records" {
                 let log: UsageLog =
-                    serde_json::from_str(&payload).context("decode Usage SQLite payload")?;
+                    serde_json::from_str(payload).context("decode Usage SQLite payload")?;
                 quota::validate_usage_log(connection, &log)?;
+                // Only an absence observed across every verified row proves
+                // the corresponding recovery scan can have no matches.
+                recovery.attributed |= log.quota_attribution.is_some();
+                recovery.pending |=
+                    log.usage_state == UsageState::Pending || log.outcome == UsageOutcome::Pending;
             }
         }
     }
@@ -1298,7 +1379,7 @@ fn validate_payload_digests(connection: &Connection) -> anyhow::Result<()> {
             serde_json::from_str(&payload).context("decode encrypted SQLite Account payload")?;
         ensure_account_payload_secrets_are_encrypted(&value)?;
     }
-    Ok(())
+    Ok(recovery)
 }
 
 fn assert_committed(config_dir: &Path) -> anyhow::Result<MigrationMarker> {
@@ -1910,9 +1991,14 @@ fn open_database(path: &Path, read_only: bool) -> anyhow::Result<Connection> {
         "PRAGMA foreign_keys=ON;
          PRAGMA trusted_schema=OFF;
          PRAGMA recursive_triggers=OFF;
-         PRAGMA cache_size=-4096;
          PRAGMA temp_store=FILE;",
     )?;
+    let cache_kib = if crate::infra::edge::enabled() {
+        512
+    } else {
+        4096
+    };
+    connection.pragma_update(None, "cache_size", -cache_kib)?;
     if !read_only {
         connection.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -2699,12 +2785,66 @@ mod tests {
         )
         .unwrap();
         assert!(validate_backup_pair(&dir).is_ok());
+        let marker = read_marker(&dir).unwrap().unwrap();
+        let mut mismatched = marker.clone();
+        mismatched.source_digest = sha256_hex(b"different backup");
+        write_marker(&dir, &mismatched).unwrap();
+        assert!(validate_backup_pair(&dir)
+            .unwrap_err()
+            .to_string()
+            .contains("marker/source digest mismatch"));
+        write_marker(&dir, &marker).unwrap();
         fs::write(shares_path(&dir), b"{\"shares\":[{\"id\":\"tampered\"}]}\n").unwrap();
         let error = validate_backup_pair(&dir).unwrap_err();
         assert!(error
             .to_string()
             .contains("staged SQLite source does not match legacy blob"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backup_checks_legacy_blob_boundaries_digests_and_source_lengths() {
+        let dir = temp_dir("backup-chunks");
+        let connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&connection).unwrap();
+        let path = dir.join("requests.json");
+        let bytes = vec![b'x'; 2 * 8192 + 1];
+        for (name, payload) in [("empty.json", &[][..]), ("requests.json", bytes.as_slice())] {
+            fs::write(dir.join(name), payload).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO legacy_blobs(relative_path,payload,sha256,byte_length) VALUES(?1,?2,?3,?4)",
+                    params![name, payload, sha256_hex(payload), payload.len()],
+                )
+                .unwrap();
+        }
+        let check = |authority| validate_backup_legacy_blobs(&connection, &dir, authority);
+        check(AuthorityState::ShadowVerified).unwrap();
+        for ending in [b"".as_slice(), b"y", b"xx"] {
+            let mut altered = bytes[..bytes.len() - 1].to_vec();
+            altered.extend_from_slice(ending);
+            fs::write(&path, &altered).unwrap();
+            assert!(check(AuthorityState::Prepared)
+                .unwrap_err()
+                .to_string()
+                .contains("source does not match legacy blob"));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        check(AuthorityState::Committed).unwrap();
+        for update in ["byte_length=0", "byte_length=length(payload),sha256='bad'"] {
+            connection
+                .execute(
+                    &format!(
+                        "UPDATE legacy_blobs SET {update} WHERE relative_path='requests.json'"
+                    ),
+                    [],
+                )
+                .unwrap();
+            assert!(check(AuthorityState::Committed)
+                .unwrap_err()
+                .to_string()
+                .contains("legacy blob is corrupt"));
+        }
     }
 
     #[test]
@@ -3507,7 +3647,13 @@ mod tests {
         .unwrap();
         activate_authority(&dir).unwrap();
         upsert_usage_log(&dir, &pending).unwrap();
+        let verified = || {
+            let connection = open_database(&database_path(&dir), true).unwrap();
+            validate_payload_digests(&connection).unwrap()
+        };
+        assert!(verified().pending);
         let runtime = load_runtime(&dir).unwrap().usage;
+        assert!(!verified().pending);
         let recovered = runtime.find_request(&pending.request_id).unwrap().unwrap();
         assert_eq!(recovered.usage_state, UsageState::Interrupted);
         assert_eq!(recovered.usage_revision, pending.usage_revision + 1);

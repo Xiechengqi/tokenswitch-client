@@ -192,7 +192,7 @@ fn tariff(
     config_dir: &std::path::Path,
     config: &ServerConfig,
     share: &Share,
-) -> anyhow::Result<Option<(String, PricingSnapshot)>> {
+) -> anyhow::Result<Option<(String, Arc<PricingSnapshot>)>> {
     let Some(identity) = config.registered_router_identity() else {
         return Ok(None);
     };
@@ -472,7 +472,8 @@ impl ServerStateInner {
                     } => Some(upstream_model.as_str()),
                     _ => None,
                 };
-                let priced = generic_resource_priced(snapshot.as_ref().map(|(_, s)| s), model, op);
+                let priced =
+                    generic_resource_priced(snapshot.as_ref().map(|(_, s)| s.as_ref()), model, op);
                 let mut scopes = Vec::new();
                 for (scope, p) in std::iter::once(("$default", None))
                     .chain(coverage_policies.iter().map(|(e, p)| (*e, Some(p))))
@@ -524,7 +525,7 @@ impl ServerStateInner {
                     "implemented":driver_implemented,"providerEnabled":provider_enabled,"accountSupport":account_support,"unavailableReason":unavailable_reason,
                     "requiredProviderOption":crate::domain::providers::share_operations::required_provider_option(&plan,op),
                     "providerLabel":crate::domain::providers::registry::profile_by_id(plan.profile_id.as_str()).map(|p|p.label.as_str()),
-                    "modelScope":if model.is_some(){"fixed"}else{"request"},"pricingCoverage":pricing_coverage(snapshot.as_ref().map(|(_,s)|s),model,op),
+                    "modelScope":if model.is_some(){"fixed"}else{"request"},"pricingCoverage":pricing_coverage(snapshot.as_ref().map(|(_,s)|s.as_ref()),model,op),
                     "source":"driver_contract","liveValidation":if execution=="supported"{"observed_account_evidence"}else{"live_pending"},"model":model,"measurement":if supported{"estimated"}else{"unavailable"},"nativeUnit":op.resource(),"pricing":if !priced{"missing"}else if model.and_then(|model|snapshot.as_ref().and_then(|(_,s)|s.model(model).ok())).and_then(|m|m.resources.get(op.resource())).is_some_and(|rate|rate=="0"){"explicit_free"}else{"priced"},"admission":if supported{"estimated_reservation"}else{"unavailable"},"scopes":scopes}));
             }
         }
@@ -823,8 +824,11 @@ impl ServerStateInner {
                     }) {
                         continue;
                     }
-                    let priced =
-                        generic_resource_priced(snapshot.as_ref().map(|(_, s)| s), model, *op);
+                    let priced = generic_resource_priced(
+                        snapshot.as_ref().map(|(_, s)| s.as_ref()),
+                        model,
+                        *op,
+                    );
                     for (scope, p) in
                         std::iter::once(("$default", None)).chain(
                             share.user_grants.iter().filter(|(_, g)| g.active).flat_map(

@@ -128,9 +128,12 @@ async fn run_share_model_health_cycle_once(state: &ServerState) {
     let results = stream::iter(targets.into_values().map(|target| {
         let state = state.clone();
         let config = config.clone();
-        async move { process_initial_health_target(&state, target, &config).await }
+        async move {
+            let _background = crate::infra::edge::background().await;
+            process_initial_health_target(&state, target, &config).await
+        }
     }))
-    .buffer_unordered(MAX_CONCURRENT_PROBES)
+    .buffer_unordered(crate::infra::edge::cap(MAX_CONCURRENT_PROBES, 1))
     .collect::<Vec<_>>()
     .await;
     let failures = results.iter().filter(|result| result.is_err()).count();
@@ -150,9 +153,12 @@ async fn run_share_model_health_cycle_once(state: &ServerState) {
         let confirmation_results = stream::iter(confirmations.into_iter().map(|target| {
             let state = state.clone();
             let config = config.clone();
-            async move { confirm_health_target(&state, target, &config).await }
+            async move {
+                let _background = crate::infra::edge::background().await;
+                confirm_health_target(&state, target, &config).await
+            }
         }))
-        .buffer_unordered(MAX_CONCURRENT_PROBES)
+        .buffer_unordered(crate::infra::edge::cap(MAX_CONCURRENT_PROBES, 1))
         .collect::<Vec<_>>()
         .await;
         for error in confirmation_results.into_iter().filter_map(Result::err) {

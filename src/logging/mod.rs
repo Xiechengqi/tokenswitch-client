@@ -75,7 +75,7 @@ pub fn tail_file_lines(path: &Path, lines: usize) -> std::io::Result<Vec<String>
     let start = file_len.saturating_sub(LOG_TAIL_FILE_SCAN_MAX_BYTES);
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::with_capacity((file_len - start) as usize);
-    file.read_to_end(&mut bytes)?;
+    file.take(file_len - start).read_to_end(&mut bytes)?;
     if start > 0 {
         if let Some(first_newline) = bytes.iter().position(|byte| *byte == b'\n') {
             bytes.drain(..=first_newline);
@@ -86,13 +86,13 @@ pub fn tail_file_lines(path: &Path, lines: usize) -> std::io::Result<Vec<String>
     let content = String::from_utf8_lossy(&bytes);
     let mut collected: Vec<String> = content
         .lines()
+        .rev()
         .map(str::trim_end)
         .filter(|line| !line.is_empty())
+        .take(lines)
         .map(ToOwned::to_owned)
         .collect();
-    if collected.len() > lines {
-        collected = collected.split_off(collected.len().saturating_sub(lines));
-    }
+    collected.reverse();
     Ok(collected)
 }
 
@@ -101,23 +101,20 @@ pub fn merge_tail_lines(
     mut file: Vec<String>,
     lines: usize,
 ) -> (Vec<String>, LogTailSource) {
-    if buffer.is_empty() {
-        let start = file.len().saturating_sub(lines);
-        return (file[start..].to_vec(), LogTailSource::File);
-    }
-    if file.is_empty() {
-        let start = buffer.len().saturating_sub(lines);
-        return (buffer[start..].to_vec(), LogTailSource::Buffer);
-    }
-
-    let overlap = (1..=file.len().min(buffer.len()))
-        .rev()
-        .find(|overlap| file[file.len() - overlap..] == buffer[..*overlap])
-        .unwrap_or(0);
-    file.extend(buffer.into_iter().skip(overlap));
-    let merged = file;
-    let start = merged.len().saturating_sub(lines);
-    (merged[start..].to_vec(), LogTailSource::BufferAndFile)
+    let (mut merged, source) = if buffer.is_empty() {
+        (file, LogTailSource::File)
+    } else if file.is_empty() {
+        (buffer, LogTailSource::Buffer)
+    } else {
+        let overlap = (1..=file.len().min(buffer.len()))
+            .rev()
+            .find(|overlap| file[file.len() - overlap..] == buffer[..*overlap])
+            .unwrap_or(0);
+        file.extend(buffer.into_iter().skip(overlap));
+        (file, LogTailSource::BufferAndFile)
+    };
+    merged.drain(..merged.len().saturating_sub(lines));
+    (merged, source)
 }
 
 pub fn parsed_log_config_from_store(
@@ -325,6 +322,19 @@ mod tests {
         assert_eq!(clamp_tail_lines(Some(10), 100), 10);
         assert_eq!(clamp_tail_lines(Some(10_000), 100), 100);
         assert_eq!(clamp_tail_lines(Some(0), 100), 1);
+    }
+
+    #[test]
+    fn tail_file_keeps_nonempty_lines_in_order_with_many_tiny_records() {
+        let config_dir = test_config_dir("file-tail");
+        ensure_log_dir(&config_dir).unwrap();
+        let path = persistent_log_path(&config_dir);
+        let mut records = "a\n".repeat(LOG_TAIL_FILE_SCAN_MAX_BYTES as usize / 2);
+        records.push_str("first \r\n\nsecond \n\t\n");
+        std::fs::write(&path, records).unwrap();
+        assert_eq!(tail_file_lines(&path, 2).unwrap(), vec!["first", "second"]);
+        assert!(tail_file_lines(&path, 0).unwrap().is_empty());
+        std::fs::remove_dir_all(config_dir).unwrap();
     }
 
     #[test]

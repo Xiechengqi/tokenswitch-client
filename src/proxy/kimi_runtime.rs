@@ -345,7 +345,7 @@ async fn fetch_kimi_models_with_parent(
         });
     }
     let _parsing = memory
-        .parsing(body.len())
+        .parsing(&body)
         .ok_or_else(KimiModelFetchError::capacity)?;
     let value = serde_json::from_slice::<Value>(&body).map_err(|error| KimiModelFetchError {
         capacity_rejected: false,

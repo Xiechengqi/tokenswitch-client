@@ -112,6 +112,10 @@ impl ProviderUsageStatistics {
 }
 
 pub(crate) trait UsageHistory: std::fmt::Debug + Send + Sync {
+    fn is_read_snapshot(&self) -> bool {
+        false
+    }
+
     fn snapshot(&self) -> Result<std::sync::Arc<dyn UsageHistory>>;
     fn visit(
         &self,

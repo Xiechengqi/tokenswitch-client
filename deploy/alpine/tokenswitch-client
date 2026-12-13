@@ -1,0 +1,29 @@
+#!/sbin/openrc-run
+description="TokenSwitch Client (single-seller Alpine profile)"
+supervisor=supervise-daemon
+command=/usr/local/bin/tokenswitch-client
+command_args="--config-dir /var/lib/tokenswitch-client --host 127.0.0.1 --port 15721 serve"
+command_user=tokenswitch:tokenswitch
+directory=/var/lib/tokenswitch-client
+pidfile=/run/tokenswitch-client.pid
+respawn_delay=5
+respawn_max=3
+respawn_period=120
+retry="TERM/60"
+umask=077
+no_new_privs=yes
+export HOME=/var/lib/tokenswitch-client
+export TOKENSWITCH_RESOURCE_PROFILE=alpine-128
+
+depend() {
+    need localmount
+    use net dns logger
+}
+
+start_pre() {
+    if [ -e "$directory/shutdown-latch.json" ] || [ -L "$directory/shutdown-latch.json" ]; then
+        eerror "Client is stopped by the Router. Run tokenswitch-client resume to clear the latch."
+        return 1
+    fi
+    [ -f "$directory/server.json" ] || return 1
+}

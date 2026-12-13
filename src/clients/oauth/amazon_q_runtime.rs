@@ -602,7 +602,7 @@ async fn fetch_catalog(
             ));
         }
         let _parsing = memory
-            .parsing(response.body.len())
+            .parsing(&response.body)
             .ok_or_else(DiscoveryFailure::capacity)?;
         let value: Value = serde_json::from_slice(&response.body).map_err(|error| {
             DiscoveryFailure::unavailable(format!(

@@ -17,13 +17,17 @@ use russh::{Channel, Disconnect};
 use serde::{Deserialize, Serialize};
 use tokio::io::{self, AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Mutex, RwLock};
+#[cfg(test)]
+use tokio::sync::mpsc;
+use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 
 use crate::clients::router::client::{
     NamespaceLeaseResponse, RenewLeaseError, TunnelStateResponse,
 };
 use crate::infra::time::now_ms;
+
+mod bridge;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelLeaseRequest {
@@ -1225,7 +1229,7 @@ async fn connect_and_forward(
         keepalive_max: 3,
         ..Default::default()
     });
-    let (fwd_tx, fwd_rx) = mpsc::unbounded_channel();
+    let (fwd_tx, fwd_rx) = bridge::queue(kind, crate::infra::edge::enabled());
     let handler = TunnelHandler {
         fwd_tx,
         expected_fingerprint: lease.ssh_host_fingerprint.clone(),
@@ -1438,7 +1442,7 @@ async fn maintain_forward(
     start_reason: &str,
     spec_id: &str,
 ) -> anyhow::Result<TunnelConnectionEnd> {
-    let accept = accept_loop(fwd_rx, local_addr);
+    let accept = accept_loop(bridge::Receiver::Standard(fwd_rx), local_addr);
     tokio::pin!(accept);
     maintain_forward_with_pump(
         accept.as_mut(),
@@ -1584,30 +1588,33 @@ async fn request_forward(handle: &mut client::Handle<TunnelHandler>) -> anyhow::
     anyhow::bail!("all remote forward port attempts failed")
 }
 
-async fn accept_loop(
-    mut fwd_rx: mpsc::UnboundedReceiver<Channel<client::Msg>>,
-    local_addr: &str,
-) -> anyhow::Result<()> {
+async fn accept_loop(mut fwd_rx: bridge::Receiver, local_addr: &str) -> anyhow::Result<()> {
+    let limited = matches!(&fwd_rx, bridge::Receiver::Limited(_));
     let mut bridges = JoinSet::new();
     loop {
         tokio::select! {
+            biased;
+            result = bridges.join_next(), if !bridges.is_empty() => {
+                if let Some(Err(error)) = result {
+                    tracing::debug!(error = %error, "tunnel tcp bridge task failed");
+                }
+            }
             channel = fwd_rx.recv() => {
                 let Some(channel) = channel else {
+                    // The SSH handler is gone. Don't delay reconnection or
+                    // hold process-wide permits waiting on a local socket.
+                    if limited {
+                        bridges.abort_all();
+                    }
                     while bridges.join_next().await.is_some() {}
                     return Ok(());
                 };
                 let local_addr = local_addr.to_string();
                 bridges.spawn(async move {
-                    let stream = channel.into_stream();
-                    if let Err(error) = forward_tcp(stream, &local_addr).await {
+                    if let Err(error) = channel.forward(&local_addr).await {
                         tracing::debug!(error = %error, "tunnel tcp forward failed");
                     }
                 });
-            }
-            result = bridges.join_next(), if !bridges.is_empty() => {
-                if let Some(Err(error)) = result {
-                    tracing::debug!(error = %error, "tunnel tcp bridge task failed");
-                }
             }
         }
     }
@@ -1617,11 +1624,15 @@ async fn forward_tcp<S>(mut remote: S, local_addr: &str) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut local = tokio::time::timeout(LOCAL_CONNECT_TIMEOUT, TcpStream::connect(local_addr))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local tunnel connect timed out"))??;
+    let mut local = connect_local(local_addr).await?;
     io::copy_bidirectional(&mut remote, &mut local).await?;
     Ok(())
+}
+
+async fn connect_local(local_addr: &str) -> io::Result<TcpStream> {
+    tokio::time::timeout(LOCAL_CONNECT_TIMEOUT, TcpStream::connect(local_addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local tunnel connect timed out"))?
 }
 
 fn next_backoff(current: Duration) -> Duration {
@@ -1887,7 +1898,7 @@ fn persist_statuses(store_path: &Path, statuses: &BTreeMap<String, TunnelRuntime
 }
 
 struct TunnelHandler {
-    fwd_tx: mpsc::UnboundedSender<Channel<client::Msg>>,
+    fwd_tx: bridge::Sender,
     expected_fingerprint: Option<String>,
     ssh_addr: String,
 }
@@ -1933,10 +1944,47 @@ impl client::Handler for TunnelHandler {
         _connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
+        session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let id = channel.id();
+        if !self.fwd_tx.offer(channel) {
+            // russh confirms a forwarded channel before calling us. Dropping
+            // Channel alone sends no close, and awaiting its sender here can
+            // block the session that must drain it.
+            session.close(id);
+        }
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: russh::ChannelId,
+        data: &[u8],
+        session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if self.fwd_tx.overloaded(channel, data.len()) {
+            session.close(channel);
+        }
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: russh::ChannelId,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        let _ = self.fwd_tx.send(channel);
+        self.fwd_tx.closed(channel);
         Ok(())
+    }
+
+    async fn extended_data(
+        &mut self,
+        channel: russh::ChannelId,
+        _ext: u32,
+        data: &[u8],
+        session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.data(channel, data, session).await
     }
 }
 

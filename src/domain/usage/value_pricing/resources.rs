@@ -281,13 +281,15 @@ mod tests {
         use super::super::{
             CacheWritePolicy, ContextInputBasis, ExecutionModelPrice, ExecutionRates, ValueTokens,
         };
-        let rates = |input: &str| ExecutionRates {
-            input: Some(input.into()),
-            output: Some(input.into()),
-            cache_read: None,
-            cache_write5m: None,
-            cache_write1h: None,
-            cache_write_policy: CacheWritePolicy::Unavailable,
+        let rates = |input: &str| {
+            Box::new(ExecutionRates {
+                input: Some(input.into()),
+                output: Some(input.into()),
+                cache_read: None,
+                cache_write5m: None,
+                cache_write1h: None,
+                cache_write_policy: CacheWritePolicy::Unavailable,
+            })
         };
         let price = ExecutionModelPrice {
             context_input_basis: ContextInputBasis::RawInput,

@@ -1138,12 +1138,6 @@ pub struct ShareRequestLogEntry {
     pub model: String,
     pub request_model: String,
     pub request_agent: String,
-    /// Agent client recognised from request headers. Observation only; sent
-    /// only to Routers that announce `shareRequestClientIdentityV1`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_family: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_version: Option<String>,
     pub requested_model: String,
     pub actual_model: String,
     pub actual_model_source: String,
@@ -1195,6 +1189,14 @@ pub struct ShareRequestLogEntry {
     pub user_country_iso3: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_email: Option<String>,
+    // The Router verifies the serialized struct, including field order.
+    // Keep these optional fields between user_email and media_task_id.
+    /// Agent client recognised from request headers. Observation only; sent
+    /// only to Routers that announce `shareRequestClientIdentityV1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

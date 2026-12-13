@@ -139,6 +139,17 @@ async fn sync_latest_version_from_url(
         .await
         .context("request latest OpenAI Codex release")?;
     let status = response.status();
+    // Do not hold a scheduling slot across DNS, connect, or a stalled
+    // response. Only the bounded body reservation survives network I/O.
+    let _body_memory = if crate::infra::edge::enabled() {
+        Some(
+            crate::infra::resident_memory::process_resident_memory()
+                .reserve(CODEX_VERSION_SYNC_BODY_LIMIT_BYTES)
+                .context("version check deferred due to memory pressure")?,
+        )
+    } else {
+        None
+    };
     let body = crate::infra::http::read_response_body_limited(
         &mut response,
         CODEX_VERSION_SYNC_BODY_LIMIT_BYTES,
@@ -151,6 +162,7 @@ async fn sync_latest_version_from_url(
             status.as_u16()
         );
     }
+    let _processing = crate::infra::edge::background().await;
     let fetched = parse_latest_release_version(&body)?;
     let current = read_version_cache(&version_cache_path(config_dir))
         .ok()
@@ -181,6 +193,13 @@ async fn sync_latest_version_from_url(
 }
 
 fn parse_latest_release_version(body: &[u8]) -> anyhow::Result<String> {
+    if crate::infra::edge::enabled() {
+        anyhow::ensure!(
+            crate::infra::resident_memory::json_parse_working_bytes(body)
+                <= 3 * crate::infra::edge::MIB,
+            "release metadata exceeds JSON working set"
+        );
+    }
     let payload: Value = serde_json::from_slice(body).context("parse latest Codex release JSON")?;
     ["name", "tag_name"]
         .into_iter()

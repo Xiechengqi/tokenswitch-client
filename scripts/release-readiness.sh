@@ -109,6 +109,17 @@ else
   block "deployment-not-tested"
 fi
 
+# The optional small-VPS claim is independent of the normal release.
+if [[ "${TOKENSWITCH_RESOURCE_PROFILE:-}" == alpine-128 || -n "${ALPINE_128_EVIDENCE:-}" ]]; then
+  if [[ -z "${ALPINE_128_EVIDENCE:-}" ]]; then
+    internal_block "alpine-128-long-run-evidence-missing"
+  elif python3 -B scripts/bench/alpine/release.py "$ALPINE_128_EVIDENCE"; then
+    pass "Alpine acceptance thresholds checked"
+  else
+    fail "Alpine evidence incomplete or outside the supported workload"
+  fi
+fi
+
 echo "== secret audit =="
 secret_audit_files=(
   docs/provider/regression-matrix.json

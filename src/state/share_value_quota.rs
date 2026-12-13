@@ -1964,23 +1964,51 @@ impl ServerStateInner {
             );
             bytes.extend_from_slice(&chunk);
         }
-        let body: Value = serde_json::from_slice(&bytes)?;
-        if body.get("unchanged") == Some(&Value::Bool(true)) {
+        // The normal unchanged heartbeat is tiny. Do not couple network
+        // latency to admission. Only expansion of a full response needs
+        // exclusive working memory on the small profile.
+        let pricing_permit = if bytes.len() > 64 * 1024 {
+            crate::infra::edge::start(crate::infra::edge::Work::Maintenance)?
+        } else {
+            None
+        };
+        let binding = identity.installation_id.clone();
+        let expected = known.map(str::to_owned);
+        let parsed = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            #[derive(serde::Deserialize)]
+            struct Status {
+                #[serde(default)]
+                unchanged: bool,
+                revision: Option<String>,
+            }
+            // Skip nested values without constructing a serde_json::Value
+            // tree. Deserializing the original bytes also preserves duplicate
+            // keys for the snapshot's strict reader.
+            if let Some(status) = serde_json::from_slice::<Option<Status>>(&bytes)? {
+                if status.unchanged {
+                    anyhow::ensure!(
+                        expected.is_some() && status.revision == expected,
+                        "value pricing unchanged-revision mismatch"
+                    );
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
+            }
+            let manifest: PricingManifest = serde_json::from_slice(&bytes)?;
+            drop(bytes);
             anyhow::ensure!(
-                known.is_some() && body.get("revision").and_then(Value::as_str) == known,
-                "value pricing unchanged-revision mismatch"
+                manifest.installation_id == binding
+                    && manifest.snapshot.revision()? == manifest.revision,
+                "value pricing binding/hash mismatch"
             );
-            return Ok(());
-        }
-        let manifest: Option<PricingManifest> = serde_json::from_value(body)?;
-        let Some(manifest) = manifest else {
+            Ok(Some((manifest, pricing_permit)))
+        })
+        .await
+        .context("value pricing decode task panicked")??;
+        let Some((manifest, pricing_permit)) = parsed else {
             return Ok(());
         };
-        anyhow::ensure!(
-            manifest.installation_id == identity.installation_id
-                && manifest.snapshot.revision()? == manifest.revision,
-            "value pricing binding/hash mismatch"
-        );
         // A transient capability cache loss or Router rollback must not replace
         // an installed resource tariff with a text-only tariff.
         if manifest.snapshot.schema_version == 1
@@ -1994,6 +2022,8 @@ impl ServerStateInner {
                 .as_ref()
                 .is_some_and(|pending| pending.revision == manifest.revision)
         {
+            drop(manifest.snapshot);
+            drop(pricing_permit);
             Self::send_value_pricing_ack(&http, identity, base, &manifest.revision).await?;
             // Router rollback to an older content revision can supersede a
             // different pending revision. Never activate the withdrawn one.
@@ -2015,13 +2045,15 @@ impl ServerStateInner {
         }
         let config_dir = self.config_dir.clone();
         let install_scope = pricing_scope.clone();
-        let install_manifest = manifest.clone();
+        let revision = manifest.revision.clone();
+        let snapshot = manifest.snapshot;
         tokio::task::spawn_blocking(move || {
-            ledger::install_snapshot(
+            let _permit = pricing_permit;
+            ledger::install_received_snapshot(
                 &config_dir,
                 &install_scope,
-                &install_manifest.revision,
-                &install_manifest.snapshot,
+                &revision,
+                snapshot,
                 now_ms_i64(),
             )
         })

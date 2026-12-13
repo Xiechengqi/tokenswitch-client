@@ -172,7 +172,10 @@ impl JsonStreamEventDecoder {
             event_name: None,
             event_data: Vec::new(),
             json_data: Vec::new(),
-            max_event_bytes: max_event_bytes.max(1),
+            max_event_bytes: crate::infra::edge::cap(
+                max_event_bytes.max(1),
+                crate::infra::edge::EVENT_BYTES,
+            ),
         }
     }
 

@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 
 use crate::infra::time::now_ms;
 
+mod restore;
+pub use restore::{recover_interrupted_restore, restore_pending, restore_replacement_not_started};
+
 const BACKUPS_DIR_NAME: &str = "backups";
 const BACKUP_MANIFEST_FILE_NAME: &str = "manifest.json";
 
@@ -47,6 +50,10 @@ pub fn create_backup(
         retain_count > 0,
         "backup retention must keep at least one backup"
     );
+    anyhow::ensure!(
+        !restore_pending(config_dir),
+        "backup restore requires startup recovery"
+    );
     create_backup_inner(config_dir, targets, reason, Some(retain_count))
 }
 
@@ -76,8 +83,10 @@ fn create_backup_inner(
     }
 
     let staged = (|| -> anyhow::Result<BackupManifest> {
+        let sources = expand_backup_sources(targets)?;
+        check_space(&staging_dir, &sources, &[])?;
         let mut files = Vec::new();
-        for source in expand_backup_sources(targets)? {
+        for source in sources {
             let relative = source.strip_prefix(config_dir).with_context(|| {
                 format!(
                     "backup source {} must be inside {}",
@@ -110,6 +119,13 @@ fn create_backup_inner(
                 .with_context(|| format!("open backup file {} for sync", destination.display()))?
                 .sync_all()
                 .with_context(|| format!("sync backup file {}", destination.display()))?;
+            for parent in destination
+                .ancestors()
+                .skip(1)
+                .take_while(|p| *p != staging_dir)
+            {
+                crate::infra::storage::sync_directory(parent)?;
+            }
             let size_bytes = fs::metadata(&destination)
                 .with_context(|| format!("stat backup file {}", destination.display()))?
                 .len();
@@ -191,44 +207,7 @@ pub fn restore_backup_with_validator(
     backup_id: &str,
     validate: impl FnOnce(&Path, &BackupManifest) -> anyhow::Result<()>,
 ) -> anyhow::Result<BackupRestoreResult> {
-    validate_backup_id(backup_id)?;
-    let restored = restorable_manifest(read_manifest(config_dir, backup_id)?);
-    let source_dir = backup_dir(config_dir, backup_id)?;
-    let staged = stage_restore_files(&source_dir, &restored)?;
-    validate_restore_stage(config_dir, &staged, &restored, validate)?;
-    let pre_restore_targets = manifest_targets(config_dir, &restored)?;
-    let pre_restore = create_backup_inner(
-        config_dir,
-        &pre_restore_targets,
-        Some(format!("pre-restore {backup_id}")),
-        None,
-    )
-    .ok();
-    for directory in replacement_directories(config_dir, &restored)? {
-        if directory.exists() {
-            fs::remove_dir_all(&directory)
-                .with_context(|| format!("replace restored directory {}", directory.display()))?;
-        }
-    }
-    for (file, content) in staged {
-        let destination = config_dir.join(&file.file_name);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create restore directory {}", parent.display()))?;
-            set_private_directory_permissions(parent)?;
-        }
-        crate::infra::storage::write_bytes_atomic(&destination, &content).with_context(|| {
-            format!(
-                "restore backup file {} to {}",
-                source_dir.join(&file.file_name).display(),
-                destination.display()
-            )
-        })?;
-    }
-    Ok(BackupRestoreResult {
-        restored,
-        pre_restore,
-    })
+    restore::run(config_dir, backup_id, validate)
 }
 
 fn restorable_manifest(mut manifest: BackupManifest) -> BackupManifest {
@@ -238,58 +217,61 @@ fn restorable_manifest(mut manifest: BackupManifest) -> BackupManifest {
     manifest
 }
 
-fn stage_restore_files(
-    source_dir: &Path,
-    manifest: &BackupManifest,
-) -> anyhow::Result<Vec<(BackupFile, Vec<u8>)>> {
-    let mut staged = Vec::with_capacity(manifest.files.len());
-    for file in &manifest.files {
-        validate_backup_file_name(&file.file_name)?;
-        let source = source_dir.join(&file.file_name);
-        let content =
-            fs::read(&source).with_context(|| format!("read backup file {}", source.display()))?;
-        if content.len() as u64 != file.size_bytes {
-            bail!(
-                "backup file size mismatch for {}: manifest={}, actual={}",
-                file.file_name,
-                file.size_bytes,
-                content.len()
-            );
+/// Both the incoming files and the mandatory pre-restore backup must fit.
+/// Rollback renames the originals on the same filesystem, without recopying them.
+fn check_space(
+    destination: &Path,
+    sources: &[PathBuf],
+    incoming: &[BackupFile],
+) -> anyhow::Result<()> {
+    let stats = fs2::statvfs(destination).context("check free space for backup")?;
+    let block = stats.allocation_granularity().max(4096);
+    let mut needed = block.saturating_mul(4);
+    let mut sqlite = false;
+    let mut account = |path: &Path, size: u64| {
+        sqlite |= path
+            .file_name()
+            .is_some_and(|n| n == "server-store.sqlite3");
+        needed = needed.saturating_add(size).saturating_add(block);
+    };
+    for source in sources {
+        if source
+            .file_name()
+            .is_some_and(|n| n == "server-store.sqlite3")
+        {
+            ensure_sqlite_quiescent(source.parent().context("database directory")?)?;
         }
-        staged.push((file.clone(), content));
+        account(source, fs::metadata(source)?.len());
     }
-    Ok(staged)
+    for file in incoming {
+        account(Path::new(&file.file_name), file.size_bytes);
+    }
+    if sqlite {
+        // Leave room for the next default 1000-page WAL checkpoint.
+        needed = needed.saturating_add(1000 * (4096 + 24) + 32);
+    }
+    anyhow::ensure!(
+        stats.available_space() >= needed,
+        "insufficient space for backup and recovery: {needed} bytes required, {} available",
+        stats.available_space()
+    );
+    Ok(())
 }
 
-fn validate_restore_stage(
-    config_dir: &Path,
-    staged: &[(BackupFile, Vec<u8>)],
-    manifest: &BackupManifest,
-    validate: impl FnOnce(&Path, &BackupManifest) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let stage_dir =
-        backups_dir(config_dir).join(format!(".restore-stage-{}", generate_backup_id()));
-    fs::create_dir_all(&stage_dir)
-        .with_context(|| format!("create restore stage {}", stage_dir.display()))?;
-    set_private_directory_permissions(&stage_dir)?;
-    let result = (|| {
-        for (file, content) in staged {
-            let destination = stage_dir.join(&file.file_name);
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("create restore stage directory {}", parent.display())
-                })?;
-                set_private_directory_permissions(parent)?;
-            }
-            crate::infra::storage::write_bytes_atomic(&destination, content)
-                .with_context(|| format!("stage backup file {}", file.file_name))?;
-        }
-
-        validate(&stage_dir, manifest)
-    })();
-    let cleanup = fs::remove_dir_all(&stage_dir)
-        .with_context(|| format!("remove restore stage {}", stage_dir.display()));
-    result.and(cleanup)
+fn ensure_sqlite_quiescent(config_dir: &Path) -> anyhow::Result<()> {
+    for sidecar in ["server-store.sqlite3-wal", "server-store.sqlite3-journal"] {
+        let path = config_dir.join(sidecar);
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(
+            metadata.is_file() && metadata.len() == 0,
+            "cannot copy a database with uncheckpointed {sidecar}"
+        );
+    }
+    Ok(())
 }
 
 fn set_private_directory_permissions(path: &Path) -> anyhow::Result<()> {
@@ -426,9 +408,9 @@ pub fn backup_entries_for_frontend(manifests: &[BackupManifest]) -> Vec<Value> {
 fn read_manifest(config_dir: &Path, backup_id: &str) -> anyhow::Result<BackupManifest> {
     validate_backup_id(backup_id)?;
     let path = backup_dir(config_dir, backup_id)?.join(BACKUP_MANIFEST_FILE_NAME);
-    let content = fs::read_to_string(&path)
+    let input = fs::File::open(&path)
         .with_context(|| format!("read backup manifest {}", path.display()))?;
-    serde_json::from_str(&content)
+    serde_json::from_reader(std::io::BufReader::new(input))
         .with_context(|| format!("parse backup manifest {}", path.display()))
 }
 
@@ -461,17 +443,6 @@ fn manifest_targets(config_dir: &Path, manifest: &BackupManifest) -> anyhow::Res
         }
     }
     Ok(targets.into_iter().collect())
-}
-
-fn replacement_directories(
-    config_dir: &Path,
-    manifest: &BackupManifest,
-) -> anyhow::Result<Vec<PathBuf>> {
-    let targets = manifest_targets(config_dir, manifest)?;
-    Ok(targets
-        .into_iter()
-        .filter(|path| path.file_name().and_then(|value| value.to_str()) == Some("usage"))
-        .collect())
 }
 
 fn expand_backup_sources(targets: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {

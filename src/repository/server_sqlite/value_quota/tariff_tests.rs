@@ -45,6 +45,31 @@ fn prepared_price_update() -> (Connection, Scope, Window, ValueQuota, String, St
 }
 
 #[test]
+fn snapshot_eviction_preserves_existing_attempts_and_loads_exact_revisions() {
+    let (conn, scope, _, _, old, new) = prepared_price_update();
+    let load = |revision: &str| {
+        cached_snapshot(&conn, &scope.router_url, &scope.installation_id, revision).unwrap()
+    };
+    let first = load(&old);
+    let next = load(&new);
+    assert!(first.model("qiniu/conatus-free").is_err());
+    assert!(next.model("qiniu/conatus-free").is_ok());
+    let reloaded = load(&old);
+    if crate::infra::edge::enabled() {
+        assert!(!Arc::ptr_eq(&first, &reloaded));
+    }
+    assert_eq!(first.revision().unwrap(), old);
+    assert_eq!(reloaded.revision().unwrap(), old);
+    assert_eq!(next.revision().unwrap(), new);
+    conn.execute(
+        "DELETE FROM value_pricing_snapshots WHERE revision=?1",
+        [&old],
+    )
+    .unwrap();
+    assert!(cached_snapshot(&conn, &scope.router_url, &scope.installation_id, &old).is_err());
+}
+
+#[test]
 fn installed_model_price_becomes_usable_at_boundary_without_a_heartbeat() {
     let (mut conn, owner, window, quota, old, new) = prepared_price_update();
     // Market contracts keep refusing an unpriced model before send.

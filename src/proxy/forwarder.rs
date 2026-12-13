@@ -866,6 +866,9 @@ impl Drop for ResponsesDownstreamConnectionGuard {
 }
 
 fn codex_websocket_cache_max_connections() -> usize {
+    if crate::infra::edge::enabled() {
+        return 0;
+    }
     std::env::var("TOKENSWITCH_CODEX_WS_CACHE_MAX_CONNECTIONS")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
@@ -1305,6 +1308,7 @@ async fn read_response_body_limited_with_memory(
     let wait = timing
         .as_ref()
         .map(|timing| timing.wait(WaitKind::UpstreamRead));
+    let configured_limit = crate::infra::edge::cap(configured_limit, crate::infra::edge::MIB);
     let effective_limit = request_memory
         .map(RequestMemoryBudget::remaining_bytes)
         .map_or(configured_limit, |remaining| {
@@ -1352,6 +1356,7 @@ fn decode_response_body_with_memory(
     configured_limit: usize,
     request_memory: Option<&RequestMemoryBudget>,
 ) -> Result<ResponseDecodeResult, ProxyError> {
+    let configured_limit = crate::infra::edge::cap(configured_limit, crate::infra::edge::MIB);
     let decoding_required = response_decoding_required(headers, &body[..body.len().min(4)]);
     let effective_limit = if decoding_required {
         request_memory
@@ -2749,7 +2754,7 @@ async fn request_memory_enabled_for_request(
     headers: &HeaderMap,
     attempt_context: &ForwardAttemptContext,
 ) -> bool {
-    if app == AppKind::Codex {
+    if crate::infra::edge::enabled() || app == AppKind::Codex {
         return true;
     }
     if let Some(execution) = attempt_context.execution.as_ref() {
@@ -2891,7 +2896,24 @@ async fn forward_with_attempt_inner(
             request_context.request_id = Some(attempt_context.quota_request_id.clone());
         }
         request_context.attempt_count = Some(attempt_context.attempt().saturating_add(1));
+        // Session extraction can parse the complete decoded JSON before the
+        // provider normalizer sees it. Charge this transient tree as well.
+        let session_parse = if crate::infra::edge::enabled() && route != ProxyRoute::Gemini {
+            attempt_context
+                .request_memory()
+                .map(|budget| {
+                    budget.reserve(
+                        RequestMemoryComponent::NormalizedBody,
+                        super::request_memory::json_parse_working_bytes(&body),
+                    )
+                })
+                .transpose()
+                .map_err(|error| error.into_proxy_error())?
+        } else {
+            None
+        };
         request_context.session_id = session_id_from_request(route, &headers, &body);
+        drop(session_parse);
         if route == ProxyRoute::Gemini {
             if let Some(share_id) = request_context.share_id.as_deref() {
                 let providers = state.providers.read().await;
@@ -7943,6 +7965,28 @@ pub(crate) async fn forward_responses_ws_for_route(
     ws: WebSocketUpgrade,
     ingress_route: ProxyRoute,
 ) -> Result<Response, ProxyError> {
+    forward_admitted_responses_ws(state, headers, ws, ingress_route, None).await
+}
+
+pub(crate) async fn forward_admitted_responses_ws(
+    state: ServerState,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+    ingress_route: ProxyRoute,
+    permit: Option<std::sync::Arc<crate::infra::edge::Permit>>,
+) -> Result<Response, ProxyError> {
+    let permit = match permit {
+        Some(lease) => Some(lease),
+        None => crate::infra::edge::start(crate::infra::edge::Work::Inference)
+            .map_err(|_| ProxyError::request_memory_exhausted())?
+            .map(std::sync::Arc::new),
+    };
+    let ws = if permit.is_some() {
+        ws.max_message_size(crate::infra::edge::MIB)
+            .max_frame_size(crate::infra::edge::MIB)
+    } else {
+        ws
+    };
     let downstream_connection_guard = acquire_responses_downstream_connection()?;
     let route = ProxyRoute::CodexResponses;
     let app = route.app();
@@ -8052,6 +8096,7 @@ pub(crate) async fn forward_responses_ws_for_route(
     let stream_idle_timeout = execution.stream_idle_timeout();
     let state_for_share = state.clone();
     let response = ws.on_upgrade(move |socket| async move {
+        let _transfer = permit;
         let _downstream_connection_guard = downstream_connection_guard;
         let _share_invocation_guard = share_invocation_guard;
         if let Err(error) = bridge_responses_websocket(

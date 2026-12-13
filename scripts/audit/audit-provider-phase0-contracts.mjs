@@ -979,11 +979,11 @@ function buildWriterInventory() {
       writer(
         "backup-restore",
         "src/infra/backup.rs::restore_backup_with_validator",
-        "stages all files and validates typed stores, matching Account/Provider keys, authenticated S2 credential decryption, reserved sentinels, and Provider RuntimePlan compilation before live replacement; files remain sequentially replaced by the accepted same-installation restore boundary",
+        "stages files in a private directory, validates typed stores, matching Account/Provider keys, authenticated S2 credential decryption, reserved sentinels and Provider RuntimePlan compilation, then requires a pre-restore backup and durable rollback journal before replacing live files",
         "retain same-installation staged schema/key/credential/RuntimePlan preflight",
         "phase-9",
         "closed",
-        "an apply-time filesystem failure can require the generated pre-restore snapshot for rollback",
+        "a pending restore requires recovery of the previous file set under the data directory lock before serving",
         [
           "src/infra/backup.rs::restore_backup_with_validator",
           "src/state.rs::validate_server_backup_restore_stage",

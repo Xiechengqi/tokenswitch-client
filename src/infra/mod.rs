@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod credentials;
+pub mod edge;
 pub mod http;
 pub mod network_identity;
 pub mod public_ip;

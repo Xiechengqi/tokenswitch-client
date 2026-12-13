@@ -137,7 +137,18 @@ pub fn read_restart_operation(config_dir: &Path) -> Option<RestartOperationSnaps
 }
 
 pub(crate) fn restart_in_progress(config_dir: &Path) -> bool {
+    restart_matches(config_dir, false)
+}
+
+pub(crate) fn draining(config_dir: &Path) -> bool {
+    crate::infra::edge::enabled() && restart_matches(config_dir, true)
+}
+
+fn restart_matches(config_dir: &Path, old_process: bool) -> bool {
     read_restart_operation(config_dir).is_some_and(|op| {
+        if old_process && op.old_pid != std::process::id() {
+            return false;
+        }
         op.status == "running"
             && chrono::DateTime::parse_from_rfc3339(&op.updated_at).is_ok_and(|at| {
                 chrono::Utc::now()
@@ -301,6 +312,7 @@ pub fn restart_from_detected_service(
             "in-process restart is disabled in containers; restart the container instead".into(),
         ));
     }
+    let _maintenance = super::upgrade::maintenance_window()?;
     let pending = pending_upgrade(config_dir);
     let current_exe = std::env::current_exe().map_err(|error| {
         SelfUpdateError::Internal(format!("resolve current executable failed: {error}"))
@@ -368,6 +380,7 @@ pub fn rollback_from_backup_and_restart(
     config_dir: &Path,
     health_addr: SocketAddr,
 ) -> Result<String, SelfUpdateError> {
+    let _maintenance = super::upgrade::maintenance_window()?;
     if !Path::new(BINARY_ROLLBACK_PATH).exists() {
         return Err(SelfUpdateError::Forbidden(format!(
             "rollback backup not found at {BINARY_ROLLBACK_PATH}"

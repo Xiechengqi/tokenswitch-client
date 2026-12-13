@@ -9,6 +9,7 @@ pub(in crate::api) mod backup;
 pub(crate) mod control;
 pub(in crate::api) mod debug;
 mod devin;
+pub(crate) mod edge;
 pub(crate) mod error;
 pub(in crate::api) mod events;
 pub(crate) mod invoke;
@@ -27,7 +28,7 @@ pub(in crate::api) mod shares;
 pub(in crate::api) mod subscription_quota;
 pub(crate) mod terminal;
 pub(in crate::api) mod types;
-pub(in crate::api) mod usage;
+pub(crate) mod usage;
 
 pub(in crate::api) use accounts::*;
 pub(in crate::api) use backup::*;
@@ -816,6 +817,11 @@ pub fn app_router(state: ServerState) -> Router {
             app = app.fallback(web_dist_missing);
         }
     }
+    // Observe the transport headers before ingress verification strips them.
+    // Cover fallback assets served through the client-web tunnel as well.
+    if crate::infra::edge::enabled() {
+        app = app.layer(middleware::from_fn(edge::finish_tunnel_http));
+    }
     app
 }
 
@@ -1004,7 +1010,12 @@ async fn require_router_share_ingress(
                 headers.insert("x-tokenswitch-share-id", share);
                 if let Ok(email) = grant.tenant_email.parse() {
                     headers.insert("x-tokenswitch-user-email", email);
-                    return next.run(request).await;
+                    let limit = state.request_body_limits.for_path(request.uri().path());
+                    let permit = match edge::admit(&state, &mut request, limit) {
+                        Ok(permit) => permit,
+                        Err(status) => return edge::reject(status),
+                    };
+                    return edge::hold(next.run(request).await, permit);
                 }
             }
         }
@@ -1144,6 +1155,42 @@ async fn verify_router_ingress(
         strip_internal_ingress_response_headers(&mut response);
         return response;
     };
+    let body_limit = resolve_router_ingress_body_limit(
+        &state.request_body_limits,
+        request.uri().path(),
+        router_declared,
+    );
+    let body_limit = if crate::infra::edge::enabled()
+        && context.share_id.is_some()
+        && edge::control_read(&request)
+    {
+        0
+    } else {
+        body_limit
+    };
+    let permit = if context.share_id.is_some() {
+        match edge::admit(&state, &mut request, body_limit) {
+            Ok(permit) => permit,
+            Err(status) => {
+                let reason = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    "request_body_too_large"
+                } else {
+                    "tokenswitch_client_capacity"
+                };
+                record_ingress_rejection(
+                    &state,
+                    &audit_method,
+                    &audit_path,
+                    &transport_request_id,
+                    reason,
+                    status,
+                );
+                return edge::reject(status);
+            }
+        }
+    } else {
+        None
+    };
     if context.signature_version == crate::clients::router::ingress::SIGNATURE_VERSION_V2 {
         let method = request.method().as_str().to_string();
         let path_and_query = request
@@ -1151,13 +1198,27 @@ async fn verify_router_ingress(
             .path_and_query()
             .map(|target| target.as_str().to_string())
             .unwrap_or_else(|| "/".to_string());
-        let body_limit = resolve_router_ingress_body_limit(
-            &state.request_body_limits,
-            request.uri().path(),
-            router_declared,
-        );
         let (parts, body) = request.into_parts();
-        let body = match axum::body::to_bytes(body, body_limit).await {
+        let read = axum::body::to_bytes(body, body_limit);
+        let result = if crate::infra::edge::enabled() {
+            match tokio::time::timeout(std::time::Duration::from_secs(15), read).await {
+                Ok(result) => result,
+                Err(_) => {
+                    record_ingress_rejection(
+                        &state,
+                        &audit_method,
+                        &audit_path,
+                        &transport_request_id,
+                        "request_body_timeout",
+                        StatusCode::REQUEST_TIMEOUT,
+                    );
+                    return StatusCode::REQUEST_TIMEOUT.into_response();
+                }
+            }
+        } else {
+            read.await
+        };
+        let body = match result {
             Ok(body) => body,
             Err(error) => {
                 tracing::warn!(
@@ -1282,7 +1343,7 @@ async fn verify_router_ingress(
     }
     let mut response = next.run(request).await;
     strip_internal_ingress_response_headers(&mut response);
-    response
+    edge::hold(response, permit)
 }
 
 fn audited_router_ingress_rejection(
@@ -1344,6 +1405,9 @@ fn resolve_router_ingress_body_limit(
 ) -> usize {
     match declared {
         Some(declared) => limits.for_path(path).min(declared),
+        None if crate::infra::edge::enabled() => limits
+            .for_path(path)
+            .min(legacy_router_ingress_body_limit(path)),
         None => legacy_router_ingress_body_limit(path),
     }
 }
@@ -2958,6 +3022,101 @@ mod grok_catalog_provider_tests {
             )),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn credentials_cannot_be_published_or_reused_from_a_stale_login() {
+        let state = catalog_test_state("credential-race");
+        let before = state.config.read().await.credential_snapshot();
+        let mut changed = before.clone();
+        changed.set_password("fresh-local-owner").unwrap();
+        let session = state.web_auth.create_session().unwrap();
+        let legacy = issue_login_response(&state).await;
+        state
+            .publish_credentials(before.clone(), changed.clone())
+            .await
+            .unwrap();
+        assert!(super::edge::recheck(&state, &before).await.is_err());
+        assert!(state
+            .publish_credentials(before.clone(), before)
+            .await
+            .is_err());
+        assert!(state
+            .web_auth
+            .authenticate_access_token(&session.access_token)
+            .unwrap()
+            .is_none());
+        assert!(!state
+            .sessions
+            .read()
+            .await
+            .iter()
+            .any(|s| s.token == legacy.token));
+        let auth = state.config.read().await.credential_snapshot();
+        assert!(auth.verify_password("fresh-local-owner"));
+        let dir = state.config_dir.clone();
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn alpine_profile_lifetime_and_cancellation() {
+        use crate::infra::edge::{self, Work};
+        if !edge::enabled() {
+            return;
+        }
+        let state = catalog_test_state("edge-lease");
+        let mut request = Request::builder()
+            .method("GET")
+            .header("upgrade", "websocket")
+            .body(Body::from("abcd"))
+            .unwrap();
+        assert_eq!(
+            super::edge::admit(&state, &mut request, 3).unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let permit = super::edge::admit(&state, &mut request, 4).unwrap();
+        drop(request);
+        let response = super::edge::hold(Body::from("hello").into_response(), permit);
+        assert!(edge::start(Work::Inference).is_err());
+        let mut control = Request::builder()
+            .uri("/_share-router/share-runtime?shareId=test")
+            .body(Body::empty())
+            .unwrap();
+        let first = super::edge::admit(&state, &mut control, 0).unwrap();
+        let second = super::edge::admit(&state, &mut control, 0).unwrap();
+        assert_eq!(
+            super::edge::admit(&state, &mut control, 0).unwrap_err(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop((first, second));
+        *control.body_mut() = Body::from("x");
+        assert_eq!(
+            super::edge::admit(&state, &mut control, 0).unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        *control.body_mut() = Body::empty();
+        *control.method_mut() = axum::http::Method::POST;
+        assert!(super::edge::admit(&state, &mut control, 4).is_err());
+        *control.method_mut() = axum::http::Method::GET;
+        *control.uri_mut() = "/_share-router/model-health".parse().unwrap();
+        assert!(super::edge::admit(&state, &mut control, 4).is_err());
+        drop(response);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, done) = std::sync::mpsc::channel();
+        let job = tokio::spawn(super::edge::hash_work(None, move || {
+            let _ = started.send(());
+            let _ = done.recv_timeout(std::time::Duration::from_secs(4));
+        }));
+        ready.await.unwrap();
+        job.abort();
+        let _ = job.await;
+        assert!(edge::start(Work::Inference).is_err());
+        finish.send(()).unwrap();
+        let _next = edge::password().await.unwrap();
+        let dir = state.config_dir.clone();
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     pub(super) async fn request_json(
@@ -6905,23 +7064,37 @@ async fn proxy_codex_responses_compact(
 async fn proxy_codex_responses_compact_ws(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    lease: Option<axum::Extension<std::sync::Arc<crate::infra::edge::Permit>>>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, InferenceApiError> {
     let request_id = inference_request_id(&headers);
-    proxy::forward_responses_ws_for_route(state, headers, ws, ProxyRoute::CodexResponsesCompact)
-        .await
-        .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error))
+    proxy::forward_admitted_responses_ws(
+        state,
+        headers,
+        ws,
+        ProxyRoute::CodexResponsesCompact,
+        lease.map(|v| v.0),
+    )
+    .await
+    .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error))
 }
 
 async fn proxy_codex_responses_ws(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    lease: Option<axum::Extension<std::sync::Arc<crate::infra::edge::Permit>>>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, InferenceApiError> {
     let request_id = inference_request_id(&headers);
-    proxy::forward_codex_responses_ws(state, headers, ws)
-        .await
-        .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error))
+    proxy::forward_admitted_responses_ws(
+        state,
+        headers,
+        ws,
+        ProxyRoute::CodexResponses,
+        lease.map(|v| v.0),
+    )
+    .await
+    .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error))
 }
 
 async fn proxy_images_generations(

@@ -674,13 +674,13 @@ impl ValueQuota {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ContextInputBasis {
     FreshInput,
     RawInput,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CacheWritePolicy {
     Unavailable,
@@ -689,7 +689,7 @@ pub enum CacheWritePolicy {
     Both,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExecutionRates {
     pub input: Option<String>,
@@ -816,14 +816,16 @@ pub struct PricedValue {
     pub conservative_cache_ttl: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExecutionModelPrice {
     pub context_input_basis: ContextInputBasis,
     pub long_context_threshold: Option<u64>,
     pub long_context_inclusive: bool,
     #[serde(deserialize_with = "unique_map")]
-    pub rates: BTreeMap<String, ExecutionRates>,
+    // Most models have just one tier. A B-tree node reserves many entries;
+    // keep only pointers in its spare slots. Box is transparent on the wire.
+    pub rates: BTreeMap<String, Box<ExecutionRates>>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -929,14 +931,85 @@ impl ExecutionModelPrice {
     }
 }
 
+/// Sharing is confined to a single decoded tariff. Keys and exact aliases
+/// stay distinct. Editing a cloned snapshot detaches only the modified model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedModelPrice(std::sync::Arc<ExecutionModelPrice>);
+
+impl From<ExecutionModelPrice> for SharedModelPrice {
+    fn from(value: ExecutionModelPrice) -> Self {
+        Self(std::sync::Arc::new(value))
+    }
+}
+impl std::ops::Deref for SharedModelPrice {
+    type Target = ExecutionModelPrice;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for SharedModelPrice {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+impl Serialize for SharedModelPrice {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+fn read_model_prices<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, SharedModelPrice>, D::Error> {
+    struct Prices;
+    impl<'de> serde::de::Visitor<'de> for Prices {
+        type Value = BTreeMap<String, SharedModelPrice>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a price map with distinct model names")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut models = BTreeMap::new();
+            // Intern while decoding. Waiting for a complete tree before
+            // deduplication would retain the old peak on every price change.
+            let mut unique = HashSet::<std::sync::Arc<ExecutionModelPrice>>::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if models.len() >= MAX_MODELS || !valid_model_key(&key) {
+                    return Err(serde::de::Error::custom("invalid pricing model"));
+                }
+                let std::collections::btree_map::Entry::Vacant(entry) = models.entry(key) else {
+                    return Err(serde::de::Error::custom("duplicate pricing key"));
+                };
+                let model = map.next_value::<ExecutionModelPrice>()?;
+                // Equality covers the entire value, including resources, tier
+                // boundaries, TTL policy and every decimal. Hashes alone never
+                // establish equality and never enter the wire representation.
+                let shared = match unique.get(&model) {
+                    Some(value) => value.clone(),
+                    None => {
+                        let value = std::sync::Arc::new(model);
+                        unique.insert(value.clone());
+                        value
+                    }
+                };
+                entry.insert(SharedModelPrice(shared));
+            }
+            Ok(models)
+        }
+    }
+    deserializer.deserialize_map(Prices)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PricingSnapshot {
     pub schema_version: u16,
     pub tariff_policy_id: String,
     pub currency: String,
-    #[serde(deserialize_with = "unique_map")]
-    pub models: BTreeMap<String, ExecutionModelPrice>,
+    #[serde(deserialize_with = "read_model_prices")]
+    pub models: BTreeMap<String, SharedModelPrice>,
     #[serde(deserialize_with = "unique_map")]
     pub exact_aliases: BTreeMap<String, String>,
 }
@@ -945,6 +1018,9 @@ fn valid_model_key(key: &str) -> bool {
 }
 impl PricingSnapshot {
     pub fn validate(&self) -> Result<(), ValueError> {
+        self.revision().map(|_| ())
+    }
+    pub fn revision(&self) -> Result<String, ValueError> {
         if !matches!(
             (self.schema_version, self.tariff_policy_id.as_str()),
             (1, TARIFF_POLICY) | (2, RESOURCE_TARIFF_POLICY)
@@ -974,19 +1050,31 @@ impl PricingSnapshot {
                 return Err(ValueError::InvalidSnapshot);
             }
         }
-        if serde_json::to_vec(self)
-            .map_err(|_| ValueError::InvalidSnapshot)?
-            .len()
-            > MAX_SNAPSHOT_BYTES
-        {
-            return Err(ValueError::InvalidSnapshot);
+        // Hash precisely the canonical serde_json representation. A full
+        // serialization formerly allocated another multi-MiB temporary twice.
+        struct BoundedDigest {
+            hash: Sha256,
+            left: usize,
         }
-        Ok(())
-    }
-    pub fn revision(&self) -> Result<String, ValueError> {
-        self.validate()?;
-        let bytes = serde_json::to_vec(self).map_err(|_| ValueError::InvalidSnapshot)?;
-        Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
+        impl std::io::Write for BoundedDigest {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.left = self
+                    .left
+                    .checked_sub(bytes.len())
+                    .ok_or_else(|| std::io::Error::other("pricing snapshot too large"))?;
+                self.hash.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = BoundedDigest {
+            hash: Sha256::new(),
+            left: MAX_SNAPSHOT_BYTES,
+        };
+        serde_json::to_writer(&mut out, self).map_err(|_| ValueError::InvalidSnapshot)?;
+        Ok(format!("sha256:{:x}", out.hash.finalize()))
     }
     /// Resolves the wire model exactly as the Router price display does: the
     /// name as sent, then with provider qualifiers and runtime suffixes peeled
@@ -1002,7 +1090,7 @@ impl PricingSnapshot {
                     .get(&candidate)
                     .map(String::as_str)
                     .unwrap_or(&candidate);
-                self.models.get(key)
+                self.models.get(key).map(|price| price.0.as_ref())
             })
             .ok_or(ValueError::PriceUnavailable)
     }
@@ -1249,7 +1337,9 @@ mod tests {
             context_input_basis: ContextInputBasis::RawInput,
             long_context_threshold: None,
             long_context_inclusive: false,
-            rates: [("standard/base".to_string(), rates)].into_iter().collect(),
+            rates: [("standard/base".to_string(), Box::new(rates))]
+                .into_iter()
+                .collect(),
         };
         let snapshot = PricingSnapshot {
             schema_version: 1,
@@ -1259,7 +1349,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|key| (key.as_str().unwrap().to_string(), model.clone()))
+                .map(|key| (key.as_str().unwrap().to_string(), model.clone().into()))
                 .collect(),
             exact_aliases: serde_json::from_value(fixture["exactAliases"].clone()).unwrap(),
         };
@@ -1269,7 +1359,7 @@ mod tests {
                 snapshot
                     .models
                     .iter()
-                    .find(|(_, candidate)| std::ptr::eq(*candidate, price))
+                    .find(|(_, candidate)| std::ptr::eq(candidate.0.as_ref(), price))
                     .map(|(key, _)| key.as_str())
                     .unwrap()
             });
@@ -1667,15 +1757,15 @@ mod tests {
             .to_string()
             .starts_with("VALUE_QUOTA_"));
     }
-    fn rates() -> ExecutionRates {
-        ExecutionRates {
+    fn rates() -> Box<ExecutionRates> {
+        Box::new(ExecutionRates {
             input: Some("3000000".into()),
             output: Some("15000000".into()),
             cache_read: Some("300000".into()),
             cache_write5m: Some("3750000".into()),
             cache_write1h: Some("6000000".into()),
             cache_write_policy: CacheWritePolicy::Both,
-        }
+        })
     }
     #[test]
     fn ultrafast_is_independently_priced_and_never_borrows_legacy_rates() {
@@ -1820,6 +1910,50 @@ mod tests {
         .is_err());
     }
     #[test]
+    fn identical_model_prices_share_only_immutable_values_without_changing_the_revision() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/share-value-pricing-v1.json"
+        ))
+        .unwrap();
+        let mut snapshot: PricingSnapshot =
+            serde_json::from_value(fixture["snapshot"].clone()).unwrap();
+        snapshot
+            .models
+            .insert("equal".into(), snapshot.models["text-model"].clone());
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        let mut parsed: PricingSnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&parsed).unwrap(), bytes);
+        assert_eq!(
+            parsed.revision().unwrap(),
+            format!("sha256:{:x}", Sha256::digest(&bytes))
+        );
+        assert!(std::ptr::eq(
+            parsed.model("equal").unwrap(),
+            parsed.model("text-model").unwrap()
+        ));
+        parsed
+            .models
+            .get_mut("equal")
+            .unwrap()
+            .rates
+            .get_mut("standard/base")
+            .unwrap()
+            .input = Some("20261212".into());
+        assert_eq!(
+            parsed.model("text-model").unwrap(),
+            snapshot.model("text-model").unwrap()
+        );
+        assert_ne!(
+            parsed.model("equal").unwrap(),
+            parsed.model("text-model").unwrap()
+        );
+        assert_ne!(parsed.revision().unwrap(), snapshot.revision().unwrap());
+        let reloaded: PricingSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&parsed).unwrap()).unwrap();
+        assert_eq!(reloaded, parsed);
+    }
+
+    #[test]
     fn snapshots_are_canonical_bounded_and_reject_duplicate_keys() {
         let snapshot = PricingSnapshot {
             schema_version: 1,
@@ -1833,11 +1967,16 @@ mod tests {
                     long_context_threshold: None,
                     long_context_inclusive: false,
                     rates: BTreeMap::from([("standard/base".into(), rates())]),
-                },
+                }
+                .into(),
             )]),
             exact_aliases: BTreeMap::new(),
         };
         let encoded = serde_json::to_string(&snapshot).unwrap();
+        assert_eq!(
+            snapshot.revision().unwrap(),
+            format!("sha256:{:x}", Sha256::digest(encoded.as_bytes()))
+        );
         assert_eq!(
             snapshot.revision().unwrap(),
             serde_json::from_str::<PricingSnapshot>(&encoded)

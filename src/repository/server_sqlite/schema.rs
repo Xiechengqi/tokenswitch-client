@@ -445,6 +445,32 @@ pub(super) fn migrate_to_current(connection: &Connection) -> anyhow::Result<()> 
         }
         result.context("install compatible indexed Usage query extension")?;
     }
+    if crate::infra::edge::enabled() {
+        install_statistics_index(connection)?;
+    }
+    Ok(())
+}
+
+/// A single atomic DDL statement installs this optional, derived read index.
+/// Keep the original extension intact so the previous binary can reopen it.
+/// SQLite maintains both indexes in the same transaction as each payload.
+pub(super) fn install_statistics_index(connection: &Connection) -> anyhow::Result<()> {
+    const INDEX: &str = "usage_provider_statistics_idx_v2 ON usage_records(\
+        provider_id,app,created_at_ms,+status_code,+duration_ms_text) WHERE is_health_check=0";
+    connection
+        .execute(&format!("CREATE INDEX IF NOT EXISTS {INDEX}"), [])
+        .context("install Alpine Provider statistics index")?;
+    // SQLite removes IF NOT EXISTS when persisting the schema. Detect a name
+    // collision instead of accepting a different projection or predicate.
+    let installed: String = connection.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='index' AND name='usage_provider_statistics_idx_v2'",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        installed == format!("CREATE INDEX {INDEX}"),
+        "Alpine Provider statistics index definition mismatch"
+    );
     Ok(())
 }
 
@@ -456,7 +482,7 @@ mod tests {
     fn quota_v1_migration_is_idempotent_and_preserves_original_checksum() {
         let connection = Connection::open_in_memory().unwrap();
         initialize_schema(&connection).unwrap();
-        connection.execute_batch("DELETE FROM meta WHERE key='usage_query_schema_v1'; DROP INDEX usage_provider_statistics_idx; DROP INDEX usage_probe_identity_idx; DROP INDEX usage_provider_recent_idx; DROP INDEX usage_share_export_idx; DROP INDEX usage_pending_export_idx; ALTER TABLE usage_records DROP COLUMN app; ALTER TABLE usage_records DROP COLUMN is_health_check; ALTER TABLE usage_records DROP COLUMN record_kind; ALTER TABLE usage_records DROP COLUMN data_source; ALTER TABLE usage_records DROP COLUMN health_fingerprint; ALTER TABLE usage_records DROP COLUMN requested_model; ALTER TABLE usage_records DROP COLUMN status_code; ALTER TABLE usage_records DROP COLUMN duration_ms_text; ALTER TABLE usage_records DROP COLUMN router_export_sequence; ALTER TABLE usage_records DROP COLUMN router_last_synced_at_ms; ALTER TABLE usage_records DROP COLUMN router_next_sync_attempt_at_ms; DROP TABLE quota_metering_facts; DROP TABLE quota_history_preparations; DROP TABLE quota_conversion_receipts; DROP TABLE quota_adjustment_mappings; DROP TABLE quota_shadow_intervals; DROP INDEX usage_records_quota_backfill_idx; DROP TABLE market_settlement_ack_outbox; DROP TABLE market_settlement_receipts; DROP TABLE market_settlement_requests; DELETE FROM meta WHERE key='market_settlement_since_ms';
+        connection.execute_batch("DELETE FROM meta WHERE key='usage_query_schema_v1'; DROP INDEX IF EXISTS usage_provider_statistics_idx_v2; DROP INDEX usage_provider_statistics_idx; DROP INDEX usage_probe_identity_idx; DROP INDEX usage_provider_recent_idx; DROP INDEX usage_share_export_idx; DROP INDEX usage_pending_export_idx; ALTER TABLE usage_records DROP COLUMN app; ALTER TABLE usage_records DROP COLUMN is_health_check; ALTER TABLE usage_records DROP COLUMN record_kind; ALTER TABLE usage_records DROP COLUMN data_source; ALTER TABLE usage_records DROP COLUMN health_fingerprint; ALTER TABLE usage_records DROP COLUMN requested_model; ALTER TABLE usage_records DROP COLUMN status_code; ALTER TABLE usage_records DROP COLUMN duration_ms_text; ALTER TABLE usage_records DROP COLUMN router_export_sequence; ALTER TABLE usage_records DROP COLUMN router_last_synced_at_ms; ALTER TABLE usage_records DROP COLUMN router_next_sync_attempt_at_ms; DROP TABLE quota_metering_facts; DROP TABLE quota_history_preparations; DROP TABLE quota_conversion_receipts; DROP TABLE quota_adjustment_mappings; DROP TABLE quota_shadow_intervals; DROP INDEX usage_records_quota_backfill_idx; DROP TABLE market_settlement_ack_outbox; DROP TABLE market_settlement_receipts; DROP TABLE market_settlement_requests; DELETE FROM meta WHERE key='market_settlement_since_ms';
             DROP TABLE value_quota_legacy_credits; DROP TABLE value_quota_receipt_corrections; DROP TABLE value_async_tasks;
             DROP TABLE value_quota_revisions; DROP TABLE value_quota_attempts;
             DROP TABLE value_quota_checkpoints;

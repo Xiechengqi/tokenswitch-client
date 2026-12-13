@@ -1078,6 +1078,7 @@ pub struct ServerStateInner {
     codex_active_account_operations: RwLock<()>,
     usage_persistence: StorePersistenceCoordinator,
     pub(crate) usage: RwLock<UsageStore>,
+    pub(crate) usage_dashboard: crate::api::usage::DashboardQueue,
     shares_persistence: StorePersistenceCoordinator,
     pub(crate) shares: RwLock<ShareStore>,
     share_quota_mutations: AsyncMutex<()>,
@@ -1155,6 +1156,7 @@ pub struct ServerStateInner {
     router_share_runtime_refreshes: Mutex<BTreeSet<String>>,
     router_model_health_refresh_pending: Mutex<BTreeSet<String>>,
     router_request_log_sync_wakeup: Notify,
+    edge_log_sync_deadline: AsyncMutex<Option<Instant>>,
     router_share_sync_wakeup: Notify,
     router_provider_identity_sync_pending: std::sync::atomic::AtomicBool,
     /// Next time the background loop re-projects idle Shares' account cycles.
@@ -6315,6 +6317,24 @@ impl ServerStateInner {
             return Ok(None);
         }
 
+        // The blocking region retains all the writer gates until the final fsync,
+        // even when the caller disconnects. Tokio replaces the active worker.
+        let copy = || self.copy_consistent_backup(reason, backup_policy.retain_count);
+        if matches!(
+            tokio::runtime::Handle::current().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        ) {
+            tokio::task::block_in_place(copy)
+        } else {
+            copy()
+        }
+    }
+
+    fn copy_consistent_backup(
+        &self,
+        reason: Option<String>,
+        retain_count: usize,
+    ) -> anyhow::Result<Option<crate::infra::backup::BackupManifest>> {
         if crate::repository::server_sqlite::is_committed(&self.config_dir)? {
             crate::repository::server_sqlite::checkpoint_authority(&self.config_dir)
                 .context("checkpoint committed SQLite authority for backup")?;
@@ -6350,7 +6370,7 @@ impl ServerStateInner {
                 })
                 .collect::<Vec<_>>(),
             reason,
-            backup_policy.retain_count,
+            retain_count,
         )
         .map(Some)
     }
@@ -7184,9 +7204,13 @@ impl ServerStateInner {
         std::fs::create_dir_all(&config_dir)
             .with_context(|| format!("create config dir {}", config_dir.display()))?;
         let data_directory_lock = crate::infra::storage::acquire_data_directory_lock(&config_dir)?;
+        crate::infra::backup::recover_interrupted_restore(&config_dir)?;
         crate::infra::startup::advance("workspace_authorization", 0);
         let market_workspace = crate::market_lease::Workspace::open(config_dir)?;
         let config_dir = market_workspace.data_dir()?;
+        if config_dir != market_workspace.root {
+            crate::infra::backup::recover_interrupted_restore(&config_dir)?;
+        }
         crate::logging::ensure_log_dir(&config_dir)
             .with_context(|| format!("initialize log dir under {}", config_dir.display()))?;
         match prune_native_refresh_quarantine(&config_dir) {
@@ -7602,6 +7626,7 @@ impl ServerStateInner {
             codex_active_account_operations: RwLock::new(()),
             usage_persistence: StorePersistenceCoordinator::default(),
             usage: RwLock::new(usage),
+            usage_dashboard: Default::default(),
             shares_persistence: StorePersistenceCoordinator::default(),
             shares: RwLock::new(shares),
             share_quota_mutations: AsyncMutex::new(()),
@@ -7681,6 +7706,7 @@ impl ServerStateInner {
             router_share_runtime_refreshes: Mutex::new(BTreeSet::new()),
             router_model_health_refresh_pending: Mutex::new(BTreeSet::new()),
             router_request_log_sync_wakeup: Notify::new(),
+            edge_log_sync_deadline: AsyncMutex::new(None),
             router_share_sync_wakeup: Notify::new(),
             router_provider_identity_sync_pending: std::sync::atomic::AtomicBool::new(false),
             account_cycle_projection_sweep_due_ms: std::sync::atomic::AtomicI64::new(0),
@@ -7872,6 +7898,37 @@ impl ServerStateInner {
         Ok(())
     }
 
+    /// Commit a hash computed without holding the configuration lock. Only the
+    /// intended credential changes. A disconnect cannot cancel revocation midway.
+    pub(crate) async fn publish_credentials(
+        self: &Arc<Self>,
+        previous: ServerConfig,
+        next: ServerConfig,
+    ) -> anyhow::Result<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _auth = state.lock_managed_auth_operations().await;
+            let password_changed = previous.auth.password_hash != next.auth.password_hash;
+            state
+                .mutate_config_immediate(move |config| {
+                    anyhow::ensure!(
+                        config.same_credentials(&previous),
+                        "credentials changed, retry authentication"
+                    );
+                    config.auth.password_hash = next.auth.password_hash;
+                    config.auth.api_token_hash = next.auth.api_token_hash;
+                    Ok(())
+                })
+                .await?;
+            if password_changed {
+                state.clear_sessions().await;
+                state.web_auth.revoke_all_sessions()?;
+            }
+            anyhow::Ok(())
+        })
+        .await?
+    }
+
     pub async fn replace_config(&self, mut config: ServerConfig) -> anyhow::Result<()> {
         let _commit = self.config_persistence.gate.lock().await;
         let current = self.config.read().await.clone();
@@ -7882,6 +7939,18 @@ impl ServerStateInner {
             config.initialized_at_ms = current.initialized_at_ms.or(Some(0));
         }
         config.remember_local_initialization();
+        // Transport/owner edits can return from the network after a rotation.
+        // Password and API token writers use publish_credentials after setup.
+        if current.is_initialized() && current.workspace == config.workspace {
+            config
+                .auth
+                .password_hash
+                .clone_from(&current.auth.password_hash);
+            config
+                .auth
+                .api_token_hash
+                .clone_from(&current.auth.api_token_hash);
+        }
         preserve_router_identity_from_stale_snapshot(&current, &mut config);
         preserve_setup_completion_from_stale_snapshot(&current, &mut config);
         preserve_client_tunnel_claim_from_stale_snapshot(&current, &mut config);
@@ -8980,6 +9049,7 @@ impl ServerStateInner {
         self: &Arc<Self>,
         backup_id: String,
     ) -> anyhow::Result<crate::infra::backup::BackupRestoreResult> {
+        let _maintenance = crate::infra::edge::start(crate::infra::edge::Work::Maintenance)?;
         let _backup_operation = self.backup_operations.lock().await;
         let _references = self.reference_mutations.lock().await;
         let _lifecycle = self.share_lifecycle.lock().await;
@@ -9014,6 +9084,9 @@ impl ServerStateInner {
         let preflight_rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let rejected = preflight_rejected.clone();
         let restore_result = tokio::task::spawn_blocking(move || {
+            if crate::repository::server_sqlite::is_committed(&config_dir)? {
+                crate::repository::server_sqlite::checkpoint_authority(&config_dir)?;
+            }
             crate::infra::backup::restore_backup_with_validator(
                 &config_dir,
                 &backup_id,
@@ -9050,11 +9123,18 @@ impl ServerStateInner {
             )
         })
         .await
-        .context("backup restore task panicked")?;
+        .context("backup restore task panicked")
+        .and_then(|result| result);
         let result = match restore_result {
             Ok(result) => result,
-            // A rejected model-policy preflight exits before the backup replaces any files.
-            Err(error) if preflight_rejected.load(std::sync::atomic::Ordering::Relaxed) => {
+            Err(error) if crate::infra::backup::restore_pending(&self.config_dir) => {
+                self.begin_shutdown();
+                return Err(error.context("interrupted restore requires recovery on startup"));
+            }
+            Err(error)
+                if preflight_rejected.load(std::sync::atomic::Ordering::Relaxed)
+                    || crate::infra::backup::restore_replacement_not_started(&error) =>
+            {
                 return Err(error)
             }
             Err(error) => {
@@ -9067,13 +9147,19 @@ impl ServerStateInner {
                     .reload_persistent_stores_under_provider_commit(true)
                     .await
                 {
-                    tracing::error!(%reload_error, "failed to reload interrupted backup restore; quota remains restricted");
+                    self.begin_shutdown();
+                    tracing::error!(%reload_error, "failed to reload interrupted backup restore; shutting down");
                 }
                 return Err(error);
             }
         };
-        self.reload_persistent_stores_under_provider_commit(true)
-            .await?;
+        if let Err(error) = self
+            .reload_persistent_stores_under_provider_commit(true)
+            .await
+        {
+            self.begin_shutdown();
+            return Err(error.context("failed to reload restored stores"));
+        }
         Ok(result)
     }
 
@@ -13501,23 +13587,45 @@ impl ServerStateInner {
         &self,
         query: impl FnOnce(&UsageStore) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let snapshot = self.usage.read().await.read_snapshot();
-        Self::query_usage_snapshot(snapshot, query).await
+        // Never wait for the query slot under a read lock, or wait for a
+        // writer while owning a slot the writer may need. Snapshot only
+        // when both resources are available together.
+        let (snapshot, permit) = loop {
+            let permit = Self::usage_query_permit().await?;
+            if let Ok(usage) = self.usage.try_read() {
+                break (usage.read_snapshot(), permit);
+            }
+            drop(permit);
+            drop(self.usage.read().await);
+        };
+        Self::run_usage_query(snapshot, query, permit).await
     }
 
-    pub(crate) async fn query_usage_snapshot<T: Send + 'static>(
-        mut snapshot: UsageStore,
-        query: impl FnOnce(&UsageStore) -> anyhow::Result<T> + Send + 'static,
-    ) -> anyhow::Result<T> {
+    async fn usage_query_permit() -> anyhow::Result<(Instant, tokio::sync::OwnedSemaphorePermit)> {
         static QUERY_SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();
         let queued = Instant::now();
         let permit = QUERY_SLOTS
-            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(crate::infra::edge::cap(2, 1))))
             .clone()
             .acquire_owned()
             .await
             .context("Usage query slots closed")?;
+        Ok((queued, permit))
+    }
+
+    pub(crate) async fn query_usage_snapshot<T: Send + 'static>(
+        snapshot: UsageStore,
+        query: impl FnOnce(&UsageStore) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        Self::run_usage_query(snapshot, query, Self::usage_query_permit().await?).await
+    }
+
+    async fn run_usage_query<T: Send + 'static>(
+        mut snapshot: UsageStore,
+        query: impl FnOnce(&UsageStore) -> anyhow::Result<T> + Send + 'static,
+        (queued, permit): (Instant, tokio::sync::OwnedSemaphorePermit),
+    ) -> anyhow::Result<T> {
         let queue_ms = queued.elapsed().as_millis();
         tokio::task::spawn_blocking(move || {
             // Cancellation must not release capacity while SQLite is running.
@@ -13912,6 +14020,27 @@ impl ServerStateInner {
             .query_usage(move |usage| usage.prepare_append(updated))
             .await?;
         self.commit_usage_append(append).await.map(Some)
+    }
+
+    async fn publish_router_ack_page(
+        &self,
+        revisions: Vec<(String, u64)>,
+    ) -> anyhow::Result<usize> {
+        let _workspace = self.codex_workspace_rebind_transactions.lock().await;
+        self.recover_pending_codex_workspace_rebind_transaction("Router ACK commit")?;
+        let _commit = self.usage_persistence.gate.lock().await;
+        let dir = self.config_dir.clone();
+        let at = crate::infra::time::now_ms();
+        let applied = tokio::task::spawn_blocking(move || {
+            crate::repository::server_sqlite::acknowledge_router_logs(&dir, &revisions, at)
+        })
+        .await
+        .context("Router ACK persistence task panicked")??;
+        if !applied.is_empty() {
+            self.usage.write().await.publish_router_acks(&applied, at);
+            self.usage_persistence.mark_published();
+        }
+        Ok(applied.len())
     }
 
     pub(crate) async fn update_usage_log_if(
@@ -22129,11 +22258,17 @@ pub fn notify_router_share_log_sync(state: &ServerState) {
     state.notify_router_share_log_sync();
 }
 
+// A full batch also fans out into independent writes on the Router. Leave
+// room for the SSH, control and online request paths between backlog pages.
+const EDGE_LOG_BATCH: usize = 16;
+const EDGE_LOG_PAUSE: Duration = Duration::from_millis(200);
+
 pub fn spawn_router_share_log_sync_worker(state: ServerState) {
     tokio::spawn(async move {
+        let limit = crate::infra::edge::cap(100, EDGE_LOG_BATCH);
         loop {
-            let summary = sync_pending_router_share_logs(state.clone(), 100, false).await;
-            if summary.synced >= 100 {
+            let summary = sync_pending_router_share_logs(state.clone(), limit, false).await;
+            if summary.synced >= limit {
                 continue;
             }
             tokio::select! {
@@ -22149,9 +22284,61 @@ pub struct RouterLogSyncSummary {
     pub attempted: usize,
     pub synced: usize,
     pub failed: usize,
+    pub busy: bool,
 }
 
 pub async fn sync_pending_router_share_logs(
+    state: ServerState,
+    limit: usize,
+    force_retry: bool,
+) -> RouterLogSyncSummary {
+    if crate::infra::edge::enabled() {
+        sync_edge_log_page(&state, limit, force_retry).await
+    } else {
+        sync_log_page(state, limit, force_retry).await
+    }
+}
+
+async fn sync_edge_log_page(
+    state: &ServerState,
+    limit: usize,
+    force_retry: bool,
+) -> RouterLogSyncSummary {
+    // Only the single background worker may wait. A manual retry cannot
+    // queue behind it, overlap its selection, or skip the pacing deadline.
+    let busy = || RouterLogSyncSummary {
+        busy: true,
+        ..Default::default()
+    };
+    let mut deadline = if force_retry {
+        let Ok(lock) = state.edge_log_sync_deadline.try_lock() else {
+            return busy();
+        };
+        lock
+    } else {
+        state.edge_log_sync_deadline.lock().await
+    };
+    if let Some(next) = *deadline {
+        if force_retry && next > Instant::now() {
+            return busy();
+        }
+        if next > Instant::now() {
+            tokio::time::sleep_until(next).await;
+        }
+    }
+    let summary = sync_log_page(state.clone(), limit.min(EDGE_LOG_BATCH), force_retry).await;
+    if summary.attempted >= EDGE_LOG_BATCH {
+        *deadline = Some(Instant::now() + EDGE_LOG_PAUSE);
+        // Partial ACKs retain their per-record retry time. Let the worker
+        // examine the next eligible page without waiting for the 15s poll.
+        if force_retry || (summary.synced > 0 && summary.synced < EDGE_LOG_BATCH) {
+            state.notify_router_share_log_sync();
+        }
+    }
+    summary
+}
+
+async fn sync_log_page(
     state: ServerState,
     limit: usize,
     force_retry: bool,
@@ -22219,10 +22406,49 @@ pub async fn sync_pending_router_share_logs(
     let http_client = state.http_client().await;
     match client::batch_sync_share_request_logs(&http_client, &config, entries).await {
         Ok(acks) => {
+            let ack_count = acks.len();
             let acked = acks
                 .into_iter()
                 .map(|ack| ((ack.request_id, ack.usage_revision), ()))
                 .collect::<BTreeMap<_, _>>();
+            // Only complete, terminal SQLite batches qualify. Partial replies,
+            // failures, pending attempts and legacy files retain their normal
+            // per-record retry and reconciliation path.
+            if crate::infra::edge::enabled()
+                && sent_logs.len() > 1
+                && ack_count == sent_logs.len()
+                && acked.len() == sent_logs.len()
+                && sent_logs.iter().all(|log| {
+                    eligible_router_share_log(log)
+                        && log.usage_state != UsageState::Pending
+                        && log.outcome != UsageOutcome::Pending
+                        && acked.contains_key(&(log.request_id.clone(), log.usage_revision))
+                })
+                && state.usage.read().await.history.is_some()
+            {
+                for page in sent_logs.chunks(32) {
+                    let revisions = page
+                        .iter()
+                        .map(|log| (log.request_id.clone(), log.usage_revision))
+                        .collect();
+                    let owner = state.clone();
+                    // The commit and publication must finish even if the sync
+                    // caller is cancelled while SQLite is still writing.
+                    match tokio::spawn(
+                        async move { owner.publish_router_ack_page(revisions).await },
+                    )
+                    .await
+                    {
+                        Ok(Ok(count)) => summary.synced += count,
+                        other => {
+                            summary.failed += page.len();
+                            tracing::warn!(result=?other,"Router ACK page could not be persisted; leaving revisions pending");
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+                return summary;
+            }
             for log in sent_logs {
                 if acked.contains_key(&(log.request_id.clone(), log.usage_revision)) {
                     if mark_usage_router_sync_success(&state, &log.request_id, log.usage_revision)
@@ -24643,12 +24869,7 @@ async fn mark_usage_router_sync_success(
             if log.usage_revision != usage_revision {
                 return false;
             }
-            log.router_sync_attempt_count = log.router_sync_attempt_count.saturating_add(1);
-            log.router_last_sync_attempt_at_ms = Some(now_ms);
-            log.router_last_synced_at_ms = Some(now_ms);
-            log.router_synced_usage_revision = Some(usage_revision);
-            log.router_last_sync_error = None;
-            log.router_next_sync_attempt_at_ms = None;
+            log.acknowledge_router_revision(now_ms);
             true
         })
         .await;
@@ -27664,6 +27885,53 @@ mod tests {
         assert_eq!(fallback.data_source.as_deref(), Some("router_share"));
         assert_eq!(fallback.status_code, 502);
         assert_eq!(fallback.attempt_count, 2);
+    }
+
+    #[tokio::test]
+    async fn edge_log_sync_pages_share_deadline_and_reject_overlapping_manual_retries() {
+        let app = Router::new().route(
+            "/v1/share-request-logs/batch-sync",
+            post(|Json(body): Json<Value>| async move {
+                let logs = body["logs"].as_array().unwrap();
+                assert!(logs.len() <= EDGE_LOG_BATCH);
+                let acks: Vec<_> = logs
+                    .iter()
+                    .map(
+                        |l| json!({"requestId":l["requestId"], "usageRevision":l["usageRevision"]}),
+                    )
+                    .collect();
+                Json(json!({"ok":true,"acks":acks}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = test_state();
+        configure_registered_test_router(&state, &format!("http://{address}"), "inst-edge-drain")
+            .await;
+        create_router_shares(&state, "drain", 1).await;
+        for i in 0..=EDGE_LOG_BATCH {
+            state
+                .push_usage_log(router_share_usage_log(&format!("req_drain_{i}"), "drain0"))
+                .await
+                .unwrap();
+        }
+        let guard = state.edge_log_sync_deadline.lock().await;
+        assert!(sync_edge_log_page(&state, 200, true).await.busy);
+        drop(guard);
+        let first = sync_edge_log_page(&state, 200, true).await;
+        assert_eq!(
+            (first.synced, first.attempted),
+            (EDGE_LOG_BATCH, EDGE_LOG_BATCH)
+        );
+        let deadline = state.edge_log_sync_deadline.lock().await.unwrap();
+        assert!(sync_edge_log_page(&state, 200, true).await.busy);
+        state.notify_router_share_log_sync();
+        let last = sync_edge_log_page(&state, 100, false).await;
+        assert!(Instant::now() >= deadline);
+        assert_eq!((last.synced, last.attempted), (1, 1));
+        assert_eq!(pending_router_log_count(&state).await, 0);
+        server.abort();
     }
 
     #[tokio::test]
@@ -37236,6 +37504,16 @@ mod tests {
             serde_json::to_value(share_request_log_entry(&state, &log).await.unwrap()).unwrap();
         assert_eq!(reported["clientFamily"], "workbuddy");
         assert_eq!(reported["clientVersion"], "5.11.3");
+
+        // batch-sync signs the raw struct. A JSON Value comparison would
+        // miss reordering that makes the Router reject the entire batch.
+        let mut entry = share_request_log_entry(&state, &log).await.unwrap();
+        entry.user_email = Some("example@example.com".into());
+        entry.media_task_id = Some("task".into());
+        let wire = serde_json::to_string(&[entry]).unwrap();
+        assert!(wire.contains(
+            r#""userEmail":"example@example.com","clientFamily":"workbuddy","clientVersion":"5.11.3","mediaTaskId":"task""#
+        ));
 
         // A version never travels without its family.
         log.client_family = None;

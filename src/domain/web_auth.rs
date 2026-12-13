@@ -96,6 +96,14 @@ impl WebAuthStore {
         config: &mut ServerConfig,
         password: &str,
     ) -> Result<PasswordLoginResponse, WebAuthError> {
+        Self::prepare_password(config, password)?;
+        self.create_session()
+    }
+
+    pub(crate) fn prepare_password(
+        config: &mut ServerConfig,
+        password: &str,
+    ) -> Result<(), WebAuthError> {
         if is_password_configured(config) {
             return Err(WebAuthError::message("web password is already configured"));
         }
@@ -103,7 +111,7 @@ impl WebAuthStore {
         config
             .set_password(password)
             .map_err(|error| WebAuthError::message(error.to_string()))?;
-        self.create_session()
+        Ok(())
     }
 
     pub fn login(
@@ -111,6 +119,11 @@ impl WebAuthStore {
         config: &ServerConfig,
         password: &str,
     ) -> Result<PasswordLoginResponse, WebAuthError> {
+        Self::check_login(config, password)?;
+        self.create_session()
+    }
+
+    pub(crate) fn check_login(config: &ServerConfig, password: &str) -> Result<(), WebAuthError> {
         if !is_password_configured(config) {
             return Err(WebAuthError::message("web password is not configured"));
         }
@@ -120,7 +133,7 @@ impl WebAuthStore {
             return Err(WebAuthError::message("invalid password"));
         }
         clear_password_login_failures();
-        self.create_session()
+        Ok(())
     }
 
     pub fn refresh(&self, refresh_token: &str) -> Result<PasswordLoginResponse, WebAuthError> {
@@ -222,7 +235,7 @@ impl WebAuthStore {
         self.persist(&sessions)
     }
 
-    fn create_session(&self) -> Result<PasswordLoginResponse, WebAuthError> {
+    pub(crate) fn create_session(&self) -> Result<PasswordLoginResponse, WebAuthError> {
         let mut sessions = self
             .sessions
             .lock()

@@ -43,34 +43,7 @@ impl RequestMemoryComponent {
 
 pub(super) use crate::infra::resident_memory::retained_json_bytes;
 
-/// Conservative logical parser working set before allocating a Value. JSON
-/// punctuation inside strings is payload, not a collection allocation. Exact
-/// retained capacity replaces this estimate once parsing succeeds.
-pub(super) fn json_parse_working_bytes(bytes: &[u8]) -> usize {
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut structural = 0usize;
-    for &byte in bytes {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                quoted = false;
-            }
-        } else if byte == b'"' {
-            quoted = true;
-        } else if matches!(byte, b'[' | b'{' | b',' | b':') {
-            structural = structural.saturating_add(1);
-        }
-    }
-    bytes
-        .len()
-        .saturating_mul(2)
-        .saturating_add(structural.saturating_mul(128))
-        .saturating_add(512)
-}
+pub(super) use crate::infra::resident_memory::json_parse_working_bytes;
 
 /// Computes the exact compact JSON byte length without materializing another
 /// serialized copy. Callers use it to reserve request memory before
