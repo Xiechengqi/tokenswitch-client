@@ -820,3 +820,100 @@ fn value_quota_archive_pages_resume_and_keep_the_maintenance_queries_indexed() {
         assert!(plan.iter().any(|line|line.contains(index)),"{plan:?}");
     }
 }
+
+fn retention_catalogues() -> anyhow::Result<(Connection, usize)> {
+    let (mut conn, scope, window, quota, revision) = setup();
+    let tx = conn.transaction()?;
+    let mut size = 0;
+    for request in ["a", "b", "c"] {
+        let mut admission = retention_admission(&scope, &window, &quota, &revision, request, 1);
+        admission.enforce = false;
+        admit_in_tx(&tx, &admission)?;
+        settle_outcome_in_tx(&tx, request, "1", AttemptOutcome::NoOutput, true)?;
+        let mut meta = read_attempt_meta(&tx, request, "1")?.unwrap();
+        meta.exact_aliases = BTreeMap::from([
+            ("latest".into(), "model".into()),
+            ("旧".repeat(800), "other".into()),
+        ]);
+        let raw = serde_json::to_string(&meta)?;
+        size = raw.len();
+        tx.execute(
+            "UPDATE meta SET value=?2 WHERE key=?1",
+            params![attempt_meta_key(request, "1")?, raw],
+        )?;
+    }
+    tx.commit()?;
+    Ok((conn, size))
+}
+
+#[test]
+fn value_quota_retention_counts_bytes_and_resumes_short_alias_pages() -> anyhow::Result<()> {
+    let (mut conn, size) = retention_catalogues()?;
+    // Two rows fit by character count, only one by UTF-8 byte count.
+    assert_eq!(retention::trim_with_budget(&mut conn, size * 2 - 1)?, 1);
+    for (request, aliases) in [("a", 1), ("b", 2), ("c", 2)] {
+        let meta = read_attempt_meta(&conn, request, "1")?.unwrap();
+        assert_eq!(meta.exact_aliases.len(), aliases);
+        assert_eq!(meta.exact_aliases["latest"], "model");
+    }
+    // An item larger than the whole budget must not stall later pages.
+    assert_eq!(retention::trim_with_budget(&mut conn, 1)?, 1);
+    assert_eq!(retention::trim_with_budget(&mut conn, size)?, 1);
+    assert_eq!(retention::trim_with_budget(&mut conn, size)?, 0);
+    let cursor: String = conn.query_row(
+        "SELECT value FROM meta WHERE key='value_alias_trim_cursor'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(cursor, "done");
+    Ok(())
+}
+
+#[test]
+fn value_quota_archive_byte_budget_preserves_oversized_rows_and_cursor() -> anyhow::Result<()> {
+    let (mut conn, size) = retention_catalogues()?;
+    let key = attempt_meta_key("b", "1")?;
+    let huge = " ".repeat(4 * 1024 * 1024 + 1);
+    conn.execute("UPDATE meta SET value=?1 WHERE key=?2", params![huge, key])?;
+    for count in [1, 0, 1, 0] {
+        assert_eq!(
+            retention::archive_with_budget(&mut conn, DAY_MS, size + 1)?,
+            count
+        );
+    }
+    let unchanged: String =
+        conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))?;
+    assert_eq!(unchanged.len(), huge.len());
+    assert!(unchanged == huge);
+    for id in ["a", "c"] {
+        assert_eq!(
+            read_attempt_meta(&conn, id, "1")?
+                .unwrap()
+                .exact_aliases
+                .len(),
+            2
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn value_quota_retention_rolls_back_cursor_and_writes_together() -> anyhow::Result<()> {
+    let (mut conn, size) = retention_catalogues()?;
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER refuse_cursor BEFORE INSERT ON meta
+        WHEN NEW.key='value_alias_trim_cursor' BEGIN SELECT RAISE(ABORT,'cursor failure'); END;",
+    )?;
+    assert!(retention::trim_with_budget(&mut conn, size * 2).is_err());
+    assert_eq!(
+        read_attempt_meta(&conn, "a", "1")?
+            .unwrap()
+            .exact_aliases
+            .len(),
+        2
+    );
+    conn.execute_batch("DROP TRIGGER refuse_cursor")?;
+    assert_eq!(retention::trim_with_budget(&mut conn, size * 2)?, 2);
+    assert_eq!(retention::trim_with_budget(&mut conn, size * 2)?, 1);
+    Ok(())
+}

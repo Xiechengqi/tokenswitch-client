@@ -10,7 +10,7 @@ pub(crate) const RETENTION_DAYS: i64 = 90;
 const DAY_MS: i64 = super::DAY_MS;
 const ALIAS_TRIM_CURSOR_KEY: &str = "value_alias_trim_cursor";
 const ALIAS_TRIM_DONE: &str = "done";
-const ALIAS_PAGE: usize = 100;
+const PAGE_ROWS: usize = 100;
 const KEEP_NEWEST_SNAPSHOTS: usize = 3;
 const META_ARCHIVE_PREFIX: &str = "zstd-v1:";
 const MAX_META_BYTES: usize = 4 * 1024 * 1024;
@@ -99,8 +99,64 @@ fn encode_archive(raw: &str) -> anyhow::Result<String> {
     ))
 }
 
+// Resolve rowids and byte counts first, without loading overflow pages. Hold
+// the IMMEDIATE transaction through the point lookups and updates, so a rowid
+// always identifies the same entry. Never retain a page of full catalogues.
+struct MetaEntry<K> {
+    rowid: i64,
+    bytes: usize,
+    key: K,
+}
+
+struct MetaPage<K> {
+    entries: Vec<MetaEntry<K>>,
+    exhausted: bool,
+}
+
+fn metadata_page<K>(
+    mut rows: rusqlite::Rows<'_>,
+    mut budget: usize,
+    key: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<K>,
+) -> rusqlite::Result<MetaPage<K>> {
+    let mut entries = Vec::new();
+    budget = budget.max(1);
+    while entries.len() < PAGE_ROWS && budget > 0 {
+        let Some(row) = rows.next()? else {
+            return Ok(MetaPage {
+                entries,
+                exhausted: true,
+            });
+        };
+        let bytes = row.get::<_, usize>(1)?;
+        // Always make progress on a large legacy row. A deferred key must
+        // stay out of the saved cursor so it is retried on the next pass.
+        if !entries.is_empty() && bytes > budget {
+            break;
+        }
+        entries.push(MetaEntry {
+            rowid: row.get(0)?,
+            bytes,
+            key: key(row)?,
+        });
+        budget = budget.saturating_sub(bytes);
+    }
+    Ok(MetaPage {
+        entries,
+        exhausted: false,
+    })
+}
+
 pub(super) fn archive_meta_page(conn: &mut Connection, cutoff: i64) -> anyhow::Result<usize> {
+    archive_with_budget(conn, cutoff, crate::infra::resources::history_cache_bytes())
+}
+
+pub(super) fn archive_with_budget(
+    conn: &mut Connection,
+    cutoff: i64,
+    budget: usize,
+) -> anyhow::Result<usize> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut lookup = tx.prepare("SELECT value FROM meta WHERE rowid=?1")?;
     let mut archived = 0;
     for status in ["observed", "conservative"] {
         let key = format!("value_archive_cursor:{status}");
@@ -113,23 +169,33 @@ pub(super) fn archive_meta_page(conn: &mut Connection, cutoff: i64) -> anyhow::R
             .unwrap_or((-1, String::new(), String::new()));
         // Visit a bounded page even when every row is already archived. Filtering
         // on metadata content would rescan all archived history every heartbeat.
-        let rows: Vec<(i64, String, String, String)> = {
-            let mut query = tx.prepare("SELECT a.started_at_ms,a.request_id,a.attempt_id,m.value
+        let page = {
+            let mut query = tx.prepare("SELECT m.rowid,octet_length(m.value),a.started_at_ms,a.request_id,a.attempt_id
                 FROM value_quota_attempts a JOIN meta m ON m.key = 'value_attempt:' || json_array(a.request_id,a.attempt_id)
                 WHERE a.metering_status=?1 AND a.started_at_ms<?2
                 AND (a.started_at_ms,a.request_id,a.attempt_id)>(?3,?4,?5)
-                ORDER BY a.started_at_ms,a.request_id,a.attempt_id LIMIT 100")?;
-            let rows = query
-                .query_map(params![status, cutoff, cursor.0, cursor.1, cursor.2], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?;
-            rows.collect::<rusqlite::Result<_>>()?
+                ORDER BY a.started_at_ms,a.request_id,a.attempt_id LIMIT ?6")?;
+            let rows = query.query(params![
+                status, cutoff, cursor.0, cursor.1, cursor.2, PAGE_ROWS
+            ])?;
+            metadata_page(rows, budget, |r| {
+                Ok((
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
         };
-        for (_, request, attempt, raw) in &rows {
-            if raw.starts_with(META_ARCHIVE_PREFIX) || raw.len() > MAX_META_BYTES {
+        for entry in &page.entries {
+            if entry.bytes > MAX_META_BYTES {
                 continue;
             }
-            let encoded = match encode_archive(raw) {
+            let (_, request, attempt) = &entry.key;
+            let raw: String = lookup.query_row([entry.rowid], |r| r.get(0))?;
+            if raw.starts_with(META_ARCHIVE_PREFIX) {
+                continue;
+            }
+            let encoded = match encode_archive(&raw) {
                 Ok(encoded) => encoded,
                 Err(error) => {
                     tracing::warn!(%error,request_id=%request,attempt_id=%attempt,"invalid quota metadata retained unchanged during archival");
@@ -147,12 +213,15 @@ pub(super) fn archive_meta_page(conn: &mut Connection, cutoff: i64) -> anyhow::R
         }
         // Wrap on a following pass, so late observations that unarchive a row
         // and late terminal transitions are eventually visited again.
-        let next = rows
-            .last()
-            .map(|(at, request, attempt, _)| (*at, request.clone(), attempt.clone()))
+        let next = page
+            .entries
+            .into_iter()
+            .next_back()
+            .map(|entry| entry.key)
             .unwrap_or((-1, String::new(), String::new()));
         tx.execute("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key,serde_json::to_string(&next)?])?;
     }
+    drop(lookup);
     tx.commit()?;
     Ok(archived)
 }
@@ -212,6 +281,10 @@ pub(super) fn collect_snapshots(conn: &mut Connection, cutoff: i64) -> anyhow::R
 /// Rewrites one page of attempt meta rows that still carry the whole alias
 /// catalogue. Resumable through a meta cursor; a no-op once done.
 pub(super) fn trim_alias_page(conn: &mut Connection) -> anyhow::Result<usize> {
+    trim_with_budget(conn, crate::infra::resources::history_cache_bytes())
+}
+
+pub(super) fn trim_with_budget(conn: &mut Connection, budget: usize) -> anyhow::Result<usize> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let cursor: Option<String> = tx
         .query_row(
@@ -223,20 +296,20 @@ pub(super) fn trim_alias_page(conn: &mut Connection) -> anyhow::Result<usize> {
     if cursor.as_deref() == Some(ALIAS_TRIM_DONE) {
         return Ok(0);
     }
-    let rows: Vec<(String, String)> = {
+    let page = {
         let mut q = tx.prepare(
-            "SELECT key,value FROM meta WHERE key>?1 AND key>='value_attempt:' AND key<'value_attempt;'
+            "SELECT rowid,octet_length(value),key FROM meta WHERE key>?1 AND key>='value_attempt:' AND key<'value_attempt;'
              ORDER BY key LIMIT ?2",
         )?;
-        let rows = q.query_map(
-            params![cursor.unwrap_or_default(), ALIAS_PAGE as i64],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        rows.collect::<rusqlite::Result<_>>()?
+        let rows = q.query(params![cursor.unwrap_or_default(), PAGE_ROWS])?;
+        metadata_page(rows, budget, |r| r.get::<_, String>(2))?
     };
     let mut trimmed = 0;
-    for (key, value) in &rows {
-        let Ok(mut meta) = decode_meta(value) else {
+    let mut lookup = tx.prepare("SELECT value FROM meta WHERE rowid=?1")?;
+    for entry in &page.entries {
+        let key = &entry.key;
+        let value: String = lookup.query_row([entry.rowid], |r| r.get(0))?;
+        let Ok(mut meta) = decode_meta(&value) else {
             continue;
         };
         if meta.exact_aliases.len() <= 1 {
@@ -268,10 +341,15 @@ pub(super) fn trim_alias_page(conn: &mut Connection) -> anyhow::Result<usize> {
         )?;
         trimmed += 1;
     }
-    let next = if rows.len() < ALIAS_PAGE {
+    drop(lookup);
+    let next = if page.exhausted {
         ALIAS_TRIM_DONE.to_owned()
     } else {
-        rows.last().map(|(key, _)| key.clone()).unwrap_or_default()
+        page.entries
+            .into_iter()
+            .next_back()
+            .context("empty alias page with deferred rows")?
+            .key
     };
     tx.execute(
         "INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",

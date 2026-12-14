@@ -169,3 +169,137 @@ fn audited_credit_reconciles_historical_rows_and_late_receipt_without_double_cre
     set_private_directory_permissions(&dir.join(marker.legacy_backup_dir.unwrap())).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn restart_recovery_closes_unfinished_text_facts_once() -> anyhow::Result<()> {
+    use crate::domain::usage::store::{UsageOutcome, UsageState};
+    let (_, scope, mut window, quota, revision) = setup();
+    window.ends_at_ms = None;
+    let dir = std::env::temp_dir().join(format!("cc-quota-restart-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir)?;
+    refresh_shadow(
+        &dir,
+        ShadowImportInput {
+            providers: &Default::default(),
+            accounts: &Default::default(),
+            shares: &Default::default(),
+            usage: &Default::default(),
+        },
+    )?;
+    activate_authority(&dir)?;
+    let mut conn = open_database(&database_path(&dir), false)?;
+    let tx = conn.transaction()?;
+    for (i, status) in ["pending", "streaming", "old"].into_iter().enumerate() {
+        let mut log = log_for(&scope, status);
+        log.usage_revision = 3;
+        log.router_export_sequence = i as u64 + 1;
+        log.is_streaming = true;
+        log.stream_status = Some(if status == "old" { "streaming" } else { status }.into());
+        log.usage_state = UsageState::Pending;
+        log.outcome = UsageOutcome::Pending;
+        log.completed_at_ms = 0;
+        log.input_tokens = Some(4);
+        if status == "old" {
+            log.usage_state = UsageState::Interrupted;
+            log.outcome = UsageOutcome::Interrupted;
+            log.failure_kind = Some("server_restarted".into());
+            log.completed_at_ms = 42;
+            log.end_to_end_duration_ms = 31;
+            log.acknowledge_router_revision(52);
+        }
+        let a = retention_admission(&scope, &window, &quota, &revision, status, 1);
+        evidence::record_admission(&tx, &a, true)?;
+        evidence::capture_log(&tx, &log, Some(&scope))?;
+        super::super::upsert_usage_row(&tx, &log)?;
+        assert_eq!(
+            evidence::read_fact(&tx, status, "1")?.unwrap().outcome,
+            ObservedOutcome::InProgress
+        );
+    }
+    assert_eq!(
+        evidence::pending_tokens_in(&tx, &scope, &window, None)?,
+        (48, true)
+    );
+    tx.commit()?;
+    drop(conn);
+    for _ in 0..2 {
+        let usage = super::super::load_runtime(&dir)?.usage;
+        let conn = open_database(&database_path(&dir), true)?;
+        assert_eq!(
+            evidence::pending_tokens_in(&conn, &scope, &window, None)?,
+            (0, true)
+        );
+        for name in ["pending", "streaming", "old"] {
+            let log = usage.find_request(name)?.unwrap();
+            assert_eq!(log.stream_status.as_deref(), Some("interrupted"));
+            assert_eq!(log.usage_state, UsageState::Interrupted);
+            assert_eq!(log.outcome, UsageOutcome::Interrupted);
+            assert_eq!(log.usage_revision, 4);
+            assert!(log.router_export_sequence > 3);
+            assert_eq!(log.router_synced_usage_revision, None);
+            if name == "old" {
+                assert_eq!((log.completed_at_ms, log.end_to_end_duration_ms), (42, 31));
+            }
+            let fact = evidence::read_fact(&conn, name, "1")?.unwrap();
+            assert_eq!(fact.outcome, ObservedOutcome::Interrupted);
+            assert_eq!(fact.tokens.unwrap().fresh_input, 4);
+            let counts: (u64,u64,u64) = conn.query_row(
+                "SELECT usage_revision,quota_tokens,request_count FROM quota_metering_facts WHERE request_id=?1",
+                [name], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            )?;
+            assert_eq!(counts, (4, 4, 1));
+        }
+    }
+    // A late complete receipt still supersedes this interrupted revision.
+    let mut late = super::super::load_runtime(&dir)?
+        .usage
+        .find_request("streaming")?
+        .unwrap();
+    late.usage_revision += 1;
+    late.stream_status = Some("completed".into());
+    late.usage_state = UsageState::Observed;
+    late.outcome = UsageOutcome::Success;
+    late.failure_kind = None;
+    late.output_tokens = Some(5);
+    late.total_tokens = Some(9);
+    super::super::upsert_usage_log(&dir, &late)?;
+    let conn = open_database(&database_path(&dir), true)?;
+    let fact = evidence::read_fact(&conn, "streaming", "1")?.unwrap();
+    assert_eq!(fact.outcome, ObservedOutcome::Final);
+    assert_eq!(fact.tokens.unwrap().output, 5);
+    drop(conn);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn restart_recovery_respects_media_non_streams_and_finished_statuses() {
+    use crate::domain::usage::store::{RequestKind, UsageOutcome, UsageState, UsageStore};
+    let (_, scope, _, _, _) = setup();
+    for (kind, streaming, status, expected) in [
+        (RequestKind::Text, true, "streaming", "interrupted"),
+        (RequestKind::Text, true, "pending", "interrupted"),
+        (RequestKind::Text, false, "pending", "pending"),
+        (RequestKind::Text, true, "completed", "completed"),
+        (
+            RequestKind::Text,
+            true,
+            "client_cancelled",
+            "client_cancelled",
+        ),
+        (RequestKind::Video, true, "streaming", "streaming"),
+    ] {
+        let mut log = log_for(&scope, "stream");
+        log.request_kind = kind;
+        log.is_streaming = streaming;
+        log.stream_status = Some(status.into());
+        log.usage_state = UsageState::Pending;
+        log.outcome = UsageOutcome::Pending;
+        let (usage, recovered) = UsageStore::from_authoritative_logs(vec![log]);
+        assert!(recovered);
+        let item = usage.find_request("stream").unwrap().unwrap();
+        assert_eq!(item.stream_status.as_deref(), Some(expected));
+        assert_eq!(item.usage_state, UsageState::Interrupted);
+        assert!(!UsageStore::from_authoritative_logs(vec![item]).1);
+    }
+}
