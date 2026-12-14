@@ -97,7 +97,7 @@ fn audited_credit_reconciles_historical_rows_and_late_receipt_without_double_cre
         },
     )
     .unwrap();
-    let marker = activate_authority(&dir).unwrap();
+    activate_authority(&dir).unwrap();
     install_snapshot(
         &dir,
         &scope,
@@ -166,8 +166,7 @@ fn audited_credit_reconciles_historical_rows_and_late_receipt_without_double_cre
     assert!(observe_attempt_tokens(&dir, "legacy", "1", tokens, false).unwrap());
     assert!(!observe_attempt_tokens(&dir, "legacy", "1", tokens, false).unwrap());
     drop(conn);
-    set_private_directory_permissions(&dir.join(marker.legacy_backup_dir.unwrap())).unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
+    remove_migrated_test_dir(&dir).unwrap();
 }
 
 #[test]
@@ -268,8 +267,7 @@ fn restart_recovery_closes_unfinished_text_facts_once() -> anyhow::Result<()> {
     assert_eq!(fact.outcome, ObservedOutcome::Final);
     assert_eq!(fact.tokens.unwrap().output, 5);
     drop(conn);
-    std::fs::remove_dir_all(dir)?;
-    Ok(())
+    remove_migrated_test_dir(&dir)
 }
 
 #[test]

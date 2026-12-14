@@ -663,6 +663,6 @@ mod tests {
             (2, inferred, Some(inferred + CODEX_WEEK_MS))
         );
         shares.quota_cycle_ledger.validate().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
+        sqlite::remove_migrated_test_dir(&dir).unwrap();
     }
 }

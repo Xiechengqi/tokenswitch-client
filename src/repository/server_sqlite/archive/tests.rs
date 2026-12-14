@@ -405,8 +405,7 @@ fn backup_and_reopen_preserve_cold_exports_and_pending_receipts() -> anyhow::Res
     assert!(totals(from + 4).is_err());
     drop(c);
     assert!(validate_backup_pair(&stage).is_err());
-    fs::remove_dir_all(dir)?;
-    Ok(())
+    remove_migrated_test_dir(&dir)
 }
 
 fn sweep_at(c: &mut Connection, now: i64) -> usize {

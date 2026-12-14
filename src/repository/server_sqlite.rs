@@ -2531,6 +2531,30 @@ fn now_ms() -> i64 {
 use rusqlite::OptionalExtension;
 
 #[cfg(test)]
+pub(crate) fn remove_migrated_test_dir(dir: &Path) -> anyhow::Result<()> {
+    // A backup always contains a completion file and can include nested usage
+    // directories. Only their parent directories need write access for unlink.
+    fn unlock_backup_dir(path: &Path) -> anyhow::Result<()> {
+        let metadata = fs::symlink_metadata(path)?;
+        assert!(metadata.is_dir() && metadata.permissions().readonly());
+        set_private_directory_permissions(path)?;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                unlock_backup_dir(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    let relative = read_marker(dir)?
+        .and_then(|marker| marker.legacy_backup_dir)
+        .context("missing migration backup in SQLite test fixture")?;
+    unlock_backup_dir(&dir.join(safe_relative_path(&relative)?))?;
+    fs::remove_dir_all(dir).with_context(|| format!("remove SQLite test fixture {}", dir.display()))
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -2953,7 +2977,7 @@ mod tests {
         );
         let database_bytes = fs::read(database_path(&dir)).unwrap();
         assert!(!String::from_utf8_lossy(&database_bytes).contains("rotated-secret"));
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -2999,7 +3023,7 @@ mod tests {
                 Some("crash-safe-secret")
             );
             assert!(!crate::domain::accounts::store::accounts_path(&dir).exists());
-            fs::remove_dir_all(dir).unwrap();
+            remove_migrated_test_dir(&dir).unwrap();
         }
     }
 
@@ -3035,7 +3059,7 @@ mod tests {
         );
         activate_authority(&dir).unwrap();
         assert!(!crate::domain::accounts::store::accounts_path(&dir).exists());
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3075,7 +3099,7 @@ mod tests {
             Some("current-token")
         );
         assert_eq!(reloaded.accounts.accounts[0].token_refresh_generation, 2);
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3129,7 +3153,7 @@ mod tests {
             "rejected stale commit must have no partial effect"
         );
         drop(connection);
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3178,7 +3202,7 @@ mod tests {
             reloaded.accounts.accounts[0].token_refresh_generation,
             original_generation
         );
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3227,7 +3251,7 @@ mod tests {
             .unwrap();
         assert!((1..=256).contains(&count));
         drop(connection);
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3264,7 +3288,7 @@ mod tests {
             format!("{error:#}").contains("load Shares while validating SQLite graph"),
             "unexpected validation error: {error:#}"
         );
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3296,7 +3320,7 @@ mod tests {
         )
         .unwrap();
         assert!(validate_backup_pair(&stage).is_ok());
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3320,7 +3344,7 @@ mod tests {
         activate_authority(&dir).unwrap();
         fs::write(database_path(&dir), b"not a sqlite database").unwrap();
         assert!(load_authoritative(&dir).is_err());
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3371,8 +3395,7 @@ mod tests {
         checkpoint_authority(&dir)?;
         assert!(!wal.exists() || fs::metadata(&wal)?.len() == 0);
         assert!(runtime.release());
-        fs::remove_dir_all(dir)?;
-        Ok(())
+        remove_migrated_test_dir(&dir)
     }
 
     #[test]
@@ -3432,8 +3455,7 @@ mod tests {
         let state = load_authoritative(&dir)?;
         assert_eq!(state.shares.last_router_heartbeat_ms, Some(23));
         assert_eq!(usage_record_count(&dir)?, 1);
-        fs::remove_dir_all(dir)?;
-        Ok(())
+        remove_migrated_test_dir(&dir)
     }
 
     #[test]
@@ -3519,7 +3541,7 @@ mod tests {
             .any(|log| log.request_id == usage_log(9).request_id));
         assert!(runtime.release());
         fs::remove_dir_all(crash).unwrap();
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3554,7 +3576,7 @@ mod tests {
             format!("{error:#}").contains("WAL"),
             "unexpected corruption error: {error:#}"
         );
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3609,7 +3631,7 @@ mod tests {
 
         drop(file);
         drop(connection);
-        let _ = fs::remove_dir_all(dir);
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3715,7 +3737,7 @@ mod tests {
                 1
             );
             fs::remove_dir_all(export_parent).unwrap();
-            fs::remove_dir_all(dir).unwrap();
+            remove_migrated_test_dir(&dir).unwrap();
         }
     }
     #[test]
@@ -3774,7 +3796,7 @@ mod tests {
             1
         );
         assert_eq!(runtime_quota(&dir).unwrap().watermark, committed_watermark);
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3885,7 +3907,7 @@ mod tests {
         );
         assert_eq!(usage_record_count(&dir).unwrap(), 2057);
         drop(snapshot);
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 
     #[test]
@@ -3935,6 +3957,6 @@ mod tests {
                 .usage_revision,
             recovered.usage_revision
         );
-        fs::remove_dir_all(dir).unwrap();
+        remove_migrated_test_dir(&dir).unwrap();
     }
 }

@@ -1076,7 +1076,7 @@ mod tests {
         assert!(export_dir.is_dir());
         UsageStore::load_read_only(&export_dir).unwrap();
 
-        fs::remove_dir_all(config_dir).unwrap();
+        crate::repository::server_sqlite::remove_migrated_test_dir(&config_dir).unwrap();
         fs::remove_dir_all(export_dir).unwrap();
     }
 

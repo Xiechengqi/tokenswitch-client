@@ -35908,7 +35908,7 @@ mod tests {
         );
         drop(accounts);
         drop(state);
-        fs::remove_dir_all(config_dir).unwrap();
+        crate::repository::server_sqlite::remove_migrated_test_dir(&config_dir).unwrap();
     }
 
     #[tokio::test]
@@ -36674,7 +36674,11 @@ mod tests {
                     .dispatch
             );
             drop(state);
-            fs::remove_dir_all(dir).unwrap();
+            if sqlite_authority {
+                sqlite::remove_migrated_test_dir(&dir).unwrap();
+            } else {
+                fs::remove_dir_all(dir).unwrap();
+            }
         }
     }
 
