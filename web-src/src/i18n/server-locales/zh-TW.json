@@ -1309,6 +1309,8 @@
     "languageOptionEnglish": "English",
     "languageOptionJapanese": "日本語",
     "languageOptionTraditionalChinese": "繁體中文",
+    "draftConflict": "伺服器設定已變更。已保留本機編輯並暫停儲存。",
+    "discardDraft": "捨棄編輯，載入伺服器設定",
     "loadFailed": "無法載入設定，請重新整理頁面後再試。",
     "officialWebsite": "官方網站",
     "saveFailedGeneric": "儲存失敗，請重試",

@@ -42,7 +42,37 @@ pub(crate) struct Limits {
     pub reports: usize,
 }
 
+/// Client Web has long-lived subscribers as well as short control reads.
+/// These are transport ceilings only, never inference or work permissions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebCapacity {
+    pub short: usize,
+    pub events: usize,
+    pub dedicated: usize,
+}
+
+impl WebCapacity {
+    pub fn total(self) -> usize {
+        1 + self.short + self.events + self.dedicated // one signed probe
+    }
+}
+
 impl Limits {
+    pub fn web_capacity(&self, constrained: bool) -> WebCapacity {
+        let extra = if constrained {
+            0
+        } else {
+            (self.control + 4).min(32) - 6
+        };
+        let events = 2 + (extra + 1) / 4;
+        let dedicated = 1 + extra / 4;
+        WebCapacity {
+            short: 5 + extra - events - dedicated,
+            events,
+            dedicated,
+        }
+    }
+
     fn new(memory_mib: usize, cpus: usize, caps: Overrides) -> Self {
         let memory_mib = memory_mib.min(caps.memory_mib.unwrap_or(usize::MAX)).max(1);
         // Keep an irreducible working set for the OS, executable and Client.
@@ -168,6 +198,32 @@ pub(crate) fn limits() -> &'static Limits {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn web_capacity_preserves_work_limits_and_one_probe() {
+        for (mib, control, short, events, dedicated) in [
+            (128, 2, 2, 2, 1),
+            (256, 3, 3, 2, 1),
+            (512, 5, 4, 3, 1),
+            (1024, 9, 6, 4, 2),
+            (2048, 17, 10, 6, 4),
+        ] {
+            let l = Limits::new(mib, 1, Overrides::default());
+            let web = l.web_capacity(false);
+            assert_eq!(
+                (l.control, web.short, web.events, web.dedicated),
+                (control, short, events, dedicated)
+            );
+            assert_eq!(web.total(), control + 4);
+            assert_eq!(l.web_capacity(true).total(), 6);
+        }
+        assert_eq!(
+            Limits::new(65536, 32, Overrides::default())
+                .web_capacity(false)
+                .total(),
+            32
+        );
+    }
+
     use super::*;
 
     #[test]

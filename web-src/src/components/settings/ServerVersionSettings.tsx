@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
@@ -47,14 +48,12 @@ import {
   loadRuntimeVersionInfo,
   loadUpgradeStatus,
   pollReplacementAndReload,
-  readAdminVersionInfoCache,
   restartServerService,
   rollbackServerService,
   startServerUpgrade,
-  writeAdminVersionInfoCache,
   type AdminVersionInfo,
 } from "@/lib/server-legacy-api";
-import { jsonFetch } from "@/lib/runtime";
+import { HttpResponseError, jsonFetch } from "@/lib/runtime";
 import {
   useMarketWorkspaceQuery,
   type MarketWorkspaceView,
@@ -326,11 +325,14 @@ function buildVersionCardSubtitle(
 export function ServerVersionSettings() {
   const { t } = useTranslation();
   const tenant = useIsTenant();
+  const queries = useQueryClient();
+  const mounted = useRef(false);
   const workspace = useMarketWorkspaceQuery(tenant);
   const tenantUpgradeRunning = workspace.data?.upgrade?.status === "running";
   const [open, setOpen] = useState(false);
   const [info, setInfo] = useState<AdminVersionInfo | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshError, setRefreshError] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [upgradeConfirmOpen, setUpgradeConfirmOpen] = useState(false);
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
@@ -360,10 +362,12 @@ export function ServerVersionSettings() {
     setInfo(next);
   }, []);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     try {
-      const localInfo = await loadAdminRuntimeVersionInfo();
+      const localInfo = await loadAdminRuntimeVersionInfo(signal);
+      if (signal?.aborted) return;
+      setRefreshError("");
       setInfo((previous) => {
         const localCommitChanged = Boolean(
           previous?.commitId &&
@@ -386,9 +390,19 @@ export function ServerVersionSettings() {
         return next;
       });
       setUsingBuildInfoFallback(false);
-    } catch {
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) return;
+      // A busy or unauthorized Client cannot be recovered by requesting
+      // another endpoint over the very same tunnel.
+      if (!(error instanceof HttpResponseError &&
+          (error.status === 501 || error.code === "tokenswitch_web_invoke_unknown"))) {
+        setRefreshError(error instanceof Error ? error.message : String(error));
+        return;
+      }
       try {
         const build = await loadBuildInfo();
+        if (signal?.aborted) return;
+        setRefreshError("");
         applyVersionInfo({
           ...build,
           binaryPath: "",
@@ -413,35 +427,36 @@ export function ServerVersionSettings() {
         });
         setUsingBuildInfoFallback(true);
       } catch (reason) {
-        setInfo(null);
-        setUsingBuildInfoFallback(false);
-        toast.error(reason instanceof Error ? reason.message : String(reason));
+        if (!signal?.aborted) setRefreshError(reason instanceof Error ? reason.message : String(reason));
       }
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [applyVersionInfo]);
 
   useEffect(() => {
-    const cached = readAdminVersionInfoCache();
+    mounted.current = true;
+    const cached = queries.getQueryData<AdminVersionInfo>(["adminVersion"]);
     if (cached) {
       applyVersionInfo(cached);
       setLoading(false);
-      void refresh();
-    } else {
-      void refresh();
     }
+    const controller = new AbortController();
+    void refresh(controller.signal);
     return () => {
+      mounted.current = false;
+      controller.abort();
       streamRef.current?.abort();
       streamRef.current = null;
     };
-  }, [applyVersionInfo, refresh]);
+  }, [applyVersionInfo, queries, refresh]);
 
   useEffect(() => {
     if (!info) return;
+    queries.setQueryData(["adminVersion"], info);
     const timer = window.setInterval(() => setRuntimeTickMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [info]);
+  }, [info, queries]);
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -891,9 +906,10 @@ export function ServerVersionSettings() {
     setCheckingUpdate(true);
     try {
       const adminInfo = await loadAdminVersionInfo();
+      if (!mounted.current) return;
       applyVersionInfo(adminInfo);
       setUsingBuildInfoFallback(false);
-      writeAdminVersionInfoCache(adminInfo);
+      setRefreshError("");
 
       const { latest } = adminInfo;
       const currentCommit = formatCommitLabel(
@@ -964,6 +980,12 @@ export function ServerVersionSettings() {
 
   return (
     <>
+      {refreshError && (
+        <div role="alert" className="flex items-center justify-between gap-2 text-sm">
+          <span>{refreshError}</span>
+          <Button variant="outline" disabled={loading} onClick={() => void refresh()}>{t("lease.retry")}</Button>
+        </div>
+      )}
       <Collapsible open={open} onOpenChange={setOpen}>
         <div className="rounded-xl border border-border bg-card/50 transition-colors hover:bg-muted/50">
           <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:gap-4">

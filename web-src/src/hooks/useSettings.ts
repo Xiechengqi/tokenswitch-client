@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
-import { useSettingsQuery, useSaveSettingsMutation } from "@/lib/query";
-import { getWebRuntimeContext } from "@/lib/runtime";
+import { useSaveSettingsMutation } from "@/lib/query";
+import { useWorkspaceScope } from "@/lib/workspaceScope";
 import type { Settings } from "@/types";
 import { useSettingsForm, type SettingsFormState } from "./useSettingsForm";
 
@@ -15,6 +15,10 @@ export interface UseSettingsResult {
   settings: SettingsFormState | null;
   isLoading: boolean;
   isSaving: boolean;
+  loadFailed: boolean;
+  conflict: boolean;
+  isDirty: boolean;
+  retryLoad: () => void;
   configDir: string;
   updateSettings: (updates: Partial<SettingsFormState>) => void;
   saveSettings: (
@@ -52,35 +56,19 @@ function persistLanguage(language: SettingsFormState["language"]): void {
  */
 export function useSettings(): UseSettingsResult {
   const { t } = useTranslation();
-  const { data } = useSettingsQuery();
   const saveMutation = useSaveSettingsMutation();
   const {
     settings,
     isLoading: isFormLoading,
-    initialLanguage,
+    conflict,
+    isDirty,
+    canSave,
+    loadFailed,
+    retryLoad,
     updateSettings,
-    resetSettings: resetForm,
-    syncLanguage,
+    discardDraft: resetSettings,
   } = useSettingsForm();
-  const [configDir, setConfigDir] = useState("");
-  const [isRuntimeLoading, setIsRuntimeLoading] = useState(true);
-
-  useEffect(() => {
-    let active = true;
-    void getWebRuntimeContext()
-      .then((context) => {
-        if (active) setConfigDir(context.runtime?.configDir ?? "");
-      })
-      .catch((error) => {
-        console.warn("[settings] Failed to load Server runtime context", error);
-      })
-      .finally(() => {
-        if (active) setIsRuntimeLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+  const { configDir = "" } = useWorkspaceScope();
 
   const persist = useCallback(
     async (
@@ -118,10 +106,10 @@ export function useSettings(): UseSettingsResult {
     async (
       updates: Partial<SettingsFormState>,
     ): Promise<SaveResult | null> => {
-      if (!settings) return null;
+      if (!settings || !canSave) return null;
       return persist({ ...settings, ...updates }, { silent: true });
     },
-    [persist, settings],
+    [canSave, persist, settings],
   );
 
   const saveSettings = useCallback(
@@ -129,25 +117,19 @@ export function useSettings(): UseSettingsResult {
       overrides?: Partial<SettingsFormState>,
       options?: { silent?: boolean },
     ): Promise<SaveResult | null> => {
-      if (!settings) return null;
+      if (!settings || !canSave) return null;
       return persist({ ...settings, ...overrides }, options);
     },
-    [persist, settings],
-  );
-
-  const resetSettings = useCallback(() => {
-    resetForm(data ?? null);
-    syncLanguage(initialLanguage);
-  }, [data, initialLanguage, resetForm, syncLanguage]);
-
-  const isLoading = useMemo(
-    () => isFormLoading || isRuntimeLoading,
-    [isFormLoading, isRuntimeLoading],
+    [canSave, persist, settings],
   );
 
   return {
     settings,
-    isLoading,
+    isLoading: isFormLoading,
+    loadFailed,
+    conflict,
+    isDirty,
+    retryLoad,
     isSaving: saveMutation.isPending,
     configDir,
     updateSettings,

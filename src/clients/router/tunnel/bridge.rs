@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -24,6 +24,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(360);
 struct Capacity {
     admitted: Semaphore,
     active: Semaphore,
+    max_active: usize,
+    queued_bytes: AtomicIsize,
     queue: usize,
     control: bool,
 }
@@ -33,9 +35,25 @@ impl Capacity {
         Self {
             admitted: Semaphore::const_new(queue),
             active: Semaphore::const_new(active),
+            max_active: active,
+            queued_bytes: AtomicIsize::new(0),
             queue,
             control,
         }
+    }
+
+    fn lane(&self) -> &'static str {
+        if self.control {
+            "web"
+        } else {
+            "share"
+        }
+    }
+
+    fn reject(&self, reason: &'static str) {
+        metrics::counter!("tokenswitch_edge_tunnel_rejections_total", "reason" => reason)
+            .increment(1);
+        metrics::counter!("tokenswitch_tunnel_rejections_total", "lane" => self.lane(), "reason" => reason).increment(1);
     }
 
     fn can_reuse(&self) -> bool {
@@ -67,12 +85,17 @@ pub(crate) fn tunnel_http_reuse_available() -> bool {
 pub(super) fn queue(kind: &str) -> (Sender, Receiver) {
     let limits = crate::infra::resources::limits();
     let (pool, active) = if kind == "client-web" {
-        (&CONTROL, limits.control)
+        (&CONTROL, limits.web_capacity(false).total())
     } else {
         (&DATA, limits.bridges)
     };
     let capacity = pool.get_or_init(|| {
-        Capacity::bounded(active, active + active.div_ceil(2), kind == "client-web")
+        let web = kind == "client-web";
+        Capacity::bounded(
+            active,
+            active + if web { 1 } else { active.div_ceil(2) },
+            web,
+        )
     });
     limited_queue(capacity)
 }
@@ -110,9 +133,40 @@ pub(super) enum Forward {
 pub(super) struct LimitedForward {
     remote: Remote,
     _admission: SemaphorePermit<'static>,
-    active: &'static Semaphore,
+    capacity: &'static Capacity,
+    phase: BridgePhase,
     deadline: Instant,
     pending: Arc<Pending>,
+}
+
+// This guard also runs if the channel is cancelled before forward() starts.
+struct BridgePhase {
+    lane: &'static str,
+    state: &'static str,
+    since: Instant,
+}
+
+impl BridgePhase {
+    fn new(lane: &'static str, state: &'static str) -> Self {
+        metrics::gauge!("tokenswitch_tunnel_channels", "lane" => lane, "state" => state)
+            .increment(1.0);
+        Self {
+            lane,
+            state,
+            since: Instant::now(),
+        }
+    }
+}
+
+impl Drop for BridgePhase {
+    fn drop(&mut self) {
+        metrics::gauge!("tokenswitch_tunnel_channels", "lane" => self.lane, "state" => self.state)
+            .decrement(1.0);
+        if self.state == "closing" {
+            metrics::histogram!("tokenswitch_tunnel_close_seconds", "lane" => self.lane)
+                .record(self.since.elapsed().as_secs_f64());
+        }
+    }
 }
 
 // russh 0.46 replenishes SSH windows on receipt and uses an unbounded
@@ -121,8 +175,37 @@ pub(super) struct LimitedForward {
 #[derive(Default)]
 struct Pending {
     backlog: isize,
+    aggregate: Option<(&'static AtomicIsize, isize)>,
     bytes: AtomicIsize,
+    overloaded: AtomicBool,
     cancel: Notify,
+}
+
+// The SSH reader may deliver a packet before Handler::data is polled.
+// Signed counters let these operations commute. The last Arc accounts for
+// every outstanding byte on cancellation, including a late handler callback.
+impl Pending {
+    fn account(&self, delta: isize) -> bool {
+        let local = self.bytes.fetch_add(delta, Ordering::Relaxed) + delta;
+        let total_over = self.aggregate.is_some_and(|(total, limit)| {
+            let current = total.fetch_add(delta, Ordering::Relaxed) + delta;
+            metrics::gauge!("tokenswitch_client_web_queued_bytes").set(current.max(0) as f64);
+            current > limit
+        });
+        delta > 0
+            && (local > self.backlog || total_over)
+            && !self.overloaded.swap(true, Ordering::Relaxed)
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some((total, _)) = self.aggregate {
+            let left = *self.bytes.get_mut();
+            let current = total.fetch_sub(left, Ordering::Relaxed) - left;
+            metrics::gauge!("tokenswitch_client_web_queued_bytes").set(current.max(0) as f64);
+        }
+    }
 }
 
 fn charge(len: usize) -> isize {
@@ -133,26 +216,30 @@ impl Sender {
     pub(super) fn offer(&mut self, remote: Remote) -> bool {
         let ingress = self;
         let Ok(admission) = ingress.capacity.admitted.try_acquire() else {
-            metrics::counter!("tokenswitch_edge_tunnel_rejections_total", "reason" => "capacity")
-                .increment(1);
+            ingress.capacity.reject("capacity");
             return false;
         };
-        let limits = crate::infra::resources::current();
-        let cap = if ingress.capacity.control {
-            limits.control
+        let admitted = if ingress.capacity.control {
+            crate::infra::resources::web_bridge_limit() + 1
         } else {
-            limits.bridges
+            let bridges = crate::infra::resources::current().bridges;
+            bridges + bridges.div_ceil(2)
         };
-        if ingress.capacity.queue - ingress.capacity.admitted.available_permits()
-            > cap + cap.div_ceil(2)
-        {
-            metrics::counter!("tokenswitch_edge_tunnel_rejections_total", "reason" => "capacity")
-                .increment(1);
+        if ingress.capacity.queue - ingress.capacity.admitted.available_permits() > admitted {
+            ingress.capacity.reject("capacity");
             return false;
         }
         let pending = Arc::new(Pending {
             backlog: crate::infra::resources::bridge_backlog(),
-            ..Default::default()
+            aggregate: ingress.capacity.control.then(|| {
+                (
+                    &ingress.capacity.queued_bytes,
+                    crate::infra::resources::web_backlog(),
+                )
+            }),
+            bytes: AtomicIsize::new(0),
+            overloaded: AtomicBool::new(false),
+            cancel: Notify::new(),
         });
         ingress.pending.retain(|_, owner| owner.strong_count() != 0);
         ingress
@@ -163,7 +250,8 @@ impl Sender {
             .try_send(LimitedForward {
                 remote,
                 _admission: admission,
-                active: &ingress.capacity.active,
+                capacity: ingress.capacity,
+                phase: BridgePhase::new(ingress.capacity.lane(), "waiting"),
                 deadline: Instant::now() + QUEUE_TIMEOUT,
                 pending,
             })
@@ -175,11 +263,8 @@ impl Sender {
         let Some(pending) = ingress.pending.get(&id).and_then(Weak::upgrade) else {
             return false;
         };
-        let bytes = charge(len);
-        let previous = pending.bytes.fetch_add(bytes, Ordering::Relaxed);
-        if previous <= pending.backlog && previous + bytes > pending.backlog {
-            metrics::counter!("tokenswitch_edge_tunnel_rejections_total", "reason" => "backlog")
-                .increment(1);
+        if pending.account(charge(len)) {
+            ingress.capacity.reject("backlog");
             pending.cancel.notify_one();
             return true;
         }
@@ -219,16 +304,23 @@ impl Forward {
             result = async {
                 // timeout_at polls a ready permit even after its deadline if
                 // the accept loop itself was stalled.
-                let _active = match timeout_at(bridge.deadline, bridge.active.acquire()).await {
+                let _active = match timeout_at(bridge.deadline, bridge.capacity.active.acquire()).await {
                     Ok(Ok(permit)) if Instant::now() < bridge.deadline => permit,
                     _ => {
-                        metrics::counter!("tokenswitch_edge_tunnel_rejections_total", "reason" => "queue_timeout").increment(1);
+                        bridge.capacity.reject("queue_timeout");
                         return Err(io::Error::new(io::ErrorKind::TimedOut, "tunnel bridge queue timeout"));
                     }
                 };
-                pump(&mut bridge.remote, local_addr, &bridge.pending.bytes, FIRST_BYTE_TIMEOUT, IDLE_TIMEOUT).await
+                if bridge.capacity.control && bridge.capacity.max_active - bridge.capacity.active.available_permits()
+                    > crate::infra::resources::web_bridge_limit() {
+                    bridge.capacity.reject("capacity");
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "Web capacity reduced"));
+                }
+                bridge.phase = BridgePhase::new(bridge.capacity.lane(), "active");
+                pump(&mut bridge.remote, local_addr, &bridge.pending, FIRST_BYTE_TIMEOUT, IDLE_TIMEOUT).await
             } => result,
         };
+        bridge.phase = BridgePhase::new(bridge.capacity.lane(), "closing");
         // On a clean two-way EOF let the peer close first. russh 0.46 drops
         // its window state on local CLOSE, so an in-flight WINDOW_ADJUST for
         // the last reply would otherwise kill the entire SSH session.
@@ -247,7 +339,7 @@ impl Forward {
 async fn pump(
     remote: &mut Remote,
     local_addr: &str,
-    pending: &AtomicIsize,
+    pending: &Pending,
     first_byte: Duration,
     idle_timeout: Duration,
 ) -> io::Result<()> {
@@ -261,13 +353,13 @@ async fn pump(
             match message {
                 ChannelMsg::Data { data } => {
                     local_out.write_all(&data).await?;
-                    pending.fetch_sub(charge(data.len()), Ordering::Relaxed);
+                    pending.account(-charge(data.len()));
                     if !data.is_empty() {
                         activity.notify_one();
                     }
                 }
                 ChannelMsg::ExtendedData { data, .. } => {
-                    pending.fetch_sub(charge(data.len()), Ordering::Relaxed);
+                    pending.account(-charge(data.len()));
                 }
                 ChannelMsg::Eof => break,
                 _ => {}
@@ -391,6 +483,30 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn aggregate_charges_survive_early_delivery_and_cancelled_readers() {
+        static TOTAL: AtomicIsize = AtomicIsize::new(0);
+        let make = || Pending {
+            backlog: 100,
+            aggregate: Some((&TOTAL, 120)),
+            bytes: AtomicIsize::new(0),
+            overloaded: AtomicBool::new(false),
+            cancel: Notify::new(),
+        };
+        let a = make();
+        let b = make();
+        assert!(!a.account(-40));
+        assert!(!a.account(40));
+        assert!(!a.account(80));
+        assert!(b.account(50));
+        assert!(!b.account(1)); // only one CLOSE per channel
+        drop(b);
+        assert_eq!(TOTAL.load(Ordering::Relaxed), 80);
+        assert!(!a.account(-10));
+        drop(a);
+        assert_eq!(TOTAL.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -595,7 +711,7 @@ mod tests {
             let first = if started { FIRST_BYTE_TIMEOUT } else { short };
             let result = timeout(
                 Duration::from_secs(2),
-                pump(&mut job.remote, &addr, &job.pending.bytes, first, short),
+                pump(&mut job.remote, &addr, &job.pending, first, short),
             )
             .await
             .unwrap();

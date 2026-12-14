@@ -62,3 +62,56 @@ describe("structured HTTP errors", () => {
     expect(new HttpResponseError("legacy", 409).code).toBeUndefined();
   });
 });
+
+describe("console read admission", () => {
+  it("limits background reads to two, cancels queued work and bypasses writes", async () => {
+    const pending: Array<() => void> = [];
+    const fetch = vi.fn((url: string) => {
+      if (url.endsWith("/save_settings")) return Promise.resolve(Response.json(true));
+      return new Promise<Response>((resolve) => {
+        pending.push(() => resolve(Response.json({})));
+      });
+    });
+    vi.stubGlobal("fetch", fetch);
+    const first = invokeCommand("get_provider_bundles");
+    const second = invokeCommand("get_settings");
+    const controller = new AbortController();
+    const queued = invokeCommand("get_admin_version_info", { checkRemote: false }, {
+      signal: controller.signal,
+    });
+    const final = invokeCommand("get_server_store_authority");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await expect(invokeCommand("save_settings", { settings: {} })).resolves.toBe(true);
+    controller.abort();
+    await expect(queued).rejects.toMatchObject({ name: "AbortError" });
+    pending.shift()!();
+    await first;
+    expect(fetch.mock.calls.map(([url]) => url.split("/").pop())).toEqual([
+      "get_provider_bundles", "get_settings", "save_settings", "get_server_store_authority",
+    ]);
+    pending.forEach((resolve) => resolve());
+    await Promise.all([second, final]);
+  });
+
+  it("never dispatches a queued read under replacement credentials", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const fetch = vi.fn(async () => { await gate; return Response.json({}); });
+    vi.stubGlobal("fetch", fetch);
+    localStorage.setItem("tokenswitch_client_token", "first");
+    try {
+      const first = invokeCommand("list_shares");
+      const second = invokeCommand("auth_list_accounts");
+      const queued = invokeCommand("get_settings");
+      localStorage.setItem("tokenswitch_client_token", "replacement");
+      release();
+      await expect(queued).rejects.toMatchObject({ name: "AbortError" });
+      await Promise.all([first, second]);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      await invokeCommand("get_settings");
+      expect(fetch).toHaveBeenCalledTimes(3);
+    } finally {
+      localStorage.removeItem("tokenswitch_client_token");
+    }
+  });
+});

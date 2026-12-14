@@ -90,14 +90,40 @@ pub(super) fn hold(response: Response, permit: Option<Arc<Permit>>) -> Response 
     }
 }
 
-// Preserve trailers, exact length and audit finalization. Stream cancellation
-// drops the inner body before handing its capacity to another request.
-struct LeasedBody {
-    inner: Body,
-    _permit: Arc<Permit>,
+/// Verified Web ingress only. Hold the stream slot until the response body
+/// goes away, including downstream disconnects and delegated session expiry.
+pub(super) async fn web_stream(request: Request, next: axum::middleware::Next) -> Response {
+    if request.method() != axum::http::Method::GET {
+        return next.run(request).await;
+    }
+    let event = match request.uri().path() {
+        "/web-api/events" => true,
+        "/web-api/terminal/stream"
+        | "/web-api/admin/upgrade/stream"
+        | "/web-api/debug/upgrade/stream" => false,
+        _ => return next.run(request).await,
+    };
+    let Some(permit) = resources::web_stream(event) else {
+        metrics::counter!("tokenswitch_client_web_stream_busy_total").increment(1);
+        return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "2")],
+            axum::Json(serde_json::json!({"code":"client_web_busy","message":"Client stream capacity reached"}))).into_response();
+    };
+    next.run(request).await.map(|inner| {
+        Body::new(LeasedBody {
+            inner,
+            _permit: permit,
+        })
+    })
 }
 
-impl HttpBody for LeasedBody {
+// Preserve trailers, exact length and audit finalization. Stream cancellation
+// drops the inner body before handing its capacity to another request.
+struct LeasedBody<P> {
+    inner: Body,
+    _permit: P,
+}
+
+impl<P: Unpin> HttpBody for LeasedBody<P> {
     type Data = Bytes;
     type Error = axum::Error;
     fn poll_frame(

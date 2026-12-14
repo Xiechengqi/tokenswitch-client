@@ -54,20 +54,24 @@ export function ServerStorageSettings() {
   const [restarting, setRestarting] = useState(false);
   const [confirm, setConfirm] = useState<"migrate" | "restart" | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     try {
-      setStore(await loadServerStoreAuthority());
+      const result = await loadServerStoreAuthority(signal);
+      if (signal?.aborted) return;
+      setStore(result);
       setLoadError(null);
     } catch (reason) {
-      setLoadError(errorText(reason));
+      if (!signal?.aborted) setLoadError(errorText(reason));
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void refresh();
+    const controller = new AbortController();
+    void refresh(controller.signal);
+    return () => controller.abort();
   }, [refresh]);
 
   const formatTime = (ms: number | null | undefined) => {

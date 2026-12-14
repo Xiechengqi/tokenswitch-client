@@ -41,6 +41,7 @@ async function acceptCredential(response: Response): Promise<boolean> {
   const expiresAt = Date.parse(data.expiresAt);
   if (disabled || typeof data.token !== "string" || !data.token || !(expiresAt > Date.now())) return false;
   credential = { token: data.token, expiresAt };
+  window.dispatchEvent(new Event("client-window-renewed"));
   return true;
 }
 async function standaloneHandshake(): Promise<void> {
@@ -143,6 +144,7 @@ export async function initializeEmbeddedAuth(): Promise<void> {
         const data = await response.json();
         if (!finished && !disabled && typeof data.token === "string" && Number.isFinite(Date.parse(data.expiresAt))) {
           credential = { token: data.token, expiresAt: Date.parse(data.expiresAt) };
+          window.dispatchEvent(new Event("client-window-renewed"));
           workspaceHandshake = { nonce, origin };
         }
       } catch { /* A standalone Client login remains available. */ }

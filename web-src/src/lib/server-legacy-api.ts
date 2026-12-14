@@ -928,58 +928,6 @@ export interface AdminVersionInfo extends BuildInfo {
   };
 }
 
-const ADMIN_VERSION_CACHE_KEY = "tokenswitch_admin_version_info_v1";
-
-interface AdminVersionInfoCacheEntry {
-  cachedAt: number;
-  info: AdminVersionInfo;
-}
-
-export function readAdminVersionInfoCache(): AdminVersionInfo | null {
-  if (typeof window === "undefined") {
-    return null;
-  }
-  try {
-    const raw = window.localStorage.getItem(ADMIN_VERSION_CACHE_KEY);
-    if (!raw) {
-      return null;
-    }
-    const parsed = JSON.parse(raw) as AdminVersionInfoCacheEntry;
-    if (!parsed?.info?.commitId || !parsed.info.processInstanceId) {
-      return null;
-    }
-    return parsed.info;
-  } catch {
-    return null;
-  }
-}
-
-export function writeAdminVersionInfoCache(info: AdminVersionInfo): void {
-  if (typeof window === "undefined") {
-    return;
-  }
-  try {
-    const entry: AdminVersionInfoCacheEntry = {
-      cachedAt: Date.now(),
-      info,
-    };
-    window.localStorage.setItem(ADMIN_VERSION_CACHE_KEY, JSON.stringify(entry));
-  } catch {
-    // ignore quota / private mode errors
-  }
-}
-
-export function clearAdminVersionInfoCache(): void {
-  if (typeof window === "undefined") {
-    return;
-  }
-  try {
-    window.localStorage.removeItem(ADMIN_VERSION_CACHE_KEY);
-  } catch {
-    // ignore
-  }
-}
-
 export interface ProviderTestResult {
   ok: boolean;
   providerId: string;
@@ -1060,10 +1008,10 @@ export async function loadRuntimeVersionInfo(): Promise<RuntimeVersionInfo> {
   return invokeCommand<RuntimeVersionInfo>("get_build_info");
 }
 
-export async function loadAdminRuntimeVersionInfo(): Promise<AdminVersionInfo> {
+export async function loadAdminRuntimeVersionInfo(signal?: AbortSignal): Promise<AdminVersionInfo> {
   return invokeCommand<AdminVersionInfo>("get_admin_version_info", {
     checkRemote: false,
-  });
+  }, { signal });
 }
 
 export async function loadAdminVersionInfo(): Promise<AdminVersionInfo> {
@@ -1142,8 +1090,8 @@ export interface ServerStoreAuthority {
   };
 }
 
-export async function loadServerStoreAuthority(): Promise<ServerStoreAuthority> {
-  return invokeCommand<ServerStoreAuthority>("get_server_store_authority");
+export async function loadServerStoreAuthority(signal?: AbortSignal): Promise<ServerStoreAuthority> {
+  return invokeCommand<ServerStoreAuthority>("get_server_store_authority", undefined, { signal });
 }
 
 /**

@@ -1309,6 +1309,8 @@
     "languageOptionEnglish": "English",
     "languageOptionJapanese": "日本語",
     "languageOptionTraditionalChinese": "繁體中文",
+    "draftConflict": "サーバーの設定が変更されました。編集中の内容を保持し、保存を一時停止しました。",
+    "discardDraft": "編集を破棄して設定を再読み込み",
     "loadFailed": "設定を読み込めません。ページを再読み込みしてもう一度お試しください。",
     "officialWebsite": "公式サイト",
     "saveFailedGeneric": "保存に失敗しました。もう一度お試しください",

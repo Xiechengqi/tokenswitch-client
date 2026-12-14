@@ -6,7 +6,14 @@ export interface ServerSentEvent {
   id?: string;
 }
 
+export class SseHttpError extends Error {
+  constructor(message: string, readonly status: number, readonly retryAfterMs: number) {
+    super(message);
+  }
+}
+
 export interface ConsumeSseOptions {
+  onOpen?: () => void;
   signal: AbortSignal;
   onEvent: (event: ServerSentEvent) => void | Promise<void>;
 }
@@ -42,12 +49,19 @@ export async function consumeAuthenticatedSse(
   });
   if (!response.ok) {
     const body = await response.text().catch(() => "");
-    throw new Error(body.trim() || `HTTP ${response.status}`);
+    const delay = Number(response.headers.get("retry-after"));
+    throw new SseHttpError(body.trim() || `HTTP ${response.status}`, response.status,
+      Number.isFinite(delay) ? Math.min(60_000, Math.max(0, delay * 1000)) : 0);
   }
   if (!response.body) {
     throw new Error("SSE response body is unavailable");
   }
 
+  if (options.signal.aborted) {
+    await response.body.cancel();
+    return;
+  }
+  options.onOpen?.();
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";

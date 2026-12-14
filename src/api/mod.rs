@@ -1347,7 +1347,11 @@ async fn verify_router_ingress(
             }
         }
     }
-    let mut response = next.run(request).await;
+    let mut response = if context.share_id.is_none() {
+        edge::web_stream(request, next).await
+    } else {
+        next.run(request).await
+    };
     strip_internal_ingress_response_headers(&mut response);
     edge::hold(response, permit)
 }

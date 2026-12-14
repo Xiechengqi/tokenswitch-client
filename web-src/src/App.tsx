@@ -23,7 +23,10 @@ export default function App() {
   const [context, setContext] = useState<WebRuntimeContext | null>(null);
   const [error, setError] = useState("");
   const generation = useRef(0);
-  const refreshContext = useCallback(async (background = false) => {
+  const workspace = useRef<string | null>(null);
+  const [workspaceEpoch, setWorkspaceEpoch] = useState(0);
+  const backgroundRefresh = useRef<Promise<WebRuntimeContext> | null>(null);
+  const loadContext = useCallback(async (background = false) => {
     const current = ++generation.current;
     try {
       await initializeEmbeddedAuth();
@@ -36,7 +39,14 @@ export default function App() {
           const language = normalizeLanguage(next.runtime.language);
           if (i18n.language !== language) void i18n.changeLanguage(language);
         }
-        if (next.status === "workspace_leased") queryClient.clear();
+        const identity = next.mode === "local-admin" && next.status !== "workspace_leased"
+          ? JSON.stringify([next.workspaceRole, next.leaseId, next.tenantEmail, next.auth?.ownerEmail])
+          : null;
+        if (workspace.current !== identity) {
+          if (workspace.current !== null) queryClient.clear();
+          workspace.current = identity;
+          setWorkspaceEpoch((epoch) => epoch + 1);
+        }
         setContext(next);
         setError("");
       }
@@ -48,10 +58,25 @@ export default function App() {
     }
   }, [policyTarget, queryClient]);
 
+  const refreshContext = useCallback((background = false) => {
+    if (!background) {
+      backgroundRefresh.current = null;
+      return loadContext();
+    }
+    if (backgroundRefresh.current) return backgroundRefresh.current;
+    const task = loadContext(true).finally(() => {
+      if (backgroundRefresh.current === task) backgroundRefresh.current = null;
+    });
+    backgroundRefresh.current = task;
+    return task;
+  }, [loadContext]);
+
   useEffect(() => {
     void refreshContext().catch(() => {});
     const expire = (e: Event) => {
       generation.current++;
+      workspace.current = null;
+      backgroundRefresh.current = null;
       queryClient.clear();
       setError("");
       setContext({
@@ -91,6 +116,7 @@ export default function App() {
         role: "tenant",
         commands: new Set(context.commands?.map((c) => c.name)),
         leaseId: context.leaseId,
+        configDir: context.runtime?.configDir,
         leaseExpiresAt: context.leaseExpiresAt,
         tenantEmail: context.tenantEmail ?? null,
         onSignOut: signOut,
@@ -98,6 +124,7 @@ export default function App() {
     return {
       ...OWNER_SCOPE,
       marketListed: context?.marketListed,
+      configDir: context?.runtime?.configDir,
       passwordConfigured: context?.auth?.methods?.includes("password"),
     };
   }, [context, signOut]);
@@ -109,7 +136,7 @@ export default function App() {
   if (policyTarget) {
     if (!context && !error) return null;
     return <WorkspaceScope.Provider value={scope}>
-      <EmbeddedModelPolicy key={scope.leaseId ?? "owner"} target={policyTarget}
+      <EmbeddedModelPolicy key={workspaceEpoch} target={policyTarget}
         authorized={!error && context?.mode === "local-admin" && context.status !== "workspace_leased"} />
     </WorkspaceScope.Provider>;
   }
@@ -156,7 +183,7 @@ export default function App() {
     <WorkspaceScope.Provider value={scope}>
       {/* A new lease remounts the console so no state leaks between tenants. */}
       <ServerApp
-        key={tenant ? `lease:${context.leaseId ?? ""}` : "owner"}
+        key={workspaceEpoch}
         onSignOut={tenant ? signOut : () => void refreshContext().catch(() => {})}
         enableWebTerminal={!tenant && context.runtime?.enableWebTerminal !== false}
       />

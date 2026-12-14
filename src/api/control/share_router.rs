@@ -8,13 +8,26 @@ pub(crate) async fn share_router_health(
     State(state): State<ServerState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-) -> Result<Json<ShareRouterHealthResponse>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     require_share_router_request(&state, "GET", &uri, &headers, &[]).await?;
-    Ok(Json(ShareRouterHealthResponse {
-        ok: true,
-        status: "healthy".to_string(),
-        timestamp_ms: now_ms(),
-    }))
+    // Only a verified control GET may advertise a hint. The Router binds it
+    // to the probed transport and does not forward this header to browsers.
+    let capacity = crate::infra::resources::web_capacity();
+    let ceiling = crate::infra::resources::limits()
+        .web_capacity(false)
+        .total();
+    let hint = format!(
+        "v1 {ceiling} {} {} {}",
+        capacity.short, capacity.events, capacity.dedicated
+    );
+    Ok((
+        [("x-tokenswitch-client-web-capacity", hint)],
+        Json(ShareRouterHealthResponse {
+            ok: true,
+            status: "healthy".to_string(),
+            timestamp_ms: now_ms(),
+        }),
+    ))
 }
 
 pub(crate) async fn share_router_request_logs(

@@ -34,7 +34,6 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { cn } from "@/lib/utils";
 import { PAGE_SHELL_PADDING_X } from "@/lib/layout";
-import { stableStringify } from "@/lib/stableStringify";
 import {
   SERVER_SETTINGS_SECTIONS,
   type ServerSettingsSection,
@@ -104,6 +103,10 @@ export const SettingsPage = forwardRef<
     settings,
     isLoading,
     isSaving,
+    loadFailed,
+    conflict,
+    isDirty,
+    retryLoad,
     configDir,
     updateSettings,
     saveSettings,
@@ -118,15 +121,7 @@ export const SettingsPage = forwardRef<
   const [pendingNavigation, setPendingNavigation] =
     useState<PendingNavigation | null>(null);
   const tabScrollContainerRef = useRef<HTMLDivElement>(null);
-  const advancedBaselineRef = useRef<string | null>(null);
-  const advancedFingerprint = useMemo(
-    () => stableStringify(settings),
-    [settings],
-  );
-  const advancedDirty =
-    activeTab === "advanced" &&
-    advancedBaselineRef.current !== null &&
-    advancedFingerprint !== advancedBaselineRef.current;
+  const advancedDirty = activeTab === "advanced" && isDirty;
 
   useEffect(() => {
     if (open) {
@@ -138,22 +133,9 @@ export const SettingsPage = forwardRef<
             ? "share"
             : defaultTab;
       setActiveTab(normalizedTab);
-      advancedBaselineRef.current = null;
       setPendingNavigation(null);
     }
   }, [open, defaultTab, focusSection]);
-
-  useEffect(() => {
-    if (
-      open &&
-      activeTab === "advanced" &&
-      settings &&
-      !isLoading &&
-      advancedBaselineRef.current === null
-    ) {
-      advancedBaselineRef.current = advancedFingerprint;
-    }
-  }, [activeTab, advancedFingerprint, isLoading, open, settings]);
 
   useEffect(() => {
     if (!open || !advancedDirty) return;
@@ -195,7 +177,6 @@ export const SettingsPage = forwardRef<
 
   const navigateWithoutGuard = useCallback(
     (navigation: PendingNavigation) => {
-      advancedBaselineRef.current = null;
       setPendingNavigation(null);
       if (navigation.kind === "tab") {
         setActiveTab(navigation.tab);
@@ -231,12 +212,9 @@ export const SettingsPage = forwardRef<
         requestNavigation({ kind: "tab", tab: nextTab });
         return;
       }
-      if (nextTab === "advanced") {
-        advancedBaselineRef.current = advancedFingerprint;
-      }
       setActiveTab(nextTab);
     },
-    [activeTab, advancedFingerprint, requestNavigation],
+    [activeTab, requestNavigation],
   );
 
   const discardPendingChanges = useCallback(() => {
@@ -249,19 +227,18 @@ export const SettingsPage = forwardRef<
     try {
       const result = await saveSettings(undefined, { silent: false });
       if (!result) return;
-      advancedBaselineRef.current = advancedFingerprint;
       closeAfterSave();
     } catch (error) {
       console.error("[SettingsPage] Failed to save settings", error);
     }
-  }, [advancedFingerprint, closeAfterSave, saveSettings]);
+  }, [closeAfterSave, saveSettings]);
 
   // 通用设置即时保存（无需手动点击）
   // 返回保存是否成功：需要在保存成功后追加动作的调用方（如统一会话历史
   // 关闭后的备份还原）据此短路，其余调用方可忽略返回值。
   const handleAutoSave = useCallback(
     async (updates: Partial<SettingsFormState>): Promise<boolean> => {
-      if (!settings) return false;
+      if (!settings || conflict || loadFailed || isSaving) return false;
       // 乐观更新前捕获旧值：autoSaveSettings 发送的是全量表单状态，后端按
       // diff 触发副作用（如统一会话开关的 live 重写与历史迁移）。保存失败
       // 不回滚的话，失败的变更会滞留在表单里，被之后任意一次无关保存原样
@@ -274,8 +251,9 @@ export const SettingsPage = forwardRef<
       ) as Partial<SettingsFormState>;
       updateSettings(updates);
       try {
-        await autoSaveSettings(updates);
-        return true;
+        if (await autoSaveSettings(updates)) return true;
+        updateSettings(previousValues);
+        return false;
       } catch (error) {
         console.error("[SettingsPage] Failed to autosave settings", error);
         updateSettings(previousValues);
@@ -287,7 +265,7 @@ export const SettingsPage = forwardRef<
         return false;
       }
     },
-    [autoSaveSettings, settings, t, updateSettings],
+    [autoSaveSettings, conflict, isSaving, loadFailed, settings, t, updateSettings],
   );
 
   const isBusy = useMemo(() => isLoading && !settings, [isLoading, settings]);
@@ -299,7 +277,18 @@ export const SettingsPage = forwardRef<
         PAGE_SHELL_PADDING_X,
       )}
     >
-      {isBusy ? (
+      {conflict && (
+        <div role="alert" className="flex items-center justify-between gap-2 py-2 text-sm">
+          <p>{t("settings.draftConflict")}</p>
+          <Button variant="outline" onClick={resetSettings}>{t("settings.discardDraft")}</Button>
+        </div>
+      )}
+      {loadFailed ? (
+        <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-3">
+          <p>{t("settings.loadFailed")}</p>
+          <Button variant="outline" onClick={retryLoad}>{t("lease.retry")}</Button>
+        </div>
+      ) : isBusy ? (
         <div className="flex flex-1 items-center justify-center">
           <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
         </div>
@@ -649,7 +638,7 @@ export const SettingsPage = forwardRef<
                 <div className="flex items-center justify-end gap-3">
                   <Button
                     onClick={handleSave}
-                    disabled={isSaving || !advancedDirty}
+                    disabled={isSaving || conflict || !advancedDirty}
                   >
                     {isSaving ? (
                       <span className="inline-flex items-center gap-2">

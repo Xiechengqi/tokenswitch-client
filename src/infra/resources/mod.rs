@@ -94,6 +94,52 @@ pub(crate) fn current() -> limits::Limits {
     limits().current(pressure::sample(false))
 }
 
+pub(crate) fn web_capacity() -> limits::WebCapacity {
+    let sample = pressure::sample(false);
+    limits().current(sample).web_capacity(sample.constrained())
+}
+
+static WEB_EVENTS: OnceLock<Semaphore> = OnceLock::new();
+static WEB_DEDICATED: OnceLock<Semaphore> = OnceLock::new();
+
+pub(crate) fn web_stream(events: bool) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    let max = limits().web_capacity(false);
+    let live = web_capacity();
+    let (pool, ceiling, allowed) = if events {
+        (&WEB_EVENTS, max.events, live.events)
+    } else {
+        (&WEB_DEDICATED, max.dedicated, live.dedicated)
+    };
+    let pool = pool.get_or_init(|| Semaphore::new(ceiling));
+    pool.try_acquire()
+        .ok()
+        .filter(|_| ceiling - pool.available_permits() <= allowed)
+}
+
+/// A live shrink may leave more streaming bodies than the new limit.
+/// Count those already issued, or even the signed probe cannot get through
+/// to tell the Router about the reduced budget. Never exceed startup limits.
+pub(crate) fn web_bridge_limit() -> usize {
+    let max = limits().web_capacity(false);
+    let live = web_capacity();
+    let used = |pool: &OnceLock<Semaphore>, ceiling: usize| {
+        pool.get().map_or(0, |s| ceiling - s.available_permits())
+    };
+    let total = 1
+        + live.short
+        + live.events.max(used(&WEB_EVENTS, max.events))
+        + live.dedicated.max(used(&WEB_DEDICATED, max.dedicated));
+    total.min(max.total())
+}
+
+// Keep the old Web aggregate allowance even though more streams may be open.
+// The Share pool retains its own independent packet limit.
+pub(crate) fn web_backlog() -> isize {
+    let l = current();
+    (bridge_backlog() * (l.control + l.control.div_ceil(2)) as isize)
+        .min((l.process_bytes / 4) as isize)
+}
+
 pub(crate) fn bridge_backlog() -> isize {
     let l = current();
     // Bound the total queued payload across both SSH lanes, including
@@ -104,6 +150,8 @@ pub(crate) fn bridge_backlog() -> isize {
 
 pub(crate) fn publish_limits() {
     publish_capacity(limits());
+    metrics::gauge!("tokenswitch_client_web_bridge_limit")
+        .set(limits().web_capacity(false).total() as f64);
 }
 
 fn publish_capacity(l: &limits::Limits) {

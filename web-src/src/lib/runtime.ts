@@ -157,7 +157,7 @@ export function readToken(): string | null {
 
 /** Session token for EventSource/SSE: local admin token or remote web JWT. */
 export function readWebSessionToken(): string | null {
-  return readToken() || readRouterAccessToken();
+  return isRemoteWebMode() ? readRouterAccessToken() : readToken();
 }
 
 export function writeToken(token: string | null): void {
@@ -332,18 +332,67 @@ async function tryAutoLoginFromCache(
   return fallback;
 }
 
+// Only background reads that compete during startup and Settings mount.
+// A window owns its own queue. Never queue authentication, writes or streams.
+const startupReads = new Set([
+  "get_settings", "get_provider_bundles", "auth_list_accounts",
+  "list_shares", "get_server_store_authority",
+]);
+let activeReads = 0;
+const waitingReads: Array<() => void> = [];
+
+async function scheduleRead<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  if (activeReads >= 2) {
+    const session = readWebSessionToken();
+    await new Promise<void>((resolve, reject) => {
+      const start = () => {
+        signal?.removeEventListener("abort", cancel);
+        resolve();
+      };
+      const cancel = () => {
+        const index = waitingReads.indexOf(start);
+        if (index >= 0) waitingReads.splice(index, 1);
+        reject(new DOMException("Aborted", "AbortError"));
+      };
+      waitingReads.push(start);
+      signal?.addEventListener("abort", cancel, { once: true });
+    });
+    // The previous reader handed us its slot, even if the identity changed.
+    try {
+      signal?.throwIfAborted();
+      if (session !== readWebSessionToken()) throw new DOMException("Session changed", "AbortError");
+      return await read();
+    } finally {
+      releaseRead();
+    }
+  }
+  activeReads++;
+  try { return await read(); } finally { releaseRead(); }
+}
+
+function releaseRead() {
+  const next = waitingReads.shift();
+  if (next) next();
+  else activeReads--;
+}
+
 export async function invokeCommand<T>(
   command: string,
   args?: Record<string, unknown>,
   options: { cache?: RequestCache; signal?: AbortSignal } = {},
 ): Promise<T> {
-  return jsonFetch<T>(`/web-api/invoke/${encodeURIComponent(command)}`, {
+  const send = () => jsonFetch<T>(`/web-api/invoke/${encodeURIComponent(command)}`, {
     method: "POST",
     cache: options.cache,
     signal: options.signal,
     headers: { "content-type": "application/json" },
     body: JSON.stringify(args ?? {}),
   });
+  return startupReads.has(command) ||
+    (command === "get_admin_version_info" && args?.checkRemote === false)
+    ? scheduleRead(send, options.signal)
+    : send();
 }
 
 /** True for this repository's Server administration UI. */

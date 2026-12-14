@@ -1309,6 +1309,8 @@
     "languageOptionEnglish": "English",
     "languageOptionJapanese": "日本語",
     "languageOptionTraditionalChinese": "繁體中文",
+    "draftConflict": "Settings changed on the server. Your edits are preserved and saving is paused.",
+    "discardDraft": "Discard edits and load server settings",
     "loadFailed": "Unable to load settings. Refresh the page and try again.",
     "officialWebsite": "Official Website",
     "saveFailedGeneric": "Save failed, please try again",

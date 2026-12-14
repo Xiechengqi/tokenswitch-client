@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -32,9 +33,11 @@ let root: Root;
 async function mount(scope: WorkspaceScopeValue, enableWebTerminal: boolean) {
   await act(async () =>
     root.render(
+      <QueryClientProvider client={new QueryClient()}>
       <WorkspaceScope.Provider value={scope}>
         <ServerApp enableWebTerminal={enableWebTerminal} onSignOut={() => {}} />
-      </WorkspaceScope.Provider>,
+      </WorkspaceScope.Provider>
+      </QueryClientProvider>,
     ),
   );
 }

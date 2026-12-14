@@ -2,8 +2,8 @@ import { invokeCommand } from "@/lib/runtime";
 import type { Settings } from "@/types";
 
 export const settingsApi = {
-  async get(): Promise<Settings> {
-    return await invokeCommand("get_settings");
+  async get(signal?: AbortSignal): Promise<Settings> {
+    return await invokeCommand("get_settings", undefined, { signal });
   },
 
   async saveQuotaPreferences(settings: {oauthQuotaRefreshIntervalMinutes: number; oauthQuotaRefreshTimeoutSeconds: number}): Promise<boolean> {

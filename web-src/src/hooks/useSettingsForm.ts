@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import i18n, { normalizeLanguage, type Language } from "@/i18n";
 import { useSettingsQuery } from "@/lib/query";
 import { SERVER_DEFAULT_SETTINGS } from "@/lib/serverDefaultSettings";
+import { stableStringify } from "@/lib/stableStringify";
 import type { Settings } from "@/types";
 
 export type SettingsFormState = Omit<Settings, "language"> & {
@@ -35,6 +36,12 @@ export interface UseSettingsFormResult {
   settings: SettingsFormState | null;
   isLoading: boolean;
   initialLanguage: Language;
+  conflict: boolean;
+  isDirty: boolean;
+  canSave: boolean;
+  loadFailed: boolean;
+  retryLoad: () => void;
+  discardDraft: () => void;
   updateSettings: (updates: Partial<SettingsFormState>) => void;
   resetSettings: (serverData: Settings | null) => void;
   readPersistedLanguage: () => Language;
@@ -42,7 +49,8 @@ export interface UseSettingsFormResult {
 }
 
 export function useSettingsForm(): UseSettingsFormResult {
-  const { data, isLoading, isPlaceholderData } = useSettingsQuery();
+  const { data, isLoading, isPlaceholderData, isError, refetch } = useSettingsQuery();
+  const baseline = useRef<string | null>(null);
   const [settingsState, setSettingsState] =
     useState<SettingsFormState | null>(null);
   const initialLanguageRef = useRef<Language>(normalizeLanguage(i18n.language));
@@ -66,47 +74,55 @@ export function useSettingsForm(): UseSettingsFormResult {
     [],
   );
 
-  useEffect(() => {
-    // The query's temporary defaults are not the user's saved preference.
-    if (isPlaceholderData || (!data && isLoading)) return;
-    const language = normalizeLanguage(
-      data?.language ?? readPersistedLanguage(),
-    );
-    setSettingsState(normalizeSettings(data, language));
-    initialLanguageRef.current = language;
-    syncLanguage(language);
-  }, [data, isLoading, isPlaceholderData, readPersistedLanguage, syncLanguage]);
+  // Keep the last confirmed snapshot separate from the user's draft. An
+  // identical refetch after a failure must not silently discard local edits.
+  const trusted = !isError && !isPlaceholderData && data;
+  const remote = trusted
+    ? normalizeSettings(trusted, normalizeLanguage(trusted.language ?? initialLanguageRef.current))
+    : null;
+  const snapshot = remote && stableStringify(remote);
+  const draft = settingsState && stableStringify(settingsState);
+  const isDirty = draft !== baseline.current;
+  const changed = snapshot !== baseline.current;
+  const conflict = !!remote && isDirty && changed && draft !== snapshot;
 
   const updateSettings = useCallback(
     (updates: Partial<SettingsFormState>) => {
+      if (!baseline.current) return;
       if (updates.language) syncLanguage(updates.language);
-      setSettingsState((current) => {
-        const next = {
-          ...(current ??
-            normalizeSettings(undefined, readPersistedLanguage())),
-          ...updates,
-        };
-        return next;
-      });
+      setSettingsState((current) => current && { ...current, ...updates });
     },
-    [readPersistedLanguage, syncLanguage],
+    [syncLanguage],
   );
 
   const resetSettings = useCallback(
     (serverData: Settings | null) => {
       if (!serverData) return;
       const language = normalizeLanguage(
-        serverData.language ?? readPersistedLanguage(),
+        serverData.language ?? initialLanguageRef.current,
       );
-      setSettingsState(normalizeSettings(serverData, language));
-      syncLanguage(initialLanguageRef.current);
+      const confirmed = normalizeSettings(serverData, language);
+      baseline.current = stableStringify(confirmed);
+      initialLanguageRef.current = language;
+      setSettingsState(confirmed);
+      syncLanguage(language);
     },
-    [readPersistedLanguage, syncLanguage],
+    [syncLanguage],
   );
+
+  useEffect(() => {
+    if (trusted && changed && !conflict) resetSettings(trusted);
+  }, [trusted, changed, conflict, resetSettings]);
 
   return {
     settings: settingsState,
-    isLoading: isLoading || isPlaceholderData,
+    isLoading: isLoading || isPlaceholderData || (!isError && !settingsState),
+    isDirty,
+    conflict,
+    canSave: !!trusted && !changed && !!settingsState,
+    loadFailed: !!isError,
+    retryLoad: () => void refetch(),
+    discardDraft: () => { if (trusted) resetSettings(trusted); },
     initialLanguage: initialLanguageRef.current,
     updateSettings,
     resetSettings,

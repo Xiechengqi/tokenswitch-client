@@ -105,18 +105,9 @@ export const useProvidersQuery = (
 export const useSettingsQuery = (): UseQueryResult<Settings> => {
   return useQuery({
     queryKey: ["settings"],
-    queryFn: async () => {
-      try {
-        return await settingsApi.get();
-      } catch (error) {
-        if (isServerWebRuntime()) {
-          console.warn("[settings] get_settings failed, using server defaults", error);
-          // A failed read must not override the authenticated console language.
-          return { ...SERVER_DEFAULT_SETTINGS, language: undefined };
-        }
-        throw error;
-      }
-    },
+    // Placeholders are for display only. Failed reads must stay failed, never
+    // become a successful snapshot that can be written back to the server.
+    queryFn: ({ signal }) => settingsApi.get(signal),
     placeholderData: isServerWebRuntime() ? SERVER_DEFAULT_SETTINGS : undefined,
   });
 };

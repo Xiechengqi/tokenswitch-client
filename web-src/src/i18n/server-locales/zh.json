@@ -1309,6 +1309,8 @@
     "languageOptionEnglish": "English",
     "languageOptionJapanese": "日本語",
     "languageOptionTraditionalChinese": "繁體中文",
+    "draftConflict": "服务器设置已变化。已保留本地编辑并暂停保存。",
+    "discardDraft": "放弃编辑，加载服务器设置",
     "loadFailed": "无法加载设置，请刷新页面后重试。",
     "officialWebsite": "官方网站",
     "saveFailedGeneric": "保存失败，请重试",

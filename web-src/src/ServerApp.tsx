@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import {
   lazy,
   Suspense,
@@ -24,6 +25,7 @@ import {
   type SettingsTab,
 } from "@/components/settings/SettingsPage";
 import { SharePage } from "@/components/share/SharePage";
+import { ServerEvents, ServerEventScope } from "@/hooks/useServerEvent";
 import { useOauthQuotaRefreshBridge } from "@/hooks/useOauthQuotaRefreshBridge";
 import { useProviderHealthRefreshBridge } from "@/hooks/useProviderHealthRefreshBridge";
 import { isRemoteWebMode } from "@/lib/api/auth";
@@ -55,7 +57,17 @@ interface ServerAppProps {
   enableWebTerminal?: boolean;
 }
 
-export default function ServerApp({
+export default function ServerApp(props: ServerAppProps) {
+  const queries = useQueryClient();
+  const [events] = useState(() => new ServerEvents(queries));
+  return (
+    <ServerEventScope.Provider value={events}>
+      <Console {...props} />
+    </ServerEventScope.Provider>
+  );
+}
+
+function Console({
   onSignOut,
   enableWebTerminal = true,
 }: ServerAppProps = {}) {
