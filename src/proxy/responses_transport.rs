@@ -120,12 +120,12 @@ impl Default for ResponsesTransportDecoder {
 
 impl ResponsesTransportDecoder {
     pub(crate) fn new(max_pending_bytes: usize, max_event_bytes: usize) -> Self {
-        let max_pending_bytes =
-            crate::infra::edge::cap(max_pending_bytes.max(1), crate::infra::edge::EVENT_BYTES);
-        let max_event_bytes = crate::infra::edge::cap(
-            max_event_bytes.max(max_pending_bytes),
-            crate::infra::edge::EVENT_BYTES,
-        );
+        let max_pending_bytes = max_pending_bytes
+            .max(1)
+            .min(crate::infra::resources::limits().event_bytes);
+        let max_event_bytes = max_event_bytes
+            .max(max_pending_bytes)
+            .min(crate::infra::resources::limits().event_bytes);
         Self {
             mode: ResponsesTransportMode::Unknown,
             undecided: Vec::new(),

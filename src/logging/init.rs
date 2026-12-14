@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn edge_writer_discards_excess_until_the_next_newline() {
-        let capture = Arc::new(LogCapture::with_profile(2, true));
+        let capture = Arc::new(LogCapture::with_scale(2, 1));
         let mut writer = CaptureWriter::new(capture.clone());
         for _ in 0..256 {
             writer.write_all("测试".repeat(100).as_bytes()).unwrap();
@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn edge_formatter_bounds_the_event_before_the_capture_writer() {
-        let capture = Arc::new(LogCapture::with_profile(2, true));
+        let capture = Arc::new(LogCapture::with_scale(2, 1));
         let subscriber = Registry::default().with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)

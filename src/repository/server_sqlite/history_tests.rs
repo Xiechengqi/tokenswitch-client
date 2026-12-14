@@ -293,7 +293,7 @@ fn limited_warmup_keeps_cold_history_authoritative_and_checks_digests() {
 }
 
 #[test]
-fn alpine_provider_statistics_never_fetch_the_payload_for_indexed_rows() {
+fn provider_statistics_never_fetch_the_payload_for_indexed_rows() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA trusted_schema=OFF").unwrap();
     schema::initialize_schema(&conn).unwrap();
@@ -382,7 +382,7 @@ fn alpine_provider_statistics_never_fetch_the_payload_for_indexed_rows() {
 }
 
 #[test]
-fn alpine_statistics_index_is_atomic_and_rejects_a_conflicting_definition() {
+fn statistics_index_is_atomic_and_rejects_a_conflicting_definition() {
     let conn = Connection::open_in_memory().unwrap();
     schema::initialize_schema(&conn).unwrap();
     conn.execute_batch("DROP INDEX IF EXISTS usage_provider_statistics_idx_v2")
@@ -439,4 +439,104 @@ fn provider_statistics_and_visits_advance_together_outside_a_snapshot() {
     assert_eq!(counts(live.snapshot().unwrap().as_ref()), (1, 1));
     drop(pinned);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reports_narrow_the_verified_scan_without_losing_skewed_starts() {
+    use crate::domain::usage::query::UsageQuery;
+    let mut db = Connection::open_in_memory().unwrap();
+    schema::initialize_schema(&db).unwrap();
+    let tx = db.transaction().unwrap();
+    for (n, created, start) in [
+        (1, 20, 20),
+        (2, 85, 100),
+        (3, 110, 110),
+        (4, 125, 99),
+        (5, 225, 199),
+        (6, 300, 200),
+    ] {
+        let mut log = record(&format!("req_skew_{n}"), n, created);
+        log.started_at_ms = start;
+        upsert_usage_row(&tx, &log).unwrap();
+    }
+    tx.commit().unwrap();
+    let count: usize = db
+        .query_row(
+            "SELECT count(*) FROM usage_records INDEXED BY usage_start_exceptions_idx
+        WHERE created_at_ms IS NOT json_extract(payload_json,'$.startedAtMs')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 4);
+    let db = Arc::new(Mutex::new(db));
+    let history = Arc::new(reader(db.clone()));
+    let store = UsageStore {
+        history: Some(history.clone()),
+        ..Default::default()
+    };
+    let window = |from, to| UsageQuery {
+        from_ms: Some(from),
+        to_ms: Some(to),
+        ..Default::default()
+    };
+    let left = window(100, 120);
+    let right = window(180, 200);
+    let range = store.report_selection([&left, &right]).unwrap();
+    assert_eq!((range.from_ms, range.to_ms), (Some(85), Some(226)));
+    let mut visited = Vec::new();
+    history
+        .visit(&range, &mut |log| {
+            visited.push(log.created_at_ms);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(visited, [85, 110, 125, 225]);
+    assert_eq!(
+        store.query_overview(&left).unwrap().metrics.request_count,
+        2
+    );
+    assert_eq!(
+        store.query_overview(&right).unwrap().metrics.request_count,
+        1
+    );
+    let exact = history.report_selection(110, 120).unwrap();
+    assert_eq!((exact.from_ms, exact.to_ms), (Some(110), Some(120)));
+    assert!(store
+        .report_selection([&left, &UsageQuery::default()])
+        .unwrap()
+        .from_ms
+        .is_none());
+    assert!(history
+        .report_selection(100, u128::MAX)
+        .unwrap()
+        .to_ms
+        .is_none());
+    db.lock()
+        .unwrap()
+        .execute_batch("DROP INDEX usage_start_exceptions_idx")
+        .unwrap();
+    assert!(history
+        .report_selection(100, 200)
+        .unwrap()
+        .from_ms
+        .is_none());
+    {
+        let conn = db.lock().unwrap();
+        conn.execute_batch(
+            "CREATE INDEX usage_start_exceptions_idx ON usage_records(created_at_ms)",
+        )
+        .unwrap();
+        assert!(!schema::has_start_exceptions_index(&conn).unwrap());
+        let err = schema::migrate_to_current(&conn).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("start exception index definition mismatch"),
+            "{err:#}"
+        );
+    }
+    assert_eq!(
+        store.query_overview(&left).unwrap().metrics.request_count,
+        2
+    );
 }

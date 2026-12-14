@@ -15,7 +15,9 @@ use russh::client;
 use russh::keys::key::PublicKey;
 use russh::{Channel, Disconnect};
 use serde::{Deserialize, Serialize};
-use tokio::io::{self, AsyncRead, AsyncWrite};
+use tokio::io;
+#[cfg(test)]
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 #[cfg(test)]
 use tokio::sync::mpsc;
@@ -28,6 +30,7 @@ use crate::clients::router::client::{
 use crate::infra::time::now_ms;
 
 mod bridge;
+pub(crate) use bridge::tunnel_http_reuse_available;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelLeaseRequest {
@@ -1229,7 +1232,7 @@ async fn connect_and_forward(
         keepalive_max: 3,
         ..Default::default()
     });
-    let (fwd_tx, fwd_rx) = bridge::queue(kind, crate::infra::edge::enabled());
+    let (fwd_tx, fwd_rx) = bridge::queue(kind);
     let handler = TunnelHandler {
         fwd_tx,
         expected_fingerprint: lease.ssh_host_fingerprint.clone(),
@@ -1620,6 +1623,7 @@ async fn accept_loop(mut fwd_rx: bridge::Receiver, local_addr: &str) -> anyhow::
     }
 }
 
+#[cfg(test)]
 async fn forward_tcp<S>(mut remote: S, local_addr: &str) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,

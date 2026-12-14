@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 pub(crate) const DEFAULT_CODEX_ORIGINATOR: &str = "codex_cli_rs";
 pub(crate) const DEFAULT_CODEX_VERSION: &str = "0.177.1";
@@ -141,15 +140,9 @@ async fn sync_latest_version_from_url(
     let status = response.status();
     // Do not hold a scheduling slot across DNS, connect, or a stalled
     // response. Only the bounded body reservation survives network I/O.
-    let _body_memory = if crate::infra::edge::enabled() {
-        Some(
-            crate::infra::resident_memory::process_resident_memory()
-                .reserve(CODEX_VERSION_SYNC_BODY_LIMIT_BYTES)
-                .context("version check deferred due to memory pressure")?,
-        )
-    } else {
-        None
-    };
+    let _body_memory = crate::infra::resident_memory::process_resident_memory()
+        .reserve(CODEX_VERSION_SYNC_BODY_LIMIT_BYTES)
+        .context("version check deferred due to memory pressure")?;
     let body = crate::infra::http::read_response_body_limited(
         &mut response,
         CODEX_VERSION_SYNC_BODY_LIMIT_BYTES,
@@ -162,7 +155,7 @@ async fn sync_latest_version_from_url(
             status.as_u16()
         );
     }
-    let _processing = crate::infra::edge::background().await;
+    let _processing = crate::infra::resources::background().await;
     let fetched = parse_latest_release_version(&body)?;
     let current = read_version_cache(&version_cache_path(config_dir))
         .ok()
@@ -193,18 +186,21 @@ async fn sync_latest_version_from_url(
 }
 
 fn parse_latest_release_version(body: &[u8]) -> anyhow::Result<String> {
-    if crate::infra::edge::enabled() {
-        anyhow::ensure!(
-            crate::infra::resident_memory::json_parse_working_bytes(body)
-                <= 3 * crate::infra::edge::MIB,
-            "release metadata exceeds JSON working set"
-        );
+    // Skip large release notes and assets instead of allocating a JSON tree.
+    #[derive(serde::Deserialize)]
+    struct Release<'a> {
+        #[serde(default, borrow)]
+        name: Option<&'a serde_json::value::RawValue>,
+        #[serde(default, borrow)]
+        tag_name: Option<&'a serde_json::value::RawValue>,
     }
-    let payload: Value = serde_json::from_slice(body).context("parse latest Codex release JSON")?;
-    ["name", "tag_name"]
+    let release: Release<'_> =
+        serde_json::from_slice(body).context("parse latest Codex release JSON")?;
+    [release.name, release.tag_name]
         .into_iter()
-        .filter_map(|field| payload.get(field).and_then(Value::as_str))
-        .find_map(extract_stable_release_version)
+        .flatten()
+        .filter_map(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        .find_map(|name| extract_stable_release_version(&name))
         .context("latest OpenAI Codex release did not contain a stable semantic version")
 }
 

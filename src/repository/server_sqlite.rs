@@ -1277,9 +1277,7 @@ fn verify_committed_database(
     let connection = open_database(&database, true)?;
     // integrity_check probes every index. Keep the baseline cache on this
     // single short-lived verifier, then close it before recovery and prewarm.
-    if crate::infra::edge::enabled() {
-        connection.pragma_update(None, "cache_size", -4096)?;
-    }
+    connection.pragma_update(None, "cache_size", -4096)?;
     crate::infra::startup::advance("database_integrity", 0);
     connection.progress_handler(
         50_000,
@@ -1993,11 +1991,7 @@ fn open_database(path: &Path, read_only: bool) -> anyhow::Result<Connection> {
          PRAGMA recursive_triggers=OFF;
          PRAGMA temp_store=FILE;",
     )?;
-    let cache_kib = if crate::infra::edge::enabled() {
-        512
-    } else {
-        4096
-    };
+    let cache_kib = crate::infra::resources::database_cache_kib();
     connection.pragma_update(None, "cache_size", -cache_kib)?;
     if !read_only {
         connection.execute_batch(

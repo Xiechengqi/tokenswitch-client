@@ -8,7 +8,7 @@ use crate::domain::usage::query::{
     UsageReportLimit,
 };
 use crate::domain::usage::store::{UsageLog, UsageStore};
-use crate::infra::{edge, resident_memory};
+use crate::infra::{resident_memory, resources};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 
@@ -36,13 +36,14 @@ impl std::fmt::Debug for DashboardQueue {
 impl Default for DashboardQueue {
     fn default() -> Self {
         Self {
-            slots: Arc::new(Semaphore::new(4)),
+            slots: Arc::new(Semaphore::new(resources::limits().reports)),
             pending: Mutex::new(Vec::new()),
         }
     }
 }
 
 trait DashboardTask: Send {
+    fn query(&self) -> &UsageQuery;
     fn closed(&self) -> bool;
     fn prepare(&mut self, usage: &UsageStore) -> bool;
     fn observe(&mut self, log: &UsageLog);
@@ -58,6 +59,10 @@ struct DashboardItem<R: UsageReport> {
 }
 
 impl<R: UsageReport> DashboardTask for DashboardItem<R> {
+    fn query(&self) -> &UsageQuery {
+        &self.query
+    }
+
     fn closed(&self) -> bool {
         self.sender.is_closed()
     }
@@ -103,11 +108,20 @@ fn dashboard_busy() -> ApiError {
 
 impl DashboardQueue {
     fn slot(&self) -> Result<Arc<OwnedSemaphorePermit>, ApiError> {
-        self.slots
+        let permit = self
+            .slots
             .clone()
             .try_acquire_owned()
-            .map(Arc::new)
-            .map_err(|_| dashboard_busy())
+            .map_err(|_| dashboard_busy())?;
+        // Slow readers retain slots through the last response byte. A live
+        // quota cut reduces admission without cancelling those responses.
+        let withheld = resources::limits()
+            .reports
+            .saturating_sub(resources::current().reports);
+        if self.slots.available_permits() < withheld {
+            return Err(dashboard_busy());
+        }
+        Ok(Arc::new(permit))
     }
 
     fn scan(usage: &UsageStore, mut tasks: Vec<Box<dyn DashboardTask>>) -> anyhow::Result<()> {
@@ -120,7 +134,8 @@ impl DashboardQueue {
             needs_scan |= task.prepare(usage);
         }
         if needs_scan {
-            usage.visit_logs(&Default::default(), |log| {
+            let bounds = usage.report_selection(tasks.iter().map(|task| task.query()))?;
+            usage.visit_logs(&bounds, |log| {
                 for task in &mut tasks {
                     task.observe(log);
                 }
@@ -133,8 +148,11 @@ impl DashboardQueue {
         Ok(())
     }
 
-    async fn collect(state: ServerState, permit: Option<edge::Permit>) {
-        tokio::time::sleep(Duration::from_millis(8)).await;
+    async fn collect(state: ServerState, permit: resources::Permit) {
+        tokio::time::sleep(Duration::from_millis(
+            8 / resources::current().workers.min(8) as u64,
+        ))
+        .await;
         let tasks = std::mem::take(&mut *state.usage_dashboard.pending.lock().await);
         if let Err(error) = state
             .query_usage(move |usage| {
@@ -150,7 +168,7 @@ impl DashboardQueue {
 
 // A stalled browser may hold response bytes after SQLite has finished.
 // Keep its slot, but release the shared query worker so writes can proceed.
-pub(in crate::api) struct DashboardReply<T>(T, Option<Arc<OwnedSemaphorePermit>>);
+pub(in crate::api) struct DashboardReply<T>(T, Arc<OwnedSemaphorePermit>);
 
 struct DashboardBytes {
     buffer: Vec<u8>,
@@ -166,10 +184,14 @@ impl AsRef<[u8]> for DashboardBytes {
 
 impl<T: serde::Serialize> IntoResponse for DashboardReply<T> {
     fn into_response(self) -> Response {
-        let Some(slot) = self.1 else {
-            return Json(self.0).into_response();
-        };
-        let Some(size) = resident_memory::serialized_json_bytes(&self.0, edge::MIB) else {
+        self.with_limit(resources::current().report_bytes)
+    }
+}
+
+impl<T: serde::Serialize> DashboardReply<T> {
+    fn with_limit(self, limit: usize) -> Response {
+        let slot = self.1;
+        let Some(size) = resident_memory::serialized_json_bytes(&self.0, limit) else {
             return dashboard_error(UsageReportLimit.into()).into_response();
         };
         let Some(bytes) = resident_memory::process_resident_memory().reserve(size) else {
@@ -193,20 +215,14 @@ async fn dashboard_report<R: UsageReport>(
     query: UsageQuery,
     report: R,
 ) -> Result<DashboardReply<R::Output>, ApiError> {
-    if !edge::enabled() {
-        return state
-            .query_usage(move |usage| usage.run_report(&query, report))
-            .await
-            .map(|data| DashboardReply(data, None))
-            .map_err(dashboard_error);
-    }
     let queue = &state.usage_dashboard;
     let slot = queue.slot()?;
     let (sender, receiver) = oneshot::channel();
     {
         let mut pending = queue.pending.lock().await;
         if pending.is_empty() {
-            let permit = edge::start(edge::Work::Dashboard).map_err(|_| dashboard_busy())?;
+            let permit =
+                resources::start(resources::Work::Dashboard).map_err(|_| dashboard_busy())?;
             // Detach from the first HTTP caller so its cancellation cannot
             // strand the other callers or free capacity during a SQLite read.
             tokio::spawn(DashboardQueue::collect(state.clone(), permit));
@@ -222,7 +238,7 @@ async fn dashboard_report<R: UsageReport>(
     receiver
         .await
         .map_err(|_| ApiError::internal("Usage history is unavailable"))?
-        .map(|data| DashboardReply(data, Some(slot)))
+        .map(|data| DashboardReply(data, slot))
         .map_err(dashboard_error)
 }
 
@@ -230,10 +246,8 @@ async fn other_dashboard_report<T: Send + 'static>(
     state: &ServerState,
     report: impl FnOnce(&UsageStore) -> anyhow::Result<T> + Send + 'static,
 ) -> Result<DashboardReply<T>, ApiError> {
-    let slot = edge::enabled()
-        .then(|| state.usage_dashboard.slot())
-        .transpose()?;
-    let permit = edge::start(edge::Work::Dashboard).map_err(|_| dashboard_busy())?;
+    let slot = state.usage_dashboard.slot()?;
+    let permit = resources::start(resources::Work::Dashboard).map_err(|_| dashboard_busy())?;
     state
         .query_usage(move |usage| {
             let _permit = permit;
@@ -919,7 +933,10 @@ mod dashboard_tests {
             user_email: Some("bob".into()),
             ..alice.clone()
         };
-        let queue = DashboardQueue::default();
+        let queue = DashboardQueue {
+            slots: Arc::new(Semaphore::new(4)),
+            ..Default::default()
+        };
         let (overview, totals) = job(&queue, alice.clone(), OverviewReport::default());
         let (trends, series) = job(&queue, bob.clone(), TrendsReport::new(50));
         let (facets, values) = job(&queue, bob, FacetsReport::default());
@@ -980,9 +997,12 @@ mod dashboard_tests {
     #[tokio::test]
     async fn a_slow_reader_retains_one_slot_until_the_last_byte_is_released() {
         use futures_util::StreamExt;
-        let queue = DashboardQueue::default();
+        let queue = DashboardQueue {
+            slots: Arc::new(Semaphore::new(4)),
+            ..Default::default()
+        };
         let data = json!({"example":"ok"});
-        let response = DashboardReply(&data, Some(queue.slot().unwrap())).into_response();
+        let response = DashboardReply(&data, queue.slot().unwrap()).into_response();
         assert_eq!(response.status(), StatusCode::OK);
         let mut stream = response.into_body().into_data_stream();
         let bytes = stream.next().await.unwrap().unwrap();
@@ -997,8 +1017,8 @@ mod dashboard_tests {
         drop(tail);
         assert_eq!(queue.slots.available_permits(), 4);
 
-        let oversized = "x".repeat(edge::MIB);
-        let response = DashboardReply(oversized, Some(queue.slot().unwrap())).into_response();
+        let oversized = "x".repeat(1024);
+        let response = DashboardReply(oversized, queue.slot().unwrap()).with_limit(1024);
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(queue.slots.available_permits(), 4);
     }
@@ -1014,7 +1034,10 @@ mod dashboard_tests {
             history: Some(history.clone()),
             ..UsageStore::default()
         };
-        let queue = DashboardQueue::default();
+        let queue = DashboardQueue {
+            slots: Arc::new(Semaphore::new(4)),
+            ..Default::default()
+        };
         let (cancelled, receiver) = job(&queue, UsageQuery::default(), OverviewReport::default());
         drop(receiver);
         let (overview, metrics) = job(&queue, UsageQuery::default(), OverviewReport::default());

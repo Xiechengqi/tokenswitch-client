@@ -2004,9 +2004,11 @@ impl ServerStateInner {
         }
         // The normal unchanged heartbeat is tiny. Do not couple network
         // latency to admission. Only expansion of a full response needs
-        // exclusive working memory on the small profile.
+        // a working memory reservation.
         let pricing_permit = if bytes.len() > 64 * 1024 {
-            crate::infra::edge::start(crate::infra::edge::Work::Maintenance)?
+            Some(crate::infra::resources::start(
+                crate::infra::resources::Work::Maintenance,
+            )?)
         } else {
             None
         };
@@ -2341,13 +2343,14 @@ impl ServerStateInner {
         if context.is_health_check && share_id.starts_with("test-share:") {
             return Ok(None);
         }
+        // Restore and rebind publish the stores while holding this gate.
+        // Wait without any store guards, then re-read the current policy and
+        // keep admission serialized only through the durable reservation.
+        let _admission = self.shares_persistence.gate.lock().await;
         let config = self.config_snapshot().await;
         let providers = self.providers.read().await;
         let accounts = self.accounts.read().await;
-        // Serializes policy reads + durable admission with policy commits. The
-        // gate is released before any upstream I/O or response body lifetime.
         let usage = self.usage.read().await;
-        let _admission = self.shares_persistence.gate.lock().await;
         let codex_tools_negotiated = self.codex_tools_negotiated(&config).await;
         let grant_capabilities;
         {

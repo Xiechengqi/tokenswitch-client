@@ -61,7 +61,7 @@ struct LogBuffer {
 struct QueuedLine {
     path: Arc<PathBuf>,
     line: Arc<str>,
-    _bytes: Option<OwnedSemaphorePermit>,
+    _bytes: OwnedSemaphorePermit,
 }
 
 #[derive(Debug)]
@@ -71,7 +71,9 @@ pub struct LogCapture {
     buffer: Mutex<LogBuffer>,
     file_path: Mutex<Arc<PathBuf>>,
     capacity: usize,
-    queue_bytes: Option<Arc<Semaphore>>,
+    queue_bytes: Arc<Semaphore>,
+    payload_bytes: usize,
+    line_bytes: usize,
     file_sender: Option<SyncSender<QueuedLine>>,
     file_writer: Option<JoinHandle<()>>,
     dropped_file_lines: AtomicU64,
@@ -79,15 +81,16 @@ pub struct LogCapture {
 
 impl LogCapture {
     pub fn new(capacity: usize) -> Self {
-        Self::with_profile(capacity, crate::infra::edge::enabled())
+        Self::with_scale(
+            capacity,
+            (crate::infra::resources::limits().memory_mib / 128).clamp(1, 32),
+        )
     }
 
-    pub(super) fn with_profile(capacity: usize, limited: bool) -> Self {
-        let (ring_size, queue_size) = if limited {
-            (EDGE_RING_CAPACITY, EDGE_QUEUE_CAPACITY)
-        } else {
-            (RING_BUFFER_CAPACITY, PERSISTENT_LOG_WRITE_QUEUE_CAPACITY)
-        };
+    pub(super) fn with_scale(capacity: usize, scale: usize) -> Self {
+        let ring_size = (EDGE_RING_CAPACITY * scale).min(RING_BUFFER_CAPACITY);
+        let queue_size = (EDGE_QUEUE_CAPACITY * scale).min(PERSISTENT_LOG_WRITE_QUEUE_CAPACITY);
+        let payload_bytes = EDGE_PAYLOAD_BYTES * scale;
         let capacity = capacity.clamp(1, ring_size);
         let (file_sender, file_receiver) = mpsc::sync_channel::<QueuedLine>(queue_size);
         let file_error_reported = Arc::new(AtomicBool::new(false));
@@ -124,7 +127,9 @@ impl LogCapture {
             }),
             file_path: Mutex::new(Arc::new(PathBuf::new())),
             capacity,
-            queue_bytes: limited.then(|| Arc::new(Semaphore::new(EDGE_PAYLOAD_BYTES))),
+            queue_bytes: Arc::new(Semaphore::new(payload_bytes)),
+            payload_bytes,
+            line_bytes: EDGE_LINE_BYTES * scale,
             file_sender: Some(file_sender),
             file_writer: Some(file_writer),
             dropped_file_lines: AtomicU64::new(0),
@@ -144,11 +149,7 @@ impl LogCapture {
     }
 
     pub(super) fn line_limit(&self) -> usize {
-        if self.queue_bytes.is_some() {
-            EDGE_LINE_BYTES
-        } else {
-            usize::MAX
-        }
+        self.line_bytes
     }
 
     pub(super) fn push_str(&self, line: &str) {
@@ -163,7 +164,7 @@ impl LogCapture {
         let stored = Arc::<str>::from(trimmed);
         let mut buffer = self.buffer.lock().expect("log buffer lock");
         while buffer.lines.len() >= self.capacity
-            || (self.queue_bytes.is_some() && buffer.bytes + stored.len() > EDGE_PAYLOAD_BYTES)
+            || buffer.bytes + stored.len() > self.payload_bytes
         {
             let evicted = buffer
                 .lines
@@ -182,17 +183,13 @@ impl LogCapture {
         let Some(file_sender) = self.file_sender.as_ref() else {
             return;
         };
-        let bytes = if let Some(budget) = &self.queue_bytes {
-            let cost = stored.len() + file_path.as_os_str().len();
-            let Ok(permit) = budget
-                .clone()
-                .try_acquire_many_owned(u32::try_from(cost).unwrap_or(u32::MAX))
-            else {
-                return self.record_file_drop();
-            };
-            Some(permit)
-        } else {
-            None
+        let cost = stored.len() + file_path.as_os_str().len();
+        let Ok(bytes) = self
+            .queue_bytes
+            .clone()
+            .try_acquire_many_owned(u32::try_from(cost).unwrap_or(u32::MAX))
+        else {
+            return self.record_file_drop();
         };
         match file_sender.try_send(QueuedLine {
             path: file_path,
@@ -210,9 +207,7 @@ impl LogCapture {
     }
 
     fn record_file_drop(&self) {
-        if self.queue_bytes.is_some() {
-            metrics::counter!("tokenswitch_edge_log_dropped_lines_total").increment(1);
-        }
+        metrics::counter!("tokenswitch_edge_log_dropped_lines_total").increment(1);
         let dropped = self.dropped_file_lines.fetch_add(1, Ordering::Relaxed) + 1;
         if dropped.is_power_of_two() {
             eprintln!(
@@ -469,7 +464,7 @@ mod tests {
     #[test]
     fn edge_truncates_utf8_once_for_both_log_destinations() {
         let path = test_log_path("edge-lines");
-        let capture = LogCapture::with_profile(2, true);
+        let capture = LogCapture::with_scale(2, 1);
         capture.set_file_path_for_test(path.clone());
         let input = "中文".repeat(EDGE_LINE_BYTES);
         capture.push_line(input.clone());
@@ -482,14 +477,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{line}\n"));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 
-        let standard = LogCapture::with_profile(2, false);
+        let standard = LogCapture::with_scale(2, 8);
         standard.push_line(input.clone());
         assert_eq!(standard.tail_lines(1), vec![input]);
     }
 
     #[test]
     fn edge_ring_keeps_the_newest_lines_under_both_limits() {
-        let capture = LogCapture::with_profile(RING_BUFFER_CAPACITY, true);
+        let capture = LogCapture::with_scale(RING_BUFFER_CAPACITY, 1);
         for index in 0..=EDGE_RING_CAPACITY {
             capture.push_line(index.to_string());
         }
@@ -507,7 +502,7 @@ mod tests {
 
     #[test]
     fn stalled_disk_sheds_file_lines_and_resumes_without_losing_the_live_tail() {
-        let mut capture = LogCapture::with_profile(2, true);
+        let mut capture = LogCapture::with_scale(2, 1);
         capture.set_file_path_for_test("log".into());
         // Stop consuming until the byte limit fills before the slot limit.
         let (sender, stalled) = mpsc::sync_channel(EDGE_QUEUE_CAPACITY);

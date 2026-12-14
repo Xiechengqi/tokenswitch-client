@@ -61,10 +61,7 @@ impl UpstreamTerminalDetector {
             chat_has_output: false,
             gemini_candidates: None,
             gemini_failure: None,
-            max_event_bytes: crate::infra::edge::cap(
-                max_event_bytes,
-                crate::infra::edge::EVENT_BYTES,
-            ),
+            max_event_bytes: max_event_bytes.min(crate::infra::resources::limits().event_bytes),
             responses: (format == UpstreamFormat::OpenAiResponses).then(|| {
                 ResponsesTransportDecoder::new(
                     MAX_TERMINAL_EVENT_BYTES,

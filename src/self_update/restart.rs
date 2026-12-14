@@ -141,7 +141,7 @@ pub(crate) fn restart_in_progress(config_dir: &Path) -> bool {
 }
 
 pub(crate) fn draining(config_dir: &Path) -> bool {
-    crate::infra::edge::enabled() && restart_matches(config_dir, true)
+    restart_matches(config_dir, true)
 }
 
 fn restart_matches(config_dir: &Path, old_process: bool) -> bool {

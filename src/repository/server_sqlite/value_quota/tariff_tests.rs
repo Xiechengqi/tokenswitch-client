@@ -55,7 +55,7 @@ fn snapshot_eviction_preserves_existing_attempts_and_loads_exact_revisions() {
     assert!(first.model("qiniu/conatus-free").is_err());
     assert!(next.model("qiniu/conatus-free").is_ok());
     let reloaded = load(&old);
-    if crate::infra::edge::enabled() {
+    if crate::infra::resources::price_snapshots() == 1 {
         assert!(!Arc::ptr_eq(&first, &reloaded));
     }
     assert_eq!(first.revision().unwrap(), old);

@@ -413,7 +413,7 @@ struct ReportBudget {
 impl Default for ReportBudget {
     fn default() -> Self {
         Self {
-            remaining: crate::infra::edge::cap(usize::MAX, crate::infra::edge::MIB),
+            remaining: crate::infra::resources::current().report_bytes,
         }
     }
 }
@@ -731,11 +731,10 @@ impl UsageReport for RequestsReport {
     fn prepare(&mut self, store: &UsageStore, query: &UsageQuery) -> bool {
         // A pinned read transaction lets us retain just the sort keys while
         // counting rows, then fetch the final page by request_id.
-        self.indexed = crate::infra::edge::enabled()
-            && store
-                .history
-                .as_ref()
-                .is_some_and(|history| history.is_read_snapshot());
+        self.indexed = store
+            .history
+            .as_ref()
+            .is_some_and(|history| history.is_read_snapshot());
         self.anchor = self
             .cursor
             .as_deref()
@@ -824,13 +823,37 @@ impl UsageReport for RequestsReport {
 }
 
 impl UsageStore {
+    pub(crate) fn report_selection<'a>(
+        &self,
+        queries: impl IntoIterator<Item = &'a UsageQuery>,
+    ) -> anyhow::Result<super::history::UsageSelection> {
+        let Some(history) = self.history.as_ref().filter(|h| h.is_read_snapshot()) else {
+            return Ok(Default::default());
+        };
+        let mut from = u128::MAX;
+        let mut to = 0;
+        for query in queries {
+            let (Some(start), Some(end)) = (query.from_ms, query.to_ms) else {
+                return Ok(Default::default());
+            };
+            from = from.min(start);
+            to = to.max(end);
+        }
+        if from >= to {
+            return Ok(Default::default());
+        }
+        history.report_selection(from, to)
+    }
+
     pub(crate) fn run_report<R: UsageReport>(
         &self,
         query: &UsageQuery,
         mut report: R,
     ) -> anyhow::Result<R::Output> {
         if report.prepare(self, query) {
-            self.visit_logs(&Default::default(), |log| report.observe(query, log))?;
+            self.visit_logs(&self.report_selection([query])?, |log| {
+                report.observe(query, log)
+            })?;
         }
         report.finish(query, self)
     }
@@ -1126,7 +1149,7 @@ impl UsageStore {
         inference_only: bool,
         mut visitor: impl FnMut(&UsageLog) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        self.visit_logs(&Default::default(), |log| {
+        self.visit_logs(&self.report_selection([query])?, |log| {
             if query.matches(log) && (!inference_only || log.is_user_inference()) {
                 visitor(log)?;
             }

@@ -469,10 +469,31 @@ pub(super) fn migrate_to_current(connection: &Connection) -> anyhow::Result<()> 
         }
         result.context("install compatible indexed Usage query extension")?;
     }
-    if crate::infra::edge::enabled() {
-        install_statistics_index(connection)?;
-    }
+    install_statistics_index(connection)?;
+    connection.execute(
+        &format!("CREATE INDEX IF NOT EXISTS {START_EXCEPTIONS}"),
+        [],
+    )?;
+    anyhow::ensure!(
+        has_start_exceptions_index(connection)?,
+        "Usage start exception index definition mismatch"
+    );
     Ok(())
+}
+
+// Most requests use their start time as the creation time. Store only
+// exceptions, including legacy records and probes. Old writers update the
+// derived index automatically without changing any checksummed migration.
+const START_EXCEPTIONS: &str = "usage_start_exceptions_idx ON usage_records(\
+    json_extract(payload_json,'$.startedAtMs'),created_at_ms) \
+    WHERE created_at_ms IS NOT json_extract(payload_json,'$.startedAtMs')";
+
+pub(super) fn has_start_exceptions_index(connection: &Connection) -> anyhow::Result<bool> {
+    let expected = format!("CREATE INDEX {START_EXCEPTIONS}");
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='usage_start_exceptions_idx' AND sql=?1)",
+        [expected], |row| row.get(0),
+    )?)
 }
 
 /// A single atomic DDL statement installs this optional, derived read index.
@@ -483,7 +504,7 @@ pub(super) fn install_statistics_index(connection: &Connection) -> anyhow::Resul
         provider_id,app,created_at_ms,+status_code,+duration_ms_text) WHERE is_health_check=0";
     connection
         .execute(&format!("CREATE INDEX IF NOT EXISTS {INDEX}"), [])
-        .context("install Alpine Provider statistics index")?;
+        .context("install Provider statistics index")?;
     // SQLite removes IF NOT EXISTS when persisting the schema. Detect a name
     // collision instead of accepting a different projection or predicate.
     let installed: String = connection.query_row(
@@ -493,7 +514,7 @@ pub(super) fn install_statistics_index(connection: &Connection) -> anyhow::Resul
     )?;
     anyhow::ensure!(
         installed == format!("CREATE INDEX {INDEX}"),
-        "Alpine Provider statistics index definition mismatch"
+        "Provider statistics index definition mismatch"
     );
     Ok(())
 }

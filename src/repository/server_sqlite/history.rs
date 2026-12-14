@@ -125,10 +125,10 @@ impl SqliteUsageHistory {
 
 // In the bundled SQLite, projecting the virtual columns by name can still
 // execute json_extract against every payload. Unary + preserves the value
-// and storage class, and matches the expressions stored by the Alpine index.
+// and storage class, and matches the expressions stored by the covering index.
 // In particular, keep the exact latency text for values beyond i64::MAX.
-fn provider_statistics_sql(alpine: bool) -> &'static str {
-    if alpine {
+fn provider_statistics_sql(covering: bool) -> &'static str {
+    if covering {
         "SELECT created_at_ms,+status_code,+duration_ms_text
          FROM usage_records INDEXED BY usage_provider_statistics_idx_v2
          WHERE provider_id=?1 AND app=?2 AND is_health_check=0 AND created_at_ms>=?3"
@@ -142,6 +142,37 @@ fn provider_statistics_sql(alpine: bool) -> &'static str {
 impl UsageHistory for SqliteUsageHistory {
     fn is_read_snapshot(&self) -> bool {
         self.connection.is_some()
+    }
+
+    fn report_selection(&self, from: u128, to: u128) -> anyhow::Result<UsageSelection> {
+        let (Ok(start), Ok(end)) = (i64::try_from(from), i64::try_from(to)) else {
+            return Ok(UsageSelection::default());
+        };
+        if !self.is_read_snapshot() {
+            return Ok(UsageSelection::default());
+        }
+        self.with_connection(|connection| {
+            // A read-only backup from before the index was added still works.
+            if !schema::has_start_exceptions_index(connection)? {
+                return Ok(UsageSelection::default());
+            }
+            let (first, last): (Option<i64>, Option<i64>) = connection.query_row(
+                "SELECT min(created_at_ms),max(created_at_ms)
+                 FROM usage_records INDEXED BY usage_start_exceptions_idx
+                 WHERE created_at_ms IS NOT json_extract(payload_json,'$.startedAtMs')
+                   AND json_extract(payload_json,'$.startedAtMs') >= ?1
+                   AND json_extract(payload_json,'$.startedAtMs') < ?2",
+                [start, end],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            // Keep the original stable order and retention predicate, and
+            // recheck every decoded row against every individual report.
+            Ok(UsageSelection {
+                from_ms: Some(first.map_or(start, |n| n.min(start)).max(0) as u128),
+                to_ms: last.map_or(Some(to), |n| n.checked_add(1).map(|v| v.max(end) as u128)),
+                ..Default::default()
+            })
+        })
     }
 
     fn snapshot(&self) -> anyhow::Result<Arc<dyn UsageHistory>> {
@@ -336,8 +367,7 @@ impl UsageHistory for SqliteUsageHistory {
             return Ok(stats.clone());
         }
         let stats = self.with_connection(|connection| {
-            let mut statement =
-                connection.prepare(provider_statistics_sql(crate::infra::edge::enabled()))?;
+            let mut statement = connection.prepare(provider_statistics_sql(true))?;
             let mut rows = statement.query(params![
                 provider_id,
                 app.as_str(),
@@ -390,9 +420,8 @@ pub(super) fn recover_interrupted(
     let mut connection = open_database(&database_path(config_dir), false)?;
     // The startup directory lock excludes competing Client writers. If a
     // repository generation was missing or changed, take the full path.
-    let verified = crate::infra::edge::enabled()
-        && recovery.generation.is_some()
-        && recovery.generation == usage_generation(&connection)?;
+    let verified =
+        recovery.generation.is_some() && recovery.generation == usage_generation(&connection)?;
     if !verified || recovery.attributed {
         quota::reconcile_usage(&mut connection)?;
     }

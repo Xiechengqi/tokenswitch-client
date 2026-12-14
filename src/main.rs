@@ -9,9 +9,7 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse_args();
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();
-    if tokenswitch_client::infra::edge::validate()? {
-        runtime.worker_threads(1);
-    }
+    runtime.worker_threads(tokenswitch_client::infra::resources::worker_threads()?);
     // The unoptimized shared forwarder alone uses over 2 MiB per poll. Give
     // debug workers enough headroom without changing release stack sizes or
     // overriding an explicitly larger RUST_MIN_STACK used by local fixtures.

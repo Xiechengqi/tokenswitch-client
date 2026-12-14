@@ -871,14 +871,11 @@ impl Drop for ResponsesDownstreamConnectionGuard {
 }
 
 fn codex_websocket_cache_max_connections() -> usize {
-    if crate::infra::edge::enabled() {
-        return 0;
-    }
     std::env::var("TOKENSWITCH_CODEX_WS_CACHE_MAX_CONNECTIONS")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT_CODEX_WEBSOCKET_CACHE_MAX_CONNECTIONS)
-        .min(512)
+        .min(crate::infra::resources::websocket_cache())
 }
 
 fn codex_websocket_cache_idle_timeout() -> Duration {
@@ -1313,7 +1310,7 @@ async fn read_response_body_limited_with_memory(
     let wait = timing
         .as_ref()
         .map(|timing| timing.wait(WaitKind::UpstreamRead));
-    let configured_limit = crate::infra::edge::cap(configured_limit, crate::infra::edge::MIB);
+    let configured_limit = configured_limit.min(crate::infra::resources::limits().body_bytes);
     let effective_limit = request_memory
         .map(RequestMemoryBudget::remaining_bytes)
         .map_or(configured_limit, |remaining| {
@@ -1361,7 +1358,7 @@ fn decode_response_body_with_memory(
     configured_limit: usize,
     request_memory: Option<&RequestMemoryBudget>,
 ) -> Result<ResponseDecodeResult, ProxyError> {
-    let configured_limit = crate::infra::edge::cap(configured_limit, crate::infra::edge::MIB);
+    let configured_limit = configured_limit.min(crate::infra::resources::limits().body_bytes);
     let decoding_required = response_decoding_required(headers, &body[..body.len().min(4)]);
     let effective_limit = if decoding_required {
         request_memory
@@ -2742,61 +2739,6 @@ async fn summarize_codex_overflow(
     output
 }
 
-fn request_memory_enabled_for_provider(app: AppKind, provider_type: Option<ProviderType>) -> bool {
-    app == AppKind::Codex
-        || provider_type.is_some_and(|provider_type| {
-            provider_type == ProviderType::ClaudeOAuth
-                || matches!(
-                    provider_type,
-                    ProviderType::CursorOAuth
-                        | ProviderType::CursorApiKey
-                        | ProviderType::GrokOAuth
-                        | ProviderType::KiroOAuth
-                        | ProviderType::AmazonQOAuth
-                        | ProviderType::TraeSolo
-                        | ProviderType::TraeRaw
-                        | ProviderType::TraeIntl
-                        | ProviderType::QoderCosy
-                        | ProviderType::DevinOAuth
-                        | ProviderType::CodeBuddyOAuth
-                        | ProviderType::WorkBuddyOAuth
-                        | ProviderType::OpenCodeZen
-                )
-        })
-}
-
-async fn request_memory_enabled_for_request(
-    state: &ServerState,
-    app: AppKind,
-    headers: &HeaderMap,
-    attempt_context: &ForwardAttemptContext,
-) -> bool {
-    if crate::infra::edge::enabled() || app == AppKind::Codex {
-        return true;
-    }
-    if let Some(execution) = attempt_context.execution.as_ref() {
-        return request_memory_enabled_for_provider(app, Some(execution.stored.provider_type))
-            || super::web_session::is_web_session_driver(execution.plan.driver_id.as_str());
-    }
-    let Some(share_id) = request_context_from_headers(headers).share_id else {
-        return false;
-    };
-    // Provider before Share: preserve the store lock order. Selection errors
-    // are left to the authoritative forwarding path.
-    let providers = state.providers.read().await;
-    let shares = state.shares.read().await;
-    select_share_provider(&providers, &shares, app, &share_id)
-        .ok()
-        .is_some_and(|(stored, _)| {
-            request_memory_enabled_for_provider(app, Some(stored.provider_type))
-                || providers
-                    .runtime_plan(stored.app, &stored.provider.id)
-                    .is_some_and(|plan| {
-                        super::web_session::is_web_session_driver(plan.driver_id.as_str())
-                    })
-        })
-}
-
 async fn forward_with_attempt(
     state: ServerState,
     route: ProxyRoute,
@@ -2875,12 +2817,15 @@ async fn forward_with_attempt_inner(
     let raw_body_for_retry = body;
     let retry_gemini_path = gemini_path;
     let app = route.app();
-    if request_memory_enabled_for_request(&state, app, &headers, &attempt_context).await {
-        attempt_context.initialize_request_memory(
-            state.request_body_limits.memory_budget_bytes,
-            raw_body_for_retry.len(),
-        )?;
-    }
+    // Charge the raw request before any decoding, session parsing or provider
+    // lookup. Retrying a bound execution must reuse this reservation.
+    attempt_context.initialize_request_memory(
+        state
+            .request_body_limits
+            .memory_budget_bytes
+            .min(crate::infra::resources::current().request_bytes),
+        raw_body_for_retry.len(),
+    )?;
     let mut value_generation_count = 0u32;
     'attempt: loop {
         if let Some(delay) = attempt_context.pending_capacity_retry_delay.take() {
@@ -2899,7 +2844,7 @@ async fn forward_with_attempt_inner(
         // Each replay has its own durable attempt, including paid/unknown
         // prior outcomes. Provider recovery policy still forbids output replay.
         let gemini_path = retry_gemini_path.clone();
-        let (body, mut _decoded_body_memory) = decode_request_body_with_memory(
+        let (body, _decoded_body_memory) = decode_request_body_with_memory(
             &headers,
             raw_body_for_retry.clone(),
             state.request_body_limits.default_bytes,
@@ -2913,24 +2858,7 @@ async fn forward_with_attempt_inner(
             request_context.request_id = Some(attempt_context.quota_request_id.clone());
         }
         request_context.attempt_count = Some(attempt_context.attempt().saturating_add(1));
-        // Session extraction can parse the complete decoded JSON before the
-        // provider normalizer sees it. Charge this transient tree as well.
-        let session_parse = if crate::infra::edge::enabled() && route != ProxyRoute::Gemini {
-            attempt_context
-                .request_memory()
-                .map(|budget| {
-                    budget.reserve(
-                        RequestMemoryComponent::NormalizedBody,
-                        super::request_memory::json_parse_working_bytes(&body),
-                    )
-                })
-                .transpose()
-                .map_err(|error| error.into_proxy_error())?
-        } else {
-            None
-        };
         request_context.session_id = session_id_from_request(route, &headers, &body);
-        drop(session_parse);
         if route == ProxyRoute::Gemini {
             if let Some(share_id) = request_context.share_id.as_deref() {
                 let providers = state.providers.read().await;
@@ -3075,25 +3003,6 @@ async fn forward_with_attempt_inner(
         if value_enforced && !value_text_capable {
             return Err(ProxyError{status:StatusCode::SERVICE_UNAVAILABLE,
                 message:"quota_unavailable: the configured runtime binding cannot execute this operation".into()});
-        }
-        if (request_memory_enabled_for_provider(app, Some(execution.stored.provider_type))
-            || super::web_session::is_web_session_driver(execution.plan.driver_id.as_str()))
-            && attempt_context.request_memory().is_none()
-        {
-            attempt_context.initialize_request_memory(
-                state.request_body_limits.memory_budget_bytes,
-                raw_body_for_retry.len(),
-            )?;
-            if request_body_has_content_coding(&headers) {
-                let budget = attempt_context.request_memory().ok_or_else(|| {
-                    ProxyError::bad_gateway("request memory budget initialization failed")
-                })?;
-                _decoded_body_memory = Some(
-                    budget
-                        .reserve(RequestMemoryComponent::DecodedBody, body.len())
-                        .map_err(|error| error.into_proxy_error())?,
-                );
-            }
         }
         if let Some(timing) = attempt_context.timing.begin_for_driver(
             execution.stored.provider_type,
@@ -8150,20 +8059,19 @@ pub(crate) async fn forward_admitted_responses_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
     ingress_route: ProxyRoute,
-    permit: Option<std::sync::Arc<crate::infra::edge::Permit>>,
+    permit: Option<std::sync::Arc<crate::infra::resources::Permit>>,
 ) -> Result<Response, ProxyError> {
     let permit = match permit {
-        Some(lease) => Some(lease),
-        None => crate::infra::edge::start(crate::infra::edge::Work::Inference)
-            .map_err(|_| ProxyError::request_memory_exhausted())?
-            .map(std::sync::Arc::new),
+        Some(lease) => lease,
+        None => std::sync::Arc::new(
+            crate::infra::resources::start(crate::infra::resources::Work::Inference)
+                .map_err(|_| ProxyError::request_memory_exhausted())?,
+        ),
     };
-    let ws = if permit.is_some() {
-        ws.max_message_size(crate::infra::edge::MIB)
-            .max_frame_size(crate::infra::edge::MIB)
-    } else {
-        ws
-    };
+    let ws_limit = state.request_body_limits.default_bytes;
+    let ws = ws
+        .max_message_size(ws_limit.min(64 * 1024 * 1024))
+        .max_frame_size(ws_limit.min(16 * 1024 * 1024));
     let downstream_connection_guard = acquire_responses_downstream_connection()?;
     let route = ProxyRoute::CodexResponses;
     let app = route.app();
@@ -32274,9 +32182,10 @@ fn codex_oauth_session_id_from_headers(headers: &HeaderMap) -> Option<String> {
     })
 }
 
+mod session_fields;
+
 fn codex_oauth_session_id_from_body(body: &[u8]) -> Option<String> {
-    let value = serde_json::from_slice::<Value>(body).ok()?;
-    codex_session_from_value(&value)
+    session_fields::codex(body)
 }
 
 fn codex_session_from_value(value: &Value) -> Option<String> {
@@ -35543,21 +35452,7 @@ fn claude_session_id_from_request(headers: &HeaderMap, body: &[u8]) -> Option<St
 }
 
 fn claude_session_id_from_body(body: &[u8]) -> Option<String> {
-    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    value
-        .pointer("/metadata/user_id")
-        .and_then(serde_json::Value::as_str)
-        .and_then(parse_session_from_user_id)
-        .or_else(|| {
-            ["/metadata/session_id", "/metadata/sessionId"]
-                .into_iter()
-                .find_map(|pointer| {
-                    value
-                        .pointer(pointer)
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(validated_session_id)
-                })
-        })
+    session_fields::claude(body)
 }
 
 fn parse_session_from_user_id(user_id: &str) -> Option<String> {
@@ -38782,131 +38677,105 @@ mod tests {
         assert_eq!(budget.snapshot().used_bytes, 0);
     }
 
+    // A share can point to a provider that has since disappeared. Even then
+    // a request over budget must stop before resolving its binding. This
+    // exercises admission without enabling any unsupported provider surface.
+    async fn assert_raw_budget_before_binding(provider: ProviderType) {
+        provider.ensure_active().unwrap();
+        let state = crate::state::ServerStateInner::configure_test_state(
+            forwarder_test_state(provider.as_str()),
+            |inner| inner.request_body_limits.memory_budget_bytes = 4,
+        );
+        for route in [
+            ProxyRoute::ClaudeMessages,
+            ProxyRoute::CodexResponses,
+            ProxyRoute::Gemini,
+        ] {
+            let id = format!("budget-{}-{}", provider.as_str(), route.app().as_str());
+            install_bound_test_share(&state, &id, route.app(), provider, "unresolved").await;
+            let error = forward(
+                state.clone(),
+                route,
+                None,
+                test_share_headers(&id),
+                Bytes::from_static(b"12345"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(error.is_request_memory_exhausted(), "{id}: {error:?}");
+        }
+        let root = state.config_dir.clone();
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn request_memory_scope_excludes_retired_google_providers() {
-        assert!(request_memory_enabled_for_provider(AppKind::Codex, None));
-        assert!(!request_memory_enabled_for_provider(
-            AppKind::Claude,
-            Some(ProviderType::AntigravityOAuth)
-        ));
-        assert!(!request_memory_enabled_for_provider(
-            AppKind::Gemini,
-            Some(ProviderType::AgyOAuth)
-        ));
-        assert!(request_memory_enabled_for_provider(
-            AppKind::Claude,
-            Some(ProviderType::ClaudeOAuth)
-        ));
-        for app in [AppKind::Claude, AppKind::Codex, AppKind::Gemini] {
-            assert!(request_memory_enabled_for_provider(
-                app,
-                Some(ProviderType::CursorOAuth)
-            ));
-            assert!(request_memory_enabled_for_provider(
-                app,
-                Some(ProviderType::CursorApiKey)
-            ));
-        }
-        assert!(!request_memory_enabled_for_provider(
-            AppKind::Claude,
-            Some(ProviderType::Claude)
-        ));
-        assert!(!request_memory_enabled_for_provider(
-            AppKind::Claude,
-            Some(ProviderType::ClaudeAuth)
-        ));
-        assert!(!request_memory_enabled_for_provider(
-            AppKind::Gemini,
-            Some(ProviderType::GeminiCli)
-        ));
-    }
-
-    #[test]
-    fn grok_oauth_request_memory_scope_is_provider_exact() {
-        for app in [AppKind::Claude, AppKind::Codex, AppKind::Gemini] {
-            assert!(request_memory_enabled_for_provider(
-                app,
-                Some(ProviderType::GrokOAuth)
-            ));
-        }
-        for provider_type in [
-            ProviderType::DeepSeekApi,
-            ProviderType::Claude,
-            ProviderType::ClaudeAuth,
+        for retired in [
+            ProviderType::AntigravityOAuth,
+            ProviderType::AgyOAuth,
             ProviderType::GeminiCli,
         ] {
-            assert!(!request_memory_enabled_for_provider(
-                AppKind::Claude,
-                Some(provider_type)
-            ));
+            assert!(retired.ensure_active().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn grok_oauth_request_memory_scope_is_provider_exact() {
+        assert_raw_budget_before_binding(ProviderType::GrokOAuth).await;
+    }
+
+    #[tokio::test]
+    async fn kiro_and_amazon_q_request_memory_scope_is_provider_exact() {
+        for provider in [ProviderType::KiroOAuth, ProviderType::AmazonQOAuth] {
+            assert_raw_budget_before_binding(provider).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn qoder_request_memory_scope_is_provider_exact_on_every_surface() {
+        assert_raw_budget_before_binding(ProviderType::QoderCosy).await;
+    }
+
+    #[tokio::test]
+    async fn codebuddy_request_memory_scope_is_provider_exact_on_every_surface() {
+        for provider in [ProviderType::CodeBuddyOAuth, ProviderType::WorkBuddyOAuth] {
+            assert_raw_budget_before_binding(provider).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_providers_also_require_memory_before_selection() {
+        for provider in [
+            ProviderType::Claude,
+            ProviderType::ClaudeAuth,
+            ProviderType::Gemini,
+        ] {
+            assert_raw_budget_before_binding(provider).await;
         }
     }
 
     #[test]
-    fn kiro_and_amazon_q_request_memory_scope_is_provider_exact() {
-        for app in [AppKind::Claude, AppKind::Codex] {
-            assert!(request_memory_enabled_for_provider(
-                app,
-                Some(ProviderType::KiroOAuth)
-            ));
-            assert!(request_memory_enabled_for_provider(
-                app,
-                Some(ProviderType::AmazonQOAuth)
-            ));
-        }
-        for provider_type in [
-            ProviderType::Claude,
-            ProviderType::ClaudeAuth,
-            ProviderType::DeepSeekApi,
-            ProviderType::GeminiCli,
-        ] {
-            assert!(!request_memory_enabled_for_provider(
-                AppKind::Claude,
-                Some(provider_type)
-            ));
-        }
-    }
-
-    #[test]
-    fn qoder_request_memory_scope_is_provider_exact_on_every_surface() {
-        for app in [AppKind::Claude, AppKind::Codex, AppKind::Gemini] {
-            assert!(request_memory_enabled_for_provider(
-                app,
-                Some(ProviderType::QoderCosy)
-            ));
-        }
-        for provider_type in [
-            ProviderType::Claude,
-            ProviderType::ClaudeAuth,
-            ProviderType::DeepSeekApi,
-            ProviderType::GeminiCli,
-        ] {
-            assert!(!request_memory_enabled_for_provider(
-                AppKind::Claude,
-                Some(provider_type)
-            ));
-        }
-    }
-
-    #[test]
-    fn codebuddy_request_memory_scope_is_provider_exact_on_every_surface() {
-        for app in [AppKind::Claude, AppKind::Codex, AppKind::Gemini] {
-            assert!(request_memory_enabled_for_provider(
-                app,
-                Some(ProviderType::CodeBuddyOAuth)
-            ));
-        }
-        for provider_type in [
-            ProviderType::Claude,
-            ProviderType::ClaudeAuth,
-            ProviderType::DeepSeekApi,
-            ProviderType::GeminiCli,
-        ] {
-            assert!(!request_memory_enabled_for_provider(
-                AppKind::Claude,
-                Some(provider_type)
-            ));
-        }
+    fn request_memory_is_mandatory_before_binding_and_is_reused_on_retry() {
+        let mut attempt = ForwardAttemptContext::default();
+        assert!(attempt.execution.is_none());
+        attempt.initialize_request_memory(4096, 3072).unwrap();
+        let budget = attempt.request_memory().unwrap().clone();
+        assert_eq!(budget.snapshot().used_bytes, 3072);
+        let mut retry = attempt.clone();
+        retry.initialize_request_memory(8192, 3072).unwrap();
+        assert_eq!(budget.snapshot().used_bytes, 3072);
+        drop(attempt);
+        assert_eq!(budget.snapshot().used_bytes, 3072);
+        assert!(retry
+            .request_memory()
+            .unwrap()
+            .reserve(RequestMemoryComponent::NormalizedBody, 1025)
+            .is_err());
+        assert!(budget.is_exhausted());
+        drop(retry);
+        assert_eq!(budget.snapshot().used_bytes, 0);
     }
 
     #[test]
@@ -48175,6 +48044,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             Some("text/event-stream"),
             chunks,
             stall_after_chunks,
+            None,
         )
         .await
     }
@@ -48183,6 +48053,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         content_type: Option<&'static str>,
         chunks: Vec<(Duration, Bytes)>,
         stall_after_chunks: bool,
+        release_body: Option<std::sync::Arc<tokio::sync::Notify>>,
     ) -> TestStreamingCodexImagesUpstream {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -48196,6 +48067,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             axum::routing::post(move |headers: HeaderMap| {
                 let accepts = std::sync::Arc::clone(&accepts_for_route);
                 let chunks = std::sync::Arc::clone(&chunks);
+                let release_body = release_body.clone();
                 async move {
                     accepts.lock().unwrap().push(
                         headers
@@ -48211,6 +48083,13 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
                             Ok::<Bytes, std::convert::Infallible>(chunk)
                         },
                     );
+                    let chunks = futures_util::stream::once(async move {
+                        if let Some(signal) = release_body {
+                            signal.notified().await;
+                        }
+                        chunks
+                    })
+                    .flatten();
                     let body = if stall_after_chunks {
                         Body::from_stream(chunks.chain(futures_util::stream::pending()))
                     } else {
@@ -52500,9 +52379,14 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
 
     #[tokio::test]
     async fn responses_image_stream_commits_immediately_and_keeps_semantic_inspection() {
-        let upstream = spawn_test_streaming_codex_images_upstream(
-            vec![(Duration::from_millis(80), image_generation_responses_sse())],
+        // Keep the upstream silent until the heartbeat is observed, even if
+        // the executor is descheduled long enough for both timers to expire.
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let upstream = spawn_test_codex_images_protocol_upstream(
+            Some("text/event-stream"),
+            vec![(Duration::ZERO, image_generation_responses_sse())],
             false,
+            Some(release.clone()),
         )
         .await;
         let (state, mut execution) = codex_bridge_test_context(
@@ -52548,6 +52432,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             .unwrap()
             .unwrap();
         assert_eq!(heartbeat, Bytes::from_static(b": keepalive\n\n"));
+        release.notify_one();
         let mut remaining = Vec::new();
         while let Some(chunk) = body.next().await {
             remaining.extend_from_slice(&chunk.unwrap());
@@ -55785,6 +55670,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
                     ),
                 )],
                 false,
+                None,
             )
             .await;
             let (state, execution) =
@@ -55827,9 +55713,13 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
     #[tokio::test]
     async fn codex_images_empty_success_body_reports_missing_terminal_event() {
         let name = "codex-images-empty-sse";
-        let upstream =
-            spawn_test_codex_images_protocol_upstream(Some("application/json"), Vec::new(), false)
-                .await;
+        let upstream = spawn_test_codex_images_protocol_upstream(
+            Some("application/json"),
+            Vec::new(),
+            false,
+            None,
+        )
+        .await;
         let (state, execution) =
             codex_bridge_test_context(name, format!("http://{}", upstream.address)).await;
         let prepared = codex_images_generation_request(
@@ -55871,6 +55761,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
                 ),
             )],
             false,
+            None,
         )
         .await;
         let (state, execution) =

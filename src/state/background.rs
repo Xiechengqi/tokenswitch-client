@@ -39,7 +39,7 @@ pub fn spawn_periodic_backups(state: ServerState) {
                 continue;
             }
 
-            let _background = crate::infra::edge::background().await;
+            let _background = crate::infra::resources::background().await;
             match state
                 .create_consistent_backup_if_policy_current(
                     Some("periodic".to_string()),

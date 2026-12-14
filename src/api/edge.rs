@@ -9,9 +9,9 @@ use axum::response::{IntoResponse, Response};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 
 use super::ApiError;
-use crate::infra::edge::{self, Permit, Work};
+use crate::infra::resources::{self, Permit, Work};
 
-pub(super) fn busy(_: edge::Busy) -> ApiError {
+pub(super) fn busy(_: resources::Busy) -> ApiError {
     ApiError::service_unavailable_code(
         "tokenswitch_client_capacity",
         "Client working memory is busy. Retry later.",
@@ -36,9 +36,6 @@ pub(super) fn admit(
     request: &mut Request,
     limit: usize,
 ) -> Result<Option<Arc<Permit>>, StatusCode> {
-    if !edge::enabled() {
-        return Ok(None);
-    }
     if request.body().size_hint().lower() > limit as u64
         || request
             .headers()
@@ -50,27 +47,32 @@ pub(super) fn admit(
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     if control_read(request) {
-        return edge::start(Work::Control)
-            .map(|permit| permit.map(Arc::new))
+        return resources::start(Work::Control)
+            .map(|permit| Some(Arc::new(permit)))
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
     }
-    let permit = edge::start(Work::Inference)
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map(Arc::new);
+    let wire = request
+        .body()
+        .size_hint()
+        .upper()
+        .unwrap_or(limit as u64)
+        .min(limit as u64);
+    let permit = Arc::new(
+        resources::start_with_body(Work::Inference, wire as usize)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+    );
     if crate::self_update::restart::draining(&state.market_workspace.root) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     // Only a successful upgrade may extend the lease beyond the HTTP body.
     // A client-supplied Upgrade header alone has no effect on admission.
-    if let Some(lease) = &permit {
-        request.extensions_mut().insert(lease.clone());
-    }
-    Ok(permit)
+    request.extensions_mut().insert(permit.clone());
+    Ok(Some(permit))
 }
 
 pub(super) fn reject(status: StatusCode) -> Response {
     if status == StatusCode::SERVICE_UNAVAILABLE {
-        busy(edge::Busy).into_response()
+        busy(resources::Busy).into_response()
     } else {
         status.into_response()
     }
@@ -118,13 +120,14 @@ pub(crate) async fn hash_work<T: Send + 'static>(
     previous: Option<&str>,
     compute: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ApiError> {
-    if edge::enabled() && previous.is_some_and(|hash| !edge::fits_hash(hash)) {
+    let cost = resources::password_cost(previous);
+    if cost > resources::limits().transient {
         return Err(ApiError::service_unavailable_code(
             "tokenswitch_hash_capacity",
-            "Stored Argon2 parameters exceed this resource profile. Use a larger maintenance host.",
+            "Stored Argon2 parameters exceed the available working memory. Use a larger maintenance host.",
         ));
     }
-    let permit = edge::password().await.map_err(busy)?;
+    let permit = resources::password(cost).await.map_err(busy)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         compute()
@@ -151,6 +154,24 @@ pub(crate) async fn recheck<'a>(
 /// their HTTP responses finish. These markers only affect HTTP/1 reuse.
 /// Authorization and admission still belong to the inner service.
 pub(crate) async fn finish_tunnel_http(request: Request, next: axum::middleware::Next) -> Response {
+    tunnel_response(
+        request,
+        next,
+        crate::clients::router::tunnel::tunnel_http_reuse_available,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn finish_busy_tunnel(request: Request, next: axum::middleware::Next) -> Response {
+    tunnel_response(request, next, || false).await
+}
+
+async fn tunnel_response(
+    request: Request,
+    next: axum::middleware::Next,
+    can_reuse: impl FnOnce() -> bool,
+) -> Response {
     use crate::clients::router::ingress::INGRESS_CONTEXT_HEADER;
     use axum::http::Version;
 
@@ -159,7 +180,7 @@ pub(crate) async fn finish_tunnel_http(request: Request, next: axum::middleware:
             || request.headers().contains_key("x-ctl-signature")
             || request.uri().path().starts_with("/_share-router/"));
     let mut response = next.run(request).await;
-    if close && response.status() != StatusCode::SWITCHING_PROTOCOLS {
+    if close && response.status() != StatusCode::SWITCHING_PROTOCOLS && !can_reuse() {
         response.headers_mut().insert(
             header::CONNECTION,
             header::HeaderValue::from_static("close"),
@@ -188,7 +209,7 @@ mod tests {
                     StatusCode::UNAUTHORIZED.into_response()
                 }
             })
-            .layer(middleware::from_fn(finish_tunnel_http));
+            .layer(middleware::from_fn(finish_busy_tunnel));
         for (path, version, marker, expected) in [
             ("/", Version::HTTP_11, "", None),
             ("/_share-router/health", Version::HTTP_11, "", Some("close")),

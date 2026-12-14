@@ -194,6 +194,12 @@ Router 主调度 UTC 半小时槽，Server 本地 scheduler 兜底：同一 App/
 
 Server 对历史 Antigravity 类型保留退役响应。启动与备份恢复先清理 Share 引用，再清理供应商及账号凭据。多绑定 Share 保留可用接口并通过既有 descriptor 同步。单绑定 Share 通过已持久化的删除操作通知 Router。有 Market 权益或终止确认待处理的记录继续由现有结算路径管理，清理任务等待这些引用解除。[迁移与历史数据](../provider/antigravity-oauth.md)
 
+### 统一资源管理
+
+`src/infra/resources/` 负责容量探测、运行压力采样、准入和缓存预算。启动时按可用 CPU、物理内存、cgroup 及运维上限确定工作线程与队列容量。运行期间采样内存余量和 PSI，资源收紧时先减少新增工作，保留已接纳请求的许可直至响应体、升级连接或阻塞任务结束。登录按原有 Argon2 参数预留工作空间，签名控制读有独立名额。共享保留字节和单请求内存预算用于限制持有的数据，两者都无法覆盖完整进程 RSS。
+
+请求体、流事件、SQLite 查询与缓存、历史预热、价格快照、SSH、后台探测和确认批次使用同一套预算。部署脚本处理平台安装和服务管理。[资源预算与 Alpine 验证](../guide/alpine-128.md)记录低容量下的行为和验收条件。
+
 ## 5. 相关文档
 
 - 协议与 Router 契约：[`router-contract.md`](router-contract.md)

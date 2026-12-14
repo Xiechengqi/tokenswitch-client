@@ -18,6 +18,7 @@ pub fn init() -> anyhow::Result<()> {
     metrics::set_global_recorder(handle.clone()).context("install Prometheus metrics recorder")?;
     let _ = PROMETHEUS_HANDLE.set(handle);
     describe();
+    crate::infra::resources::publish_limits();
     set_credential_persistence_degraded(false);
     set_claude_wire_profile_info();
     Ok(())

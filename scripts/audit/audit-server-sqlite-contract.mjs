@@ -123,11 +123,35 @@ assert(
   history.includes("transaction.commit()") && !history.includes("DELETE FROM usage_records"),
   "startup recovery must commit affected Usage revisions and their exact accounting incrementally",
 );
+const resources = read("src/infra/resources/mod.rs");
+const usageQuery = read("src/domain/usage/query.rs");
+const cachePolicy = resources.slice(resources.indexOf("fn history_cache_bytes()"), resources.indexOf("fn database_cache_kib()"));
+const cacheWrite = usageStore.slice(usageStore.indexOf("fn cache_log("), usageStore.indexOf("pub fn push("));
 assert(
   repository.includes("a recent Usage cache cannot replace durable history") &&
-  usageStore.includes("CACHE_LIMIT") && usageStore.includes("CACHE_BYTES") &&
-  history.includes("BEGIN DEFERRED") && state.includes("acquire_owned"),
-  "bounded Usage caching, query snapshot, or cancellation-safe concurrency is missing",
+    usageStore.includes("resources::history_cache_bytes()") && usageStore.includes("entries: bytes / 4096") &&
+    cachePolicy.includes("limits().current(s)") && cachePolicy.includes(".clamp(512, 8192)") &&
+    cachePolicy.includes("s.constrained()") && cachePolicy.includes("bytes / 2") &&
+    cacheWrite.includes("self.logs.len() < limits.entries") &&
+    cacheWrite.includes("bytes.saturating_add(size) <= limits.bytes") &&
+    cacheWrite.includes("self.resize_cache(bytes)") && usageStore.includes("limit: Some(limits.entries)"),
+  "durable Usage must keep both entry and byte ceilings during warming and writes, including pressure",
+);
+const queryTasks = state.slice(state.indexOf("async fn usage_query_permit("), state.indexOf("pub(crate) async fn describe_share("));
+assert(
+  history.includes("BEGIN DEFERRED") && queryTasks.includes("Semaphore::new(2)") &&
+    queryTasks.includes("resources::constrained()") && queryTasks.includes(".acquire_many_owned(units)") &&
+    /spawn_blocking\(move \|\| \{[^}]*let _permit = permit;[^}]*history\.snapshot\(\)\?/.test(queryTasks),
+  "durable queries must retain bounded capacity and a pinned snapshot through cancellation",
+);
+assert(
+  schema.includes("usage_start_exceptions_idx ON usage_records") &&
+    schema.includes("Usage start exception index definition mismatch") &&
+    history.includes("INDEXED BY usage_start_exceptions_idx") &&
+    history.includes("if !schema::has_start_exceptions_index(connection)?") &&
+    usageQuery.includes("history.report_selection(from, to)") &&
+    usageQuery.includes("resources::current().report_bytes"),
+  "bounded reports must preserve skewed start times, legacy fallback and the live report budget",
 );
 const querySchema = read("src/repository/server_sqlite/usage_query_schema.sql");
 for (const index of ["usage_provider_statistics_idx", "usage_probe_identity_idx", "usage_share_export_idx", "usage_pending_export_idx"]) {

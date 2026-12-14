@@ -162,21 +162,17 @@ pub(crate) struct UsageCacheLimits {
 }
 
 impl UsageCacheLimits {
+    #[cfg(test)]
     pub(crate) const EDGE: Self = Self {
         entries: 128,
         bytes: 512 * 1024,
     };
 
     pub(crate) fn current() -> Self {
-        const CACHE_LIMIT: usize = 2048;
-        const CACHE_BYTES: usize = 8 * 1024 * 1024;
-        if crate::infra::edge::enabled() {
-            Self::EDGE
-        } else {
-            Self {
-                entries: CACHE_LIMIT,
-                bytes: CACHE_BYTES,
-            }
+        let bytes = crate::infra::resources::history_cache_bytes();
+        Self {
+            entries: bytes / 4096,
+            bytes,
         }
     }
 }
@@ -1148,6 +1144,19 @@ impl UsageStore {
             .position(|old| old.request_id == log.request_id)
         {
             bytes = bytes.saturating_sub(usage_log_bytes(&self.logs.remove(index)));
+        }
+        // A pressure or cgroup change can lower either bound even when
+        // the incoming revision is older than every cached row or too big.
+        let mut expired = 0;
+        while expired < self.logs.len()
+            && (self.logs.len() - expired > limits.entries || bytes > limits.bytes)
+        {
+            bytes = bytes.saturating_sub(usage_log_bytes(&self.logs[expired]));
+            expired += 1;
+        }
+        if expired > 0 {
+            self.logs.drain(..expired);
+            self.logs.shrink_to(limits.entries);
         }
         let size = usage_log_bytes(&log);
         if size <= limits.bytes {
@@ -3058,6 +3067,36 @@ mod tests {
             store.cache_bytes,
             store.logs.iter().map(usage_log_bytes).sum::<usize>()
         );
+    }
+
+    #[test]
+    fn smaller_cache_limits_apply_even_to_discarded_revisions() {
+        let mut store = UsageStore::default();
+        for i in 1..=5 {
+            store.cache_log(persisted_test_log(i.to_string(), i), UsageCacheLimits::EDGE);
+        }
+        let newest = usage_log_bytes(store.logs.last().unwrap());
+        store.cache_log(
+            persisted_test_log("older", 0),
+            UsageCacheLimits {
+                entries: 2,
+                ..UsageCacheLimits::EDGE
+            },
+        );
+        assert_eq!(store.logs.len(), 2);
+        assert_eq!(store.logs[0].request_id, "4");
+        let mut oversized = persisted_test_log("large", 6);
+        oversized.provider_name = "x".repeat(newest);
+        store.cache_log(
+            oversized,
+            UsageCacheLimits {
+                entries: 2,
+                bytes: newest,
+            },
+        );
+        assert_eq!(store.logs.len(), 1);
+        assert_eq!(store.logs[0].request_id, "5");
+        assert_eq!(store.cache_bytes, newest);
     }
 
     #[test]

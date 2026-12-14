@@ -803,7 +803,7 @@ async fn download_with_progress(
 ) -> Result<u64, SelfUpdateError> {
     let response = request_release_asset(client, url, DOWNLOAD_TIMEOUT, "binary download").await?;
     let total = response.content_length();
-    if crate::infra::edge::enabled() {
+    {
         let parent = target
             .parent()
             .ok_or_else(|| SelfUpdateError::Internal("missing staging directory".into()))?;
@@ -983,13 +983,15 @@ fn check_host_memory(available: Option<u64>) -> Result<(), SelfUpdateError> {
     ))
 }
 
-pub(super) fn maintenance_window() -> Result<Option<crate::infra::edge::Permit>, SelfUpdateError> {
-    use crate::infra::edge::{self, Work};
-    if !edge::enabled() {
-        return Ok(None);
+pub(super) fn maintenance_window() -> Result<crate::infra::resources::Permit, SelfUpdateError> {
+    use crate::infra::resources::{self, Work};
+    let available = resources::pressure::available_bytes();
+    // Linux exposes both host and cgroup headroom. On other platforms
+    // retain the portable upgrade preflights even without procfs.
+    if cfg!(target_os = "linux") || available.is_some() {
+        check_host_memory(available)?;
     }
-    check_host_memory(edge::pressure::available_bytes())?;
-    edge::start(Work::Maintenance).map_err(|_| {
+    resources::start(Work::Maintenance).map_err(|_| {
         SelfUpdateError::Forbidden(
             "upgrade deferred: Client is busy or under memory pressure".into(),
         )
@@ -1028,7 +1030,7 @@ fn current_cgroup_memory_preflight() -> Result<Option<CgroupMemoryReport>, SelfU
     Ok(most_constrained)
 }
 
-use crate::infra::edge::pressure::cgroup_v2_path;
+use crate::infra::resources::pressure::cgroup_v2_path;
 
 fn cgroup_memory_preflight(root: &Path) -> Result<Option<CgroupMemoryReport>, SelfUpdateError> {
     let max_path = root.join("memory.max");

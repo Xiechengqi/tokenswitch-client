@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use russh::{client, Channel, ChannelId, ChannelMsg};
@@ -8,77 +8,101 @@ use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify, Semaphore, SemaphorePermit};
 use tokio::time::{timeout, timeout_at, Instant};
 
-use super::{connect_local, forward_tcp, SSH_DISCONNECT_TIMEOUT};
+#[cfg(test)]
+use super::forward_tcp;
+use super::{connect_local, SSH_DISCONNECT_TIMEOUT};
 
 type Remote = Channel<client::Msg>;
+#[cfg(test)]
 const ACTIVE: usize = 2;
+#[cfg(test)]
 const ADMITTED: usize = ACTIVE + 1;
 const QUEUE_TIMEOUT: Duration = Duration::from_millis(200);
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(360);
-const MAX_PENDING_BYTES: isize = 1024 * 1024 + 64 * 1024;
 
 struct Capacity {
     admitted: Semaphore,
     active: Semaphore,
+    queue: usize,
+    control: bool,
 }
 
 impl Capacity {
-    const fn new() -> Self {
+    const fn bounded(active: usize, queue: usize, control: bool) -> Self {
         Self {
-            admitted: Semaphore::const_new(ADMITTED),
-            active: Semaphore::const_new(ACTIVE),
+            admitted: Semaphore::const_new(queue),
+            active: Semaphore::const_new(active),
+            queue,
+            control,
         }
+    }
+
+    fn can_reuse(&self) -> bool {
+        // Leave capacity for an independent Router connection pool.
+        self.active.available_permits() > 1
+    }
+
+    #[cfg(test)]
+    const fn new() -> Self {
+        Self::bounded(ACTIVE, ADMITTED, false)
     }
 }
 
-// Shared across Shares and lease generations. Only the local supervisor assigns
-// client-web. Traffic on an unknown tunnel never consumes its reserved capacity.
-static CONTROL: Capacity = Capacity::new();
-static DATA: Capacity = Capacity::new();
+static CONTROL: OnceLock<Capacity> = OnceLock::new();
+static DATA: OnceLock<Capacity> = OnceLock::new();
 
-pub(super) fn queue(kind: &str, limited: bool) -> (Sender, Receiver) {
-    if !limited {
-        let (tx, rx) = mpsc::unbounded_channel();
-        return (Sender::Standard(tx), Receiver::Standard(rx));
-    }
-    let capacity = if kind == "client-web" {
-        &CONTROL
+pub(crate) fn tunnel_http_reuse_available() -> bool {
+    let live = crate::infra::resources::current();
+    live.control > 2
+        && live.bridges > 2
+        && !crate::infra::resources::constrained()
+        && [CONTROL.get(), DATA.get()]
+            .into_iter()
+            .flatten()
+            .all(Capacity::can_reuse)
+}
+
+// Reserved control bridges cannot be consumed by a slow model stream.
+pub(super) fn queue(kind: &str) -> (Sender, Receiver) {
+    let limits = crate::infra::resources::limits();
+    let (pool, active) = if kind == "client-web" {
+        (&CONTROL, limits.control)
     } else {
-        &DATA
+        (&DATA, limits.bridges)
     };
+    let capacity = pool.get_or_init(|| {
+        Capacity::bounded(active, active + active.div_ceil(2), kind == "client-web")
+    });
     limited_queue(capacity)
 }
 
 fn limited_queue(capacity: &'static Capacity) -> (Sender, Receiver) {
-    let (tx, rx) = mpsc::channel(ADMITTED);
+    let (tx, rx) = mpsc::channel(capacity.queue);
     (
-        Sender::Limited(Ingress {
+        Sender {
             capacity,
             tx,
             pending: BTreeMap::new(),
-        }),
+        },
         Receiver::Limited(rx),
     )
 }
 
-pub(super) enum Sender {
-    Standard(mpsc::UnboundedSender<Remote>),
-    Limited(Ingress),
-}
-
-pub(super) struct Ingress {
+pub(super) struct Sender {
     capacity: &'static Capacity,
     tx: mpsc::Sender<LimitedForward>,
     pending: BTreeMap<ChannelId, Weak<Pending>>,
 }
 
 pub(super) enum Receiver {
+    #[cfg(test)]
     Standard(mpsc::UnboundedReceiver<Remote>),
     Limited(mpsc::Receiver<LimitedForward>),
 }
 
 pub(super) enum Forward {
+    #[cfg(test)]
     Standard(Remote),
     Limited(LimitedForward),
 }
@@ -96,6 +120,7 @@ pub(super) struct LimitedForward {
 // may run between russh enqueueing the packet and invoking Handler::data.
 #[derive(Default)]
 struct Pending {
+    backlog: isize,
     bytes: AtomicIsize,
     cancel: Notify,
 }
@@ -106,16 +131,29 @@ fn charge(len: usize) -> isize {
 
 impl Sender {
     pub(super) fn offer(&mut self, remote: Remote) -> bool {
-        let ingress = match self {
-            Self::Standard(tx) => return tx.send(remote).is_ok(),
-            Self::Limited(ingress) => ingress,
-        };
+        let ingress = self;
         let Ok(admission) = ingress.capacity.admitted.try_acquire() else {
             metrics::counter!("tokenswitch_edge_tunnel_rejections_total", "reason" => "capacity")
                 .increment(1);
             return false;
         };
-        let pending = Arc::new(Pending::default());
+        let limits = crate::infra::resources::current();
+        let cap = if ingress.capacity.control {
+            limits.control
+        } else {
+            limits.bridges
+        };
+        if ingress.capacity.queue - ingress.capacity.admitted.available_permits()
+            > cap + cap.div_ceil(2)
+        {
+            metrics::counter!("tokenswitch_edge_tunnel_rejections_total", "reason" => "capacity")
+                .increment(1);
+            return false;
+        }
+        let pending = Arc::new(Pending {
+            backlog: crate::infra::resources::bridge_backlog(),
+            ..Default::default()
+        });
         ingress.pending.retain(|_, owner| owner.strong_count() != 0);
         ingress
             .pending
@@ -133,15 +171,13 @@ impl Sender {
     }
 
     pub(super) fn overloaded(&self, id: ChannelId, len: usize) -> bool {
-        let Self::Limited(ingress) = self else {
-            return false;
-        };
+        let ingress = self;
         let Some(pending) = ingress.pending.get(&id).and_then(Weak::upgrade) else {
             return false;
         };
         let bytes = charge(len);
         let previous = pending.bytes.fetch_add(bytes, Ordering::Relaxed);
-        if previous <= MAX_PENDING_BYTES && previous + bytes > MAX_PENDING_BYTES {
+        if previous <= pending.backlog && previous + bytes > pending.backlog {
             metrics::counter!("tokenswitch_edge_tunnel_rejections_total", "reason" => "backlog")
                 .increment(1);
             pending.cancel.notify_one();
@@ -151,14 +187,8 @@ impl Sender {
     }
 
     pub(super) fn closed(&mut self, id: ChannelId) {
-        if let Self::Limited(ingress) = self {
-            if let Some(pending) = ingress
-                .pending
-                .remove(&id)
-                .and_then(|owner| owner.upgrade())
-            {
-                pending.cancel.notify_one();
-            }
+        if let Some(pending) = self.pending.remove(&id).and_then(|owner| owner.upgrade()) {
+            pending.cancel.notify_one();
         }
     }
 }
@@ -166,6 +196,7 @@ impl Sender {
 impl Receiver {
     pub(super) async fn recv(&mut self) -> Option<Forward> {
         match self {
+            #[cfg(test)]
             Self::Standard(rx) => rx.recv().await.map(Forward::Standard),
             Self::Limited(rx) => {
                 let job = rx.recv().await?;
@@ -178,6 +209,7 @@ impl Receiver {
 impl Forward {
     pub(super) async fn forward(self, local_addr: &str) -> io::Result<()> {
         let mut bridge = match self {
+            #[cfg(test)]
             Self::Standard(remote) => return forward_tcp(remote.into_stream(), local_addr).await,
             Self::Limited(bridge) => bridge,
         };
@@ -361,10 +393,21 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn reuse_leaves_room_for_separate_router_pools() {
+        let cap = Capacity::bounded(3, 5, false);
+        let first = cap.active.try_acquire().unwrap();
+        assert!(cap.can_reuse());
+        let second = cap.active.try_acquire().unwrap();
+        assert!(!cap.can_reuse());
+        drop((first, second));
+        assert!(cap.can_reuse());
+    }
+
     #[tokio::test]
     async fn independent_http_pools_do_not_pin_both_bridges_after_responses() {
         // Each Router pool retains its own idle HTTP/1 connection. First
-        // reproduce the old behavior, then exercise the Alpine middleware.
+        // reproduce the old behavior, then exercise the HTTP/1 bridge release policy.
         for finish in [false, true] {
             let capacity = if finish {
                 static AFTER: Capacity = Capacity::new();
@@ -423,7 +466,9 @@ mod tests {
         timeout(Duration::from_secs(10), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap().to_string();
-            let (tx, rx) = queue("share-http", true);
+            static DATA: Capacity = Capacity::new();
+            static CONTROL: Capacity = Capacity::new();
+            let (tx, rx) = limited_queue(&DATA);
             let (_client, server) = session(tx).await;
             let peer = server.handle();
             let pump = tokio::spawn(async move { accept_loop(rx, &addr).await });
@@ -436,7 +481,7 @@ mod tests {
                 closed(open(&peer).await).await;
             }
 
-            let (tx, control_rx) = queue("client-web", true);
+            let (tx, control_rx) = limited_queue(&CONTROL);
             let (_control_client, control) = session(tx).await;
             let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let control_addr = control_listener.local_addr().unwrap().to_string();
@@ -457,7 +502,7 @@ mod tests {
             closed(waiting).await;
             // While both slots are in use a second generation must wait,
             // then close its own channel rather than connect a third bridge.
-            let (tx, next_rx) = queue("share-http", true);
+            let (tx, next_rx) = limited_queue(&DATA);
             let (_new_client, next) = session(tx).await;
             let addr = listener.local_addr().unwrap().to_string();
             let pump2 = tokio::spawn(async move { accept_loop(next_rx, &addr).await });
@@ -571,7 +616,7 @@ mod tests {
             let peer = server.handle();
             let channel = open(&peer).await;
             let stalled = rx.recv().await.unwrap();
-            let body = vec![0; MAX_PENDING_BYTES as usize];
+            let body = vec![0; crate::infra::resources::bridge_backlog() as usize];
             let _ = channel.data(&body[..]).await;
             closed(channel).await;
             stalled.forward("127.0.0.1:0").await.unwrap();

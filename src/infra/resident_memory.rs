@@ -100,30 +100,22 @@ pub(crate) struct ResidentMemorySnapshot {
 #[derive(Clone, Debug)]
 pub(crate) struct ResidentMemoryBudget(Arc<Mutex<ResidentMemorySnapshot>>);
 
+static BUDGET: OnceLock<ResidentMemoryBudget> = OnceLock::new();
+
 pub(crate) fn process_resident_memory() -> ResidentMemoryBudget {
-    static BUDGET: OnceLock<ResidentMemoryBudget> = OnceLock::new();
     BUDGET
         .get_or_init(|| {
             let budget = ResidentMemoryBudget::new(None);
-            let limit = std::env::var("TOKENSWITCH_PROCESS_MEMORY_BUDGET_MB")
-                .ok()
-                .and_then(|value| match value.parse::<usize>() {
-                    Ok(0) => None,
-                    Ok(megabytes) => megabytes.checked_mul(1024 * 1024),
-                    Err(_) => {
-                        tracing::warn!("invalid TOKENSWITCH_PROCESS_MEMORY_BUDGET_MB; observing logical memory without a hard process limit");
-                        None
-                    }
-                });
-            let limit = if super::edge::enabled() {
-                Some(limit.unwrap_or(usize::MAX).min(super::edge::PROCESS_BYTES))
-            } else {
-                limit
-            };
-            budget.configure_limit(limit);
+            budget.configure_limit(Some(super::resources::current().process_bytes));
             budget
         })
         .clone()
+}
+
+pub(super) fn resize_process_budget(bytes: usize) {
+    if let Some(budget) = BUDGET.get() {
+        budget.configure_limit(Some(bytes));
+    }
 }
 
 impl ResidentMemoryBudget {

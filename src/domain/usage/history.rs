@@ -116,6 +116,12 @@ pub(crate) trait UsageHistory: std::fmt::Debug + Send + Sync {
         false
     }
 
+    // Returns a superset in creation-time order. Only a pinned snapshot
+    // can safely narrow the scan before the report's start-time filters.
+    fn report_selection(&self, _from: u128, _to: u128) -> Result<UsageSelection> {
+        Ok(UsageSelection::default())
+    }
+
     fn snapshot(&self) -> Result<std::sync::Arc<dyn UsageHistory>>;
     fn visit(
         &self,

@@ -819,9 +819,7 @@ pub fn app_router(state: ServerState) -> Router {
     }
     // Observe the transport headers before ingress verification strips them.
     // Cover fallback assets served through the client-web tunnel as well.
-    if crate::infra::edge::enabled() {
-        app = app.layer(middleware::from_fn(edge::finish_tunnel_http));
-    }
+    app = app.layer(middleware::from_fn(edge::finish_tunnel_http));
     app
 }
 
@@ -1168,10 +1166,7 @@ async fn verify_router_ingress(
         request.uri().path(),
         router_declared,
     );
-    let body_limit = if crate::infra::edge::enabled()
-        && context.share_id.is_some()
-        && edge::control_read(&request)
-    {
+    let body_limit = if context.share_id.is_some() && edge::control_read(&request) {
         0
     } else {
         body_limit
@@ -1208,8 +1203,13 @@ async fn verify_router_ingress(
             .unwrap_or_else(|| "/".to_string());
         let (parts, body) = request.into_parts();
         let read = axum::body::to_bytes(body, body_limit);
-        let result = if crate::infra::edge::enabled() {
-            match tokio::time::timeout(std::time::Duration::from_secs(15), read).await {
+        let deadline = 15
+            + 2 * (body_limit / crate::infra::resources::MIB)
+                .saturating_sub(1)
+                .min(120);
+        let result =
+            match tokio::time::timeout(std::time::Duration::from_secs(deadline as u64), read).await
+            {
                 Ok(result) => result,
                 Err(_) => {
                     record_ingress_rejection(
@@ -1222,10 +1222,7 @@ async fn verify_router_ingress(
                     );
                     return StatusCode::REQUEST_TIMEOUT.into_response();
                 }
-            }
-        } else {
-            read.await
-        };
+            };
         let body = match result {
             Ok(body) => body,
             Err(error) => {
@@ -1407,7 +1404,7 @@ fn router_declared_body_limit(headers: &axum::http::HeaderMap) -> Option<usize> 
 ///
 /// - Router 声明了 → `min(本地上限, 声明值)`。Router 调大后 Client 自动跟随，
 ///   卖家的本地上限仍是不可逾越的天花板。
-/// - Router 未声明（旧版 Router）→ 沿用历史硬编码档位，行为不变。
+/// - Router 未声明（旧版 Router）→ 取本地上限和旧版上限的较小值。
 fn resolve_router_ingress_body_limit(
     limits: &crate::domain::settings::config::RequestBodyLimits,
     path: &str,
@@ -1415,10 +1412,9 @@ fn resolve_router_ingress_body_limit(
 ) -> usize {
     match declared {
         Some(declared) => limits.for_path(path).min(declared),
-        None if crate::infra::edge::enabled() => limits
+        None => limits
             .for_path(path)
             .min(legacy_router_ingress_body_limit(path)),
-        None => legacy_router_ingress_body_limit(path),
     }
 }
 
@@ -3080,9 +3076,22 @@ mod grok_catalog_provider_tests {
     }
 
     #[tokio::test]
-    async fn alpine_profile_lifetime_and_cancellation() {
-        use crate::infra::edge::{self, Work};
-        if !edge::enabled() {
+    async fn bounded_lifetime_and_cancellation() {
+        use crate::infra::resources::{self, Work};
+        // Exercise a real single-slot controller, isolated from other tests.
+        if std::env::var("TOKENSWITCH_TEST_SINGLE_SLOT").is_err() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["bounded_lifetime_and_cancellation", "--nocapture"])
+                .env("TOKENSWITCH_TEST_SINGLE_SLOT", "1")
+                .env("TOKENSWITCH_MEMORY_LIMIT_MB", "128")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
             return;
         }
         let state = catalog_test_state("edge-lease");
@@ -3098,7 +3107,7 @@ mod grok_catalog_provider_tests {
         let permit = super::edge::admit(&state, &mut request, 4).unwrap();
         drop(request);
         let response = super::edge::hold(Body::from("hello").into_response(), permit);
-        assert!(edge::start(Work::Inference).is_err());
+        assert!(resources::start(Work::Inference).is_err());
         let mut control = Request::builder()
             .uri("/_share-router/share-runtime?shareId=test")
             .body(Body::empty())
@@ -3121,7 +3130,17 @@ mod grok_catalog_provider_tests {
         *control.method_mut() = axum::http::Method::GET;
         *control.uri_mut() = "/_share-router/model-health".parse().unwrap();
         assert!(super::edge::admit(&state, &mut control, 4).is_err());
-        drop(response);
+        let query = resources::start(Work::Dashboard).unwrap();
+        let background = resources::start(Work::Background).unwrap();
+        let waiting = tokio::spawn(resources::password(20));
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        assert!(resources::password(20).await.is_err());
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        drop((response, query, background));
+        assert!(resources::password(21).await.is_err());
+        assert!(resources::password(19).await.is_err());
         let (started, ready) = tokio::sync::oneshot::channel();
         let (finish, done) = std::sync::mpsc::channel();
         let job = tokio::spawn(super::edge::hash_work(None, move || {
@@ -3131,9 +3150,11 @@ mod grok_catalog_provider_tests {
         ready.await.unwrap();
         job.abort();
         let _ = job.await;
-        assert!(edge::start(Work::Inference).is_err());
+        assert!(resources::start(Work::Inference).is_err());
         finish.send(()).unwrap();
-        let _next = edge::password().await.unwrap();
+        let _next = resources::password(resources::password_cost(None))
+            .await
+            .unwrap();
         let dir = state.config_dir.clone();
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
@@ -7084,7 +7105,7 @@ async fn proxy_codex_responses_compact(
 async fn proxy_codex_responses_compact_ws(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    lease: Option<axum::Extension<std::sync::Arc<crate::infra::edge::Permit>>>,
+    lease: Option<axum::Extension<std::sync::Arc<crate::infra::resources::Permit>>>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, InferenceApiError> {
     let request_id = inference_request_id(&headers);
@@ -7102,7 +7123,7 @@ async fn proxy_codex_responses_compact_ws(
 async fn proxy_codex_responses_ws(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    lease: Option<axum::Extension<std::sync::Arc<crate::infra::edge::Permit>>>,
+    lease: Option<axum::Extension<std::sync::Arc<crate::infra::resources::Permit>>>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, InferenceApiError> {
     let request_id = inference_request_id(&headers);

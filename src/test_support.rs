@@ -22,7 +22,7 @@ pub(crate) fn tunnel_http_fixture_router(finish: bool) -> axum::Router {
     });
     if finish {
         app.layer(axum::middleware::from_fn(
-            crate::api::edge::finish_tunnel_http,
+            crate::api::edge::finish_busy_tunnel,
         ))
     } else {
         app

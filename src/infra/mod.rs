@@ -1,11 +1,11 @@
 pub mod backup;
 pub mod credentials;
-pub mod edge;
 pub mod http;
 pub mod network_identity;
 pub mod public_ip;
 pub(crate) mod resident_flights;
 pub(crate) mod resident_memory;
+pub mod resources;
 pub mod startup;
 pub mod storage;
 pub mod time;

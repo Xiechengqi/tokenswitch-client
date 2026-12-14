@@ -33,11 +33,7 @@ impl CatalogFetchMemory {
     }
 
     pub(crate) fn parsing(&self, body: &[u8]) -> Option<ResidentMemoryReservation> {
-        let working = if super::edge::enabled() {
-            super::resident_memory::json_parse_working_bytes(body)
-        } else {
-            body.len().saturating_mul(256)
-        };
+        let working = super::resident_memory::json_parse_working_bytes(body);
         self.parent.reserve(working.saturating_add(64 * 1024))
     }
 
@@ -111,8 +107,8 @@ mod tests {
 
     #[test]
     fn catalog_memory_distinguishes_structures_from_quoted_text() {
-        let parent = ResidentMemoryBudget::new(Some(super::super::edge::PROCESS_BYTES));
-        let size = super::super::edge::MIB * 2;
+        let parent = ResidentMemoryBudget::new(Some(24 * super::super::resources::MIB));
+        let size = super::super::resources::MIB * 2;
         let fetch = CatalogFetchMemory::new(parent.clone(), size).unwrap();
         let mut catalog = br#"{"models":[{"id":"normal"}],"info":""}"#.to_vec();
         catalog.splice(
@@ -120,10 +116,7 @@ mod tests {
             std::iter::repeat_n(b',', size - catalog.len()),
         );
         assert_eq!(catalog.len(), size);
-        assert_eq!(
-            fetch.parsing(&catalog).is_some(),
-            super::super::edge::enabled()
-        );
+        assert!(fetch.parsing(&catalog).is_some());
         assert!(fetch.parsing(&b"[0,0],".repeat(size / 6)).is_none());
         assert_eq!(parent.snapshot().used_bytes, size);
     }

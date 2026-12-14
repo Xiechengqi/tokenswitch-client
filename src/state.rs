@@ -9093,7 +9093,8 @@ impl ServerStateInner {
         self: &Arc<Self>,
         backup_id: String,
     ) -> anyhow::Result<crate::infra::backup::BackupRestoreResult> {
-        let _maintenance = crate::infra::edge::start(crate::infra::edge::Work::Maintenance)?;
+        let _maintenance =
+            crate::infra::resources::start(crate::infra::resources::Work::Maintenance)?;
         let _backup_operation = self.backup_operations.lock().await;
         let _references = self.reference_mutations.lock().await;
         let _lifecycle = self.share_lifecycle.lock().await;
@@ -13757,10 +13758,19 @@ impl ServerStateInner {
         static QUERY_SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();
         let queued = Instant::now();
+        // A query owns both slots on one CPU or during memory pressure.
+        // The FIFO semaphore also drains existing parallel reads safely.
+        let units = if crate::infra::resources::current().workers == 1
+            || crate::infra::resources::constrained()
+        {
+            2
+        } else {
+            1
+        };
         let permit = QUERY_SLOTS
-            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(crate::infra::edge::cap(2, 1))))
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
             .clone()
-            .acquire_owned()
+            .acquire_many_owned(units)
             .await
             .context("Usage query slots closed")?;
         Ok((queued, permit))
@@ -22627,13 +22637,12 @@ pub fn notify_router_share_log_sync(state: &ServerState) {
 
 // A full batch also fans out into independent writes on the Router. Leave
 // room for the SSH, control and online request paths between backlog pages.
-const EDGE_LOG_BATCH: usize = 16;
-const EDGE_LOG_PAUSE: Duration = Duration::from_millis(200);
+const MAX_LOG_BATCH: usize = 100;
 
 pub fn spawn_router_share_log_sync_worker(state: ServerState) {
     tokio::spawn(async move {
-        let limit = crate::infra::edge::cap(100, EDGE_LOG_BATCH);
         loop {
+            let limit = crate::infra::resources::sync_plan().0;
             let summary = sync_pending_router_share_logs(state.clone(), limit, false).await;
             if summary.synced >= limit {
                 continue;
@@ -22659,17 +22668,16 @@ pub async fn sync_pending_router_share_logs(
     limit: usize,
     force_retry: bool,
 ) -> RouterLogSyncSummary {
-    if crate::infra::edge::enabled() {
-        sync_edge_log_page(&state, limit, force_retry).await
-    } else {
-        sync_log_page(state, limit, force_retry).await
-    }
+    let (page, pause) = crate::infra::resources::sync_plan();
+    sync_paced_log_page(&state, limit.min(MAX_LOG_BATCH), force_retry, page, pause).await
 }
 
-async fn sync_edge_log_page(
+async fn sync_paced_log_page(
     state: &ServerState,
     limit: usize,
     force_retry: bool,
+    page: usize,
+    pause: Duration,
 ) -> RouterLogSyncSummary {
     // Only the single background worker may wait. A manual retry cannot
     // queue behind it, overlap its selection, or skip the pacing deadline.
@@ -22693,12 +22701,12 @@ async fn sync_edge_log_page(
             tokio::time::sleep_until(next).await;
         }
     }
-    let summary = sync_log_page(state.clone(), limit.min(EDGE_LOG_BATCH), force_retry).await;
-    if summary.attempted >= EDGE_LOG_BATCH {
-        *deadline = Some(Instant::now() + EDGE_LOG_PAUSE);
+    let summary = sync_log_page(state.clone(), limit.min(page), force_retry).await;
+    if summary.attempted >= page {
+        *deadline = Some(Instant::now() + pause);
         // Partial ACKs retain their per-record retry time. Let the worker
         // examine the next eligible page without waiting for the 15s poll.
-        if force_retry || (summary.synced > 0 && summary.synced < EDGE_LOG_BATCH) {
+        if force_retry || (summary.synced > 0 && summary.synced < page) {
             state.notify_router_share_log_sync();
         }
     }
@@ -22781,8 +22789,7 @@ async fn sync_log_page(
             // Only complete, terminal SQLite batches qualify. Partial replies,
             // failures, pending attempts and legacy files retain their normal
             // per-record retry and reconciliation path.
-            if crate::infra::edge::enabled()
-                && sent_logs.len() > 1
+            if sent_logs.len() > 1
                 && ack_count == sent_logs.len()
                 && acked.len() == sent_logs.len()
                 && sent_logs.iter().all(|log| {
@@ -28255,7 +28262,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edge_log_sync_pages_share_deadline_and_reject_overlapping_manual_retries() {
+    async fn log_sync_pages_share_deadline_and_reject_overlapping_manual_retries() {
+        const EDGE_LOG_BATCH: usize = 16;
+        async fn sync_edge_log_page(
+            state: &ServerState,
+            limit: usize,
+            force: bool,
+        ) -> RouterLogSyncSummary {
+            sync_paced_log_page(
+                state,
+                limit,
+                force,
+                EDGE_LOG_BATCH,
+                Duration::from_millis(200),
+            )
+            .await
+        }
         let app = Router::new().route(
             "/v1/share-request-logs/batch-sync",
             post(|Json(body): Json<Value>| async move {

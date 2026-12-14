@@ -676,7 +676,7 @@ fn remember_snapshot(key: SnapshotKey, snapshot: Arc<PricingSnapshot>) {
     let mut cache = snapshot_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.len() >= crate::infra::edge::cap(32, 1) {
+    if cache.len() >= crate::infra::resources::price_snapshots() {
         cache.clear();
     }
     cache.insert(key, snapshot);
@@ -697,7 +697,7 @@ fn cached_snapshot(
         let hit = cache.get(&key).cloned();
         // Release the previous tree before reading a different payload.
         // Outstanding attempts retain their own Arc until they finish.
-        if hit.is_none() && crate::infra::edge::enabled() {
+        if hit.is_none() && cache.len() >= crate::infra::resources::price_snapshots() {
             cache.clear();
         }
         hit
@@ -721,17 +721,14 @@ fn cached_snapshot(
     // Coalesce concurrent cold parses on small hosts. Never wait for
     // SQLite while holding either the cache mutex or the parse guard.
     static PARSE: Mutex<()> = Mutex::new(());
-    let _parse = if crate::infra::edge::enabled() {
-        let guard = PARSE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cache = snapshot_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = cache.get(&key) {
-            return Ok(hit.clone());
-        }
-        cache.clear();
-        Some(guard)
-    } else {
-        None
-    };
+    let _parse = PARSE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = snapshot_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
+        return Ok(hit.clone());
+    }
     let snapshot: PricingSnapshot = serde_json::from_str(&json)?;
     drop(json);
     ensure!(

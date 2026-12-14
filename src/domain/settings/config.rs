@@ -320,8 +320,7 @@ fn default_true() -> bool {
 // `min(本地上限, Router 声明上限)`：Router 只能在本地上限之内放宽，
 // 卖家永远保留一个自己说了算的天花板。
 //
-// 默认值取 Router 允许配置的最大档位，因此**开箱即用时 Router settings 直接生效**，
-// 不会出现第二道隐藏的 413。只有明确希望限制内存占用的卖家才需要调小它。
+// 持久化默认值取 Router 允许配置的最大值。生效值还取决于启动时的本机资源上限。
 // 注意：请求体整体驻留内存，峰值 ≈ 上限 × 并发请求数（重试路径还会额外持有一份原始 body）。
 
 /// 单档上限的最小值（MB）。
@@ -413,6 +412,7 @@ impl RequestBodyLimits {
             "/v1/videos" | "/v1/videos/generations" | "/videos/generations" => self.media_bytes,
             _ => self.default_bytes,
         }
+        .min(crate::infra::resources::current().body_bytes)
     }
 }
 
@@ -486,24 +486,12 @@ impl RequestBodyLimitsConfig {
         )
         .unwrap_or(self.memory_budget_mb)
         .clamp(MIN_REQUEST_MEMORY_BUDGET_MB, MAX_REQUEST_MEMORY_BUDGET_MB);
-        // 媒体档不得低于普通档：否则一个图片请求会比同样大小的文本请求先被拒。
+        let limits = crate::infra::resources::limits();
         RequestBodyLimits {
-            default_bytes: crate::infra::edge::cap(
-                mb_to_bytes(default_mb),
-                crate::infra::edge::MIB,
-            ),
-            media_bytes: crate::infra::edge::cap(
-                mb_to_bytes(media_mb.max(default_mb)),
-                crate::infra::edge::MIB,
-            ),
-            image_bytes: crate::infra::edge::cap(
-                mb_to_bytes(image_mb.max(default_mb)),
-                crate::infra::edge::MIB,
-            ),
-            memory_budget_bytes: crate::infra::edge::cap(
-                mb_to_bytes(memory_budget_mb),
-                crate::infra::edge::REQUEST_BYTES,
-            ),
+            default_bytes: mb_to_bytes(default_mb).min(limits.body_bytes),
+            media_bytes: mb_to_bytes(media_mb.max(default_mb)).min(limits.body_bytes),
+            image_bytes: mb_to_bytes(image_mb.max(default_mb)).min(limits.body_bytes),
+            memory_budget_bytes: mb_to_bytes(memory_budget_mb).min(limits.request_bytes),
         }
     }
 }
