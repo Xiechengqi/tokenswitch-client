@@ -3485,6 +3485,7 @@ dependencies = [
  "md5",
  "metrics",
  "metrics-exporter-prometheus",
+ "metrics-util",
  "multer",
  "p256",
  "portable-pty",

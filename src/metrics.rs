@@ -1,20 +1,21 @@
-use std::sync::OnceLock;
+mod summary;
+
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Context;
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use summary::ClientRecorder;
 
 use crate::domain::health::ProviderRequestOutcome;
 use crate::domain::sharing::previous_response_cache::PreviousResponseCacheStats;
 
-static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+static PROMETHEUS_HANDLE: OnceLock<Arc<ClientRecorder>> = OnceLock::new();
 
 pub fn init() -> anyhow::Result<()> {
     if PROMETHEUS_HANDLE.get().is_some() {
         return Ok(());
     }
-    let handle = PrometheusBuilder::new()
-        .install_recorder()
-        .context("install Prometheus metrics recorder")?;
+    let handle = Arc::new(ClientRecorder::new());
+    metrics::set_global_recorder(handle.clone()).context("install Prometheus metrics recorder")?;
     let _ = PROMETHEUS_HANDLE.set(handle);
     describe();
     set_credential_persistence_degraded(false);
@@ -25,7 +26,7 @@ pub fn init() -> anyhow::Result<()> {
 pub fn render() -> String {
     PROMETHEUS_HANDLE
         .get()
-        .map(PrometheusHandle::render)
+        .map(|recorder| recorder.render())
         .unwrap_or_default()
 }
 

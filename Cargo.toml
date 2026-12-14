@@ -46,6 +46,7 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 jsonwebtoken = "9"
 libc = "0.2"
 metrics = "0.24"
+metrics-util = { version = "0.20", default-features = false, features = ["storage"] }
 metrics-exporter-prometheus = { version = "0.17", default-features = false }
 md5 = "0.7"
 multer = "3"
