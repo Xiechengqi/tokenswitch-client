@@ -1851,6 +1851,8 @@ pub(crate) use catalog::{
     store_catalog, store_catalog_payload, store_stale_catalog_payload,
 };
 pub use catalog::{refresh_model_catalog, CATALOG_PATH};
+#[cfg(test)]
+pub(super) use lane::guard_loopback_cooldowns;
 pub(super) use lane::{
     acquire as acquire_lane, check as check_lane, observe_error as observe_lane_error,
     CooldownScope, LaneProfile,

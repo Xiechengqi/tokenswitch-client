@@ -109,6 +109,7 @@ async fn opencode_zen_sse_throttle_preserves_retry_before_and_after_http_commit(
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
+        let _cooldowns = zen::guard_loopback_cooldowns(&origin, "chat-free");
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let options = zen_r6_options(&state, ProxyRoute::CodexResponses, true).await;
         let result = forward_opencode_zen_at(options, &origin).await;

@@ -334,6 +334,26 @@ pub(in crate::proxy) fn observe_error(
         .observe(origin, model, profile, scope, request_id, error);
 }
 
+// Loopback listeners can reuse a port before the previous fixture's
+// Retry-After expires. Keep cooldowns shared throughout each fixture.
+#[cfg(test)]
+pub(in crate::proxy) fn guard_loopback_cooldowns(origin: &str, model: &str) -> impl Drop {
+    let address: std::net::SocketAddr = origin.strip_prefix("http://").unwrap().parse().unwrap();
+    assert!(address.ip().is_loopback());
+
+    struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            COOLDOWNS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .retain(|_, entry| entry.model_key != self.0);
+        }
+    }
+    Guard(key(origin, Some(model), None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,6 +380,35 @@ mod tests {
     }
     fn check(origin: &str, model: &str) -> Result<(), ProxyError> {
         super::check(origin, model, LaneProfile::default())
+    }
+
+    #[test]
+    fn zen_loopback_guard_isolates_port_reuse_without_resetting_other_cooldowns() {
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", first.local_addr().unwrap());
+        let other = format!("http://{}", second.local_addr().unwrap());
+        let _other_origin = guard_loopback_cooldowns(&other, "chat-free");
+        let _other_model = guard_loopback_cooldowns(&origin, "another-model");
+        let throttle = ProxyError::rate_limited("fixture", 60);
+        observe_error(&other, "chat-free", &throttle);
+        observe_error(&origin, "another-model", &throttle);
+        {
+            let _fixture = guard_loopback_cooldowns(&origin, "chat-free");
+            super::observe_error(
+                &origin,
+                "chat-free",
+                LaneProfile::default(),
+                CooldownScope::RequestProfile,
+                "gate",
+                &throttle,
+            );
+            observe_error(&origin, "chat-free", &throttle);
+            assert_eq!(check(&origin, "chat-free").unwrap_err().status, 429);
+        }
+        check(&origin, "chat-free").unwrap();
+        assert_eq!(check(&other, "chat-free").unwrap_err().status, 429);
+        assert_eq!(check(&origin, "another-model").unwrap_err().status, 429);
     }
 
     #[test]

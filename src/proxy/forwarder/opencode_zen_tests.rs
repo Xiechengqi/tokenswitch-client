@@ -668,6 +668,7 @@ async fn opencode_zen_loopback_rate_limit_is_not_replayed_or_leaked() {
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
+    let _cooldowns = super::super::opencode_zen::guard_loopback_cooldowns(&origin, "chat-free");
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -1155,6 +1156,7 @@ async fn opencode_zen_request_gate_does_not_poison_other_profiles_or_replay_gene
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
+    let _cooldowns = zen::guard_loopback_cooldowns(&origin, "chat-free");
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     for (index, tool, expected_calls, status) in [
         (0, "gate_probe", 1, 429),
@@ -1254,6 +1256,7 @@ async fn opencode_zen_multiagent_aliases_complete_tools_history_and_all_wires() 
                 }));
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let origin = format!("http://{}", listener.local_addr().unwrap());
+                let _cooldowns = zen::guard_loopback_cooldowns(&origin, model);
                 let server =
                     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
                 let spawn = if namespaced {
