@@ -1,7 +1,7 @@
 //! The existence of the pending directory is the commit boundary. The caller
 //! holds the data-directory lock and serializes backup and store mutations.
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::fs::File;
+use std::io;
 
 use anyhow::ensure;
 use sha2::{Digest, Sha256};
@@ -205,31 +205,7 @@ fn stage_file(source: &Path, incoming: &Path, file: &BackupFile) -> anyhow::Resu
         fs::symlink_metadata(&path)?.is_file(),
         "invalid backup source"
     );
-    let input = File::open(&path)?;
-    let actual = input.metadata()?.len();
-    ensure!(
-        actual == file.size_bytes,
-        "backup file size mismatch: manifest={}, actual={actual}",
-        file.size_bytes
-    );
-    let destination = incoming.join(relative);
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut output = options.open(&destination)?;
-    let copied = io::copy(
-        &mut input.take(file.size_bytes.saturating_add(1)),
-        &mut output,
-    )?;
-    ensure!(
-        copied == file.size_bytes,
-        "backup file changed during staging"
-    );
-    output.sync_all()?;
+    file_copy::stage(&path, &incoming.join(relative), Some(file.size_bytes))?;
     sync_directory(&dest)
 }
 

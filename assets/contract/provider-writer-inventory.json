@@ -41,7 +41,7 @@
     },
     {
       "path": "src/infra/backup.rs",
-      "sha256": "a3f12623bf0cb300aa3e6e21db146175d95857ca003c0a717d5a9abf6dda16d3"
+      "sha256": "407086709d6488345f08ea31ac69a081d68eb05f387f6fd40bfd52e374a0736e"
     },
     {
       "path": "src/infra/credentials.rs",

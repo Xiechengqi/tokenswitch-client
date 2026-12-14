@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use crate::infra::time::now_ms;
 
+mod file_copy;
 mod restore;
 pub use restore::{recover_interrupted_restore, restore_pending, restore_replacement_not_started};
 
@@ -107,18 +108,13 @@ fn create_backup_inner(
                     .with_context(|| format!("create backup directory {}", parent.display()))?;
                 set_private_directory_permissions(parent)?;
             }
-            fs::copy(&source, &destination).with_context(|| {
+            let size_bytes = file_copy::stage(&source, &destination, None).with_context(|| {
                 format!(
                     "copy backup file {} to {}",
                     source.display(),
                     destination.display()
                 )
             })?;
-            set_private_file_permissions(&destination)?;
-            fs::File::open(&destination)
-                .with_context(|| format!("open backup file {} for sync", destination.display()))?
-                .sync_all()
-                .with_context(|| format!("sync backup file {}", destination.display()))?;
             for parent in destination
                 .ancestors()
                 .skip(1)
@@ -126,9 +122,6 @@ fn create_backup_inner(
             {
                 crate::infra::storage::sync_directory(parent)?;
             }
-            let size_bytes = fs::metadata(&destination)
-                .with_context(|| format!("stat backup file {}", destination.display()))?
-                .len();
             files.push(BackupFile {
                 file_name: file_name.to_string(),
                 size_bytes,
@@ -280,16 +273,6 @@ fn set_private_directory_permissions(path: &Path) -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("chmod 0700 {}", path.display()))?;
-    }
-    Ok(())
-}
-
-fn set_private_file_permissions(path: &Path) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 0600 {}", path.display()))?;
     }
     Ok(())
 }

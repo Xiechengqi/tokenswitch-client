@@ -365,6 +365,30 @@ pub(crate) fn share_wal_target_bytes() -> u64 {
     (database_cache_kib().clamp(256, 1024) as u64) * 2 * 1024
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn backup_copy_chunk(bytes: u64) -> Option<u64> {
+    let sample = pressure::sample(false);
+    copy_chunk(bytes, limits().current(sample).memory_mib, sample)
+}
+
+#[cfg(target_os = "linux")]
+fn copy_chunk(bytes: u64, memory_mib: usize, sample: pressure::Sample) -> Option<u64> {
+    let mib = MIB as u64;
+    let budget = (memory_mib as u64).saturating_mul(mib);
+    let available = sample.available.unwrap_or(budget).min(budget);
+    // A copy can populate both source and destination caches. Leave
+    // small files alone and scale the advice interval with usable RAM.
+    if bytes < (available / 2).max(8 * mib) {
+        return None;
+    }
+    let step_mib = if sample.constrained() {
+        1
+    } else {
+        memory_mib.div_ceil(64).clamp(2, 8)
+    };
+    Some(step_mib as u64 * mib)
+}
+
 pub(crate) fn price_snapshots() -> usize {
     if constrained() {
         1
@@ -393,6 +417,23 @@ pub(crate) fn sync_plan() -> (usize, Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn backup_advice_scales_with_budget_and_pressure() {
+        let mib = MIB as u64;
+        let quiet = pressure::Sample::default();
+        let pressure = pressure::Sample {
+            available: Some(20 * mib),
+            ..quiet
+        };
+        assert_eq!(copy_chunk(128 * mib, 1024, quiet), None);
+        assert_eq!(copy_chunk(128 * mib, 128, quiet), Some(2 * mib));
+        assert_eq!(copy_chunk(128 * mib, 256, quiet), Some(4 * mib));
+        assert_eq!(copy_chunk(2048 * mib, 4096, quiet), Some(8 * mib));
+        assert_eq!(copy_chunk(128 * mib, 1024, pressure), Some(mib));
+        assert_eq!(copy_chunk(1024, 128, pressure), None);
+    }
 
     fn password_pools() -> Pools {
         let mut capacity = *limits();
