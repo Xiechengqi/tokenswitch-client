@@ -37,6 +37,12 @@ pub struct UiSettingsStore {
     pub value: Value,
 }
 
+fn supported_language(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|lang| matches!(*lang, "zh" | "zh-TW" | "en" | "ja"))
+}
+
 impl UiSettingsStore {
     pub fn load_or_default(config_dir: &Path) -> anyhow::Result<Self> {
         let path = ui_settings_path(config_dir);
@@ -67,13 +73,18 @@ impl UiSettingsStore {
     // Console bootstrap only needs the current workspace's language, not a
     // merged copy of the entire settings document.
     pub fn language(&self) -> &str {
-        match self.value.get("language").and_then(Value::as_str) {
-            Some(lang @ ("zh" | "zh-TW" | "en" | "ja")) => lang,
-            _ => DEFAULT_UI_LANGUAGE,
-        }
+        self.value
+            .get("language")
+            .and_then(supported_language)
+            .unwrap_or(DEFAULT_UI_LANGUAGE)
     }
 
     pub fn for_frontend(&self) -> Value {
+        // A new workspace has no ui-settings.json. Its default Value::Null
+        // would replace the entire defaults object during a recursive merge.
+        if self.value.is_null() {
+            return default_ui_settings();
+        }
         merge_json_values(default_ui_settings(), self.value.clone())
     }
 
@@ -489,6 +500,16 @@ fn merge_json_values(base: Value, patch: Value) -> Value {
     }
 }
 
+pub fn is_workspace_settings_patch(patch: &Value) -> bool {
+    patch.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| match key.as_str() {
+            "oauthQuotaRefreshIntervalMinutes" | "oauthQuotaRefreshTimeoutSeconds" => true,
+            "language" => supported_language(value).is_some(),
+            _ => false,
+        })
+    })
+}
+
 pub fn settings_patch_from_args(args: &Value) -> Result<Value, String> {
     let patch = args
         .get("settings")
@@ -671,6 +692,10 @@ mod tests {
 
     #[test]
     fn for_frontend_applies_defaults() {
+        assert_eq!(
+            UiSettingsStore::default().for_frontend(),
+            default_ui_settings()
+        );
         let store = UiSettingsStore {
             value: json!({ "commonConfigConfirmed": true }),
         };

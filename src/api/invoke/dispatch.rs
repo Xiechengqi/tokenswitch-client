@@ -317,17 +317,10 @@ async fn web_invoke_dispatch(
             let patch =
                 ui_settings::settings_patch_from_args(&args).map_err(ApiError::bad_request)?;
             if state.market_workspace.access().1.is_some()
-                && !patch.as_object().is_some_and(|obj| {
-                    obj.keys().all(|key| {
-                        matches!(
-                            key.as_str(),
-                            "oauthQuotaRefreshIntervalMinutes" | "oauthQuotaRefreshTimeoutSeconds"
-                        )
-                    })
-                })
+                && !ui_settings::is_workspace_settings_patch(&patch)
             {
                 return Err(ApiError::forbidden(
-                    "only workspace quota preferences can be changed",
+                    "only workspace quota preferences and a supported language can be changed",
                 ));
             }
             let updates_log_config = patch.get("logConfig").is_some();

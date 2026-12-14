@@ -3705,6 +3705,58 @@ mod grok_catalog_provider_tests {
                 assert!(payload.get("maintenance").is_none());
             }
         }
+        // A new lease has no settings file. Only workspace preferences may
+        // be persisted, even when a valid language accompanies a host field.
+        for (command, args, expected, language) in [
+            ("get_settings", json!({}), StatusCode::OK, Some("zh")),
+            (
+                "save_settings",
+                json!({"settings":{"language":"ja"}}),
+                StatusCode::OK,
+                None,
+            ),
+            (
+                "save_settings",
+                json!({"settings":{"language":"other"}}),
+                StatusCode::FORBIDDEN,
+                None,
+            ),
+            (
+                "save_settings",
+                json!({"settings":{"language":"en","backupRetainCount":10}}),
+                StatusCode::FORBIDDEN,
+                None,
+            ),
+            ("get_settings", json!({}), StatusCode::OK, Some("ja")),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/web-api/invoke/{command}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(args.to_string()))
+                .unwrap();
+            let request = signed_catalog_request(
+                request,
+                &unique_test_ingress_request_id("workspace-settings"),
+                None,
+                crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+                chrono::Utc::now().timestamp_millis(),
+                &format!("{alias}.router.test"),
+                tenant,
+            )
+            .await;
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{command}");
+            if let Some(lang) = language {
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let settings: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(settings["language"], lang);
+                assert!(settings.get("backupRetainCount").is_none());
+                assert!(settings.get("upgradePolicy").is_none());
+            }
+        }
         let policy = crate::domain::settings::config::UpgradePolicyConfig {
             auto_upgrade_enabled: true,
             auto_upgrade_check_interval_minutes: 27,
