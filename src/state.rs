@@ -172,6 +172,7 @@ mod provider_bundle;
 pub(crate) mod provider_model_menu;
 mod share_capability;
 mod share_value_quota;
+mod usage_finalizers;
 
 pub(crate) use grok_media_resident::GrokMediaMemoryCapacity;
 use grok_media_resident::GrokMediaResidentSnapshot;
@@ -1056,6 +1057,7 @@ pub struct ServerStateInner {
     managed_auth_operations: AsyncMutex<()>,
     codex_active_account_operations: RwLock<()>,
     usage_persistence: StorePersistenceCoordinator,
+    usage_finalizers: usage_finalizers::UsageFinalizers,
     pub(crate) usage: RwLock<UsageStore>,
     pub(crate) usage_dashboard: crate::api::usage::DashboardQueue,
     shares_persistence: StorePersistenceCoordinator,
@@ -6450,6 +6452,7 @@ impl ServerStateInner {
         expected_policy: Option<ui_settings::BackupPolicy>,
     ) -> anyhow::Result<Option<crate::infra::backup::BackupManifest>> {
         let _backup_operation = self.backup_operations.lock().await;
+        self.usage_finalizers.drain().await;
         let _references = self.reference_mutations.lock().await;
         let _provider_commit = self.provider_commits.lock().await;
         let _workspace_transaction = self.codex_workspace_rebind_transactions.lock().await;
@@ -7675,6 +7678,7 @@ impl ServerStateInner {
             managed_auth_operations: AsyncMutex::new(()),
             codex_active_account_operations: RwLock::new(()),
             usage_persistence: StorePersistenceCoordinator::default(),
+            usage_finalizers: usage_finalizers::UsageFinalizers::default(),
             usage: RwLock::new(usage),
             usage_dashboard: Default::default(),
             shares_persistence: StorePersistenceCoordinator::default(),
@@ -9128,6 +9132,7 @@ impl ServerStateInner {
         let _maintenance =
             crate::infra::resources::start(crate::infra::resources::Work::Maintenance)?;
         let _backup_operation = self.backup_operations.lock().await;
+        self.usage_finalizers.drain().await;
         let _references = self.reference_mutations.lock().await;
         let _lifecycle = self.share_lifecycle.lock().await;
         let _provider_commit = self.provider_commits.lock().await;

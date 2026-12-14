@@ -457,7 +457,7 @@ impl RequestAuditLifecycle {
                 let started_at_ms = self.started_at_ms;
                 let completed_at_ms = crate::infra::time::now_ms();
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move {
+                    runtime.spawn(self.state.track_usage_finalizer(async move {
                         state
                             .finalize_usage_request_lifecycle(
                                 app,
@@ -472,7 +472,7 @@ impl RequestAuditLifecycle {
                                 failure_kind,
                             )
                             .await;
-                    });
+                    }));
                 }
             }
         }

@@ -98,6 +98,8 @@ SQLite schema v3 另增 USD 等值 snapshots／coverage／attempts／revisions�
 
 ## 5. 备份
 
+HTTP 响应结束或被丢弃时，Client 在启动异步用量结算前登记该任务。创建备份和恢复时，先等待此前登记的任务结束，再获取各存储的写锁。恢复前的安全备份会保留这些任务已成功写入的记录。后续新登记的任务不延长本次等待，仍按原有存储锁顺序写入。等待被取消时，下一次操作会继续等待尚未结束的任务。此机制不替代持久化、账本校验或故障恢复。
+
 实现见 `src/infra/backup.rs`：
 
 - 目录 `backups/`，每个备份带 `manifest.json`
