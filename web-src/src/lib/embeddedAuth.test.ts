@@ -116,3 +116,18 @@ it("coalesces concurrent initialization and discards late credentials after logo
   await Promise.all([first, second]);
   expect(embeddedSessionToken()).toBeNull();
 });
+
+it("reports tenant readiness only once after exchange and explicit context confirmation", async () => {
+  const auth = await import("./embeddedAuth");
+  const ready = auth.initializeEmbeddedAuth();
+  const nonce = parent.postMessage.mock.calls[0][0].nonce;
+  auth.reportTenantReady("lease");
+  expect(parent.postMessage).toHaveBeenCalledTimes(1);
+  ticket(nonce);
+  await ready;
+  expect(parent.postMessage).toHaveBeenCalledTimes(1);
+  auth.reportTenantReady("lease");
+  auth.reportTenantReady("lease");
+  expect(parent.postMessage).toHaveBeenCalledTimes(2);
+  expect(parent.postMessage).toHaveBeenLastCalledWith({ type: "cc-client-workspace-ready", nonce, leaseId: "lease" }, origin);
+});

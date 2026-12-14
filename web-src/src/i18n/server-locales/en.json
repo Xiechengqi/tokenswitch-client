@@ -1,4 +1,15 @@
 {
+  "tenantSetup": {
+    "title": "Set up your workspace",
+    "account": "Add your own model account or API key.",
+    "share": "Configure a Share for your Provider and save it.",
+    "connect": "Open your Share in Router to copy its API URL and key.",
+    "add": "Add Provider",
+    "configure": "Configure Share",
+    "api": "API and key",
+    "fallback": "Open Router → Clients → Mine to access your Share.",
+    "sync": "Check the Share sync status before connecting."
+  },
   "providerEdit": {
     "bailianCn": "Bailian · China",
     "bailianGlobal": "Bailian · International",

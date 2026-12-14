@@ -1,4 +1,15 @@
 {
+  "tenantSetup": {
+    "title": "ワークスペースの設定",
+    "account": "モデルのアカウントまたは API キーを追加します。",
+    "share": "プロバイダーを選び、Share を設定して保存します。",
+    "connect": "Router で Share を開き、API URL とキーをコピーします。",
+    "add": "プロバイダーを追加",
+    "configure": "Share を設定",
+    "api": "API とキー",
+    "fallback": "Router → Client → 自分の項目で Share を確認してください。",
+    "sync": "Share の同期状態を確認してください。"
+  },
   "providerEdit": {
     "bailianCn": "百錬 · 中国",
     "bailianGlobal": "百錬 · 国際",

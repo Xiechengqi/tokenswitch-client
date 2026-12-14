@@ -5,6 +5,27 @@ let pending: Promise<void> | null = null;
 let disabled = false;
 let listenerInstalled = false;
 
+let workspaceHandshake: { origin: string; nonce: string; ready?: boolean; provider?: boolean } | undefined;
+
+export function reportTenantProvider(leaseId: string) {
+  const handshake = workspaceHandshake;
+  if (!handshake || handshake.provider || !embeddedSessionToken()) return;
+  handshake.provider = true;
+  window.parent.postMessage({
+    type: "cc-client-workspace-provider", nonce: handshake.nonce, leaseId,
+  }, handshake.origin);
+}
+
+/** A ticket exchange alone does not establish that the tenant UI is usable. */
+export function reportTenantReady(leaseId: string) {
+  const handshake = workspaceHandshake;
+  if (!handshake || handshake.ready || !embeddedSessionToken()) return;
+  handshake.ready = true;
+  window.parent.postMessage({
+    type: "cc-client-workspace-ready", nonce: handshake.nonce, leaseId,
+  }, handshake.origin);
+}
+
 let standalone = false;
 let enteredStandalone = false;
 /** The alias root resolves the current lease at the Router and resumes its main-origin login. */
@@ -67,6 +88,7 @@ export function clearEmbeddedSession(): void {
   const token = credential?.token;
   credential = null;
   disabled = true;
+  workspaceHandshake = undefined;
   if (token) void fetch("/web-api/auth/router-logout", {
     method: "POST", headers: { [HEADER]: token }, keepalive: true,
   }).catch(() => undefined);
@@ -121,13 +143,14 @@ export async function initializeEmbeddedAuth(): Promise<void> {
         const data = await response.json();
         if (!finished && !disabled && typeof data.token === "string" && Number.isFinite(Date.parse(data.expiresAt))) {
           credential = { token: data.token, expiresAt: Date.parse(data.expiresAt) };
+          workspaceHandshake = { nonce, origin };
         }
       } catch { /* A standalone Client login remains available. */ }
       finish();
     };
     const timeout = window.setTimeout(finish, 8_000);
     window.addEventListener("message", onMessage);
-    window.parent.postMessage({ type: "cc-client-login-request", nonce }, origin);
+    window.parent.postMessage({ type: "cc-client-login-request", nonce, workspaceReady: true }, origin);
   }).finally(() => { pending = null; });
   return pending;
 }

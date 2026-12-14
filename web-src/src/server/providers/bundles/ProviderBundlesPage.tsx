@@ -51,6 +51,9 @@ import {
   shareForBundle,
   toggleBundleShare,
 } from "./bundleShare";
+import { isRetiredBundle } from "./bundleCard";
+import { TenantSetup } from "./TenantSetup";
+import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { ProviderBundleCard } from "./ProviderBundleCard";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
 
@@ -128,7 +131,10 @@ export function ProviderBundlesPage({
     url.searchParams.delete("editBundle");
     window.history.replaceState(window.history.state, "", url);
   }, [bundlesQuery.data]);
+  const scope = useWorkspaceScope();
   const bundles = bundlesQuery.data ?? [];
+  const guidedLease = scope.role === "tenant" && bundlesQuery.data && sharesQuery.data &&
+    !sharesQuery.isError && !bundlesQuery.isError ? scope.leaseId : undefined;
   const sensors = useSensors(
     useSensor(PointerSensor, {
       activationConstraint: { distance: 8 },
@@ -358,6 +364,13 @@ export function ProviderBundlesPage({
         </div>
       </div>
 
+      {guidedLease && sharesQuery.data && (
+        <TenantSetup key={guidedLease} leaseId={guidedLease}
+          bundles={bundles.filter(bundle => !isRetiredBundle(bundle))}
+          shares={sharesQuery.data}
+          add={() => setEditing({ mode: "create" })}
+          configure={bundle => setEditing({ mode: "edit", bundle, initialSection: "share" })} />
+      )}
       {bundlesQuery.isLoading ? (
         <div className="flex flex-1 items-center justify-center py-20 text-muted-foreground">
           <LoaderCircle className="mr-2 h-5 w-5 animate-spin" />
@@ -370,7 +383,7 @@ export function ProviderBundlesPage({
             {t("common.retry")}
           </Button>
         </div>
-      ) : bundles.length === 0 ? (
+      ) : !bundles.length && guidedLease ? null : bundles.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center rounded-lg border border-dashed border-border p-10 text-center">
           <div className="mb-4 flex items-center gap-3 opacity-70">
             <ClaudeIcon size={28} />

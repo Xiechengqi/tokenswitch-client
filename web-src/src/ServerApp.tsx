@@ -7,6 +7,7 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { useIsTenant } from "@/lib/workspaceScope";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowLeft,
@@ -59,6 +60,7 @@ export default function ServerApp({
   enableWebTerminal = true,
 }: ServerAppProps = {}) {
   const { t } = useTranslation();
+  const tenant = useIsTenant();
   useOauthQuotaRefreshBridge();
   useProviderHealthRefreshBridge();
   const [currentView, setCurrentView] = useState<View>(() =>
@@ -254,18 +256,23 @@ export default function ServerApp({
       ) : null}
 
       <main className="min-h-0 flex-1 overflow-hidden">
-        <AnimatePresence mode="wait">
-          <motion.div
-            key={currentView}
-            className={cn(!bareTerminal && PAGE_SHELL_CLASS, "h-full")}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
-          >
-            {content}
-          </motion.div>
-        </AnimatePresence>
+        {/* Embedded workspaces must paint even if the browser suspends animations. */}
+        {tenant ? (
+          <div key={currentView} className={cn(PAGE_SHELL_CLASS, "h-full")}>{content}</div>
+        ) : (
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={currentView}
+              className={cn(!bareTerminal && PAGE_SHELL_CLASS, "h-full")}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+            >
+              {content}
+            </motion.div>
+          </AnimatePresence>
+        )}
       </main>
     </div>
   );

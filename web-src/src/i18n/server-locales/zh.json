@@ -1,4 +1,15 @@
 {
+  "tenantSetup": {
+    "title": "配置你的工作区",
+    "account": "添加自己的模型账号或 API Key。",
+    "share": "选择 Provider，配置并保存 Share。",
+    "connect": "在 Router 中打开 Share，复制 API 地址和 Key。",
+    "add": "添加 Provider",
+    "configure": "配置 Share",
+    "api": "API 和 Key",
+    "fallback": "可在 Router → Client → 我的 中查看 Share 接入信息。",
+    "sync": "请先检查 Share 的同步状态。"
+  },
   "providerEdit": {
     "bailianCn": "百炼 · 中国站",
     "bailianGlobal": "百炼 · 国际站",

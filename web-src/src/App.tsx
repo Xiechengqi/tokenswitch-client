@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import { getWebRuntimeContext, WebRuntimeContext, writeToken } from "@/lib/runtime";
 import { clearRouterSessionTokens, SERVER_AUTH_EXPIRED_EVENT } from "@/lib/routerAuth";
-import { initializeEmbeddedAuth, isTenantHost } from "@/lib/embeddedAuth";
+import { initializeEmbeddedAuth, isTenantHost, reportTenantReady } from "@/lib/embeddedAuth";
 import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/workspaceScope";
 
 export default function App() {
@@ -88,6 +88,11 @@ export default function App() {
       };
     return context?.marketListed ? { ...OWNER_SCOPE, marketListed: true } : OWNER_SCOPE;
   }, [context, signOut]);
+  useEffect(() => {
+    if (!error && !policyTarget && context?.mode === "local-admin" &&
+        context.workspaceRole === "tenant" && context.leaseId && context.status !== "workspace_leased")
+      reportTenantReady(context.leaseId);
+  }, [context, error, policyTarget]);
   if (policyTarget) {
     if (!context && !error) return null;
     return <WorkspaceScope.Provider value={scope}>
