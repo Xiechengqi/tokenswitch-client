@@ -89,6 +89,31 @@ fn ack_page_is_atomic_revision_scoped_and_does_not_reexport() {
 }
 
 #[test]
+fn terminal_single_ack_preserves_usage_and_rejects_replayed_revisions() {
+    let mut c = Connection::open_in_memory().unwrap();
+    schema::initialize_schema(&c).unwrap();
+    let mut log = record("req_sole", 41, 100);
+    log.input_tokens = Some(7);
+    log.output_tokens = Some(5);
+    log.total_tokens = Some(12);
+    let tx = c.transaction().unwrap();
+    upsert_usage_row(&tx, &log).unwrap();
+    tx.commit().unwrap();
+    let ids = [(log.request_id.clone(), log.usage_revision)];
+    assert_eq!(acknowledge_in_connection(&mut c, &ids, 150).unwrap(), ids);
+    assert!(acknowledge_in_connection(&mut c, &ids, 250)
+        .unwrap()
+        .is_empty());
+    log.acknowledge_router_revision(150);
+    let stored = load_usage_logs(&c).unwrap();
+    assert_eq!(
+        serde_json::to_value(&stored[0]).unwrap(),
+        serde_json::to_value(log).unwrap()
+    );
+    assert_eq!(next_export_sequence(&c).unwrap(), 42);
+}
+
+#[test]
 fn provider_statistics_use_covering_projection_and_revision_replacement() {
     let mut connection = Connection::open_in_memory().unwrap();
     schema::initialize_schema(&connection).unwrap();
@@ -539,4 +564,73 @@ fn reports_narrow_the_verified_scan_without_losing_skewed_starts() {
         store.query_overview(&left).unwrap().metrics.request_count,
         2
     );
+}
+
+#[test]
+fn verified_watermark_avoids_rescanning_only_the_same_generation() -> anyhow::Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let mut c = Connection::open_in_memory()?;
+    schema::initialize_schema(&c)?;
+    let mut cold = record("req_cold", 91, 1);
+    cold.router_last_synced_at_ms = Some(30);
+    cold.share_id = None;
+    cold.data_source = None;
+    let tx = c.transaction()?;
+    upsert_usage_row(&tx, &cold)?;
+    upsert_usage_row(&tx, &record("req_new", 7, 50))?;
+    bump_repository_generation(&tx)?;
+    tx.commit()?;
+    let verified = validate_payload_digests(&c)?;
+    assert_eq!(verified.max_export_sequence, 91);
+    assert_eq!(next_export_sequence(&c)?, 92);
+    // Verify that the fast path really performs no second history scan.
+    c.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read {
+            table_name: "usage_records",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    assert!(next_export_sequence(&c).is_err());
+    assert_eq!(verified.export_watermark(&c)?, 91);
+    c.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    let tx = c.transaction()?;
+    upsert_usage_row(&tx, &record("req_recovered", 101, 90))?;
+    bump_repository_generation(&tx)?;
+    tx.commit()?;
+    assert_eq!(verified.export_watermark(&c)?, 101);
+    c.execute("DELETE FROM meta WHERE key='repository_generation'", [])?;
+    let unversioned = validate_payload_digests(&c)?;
+    let tx = c.transaction()?;
+    upsert_usage_row(&tx, &record("req_without_version", 103, 91))?;
+    tx.commit()?;
+    assert_eq!(unversioned.export_watermark(&c)?, 103);
+    Ok(())
+}
+
+#[test]
+fn verified_watermark_keeps_sqlite_overflow_and_integrity_checks() -> anyhow::Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    schema::initialize_schema(&c)?;
+    let tx = c.transaction()?;
+    bump_repository_generation(&tx)?;
+    tx.commit()?;
+    assert_eq!(validate_payload_digests(&c)?.export_watermark(&c)?, 0);
+    for sequence in [i64::MAX as u64 - 1, i64::MAX as u64, u64::MAX] {
+        let tx = c.transaction()?;
+        upsert_usage_row(&tx, &record("req_max", sequence, 10))?;
+        bump_repository_generation(&tx)?;
+        tx.commit()?;
+        let verified = validate_payload_digests(&c)?;
+        assert_eq!(verified.max_export_sequence, sequence);
+        if sequence < i64::MAX as u64 {
+            assert_eq!(verified.export_watermark(&c)?, sequence);
+        } else {
+            assert!(next_export_sequence(&c).is_err());
+            assert!(verified.export_watermark(&c).is_err());
+        }
+    }
+    c.execute("UPDATE usage_records SET payload_sha256='corrupt'", [])?;
+    assert!(validate_payload_digests(&c).is_err());
+    Ok(())
 }

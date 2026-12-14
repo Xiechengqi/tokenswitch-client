@@ -176,42 +176,16 @@ pub(super) fn validate_usage_log(connection: &Connection, log: &UsageLog) -> any
 }
 
 pub(super) fn reconcile_usage(connection: &mut Connection) -> anyhow::Result<()> {
-    let mut after = String::new();
-    loop {
-        let transaction = connection.transaction()?;
-        let batch = {
-            let mut statement=transaction.prepare(
-                "SELECT u.request_id,u.payload_json,u.payload_sha256 FROM usage_records u WHERE u.request_id>?1
-                 AND json_extract(u.payload_json,'$.quotaAttribution') IS NOT NULL
-                 AND coalesce(json_extract(u.payload_json,'$.recordKind'),'user_inference')!='health_probe'
-                 AND NOT EXISTS(SELECT 1 FROM quota_usage_entries q WHERE q.request_id=u.request_id AND q.usage_revision>=coalesce(json_extract(u.payload_json,'$.usageRevision'),0))
-                 ORDER BY u.request_id LIMIT 256")?;
-            let rows = statement.query_map([&after], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        if batch.is_empty() {
-            break;
-        }
-        for (id, payload, digest) in batch {
-            ensure!(
-                sha256_hex(payload.as_bytes()) == digest,
-                "Usage SQLite payload digest mismatch"
-            );
-            let log: UsageLog = serde_json::from_str(&payload)?;
-            upsert_log(&transaction, &log)?;
-            after = id;
-        }
-        bump_repository_generation(&transaction)?;
-        transaction.commit()?;
-        crate::infra::startup::advance("quota_reconciliation", 256);
-    }
-    Ok(())
+    history::recover_usage_batches(
+        connection,
+        "quota_reconciliation",
+        "SELECT u.rowid FROM usage_records u WHERE u.request_id>?1
+         AND json_extract(u.payload_json,'$.quotaAttribution') IS NOT NULL
+         AND coalesce(json_extract(u.payload_json,'$.recordKind'),'user_inference')!='health_probe'
+         AND NOT EXISTS(SELECT 1 FROM quota_usage_entries q WHERE q.request_id=u.request_id AND q.usage_revision>=coalesce(json_extract(u.payload_json,'$.usageRevision'),0))
+         ORDER BY u.request_id LIMIT ?2",
+        |tx, log| upsert_log(tx, &log),
+    )
 }
 
 pub(super) fn recover_pending(connection: &mut Connection) -> anyhow::Result<()> {
@@ -501,6 +475,45 @@ mod tests {
             started_at_ms: 4_123,
         });
         log
+    }
+
+    #[test]
+    fn reconciliation_rolls_back_the_bad_page_then_resumes_in_request_order() -> anyhow::Result<()>
+    {
+        let mut connection = Connection::open_in_memory()?;
+        initialize_schema(&connection)?;
+        let mut ledger = QuotaUsageLedger::default();
+        ledger.begin_collection("opaque", 0);
+        let tx = connection.transaction()?;
+        merge(&tx, &ledger)?;
+        let mut item = log();
+        // Reverse insertion order so that rowid order would be incorrect.
+        for index in (1..=258).rev() {
+            item.request_id = format!("id-{index:03}");
+            upsert_usage_row(&tx, &item)?;
+        }
+        tx.execute(
+            "UPDATE usage_records SET payload_sha256='bad' WHERE request_id='id-258'",
+            [],
+        )?;
+        tx.commit()?;
+        let error = reconcile_usage(&mut connection).unwrap_err();
+        assert!(error.to_string().contains("payload digest mismatch"));
+        assert_eq!(load(&connection)?.watermark, 256);
+        item.request_id = "id-258".into();
+        let tx = connection.transaction()?;
+        upsert_usage_row(&tx, &item)?;
+        tx.commit()?;
+        reconcile_usage(&mut connection)?;
+        reconcile_usage(&mut connection)?;
+        assert_eq!(load(&connection)?.watermark, 258);
+        let correct: u64 = connection.query_row(
+            "SELECT count(*) FROM quota_usage_entries WHERE request_id=printf('id-%03d',watermark)",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(correct, 258);
+        Ok(())
     }
 
     #[test]

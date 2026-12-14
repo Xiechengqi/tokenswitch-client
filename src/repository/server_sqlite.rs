@@ -39,6 +39,7 @@ use payload::{
 };
 use schema::initialize_schema;
 use wal::validate_wal_if_present;
+pub(crate) use wal::RuntimeWal;
 
 pub(crate) const DATABASE_FILE_NAME: &str = "server-store.sqlite3";
 pub(crate) const MARKER_FILE_NAME: &str = "server-store-migration.json";
@@ -805,7 +806,7 @@ fn load_stores(config_dir: &Path, runtime: bool) -> anyhow::Result<Authoritative
     let recovery = verify_committed_database(config_dir, &marker)?;
 
     crate::infra::startup::advance("usage_recovery", 0);
-    history::recover_interrupted(config_dir, recovery)?;
+    history::recover_interrupted(config_dir, &recovery)?;
     retire_legacy_sources(config_dir)?;
     let connection = open_database(&database_path(config_dir), true)?;
     let temporary = temporary_materialization_dir(config_dir);
@@ -852,7 +853,7 @@ fn load_stores(config_dir: &Path, runtime: bool) -> anyhow::Result<Authoritative
             }
             recovered |= usage.quota_ledger.recover_pending();
         }
-        usage.set_export_watermark(history::next_export_sequence(&connection)?.saturating_sub(1));
+        usage.set_export_watermark(recovery.export_watermark(&connection)?);
         if runtime {
             crate::infra::startup::advance("usage_cache", 0);
             history::attach(config_dir, &mut usage)?;
@@ -1088,8 +1089,12 @@ pub(crate) fn persist_shares_with_value_initializations(
     transaction
         .commit()
         .context("commit Share SQLite transaction")?;
-    checkpoint_database(&connection)?;
     observation.succeed();
+    // The transaction is durable. Maintenance must not make a caller retry
+    // a committed Share update or value conversion.
+    if let Err(error) = wal::checkpoint_after_share(connection, config_dir) {
+        tracing::warn!(%error, "could not trim Share WAL after commit");
+    }
     Ok(())
 }
 
@@ -1254,9 +1259,29 @@ pub(crate) fn checkpoint_authority(config_dir: &Path) -> anyhow::Result<()> {
 
 #[derive(Default)]
 struct UsageRecovery {
+    max_export_sequence: u64,
     pending: bool,
     attributed: bool,
     generation: Option<String>,
+}
+
+impl UsageRecovery {
+    fn is_current(&self, connection: &Connection) -> anyhow::Result<bool> {
+        Ok(self.generation.is_some() && self.generation == usage_generation(connection)?)
+    }
+
+    fn export_watermark(&self, connection: &Connection) -> anyhow::Result<u64> {
+        // The startup directory lock excludes other Client writers. Recovery
+        // can still rewrite rows. Never reuse a stale or unversioned maximum.
+        // Preserve SQLite's signed overflow check for the next sequence.
+        if !self.pending
+            && self.max_export_sequence < i64::MAX as u64
+            && self.is_current(connection)?
+        {
+            return Ok(self.max_export_sequence);
+        }
+        Ok(history::next_export_sequence(connection)?.saturating_sub(1))
+    }
 }
 
 fn usage_generation(connection: &Connection) -> anyhow::Result<Option<String>> {
@@ -1329,7 +1354,6 @@ fn verify_committed_database(
 }
 
 fn validate_payload_digests(connection: &Connection) -> anyhow::Result<UsageRecovery> {
-    use crate::domain::usage::store::{UsageOutcome, UsageState};
     let mut recovery = UsageRecovery {
         generation: usage_generation(connection)?,
         ..Default::default()
@@ -1355,11 +1379,13 @@ fn validate_payload_digests(connection: &Connection) -> anyhow::Result<UsageReco
                 let log: UsageLog =
                     serde_json::from_str(payload).context("decode Usage SQLite payload")?;
                 quota::validate_usage_log(connection, &log)?;
+                // Include every row, even acknowledged and non-share records.
+                recovery.max_export_sequence =
+                    recovery.max_export_sequence.max(log.router_export_sequence);
                 // Only an absence observed across every verified row proves
                 // the corresponding recovery scan can have no matches.
                 recovery.attributed |= log.quota_attribution.is_some();
-                recovery.pending |=
-                    log.usage_state == UsageState::Pending || log.outcome == UsageOutcome::Pending;
+                recovery.pending |= log.needs_restart_recovery();
             }
         }
     }
@@ -1994,9 +2020,14 @@ fn open_database(path: &Path, read_only: bool) -> anyhow::Result<Connection> {
     let cache_kib = crate::infra::resources::database_cache_kib();
     connection.pragma_update(None, "cache_size", -cache_kib)?;
     if !read_only {
+        // After a checkpoint SQLite normally reuses a longer WAL in place.
+        // SQLite trims the tail only when the new generation commits. A
+        // crash before that can still leave stale frames. Startup checks
+        // every physical frame, including its salt and rolling digest.
         connection.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
+             PRAGMA journal_size_limit=0;
              PRAGMA wal_autocheckpoint=1000;",
         )?;
     }
@@ -3249,6 +3280,205 @@ mod tests {
         activate_authority(&dir).unwrap();
         fs::write(database_path(&dir), b"not a sqlite database").unwrap();
         assert!(load_authoritative(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn share_commits_survive_wal_recovery_and_online_backup() -> anyhow::Result<()> {
+        let dir = temp_dir("share-wal");
+        refresh_shadow(
+            &dir,
+            ShadowImportInput {
+                providers: &ProviderStore::default(),
+                accounts: &AccountStore::default(),
+                shares: &ShareStore::default(),
+                usage: &UsageStore::default(),
+            },
+        )?;
+        activate_authority(&dir)?;
+        let runtime = RuntimeWal::default();
+        runtime.retain(&dir);
+        let db = database_path(&dir);
+        let wal = db.with_extension("sqlite3-wal");
+        upsert_usage_log(&dir, &usage_log(1))?;
+        let mut prior = fs::metadata(&wal)?.len();
+        for heartbeat in [11, 12] {
+            let shares = ShareStore {
+                last_router_heartbeat_ms: Some(heartbeat),
+                ..Default::default()
+            };
+            persist_shares(&dir, &shares)?;
+            let size = fs::metadata(&wal)?.len();
+            assert!(size > prior, "small Share commit reset a live WAL");
+            prior = size;
+        }
+        validate_wal_if_present(&db)?;
+
+        // Copy only durable files after the final commit, without the
+        // shared-memory index or an orderly last-close checkpoint.
+        let crash = dir.join("crash");
+        fs::create_dir(&crash)?;
+        fs::copy(&db, database_path(&crash))?;
+        fs::copy(&wal, database_path(&crash).with_extension("sqlite3-wal"))?;
+        let backup = dir.join("backup");
+        online_backup(&dir, &database_path(&backup))?;
+        for path in [&crash, &backup] {
+            fs::copy(marker_path(&dir), marker_path(path))?;
+            let state = load_authoritative(path)?;
+            assert_eq!(state.shares.last_router_heartbeat_ms, Some(12));
+            assert_eq!(usage_record_count(path)?, 1);
+        }
+        checkpoint_authority(&dir)?;
+        assert!(!wal.exists() || fs::metadata(&wal)?.len() == 0);
+        assert!(runtime.release());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn large_share_wal_respects_a_reader_then_starts_empty() -> anyhow::Result<()> {
+        let dir = temp_dir("share-bounded-wal");
+        refresh_shadow(
+            &dir,
+            ShadowImportInput {
+                providers: &ProviderStore::default(),
+                accounts: &AccountStore::default(),
+                shares: &ShareStore::default(),
+                usage: &UsageStore::default(),
+            },
+        )?;
+        activate_authority(&dir)?;
+        let runtime = RuntimeWal::default();
+        runtime.retain(&dir);
+        let db = database_path(&dir);
+        let wal = db.with_extension("sqlite3-wal");
+        upsert_usage_log(&dir, &usage_log(1))?;
+        let reader = open_database(&db, true)?;
+        reader.execute_batch("BEGIN; SELECT value FROM meta LIMIT 1;")?;
+        // Exceed even the largest soft budget while staying below SQLite's
+        // automatic checkpoint. Keep an earlier snapshot pinned.
+        let writer = open_database(&db, false)?;
+        writer.execute_batch(
+            "INSERT INTO meta(key,value) VALUES('checkpoint_padding',hex(zeroblob(1100000)));",
+        )?;
+        drop(writer);
+        assert!(fs::metadata(&wal)?.len() > 2 * 1024 * 1024);
+        let commit = |heartbeat| {
+            persist_shares(
+                &dir,
+                &ShareStore {
+                    last_router_heartbeat_ms: Some(heartbeat),
+                    ..Default::default()
+                },
+            )
+        };
+        commit(21)?;
+        assert!(fs::metadata(&wal)?.len() > 2 * 1024 * 1024);
+        validate_wal_if_present(&db)?;
+        let count: i64 = reader.query_row(
+            "SELECT count(*) FROM meta WHERE key='checkpoint_padding'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 0);
+        reader.execute_batch("COMMIT")?;
+        drop(reader);
+        commit(22)?;
+        assert_eq!(fs::metadata(&wal)?.len(), 0, "old WAL generation survived");
+        commit(23)?;
+        assert!((32..512 * 1024).contains(&fs::metadata(&wal)?.len()));
+        validate_wal_if_present(&db)?;
+        assert!(runtime.release());
+        let state = load_authoritative(&dir)?;
+        assert_eq!(state.shares.last_router_heartbeat_ms, Some(23));
+        assert_eq!(usage_record_count(&dir)?, 1);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn idle_wal_handle_survives_reuse_and_does_not_pin_a_backup_or_restore() {
+        let dir = temp_dir("live-wal");
+        let runtime = RuntimeWal::default();
+        runtime.retain(&dir);
+        assert!(!runtime.release());
+        assert!(!database_path(&dir).exists());
+        refresh_shadow(
+            &dir,
+            ShadowImportInput {
+                providers: &ProviderStore::default(),
+                accounts: &AccountStore::default(),
+                shares: &ShareStore::default(),
+                usage: &UsageStore::default(),
+            },
+        )
+        .unwrap();
+        activate_authority(&dir).unwrap();
+        runtime.retain(&dir);
+        let db = database_path(&dir);
+        let wal = db.with_extension("sqlite3-wal");
+
+        for i in 0..8 {
+            upsert_usage_log(&dir, &usage_log(i)).unwrap();
+        }
+        let first_size = fs::metadata(&wal).unwrap().len();
+        assert!(first_size > 32);
+        validate_wal_if_present(&db).unwrap();
+        {
+            let writer = open_database(&db, false).unwrap();
+            let setting = |pragma| {
+                writer
+                    .query_row(pragma, [], |r| r.get::<_, i64>(0))
+                    .unwrap()
+            };
+            assert_eq!(setting("PRAGMA synchronous"), 2);
+            assert_eq!(setting("PRAGMA wal_autocheckpoint"), 1000);
+            let (busy, frames, copied): (i64, i64, i64) = writer
+                .query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+            assert_eq!(busy, 0);
+            assert!(frames > 0 && frames == copied);
+        }
+        upsert_usage_log(&dir, &usage_log(8)).unwrap();
+        assert!((33..first_size).contains(&fs::metadata(&wal).unwrap().len()));
+        validate_wal_if_present(&db).unwrap();
+
+        // Simulate the durable files after abrupt process loss. No SHM or
+        // clean last-close checkpoint can help recover the final revision.
+        let crash = temp_dir("crash-wal");
+        fs::copy(&db, database_path(&crash)).unwrap();
+        fs::copy(&wal, database_path(&crash).with_extension("sqlite3-wal")).unwrap();
+        fs::copy(marker_path(&dir), marker_path(&crash)).unwrap();
+        validate_wal_if_present(&database_path(&crash)).unwrap();
+        let reopened = open_database(&database_path(&crash), false).unwrap();
+        assert_eq!(load_usage_logs(&reopened).unwrap().len(), 9);
+        validate_payload_digests(&reopened).unwrap();
+        drop(reopened);
+
+        let backup = dir.join("copy.sqlite3");
+        online_backup(&dir, &backup).unwrap();
+        assert_eq!(
+            load_usage_logs(&open_database(&backup, true).unwrap())
+                .unwrap()
+                .len(),
+            9
+        );
+        upsert_usage_log(&dir, &usage_log(9)).unwrap();
+        assert!(runtime.release());
+        checkpoint_authority(&dir).unwrap();
+        assert!(!wal.exists() || fs::metadata(&wal).unwrap().len() == 0);
+        fs::rename(&backup, &db).unwrap();
+        runtime.retain(&dir);
+        upsert_usage_log(&dir, &usage_log(10)).unwrap();
+        let records = load_usage_logs(&open_database(&db, true).unwrap()).unwrap();
+        assert_eq!(records.len(), 10);
+        assert!(!records
+            .iter()
+            .any(|log| log.request_id == usage_log(9).request_id));
+        assert!(runtime.release());
+        fs::remove_dir_all(crash).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

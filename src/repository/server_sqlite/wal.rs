@@ -4,6 +4,87 @@ use std::path::Path;
 
 use anyhow::{ensure, Context};
 
+/// Avoid SQLite's last-close checkpoint after each short-lived operation.
+/// This handle never starts a transaction, serves queries or caches rows.
+/// Transactions, automatic checkpoints and backup barriers still belong to
+/// the existing connections. Hold the handle only while serving requests.
+#[derive(Debug, Default)]
+pub(crate) struct RuntimeWal(std::sync::Mutex<Option<rusqlite::Connection>>);
+
+impl RuntimeWal {
+    pub(crate) fn retain(&self, dir: &Path) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            match Self::open(dir) {
+                Ok(handle) => *slot = handle,
+                Err(error) => {
+                    // This optimization is optional. Never bypass an authority
+                    // check or open a missing database with CREATE.
+                    tracing::warn!(%error, "using ordinary SQLite last-close checkpoints");
+                }
+            }
+        }
+    }
+
+    fn open(dir: &Path) -> anyhow::Result<Option<rusqlite::Connection>> {
+        if !super::is_committed(dir)? {
+            return Ok(None);
+        }
+        let db = super::open_database(&super::database_path(dir), true)?;
+        db.pragma_update(None, "cache_size", -64)?;
+        // Opening the file alone does not attach the WAL. Finish the read
+        // before handing control back so a checkpoint can always advance.
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        ensure!(mode == "wal", "expected a committed WAL database");
+        db.query_row("SELECT 1 FROM meta LIMIT 1", [], |_| Ok(()))?;
+        ensure!(db.is_autocommit(), "unexpected read transaction");
+        Ok(Some(db))
+    }
+
+    pub(crate) fn release(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some()
+    }
+}
+
+/// End a growing generation before SQLite normally reuses its pages in
+/// place. A reader can pin pages, and a transaction can cross either
+/// threshold. Keep SQLite's automatic checkpoint as a backstop.
+pub(super) fn checkpoint_after_share(
+    connection: rusqlite::Connection,
+    dir: &Path,
+) -> anyhow::Result<()> {
+    let wal = super::database_path(dir).with_extension("sqlite3-wal");
+    let size = match fs::metadata(wal) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    // Leave half of the 1,000-page interval for intervening writers.
+    // Skip the page-size query below the smallest legal 500-frame WAL.
+    const HALF_INTERVAL: u64 = 500;
+    if size < 32 + HALF_INTERVAL * (24 + 512) {
+        return Ok(());
+    }
+    if size < crate::infra::resources::share_wal_target_bytes() {
+        let page_size: u64 = connection.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        if size < 32 + HALF_INTERVAL * (24 + page_size) {
+            return Ok(());
+        }
+    }
+    // This connection is done writing. Never wait for another lock or
+    // unlink a WAL ourselves. The next Share commit can try again.
+    connection.busy_timeout(std::time::Duration::ZERO)?;
+    let busy: i64 = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        tracing::debug!("deferring Share WAL checkpoint while database is busy");
+    }
+    Ok(())
+}
+
 /// SQLite treats an invalid WAL tail as an incomplete crash write and may
 /// silently ignore it. At an authority/restore boundary every durable frame is
 /// part of the repository, so validate the complete envelope and rolling

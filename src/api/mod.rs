@@ -179,6 +179,7 @@ pub async fn serve(state: ServerState) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("bind {}", state.bind_addr))?;
 
+    state.runtime_wal.retain(&state.config_dir);
     crate::infra::startup::ready();
     let restoring = state.clone();
     tokio::spawn(async move {

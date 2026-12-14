@@ -638,6 +638,21 @@ impl PersistedStateSnapshot for UiSettingsStore {
     }
 }
 
+// Keep the calling task and its writer gates alive until the filesystem
+// operation has returned. On the server's multi-thread runtime Tokio can
+// hand off even its only network worker while this thread verifies SQLite.
+// A current-thread runtime (used by embedded callers) cannot hand off.
+fn blocking_store_operation<T>(operation: impl FnOnce() -> T) -> T {
+    if matches!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::MultiThread
+    ) {
+        tokio::task::block_in_place(operation)
+    } else {
+        operation()
+    }
+}
+
 async fn persist_state_snapshot<T: PersistedStateSnapshot>(
     config_dir: &Path,
     snapshot: T,
@@ -1013,6 +1028,8 @@ pub struct ServerStateInner {
     pub market_workspace: crate::market_lease::Workspace,
     pub bind_addr: SocketAddr,
     pub config_dir: PathBuf,
+    // Drop the handle before the exclusive directory lock.
+    pub(crate) runtime_wal: crate::repository::server_sqlite::RuntimeWal,
     _data_directory_lock: crate::infra::storage::DataDirectoryLock,
     pub web_dist_dir: Option<PathBuf>,
     pub provider_coverage: ProviderCoverage,
@@ -6450,17 +6467,7 @@ impl ServerStateInner {
             return Ok(None);
         }
 
-        // The blocking region retains all the writer gates until the final fsync,
-        // even when the caller disconnects. Tokio replaces the active worker.
-        let copy = || self.copy_consistent_backup(reason, backup_policy.retain_count);
-        if matches!(
-            tokio::runtime::Handle::current().runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::MultiThread
-        ) {
-            tokio::task::block_in_place(copy)
-        } else {
-            copy()
-        }
+        blocking_store_operation(|| self.copy_consistent_backup(reason, backup_policy.retain_count))
     }
 
     fn copy_consistent_backup(
@@ -7646,6 +7653,7 @@ impl ServerStateInner {
             self_weak: weak.clone(),
             bind_addr,
             config_dir,
+            runtime_wal: Default::default(),
             _data_directory_lock: data_directory_lock,
             market_workspace,
             web_dist_dir: cli.resolved_web_dist_dir(),
@@ -8927,6 +8935,18 @@ impl ServerStateInner {
         &self,
         restored_backup: bool,
     ) -> anyhow::Result<()> {
+        let mut started = Instant::now();
+        let mut finish_step = |step: &'static str| {
+            let elapsed = started.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                tracing::info!(
+                    step,
+                    elapsed_ms = elapsed.as_millis(),
+                    "slow store reload step"
+                );
+            }
+            started = Instant::now();
+        };
         if apply_codex_workspace_rebind_transaction(&self.config_dir)
             .context("recover pending Codex workspace rebind transaction before reload")?
         {
@@ -8947,9 +8967,14 @@ impl ServerStateInner {
         let web_session_http_client = build_web_session_http_client()?;
         let reasoning_root_key = crate::infra::credentials::load_root_key(&self.config_dir)
             .context("resolve proxy reasoning bridge root key")?;
-        let mut authoritative = crate::repository::server_sqlite::is_committed(&self.config_dir)?
-            .then(|| crate::repository::server_sqlite::load_runtime(&self.config_dir))
-            .transpose()?;
+        // This can take seconds on a large history. Keep the same integrity,
+        // payload, quota and reference checks as a cold boot.
+        let mut authoritative = blocking_store_operation(|| {
+            crate::repository::server_sqlite::is_committed(&self.config_dir)?
+                .then(|| crate::repository::server_sqlite::load_runtime(&self.config_dir))
+                .transpose()
+        })?;
+        finish_step("load_stores");
         let mut providers = match authoritative.as_mut() {
             Some(stores) => std::mem::take(&mut stores.providers),
             None => ProviderStore::load_runtime_or_default(&self.config_dir)?,
@@ -9004,6 +9029,7 @@ impl ServerStateInner {
                 &mut config,
                 &mut shares,
             )?;
+        finish_step("rebuild_indexes");
         let mut shares_changed = rebased_client_share_subdomains > 0;
         if restored_backup {
             for share in &mut shares.shares {
@@ -9022,6 +9048,7 @@ impl ServerStateInner {
             *self.router_quota_capability.write().await = None;
             shares_changed = true;
         }
+        finish_step("reconcile_quota");
         if let Some(owner_email) = config.share_owner_email() {
             shares_changed |= !shares
                 .bind_all_to_client_owner(owner_email)
@@ -9046,16 +9073,19 @@ impl ServerStateInner {
             persist_state_snapshot(&self.config_dir, config.clone()).await?;
         }
 
+        finish_step("reconcile_shares");
         let web_session_scopes = web_session_scopes_from_store(&providers);
         *self.http_client.write().await = http_client;
         *self.web_session_http_client.write().await = web_session_http_client;
         *self.config.write().await = config;
+        finish_step("publish_config");
         *self.providers.write().await = providers;
         self.web_session_runtime
             .write()
             .await
             .retain_scopes(&web_session_scopes);
         *self.accounts.write().await = accounts;
+        finish_step("publish_providers");
         *self.usage.write().await = usage;
         *self.shares.write().await = shares;
         *self.ui_settings.write().await = ui_settings;
@@ -9063,6 +9093,7 @@ impl ServerStateInner {
             .grok_media_tasks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = grok_media_tasks;
+        finish_step("publish_usage_shares");
         self.config_persistence.mark_published();
         self.accounts_persistence.mark_published();
         self.usage_persistence.mark_published();
@@ -9071,6 +9102,7 @@ impl ServerStateInner {
         self.periodic_backup_wakeup.notify_one();
         crate::proxy::reasoning_bridge::rotate(&reasoning_root_key.key)?;
         self.tunnels.reload_statuses().await?;
+        finish_step("reload_tunnels");
         Ok(())
     }
 
@@ -9128,6 +9160,8 @@ impl ServerStateInner {
         let runtime = tokio::runtime::Handle::current();
         let preflight_rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let rejected = preflight_rejected.clone();
+        // All writer gates are held. No file handle may span replacement.
+        let resume_wal = self.runtime_wal.release();
         let restore_result = tokio::task::spawn_blocking(move || {
             if crate::repository::server_sqlite::is_committed(&config_dir)? {
                 crate::repository::server_sqlite::checkpoint_authority(&config_dir)?;
@@ -9180,7 +9214,10 @@ impl ServerStateInner {
                 if preflight_rejected.load(std::sync::atomic::Ordering::Relaxed)
                     || crate::infra::backup::restore_replacement_not_started(&error) =>
             {
-                return Err(error)
+                if resume_wal {
+                    self.runtime_wal.retain(&self.config_dir);
+                }
+                return Err(error);
             }
             Err(error) => {
                 // Some files may already have been replaced. Never continue
@@ -9204,6 +9241,9 @@ impl ServerStateInner {
         {
             self.begin_shutdown();
             return Err(error.context("failed to reload restored stores"));
+        }
+        if resume_wal {
+            self.runtime_wal.retain(&self.config_dir);
         }
         Ok(result)
     }
@@ -13853,6 +13893,9 @@ impl ServerStateInner {
     ) -> anyhow::Result<Option<crate::domain::health::ProviderHealthSnapshot>> {
         let event_app = observation.app;
         let event_provider_id = observation.provider_id.clone();
+        // Restore holds the usage gate while replacing providers. A queued
+        // probe must not pin the old store or validate against its revision.
+        let _commit = self.usage_persistence.gate.lock().await;
         let providers = self.providers.read().await;
         let Some(provider) = providers.providers.iter().find(|provider| {
             provider.app == observation.app && provider.provider.id == observation.provider_id
@@ -13870,7 +13913,6 @@ impl ServerStateInner {
         if !runtime_matches {
             return Ok(None);
         }
-        let _commit = self.usage_persistence.gate.lock().await;
         let mut candidate = self.usage.read().await.provider_health.clone();
         let previous = candidate.get(event_app, &event_provider_id).cloned();
         let failure_kind = observation.error_category.clone();
@@ -13945,10 +13987,9 @@ impl ServerStateInner {
     }
 
     pub async fn prune_provider_health_snapshots(&self) -> anyhow::Result<bool> {
-        let providers = self.providers.read().await.providers.clone();
         let _commit = self.usage_persistence.gate.lock().await;
         let mut candidate = self.usage.read().await.provider_health.clone();
-        let changed = candidate.retain_providers(&providers);
+        let changed = candidate.retain_providers(&self.providers.read().await.providers);
         if changed {
             let config_dir = self.config_dir.clone();
             let candidate = tokio::task::spawn_blocking(move || {
@@ -22789,8 +22830,7 @@ async fn sync_log_page(
             // Only complete, terminal SQLite batches qualify. Partial replies,
             // failures, pending attempts and legacy files retain their normal
             // per-record retry and reconciliation path.
-            if sent_logs.len() > 1
-                && ack_count == sent_logs.len()
+            if ack_count == sent_logs.len()
                 && acked.len() == sent_logs.len()
                 && sent_logs.iter().all(|log| {
                     eligible_router_share_log(log)
@@ -32108,6 +32148,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_for_restore_does_not_pin_providers_during_health_publication() {
+        let state = test_state();
+        let created = state
+            .upsert_provider_command(
+                AppKind::Codex,
+                test_provider("health-restore", "Health restore"),
+                Some(ProfileId::parse("codex.openai_api_key").unwrap()),
+                None,
+                Some("health-restore-create".to_string()),
+                test_api_key_credential(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let fingerprint = state
+            .provider_runtime_plan(AppKind::Codex, &created.provider.id)
+            .await
+            .unwrap()
+            .health_fingerprint();
+        let observation = healthy_provider_observation(&created, &fingerprint, 1_000);
+
+        // Restore takes the persistence gates before publishing the new stores.
+        let restoring = state.usage_persistence.gate.lock().await;
+        let record = state.record_provider_health_observation(observation);
+        tokio::pin!(record);
+        assert!(futures_util::poll!(&mut record).is_pending());
+        assert!(state.providers.try_write().is_ok());
+        drop(restoring);
+        assert!(record.await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_restore_does_not_pin_stores_during_share_admission() {
+        let state = test_state();
+        let context = UsageLogContext {
+            share_id: Some("removed-during-restore".into()),
+            user_email: Some("buyer@example.test".into()),
+            ..Default::default()
+        };
+        let restoring = state.shares_persistence.gate.lock().await;
+        let admit = state.admit_share_value_text(&context, "model", None, Default::default(), true);
+        tokio::pin!(admit);
+        assert!(futures_util::poll!(&mut admit).is_pending());
+        assert!(state.providers.try_write().is_ok());
+        assert!(state.accounts.try_write().is_ok());
+        assert!(state.usage.try_write().is_ok());
+        drop(restoring);
+        assert!(
+            matches!(admit.await, Err(error) if error.to_string().contains("VALUE_QUOTA_SHARE_REVOKED"))
+        );
+    }
+
+    #[tokio::test]
     async fn provider_health_discards_observations_for_changed_runtime() {
         let state = test_state();
         let created = state
@@ -36578,6 +36671,32 @@ mod tests {
             drop(state);
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn store_verification_yields_the_only_worker_without_releasing_the_gate() {
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let checking = gate.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            let _writer = checking.lock().await;
+            blocking_store_operation(|| {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5))
+                    .expect("single worker must still serve other tasks");
+            });
+        });
+        ready.await.unwrap();
+        let probe = gate.clone();
+        tokio::spawn(async move {
+            assert!(probe.try_lock().is_err());
+            release.send(()).unwrap();
+        })
+        .await
+        .unwrap();
+        task.await.unwrap();
+        assert!(gate.try_lock().is_ok());
     }
 
     #[tokio::test]

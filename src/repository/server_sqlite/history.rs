@@ -410,79 +410,103 @@ impl UsageHistory for SqliteUsageHistory {
     }
 }
 
+/// The rowids are valid only within their selecting transaction. Do not
+/// collect a full page of payloads: a single record may already be large.
+/// Both callers visit request IDs in order, independently of insertion order.
+pub(super) fn recover_usage_batches(
+    connection: &mut Connection,
+    stage: &str,
+    selection: &'static str,
+    mut visit: impl FnMut(&Transaction<'_>, UsageLog) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    const BATCH: i64 = 256;
+    let mut after = String::new();
+    loop {
+        let transaction = connection.transaction()?;
+        let batch = {
+            let mut statement = transaction.prepare(selection)?;
+            let rows = statement.query_map(params![after, BATCH], |row| row.get::<_, i64>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let count = batch.len();
+        let mut read = transaction.prepare(
+            "SELECT request_id,payload_json,payload_sha256 FROM usage_records WHERE rowid=?1",
+        )?;
+        for rowid in batch {
+            let (id, log) = {
+                let mut rows = read.query([rowid])?;
+                let row = rows.next()?.context("missing recovery row")?;
+                let log = decode(row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?)?;
+                (row.get::<_, String>(0)?, log)
+            };
+            ensure!(
+                log.request_id == id && id > after,
+                "invalid recovery request ID"
+            );
+            visit(&transaction, log)?;
+            after = id;
+        }
+        drop(read);
+        bump_repository_generation(&transaction)?;
+        transaction.commit()?;
+        crate::infra::startup::advance(stage, count as u64);
+    }
+}
+
 /// Recover only affected rows. Each batch commits its Usage revision and exact
 /// accounting evidence together and can be resumed after an interrupted boot.
 pub(super) fn recover_interrupted(
     config_dir: &Path,
-    recovery: UsageRecovery,
+    recovery: &UsageRecovery,
 ) -> anyhow::Result<()> {
-    use crate::domain::usage::store::{UsageOutcome, UsageRecordKind, UsageState};
     let mut connection = open_database(&database_path(config_dir), false)?;
     // The startup directory lock excludes competing Client writers. If a
     // repository generation was missing or changed, take the full path.
-    let verified =
-        recovery.generation.is_some() && recovery.generation == usage_generation(&connection)?;
+    let verified = recovery.is_current(&connection)?;
     if !verified || recovery.attributed {
         quota::reconcile_usage(&mut connection)?;
     }
     if verified && !recovery.pending {
         return quota::recover_pending(&mut connection);
     }
-    let mut after = String::new();
     let now = crate::infra::time::now_ms();
     let mut sequence = next_export_sequence(&connection)?.saturating_sub(1);
-    loop {
-        let transaction = connection.transaction()?;
-        let batch = {
-            let mut statement = transaction.prepare(
-                "SELECT request_id,payload_json,payload_sha256 FROM usage_records
-                 WHERE request_id>?1 AND record_kind='user_inference'
-                 AND (json_extract(payload_json,'$.usageState')='pending' OR json_extract(payload_json,'$.outcome')='pending')
-                 ORDER BY request_id LIMIT 256")?;
-            let rows = statement.query_map([&after], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        if batch.is_empty() {
-            break;
-        }
-        for (id, payload, digest) in batch {
-            let mut log = decode(&payload, &digest)?;
-            ensure!(
-                log.record_kind == UsageRecordKind::UserInference,
-                "invalid pending Usage kind"
-            );
-            log.usage_state = UsageState::Interrupted;
-            log.outcome = UsageOutcome::Interrupted;
-            log.failure_kind = Some("server_restarted".into());
-            log.completed_at_ms = now;
-            log.end_to_end_duration_ms = now.saturating_sub(log.started_at_ms);
+    recover_usage_batches(
+        &mut connection,
+        "usage_recovery",
+        "SELECT rowid FROM usage_records
+         WHERE request_id>?1 AND record_kind='user_inference'
+         AND (json_extract(payload_json,'$.usageState')='pending'
+              OR json_extract(payload_json,'$.outcome')='pending'
+              OR (json_extract(payload_json,'$.failureKind')='server_restarted'
+                  AND json_extract(payload_json,'$.streamStatus') IN ('pending','streaming')))
+         ORDER BY request_id LIMIT ?2",
+        |transaction, mut log| {
+            ensure!(log.is_user_inference(), "invalid pending Usage kind");
+            if !log.needs_restart_recovery() {
+                return Ok(());
+            }
+            log.interrupt_for_restart(now);
             log.usage_revision = log
                 .usage_revision
                 .checked_add(1)
                 .context("Usage revision overflow")?;
-            log.reset_router_sync_state();
             sequence = sequence
                 .checked_add(1)
                 .context("Usage export sequence overflow")?;
             log.router_export_sequence = sequence;
-            upsert_usage_row(&transaction, &log)?;
-            quota::upsert_log(&transaction, &log)?;
-            value_quota::evidence::capture_log(&transaction, &log, None)?;
-            capability_context::observe(&transaction, &log)?;
-            value_quota::settle_usage_log_isolated(&transaction, &log)?;
-            market_termination::finalize_log_in(&transaction, &log)?;
-            after = id;
-        }
-        bump_repository_generation(&transaction)?;
-        transaction.commit()?;
-        crate::infra::startup::advance("usage_recovery", 256);
-    }
+            upsert_usage_row(transaction, &log)?;
+            quota::upsert_log(transaction, &log)?;
+            value_quota::evidence::capture_log(transaction, &log, None)?;
+            capability_context::observe(transaction, &log)?;
+            value_quota::settle_usage_log_isolated(transaction, &log)?;
+            market_termination::finalize_log_in(transaction, &log)?;
+            Ok(())
+        },
+    )?;
     quota::recover_pending(&mut connection)?;
     Ok(())
 }

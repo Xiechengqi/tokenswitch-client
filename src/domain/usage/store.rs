@@ -517,6 +517,43 @@ impl UsageLog {
         }
     }
 
+    fn open_text_stream(&self) -> bool {
+        self.is_streaming
+            && self.request_kind == RequestKind::Text
+            && self.media_task_id.is_none()
+            && self.media_status.is_none()
+            && matches!(self.stream_status.as_deref(), Some("pending" | "streaming"))
+    }
+
+    pub(crate) fn needs_restart_recovery(&self) -> bool {
+        self.is_user_inference()
+            && (self.usage_state == UsageState::Pending
+                || self.outcome == UsageOutcome::Pending
+                // Earlier recovery closed Usage but left its stream open.
+                // The Token fact could then reserve this request indefinitely.
+                || (self.usage_state == UsageState::Interrupted
+                    && self.outcome == UsageOutcome::Interrupted
+                    && self.failure_kind.as_deref() == Some("server_restarted")
+                    && self.open_text_stream()))
+    }
+
+    /// The caller owns revision and export sequence allocation. Repairing an
+    /// old restart preserves the original end time and all provider evidence.
+    pub(crate) fn interrupt_for_restart(&mut self, now: u128) {
+        debug_assert!(self.needs_restart_recovery());
+        if self.usage_state == UsageState::Pending || self.outcome == UsageOutcome::Pending {
+            self.usage_state = UsageState::Interrupted;
+            self.outcome = UsageOutcome::Interrupted;
+            self.failure_kind = Some("server_restarted".into());
+            self.completed_at_ms = now;
+            self.end_to_end_duration_ms = now.saturating_sub(self.started_at_ms);
+        }
+        if self.open_text_stream() {
+            self.stream_status = Some("interrupted".into());
+        }
+        self.reset_router_sync_state();
+    }
+
     pub(crate) fn acknowledge_router_revision(&mut self, at: u128) {
         self.router_sync_attempt_count = self.router_sync_attempt_count.saturating_add(1);
         self.router_last_sync_attempt_at_ms = Some(at);
@@ -877,19 +914,12 @@ impl UsageStore {
             .unwrap_or_default();
         let mut replacements = Vec::new();
         for log in &mut self.logs {
-            if log.record_kind != UsageRecordKind::UserInference
-                || (log.usage_state != UsageState::Pending && log.outcome != UsageOutcome::Pending)
-            {
+            if !log.needs_restart_recovery() {
                 continue;
             }
             let previous = log.clone();
-            log.usage_state = UsageState::Interrupted;
-            log.outcome = UsageOutcome::Interrupted;
-            log.failure_kind = Some("server_restarted".to_string());
-            log.completed_at_ms = now;
-            log.end_to_end_duration_ms = now.saturating_sub(log.started_at_ms);
+            log.interrupt_for_restart(now);
             log.usage_revision = log.usage_revision.saturating_add(1);
-            log.reset_router_sync_state();
             export_sequence = export_sequence.saturating_add(1);
             log.router_export_sequence = export_sequence;
             replacements.push((previous, log.clone()));

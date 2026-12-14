@@ -31,6 +31,8 @@ for (const fragment of [
   "PRAGMA trusted_schema=OFF",
   "PRAGMA journal_mode=WAL",
   "PRAGMA synchronous=FULL",
+  "PRAGMA wal_autocheckpoint=1000",
+  "PRAGMA journal_size_limit=0",
   "PRAGMA integrity_check",
   "foreign_key_check",
   "validate_wal_if_present",
@@ -58,6 +60,13 @@ assert(
   wal.includes("validate_wal_if_present") &&
     wal.includes("SQLite WAL checksum mismatch"),
   "SQLite WAL envelope validation is missing",
+);
+assert(
+  wal.includes("super::open_database(&super::database_path(dir), true)") &&
+    wal.includes("db.is_autocommit()") && state.includes("self.runtime_wal.release()") &&
+    state.includes("self.runtime_wal.retain(&self.config_dir)") &&
+    read("src/api/mod.rs").includes("state.runtime_wal.retain(&state.config_dir)"),
+  "only an idle read-only handle may remain in service, and restore must detach it",
 );
 
 assert(

@@ -359,6 +359,12 @@ pub(crate) fn database_cache_kib() -> i32 {
     }
 }
 
+/// Allow twice the current database cache for the WAL, leaving headroom
+/// for concurrent writes before SQLite's automatic checkpoint.
+pub(crate) fn share_wal_target_bytes() -> u64 {
+    (database_cache_kib().clamp(256, 1024) as u64) * 2 * 1024
+}
+
 pub(crate) fn price_snapshots() -> usize {
     if constrained() {
         1
