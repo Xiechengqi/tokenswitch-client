@@ -28,7 +28,17 @@ for path in "$dir" "$bin" "$init"; do
     [ ! -L "$path" ] || fail "Refusing symbolic link $path."
 done
 [ ! -e "$dir/shutdown-latch.json" ] && [ ! -L "$dir/shutdown-latch.json" ] || fail "Router shutdown is latched. Use resume."
-[ ! -e "$init" ] || cmp -s "$init" "$base/$service" || fail "Review the existing OpenRC service before replacement."
+# Only migrate exact known init scripts, leaving local edits untouched.
+legacy_init=60976d916aaa33075d3d850d0ea062116c04103ed2be7f1f86de4291d53a6ea0
+adaptive_init=1da9aed24b73ed881aa22a7f87d62e79c5470ef22bfb5806380c5b1d9e39be85
+replace_init=0
+if [ -e "$init" ] && ! cmp -s "$init" "$base/$service"; then
+    [ "$action" = upgrade ] && [ -f "$init" ] || fail "Review the existing OpenRC service before replacement."
+    case "$(sha256sum <"$init" | cut -d' ' -f1)" in
+        "$legacy_init"|"$adaptive_init") replace_init=1 ;;
+        *) fail "Review the existing OpenRC service before replacement." ;;
+    esac
+fi
 [ "$(sha256sum <"$asset" | cut -d' ' -f1)" = "$expected" ] || fail "Binary checksum mismatch."
 if [ "$action" = upgrade ]; then
     [ "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge 32768 ] || fail "Upgrade deferred due to memory pressure."
@@ -79,7 +89,6 @@ trap 'rm -f "$stage"' EXIT
 cat <"$asset" >"$stage"
 [ "$(sha256sum "$stage" | cut -d' ' -f1)" = "$expected" ] || fail "Binary checksum mismatch."
 chmod 755 "$stage"
-export TOKENSWITCH_RESOURCE_PROFILE=alpine-128
 export TOKENSWITCH_CLIENT_CONFIG_DIR=$dir
 as_owner() {
     su -s /bin/sh -c 'exec "$@"' -- tokenswitch sh "$@" 9>&-
@@ -103,7 +112,11 @@ else
         as_owner "$stage" "$@"
     fi
 fi
-[ -e "$init" ] || install -m 755 "$base/$service" "$init"
+if [ ! -e "$init" ] || [ "$replace_init" = 1 ]; then
+    service_stage=$(mktemp /etc/init.d/.ts-install.XXXXXX)
+    install -m 755 "$base/$service" "$service_stage"
+    mv -f "$service_stage" "$init"
+fi
 if [ ! -f "$bin" ] || [ "$(sha256sum "$bin" | cut -d' ' -f1)" != "$expected" ]; then
     mv -f "$stage" "$bin"
     sync

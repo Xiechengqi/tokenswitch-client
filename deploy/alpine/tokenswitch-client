@@ -1,5 +1,5 @@
 #!/sbin/openrc-run
-description="TokenSwitch Client (single-seller Alpine profile)"
+description="TokenSwitch Client"
 supervisor=supervise-daemon
 command=/usr/local/bin/tokenswitch-client
 command_args="--config-dir /var/lib/tokenswitch-client --host 127.0.0.1 --port 15721 serve"
@@ -10,10 +10,13 @@ respawn_delay=5
 respawn_max=3
 respawn_period=120
 retry="TERM/60"
+# OpenRC creates the root-owned cgroup after sourcing this script.
+# Let the service user traverse it to read the controller limits, even
+# when the installer or operator uses umask 077. Keep daemon files private.
+umask 066
 umask=077
 no_new_privs=yes
 export HOME=/var/lib/tokenswitch-client
-export TOKENSWITCH_RESOURCE_PROFILE=alpine-128
 
 depend() {
     need localmount

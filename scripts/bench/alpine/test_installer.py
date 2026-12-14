@@ -57,6 +57,28 @@ wget() {
             elapsed = int((root / "clock").read_text().split(".")[0]) - 800
             return result.returncode, elapsed, (root / "actions").read_text().splitlines()
 
+    def test_service_allows_cgroup_traversal_and_keeps_daemon_files_private(self):
+        service = Path(__file__).resolve().parents[3] / "deploy/alpine/tokenswitch-client"
+        # OpenRC sources the service before creating its root-owned cgroup.
+        # supervise-daemon applies the separate umask variable to the Client.
+        script = r"""
+set -eu
+umask "$2"
+. "$1"
+umask
+printf '%s\n' "$umask"
+"""
+        for inherited in ("077", "022"):
+            with self.subTest(inherited=inherited):
+                result = subprocess.run(
+                    ["/bin/sh", "-c", script, "openrc", str(service), inherited],
+                    text=True, capture_output=True, timeout=5, check=True,
+                )
+                setup, daemon = (int(mask, 8) for mask in result.stdout.splitlines())
+                self.assertEqual(0o777 & ~setup, 0o711)
+                self.assertEqual(0o666 & ~setup, 0o600)
+                self.assertEqual(daemon, 0o077)
+
     def test_existing_ledger_can_finish_a_slow_cold_start(self):
         self.assertEqual(self.run_case(database=True, ready_at=233), (0, 233, ["update add", "start"]))
 

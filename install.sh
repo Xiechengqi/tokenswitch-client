@@ -6,7 +6,7 @@
 #
 
 # Explicit local Alpine installation. This branch also works under BusyBox ash.
-if [ "${1:-}" = --alpine-128 ]; then
+if [ "${1:-}" = --alpine ] || [ "${1:-}" = --alpine-128 ]; then
     shift
     exec /bin/sh "$(dirname "$0")/deploy/alpine/install.sh" "$@"
 fi
