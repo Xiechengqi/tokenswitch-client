@@ -23,6 +23,8 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$LOG_DIR"
+# Keep compilation outside the service health deadline.
+cargo build --bin tokenswitch-client
 cargo run -- --host "$HOST" --port "$PORT" --config-dir "$CONFIG_DIR" >"$LOG_FILE" 2>&1 &
 PID=$!
 

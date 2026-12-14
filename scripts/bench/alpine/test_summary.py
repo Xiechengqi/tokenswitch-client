@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -28,20 +29,35 @@ def environment(name):
         "router_ssh_tls": True, "provider_refresh": True, "short_matrix": True,
         "reconciled_after_restore": True, "rate_cpu_pct": 40, "rate_cpu_5min_max_pct": 70,
         "ready_6000_max_ms": 5000, "trade_6000_max_ms": 30000, "rate_seconds": 900,
-        "rate_successes": 900, **{stage: report(stage) for stage in DURATIONS},
+        "rate_successes": 900, "rate_missed_slots": 0, "rate_monitor_gaps": 0,
+        "price_activated": True,
+        **{stage: report(stage) for stage in DURATIONS},
     }
 
 
 class Acceptance(unittest.TestCase):
     def test_release_checks_missing_or_short_runs(self):
-        manifest = {"binary_sha256": "a" * 64, "profile": "alpine-128", "apps": ["claude"],
+        manifest = {"binary_sha256": sha256(b"candidate").hexdigest(), "resource_policy": "adaptive", "apps": ["claude"],
                     "environments": [environment("A"), environment("B")]}
         check(manifest)
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"
             path.write_text(json.dumps(manifest))
+            binary = Path(tmp) / "client"
+            binary.write_bytes(b"candidate")
             with self.assertRaises(KeyError):
-                verify_file(path)
+                verify_file(path, binary)
+            for case in manifest["environments"]:
+                raw = Path(tmp) / case["environment"]
+                raw.write_bytes(case["environment"].encode())
+                case.update(raw_file=raw.name, raw_sha256=sha256(raw.read_bytes()).hexdigest())
+            path.write_text(json.dumps(manifest))
+            verify_file(path, binary)
+            binary.write_bytes(b"old-client")
+            with self.assertRaisesRegex(ValueError, "candidate binary"):
+                verify_file(path, binary)
+            with self.assertRaisesRegex(ValueError, "resource policy"):
+                check({**manifest, "profile": "alpine-128"})
         manifest["environments"].pop()
         with self.assertRaises(ValueError):
             check(manifest)
@@ -64,6 +80,56 @@ class Acceptance(unittest.TestCase):
         with self.assertRaises(KeyError):
             stage_result("mixed", incomplete)
 
+    def test_release_requires_full_rate_window_and_price_activation(self):
+        a = environment("A")
+        manifest = {"binary_sha256": "b" * 64, "resource_policy": "adaptive", "apps": ["claude"],
+                    "environments": [a, environment("B")]}
+        for field, invalid in [("rate_seconds", 1800), ("rate_successes", 901),
+                               ("rate_missed_slots", 1), ("rate_missed_slots", False),
+                               ("rate_monitor_gaps", 3), ("rate_monitor_gaps", None),
+                               ("rate_monitor_gaps", False), ("price_activated", False)]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check({**manifest, "environments": [{**a, field: invalid}, environment("B")]})
+        for field in ("rate_missed_slots", "rate_monitor_gaps", "price_activated"):
+            incomplete = a.copy()
+            del incomplete[field]
+            with self.subTest(field=field), self.assertRaises(KeyError):
+                check({**manifest, "environments": [incomplete, environment("B")]})
+
+    def test_rate_counts_late_posts_without_filling_empty_slots(self):
+        def events(starts):
+            rows = [
+                {"stage": "ready", "resource_policy": "adaptive", "memory_bytes": 128 * 1048576,
+                 "body_bytes": 1048576, "workers": 1, "inflight": 1, "ms": 130},
+                {"stage": "login", "ms": 70}, {"stage": "dashboard", "rows": 1, "ms": 10},
+                {"stage": "rate_plan", "slots": 4, "interval_ms": 1000},
+            ]
+            for index, start in enumerate(starts):
+                rows.append({"stage": "post", "bytes": 32768, "code": 200, "ms": 10})
+                rows.append({"stage": "rate_sent", "index": index, "start_us": start})
+            rows.extend([{"stage": "dashboard", "rows": 5, "ms": 12},
+                         {"stage": "verified", "before": 1, "after": 5, "upstream": 4}])
+            return rows
+        on_time = events([0, 1000000, 2000000, 3000000])
+        self.assertEqual(reconcile(on_time)["rate"]["missed_slots"], 0)
+        late = events([100, 2738000, 2800000, 4000000])
+        result = reconcile(late)
+        self.assertEqual(result["ok"], 4)
+        self.assertEqual(result["rate"], {
+            "slots": 4, "interval_ms": 1000, "sent": 4, "missed_slots": 2,
+            "extra_in_slots": 1, "after_window": 1, "max_start_lag_ms": 1738.0,
+        })
+        for index, field, value in [(3, "slots", 5), (3, "interval_ms", 0),
+                                    (5, "index", False), (7, "index", 0),
+                                    (7, "start_us", -1), (9, "start_us", 900000)]:
+            bad = [dict(row) for row in on_time]
+            bad[index][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                reconcile(bad)
+        for index in (3, 7):
+            with self.assertRaises(ValueError):
+                reconcile(on_time[:index] + on_time[index+1:])
+
     def test_transactions(self):
         events = [{"stage": "ready", "profile": True, "ms": 90}, {"stage": "login", "ms": 50},
                   {"stage": "dashboard", "rows": 1, "ms": 5},
@@ -72,12 +138,38 @@ class Acceptance(unittest.TestCase):
                   {"stage": "dashboard", "rows": 2, "ms": 4},
                   {"stage": "verified", "upstream": 1, "before": 1, "after": 2}]
         self.assertEqual(reconcile(events)["413"], 1)
+        self.assertEqual(reconcile(events)["resource_policy"], "legacy-alpine-128")
+        events[0] = {"stage": "ready", "resource_policy": "adaptive", "ms": 90, "workers": 1,
+                     "inflight": 1, "memory_bytes": 120 * 1048576, "body_bytes": 1048576}
+        self.assertEqual(reconcile(events)["413"], 1)
+        for name, value in [("body_bytes", 4 * 1048576), ("workers", False), ("inflight", 0)]:
+            with self.assertRaises(ValueError):
+                reconcile([{**events[0], name: value}] + events[1:])
         for key, invalid in [("upstream", 0), ("upstream", 2), ("after", 3)]:
             with self.assertRaises(ValueError):
                 reconcile(events[:-1] + [{**events[-1], key: invalid}])
         events[4]["bytes"] = 1048576
         with self.assertRaises(ValueError):
             reconcile(events)
+
+    def test_monitor_gaps_include_first_sample_and_truncated_tail(self):
+        def check_times(times, elapsed):
+            rows = [dict(ms=t, ticks_per_sec=100, interval_ms=100, avail=32000,
+                         anon=500, hwm=1024, cpu_ticks=i, cg_oom_kill=0,
+                         cg_full_us=0, cg_swap_bytes=0) for i, t in enumerate(times)]
+            return summarize_samples(rows, 0, probe_elapsed_ms=elapsed)
+        complete = check_times([200, 400, 600], 800)
+        self.assertEqual(complete["monitor_gaps"], 0)
+        self.assertFalse(complete["missing_telemetry"])
+        gaps = check_times([201, 436, 646, 900, 1000], 1201)
+        self.assertEqual(gaps["monitor_gaps"], 5)
+        self.assertEqual(gaps["gap_max_ms"], 254)
+        self.assertTrue(gaps["missing_telemetry"])
+        self.assertTrue(check_times([0, 100, 200], 500)["missing_telemetry"])
+        self.assertIsNone(check_times([0, 100, 200], None)["monitor_gaps"])
+        for bad_end in (-1, False, 0.5, 10):
+            with self.subTest(end=bad_end), self.assertRaises(ValueError):
+                check_times([0, 100, 300], bad_end)
 
     def test_telemetry(self):
         rows = [dict(ms=i * 1000, ticks_per_sec=250, interval_ms=1000, avail=32000,

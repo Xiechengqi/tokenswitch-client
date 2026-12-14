@@ -77,7 +77,7 @@ def stage_result(stage, report):
 
 def check(report):
     require(re.fullmatch("[0-9a-f]{64}", report["binary_sha256"]), "binary digest")
-    require(report["profile"] == "alpine-128", "profile")
+    require(report.get("resource_policy") == "adaptive" and "profile" not in report, "resource policy")
     require(report["apps"] and set(report["apps"]) <= {"claude", "codex", "gemini"}, "App scope")
     identities, uninterrupted, recovery = set(), set(), set()
     for machine in report["environments"]:
@@ -86,12 +86,16 @@ def check(report):
         identities.add(name)
         require(machine["os"].startswith("Alpine ") and count(machine, "cores") == 1
                 and 0 < count(machine, "ram_mib") <= 128 and count(machine, "disk_mib") > 0, "VPS")
-        for key in ("router_ssh_tls", "provider_refresh", "short_matrix", "reconciled_after_restore"):
+        for key in ("router_ssh_tls", "provider_refresh", "price_activated",
+                    "short_matrix", "reconciled_after_restore"):
             require(machine[key] is True, key)
         limits(machine, {"rate_cpu_pct": 40, "rate_cpu_5min_max_pct": 70,
                          "ready_6000_max_ms": 5000, "trade_6000_max_ms": 30000})
-        require(count(machine, "rate_successes") >= 900 and count(machine, "rate_seconds") >= 900,
-                "rate workload")
+        # Exactly one success per scheduled second. Catch-up bursts can
+        # reproduce the aggregate count without covering all time slots.
+        require(count(machine, "rate_successes") == count(machine, "rate_seconds") >= 900
+                and count(machine, "rate_missed_slots") == 0, "rate workload")
+        require(count(machine, "rate_monitor_gaps") == 0, "rate telemetry")
         for stage in DURATIONS:
             stage_result(stage, machine[stage])
         window = machine["window"]
@@ -103,26 +107,33 @@ def check(report):
     require(any(a != b for a in uninterrupted for b in recovery), "separate recovery and uptime runs")
 
 
-def verify_file(path):
+def file_digest(path):
+    digest = sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_file(path, binary):
     report = json.loads(path.read_text())
     check(report)
+    require(binary.is_file() and binary.stat().st_size and file_digest(binary) == report["binary_sha256"],
+            "candidate binary digest")
     for machine in report["environments"]:
         evidence = (path.parent / machine["raw_file"]).resolve(strict=True)
         require(evidence.is_relative_to(path.parent.resolve()) and evidence.is_file()
                 and evidence.stat().st_size, "missing raw evidence")
-        digest = sha256()
-        with evidence.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-        require(digest.hexdigest() == machine["raw_sha256"], "raw evidence digest")
+        require(file_digest(evidence) == machine["raw_sha256"], "raw evidence digest")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("manifest", type=Path)
+    parser.add_argument("--binary", type=Path, required=True)
     args = parser.parse_args()
     try:
-        verify_file(args.manifest)
+        verify_file(args.manifest, args.binary)
     except (KeyError, ValueError, TypeError, AttributeError, OSError, OverflowError) as exc:
         sys.exit(f"Alpine acceptance incomplete or failed ({exc})")
     print("Alpine acceptance report meets the declared thresholds")

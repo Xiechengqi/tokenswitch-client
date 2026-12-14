@@ -110,10 +110,10 @@ else
 fi
 
 # The optional small-VPS claim is independent of the normal release.
-if [[ "${TOKENSWITCH_RESOURCE_PROFILE:-}" == alpine-128 || -n "${ALPINE_128_EVIDENCE:-}" ]]; then
-  if [[ -z "${ALPINE_128_EVIDENCE:-}" ]]; then
-    internal_block "alpine-128-long-run-evidence-missing"
-  elif python3 -B scripts/bench/alpine/release.py "$ALPINE_128_EVIDENCE"; then
+if [[ "${REQUIRE_ALPINE_128:-0}" == 1 || -n "${ALPINE_128_EVIDENCE:-}" || -n "${ALPINE_128_BINARY:-}" ]]; then
+  if [[ -z "${ALPINE_128_EVIDENCE:-}" || -z "${ALPINE_128_BINARY:-}" ]]; then
+    internal_block "alpine-128-long-run-evidence-or-binary-missing"
+  elif python3 -B scripts/bench/alpine/release.py "$ALPINE_128_EVIDENCE" --binary "$ALPINE_128_BINARY"; then
     pass "Alpine acceptance thresholds checked"
   else
     fail "Alpine evidence incomplete or outside the supported workload"

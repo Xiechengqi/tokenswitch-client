@@ -22,12 +22,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-run_binary() {
-  "$BINARY" "$@"
-}
-
-run_binary --help >/dev/null
-run_binary version --json | node -e '
+"$BINARY" --help >/dev/null
+"$BINARY" version --json | node -e '
 let raw = "";
 process.stdin.on("data", (chunk) => raw += chunk);
 process.stdin.on("end", () => {
@@ -64,9 +60,10 @@ fs.writeFileSync(path, JSON.stringify({
 }));
 NODE
 
-run_binary --config-dir "$CONFIG_DIR" doctor --startup-contracts-only >/dev/null
+"$BINARY" --config-dir "$CONFIG_DIR" doctor --startup-contracts-only >/dev/null
 
-run_binary --host 127.0.0.1 --port "$PORT" --config-dir "$CONFIG_DIR" >"$LOG_FILE" 2>&1 &
+# Background the executable directly so cleanup signals and waits for the server PID.
+"$BINARY" --host 127.0.0.1 --port "$PORT" --config-dir "$CONFIG_DIR" >"$LOG_FILE" 2>&1 &
 PID=$!
 for _ in $(seq 1 20); do
   if ! kill -0 "$PID" 2>/dev/null; then

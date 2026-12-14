@@ -11,16 +11,23 @@ shift
 ip link set lo up
 binary=$1
 name=$2
-profile=$3
-shift 3
+shift 2
 case "$name" in *[!a-zA-Z0-9_-]*|'') exit 2 ;; esac
-case "$profile" in alpine-128|default) export TOKENSWITCH_RESOURCE_PROFILE="$profile";; *) exit 2 ;; esac
 case "$binary" in *[!a-zA-Z0-9_-]*|'') exit 2 ;; esac
 fixture=${FIXTURE:-seed}
 case "$fixture" in *[!a-zA-Z0-9_-]*|'') exit 2 ;; esac
 test -f "$fixture/server.json" && test -f secret && test -x ./probe
 mkdir "$name"
-cp -a "$fixture" "$name/db"
+sha256sum "./$binary" >"$name/binary.sha256"
+# Copy the contents even when the fixture directory itself is a symlink.
+# No link inside the copy may let a test write through to a shared seed.
+cp -a "$fixture/." "$name/db"
+test -d "$name/db" && test ! -L "$name/db" || exit 2
+links=$(find "$name/db" -type l -print)
+if [ -n "$links" ]; then
+    echo "symlinks inside a benchmark fixture are unsupported" >&2
+    exit 2
+fi
 export HOME="$PWD/$name"
 run_client(){
     series=$1

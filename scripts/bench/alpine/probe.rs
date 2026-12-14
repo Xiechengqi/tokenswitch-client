@@ -210,7 +210,7 @@ fn dashboard(token: &str) -> usize {
     count
 }
 
-fn post(secret: &str, size: usize, stream: bool, declared: bool, expect: u16) {
+fn post(secret: &str, size: usize, stream: bool, declared: bool, expect: u16) -> Instant {
     let bytes=serde_json::to_vec(&json!({"model":"claude-sonnet-4","max_tokens":16,"stream":stream,"messages":[{"role":"user","content":format!("ts-bench-{size}-{}","q".repeat(size))}]})).unwrap();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let id = format!("bench-{}-{}", now.as_nanos(), SEQ.fetch_add(1, SeqCst));
@@ -243,13 +243,31 @@ fn post(secret: &str, size: usize, stream: bool, declared: bool, expect: u16) {
         }
     }
     assert_eq!(request("/ready", "", b"").unwrap().0, 200);
+    start
+}
+
+fn limit(metrics: &str, name: &str) -> usize {
+    let prefix = format!("tokenswitch_resource_{name} ");
+    let mut values = metrics
+        .lines()
+        .filter_map(|line| line.strip_prefix(&prefix));
+    let value: usize = values
+        .next()
+        .expect("missing Client resource metric")
+        .parse()
+        .unwrap();
+    assert!(
+        value > 0 && values.next().is_none(),
+        "invalid resource ceiling"
+    );
+    value
 }
 
 fn main() {
-    meter::start();
+    let probe_start = Instant::now();
+    meter::start(probe_start);
     let secret = fs::read_to_string("secret").unwrap();
     let action = env::args().nth(1).unwrap_or_default();
-    let edge = env::var("TOKENSWITCH_RESOURCE_PROFILE").as_deref() == Ok("alpine-128");
     let listen = TcpListener::bind("127.0.0.1:18767").unwrap();
     thread::spawn(move || {
         for incoming in listen.incoming() {
@@ -265,9 +283,17 @@ fn main() {
         );
         sleep(20);
     }
+    let ready_ms = time.elapsed().as_millis();
+    let (status, metrics) = request("/metrics", "", b"").unwrap();
+    assert_eq!(status, 200);
+    let body = limit(&metrics, "body_limit_bytes");
+    let inflight = limit(&metrics, "inflight_limit");
+    let memory = limit(&metrics, "effective_memory_bytes");
+    let workers = limit(&metrics, "workers");
     println!(
         "{}",
-        json!({"stage":"ready","ms":time.elapsed().as_millis(),"profile":edge})
+        json!({"stage":"ready","ms":ready_ms,"resource_policy":"adaptive",
+            "memory_bytes":memory,"body_bytes":body,"inflight":inflight,"workers":workers})
     );
     sleep(500);
     let t = Instant::now();
@@ -288,9 +314,9 @@ fn main() {
                     1024 * 1024,
                     false,
                     declared,
-                    if edge { 413 } else { 200 },
+                    if body <= 1024 * 1024 { 413 } else { 200 },
                 );
-                ok += usize::from(!edge);
+                ok += usize::from(body > 1024 * 1024);
             }
             DELAY.store(700, SeqCst);
             let earlier = CALLS.load(SeqCst);
@@ -309,17 +335,18 @@ fn main() {
                     32 * 1024,
                     false,
                     true,
-                    if edge { 503 } else { 200 },
+                    if inflight == 1 { 503 } else { 200 },
                 );
                 first.join().unwrap();
             });
-            ok += if edge { 1 } else { 2 };
+            ok += if inflight == 1 { 1 } else { 2 };
             DELAY.store(25, SeqCst);
             post(&secret, 32 * 1024, false, true, 200);
             ok += 1;
         }
         "auth" => {
-            assert!(edge);
+            assert_eq!(inflight, 1, "auth checks the single-slot overload boundary");
+            assert_eq!(limit(&metrics, "working_budget_bytes"), 20 * 1024 * 1024);
             DELAY.store(2600, SeqCst);
             thread::scope(|scope| {
                 let stream = scope.spawn(|| post(&secret, 256 * 1024, true, true, 200));
@@ -378,10 +405,20 @@ fn main() {
         "loop" | "rate" => {
             let amount = env::args().nth(2).unwrap().parse::<usize>().unwrap();
             let interval = env::args().nth(3).unwrap().parse::<u64>().unwrap();
+            if action == "rate" {
+                assert!(
+                    amount > 0 && interval > 0,
+                    "rate requires a positive count and interval"
+                );
+                println!(
+                    "{}",
+                    json!({"stage":"rate_plan","slots":amount,"interval_ms":interval})
+                );
+            }
             let epoch = Instant::now();
             for i in 0..amount {
                 let sse = i % 3 == 0;
-                post(
+                let sent = post(
                     &secret,
                     if action == "rate" {
                         32 * 1024
@@ -400,6 +437,13 @@ fn main() {
                     let _ = login();
                 }
                 if action == "rate" {
+                    // A delayed iteration can catch up with a burst. Record when the
+                    // HTTP call began so later posts cannot hide an empty interval.
+                    println!(
+                        "{}",
+                        json!({"stage":"rate_sent","index":i,
+                        "start_us":sent.duration_since(epoch).as_micros()})
+                    );
                     let target = Duration::from_millis(interval.saturating_mul(i as u64 + 1));
                     thread::sleep(target.saturating_sub(epoch.elapsed()));
                 } else {
@@ -417,6 +461,7 @@ fn main() {
     assert_eq!(CALLS.load(SeqCst), ok);
     println!(
         "{}",
-        json!({"stage":"verified","before":before,"after":after,"upstream":ok,"background":BACKGROUND.load(SeqCst)})
+        json!({"stage":"verified","probe_elapsed_ms":probe_start.elapsed().as_millis(),
+        "before":before,"after":after,"upstream":ok,"background":BACKGROUND.load(SeqCst)})
     );
 }
