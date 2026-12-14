@@ -59,18 +59,22 @@ it("shares one query across fields, intersects fixed values, and preserves manua
     expect(fetchMenu).toHaveBeenCalledTimes(1);
     expect(fixed.value).toBe("keep-this-fixed");
     expect(test.value).toBe("keep-this-test");
-    const choose = (input: HTMLInputElement) => input.parentElement!.querySelector<HTMLButtonElement>(
-      `button[aria-label="${i18n.t("buddyModels.choose")}"]`,
-    )!;
-    await act(async () => choose(fixed).click());
-    const options = () => Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="option"]'));
-    expect(options().map((button) => button.textContent)).toEqual([expect.stringContaining("display-alias")]);
-    await act(async () => options()[0].click());
+    const selectOnlyOption = async (input: HTMLInputElement, expected: string) => {
+      const trigger = input.parentElement!.querySelector<HTMLButtonElement>(
+        `button[aria-label="${i18n.t("buddyModels.choose")}"]`,
+      )!;
+      await act(async () => trigger.click());
+      const options = Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="option"]'));
+      expect(options.map((button) => button.textContent)).toEqual([expect.stringContaining(expected)]);
+      await act(async () => options[0].click());
+      // Radix restores focus asynchronously on close. Opening the next menu
+      // before that happens lets the old trigger steal focus and dismiss it.
+      await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
+    };
+    await selectOnlyOption(fixed, "display-alias");
     expect(fixed.value).toBe("wire-model");
     expect(test.value).toBe("keep-this-test");
-    await act(async () => choose(test).click());
-    expect(options().map((button) => button.textContent)).toEqual([expect.stringContaining("codex-test")]);
-    await act(async () => options()[0].click());
+    await selectOnlyOption(test, "codex-test");
     expect(test.value).toBe("codex-test");
     const refresh = fixed.parentElement!.querySelector<HTMLButtonElement>(
       `button[aria-label="${i18n.t("buddyModels.refresh")}"]`,
