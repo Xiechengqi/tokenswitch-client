@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn main() {
     configure_reruns();
     generate_embedded_web_assets();
+    generate_o200k();
 
     let commit = env_or_git(
         "TOKENSWITCH_BUILD_COMMIT",
@@ -97,11 +98,24 @@ fn generate_embedded_web_assets() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut output = String::from("pub static EMBEDDED_WEB_ASSETS: &[EmbeddedWebAsset] = &[\n");
-    for (relative, path) in assets {
-        let absolute = env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path);
+    for (index, (relative, path)) in assets.into_iter().enumerate() {
+        let mut absolute = env::current_dir().unwrap().join(path);
+        let source = fs::read(&absolute).expect("read embedded web asset");
+        let mut gzip = false;
+        if source.len() >= 4096 {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            encoder.write_all(&source).unwrap();
+            let compressed = encoder.finish().unwrap();
+            if compressed.len() < source.len() {
+                absolute = out_dir.join(format!("web-{index}.gz"));
+                fs::write(&absolute, compressed).unwrap();
+                gzip = true;
+            }
+        }
         output.push_str("    EmbeddedWebAsset {\n");
         output.push_str(&format!(
             "        path: {},\n",
@@ -112,6 +126,10 @@ fn generate_embedded_web_assets() {
             rust_string_literal(content_type_for_path(&relative))
         ));
         output.push_str(&format!(
+            "        gzip: {gzip},\n        original_len: {},\n",
+            source.len()
+        ));
+        output.push_str(&format!(
             "        bytes: include_bytes!({}),\n",
             rust_string_literal(&absolute.display().to_string())
         ));
@@ -119,8 +137,7 @@ fn generate_embedded_web_assets() {
     }
     output.push_str("];\n");
 
-    let out_dir = env::var_os("OUT_DIR").expect("OUT_DIR is set by Cargo");
-    fs::write(Path::new(&out_dir).join("embedded_web_assets.rs"), output)
+    fs::write(out_dir.join("embedded_web_assets.rs"), output)
         .expect("write embedded web assets module");
 }
 
@@ -245,4 +262,39 @@ fn set_build_env(name: &str, value: &str) {
 
 fn sanitize(value: &str) -> String {
     value.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+// Keep both tiktoken hash maps and base64 decoding on the build host. The
+// client only needs ordinary ranks; special token spellings are plain text.
+fn generate_o200k() {
+    const VOCAB: u32 = 199_998;
+    const BUCKETS: usize = 128 * 256;
+    let bpe = tiktoken_rs::o200k_base().expect("load pinned o200k_base vocabulary");
+    let mut buckets = vec![Vec::new(); BUCKETS];
+    for rank in 0..VOCAB {
+        let bytes = bpe.decode_bytes(&[rank]).expect("ordinary token");
+        let bucket = (bytes.len() - 1) * 256 + usize::from(bytes[0]);
+        buckets[bucket].push((bytes, rank));
+    }
+    assert!(bpe.decode_bytes(&[VOCAB]).is_err());
+    // Each index is a byte offset. Within a bucket the suffix has fixed
+    // width and is followed by a 24-bit little-endian rank.
+    let mut table = vec![0u8; (BUCKETS + 1) * 4];
+    for (index, bucket) in buckets.iter_mut().enumerate() {
+        bucket.sort_unstable();
+        for (token, rank) in bucket {
+            table.extend_from_slice(&token[1..]);
+            table.extend_from_slice(&rank.to_le_bytes()[..3]);
+        }
+        let end = u32::try_from(table.len()).unwrap();
+        let offset = (index + 1) * 4;
+        table[offset..offset + 4].copy_from_slice(&end.to_le_bytes());
+    }
+    table[..4].copy_from_slice(&(((BUCKETS + 1) * 4) as u32).to_le_bytes());
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("o200k.bin"), table).unwrap();
+    println!(
+        "cargo:rustc-env=O200K_PATTERN={}",
+        tiktoken_rs::O200K_BASE_PAT_STR
+    );
 }

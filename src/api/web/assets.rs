@@ -2,10 +2,91 @@
 pub struct EmbeddedWebAsset {
     pub path: &'static str,
     pub content_type: &'static str,
+    pub gzip: bool,
+    pub original_len: usize,
     pub bytes: &'static [u8],
 }
 
 include!(concat!(env!("OUT_DIR"), "/embedded_web_assets.rs"));
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Method};
+use axum::response::Response;
+
+// Only send precompressed bytes when the client explicitly accepts gzip.
+// Fall back to identity on malformed, zero or conflicting quality values.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut accepted = false;
+    for line in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(line) = line.to_str() else {
+            return false;
+        };
+        for item in line.split(',') {
+            let mut pieces = item.split(';');
+            if !pieces
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("gzip")
+            {
+                continue;
+            }
+            for option in pieces {
+                let Some((name, value)) = option.split_once('=') else {
+                    return false;
+                };
+                if !name.trim().eq_ignore_ascii_case("q")
+                    || !value.trim().parse::<f32>().is_ok_and(|q| q > 0. && q <= 1.)
+                {
+                    return false;
+                }
+            }
+            accepted = true;
+        }
+    }
+    accepted
+}
+
+impl EmbeddedWebAsset {
+    pub(in crate::api) fn response(&self, method: &Method, headers: &HeaderMap) -> Response {
+        let cache = if self.path == "index.html" {
+            "no-cache"
+        } else {
+            "public, max-age=31536000, immutable"
+        };
+        let encoded = self.gzip && accepts_gzip(headers);
+        let mut response = Response::builder()
+            .header(header::CONTENT_TYPE, self.content_type)
+            .header(header::CACHE_CONTROL, cache)
+            .header(
+                header::CONTENT_LENGTH,
+                if encoded {
+                    self.bytes.len()
+                } else {
+                    self.original_len
+                },
+            );
+        if self.gzip {
+            response = response.header(header::VARY, "Accept-Encoding");
+        }
+        if encoded {
+            response = response.header(header::CONTENT_ENCODING, "gzip");
+        }
+        let body = if method == Method::HEAD {
+            Body::empty()
+        } else if self.gzip && !encoded {
+            // Never allocate the complete JavaScript bundle per reader.
+            let reader = async_compression::tokio::bufread::GzipDecoder::new(self.bytes);
+            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+                reader,
+                16 * 1024,
+            ))
+        } else {
+            Body::from(self.bytes)
+        };
+        response.body(body).expect("static asset metadata")
+    }
+}
 
 pub fn asset_count() -> usize {
     EMBEDDED_WEB_ASSETS.len()
@@ -55,6 +136,55 @@ fn should_spa_fallback(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn embedded_bytes_match_the_distribution_for_get_and_head() {
+        use axum::body::to_bytes;
+        use std::path::Path;
+        for asset in EMBEDDED_WEB_ASSETS {
+            let raw = std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("web-dist")
+                    .join(asset.path),
+            )
+            .unwrap();
+            for (accept, allow) in [
+                ("identity", false),
+                ("br, gzip;q=0", false),
+                ("GZip; q=0.8, br", true),
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::ACCEPT_ENCODING, accept.parse().unwrap());
+                let response = asset.response(&Method::GET, &headers);
+                let head = asset.response(&Method::HEAD, &headers);
+                assert_eq!(head.headers(), response.headers());
+                assert!(to_bytes(head.into_body(), 0).await.unwrap().is_empty());
+                let encoded = allow && asset.gzip;
+                assert_eq!(
+                    response.headers().contains_key(header::CONTENT_ENCODING),
+                    encoded
+                );
+                assert_eq!(response.headers().contains_key(header::VARY), asset.gzip);
+                let size = if encoded {
+                    asset.bytes.len()
+                } else {
+                    raw.len()
+                };
+                assert_eq!(response.headers()[header::CONTENT_LENGTH], size.to_string());
+                let actual = to_bytes(response.into_body(), size).await.unwrap();
+                if encoded {
+                    use std::io::Read;
+                    let mut decoded = Vec::new();
+                    flate2::read::GzDecoder::new(&actual[..])
+                        .read_to_end(&mut decoded)
+                        .unwrap();
+                    assert_eq!(decoded, raw);
+                } else {
+                    assert_eq!(actual.as_ref(), raw);
+                }
+            }
+        }
+    }
 
     #[test]
     fn embeds_index_html() {

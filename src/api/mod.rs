@@ -1463,7 +1463,7 @@ fn strip_internal_ingress_response_headers(response: &mut Response) {
     }
 }
 
-async fn embedded_web_asset(method: Method, uri: Uri) -> Response {
+async fn embedded_web_asset(method: Method, uri: Uri, headers: HeaderMap) -> Response {
     if !matches!(method, Method::GET | Method::HEAD) {
         return web_dist_missing_response();
     }
@@ -1471,23 +1471,7 @@ async fn embedded_web_asset(method: Method, uri: Uri) -> Response {
         return web_dist_missing_response();
     };
 
-    let cache_control = if asset.path == "index.html" {
-        "no-cache"
-    } else {
-        "public, max-age=31536000, immutable"
-    };
-    let body = if method == Method::HEAD {
-        Body::empty()
-    } else {
-        Body::from(Bytes::from_static(asset.bytes))
-    };
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, asset.content_type)
-        .header(header::CACHE_CONTROL, cache_control)
-        .body(body)
-        .unwrap_or_else(|_| web_dist_missing_response())
+    asset.response(&method, &headers)
 }
 
 fn web_dist_missing_response() -> Response {

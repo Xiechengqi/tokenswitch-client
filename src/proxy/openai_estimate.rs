@@ -12,20 +12,8 @@ use tokio::sync::Semaphore;
 
 static WORKERS: Semaphore = Semaphore::const_new(2);
 
-fn text_tokens(mut text: &str) -> usize {
-    // Bound the cost of a single BPE run even for degenerate repeated input.
-    let bpe = tiktoken_rs::o200k_base_singleton();
-    let mut total = 0;
-    while !text.is_empty() {
-        let mut end = text.len().min(1024);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        total += bpe.count_ordinary(&text[..end]);
-        text = &text[end..];
-    }
-    total
-}
+mod o200k;
+use o200k::text_tokens;
 
 fn content_tokens(v: &Value) -> usize {
     match v {

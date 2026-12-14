@@ -3463,6 +3463,7 @@ dependencies = [
  "chrono-tz",
  "clap",
  "ed25519-dalek",
+ "fancy-regex",
  "flate2",
  "fs2",
  "futures-util",
