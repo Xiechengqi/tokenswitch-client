@@ -8,7 +8,6 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { useIsTenant } from "@/lib/workspaceScope";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowLeft,
@@ -28,15 +27,12 @@ import { SharePage } from "@/components/share/SharePage";
 import { ServerEvents, ServerEventScope } from "@/hooks/useServerEvent";
 import { useOauthQuotaRefreshBridge } from "@/hooks/useOauthQuotaRefreshBridge";
 import { useProviderHealthRefreshBridge } from "@/hooks/useProviderHealthRefreshBridge";
-import { isRemoteWebMode } from "@/lib/api/auth";
 import {
   APP_VIEWPORT_PADDING_Y,
   PAGE_HEADER_CONTENT_GAP,
   PAGE_SHELL_CLASS,
   PAGE_SHELL_PADDING_X,
 } from "@/lib/layout";
-import { clearRouterSessionTokens } from "@/lib/routerAuth";
-import { writeToken } from "@/lib/runtime";
 import {
   isEmbeddedServerView,
   requestedSettingsSection,
@@ -53,7 +49,7 @@ const TerminalPage = lazy(() => import("@/components/terminal/TerminalPage"));
 type View = ServerView;
 
 interface ServerAppProps {
-  onSignOut?: (options?: { clearPasswordCache?: boolean }) => void;
+  onSignOut: () => void;
   enableWebTerminal?: boolean;
 }
 
@@ -70,9 +66,8 @@ export default function ServerApp(props: ServerAppProps) {
 function Console({
   onSignOut,
   enableWebTerminal = true,
-}: ServerAppProps = {}) {
+}: ServerAppProps) {
   const { t } = useTranslation();
-  const tenant = useIsTenant();
   useOauthQuotaRefreshBridge();
   useProviderHealthRefreshBridge();
   const [currentView, setCurrentView] = useState<View>(() =>
@@ -103,6 +98,7 @@ function Console({
   // Embedded terminal: the host window supplies the title bar and the close
   // control, so ours would only repeat it. Drop every frame around xterm.
   const bareTerminal = embedded && currentView === "terminal";
+  const viewClassName = cn(!bareTerminal && PAGE_SHELL_CLASS, "h-full");
 
   useEffect(() => {
     // An embedded visit is driven by the query string; letting it write the
@@ -116,16 +112,6 @@ function Console({
       setCurrentView("providers");
     }
   }, [enableWebTerminal, currentView]);
-
-  const handleSignOut = useCallback(
-    (_options?: { clearPasswordCache?: boolean }) => {
-      writeToken(null);
-      if (isRemoteWebMode()) clearRouterSessionTokens();
-      if (onSignOut) onSignOut();
-      else window.location.reload();
-    },
-    [onSignOut],
-  );
 
   const openSettings = useCallback((tab: SettingsTab) => {
     setSettingsDefaultTab(tab);
@@ -147,10 +133,11 @@ function Console({
         <SettingsPage
           ref={settingsPageRef}
           open
+          embedded={embedded}
           onOpenChange={() => setCurrentView("providers")}
           defaultTab={settingsDefaultTab}
           focusSection={settingsSection}
-          onSignOut={handleSignOut}
+          onSignOut={onSignOut}
         />
       );
     }
@@ -268,14 +255,14 @@ function Console({
       ) : null}
 
       <main className="min-h-0 flex-1 overflow-hidden">
-        {/* Embedded workspaces must paint even if the browser suspends animations. */}
-        {tenant ? (
-          <div key={currentView} className={cn(PAGE_SHELL_CLASS, "h-full")}>{content}</div>
+        {/* An iframe may have its animation frames suspended by the browser. */}
+        {embedded ? (
+          <div key={currentView} className={viewClassName}>{content}</div>
         ) : (
-          <AnimatePresence mode="wait">
+          <AnimatePresence mode="wait" initial={false}>
             <motion.div
               key={currentView}
-              className={cn(!bareTerminal && PAGE_SHELL_CLASS, "h-full")}
+              className={viewClassName}
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}

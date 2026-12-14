@@ -1,15 +1,4 @@
 {
-  "tenantSetup": {
-    "title": "Set up your workspace",
-    "account": "Add your own model account or API key.",
-    "share": "Configure a Share for your Provider and save it.",
-    "connect": "Open your Share in Router to copy its API URL and key.",
-    "add": "Add Provider",
-    "configure": "Configure Share",
-    "api": "API and key",
-    "fallback": "Open Router → Clients → Mine to access your Share.",
-    "sync": "Check the Share sync status before connecting."
-  },
   "providerEdit": {
     "bailianCn": "Bailian · China",
     "bailianGlobal": "Bailian · International",
@@ -184,7 +173,6 @@
     "routerHelp": "Use the Router account that rented this Client.",
     "reenter": "Open in Router",
     "listed": "Listed in Client Market. Renting restarts the Client and freezes your workspace. Owner identity and Router settings are locked while listed. The outbound proxy is locked during a lease.",
-    "signOut": "Sign out",
     "daysLeft": "{{count}} d remaining",
     "hoursLeft": "Expires in {{count}} h",
     "minutesLeft": "Expires in {{count}} min",

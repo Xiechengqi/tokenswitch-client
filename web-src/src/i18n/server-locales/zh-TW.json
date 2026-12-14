@@ -1,15 +1,4 @@
 {
-  "tenantSetup": {
-    "title": "設定你的工作區",
-    "account": "新增自己的模型帳號或 API Key。",
-    "share": "選擇 Provider，設定並儲存 Share。",
-    "connect": "在 Router 中開啟 Share，複製 API 位址與 Key。",
-    "add": "新增 Provider",
-    "configure": "設定 Share",
-    "api": "API 與 Key",
-    "fallback": "可在 Router → Client → 我的 查看 Share 連線資訊。",
-    "sync": "請先檢查 Share 的同步狀態。"
-  },
   "providerEdit": {
     "bailianCn": "百煉 · 中國站",
     "bailianGlobal": "百煉 · 國際站",
@@ -184,7 +173,6 @@
     "routerHelp": "使用租用此 Client 的 Router 帳號進入。",
     "reenter": "前往 Router",
     "listed": "已上架 Client 市場。出租時 Client 會重新啟動並凍結賣家工作區。上架期間鎖定擁有者身分及 Router 設定，租期內也會鎖定對外代理。",
-    "signOut": "登出",
     "daysLeft": "剩餘 {{count}} 天",
     "hoursLeft": "將在 {{count}} 小時內到期",
     "minutesLeft": "將在 {{count}} 分鐘內到期",

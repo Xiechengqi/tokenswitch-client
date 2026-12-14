@@ -1,5 +1,5 @@
 import {
-  isTenantHost,
+  isTenantWindow,
   clearEmbeddedSession,
   embeddedAuthHeaders,
   embeddedSessionToken,
@@ -402,7 +402,7 @@ function authBearerHeaders(): Record<string, string> {
 
 export function readRouterAccessToken(): string | null {
   const embedded = embeddedSessionToken();
-  if (embedded) return embedded;
+  if (embedded || isTenantWindow()) return embedded;
   const state = readAuthState();
   if (state.authProvider === "apiToken") {
     return state.apiToken?.trim() || null;
@@ -418,9 +418,12 @@ async function fetchWithAuth(
   init: RequestInit = {},
 ): Promise<Response> {
   const headers = new Headers(init.headers || {});
-  if (!isTenantHost()) Object.entries(authBearerHeaders()).forEach(([key, value]) => headers.set(key, value));
   if (clientRequestUrl(input).pathname.startsWith("/web-api/")) {
     Object.entries(await embeddedAuthHeaders()).forEach(([key, value]) => headers.set(key, value));
+  }
+  // An embedded session may be a tenant on a previously owner-managed host.
+  if (!isTenantWindow() && !headers.has("x-tokenswitch-client-web-session")) {
+    Object.entries(authBearerHeaders()).forEach(([key, value]) => headers.set(key, value));
   }
   return fetch(input, { ...init, headers, mode: "same-origin" });
 }
@@ -559,7 +562,7 @@ export async function routerAuthFetch(
   let response = await fetchWithAuth(input, init);
   const path = url.pathname;
   if (path === "/web-api/auth/password/login" || path === "/web-api/auth/password/refresh") return response;
-  if (response.status === 410 && isTenantHost()) {
+  if (response.status === 410 && isTenantWindow()) {
     const body = await response
       .clone()
       .json()
@@ -573,7 +576,7 @@ export async function routerAuthFetch(
   if (response.status === 401 && (await renewEmbeddedSession())) {
     response = await fetchWithAuth(input, init);
   }
-  if (response.status === 401 && !isTenantHost() && (await refreshAccessToken())) {
+  if (response.status === 401 && !isTenantWindow() && (await refreshAccessToken())) {
     response = await fetchWithAuth(input, init);
   }
   if (response.status === 401) {
@@ -592,7 +595,8 @@ export async function routerAuthFetch(
 function notifyServerAuthExpired(): void {
   if (authExpiryNotified) return;
   authExpiryNotified = true;
-  clearRouterSessionTokens();
+  if (isTenantWindow()) clearEmbeddedSession();
+  else clearRouterSessionTokens();
   window.dispatchEvent(new CustomEvent(SERVER_AUTH_EXPIRED_EVENT));
 }
 

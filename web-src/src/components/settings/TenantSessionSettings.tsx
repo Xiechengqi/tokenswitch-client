@@ -1,18 +1,17 @@
-import { LogOut, ShieldCheck } from "lucide-react";
+import { ShieldCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { Button } from "@/components/ui/button";
 import { formatLeaseRemaining, useLeaseRemaining } from "@/hooks/useLeaseCountdown";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
 
 /**
  * Tenant stand-in for the owner's password card: a tenant signs in with the
  * Router account that rented the Client, so there is no password to change.
- * Shows who is signed in, when the lease ends, and the sign-out action.
+ * Both roles sign out from the shared Settings footer.
  */
 export function TenantSessionSettings() {
   const { t, i18n } = useTranslation();
-  const { leaseExpiresAt, tenantEmail, onSignOut } = useWorkspaceScope();
+  const { leaseExpiresAt, tenantEmail } = useWorkspaceScope();
   const remaining = useLeaseRemaining(leaseExpiresAt);
 
   return (
@@ -43,19 +42,6 @@ export function TenantSessionSettings() {
             </p>
           </div>
         </div>
-
-        {onSignOut ? (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-9 shrink-0 self-start sm:self-auto"
-            onClick={onSignOut}
-          >
-            <LogOut className="mr-2 h-4 w-4" />
-            {t("lease.signOut")}
-          </Button>
-        ) : null}
       </div>
     </section>
   );

@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import { getWebRuntimeContext, WebRuntimeContext, writeToken } from "@/lib/runtime";
 import { clearRouterSessionTokens, SERVER_AUTH_EXPIRED_EVENT } from "@/lib/routerAuth";
-import { initializeEmbeddedAuth, isTenantHost, reportTenantReady } from "@/lib/embeddedAuth";
+import { clearEmbeddedSession, initializeEmbeddedAuth, isTenantWindow, reportTenantReady } from "@/lib/embeddedAuth";
 import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/workspaceScope";
 
 export default function App() {
@@ -35,7 +35,8 @@ export default function App() {
         // Apply the active workspace's saved language before mounting the
         // console. A policy editor has its own locale supplied by its parent.
         if (!background && !policyTarget && next.mode === "local-admin" &&
-            isEmbeddedServerView(window.location.search) && next.runtime?.language) {
+            (isEmbeddedServerView(window.location.search) || next.workspaceRole === "tenant") &&
+            next.runtime?.language) {
           const language = normalizeLanguage(next.runtime.language);
           if (i18n.language !== language) void i18n.changeLanguage(language);
         }
@@ -79,10 +80,13 @@ export default function App() {
       backgroundRefresh.current = null;
       queryClient.clear();
       setError("");
-      setContext({
+      // A lease may use the physical Client hostname. Keep only the role for
+      // the sign-in screen, never the previous workspace or its credentials.
+      setContext(previous => ({
         mode: "client-login",
+        workspaceRole: previous?.workspaceRole,
         status: (e as CustomEvent).detail === "lease_ended" ? "lease_ended" : "auth-required",
-      });
+      }));
     };
     window.addEventListener(SERVER_AUTH_EXPIRED_EVENT, expire);
     return () => {
@@ -103,11 +107,17 @@ export default function App() {
       window.removeEventListener("focus", refresh);
     };
   }, [context?.mode, context?.marketListed, refreshContext]);
+  const tenant = context?.workspaceRole === "tenant";
   const signOut = useCallback(() => {
+    if (tenant) {
+      clearEmbeddedSession();
+      window.dispatchEvent(new CustomEvent(SERVER_AUTH_EXPIRED_EVENT));
+      return;
+    }
     writeToken(null);
-    clearRouterSessionTokens();
-    window.dispatchEvent(new CustomEvent(SERVER_AUTH_EXPIRED_EVENT));
-  }, []);
+    if (isRemoteWebMode()) clearRouterSessionTokens();
+    void refreshContext().catch(() => {});
+  }, [refreshContext, tenant]);
   // Both roles get the same console; panels read the scope to switch to the
   // tenant endpoints or to lock host-only controls in place.
   const scope = useMemo<WorkspaceScopeValue>(() => {
@@ -119,7 +129,6 @@ export default function App() {
         configDir: context.runtime?.configDir,
         leaseExpiresAt: context.leaseExpiresAt,
         tenantEmail: context.tenantEmail ?? null,
-        onSignOut: signOut,
       };
     return {
       ...OWNER_SCOPE,
@@ -127,7 +136,7 @@ export default function App() {
       configDir: context?.runtime?.configDir,
       passwordConfigured: context?.auth?.methods?.includes("password"),
     };
-  }, [context, signOut]);
+  }, [context]);
   useEffect(() => {
     if (!error && !policyTarget && context?.mode === "local-admin" &&
         context.workspaceRole === "tenant" && context.leaseId && context.status !== "workspace_leased")
@@ -153,7 +162,7 @@ export default function App() {
     </EmptyState>;
   }
   if (context.mode !== "local-admin") {
-    if (isTenantHost() || context.workspaceRole === "tenant") {
+    if (isTenantWindow() || context.workspaceRole === "tenant") {
       const ended = context.status === "lease_ended";
       return (
         <EmptyState
@@ -178,13 +187,12 @@ export default function App() {
       <LoginPanel context={context} onAuthenticated={refreshContext} />
     );
   }
-  const tenant = context.workspaceRole === "tenant";
   return (
     <WorkspaceScope.Provider value={scope}>
       {/* A new lease remounts the console so no state leaks between tenants. */}
       <ServerApp
         key={workspaceEpoch}
-        onSignOut={tenant ? signOut : () => void refreshContext().catch(() => {})}
+        onSignOut={signOut}
         enableWebTerminal={!tenant && context.runtime?.enableWebTerminal !== false}
       />
     </WorkspaceScope.Provider>

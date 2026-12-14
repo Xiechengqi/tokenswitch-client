@@ -1,94 +1,194 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, type ReactNode } from "react";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ThemeProvider } from "@/components/theme-provider";
 import i18n from "@/i18n";
-import {
-  OWNER_SCOPE,
-  WorkspaceScope,
-  type WorkspaceScopeValue,
-} from "@/lib/workspaceScope";
-import ServerApp from "./ServerApp";
+import * as embeddedAuth from "@/lib/embeddedAuth";
+import { SERVER_DEFAULT_SETTINGS } from "@/lib/serverDefaultSettings";
+import { SERVER_VIEW_STORAGE_KEY } from "@/lib/serverView";
+import type { WorkspaceRole } from "@/lib/workspaceScope";
+import App from "./App";
 
-vi.mock("@/hooks/useOauthQuotaRefreshBridge", () => ({ useOauthQuotaRefreshBridge: () => {} }));
-vi.mock("@/hooks/useProviderHealthRefreshBridge", () => ({ useProviderHealthRefreshBridge: () => {} }));
-vi.mock("@/server/providers/bundles/ProviderBundlesPage", () => ({
-  ProviderBundlesPage: ({ toolbarActions }: { toolbarActions?: ReactNode }) => (
-    <div data-page="providers">{toolbarActions}</div>
-  ),
-}));
-vi.mock("@/components/share/SharePage", () => ({ SharePage: () => <div data-page="shares" /> }));
-vi.mock("@/components/settings/SettingsPage", () => ({ SettingsPage: () => <div data-page="settings" /> }));
+// Keep the real console and pages mounted. A toolbar-only stub would miss
+// role-specific content inserted above or in place of the provider list.
 vi.mock("@/components/terminal/TerminalPage", () => ({ default: () => <div data-page="terminal" /> }));
 
-const TENANT_SCOPE: WorkspaceScopeValue = {
-  role: "tenant",
-  commands: new Set<string>(),
-  leaseId: "lease-1",
+const bundle = {
+  id: "example", name: "Example Provider", familyId: "family.custom_http",
+  supportedApps: ["codex"], enabledApps: ["codex"], testApp: "codex",
+  surfaces: {}, surfaceTestModels: {}, credentialSlots: [],
+};
+const share = {
+  id: "s1", name: "Example Share", bindings: { codex: bundle.id },
+  status: "active", subdomain: "example", autoStart: true,
 };
 
 let container: HTMLDivElement;
 let root: Root;
+let client: QueryClient;
+let requests: string[];
 
-async function mount(scope: WorkspaceScopeValue, enableWebTerminal: boolean) {
-  await act(async () =>
-    root.render(
-      <QueryClientProvider client={new QueryClient()}>
-      <WorkspaceScope.Provider value={scope}>
-        <ServerApp enableWebTerminal={enableWebTerminal} onSignOut={() => {}} />
-      </WorkspaceScope.Provider>
-      </QueryClientProvider>,
-    ),
-  );
+async function mount(role: WorkspaceRole, bundles: typeof bundle[] = [], shares: typeof share[] | null = []) {
+  const tenant = role === "tenant";
+  await act(async () => root.render(null));
+  client.clear();
+  requests = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const path = String(input);
+    requests.push(path);
+    switch (path) {
+      case "/web-api/context":
+        return Response.json({
+          mode: "local-admin", status: "authenticated",
+          workspaceRole: tenant ? "tenant" : null, leaseId: tenant ? "lease-1" : null,
+          runtime: { language: "en", enableWebTerminal: true },
+        });
+      case "/web-api/invoke/get_provider_bundles": return Response.json(bundles);
+      case "/web-api/invoke/list_shares":
+        return shares === null ? Response.json({ message: "Busy" }, { status: 429 }) : Response.json(shares);
+      case "/web-api/invoke/get_settings": return Response.json({ ...SERVER_DEFAULT_SETTINGS, language: "en" });
+      case "/web-api/invoke/get_server_store_authority":
+        return Response.json({ authority: "committed", counts: { providers: 0, accounts: 0, shares: 0, usageRecords: 0 } });
+      case "/web-api/invoke/get_client_tunnel":
+        return Response.json({ config: { ownerEmail: "user@example.test", subdomain: "example" } });
+      case "/web-api/market/workspace": return Response.json({ role, leaseId: "lease-1" });
+      default: return Response.json([]);
+    }
+  }));
+  await act(async () => root.render(
+    <QueryClientProvider client={client}>
+      <ThemeProvider defaultTheme="light"><App /></ThemeProvider>
+    </QueryClientProvider>,
+  ));
+  await settle();
+}
+
+async function settle() {
+  // React Query batches notifications in the next task.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 }
 
 function toolbarButton(label: string) {
-  return Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
-    (button) => button.title === label,
+  return Array.from(container.querySelectorAll<HTMLButtonElement>("button[title]")).find(
+    button => button.title === label,
   );
+}
+
+async function navigate(label: string) {
+  await act(async () => toolbarButton(label)!.click());
+  await settle();
+}
+
+function pageContent() {
+  const main = container.querySelector("main")!;
+  return {
+    text: main.textContent,
+    buttons: Array.from(main.querySelectorAll("button")).map(button =>
+      button.title || button.getAttribute("aria-label") || button.textContent,
+    ).filter(label => label !== i18n.t("terminal.nav")),
+  };
 }
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   localStorage.clear();
+  window.history.replaceState(null, "", "/?embed=1&view=providers");
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.spyOn(embeddedAuth, "reportTenantProvider");
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
 });
 
 afterEach(async () => {
   await act(async () => root.unmount());
+  client.clear();
   container.remove();
+  window.history.replaceState(null, "", "/");
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
-describe("ServerApp console shell", () => {
-  it("gives a tenant the owner's toolbar without Terminal", async () => {
-    await mount(TENANT_SCOPE, false);
+describe("Client console role parity", () => {
+  it.each([
+    { state: "empty", bundles: [], shares: [], label: "provider.noProviders" },
+    { state: "populated", bundles: [bundle], shares: [], label: "provider.share.enable" },
+    { state: "sharing", bundles: [bundle], shares: [share], label: "provider.share.sharing" },
+  ])("shows the same $state providers page except for Terminal", async ({ bundles, shares, label }) => {
+    await mount("owner", bundles, shares);
+    expect(toolbarButton(i18n.t("terminal.nav"))).toBeDefined();
+    expect(toolbarButton(i18n.t("common.settings"))).toBeDefined();
+    expect(toolbarButton(i18n.t("share.title"))).toBeDefined();
+    const owner = pageContent();
+    expect(owner.text).toContain(i18n.t(label));
+    expect(owner.text).toContain(bundles.length ? bundle.name : i18n.t("providers.addProvider"));
+    expect(embeddedAuth.reportTenantProvider).not.toHaveBeenCalled();
+    await mount("tenant", bundles, shares);
     expect(toolbarButton(i18n.t("terminal.nav"))).toBeUndefined();
-    expect(toolbarButton(i18n.t("common.settings"))).toBeTruthy();
-    expect(toolbarButton(i18n.t("share.title"))).toBeTruthy();
+    expect(pageContent()).toEqual(owner);
+    expect(requests).not.toContain("/web-api/auth/methods");
+    if (bundles.length) expect(embeddedAuth.reportTenantProvider).toHaveBeenCalledWith("lease-1");
+    else expect(embeddedAuth.reportTenantProvider).not.toHaveBeenCalled();
   });
 
-  it("gives the owner Terminal", async () => {
-    await mount(OWNER_SCOPE, true);
-    expect(toolbarButton(i18n.t("terminal.nav"))).toBeTruthy();
+  it("does not count a retired provider as a configured workspace", async () => {
+    await mount("tenant", [{ ...bundle, familyId: "family.cursor_oauth" }]);
+    expect(pageContent().text).toContain(bundle.name);
+    expect(embeddedAuth.reportTenantProvider).not.toHaveBeenCalled();
   });
 
-  it("uses the same page shell for both roles", async () => {
-    await mount(OWNER_SCOPE, true);
-    const owner = (container.firstElementChild as HTMLElement).className;
-    await act(async () => root.unmount());
-    root = createRoot(container);
-    await mount(TENANT_SCOPE, false);
-    expect((container.firstElementChild as HTMLElement).className).toBe(owner);
-    expect(owner).toContain("h-screen");
+  it("reports the tenant Provider even if the Share list is temporarily unavailable", async () => {
+    await mount("tenant", [bundle], null);
+    expect(pageContent().text).toContain(bundle.name);
+    expect(embeddedAuth.reportTenantProvider).toHaveBeenCalledWith("lease-1");
   });
 
-  it("never opens the stored terminal view for a tenant", async () => {
-    localStorage.setItem("tokenswitch-client-view", "terminal");
-    await mount(TENANT_SCOPE, false);
+  it("opens the same Share page and navigates back in either embedded console", async () => {
+    const pages = [];
+    for (const role of ["owner", "tenant"] as const) {
+      await mount(role);
+      await navigate(i18n.t("share.title"));
+      expect(pageContent().text).toContain(i18n.t("share.empty"));
+      pages.push(pageContent());
+      await navigate(i18n.t("common.back"));
+      expect(pageContent().text).toContain(i18n.t("provider.noProviders"));
+    }
+    expect(pages[1]).toEqual(pages[0]);
+  });
+
+  it("keeps Settings navigation and sign-out common while isolating host controls", async () => {
+    const tabs = [];
+    for (const role of ["owner", "tenant"] as const) {
+      await mount(role);
+      await navigate(i18n.t("common.settings"));
+      const currentTabs = Array.from(container.querySelectorAll('[role="tab"]'), tab => tab.textContent);
+      expect(currentTabs).toHaveLength(5);
+      tabs.push(currentTabs);
+      const buttons = Array.from(container.querySelectorAll("button")).filter(
+        button => button.textContent === i18n.t("settings.serverSecurity.signOut"),
+      );
+      expect(buttons).toHaveLength(1);
+      expect(requests.includes("/web-api/invoke/get_server_store_authority")).toBe(role === "owner");
+      expect(requests.includes("/web-api/market/workspace")).toBe(role === "tenant");
+      if (role === "tenant") {
+        expect(container.querySelector('input[type="password"]')).toBeNull();
+        await act(async () => buttons[0].click());
+        expect(container.querySelector("h1")?.textContent).toBe(i18n.t("lease.signIn"));
+        expect(client.getQueryCache().getAll()).toHaveLength(0);
+      }
+    }
+    expect(tabs[1]).toEqual(tabs[0]);
+  });
+
+  it.each(["/", "/?embed=1&view=terminal"])("denies stored and requested tenant terminal views at %s", async path => {
+    window.history.replaceState(null, "", path);
+    localStorage.setItem(SERVER_VIEW_STORAGE_KEY, "terminal");
+    await mount("tenant");
     expect(container.querySelector('[data-page="terminal"]')).toBeNull();
-    expect(container.querySelector('[data-page="providers"]')).not.toBeNull();
+    expect(toolbarButton(i18n.t("terminal.nav"))).toBeUndefined();
+    expect(toolbarButton(i18n.t("common.settings"))).toBeDefined();
   });
 });

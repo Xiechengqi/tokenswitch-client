@@ -13,6 +13,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  localStorage.clear();
   document.querySelectorAll('meta[name^="cc-lease-"]').forEach((node) => node.remove());
   window.history.replaceState(null, "", "/");
 });
@@ -75,6 +76,31 @@ it("ignores a standalone renewal arriving after explicit logout", async () => {
   expect(auth.shouldResumeStandalone()).toBe(false);
 });
 
+it("uses only the window credential on a physical host with an old owner login", async () => {
+  standaloneTicket();
+  const auth = await import("./embeddedAuth");
+  const { isDirectServerWebAccess } = await import("./api/auth");
+  const { readRouterAccessToken, routerAuthFetch } = await import("./routerAuth");
+  localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify({ accessToken: "owner-only" }));
+  expect(isDirectServerWebAccess()).toBe(true);
+  await auth.initializeEmbeddedAuth();
+  expect(isDirectServerWebAccess()).toBe(false);
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ workspaceRole: "tenant" }));
+  await routerAuthFetch("/web-api/context");
+  const headers = new Headers(vi.mocked(fetch).mock.calls.at(-1)![1]?.headers);
+  expect(headers.get("x-tokenswitch-client-web-session")).toBe("client-window-only");
+  expect(headers.has("authorization")).toBe(false);
+  auth.clearEmbeddedSession();
+  expect(readRouterAccessToken()).toBeNull();
+  expect(auth.shouldResumeStandalone()).toBe(false);
+});
+
+it("still recognizes a legacy lease alias before any login exchange", async () => {
+  const auth = await import("./embeddedAuth");
+  vi.stubGlobal("window", { location: { hostname: "rent-0123456789abcd012345.example.test" } });
+  expect(auth.isTenantWindow()).toBe(true);
+});
+
 function ticket(nonce: string, options: { source?: unknown; origin?: string; nonce?: string } = {}) {
   window.dispatchEvent(new MessageEvent("message", { source: (options.source ?? parent) as Window,
     origin: options.origin ?? origin,
@@ -117,6 +143,29 @@ it("coalesces concurrent initialization and discards late credentials after logo
   expect(embeddedSessionToken()).toBeNull();
 });
 
+it("keeps a confirmed tenant frame separate from an owner login after sign-out", async () => {
+  const auth = await import("./embeddedAuth");
+  const { getWebRuntimeContext } = await import("./runtime");
+  const { readRouterAccessToken, routerAuthFetch } = await import("./routerAuth");
+  localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify({ accessToken: "owner-only" }));
+  const ready = auth.initializeEmbeddedAuth();
+  ticket(parent.postMessage.mock.calls[0][0].nonce);
+  await ready;
+  expect(auth.isTenantWindow()).toBe(false);
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ mode: "local-admin", workspaceRole: "tenant" }));
+  await getWebRuntimeContext();
+  expect(auth.isTenantWindow()).toBe(true);
+  expect(parent.postMessage).toHaveBeenCalledTimes(1);
+  auth.clearEmbeddedSession();
+  expect(readRouterAccessToken()).toBeNull();
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({}, { status: 401 }));
+  await routerAuthFetch("/web-api/context");
+  const headers = new Headers(vi.mocked(fetch).mock.calls.at(-1)![1]?.headers);
+  expect(headers.has("authorization")).toBe(false);
+  expect(headers.has("x-tokenswitch-client-web-session")).toBe(false);
+  expect(JSON.parse(localStorage.getItem("tokenswitch_router_auth_v2")!).accessToken).toBe("owner-only");
+});
+
 it("reports tenant readiness only once after exchange and explicit context confirmation", async () => {
   const auth = await import("./embeddedAuth");
   const ready = auth.initializeEmbeddedAuth();
@@ -130,4 +179,20 @@ it("reports tenant readiness only once after exchange and explicit context confi
   auth.reportTenantReady("lease");
   expect(parent.postMessage).toHaveBeenCalledTimes(2);
   expect(parent.postMessage).toHaveBeenLastCalledWith({ type: "cc-client-workspace-ready", nonce, leaseId: "lease" }, origin);
+});
+
+it("reports the Provider milestone once per authenticated frame without sending Provider data", async () => {
+  const auth = await import("./embeddedAuth");
+  const ready = auth.initializeEmbeddedAuth();
+  const nonce = parent.postMessage.mock.calls[0][0].nonce;
+  auth.reportTenantProvider("lease");
+  expect(parent.postMessage).toHaveBeenCalledTimes(1);
+  ticket(nonce);
+  await ready;
+  auth.reportTenantProvider("lease");
+  auth.reportTenantProvider("lease");
+  expect(parent.postMessage).toHaveBeenCalledTimes(2);
+  expect(parent.postMessage).toHaveBeenLastCalledWith(
+    { type: "cc-client-workspace-provider", nonce, leaseId: "lease" }, origin,
+  );
 });

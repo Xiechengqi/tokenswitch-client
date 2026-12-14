@@ -20,7 +20,6 @@ export interface WorkspaceScopeValue {
   marketListed?: boolean;
   configDir?: string;
   passwordConfigured?: boolean;
-  onSignOut?: () => void;
 }
 
 export const OWNER_SCOPE: WorkspaceScopeValue = { role: "owner", commands: null };

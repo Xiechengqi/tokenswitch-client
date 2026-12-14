@@ -28,12 +28,24 @@ export function reportTenantReady(leaseId: string) {
 
 let standalone = false;
 let enteredStandalone = false;
-/** The alias root resolves the current lease at the Router and resumes its main-origin login. */
-export function shouldResumeStandalone(): boolean {
-  return enteredStandalone && !disabled && !credential && isTenantHost() && window.parent === window;
+let tenantContext = false;
+
+/** A tenant frame must never fall back to a stored owner login, even after logout. */
+export function confirmTenantWindow(): void {
+  if (embeddedSessionToken()) tenantContext = true;
 }
-export function isTenantHost(): boolean {
-  return /^rent-[a-f0-9]{20}\./i.test(window.location.hostname);
+
+/** The workspace root resolves the current lease and resumes the Router login. */
+export function shouldResumeStandalone(): boolean {
+  return enteredStandalone && !disabled && !credential && window.parent === window;
+}
+
+// Router launch metadata is lease-only. New rentals can use the physical
+// Client hostname, including *.localhost, instead of the legacy rent- alias.
+// This selects the sign-in flow. Only the authenticated context grants access.
+export function isTenantWindow(): boolean {
+  return standalone || tenantContext ||
+    /^rent-[a-f0-9]{20}\./i.test(window.location.hostname);
 }
 async function acceptCredential(response: Response): Promise<boolean> {
   if (!response.ok || disabled) return false;

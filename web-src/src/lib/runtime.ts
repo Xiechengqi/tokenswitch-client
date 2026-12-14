@@ -1,4 +1,4 @@
-import { isTenantHost } from "@/lib/embeddedAuth";
+import { confirmTenantWindow, isTenantWindow } from "@/lib/embeddedAuth";
 import i18n from "@/i18n";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import {
@@ -273,14 +273,14 @@ async function getRemoteWebRuntimeContext(allowAutoLogin: boolean): Promise<WebR
     headers: { accept: "application/json" },
     cache: "no-store",
   });
-  if (response.status === 403 && !isTenantHost()) {
+  if (response.status === 403 && !isTenantWindow()) {
     const error = await response.clone().json().catch(() => null);
     if (error?.code === "workspace_leased") {
       clearRouterSessionTokens();
       return {mode:"client-login",status:"workspace_leased"};
     }
   }
-  if ([401, 403, 409, 410].includes(response.status) && isTenantHost()) {
+  if ([401, 403, 409, 410].includes(response.status) && isTenantWindow()) {
     const data = await response.json().catch(() => ({}));
     return {
       mode: "client-login",
@@ -307,6 +307,7 @@ async function getRemoteWebRuntimeContext(allowAutoLogin: boolean): Promise<WebR
   if (data.mode !== "local-admin") {
     return tryRemoteAutoLogin(allowAutoLogin, data);
   }
+  if (data.workspaceRole === "tenant") confirmTenantWindow();
   return data;
 }
 

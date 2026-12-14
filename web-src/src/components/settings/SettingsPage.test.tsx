@@ -134,7 +134,6 @@ const TENANT_SCOPE: WorkspaceScopeValue = {
   leaseId: "lease-1",
   leaseExpiresAt: Math.floor(Date.now() / 1000) + 3 * 86400,
   tenantEmail: null,
-  onSignOut: () => mocks.signOut(),
 };
 
 let container: HTMLDivElement;
@@ -153,7 +152,7 @@ async function mount(scope: WorkspaceScopeValue, defaultTab: SettingsTab = "gene
     root.render(
       <QueryClientProvider client={client}>
         <WorkspaceScope.Provider value={scope}>
-          <SettingsPage open onOpenChange={() => {}} defaultTab={defaultTab} onSignOut={() => {}} />
+          <SettingsPage open onOpenChange={() => {}} defaultTab={defaultTab} onSignOut={mocks.signOut} />
         </WorkspaceScope.Provider>
       </QueryClientProvider>,
     ),
@@ -248,11 +247,11 @@ describe("SettingsPage in tenant scope", () => {
     expect(container.textContent).toContain(i18n.t("lease.hostManaged"));
     expect(container.textContent).toContain(i18n.t("settings.serverStorage.title"));
 
-    const signOut = Array.from(container.querySelectorAll("button")).find(
-      (button) => button.textContent === i18n.t("lease.signOut"),
+    const signOut = Array.from(container.querySelectorAll("button")).filter(
+      (button) => button.textContent === i18n.t("settings.serverSecurity.signOut"),
     );
-    expect(signOut).toBeTruthy();
-    await act(async () => signOut!.click());
+    expect(signOut).toHaveLength(1);
+    await act(async () => signOut[0].click());
     expect(mocks.signOut).toHaveBeenCalledTimes(1);
     expect(fetchMock).not.toHaveBeenCalled();
   });

@@ -1,5 +1,5 @@
 import { invokeCommand } from "@/lib/runtime";
-import { isTenantHost } from "@/lib/embeddedAuth";
+import { isTenantWindow } from "@/lib/embeddedAuth";
 
 export type ManagedAuthProvider =
   | "github_copilot"
@@ -273,7 +273,7 @@ const DIRECT_SERVER_PORTS = new Set(["15721", "15722"]);
 export function isDirectServerWebAccess(): boolean {
   if (typeof window === "undefined") return true;
   if (
-    isTenantHost() ||
+    isTenantWindow() ||
     (window.parent !== window && new URLSearchParams(window.location.search).has("routerOrigin"))
   )
     return false;

@@ -8,7 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { motion } from "framer-motion";
+import { motion, type MotionProps } from "framer-motion";
 import {
   Loader2,
   LogOut,
@@ -74,11 +74,12 @@ export type SettingsTab =
 
 interface SettingsDialogProps {
   open: boolean;
+  embedded?: boolean;
   onOpenChange: (open: boolean) => void;
   defaultTab?: SettingsTab | "router" | "diagnostics" | "tunnel" | "backup";
   /** Scroll to this section (its DOM id) once, on the tab that holds it. */
   focusSection?: ServerSettingsSection | null;
-  onSignOut?: (options?: { clearPasswordCache?: boolean }) => void;
+  onSignOut?: () => void;
 }
 
 export interface SettingsPageHandle {
@@ -93,12 +94,17 @@ export const SettingsPage = forwardRef<
   SettingsPageHandle,
   SettingsDialogProps
 >(function SettingsPage(
-  { open, onOpenChange, defaultTab = "general", focusSection, onSignOut },
+  { open, embedded, onOpenChange, defaultTab = "general", focusSection, onSignOut },
   ref,
 ) {
   const { t } = useTranslation();
   const scope = useWorkspaceScope();
   const tenant = scope.role === "tenant";
+  const tabMotion = {
+    initial: embedded ? false : { opacity: 0, y: 10 },
+    animate: { opacity: 1, y: 0 },
+    transition: { duration: 0.3 },
+  } satisfies MotionProps;
   const {
     settings,
     isLoading,
@@ -323,12 +329,7 @@ export const SettingsPage = forwardRef<
             >
               <TabsContent value="general" className="space-y-6 mt-0">
                 {settings ? (
-                  <motion.div
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.3 }}
-                    className="space-y-6"
-                  >
+                  <motion.div {...tabMotion} className="space-y-6">
                     {!tenant && scope.marketListed ? (
                       <div
                         role="note"
@@ -370,34 +371,20 @@ export const SettingsPage = forwardRef<
               </TabsContent>
 
               <TabsContent value="auth" className="space-y-6 mt-0 pb-4">
-                <motion.div
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.3 }}
-                  className="space-y-6"
-                >
+                <motion.div {...tabMotion} className="space-y-6">
                   <AuthCenterPanel serverMode />
                 </motion.div>
               </TabsContent>
 
               <TabsContent value="share" className="space-y-6 mt-0 pb-4">
-                <motion.div
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.3 }}
-                >
+                <motion.div {...tabMotion}>
                   <ShareSettingsTab onSaveStateChange={setShareSaveState} />
                 </motion.div>
               </TabsContent>
 
               <TabsContent value="advanced" className="space-y-6 mt-0 pb-4">
                 {settings ? (
-                  <motion.div
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.3 }}
-                    className="space-y-4"
-                  >
+                  <motion.div {...tabMotion} className="space-y-4">
                     <Accordion
                       type="multiple"
                       defaultValue={[]}

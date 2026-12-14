@@ -1,15 +1,4 @@
 {
-  "tenantSetup": {
-    "title": "配置你的工作区",
-    "account": "添加自己的模型账号或 API Key。",
-    "share": "选择 Provider，配置并保存 Share。",
-    "connect": "在 Router 中打开 Share，复制 API 地址和 Key。",
-    "add": "添加 Provider",
-    "configure": "配置 Share",
-    "api": "API 和 Key",
-    "fallback": "可在 Router → Client → 我的 中查看 Share 接入信息。",
-    "sync": "请先检查 Share 的同步状态。"
-  },
   "providerEdit": {
     "bailianCn": "百炼 · 中国站",
     "bailianGlobal": "百炼 · 国际站",
@@ -184,7 +173,6 @@
     "routerHelp": "使用租用此 Client 的 Router 账号进入。",
     "reenter": "前往 Router",
     "listed": "已上架 Client 市场。开租时 Client 会重启并冻结卖家工作区。上架期间锁定所有者身份和 Router 设置，租期内同时锁定出站代理。",
-    "signOut": "退出登录",
     "daysLeft": "剩余 {{count}} 天",
     "hoursLeft": "将在 {{count}} 小时内到期",
     "minutesLeft": "将在 {{count}} 分钟内到期",

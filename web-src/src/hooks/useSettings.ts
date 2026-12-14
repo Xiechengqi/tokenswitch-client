@@ -4,7 +4,6 @@ import { toast } from "sonner";
 
 import { useSaveSettingsMutation } from "@/lib/query";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
-import type { Settings } from "@/types";
 import { useSettingsForm, type SettingsFormState } from "./useSettingsForm";
 
 interface SaveResult {
@@ -32,10 +31,6 @@ export interface UseSettingsResult {
 }
 
 export type { SettingsFormState };
-
-function toServerSettings(settings: SettingsFormState): Settings {
-  return { ...settings };
-}
 
 function persistLanguage(language: SettingsFormState["language"]): void {
   if (typeof window === "undefined") return;
@@ -68,14 +63,16 @@ export function useSettings(): UseSettingsResult {
     updateSettings,
     discardDraft: resetSettings,
   } = useSettingsForm();
-  const { configDir = "" } = useWorkspaceScope();
+  const { configDir = "", role } = useWorkspaceScope();
 
   const persist = useCallback(
     async (
       nextSettings: SettingsFormState,
       options?: { silent?: boolean },
     ): Promise<SaveResult> => {
-      const payload = toServerSettings(nextSettings);
+      // The tenant form only owns language. Quota preferences are saved
+      // separately by AuthCenterPanel. Never send host defaults with either.
+      const payload = role === "tenant" ? { language: nextSettings.language } : nextSettings;
       try {
         await saveMutation.mutateAsync(payload);
         persistLanguage(nextSettings.language);
@@ -99,7 +96,7 @@ export function useSettings(): UseSettingsResult {
         throw error;
       }
     },
-    [saveMutation, t],
+    [role, saveMutation, t],
   );
 
   const autoSaveSettings = useCallback(

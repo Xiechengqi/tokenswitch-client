@@ -57,6 +57,13 @@ it.each(["zh", "zh-TW", "ja", "en"])("uses workspace language %s on the first co
   expect(loadContext).toHaveBeenCalledTimes(1);
 });
 
+it("uses the current lease language before rendering a standalone tenant console", async () => {
+  history.replaceState(null, "", "/");
+  loadContext.mockResolvedValue({ mode: "local-admin", workspaceRole: "tenant", runtime: { language: "zh" } });
+  await openConsole();
+  expect(rendered).toHaveBeenNthCalledWith(1, "zh");
+});
+
 it("does not reset an in-progress language change on a focus refresh", async () => {
   loadContext.mockResolvedValue({ mode: "local-admin", runtime: { language: "zh" } });
   await openConsole();
