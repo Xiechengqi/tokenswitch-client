@@ -203,6 +203,38 @@ fn park_owner_stores(root: &Path, leased: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// SQLite intentionally makes migration snapshots read-only, including their
+/// directories. Unlinking their contents as the service user needs directory
+/// write access. Only visit the fenced lease's snapshots, never link targets
+/// or paths supplied by the migration marker. Safe to repeat after a crash.
+fn prepare_snapshot_removal(lease_dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut pending = vec![lease_dir.join("migration-backups")];
+    while let Some(path) = pending.pop() {
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => meta,
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.permissions().readonly() {
+            let dir = std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&path)?;
+            dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Workspace {
     pub fn open(root: PathBuf) -> anyhow::Result<Self> {
         let file = root.join("market-lease.json");
@@ -220,7 +252,9 @@ impl Workspace {
                 .context("missing lease during cleanup")?;
             let path = directory(&root, &grant.lease_id)?;
             if path.try_exists()? {
-                std::fs::remove_dir_all(&path)?;
+                prepare_snapshot_removal(&path)
+                    .context("prepare leased SQLite snapshots for cleanup")?;
+                std::fs::remove_dir_all(&path).context("remove fenced lease workspace")?;
                 sync_directory(path.parent().unwrap())?;
             }
             journal.awaiting_return = Some(grant.lease_id.clone());
@@ -665,6 +699,38 @@ mod tests {
         assert_eq!(w.view().grant.unwrap().alias, "figode");
         std::fs::remove_dir_all(tmp).ok();
     }
+    #[test]
+    fn snapshot_cleanup_only_unlocks_directories_inside_the_lease() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("cc-snapshot-{}", rand::random::<u64>()));
+        let lease = root.join("lease");
+        let snapshots = lease.join("migration-backups");
+        let usage = snapshots.join("server-store-test/usage");
+        let owner = root.join("owner");
+        std::fs::create_dir_all(&usage).unwrap();
+        std::fs::create_dir(&owner).unwrap();
+        let file = usage.join("requests.json");
+        std::fs::write(&file, b"[]").unwrap();
+        symlink(&owner, snapshots.join("external")).unwrap();
+        for path in [&owner, &usage, usage.parent().unwrap()] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        prepare_snapshot_removal(&lease).unwrap();
+        prepare_snapshot_removal(&lease).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&usage), 0o700);
+        assert_eq!(mode(usage.parent().unwrap()), 0o700);
+        assert_eq!(mode(&file), 0o400);
+        assert_eq!(mode(&owner), 0o500);
+        std::fs::remove_dir_all(&lease).unwrap();
+        std::fs::create_dir(&lease).unwrap();
+        symlink(&owner, &snapshots).unwrap();
+        prepare_snapshot_removal(&lease).unwrap();
+        assert_eq!(mode(&owner), 0o500);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn lost_replies_crashes_and_late_cleanup_do_not_cross_rentals() {
         let tmp = std::env::temp_dir().join(format!("cc-market-{}", rand::random::<u64>()));
