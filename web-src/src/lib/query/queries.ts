@@ -111,7 +111,8 @@ export const useSettingsQuery = (): UseQueryResult<Settings> => {
       } catch (error) {
         if (isServerWebRuntime()) {
           console.warn("[settings] get_settings failed, using server defaults", error);
-          return SERVER_DEFAULT_SETTINGS;
+          // A failed read must not override the authenticated console language.
+          return { ...SERVER_DEFAULT_SETTINGS, language: undefined };
         }
         throw error;
       }

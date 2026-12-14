@@ -1,39 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useTranslation } from "react-i18next";
 
+import i18n, { normalizeLanguage, type Language } from "@/i18n";
 import { useSettingsQuery } from "@/lib/query";
 import { SERVER_DEFAULT_SETTINGS } from "@/lib/serverDefaultSettings";
 import type { Settings } from "@/types";
 
-type Language = "zh" | "zh-TW" | "en" | "ja";
-
 export type SettingsFormState = Omit<Settings, "language"> & {
   language: Language;
 };
-
-function normalizeLanguage(lang?: string | null): Language {
-  if (!lang) return "en";
-  const normalized = lang.toLowerCase().replace(/_/g, "-");
-  if (normalized === "zh") return "zh";
-  if (
-    normalized === "zh-tw" ||
-    normalized.startsWith("zh-hant") ||
-    normalized.startsWith("zh-hk") ||
-    normalized.startsWith("zh-mo")
-  ) {
-    return "zh-TW";
-  }
-  if (normalized === "en" || normalized === "ja") return normalized;
-  return normalized.startsWith("zh") ? "zh" : "en";
-}
-
-function isSupportedLanguage(lang?: string | null): boolean {
-  if (!lang) return false;
-  const normalized = lang.toLowerCase().replace(/_/g, "-");
-  return (
-    normalized === "en" || normalized === "ja" || normalized.startsWith("zh")
-  );
-}
 
 function normalizeSettings(
   data: Settings | null | undefined,
@@ -68,19 +42,13 @@ export interface UseSettingsFormResult {
 }
 
 export function useSettingsForm(): UseSettingsFormResult {
-  const { i18n } = useTranslation();
-  const { data, isLoading } = useSettingsQuery();
+  const { data, isLoading, isPlaceholderData } = useSettingsQuery();
   const [settingsState, setSettingsState] =
     useState<SettingsFormState | null>(null);
-  const initialLanguageRef = useRef<Language>("en");
+  const initialLanguageRef = useRef<Language>(normalizeLanguage(i18n.language));
 
-  const readPersistedLanguage = useCallback((): Language => {
-    if (typeof window !== "undefined") {
-      const stored = window.localStorage.getItem("language");
-      if (isSupportedLanguage(stored)) return normalizeLanguage(stored);
-    }
-    return normalizeLanguage(i18n.language);
-  }, [i18n.language]);
+  // i18n has already resolved the stored preference and the console context.
+  const readPersistedLanguage = useCallback(() => normalizeLanguage(i18n.language), []);
 
   const syncLanguage = useCallback(
     (lang: Language) => {
@@ -95,31 +63,29 @@ export function useSettingsForm(): UseSettingsFormResult {
         void i18n.changeLanguage(lang);
       }
     },
-    [i18n],
+    [],
   );
 
   useEffect(() => {
-    if (!data && isLoading) return;
+    // The query's temporary defaults are not the user's saved preference.
+    if (isPlaceholderData || (!data && isLoading)) return;
     const language = normalizeLanguage(
       data?.language ?? readPersistedLanguage(),
     );
     setSettingsState(normalizeSettings(data, language));
     initialLanguageRef.current = language;
     syncLanguage(language);
-  }, [data, isLoading, readPersistedLanguage, syncLanguage]);
+  }, [data, isLoading, isPlaceholderData, readPersistedLanguage, syncLanguage]);
 
   const updateSettings = useCallback(
     (updates: Partial<SettingsFormState>) => {
+      if (updates.language) syncLanguage(updates.language);
       setSettingsState((current) => {
         const next = {
           ...(current ??
             normalizeSettings(undefined, readPersistedLanguage())),
           ...updates,
         };
-        if (updates.language) {
-          next.language = normalizeLanguage(updates.language);
-          syncLanguage(next.language);
-        }
         return next;
       });
     },
@@ -140,7 +106,7 @@ export function useSettingsForm(): UseSettingsFormResult {
 
   return {
     settings: settingsState,
-    isLoading,
+    isLoading: isLoading || isPlaceholderData,
     initialLanguage: initialLanguageRef.current,
     updateSettings,
     resetSettings,

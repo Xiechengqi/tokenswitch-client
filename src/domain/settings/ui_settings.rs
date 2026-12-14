@@ -8,6 +8,7 @@ use crate::domain::settings::config::ServerConfig;
 use crate::domain::sharing::share_router_domain::resolve_share_router_domain;
 
 const UI_SETTINGS_FILE_NAME: &str = "ui-settings.json";
+const DEFAULT_UI_LANGUAGE: &str = "zh";
 pub const DEFAULT_OAUTH_QUOTA_REFRESH_INTERVAL_MINUTES: u64 = 30;
 pub const DEFAULT_OAUTH_QUOTA_REFRESH_TIMEOUT_SECONDS: u64 = 10;
 pub const DEFAULT_BACKUP_INTERVAL_HOURS: u64 = 12;
@@ -61,6 +62,15 @@ impl UiSettingsStore {
         let path = ui_settings_path(config_dir);
         crate::infra::storage::write_json_pretty(&path, &self.value)
             .with_context(|| format!("write ui settings {}", path.display()))
+    }
+
+    // Console bootstrap only needs the current workspace's language, not a
+    // merged copy of the entire settings document.
+    pub fn language(&self) -> &str {
+        match self.value.get("language").and_then(Value::as_str) {
+            Some(lang @ ("zh" | "zh-TW" | "en" | "ja")) => lang,
+            _ => DEFAULT_UI_LANGUAGE,
+        }
     }
 
     pub fn for_frontend(&self) -> Value {
@@ -233,7 +243,7 @@ pub fn default_ui_settings() -> Value {
         "commonConfigConfirmed": false,
         "oauthQuotaRefreshIntervalMinutes": 30,
         "oauthQuotaRefreshTimeoutSeconds": 10,
-        "language": "zh",
+        "language": DEFAULT_UI_LANGUAGE,
         "visibleApps": {
             "claude": true,
             "claude-desktop": false,
@@ -495,6 +505,20 @@ pub fn settings_patch_from_args(args: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use crate::domain::settings::config::ServerConfig;
+
+    #[test]
+    fn console_language_uses_the_workspace_preference_or_the_settings_default() {
+        let mut store = UiSettingsStore::default();
+        assert_eq!(store.language(), default_ui_settings()["language"]);
+        for language in ["zh", "zh-TW", "en", "ja"] {
+            store.apply_patch(json!({ "language": language }));
+            assert_eq!(store.language(), language);
+        }
+        for invalid in [json!(null), json!(""), json!({ "value": "en" })] {
+            store.apply_patch(json!({ "language": invalid }));
+            assert_eq!(store.language(), "zh");
+        }
+    }
 
     #[test]
     fn settings_for_frontend_prefers_server_router_config() {

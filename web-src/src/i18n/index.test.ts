@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import i18n, { normalizeLanguage } from "./index";
+import i18n, { getInitialLanguage, normalizeLanguage } from "./index";
 import serverEn from "./server-locales/en.json";
 import serverJa from "./server-locales/ja.json";
 import serverZh from "./server-locales/zh.json";
@@ -61,6 +61,32 @@ const providerBundleKeys = [
   "gapCredential",
   "validation.accountRequired",
 ] as const;
+
+describe("initial Client language", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    localStorage.clear();
+    history.replaceState(null, "", "/");
+  });
+
+  it("opens a fresh Router console in Chinese on an English browser", () => {
+    vi.stubGlobal("navigator", { language: "en-US" });
+    history.replaceState(null, "", "/?embed=1&view=providers");
+    expect(getInitialLanguage()).toBe("zh");
+    expect(localStorage.getItem("language")).toBeNull();
+  });
+
+  it.each(languages)("keeps the cached %s preference while opening the frame", (language) => {
+    history.replaceState(null, "", "/?embed=1");
+    localStorage.setItem("language", language);
+    expect(getInitialLanguage()).toBe(language);
+  });
+
+  it("retains browser language detection for standalone sign-in", () => {
+    vi.stubGlobal("navigator", { language: "ja-JP" });
+    expect(getInitialLanguage()).toBe("ja");
+  });
+});
 
 describe("language normalization", () => {
   it.each([

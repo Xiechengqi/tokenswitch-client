@@ -88,6 +88,7 @@ export interface WebRuntimeContext {
     clientTunnelStatus?: string | null;
   };
   runtime?: {
+    language?: string;
     configDir?: string;
     webDistDir?: string | null;
     embeddedWebAssets?: number;

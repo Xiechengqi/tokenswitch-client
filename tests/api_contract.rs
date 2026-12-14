@@ -6679,7 +6679,8 @@ async fn share_subdomain_update_releases_a_reservation_lost_to_a_concurrent_edit
 
 #[tokio::test]
 async fn web_runtime_context_reports_setup_and_authenticated_admin() {
-    let app = app_router(test_state());
+    let state = test_state();
+    let app = app_router(state.clone());
 
     let response = app
         .clone()
@@ -6714,8 +6715,10 @@ async fn web_runtime_context_reports_setup_and_authenticated_admin() {
     let body = json_body(response).await;
     assert_eq!(body["mode"].as_str(), Some("client-login"));
     assert_eq!(body["status"].as_str(), Some("auth-required"));
+    assert!(body.get("runtime").is_none());
 
     let response = app
+        .clone()
         .oneshot(json_request(
             Method::GET,
             "/web-api/context",
@@ -6731,6 +6734,22 @@ async fn web_runtime_context_reports_setup_and_authenticated_admin() {
     assert_eq!(body["apps"].as_array().unwrap().len(), 3);
     assert!(body["commands"].as_array().unwrap().len() > 10);
     assert_eq!(body["runtime"]["enableWebTerminal"].as_bool(), Some(true));
+    assert_eq!(body["runtime"]["language"], "zh");
+
+    state
+        .apply_ui_settings_patch_immediate(json!({"language": "ja"}))
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(json_request(
+            Method::GET,
+            "/web-api/context",
+            Value::Null,
+            Some(&token),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(json_body(response).await["runtime"]["language"], "ja");
 }
 
 #[tokio::test]

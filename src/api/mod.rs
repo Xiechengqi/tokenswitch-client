@@ -7008,6 +7008,7 @@ async fn web_runtime_context(
         return Err(ApiError::forbidden("Client is rented"));
     }
     let leased_role = tenant.then_some("tenant");
+    let language = state.ui_settings.read().await.language().to_owned();
     let commands: Vec<_> = contract
         .commands
         .iter()
@@ -7038,6 +7039,7 @@ async fn web_runtime_context(
             "clientTunnelStatus": config.client.tunnel_status
         },
         "runtime": {
+            "language": language,
             "configDir": leased_role.is_none().then(||state.config_dir.display().to_string()),
             "webDistDir": state.web_dist_dir.as_ref().filter(|_|leased_role.is_none()).map(|path| path.display().to_string()),
             "embeddedWebAssets": web_assets::asset_count(),

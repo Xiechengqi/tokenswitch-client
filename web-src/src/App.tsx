@@ -5,6 +5,8 @@ import { useTranslation } from "react-i18next";
 
 import { EmbeddedModelPolicy, policyEmbedTarget } from "@/server/providers/bundles/EmbeddedModelPolicy";
 import ServerApp from "@/ServerApp";
+import i18n, { normalizeLanguage } from "@/i18n";
+import { isEmbeddedServerView } from "@/lib/serverView";
 import { ClientWebLoginPage } from "@/components/ClientWebLoginPage";
 import { LoginPanel } from "@/components/LoginPanel";
 import { Button } from "@/components/ui/button";
@@ -27,6 +29,13 @@ export default function App() {
       await initializeEmbeddedAuth();
       const next = await getWebRuntimeContext();
       if (current === generation.current) {
+        // Apply the active workspace's saved language before mounting the
+        // console. A policy editor has its own locale supplied by its parent.
+        if (!background && !policyTarget && next.mode === "local-admin" &&
+            isEmbeddedServerView(window.location.search) && next.runtime?.language) {
+          const language = normalizeLanguage(next.runtime.language);
+          if (i18n.language !== language) void i18n.changeLanguage(language);
+        }
         if (next.status === "workspace_leased") queryClient.clear();
         setContext(next);
         setError("");
@@ -37,7 +46,7 @@ export default function App() {
         setError(cause instanceof Error ? cause.message : String(cause));
       throw cause;
     }
-  }, [queryClient]);
+  }, [policyTarget, queryClient]);
 
   useEffect(() => {
     void refreshContext().catch(() => {});

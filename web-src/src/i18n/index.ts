@@ -1,6 +1,9 @@
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 
+import { SERVER_DEFAULT_LANGUAGE } from "@/lib/serverDefaultSettings";
+import { isEmbeddedServerView } from "@/lib/serverView";
+
 import en from "./server-locales/en.json";
 import ja from "./server-locales/ja.json";
 import zh from "./server-locales/zh.json";
@@ -36,7 +39,7 @@ export function normalizeLanguage(value?: string): Language {
   return DEFAULT_LANGUAGE;
 }
 
-const getInitialLanguage = (): Language => {
+export const getInitialLanguage = (): Language => {
   if (typeof window !== "undefined") {
     try {
       const stored = window.localStorage.getItem("language");
@@ -51,6 +54,9 @@ const getInitialLanguage = (): Language => {
     } catch (error) {
       console.warn("[i18n] Failed to read stored language preference", error);
     }
+    // A new Router frame has no preference for this Client origin yet.
+    // Match the Client default while its authenticated context is loading.
+    if (isEmbeddedServerView(window.location.search)) return SERVER_DEFAULT_LANGUAGE;
   }
 
   const navigatorLang =
@@ -108,6 +114,10 @@ const resources = {
     translation: withSharedAccountTranslations(zhTW),
   },
 };
+
+i18n.on("languageChanged", (language) => {
+  if (typeof document !== "undefined") document.documentElement.lang = language;
+});
 
 i18n.use(initReactI18next).init({
   resources,
