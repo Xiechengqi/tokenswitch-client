@@ -600,22 +600,23 @@ pub(super) fn prepare_page_in_tx(
     let mut next_cursor = cursor;
     if phase == "logs" {
         let rows = {
-            let mut q=tx.prepare("SELECT request_id,payload_json,payload_sha256 FROM usage_records WHERE share_id=?1 AND lower(json_extract(payload_json,'$.userEmail'))=?3 AND request_id>?2 ORDER BY request_id LIMIT 500")?;
+            let mut q=tx.prepare("SELECT request_id FROM usage_records WHERE share_id=?1 AND lower(json_extract(payload_json,'$.userEmail'))=?3 AND request_id>?2 ORDER BY request_id LIMIT 500")?;
             let mapped = q.query_map(params![identity.share_id, last, identity.email], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
+                r.get::<_, String>(0)
             })?;
             mapped.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for (id, json, hash) in &rows {
-            ensure!(
-                sha256_hex(json.as_bytes()) == *hash,
-                "QUOTA_CONVERSION_EVIDENCE_CORRUPT"
-            );
-            let log: UsageLog = serde_json::from_str(json)?;
+        let mut reader = archive::Reader::default();
+        let mut read=tx.prepare("SELECT payload_json,payload_sha256,archive_id,request_id FROM usage_records WHERE request_id=?")?;
+        for id in &rows {
+            let log = {
+                let mut row = read.query([id])?;
+                reader.row(
+                    tx,
+                    row.next()?.context("QUOTA_CONVERSION_EVIDENCE_CORRUPT")?,
+                    0,
+                )?
+            };
             if log
                 .user_email
                 .as_ref()

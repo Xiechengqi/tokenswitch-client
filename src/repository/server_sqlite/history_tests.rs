@@ -345,28 +345,35 @@ fn provider_statistics_never_fetch_the_payload_for_indexed_rows() {
     schema::install_statistics_index(&conn).unwrap();
     schema::install_statistics_index(&conn).unwrap();
     assert_eq!(version(), before);
-    let read = |alpine| {
-        conn.prepare(provider_statistics_sql(alpine))
-            .unwrap()
-            .query_map(params!["provider", "codex", 100], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, u16>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-    };
-    assert_eq!(read(true), vec![(100, 200, u128::MAX.to_string())]);
-    assert_eq!(read(false), read(true));
+    let read = || archive::provider_statistics(&conn, "provider", "codex", 100).unwrap();
+    assert_eq!(read().latency_total_ms, u128::MAX);
+    assert_eq!(read().requests, 1);
+    assert_eq!(read().successes, 1);
     log.usage_revision += 1;
     log.status_code = 503;
     log.duration_ms = 23;
     save(&log);
-    assert_eq!(read(true), vec![(100, 503, "23".to_owned())]);
-    assert_eq!(read(false), read(true));
+    assert_eq!(read().failures, 1);
+    assert_eq!(read().latency_total_ms, 23);
+    let plan = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {PROVIDER_STATISTICS_SQL}"))
+        .unwrap()
+        .query_map(params!["provider", "codex", 100, 3_600_000], |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join(" ");
+    for index in [
+        "usage_hot_stats",
+        "usage_provider_statistics_idx_v2",
+        "usage_archive_provider",
+    ] {
+        assert!(plan.contains(index), "{plan}");
+    }
+    // Only the partial cold hour may consult the table for archive_id.
+    let hot = PROVIDER_STATISTICS_SQL.split_once("UNION ALL").unwrap().0;
 
     // EXPLAIN QUERY PLAN alone reports the index even when SQLite reads
     // payload_json from the table for every row. Inspect the actual program.
@@ -377,9 +384,7 @@ fn provider_statistics_never_fetch_the_payload_for_indexed_rows() {
             |r| r.get(0),
         )
         .unwrap();
-    let mut explain = conn
-        .prepare(&format!("EXPLAIN {}", provider_statistics_sql(true)))
-        .unwrap();
+    let mut explain = conn.prepare(&format!("EXPLAIN {hot}")).unwrap();
     let mut rows = explain.query(params!["provider", "codex", 100]).unwrap();
     let mut table = None;
     let mut columns = 0;
@@ -423,7 +428,9 @@ fn statistics_index_is_atomic_and_rejects_a_conflicting_definition() {
     .unwrap();
     let error = schema::install_statistics_index(&conn).unwrap_err();
     assert!(error.to_string().contains("index definition mismatch"));
-    assert!(conn.prepare(provider_statistics_sql(false)).is_ok());
+    assert!(conn
+        .prepare("SELECT created_at_ms FROM usage_records INDEXED BY usage_provider_statistics_idx")
+        .is_ok());
 }
 
 #[test]

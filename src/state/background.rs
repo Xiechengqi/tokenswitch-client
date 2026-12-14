@@ -1,6 +1,74 @@
 use super::*;
 
+// Independent of the backup interval, including when automatic backups are
+// disabled. The blocking worker holds the restore gate even if the async
+// wrapper is cancelled. Never hold the foreground Usage gate for compression.
+fn spawn_usage_retention(state: ServerState) {
+    use crate::repository::server_sqlite::archive;
+    tokio::spawn(async move {
+        let mut cursor = archive::Cursor::default();
+        let mut wait = 90;
+        loop {
+            sleep(Duration::from_secs(wait)).await;
+            if state.is_shutting_down() {
+                return;
+            }
+            wait = 60;
+            let permit = crate::infra::resources::background().await;
+            let worker = state.clone();
+            let job = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let Ok(_backup) = worker.backup_operations.try_lock() else {
+                    return (cursor, None);
+                };
+                // Give queued writes priority. SQLite serializes the final
+                // recheck and publish with any write that starts later.
+                if worker.usage_persistence.gate.try_lock().is_err() || worker.is_shutting_down() {
+                    return (cursor, None);
+                }
+                let result = archive::maintain(&worker.config_dir, &mut cursor);
+                (cursor, Some(result))
+            })
+            .await;
+            match job {
+                Ok((next, outcome)) => {
+                    cursor = next;
+                    match outcome {
+                        Some(Ok(report)) => {
+                            wait = if report.more {
+                                2
+                            } else if report.reclaimed_pages > 0 {
+                                15
+                            } else {
+                                300
+                            };
+                            if report.archived != 0 || report.reclaimed_pages != 0 {
+                                tracing::debug!(
+                                    archived = report.archived,
+                                    original_bytes = report.original_bytes,
+                                    compressed_bytes = report.compressed_bytes,
+                                    reclaimed_pages = report.reclaimed_pages,
+                                    "Usage archive maintenance"
+                                );
+                            }
+                        }
+                        Some(Err(error)) => {
+                            tracing::warn!(%error,"Usage archive maintenance deferred")
+                        }
+                        None => {}
+                    }
+                }
+                Err(error) => {
+                    cursor = archive::Cursor::default();
+                    tracing::warn!(%error,"Usage archive worker failed");
+                }
+            }
+        }
+    });
+}
+
 pub fn spawn_periodic_backups(state: ServerState) {
+    spawn_usage_retention(state.clone());
     tokio::spawn(async move {
         loop {
             let policy = match state.prune_backups_to_configured_retention().await {

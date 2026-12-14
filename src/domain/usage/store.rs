@@ -517,6 +517,16 @@ impl UsageLog {
         }
     }
 
+    /// Ordinary Share quota includes supplemental tokens but counts only
+    /// user inference requests. This also defines the v13 archive projection.
+    pub(crate) fn share_quota_contribution(&self) -> (u64, u64) {
+        if is_share_user_quota_record(self) {
+            (self.quota_tokens(), u64::from(self.is_user_inference()))
+        } else {
+            (0, 0)
+        }
+    }
+
     fn open_text_stream(&self) -> bool {
         self.is_streaming
             && self.request_kind == RequestKind::Text
@@ -1083,9 +1093,9 @@ impl UsageStore {
         from: i64,
         to: i64,
     ) -> anyhow::Result<(u64, u64)> {
-        if self.history.is_none() {
+        let Some(history) = &self.history else {
             return Ok(self.share_user_quota_usage(share_id, email, from, to));
-        }
+        };
         if from < 0 || to < 0 || from >= to {
             return Ok((0, 0));
         }
@@ -1098,17 +1108,7 @@ impl UsageStore {
             include_expired: true,
             ..Default::default()
         };
-        let mut total = (0_u64, 0_u64);
-        self.visit_logs(&selection, |log| {
-            if is_share_user_quota_record(log) {
-                total.0 = total.0.saturating_add(log.quota_tokens());
-                total.1 = total
-                    .1
-                    .saturating_add(u64::from(log.record_kind == UsageRecordKind::UserInference));
-            }
-            Ok(())
-        })?;
-        Ok(total)
+        history.share_quota_usage(&selection)
     }
 
     pub(crate) fn warm_recent(

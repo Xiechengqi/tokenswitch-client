@@ -469,6 +469,30 @@ pub(super) fn migrate_to_current(connection: &Connection) -> anyhow::Result<()> 
         }
         result.context("install compatible indexed Usage query extension")?;
     }
+    let archive_sql = include_str!("usage_archive_schema.sql");
+    let archive_checksum = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(archive_sql.as_bytes()))
+    );
+    if version < 13 {
+        let tx = connection.unchecked_transaction()?;
+        tx.execute_batch(archive_sql)?;
+        tx.execute(
+            "INSERT INTO schema_migrations VALUES(13,'usage_archive',0,?1)",
+            [&archive_checksum],
+        )?;
+        tx.pragma_update(None, "user_version", 13)?;
+        tx.commit()?;
+    }
+    let installed: String = connection.query_row(
+        "SELECT checksum FROM schema_migrations WHERE version=13",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        installed == archive_checksum,
+        "Server SQLite v13 migration checksum mismatch"
+    );
     install_statistics_index(connection)?;
     connection.execute(
         &format!("CREATE INDEX IF NOT EXISTS {START_EXCEPTIONS}"),
@@ -520,6 +544,17 @@ pub(super) fn install_statistics_index(connection: &Connection) -> anyhow::Resul
 }
 
 #[cfg(test)]
+pub(super) fn remove_archive_for_legacy_fixture(c: &Connection) {
+    c.execute_batch(
+        "DROP TABLE usage_archive_hourly; DROP INDEX usage_block_members;
+        DROP INDEX usage_hot_created; DROP INDEX usage_hot_stats;
+        ALTER TABLE usage_records DROP COLUMN archive_id; DROP TABLE usage_archive_blocks;
+        DELETE FROM schema_migrations WHERE version=13; PRAGMA user_version=12;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -527,6 +562,7 @@ mod tests {
     fn quota_v1_migration_is_idempotent_and_preserves_original_checksum() {
         let connection = Connection::open_in_memory().unwrap();
         initialize_schema(&connection).unwrap();
+        super::remove_archive_for_legacy_fixture(&connection);
         connection.execute_batch("DELETE FROM meta WHERE key='usage_query_schema_v1'; DROP INDEX IF EXISTS usage_provider_statistics_idx_v2; DROP INDEX usage_provider_statistics_idx; DROP INDEX usage_probe_identity_idx; DROP INDEX usage_provider_recent_idx; DROP INDEX usage_share_export_idx; DROP INDEX usage_pending_export_idx; ALTER TABLE usage_records DROP COLUMN app; ALTER TABLE usage_records DROP COLUMN is_health_check; ALTER TABLE usage_records DROP COLUMN record_kind; ALTER TABLE usage_records DROP COLUMN data_source; ALTER TABLE usage_records DROP COLUMN health_fingerprint; ALTER TABLE usage_records DROP COLUMN requested_model; ALTER TABLE usage_records DROP COLUMN status_code; ALTER TABLE usage_records DROP COLUMN duration_ms_text; ALTER TABLE usage_records DROP COLUMN router_export_sequence; ALTER TABLE usage_records DROP COLUMN router_last_synced_at_ms; ALTER TABLE usage_records DROP COLUMN router_next_sync_attempt_at_ms; DROP TABLE quota_metering_facts; DROP TABLE quota_history_preparations; DROP TABLE quota_conversion_receipts; DROP TABLE quota_adjustment_mappings; DROP TABLE quota_shadow_intervals; DROP INDEX usage_records_quota_backfill_idx; DROP TABLE market_settlement_ack_outbox; DROP TABLE market_settlement_receipts; DROP TABLE market_settlement_requests; DELETE FROM meta WHERE key='market_settlement_since_ms';
             DROP TABLE value_quota_tool_charges; DROP TABLE value_quota_legacy_credits; DROP TABLE value_quota_receipt_corrections; DROP TABLE value_async_tasks;
             DROP TABLE value_quota_revisions; DROP TABLE value_quota_attempts;

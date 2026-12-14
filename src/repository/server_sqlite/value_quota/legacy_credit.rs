@@ -1,6 +1,6 @@
 //! Explicit owner relief for retained, interrupted v1 text receipts in an open grant window.
 use super::*;
-use crate::domain::usage::store::{RequestKind, UsageLog};
+use crate::domain::usage::store::RequestKind;
 
 const PAGE: usize = 100;
 
@@ -23,7 +23,7 @@ fn candidates(tx: &Transaction<'_>, scope: &Scope, window: &Window) -> anyhow::R
     let clock = evidence::attempt_clock(window);
     let mut query = tx.prepare(&format!(
         "SELECT a.request_id,a.attempt_id,a.effective_model,a.effective_tier,a.usage_revision,a.watermark,
-                a.usage_picos,a.frozen_tariff_json,u.payload_json
+                a.usage_picos,a.frozen_tariff_json,u.payload_sha256
          FROM value_quota_attempts a JOIN usage_records u USING(request_id)
          JOIN value_quota_revisions r ON r.request_id=a.request_id AND r.attempt_id=a.attempt_id AND r.usage_revision=a.usage_revision
          LEFT JOIN quota_metering_facts f USING(request_id,attempt_id)
@@ -50,8 +50,7 @@ fn candidates(tx: &Transaction<'_>, scope: &Scope, window: &Window) -> anyhow::R
         let revision: i64 = r.get(4)?;
         let before: String = r.get(6)?;
         let frozen: String = r.get(7)?;
-        let raw: String = r.get(8)?;
-        let log: UsageLog = serde_json::from_str(&raw)?;
+        let log = archive::request(tx, &request)?.context("missing legacy credit evidence")?;
         if log.request_id != request
             || log.share_id.as_deref() != Some(&scope.share_id)
             || !log
@@ -110,7 +109,7 @@ fn candidates(tx: &Transaction<'_>, scope: &Scope, window: &Window) -> anyhow::R
             watermark: r.get(5)?,
             before_picos: before,
             after_picos: after.to_string(),
-            receipt_hash: sha256_hex(raw.as_bytes()),
+            receipt_hash: r.get(8)?,
             tokens,
         });
         if credits.len() > PAGE {

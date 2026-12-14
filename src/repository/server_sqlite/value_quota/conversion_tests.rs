@@ -643,7 +643,7 @@ fn preparation_resumes_pages_and_revisits_completed_unpriced_evidence() {
 fn historical_preparation_uses_scope_indexes_with_100k_unrelated_records() {
     let (conn, scope, _, _, _) = conversion_fixture();
     conn.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
-        INSERT INTO usage_records SELECT printf('other-%06d',i),1,'other-share','provider',1,'{\"userEmail\":\"other@example.test\"}','fixture' FROM n;").unwrap();
+        INSERT INTO usage_records(request_id,created_at_ms,share_id,provider_id,usage_revision,payload_json,payload_sha256) SELECT printf('other-%06d',i),1,'other-share','provider',1,'{\"userEmail\":\"other@example.test\"}','fixture' FROM n;").unwrap();
     let mut query=conn.prepare("EXPLAIN QUERY PLAN SELECT request_id FROM usage_records WHERE share_id=?1 AND lower(json_extract(payload_json,'$.userEmail'))=?2 AND request_id>?3 ORDER BY request_id LIMIT 500").unwrap();
     let plan = query
         .query_map(params![scope.share_id, scope.email, ""], |r| {

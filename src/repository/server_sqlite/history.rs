@@ -30,7 +30,7 @@ pub(super) fn attach(config_dir: &Path, store: &mut UsageStore) -> anyhow::Resul
     Ok(())
 }
 
-fn decode(payload: &str, digest: &str) -> anyhow::Result<UsageLog> {
+pub(super) fn decode(payload: &str, digest: &str) -> anyhow::Result<UsageLog> {
     ensure!(
         sha256_hex(payload.as_bytes()) == digest,
         "Usage SQLite payload digest mismatch"
@@ -59,8 +59,8 @@ fn acknowledge_in_connection(
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut applied = Vec::new();
     {
-        let mut read=tx.prepare("SELECT payload_json,payload_sha256 FROM usage_records WHERE request_id=?1 AND usage_revision=?2 AND router_last_synced_at_ms IS NULL")?;
-        let mut write=tx.prepare("UPDATE usage_records SET payload_json=?3,payload_sha256=?4 WHERE request_id=?1 AND usage_revision=?2 AND router_last_synced_at_ms IS NULL")?;
+        let mut read=tx.prepare("SELECT payload_json,payload_sha256 FROM usage_records WHERE request_id=?1 AND usage_revision=?2 AND router_last_synced_at_ms IS NULL AND archive_id IS NULL")?;
+        let mut write=tx.prepare("UPDATE usage_records SET payload_json=?3,payload_sha256=?4 WHERE request_id=?1 AND usage_revision=?2 AND router_last_synced_at_ms IS NULL AND archive_id IS NULL")?;
         for (id, revision) in revisions {
             let rev = to_sql_u64(*revision)?;
             let Some((payload, digest)) = read
@@ -121,82 +121,11 @@ impl SqliteUsageHistory {
             read(&connection)
         }
     }
-}
 
-// In the bundled SQLite, projecting the virtual columns by name can still
-// execute json_extract against every payload. Unary + preserves the value
-// and storage class, and matches the expressions stored by the covering index.
-// In particular, keep the exact latency text for values beyond i64::MAX.
-fn provider_statistics_sql(covering: bool) -> &'static str {
-    if covering {
-        "SELECT created_at_ms,+status_code,+duration_ms_text
-         FROM usage_records INDEXED BY usage_provider_statistics_idx_v2
-         WHERE provider_id=?1 AND app=?2 AND is_health_check=0 AND created_at_ms>=?3"
-    } else {
-        "SELECT created_at_ms,status_code,duration_ms_text
-         FROM usage_records INDEXED BY usage_provider_statistics_idx
-         WHERE provider_id=?1 AND app=?2 AND is_health_check=0 AND created_at_ms>=?3"
-    }
-}
-
-impl UsageHistory for SqliteUsageHistory {
-    fn is_read_snapshot(&self) -> bool {
-        self.connection.is_some()
-    }
-
-    fn report_selection(&self, from: u128, to: u128) -> anyhow::Result<UsageSelection> {
-        let (Ok(start), Ok(end)) = (i64::try_from(from), i64::try_from(to)) else {
-            return Ok(UsageSelection::default());
-        };
-        if !self.is_read_snapshot() {
-            return Ok(UsageSelection::default());
-        }
-        self.with_connection(|connection| {
-            // A read-only backup from before the index was added still works.
-            if !schema::has_start_exceptions_index(connection)? {
-                return Ok(UsageSelection::default());
-            }
-            let (first, last): (Option<i64>, Option<i64>) = connection.query_row(
-                "SELECT min(created_at_ms),max(created_at_ms)
-                 FROM usage_records INDEXED BY usage_start_exceptions_idx
-                 WHERE created_at_ms IS NOT json_extract(payload_json,'$.startedAtMs')
-                   AND json_extract(payload_json,'$.startedAtMs') >= ?1
-                   AND json_extract(payload_json,'$.startedAtMs') < ?2",
-                [start, end],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            // Keep the original stable order and retention predicate, and
-            // recheck every decoded row against every individual report.
-            Ok(UsageSelection {
-                from_ms: Some(first.map_or(start, |n| n.min(start)).max(0) as u128),
-                to_ms: last.map_or(Some(to), |n| n.checked_add(1).map(|v| v.max(end) as u128)),
-                ..Default::default()
-            })
-        })
-    }
-
-    fn snapshot(&self) -> anyhow::Result<Arc<dyn UsageHistory>> {
-        let connection = open_database(&database_path(&self.config_dir), true)?;
-        connection.execute_batch("BEGIN DEFERRED;")?;
-        connection
-            .query_row(
-                "SELECT value FROM meta WHERE key='repository_generation'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        Ok(Arc::new(Self {
-            config_dir: self.config_dir.clone(),
-            connection: Some(Arc::new(Mutex::new(connection))),
-            retention_cutoff_ms: crate::infra::time::now_ms()
-                .saturating_sub(crate::domain::usage::store::USAGE_DETAIL_RETENTION_MS),
-            statistics: Mutex::new(BTreeMap::new()),
-        }))
-    }
-    fn visit(
+    fn visit_rows(
         &self,
         selection: &UsageSelection,
-        visitor: &mut dyn FnMut(&UsageLog) -> anyhow::Result<()>,
+        mut visitor: impl FnMut(&Connection, &rusqlite::Row<'_>) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         self.with_connection(|connection| {
         let export_page = selection.after_export_sequence.is_some()
@@ -336,7 +265,7 @@ impl UsageHistory for SqliteUsageHistory {
             "usage_records"
         };
         let mut sql = format!(
-            "SELECT payload_json,payload_sha256 FROM {table}{predicate} ORDER BY {ordering}"
+            "SELECT payload_json,payload_sha256,archive_id,request_id FROM {table}{predicate} ORDER BY {ordering}"
         );
         if let Some(limit) = selection.limit {
             sql.push_str(" LIMIT ?");
@@ -345,11 +274,101 @@ impl UsageHistory for SqliteUsageHistory {
         let mut statement = connection.prepare(&sql)?;
         let mut rows = statement.query(params_from_iter(parameters))?;
         while let Some(row) = rows.next()? {
-            let log = decode(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?)?;
-            visitor(&log)?;
+            visitor(connection,row)?;
         }
         Ok(())
         })
+    }
+}
+
+// In the bundled SQLite, projecting the virtual columns by name can still
+// execute json_extract against every payload. Unary + preserves the value
+// and storage class, and matches the expressions stored by the covering index.
+// In particular, keep the exact latency text for values beyond i64::MAX.
+pub(super) const PROVIDER_STATISTICS_SQL: &str = "SELECT created_at_ms,+status_code,+duration_ms_text,NULL,NULL
+          FROM usage_records INDEXED BY usage_hot_stats
+         WHERE provider_id=?1 AND app=?2 AND is_health_check=0 AND archive_id IS NULL AND created_at_ms>=?3
+        UNION ALL
+        SELECT created_at_ms,+status_code,+duration_ms_text,NULL,NULL
+          FROM usage_records INDEXED BY usage_provider_statistics_idx_v2
+         WHERE provider_id=?1 AND app=?2 AND is_health_check=0 AND archive_id IS NOT NULL AND created_at_ms>=?3 AND created_at_ms<?4
+        UNION ALL
+        SELECT last_ms,NULL,latency_ms,requests,successes FROM usage_archive_hourly
+         WHERE provider_id=?1 AND app=?2 AND hour_ms>=?4";
+
+impl UsageHistory for SqliteUsageHistory {
+    fn is_read_snapshot(&self) -> bool {
+        self.connection.is_some()
+    }
+
+    fn report_selection(&self, from: u128, to: u128) -> anyhow::Result<UsageSelection> {
+        let (Ok(start), Ok(end)) = (i64::try_from(from), i64::try_from(to)) else {
+            return Ok(UsageSelection::default());
+        };
+        if !self.is_read_snapshot() {
+            return Ok(UsageSelection::default());
+        }
+        self.with_connection(|connection| {
+            // A read-only backup from before the index was added still works.
+            if !schema::has_start_exceptions_index(connection)? {
+                return Ok(UsageSelection::default());
+            }
+            let (first, last): (Option<i64>, Option<i64>) = connection.query_row(
+                "SELECT min(created_at_ms),max(created_at_ms)
+                 FROM usage_records INDEXED BY usage_start_exceptions_idx
+                 WHERE created_at_ms IS NOT json_extract(payload_json,'$.startedAtMs')
+                   AND json_extract(payload_json,'$.startedAtMs') >= ?1
+                   AND json_extract(payload_json,'$.startedAtMs') < ?2",
+                [start, end],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            // Keep the original stable order and retention predicate, and
+            // recheck every decoded row against every individual report.
+            Ok(UsageSelection {
+                from_ms: Some(first.map_or(start, |n| n.min(start)).max(0) as u128),
+                to_ms: last.map_or(Some(to), |n| n.checked_add(1).map(|v| v.max(end) as u128)),
+                ..Default::default()
+            })
+        })
+    }
+
+    fn snapshot(&self) -> anyhow::Result<Arc<dyn UsageHistory>> {
+        let connection = open_database(&database_path(&self.config_dir), true)?;
+        connection.execute_batch("BEGIN DEFERRED;")?;
+        connection
+            .query_row(
+                "SELECT value FROM meta WHERE key='repository_generation'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(Arc::new(Self {
+            config_dir: self.config_dir.clone(),
+            connection: Some(Arc::new(Mutex::new(connection))),
+            retention_cutoff_ms: crate::infra::time::now_ms()
+                .saturating_sub(crate::domain::usage::store::USAGE_DETAIL_RETENTION_MS),
+            statistics: Mutex::new(BTreeMap::new()),
+        }))
+    }
+    fn visit(
+        &self,
+        selection: &UsageSelection,
+        visitor: &mut dyn FnMut(&UsageLog) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut reader = archive::Reader::default();
+        self.visit_rows(selection, |c, row| visitor(&reader.row(c, row, 0)?))
+    }
+
+    fn share_quota_usage(&self, selection: &UsageSelection) -> anyhow::Result<(u64, u64)> {
+        let mut reader = archive::Reader::default();
+        let mut total = (0_u64, 0_u64);
+        self.visit_rows(selection, |c, row| {
+            let (tokens, requests) = reader.quota(c, row)?;
+            total.0 = total.0.saturating_add(tokens);
+            total.1 = total.1.saturating_add(requests);
+            Ok(())
+        })?;
+        Ok(total)
     }
 
     fn provider_statistics(
@@ -367,24 +386,12 @@ impl UsageHistory for SqliteUsageHistory {
             return Ok(stats.clone());
         }
         let stats = self.with_connection(|connection| {
-            let mut statement = connection.prepare(provider_statistics_sql(true))?;
-            let mut rows = statement.query(params![
+            archive::provider_statistics(
+                connection,
                 provider_id,
                 app.as_str(),
-                i64::try_from(self.detail_cutoff_ms())?
-            ])?;
-            let mut stats = ProviderUsageStatistics::default();
-            while let Some(row) = rows.next()? {
-                let created = u128::try_from(row.get::<_, i64>(0)?)?;
-                let status = u16::try_from(row.get::<_, i64>(1)?)?;
-                let latency = row
-                    .get_ref(2)?
-                    .as_str()?
-                    .parse::<u128>()
-                    .context("decode Usage latency projection")?;
-                stats.observe(created, status, latency);
-            }
-            Ok(stats)
+                i64::try_from(self.detail_cutoff_ms())?,
+            )
         })?;
         // Only transactional read views cache statistics. A live history reader
         // can observe newer revisions and must not keep a stale aggregate.
@@ -398,15 +405,7 @@ impl UsageHistory for SqliteUsageHistory {
     }
 
     fn request(&self, id: &str) -> anyhow::Result<Option<UsageLog>> {
-        self.with_connection(|connection| {
-            let mut statement = connection.prepare_cached(
-                "SELECT payload_json,payload_sha256 FROM usage_records WHERE request_id=?1",
-            )?;
-            let mut rows = statement.query([id])?;
-            rows.next()?
-                .map(|row| decode(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?))
-                .transpose()
-        })
+        self.with_connection(|connection| archive::request(connection, id))
     }
 }
 
@@ -433,14 +432,14 @@ pub(super) fn recover_usage_batches(
         }
         let count = batch.len();
         let mut read = transaction.prepare(
-            "SELECT request_id,payload_json,payload_sha256 FROM usage_records WHERE rowid=?1",
+            "SELECT payload_json,payload_sha256,archive_id,request_id FROM usage_records WHERE rowid=?1",
         )?;
         for rowid in batch {
             let (id, log) = {
                 let mut rows = read.query([rowid])?;
                 let row = rows.next()?.context("missing recovery row")?;
-                let log = decode(row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?)?;
-                (row.get::<_, String>(0)?, log)
+                let log = archive::Reader::default().row(&transaction, row, 0)?;
+                (row.get::<_, String>(3)?, log)
             };
             ensure!(
                 log.request_id == id && id > after,

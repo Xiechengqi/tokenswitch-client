@@ -23,6 +23,7 @@ use crate::domain::providers::store::{providers_path, ProviderStore};
 use crate::domain::sharing::shares::{shares_path, ShareStore};
 use crate::domain::usage::store::{usage_directory, UsageLog, UsageStore};
 
+pub(crate) mod archive;
 pub(crate) mod capability_context;
 mod history;
 pub(crate) use history::acknowledge_router_logs;
@@ -44,7 +45,7 @@ pub(crate) use wal::RuntimeWal;
 pub(crate) const DATABASE_FILE_NAME: &str = "server-store.sqlite3";
 pub(crate) const MARKER_FILE_NAME: &str = "server-store-migration.json";
 pub(crate) const ACTIVATION_REQUEST_FILE_NAME: &str = "server-store-activation-request.json";
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1359,7 +1360,7 @@ fn validate_payload_digests(connection: &Connection) -> anyhow::Result<UsageReco
         ..Default::default()
     };
     quota::validate(connection)?;
-    for table in ["providers", "shares", "usage_records"] {
+    for table in ["providers", "shares"] {
         let mut statement =
             connection.prepare(&format!("SELECT payload_json,payload_sha256 FROM {table}"))?;
         let mut rows = statement.query([])?;
@@ -1375,19 +1376,45 @@ fn validate_payload_digests(connection: &Connection) -> anyhow::Result<UsageReco
                 sha256_hex(payload.as_bytes()) == expected_sha,
                 "SQLite {table} payload digest mismatch"
             );
-            if table == "usage_records" {
-                let log: UsageLog =
-                    serde_json::from_str(payload).context("decode Usage SQLite payload")?;
-                quota::validate_usage_log(connection, &log)?;
-                // Include every row, even acknowledged and non-share records.
-                recovery.max_export_sequence =
-                    recovery.max_export_sequence.max(log.router_export_sequence);
-                // Only an absence observed across every verified row proves
-                // the corresponding recovery scan can have no matches.
-                recovery.attributed |= log.quota_attribution.is_some();
-                recovery.pending |= log.needs_restart_recovery();
-            }
         }
+    }
+    // Restore validation is read-only, including pre-archive backups.
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let mut reader = archive::Reader::verifying();
+    // Walk each immutable block once even when physical insertion order is
+    // unrelated to creation time. Old backups have no archive column.
+    let sql = if version >= 13 {
+        "SELECT payload_json,payload_sha256,archive_id,request_id,usage_revision,created_at_ms,provider_id,share_id FROM usage_records NOT INDEXED WHERE archive_id IS NULL
+         UNION ALL
+         SELECT payload_json,payload_sha256,archive_id,request_id,usage_revision,created_at_ms,provider_id,share_id FROM usage_records INDEXED BY usage_block_members WHERE archive_id IS NOT NULL"
+    } else {
+        "SELECT payload_json,payload_sha256,NULL,request_id,usage_revision,created_at_ms,provider_id,share_id FROM usage_records"
+    };
+    let mut statement = connection.prepare(sql)?;
+    let mut rows = statement.query([])?;
+    let mut index = 0usize;
+    while let Some(row) = rows.next()? {
+        if index.is_multiple_of(256) {
+            crate::infra::startup::advance("payload_validation", 256);
+        }
+        index += 1;
+        let log = reader.row(connection, row, 0)?;
+        if row.get::<_, Option<i64>>(2)?.is_some() {
+            ensure!(
+                log.usage_revision == row.get::<_, u64>(4)?
+                    && log.created_at_ms == row.get::<_, u64>(5)? as u128
+                    && Some(&log.provider_id) == row.get::<_, Option<String>>(6)?.as_ref()
+                    && log.share_id == row.get::<_, Option<String>>(7)?,
+                "Usage archive identity mismatch"
+            );
+        }
+        quota::validate_usage_log(connection, &log)?;
+        recovery.max_export_sequence = recovery.max_export_sequence.max(log.router_export_sequence);
+        recovery.attributed |= log.quota_attribution.is_some();
+        recovery.pending |= log.needs_restart_recovery();
+    }
+    if version >= 13 {
+        ensure!(!connection.query_row("SELECT EXISTS(SELECT 1 FROM usage_archive_blocks b WHERE NOT EXISTS(SELECT 1 FROM usage_records WHERE archive_id=b.id))",[],|r|r.get::<_,bool>(0))?,"orphan Usage archive");
     }
     let mut statement = connection.prepare("SELECT payload_json,payload_sha256 FROM accounts")?;
     let rows = statement.query_map([], |row| {
@@ -1803,16 +1830,28 @@ fn import_share_rows(
 
 fn upsert_usage_row(transaction: &Transaction<'_>, log: &UsageLog) -> anyhow::Result<()> {
     let payload_json = serde_json::to_string(log)?;
-    let changed = transaction.execute(
+    let write = || -> anyhow::Result<usize> {
+        Ok(transaction.execute(
         "INSERT INTO usage_records(request_id,created_at_ms,share_id,provider_id,usage_revision,payload_json,payload_sha256)
          VALUES(?1,?2,?3,?4,?5,?6,?7)
          ON CONFLICT(request_id) DO UPDATE SET created_at_ms=excluded.created_at_ms,share_id=excluded.share_id,
          provider_id=excluded.provider_id,usage_revision=excluded.usage_revision,payload_json=excluded.payload_json,
          payload_sha256=excluded.payload_sha256
-         WHERE excluded.usage_revision >= usage_records.usage_revision",
+         WHERE excluded.usage_revision >= usage_records.usage_revision AND usage_records.archive_id IS NULL",
         params![log.request_id, to_sql_u128(log.created_at_ms)?, log.share_id, log.provider_id,
             to_sql_u64(log.usage_revision)?, payload_json, sha256_hex(payload_json.as_bytes())],
-    )?;
+    )?)
+    };
+    let mut changed = write()?;
+    if changed == 0
+        && archive::thaw(
+            transaction,
+            &log.request_id,
+            to_sql_u64(log.usage_revision)?,
+        )?
+    {
+        changed = write()?;
+    }
     ensure!(changed == 1, "stale Usage revision SQLite commit rejected");
     Ok(())
 }
@@ -1829,6 +1868,7 @@ fn replace_usage_records_in_connection(
         .unchecked_transaction()
         .context("begin Usage SQLite replace")?;
     transaction.execute("DELETE FROM usage_records", [])?;
+    transaction.execute("DELETE FROM usage_archive_blocks", [])?;
     for log in &usage.logs {
         upsert_usage_row(&transaction, log)?;
         value_quota::evidence::capture_log(&transaction, log, None)?;
@@ -1844,19 +1884,13 @@ fn replace_usage_records_in_connection(
 
 fn load_usage_logs(connection: &Connection) -> anyhow::Result<Vec<UsageLog>> {
     let mut statement = connection.prepare(
-        "SELECT payload_json,payload_sha256 FROM usage_records ORDER BY created_at_ms,request_id",
+        "SELECT payload_json,payload_sha256,archive_id,request_id FROM usage_records ORDER BY created_at_ms,request_id",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
+    let mut reader = archive::Reader::default();
+    let mut rows = statement.query([])?;
     let mut logs = Vec::new();
-    for row in rows {
-        let (payload, expected_sha) = row?;
-        ensure!(
-            sha256_hex(payload.as_bytes()) == expected_sha,
-            "Usage SQLite payload digest mismatch"
-        );
-        logs.push(serde_json::from_str(&payload).context("decode Usage SQLite payload")?);
+    while let Some(row) = rows.next()? {
+        logs.push(reader.row(connection, row, 0)?);
     }
     Ok(logs)
 }
@@ -2008,9 +2042,15 @@ fn open_database(path: &Path, read_only: bool) -> anyhow::Result<Connection> {
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
     };
+    let fresh = !read_only && !path.exists();
     let connection = Connection::open_with_flags(path, flags)
         .with_context(|| format!("open Server SQLite database {}", path.display()))?;
     connection.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    if fresh {
+        // Set before the first schema page. Switching a populated file from
+        // NONE would require an unbounded VACUUM, so leave legacy files alone.
+        connection.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
+    }
     connection.execute_batch(
         "PRAGMA foreign_keys=ON;
          PRAGMA trusted_schema=OFF;

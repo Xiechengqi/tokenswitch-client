@@ -129,6 +129,17 @@ pub(crate) trait UsageHistory: std::fmt::Debug + Send + Sync {
         visitor: &mut dyn FnMut(&UsageLog) -> Result<()>,
     ) -> Result<()>;
 
+    fn share_quota_usage(&self, selection: &UsageSelection) -> Result<(u64, u64)> {
+        let mut total = (0_u64, 0_u64);
+        self.visit(selection, &mut |log| {
+            let (tokens, requests) = log.share_quota_contribution();
+            total.0 = total.0.saturating_add(tokens);
+            total.1 = total.1.saturating_add(requests);
+            Ok(())
+        })?;
+        Ok(total)
+    }
+
     fn request(&self, request_id: &str) -> Result<Option<UsageLog>>;
 
     fn provider_statistics(

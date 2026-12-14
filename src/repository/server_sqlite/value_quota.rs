@@ -4019,14 +4019,7 @@ fn sweep_one_in_tx(
         // Settled concurrently between candidate selection and this batch.
         return Ok(());
     }
-    let log: Option<UsageLog> = tx
-        .query_row(
-            "SELECT payload_json FROM usage_records WHERE request_id=?1",
-            [request],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|json| serde_json::from_str(&json).ok());
+    let log: Option<UsageLog> = archive::request(tx, request)?;
     if let Some(log) = log.filter(|log| log.attempt_count.max(1).to_string() == attempt) {
         // A log that cannot be classified falls back to outcome-unknown.
         tx.execute_batch("SAVEPOINT value_sweep_log")?;

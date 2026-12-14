@@ -676,6 +676,7 @@ fn value_quota_v8_upgrade_preserves_evidence_and_derives_the_original_account_cl
         )
         .unwrap();
     tx.commit().unwrap();
+    super::super::schema::remove_archive_for_legacy_fixture(&conn);
     // Recreate the published v8 layout without touching its migration/checksum.
     conn.execute_batch("DROP TABLE value_quota_tool_charges; DROP INDEX value_quota_status_time_idx;
         DROP INDEX value_quota_uncompacted_time_idx;

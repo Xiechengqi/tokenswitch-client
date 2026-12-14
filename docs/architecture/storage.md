@@ -134,7 +134,7 @@ config → providers → accounts → usage → shares → ui_settings → sessi
 
 ### 7.1 SQLite schema 与不变量
 
-实现见 `src/repository/server_sqlite.rs`，当前 schema version 为 12。历史迁移保留各自 checksum，并通过独立迁移追加。启动恢复、有界缓存及按需读取见 [启动恢复与历史用量](startup-recovery.md)。
+实现见 `src/repository/server_sqlite.rs`，当前 schema version 为 13。历史迁移保留各自 checksum，并通过独立迁移追加。启动恢复、有界缓存及按需读取见 [启动恢复与历史用量](startup-recovery.md)。
 
 - `providers` 主键为 `(app, provider_id)`，保留 revision、credential generation 和原始 S2 密文 record；
 - `accounts` 主键为 `(provider_type, account_id)`，保留 auth identity/token refresh generation 和原始字段级密文；
@@ -147,7 +147,18 @@ config → providers → accounts → usage → shares → ui_settings → sessi
 - v4 `market_settlement_requests/market_settlement_receipts` 保存原市场 entitlement 的完整 admission／最终消费证据和不可变撤权回执，独立于展示日志保留；`market_settlement_ack_outbox` 在网络确认与 Share 标记持久化之间提供崩溃重试。真实归档起点及升级／ACK 规则见 [Share 市场退租](../share/market-termination.md)；
 - v11 `evidence_based_value_settlement` 给 `value_quota_attempts` 增加 `settlement_version/evidence_due_ms`，并新增 `value_quota_legacy_credits`、`value_quota_receipt_corrections`，用于基于证据的额度结算与回执更正；
 - v12 `value_quota_tool_charges` 按 request/attempt 保存软限额的原窗口、额度、计量与实扣上限，以及工具估价、独立回执和缺失部分。主账本与检查点的 `usage_picos` 仍表示实扣；
+- v13 在 `usage_records` 增加可空的 `archive_id`。未归档时 `payload_json` 是原文，已归档时它只包含 SQL 所需的字段，`payload_sha256` 始终对应原文。读取明细、额度证据及导出必须经过仓储层。压缩块 `usage_archive_blocks` 和按块分组的 Provider 小时统计 `usage_archive_hourly` 与原记录共享事务、WAL 和备份。
 - `legacy_blobs` 保存原始加密 JSON/JSONL 字节，供一个发布窗口内精确 DB→legacy 回滚；`accounts.key` **不进入 SQLite**，回滚仍必须同时持有数据目录根密钥。
+
+#### 自动整理用量历史
+
+Client 启动约 90 秒后开始整理已提交的 SQLite 库，独立于自动备份开关。默认保留最近 7 天的未压缩详情，且同时限制条数和 JSON 字节数。设有效内存为 M MiB，目标条数为 M × 48，限制在 4,096 到 131,072 条之间。目标容量为 M / 8 MiB，限制在 12 到 256 MiB 之间，再取磁盘可用空间的 1/32 作为上限，磁盘侧的上限至少为 4 MiB。可通过[配置](../guide/configuration.md)收紧。最近 5 分钟内创建、结束或刚获 Router 确认的请求受保护。
+
+每批最多检查 64 条，原文连同长度、查询字段摘要、普通额度 Token 数和用户请求标志合计最多 128 KiB。按创建时间和请求 ID 由旧到新处理。跳过未结束的请求、未确认当前修订的 Router 分享、状态不明的流、待处理媒体、未完成的异步任务和市场结算、待补计量证据等。单条过大或整批压缩收益不足也会跳过。未决请求不会让后面的候选永久排队。积压时约每 2 秒处理一批，通常每 5 分钟检查。前台写入繁忙、备份或还原进行中、资源紧张或可用磁盘不足 16 MiB 时延后。
+
+压缩在写事务外进行。Client 验证 Zstd 回读一致后，以 IMMEDIATE 事务重新检查每条原文摘要和结算条件，保留原 rowid、请求 ID、修订号与导出序号，原子替换为查询字段，并同时写入压缩块和统计。失败则整批回滚。迟到的有效修订在同一事务内恢复所属块、移除对应统计，再走原有更新流程。旧修订仍被拒绝。每个读取器只缓存一个块。普通 Share 额度查询读取块中的逐笔 Token 数和请求标志，先验证块、原文、请求身份和查询字段的摘要。启动和还原时还会从原文重算两项数值。补充用量只累计 Token，健康探测不计入额度。
+
+新建库采用增量回收模式，空闲页达到 64 页后每次最多回收 32 页。原有 `auto_vacuum=NONE` 库让后续写入复用空闲页，文件可能不缩小。升级过程不会强制全库重写。以上策略不删除原始用量、精确账项和修订。数据库和备份仍随永久证据增长，应监测实际余量。调试日志 `Usage archive maintenance` 包含归档条数、压缩前后字节与回收页数，压缩字节不含必要的查询字段和索引。
 
 所有时间写入 SQLite 时使用 Unix 毫秒并限制在 signed 64-bit 范围。所有 generation
 必须非负且不会在导入时重编号。数据库开启 `foreign_keys=ON`、`trusted_schema=OFF`、
@@ -194,7 +205,7 @@ legacy_authoritative + shadow_verified
 - SQLite 备份在既定锁序下冻结 writer、执行 WAL checkpoint，再纳入 manifest；仓储层同时
   提供 online backup API 给离线/故障验证，不复制未 checkpoint 的 WAL 主文件。
 - Provider/Account/Share 写入分别使用短事务；跨三域的 Codex workspace rebind 使用单一
-  `persist_reference_graph` 事务；Usage 热路径只 UPSERT 一条记录。
+  `persist_reference_graph` 事务；普通 Usage 写入只 UPSERT 一条记录。归档后的修订先恢复其所属块。
 
 离线操作先停服，所有命令都会取得数据目录独占锁：
 

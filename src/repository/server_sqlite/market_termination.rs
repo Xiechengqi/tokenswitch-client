@@ -194,7 +194,7 @@ fn receipt_in(
     // revision, never from `revision > 0` or a missing/bounded display log.
     let logs = {
         let mut q = tx.prepare(
-            "SELECT u.payload_json FROM market_settlement_requests r
+            "SELECT u.request_id FROM market_settlement_requests r
             JOIN usage_records u ON u.request_id=r.request_id
             WHERE r.share_id=?1 AND r.entitlement_id=?2 AND r.final_state!='final'
               AND u.usage_revision=r.revision LIMIT 256",
@@ -206,8 +206,9 @@ fn receipt_in(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
-    for raw in logs {
-        finalize_log_in(tx, &serde_json::from_str::<UsageLog>(&raw)?)?;
+    for id in logs {
+        let log = archive::request(tx, &id)?.context("missing Market settlement usage")?;
+        finalize_log_in(tx, &log)?;
     }
     let rows = {
         let mut q=tx.prepare("SELECT request_id,email,started_at_ms,tokens,final_state,phase,no_value_execution FROM market_settlement_requests

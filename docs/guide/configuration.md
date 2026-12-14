@@ -16,6 +16,7 @@
 | 静态 Web | 默认使用构建时内嵌到 binary 的 Web UI；`--web-dist-dir` / `TOKENSWITCH_CLIENT_WEB_DIST_DIR` 仅用于开发或调试时覆盖静态目录 |
 | 自动资源管理 | Client 按 CPU、物理内存和 cgroup 计算上限。压力升高时收紧准入和缓存。旧变量 `TOKENSWITCH_RESOURCE_PROFILE` 已失效。详见 [资源预算与验证](alpine-128.md) |
 | 手动上限 | `TOKENSWITCH_MEMORY_LIMIT_MB` 指定容量计算上限（MiB），`TOKENSWITCH_MAX_WORKERS` 限制 Tokio 工作线程数，`TOKENSWITCH_MAX_INFLIGHT` 限制在途推理。均可留空，填写时必须为正整数，重启生效。只能进一步收紧。限制进程 RSS 仍需系统级内存控制 |
+| SQLite 热历史 | `TOKENSWITCH_HISTORY_HOT_DAYS` 设置保留未压缩详情的目标天数，1 至 32，默认 7。`TOKENSWITCH_HISTORY_HOT_ROWS` 和 `TOKENSWITCH_HISTORY_HOT_MB` 分别限制条数和原始 JSON 的总 MiB，只可收紧自动计算值。留空、零或无效值采用默认策略。修改后重启生效。达到任一条件即可归档，受保护记录可以超过目标。详见[存储](../architecture/storage.md) |
 | 日志级别 | `--log-level` / `TOKENSWITCH_CLIENT_LOG`，默认 `info` |
 
 ## 2. 日志与审计

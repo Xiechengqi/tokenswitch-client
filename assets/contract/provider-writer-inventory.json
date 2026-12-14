@@ -49,7 +49,7 @@
     },
     {
       "path": "src/repository/server_sqlite.rs",
-      "sha256": "66f0c1f1797be996c9976f534d01a7ff132a2d3a1401d41e8917723a1e256383"
+      "sha256": "9a894c973e64406bff812caa80d4bf8c6fec4c3ca1e8022a0754bbbdaa1d6da7"
     },
     {
       "path": "src/state.rs",
