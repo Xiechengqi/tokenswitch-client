@@ -206,6 +206,10 @@ export function ClientWebLoginPage({
             <div className="mt-1 text-sm text-muted-foreground">
               {t("server.auth.clientWeb.setupSubtitle")}
             </div>
+          ) : authMethods && !canUsePassword ? (
+            <div className="mt-1 text-sm text-muted-foreground">
+              {t("server.auth.openRouterConsole")}
+            </div>
           ) : null}
         </div>
         {needsPasswordSetup ? null : tabCount > 1 ? (
@@ -259,7 +263,7 @@ export function ClientWebLoginPage({
             <div className="auth-panel-footer">
               <Button
                 type="submit"
-                disabled={busy || setupPasswordValue.length < 8}
+                disabled={busy || Array.from(setupPasswordValue.trim()).length < 8}
               >
                 {t("server.auth.clientWeb.setupAndLogin")}
               </Button>
@@ -309,7 +313,7 @@ export function ClientWebLoginPage({
               </Button>
             </div>
           </form>
-        ) : (
+        ) : canUsePassword ? (
           <form className="grid gap-3" onSubmit={handlePasswordSubmit}>
             <SecretInput
               value={password}
@@ -325,7 +329,7 @@ export function ClientWebLoginPage({
               </Button>
             </div>
           </form>
-        )}
+        ) : null}
         {error ? (
           <div className="mt-4 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
             {error}

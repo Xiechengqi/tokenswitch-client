@@ -89,28 +89,42 @@ tokenswitch-client --config-dir /path/to/data resume
 
 ## CLI 初始化
 
-服务未启动 HTTP 时，可直接写 `server.json`：
+Router 引导安装仅需要 Router URL 和 Owner 邮箱。请确认 Router 可信且邮箱正确。控制台会按账号的所有权和租约授权。安装不会验证你能否接收该邮箱的邮件。切勿复制他人的邮箱。
+
+服务首次启动前，以服务账号使用实际数据目录执行以下命令。省略密码与显式 `--no-password` 等效，完成后从 Router 打开控制台。
 
 ```bash
-tokenswitch-client init \
-  --owner-email owner@example.com \
-  --router-url https://sgptokenswitch.cc \
+tokenswitch-client init --router-url "$TOKENSWITCH_ROUTER_URL" \
+  --owner-email "$TOKENSWITCH_OWNER_EMAIL" --no-password
+```
+
+需要独立密码时，用下面的 Bash 命令替代上面的初始化。选用至少 8 个字符的独立强密码，请勿复用 Router 账号密码。避免使用位置参数和 `--password`，以免明文进入 shell 历史或进程列表。
+
+```bash
+read -rs -p 'Client Web password: ' client_password && printf '\n'
+printf '%s\n' "$client_password" | tokenswitch-client init \
+  --router-url "$TOKENSWITCH_ROUTER_URL" --owner-email "$TOKENSWITCH_OWNER_EMAIL" \
   --password-stdin
+unset client_password
 ```
 
-远程 HTTP 初始化（无需鉴权）：
+如使用 Router 的 `install-client.sh`，应先单独下载并核对脚本，再将密码通过标准输入交给 `bash install-client.sh "$TOKENSWITCH_ROUTER_URL" "$TOKENSWITCH_OWNER_EMAIL" --password-stdin`。管道安装时标准输入用于读取脚本。`--client-subdomain NAME` 和 `--disable-web-terminal` 均为可选项。已存在配置时请使用现有服务的启动或升级流程。
+
+`scripts/bootstrap/server-init-local.sh` 接收 `TOKENSWITCH_OWNER_EMAIL` 和 `TOKENSWITCH_ROUTER_URL`，仅在提供 `TOKENSWITCH_ADMIN_PASSWORD` 时启用密码。独立 Web 向导及 `scripts/bootstrap/server-init-http.sh` 仍需密码。HTTP 脚本需要通过受控环境注入 `TOKENSWITCH_ADMIN_PASSWORD`；只在受保护的管理通道使用，避免把环境变量写入日志。
+
+### 登录与恢复
+
+- 未启用密码时，直接访问本机地址会显示恢复说明。独立 Client 子域名保留服务提供的邮箱验证码和 API Token 方式。租用期间，租户使用 Router 授权的工作区，不能修改宿主密码。
+- 管理员可以从「设置 → 密码修改」启用或更新密码。保存后 Client 撤销密码会话及内存登录会话，当前页面清除凭据并要求重新登录。Router 的父会话、其他窗口授权和 API Token 独立管理。
+- Router 不可用时，先停止 Client，确认配置目录中存在正确的 `server.json`。以服务账号使用同一目录执行以下命令，再启动服务并验证本机登录。下方以 Bash 为例，`CONFIG_DIR` 须指向实际数据目录。
 
 ```bash
-scripts/bootstrap/server-init-http.sh
+test -s "$CONFIG_DIR/server.json" && read -rs -p 'New Client password: ' client_password &&
+  printf '%s\n' "$client_password" | tokenswitch-client --config-dir "$CONFIG_DIR" password reset --stdin
+unset client_password
 ```
 
-本机 CLI 初始化：
-
-```bash
-scripts/bootstrap/server-init-local.sh
-```
-
-服务启动后若尚未 setup，日志会打印浏览器、curl bootstrap、CLI init 三种方式的完整示例命令。
+升级和重复初始化保留既有凭据。若旧节点使用安装示例中的占位密码，请立即改密。配置中 `passwordHash` 为 `!` 表示禁用本机密码，旧版回滚可以显示密码框，但无法用此标记登录或匿名设密。请勿手工清除字段。
 
 ## systemd
 
@@ -193,7 +207,7 @@ scripts/smoke/router-share-smoke.sh
 
 ## TLS/反代
 
-建议外层使用 Caddy/Nginx/Cloudflare Tunnel 终止 TLS，再反代到 `127.0.0.1:15721` 或内网地址。`router` tunnel 暴露的 public URL 与本机管理入口可以并存，但生产管理入口必须使用强密码和最小暴露面。
+建议外层使用 Caddy/Nginx/Cloudflare Tunnel 终止 TLS，再反代到 `127.0.0.1:15721` 或内网地址。`router` tunnel 暴露的 public URL 与本机管理入口可以并存，请尽量将本机管理入口限制在回环地址。启用密码时使用独立强密码。
 
 Codex OAuth 的普通 Responses SSE 和 Images 穿过 Nginx/Cloudflare 时，反代必须流式透传源站 Body并关闭响应缓冲。Nginx 至少应对这些路径设置 `proxy_buffering off`、`proxy_cache off`，并让 `proxy_read_timeout` 高于 Server 的上游 idle timeout；不要依赖把超时设得很短来发现断流。Cloudflare Worker 不能调用 `.text()`、`.json()` 或 `.arrayBuffer()`，必须直接返回上游 `ReadableStream`，并确认约 15 秒一次的 SSE comment/JSON 空白能立即 flush。普通文本 keepalive 只在首个业务或终态事件已提交后启动，不会掩盖首包前真实错误，也不会延长 Server 对上游的 first-event/idle deadline。Server 会固定 Responses 下游的 `Content-Type`、`Cache-Control: no-store, no-cache, must-revalidate, no-transform`、`X-Accel-Buffering: no` 与 `X-Content-Type-Options: nosniff`，中间层不得覆盖或重新压缩/聚合这些小帧。
 

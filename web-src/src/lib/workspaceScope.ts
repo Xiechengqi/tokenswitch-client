@@ -18,6 +18,7 @@ export interface WorkspaceScopeValue {
   tenantEmail?: string | null;
   /** Owner only: the Client is listed on the Client Market. */
   marketListed?: boolean;
+  passwordConfigured?: boolean;
   onSignOut?: () => void;
 }
 

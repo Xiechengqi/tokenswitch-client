@@ -1088,6 +1088,9 @@
       "emailLoginHint": "Router sends a code to the configured owner email.",
       "generateSubdomain": "Generate subdomain",
       "generateSubdomainFailed": "Failed to generate a subdomain",
+      "localPasswordOff": "Password login is off",
+      "openRouterConsole": "Open this Client from the Router dashboard. You can enable password login in Settings.",
+      "localRecovery": "If the Router is unavailable, stop the Client service, run this command as the service user with the same configuration directory, then restart the service.",
       "loginSubtitlePasswordOnly": "Sign in with your Web password.",
       "loginTitle": "Sign in to admin console",
       "methodApiToken": "API Token",
@@ -1315,6 +1318,7 @@
       "title": "Server configuration directory"
     },
     "serverSecurity": {
+      "enablePasswordDescription": "Save a new password to enable password login. You’ll need to sign in again.",
       "changePasswordDescription": "Update the admin login password.",
       "changePasswordTitle": "Change Password",
       "newPassword": "New password",

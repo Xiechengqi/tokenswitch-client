@@ -3594,6 +3594,27 @@ mod grok_catalog_provider_tests {
             ),
             (
                 "POST",
+                "/web-api/auth/password/set",
+                tenant,
+                alias,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                "/web-api/auth/password/setup",
+                tenant,
+                alias,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                "/web-api/auth/password/set",
+                owner,
+                "seller-client",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
                 "/api/accounts/kiro/local/import",
                 tenant,
                 alias,

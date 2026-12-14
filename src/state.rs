@@ -7622,7 +7622,12 @@ impl ServerStateInner {
 
         let tunnels = TunnelSupervisor::load_or_default(&config_dir)?;
         let web_auth = crate::domain::web_auth::WebAuthStore::load(market_workspace.root.clone());
-        if market_workspace.management_locked() {
+        // These persisted sessions are issued only by password login/setup.
+        // Never revive them from an old sessions file after a passwordless
+        // install or a restore with a missing/damaged credential.
+        if market_workspace.management_locked()
+            || !crate::domain::web_auth::is_password_configured(&config)
+        {
             web_auth
                 .revoke_all_sessions()
                 .map_err(|err| anyhow::anyhow!(err.to_string()))?;
@@ -8525,35 +8530,21 @@ impl ServerStateInner {
                 | SetupCompletionNotificationStatus::Pending => {}
             }
 
-            let Some(password_hint) = notification.password_hint.clone() else {
-                notification.status = SetupCompletionNotificationStatus::TerminalFailed;
-                notification.password_hint = None;
-                notification.updated_at_ms = now_ms;
-                notification.next_attempt_at_ms = None;
-                notification.last_error =
-                    Some("setup-completed notification password hint is missing".to_string());
-                persist_state_snapshot(&self.config_dir, candidate.clone()).await?;
-                *self.config.write().await = candidate;
-                self.config_persistence.mark_published();
-                return Ok(());
-            };
-            let setup = match client::InstallationSetupCompletedPayload::new(
-                notification.setup_id.clone(),
-                password_hint,
-            ) {
-                Ok(setup) => setup,
-                Err(error) => {
-                    notification.status = SetupCompletionNotificationStatus::TerminalFailed;
-                    notification.password_hint = None;
-                    notification.updated_at_ms = now_ms;
-                    notification.next_attempt_at_ms = None;
-                    notification.last_error = Some(error.to_string());
-                    persist_state_snapshot(&self.config_dir, candidate.clone()).await?;
-                    *self.config.write().await = candidate;
-                    self.config_persistence.mark_published();
-                    return Ok(());
-                }
-            };
+            let setup =
+                match client::InstallationSetupCompletedPayload::new(notification.setup_id.clone())
+                {
+                    Ok(setup) => setup,
+                    Err(error) => {
+                        notification.status = SetupCompletionNotificationStatus::TerminalFailed;
+                        notification.updated_at_ms = now_ms;
+                        notification.next_attempt_at_ms = None;
+                        notification.last_error = Some(error.to_string());
+                        persist_state_snapshot(&self.config_dir, candidate.clone()).await?;
+                        *self.config.write().await = candidate;
+                        self.config_persistence.mark_published();
+                        return Ok(());
+                    }
+                };
             notification.status = SetupCompletionNotificationStatus::Pending;
             notification.attempt_count = notification.attempt_count.saturating_add(1);
             notification.updated_at_ms = now_ms;
@@ -8584,7 +8575,6 @@ impl ServerStateInner {
         match result {
             Ok(ack) => {
                 notification.status = SetupCompletionNotificationStatus::Acknowledged;
-                notification.password_hint = None;
                 notification.updated_at_ms = completed_at_ms;
                 notification.acknowledged_at_ms = Some(completed_at_ms);
                 notification.next_attempt_at_ms = None;
@@ -8598,7 +8588,6 @@ impl ServerStateInner {
             }
             Err(error) if error.is_terminal() => {
                 notification.status = SetupCompletionNotificationStatus::TerminalFailed;
-                notification.password_hint = None;
                 notification.updated_at_ms = completed_at_ms;
                 notification.next_attempt_at_ms = None;
                 notification.router_ack_status = None;
@@ -21791,7 +21780,6 @@ fn preserve_setup_completion_from_stale_snapshot(
         .chain(incoming_notification.last_attempt_at_ms)
         .max();
     if merged.status == SetupCompletionNotificationStatus::Acknowledged {
-        merged.password_hint = None;
         merged.next_attempt_at_ms = None;
         merged.last_error = None;
         merged.router_ack_status = current_notification
@@ -21804,7 +21792,6 @@ fn preserve_setup_completion_from_stale_snapshot(
             .chain(incoming_notification.acknowledged_at_ms)
             .max();
     } else if merged.status == SetupCompletionNotificationStatus::TerminalFailed {
-        merged.password_hint = None;
         merged.next_attempt_at_ms = None;
         merged.router_ack_status = None;
     } else {
@@ -29189,7 +29176,6 @@ mod tests {
         let mut current = ServerConfig::empty();
         let mut acknowledged = SetupCompletionNotificationState::new(
             "123e4567-e89b-42d3-a456-426614174000".to_string(),
-            "p******w".to_string(),
             100,
         );
         acknowledged.status = SetupCompletionNotificationStatus::Acknowledged;
@@ -29198,15 +29184,10 @@ mod tests {
         acknowledged.last_attempt_at_ms = Some(250);
         acknowledged.acknowledged_at_ms = Some(300);
         acknowledged.router_ack_status = Some("suppressed_disabled".to_string());
-        acknowledged.password_hint = None;
         current.setup_completion_notification = Some(acknowledged.clone());
 
         let mut stale = current.clone();
-        let mut pending = SetupCompletionNotificationState::new(
-            acknowledged.setup_id.clone(),
-            "p******w".to_string(),
-            100,
-        );
+        let mut pending = SetupCompletionNotificationState::new(acknowledged.setup_id.clone(), 100);
         pending.status = SetupCompletionNotificationStatus::Pending;
         pending.attempt_count = 1;
         pending.updated_at_ms = 150;
@@ -29228,7 +29209,6 @@ mod tests {
             merged.router_ack_status.as_deref(),
             Some("suppressed_disabled")
         );
-        assert!(merged.password_hint.is_none());
         assert!(merged.next_attempt_at_ms.is_none());
         assert!(merged.last_error.is_none());
     }
@@ -29240,13 +29220,11 @@ mod tests {
         let mut current = ServerConfig::empty();
         current.setup_completion_notification = Some(SetupCompletionNotificationState::new(
             "123e4567-e89b-42d3-a456-426614174000".to_string(),
-            "n******w".to_string(),
             200,
         ));
         let mut stale = current.clone();
         stale.setup_completion_notification = Some(SetupCompletionNotificationState::new(
             "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string(),
-            "o******d".to_string(),
             100,
         ));
 
@@ -29283,7 +29261,7 @@ mod tests {
             [(axum::http::HeaderName, &'static str); 1],
             Json<Value>,
         ) {
-            assert_eq!(request["setup"]["passwordHint"], "s******9");
+            assert!(request["setup"].get("passwordHint").is_none());
             assert!(request["setup"].get("passwordLength").is_none());
             (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -29306,7 +29284,6 @@ mod tests {
         config.setup_completion_notification = Some(
             crate::domain::settings::config::SetupCompletionNotificationState::new(
                 "123e4567-e89b-42d3-a456-426614174000".to_string(),
-                "s******9".to_string(),
                 100,
             ),
         );
@@ -29337,14 +29314,14 @@ mod tests {
         ))
         .unwrap();
         assert!(!persisted.contains("supersecret9"));
-        assert!(persisted.contains("s******9"));
+        assert!(!persisted.contains("passwordHint"));
         server.abort();
     }
 
     #[tokio::test]
     async fn setup_completion_terminal_rejection_clears_persisted_hint() {
         async fn rejected(Json(request): Json<Value>) -> (StatusCode, Json<Value>) {
-            assert_eq!(request["setup"]["passwordHint"], "p******w");
+            assert!(request["setup"].get("passwordHint").is_none());
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(json!({"message": "invalid setup completion"})),
@@ -29364,7 +29341,6 @@ mod tests {
         config.setup_completion_notification = Some(
             crate::domain::settings::config::SetupCompletionNotificationState::new(
                 "123e4567-e89b-42d3-a456-426614174000".to_string(),
-                "p******w".to_string(),
                 100,
             ),
         );
@@ -29384,7 +29360,6 @@ mod tests {
             notification.status,
             SetupCompletionNotificationStatus::TerminalFailed
         );
-        assert!(notification.password_hint.is_none());
         assert!(notification.next_attempt_at_ms.is_none());
         assert!(notification
             .last_error
@@ -29421,7 +29396,6 @@ mod tests {
         config.setup_completion_notification = Some(
             crate::domain::settings::config::SetupCompletionNotificationState::new(
                 "123e4567-e89b-42d3-a456-426614174000".to_string(),
-                "p******w".to_string(),
                 100,
             ),
         );
@@ -29438,7 +29412,6 @@ mod tests {
             notification.status,
             SetupCompletionNotificationStatus::Acknowledged
         );
-        assert!(notification.password_hint.is_none());
         assert!(notification.acknowledged_at_ms.is_some());
         assert_eq!(
             notification.router_ack_status.as_deref(),
@@ -29488,7 +29461,6 @@ mod tests {
         config.setup_completion_notification = Some(
             crate::domain::settings::config::SetupCompletionNotificationState::new(
                 "123e4567-e89b-42d3-a456-426614174000".to_string(),
-                "p******w".to_string(),
                 100,
             ),
         );
@@ -29510,7 +29482,6 @@ mod tests {
             notification.status,
             SetupCompletionNotificationStatus::Acknowledged
         );
-        assert!(notification.password_hint.is_none());
         assert_eq!(
             notification.router_ack_status.as_deref(),
             Some("suppressed_disabled")
@@ -29527,7 +29498,6 @@ mod tests {
         skipped.setup_completion_notification = Some(
             crate::domain::settings::config::SetupCompletionNotificationState::new(
                 "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string(),
-                "p******w".to_string(),
                 100,
             ),
         );
@@ -29561,7 +29531,6 @@ mod tests {
         let mut notification =
             crate::domain::settings::config::SetupCompletionNotificationState::new(
                 "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
-                "p******w".to_string(),
                 100,
             );
         notification.status = SetupCompletionNotificationStatus::Pending;
@@ -29594,7 +29563,6 @@ mod tests {
             notification.router_ack_status.as_deref(),
             Some("suppressed_disabled")
         );
-        assert!(notification.password_hint.is_none());
         assert_eq!(requests.load(AtomicOrdering::SeqCst), 2);
         server.abort();
     }

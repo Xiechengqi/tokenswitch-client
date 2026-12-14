@@ -86,7 +86,11 @@ export default function App() {
         tenantEmail: context.tenantEmail ?? null,
         onSignOut: signOut,
       };
-    return context?.marketListed ? { ...OWNER_SCOPE, marketListed: true } : OWNER_SCOPE;
+    return {
+      ...OWNER_SCOPE,
+      marketListed: context?.marketListed,
+      passwordConfigured: context?.auth?.methods?.includes("password"),
+    };
   }, [context, signOut]);
   useEffect(() => {
     if (!error && !policyTarget && context?.mode === "local-admin" &&

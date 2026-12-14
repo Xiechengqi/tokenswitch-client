@@ -1088,6 +1088,9 @@
       "emailLoginHint": "驗證碼由 Router 發送到已設定的 Owner 信箱。",
       "generateSubdomain": "隨機生成子網域",
       "generateSubdomainFailed": "隨機生成子網域失敗",
+      "localPasswordOff": "密碼登入尚未啟用",
+      "openRouterConsole": "請從 Router 控制台開啟此 Client。如需密碼登入，可在設定中啟用。",
+      "localRecovery": "Router 無法連線時，請先停止 Client 服務，以服務帳號使用相同的設定目錄執行以下指令，再重新啟動服務。",
       "loginSubtitlePasswordOnly": "使用 Web 密碼登入。",
       "loginTitle": "登入管理控制台",
       "methodApiToken": "API Token",
@@ -1315,6 +1318,7 @@
       "title": "Server 設定目錄"
     },
     "serverSecurity": {
+      "enablePasswordDescription": "儲存新密碼後將啟用密碼登入，並要求重新登入。",
       "changePasswordDescription": "修改管理員登入密碼。",
       "changePasswordTitle": "密碼修改",
       "newPassword": "新密碼",

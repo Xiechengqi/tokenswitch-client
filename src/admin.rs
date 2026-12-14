@@ -279,6 +279,11 @@ fn reset_password(cli: &Cli, password: Option<String>, stdin: bool) -> anyhow::R
     }
 
     let config_dir = cli.resolved_config_dir()?;
+    anyhow::ensure!(
+        config_path(&config_dir).is_file(),
+        "no server.json in {}; specify the Client service's --config-dir",
+        config_dir.display()
+    );
     let mut config = ServerConfig::load_or_default(&config_dir)?;
     config
         .set_password(&new_password)
@@ -759,7 +764,7 @@ impl From<ServerConfig> for RedactedServerConfigSummary {
     fn from(config: ServerConfig) -> Self {
         Self {
             auth: RedactedAuthSummary {
-                password_configured: config.auth.password_hash.is_some(),
+                password_configured: crate::domain::web_auth::is_password_configured(&config),
                 api_token_configured: config.auth.api_token_hash.is_some(),
             },
             owner: RedactedOwnerSummary {
@@ -999,7 +1004,7 @@ mod tests {
             config_path(&config_dir),
             serde_json::to_vec_pretty(&json!({
                 "auth": {
-                    "passwordHash": "secret-password-hash",
+                    "passwordHash": crate::test_support::fixture_password_hash(),
                     "apiTokenHash": "secret-api-token-hash"
                 },
                 "owner": {
@@ -1026,7 +1031,7 @@ mod tests {
         let output = config_print_json(&cli).unwrap();
         fs::remove_dir_all(config_dir).unwrap();
 
-        assert!(!output.contains("secret-password-hash"));
+        assert!(!output.contains("$argon2"));
         assert!(!output.contains("secret-api-token-hash"));
         assert!(!output.contains("secret-private-key"));
         assert!(!output.contains("secret-control"));
@@ -1078,6 +1083,15 @@ mod tests {
 
         crate::repository::server_sqlite::remove_migrated_test_dir(&config_dir).unwrap();
         fs::remove_dir_all(export_dir).unwrap();
+    }
+
+    #[test]
+    fn reset_password_refuses_to_create_an_unrelated_installation() {
+        let dir = temp_config_dir("password-reset-missing");
+        assert!(
+            reset_password(&test_cli(dir.clone()), Some("new-password-2".into()), false).is_err()
+        );
+        assert!(!config_path(&dir).exists());
     }
 
     #[test]

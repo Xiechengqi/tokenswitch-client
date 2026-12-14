@@ -32,8 +32,6 @@ const ROUTER_AUDIT_BATCH_RESPONSE_BODY_LIMIT: usize = 16 * 1024;
 const ROUTER_ERROR_BODY_LIMIT: usize = 512;
 const ROUTER_SHARE_PRUNE_MAX_IDS: usize = 10_000;
 const INSTALLATION_HEARTBEAT_PROTOCOL_VERSION: u8 = 1;
-const INSTALLATION_SETUP_COMPLETED_PROTOCOL_VERSION: u8 = 1;
-const INSTALLATION_SETUP_COMPLETED_ACTION: &str = "installation_setup_completed_v1";
 pub const INSTALLATION_AUDIT_BATCH_ACTION: &str = "installation_audit_batch_v1";
 pub const INSTALLATION_UPGRADE_TASK_REPORT_ACTION: &str = "installation_upgrade_task_report_v1";
 const CLIENT_SUBDOMAIN_TAKEOVER_AUTHORIZATION_ACTION: &str =
@@ -332,17 +330,17 @@ pub enum InstallationAuditBatchError {
 pub struct InstallationSetupCompletedPayload {
     pub protocol_version: u8,
     pub setup_id: String,
-    pub password_hint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    password_hint: Option<String>,
 }
 
 impl InstallationSetupCompletedPayload {
-    pub fn new(setup_id: String, password_hint: String) -> anyhow::Result<Self> {
+    pub fn new(setup_id: String) -> anyhow::Result<Self> {
         validate_setup_id(&setup_id)?;
-        validate_password_hint(&password_hint)?;
         Ok(Self {
-            protocol_version: INSTALLATION_SETUP_COMPLETED_PROTOCOL_VERSION,
+            protocol_version: 2,
             setup_id,
-            password_hint,
+            password_hint: None,
         })
     }
 }
@@ -869,7 +867,20 @@ pub fn tunnel_router_id(config: &ServerConfig) -> anyhow::Result<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        return Ok(domain.trim_end_matches('.').to_ascii_lowercase());
+        // Config::router_id on Router uses only the host. Keep the port in
+        // the HTTP authority, never in the signed namespace identity.
+        let authority = domain
+            .parse::<http::uri::Authority>()
+            .context("invalid router authority")?;
+        let host = authority
+            .host()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.');
+        anyhow::ensure!(
+            !host.is_empty() && !domain.contains('@'),
+            "invalid router host"
+        );
+        return Ok(host.to_ascii_lowercase());
     }
     let api_base = config
         .router_api_base()
@@ -877,7 +888,11 @@ pub fn tunnel_router_id(config: &ServerConfig) -> anyhow::Result<String> {
     reqwest::Url::parse(api_base)
         .context("parse router api base")?
         .host_str()
-        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+        .map(|host| {
+            host.trim_matches(['[', ']'])
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
         .ok_or_else(|| anyhow::anyhow!("router api base does not contain a host"))
 }
 
@@ -1203,27 +1218,46 @@ pub async fn send_installation_setup_completed(
         )
     })?;
     let requested_setup_id = setup.setup_id.clone();
-    let request = build_installation_setup_completed_request(identity, setup)
-        .map_err(|error| InstallationSetupCompletedError::InvalidResponse(error.to_string()))?;
-    let response = http
-        .post(format!("{api_base}/v1/installations/setup-completed"))
-        .json(&request)
-        .timeout(ROUTER_SETUP_COMPLETED_TIMEOUT)
-        .send()
-        .await
-        .map_err(InstallationSetupCompletedError::Request)?;
-    let status = response.status();
-    if !status.is_success() {
+    let mut payload = setup;
+    let response = loop {
+        let version = payload.protocol_version;
+        let request = build_installation_setup_completed_request(identity, payload)
+            .map_err(|error| InstallationSetupCompletedError::InvalidResponse(error.to_string()))?;
+        let response = http
+            .post(format!("{api_base}/v1/installations/setup-completed"))
+            .json(&request)
+            .timeout(ROUTER_SETUP_COMPLETED_TIMEOUT)
+            .send()
+            .await
+            .map_err(InstallationSetupCompletedError::Request)?;
+        let status = response.status();
+        if status.is_success() {
+            break response;
+        }
         let retry_after_ms = parse_retry_after_ms(response.headers());
         let body = read_bounded_router_error_body(response)
             .await
             .map_err(InstallationSetupCompletedError::Request)?;
+        // Older Routers reject the missing v1 field during JSON extraction.
+        // Re-sign exactly once with a fresh nonce and a constant mask. Never
+        // retry a signature failure, auth error or arbitrary 4xx as v1.
+        if version == 2
+            && status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            && body.contains("missing field `passwordHint`")
+        {
+            payload = InstallationSetupCompletedPayload {
+                protocol_version: 1,
+                setup_id: requested_setup_id.clone(),
+                password_hint: Some("********".to_string()),
+            };
+            continue;
+        }
         return Err(InstallationSetupCompletedError::Rejected {
             status,
             body,
             retry_after_ms,
         });
-    }
+    };
     let response = response
         .json::<InstallationSetupCompletedResponse>()
         .await
@@ -1289,7 +1323,11 @@ fn build_installation_setup_completed_request_at(
 ) -> anyhow::Result<SignedRequest<InstallationSetupCompletedEnvelope>> {
     let signature = sign_payload(
         identity,
-        INSTALLATION_SETUP_COMPLETED_ACTION,
+        match setup.protocol_version {
+            1 => "installation_setup_completed_v1",
+            2 => "installation_setup_completed_v2",
+            _ => bail!("unsupported setup completion version"),
+        },
         &setup,
         timestamp_ms,
         &nonce,
@@ -1302,22 +1340,6 @@ fn build_installation_setup_completed_request_at(
         signature,
         payload: InstallationSetupCompletedEnvelope { setup },
     })
-}
-
-fn validate_password_hint(password_hint: &str) -> anyhow::Result<()> {
-    let bytes = password_hint.as_bytes();
-    if bytes.len() != 8 || !password_hint.is_ascii() {
-        bail!("password hint must contain exactly 8 ASCII characters");
-    }
-    if !bytes[1..7].iter().all(|byte| *byte == b'*') {
-        bail!("password hint middle characters must be masked");
-    }
-    for byte in [bytes[0], bytes[7]] {
-        if byte != b'*' && !byte.is_ascii_alphanumeric() {
-            bail!("password hint visible characters must be ASCII alphanumeric");
-        }
-    }
-    Ok(())
 }
 
 fn validate_setup_id(setup_id: &str) -> anyhow::Result<()> {
@@ -4101,11 +4123,11 @@ mod tests {
             private_key: STANDARD.encode(signing_key.to_bytes()),
             control_secret: None,
         };
-        let setup = InstallationSetupCompletedPayload::new(
-            "123e4567-e89b-42d3-a456-426614174000".to_string(),
-            "p******w".to_string(),
-        )
-        .unwrap();
+        let setup = InstallationSetupCompletedPayload {
+            protocol_version: 1,
+            setup_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+            password_hint: Some("p******w".into()),
+        };
 
         let request = build_installation_setup_completed_request_at(
             &identity,
@@ -4134,22 +4156,102 @@ mod tests {
     }
 
     #[test]
-    fn setup_completed_payload_rejects_noncanonical_ids_and_hints() {
+    fn setup_completed_v2_omits_hint_and_signs_the_new_version() {
         assert!(InstallationSetupCompletedPayload::new(
             "123E4567-E89B-42D3-A456-426614174000".to_string(),
-            "p******w".to_string(),
         )
         .is_err());
-        assert!(InstallationSetupCompletedPayload::new(
+        let mut identity = generate_identity_without_installation();
+        identity.installation_id = "fixture-installation".into();
+        identity.private_key = STANDARD.encode([7_u8; 32]);
+        let setup = InstallationSetupCompletedPayload::new(
             "123e4567-e89b-42d3-a456-426614174000".to_string(),
-            "p*****w".to_string(),
         )
-        .is_err());
-        assert!(InstallationSetupCompletedPayload::new(
-            "123e4567-e89b-42d3-a456-426614174000".to_string(),
-            "!******?".to_string(),
+        .unwrap();
+        let request = build_installation_setup_completed_request_at(
+            &identity,
+            setup,
+            1_700_000_000_789,
+            "fixture-setup-123".into(),
         )
-        .is_err());
+        .unwrap();
+        assert_eq!(request.signature, "DnM2s93Bx5xNaZZ0IY3xRdX8kdJskRUccKdfNhmbKwIztjKw91dt1SlVl6MUY/vXLUfsPDuEPNjgNSWtS0QjDA==");
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(
+            value["setup"],
+            json!({"protocolVersion":2,"setupId":"123e4567-e89b-42d3-a456-426614174000"})
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_completed_old_router_receives_only_a_fixed_mask() {
+        use axum::response::IntoResponse;
+        async fn legacy(Json(request): Json<Value>) -> axum::response::Response {
+            let setup = &request["setup"];
+            if setup["protocolVersion"] == 2 {
+                assert!(setup.get("passwordHint").is_none());
+                return (axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    "Failed to deserialize the JSON body into the target type: setup: missing field `passwordHint`").into_response();
+            }
+            assert_eq!(setup["protocolVersion"], 1);
+            assert_eq!(setup["passwordHint"], "********");
+            Json(json!({"ok":true,"status":"queued","setupId":setup["setupId"]})).into_response()
+        }
+        let app = Router::new().route("/v1/installations/setup-completed", post(legacy));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = ServerConfig::empty();
+        config.router.url = Some(format!("http://{addr}"));
+        let mut identity = generate_identity_without_installation();
+        identity.installation_id = "fixture-installation".into();
+        config.router.identity = Some(identity);
+        let payload =
+            InstallationSetupCompletedPayload::new("123e4567-e89b-42d3-a456-426614174000".into())
+                .unwrap();
+        assert_eq!(
+            send_installation_setup_completed(&reqwest::Client::new(), &config, payload)
+                .await
+                .unwrap(),
+            InstallationSetupCompletedAckStatus::Queued
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn setup_completed_never_downgrades_for_an_unrelated_rejection() {
+        for (status, body) in [
+            (StatusCode::UNPROCESSABLE_ENTITY, "missing field `setupId`"),
+            (StatusCode::FORBIDDEN, "missing field `passwordHint`"),
+        ] {
+            let app = Router::new().route(
+                "/v1/installations/setup-completed",
+                post(move |Json(request): Json<Value>| async move {
+                    assert_eq!(request["setup"]["protocolVersion"], 2);
+                    (status, body)
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut config = ServerConfig::empty();
+            config.router.url = Some(format!("http://{addr}"));
+            let mut identity = generate_identity_without_installation();
+            identity.installation_id = "fixture-installation".into();
+            config.router.identity = Some(identity);
+            let payload = InstallationSetupCompletedPayload::new(
+                "123e4567-e89b-42d3-a456-426614174000".into(),
+            )
+            .unwrap();
+            let error =
+                send_installation_setup_completed(&reqwest::Client::new(), &config, payload)
+                    .await
+                    .unwrap_err();
+            assert!(
+                matches!(error, InstallationSetupCompletedError::Rejected {status: result, ..} if result == status)
+            );
+            server.abort();
+        }
     }
 
     #[tokio::test]
@@ -4173,7 +4275,6 @@ mod tests {
         config.router.identity = Some(identity);
         let setup = InstallationSetupCompletedPayload::new(
             "123e4567-e89b-42d3-a456-426614174000".to_string(),
-            "p******w".to_string(),
         )
         .unwrap();
 
@@ -4199,7 +4300,6 @@ mod tests {
         config.router.url = Some(format!("http://{addr}"));
         let setup = InstallationSetupCompletedPayload::new(
             "123e4567-e89b-42d3-a456-426614174000".to_string(),
-            "p******w".to_string(),
         )
         .unwrap();
 
@@ -4226,7 +4326,6 @@ mod tests {
         config.router.url = Some(format!("http://{addr}"));
         let setup = InstallationSetupCompletedPayload::new(
             "123e4567-e89b-42d3-a456-426614174000".to_string(),
-            "p******w".to_string(),
         )
         .unwrap();
 
@@ -4255,7 +4354,6 @@ mod tests {
         config.router.url = Some(format!("http://{addr}"));
         let setup = InstallationSetupCompletedPayload::new(
             "123e4567-e89b-42d3-a456-426614174000".to_string(),
-            "p******w".to_string(),
         )
         .unwrap();
 
@@ -5383,6 +5481,24 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn tunnel_identity_uses_host_while_connection_keeps_the_port() {
+        let mut config = ServerConfig::empty();
+        config.router.url = Some("http://localhost:18780".into());
+        for (domain, expected) in [
+            ("localhost:18780", "localhost"),
+            ("RoUtEr.test.:8443", "router.test"),
+            ("127.0.0.1:8080", "127.0.0.1"),
+            ("[::1]:8080", "::1"),
+        ] {
+            config.router.domain = Some(domain.into());
+            assert_eq!(tunnel_router_id(&config).unwrap(), expected);
+        }
+        config.router.domain = None;
+        assert_eq!(tunnel_router_id(&config).unwrap(), "localhost");
+        assert_eq!(config.router_api_base(), Some("http://localhost:18780"));
     }
 
     #[test]

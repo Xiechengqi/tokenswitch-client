@@ -9,48 +9,40 @@
 开发启动：
 
 ```bash
-cargo run -- --host 0.0.0.0 --port 15721
+cargo run -- --host 127.0.0.1 --port 15721
 ```
 
 显式 `serve` 子命令与无子命令启动兼容：
 
 ```bash
-cargo run -- serve --host 0.0.0.0 --port 15721
+cargo run -- serve --host 127.0.0.1 --port 15721
 ```
 
 首次启动后打开 `http://127.0.0.1:15721`。
 
 ## 2. 初始化
 
-### 2.1 Web 初始化
+### 2.1 从 Router 加入
 
-在浏览器里完成 setup 向导。
+登录 Router，在 Client 列表里选择「加入」。确认命令中的邮箱属于应该管理这台主机的账号。该账号能进入控制台，启用 Web 终端时还能以服务账号执行命令。只在新主机上运行 Router 生成的命令。
 
-### 2.2 API 初始化（无需鉴权）
+新 Client 默认关闭本机密码登录。安装后从 Router 的 Client 列表进入「控制台」。如需独立密码，到 Client「设置 → 密码修改」保存新密码，随后重新登录。已有节点保留原密码；用过旧安装命令示例密码的节点应尽快改密。
 
-```bash
-curl -fsS -X POST http://127.0.0.1:15721/api/setup/bootstrap \
-  -H 'content-type: application/json' \
-  -d '{"password":"password123","ownerEmail":"owner@example.com","routerUrl":"https://sgptokenswitch.cc","clientTunnelSubdomain":""}'
-```
+### 2.2 本机 CLI 初始化
 
-`clientTunnelSubdomain` 留空时，server 会生成可读的随机单词子域名并尽量在 Router 上验证可用性。响应中的 `sessionToken` 可直接作为 Bearer token 使用。
-
-### 2.3 CLI 初始化（启动 HTTP 前写本地配置）
+先设置自己的 `TOKENSWITCH_OWNER_EMAIL` 和 `TOKENSWITCH_ROUTER_URL`，在启动服务前执行以下命令。
 
 ```bash
 tokenswitch-client init \
-  --owner-email owner@example.com \
-  --router-url https://sgptokenswitch.cc \
-  --password password123
+  --owner-email "$TOKENSWITCH_OWNER_EMAIL" \
+  --router-url "$TOKENSWITCH_ROUTER_URL"
 ```
 
-官方脚本：
+也可运行 `scripts/bootstrap/server-init-local.sh`。未提供子域名时自动生成。需要独立密码或离线恢复时参见[部署说明](deployment.md#cli-初始化)。
 
-```bash
-scripts/bootstrap/server-init-http.sh
-scripts/bootstrap/server-init-local.sh
-```
+### 2.3 独立 Web 或 HTTP 初始化
+
+尚未初始化的服务可以在 `http://127.0.0.1:15721` 完成向导，或使用 `scripts/bootstrap/server-init-http.sh`。两种方式都必须设置独立强密码。仅在受信任的本机或私有管理通道上执行。`POST /api/setup/bootstrap` 首次成功返回的 `sessionToken` 是管理凭据，禁止写入日志。初始化完成后，缺失密码不会重新开放初始化。
 
 ## 3. 远程 OpenAI CLI OAuth
 

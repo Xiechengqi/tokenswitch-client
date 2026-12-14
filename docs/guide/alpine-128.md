@@ -95,17 +95,17 @@ cat /proc/pressure/memory
 
 ## 安装、停机维护与回退
 
-在独立 Alpine/OpenRC 系统上准备 BusyBox、CA、准确时钟、可用 DNS、`flock` 和持久磁盘。保留 `install.sh`、`deploy/alpine/install.sh` 与 `deploy/alpine/tokenswitch-client` 的相对路径。使用 root，客户端资产放在独立文件，摘要从可信发布渠道单独核对。密码从标准输入读取。下面用环境变量表示测试 Router、所有者邮箱、路径与预期小写 SHA-256。
+在独立 Alpine/OpenRC 系统上准备 BusyBox、CA、准确时钟、可用 DNS、`flock` 和持久磁盘。保留 `install.sh`、`deploy/alpine/install.sh` 与 `deploy/alpine/tokenswitch-client` 的相对路径。使用 root，客户端资产放在独立文件，摘要从可信发布渠道单独核对。新安装可传 `--no-password`，由 Owner 从 Router 控制台进入。已有脚本省略这个选项时仍从标准输入读取独立密码。下面用环境变量表示测试 Router、所有者邮箱、路径与预期小写 SHA-256。
 
 ```sh
-sh ./install.sh --alpine install "$ASSET" "$EXPECTED_SHA256" "$ROUTER_HTTPS" "$OWNER_EMAIL"
+sh ./install.sh --alpine install "$ASSET" "$EXPECTED_SHA256" "$ROUTER_HTTPS" "$OWNER_EMAIL" --no-password
 rc-service tokenswitch-client status
 wget -qO- http://127.0.0.1:15721/ready
 ```
 
 服务使用 `tokenswitch` 低权限帐号、`/var/lib/tokenswitch-client` 私有目录、回环监听和 OpenRC 守护。安装工具拒绝未知服务文件及停机锁。升级时仅自动迁移与已知旧版校验值完全匹配的 OpenRC 服务文件。旧入口 `--alpine-128` 继续兼容。重复安装同一资产不会重置凭据。`--offline` 仅供隔离的 `http://127.0.0.1:9` 夹具使用。该低权限用户不能替换 root 所有的二进制，升级走停服维护。
 
-安装后再验证一次管理员登录。旧版在继承 `umask 077` 时可能创建仅 root 可访问的 cgroup 目录。即使 `/ready` 正常，服务用户也可能读不到内存限制，出现登录返回 503、`tokenswitch_resource_effective_memory_bytes` 仅为 1 MiB 的情况。新版服务脚本让 OpenRC 在创建目录时使用 `066`，使服务用户能按路径读取限额。Client 进程仍使用 `077`，数据目录仍为 `0700`。不要放宽数据目录或凭据权限。
+安装后请验证管理员能从 Router 进入控制台。启用独立密码时还应验证密码登录。旧版在继承 `umask 077` 时可能创建仅 root 可访问的 cgroup 目录。即使 `/ready` 正常，服务用户也可能读不到内存限制，出现登录返回 503、`tokenswitch_resource_effective_memory_bytes` 仅为 1 MiB 的情况。新版服务脚本让 OpenRC 在创建目录时使用 `066`，使服务用户能按路径读取限额。Client 进程仍使用 `077`，数据目录仍为 `0700`。不要放宽数据目录或凭据权限。
 
 已安装旧版时，按下列停服升级步骤应用匹配的服务脚本。相同二进制和摘要也可用于仅升级脚本。重复执行安装不会替换不同的服务文件或重启运行中的进程。若使用自定义服务文件，请先核对本机差异。确认 `tokenswitch` 用户能读取所属 cgroup 的内存限额，再验证登录和交易。
 

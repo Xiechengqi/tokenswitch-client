@@ -5,7 +5,7 @@ umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fail() { echo "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] && [ -f /etc/alpine-release ] || fail "Use root on Alpine with OpenRC."
-[ "$#" -ge 3 ] || fail "Use install.sh install FILE SHA256 ROUTER OWNER [--offline] or install.sh upgrade FILE SHA256"
+[ "$#" -ge 3 ] || fail "Use install.sh install FILE SHA256 ROUTER OWNER [--no-password|--offline] or install.sh upgrade FILE SHA256"
 action=$1
 asset=$2
 expected=$3
@@ -60,7 +60,7 @@ available_kib=$(df -Pk /usr/local/bin | awk 'END {print $4}')
 [ "$available_kib" -ge "$(( (asset_bytes + 1023) / 1024 + 4096 ))" ] || fail "Insufficient disk for staging."
 if [ "$action" = install ]; then
     case "${6:-}" in
-        '') case "$4" in https://*) ;; *) fail "Use an HTTPS Router." ;; esac
+        ''|--no-password) case "$4" in https://*) ;; *) fail "Use an HTTPS Router." ;; esac
             host=${4#https://}
             host=${host%%/*}
             host=${host%%:*}
@@ -108,8 +108,15 @@ if [ "$action" = upgrade ]; then
 else
     as_owner "$stage" version --json >/dev/null
     if [ ! -s "$dir/server.json" ]; then
-        set -- init --router-url "$4" --owner-email "$5" --password-stdin ${6:+--allow-offline --skip-router-claim --client-subdomain edgefixture}
-        as_owner "$stage" "$@"
+        # Preserve stdin for existing automation and disconnected fixtures.
+        mode=${6:-}
+        set -- init --router-url "$4" --owner-email "$5"
+        case "$mode" in
+            --no-password) as_owner "$stage" "$@" --no-password </dev/null ;;
+            --offline) as_owner "$stage" "$@" --password-stdin --allow-offline --skip-router-claim --client-subdomain edgefixture ;;
+            '') as_owner "$stage" "$@" --password-stdin ;;
+            *) fail "Unknown install option." ;;
+        esac
     fi
 fi
 if [ ! -e "$init" ] || [ "$replace_init" = 1 ]; then

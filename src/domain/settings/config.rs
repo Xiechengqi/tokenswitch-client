@@ -17,6 +17,9 @@ use crate::domain::providers::runtime::{
     ProviderHealthCheckConfig, ProviderRequestDefaults, ProviderRuntimeDefaults,
 };
 
+// Older releases expose first-password setup whenever the stored field is empty.
+// This non-PHC lock marker cannot verify and keeps that route closed on rollback.
+const LOCKED_PASSWORD: &str = "!";
 const CONFIG_FILE_NAME: &str = "server.json";
 pub const ROUTER_CONTROL_DB_FILE_NAME: &str = "router-control.sqlite";
 
@@ -75,8 +78,6 @@ impl SetupCompletionNotificationStatus {
 #[serde(rename_all = "camelCase")]
 pub struct SetupCompletionNotificationState {
     pub setup_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password_hint: Option<String>,
     pub status: SetupCompletionNotificationStatus,
     #[serde(default)]
     pub attempt_count: u32,
@@ -95,10 +96,9 @@ pub struct SetupCompletionNotificationState {
 }
 
 impl SetupCompletionNotificationState {
-    pub fn new(setup_id: String, password_hint: String, now_ms: i64) -> Self {
+    pub fn new(setup_id: String, now_ms: i64) -> Self {
         Self {
             setup_id,
-            password_hint: Some(password_hint),
             status: SetupCompletionNotificationStatus::WaitingForClaim,
             attempt_count: 0,
             created_at_ms: now_ms,
@@ -570,6 +570,15 @@ impl ServerConfig {
             .validate_provider_settings()
             .with_context(|| format!("validate config {}", config_path.display()))?;
         config.remember_local_initialization();
+        if config.is_initialized()
+            && config
+                .auth
+                .password_hash
+                .as_deref()
+                .is_some_and(|hash| hash == LOCKED_PASSWORD || hash.trim().is_empty())
+        {
+            config.auth.password_hash = None;
+        }
         Ok(config)
     }
 
@@ -591,6 +600,15 @@ impl ServerConfig {
         } else {
             stored = self.clone();
             stored.remember_local_initialization();
+            if stored.is_initialized()
+                && stored
+                    .auth
+                    .password_hash
+                    .as_deref()
+                    .is_none_or(|hash| hash.trim().is_empty())
+            {
+                stored.auth.password_hash = Some(LOCKED_PASSWORD.into());
+            }
             &stored
         };
         crate::infra::storage::write_json_pretty(&config_path, value)
@@ -615,7 +633,8 @@ impl ServerConfig {
     pub fn is_initialized(&self) -> bool {
         self.workspace.is_some()
             || self.initialized_at_ms.is_some()
-            || (self.auth.password_hash.is_some()
+            || self.setup_completion_notification.is_some()
+            || ((self.auth.password_hash.is_some() || self.has_registered_router_identity())
                 && self
                     .owner
                     .email
@@ -630,7 +649,7 @@ impl ServerConfig {
     }
 
     pub fn is_local_setup_complete(&self) -> bool {
-        (self.workspace.is_some() || self.auth.password_hash.is_some())
+        self.is_initialized()
             && self
                 .owner
                 .email
@@ -778,7 +797,7 @@ impl ServerConfig {
     }
 
     pub fn set_password(&mut self, new_password: &str) -> anyhow::Result<()> {
-        self.auth.password_hash = Some(hash_secret(new_password.trim(), 8)?);
+        self.auth.password_hash = Some(hash_web_password(new_password)?);
         Ok(())
     }
 
@@ -794,6 +813,23 @@ impl ServerConfig {
     }
 
     pub fn from_setup(input: SetupInput) -> anyhow::Result<Self> {
+        let hash = hash_web_password(&input.password)?;
+        Self::initialized_config(input, Some(hash))
+    }
+
+    /// Only the operator's local CLI can opt out of provisioning a credential.
+    pub(crate) fn from_router_setup(input: SetupInput) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            input.password.is_empty(),
+            "unexpected password for Router setup"
+        );
+        Self::initialized_config(input, None)
+    }
+
+    fn initialized_config(
+        input: SetupInput,
+        password_hash: Option<String>,
+    ) -> anyhow::Result<Self> {
         let owner_email = normalize_email(&input.owner_email)?;
         let router = router_config_from_setup_url(&input.router_url)?;
         let tunnel_subdomain = match input.client_tunnel_subdomain {
@@ -807,7 +843,7 @@ impl ServerConfig {
             workspace: None,
             initialized_at_ms: Some(crate::infra::time::now_ms().min(i64::MAX as u128) as i64),
             auth: AuthConfig {
-                password_hash: Some(hash_secret(&input.password, 8)?),
+                password_hash,
                 api_token_hash: None,
                 debug_token_hash: None,
                 debug_token_expires_at_ms: None,
@@ -993,6 +1029,20 @@ fn verify_secret(hash: &str, secret: &str) -> bool {
     Argon2::default()
         .verify_password(secret.as_bytes(), &parsed_hash)
         .is_ok()
+}
+
+fn hash_web_password(password: &str) -> anyhow::Result<String> {
+    let password = password.trim();
+    if matches!(
+        password,
+        "web登录密码" | "web-login-password" | "[Web_Login_Password]"
+    ) {
+        bail!("choose a private password instead of the installation placeholder");
+    }
+    if password.chars().count() < 8 {
+        bail!("secret must be at least 8 characters");
+    }
+    hash_secret(password, 8)
 }
 
 fn hash_secret(secret: &str, min_len: usize) -> anyhow::Result<String> {
@@ -1270,6 +1320,42 @@ mod tests {
         });
         config.client.tunnel_status = None;
         config
+    }
+
+    #[test]
+    fn initialized_without_password_stays_locked_across_restart_and_rollback() {
+        let dir = std::env::temp_dir().join(format!("ts-auth-{}", rand::random::<u64>()));
+        let mut config = sample_local_complete_config();
+        config.auth.password_hash = None;
+        config.save(&dir).unwrap();
+        let legacy: ServerConfig =
+            serde_json::from_slice(&std::fs::read(config_path(&dir)).unwrap()).unwrap();
+        assert_eq!(legacy.auth.password_hash.as_deref(), Some("!"));
+        assert!(!legacy.verify_password("!"));
+        let mut loaded = ServerConfig::load_or_default(&dir).unwrap();
+        assert!(loaded.is_initialized() && loaded.is_local_setup_complete());
+        assert!(loaded.auth.password_hash.is_none());
+        assert!(!loaded.verify_password("anything"));
+        loaded.set_password("local-admin-test").unwrap();
+        loaded.save(&dir).unwrap();
+        assert!(ServerConfig::load_or_default(&dir)
+            .unwrap()
+            .verify_password("local-admin-test"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_passwords_reject_example_values_and_short_unicode() {
+        let mut config = ServerConfig::empty();
+        for value in [
+            "web登录密码",
+            " web-login-password ",
+            "[Web_Login_Password]",
+            "短密码",
+        ] {
+            assert!(config.set_password(value).is_err());
+        }
+        assert!(config.auth.password_hash.is_none());
     }
 
     #[test]

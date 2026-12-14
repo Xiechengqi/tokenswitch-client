@@ -330,6 +330,31 @@ export function LoginPanel({
     }
   };
 
+  // Older servers may omit methods. Only hide the direct form when the
+  // initialized server explicitly reports that it has no password login.
+  if (!setupRequired && context.auth?.methods && !context.auth.methods.includes("password")) {
+    return (
+      <div className="auth-shell">
+        <div className="auth-shell-card">
+          <AuthLanguageSwitcher />
+          <section className="auth-panel">
+            <div className="auth-panel-header">
+              <div className="auth-panel-brand">
+                <img src="./favicon.png" alt="" className="auth-panel-logo" width={40} height={40} />
+                <strong>{t("server.auth.localPasswordOff")}</strong>
+              </div>
+              <p className="auth-panel-subtitle">{t("server.auth.openRouterConsole")}</p>
+            </div>
+            <p className="text-sm text-muted-foreground">{t("server.auth.localRecovery")}</p>
+            <code className="whitespace-pre-wrap break-words text-sm" dir="ltr">
+              {"read -rs -p 'Password: ' client_pw &&\n  printf '%s\\n' \"$client_pw\" | tokenswitch-client password reset --stdin\nunset client_pw"}
+            </code>
+          </section>
+        </div>
+      </div>
+    );
+  }
+
   const showMethodTabs = !setupRequired && availableMethods.length > 1;
 
   return (

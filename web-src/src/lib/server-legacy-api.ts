@@ -1356,7 +1356,7 @@ export async function changeServerPassword(
   newPassword: string,
 ): Promise<void> {
   const trimmed = newPassword.trim();
-  if (trimmed.length < 8) {
+  if (Array.from(trimmed).length < 8) {
     throw new Error("新密码至少 8 位");
   }
   await jsonFetch<{ ok: boolean }>("/web-api/auth/password/set", {

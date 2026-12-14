@@ -1088,6 +1088,9 @@
       "emailLoginHint": "Router が設定済み Owner メールに認証コードを送信します。",
       "generateSubdomain": "サブドメインを生成",
       "generateSubdomainFailed": "サブドメインの生成に失敗しました",
+      "localPasswordOff": "パスワードログインは無効です",
+      "openRouterConsole": "Router のダッシュボードからこの Client を開いてください。必要に応じて設定でパスワードログインを有効にできます。",
+      "localRecovery": "Router に接続できない場合は Client サービスを停止し、同じ設定ディレクトリを指定してサービスの実行ユーザーで次のコマンドを実行後、サービスを再起動してください。",
       "loginSubtitlePasswordOnly": "Web パスワードでログインします。",
       "loginTitle": "管理コンソールにログイン",
       "methodApiToken": "API Token",
@@ -1315,6 +1318,7 @@
       "title": "Server 設定ディレクトリ"
     },
     "serverSecurity": {
+      "enablePasswordDescription": "新しいパスワードを保存するとパスワードログインが有効になり、再ログインが必要です。",
       "changePasswordDescription": "管理者ログインパスワードを変更します。",
       "changePasswordTitle": "パスワード変更",
       "newPassword": "新しいパスワード",

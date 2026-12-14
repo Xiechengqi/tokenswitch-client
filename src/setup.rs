@@ -23,6 +23,8 @@ pub struct SetupExecution {
     pub issue_session_token: bool,
     pub issue_api_token: bool,
     pub skip_router_claim: bool,
+    /// Operator-only choice, never deserialized from a public bootstrap body.
+    pub no_password: bool,
 }
 
 impl Default for SetupExecution {
@@ -33,6 +35,7 @@ impl Default for SetupExecution {
             issue_session_token: false,
             issue_api_token: false,
             skip_router_claim: false,
+            no_password: false,
         }
     }
 }
@@ -143,15 +146,20 @@ pub async fn complete_setup(
     let setup_completion_notification = if !dry_run && !exec.skip_router_claim {
         Some(SetupCompletionNotificationState::new(
             generate_setup_id(),
-            password_hint(&input.password),
             now_ms_i64(),
         ))
     } else {
         None
     };
 
-    let (mut config, api_token) = crate::api::edge::hash_work(None, move || {
-        let mut config = ServerConfig::from_setup(input)?;
+    let no_password = exec.no_password;
+    let needs_hash = !no_password || (issue_api_token && !dry_run);
+    let configure = move || {
+        let mut config = if no_password {
+            ServerConfig::from_router_setup(input)?
+        } else {
+            ServerConfig::from_setup(input)?
+        };
         let token = if issue_api_token && !dry_run {
             let token = generate_session_token();
             config.set_api_token(&token)?;
@@ -160,8 +168,12 @@ pub async fn complete_setup(
             None
         };
         anyhow::Ok((config, token))
-    })
-    .await?
+    };
+    let (mut config, api_token) = if needs_hash {
+        crate::api::edge::hash_work(None, configure).await?
+    } else {
+        configure()
+    }
     .map_err(map_setup_error)?;
     config.setup_completion_notification = setup_completion_notification;
 
@@ -247,6 +259,8 @@ pub async fn complete_setup(
 
     let message = if session_token.is_some() {
         "setup complete; session token issued".to_string()
+    } else if no_password {
+        "setup complete; open the Client console in Router".to_string()
     } else {
         "setup complete; use password login to enter tokenswitch-client".to_string()
     };
@@ -295,20 +309,6 @@ fn generate_setup_id() -> String {
     )
 }
 
-fn password_hint(password: &str) -> String {
-    let first = password
-        .chars()
-        .next()
-        .filter(char::is_ascii_alphanumeric)
-        .unwrap_or('*');
-    let last = password
-        .chars()
-        .next_back()
-        .filter(char::is_ascii_alphanumeric)
-        .unwrap_or('*');
-    format!("{first}******{last}")
-}
-
 fn setup_completion_notification_status(config: &ServerConfig) -> Option<String> {
     config
         .setup_completion_notification
@@ -355,22 +355,11 @@ pub fn log_setup_required_hints(state: &ServerState) {
     let bind_addr = state.bind_addr;
     let config_dir = state.config_dir.display();
     let web_url = setup_web_url(bind_addr);
-    let api_url = web_url.clone();
-    let example_owner = "owner@example.com";
-    let example_password = "password123";
-    let example_router = "https://sgptokenswitch.cc";
-
     tracing::warn!("tokenswitch-client setup is required before use");
-    tracing::warn!("setup option 1/3: open the web UI in your browser");
-    tracing::warn!("  {web_url}");
-    tracing::warn!("setup option 2/3: complete setup over HTTP with curl");
     tracing::warn!(
-        "  curl -fsS -X POST '{api_url}/api/setup/bootstrap' -H 'content-type: application/json' -d '{{\"password\":\"{example_password}\",\"ownerEmail\":\"{example_owner}\",\"routerUrl\":\"{example_router}\",\"clientTunnelSubdomain\":\"\"}}'"
+        "Open the local web UI at {web_url} or use the CLI with your Router URL and owner email"
     );
-    tracing::warn!("setup option 3/3: initialize locally with the CLI init subcommand");
-    tracing::warn!(
-        "  tokenswitch-client --config-dir {config_dir} init --owner-email {example_owner} --router-url {example_router} --password {example_password}"
-    );
+    tracing::warn!("  tokenswitch-client --config-dir {config_dir} init --help");
 }
 
 pub fn setup_web_url(bind_addr: SocketAddr) -> String {
@@ -386,10 +375,7 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
     use crate::logging::{LogCapture, RING_BUFFER_CAPACITY};
     use std::sync::Arc;
 
-    if args.password.is_some() && args.password_stdin {
-        anyhow::bail!("use either --password or --password-stdin, not both");
-    }
-
+    let no_password = args.no_password || (args.password.is_none() && !args.password_stdin);
     let password = if args.password_stdin {
         let mut line = String::new();
         std::io::stdin()
@@ -397,12 +383,10 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
             .context("read password from stdin")?;
         line.trim_end_matches(['\n', '\r']).to_string()
     } else {
-        args.password
-            .clone()
-            .context("password is required; pass --password or --password-stdin")?
+        args.password.unwrap_or_default()
     };
 
-    if password.trim().is_empty() {
+    if !no_password && password.trim().is_empty() {
         anyhow::bail!("password must not be empty");
     }
 
@@ -432,6 +416,7 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
             issue_session_token: false,
             issue_api_token: false,
             skip_router_claim: args.skip_router_claim,
+            no_password,
         },
     )
     .await
@@ -470,6 +455,9 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
     );
     if let Some(status) = outcome.setup_completion_notification_status.as_deref() {
         println!("setup completion email status: {status}");
+    }
+    if no_password {
+        println!("Open this Client from your Router dashboard. Password login is off until you set a password in Settings.");
     }
     if !outcome.warnings.is_empty() {
         for warning in &outcome.warnings {
@@ -540,25 +528,6 @@ mod tests {
     }
 
     #[test]
-    fn password_hint_is_fixed_width_ascii_without_length() {
-        assert_eq!(password_hint("paraview"), "p******w");
-        assert_eq!(password_hint("a-very-long-password9"), "a******9");
-        assert_eq!(password_hint("!password?"), "********");
-        assert_eq!(password_hint("密password码"), "********");
-        for password in [
-            "paraview",
-            "a-very-long-password9",
-            "!password?",
-            "密password码",
-        ] {
-            let hint = password_hint(password);
-            assert_eq!(hint.len(), 8);
-            assert!(hint.is_ascii());
-            assert_eq!(&hint[1..7], "******");
-        }
-    }
-
-    #[test]
     fn generated_setup_id_is_lowercase_uuid_v4() {
         for _ in 0..16 {
             let setup_id = generate_setup_id();
@@ -579,7 +548,6 @@ mod tests {
         let mut config = ServerConfig::empty();
         let mut notification = SetupCompletionNotificationState::new(
             "123e4567-e89b-42d3-a456-426614174000".to_string(),
-            "p******w".to_string(),
             100,
         );
         notification.status = SetupCompletionNotificationStatus::Pending;
@@ -607,11 +575,9 @@ mod tests {
         let mut config = ServerConfig::empty();
         let mut notification = SetupCompletionNotificationState::new(
             "123e4567-e89b-42d3-a456-426614174000".to_string(),
-            "p******w".to_string(),
             100,
         );
         notification.status = SetupCompletionNotificationStatus::Acknowledged;
-        notification.password_hint = None;
         notification.router_ack_status = Some("suppressed_disabled".to_string());
         config.setup_completion_notification = Some(notification);
 
@@ -694,7 +660,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_setups_cannot_mix_password_hash_and_hint() {
+    async fn concurrent_setups_keep_one_password_and_one_hint_free_receipt() {
         async fn available() -> Json<Value> {
             Json(json!({"available": true}))
         }
@@ -723,15 +689,15 @@ mod tests {
             Json(json!({"ok": true}))
         }
         async fn setup_completed(
-            AxumState(hints): AxumState<Arc<TokioMutex<Vec<String>>>>,
+            AxumState(receipts): AxumState<Arc<TokioMutex<Vec<String>>>>,
             Json(request): Json<Value>,
         ) -> Json<Value> {
-            hints.lock().await.push(
-                request["setup"]["passwordHint"]
-                    .as_str()
-                    .unwrap()
-                    .to_string(),
-            );
+            assert_eq!(request["setup"]["protocolVersion"], 2);
+            assert!(request["setup"].get("passwordHint").is_none());
+            receipts
+                .lock()
+                .await
+                .push(request["setup"]["setupId"].as_str().unwrap().to_string());
             Json(json!({
                 "ok": true,
                 "status": "suppressed_disabled",
@@ -739,7 +705,7 @@ mod tests {
             }))
         }
 
-        let hints = Arc::new(TokioMutex::new(Vec::new()));
+        let receipts = Arc::new(TokioMutex::new(Vec::new()));
         let router = Router::new()
             .route("/v1/client-tunnel/subdomain-availability", get(available))
             .route("/v1/installations/register", post(register))
@@ -747,7 +713,7 @@ mod tests {
             .route("/v1/installations/owner-email", get(owner))
             .route("/v1/installations/client-tunnel/claim", post(claimed))
             .route("/v1/installations/setup-completed", post(setup_completed))
-            .with_state(hints.clone());
+            .with_state(receipts.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let router_addr = listener.local_addr().unwrap();
         let router_server =
@@ -785,7 +751,7 @@ mod tests {
         assert!(outcome.warnings.iter().any(|warning| {
             warning.contains("waiting for an authoritative Router client claim")
         }));
-        assert!(hints.lock().await.is_empty());
+        assert!(receipts.lock().await.is_empty());
         state.retry_pending_setup_completion_notification().await;
         let config = state.config_snapshot().await;
         assert!(SetupOutcome::already_complete(&config)
@@ -795,14 +761,20 @@ mod tests {
                 warning.contains("email notifications are disabled")
                     && warning.contains("no email was queued")
             }));
-        let expected_hint = if config.verify_password("alpha-password-1") {
-            assert!(!config.verify_password("beta-password-2"));
-            "a******1"
-        } else {
-            assert!(config.verify_password("beta-password-2"));
-            "b******2"
-        };
-        assert_eq!(hints.lock().await.as_slice(), &[expected_hint.to_string()]);
+        assert_ne!(
+            config.verify_password("alpha-password-1"),
+            config.verify_password("beta-password-2")
+        );
+        assert_eq!(
+            receipts.lock().await.as_slice(),
+            std::slice::from_ref(
+                &config
+                    .setup_completion_notification
+                    .as_ref()
+                    .unwrap()
+                    .setup_id
+            )
+        );
         assert_eq!(
             config
                 .setup_completion_notification

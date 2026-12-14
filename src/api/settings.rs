@@ -170,6 +170,9 @@ pub(in crate::api) async fn login(
     }
     match input.method.as_str() {
         "password" => {
+            if !crate::domain::web_auth::is_password_configured(&config) {
+                return Err(ApiError::unauthorized("password login is disabled"));
+            }
             let check = config.clone();
             if !edge::hash_work(config.auth.password_hash.as_deref(), move || {
                 check.verify_password(&input.password)
@@ -319,6 +322,9 @@ pub(in crate::api) async fn web_password_login(
     Json(input): Json<WebPasswordRequest>,
 ) -> Result<Json<crate::domain::web_auth::PasswordLoginResponse>, ApiError> {
     let snapshot = state.config.read().await.credential_snapshot();
+    if !crate::domain::web_auth::is_password_configured(&snapshot) {
+        return Err(ApiError::unauthorized("password login is disabled"));
+    }
     let check = snapshot.clone();
     edge::hash_work(snapshot.auth.password_hash.as_deref(), move || {
         WebAuthStore::check_login(&check, &input.password)
@@ -338,7 +344,16 @@ pub(in crate::api) async fn web_password_setup(
     Json(input): Json<WebPasswordRequest>,
 ) -> Result<Json<crate::domain::web_auth::PasswordLoginResponse>, ApiError> {
     let _setup = state.lock_setup().await;
-    let previous = state.config.read().await.credential_snapshot();
+    let previous = {
+        let config = state.config.read().await;
+        if config.is_initialized() {
+            return Err(ApiError::conflict_code(
+                "setup_already_complete",
+                "use authenticated password settings",
+            ));
+        }
+        config.credential_snapshot()
+    };
     let mut next = previous.clone();
     let mut published = edge::hash_work(None, move || {
         WebAuthStore::prepare_password(&mut next, &input.password)?;
@@ -388,6 +403,9 @@ pub(in crate::api) async fn web_password_change(
 ) -> Result<Json<Value>, ApiError> {
     let previous = state.config.read().await.credential_snapshot();
     require_web_admin_session(&state, &headers).await?;
+    if !crate::domain::web_auth::is_password_configured(&previous) {
+        return Err(ApiError::unauthorized("password login is disabled"));
+    }
     let mut next = previous.clone();
     let next = edge::hash_work(previous.auth.password_hash.as_deref(), move || {
         next.change_password(&input.current_password, &input.new_password)?;

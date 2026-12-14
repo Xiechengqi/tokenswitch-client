@@ -1088,6 +1088,9 @@
       "emailLoginHint": "验证码由 Router 发送到已配置的 Owner 邮箱。",
       "generateSubdomain": "随机生成子域名",
       "generateSubdomainFailed": "随机生成子域名失败",
+      "localPasswordOff": "密码登录未启用",
+      "openRouterConsole": "请从 Router 控制台打开此 Client。如需密码登录，可在设置中启用。",
+      "localRecovery": "Router 不可用时，请先停止 Client 服务，以服务账号在相同配置目录下执行以下命令，然后重新启动服务。",
       "loginSubtitlePasswordOnly": "使用 Web 密码登录。",
       "loginTitle": "登录管理控制台",
       "methodApiToken": "API Token",
@@ -1315,6 +1318,7 @@
       "title": "Server 配置目录"
     },
     "serverSecurity": {
+      "enablePasswordDescription": "保存新密码后将启用密码登录，并要求重新登录。",
       "changePasswordDescription": "修改管理员登录密码",
       "changePasswordTitle": "密码修改",
       "newPassword": "新密码",

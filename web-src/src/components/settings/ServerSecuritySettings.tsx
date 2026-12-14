@@ -10,6 +10,7 @@ import {
   clearRouterSessionTokens,
   SERVER_AUTH_EXPIRED_EVENT,
 } from "@/lib/routerAuth";
+import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { writeToken } from "@/lib/runtime";
 import { SecretInput } from "@/server/ui/SecretInput";
 
@@ -25,6 +26,7 @@ import { SecretInput } from "@/server/ui/SecretInput";
  */
 export function ServerSecuritySettings() {
   const { t } = useTranslation();
+  const { passwordConfigured } = useWorkspaceScope();
   const [newPassword, setNewPassword] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -32,7 +34,7 @@ export function ServerSecuritySettings() {
     event.preventDefault();
 
     const trimmedNew = newPassword.trim();
-    if (trimmedNew.length < 8) {
+    if (Array.from(trimmedNew).length < 8) {
       toast.error(
         t("settings.serverSecurity.passwordMinLength", {
           defaultValue: "新密码至少 8 位",
@@ -89,9 +91,11 @@ export function ServerSecuritySettings() {
               })}
             </p>
             <p className="text-xs text-muted-foreground">
-              {t("settings.serverSecurity.changePasswordDescription", {
-                defaultValue: "修改管理员登录密码",
-              })}
+              {passwordConfigured === false
+                ? t("settings.serverSecurity.enablePasswordDescription")
+                : t("settings.serverSecurity.changePasswordDescription", {
+                    defaultValue: "修改管理员登录密码",
+                  })}
             </p>
           </div>
         </div>

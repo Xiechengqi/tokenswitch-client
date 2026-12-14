@@ -106,6 +106,12 @@ Client 身份恢复与市场离线下架遵循 [专项契约](client-identity-re
 - 子目录：`control/`（Router 控制面与 `/_share-router/*` 探针）、`providers/`（Provider 模型目录）、`invoke/`（`/web-api/invoke/*` 兼容派发）、`web/`（内嵌资产、运行时上下文、覆盖率视图）、`terminal/`（运维终端会话）、`types/`（对外类型）。
 - 路由定义集中在 `app_router()`，是接口的唯一权威来源。
 
+#### 初始化和本机凭据
+
+`ServerConfig::is_initialized` 独立于本机密码。新安装持久化 `initializedAtMs`，旧节点可通过安装回执、已有凭据或注册身份恢复已初始化状态。隧道恢复还检查 Owner、Router 地址和子域名。CLI 引导安装默认没有密码，独立 Web 初始化仍要求密码。已初始化节点不公开 `passwordSetup`，只有通过身份校验的管理员可以调用 `/web-api/auth/password/set`。
+
+未启用密码时，运行时的密码哈希为空。保存到安装配置时写入不可验证的 `!` 标记，防止回滚到旧二进制文件后重新开放匿名设密。密码登录会话文件在启动时按凭据可用性和出租状态检查。安装完成回执 v2 仅签署版本号和 `setupId`，旧版 Router 明确拒绝缺少 `passwordHint` 时使用固定全掩码签发一次 v1 请求。
+
 ### 3.2 proxy/
 
 平铺文件按供应商与关注点划分，主要有 `forwarder.rs`（转发主循环）、`adapters.rs`/`transforms.rs`/`stream_transforms.rs`（协议改写）、`streaming.rs`、`retry_policy.rs`、`request_governance.rs`、`usage.rs`，以及供应商专属的 `claude_oauth.rs` `codex_models.rs` `codex_request_policy.rs` `copilot_model_map.rs` `copilot_optimizer.rs` `grok.rs` `kimi.rs`/`kimi_runtime.rs` `kiro.rs` `qoder.rs`/`qoder_runtime.rs` `deepseek.rs` 等；子目录 `providers/`、`execution/`、`forwarder/`、`kiro/`、`deepseek/`、`qoder/`、`trae/`、`codebuddy/`、`opencode_zen/`、`web_session/`、`codex_instructions/` 等。
@@ -236,4 +242,4 @@ DeepSeek session 与 Trae catalog 使用共享不可变 payload，索引、paylo
 | `/web-api/market/upgrade-policy` 与受控运维命令 | 租户在本租约目录保存自动升级策略，可重启、升级和回滚至支持独占管理的版本。操作回执按租约保存。 |
 | 静态 Web、版本、健康与登录引导 | 可以启动页面和认证流程。其余管理请求按默认拒绝处理。 |
 
-owner 的操作系统 root 权限仍能直接读盘。买家在结账时确认该边界。控制台密码只保存在 installation 中。Router 确认交还后 owner 使用原密码重新认证。控制消息、报价和退租线格式见 Router 的 docs/architecture/protocol.md。
+owner 的操作系统 root 权限仍能直接读盘。买家在结账时确认该边界。可选的本机密码哈希只保存在 installation 中。Router 确认交还后，owner 可重新从控制台登录，也可以使用原先启用的独立密码。控制消息、报价和退租线格式见 Router 的 docs/architecture/protocol.md。

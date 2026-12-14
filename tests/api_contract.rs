@@ -6987,7 +6987,7 @@ async fn offline_setup_exposes_waiting_notification_without_persisting_plaintext
     let persisted: Value = serde_json::from_str(&persisted).unwrap();
     let notification = &persisted["setupCompletionNotification"];
     assert_eq!(notification["status"], "waiting_for_claim");
-    assert_eq!(notification["passwordHint"], "s******9");
+    assert!(notification.get("passwordHint").is_none());
     let setup_id = notification["setupId"].as_str().unwrap();
     assert_eq!(setup_id.len(), 36);
     assert_eq!(setup_id.as_bytes()[14], b'4');
@@ -7035,8 +7035,8 @@ async fn setup_completed_delivery_is_deferred_after_authoritative_setup() {
         axum::Json(request): axum::Json<Value>,
     ) -> (StatusCode, Json<Value>) {
         requests.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(request["setup"]["protocolVersion"], 1);
-        assert_eq!(request["setup"]["passwordHint"], "s******9");
+        assert_eq!(request["setup"]["protocolVersion"], 2);
+        assert!(request["setup"].get("passwordHint").is_none());
         assert!(request["setup"].get("passwordLength").is_none());
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -7097,7 +7097,10 @@ async fn setup_completed_delivery_is_deferred_after_authoritative_setup() {
     assert_eq!(notification.attempt_count, 0);
     assert!(notification.last_error.is_none());
     assert!(notification.last_attempt_at_ms.is_none());
-    assert_eq!(notification.password_hint.as_deref(), Some("s******9"));
+    assert!(serde_json::to_value(notification)
+        .unwrap()
+        .get("passwordHint")
+        .is_none());
     router_server.abort();
 }
 
@@ -15387,6 +15390,136 @@ async fn web_invoke_email_auth_owner_change_updates_config_and_shares() {
             .as_deref(),
         Some("new-owner@example.com")
     );
+}
+
+#[tokio::test]
+async fn router_only_setup_survives_restart_and_only_an_authenticated_owner_can_enable_login() {
+    let state = test_state();
+    let config_dir = state.config_dir.clone();
+    let input = json!({"password":"","ownerEmail":"owner@example.com","routerUrl":"http://127.0.0.1:9","clientTunnelSubdomain":"client","options":{"allowOffline":true}});
+    // Public bootstrap cannot opt into the CLI-only setup policy.
+    let response = app_router(state.clone())
+        .oneshot(json_request(
+            Method::POST,
+            "/api/setup/bootstrap",
+            input.clone(),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    tokenswitch_client::setup::complete_setup(
+        &state,
+        serde_json::from_value(input.clone()).unwrap(),
+        tokenswitch_client::setup::SetupExecution {
+            start_client_tunnel: false,
+            no_password: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    // A sessions file left by a previous password-enabled installation
+    // must not grant access on restart.
+    let mut legacy = tokenswitch_client::domain::settings::config::ServerConfig::empty();
+    let stale = state
+        .web_auth
+        .setup_password(&mut legacy, "discarded-secret")
+        .unwrap();
+    drop(state);
+    let state = load_test_state(IpAddr::V4(Ipv4Addr::LOCALHOST), config_dir);
+    assert!(state
+        .web_auth
+        .authenticate_access_token(&stale.access_token)
+        .unwrap()
+        .is_none());
+    assert!(state.web_auth.refresh(&stale.refresh_token).is_err());
+    let mut config = state.config_snapshot().await;
+    assert!(config.is_local_setup_complete());
+    assert!(config.auth.password_hash.is_none());
+    assert!(
+        !serde_json::to_value(&config).unwrap()["setupCompletionNotification"]
+            .as_object()
+            .unwrap()
+            .contains_key("passwordHint")
+    );
+    let app = app_router(state.clone());
+    let methods = json_body(
+        app.clone()
+            .oneshot(json_request(
+                Method::GET,
+                "/web-api/auth/methods",
+                Value::Null,
+                None,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(methods["passwordConfigured"], false);
+    assert_eq!(methods["methods"], json!(["email", "apiToken"]));
+    for (path, body, status) in [
+        ("/api/setup/bootstrap", input, StatusCode::CONFLICT),
+        (
+            "/web-api/auth/password/setup",
+            json!({"password":"example123"}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "/web-api/auth/password/set",
+            json!({"newPassword":"example123"}),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "/web-api/auth/password/login",
+            json!({"password":"example123"}),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "/api/auth/login",
+            json!({"method":"password","password":"example123"}),
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(json_request(Method::POST, path, body, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{path}");
+    }
+    config.router.domain = Some("example".into());
+    config.router.identity = Some(
+        tokenswitch_client::domain::settings::config::RouterIdentity {
+            installation_id: "inst-cli-oauth".into(),
+            public_key: "public-key".into(),
+            private_key: "private-key".into(),
+            control_secret: Some("cli-oauth-control-secret".into()),
+        },
+    );
+    state.replace_config(config).await.unwrap();
+    let request = json_request(
+        Method::POST,
+        "/web-api/auth/password/set",
+        json!({"newPassword":"enable-local-login"}),
+        None,
+    );
+    let response = app
+        .clone()
+        .oneshot(client_router_ingress_request(request, "password-enable").await)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .oneshot(json_request(
+            Method::POST,
+            "/api/auth/login",
+            json!({"method":"password","password":"enable-local-login"}),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]

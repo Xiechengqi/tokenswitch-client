@@ -104,10 +104,9 @@ impl WebAuthStore {
         config: &mut ServerConfig,
         password: &str,
     ) -> Result<(), WebAuthError> {
-        if is_password_configured(config) {
+        if config.is_initialized() || config.auth.password_hash.is_some() {
             return Err(WebAuthError::message("web password is already configured"));
         }
-        validate_password(password)?;
         config
             .set_password(password)
             .map_err(|error| WebAuthError::message(error.to_string()))?;
@@ -228,6 +227,9 @@ impl WebAuthStore {
             .sessions
             .lock()
             .map_err(|_| WebAuthError::message("web auth session lock poisoned"))?;
+        if sessions.iter().all(|session| session.revoked_at.is_some()) {
+            return Ok(());
+        }
         let now = Utc::now().to_rfc3339();
         for session in sessions.iter_mut() {
             session.revoked_at = Some(now.clone());
@@ -280,7 +282,7 @@ pub fn auth_methods(config: &ServerConfig) -> AuthMethods {
     }
     if password_configured {
         methods.push("password");
-    } else {
+    } else if !config.is_initialized() && config.auth.password_hash.is_none() {
         methods.push("passwordSetup");
     }
     AuthMethods {
@@ -317,16 +319,12 @@ pub fn is_password_configured(config: &ServerConfig) -> bool {
         .auth
         .password_hash
         .as_deref()
-        .is_some_and(|value| !value.trim().is_empty())
-}
-
-fn validate_password(password: &str) -> Result<(), WebAuthError> {
-    if password.chars().count() < 8 {
-        return Err(WebAuthError::message(
-            "web password must be at least 8 characters",
-        ));
-    }
-    Ok(())
+        .and_then(|value| argon2::password_hash::PasswordHash::new(value).ok())
+        .is_some_and(|hash| {
+            hash.salt.is_some()
+                && hash.hash.is_some()
+                && argon2::Algorithm::new(hash.algorithm.as_str()).is_ok()
+        })
 }
 
 fn check_password_login_allowed() -> Result<(), WebAuthError> {
@@ -481,6 +479,23 @@ mod tests {
         assert!(methods.methods.contains(&"apiToken"));
         assert!(methods.methods.contains(&"password"));
         assert_eq!(methods.owner_email.as_deref(), Some("owner@example.com"));
+    }
+
+    #[test]
+    fn missing_or_invalid_credentials_never_unlock_initialized_nodes() {
+        for value in [
+            None,
+            Some(""),
+            Some("!"),
+            Some("$argon2id"),
+            Some("invalid"),
+        ] {
+            let mut config = test_config(None);
+            config.initialized_at_ms = Some(0);
+            config.auth.password_hash = value.map(str::to_owned);
+            assert_eq!(auth_methods(&config).methods, ["email", "apiToken"]);
+            assert!(WebAuthStore::prepare_password(&mut config, "password123").is_err());
+        }
     }
 
     #[test]

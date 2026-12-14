@@ -99,8 +99,11 @@ pub struct InitArgs {
     /// Client tunnel subdomain. Leave unset to auto-generate a memorable subdomain.
     #[arg(long)]
     pub client_subdomain: Option<String>,
-    /// Web admin password (at least 8 characters).
-    #[arg(long)]
+    /// Use Router sign-in without a local password (default).
+    #[arg(long, conflicts_with_all = ["password", "password_stdin"])]
+    pub no_password: bool,
+    /// Legacy Web admin password argument. Prefer --password-stdin.
+    #[arg(long, conflicts_with = "password_stdin")]
     pub password: Option<String>,
     /// Read the web admin password from stdin.
     #[arg(long)]
