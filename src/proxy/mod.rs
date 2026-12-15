@@ -1213,3 +1213,7 @@ mod tests {
         assert_eq!(unsupported.error_param(), Some("background"));
     }
 }
+
+pub(crate) fn debug_replay(events: &[crate::debug_capture::Event]) -> serde_json::Value {
+    tokio::runtime::Handle::current().block_on(devin::replay(events))
+}

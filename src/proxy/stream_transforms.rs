@@ -12185,3 +12185,20 @@ mod tests {
         frame.payload_json()["type"] == "response.output_item.added"
     }
 }
+
+pub(super) fn replay_chat(events: &[Value]) -> Option<String> {
+    let mut state = ResponsesChatState::new(true);
+    for event in events {
+        for frame in state.transform(event) {
+            if let super::transforms::StreamPayload::Json(value) = frame.payload {
+                if let Some(reason) = value
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(Value::as_str)
+                {
+                    return Some(reason.to_owned());
+                }
+            }
+        }
+    }
+    None
+}

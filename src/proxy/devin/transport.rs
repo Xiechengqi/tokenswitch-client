@@ -344,6 +344,8 @@ pub(in crate::proxy) async fn send(
         chunk: Bytes::new(),
         chunk_memory: None,
         ended: false,
+        capture: Default::default(),
+        native_stop: 0,
     })
 }
 
@@ -416,6 +418,8 @@ pub(in crate::proxy) struct DevinStream {
     chunk: Bytes,
     chunk_memory: Option<RequestMemoryReservation>,
     ended: bool,
+    pub(in crate::proxy) capture: crate::debug_capture::Capture,
+    pub(in crate::proxy) native_stop: u64,
 }
 
 impl DevinStream {
@@ -495,6 +499,10 @@ impl DevinStream {
             }
             // Even a failure trailer is authoritative only at clean HTTP EOF.
             validate_trailer(&payload, &self.trace, self.response.headers())?;
+            if self.capture.enabled() {
+                self.capture
+                    .event("trailer", serde_json::json!({"valid":true,"eof":true}));
+            }
             self.ended = true;
             return Ok(None);
         }
@@ -506,6 +514,15 @@ impl DevinStream {
         // Decode from owned Bytes so deltas can borrow slices of the same frame allocation.
         let frame = wire::ChatFrame::decode(Bytes::from(payload))
             .map_err(|_| ProxyError::bad_gateway("invalid Devin protobuf frame"))?;
+        if self.capture.enabled() {
+            if frame.stop != 0 {
+                self.native_stop = frame.stop;
+            }
+            self.capture.event("response-decoded",serde_json::json!({"flag":flag,"length":length,"stop":frame.stop,
+                "textBytes":frame.text.iter().map(|b|b.len()).sum::<usize>(),
+                "calls":frame.calls.iter().map(|c|serde_json::json!({"id":c.id,"name":c.name,"argumentBytes":c.arguments.len()})).collect::<Vec<_>>(),
+                "usage":!frame.usage.is_empty()}));
+        }
         drop(payload_memory);
         Ok(Some((frame, memory)))
     }
@@ -538,6 +555,11 @@ impl DevinStream {
                 .await
                 .map_err(|_| timeout_error())?
                 .map_err(|_| ProxyError::bad_gateway("Devin stream read failed"))?;
+            if self.capture.wire() {
+                if let Some(b) = &chunk {
+                    self.capture.chunk("response-frames", b)
+                }
+            }
             if chunk.as_ref().is_none_or(|bytes| !bytes.is_empty()) {
                 return Ok(chunk);
             }
@@ -734,6 +756,8 @@ mod tests {
             chunk: Bytes::new(),
             chunk_memory: None,
             ended: false,
+            capture: Default::default(),
+            native_stop: 0,
         }
     }
 
@@ -994,5 +1018,23 @@ mod tests {
             assert_eq!(error.status, status);
             assert!(!stream.ended);
         }
+    }
+}
+
+/// A synthetic HTTP body, consumed by the production Connect decoder, without a socket.
+pub(in crate::proxy) fn replay_stream(chunks: Vec<Bytes>) -> DevinStream {
+    let body = reqwest::Body::wrap_stream(futures_util::stream::iter(
+        chunks.into_iter().map(Ok::<_, std::io::Error>),
+    ));
+    DevinStream {
+        trace: RequestTrace::new(None),
+        response: reqwest::Response::from(http::Response::new(body)),
+        idle_timeout: Duration::from_secs(5),
+        memory: None,
+        chunk: Bytes::new(),
+        chunk_memory: None,
+        ended: false,
+        capture: Default::default(),
+        native_stop: 0,
     }
 }

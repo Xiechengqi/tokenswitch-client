@@ -33,6 +33,39 @@ pub(super) async fn forward_devin(
     options: DevinForwardOptions,
     headers: &HeaderMap,
 ) -> Result<Response, ProxyError> {
+    let ctx = &options.request_context;
+    let capture = match (&ctx.request_id, &ctx.share_id, &ctx.user_email) {
+        (Some(id), Some(share), Some(email)) if !ctx.is_health_check && !options.provider_test => {
+            crate::debug_capture::begin(
+                &options.state.config_dir,
+                id,
+                share,
+                email,
+                ctx.client.as_ref().map(|c| c.family.as_str()).unwrap_or(""),
+                headers
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or(""),
+            )
+        }
+        _ => Default::default(),
+    };
+    capture.input(&options.body);
+    match forward_captured(options, headers, &capture).await {
+        Ok(response) => Ok(capture.response(response)),
+        Err(error) => {
+            capture.event("status", json!(error.status.as_u16()));
+            capture.incomplete("forward_failed");
+            Err(error)
+        }
+    }
+}
+
+async fn forward_captured(
+    options: DevinForwardOptions,
+    headers: &HeaderMap,
+    capture: &crate::debug_capture::Capture,
+) -> Result<Response, ProxyError> {
     let inspected = transport::reserve(
         options.memory.as_ref(),
         RequestMemoryComponent::NormalizedBody,
@@ -81,6 +114,9 @@ pub(super) async fn forward_devin(
     let continuation = continuation_scope(&options, &account, &scope).await;
     let mut normalized = request::normalize(&mut source, options.route)?;
     let input = &mut normalized.input;
+    if capture.detailed() {
+        capture.document("request-normalized", input.clone());
+    }
     let mut resource_plan = resource_request_plan(
         match options.route {
             ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact => &*input,
@@ -166,6 +202,31 @@ pub(super) async fn forward_devin(
     let include_usage = prepared.include_usage;
     let model_metadata =
         routed_model_metadata(&requested, &actual_uid, None, "devin_model_catalog");
+    if capture.enabled() {
+        capture.event(
+            "provider",
+            json!({"providerType":"devin_oauth","actualModel":actual_uid,
+            "family":options.request_context.client.as_ref().map(|c|c.family.as_str()),
+            "upstreamToolCount":prepared.wire.tools.len(), "turn":turn,
+            "maxOutputTokens":prepared.wire.completion.max_tokens,
+            "chat":options.route==ProxyRoute::CodexChatCompletions,
+            "required":prepared.output_tools.required,"single":prepared.output_tools.single_call}),
+        );
+        if capture.detailed() {
+            // Project only business fields. ClientMetadata contains live credentials.
+            let prompts:Vec<_>=prepared.wire.prompts.iter().map(|p|json!({
+                "source":p.source,"text":p.text,"resultId":p.result_id,"images":p.images.len(),
+                "calls":p.calls.iter().map(|c|json!({"id":c.id,"name":c.name,"arguments":c.arguments})).collect::<Vec<_>>()
+            })).collect();
+            let tools:Vec<_>=prepared.wire.tools.iter().map(|t|json!({
+                "name":t.name,"description":t.description,"parameters":serde_json::from_slice::<Value>(&t.parameters).ok()
+            })).collect();
+            capture.document(
+                "request-upstream",
+                json!({"system":prepared.wire.system,"prompts":prompts,"tools":tools}),
+            );
+        }
+    }
     let wire = transport::encode(&prepared.wire, options.memory.as_ref())?;
     let estimate = request_risk(&prepared.wire, wire.len());
     resource_plan.binding_fingerprint = Some(
@@ -234,6 +295,9 @@ pub(super) async fn forward_devin(
             .map_err(value_quota_proxy_error)?;
         ensure_current(&options, &account.version).await?;
         let client = options.state.http_client().await;
+        if capture.enabled() {
+            capture.event("attempt", json!({"attempt":attempt}));
+        }
         let start = transport::send(
             &client,
             &account,
@@ -247,10 +311,11 @@ pub(super) async fn forward_devin(
         let mut running = None;
         let mut disposition = Disposition::Stop;
         let attempt_result = async {
-            let upstream = start.map_err(|failure| {
+            let mut upstream = start.map_err(|failure| {
                 disposition = failure.disposition;
                 failure.error
             })?;
+            upstream.capture = capture.clone();
             let runner = running.insert(Running {
                 upstream,
                 disposition: Disposition::Stop,
@@ -718,6 +783,25 @@ impl Running {
                         self.disposition = Disposition::VerifiedEmpty;
                     }
                     let (response, events) = self.output.finish()?;
+                    if self.upstream.capture.enabled() {
+                        let count = response["output"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|v| {
+                                matches!(
+                                    v["type"].as_str(),
+                                    Some("function_call" | "custom_tool_call")
+                                )
+                            })
+                            .count();
+                        self.upstream.capture.event("terminal",json!({"parsedToolCalls":count,"responseStatus":response["status"],"nativeStop":self.upstream.native_stop}));
+                        if self.upstream.capture.detailed() {
+                            self.upstream
+                                .capture
+                                .document("response-normalized", response.clone());
+                        }
+                    }
                     return Ok(Batch::Terminal { response, events });
                 }
             }

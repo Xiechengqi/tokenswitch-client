@@ -131,3 +131,144 @@ impl UpstreamRejection {
 pub(super) fn random_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
+
+pub(super) async fn replay(events: &[crate::debug_capture::Event]) -> serde_json::Value {
+    use serde_json::json;
+    let find = |stage: &str| events.iter().find(|e| e.stage == stage).map(|e| &e.data);
+    let (Some(provider), Some(input), Some(upstream)) = (
+        find("provider"),
+        find("request-normalized"),
+        find("request-upstream"),
+    ) else {
+        return json!({"error":"missing_context"});
+    };
+    if provider["chat"] != true {
+        return json!({"error":"chat_replay_only"});
+    }
+    let chunks: Vec<_> = events
+        .iter()
+        .rev()
+        .take_while(|e| e.stage != "attempt")
+        .filter(|e| e.stage == "response-frames")
+        .filter_map(crate::debug_capture::binary)
+        .map(bytes::Bytes::from)
+        .collect();
+    if chunks.is_empty() {
+        return json!({"error":"wire_capture_required"});
+    }
+    let mut stream = transport::replay_stream(chunks.into_iter().rev().collect());
+    let tools = request::OutputTools {
+        names: upstream["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect(),
+        required: provider["required"] == true,
+        single_call: provider["single"] == true,
+    };
+    let mut output = response::DevinResponse::new(
+        input["model"].as_str().unwrap_or("replay").to_string(),
+        false,
+        false,
+        tools,
+        super::transforms::responses_tool_context(input),
+        "debug-offline".into(),
+    );
+    let mut frames = output.start();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut stop = 0;
+    loop {
+        match stream.next().await {
+            Ok(Some((frame, _))) => {
+                if frame.stop != 0 {
+                    stop = frame.stop;
+                }
+                for c in &frame.calls {
+                    if !c.id.is_empty() {
+                        ids.insert(c.id.clone());
+                    }
+                }
+                match output.push(frame) {
+                    Ok(e) => frames.extend(e),
+                    Err(_) => return json!({"error":"frame_conversion"}),
+                }
+            }
+            Ok(None) => break,
+            Err(_) => return json!({"error":"connect_decode"}),
+        }
+    }
+    let Ok((response, tail)) = output.finish() else {
+        return json!({"error":"terminal_conversion","nativeStop":stop});
+    };
+    frames.extend(tail);
+    let count = response["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| {
+            matches!(
+                v["type"].as_str(),
+                Some("function_call" | "custom_tool_call")
+            )
+        })
+        .count();
+    let reason = super::stream_transforms::replay_chat(&frames);
+    json!({"nativeStop":stop,"nativeToolCalls":ids.len(),"parsedToolCalls":count,"finishReason":reason,"trailer":true})
+}
+
+#[cfg(test)]
+mod debug_capture_tests {
+    use crate::{debug_capture::Event, domain::devin::wire};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use prost::Message;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn debug_capture_replays_split_devin_text_and_tool_turns() {
+        for tool in [false, true] {
+            let mut frame = wire::ChatFrame {
+                stop: 2,
+                text: vec!["hello".into()],
+                ..Default::default()
+            };
+            if tool {
+                frame.calls.push(wire::ToolDelta {
+                    id: "call1".into(),
+                    name: "Read".into(),
+                    arguments: "{}".into(),
+                    ..Default::default()
+                })
+            }
+            let mut bytes = vec![0];
+            bytes.extend((frame.encoded_len() as u32).to_be_bytes());
+            frame.encode(&mut bytes).unwrap();
+            bytes.extend(b"\x02\0\0\0\x02{}");
+            let event = |stage: &str, data| Event {
+                stage: stage.into(),
+                at_us: 0,
+                data,
+            };
+            let mut events = vec![
+                event("provider", json!({"chat":true})),
+                event(
+                    "request-normalized",
+                    json!({"model":"test","tools":[{"type":"function","name":"Read"}]}),
+                ),
+                event("request-upstream", json!({"tools":[{"name":"Read"}]})),
+                event("attempt", json!({})),
+            ];
+            events.extend(
+                bytes
+                    .chunks(3)
+                    .map(|b| event("response-frames", json!(STANDARD.encode(b)))),
+            );
+            let r = super::replay(&events).await;
+            assert_eq!(r["nativeStop"], 2, "{r}");
+            assert_eq!(r["parsedToolCalls"], usize::from(tool));
+            assert_eq!(r["finishReason"], if tool { "tool_calls" } else { "stop" });
+            events.pop();
+            assert_eq!(super::replay(&events).await["error"], "connect_decode");
+        }
+    }
+}

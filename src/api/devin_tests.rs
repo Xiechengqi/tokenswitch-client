@@ -3128,3 +3128,84 @@ async fn released_pi_cli_streams_through_signed_devin_share() {
     gateway.abort();
     upstream.abort();
 }
+
+#[tokio::test]
+async fn debug_capture_signed_codebuddy_share_roundtrip() {
+    let state = catalog_test_state("debug-capture");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let token = state.web_auth.create_session().unwrap().access_token;
+    let app = app_router(state.clone());
+    let send = |method: Method, path: String, body: Value| {
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("/web-api/debug/{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let router = app.clone();
+        async move {
+            let r = router.oneshot(req).await.unwrap();
+            let status = r.status();
+            let bytes = axum::body::to_bytes(r.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let unauthorized = Request::builder()
+        .uri("/web-api/debug/status")
+        .body(Body::empty())
+        .unwrap();
+    assert!(!app
+        .clone()
+        .oneshot(unauthorized)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    let sid = uuid::Uuid::new_v4().to_string();
+    send(
+        Method::POST,
+        "sessions".into(),
+        json!({"sessionId":sid,"shareId":"share-devin-codex",
+       "level":"wire","clientFamily":"codebuddy","durationSeconds":60,"retentionSeconds":60,
+       "maxRequests":1,"maxStorageMiB":3}),
+    )
+    .await;
+    let body =
+        json!({"model":"devin/swe-2","stream":true,"messages":[{"role":"user","content":"hello"}]});
+    call_devin_as(
+        &state,
+        "share-devin-codex",
+        "owner@example.com",
+        "/v1/chat/completions",
+        &[("user-agent", "CLI/2.191.1 CodeBuddy/2.191.1")],
+        body,
+        StatusCode::OK,
+    )
+    .await;
+    let rows = send(
+        Method::GET,
+        format!("sessions/{sid}/requests/wait?timeout=3"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(rows[0]["captureComplete"], true, "{rows}");
+    assert_eq!(rows[0]["summary"]["finishReason"], "stop", "{rows}");
+    let id = rows[0]["requestId"].as_str().unwrap();
+    let replay = send(Method::POST, format!("requests/{id}/replay"), json!({})).await;
+    assert_eq!(replay["finishReason"], "stop", "{replay}");
+    let bundle = send(Method::GET, format!("requests/{id}/export"), Value::Null).await;
+    assert!(!bundle.to_string().contains("devin-session-token"));
+    assert_eq!(upstream.requests.lock().unwrap().len(), 1);
+    send(Method::DELETE, format!("sessions/{sid}"), Value::Null).await;
+    server.abort();
+}

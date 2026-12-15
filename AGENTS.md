@@ -97,3 +97,7 @@ rustfmt --edition 2021 --config skip_children=true --check "${rust_files[@]}"
 - `providers.json`：Claude/Codex/Gemini provider 配置和分类后的 ProviderType。
 
 不要把这些文件的存在误判为最终 DB 迁移完成；SQLite 兼容和旧 tokenswitch DB 读取必须另行设计和验收。
+
+## Share 请求调试
+
+根据 [联动调试操作说明](docs/architecture/request-debug.md) 使用 Router 仓库的 `scripts/debug/tokenswitch-debug.mjs`。先用 `doctor` 核对权限和绑定，仅采集授权测试请求。优先检查摘要，原始数据不得提交或输出到公共日志。调试结束后停止会话。

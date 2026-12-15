@@ -734,6 +734,7 @@ pub fn app_router(state: ServerState) -> Router {
             get(openai_cli_oauth_callback),
         )
         .route("/web-api/context", get(web_runtime_context))
+        .route("/web-api/debug/*path", axum::routing::any(debug_api))
         .route("/web-api/usage/overview", get(usage_overview))
         .route("/web-api/usage/trends", get(usage_trends))
         .route("/web-api/usage/facets", get(usage_facets))
@@ -7562,4 +7563,38 @@ fn fixtures_for_app(
         AppKind::Codex => coverage.fixtures.codex.clone(),
         AppKind::Gemini => coverage.fixtures.gemini.clone(),
     }
+}
+
+async fn debug_api(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    method: axum::http::Method,
+    axum::extract::Path(path): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<crate::debug_capture::Wait>,
+    body: bytes::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // A delegated Router login or an API token must not unlock captured bodies.
+    if state.market_workspace.management_locked()
+        || session::is_router_delegated_session(&headers)
+        || !session::bearer_token(&headers).is_some_and(|token| {
+            matches!(state.web_auth.authenticate_access_token(token), Ok(Some(_)))
+        })
+    {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(owner) = state.config.read().await.owner.email.clone() else {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    };
+    crate::debug_capture::api(
+        &state.config_dir,
+        &owner,
+        method,
+        path,
+        query,
+        body,
+        crate::proxy::debug_replay,
+    )
+    .await
+    .into_response()
 }
