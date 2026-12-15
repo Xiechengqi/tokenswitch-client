@@ -88,12 +88,16 @@ pub(crate) async fn share_router_request_logs(
     }))
 }
 
+mod catalog;
+pub(crate) use catalog::share_router_catalog;
+use catalog::{catalog_scope, CATALOG_SCOPE};
+
 pub(crate) async fn share_router_runtime(
     State(state): State<ServerState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Query(query): Query<ShareRouterRuntimeQuery>,
-) -> Result<Json<ShareRouterRuntimeResponse>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     require_share_router_request(&state, "GET", &uri, &headers, &[]).await?;
     let providers = state.providers.read().await.clone();
     let accounts = state.accounts.read().await.clone();
@@ -131,7 +135,8 @@ pub(crate) async fn share_router_runtime(
             .await
             .degraded_threshold_ms(),
     );
-    Ok(Json(response))
+    let scope = catalog_scope(&state, &response.share_id).await?;
+    Ok(([(CATALOG_SCOPE, scope)], Json(response)))
 }
 
 pub(crate) async fn share_router_model_health(

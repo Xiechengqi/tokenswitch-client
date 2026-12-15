@@ -436,7 +436,8 @@ impl RequestAuditLifecycle {
         let error_code = event.error_code.as_deref().unwrap_or("-").to_string();
         // An inactive binding has no inference to settle, even if the caller drops the 410 body.
         if status != StatusCode::SWITCHING_PROTOCOLS
-            && self.operation != "count_tokens"
+            // Discovery has an audit lifecycle but no inference Usage row to settle.
+            && !matches!(self.operation, "count_tokens" | "models")
             && self.error_code.as_deref()
                 != Some(crate::proxy::ProxyError::ANTIGRAVITY_RETIRED_CODE)
         {
@@ -813,7 +814,12 @@ fn inference_route_info(path: &str) -> Option<InferenceRouteInfo> {
             ("codex", "openai", "video_status", InferenceSurface::OpenAi)
         }
         "/v1beta/*path" | "/gemini/v1/*path" | "/gemini/v1beta/*path" => {
-            let operation = if path.contains(":countTokens") {
+            let operation = if matches!(
+                path.trim_end_matches('/'),
+                "/v1beta/models" | "/gemini/v1/models" | "/gemini/v1beta/models"
+            ) {
+                "models"
+            } else if path.contains(":countTokens") {
                 "count_tokens"
             } else if path.contains(":streamGenerateContent") {
                 "stream_generate_content"
@@ -878,6 +884,14 @@ mod tests {
             canonical_route("/v1/videos/request-secret"),
             "/v1/videos/:request_id"
         );
+        for path in [
+            "/v1/models",
+            "/v1beta/models",
+            "/gemini/v1/models",
+            "/gemini/v1beta/models",
+        ] {
+            assert_eq!(inference_route_info(path).unwrap().operation, "models");
+        }
         assert_eq!(
             inference_route_info("/v1beta/models/gemini:streamGenerateContent")
                 .unwrap()

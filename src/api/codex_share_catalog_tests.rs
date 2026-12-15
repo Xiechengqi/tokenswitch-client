@@ -89,6 +89,26 @@ async fn conditional_menu_at(
     app_router(state.clone()).oneshot(signed).await.unwrap()
 }
 
+async fn control_catalog_get(state: &ServerState, path: &str) -> Response {
+    let now = chrono::Utc::now().timestamp_millis();
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let signature =
+        control_signature_for_method("GET", path, TEST_CONTROL_SECRET, &[], now, &nonce).unwrap();
+    let req = Request::builder()
+        .uri(path)
+        .header("x-ctl-installation-id", TEST_INSTALLATION_ID)
+        .header("x-ctl-timestamp-ms", now)
+        .header("x-ctl-nonce", nonce)
+        .header(
+            "x-ctl-signature",
+            base64::engine::general_purpose::STANDARD.encode(signature),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let signed = router_ingress_request(req, "catalog-control", Some("catalog-share")).await;
+    app_router(state.clone()).oneshot(signed).await.unwrap()
+}
+
 #[tokio::test]
 async fn codex_share_catalog_tracks_policy_pagination_and_real_responses_target() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -133,6 +153,29 @@ async fn codex_share_catalog_tracks_policy_pagination_and_real_responses_target(
         }));
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let state = custom_catalog_state(&origin).await;
+    let runtime =
+        control_catalog_get(&state, "/_share-router/share-runtime?shareId=catalog-share").await;
+    assert_eq!(runtime.status(), StatusCode::OK);
+    let scope = runtime.headers()["x-tokenswitch-catalog-scope"]
+        .to_str()
+        .unwrap();
+    let path = format!("/_share-router/model-catalog?shareId=catalog-share&app=codex&providerId=custom-menu&version=0.177.0&scope={scope}");
+    let control = control_catalog_get(&state, &path).await;
+    assert_eq!(control.status(), StatusCode::OK);
+    assert_eq!(control.headers()["x-tokenswitch-catalog-scope"], scope);
+    let catalog: Value = serde_json::from_slice(
+        &axum::body::to_bytes(control.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(menu_slugs(&catalog), ["text-a"]);
+    assert_eq!(
+        control_catalog_get(&state, &path.replace(scope, "obsolete"))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
     let first = conditional_menu(&state, "catalog-share", None).await;
     assert_eq!(first.status(), StatusCode::OK);
     let tag = first.headers()["etag"].to_str().unwrap().to_owned();

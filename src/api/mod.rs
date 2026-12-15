@@ -40,9 +40,9 @@ pub(crate) use control::{
     control_prepare_quota_history, control_preview_account_reset,
     control_preview_share_capabilities, control_preview_value_quota,
     control_quota_conversion_receipt, control_refresh_share_usage, control_value_quota_breakdown,
-    control_verify_share_account_recovery, share_router_health, share_router_model_health,
-    share_router_model_health_batch, share_router_model_health_batch_v2, share_router_request_logs,
-    share_router_runtime,
+    control_verify_share_account_recovery, share_router_catalog, share_router_health,
+    share_router_model_health, share_router_model_health_batch, share_router_model_health_batch_v2,
+    share_router_request_logs, share_router_runtime,
 };
 pub use control::{
     control_signature, control_signature_for_method, refresh_share_usage_items,
@@ -304,6 +304,7 @@ pub fn app_router(state: ServerState) -> Router {
             get(share_router_request_logs),
         )
         .route("/_share-router/share-runtime", get(share_router_runtime))
+        .route("/_share-router/model-catalog", get(share_router_catalog))
         .route(
             "/_share-router/model-health",
             post(share_router_model_health),

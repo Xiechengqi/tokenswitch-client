@@ -650,6 +650,7 @@ pub(super) async fn authorize(
         let share_endpoint = matches!(
             route,
             "/_share-router/share-runtime"
+                | "/_share-router/model-catalog"
                 | "/_share-router/model-health"
                 | "/_share-router/model-health/batch"
                 | "/_share-router/model-health/batch-v2"
