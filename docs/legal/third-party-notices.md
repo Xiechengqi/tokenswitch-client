@@ -43,6 +43,11 @@ The exact WorkBuddy package version is not established. WorkBuddy has an added
 viewBox; neither asset requires a runtime fetch from the reference repository.
 Brand names and logos remain trademarks of their respective owners.
 
+The README exporter uses the Claude Code, Codex, Devin, Antigravity and Trae
+color marks from `@lobehub/icons-static-svg` 1.91.0 (MIT, Copyright LobeHub).
+The original files in `assets/third-party/readme-icons` retain the package's
+filenames and bytes. WorkBuddy and CodeBuddy use the catalog assets credited above.
+
 Rust and JavaScript dependencies retain their own licenses. `Cargo.lock`, the
 root `package-lock.json`, and `web-src/package-lock.json` are the authoritative
 dependency inventories for a particular build.

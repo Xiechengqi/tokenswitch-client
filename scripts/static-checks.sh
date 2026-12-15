@@ -76,7 +76,7 @@ agent_export=()
 if [[ -n "${TOKENSWITCH_ROUTER_CHECKOUT:-}" ]]; then
   agent_export=(--export-router "$TOKENSWITCH_ROUTER_CHECKOUT")
 fi
-node scripts/generate-agent-client-compatibility.mjs --check "${agent_export[@]}"
+node scripts/generate-readme-compatibility.mjs --check "${agent_export[@]}"
 node scripts/generate-provider-docs.mjs --check
 node scripts/generate-docs-visuals.mjs --check
 # Validate generated source fingerprints before the longer receipt fixtures.

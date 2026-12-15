@@ -65,6 +65,21 @@ cargo run -- --host 0.0.0.0 --port 15721
 
 完整矩阵见 [Provider coverage](docs/provider/coverage.md) 和 [回归矩阵](docs/provider/regression-matrix.md)。
 
+<!-- BEGIN GENERATED AGENT COMPATIBILITY -->
+
+## 供应商与 Agent 客户端兼容性
+
+| 供应商 | <img src="docs/assets/compatibility/claude-code.svg" width="22" height="22" alt=""><br>Claude Code | <img src="docs/assets/compatibility/codex.svg" width="22" height="22" alt=""><br>Codex | <img src="docs/assets/compatibility/workbuddy.svg" width="22" height="22" alt=""><br>WorkBuddy | <img src="docs/assets/compatibility/codebuddy.svg" width="22" height="22" alt=""><br>CodeBuddy Code |
+| :--- | :---: | :---: | :---: | :---: |
+| <img src="docs/assets/compatibility/devin.svg" width="20" height="20" alt="">&nbsp;**Devin** | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> |
+| <img src="docs/assets/compatibility/workbuddy.svg" width="20" height="20" alt="">&nbsp;**WorkBuddy（中国站）** | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> |  |  |
+
+勾选表示已通过兼容性审核，依据包括请求重放、受控测试或真实环境测试。空白表示尚未确认完整支持。
+
+[查看版本、模型和验证范围](https://github.com/Xiechengqi/tokenswitch-client/blob/main/docs/provider/coverage.md#agent-client-compatibility) · [全部供应商](https://github.com/Xiechengqi/tokenswitch-client/blob/main/docs/provider/vendors/README.md)
+
+<!-- END GENERATED AGENT COMPATIBILITY -->
+
 ## 供应商文档
 
 每个供应商一个单页，统一说明反代功能、请求路径、实现架构、协议原理、参考项目和未采纳行为。

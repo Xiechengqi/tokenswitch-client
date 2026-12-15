@@ -103,11 +103,15 @@ test "${#tests[@]}" -gt 0 && RUST_MIN_STACK=67108864 TOKENSWITCH_TEST_PI_CLI="$(
 发布时显式指定目标 Router 工作目录。Client 与 Router 的日常构建独立运行。双仓发布校验也可以设置 `TOKENSWITCH_ROUTER_CHECKOUT` 后运行 `scripts/static-checks.sh`。当指定工作目录时，过期的 Router 投影会使检查失败。
 
 ```bash
-node scripts/generate-agent-client-compatibility.mjs --export-router "$TOKENSWITCH_ROUTER_CHECKOUT"
-node scripts/generate-agent-client-compatibility.mjs --check --export-router "$TOKENSWITCH_ROUTER_CHECKOUT"
+node scripts/generate-readme-compatibility.mjs --export-router "$TOKENSWITCH_ROUTER_CHECKOUT"
+node scripts/generate-readme-compatibility.mjs --check --export-router "$TOKENSWITCH_ROUTER_CHECKOUT"
 ```
 
-两个生成目标为 Client 的 `assets/generated/agent-client-compatibility.json` 和 Router 的 `frontend/lib/generated/agent-client-compatibility.json`。两端均从本地投影加载，目录校验和覆盖候选协议、Registry 的身份对应和审核记录。Router 的 Share 编辑、查看、市场卡片和租用确认使用同一套规则。模型限制依据最近已发布的策略显示，Share 接口开关立即反映当前草稿。租用确认只在当前列表与报价接口匹配时读取展示数据，兼容性不会写入报价。
+该命令一次更新两端的公开目录、中文 README 中标记的兼容性区块和 `docs/assets/compatibility/` 下的图标与校验清单。省略 `--export-router` 时只处理 Client。若供应商展示目录有变动，先按 [供应商展示目录说明](presentation.md) 同步。Router CI 根据本仓库的公开目录和清单检查表格及图片，跨仓校验则从审核合同重新生成两个仓库的预期内容。
+
+README 仅展示至少有一个 ✅ 的行和列。先按当前可创建的供应商类型、站点、接口与协议取最新适用记录，再汇总每个 Agent。全部适用结论为 `supported` 且至少一条超出本地模拟验证才打勾。限定站点或同品牌不同凭据的记录在行名中区分。存在最低部署版本限制时，通用表格保守留空。不同版本、能力与验证方式见 [详细记录](coverage.md#agent-client-compatibility)。
+
+公开目录分别为 Client 的 `assets/generated/agent-client-compatibility.json` 和 Router 的 `frontend/lib/generated/agent-client-compatibility.json`。两端均从本地投影加载，目录校验和覆盖候选协议、Registry 的身份对应和审核记录。Router 的 Share 编辑、查看、市场卡片和租用确认使用同一套规则。模型限制依据最近已发布的策略显示，Share 接口开关立即反映当前草稿。租用确认只在当前列表与报价接口匹配时读取展示数据，兼容性不会写入报价。
 
 Router 宣告 `shareRequestClientIdentityV1` 后，Server 在 Share 请求日志中附 `clientFamily` 和 `clientVersion`。未宣告时省略。日志与兼容性摘要共用本地图标，使用请求自报信息不会改变审核结论。
 
