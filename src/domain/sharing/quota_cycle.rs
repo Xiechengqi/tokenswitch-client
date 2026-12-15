@@ -9,6 +9,17 @@ use serde::{Deserialize, Serialize};
 pub const QUOTA_CYCLE_SCHEMA: u16 = 1;
 pub const CODEX_WEEK_MS: i64 = 604_800_000;
 
+/// A window start inferred from `end - duration` must exceed the current
+/// cycle start by more than this tolerance before it is accepted as evidence
+/// of an upstream reset. Redeeming a reset credit stamps the cycle start at
+/// the local receipt instant, while the upstream window anchored by that
+/// redemption begins only once the provider has processed it — measured at
+/// ~13s in production (receipt 19:10:32.464 vs inferred window start
+/// 19:10:45.000). Genuine early resets shift the window start by hours or
+/// days, so five minutes absorbs receipt-processing noise without weakening
+/// detection.
+pub const INFERRED_WINDOW_START_TOLERANCE_MS: i64 = 300_000;
+
 pub fn opaque_id() -> String {
     let mut bytes = [0; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -528,22 +539,42 @@ impl QuotaCycleLedger {
         {
             return Ok(false);
         }
+        let mut provisional_cleared = false;
         if source.provisional_receipt_boundary {
-            if let (Some(start), Some(cycle)) = (observation.starts_at_ms, source.cycle.as_ref()) {
-                if cycle.basis == QuotaTimeBasis::RedeemConfirmation && start <= cycle.starts_at_ms
-                {
-                    let event = cycle.event_id.clone();
-                    source.provisional_receipt_boundary = false;
-                    // An explicit start for the just-redeemed week can refine receipt time.
-                    self.apply_reset(
-                        source_ref,
-                        fence,
-                        &event,
-                        start,
-                        observation.observed_at_ms,
-                        QuotaTimeBasis::RedeemConfirmation,
-                    )?;
-                    return self.observe(source_ref, fence, observation);
+            if let (Some(start), Some(cycle)) = (inferred_start, source.cycle.as_ref()) {
+                if cycle.basis == QuotaTimeBasis::RedeemConfirmation {
+                    if start <= cycle.starts_at_ms {
+                        let event = cycle.event_id.clone();
+                        source.provisional_receipt_boundary = false;
+                        // A window start for the just-redeemed week, explicit
+                        // or inferred from the upstream-declared duration, can
+                        // refine receipt time.
+                        self.apply_reset(
+                            source_ref,
+                            fence,
+                            &event,
+                            start,
+                            observation.observed_at_ms,
+                            QuotaTimeBasis::RedeemConfirmation,
+                        )?;
+                        return self.observe(source_ref, fence, observation);
+                    }
+                    if start
+                        <= cycle
+                            .starts_at_ms
+                            .saturating_add(INFERRED_WINDOW_START_TOLERANCE_MS)
+                    {
+                        // The upstream corroborates a window beginning at or
+                        // just after the receipt (redemption processing takes
+                        // seconds). The conservative receipt time stands, but
+                        // it is no longer provisional: nothing further can
+                        // refine it, and leaving the flag set would block no
+                        // code path yet misreport the boundary as unconfirmed
+                        // forever.
+                        source.provisional_receipt_boundary = false;
+                        provisional_cleared = true;
+                        self.revision = self.revision.saturating_add(1);
+                    }
                 }
             }
         }
@@ -606,11 +637,26 @@ impl QuotaCycleLedger {
             )?;
             return self.observe(source_ref, fence, observation).map(|_| true);
         }
-        if observation
-            .starts_at_ms
-            .is_some_and(|start| start > cycle.starts_at_ms)
-        {
-            let start = observation.starts_at_ms.expect("checked above");
+        // An upstream window whose start is later than the cycle start is
+        // positive proof the account window rolled ahead of any known
+        // boundary: with the window length declared upstream, the start
+        // inferred from `end - duration` is arithmetic evidence, not a
+        // heuristic. Without this check an early off-site reset is silently
+        // absorbed by the end-correction branch below, which then erases the
+        // evidence by moving `endsAtMs` onto the new window.
+        let advance_start = if let Some(start) = observation.starts_at_ms {
+            // An explicit upstream start is authoritative evidence; the
+            // receipt-noise tolerance does not apply to it.
+            (start > cycle.starts_at_ms).then_some(start)
+        } else {
+            inferred_start.filter(|start| {
+                *start
+                    > cycle
+                        .starts_at_ms
+                        .saturating_add(INFERRED_WINDOW_START_TOLERANCE_MS)
+            })
+        };
+        if let Some(start) = advance_start {
             self.apply_reset(
                 source_ref,
                 fence,
@@ -621,8 +667,11 @@ impl QuotaCycleLedger {
             )?;
             return self.observe(source_ref, fence, observation).map(|_| true);
         }
-        // An explicit upstream start may corroborate a known cycle, but an
-        // end-duration inference must never overwrite a confirmed early reset.
+        // Reaching here, the observation either corroborates the current
+        // window or merely corrects its end inside the tolerance. A stale or
+        // contradictory inference must never overwrite a confirmed early
+        // reset, and never regresses it either: the freshness guards above
+        // reject observations older than what advanced the cycle.
         let changed = cycle.ends_at_ms != Some(observation.ends_at_ms);
         if changed {
             cycle.ends_at_ms = Some(observation.ends_at_ms);
@@ -630,7 +679,7 @@ impl QuotaCycleLedger {
             self.revision = self.revision.saturating_add(1);
         }
         cycle.observed_at_ms = observation.observed_at_ms;
-        Ok(changed || freshness_changed)
+        Ok(changed || freshness_changed || provisional_cleared)
     }
 
     /// Use an old projection only when its observation already belongs to the redeemed week.
@@ -1130,7 +1179,10 @@ mod tests {
         ledger.observe(&source, &fence, &current).unwrap();
         let after = ledger.source(&source).unwrap().cycle.clone().unwrap();
         assert!(after.same_cycle(&initial));
-        assert_eq!(after.starts_at_ms, t);
+        // The receipt time is refined at the first corroborating observation:
+        // an end-duration inference carries the same arithmetic evidence as
+        // an explicit start, so the correction no longer waits for one.
+        assert_eq!(after.starts_at_ms, 4_100);
         let explicit = QuotaWindowObservation {
             starts_at_ms: Some(4_100),
             observed_at_ms: 13_000,
@@ -1140,7 +1192,8 @@ mod tests {
         ledger.observe(&source, &fence, &explicit).unwrap();
         let refined = ledger.source(&source).unwrap().cycle.clone().unwrap();
         assert_eq!(refined.starts_at_ms, 4100);
-        assert!(refined.same_cycle(&after) && refined.cycle_revision > after.cycle_revision);
+        // A corroborating explicit start must not apply the same correction twice.
+        assert!(refined.same_cycle(&after) && refined.cycle_revision == after.cycle_revision);
         assert!(ledger.advance_due(4_100 + CODEX_WEEK_MS).unwrap());
         let natural = ledger.source(&source).unwrap().cycle.clone().unwrap();
         assert_eq!(natural.cycle_sequence, 3);
@@ -1156,6 +1209,243 @@ mod tests {
             ledger.source(&source).unwrap().cycle.as_ref(),
             Some(&natural)
         );
+        ledger.validate().unwrap();
+    }
+
+    fn weekly(end: i64, observed: i64) -> QuotaWindowObservation {
+        // Codex passive observations never carry an explicit start: the only
+        // window evidence production ever sees is end plus declared duration.
+        QuotaWindowObservation {
+            bucket_id: "shared_weekly".into(),
+            starts_at_ms: None,
+            ends_at_ms: end,
+            duration_ms: Some(CODEX_WEEK_MS),
+            observed_at_ms: observed,
+            basis: QuotaTimeBasis::DerivedFromWindow,
+        }
+    }
+
+    fn redeem_operation(
+        source: &str,
+        fence: &QuotaSourceFence,
+        created: i64,
+    ) -> ResetCreditOperation {
+        ResetCreditOperation {
+            operation_id: format!("op-{created}"),
+            request_id: format!("request-{created}"),
+            source_ref: source.into(),
+            fence: fence.clone(),
+            status: ResetCreditStatus::Dispatched,
+            created_at_ms: created,
+            confirmed_at_ms: None,
+            result: None,
+            credit_fingerprint: String::new(),
+        }
+    }
+
+    /// Replays the December 2026 production incident: a reset-credit
+    /// redemption re-anchored the upstream week, an off-site reset then rolled
+    /// the window days ahead of the known boundary, and the end-correction
+    /// branch absorbed it without advancing the cycle. Buyer usage spanning
+    /// the reset kept counting and the countdown masked the failure.
+    #[test]
+    fn early_offsite_reset_advances_the_cycle_on_inferred_window_start() {
+        let mut ledger = QuotaCycleLedger::default();
+        let fence = QuotaSourceFence {
+            account_incarnation: 1,
+            identity_generation: 1,
+            ..Default::default()
+        };
+        let source = ledger
+            .register_source(
+                "verified-subject-workspace".into(),
+                "codex_oauth".into(),
+                "shared_weekly".into(),
+                fence.clone(),
+            )
+            .unwrap();
+        let w0 = 1_700_000_000_000;
+        let e0 = w0 + CODEX_WEEK_MS;
+        assert!(ledger
+            .observe(&source, &fence, &weekly(e0, w0 + 1_000))
+            .unwrap());
+        let receipt = w0 + 100_000_000;
+        let op = redeem_operation(&source, &fence, receipt - 1_500);
+        ledger
+            .apply_redemption(&op, receipt, receipt + 500, true)
+            .unwrap();
+        let redeemed = ledger.source(&source).unwrap().cycle.clone().unwrap();
+        assert_eq!((redeemed.cycle_sequence, redeemed.ends_at_ms), (2, None));
+        assert!(ledger.source(&source).unwrap().provisional_receipt_boundary);
+        // The redemption re-anchors the upstream week: the first corroborating
+        // observation reports a window starting moments after the receipt.
+        // Receipt-processing noise inside the tolerance must not advance the
+        // cycle, but it corroborates the boundary and clears the flag.
+        let anchored_end = receipt + 13_000 + CODEX_WEEK_MS;
+        assert!(ledger
+            .observe(&source, &fence, &weekly(anchored_end, receipt + 60_000))
+            .unwrap());
+        let corroborated = ledger.source(&source).unwrap().clone();
+        let cycle = corroborated.cycle.as_ref().unwrap();
+        assert!(cycle.same_cycle(&redeemed));
+        assert_eq!(cycle.starts_at_ms, receipt);
+        assert_eq!(cycle.ends_at_ms, Some(anchored_end));
+        assert!(!corroborated.provisional_receipt_boundary);
+        // The off-site reset lands long before the anchored boundary. The new
+        // observation's inferred window start proves the roll even though the
+        // known end is still in the future.
+        let reset = receipt + 200_000_000;
+        assert!(reset < anchored_end, "the reset is early by construction");
+        assert!(ledger
+            .observe(
+                &source,
+                &fence,
+                &weekly(reset + CODEX_WEEK_MS, reset + 30_000)
+            )
+            .unwrap());
+        let advanced = ledger.source(&source).unwrap().cycle.clone().unwrap();
+        assert_eq!(advanced.cycle_sequence, 3);
+        assert!(!advanced.same_cycle(&corroborated.cycle.clone().unwrap()));
+        assert_eq!(advanced.starts_at_ms, reset);
+        assert_eq!(advanced.ends_at_ms, Some(reset + CODEX_WEEK_MS));
+        assert_eq!(advanced.event_id, format!("upstream:{reset}"));
+        // Usage attribution: the reset boundary is exact, so pre-reset time
+        // belongs to the previous window and post-reset time to the new one.
+        assert!(!advanced.contains(reset - 1));
+        assert!(advanced.contains(reset));
+        // A stale frame repeating the pre-reset boundary cannot regress the
+        // confirmed advance or reopen the swallowed end.
+        let stale = weekly(anchored_end, reset + 20_000);
+        assert!(!ledger.observe(&source, &fence, &stale).unwrap());
+        assert_eq!(
+            ledger.source(&source).unwrap().cycle.as_ref(),
+            Some(&advanced)
+        );
+        ledger.validate().unwrap();
+    }
+
+    #[test]
+    fn natural_boundary_reset_does_not_double_advance_on_inferred_start() {
+        let mut ledger = QuotaCycleLedger::default();
+        let fence = QuotaSourceFence {
+            account_incarnation: 1,
+            identity_generation: 1,
+            ..Default::default()
+        };
+        let source = ledger
+            .register_source(
+                "verified-subject-workspace".into(),
+                "codex_oauth".into(),
+                "shared_weekly".into(),
+                fence.clone(),
+            )
+            .unwrap();
+        let w0 = 1_700_000_000_000;
+        let e0 = w0 + CODEX_WEEK_MS;
+        assert!(ledger
+            .observe(&source, &fence, &weekly(e0, w0 + 1_000))
+            .unwrap());
+        // The window rolls exactly at the known boundary: the natural path
+        // advances first, and the inferred start of the same observation is
+        // precisely the new cycle start, so nothing else may fire.
+        assert!(ledger
+            .observe(&source, &fence, &weekly(e0 + CODEX_WEEK_MS, e0 + 5_000))
+            .unwrap());
+        let cycle = ledger.source(&source).unwrap().cycle.clone().unwrap();
+        assert_eq!(cycle.cycle_sequence, 2);
+        assert_eq!(cycle.starts_at_ms, e0);
+        assert_eq!(cycle.ends_at_ms, Some(e0 + CODEX_WEEK_MS));
+        assert_eq!(cycle.event_id, format!("natural:{e0}"));
+        ledger.validate().unwrap();
+    }
+
+    #[test]
+    fn inferred_start_inside_tolerance_never_advances_but_beyond_it_always_does() {
+        let mut ledger = QuotaCycleLedger::default();
+        let fence = QuotaSourceFence {
+            account_incarnation: 1,
+            identity_generation: 1,
+            ..Default::default()
+        };
+        let source = ledger
+            .register_source(
+                "verified-subject-workspace".into(),
+                "codex_oauth".into(),
+                "shared_weekly".into(),
+                fence.clone(),
+            )
+            .unwrap();
+        let w0 = 1_700_000_000_000;
+        let e0 = w0 + CODEX_WEEK_MS;
+        assert!(ledger
+            .observe(&source, &fence, &weekly(e0, w0 + 1_000))
+            .unwrap());
+        let initial = ledger.source(&source).unwrap().cycle.clone().unwrap();
+        // An end correction of a few minutes inside one window shifts the
+        // inferred start within the tolerance: same cycle, new revision. The
+        // observation can only arrive once the inferred window has started.
+        let corrected_end = e0 + INFERRED_WINDOW_START_TOLERANCE_MS;
+        assert!(ledger
+            .observe(
+                &source,
+                &fence,
+                &weekly(
+                    corrected_end,
+                    w0 + INFERRED_WINDOW_START_TOLERANCE_MS + 50_000
+                )
+            )
+            .unwrap());
+        let corrected = ledger.source(&source).unwrap().cycle.clone().unwrap();
+        assert!(corrected.same_cycle(&initial));
+        assert_eq!(corrected.ends_at_ms, Some(corrected_end));
+        assert!(corrected.cycle_revision > initial.cycle_revision);
+        // One millisecond beyond the tolerance the inference is a roll.
+        let roll = w0 + INFERRED_WINDOW_START_TOLERANCE_MS + 1;
+        assert!(ledger
+            .observe(
+                &source,
+                &fence,
+                &weekly(
+                    roll + CODEX_WEEK_MS,
+                    w0 + INFERRED_WINDOW_START_TOLERANCE_MS + 100_000
+                )
+            )
+            .unwrap());
+        let rolled = ledger.source(&source).unwrap().cycle.clone().unwrap();
+        assert_eq!(rolled.cycle_sequence, 2);
+        assert_eq!(rolled.starts_at_ms, roll);
+        assert_eq!(rolled.ends_at_ms, Some(roll + CODEX_WEEK_MS));
+        ledger.validate().unwrap();
+    }
+
+    /// An explicit upstream start is authoritative evidence: even a one
+    /// millisecond forward move advances the cycle without any tolerance,
+    /// because upstream declared the window edge directly rather than the
+    /// client inferring it from end minus duration.
+    #[test]
+    fn explicit_window_start_advances_without_tolerance() {
+        let (mut ledger, source, fence) = initialized();
+        let initial = ledger.source(&source).unwrap().cycle.clone().unwrap();
+        assert_eq!(initial.starts_at_ms, 1_000);
+        assert!(ledger
+            .observe(
+                &source,
+                &fence,
+                &QuotaWindowObservation {
+                    bucket_id: "shared_weekly".into(),
+                    starts_at_ms: Some(1_001),
+                    ends_at_ms: 20_000,
+                    duration_ms: None,
+                    observed_at_ms: 3_000,
+                    basis: QuotaTimeBasis::UpstreamWindow,
+                },
+            )
+            .unwrap());
+        let advanced = ledger.source(&source).unwrap().cycle.clone().unwrap();
+        assert_eq!(advanced.cycle_sequence, initial.cycle_sequence + 1);
+        assert_eq!(advanced.starts_at_ms, 1_001);
+        assert_eq!(advanced.ends_at_ms, Some(20_000));
+        assert_eq!(advanced.event_id, "upstream:1001");
         ledger.validate().unwrap();
     }
 

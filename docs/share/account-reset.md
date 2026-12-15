@@ -34,6 +34,8 @@ streamIncarnation 区分恢复后的同步流；cycleSequence/cycleId 标识新�
 
 第一版不声明任何可离线无限外推的 recurring adapter。已知下一边界只推进一次，标 knownNaturalBoundary/stale，随后 end 为空；无法推进的过期周期标 stale/`cycle_expired`（见“投影状态、可选周期与后台刷新”）；不会断网每周凭空重置或将自然月换算成三十天。
 
+窗口翻滚检测分两级证据。上游显式给出的窗口起点是权威证据，任意前移都推进周期，不设容差。Codex 等来源不报告窗口起点，此时 `end − duration` 的推断起点在上游自报窗长下是算术证据：推断起点超过当前周期起点 300 秒（`INFERRED_WINDOW_START_TOLERANCE_MS`）即判定提前翻滚并推进周期，事件记 `upstream:<start>`。容差只吸收兑换回执与上游真实窗起点之间的处理噪声（生产实测约 13 秒），真实提前重置的偏差以小时/天计，不受影响。终点修正必须先经此判断，不得先把新终点当同周期修正吞并、擦除翻滚证据；终点后移但推断起点未超过容差时仍按同周期修正并只升 cycleRevision。兑换回执的 provisional 边界同样用推断起点精制：推断起点不晚于回执时刻时把周期起点细化为推断起点，落在容差内时仅清除 provisional 标记、保留保守回执时刻。
+
 精简账本保存不可变来源/开始毫秒、稳定 metering ID、累计 Token revisions 和持久化水位。详情与精简 revision 沿用同次 usage commit；准入前先 durable pending，崩溃遗留的不明使用不能等于零。按 source/epoch/bucket/share/user 建 scope 索引，SQL 另有来源/毫秒索引；当前查询仍遍历目标用户历史 records，尚非时间树 O(log n) 查询。没有新增 Token 预留系统，在途仍可能超额。
 
 人工目标 T 的生效值为 `max(0,T+U(currentWatermark)-U(watermarkAtEdit))`。修正边界后两次 U 都重算，晚补录仍计入。新周期不继承旧基线，切出/切回同周期不丢合法基线。导入不信任外部只读投影/baseline，只保留本地合法账本和本地已有 baseline。单用户/整 Share 批量提交检查 config CAS 和打开时冻结的 cycle/revision，任一失败整批不改，409 要求重新预览。
@@ -52,7 +54,7 @@ streamIncarnation 区分恢复后的同步流；cycleSequence/cycleId 标识新�
 
 **只读详情。** 打开或重试 Share 用户弹窗读取 `get_share_account_reset_details`。覆盖起点晚于窗口时，详情并列显示两个 UTC 毫秒时间。未决请求、账本异常、待核对兑换以及新窗截止待确认可单独查看。切换策略时，使用单人或批量草稿预览和周期修订校验。中途创建、导入、恢复的 Share 均采用实际覆盖起点，缺少原始请求的部分保留为未知。
 
-**处理历史回执。** 在供应商编辑页的重置券区域展开“历史兑换对账”，选择原操作。预演显示候选起点、逐 Share 和用户的原策略用量、差异请求、Token、人工基线以及涉及的已结算/在途金额。管理员选择 UTC 毫秒并填写依据，重新预演后提交。争议区请求修订、金额、配置或周期发生变化时重新预演。成功补账可凭原操作重复查询。同一期之后已有已确认边界时，补账保留较新的当前指针。结果仍未知或从备份恢复后需要独立核对的操作继续禁止重复消费。
+**处理历史回执。** 窗口证据先于人工对账到达时，推断起点推进已把周期推进到上游窗起点（见“内核、身份与计量”）；此时对账的角色从“建立边界”转为“确认或审计边界”：争议区收缩为兑换时刻到已推进边界之间的薄片，候选总量被已确认翻滚边界截断，恰好度量各候选下的重归属薄片；选择不早于已推进边界的时刻是确认性登记。终点不变的站外重置没有窗口证据，仍由本流程人工定界。在供应商编辑页的重置券区域展开“历史兑换对账”，选择原操作。预演显示候选起点、逐 Share 和用户的原策略用量、差异请求、Token、人工基线以及涉及的已结算/在途金额。管理员选择 UTC 毫秒并填写依据，重新预演后提交。争议区请求修订、金额、配置或周期发生变化时重新预演。成功补账可凭原操作重复查询。同一期之后已有已确认边界时，补账保留较新的当前指针。结果仍未知或从备份恢复后需要独立核对的操作继续禁止重复消费。
 
 金额预演在同一 SQLite 快照内读取争议时段的已结算金额和在途金额，按原始账号来源、请求开始时间、Share、用户及当时的市场授权归属。用户改回 Token 或原租约结束后，原账上的金额仍计入该用户的差额。提交时再次校验该时段内的计量范围与账目，期间新出现的金额记录或结算会使旧预演失效。
 
@@ -98,7 +100,7 @@ Codex WS当前只接受WHAM风格明确周窗，不声称覆盖全部真实WS sc
 
 调度按实际启用来源去重，包含非active显式Codex绑定和Kimi，复用singleflight；当前每轮串行，全局并发1，最多60秒重扫，已知边界可提前唤醒。解绑/停用后下轮不调度，已发请求由提交fence拒绝旧结果；未声称可中途取消全部底层HTTP。
 
-手动/自动兑换共用durable operation，发网前保存同一operation/request ID，401重试不换ID。明确主长窗回执与事件同提交；仅2xx/数量、超时、断连、落盘失败/崩溃为unknown，不换ID重复消费。confirmed后刷新失败只重试只读查询。unknown需人工审计，未提供自动重试消费或reconcile解锁接口。没有记录且0%→0%、终点不变的站外重置不可保证发现，UI/本文均不作该承诺。
+手动/自动兑换共用durable operation，发网前保存同一operation/request ID，401重试不换ID。明确主长窗回执与事件同提交；仅2xx/数量、超时、断连、落盘失败/崩溃为unknown，不换ID重复消费。confirmed后刷新失败只重试只读查询。unknown需人工审计，未提供自动重试消费或reconcile解锁接口。终点不变的站外重置（含0%→0%）没有可观测证据，仍不可保证发现，UI/本文均不作该承诺；终点已变且上游自报窗长的站外重置由推断起点检测推进，见“内核、身份与计量”。
 
 ## Router、API和两端UI
 
@@ -218,6 +220,8 @@ quota跨域gate为 `workspace → share_quota_mutations → usage_persistence.ga
 证据分层为纯域/来源fixture、JSON/SQLite恢复、fake HTTP采集、Router内存SQLite同步、静态UI测试。没有浏览器自动化或真实厂商操作；完整双进程长时间断网混沌演练未作为已完成证据，关键旧流/丢包重放/回退用确定性测试覆盖。
 
 ## 整体review与验证
+
+2026-12 生产事故与修复记录：us 区域一 OpenAI OAuth Share 的上游账号在已知边界前约 4.8 天发生站外提前重置，新观测终点（Dec 21 23:30 UTC）被终点修正分支当作同周期修正吞并，cycleSequence 未推进；倒计时（由终点驱动）正常重置，掩盖了计量窗口从未推进的事实，买家约 195.5M 重置前 Token 继续计入。根因为 `observe()` 上游推进分支只接受显式 `startsAtMs`，而 Codex 观测从不携带显式起点，该分支对 Codex 实为死代码。修复见“内核、身份与计量”的推断起点检测；上线后无需数据迁移，下一帧观测即自愈推进（推断起点超出旧周期起点 2.2 天，远大于容差），重置前用量按既有“延迟发现边界后回算”语义自然出窗。Router 侧新增低噪声防御告警：同 cycleSequence 下窗口终点前移超过一小时记 warning（log-only，不影响执行），合法修正为秒/分钟级，None→Some 的初次边界发现不触发。回归证据：`early_offsite_reset_advances_the_cycle_on_inferred_window_start`（事故回放）、`inferred_start_inside_tolerance_never_advances_but_beyond_it_always_does`（容差边界）、`natural_boundary_reset_does_not_double_advance_on_inferred_start`、`explicit_window_start_advances_without_tolerance`、`redeemed_week_drops_old_deadline_corrects_receipt_time_and_survives_late_observations`（兑换噪声与 provisional 精制）。
 
 已修复：freshness动态修订、重复隔离修正膨胀、旧流跨用户复活、未接受descriptor提前发布stream、401后被动观测缺失、恢复中断旧内存、backup/reload锁反序、导入信外部baseline、批量冻结cycle被后台覆盖、Router丢周期409、旧版本/表数测试断言。运行时503保留各自稳定错误码，不再泛化为无可用供应商；公共采集使用统一直连客户端，不继承系统代理。Clippy发现的8项静态检查问题已修复并通过复跑。完整静态检查另发现Phase 0审计清单的3条源码SHA256过期，已通过原生成器更新并审查diff；未变更断言或兼容策略，相关6项单测复跑通过。
 

@@ -127,12 +127,18 @@ fn review(
         .as_ref()
         .and_then(|r| r.evidence.received_at_ms)
         .filter(|at| valid(*at));
+    // A cycle which already advanced past this redemption still carries the
+    // rolled window's end whenever the advance came from window evidence
+    // (explicit or inferred upstream start). Only a natural boundary leaves
+    // the end unknown, which is what the fallback below reconstructs.
     let weekly_end = if cycle.starts_at_ms <= op.created_at_ms {
         cycle.ends_at_ms
     } else {
-        next_event
-            .filter(|e| e.basis == QuotaTimeBasis::KnownNaturalBoundary)
-            .map(|e| e.effective_at_ms)
+        cycle.ends_at_ms.or_else(|| {
+            next_event
+                .filter(|e| e.basis == QuotaTimeBasis::KnownNaturalBoundary)
+                .map(|e| e.effective_at_ms)
+        })
     };
     let inferred = weekly_end
         .and_then(|end| end.checked_sub(CODEX_WEEK_MS))
@@ -625,7 +631,13 @@ mod tests {
             assert!(early.applicable && late.applicable);
             assert_ne!(early.fingerprint, late.fingerprint);
             assert_eq!(early.response["rows"][0]["disputedTokens"], 338946);
-            assert_eq!(early.response["rows"][0]["candidates"][0]["tokens"], 338953);
+            // The rolled window is already committed by window evidence (the
+            // inferred-start advance), so the candidate total for the receipt
+            // time is capped at that boundary: it measures exactly the
+            // re-attribution sliver. Usage at or after the inferred start is
+            // inside the new window under either candidate and is not in
+            // dispute.
+            assert_eq!(early.response["rows"][0]["candidates"][0]["tokens"], 338946);
             assert_eq!(late.response["rows"][0]["candidates"][1]["tokens"], 7);
             assert_eq!(early.response["rows"][0]["selectedDisputedTokens"], 338_946);
             assert_eq!(late.response["rows"][0]["selectedDisputedTokens"], 0);
