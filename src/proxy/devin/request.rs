@@ -30,6 +30,23 @@ pub(in crate::proxy) struct PreparedRequest {
     pub history: Vec<Value>,
 }
 
+impl PreparedRequest {
+    pub(in crate::proxy) fn guide_codebuddy(&mut self, source: &Value) -> bool {
+        if self.compact
+            || self.wire.tools.is_empty()
+            || self.output_tools.required
+            || !(source["tool_choice"].is_null() || source["tool_choice"] == "auto")
+            || !(source["response_format"].is_null() || source["response_format"]["type"] == "text")
+        {
+            return false;
+        }
+        super::instructions::guide_codebuddy(
+            &mut self.wire.system,
+            !self.output_tools.single_call && self.wire.tools.len() > 1,
+        )
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::proxy) struct OutputTools {
     pub names: BTreeSet<String>,
@@ -874,4 +891,44 @@ fn open_payload(item: &Value, scope: &str, kind: &str) -> Result<Value, ProxyErr
         .ok_or_else(|| {
             ProxyError::bad_request("Devin continuation payload does not match this binding")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devin_guidance_skips_constrained_turns() {
+        let mut request = PreparedRequest {
+            wire: wire::ChatRequest {
+                system: "You are CodeBuddy Code.\nYou are an interactive CLI tool.".into(),
+                tools: vec![wire::Tool::default()],
+                ..Default::default()
+            },
+            model: String::new(),
+            stream: false,
+            include_usage: false,
+            compact: false,
+            output_tools: OutputTools {
+                names: BTreeSet::new(),
+                required: false,
+                single_call: false,
+            },
+            tool_context: Default::default(),
+            history: Vec::new(),
+        };
+        for source in [
+            json!({"tool_choice":"required"}),
+            json!({"tool_choice":{"type":"function","function":{"name":"Read"}}}),
+            json!({"response_format":{"type":"json_schema"}}),
+            json!({"response_format":{"type":"json_object"}}),
+        ] {
+            assert!(!request.guide_codebuddy(&source));
+        }
+        request.compact = true;
+        assert!(!request.guide_codebuddy(&json!({})));
+        request.compact = false;
+        assert!(request.guide_codebuddy(&json!({"response_format":{"type":"text"}})));
+        assert!(!request.wire.system.contains("Group independent calls"));
+    }
 }

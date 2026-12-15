@@ -4227,6 +4227,14 @@ WorkBuddy 内置 CLI 2.176.0 将身份声明和 CLI 职责连写，独立版在�
 
 05:43–05:44 UTC，测试 Client 换用包含新版兼容性目录的 musl 构建（SHA-256 前 12 位 `1322f765c294`）。直连 Share 再次返回 `PONG`（`6102b6d8-05c8-4f06-b396-871c9b78b43e`）。统一网关保留默认工具集，单独授权 `Read`，两次请求 `0226ccb6-ce8f-49ab-ad60-f5a3614120aa` 和 `5a6d1391-7c2f-4b63-ba5f-13847632fbe5` 完成工具调用与结果回传。文件中的随机值与答案一致。三次请求在 Router 和 Client 中均为 200 且正常结束。
 
+### CodeBuddy 多轮只读任务的文本结束（2026-12-15）
+
+CodeBuddy CLI 2.191.2 经 Chat Completions 调用 Devin `swe-2-1-max`。一次复现中，模型在 8 次读取后仅预告继续读取两个文件。Client 采集的 9 个原生响应帧均无工具调用，结束码为 2，解析和下发的调用数均为 0，Router 和 Client 输出摘要一致。用户发送“继续”后完成剩余读取。这一例可排除转码丢失工具调用。另一次明确要求只输出进度句时也收到正常文本结束，仅凭结束码不能判断任务是否完成。
+
+[Devin 转发器](../../src/proxy/forwarder/devin.rs) 只对普通 Chat 请求尝试追加指导。[请求策略](../../src/proxy/devin/request.rs) 排除无工具、强制或禁用工具、结构化输出和压缩任务。[系统模板](../../src/proxy/devin/instructions.rs) 要求独立成行的 CodeBuddy 身份和紧随其后的 CLI 职责，排除已验证的 WorkBuddy 连写模板。只有允许并行且工具数超过一项时才建议合并独立调用。原有权限、暂停要求、工具策略和协议终态保持有效。
+
+本地签名回归 `devin_codebuddy_chat_preserves_tools_and_round_trips_results` 和 `devin_codebuddy_guidance_respects_client_and_tool_policy` 检查上游请求和工具往返。测试环境采用 CLI 追加系统说明模拟不同版本，未部署本次 Client 构建。命中 [调试候选](../architecture/request-debug.md) 后仍需人工确认。
+
 ### Devin 上游会话与轮次（2026-12-09）
 
 CLIProxyAPI 优先取调用方的会话标识。已有 UUID 可直接用于 Devin，其他会话字符串确定性映射为 UUID，缺少标识时才生成随机值。`GetChatMessage` 的字段 15.1 和 16 分别携带会话 UUID 和 cascade UUID。字段 15.2 从零递增，字段 15.4 标记用户轮次边界。Codex CLI 0.175.0 会同时发送 `session-id` 和 `thread-id`。 [CLIProxyAPI 会话解析](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor.go#L3348-L3386) [Devin 轮次与边界](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/helps/devin_wire.go#L477-L512) [Codex 请求头](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/codex-api/src/requests/headers.rs#L27-L35)

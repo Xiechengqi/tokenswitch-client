@@ -194,6 +194,10 @@ async fn forward_captured(
             ))
         },
     )?;
+    let guided = options.route == ProxyRoute::CodexChatCompletions
+        && !options.provider_test
+        && !options.request_context.is_health_check
+        && prepared.guide_codebuddy(&source);
     let actual_uid = prepared.wire.model_uid.clone();
     let turn = prepared.wire.session.turn;
     super::observe_provider_test_model(&actual_uid);
@@ -207,6 +211,7 @@ async fn forward_captured(
             "provider",
             json!({"providerType":"devin_oauth","actualModel":actual_uid,
             "family":options.request_context.client.as_ref().map(|c|c.family.as_str()),
+            "codebuddyGuidance":guided,
             "upstreamToolCount":prepared.wire.tools.len(), "turn":turn,
             "maxOutputTokens":prepared.wire.completion.max_tokens,
             "chat":options.route==ProxyRoute::CodexChatCompletions,

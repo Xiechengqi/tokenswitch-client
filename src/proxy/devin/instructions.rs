@@ -212,6 +212,8 @@ fn client<'a>(texts: impl Iterator<Item = &'a str> + Clone) -> Client {
     }
 }
 
+const CODEBUDDY_IDENTITY: &str = "You are CodeBuddy Code.";
+
 // WorkBuddy's embedded CLI 2.176.0 joins these sentences. CodeBuddy 2.191.1
 // separates them with a blank line. Only inspect the leading pair, keeping
 // the original separators and identity in the text sent upstream.
@@ -222,7 +224,7 @@ fn codebuddy_preamble<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
         .filter(|s| !s.is_empty());
     let Some(rest) = lines
         .next()
-        .and_then(|s| s.strip_prefix("You are CodeBuddy Code."))
+        .and_then(|s| s.strip_prefix(CODEBUDDY_IDENTITY))
     else {
         return false;
     };
@@ -233,6 +235,32 @@ fn codebuddy_preamble<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     };
     role.strip_prefix("You are an interactive CLI tool")
         .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '\t', '.']))
+}
+
+// Keep this suffix stable across turns. The caller owns the tools, permission
+// model and task, including cases where a short textual answer is the goal.
+const EXECUTION: &str = "When an authorized next step needs an available tool, call it in the same response as any progress update announcing that step. A progress update alone does not perform the action. Respect permission checks, requested pauses, and explicit limits on tools and output.";
+const DELIVERY: &str = "After tool results, check what the user still needs, including for analysis, investigation and review. Before ending with text alone, deliver the requested result or explain the specific blocker or decision needed. Answer directly when no tool is needed.";
+const PARALLEL: &str =
+    "Group independent calls when allowed. Wait for results before issuing dependent calls.";
+
+pub(super) fn guide_codebuddy(system: &mut String, parallel: bool) -> bool {
+    // Only the standalone CLI template separates its identity from the role.
+    if system.trim_start().lines().next().map(str::trim_end) != Some(CODEBUDDY_IDENTITY)
+        || !codebuddy_preamble(std::iter::once(system.as_str()))
+        || system.contains(EXECUTION)
+    {
+        return false;
+    }
+    system.push_str("\n\n");
+    system.push_str(EXECUTION);
+    system.push('\n');
+    system.push_str(DELIVERY);
+    if parallel {
+        system.push('\n');
+        system.push_str(PARALLEL);
+    }
+    true
 }
 
 fn starts_with_identity(line: &str) -> bool {
@@ -293,6 +321,20 @@ mod tests {
         super::SECURITY_SENTENCES
             .map(|(_, sentence)| sentence)
             .join(" ")
+    }
+
+    #[test]
+    fn devin_codebuddy_guidance_is_stable_and_preserves_the_original_prefix() {
+        let mut system =
+            "You are CodeBuddy Code.\nYou are an interactive CLI tool.\nAsk before writing."
+                .to_owned();
+        let original = system.clone();
+        assert!(super::guide_codebuddy(&mut system, true));
+        assert!(system.starts_with(&original));
+        let once = system.clone();
+        assert!(!super::guide_codebuddy(&mut system, true));
+        assert_eq!(system, once);
+        assert!(system.contains("Respect permission checks"));
     }
 
     #[test]

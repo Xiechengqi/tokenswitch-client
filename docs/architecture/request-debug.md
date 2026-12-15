@@ -36,6 +36,18 @@ node scripts/debug/tokenswitch-debug.mjs delete --session "$SID"
 5. 在重启、删除或到期之前重放。客户端采用最后一次上游尝试，通过生产 Connect、Protobuf 和 Devin 解码逻辑及 Chat 转换器重算工具数量和结束语义，期间不建立供应商连接。仅比较协议语义，随机 ID、签名与时间戳可变化。
 6. `artifacts --stage request-original --output FILE` 读取指定阶段。导出文件包含解密后的敏感信息，创建权限为 0600，拒绝覆盖。不要发到聊天、Git、公共日志或外部服务。清理源记录后另行删除导出文件。
 
+## 排查 CodeBuddy 在进度消息后结束
+
+```sh
+node scripts/debug/tokenswitch-debug.mjs wait --session "$SID" --progress-only --timeout 300
+```
+
+`--progress-only` 仅筛选 Client 已完整采集且 `diagnosis=possible_progress_only_stop` 的记录，可与 `--after` 和其他等待条件组合。它不会停止采集。旧版 Client 没有此诊断时，请用上面的通用结束条件查找。
+
+Client 对识别为 CodeBuddy 的 Devin Chat 请求检查以下条件。上游有可用工具，历史至少有 5 次工具调用，原生结束码为 2，原生、解析和下发的工具数均为 0，Chat 以 `stop` 结束，可见正文至多 150 个 Unicode 标量值且含“继续读”等中英文动作提示。发现上游或解析阶段有调用却未下发时，优先提示 `check_tool_conversion`。
+
+`visibleTextChars` 累加 Chat 正文片段的字符数，摘要不附正文。`codebuddyGuidance` 表示本次 Client 是否向 Devin 追加了执行指导，依据系统模板和工具策略判定，独立于请求头识别结果。用户指定的原文输出也可能命中，其他措辞可能漏报。请对照最后的用户要求、工具结果和结束帧人工确认。诊断不改写响应，也不触发重试或续写。
+
 ## 存储和权限
 
 默认 `summary` 保存协议摘要，`context` 加上处理过的业务请求和输出字节，`wire` 还保留 HTTP 库交付的上游 Connect 数据分片，包含空块。分片为 Base64，时间戳 `at_us` 相对本端采集开始。请求 JSON 会清理已知凭据字段。上游请求只投影业务字段，排除 Devin ClientMetadata、签名和图片原文。任意用户文本、工具参数、项目内容和原始响应仍可能含敏感信息。

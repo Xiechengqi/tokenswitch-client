@@ -396,6 +396,33 @@ impl Drop for Inner {
 pub(crate) fn binary(e: &Event) -> Option<Vec<u8>> {
     B64.decode(e.data.as_str()?).ok()
 }
+// Triage only: even a deliberately requested final answer can look like a
+// progress update. Never change the stream, tool policy or retry behaviour.
+fn announces_next_action(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "继续读",
+        "继续查看",
+        "继续检查",
+        "接下来读",
+        "接下来查看",
+        "接下来检查",
+        "再看",
+        "快速扫",
+        "快速浏览",
+        "i'll read",
+        "i’ll read",
+        "i will read",
+        "let me read",
+        "let me check",
+        "let me inspect",
+        "i'll check",
+        "i’ll check",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
 fn summarize(events: &[Event]) -> Value {
     let mut data = json!({});
     let mut bytes = Vec::new();
@@ -447,6 +474,9 @@ fn summarize(events: &[Event]) -> Value {
         data["nativeFrames"] = json!(frames);
     }
     let mut tools = std::collections::BTreeSet::new();
+    const SHORT_LIMIT: usize = 150;
+    let mut visible_chars = 0;
+    let mut short_text = String::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line.strip_prefix(b"data:").unwrap_or(line))
         else {
@@ -457,6 +487,12 @@ fn summarize(events: &[Event]) -> Value {
                 data["finishReason"] = json!(reason)
             }
             for part in ["delta", "message"] {
+                if let Some(content) = choice[part]["content"].as_str() {
+                    visible_chars += content.chars().count();
+                    if visible_chars <= SHORT_LIMIT {
+                        short_text.push_str(content);
+                    }
+                }
                 for (i, t) in choice[part]["tool_calls"]
                     .as_array()
                     .into_iter()
@@ -472,11 +508,25 @@ fn summarize(events: &[Event]) -> Value {
         data["publishedToolCalls"] = json!(tools.len());
         data["outputSha256"] = json!(hex::encode(Sha256::digest(&bytes)))
     }
+    if data["finishReason"].is_string() {
+        data["visibleTextChars"] = json!(visible_chars);
+    }
     if data["finishReason"] == "stop" && data["publishedToolCalls"] == 0 {
         data["diagnosis"] = json!(if !ids.is_empty()
             || data["parsedToolCalls"].as_u64().unwrap_or(0) > 0
         {
             "check_tool_conversion"
+        } else if data["family"] == "codebuddy"
+            && data["chat"] == true
+            && data["nativeStop"] == 2
+            && data["nativeToolCalls"] == 0
+            && data["parsedToolCalls"] == 0
+            && data["upstreamToolCount"].as_u64().unwrap_or(0) > 0
+            && data["historyToolCalls"].as_u64().unwrap_or(0) >= 5
+            && visible_chars <= SHORT_LIMIT
+            && announces_next_action(&short_text)
+        {
+            "possible_progress_only_stop"
         } else {
             "text_stop_no_published_tools"
         });
@@ -871,6 +921,65 @@ mod tests {
         assert!(export(owner).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn debug_capture_progress_signal_is_bounded_and_preserves_tool_loss_priority() {
+        let check = |history: usize, text: &str, parsed: usize| {
+            let mut events = vec![
+                Event {
+                    at_us: 0,
+                    stage: "provider".into(),
+                    data: json!({"chat":true,"family":"codebuddy","upstreamToolCount":25,"historyToolCalls":history}),
+                },
+                Event {
+                    at_us: 1,
+                    stage: "response-decoded".into(),
+                    data: json!({"calls":[]}),
+                },
+                Event {
+                    at_us: 2,
+                    stage: "terminal".into(),
+                    data: json!({"nativeStop":2,"parsedToolCalls":parsed}),
+                },
+            ];
+            let sse = format!(
+                "data: {}\ndata: {}\n",
+                json!({"choices":[{"delta":{"content":"继续"}}]}),
+                json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]})
+            );
+            events.extend(sse.as_bytes().chunks(7).map(|b| Event {
+                at_us: 3,
+                stage: "downstream".into(),
+                data: json!(B64.encode(b)),
+            }));
+            summarize(&events)
+        };
+        for text in [
+            "主体脉络已清晰。快速扫一遍其余工具的实现要点。",
+            "最后快速浏览剩余工具的结构。",
+            "Next, I'll read the other files.",
+        ] {
+            assert!(announces_next_action(text));
+        }
+        assert!(!announces_next_action(
+            "Let me know if you need anything else."
+        ));
+        let summary = check(8, "读文件。", 0);
+        assert_eq!(summary["visibleTextChars"], 6);
+        assert_eq!(summary["diagnosis"], "possible_progress_only_stop");
+        assert!(!summary.to_string().contains("读文件"));
+        assert_eq!(
+            check(8, "读文件。", 1)["diagnosis"],
+            "check_tool_conversion"
+        );
+        for normal in [
+            check(4, "读文件。", 0),
+            check(8, "等待授权。", 0),
+            check(8, &format!("读{}", "字".repeat(148)), 0),
+        ] {
+            assert_eq!(normal["diagnosis"], "text_stop_no_published_tools");
+        }
+    }
+
     #[test]
     fn debug_capture_split_sse_counts_distinct_calls() {
         let bytes=br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}

@@ -2732,9 +2732,15 @@ async fn devin_codebuddy_chat_preserves_tools_and_round_trips_results() {
             .contains("<content_policy>\nKeep users safe.\n</content_policy>"));
         assert!(sent.system.contains("Require clear authorization"));
         assert!(sent.system.contains("Refuse destructive activity"));
-        assert!(sent.system.ends_with(&format!(
+        assert!(sent.system.contains(&format!(
             "Ask before writing.\n\n# Tone and style\n{BUDDY_STYLE}\n\n# Task Management"
         )));
+        assert_eq!(
+            sent.system.matches("When an authorized next step").count(),
+            1
+        );
+        assert!(sent.system.contains("Before ending with text alone"));
+        assert!(sent.system.contains("Group independent calls"));
         assert_eq!(sent.tools.len(), tools.len());
         for (wire, original) in sent.tools.iter().zip(&tools) {
             let function = &original["function"];
@@ -2751,6 +2757,68 @@ async fn devin_codebuddy_chat_preserves_tools_and_round_trips_results() {
     assert!(requests[1].prompts.iter().any(|p| p.source == 4
         && p.result_id == "devin/task-output"
         && p.text.as_deref() == Some(result.as_str())));
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_codebuddy_guidance_respects_client_and_tool_policy() {
+    let state = catalog_test_state("devin-codebuddy-guidance");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let intro = "You are CodeBuddy Code.\n\nYou are an interactive CLI tool that helps users with software engineering tasks.";
+    let ua = "CLI/2.191.2 CodeBuddy/2.191.2";
+    let mut base = json!({
+        "model":"devin/swe-2",
+        "messages":[{"role":"system","content":intro},{"role":"user","content":"Pause and wait for permission."}],
+        "tools":[]
+    });
+    for name in ["Read", "Glob"] {
+        base["tools"].as_array_mut().unwrap().push(json!({"type":"function","function":{
+            "name":name,"description":"Read only.","parameters":{"type":"object","properties":{}}
+        }}));
+    }
+    for (agent, system, patch, guided, parallel) in [
+        (ua, intro, json!({"parallel_tool_calls":false}), true, false),
+        (ua, intro, json!({"tool_choice":"auto"}), true, true),
+        (ua, intro, json!({"tool_choice":"none"}), false, false),
+        (ua, intro, json!({"tools":[]}), false, false),
+        (ua, "Different system", json!({}), false, false),
+        ("Other/1", intro, json!({}), true, true),
+    ] {
+        let mut body = base.clone();
+        body["messages"][0]["content"] = json!(system);
+        body.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        let reply = call_devin_as(
+            &state,
+            "share-devin-codex",
+            "owner@example.com",
+            "/v1/chat/completions",
+            &[("user-agent", agent)],
+            body,
+            StatusCode::OK,
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["choices"][0]["finish_reason"], "stop");
+        let sent = upstream.requests.lock().unwrap();
+        let wire = sent.last().unwrap();
+        assert_eq!(
+            wire.system.contains("Before ending with text alone"),
+            guided,
+            "{patch} {agent}"
+        );
+        assert_eq!(wire.system.contains("Group independent calls"), parallel);
+        if patch["parallel_tool_calls"] == false {
+            assert!(wire.system.contains("at most one tool call"));
+        }
+        assert_eq!(
+            wire.prompts.last().unwrap().text.as_deref(),
+            Some("Pause and wait for permission.")
+        );
+    }
+    assert_eq!(upstream.requests.lock().unwrap().len(), 6);
     server.abort();
 }
 
