@@ -684,6 +684,24 @@ pub(in crate::proxy) fn resize(
     Ok(())
 }
 
+/// A synthetic HTTP body, consumed by the production Connect decoder, without a socket.
+pub(in crate::proxy) fn replay_stream(chunks: Vec<Bytes>) -> DevinStream {
+    let body = reqwest::Body::wrap_stream(futures_util::stream::iter(
+        chunks.into_iter().map(Ok::<_, std::io::Error>),
+    ));
+    DevinStream {
+        trace: RequestTrace::new(None),
+        response: reqwest::Response::from(http::Response::new(body)),
+        idle_timeout: Duration::from_secs(5),
+        memory: None,
+        chunk: Bytes::new(),
+        chunk_memory: None,
+        ended: false,
+        capture: Default::default(),
+        native_stop: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
@@ -1018,23 +1036,5 @@ mod tests {
             assert_eq!(error.status, status);
             assert!(!stream.ended);
         }
-    }
-}
-
-/// A synthetic HTTP body, consumed by the production Connect decoder, without a socket.
-pub(in crate::proxy) fn replay_stream(chunks: Vec<Bytes>) -> DevinStream {
-    let body = reqwest::Body::wrap_stream(futures_util::stream::iter(
-        chunks.into_iter().map(Ok::<_, std::io::Error>),
-    ));
-    DevinStream {
-        trace: RequestTrace::new(None),
-        response: reqwest::Response::from(http::Response::new(body)),
-        idle_timeout: Duration::from_secs(5),
-        memory: None,
-        chunk: Bytes::new(),
-        chunk_memory: None,
-        ended: false,
-        capture: Default::default(),
-        native_stop: 0,
     }
 }

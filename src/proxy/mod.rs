@@ -1012,6 +1012,10 @@ pub(super) fn join_url(base_url: &str, path: &str) -> String {
     )
 }
 
+pub(crate) fn debug_replay(events: &[crate::debug_capture::Event]) -> serde_json::Value {
+    tokio::runtime::Handle::current().block_on(devin::replay(events))
+}
+
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
@@ -1212,8 +1216,4 @@ mod tests {
         );
         assert_eq!(unsupported.error_param(), Some("background"));
     }
-}
-
-pub(crate) fn debug_replay(events: &[crate::debug_capture::Event]) -> serde_json::Value {
-    tokio::runtime::Handle::current().block_on(devin::replay(events))
 }

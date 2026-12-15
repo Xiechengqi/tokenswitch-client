@@ -803,6 +803,12 @@ pub(crate) async fn api(
     Ok(result)
 }
 
+#[allow(dead_code)]
+pub(crate) fn transport_replay(events: &[Event]) -> Value {
+    let summary = summarize(events);
+    json!({"mode":"router_transport","sameBody":summary["clientResponseSha256"].as_str().map(|v|v==summary["outputSha256"]),"summary":summary})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,10 +887,4 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0},{"index":1}]},"finish_reas
         assert_eq!(result["publishedToolCalls"], 2);
         assert_eq!(result["finishReason"], "tool_calls");
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn transport_replay(events: &[Event]) -> Value {
-    let summary = summarize(events);
-    json!({"mode":"router_transport","sameBody":summary["clientResponseSha256"].as_str().map(|v|v==summary["outputSha256"]),"summary":summary})
 }
