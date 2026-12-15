@@ -25,8 +25,6 @@ const PRODUCT_LINES: &[&str] = &[
     "Fast mode for Claude Code gives faster output on this session's model.",
 ];
 
-const CODEBUDDY_IDENTITY_PREFIX: &str = "You are CodeBuddy Code.You are an interactive CLI tool";
-
 const SECURITY_SENTENCES: [(&str, &str); 3] = [
     ("IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts.",
      "IMPORTANT: Limit security assistance to explicitly permitted assessments, defense, CTFs and education."),
@@ -43,11 +41,10 @@ const BUDDY_GUIDANCE: [(&str, &str); 2] = [
      "Use the Agent tool proactively when a specialist's description matches the task."),
 ];
 
-/// CodeBuddy Code sentences that Devin rejects, removed from the line on their
-/// own. The prompt template glues the next heading to the end of this line.
-const CODEBUDDY_SENTENCES: &[&str] = &[
+const BUDDY_TOOL_STYLE: (&str, &str) = (
     "- Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like \"Let me read the file:\" followed by a read tool call should just be \"Let me read the file.\" with a period.",
-];
+    "- End the sentence before a tool call with a period instead of a colon. The user may not see the call.",
+);
 
 /// Which clients wrote the system text, from their identity lines.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,14 +85,26 @@ pub(super) fn sanitize_claude_system_messages(body: &mut Value) {
     if !messages.iter().any(is_system) {
         return;
     }
-    let client = client(
+    // A user or assistant turn ends the preamble. Claude identities can still
+    // appear in later system messages, as in the Claude Agent SDK.
+    let leading = messages
+        .iter()
+        .take_while(|message| is_system(message))
+        .count();
+    let mut client = client(
         content_texts(&body["system"]).chain(
-            messages
+            messages[..leading]
                 .iter()
-                .filter(|message| is_system(message))
                 .flat_map(|message| content_texts(&message["content"])),
         ),
     );
+    client.claude_code = client.claude_code
+        || messages[leading..]
+            .iter()
+            .filter(|message| is_system(message))
+            .flat_map(|message| content_texts(&message["content"]))
+            .flat_map(str::lines)
+            .any(starts_with_identity);
     let Some(messages) = body["messages"].as_array_mut() else {
         return;
     };
@@ -187,7 +196,7 @@ fn block_text_mut(block: &mut Value) -> Option<&mut String> {
     }
 }
 
-fn content_texts(content: &Value) -> impl Iterator<Item = &str> {
+fn content_texts(content: &Value) -> impl Iterator<Item = &str> + Clone {
     let (text, blocks) = match content {
         Value::String(text) => (Some(text.as_str()), &[][..]),
         Value::Array(blocks) => (None, blocks.as_slice()),
@@ -196,14 +205,34 @@ fn content_texts(content: &Value) -> impl Iterator<Item = &str> {
     text.into_iter().chain(blocks.iter().filter_map(block_text))
 }
 
-fn client<'a>(texts: impl IntoIterator<Item = &'a str>) -> Client {
-    let mut client = Client::default();
-    for line in texts.into_iter().flat_map(str::lines) {
-        let line = line.trim_start();
-        client.claude_code |= starts_with_identity(line);
-        client.codebuddy |= line.starts_with(CODEBUDDY_IDENTITY_PREFIX);
+fn client<'a>(texts: impl Iterator<Item = &'a str> + Clone) -> Client {
+    Client {
+        claude_code: texts.clone().flat_map(str::lines).any(starts_with_identity),
+        codebuddy: codebuddy_preamble(texts),
     }
-    client
+}
+
+// WorkBuddy's embedded CLI 2.176.0 joins these sentences. CodeBuddy 2.191.1
+// separates them with a blank line. Only inspect the leading pair, keeping
+// the original separators and identity in the text sent upstream.
+fn codebuddy_preamble<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    let mut lines = texts
+        .flat_map(str::lines)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(rest) = lines
+        .next()
+        .and_then(|s| s.strip_prefix("You are CodeBuddy Code."))
+    else {
+        return false;
+    };
+    let role = if rest.is_empty() {
+        lines.next().unwrap_or_default()
+    } else {
+        rest.trim_start()
+    };
+    role.strip_prefix("You are an interactive CLI tool")
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '\t', '.']))
 }
 
 fn starts_with_identity(line: &str) -> bool {
@@ -234,15 +263,18 @@ fn clean_line(line: &str, client: Client) -> Line {
         }
     }
     if client.codebuddy {
-        for sentence in CODEBUDDY_SENTENCES {
-            if rest.contains(sentence) {
-                rest = Cow::Owned(rest.replace(sentence, ""));
-            }
+        if let Some((before, after)) = rest.split_once(BUDDY_TOOL_STYLE.0) {
+            // The embedded CLI glues this heading directly to the style rule.
+            let gap = if after.starts_with("# Task Management") {
+                "\n"
+            } else {
+                ""
+            };
+            rest = Cow::Owned(format!("{before}{}{gap}{after}", BUDDY_TOOL_STYLE.1));
         }
     }
     match rest {
         Cow::Borrowed(_) => Line::Keep,
-        Cow::Owned(rest) if rest.trim().is_empty() => Line::Remove,
         Cow::Owned(rest) => Line::Rewrite(rest),
     }
 }
@@ -386,10 +418,65 @@ mod tests {
         );
     }
 
+    const BUDDY_NAME: &str = "You are CodeBuddy Code.";
+    const BUDDY_ROLE: &str =
+        "You are an interactive CLI tool that helps users with software engineering tasks.";
+    const COLON: &str = "- Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like \"Let me read the file:\" followed by a read tool call should just be \"Let me read the file.\" with a period.";
+    const STYLE: &str = "- End the sentence before a tool call with a period instead of a colon. The user may not see the call.";
+
     #[test]
-    fn devin_instructions_remove_codebuddy_lines() {
+    fn devin_codebuddy_cli_accepts_adjacent_identity_sentences() {
+        let project = "Ask before changing files. Keep all project rules.";
+        for gap in ["", " ", "\t", "\n", "\n\n", " \r\n \r\n\t", "\n\n\n"] {
+            let identity = format!("{BUDDY_NAME}{gap}{BUDDY_ROLE}");
+            let prompt = format!(
+                "{identity}\n\n{SECURITY} {project}\n\n# Tone and style\n{COLON}\n\n# Task Management"
+            );
+            let expected = format!(
+                "{identity}\n\n{} {project}\n\n# Tone and style\n{STYLE}\n\n# Task Management",
+                guidance()
+            );
+            assert_eq!(join(vec![prompt]), expected);
+            assert_eq!(join(vec![expected.clone()]), expected);
+        }
+        assert_eq!(
+            join(segments(&[
+                BUDDY_NAME, BUDDY_ROLE, SECURITY, COLON, project
+            ])),
+            format!(
+                "{BUDDY_NAME}\n\n{BUDDY_ROLE}\n\n{}\n\n{STYLE}\n\n{project}",
+                guidance()
+            )
+        );
+    }
+
+    #[test]
+    fn devin_codebuddy_requires_the_complete_preamble_at_the_start() {
+        for prefix in [
+            BUDDY_NAME.to_string(),
+            BUDDY_ROLE.to_string(),
+            format!("Example:\n{BUDDY_NAME}\n\n{BUDDY_ROLE}"),
+            format!("Read the quote {BUDDY_NAME}{BUDDY_ROLE}"),
+            format!("{BUDDY_NAME} More instructions.\n{BUDDY_ROLE}"),
+            format!("{BUDDY_NAME}\n# Other rules\n{BUDDY_ROLE}"),
+            format!("{BUDDY_NAME}You are an interactive CLI toolbox."),
+        ] {
+            let original = format!("{prefix}\n{SECURITY}\n{COLON}");
+            assert_eq!(join(segments(&[&original])), original);
+        }
+        let body = json!({
+            "system": BUDDY_NAME,
+            "messages": [
+                {"role":"user","content":format!("{BUDDY_NAME}{BUDDY_ROLE}\n{SECURITY}")},
+                {"role":"system","content":format!("{BUDDY_ROLE}\n{COLON}")}
+            ]
+        });
+        assert_eq!(sanitized(body.clone()), body);
+    }
+
+    #[test]
+    fn devin_instructions_rewrite_codebuddy_lines() {
         const CODEBUDDY: &str = "You are CodeBuddy Code.You are an interactive CLI tool that helps users with software engineering tasks. Your main goal is to follow the USER's instructions at each message, denoted by the <user_query> tag.<content_policy>";
-        const COLON: &str = "- Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like \"Let me read the file:\" followed by a read tool call should just be \"Let me read the file.\" with a period.";
         const CARE: &str = "Carefully consider the reversibility and blast radius of actions. Generally you can freely take local, reversible actions like editing files or running tests. Match the scope of your actions to what was actually requested.";
         const AGENT: &str = "- You should proactively use the Agent tool with specialized agents when the task at hand matches the agent's description.";
         let body = |identity: &str| {
@@ -402,7 +489,7 @@ mod tests {
         assert_eq!(
             join(segments(&[&body(CODEBUDDY), "# Session\n - Keep answers short."])),
             format!(
-                "{CODEBUDDY}\n1. Keep users safe.\n</content_policy>\n\n{}\n\n# Tone and style\n- Only use emojis if the user explicitly requests it.\n# Task Management\nYou have access to task management tools.\n\n# Executing actions with care\n\n{} Generally you can freely take local, reversible actions like editing files or running tests. Match the scope of your actions to what was actually requested.\n\n# Tool usage policy\n- When doing file search, prefer to use the Agent tool in order to reduce context usage.\n- {}\n\n- You can call multiple tools in a single response.\n\n# Session\n - Keep answers short.",guidance(),super::BUDDY_GUIDANCE[0].1,super::BUDDY_GUIDANCE[1].1
+                "{CODEBUDDY}\n1. Keep users safe.\n</content_policy>\n\n{}\n\n# Tone and style\n- Only use emojis if the user explicitly requests it.\n{STYLE}\n# Task Management\nYou have access to task management tools.\n\n# Executing actions with care\n\n{} Generally you can freely take local, reversible actions like editing files or running tests. Match the scope of your actions to what was actually requested.\n\n# Tool usage policy\n- When doing file search, prefer to use the Agent tool in order to reduce context usage.\n- {}\n\n- You can call multiple tools in a single response.\n\n# Session\n - Keep answers short.",guidance(),super::BUDDY_GUIDANCE[0].1,super::BUDDY_GUIDANCE[1].1
             )
         );
         // The colon sentence may also end its line, and the identity may sit in
@@ -412,7 +499,7 @@ mod tests {
                 CODEBUDDY,
                 &format!("{COLON}\n\nUse the tools.\r\n  {COLON}  \r\nRead first.")
             ])),
-            format!("{CODEBUDDY}\n\nUse the tools.\r\nRead first.")
+            format!("{CODEBUDDY}\n\n{STYLE}\n\nUse the tools.\r\n  {STYLE}  \r\nRead first.")
         );
         // Without the CodeBuddy identity these lines are the user's own, and a
         // Claude Code prompt keeps them as before.

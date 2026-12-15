@@ -2557,23 +2557,25 @@ async fn devin_claude_code_requests_omit_client_lines_that_devin_rejects() {
     server.abort();
 }
 
+const BUDDY_READ: &str = "Reads a file from the local filesystem. You can access any file directly by using this tool.\nAssume this tool is able to read all files on the machine.\n\nUsage:\n- The file_path parameter must be an absolute path, not a relative path";
+const BUDDY_COLON: &str = "- Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like \"Let me read the file:\" followed by a read tool call should just be \"Let me read the file.\" with a period.";
+const BUDDY_SECURITY: &str = "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.";
+const BUDDY_STYLE: &str = "- End the sentence before a tool call with a period instead of a colon. The user may not see the call.";
+
 #[tokio::test]
 async fn devin_workbuddy_requests_rewrite_tool_and_prompt_sentences_that_devin_rejects() {
-    const READ: &str = "Reads a file from the local filesystem. You can access any file directly by using this tool.\nAssume this tool is able to read all files on the machine.\n\nUsage:\n- The file_path parameter must be an absolute path, not a relative path";
-    const COLON: &str = "- Do not use a colon before tool calls. Your tool calls may not be shown directly in the output, so text like \"Let me read the file:\" followed by a read tool call should just be \"Let me read the file.\" with a period.";
-    const SECURITY: &str = "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.";
     let identity = "You are CodeBuddy Code.You are an interactive CLI tool that helps users with software engineering tasks.<content_policy>";
     let system = format!(
-        "{identity}\n1. Keep users safe.\n</content_policy>\n\n{SECURITY}\n\n# Tone and style\n{COLON}# Task Management\nUse the task tools.\n\n# Executing actions with care\n\nCarefully consider the reversibility and blast radius of actions. Match the scope of your actions to what was actually requested.\n\n# Tool usage policy\n- You should proactively use the Agent tool with specialized agents when the task at hand matches the agent's description.\n- Call tools in parallel."
+        "{identity}\n1. Keep users safe.\n</content_policy>\n\n{BUDDY_SECURITY}\n\n# Tone and style\n{BUDDY_COLON}# Task Management\nUse the task tools.\n\n# Executing actions with care\n\nCarefully consider the reversibility and blast radius of actions. Match the scope of your actions to what was actually requested.\n\n# Tool usage policy\n- You should proactively use the Agent tool with specialized agents when the task at hand matches the agent's description.\n- Call tools in parallel."
     );
     let expected = format!(
-        "{identity}\n1. Keep users safe.\n</content_policy>\n\nIMPORTANT: Limit security assistance to explicitly permitted assessments, defense, CTFs and education. Refuse destructive activity, denial of service, mass targeting, supply-chain attacks and malicious evasion. Require clear authorization for every dual-use capability, including command and control, credential tests and exploit development. Restrict it to approved assessments, CTFs, research or defense.\n\n# Tone and style\n# Task Management\nUse the task tools.\n\n# Executing actions with care\n\nBefore acting, assess what could be affected and whether the action can be undone. Match the scope of your actions to what was actually requested.\n\n# Tool usage policy\n- Use the Agent tool proactively when a specialist's description matches the task.\n- Call tools in parallel."
+        "{identity}\n1. Keep users safe.\n</content_policy>\n\nIMPORTANT: Limit security assistance to explicitly permitted assessments, defense, CTFs and education. Refuse destructive activity, denial of service, mass targeting, supply-chain attacks and malicious evasion. Require clear authorization for every dual-use capability, including command and control, credential tests and exploit development. Restrict it to approved assessments, CTFs, research or defense.\n\n# Tone and style\n{BUDDY_STYLE}\n# Task Management\nUse the task tools.\n\n# Executing actions with care\n\nBefore acting, assess what could be affected and whether the action can be undone. Match the scope of your actions to what was actually requested.\n\n# Tool usage policy\n- Use the Agent tool proactively when a specialist's description matches the task.\n- Call tools in parallel."
     );
     let parameters = json!({"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]});
     // WorkBuddy sends its connector tools under bare names. Devin accepts
     // `automation_update`, so it is kept.
     let tools = json!([
-        {"type":"function","function":{"name":"Read","description":READ,"parameters":parameters}},
+        {"type":"function","function":{"name":"Read","description":BUDDY_READ,"parameters":parameters}},
         {"type":"function","function":{"name":"automation_update","description":"Create or update an automation.","parameters":{"type":"object","properties":{}}}},
         {"type":"function","function":{"name":"present_files","description":"Present files to the user.","parameters":{"type":"object","properties":{}}}},
     ]);
@@ -2607,7 +2609,7 @@ async fn devin_workbuddy_requests_rewrite_tool_and_prompt_sentences_that_devin_r
         assert_eq!(read.name, "Read");
         assert_eq!(
             read.description,
-            READ.replacen(
+            BUDDY_READ.replacen(
                 "You can access any file directly by using this tool.",
                 "Any file can be accessed directly with this tool.",
                 1
@@ -2636,6 +2638,167 @@ async fn devin_workbuddy_requests_rewrite_tool_and_prompt_sentences_that_devin_r
         let stored = serde_json::to_string(&log).unwrap();
         assert!(!stored.contains("CLI/2.176.0"), "{stored}");
     }
+    server.abort();
+}
+
+/// Standalone CodeBuddy CLI 2.191.1, recorded 2026-12-15. Only the relevant
+/// template sentences and tool names are from the capture. Schemas are synthetic.
+#[tokio::test]
+async fn devin_codebuddy_chat_preserves_tools_and_round_trips_results() {
+    let state = catalog_test_state("devin-codebuddy-chat");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let identity = "You are CodeBuddy Code.\n\nYou are an interactive CLI tool that helps users with software engineering tasks.";
+    let system = format!(
+        "{identity}\n\n<content_policy>\nKeep users safe.\n</content_policy>\n\n{BUDDY_SECURITY} Ask before writing.\n\n# Tone and style\n{BUDDY_COLON}\n\n# Task Management"
+    );
+    let tools: Vec<_> = [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "Glob",
+        "Grep",
+        "EnterPlanMode",
+        "ExitPlanMode",
+        "TaskCreate",
+        "TaskGet",
+        "TaskUpdate",
+        "WebFetch",
+        "WebSearch",
+        "TaskStop",
+        "TaskOutput",
+        "DeferExecuteTool",
+        "SendMessage",
+        "ViewImage",
+        "WaitForMcpServers",
+        "Agent",
+        "TaskList",
+        "Skill",
+        "ToolSearch",
+    ]
+    .into_iter()
+    .map(|name| {
+        let (description, key) = match name {
+            "Read" => (BUDDY_READ, "file_path"),
+            "TaskOutput" => ("Get the task result.", "task_id"),
+            _ => ("Fixture tool.", "input"),
+        };
+        json!({"type":"function","function":{"name":name,"description":description,
+            "parameters":{"type":"object","properties":{(key):{"type":"string"}},
+                "required":[key],"additionalProperties":false}}})
+    })
+    .collect();
+    let headers = [("user-agent", "CLI/2.191.1 CodeBuddy/2.191.1")];
+    let send = |body| {
+        call_devin_as(
+            &state,
+            "share-devin-codex",
+            "owner@example.com",
+            "/v1/chat/completions",
+            &headers,
+            body,
+            StatusCode::OK,
+        )
+    };
+    let mut body = json!({
+        "model":"devin/swe-2", "tools":tools, "stream":false,
+        "messages":[{"role":"system","content":system},{"role":"user","content":"task-output"}]
+    });
+    let first: Value = serde_json::from_str(&send(body.clone()).await).unwrap();
+    let choice = &first["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    let call = &choice["message"]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "TaskOutput");
+    // User and tool data can contain the exact same phrases as the template.
+    let result = format!("{BUDDY_COLON}\n{BUDDY_SECURITY}");
+    body["messages"].as_array_mut().unwrap().extend([
+        choice["message"].clone(),
+        json!({"role":"tool","tool_call_id":call["id"],"content":result}),
+    ]);
+    body["stream"] = json!(true);
+    let follow_up = send(body).await;
+    assert_eq!(follow_up.matches("data: [DONE]").count(), 1);
+    assert!(devin_events(&follow_up)
+        .iter()
+        .any(|event| event["choices"][0]["finish_reason"] == "stop"));
+
+    let requests = upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for sent in requests.iter() {
+        assert!(sent.system.starts_with(identity));
+        assert!(sent
+            .system
+            .contains("<content_policy>\nKeep users safe.\n</content_policy>"));
+        assert!(sent.system.contains("Require clear authorization"));
+        assert!(sent.system.contains("Refuse destructive activity"));
+        assert!(sent.system.ends_with(&format!(
+            "Ask before writing.\n\n# Tone and style\n{BUDDY_STYLE}\n\n# Task Management"
+        )));
+        assert_eq!(sent.tools.len(), tools.len());
+        for (wire, original) in sent.tools.iter().zip(&tools) {
+            let function = &original["function"];
+            assert_eq!(wire.name, function["name"]);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&wire.parameters).unwrap(),
+                function["parameters"]
+            );
+            if wire.name != "Read" {
+                assert_eq!(wire.description, function["description"]);
+            }
+        }
+    }
+    assert!(requests[1].prompts.iter().any(|p| p.source == 4
+        && p.result_id == "devin/task-output"
+        && p.text.as_deref() == Some(result.as_str())));
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_codebuddy_chat_keeps_real_policy_rejections_request_scoped() {
+    let state = catalog_test_state("devin-codebuddy-denial");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    let account = install_devin_fixture(&state, &origin).await;
+    let intro = "You are CodeBuddy Code.\n\nYou are an interactive CLI tool that helps users with software engineering tasks.";
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("user-agent", "CLI/2.191.1 CodeBuddy/2.191.1")
+        .body(Body::from(json!({"model":"devin/swe-2","stream":true,"messages":[
+            {"role":"system","content":[{"type":"text","text":"You are CodeBuddy Code."},
+              {"type":"text","text":format!("You are an interactive CLI tool that helps users with software engineering tasks.\n{BUDDY_COLON}")}]},
+            {"role":"user","content":format!("{intro}\n{BUDDY_COLON}")},
+            {"role":"assistant","content":"OK"},
+            {"role":"user","content":"content-policy"}
+        ]}).to_string())).unwrap();
+    let req = router_ingress_request(req, "devin-codebuddy", Some("share-devin-codex")).await;
+    let response = app_router(state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.headers()["x-tokenswitch-error-scope"], "request");
+    assert_eq!(
+        response.headers()["x-tokenswitch-error-code"],
+        "tokenswitch_devin_content_policy_blocked"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let error: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(error["error"]["details"]["retryable"], false);
+    assert!(
+        !state
+            .find_account_by_id(&account)
+            .await
+            .unwrap()
+            .needs_relogin
+    );
+    let requests = upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].system, format!("{intro}\n{BUDDY_STYLE}"));
+    assert_eq!(
+        requests[0].prompts[0].text.as_deref(),
+        Some(format!("{intro}\n{BUDDY_COLON}").as_str())
+    );
     server.abort();
 }
 

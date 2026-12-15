@@ -564,6 +564,28 @@
       }
     },
     {
+      "familyId": "family.devin_oauth",
+      "providerType": "devin_oauth",
+      "app": "codex",
+      "protocol": "chat",
+      "client": "codebuddy",
+      "clientVersion": "2.191.1",
+      "status": "supported",
+      "verificationLevel": "live_verified",
+      "verifiedAt": "2026-12-15",
+      "capabilities": [
+        "basic_generation",
+        "streaming",
+        "tool_calling",
+        "tool_result",
+        "multi_turn"
+      ],
+      "publicLimitations": {
+        "en": "Verified standalone CodeBuddy CLI with the default prompt, streaming chat, Read and follow-up turns on SWE-2.1 Max.",
+        "zh": "独立版 CodeBuddy CLI 使用默认提示词，已在 SWE-2.1 Max 上验证流式对话、Read 回传及多轮续问。"
+      }
+    },
+    {
       "familyId": "family.claude_oauth",
       "providerType": "claude_oauth",
       "app": "claude",
@@ -790,5 +812,5 @@
       }
     }
   ],
-  "catalogVersion": "d445728c94ca91b838d8ddf58d06de311831ca21cad45052212b4702d4f33a0a"
+  "catalogVersion": "80f5efb96cdfd2ad533f53d06963eb6bbec04066fddfd619cae10f74a8a45b3a"
 }

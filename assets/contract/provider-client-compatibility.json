@@ -84,6 +84,40 @@
       }
     },
     {
+      "familyId": "family.devin_oauth",
+      "providerType": "devin_oauth",
+      "surface": "codex",
+      "protocol": "chat",
+      "client": "codebuddy",
+      "clientVersion": "2.191.1",
+      "capabilities": ["basic_generation", "streaming", "tool_calling", "tool_result", "multi_turn"],
+      "publicLimitations": {
+        "en": "Verified standalone CodeBuddy CLI with the default prompt, streaming chat, Read and follow-up turns on SWE-2.1 Max.",
+        "zh": "独立版 CodeBuddy CLI 使用默认提示词，已在 SWE-2.1 Max 上验证流式对话、Read 回传及多轮续问。"
+      },
+      "status": "supported",
+      "verificationLevel": "live_verified",
+      "verifiedAt": "2026-12-15",
+      "tests": [
+        "devin_codebuddy_cli_accepts_adjacent_identity_sentences",
+        "devin_codebuddy_requires_the_complete_preamble_at_the_start",
+        "devin_codebuddy_chat_preserves_tools_and_round_trips_results",
+        "devin_codebuddy_chat_keeps_real_policy_rejections_request_scoped"
+      ],
+      "evidence": [
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "### CodeBuddy CLI 2.191.1 经 Devin Chat Completions（2026-12-15）" }
+      ],
+      "receipt": {
+        "doc": "docs/provider/protocol-evidence.md",
+        "heading": "### CodeBuddy CLI 2.191.1 经 Devin Chat Completions（2026-12-15）",
+        "summary": "Seven requests from the stock CLI completed through the deployed candidate, including direct Share, gateway, Read result, interactive recall and title generation."
+      },
+      "limitations": {
+        "en": "Verified on SWE-2.1 Max over Chat Completions. Tool execution covered Read. WorkBuddy has separate evidence.",
+        "zh": "在 SWE-2.1 Max 的 Chat Completions 入口验证，实际工具执行覆盖 Read。WorkBuddy 另行记录。"
+      }
+    },
+    {
       "providerType": "opencode_zen",
       "surface": "claude",
       "client": "claude-code",

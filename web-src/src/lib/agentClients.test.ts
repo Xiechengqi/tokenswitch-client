@@ -88,7 +88,8 @@ it("resolves every scoped record from the same release catalog as Router", () =>
   const devin = clientSummary(["claude", "codex"].map((app) => clientCoverageFor({ app, familyId: "family.devin_oauth" })));
   expect(devin.get("pi")).toBe("fixture");
   expect(devin.get("workbuddy")).toBe("supported");
-  expect(devin.size).toBe(4);
+  expect(devin.get("codebuddy")).toBe("supported");
+  expect(devin.size).toBe(5);
 });
 
 it("combines identical Pi protocols and separates them when capabilities differ", () => {

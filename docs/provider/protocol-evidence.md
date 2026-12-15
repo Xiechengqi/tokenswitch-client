@@ -4204,6 +4204,29 @@ Client 的处理：
 
 另在远程用户主机上运行候选测试程序。两个已安装 CLI 均通过签名 Share 和模拟 Connect 的流式验证。此项不代表候选程序已接入生产账号或完成部署。
 
+### CodeBuddy CLI 2.191.1 经 Devin Chat Completions（2026-12-15）
+
+独立版 CodeBuddy CLI 2.191.1 的主对话与自动标题分别发送请求。Client `ba1c8cd6` 上，主对话 `3386453f-a37a-484a-93b9-7dfce631faa3` 在首个 token 前收到 Connect `permission_denied`，对外返回 403 `tokenswitch_devin_content_policy_blocked`。同一 Share 的标题请求使用相同的 `swe-2-1-max`，正常结束。CLI 跟踪记录与 Client 记录对上了这两个独立的请求。
+
+在隔离目录用无工具操作的简短问候复现。原始 23 工具请求和无工具请求都被拒绝。单独发送标点说明或安全授权说明也分别被拒绝。保持工具和用户消息不变，分别只处理其中一段仍为 403。两段都按原意表达后，统一网关和直连 Share 均收到文本、`stop` 和唯一的 `[DONE]`。只恢复旧模板的两句连写格式也能让旧 Client 正确处理请求。
+
+WorkBuddy 内置 CLI 2.176.0 将身份声明和 CLI 职责连写，独立版在两句之间留一个空行。[Devin 系统说明处理](../../src/proxy/devin/instructions.rs) 只在开头连续出现这两句时启用 CodeBuddy 规则。保留原身份、授权条件、禁止事项、项目规则及工具调用前的标点要求。旧版紧接标点说明的任务标题独立成行。用户消息和工具结果不参与匹配。
+
+[签名 Share 回归](../../src/api/devin_tests.rs) 使用脱敏模板、实际工具名与合成参数结构，覆盖 23 个工具、流式与非流式对话、调用结果关联及真实拒绝的请求级分类。上游拒绝仍保持不可重试。只记录脱敏回执，不保存用户对话、密钥或完整抓包。
+
+05:24–05:26 UTC，测试 Client 运行基于 `ba1c8cd6` 的候选构建（SHA-256 前 12 位 `519921ce8e04`）。原版 CodeBuddy CLI 2.191.1 使用默认系统提示词和隔离工作目录，统一网关及直连 Share 的打印模式分别收到 `PONG`。只允许 `Read` 的测试读回一次性文件中的随机值。交互模式在下一轮准确复述了首轮随机值，并且独立的自动标题请求也成功。CLI 跟踪和 Router 记录一致。七次请求都映射至 `swe-2-1-max`，均为 HTTP 200 和 `completed`。
+
+| 场景 | Share 请求 ID |
+| --- | --- |
+| 统一网关、直连 Share | `8754bb9c-15cc-48e5-a179-db138b7c042a`、`8fe7f124-3d04-403f-836c-097bca19a053` |
+| 发起 Read、回传工具结果 | `c8535a4e-7553-47c3-b051-ced14b74e0dd`、`9f761ab3-5e9b-4bcd-ad9d-eafcb54ebc4f` |
+| 交互首轮、续问 | `a73cbb13-d0dd-4d12-afe8-5f69e9fd94c4`、`efcc50c7-28ab-4f35-aa70-014ed19df809` |
+| 自动标题 | `ac371815-32b9-4ed2-bf24-b430df7f49e5` |
+
+另有两次后台输入建议（`prompt_suggestion`）在发送下一条消息和退出 CLI 时中断。Client 分别在 05:25:58、05:26:04 UTC 记为 499 `request_cancelled`，未收到 Devin 内容策略拒绝。这两条不计入上表的验收请求。
+
+05:43–05:44 UTC，测试 Client 换用包含新版兼容性目录的 musl 构建（SHA-256 前 12 位 `1322f765c294`）。直连 Share 再次返回 `PONG`（`6102b6d8-05c8-4f06-b396-871c9b78b43e`）。统一网关保留默认工具集，单独授权 `Read`，两次请求 `0226ccb6-ce8f-49ab-ad60-f5a3614120aa` 和 `5a6d1391-7c2f-4b63-ba5f-13847632fbe5` 完成工具调用与结果回传。文件中的随机值与答案一致。三次请求在 Router 和 Client 中均为 200 且正常结束。
+
 ### Devin 上游会话与轮次（2026-12-09）
 
 CLIProxyAPI 优先取调用方的会话标识。已有 UUID 可直接用于 Devin，其他会话字符串确定性映射为 UUID，缺少标识时才生成随机值。`GetChatMessage` 的字段 15.1 和 16 分别携带会话 UUID 和 cascade UUID。字段 15.2 从零递增，字段 15.4 标记用户轮次边界。Codex CLI 0.175.0 会同时发送 `session-id` 和 `thread-id`。 [CLIProxyAPI 会话解析](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor.go#L3348-L3386) [Devin 轮次与边界](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/helps/devin_wire.go#L477-L512) [Codex 请求头](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/codex-api/src/requests/headers.rs#L27-L35)
