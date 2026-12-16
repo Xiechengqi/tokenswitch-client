@@ -9,11 +9,11 @@
     },
     {
       "path": "src/api/invoke/dispatch.rs",
-      "sha256": "bced5bc9bfb24b9c0d59b0720b54f91a1f58f12c5980384d09bb233f49837abd"
+      "sha256": "e9a137160130eeefd29a1fe56c374eb71c9a8c872990d4fe91af6ae727cfca92"
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "917e7a7765912817e564bd35bb884fcb42aaee5f88bfa78fe2e848cbc3e167a4"
+      "sha256": "88a76746ec07b912566b51efa6bfdbeafebc2d57e7ec517ce04e4cea38a369fa"
     },
     {
       "path": "src/api/types/providers.rs",

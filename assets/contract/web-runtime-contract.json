@@ -2003,6 +2003,15 @@
       "notes": "Server web runtime shim."
     },
     {
+      "name": "test_codex_image",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "providers",
+      "endpoint": "POST /web-api/invoke/test_codex_image",
+      "notes": "Check the saved Codex provider offline. A paid image test requires a matching single-use confirmation ticket."
+    },
+    {
       "name": "model_test_provider",
       "workspaceAccess": "tenant",
       "support": "shim",

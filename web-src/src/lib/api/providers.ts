@@ -629,11 +629,7 @@ export interface CodexImageTest {
 
 export const providersApi = {
   testCodexImage(providerId: string, mode: CodexProbeMode, ticket?: string): Promise<CodexImageTest> {
-    return jsonFetch(`/api/providers/${encodeURIComponent(providerId)}/codex-image-test`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ mode, ticket }),
-    });
+    return invokeCommand("test_codex_image", { providerId, mode, ticket }, { cache: "no-store" });
   },
   async fetchOAuthModelMenu(scope: OAuthModelMenuScope, forceRefresh = false, signal?: AbortSignal): Promise<OAuthModelMenu> {
     const result = await invokeCommand<OAuthModelMenu>("fetch_oauth_model_menu",

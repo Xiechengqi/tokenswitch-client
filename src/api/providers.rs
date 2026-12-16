@@ -72,13 +72,22 @@ pub(in crate::api) async fn test_codex_image(
     Path(id): Path<String>,
     Json(input): Json<CodexImageTestInput>,
 ) -> Result<impl IntoResponse, ApiError> {
+    require_session(&state, &headers).await?;
+    let result = run_codex_image_test(state, id, input).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+}
+
+pub(in crate::api) async fn run_codex_image_test(
+    state: ServerState,
+    id: String,
+    input: CodexImageTestInput,
+) -> Result<Value, ApiError> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     // Tickets expire on configuration changes or process restart. Consume
     // before dispatch, including when a client abandons its HTTP response.
     type Tickets = std::collections::HashMap<String, (Instant, String, String, String)>;
     static TICKETS: OnceLock<Mutex<Tickets>> = OnceLock::new();
-    require_session(&state, &headers).await?;
     let execution = resolve_provider_execution_by_key(&state, AppKind::Codex, &id).await?;
     ensure_stored_provider_outbound_allowed(&state, &execution.stored).await?;
     let fingerprint = format!(
@@ -122,7 +131,7 @@ pub(in crate::api) async fn test_codex_image(
         );
         result["ticket"] = serde_json::json!(ticket);
     }
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+    Ok(result)
 }
 
 pub(in crate::api) async fn test_provider_inference(

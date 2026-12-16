@@ -411,6 +411,98 @@ async fn bind_oauth_catalog(state: &ServerState, app: AppKind, id: &str, url: &s
 }
 
 #[tokio::test]
+async fn codex_image_tunnel_requires_admin_and_one_confirmation_per_generation() {
+    const PROVIDER: &str = "native-image-test";
+    const PATH: &str = "/web-api/invoke/test_codex_image";
+    let state = catalog_test_state("image-test");
+    configure_test_router(&state).await;
+    crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let upstream = Router::new().fallback(post({
+        let hits = hits.clone();
+        move || async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"data":[{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]}))
+        }
+    }));
+    let server = tokio::spawn(axum::serve(listener, upstream).into_future());
+    bind_oauth_catalog(
+        &state,
+        AppKind::Codex,
+        "image-test",
+        &format!("{origin}/models"),
+        json!({"mode":"passthrough"}),
+    )
+    .await;
+    state
+        .override_provider_runtime_endpoint_for_test(AppKind::Codex, PROVIDER, origin)
+        .await
+        .unwrap();
+    let request = |args: Value| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(PATH)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(args.to_string()))
+            .unwrap()
+    };
+    let invoke = |args: Value, expected| {
+        let app = app_router(state.clone());
+        let req = request(args);
+        async move {
+            let signed = signed_catalog_request(
+                req,
+                &unique_test_ingress_request_id("image-test"),
+                None,
+                crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+                chrono::Utc::now().timestamp_millis(),
+                "client.router.test",
+                "owner@example.com",
+            )
+            .await;
+            let response = app.oneshot(signed).await.unwrap();
+            let status = response.status();
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = axum::body::to_bytes(response.into_body(), 16384)
+                .await
+                .unwrap();
+            assert_eq!(status, expected, "{}", String::from_utf8_lossy(&bytes));
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let mut args = json!({"providerId":PROVIDER,"mode":"images"});
+    request_json(&state, request(args.clone()), StatusCode::UNAUTHORIZED).await;
+    let share =
+        router_ingress_request(request(args.clone()), "image-share", Some("image-test")).await;
+    request_json(&state, share, StatusCode::UNAUTHORIZED).await;
+    invoke(json!({"mode":"chat"}), StatusCode::BAD_REQUEST).await;
+    invoke(
+        json!({"providerId":PROVIDER,"mode":"images","run":true}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    for mode in ["images-bridge", "chat", "images"] {
+        let info = invoke(json!({"providerId":PROVIDER,"mode":mode}), StatusCode::OK).await;
+        assert_eq!(info["mode"], mode);
+        assert!(info["ticket"].is_string());
+        assert!(info.get("preview").is_none());
+        args["ticket"] = info["ticket"].clone();
+        if mode != "images" {
+            invoke(args.clone(), StatusCode::CONFLICT).await;
+        }
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let result = invoke(args.clone(), StatusCode::OK).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["width"], 1);
+    invoke(args, StatusCode::CONFLICT).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn codex63_signed_discovery_uses_only_visible_account_rows_and_exact_slugs() {
     let state = catalog_test_state("astra63-share-catalog");
     configure_test_router(&state).await;

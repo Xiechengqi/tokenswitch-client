@@ -748,7 +748,7 @@ pub fn app_router(state: ServerState) -> Router {
         .route("/web-api/usage/clients", get(usage_clients))
         .route("/web-api/usage/requests/:id", get(usage_request_detail))
         .route("/web-api/usage/requests", get(usage_requests))
-        .route("/web-api/invoke/*command", post(web_invoke_compat))
+        .route("/web-api/invoke/*command", post(web_invoke_http))
         .route(
             "/web-api/terminal/stream",
             get(crate::api::terminal::terminal_stream),
@@ -7023,6 +7023,25 @@ mod grok_catalog_provider_tests {
 
     include!("zen_catalog_tests.rs");
     include!("client_recovery_tests.rs");
+}
+
+async fn web_invoke_http(
+    state: State<ServerState>,
+    headers: HeaderMap,
+    command: Path<String>,
+    body: Bytes,
+) -> Response {
+    // Image tests return either a single-use ticket or a private image.
+    let no_store = command.as_str() == "test_codex_image";
+    let mut response = web_invoke_compat(state, headers, command, body)
+        .await
+        .into_response();
+    if no_store {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 async fn web_runtime_context(

@@ -47,6 +47,7 @@ pub(in crate::api) async fn web_invoke_compat(
         | "fetch_devin_account_models"
         | "fetch_saved_provider_models"
         | "fetch_oauth_model_menu"
+        | "test_codex_image"
         | "fetch_models_for_config"
         | "refresh_oauth_quota"
         | "refresh_provider_account_usage"
@@ -1977,6 +1978,15 @@ async fn web_invoke_dispatch(
                 results.push((stored.provider.id.clone(), result));
             }
             Ok(json!(results))
+        }
+        "test_codex_image" => {
+            let mut args = args;
+            let Some(Value::String(id)) = args.as_object_mut().and_then(|o| o.remove("providerId"))
+            else {
+                return Err(ApiError::bad_request("providerId is required"));
+            };
+            let input = serde_json::from_value(args).map_err(ApiError::bad_request)?;
+            Box::pin(run_codex_image_test(state.clone(), id, input)).await
         }
         "model_test_provider" => {
             let stored = web_resolve_stored_provider(state, &args).await?;

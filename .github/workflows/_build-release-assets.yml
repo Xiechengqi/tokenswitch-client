@@ -118,6 +118,7 @@ jobs:
           cargo test --locked capability --lib
           cargo test --locked workbuddy_value --lib
           cargo test --locked codex_websocket_large_upload --lib -- --test-threads=1
+          cargo test --locked codex_image --lib
           cargo test --locked opencode_zen --lib
           cargo test --locked devin --lib
 
