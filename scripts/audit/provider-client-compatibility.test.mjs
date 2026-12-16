@@ -45,7 +45,7 @@ test("agent client registry must follow the Rust families and Router keys", () =
     (doc) => doc.families.reverse(),
     (doc) => doc.families.pop(),
     (doc) => { doc.families[0].key = "claude"; },
-    (doc) => { doc.families[2].routerAgentKey = "workbuddy"; },
+    (doc) => { doc.families[2].routerAgentKey = "unknown-agent"; },
     (doc) => { doc.families[1].routerAgentKey = "claude-code"; },
     (doc) => { doc.families[0].detection.zh = ""; },
     (doc) => { doc.families[0].displayName = " "; },

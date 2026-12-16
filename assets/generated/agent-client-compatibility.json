@@ -20,7 +20,7 @@
     {
       "key": "workbuddy",
       "displayName": "WorkBuddy",
-      "agentKey": null,
+      "agentKey": "workbuddy",
       "protocols": [
         "chat"
       ]
@@ -28,7 +28,7 @@
     {
       "key": "codebuddy",
       "displayName": "CodeBuddy Code",
-      "agentKey": null,
+      "agentKey": "codebuddy",
       "protocols": [
         "chat"
       ]
@@ -812,5 +812,5 @@
       }
     }
   ],
-  "catalogVersion": "80f5efb96cdfd2ad533f53d06963eb6bbec04066fddfd619cae10f74a8a45b3a"
+  "catalogVersion": "2701676ffd2947087e96ce927c38adab1c9facb3f2244acae9b01f74e272d19b"
 }

@@ -25,7 +25,7 @@
     {
       "key": "workbuddy",
       "displayName": "WorkBuddy",
-      "routerAgentKey": null,
+      "routerAgentKey": "workbuddy",
       "detection": {
         "en": "User-Agent product WorkBuddy/<app version>, normally followed by CLI/<embedded CodeBuddy CLI version>. The app version is stored.",
         "zh": "User-Agent 含 WorkBuddy/<应用版本>，通常后接 CLI/<内置 CodeBuddy CLI 版本>。记录的是应用版本。"
@@ -34,10 +34,10 @@
     {
       "key": "codebuddy",
       "displayName": "CodeBuddy Code",
-      "routerAgentKey": null,
+      "routerAgentKey": "codebuddy",
       "detection": {
-        "en": "User-Agent product CodeBuddy, CodeBuddy-Code, CodeBuddyCode, CodeBuddy-CLI or CodeBuddy_CLI, matched case-insensitively. The standalone CLI's exact product name has not been captured yet.",
-        "zh": "User-Agent 产品为 CodeBuddy、CodeBuddy-Code、CodeBuddyCode、CodeBuddy-CLI 或 CodeBuddy_CLI，不区分大小写。独立 CLI 的确切产品名尚未抓包确认。"
+        "en": "User-Agent product CodeBuddy, CodeBuddy-Code, CodeBuddyCode, CodeBuddy-CLI or CodeBuddy_CLI, matched case-insensitively. CLI 2.191.1 through 2.191.3 sent CLI/<version> CodeBuddy/<version>.",
+        "zh": "User-Agent 产品为 CodeBuddy、CodeBuddy-Code、CodeBuddyCode、CodeBuddy-CLI 或 CodeBuddy_CLI，不区分大小写。独立 CLI 2.191.1 至 2.191.3 实测为 CLI/<版本> CodeBuddy/<版本>。"
       }
     },
     {
