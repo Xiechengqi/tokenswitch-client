@@ -135,7 +135,7 @@ pub(in crate::api) async fn fetch(
         .map_err(|error| {
             let mut api = ApiError::bad_gateway(error.message);
             // The admin client uses HTTP 401 to invalidate its own login session.
-            if audience == CatalogAudience::Provider {
+            if audience != CatalogAudience::CodexShare {
                 return api;
             }
             match error.status {

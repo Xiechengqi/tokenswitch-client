@@ -277,7 +277,16 @@ pub struct CodeBuddyLoginStart {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct BuddyReauthorizationTarget {
+    pub id: String,
+    pub generation: u64,
+    pub incarnation: u64,
+    pub token_generation: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct PendingCodeBuddyLoginFlow {
+    pub(crate) reauthorization: Option<BuddyReauthorizationTarget>,
     pub expires_at_ms: i64,
     pub interval: u64,
     pub upstream_state: String,
@@ -299,6 +308,8 @@ struct CodeBuddyLoginToken {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodeBuddyLoginPollResult {
+    #[serde(skip)]
+    pub(crate) reauthorization: Option<BuddyReauthorizationTarget>,
     pub pending: bool,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -530,6 +541,19 @@ impl CodeBuddyClientError {
         }
     }
 
+    /// Management distinguishes missing entitlement from a revoked login even
+    /// when the upstream wraps both (or a rate limit) in an HTTP 401.
+    pub(crate) fn management_status(&self) -> StatusCode {
+        match self.business_code {
+            Some(12_005 | 11_212 | 11_216) => StatusCode::FORBIDDEN,
+            Some(code) if buddy_business_status(code) != StatusCode::BAD_GATEWAY => {
+                buddy_business_status(code)
+            }
+            _ if self.upstream_status == Some(StatusCode::FORBIDDEN) => StatusCode::FORBIDDEN,
+            _ => self.status,
+        }
+    }
+
     pub(crate) fn is_authentication_failure(&self) -> bool {
         self.status == StatusCode::UNAUTHORIZED
             || matches!(
@@ -630,6 +654,7 @@ async fn start_login_with_endpoints(
     }
     let expires_at_ms = now_ms.saturating_add((FLOW_TTL_SECS as i64).saturating_mul(1_000));
     let flow = PendingCodeBuddyLoginFlow {
+        reauthorization: None,
         expires_at_ms,
         interval: DEFAULT_POLL_INTERVAL_SECS,
         upstream_state,
@@ -729,6 +754,7 @@ pub async fn poll_login(
         last_refresh_error: None,
     };
     Ok(CodeBuddyLoginPollResult {
+        reauthorization: flow.reauthorization.clone(),
         pending: false,
         message: "CodeBuddy authorization completed".to_string(),
         retry_after_secs: None,
@@ -2222,6 +2248,7 @@ fn pending_result(
     token: Option<CodeBuddyLoginToken>,
 ) -> CodeBuddyLoginPollResult {
     CodeBuddyLoginPollResult {
+        reauthorization: None,
         pending: true,
         message: message.to_string(),
         retry_after_secs: Some(interval.max(1)),
@@ -2666,6 +2693,7 @@ mod tests {
     fn flow_store_serializes_poll_and_expires_cookie_client() {
         let endpoints = CodeBuddyEndpoints::for_site(CodeBuddySite::Intl).unwrap();
         let flow = PendingCodeBuddyLoginFlow {
+            reauthorization: None,
             expires_at_ms: 10,
             interval: 2,
             upstream_state: "state".to_string(),
@@ -2695,6 +2723,7 @@ mod tests {
     fn flow_store_enforces_global_capacity_after_expiry_cleanup() {
         let endpoints = CodeBuddyEndpoints::for_site(CodeBuddySite::Intl).unwrap();
         let prototype = PendingCodeBuddyLoginFlow {
+            reauthorization: None,
             expires_at_ms: 10,
             interval: 2,
             upstream_state: "state".to_string(),

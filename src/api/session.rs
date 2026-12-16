@@ -17,7 +17,11 @@ pub(crate) async fn require_web_admin_session(
 ) -> Result<WebAdminPrincipal, ApiError> {
     resolve_web_admin_principal(state, headers)
         .await?
-        .ok_or_else(|| ApiError::unauthorized("missing or invalid bearer token"))
+        .ok_or_else(|| {
+            let mut error = ApiError::unauthorized("missing or invalid bearer token");
+            error.code = Some("tokenswitch_auth_error");
+            error
+        })
 }
 
 pub(crate) async fn resolve_web_admin_principal(

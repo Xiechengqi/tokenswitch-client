@@ -48,12 +48,14 @@ interface DeviceCodeManagedAccountSectionProps extends KimiOAuthSectionProps {
   loginLabel: string;
   renderAccountMetadata?: (account: ManagedAuthAccount) => React.ReactNode;
   renderAccountDetails?: (account: ManagedAuthAccount) => React.ReactNode;
+  reauthorizationOnly?: boolean;
   loginDisabled?: boolean;
   onLoginBusyChange?: (busy: boolean, site?: CodeBuddySite | null) => void;
   userCodeHint?: string;
   loginOptions?: {
     codeBuddySite?: CodeBuddySite | null;
     accountId?: string | null;
+    authIdentityGeneration?: number;
   };
   manualCallback?: {
     label: string;
@@ -73,6 +75,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
   loginLabel,
   renderAccountMetadata,
   renderAccountDetails,
+  reauthorizationOnly = false,
   loginDisabled = false,
   onLoginBusyChange,
   userCodeHint,
@@ -209,7 +212,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
 
   return (
     <div className={`space-y-4 ${className || ""}`}>
-      <div className="flex items-center justify-between gap-3">
+      {!reauthorizationOnly && <div className="flex items-center justify-between gap-3">
         <Label>{authStatusLabel}</Label>
         <Badge
           variant={hasAnyAccount ? "default" : "secondary"}
@@ -219,7 +222,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
             ? t("accountAuth.accountCount", { count: accounts.length })
             : t("accountAuth.notAuthenticated")}
         </Badge>
-      </div>
+      </div>}
 
       {hasAnyAccount && showLoggedInAccounts ? (
         <div className="space-y-2">
@@ -333,7 +336,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
           ) : (
             <Sparkles className="mr-2 h-4 w-4" />
           )}
-          {hasAnyAccount ? t("accountAuth.addAnotherAccount") : loginLabel}
+          {hasAnyAccount && !reauthorizationOnly ? t("accountAuth.addAnotherAccount") : loginLabel}
         </Button>
       ) : null}
 
@@ -466,7 +469,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
 
       {error ? <p className="text-sm text-destructive">{error}</p> : null}
 
-      {hasAnyAccount ? (
+      {hasAnyAccount && !reauthorizationOnly ? (
         <Button
           type="button"
           variant="outline"

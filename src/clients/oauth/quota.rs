@@ -457,7 +457,7 @@ fn codebuddy_quota_failure(
     let upstream_status = error.upstream_status.map(|status| status.as_u16());
     let retryable = error.is_transient();
     QuotaRefreshFailure {
-        status_code: error.status.as_u16(),
+        status_code: error.management_status().as_u16(),
         upstream_status,
         can_refresh_credentials: error.can_refresh_credentials(),
         message: crate::logging::redact_sensitive_text(&error.message),

@@ -9,27 +9,26 @@ import { HttpResponseError } from "@/lib/runtime";
 import i18n from "@/i18n";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
 import { duplicateProviderBundleDraft, toProviderBundleWriteDraft } from "./bundleDraft";
+import { CodeBuddyOAuthSection } from "@/components/providers/forms/CodeBuddyOAuthSection";
 import { ManagedAccountSection } from "@/components/providers/forms/ManagedAccountSection";
 
 const mocks = vi.hoisted(() => ({
   upsert: vi.fn(), get: vi.fn(), saved: vi.fn(), error: vi.fn(), start: vi.fn(),
-  cancel: vi.fn(), importCredentials: vi.fn(),
+  cancel: vi.fn(), importCredentials: vi.fn(), models: vi.fn(), poll: vi.fn(),
   getCheckin: vi.fn(), setCheckinPolicy: vi.fn(), runCheckin: vi.fn(),
   accounts: [] as ManagedAuthAccount[],
 }));
 vi.mock("sonner", () => ({ toast: { error: mocks.error, success: vi.fn() } }));
 vi.mock("@/lib/api/providers", () => ({ providersApi: {
   upsertBundle: mocks.upsert, getBundle: mocks.get,
-  fetchBuddyAccountModels: async (identity: unknown) => ({
-    ...(identity as object), models: [], stale: false, fetchedAtMs: 1,
-  }),
+  fetchBuddyAccountModels: mocks.models,
   getRequestDefaults: async () => ({ requestTimeoutSeconds: 300, streamFirstByteTimeoutSeconds: 120, streamIdleTimeoutSeconds: 300 }),
   getHealthCheckConfig: async () => ({ timeoutSeconds: 30, maxRetries: 0, degradedThresholdSeconds: 10, testModels: {} }),
 } }));
 vi.mock("@/lib/api/share", () => ({ shareApi: { saveProviderBundleShare: async () => undefined } }));
 vi.mock("@/lib/api", async (original) => ({ ...await original<object>(), authApi: {
   authGetStatus: async (provider: string) => ({ provider, accounts: mocks.accounts, authenticated: true, default_account_id: null }),
-  authStartLogin: mocks.start, authCancelLogin: mocks.cancel, authPollForAccount: async () => null,
+  authStartLogin: mocks.start, authCancelLogin: mocks.cancel, authPollForAccount: mocks.poll,
 } }));
 vi.mock("@/lib/api/auth", async (original) => ({
   ...await original<object>(), authImportBuddyCredentials: mocks.importCredentials,
@@ -132,7 +131,7 @@ async function choose(select: HTMLSelectElement, value: CodeBuddySite) {
 }
 
 const initialCheckin: WorkBuddyCheckinView = {
-  supported: true, reason: null, enabled: false, time: "09:00", timezone: "Asia/Shanghai", revision: 0,
+  supported: true, reason: null, enabled: true, effectiveEnabled: true, time: "09:00", timezone: "Asia/Shanghai", revision: 0,
   todayCheckedIn: false, pending: false, lastResult: null, nextRetryAt: null, quotaPending: false,
 };
 
@@ -140,6 +139,8 @@ beforeEach(() => {
   localStorage.clear();
   vi.resetAllMocks(); mocks.accounts = []; mocks.cancel.mockResolvedValue(undefined);
   mocks.getCheckin.mockResolvedValue(initialCheckin);
+  mocks.models.mockImplementation(async (identity) => ({ ...identity, models: [], stale: false, fetchedAtMs: 1 }));
+  mocks.poll.mockResolvedValue(null);
   mocks.setCheckinPolicy.mockImplementation(async (_id, _generation, revision, enabled, time) => ({
     ...initialCheckin, revision: revision + 1, enabled, time,
   }));
@@ -148,6 +149,21 @@ beforeEach(() => {
 });
 
 describe("Buddy provider check-in entry", () => {
+  it("keeps check-in out of the authentication center", async () => {
+    mocks.accounts = [account("workbuddy_oauth", "cn")];
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const client = new QueryClient();
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}>
+        <CodeBuddyOAuthSection authProvider="workbuddy_oauth" context="auth-center" showLoggedInAccounts />
+      </QueryClientProvider>));
+      await vi.waitFor(() => expect(container.textContent).toContain("Fixture Account"));
+      expect(mocks.getCheckin).not.toHaveBeenCalled();
+      expect(container.querySelector("[data-account-checkin]")).toBeNull();
+    } finally { await act(async () => root.unmount()); client.clear(); }
+  });
+
   it("remembers the import disclosure across visits without retaining or submitting its contents", async () => {
     const bundle = fixture("workbuddy_oauth");
     const first = await mount(bundle);
@@ -174,19 +190,24 @@ describe("Buddy provider check-in entry", () => {
     } finally { await reopened.close(); }
   });
 
-  it("lets the bound WorkBuddy account opt in and check in without saving the provider", async () => {
+  it("keeps the default-on check-in controls only in provider settings and saves separately", async () => {
     mocks.accounts = [account("workbuddy_oauth", "cn")];
     const view = await mount(fixture("workbuddy_oauth"));
     try {
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-      expect(mocks.getCheckin).toHaveBeenCalledWith("buddy-account", 1);
+      expect(mocks.getCheckin).toHaveBeenCalledWith("buddy-account", 1, expect.any(AbortSignal));
       expect(mocks.setCheckinPolicy).not.toHaveBeenCalled();
       expect(mocks.runCheckin).not.toHaveBeenCalled();
       const toggle = view.container.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${i18n.t("workBuddyCheckin.auto")}"]`)!;
-      expect(toggle).not.toBeNull();
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      expect(toggle.closest("#bundle-card-workbuddy-checkin")).not.toBeNull();
+      const connection = view.container.querySelector<HTMLButtonElement>("#bundle-card-connection")!;
+      await act(async () => connection.click());
+      expect(view.container.querySelectorAll("[data-account-checkin]")).toHaveLength(1);
+      expect(toggle.isConnected).toBe(true);
       await act(async () => toggle.click());
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-      expect(mocks.setCheckinPolicy).toHaveBeenCalledWith("buddy-account", 1, 0, true, "09:00");
+      expect(mocks.setCheckinPolicy).toHaveBeenCalledWith("buddy-account", 1, 0, false, "09:00");
       const run = Array.from(view.container.querySelectorAll<HTMLButtonElement>("button"))
         .find((button) => button.textContent === i18n.t("workBuddyCheckin.now"))!;
       expect(run).toBeDefined();
@@ -199,11 +220,11 @@ describe("Buddy provider check-in entry", () => {
     } finally { await view.close(); }
   });
 
-  it("explains the unsupported CodeBuddy product without querying or signing in", async () => {
+  it("hides check-in for CodeBuddy without querying or signing in", async () => {
     mocks.accounts = [account("codebuddy_oauth", "cn")];
     const view = await mount(fixture("codebuddy_oauth"));
     try {
-      expect(view.container.textContent).toContain(i18n.t("workBuddyCheckin.unsupportedProvider"));
+      expect(view.container.querySelector("#bundle-card-workbuddy-checkin")).toBeNull();
       expect(mocks.getCheckin).not.toHaveBeenCalled();
       expect(mocks.runCheckin).not.toHaveBeenCalled();
     } finally { await view.close(); }
@@ -223,6 +244,21 @@ describe("Buddy provider check-in entry", () => {
     } finally { await view.close(); }
   });
 
+  it("does not apply check-in settings to an unsaved alternative account", async () => {
+    mocks.accounts = [account("workbuddy_oauth", "cn"), { ...account("workbuddy_oauth", "cn"), id: "alternative" }];
+    const view = await mount(fixture("workbuddy_oauth"));
+    try {
+      const select = Array.from(view.container.querySelectorAll("select")).find((s) => s.value === "buddy-account")!;
+      await act(async () => {
+        select.value = "alternative";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(view.container.textContent).toContain(i18n.t("workBuddyCheckin.saveBinding"));
+      expect(view.container.querySelector("[data-account-checkin]")).toBeNull();
+      expect(mocks.getCheckin).not.toHaveBeenCalledWith("alternative", 1, expect.anything());
+    } finally { await view.close(); }
+  });
+
   it("explains a stale account binding without operating on its replacement", async () => {
     mocks.accounts = [{ ...account("workbuddy_oauth", "cn"), authIdentityGeneration: 2 }];
     const view = await mount(fixture("workbuddy_oauth"));
@@ -235,6 +271,33 @@ describe("Buddy provider check-in entry", () => {
 });
 
 describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s login site", (product) => {
+  it("skips discovery while revoked and reauthorizes the saved account on its actual site", async () => {
+    mocks.accounts = [{ ...account(product, "cn"), requiresReauthorization: true }];
+    mocks.start.mockResolvedValue({ device_code: "repair", verification_uri: "https://example.invalid", expires_in: 60 });
+    mocks.poll.mockRejectedValue(new HttpResponseError("Different account", 409, { code: "provider_reauthorization_mismatch" }));
+    const view = await mount(fixture(product, "intl"));
+    try {
+      const models = view.container.querySelector<HTMLButtonElement>("#bundle-card-surfaces")!;
+      if (models.getAttribute("aria-expanded") === "false") await act(async () => models.click());
+      expect(mocks.models).not.toHaveBeenCalled();
+      const repair = Array.from(view.container.querySelectorAll("button"))
+        .find((button) => button.textContent === i18n.t("buddyAuth.reauthorize"))!;
+      await act(async () => repair.click());
+      expect(mocks.start.mock.lastCall?.[0]).toBe(product);
+      expect(mocks.start.mock.lastCall?.slice(5)).toEqual(["cn", "buddy-account", 1]);
+      expect(mocks.poll).toHaveBeenCalled();
+      expect(view.selector().value).toBe("intl");
+      expect(view.container.textContent).toContain("Different account");
+      expect(view.save().disabled).toBe(true);
+      expect(mocks.upsert).not.toHaveBeenCalled();
+      mocks.accounts = [account(product, "cn")];
+      await view.render();
+      expect(mocks.models).toHaveBeenCalledTimes(1);
+      expect(view.container.textContent).not.toContain(i18n.t("buddyAuth.reauthorize"));
+      expect(view.selector().value).toBe("intl");
+    } finally { await view.close(); }
+  });
+
   it("marks site-only edits dirty, retains a failed save, then saves and reopens the selected site", async () => {
     mocks.accounts = [account(product, "cn")];
     const bundle = fixture(product, "intl");

@@ -72,6 +72,23 @@ function accountForResource(
   );
 }
 
+/** A saved, enabled Buddy binding must still address the same account instance. */
+export function savedBuddyAccount(
+  bundle: ProviderBundleView | undefined,
+  accounts: ManagedAuthAccount[],
+): ManagedAuthAccount | undefined {
+  if (!bundle || !["family.workbuddy_oauth", "family.codebuddy_oauth"].includes(bundle.familyId)) return;
+  for (const app of bundle.enabledApps) {
+    const resource = bundle.surfaces[app];
+    if (!resource) continue;
+    const binding = resource.provider.meta?.authBinding;
+    const account = accountForResource(resource, accounts);
+    if (account && account.provider === resource.providerType &&
+      bundle.familyId === `family.${account.provider}` &&
+      binding?.authIdentityGeneration === account.authIdentityGeneration) return account;
+  }
+}
+
 export function providerBundleDisplayTarget(
   bundle: ProviderBundleView,
   accounts: ManagedAuthAccount[],

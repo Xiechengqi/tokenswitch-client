@@ -45,6 +45,24 @@ async fn buddy_login_site_round_trip_preserves_account_identity_runtime_and_lega
             assert_eq!(created.status(), StatusCode::OK);
             let initial = json_body(created).await;
             assert!(initial.get("buddyLoginSite").is_none());
+            // Only the first saved China personal WorkBuddy binding creates
+            // account maintenance. Later login preference edits are inert.
+            let accounts_bound = serde_json::to_value(state.accounts_snapshot().await).unwrap();
+            let mut unchanged = accounts_bound.clone();
+            if product == ProviderType::WorkBuddyOAuth && account_site == CodeBuddySite::Cn {
+                let checkins = unchanged
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("buddyCheckins")
+                    .unwrap();
+                assert_eq!(checkins.as_object().unwrap().len(), 1);
+                let record = &checkins["buddy-site-account"];
+                assert_eq!(record["enabled"], true);
+                assert_eq!(record["time"], "09:00");
+                assert_eq!(record["revision"], 0);
+                assert_eq!(record["attempts"], 0);
+            }
+            assert_eq!(unchanged, accounts_before);
             let mut revision = initial["revision"].as_u64().unwrap();
             draft.as_object_mut().unwrap().remove("clientRequestId");
             for preference in [CodeBuddySite::Cn, CodeBuddySite::Intl] {
@@ -159,7 +177,7 @@ async fn buddy_login_site_round_trip_preserves_account_identity_runtime_and_lega
             }
             assert_eq!(
                 serde_json::to_value(state.accounts_snapshot().await).unwrap(),
-                accounts_before
+                accounts_bound
             );
             // Load the persisted Provider store independently of the live view.
             let persisted =

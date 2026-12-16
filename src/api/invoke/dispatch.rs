@@ -39,9 +39,21 @@ pub(in crate::api) async fn web_invoke_compat(
         )));
     }
 
-    Box::pin(web_invoke_dispatch(&state, &headers, &command, args))
+    let result = Box::pin(web_invoke_dispatch(&state, &headers, &command, args))
         .await
-        .map(Json)
+        .map(Json);
+    match command.as_str() {
+        "fetch_buddy_account_models"
+        | "fetch_devin_account_models"
+        | "fetch_saved_provider_models"
+        | "fetch_oauth_model_menu"
+        | "fetch_models_for_config"
+        | "refresh_oauth_quota"
+        | "refresh_provider_account_usage"
+        | "get_provider_account_usage"
+        | "get_subscription_quota" => result.map_err(ApiError::provider_operation),
+        _ => result,
+    }
 }
 
 async fn web_invoke_requires_session(state: &ServerState, command: &str) -> bool {

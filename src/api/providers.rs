@@ -1037,7 +1037,13 @@ pub(in crate::api) async fn fetch_provider_models(
             provider: None,
         }));
     }
-    let fetched = fetch_provider_models_inner(&state, &execution, input.timeout_ms).await?;
+    let fetched = fetch_provider_catalog(
+        &state,
+        &execution,
+        input.timeout_ms,
+        CatalogAudience::Management,
+    )
+    .await?;
     if input.merge.unwrap_or(false) {
         return Err(ApiError::bad_request(
             "automatic model discovery merge is retired; select a discovered model and save the Provider explicitly",
@@ -3416,6 +3422,9 @@ pub(in crate::api) async fn fetch_provider_models_inner(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::api) enum CatalogAudience {
+    // Only authenticated console operations translate vendor authentication
+    // into a recoverable account error. Signed callers keep their wire status.
+    Management,
     Provider,
     CodexShare,
 }
@@ -3545,7 +3554,7 @@ pub(in crate::api) async fn fetch_provider_catalog(
             ));
         }
         ensure_provider_outbound_allowed(state, execution).await?;
-        return fetch_codebuddy_provider_models(state, execution, timeout_ms).await;
+        return fetch_codebuddy_provider_models(state, execution, timeout_ms, audience).await;
     }
     if stored.provider_type.is_trae()
         || execution.stored.provider_type.trae_driver_id()
@@ -4130,12 +4139,21 @@ pub(in crate::api) async fn bound_devin_catalog(
     Ok(runtime.catalog)
 }
 
-pub(super) async fn fetch_codebuddy_provider_models(
+async fn fetch_codebuddy_provider_models(
     state: &ServerState,
     execution: &proxy::provider_ops::ProviderExecution,
     timeout_ms: Option<u64>,
+    audience: CatalogAudience,
 ) -> Result<ProviderModelsFetchResult, ApiError> {
-    let runtime = bound_buddy_runtime(state, execution, timeout_ms).await?;
+    let runtime = buddy_runtime_for_catalog(state, execution, timeout_ms, audience)
+        .await
+        .map_err(|error| {
+            if audience == CatalogAudience::Management {
+                error.provider_operation()
+            } else {
+                error
+            }
+        })?;
     let provider_type = runtime.provider_type;
     let models = buddy_catalog_models(provider_type, &runtime.catalog);
     Ok(ProviderModelsFetchResult {
@@ -4162,6 +4180,15 @@ pub(super) async fn bound_buddy_runtime(
     state: &ServerState,
     execution: &proxy::provider_ops::ProviderExecution,
     timeout_ms: Option<u64>,
+) -> Result<crate::proxy::codebuddy_runtime::PreparedCodeBuddyRuntime, ApiError> {
+    buddy_runtime_for_catalog(state, execution, timeout_ms, CatalogAudience::Provider).await
+}
+
+async fn buddy_runtime_for_catalog(
+    state: &ServerState,
+    execution: &proxy::provider_ops::ProviderExecution,
+    timeout_ms: Option<u64>,
+    audience: CatalogAudience,
 ) -> Result<crate::proxy::codebuddy_runtime::PreparedCodeBuddyRuntime, ApiError> {
     ensure_provider_outbound_allowed(state, execution).await?;
     let (provider_type, account_id, expected_generation) =
@@ -4208,6 +4235,9 @@ pub(super) async fn bound_buddy_runtime(
                     )
                     .await
                     .map_err(map_managed_account_refresh_error)?;
+            }
+            Err(error) if audience == CatalogAudience::Management => {
+                return Err(buddy_management_api_error(error, provider_type));
             }
             Err(error) => return Err(codebuddy_runtime_api_error(error, provider_type)),
         }
@@ -4268,7 +4298,24 @@ pub(in crate::api) fn buddy_catalog_models(
         .collect()
 }
 
-pub(in crate::api) fn codebuddy_runtime_api_error(
+pub(in crate::api) fn buddy_management_api_error(
+    error: crate::state::CodeBuddyRuntimeError,
+    provider_type: ProviderType,
+) -> ApiError {
+    match error {
+        crate::state::CodeBuddyRuntimeError::Upstream {
+            management_status: Some(status),
+            ..
+        } => ApiError::new(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            "The provider rejected model discovery",
+        ),
+        other => codebuddy_runtime_api_error(other, provider_type),
+    }
+    .provider_operation()
+}
+
+fn codebuddy_runtime_api_error(
     error: crate::state::CodeBuddyRuntimeError,
     provider_type: ProviderType,
 ) -> ApiError {

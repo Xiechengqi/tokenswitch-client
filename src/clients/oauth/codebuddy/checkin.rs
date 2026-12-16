@@ -52,7 +52,23 @@ fn retry_after(value: Option<&str>, now: i64) -> Option<i64> {
 }
 
 fn classify(http: StatusCode, body: &[u8], submit: bool) -> Result<Value, CheckinFailure> {
-    if matches!(http.as_u16(), 401 | 403) {
+    // An entitlement rejection or a rate limit may be wrapped in HTTP 401.
+    // Neither condition can be resolved by rotating the account credential.
+    let parsed = serde_json::from_slice::<Value>(body);
+    let business = parsed.as_ref().ok().and_then(buddy_business_code);
+    if matches!(business, Some(12_005 | 11_212 | 11_216))
+        || business.is_some_and(|code| buddy_business_status(code) == StatusCode::FORBIDDEN)
+        || http == StatusCode::FORBIDDEN
+    {
+        return Err(CheckinFailure::new(CheckinStatus::Error, "access_denied"));
+    }
+    if business.is_some_and(|code| buddy_business_status(code) == StatusCode::TOO_MANY_REQUESTS) {
+        return Err(CheckinFailure::new(
+            CheckinStatus::RetryableError,
+            "rate_limited",
+        ));
+    }
+    if http == StatusCode::UNAUTHORIZED {
         return Err(CheckinFailure::new(
             CheckinStatus::AuthenticationRequired,
             "authentication_required",
@@ -67,8 +83,7 @@ fn classify(http: StatusCode, body: &[u8], submit: bool) -> Result<Value, Checki
     if http.is_server_error() || http == StatusCode::REQUEST_TIMEOUT {
         return Err(uncertain(submit, "upstream_unavailable"));
     }
-    let value: Value =
-        serde_json::from_slice(body).map_err(|_| uncertain(submit, "invalid_response"))?;
+    let value = parsed.map_err(|_| uncertain(submit, "invalid_response"))?;
     let code = value
         .get("code")
         .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
@@ -77,7 +92,10 @@ fn classify(http: StatusCode, body: &[u8], submit: bool) -> Result<Value, Checki
     let message = string_at(&value, &["/message", "/msg"])
         .unwrap_or_default()
         .to_lowercase();
-    if matches!(code, 401 | 403)
+    if code == 403 {
+        return Err(CheckinFailure::new(CheckinStatus::Error, "access_denied"));
+    }
+    if code == 401
         || message.contains("token expired")
         || message.contains("token已过期")
         || message.contains("token失效")
@@ -303,6 +321,21 @@ mod tests {
             .status,
             CheckinStatus::Error
         );
+    }
+
+    #[test]
+    fn checkin_license_and_rate_limits_never_trigger_oauth_refresh() {
+        for (http, body, expected) in [
+            (403, r#"{"code":403}"#, "access_denied"),
+            (200, r#"{"code":11212}"#, "access_denied"),
+            (401, r#"{"code":12005}"#, "access_denied"),
+            (401, r#"{"code":14003}"#, "rate_limited"),
+        ] {
+            let failure =
+                classify(StatusCode::from_u16(http).unwrap(), body.as_bytes(), false).unwrap_err();
+            assert_ne!(failure.status, CheckinStatus::AuthenticationRequired);
+            assert_eq!(failure.message, expected);
+        }
     }
 
     #[test]

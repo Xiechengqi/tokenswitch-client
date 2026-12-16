@@ -857,6 +857,8 @@ pub(in crate::api) struct CancelQoderDeviceLoginResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct StartCodeBuddyLoginRequest {
+    pub(in crate::api) account_id: Option<String>,
+    pub(in crate::api) auth_identity_generation: Option<u64>,
     pub(in crate::api) site: String,
 }
 

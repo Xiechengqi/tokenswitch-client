@@ -371,6 +371,42 @@ impl ApiError {
         Self::new(StatusCode::UNAUTHORIZED, error.into())
     }
 
+    /// Only an invalid console credential should initiate a Web session renewal.
+    /// Called at management boundaries after checking the administrator, never
+    /// by signed discovery or inference.
+    pub(crate) fn provider_operation(mut self) -> Self {
+        if self.code == Some("tokenswitch_auth_error") {
+            return self;
+        }
+        if self.status == StatusCode::UNAUTHORIZED {
+            return Self::unprocessable_code(
+                "provider_reauthorization_required",
+                "The provider account requires reauthorization",
+            );
+        }
+        if self.code.is_none() {
+            self.code = match self.status {
+                StatusCode::TOO_MANY_REQUESTS => Some("provider_rate_limited"),
+                StatusCode::FORBIDDEN => Some("provider_access_denied"),
+                StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => {
+                    Some("provider_upstream_unavailable")
+                }
+                _ => None,
+            };
+        }
+        self
+    }
+
+    pub(crate) fn provider_login_flow(self) -> Self {
+        if self.status == StatusCode::UNAUTHORIZED && self.code != Some("tokenswitch_auth_error") {
+            return Self::unprocessable_code(
+                "provider_oauth_flow_expired",
+                "The provider authorization flow is unavailable. Start sign-in again.",
+            );
+        }
+        self.provider_operation()
+    }
+
     pub(crate) fn forbidden(error: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, error.into())
     }
@@ -970,7 +1006,7 @@ pub(crate) fn map_qoder_client_error(
 
 pub(crate) fn map_codebuddy_client_error(error: CodeBuddyClientError) -> ApiError {
     ApiError::new(
-        StatusCode::from_u16(error.status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+        error.management_status(),
         super::providers::redact_provider_test_error(&error.message),
     )
 }

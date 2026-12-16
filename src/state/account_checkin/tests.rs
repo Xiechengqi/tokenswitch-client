@@ -191,6 +191,155 @@ async fn state_with(account: &Account) -> ServerState {
     state
 }
 
+async fn bind(state: &ServerState, app: AppKind) {
+    state
+        .mutate_providers_immediate(move |providers| {
+            providers.upsert_with_resource(
+                app,
+                Provider {
+                    id: format!("fixture-{}", app.as_str()),
+                    name: "WorkBuddy".into(),
+                    settings_config: json!({"modelMapping":{"mode":"passthrough"}}),
+                    category: None,
+                    meta: Some(ProviderMeta {
+                        provider_type: Some("workbuddy_oauth".into()),
+                        auth_binding: Some(AuthBinding {
+                            source: Some("account_store".into()),
+                            auth_provider: Some("workbuddy_oauth".into()),
+                            account_id: Some("checkin-cn".into()),
+                            auth_identity_generation: Some(1),
+                        }),
+                        ..Default::default()
+                    }),
+                    extra: Default::default(),
+                },
+                ProviderResourceMetadata {
+                    profile_id: Some(
+                        ProfileId::parse(format!("{}.workbuddy_oauth", app.as_str())).unwrap(),
+                    ),
+                    profile_schema_revision: Some(1),
+                    ..Default::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn checkin_defaults_follow_saved_bindings_and_preserve_explicit_policy() {
+    let (url, observed, task) = mock(
+        vec![(
+            STATUS,
+            200,
+            json!({"code":0,"data":{"todayCheckedIn":true}}),
+        )],
+        false,
+    )
+    .await;
+    let a = account(&url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    let default = state.account_checkin_view(&a.id, 1).await.unwrap();
+    assert!(default.enabled && default.effective_enabled);
+    assert_eq!(default.time, "09:00");
+    assert_eq!(default.revision, 0);
+    assert!(default.next_scheduled_at.is_some());
+    assert!(
+        AccountStore::load_or_default(&state.config_dir)
+            .unwrap()
+            .buddy_checkins[&a.id]
+            .enabled
+    );
+    // A manual-only legacy receipt is migrated without losing today's confirmation.
+    let done = state.run_account_checkin(a.id.clone(), 1).await.unwrap();
+    assert!(done.today_checked_in);
+    state
+        .mutate_accounts_immediate(|s| s.buddy_checkins.get_mut(&a.id).unwrap().enabled = false)
+        .await
+        .unwrap();
+    bind(&state, AppKind::Codex).await;
+    let store = state.accounts_snapshot().await;
+    assert_eq!(store.buddy_checkins.len(), 1);
+    assert!(store.buddy_checkins[&a.id].enabled);
+    let same = state.execute_account_checkin(&a.id, 1, true).await.unwrap();
+    assert!(same.today_checked_in);
+    assert_eq!(same.attempts_today, 1);
+    assert_eq!(same.last_confirmed_at, done.last_confirmed_at);
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS]);
+    state
+        .mutate_providers_immediate(|p| p.providers.pop())
+        .await
+        .unwrap();
+    assert!(
+        state
+            .account_checkin_view(&a.id, 1)
+            .await
+            .unwrap()
+            .effective_enabled
+    );
+    state
+        .mutate_providers_immediate(|p| p.providers.clear())
+        .await
+        .unwrap();
+    let paused = state.account_checkin_view(&a.id, 1).await.unwrap();
+    assert!(paused.enabled && !paused.effective_enabled);
+    assert_eq!(paused.pause_reason, Some("unbound"));
+    assert!(paused.next_scheduled_at.is_none());
+    state
+        .set_account_checkin_policy(&a.id, 1, 0, false, "11:20")
+        .await
+        .unwrap();
+    bind(&state, AppKind::Claude).await;
+    let disabled = state.account_checkin_view(&a.id, 1).await.unwrap();
+    assert!(!disabled.enabled && !disabled.effective_enabled);
+    assert_eq!(disabled.time, "11:20");
+    assert_eq!(disabled.revision, 1);
+    assert!(disabled.today_checked_in);
+    task.abort();
+}
+
+#[tokio::test]
+async fn checkin_worker_migrates_legacy_bindings_without_browser_or_network_when_revoked() {
+    let (url, observed, task) = mock(vec![], false).await;
+    let a = account(&url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    bind(&state, AppKind::Codex).await;
+    state
+        .mutate_accounts_immediate(|s| {
+            s.buddy_checkins.clear();
+            s.mark_native_refresh_failure_with_relogin_hint(
+                &a.id,
+                "revoked".into(),
+                crate::domain::accounts::oauth::OAuthErrorKind::InvalidGrant,
+                true,
+            );
+        })
+        .await
+        .unwrap();
+    spawn_account_checkin(state.clone());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !state
+            .accounts_snapshot()
+            .await
+            .buddy_checkins
+            .contains_key(&a.id)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    state.begin_shutdown();
+    let snapshot = AccountStore::load_or_default(&state.config_dir).unwrap();
+    assert_eq!(snapshot.buddy_checkins.len(), 1);
+    assert!(snapshot.buddy_checkins[&a.id].enabled);
+    assert_eq!(snapshot.buddy_checkins[&a.id].attempts, 0);
+    assert!(observed.paths.lock().unwrap().is_empty());
+    task.abort();
+}
+
 async fn release_retry(state: &ServerState, id: &str) {
     state
         .mutate_accounts_immediate(|s| {
@@ -312,7 +461,7 @@ async fn checkin_unknown_recovers_via_status_without_duplicate_post() {
     assert!(state.run_account_checkin(a.id.clone(), 1).await.is_err());
     release_retry(&state, &a.id).await;
     // Automatic maintenance reconciles a manual uncertain intent even though
-    // the opt-in remains off; it must not issue another daily-checkin POST.
+    // the account has no binding; it must not issue another daily-checkin POST.
     let recovered = state.execute_account_checkin(&a.id, 1, true).await.unwrap();
     assert!(recovered.today_checked_in);
     assert_eq!(
@@ -373,7 +522,7 @@ async fn checkin_concurrent_clicks_and_disconnected_callers_keep_one_owned_task(
 
 #[tokio::test]
 async fn checkin_recreation_or_disabled_policy_prevents_stale_post() {
-    for recreate in [true, false] {
+    for change in ["recreate", "disable", "unbind"] {
         let (url, observed, task) = mock(
             vec![(
                 STATUS,
@@ -385,8 +534,18 @@ async fn checkin_recreation_or_disabled_policy_prevents_stale_post() {
         .await;
         let a = account(&url);
         let state = state_with(&a).await;
+        bind(&state, AppKind::Claude).await;
         state
             .set_account_checkin_policy(&a.id, 1, 0, true, "00:00")
+            .await
+            .unwrap();
+        // Force an elapsed lease even during the first jittered minute after midnight.
+        state
+            .mutate_accounts_immediate(|s| {
+                let r = s.buddy_checkins.get_mut(&a.id).unwrap();
+                r.begin(now_ms_i64());
+                r.next_retry_at = Some(1);
+            })
             .await
             .unwrap();
         let run = tokio::spawn({
@@ -394,13 +553,23 @@ async fn checkin_recreation_or_disabled_policy_prevents_stale_post() {
             let id = a.id.clone();
             async move { state.execute_account_checkin(&id, 1, true).await }
         });
-        observed.pause.as_ref().unwrap().0.notified().await;
-        if recreate {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            observed.pause.as_ref().unwrap().0.notified(),
+        )
+        .await
+        .unwrap();
+        if change == "recreate" {
             state
                 .mutate_accounts_immediate(|s| {
                     s.delete(&a.id);
                     s.upsert(input(&a));
                 })
+                .await
+                .unwrap();
+        } else if change == "unbind" {
+            state
+                .mutate_providers_immediate(|s| s.providers.clear())
                 .await
                 .unwrap();
         } else {
@@ -411,10 +580,10 @@ async fn checkin_recreation_or_disabled_policy_prevents_stale_post() {
         }
         observed.pause.as_ref().unwrap().1.notify_one();
         let result = run.await.unwrap();
-        if recreate {
+        if change == "recreate" {
             assert!(result.is_err());
         } else {
-            assert!(!result.unwrap().enabled);
+            assert!(!result.unwrap().effective_enabled);
         }
         assert_eq!(*observed.paths.lock().unwrap(), [STATUS]);
         task.abort();
@@ -657,6 +826,7 @@ async fn checkin_regular_quota_refresh_resolves_pending_resource_marker() {
 async fn checkin_relogin_resumes_schedule_without_resetting_daily_budget() {
     let a = account("http://127.0.0.1:9");
     let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
     state
         .set_account_checkin_policy(&a.id, 1, 0, true, "00:00")
         .await
@@ -674,6 +844,21 @@ async fn checkin_relogin_resumes_schedule_without_resetting_daily_budget() {
                 None,
             );
             assert!(!record.due(&a, now_ms_i64()));
+            store.mark_native_refresh_failure_with_relogin_hint(
+                &a.id,
+                "invalid grant".into(),
+                crate::domain::accounts::oauth::OAuthErrorKind::InvalidGrant,
+                true,
+            );
+        })
+        .await
+        .unwrap();
+    let paused = state.account_checkin_view(&a.id, 1).await.unwrap();
+    assert_eq!(paused.pause_reason, Some("needs_relogin"));
+    assert!(paused.enabled && !paused.effective_enabled);
+    assert!(paused.next_scheduled_at.is_none());
+    state
+        .mutate_accounts_immediate(|store| {
             let mut rotated = a.clone();
             rotated.access_token = Some("fixture-reauthorized".into());
             store.upsert(input(&rotated));
@@ -682,6 +867,8 @@ async fn checkin_relogin_resumes_schedule_without_resetting_daily_budget() {
         .unwrap();
     let store = state.accounts_snapshot().await;
     let record = &store.buddy_checkins[&a.id];
-    assert!(record.due(&store.accounts[0], now_ms_i64()));
+    let resumed = state.account_checkin_view(&a.id, 1).await.unwrap();
+    assert!(resumed.effective_enabled);
+    assert!(record.due(&store.accounts[0], resumed.next_scheduled_at.unwrap()));
     assert_eq!(record.attempts, 1);
 }

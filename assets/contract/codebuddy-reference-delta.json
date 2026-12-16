@@ -2283,13 +2283,17 @@
   "workBuddyCheckinExtension": {
     "id": "WORKBUDDY-CN-CHECKIN-01",
     "authorization": "explicit_user_requested_implementation_2026-11-04",
+    "defaultPolicyAuthorization": "explicit_user_requested_provider_settings_default_on_2026-12-16",
     "historicalRejection": "CB-R2 remains immutable; this explicit account-maintenance extension supersedes daily-checkin exclusion only for the scope below",
     "scope": {
       "providerType": "workbuddy_oauth",
       "site": "cn",
       "account": "personal",
       "ownership": "account",
-      "defaultEnabled": false,
+      "defaultEnabled": true,
+      "requiresActiveProviderBinding": true,
+      "preserveExplicitPolicy": true,
+      "settingsLocation": "provider_configuration",
       "defaultTime": "09:00",
       "timezone": "Asia/Shanghai",
       "inferencePath": false,
@@ -2361,6 +2365,8 @@
       {
         "path": "src/state/account_checkin/tests.rs",
         "anchors": [
+          "checkin_defaults_follow_saved_bindings_and_preserve_explicit_policy",
+          "checkin_relogin_resumes_schedule_without_resetting_daily_budget",
           "checkin_unknown_recovers_via_status_without_duplicate_post",
           "checkin_concurrent_clicks_and_disconnected_callers_keep_one_owned_task",
           "checkin_records_survive_json_and_sqlite_with_pending_recovery",
@@ -2373,6 +2379,14 @@
           "loads cached state once",
           "saves an explicit opt-in",
           "manual completion updates both views"
+        ]
+      },
+      {
+        "path": "web-src/src/server/providers/bundles/BuddyLoginSite.test.tsx",
+        "anchors": [
+          "keeps the default-on check-in controls only in provider settings",
+          "keeps check-in out of the authentication center",
+          "skips discovery while revoked"
         ]
       }
     ],

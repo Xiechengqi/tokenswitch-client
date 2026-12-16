@@ -32,14 +32,21 @@ export interface WorkBuddyCheckinView {
   time: string;
   timezone: string;
   revision: number;
+  effectiveEnabled?: boolean;
+  pauseReason?: string | null;
+  nextScheduledAt?: number | null;
+  lastAttemptAt?: number | null;
+  lastConfirmedAt?: number | null;
+  lastErrorCode?: string | null;
+  attemptsToday?: number;
   todayCheckedIn: boolean;
   pending: boolean;
   lastResult: { status: WorkBuddyCheckinStatus; atMs: number; message: string } | null;
   nextRetryAt: number | null;
   quotaPending: boolean;
 }
-export function authGetCheckin(accountId: string, authIdentityGeneration: number) {
-  return invokeCommand<WorkBuddyCheckinView>("auth_get_checkin", { accountId, authIdentityGeneration });
+export function authGetCheckin(accountId: string, authIdentityGeneration: number, signal?: AbortSignal) {
+  return invokeCommand<WorkBuddyCheckinView>("auth_get_checkin", { accountId, authIdentityGeneration }, { signal });
 }
 export function authSetCheckinPolicy(accountId: string, authIdentityGeneration: number, revision: number, enabled: boolean, time: string) {
   return invokeCommand<WorkBuddyCheckinView>("auth_set_checkin_policy", { accountId, authIdentityGeneration, revision, enabled, time });
@@ -85,6 +92,8 @@ export interface ManagedAuthAccount {
   displayName?: string | null;
   subscriptionLevel?: string | null;
   requiresReauthorization?: boolean;
+  reauthorizationReason?: "invalid_grant" | "authorization_required";
+  reauthorizationSinceMs?: number | null;
   avatar_url: string | null;
   authenticated_at: number;
   is_default: boolean;
@@ -341,6 +350,7 @@ export async function authStartLogin(
   qoderSite?: QoderSite | null,
   codeBuddySite?: CodeBuddySite | null,
   accountId?: string | null,
+  authIdentityGeneration?: number,
 ): Promise<ManagedAuthDeviceCodeResponse> {
   if (shouldBlockLocalCallbackAuthInClientWeb(authProvider)) {
     throw new Error(localCallbackAuthBlockedMessage());
@@ -352,6 +362,7 @@ export async function authStartLogin(
     kiroLoginProvider: kiroLoginProvider || null,
     qoderSite: qoderSite || null,
     ...(codeBuddySite ? { codeBuddySite } : {}),
+    ...(authIdentityGeneration != null ? { authIdentityGeneration } : {}),
     ...(accountId ? { accountId } : {}),
   });
 }

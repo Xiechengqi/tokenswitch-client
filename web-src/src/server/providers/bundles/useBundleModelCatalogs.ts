@@ -71,7 +71,9 @@ export function useBundleModelCatalogs(
     return usesSharedOAuthMenu ? { control: oauthModelMenu, apps, purpose } : undefined;
   }
   const buddyCatalog = useBuddyModelCatalog(
-    managedProviderType, draft.accountId, catalogGeneration, active,
+    managedProviderType, draft.accountId,
+    catalogAccount && !catalogAccount.requiresReauthorization ? catalogGeneration : undefined,
+    active,
   );
   const zenCatalog = useZenModelCatalog(
     family.familyId,

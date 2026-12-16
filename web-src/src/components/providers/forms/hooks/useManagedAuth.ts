@@ -20,6 +20,7 @@ interface ManagedAuthStartParams {
   qoderSite?: QoderSite | null;
   codeBuddySite?: CodeBuddySite | null;
   accountId?: string | null;
+  authIdentityGeneration?: number;
 }
 
 interface ManagedAuthCallbackParams {
@@ -138,6 +139,7 @@ export function useManagedAuth(
         params.qoderSite,
         params.codeBuddySite,
         params.accountId,
+        ...(params.authIdentityGeneration == null ? [] : [params.authIdentityGeneration]),
       ),
     onSuccess: async (response, params) => {
       const generation = params.operationGeneration;
@@ -388,6 +390,7 @@ export function useManagedAuth(
         qoderSite?: QoderSite | null;
         codeBuddySite?: CodeBuddySite | null;
         accountId?: string | null;
+        authIdentityGeneration?: number;
       },
     ) => {
       const activeDeviceCode = deviceCode?.device_code;
@@ -406,6 +409,7 @@ export function useManagedAuth(
         qoderSite: options?.qoderSite,
         codeBuddySite: options?.codeBuddySite,
         accountId: options?.accountId,
+        authIdentityGeneration: options?.authIdentityGeneration,
       });
     },
     [

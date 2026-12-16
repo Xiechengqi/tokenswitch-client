@@ -1,4 +1,5 @@
 use super::*;
+use crate::clients::oauth::codebuddy::BuddyReauthorizationTarget;
 use axum::response::Html;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -1849,7 +1850,61 @@ pub(in crate::api) async fn persist_completed_device_login(
     provider_type: ProviderType,
     device_code: &str,
     principal_id: &str,
+    account_input: UpsertAccountInput,
+) -> Result<Account, ApiError> {
+    persist_device_login(
+        state,
+        provider_type,
+        device_code,
+        principal_id,
+        account_input,
+        None,
+    )
+    .await
+}
+
+fn buddy_reauthorization_mismatch() -> ApiError {
+    ApiError::conflict_code(
+        "provider_reauthorization_mismatch",
+        "Authorization must match the original account, site and current credentials",
+    )
+}
+
+fn bind_buddy_reauthorization(
+    store: &crate::domain::accounts::store::AccountStore,
+    input: &mut UpsertAccountInput,
+    target: &BuddyReauthorizationTarget,
+) -> Result<(), ApiError> {
+    use crate::domain::codebuddy::CodeBuddyAccountProfile;
+    let account = store
+        .find_for_provider(input.provider_type, Some(&target.id))
+        .filter(|a| {
+            a.auth_identity_generation == target.generation
+                && a.token_refresh_generation == target.token_generation
+                && store.account_incarnation(&a.id) == Some(target.incarnation)
+        })
+        .ok_or_else(buddy_reauthorization_mismatch)?;
+    let current = CodeBuddyAccountProfile::parse_for(input.provider_type, account.profile.as_ref())
+        .map_err(|_| buddy_reauthorization_mismatch())?;
+    let returned = CodeBuddyAccountProfile::parse_for(input.provider_type, input.profile.as_ref())
+        .map_err(|_| buddy_reauthorization_mismatch())?;
+    if current.site != returned.site
+        || current.uid != returned.uid
+        || current.enterprise_id != returned.enterprise_id
+    {
+        return Err(buddy_reauthorization_mismatch());
+    }
+    input.id = Some(target.id.clone());
+    Ok(())
+}
+
+async fn persist_device_login(
+    state: &ServerState,
+    provider_type: ProviderType,
+    device_code: &str,
+    principal_id: &str,
     mut account_input: UpsertAccountInput,
+    target: Option<BuddyReauthorizationTarget>,
 ) -> Result<Account, ApiError> {
     if account_input.provider_type != provider_type {
         return Err(ApiError::bad_gateway(format!(
@@ -1877,7 +1932,9 @@ pub(in crate::api) async fn persist_completed_device_login(
             if let Some(subject) = verified_codex_subject.as_deref() {
                 reuse_existing_codex_subject_account(store, &mut account_input, subject);
             }
-            if provider_type.is_buddy_oauth() {
+            if let Some(target) = &target {
+                bind_buddy_reauthorization(store, &mut account_input, target)?;
+            } else if provider_type.is_buddy_oauth() {
                 reuse_existing_codebuddy_identity_account(store, &mut account_input);
             }
             if provider_type.is_trae() {
@@ -2555,11 +2612,44 @@ pub(in crate::api) async fn start_buddy_login(
     let principal = require_web_admin_session(&state, &headers).await?;
     let site = crate::domain::codebuddy::CodeBuddySite::parse(&input.site)
         .map_err(ApiError::bad_request)?;
+    let reauthorization = match (input.account_id, input.auth_identity_generation) {
+        (Some(id), Some(generation)) => {
+            let accounts = state.accounts.read().await;
+            let account = accounts
+                .find_for_provider(provider_type, Some(&id))
+                .filter(|a| a.auth_identity_generation == generation)
+                .ok_or_else(buddy_reauthorization_mismatch)?;
+            let profile = crate::domain::codebuddy::CodeBuddyAccountProfile::parse_for(
+                provider_type,
+                account.profile.as_ref(),
+            )
+            .map_err(|_| buddy_reauthorization_mismatch())?;
+            if profile.site != site {
+                return Err(buddy_reauthorization_mismatch());
+            }
+            Some(BuddyReauthorizationTarget {
+                incarnation: accounts
+                    .account_incarnation(&id)
+                    .ok_or_else(buddy_reauthorization_mismatch)?,
+                token_generation: account.token_refresh_generation,
+                id,
+                generation,
+            })
+        }
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::bad_request(
+                "reauthorization requires accountId and authIdentityGeneration",
+            ))
+        }
+    };
     let now = now_ms() as i64;
-    let (login, flow) =
+    let (login, mut flow) =
         crate::clients::oauth::codebuddy::start_login_for_product(provider_type, site, now)
             .await
-            .map_err(map_codebuddy_client_error)?;
+            .map_err(map_codebuddy_client_error)
+            .map_err(ApiError::provider_login_flow)?;
+    flow.reauthorization = reauthorization;
     let managed_auth_operation = state.lock_managed_auth_operations().await;
     if !state
         .try_bind_device_flow_principal_bounded(
@@ -2643,11 +2733,15 @@ pub(in crate::api) async fn poll_buddy_login(
         now,
         "CodeBuddy",
     )
-    .await?;
+    .await
+    .map_err(ApiError::provider_login_flow)?;
     let lease = state
         .begin_codebuddy_login_poll(&input.flow_id, now)
         .await
-        .ok_or_else(|| ApiError::unauthorized("CodeBuddy login flow is expired or unknown"))?;
+        .ok_or_else(|| {
+            ApiError::unauthorized("CodeBuddy login flow is expired or unknown")
+                .provider_login_flow()
+        })?;
     let result = match lease {
         crate::clients::oauth::codebuddy::CodeBuddyLoginPollLease::Ready(flow) => {
             match crate::clients::oauth::codebuddy::poll_login(&flow, now).await {
@@ -2659,7 +2753,8 @@ pub(in crate::api) async fn poll_buddy_login(
                     {
                         return Err(ApiError::unauthorized(
                             "CodeBuddy login flow was cancelled while polling",
-                        ));
+                        )
+                        .provider_login_flow());
                     }
                     result
                 }
@@ -2685,7 +2780,7 @@ pub(in crate::api) async fn poll_buddy_login(
                             .fail_codebuddy_login_poll(&input.flow_id, false, completed_at)
                             .await;
                     }
-                    return Err(map_codebuddy_client_error(error));
+                    return Err(map_codebuddy_client_error(error).provider_login_flow());
                 }
             }
         }
@@ -2721,14 +2816,33 @@ pub(in crate::api) async fn poll_buddy_login(
     let account_input = result.account_input.clone().ok_or_else(|| {
         ApiError::bad_gateway("CodeBuddy login flow completed without an account")
     })?;
-    let account = persist_completed_device_login(
+    let account = persist_device_login(
         &state,
         provider_type,
         &input.flow_id,
         &principal_id,
         account_input,
+        result.reauthorization,
     )
-    .await?;
+    .await
+    .map_err(ApiError::provider_login_flow);
+    if account
+        .as_ref()
+        .is_err_and(|e| e.code == Some("provider_reauthorization_mismatch"))
+    {
+        // A different principal must never be saved as a side effect of repair.
+        let guard = state.lock_managed_auth_operations().await;
+        state
+            .remove_device_flow_for_principal_under_managed_auth_guard(
+                &guard,
+                provider_type,
+                &input.flow_id,
+                &principal_id,
+                now_ms() as i64,
+            )
+            .await;
+    }
+    let account = account?;
     Ok(Json(PollCodeBuddyLoginResponse {
         ok: true,
         pending: false,
@@ -3682,7 +3796,8 @@ pub(in crate::api) async fn refresh_account(
                 existing.auth_identity_generation,
             )
             .await
-            .map_err(map_account_managed_refresh_error)?;
+            .map_err(map_account_managed_refresh_error)
+            .map_err(|error| account_management_error(existing.provider_type, error))?;
         let account = state
             .find_account_by_id(&id)
             .await
@@ -3750,6 +3865,14 @@ pub(in crate::api) fn account_refresh_api_error(error: AccountRefreshFailure) ->
         oauth_error_public_message(error.kind),
     )
     .with_retry_after_ms(error.retry_after_ms)
+}
+
+fn account_management_error(product: ProviderType, error: ApiError) -> ApiError {
+    if product.is_buddy_oauth() {
+        error.provider_operation()
+    } else {
+        error
+    }
 }
 
 pub(in crate::api) fn map_account_managed_refresh_error(
@@ -3972,7 +4095,8 @@ pub(in crate::api) async fn account_quota(
             existing.auth_identity_generation,
         )
         .await
-        .map_err(map_account_managed_refresh_error)?;
+        .map_err(map_account_managed_refresh_error)
+        .map_err(|error| account_management_error(existing.provider_type, error))?;
     let mut waited_for_in_flight = false;
     let mut quota_refresh_guard = match state
         .account_refresh_locks
@@ -4004,14 +4128,17 @@ pub(in crate::api) async fn account_quota(
         != existing.auth_identity_generation
         || active_account.token_refresh_generation != existing.token_refresh_generation;
     if let Some(failure) = quota_refresh_guard.coalesced_quota_failure_for(&active_account) {
-        return Err(ApiError::new(
-            StatusCode::from_u16(failure.status_code).unwrap_or(StatusCode::BAD_GATEWAY),
-            failure
-                .public_message
-                .as_deref()
-                .unwrap_or_else(|| oauth_error_public_message(failure.kind)),
-        )
-        .with_retry_after_ms(failure.retry_after_ms));
+        return Err(account_management_error(
+            existing.provider_type,
+            ApiError::new(
+                StatusCode::from_u16(failure.status_code).unwrap_or(StatusCode::BAD_GATEWAY),
+                failure
+                    .public_message
+                    .as_deref()
+                    .unwrap_or_else(|| oauth_error_public_message(failure.kind)),
+            )
+            .with_retry_after_ms(failure.retry_after_ms),
+        ));
     }
     ensure_managed_account_outbound_allowed(&state, &active_account).await?;
     if waited_for_in_flight && quota_refresh_satisfied_by_in_flight(&existing, &active_account) {
@@ -4072,7 +4199,8 @@ pub(in crate::api) async fn account_quota(
         state
             .recover_quota_credential(&active_account, quota_incarnation, true)
             .await
-            .map_err(map_account_managed_refresh_error)?;
+            .map_err(map_account_managed_refresh_error)
+            .map_err(|error| account_management_error(existing.provider_type, error))?;
         quota_refresh_guard = state
             .account_refresh_locks
             .lock(existing.provider_type, &existing.id)
@@ -4176,7 +4304,10 @@ pub(in crate::api) async fn account_quota(
                 .refresh_account_runtime_metadata_if_changed(&account_before_refresh, &updated)
                 .await
                 .map_err(ApiError::internal)?;
-            Err(ApiError::new(status, public_error))
+            Err(account_management_error(
+                existing.provider_type,
+                ApiError::new(status, public_error),
+            ))
         }
     }
 }
@@ -4208,6 +4339,12 @@ pub(in crate::api) async fn ensure_managed_account_outbound_allowed(
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "managed account credentials are waiting for durable persistence",
+        ));
+    }
+    if account.provider_type.is_buddy_oauth() && account.needs_relogin {
+        return Err(ApiError::unprocessable_code(
+            "provider_reauthorization_required",
+            "The provider account requires reauthorization",
         ));
     }
     if account.provider_type == ProviderType::CodexOAuth {
@@ -4337,6 +4474,44 @@ mod tests {
 
     use super::*;
     use crate::domain::accounts::oauth::{OAuthHttpRequest, OAuthRequestBodyFormat};
+
+    #[test]
+    fn buddy_reauthorization_requires_the_original_principal_and_account_instance() {
+        use crate::domain::accounts::store::AccountStore;
+        let mut store = AccountStore::default();
+        let original: UpsertAccountInput = serde_json::from_value(json!({
+            "id": "legacy-account", "providerType": "workbuddy_oauth", "accessToken": "fixture",
+            "profile": {"uid":"owner", "site":"cn", "domain":"www.codebuddy.cn"}
+        }))
+        .unwrap();
+        let current = store.upsert(original.clone());
+        let target = BuddyReauthorizationTarget {
+            id: current.id.clone(),
+            generation: current.auth_identity_generation,
+            incarnation: store.account_incarnation(&current.id).unwrap(),
+            token_generation: current.token_refresh_generation,
+        };
+        let mut returned = original.clone();
+        returned.id = Some("new-login-id".into());
+        returned.access_token = Some("rotated".into());
+        bind_buddy_reauthorization(&store, &mut returned, &target).unwrap();
+        assert_eq!(returned.id, original.id);
+        for (field, value) in [
+            ("uid", "another"),
+            ("enterpriseId", "another"),
+            ("site", "intl"),
+        ] {
+            let mut mismatch = returned.clone();
+            mismatch.profile.as_mut().unwrap()[field] = json!(value);
+            let error = bind_buddy_reauthorization(&store, &mut mismatch, &target).unwrap_err();
+            assert_eq!(error.code, Some("provider_reauthorization_mismatch"));
+        }
+        store.upsert(returned.clone());
+        assert!(bind_buddy_reauthorization(&store, &mut returned, &target).is_err());
+        store.delete(&current.id);
+        store.upsert(original);
+        assert!(bind_buddy_reauthorization(&store, &mut returned, &target).is_err());
+    }
 
     fn account_api_test_state(name: &str) -> ServerState {
         account_api_test_state_with_port(name, 0)

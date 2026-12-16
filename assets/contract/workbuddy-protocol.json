@@ -120,8 +120,9 @@
   },
   "dailyCheckinExtension": {
     "referenceContract": "assets/contract/codebuddy-reference-delta.json#workBuddyCheckinExtension",
-    "scope": "cn_personal_account_opt_in",
-    "defaultEnabled": false,
+    "scope": "cn_personal_account_active_provider_binding",
+    "defaultEnabled": true,
+    "preserveExplicitPolicy": true,
     "liveState": "live_pending"
   },
   "realAcceptanceV3": {

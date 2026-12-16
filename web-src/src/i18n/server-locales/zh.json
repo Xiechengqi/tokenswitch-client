@@ -2300,15 +2300,13 @@
     "loadError": "签到状态读取失败",
     "reload": "重试",
     "unsupported": "每日签到仅支持中国站个人 WorkBuddy 账号",
-    "unsupportedProvider": "CodeBuddy 暂不支持每日签到；目前仅支持中国站个人 WorkBuddy 账号。",
     "bindingUnavailable": "每日签到：绑定账号不可用或已变更，请重新选择账号。",
-    "selectAccount": "每日签到：选择中国站个人 WorkBuddy 账号后可配置。",
     "auto": "自动签到",
     "time": "签到时间",
     "timezone": "北京时间",
     "save": "保存时间",
     "now": "立即签到",
-    "hint": "按账号独立保存，无需保存供应商；同账号的所有供应商和分享共用。默认关闭，每日执行一次，奖励以实际资源包为准。",
+    "hint": "中国站个人账号首次绑定后默认每天北京时间 09:00 签到。设置单独保存，同一账号的所有供应商共享，奖励以实际到账为准。",
     "actionError": "操作未完成，请刷新状态后重试。账号或策略变更、重试等待期间会拒绝重复操作。",
     "quotaPending": "额度待刷新",
     "scheduled": "每日 {{time}} 北京时间",
@@ -2324,6 +2322,27 @@
       "unknown": "结果待确认",
       "pending": "处理中，等待确认",
       "unconfirmed": "今日状态待确认"
-    }
+    },
+    "saveBinding": "保存供应商并绑定中国站个人账号后可配置。首次绑定默认启用，每天北京时间 09:00 签到。",
+    "pausedAuth": "自动签到已暂停，重新授权后恢复",
+    "pausedBinding": "当前没有启用的供应商绑定，自动签到已暂停",
+    "lastAttempt": "上次尝试 {{time}}，今日 {{count}} 次",
+    "lastConfirmed": "最近确认 {{time}}",
+    "next": "下次执行 {{time}}",
+    "lastError": "最近错误 {{code}}",
+    "due": "已到计划时间，等待调度",
+    "exhausted": "今日已达 6 次尝试上限，请明天再试。"
+  },
+  "buddyAuth": {
+    "required": "供应商账号需要重新授权",
+    "repairHint": "请在{{site}}使用原账号 {{account}} 登录。授权后会自动恢复服务并保留当前配置。",
+    "reauthorize": "重新授权原账号",
+    "revokedAt": "上游于 {{time}} 拒绝续期",
+    "failedAt": "授权失效时间 {{time}}",
+    "mismatch": "账号、站点或凭据已变更。原绑定已保留，请核对账号后重新授权。",
+    "expired": "供应商授权流程已过期或已取消，请重新发起。",
+    "accessDenied": "供应商拒绝访问，请核对账号权限或套餐。",
+    "rateLimited": "供应商请求受限，请稍后重试。",
+    "unavailable": "供应商暂时不可用，请稍后重试。"
   }
 }

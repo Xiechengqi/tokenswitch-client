@@ -125,7 +125,19 @@ Chat 请求若携带 `powered by / built on …`、`DeepSeek Harness Web GUI` �
 
 ## 中国站个人账号每日签到
 
-认证中心和 Provider 编辑页的“上游连接”均提供 WorkBuddy Account 的自动签到开关、`HH:mm` 时间和“立即签到”，默认关闭、09:00、`Asia/Shanghai`。签到设置按账号独立保存，无需保存 Provider；同账号绑定多个 Claude/Codex/Gemini Provider 或 Share 仍只有一个策略、任务和结果，两个入口共享状态。未选账号、绑定失效或状态读取失败时显示说明，不对替换账号操作；新登录站点偏好不改变绑定账号的签到资格。国际站、CodeBuddy、企业账号显示不支持，不向签到接口试探；Router 无新增签到操作。
+供应商配置页在“上游连接”下方单独显示“每日签到”。该区提供开关、`HH:mm` 时间和“立即签到”，供应商列表仅显示摘要。认证中心和 OAuth 登录组件没有签到操作。操作按账号单独保存。同一账号的 Claude、Codex、Gemini 供应商和分享共用策略、尝试次数和确认结果。新增、复制或更改绑定时先保存供应商，页面只允许操作已保存且身份版本匹配的账号。仅打开页面不会写策略或发起签到。
+
+首次保存并启用中国站个人 WorkBuddy 绑定后，默认每天北京时间 09:00 自动签到。后台启动、恢复或前次写入中断后也按保存的绑定补齐策略。没有策略或仅有手动记录（`revision = 0`）的账号采用默认值，保留历史、待确认状态和当日预算。显式保存过的开关和时间（`revision > 0`）保持原值。最后一个有效绑定停用或移除时暂停自动提交，策略仍保留。国际站、企业和 CodeBuddy 账号均不参与，新增登录的站点偏好不影响实际资格。
+
+`enabled` 表示保存的开关。`effectiveEnabled` 和 `pauseReason` 标明当前能否调度以及暂停原因。查看 `nextScheduledAt`、`nextRetryAt`、`lastAttemptAt`、`lastConfirmedAt`、`attemptsToday` 及 `lastErrorCode` 可区分尚未到点、已确认、受限和凭据失效。时间戳以毫秒计。后台以稳定脱敏账号引用记录排期、执行、确认、暂停、恢复、重试和失败事件。
+
+### 供应商重新授权
+
+管理端模型发现和额度刷新遇到供应商凭据失效时返回 HTTP 422 `provider_reauthorization_required`，登录流程失效时返回 422 `provider_oauth_flow_expired`。管理会话失效仍返回 401。席位或套餐拒绝、限流和临时故障分别按 403、429、502 或 503 处理。签名模型目录与推理接口继续使用原有错误合同。
+
+若刷新遭到 `12153 invalid_grant` 拒绝，后台保留首次终态诊断并暂停自动签到。使用供应商配置页的“重新授权原账号”，按绑定产品和实际站点完成原生登录。重授权在开始及写入时核对账号版本，返回账号的 UID、站点及企业身份须与原账号一致。账号已变更时返回 409 `provider_reauthorization_mismatch`。普通新增登录仍按新登录站点偏好处理。重新授权成功后刷新账号及相关视图，到期且当日未确认的任务按原预算恢复调度。
+
+### 签到请求与恢复
 
 固定 `https://www.codebuddy.cn`，POST `{}` 到 `/v2/billing/meter/checkin-activity-status`；仅 HTTP 404 回退 `checkin-status`。只有显式布尔“未签到”才提交 `daily-checkin`。缺字段、非法类型或矛盾状态不得视为未签到；HTTP 400 的明确“已签到”单独归一化。结果区分 success、already、inactive、authentication_required、retryable_error、error、unknown，不记录上游原文或凭据。上游活动不可用与 token 过期分别分类。
 
@@ -140,7 +152,7 @@ Chat 请求若携带 `powered by / built on …`、`DeepSeek Harness Web GUI` �
 ## 积分获取能力边界
 
 按用户明确决定，外部项目中获取积分的方式只借鉴上述“中国站个人账号每日签到”：
-仅限 WorkBuddy 国内个人账号的 billing 自动签到，沿用既有资格、默认关闭和状态查证合同。
+仅限已绑定的 WorkBuddy 国内个人账号按上述策略默认开启 billing 自动签到，提交之前仍须查证状态。
 此决定不扩展为 CodeBuddy、国际站或企业账号的签到支持。
 
 不接入新手任务、桌面端任务、增长活动连续登录、奖励领取/兑换、抽奖或国际每日活跃等

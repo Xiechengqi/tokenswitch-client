@@ -2,6 +2,7 @@ import { draftModelSummary, providerChangeWarnings } from "./modelPolicySummary"
 import { ProviderDiagnosticsSection } from "./ProviderDiagnosticsSection";
 import { ProviderFeaturesSection } from "./ProviderFeaturesSection";
 import { ProviderConnectionSection } from "./ProviderConnectionSection";
+import { BuddyAccountSettings } from "./BuddyAccountSettings";
 import { protocolLabel, authSchemeLabel } from "./bundleFields";
 import { SurfaceEditor } from "./SurfaceEditor";
 import { ProviderShareSection } from "./ProviderShareSection";
@@ -361,7 +362,7 @@ function ActiveProviderBundleEditor({
     family,
     draft,
     savedBundle,
-    accountsQuery.data,
+    accountsQuery.isError ? undefined : accountsQuery.data,
     showSupplyStep && (isCardOpen("surfaces") || testFieldsOpen),
   );
   const { accounts } = modelCatalogs;
@@ -587,7 +588,9 @@ function ActiveProviderBundleEditor({
     return item ? readinessTone(item) : "off";
   };
   const surfaceGapCount = readiness.surfaces.filter((surface) => surface.ownGap).length;
-  const selectedAccount = accounts.find((account) => account.id === draft.accountId);
+  const selectedAccount = accounts.find((account) => account.id === draft.accountId &&
+    (!["workbuddy_oauth", "codebuddy_oauth"].includes(account.provider) ||
+      account.authIdentityGeneration === draft.accountGeneration));
   const clientCoverage = draftClientCoverage(draft, selectedAccount);
   const surfacesSummary = draftModelSummary(draft, t);
   const syncStatus = sync ? t("providerEdit." + sync.status) : "";
@@ -816,6 +819,16 @@ function ActiveProviderBundleEditor({
               preferredApp={preferredApp}
               openSurface={openSurface}
               gap={readiness.connection}
+            />
+
+            <BuddyAccountSettings
+              draft={draft}
+              saved={savedBundle}
+              account={selectedAccount}
+              loading={accountsQuery.isPending}
+              failed={accountsQuery.isError}
+              reload={() => void accountsQuery.refetch()}
+              catalogError={modelCatalogs.buddyCatalog.error}
             />
 
             <ConfigCard

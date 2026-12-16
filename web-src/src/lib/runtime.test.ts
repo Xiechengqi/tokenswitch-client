@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HttpResponseError, jsonFetch, invokeCommand } from "./runtime";
+import { HttpResponseError, jsonFetch, invokeCommand, readToken, writeToken } from "./runtime";
 
 vi.mock("@/lib/api/auth", () => ({ isRemoteWebMode: () => false }));
 vi.mock("@/lib/routerAuth", () => ({
@@ -11,6 +11,24 @@ vi.mock("@/lib/routerAuth", () => ({
 afterEach(() => vi.unstubAllGlobals());
 
 describe("structured HTTP errors", () => {
+  it("keeps local login on provider errors and clears it on administrator 401", async () => {
+    const path = "/web-api/invoke/fetch_buddy_account_models";
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    writeToken("local-admin");
+    try {
+      for (const status of [422, 401]) {
+        const code = "provider_reauthorization_required";
+        fetch.mockResolvedValueOnce(Response.json({ error: { code } }, { status }));
+        await expect(jsonFetch(path)).rejects.toMatchObject({ code, status });
+        expect(readToken()).toBe("local-admin");
+      }
+      fetch.mockResolvedValueOnce(Response.json({ code: "tokenswitch_auth_error" }, { status: 401 }));
+      await expect(jsonFetch(path)).rejects.toMatchObject({ status: 401 });
+      expect(readToken()).toBeNull();
+      expect(fetch).toHaveBeenCalledTimes(3);
+    } finally { writeToken(null); }
+  });
   it("forwards readonly quota preview cancellation without caching its private response",async()=>{
     const controller=new AbortController();const fetch=vi.fn().mockResolvedValue(Response.json({ready:false}));
     vi.stubGlobal("fetch",fetch);

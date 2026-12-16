@@ -215,7 +215,7 @@ Server 对历史 Antigravity 类型保留退役响应。启动与备份恢复先
 - 文档索引：[`../README.md`](../README.md)
 
 
-WorkBuddy 中国站个人账号可选每日签到由账号控制面持有，默认关闭。账号存储中的 `buddyCheckins` 随 JSON / SQLite 原子持久化；`state/account_checkin.rs` 封装身份/生命周期围栏、状态先查、持久化意图、单账号任务和重试调度，外部签到 HTTP 仅在 `clients/oauth/codebuddy/checkin.rs`。所有 App / Provider / Share 共用账号结果，推理路径和 Router 不执行签到。确认后仅更新实际资源包并复用现有账号 metadata / Router 同步，不更改官方用量、分享额度和推理冷却。具体合同见 [WorkBuddy OAuth](../provider/workbuddy-oauth.md#中国站个人账号每日签到)。
+WorkBuddy 中国站个人账号的每日签到由账号控制面持有，供应商配置页独立设置。首次保存有效绑定和迁移无显式策略的旧绑定时默认开启，执行时间为北京时间 09:00。保留显式关闭和自定义时间。最后一个启用的绑定移除或原生授权失效时暂停自动提交，待确认的提交可在凭据有效时只读核对。供应商管理接口将重新授权与控制台会话失效分开，原账号重新授权须匹配产品、站点、UID、企业身份及当前账号版本。账号存储中的 `buddyCheckins` 随 JSON / SQLite 原子持久化；`state/account_checkin.rs` 封装身份/生命周期围栏、状态先查、持久化意图、单账号任务和重试调度，外部签到 HTTP 仅在 `clients/oauth/codebuddy/checkin.rs`。所有 App / Provider / Share 共用账号结果，推理路径和 Router 不执行签到。确认后仅更新实际资源包并复用现有账号 metadata / Router 同步，不更改官方用量、分享额度和推理冷却。具体合同见 [WorkBuddy OAuth](../provider/workbuddy-oauth.md#中国站个人账号每日签到)。
 
 
 ### R5 公共计时和驻留所有权

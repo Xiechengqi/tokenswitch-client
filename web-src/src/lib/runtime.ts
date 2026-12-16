@@ -1,5 +1,6 @@
 import { confirmTenantWindow, isTenantWindow } from "@/lib/embeddedAuth";
 import i18n from "@/i18n";
+import { isProviderUnauthorized } from "./providerErrors";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import {
   clientRequestUrl,
@@ -141,6 +142,12 @@ function httpResponseError(data: unknown, status: number): HttpResponseError {
 }
 
 const workspaceMessages = new Map([
+  ["provider_reauthorization_required", "buddyAuth.required"],
+  ["provider_reauthorization_mismatch", "buddyAuth.mismatch"],
+  ["provider_oauth_flow_expired", "buddyAuth.expired"],
+  ["provider_access_denied", "buddyAuth.accessDenied"],
+  ["provider_rate_limited", "buddyAuth.rateLimited"],
+  ["provider_upstream_unavailable", "buddyAuth.unavailable"],
   ["workspace_leased", "lease.locked"],
   ["unlist_first", "lease.unlistFirst"],
   ["tenant_session_required", "lease.routerHelp"],
@@ -199,8 +206,8 @@ async function localApiFetch(input: RequestInfo | URL, init: RequestInit = {}): 
     return fetch(input, { ...init, headers, mode: "same-origin" });
   };
 
-  let response = await request();
-  if (response.status !== 401) {
+  const response = await request();
+  if (response.status !== 401 || await isProviderUnauthorized(response, resolveRequestPath(input))) {
     return response;
   }
 
@@ -336,7 +343,7 @@ async function tryAutoLoginFromCache(
 // Only background reads that compete during startup and Settings mount.
 // A window owns its own queue. Never queue authentication, writes or streams.
 const startupReads = new Set([
-  "get_settings", "get_provider_bundles", "auth_list_accounts",
+  "get_settings", "get_provider_bundles", "auth_list_accounts", "auth_get_checkin",
   "list_shares", "get_server_store_authority",
 ]);
 let activeReads = 0;

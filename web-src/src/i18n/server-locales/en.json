@@ -2302,15 +2302,13 @@
     "loadError": "Could not load check-in status",
     "reload": "Retry",
     "unsupported": "Daily check-in is available for personal WorkBuddy China accounts only",
-    "unsupportedProvider": "CodeBuddy does not currently support daily check-in. Only personal WorkBuddy China accounts are supported.",
     "bindingUnavailable": "Daily check-in: the bound account is unavailable or has changed. Select the account again.",
-    "selectAccount": "Daily check-in: select a personal WorkBuddy China account to configure it.",
     "auto": "Automatic check-in",
     "time": "Check-in time",
     "timezone": "China time",
     "save": "Save time",
     "now": "Check in now",
-    "hint": "Saved separately for the account; no provider save is needed. All providers and shares using the account share this setting. Off by default, runs once daily. Rewards follow actual resource packages.",
+    "hint": "China personal accounts default to daily check-in at 09:00 Beijing time after binding. Settings save separately and apply to all providers using this account. Rewards depend on the provider.",
     "actionError": "The operation did not complete. Reload status and retry. Account or policy changes and retry delays prevent repeated operations.",
     "quotaPending": "Quota refresh pending",
     "scheduled": "Daily at {{time}} China time",
@@ -2326,6 +2324,27 @@
       "unknown": "Result unconfirmed",
       "pending": "Processing; awaiting confirmation",
       "unconfirmed": "Today’s status unconfirmed"
-    }
+    },
+    "saveBinding": "Save the provider with a China personal account to configure check-in. The initial default is daily at 09:00 Beijing time.",
+    "pausedAuth": "Automatic check-in paused until reauthorization",
+    "pausedBinding": "Paused until a provider binding is active",
+    "lastAttempt": "Last attempt {{time}} · {{count}} today",
+    "lastConfirmed": "Last confirmed {{time}}",
+    "next": "Next run {{time}}",
+    "lastError": "Last error {{code}}",
+    "due": "Due now, waiting for the scheduler",
+    "exhausted": "Daily limit of six attempts reached. Try again tomorrow."
+  },
+  "buddyAuth": {
+    "required": "Provider account needs reauthorization",
+    "repairHint": "Sign in to {{site}} with the original account {{account}}. Service will resume with your current settings.",
+    "reauthorize": "Reauthorize original account",
+    "revokedAt": "Token renewal rejected at {{time}}",
+    "failedAt": "Authorization failed at {{time}}",
+    "mismatch": "The account, site or credentials changed. Your binding is unchanged. Check the account and reauthorize.",
+    "expired": "Provider sign-in expired or was cancelled. Start again.",
+    "accessDenied": "Access denied by the provider. Check account permissions or subscription.",
+    "rateLimited": "Provider rate limit reached. Try again later.",
+    "unavailable": "Provider temporarily unavailable. Try again later."
   }
 }

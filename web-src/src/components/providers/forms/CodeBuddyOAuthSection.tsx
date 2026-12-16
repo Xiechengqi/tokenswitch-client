@@ -19,7 +19,6 @@ import {
 } from "@/components/ui/select";
 import type { CodeBuddySite } from "@/lib/api";
 import { DeviceCodeManagedAccountSection } from "./KimiOAuthSection";
-import { WorkBuddyCheckinControl } from "./WorkBuddyCheckinControl";
 
 interface CodeBuddyOAuthSectionProps {
   authProvider?: "codebuddy_oauth" | "workbuddy_oauth";
@@ -59,15 +58,6 @@ export const CodeBuddyOAuthSection: React.FC<CodeBuddyOAuthSectionProps> = ({
   const accountSite = account?.buddy?.site;
   const boundSite =
     accountSite === "cn" || accountSite === "intl" ? accountSite : undefined;
-  const checkinNotice = authProvider !== "workbuddy_oauth"
-    ? "unsupportedProvider"
-    : !props.selectedAccountId
-      ? "selectAccount"
-      : accountsQuery.isPending
-        ? "loading"
-        : accountsQuery.isError
-          ? "loadError"
-          : "bindingUnavailable";
   const [localSite, setLocalSite] = React.useState<{
     product: string;
     site: CodeBuddySite;
@@ -149,7 +139,7 @@ export const CodeBuddyOAuthSection: React.FC<CodeBuddyOAuthSectionProps> = ({
       } else {
         setCredentials("");
         setPreviewCount(null);
-        if (result.accounts.length === 1) props.onAccountSelect?.(result.accounts[0].id);
+        if (!props.selectedAccountId && result.accounts.length === 1) props.onAccountSelect?.(result.accounts[0].id);
       }
     } catch {
       if (importScope.current !== scope) return;
@@ -171,20 +161,6 @@ export const CodeBuddyOAuthSection: React.FC<CodeBuddyOAuthSectionProps> = ({
             site: t(`${locale}.${boundSite ? `${boundSite}Site` : "unknownSite"}`),
           })}
         </p>
-      ) : null}
-      {context === "provider" ? (
-        authProvider === "workbuddy_oauth" && account ? (
-          <WorkBuddyCheckinControl key={`${account.id}:${account.authIdentityGeneration}`} account={account} editable />
-        ) : (
-          <p className="text-xs text-muted-foreground" role="status">
-            {t(`workBuddyCheckin.${checkinNotice}`)}
-            {authProvider === "workbuddy_oauth" && props.selectedAccountId && accountsQuery.isError ? (
-              <Button type="button" size="sm" variant="ghost" onClick={() => void accountsQuery.refetch()}>
-                {t("workBuddyCheckin.reload")}
-              </Button>
-            ) : null}
-          </p>
-        )
       ) : null}
       <div className="space-y-2">
         <Label htmlFor={`${authProvider}-login-site`}>
@@ -255,13 +231,11 @@ export const CodeBuddyOAuthSection: React.FC<CodeBuddyOAuthSectionProps> = ({
         loginOptions={{ codeBuddySite: site }}
         loginDisabled={importBusy}
         onLoginBusyChange={onLoginBusyChange}
-        renderAccountDetails={context === "auth-center" && authProvider === "workbuddy_oauth"
-          ? (account) => <WorkBuddyCheckinControl key={`${account.id}:${account.authIdentityGeneration}`} account={account} editable />
-          : undefined}
         renderAccountMetadata={(account) => {
           const actualSite = account.buddy?.site;
           return (
             <Badge variant="outline" className="shrink-0 text-xs">
+              {account.requiresReauthorization ? `${t("buddyAuth.required")} · ` : ""}
               {t(`${locale}.${actualSite === "cn" || actualSite === "intl" ? `${actualSite}Site` : "unknownSite"}`)}
             </Badge>
           );

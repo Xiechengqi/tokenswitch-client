@@ -439,7 +439,7 @@ async fn read_model_menu(
                         .map_err(map_managed_account_refresh_error)?;
                     continue;
                 }
-                Err(error) => return Err(codebuddy_runtime_api_error(error, provider)),
+                Err(error) => return Err(buddy_management_api_error(error, provider)),
             };
             let current = identity.current(state).await?;
             if current.needs_relogin

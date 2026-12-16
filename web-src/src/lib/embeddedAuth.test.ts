@@ -34,6 +34,42 @@ function standaloneTicket() {
   return { ticket, nonce };
 }
 
+it("keeps the client console on provider errors and renews only a real administrator 401", async () => {
+  vi.stubGlobal("parent", window);
+  window.history.replaceState(null, "", "/");
+  const { routerAuthFetch, readRouterAccessToken, SERVER_AUTH_EXPIRED_EVENT } = await import("./routerAuth");
+  localStorage.setItem("tokenswitch_router_auth_v2", JSON.stringify({
+    authProvider: "password", accessToken: "owner", refreshToken: "refresh",
+  }));
+  const expired = vi.fn();
+  const path = "/web-api/invoke/fetch_buddy_account_models";
+  window.addEventListener(SERVER_AUTH_EXPIRED_EVENT, expired);
+  try {
+    for (const [status, code] of [[422, "provider_reauthorization_required"], [401, "provider_oauth_flow_expired"],
+      [403, "provider_access_denied"], [429, "provider_rate_limited"], [502, "provider_upstream_unavailable"]] as const) {
+      vi.mocked(fetch).mockResolvedValueOnce(Response.json({ code }, { status }));
+      const response = await routerAuthFetch(path);
+      expect(response.status).toBe(status);
+      expect(await response.json()).toMatchObject({ code });
+      expect(readRouterAccessToken()).toBe("owner");
+    }
+    expect(fetch).toHaveBeenCalledTimes(5);
+    expect(expired).not.toHaveBeenCalled();
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json({ code: "tokenswitch_auth_error" }, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ accessToken: "renewed", refreshToken: "new-refresh" }))
+      .mockResolvedValueOnce(Response.json({ models: [] }));
+    expect((await routerAuthFetch(path)).status).toBe(200);
+    expect(fetch).toHaveBeenCalledTimes(8);
+    expect(readRouterAccessToken()).toBe("renewed");
+    expect(expired).not.toHaveBeenCalled();
+    vi.mocked(fetch).mockResolvedValue(Response.json({}, { status: 401 }));
+    expect((await routerAuthFetch(path)).status).toBe(401);
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(readRouterAccessToken()).toBeNull();
+  } finally { window.removeEventListener(SERVER_AUTH_EXPIRED_EVENT, expired); }
+});
+
 it("exchanges launch metadata once and coalesces parallel standalone rotations", async () => {
   const input = standaloneTicket();
   const auth = await import("./embeddedAuth");

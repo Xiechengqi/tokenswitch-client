@@ -36,7 +36,7 @@ afterEach(async () => { await act(async () => root.unmount()); client.clear(); c
 describe("WorkBuddy account check-in", () => {
   it("loads cached state once for both views without signing in or opting in", async () => {
     await mount();
-    expect(mocks.get).toHaveBeenCalledTimes(1); expect(mocks.get).toHaveBeenCalledWith(a.id, 3);
+    expect(mocks.get).toHaveBeenCalledTimes(1); expect(mocks.get).toHaveBeenCalledWith(a.id, 3, expect.any(AbortSignal));
     expect(mocks.run).not.toHaveBeenCalled(); expect(mocks.set).not.toHaveBeenCalled();
     expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
     expect(container.querySelector<HTMLInputElement>('input[type="time"]')?.value).toBe("09:00");
@@ -47,6 +47,48 @@ describe("WorkBuddy account check-in", () => {
     expect(mocks.set).toHaveBeenCalledWith(a.id, 3, 0, true, "09:00");
     expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
     expect(mocks.run).not.toHaveBeenCalled();
+  });
+  it("distinguishes a paused authorization and exhausted budget from a disabled policy", async () => {
+    mocks.get.mockResolvedValue({ ...initial, enabled: true, effectiveEnabled: false, pauseReason: "needs_relogin",
+      reason: "needs_relogin", lastAttemptAt: Date.now(), attemptsToday: 6, lastErrorCode: "authentication_required" });
+    await mount();
+    expect(container.textContent).toContain(i18n.t("workBuddyCheckin.pausedAuth"));
+    expect(container.textContent).toContain(i18n.t("workBuddyCheckin.exhausted"));
+    expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+    const button = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === i18n.t("workBuddyCheckin.now"))!;
+    expect(button.disabled).toBe(true);
+    expect(mocks.run).not.toHaveBeenCalled();
+  });
+  it("refreshes the account list without refreshing catalogs when a worker pauses the schedule", async () => {
+    await mount();
+    const invalidated = vi.spyOn(client, "invalidateQueries");
+    await act(async () => {
+      client.setQueryData(["account-checkin", a.id, 3], {
+        ...initial, enabled: true, effectiveEnabled: false, reason: "needs_relogin",
+      });
+    });
+    await settle();
+    expect(invalidated).toHaveBeenCalledWith({ queryKey: ["managed-auth-accounts"], exact: true });
+    expect(invalidated).not.toHaveBeenCalledWith({ queryKey: ["managed-auth-accounts"] });
+    expect(mocks.run).not.toHaveBeenCalled();
+  });
+  it("does not overwrite a concurrent policy edit after an automatic status refresh", async () => {
+    await mount();
+    const time = container.querySelector<HTMLInputElement>('input[type="time"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(time, "10:15");
+      time.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      client.setQueryData(["account-checkin", a.id, 3], { ...initial, revision: 1, time: "11:30" });
+    });
+    await settle();
+    mocks.set.mockRejectedValueOnce(new Error("revision conflict"));
+    const save = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === i18n.t("workBuddyCheckin.save"))!;
+    await act(async () => save.click());
+    await settle();
+    expect(mocks.set).toHaveBeenCalledWith(a.id, 3, 0, false, "10:15");
+    expect(container.textContent).toContain(i18n.t("workBuddyCheckin.actionError"));
   });
   it("manual completion updates both views and cannot immediately submit again", async () => {
     await mount();

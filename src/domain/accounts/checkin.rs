@@ -1,4 +1,4 @@
-//! Optional account maintenance; never an inference entitlement or usage debit.
+//! WorkBuddy maintenance belongs to one account, independent of inference and usage.
 use chrono::{TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 
@@ -115,6 +115,8 @@ pub struct AccountCheckin {
     pub time: String,
     pub revision: u64,
     pub attempt_day: String,
+    pub last_attempt_at: Option<i64>,
+    pub last_confirmed_at: Option<i64>,
     pub attempts: u32,
     pub next_retry_at: Option<i64>,
     pub pending: bool,
@@ -134,6 +136,8 @@ impl Default for AccountCheckin {
             time: DEFAULT_CHECKIN_TIME.into(),
             revision: 0,
             attempt_day: String::new(),
+            last_attempt_at: None,
+            last_confirmed_at: None,
             attempts: 0,
             next_retry_at: None,
             pending: false,
@@ -169,26 +173,46 @@ impl AccountCheckin {
         self.confirmed_day.as_deref() == Some(local_day(now).as_str())
     }
 
+    /// Only policy writes increment revision. Legacy manual receipts have
+    /// revision zero and must keep their confirmation and retry budget.
+    pub fn policy_enabled(&self, bound: bool) -> bool {
+        self.enabled || (bound && self.revision == 0)
+    }
+
+    // The API and worker use the same clock, attempt budget and recovery lease.
+    fn next_at(&self, account: &Account, now: i64) -> Option<i64> {
+        let today = self.attempt_day == local_day(now);
+        let retry = self.next_retry_at;
+        let done = self.confirmed_today(now)
+            || (today
+                && (self.attempts >= CHECKIN_DAILY_ATTEMPTS
+                    || (self
+                        .last_result
+                        .as_ref()
+                        .is_some_and(|r| r.message != "operation_cancelled")
+                        && retry.is_none())));
+        if today && !done {
+            if let Some(at) = retry {
+                // Zero signals recovered credentials. Wait until today's
+                // scheduled time unless reconciling an uncertain submission.
+                if at > 0 || self.pending {
+                    return Some(at);
+                }
+            }
+        }
+        let date = if done {
+            now.saturating_add(86_400_000)
+        } else {
+            now
+        };
+        scheduled_at(date, &self.time, &account.id).map(|at| at.max(retry.unwrap_or_default()))
+    }
+
     pub fn due(&self, account: &Account, now: i64) -> bool {
-        // Turning auto off stops new submissions, but an already-dispatched
-        // manual/automatic intent may still be reconciled read-only.
-        if (!self.enabled && !self.pending)
-            || !self.matches(account)
-            || account.needs_relogin
-            || self.confirmed_today(now)
-        {
-            return false;
-        }
-        if self.attempt_day == local_day(now) {
-            if self.attempts >= CHECKIN_DAILY_ATTEMPTS {
-                return false;
-            }
-            // Persisted pending work is recovered by querying status after its lease.
-            if self.pending || self.last_result.is_some() {
-                return self.next_retry_at.is_some_and(|due| due <= now);
-            }
-        }
-        scheduled_at(now, &self.time, &account.id).is_some_and(|due| due <= now)
+        (self.enabled || self.pending)
+            && !account.needs_relogin
+            && self.matches(account)
+            && self.next_at(account, now).is_some_and(|at| at <= now)
     }
 
     pub fn begin(&mut self, now: i64) {
@@ -197,6 +221,7 @@ impl AccountCheckin {
             self.attempt_day = day;
             self.attempts = 0;
         }
+        self.last_attempt_at = Some(now);
         self.attempts = self.attempts.saturating_add(1);
         self.pending = true;
         self.next_retry_at = Some(now.saturating_add(5 * 60_000));
@@ -221,6 +246,7 @@ impl AccountCheckin {
         };
         if result.status.confirmed() {
             self.confirmed_day = Some(local_day(result.at_ms));
+            self.last_confirmed_at = Some(result.at_ms);
             self.quota_pending = true;
             self.quota_retry_at = Some(result.at_ms);
             self.quota_attempts = 0;
@@ -243,6 +269,13 @@ pub struct CheckinView {
     pub enabled: bool,
     pub time: String,
     pub timezone: &'static str,
+    pub effective_enabled: bool,
+    pub pause_reason: Option<&'static str>,
+    pub next_scheduled_at: Option<i64>,
+    pub last_attempt_at: Option<i64>,
+    pub last_confirmed_at: Option<i64>,
+    pub last_error_code: Option<String>,
+    pub attempts_today: u32,
     pub revision: u64,
     pub today_checked_in: bool,
     pub pending: bool,
@@ -252,14 +285,45 @@ pub struct CheckinView {
 }
 
 impl CheckinView {
-    pub fn new(account: &Account, record: Option<&AccountCheckin>, now: i64) -> Self {
+    pub fn new(account: &Account, record: Option<&AccountCheckin>, bound: bool, now: i64) -> Self {
         let default = AccountCheckin::default();
         let record = record.filter(|r| r.matches(account)).unwrap_or(&default);
         let reason = unsupported_reason(account);
+        let enabled = reason.is_none() && record.policy_enabled(bound);
+        let pause_reason = reason
+            .or((!enabled).then_some("disabled"))
+            .or((!bound).then_some("unbound"))
+            .or(account.needs_relogin.then_some("needs_relogin"));
+        let today = record.attempt_day == local_day(now);
+        let next_scheduled_at = if pause_reason.is_some() {
+            None
+        } else {
+            record.next_at(account, now)
+        };
         Self {
             supported: reason.is_none(),
             reason: reason.or(account.needs_relogin.then_some("needs_relogin")),
-            enabled: record.enabled,
+            enabled,
+            effective_enabled: pause_reason.is_none(),
+            pause_reason,
+            next_scheduled_at,
+            last_attempt_at: record
+                .last_attempt_at
+                .or_else(|| record.last_result.as_ref().map(|r| r.at_ms)),
+            last_confirmed_at: record.last_confirmed_at.or_else(|| {
+                record
+                    .history
+                    .iter()
+                    .rev()
+                    .find(|r| r.status.confirmed())
+                    .map(|r| r.at_ms)
+            }),
+            last_error_code: record
+                .last_result
+                .as_ref()
+                .filter(|r| !r.status.confirmed())
+                .map(|r| r.message.clone()),
+            attempts_today: if today { record.attempts } else { 0 },
             time: record.time.clone(),
             timezone: CHECKIN_TIMEZONE,
             revision: record.revision,
@@ -326,6 +390,50 @@ mod tests {
         assert!(r.due(&a, now + 86_400_000));
         r.enabled = false;
         assert!(!r.due(&a, now + 86_400_000));
+    }
+
+    #[test]
+    fn checkin_schedule_and_worker_agree_on_recovery_and_cross_midnight_backoff() {
+        let a = account();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-16T08:00:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let mut record = AccountCheckin {
+            principal: principal(&a).unwrap(),
+            enabled: true,
+            ..Default::default()
+        };
+        let view = |r: &AccountCheckin, at| CheckinView::new(&a, Some(r), true, at);
+        record.begin(now);
+        record.finish(
+            CheckinOutcome {
+                status: CheckinStatus::AuthenticationRequired,
+                at_ms: now,
+                message: "authentication_required".into(),
+            },
+            None,
+        );
+        record.authentication_recovered();
+        let scheduled = view(&record, now).next_scheduled_at.unwrap();
+        assert!(!record.due(&a, now));
+        assert_eq!(Some(scheduled), scheduled_at(now, "09:00", &a.id));
+        assert!(record.due(&a, scheduled));
+        record.begin(scheduled);
+        record.finish(
+            CheckinOutcome {
+                status: CheckinStatus::RetryableError,
+                at_ms: scheduled,
+                message: "rate_limited".into(),
+            },
+            Some(26 * 3_600_000),
+        );
+        let next_day = scheduled + 86_400_000;
+        assert!(!record.due(&a, next_day));
+        assert_eq!(
+            view(&record, next_day).next_scheduled_at,
+            record.next_retry_at
+        );
+        assert!(record.due(&a, record.next_retry_at.unwrap()));
     }
 
     #[test]

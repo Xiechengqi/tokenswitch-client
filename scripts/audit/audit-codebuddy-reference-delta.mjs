@@ -1170,7 +1170,10 @@ assert(checkin?.id === "WORKBUDDY-CN-CHECKIN-01" &&
   "WorkBuddy check-in authorization/evidence boundary changed");
 assert(checkin.scope?.providerType === "workbuddy_oauth" && checkin.scope.site === "cn" &&
   checkin.scope.account === "personal" && checkin.scope.ownership === "account" &&
-  checkin.scope.defaultEnabled === false && checkin.scope.defaultTime === "09:00" &&
+  checkin.defaultPolicyAuthorization === "explicit_user_requested_provider_settings_default_on_2026-12-16" &&
+  checkin.scope.requiresActiveProviderBinding === true && checkin.scope.preserveExplicitPolicy === true &&
+  checkin.scope.settingsLocation === "provider_configuration" &&
+  checkin.scope.defaultEnabled === true && checkin.scope.defaultTime === "09:00" &&
   checkin.scope.timezone === "Asia/Shanghai" && checkin.scope.inferencePath === false &&
   checkin.scope.routerActions === false && checkin.scope.poolOrRotation === false && checkin.scope.fixedReward === false,
   "WorkBuddy check-in scope expanded");
@@ -1178,7 +1181,7 @@ assert(checkin.protocol?.origin === "https://www.codebuddy.cn" && checkin.protoc
   checkin.protocol.statusFallback === "HTTP_404_only" && checkin.protocol.submitRequires === "explicit_unchecked_status" &&
   checkin.protocol.unknownRecovery === "query_status_first" && checkin.protocol.alreadyHTTP400 === true,
   "WorkBuddy check-in recovery protocol changed");
-assert(checkin.sources?.length === 2 && checkin.localEvidence?.length === 2, "WorkBuddy check-in evidence is incomplete");
+assert(checkin.sources?.length === 2 && checkin.localEvidence?.length === 3, "WorkBuddy check-in evidence is incomplete");
 for (const source of checkin.sources) {
   assert(commitPattern.test(source.commit) && commitPattern.test(source.tree) && source.files?.length > 0,
     "WorkBuddy check-in source is not a frozen committed object");
@@ -1200,7 +1203,8 @@ for (const evidence of checkin.localEvidence) {
 }
 const checkinPolicy = JSON.parse(fs.readFileSync(path.join(repoRoot, "assets/contract/workbuddy-protocol.json"), "utf8")).dailyCheckinExtension;
 assert(checkinPolicy?.referenceContract === "assets/contract/codebuddy-reference-delta.json#workBuddyCheckinExtension" &&
-  checkinPolicy.scope === "cn_personal_account_opt_in" && checkinPolicy.defaultEnabled === false && checkinPolicy.liveState === "live_pending",
+  checkinPolicy.scope === "cn_personal_account_active_provider_binding" && checkinPolicy.defaultEnabled === true &&
+  checkinPolicy.preserveExplicitPolicy === true && checkinPolicy.liveState === "live_pending",
   "WorkBuddy protocol lost account-maintenance scope");
 
 console.log(

@@ -1,5 +1,6 @@
-import { useRef } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { requiresProviderReauthorization } from "@/lib/providerErrors";
 import { useTranslation } from "react-i18next";
 import { Input } from "@/components/ui/input";
 import { providersApi, type BuddyAccountModels, type BuddyProviderType } from "@/lib/api/providers";
@@ -15,6 +16,7 @@ export function useBuddyModelCatalog(
   const supported = providerType === "workbuddy_oauth" || providerType === "codebuddy_oauth";
   const ready = Boolean(accountId && authIdentityGeneration != null);
   const scope = JSON.stringify([providerType, accountId, authIdentityGeneration]);
+  const client = useQueryClient();
   const forceRefresh = useRef<{ scope: string } | null>(null);
   const query = useQuery({
     // Account mutation invalidations already target this prefix, including
@@ -31,11 +33,17 @@ export function useBuddyModelCatalog(
     retry: false,
     refetchOnWindowFocus: false,
   });
+  useEffect(() => {
+    if (!ready || !requiresProviderReauthorization(query.error)) return;
+    // Invalidate only the account list. The catalog shares its prefix.
+    void client.invalidateQueries({ queryKey: managedAccountKeys.all, exact: true });
+    void client.invalidateQueries({ queryKey: ["account-checkin", accountId, authIdentityGeneration] });
+  }, [client, ready, query.error, accountId, authIdentityGeneration]);
   return {
     supported, ready,
     // A failed refetch can retain old React Query data. Only the server can
     // authorize a stale snapshot for the current account and generation.
-    data: query.error ? undefined : query.data,
+    data: !ready || query.error ? undefined : query.data,
     error: query.error, isFetching: query.isFetching,
     refresh: async () => {
       if (!supported || !ready || query.isFetching) return;
@@ -116,6 +124,7 @@ export function BuddyUpstreamModelInput({ catalog, ...input }: ModelInputProps &
       : <BuddyReasoningDefault model={models.find((model) => model.id === selected)} stale={catalog.data?.stale} />}
     <div role="status" className="text-xs text-muted-foreground">
       {!catalog.ready ? t("buddyModels.selectAccount") : catalog.isFetching ? t("buddyModels.loading")
+        : requiresProviderReauthorization(catalog.error) ? t("buddyAuth.required")
         : catalog.error ? t("buddyModels.failed", { message: catalog.error.message })
         : catalog.data ? <>
           {t(catalog.data.stale ? "buddyModels.stale" : "buddyModels.updated", {

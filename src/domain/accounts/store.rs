@@ -1653,7 +1653,9 @@ impl AccountStore {
                 value
             });
         }
-        account.last_refresh_error = update.last_refresh_error;
+        if !(account.provider_type.is_buddy_oauth() && account.needs_relogin) {
+            account.last_refresh_error = update.last_refresh_error;
+        }
         advance_account_generations(
             &previous,
             account,
@@ -1976,7 +1978,9 @@ impl AccountStore {
             .accounts
             .iter_mut()
             .find(|item| item.id == account_id)?;
-        account.last_refresh_error = Some(error);
+        if !(account.provider_type.is_buddy_oauth() && account.needs_relogin) {
+            account.last_refresh_error = Some(error);
+        }
         Some(account.clone())
     }
 
@@ -1992,6 +1996,12 @@ impl AccountStore {
             .find(|item| item.id == account_id)?;
         account.refresh_consecutive_failures = 0;
         account.needs_relogin = false;
+        if account.provider_type.is_buddy_oauth() {
+            account.last_refresh_error = None;
+            if let Some(raw) = account.raw.as_mut().and_then(Value::as_object_mut) {
+                raw.remove("buddyRefreshFailure");
+            }
+        }
         let account = account.clone();
         if let Some(record) = self.buddy_checkins.get_mut(account_id) {
             record.authentication_recovered();
@@ -2043,6 +2053,9 @@ impl AccountStore {
             .accounts
             .iter_mut()
             .find(|item| item.id == account_id)?;
+        if account.provider_type.is_buddy_oauth() && account.needs_relogin {
+            return Some(account.clone());
+        }
         account.last_refresh_error = Some(error);
         if account.provider_type == ProviderType::MuseOAuth && kind == OAuthErrorKind::AccessDenied
         {
@@ -2057,6 +2070,22 @@ impl AccountStore {
                 && account.refresh_consecutive_failures >= threshold.max(1))
         {
             account.needs_relogin = true;
+            if account.provider_type.is_buddy_oauth() {
+                let code = if kind == OAuthErrorKind::InvalidGrant {
+                    "invalid_grant"
+                } else {
+                    "authorization_required"
+                };
+                let raw = account.raw.get_or_insert_with(|| Value::Object(Map::new()));
+                if let Some(raw) = raw.as_object_mut() {
+                    raw.insert(
+                        "buddyRefreshFailure".into(),
+                        serde_json::json!({
+                            "code": code, "atMs": crate::infra::time::now_ms() as i64,
+                        }),
+                    );
+                }
+            }
         }
         Some(account.clone())
     }

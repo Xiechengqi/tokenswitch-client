@@ -1630,12 +1630,24 @@ fn qoder_request_identity_fingerprint(account: &Account) -> String {
     hex::encode(digest.finalize())
 }
 
+fn ensure_buddy_refresh_allowed(account: &Account) -> Result<(), ManagedAccountRefreshError> {
+    if account.provider_type.is_buddy_oauth() && account.needs_relogin {
+        return Err(ManagedAccountRefreshError::Refresh {
+            status_code: 401,
+            message: "Buddy account requires reauthorization".into(),
+            retry_after_ms: None,
+        });
+    }
+    Ok(())
+}
+
 fn codebuddy_client_runtime_error(
     error: crate::clients::oauth::codebuddy::CodeBuddyClientError,
     credential: Option<BuddyRejectedCredential>,
 ) -> CodeBuddyRuntimeError {
     let status_code = error.upstream_status.unwrap_or(error.status).as_u16();
     CodeBuddyRuntimeError::Upstream {
+        management_status: Some(error.management_status().as_u16()),
         rejected: credential.filter(|_| error.can_refresh_credentials()),
         status_code,
         retryable: error.is_transient(),
@@ -2198,6 +2210,7 @@ pub(crate) enum CodeBuddyRuntimeError {
     Refresh(ManagedAccountRefreshError),
     Upstream {
         rejected: Option<BuddyRejectedCredential>,
+        management_status: Option<u16>,
         status_code: u16,
         message: String,
         retryable: bool,
@@ -11474,6 +11487,13 @@ impl ServerStateInner {
                 None => state.reference_mutations.clone().lock_owned().await,
             };
             let result = state.commit_provider_change_owned(mutate).await;
+            if matches!(result, Ok(Ok(_))) && !state.credential_persistence_degraded() {
+                // The Provider is already durable. Retry an interrupted policy
+                // initialization independently without rolling back the binding.
+                if let Err(error) = state.ensure_checkin_defaults_under_reference_guard().await {
+                    tracing::warn!(%error, "WorkBuddy check-in defaults deferred");
+                }
+            }
             let _ = result_tx.send(result);
         });
         result_rx
@@ -14684,6 +14704,7 @@ impl ServerStateInner {
         if access.superseded(&account) {
             return Ok(());
         }
+        ensure_buddy_refresh_allowed(&account)?;
         // Bind the owner of an in-flight refresh to the account instance it read.
         let access = if access == ManagedAccountRefreshAccess::BoundAccount {
             let incarnation = incarnation.ok_or(ManagedAccountRefreshError::NotFound)?;
@@ -14921,6 +14942,9 @@ impl ServerStateInner {
         if access.superseded(&account) {
             return Ok(());
         }
+        // Recheck after taking the account lock. A sibling flight may have
+        // durably revoked this credential while a forced refresh was waiting.
+        ensure_buddy_refresh_allowed(&account)?;
         if let Some(failure) = refresh_guard.coalesced_native_failure_for(&account) {
             return Err(ManagedAccountRefreshError::Refresh {
                 status_code: failure.status_code,
@@ -18727,6 +18751,7 @@ impl ServerStateInner {
             Ok((value, _)) => parse_buddy_model_catalog(&value, account.provider_type, site)
                 .map_err(|message| CodeBuddyRuntimeError::Upstream {
                     rejected: None,
+                    management_status: None,
                     status_code: 502,
                     message,
                     retryable: false,
@@ -18800,6 +18825,7 @@ impl ServerStateInner {
         if account.needs_relogin {
             return Err(CodeBuddyRuntimeError::Upstream {
                 rejected: None,
+                management_status: None,
                 status_code: 401,
                 message: "Buddy account requires login".into(),
                 retryable: false,
@@ -18968,6 +18994,7 @@ impl ServerStateInner {
         if account.needs_relogin {
             return Err(CodeBuddyRuntimeError::Upstream {
                 rejected: None,
+                management_status: None,
                 status_code: 401,
                 message: "CodeBuddy account requires login".to_string(),
                 retryable: false,

@@ -1,3 +1,4 @@
+import { isProviderUnauthorized } from "./providerErrors";
 import {
   isTenantWindow,
   clearEmbeddedSession,
@@ -573,11 +574,14 @@ export async function routerAuthFetch(
     }
     return response;
   }
+  if (response.status === 401 && await isProviderUnauthorized(response, path)) return response;
   if (response.status === 401 && (await renewEmbeddedSession())) {
     response = await fetchWithAuth(input, init);
+    if (response.status === 401 && await isProviderUnauthorized(response, path)) return response;
   }
   if (response.status === 401 && !isTenantWindow() && (await refreshAccessToken())) {
     response = await fetchWithAuth(input, init);
+    if (response.status === 401 && await isProviderUnauthorized(response, path)) return response;
   }
   if (response.status === 401) {
     if (shouldResumeStandalone()) {

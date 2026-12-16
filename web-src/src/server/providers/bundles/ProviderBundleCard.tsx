@@ -46,9 +46,11 @@ import {
   providerBundleDisplayTarget,
   providerBundlePrimaryResource,
   providerBundleTestResource,
+  savedBuddyAccount,
 } from "./bundleCard";
 import { APP_LABELS, AppLogo } from "./bundleApps";
 import { BundleClientSummary } from "./BundleClientSummary";
+import { WorkBuddyCheckinControl } from "@/components/providers/forms/WorkBuddyCheckinControl";
 
 function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
   if (!resource) return null;
@@ -144,6 +146,7 @@ export function ProviderBundleCard({
     healthResource?.provider.id ?? bundle.id,
     healthResource?.app ?? bundle.testApp,
   );
+  const buddy = savedBuddyAccount(bundle, accounts);
   const target = providerBundleDisplayTarget(bundle, accounts);
   const targetText =
     target.kind === "oauth_account"
@@ -315,6 +318,12 @@ export function ProviderBundleCard({
             >
               <span className="min-w-0 truncate">{targetText}</span>
             </button>
+            {buddy?.requiresReauthorization && (
+              <p className="text-xs font-medium text-amber-700 dark:text-amber-400">{t("buddyAuth.required")}</p>
+            )}
+            {buddy?.provider === "workbuddy_oauth" && buddy.buddy?.site === "cn" && (
+              <WorkBuddyCheckinControl account={buddy} />
+            )}
             {compactModelSummary ? (
               <p className="truncate text-xs text-muted-foreground" title={compactModelSummary}>
                 {compactModelSummary}

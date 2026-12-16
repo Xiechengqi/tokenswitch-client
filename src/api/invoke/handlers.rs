@@ -321,7 +321,13 @@ pub(in crate::api) async fn web_fetch_saved_provider_models(
     if !matches(&execution.plan) {
         return Err(ApiError::conflict("Saved model discovery binding changed"));
     }
-    let fetched = providers::fetch_provider_models_inner(state, &execution, None).await?;
+    let fetched = providers::fetch_provider_catalog(
+        state,
+        &execution,
+        None,
+        providers::CatalogAudience::Management,
+    )
+    .await?;
     if !state
         .provider_runtime_plan(scope.app, &scope.provider_id)
         .await
@@ -435,7 +441,7 @@ pub(in crate::api) async fn web_fetch_buddy_account_models(
                     .map_err(map_managed_account_refresh_error)?;
             }
             Err(error) => {
-                return Err(providers::codebuddy_runtime_api_error(
+                return Err(providers::buddy_management_api_error(
                     error,
                     input.provider_type,
                 ))
@@ -3516,6 +3522,9 @@ pub(in crate::api) fn managed_auth_provider_label(provider_type: ProviderType) -
 }
 
 pub(in crate::api) fn account_is_authenticated(account: &Account) -> bool {
+    if account.provider_type.is_buddy_oauth() && account.needs_relogin {
+        return false;
+    }
     if account.provider_type == ProviderType::DevinOAuth {
         return crate::domain::devin::account_session(account).is_some();
     }
@@ -3854,6 +3863,21 @@ pub(in crate::api) fn map_managed_auth_account(
                 "workspace":health["workspace"].as_str(),"page":health["page"].as_str(),"observedAtMs":health["observedAtMs"].as_i64()});
         }
     }
+    if account.provider_type.is_buddy_oauth() {
+        summary["requiresReauthorization"] = json!(!account_is_authenticated(account));
+        if account.needs_relogin {
+            let failure = account
+                .raw
+                .as_ref()
+                .and_then(|raw| raw.get("buddyRefreshFailure"));
+            summary["reauthorizationReason"] =
+                json!(match failure.and_then(|f| f["code"].as_str()) {
+                    Some("invalid_grant") => "invalid_grant",
+                    _ => "authorization_required",
+                });
+            summary["reauthorizationSinceMs"] = json!(failure.and_then(|f| f["atMs"].as_i64()));
+        }
+    }
     if account.provider_type == ProviderType::DevinOAuth {
         summary["requiresReauthorization"] = json!(!account_is_authenticated(account));
         summary["displayName"] = account
@@ -4159,6 +4183,11 @@ pub(in crate::api) async fn web_managed_auth_start_login(
                 State(state),
                 headers,
                 Json(StartCodeBuddyLoginRequest {
+                    account_id: web_optional_string_any(args, &["accountId", "account_id"]),
+                    auth_identity_generation: web_optional_u64(
+                        args,
+                        &["authIdentityGeneration", "auth_identity_generation"],
+                    ),
                     site: site.as_str().to_string(),
                 }),
             )

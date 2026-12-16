@@ -119,7 +119,18 @@ async fn buddy_catalog_and_billing_recover_only_unclassified_http_401() {
                         .body(Body::from(body.to_string()))
                         .unwrap();
                     let response = router.oneshot(request).await.unwrap();
-                    assert!(!response.status().is_success());
+                    let expected = match code {
+                        12005 | 11212 | 11216 => StatusCode::FORBIDDEN,
+                        14003 => StatusCode::TOO_MANY_REQUESTS,
+                        _ if status == 403 => StatusCode::FORBIDDEN,
+                        _ if status == 401 => StatusCode::UNPROCESSABLE_ENTITY,
+                        _ => StatusCode::BAD_GATEWAY,
+                    };
+                    assert_eq!(
+                        response.status(),
+                        expected,
+                        "{product:?} {status} {code} {revoked}"
+                    );
                 }
                 let case = (product, site, quota, status, code, revoked);
                 assert_eq!(
@@ -349,6 +360,115 @@ async fn buddy_account_catalog_invoke_requires_auth_and_supports_unsaved_forms_w
     server.abort();
 }
 
+#[tokio::test]
+async fn buddy_management_does_not_expire_admin_sessions_on_rejected_credentials() {
+    use crate::domain::accounts::oauth::OAuthErrorKind;
+    for product in [ProviderType::WorkBuddyOAuth, ProviderType::CodeBuddyOAuth] {
+        let state = catalog_test_state("buddy-admin-session");
+        state.mutate_accounts_immediate(|s| {
+            s.upsert(serde_json::from_value(json!({
+                "id":"bound","providerType":product,"accessToken":"fixture-secret",
+                "refreshToken":"fixture-rotating", "profile":{"site":"cn","uid":"uid","domain":"www.codebuddy.cn"}
+            })).unwrap());
+            s.mark_native_refresh_failure_with_relogin_hint("bound", "initial rejection".into(), OAuthErrorKind::InvalidGrant, true);
+            s.mark_refresh_failure("bound", "later backoff".into());
+        }).await.unwrap();
+        let router = Router::new()
+            .route(
+                "/web-api/invoke/:command",
+                axum::routing::post(web_invoke_compat),
+            )
+            .with_state(state.clone());
+        let invoke = |command: &str, admin: bool| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(format!("/web-api/invoke/{command}"))
+                .header("content-type", "application/json");
+            if admin {
+                request = request.header("x-tokenswitch-web-user-email", "owner@example.com");
+            }
+            let body = match command {
+                "fetch_buddy_account_models" | "refresh_oauth_quota" => {
+                    json!({"providerType":product,"accountId":"bound","authIdentityGeneration":1})
+                }
+                "auth_poll_for_account" => json!({"providerType":product,"deviceCode":"expired"}),
+                _ => json!({"providerType":product}),
+            };
+            router
+                .clone()
+                .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        };
+        for (command, admin, status, code) in [
+            (
+                "fetch_buddy_account_models",
+                false,
+                401,
+                "tokenswitch_auth_error",
+            ),
+            (
+                "fetch_buddy_account_models",
+                true,
+                422,
+                "provider_reauthorization_required",
+            ),
+            (
+                "fetch_buddy_account_models",
+                true,
+                422,
+                "provider_reauthorization_required",
+            ),
+            (
+                "auth_poll_for_account",
+                true,
+                422,
+                "provider_oauth_flow_expired",
+            ),
+            (
+                "refresh_oauth_quota",
+                true,
+                422,
+                "provider_reauthorization_required",
+            ),
+            ("auth_get_status", true, 200, ""),
+            ("auth_list_accounts", true, 200, ""),
+        ] {
+            let response = invoke(command, admin).await.unwrap();
+            assert_eq!(response.status().as_u16(), status, "{command}");
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(!body.to_string().contains("fixture-"));
+            if status != 200 {
+                assert_eq!(body["code"], code, "{command}: {body}");
+            } else {
+                let account = if command == "auth_get_status" {
+                    assert_eq!(body["authenticated"], false);
+                    &body["accounts"][0]
+                } else {
+                    &body[0]
+                };
+                assert_eq!(account["requiresReauthorization"], true);
+                assert_eq!(account["reauthorizationReason"], "invalid_grant");
+                assert!(account["reauthorizationSinceMs"].is_number());
+            }
+        }
+        assert!(state
+            .refresh_managed_account_now_for_generation(product, "bound", 1)
+            .await
+            .is_err());
+        assert_eq!(
+            state.accounts_snapshot().await.accounts[0]
+                .last_refresh_error
+                .as_deref(),
+            Some("initial rejection")
+        );
+        let _ = std::fs::remove_dir_all(&state.config_dir);
+    }
+}
+
 async fn install_buddy_catalog_fixture(
     state: &ServerState,
     product: ProviderType,
@@ -506,6 +626,96 @@ async fn codebuddy_workbuddy_signed_models_use_live_catalog_and_real_gemini_limi
                 }
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn buddy_saved_management_and_signed_catalogs_have_distinct_auth_contracts() {
+    use crate::domain::codebuddy::CodeBuddySite;
+    for (business_code, expected, expected_code) in [
+        (12005, StatusCode::FORBIDDEN, "provider_access_denied"),
+        (
+            14003,
+            StatusCode::TOO_MANY_REQUESTS,
+            "provider_rate_limited",
+        ),
+        (
+            12153,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "provider_reauthorization_required",
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = Router::new().route(
+            "/v3/config",
+            get(move || async move {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"code":business_code})),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let state = catalog_test_state("buddy-catalog-audience");
+        configure_test_router(&state).await;
+        install_buddy_catalog_fixture(
+            &state,
+            ProviderType::WorkBuddyOAuth,
+            AppKind::Codex,
+            CodeBuddySite::Cn,
+            &origin,
+        )
+        .await;
+        let plan = state
+            .provider_runtime_plan(AppKind::Codex, "buddy-provider")
+            .await
+            .unwrap();
+        let router = app_router(state.clone());
+        let saved = json!({"app":"codex","providerId":"buddy-provider","providerRevision":plan.provider_revision,
+            "runtimeFingerprint":plan.runtime_fingerprint});
+        let admin = Router::new()
+            .route(
+                "/web-api/invoke/:command",
+                axum::routing::post(web_invoke_compat),
+            )
+            .with_state(state.clone());
+        let response = admin
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/web-api/invoke/fetch_saved_provider_models")
+                    .header("content-type", "application/json")
+                    .header("x-tokenswitch-web-user-email", "owner@example.com")
+                    .body(Body::from(saved.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "business code {business_code}");
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["code"], expected_code);
+        let signed = router
+            .oneshot(
+                router_ingress_request(
+                    Request::builder()
+                        .uri("/v1/models?app=codex")
+                        .body(Body::empty())
+                        .unwrap(),
+                    "buddy-catalog-signed",
+                    Some("buddy-share"),
+                )
+                .await,
+            )
+            .await
+            .unwrap();
+        assert_eq!(signed.status(), StatusCode::UNAUTHORIZED);
+        server.abort();
     }
 }
 
