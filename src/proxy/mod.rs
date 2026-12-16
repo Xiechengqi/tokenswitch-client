@@ -97,7 +97,6 @@ pub(crate) mod web_session_runtime;
 
 use serde_json::Value;
 
-pub(crate) use forwarder::codex_image_probe;
 pub(crate) use forwarder::fetch_codex_model_menu_manifest;
 pub use forwarder::forward;
 pub(crate) use forwarder::forward_admitted_responses_ws;
@@ -109,6 +108,7 @@ pub(crate) use forwarder::forward_provider_test;
 pub(crate) use forwarder::refresh_codex_model_capabilities;
 pub(crate) use forwarder::ProviderTestActualModel;
 pub(crate) use forwarder::{bind_codex_models_manifest, forward_codex_models_manifest};
+pub(crate) use forwarder::{codex_image_models, codex_image_probe};
 
 pub(crate) fn grok_fixed_api_base_url() -> &'static str {
     grok::default_base_url()

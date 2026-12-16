@@ -87,6 +87,20 @@ impl CodexImageScope {
             && effective_codex_workspace_id(account).as_deref() == Some(self.workspace.as_str())
     }
 
+    pub(crate) fn remaining_ms(&self, accounts: &AccountStore, now: i64) -> Option<i64> {
+        self.observed(accounts, now)?;
+        let account =
+            accounts.find_for_provider(ProviderType::CodexOAuth, Some(&self.account_id))?;
+        let key = capability_evidence::observation_key(CODEX_IMAGE_CAPABILITY, &self.dimension);
+        Some(
+            account
+                .capability_observations
+                .get(&key)?
+                .expires_at_ms
+                .saturating_sub(now),
+        )
+    }
+
     pub(crate) fn observed(
         &self,
         accounts: &AccountStore,

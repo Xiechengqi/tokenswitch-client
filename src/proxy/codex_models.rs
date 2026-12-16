@@ -455,14 +455,39 @@ impl ManifestRefreshGuard {
         &self.flight.scope.client_version
     }
 
-    pub(crate) fn should_refresh(&self) -> bool {
+    // A second click during the cooldown may reuse a successful refresh,
+    // but must not report a previous cached result when the last fetch failed.
+    pub(super) fn check_refresh_result(&self) -> Result<(), super::ProxyError> {
+        let attempted = *self
+            .flight
+            .last_attempt
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let cache = manifest_model_cache()
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        if cache
-            .entries
-            .iter()
-            .any(|entry| entry.scope == self.flight.scope && entry.expires_at > Instant::now())
+        if cache.entries.iter().any(|entry| {
+            entry.scope == self.flight.scope
+                && entry.expires_at > Instant::now()
+                && attempted.is_some_and(|at| entry.request_started >= at)
+        }) {
+            Ok(())
+        } else {
+            Err(super::ProxyError::bad_gateway(
+                "image_test_catalog_unavailable",
+            ))
+        }
+    }
+
+    pub(crate) fn should_refresh(&self, force: bool) -> bool {
+        let cache = manifest_model_cache()
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        if !force
+            && cache
+                .entries
+                .iter()
+                .any(|entry| entry.scope == self.flight.scope && entry.expires_at > Instant::now())
         {
             return false;
         }
@@ -471,7 +496,12 @@ impl ManifestRefreshGuard {
             .last_attempt
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if attempted.is_some_and(|at| at.elapsed() < MANIFEST_RETRY_DELAY) {
+        let cooldown = if force {
+            Duration::from_secs(2)
+        } else {
+            MANIFEST_RETRY_DELAY
+        };
+        if attempted.is_some_and(|at| at.elapsed() < cooldown) {
             return false;
         }
         *attempted = Some(Instant::now());
@@ -721,6 +751,28 @@ fn valid_capability_token(value: &str, max_len: usize) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// The diagnostic picker and both stages of a chat image test must use
+/// the same account, workspace and client version as inference.
+pub(super) fn image_chat_models(provider: &StoredProvider) -> Option<Vec<String>> {
+    let scope = manifest_model_scope(provider)?;
+    let cache = manifest_model_cache()
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    let entry = cache
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.scope == scope && entry.expires_at > Instant::now())?;
+    Some(
+        entry
+            .models
+            .iter()
+            .filter(|row| row.listed && !row.id.to_ascii_lowercase().starts_with("gpt-image-"))
+            .map(|row| row.id.clone())
+            .collect(),
+    )
 }
 
 /// None means no fresh account manifest, including failed or expired fetches.
@@ -1035,20 +1087,28 @@ mod tests {
             guard.client_version(),
             crate::codex_identity::configured_version()
         );
-        assert!(guard.should_refresh());
+        assert!(guard.should_refresh(false));
         let mut waiter = Box::pin(manifest_refresh_guard(&provider));
         assert!(waiter.as_mut().now_or_never().is_none());
         drop(guard);
         let guard = waiter.await.unwrap();
         assert!(
-            !guard.should_refresh(),
+            !guard.should_refresh(false),
             "failed refreshes must not stampede"
         );
         *guard.flight.last_attempt.lock().unwrap() = Some(Instant::now() - MANIFEST_RETRY_DELAY);
         assert!(
-            guard.should_refresh(),
+            guard.should_refresh(false),
             "backoff is bounded even without a cache entry"
         );
+        assert!(!guard.should_refresh(true));
+        assert!(guard.check_refresh_result().is_err());
+        update_manifest_models(&provider, br#"{"models":[{"slug":"chat"}]}"#);
+        guard.check_refresh_result().unwrap();
+        *guard.flight.last_attempt.lock().unwrap() = Some(Instant::now() - Duration::from_secs(3));
+        assert!(!guard.should_refresh(false));
+        assert!(guard.should_refresh(true));
+        assert!(guard.check_refresh_result().is_err());
     }
 
     #[test]

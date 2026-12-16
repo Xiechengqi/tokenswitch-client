@@ -1,61 +1,310 @@
 // @vitest-environment-options {"url":"https://client.router.test/"}
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import { setRouterApiToken, clearRouterSessionTokens } from "@/lib/routerAuth";
 import { CodexFeatureOptions } from "./CodexFeatureOptions";
+import { shareImageTestUrl } from "./CodexImageTests";
 
-it.each(["images", "images-bridge", "chat"])("preflights and confirms %s through the authenticated Client tunnel", async mode => {
-  expect(isRemoteWebMode()).toBe(true);
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
-  const change = vi.fn();
-  const render = (id?: string) => root.render(
-    <CodexFeatureOptions providerId={id} onChange={change} values={{
-      codexServiceTier: "standard", codexWebsocketEnabled: true,
-      codexChatImageMode: "explicit", codexImagesApiEnabled: true,
-    }} />,
-  );
-  const button = (key: string) => Array.from(container.querySelectorAll("button"))
-    .find(el => el.textContent === i18n.t("codexOauth." + key));
-  const result = { mode, model: "gpt-6.2-sol", imageModel: "gpt-image-2", evidence: "unknown", active: true };
-  const fetch = vi.fn<typeof globalThis.fetch>()
-    .mockResolvedValueOnce(Response.json({ ...result, ticket: "once" }))
-    .mockResolvedValueOnce(Response.json({ ...result, ok: true, preview: "data:image/png;base64,AA==" }));
-  vi.stubGlobal("fetch", fetch);
-  setRouterApiToken("test-session");
-  const checkRequest = (index: number, body: Record<string, string>) => {
-    const [path, init] = fetch.mock.calls[index];
-    expect(path).toBe("/web-api/invoke/test_codex_image");
-    expect(init).toMatchObject({ method: "POST", cache: "no-store", mode: "same-origin" });
-    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-session");
-    expect(JSON.parse(String(init?.body))).toEqual(body);
-  };
-  try {
-    await act(async () => render());
-    expect(button("probe_" + mode)?.disabled).toBe(true);
-    await act(async () => render("saved"));
-    expect(button("probeRun")).toBeUndefined();
-    await act(async () => button("probe_" + mode)!.click());
-    expect(fetch).toHaveBeenCalledTimes(1);
-    checkRequest(0, { providerId: "saved", mode });
-    expect(container.textContent).toContain(i18n.t("codexOauth.probeCost"));
-    await act(async () => button("probeRun")!.click());
-    expect(fetch).toHaveBeenCalledTimes(2);
-    checkRequest(1, { providerId: "saved", mode, ticket: "once" });
-    expect(button("probeRun")).toBeUndefined();
-    expect(container.querySelector("a[download]")).not.toBeNull();
-    await act(async () => render("other"));
-    expect(container.querySelector("a[download]")).toBeNull();
-    expect(change).not.toHaveBeenCalled();
-  } finally {
-    clearRouterSessionTokens();
-    vi.unstubAllGlobals();
+const t = (key: string) => i18n.t("codexOauth." + key);
+const guarded = {
+  mode: "chat",
+  model: "gpt-6.2-sol",
+  imageModel: "gpt-image-2",
+  evidence: "unknown",
+  active: true,
+};
+const menu = { models: ["gpt-5.6-luna", "gpt-6.2-sol"], preferred: "gpt-6.2-sol" };
+const response = (value: unknown, status = 200) => Response.json(value, { status });
+const fetchSpy = vi.fn<typeof globalThis.fetch>();
+const change = vi.fn();
+let root: ReturnType<typeof createRoot>;
+let container: HTMLDivElement;
+const button = (key: string) =>
+  Array.from(container.querySelectorAll("button")).find((el) => el.textContent === t(key));
+const click = async (key: string) => act(async () => button(key)!.click());
+const modeButton = (mode: string) =>
+  Array.from(container.querySelectorAll<HTMLButtonElement>(".image-mode")).find((el) =>
+    el.textContent?.includes(t("probe_" + mode)),
+  )!;
+const choose = (mode: string) => act(async () => modeButton(mode).click());
+const render = (opts: { id?: string; dirty?: boolean; fixedModel?: string; revision?: number } = {}) =>
+  act(async () => {
+    if (!container) {
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+      container = document.createElement("div");
+      document.body.appendChild(container);
+      root = createRoot(container);
+      vi.stubGlobal("fetch", fetchSpy);
+      setRouterApiToken("test-session");
+    }
+    root.render(
+      <CodexFeatureOptions
+        providerId={opts.id}
+        revision={opts.revision ?? 7}
+        dirty={opts.dirty}
+        fixedModel={opts.fixedModel}
+        shareId="test/share"
+        driverModels={[
+          "gpt-6.2-sol",
+          "gpt-5.6-luna",
+          "gpt-5.6-luna",
+          "gpt-image-2",
+          "gpt-5.6-luna@low",
+        ]}
+        onChange={change}
+        values={{
+          codexServiceTier: "standard",
+          codexWebsocketEnabled: true,
+          codexChatImageMode: "auto",
+          codexImagesApiEnabled: true,
+        }}
+      />,
+    );
+  });
+const checkRequest = (index: number, body: object, command = "test_codex_image") => {
+  const [path, init] = fetchSpy.mock.calls[index];
+  expect(path).toBe("/web-api/invoke/" + command);
+  expect(init).toMatchObject({ method: "POST", cache: "no-store", mode: "same-origin" });
+  expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-session");
+  expect(JSON.parse(String(init?.body))).toEqual({ providerId: "saved", expectedRevision: 7, ...body });
+};
+
+afterEach(async () => {
+  if (container) {
     await act(async () => root.unmount());
     container.remove();
+    container = undefined!;
   }
+  clearRouterSessionTokens();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  fetchSpy.mockReset();
+  change.mockReset();
+});
+
+it.each(["images", "images-bridge", "chat"])(
+  "preflights and confirms %s through the authenticated Client tunnel",
+  async (mode) => {
+    expect(isRemoteWebMode()).toBe(true);
+    const result = { ...guarded, mode, model: mode === "images" ? "gpt-image-2" : "gpt-6.2-sol" };
+    const offset = mode === "chat" ? 1 : 0;
+    if (offset) fetchSpy.mockResolvedValueOnce(response(menu));
+    fetchSpy.mockResolvedValueOnce(response({ ...result, ticket: "once" })).mockResolvedValueOnce(
+      response({
+        ...result,
+        ok: true,
+        evidence: "supported",
+        evidenceRemainingMs: 100000,
+        routerUrl: "https://router.test/",
+        preview: "data:image/png;base64,AA==",
+        status: 200,
+        latencyMs: 13907,
+        width: 1254,
+        height: 1254,
+        format: "png",
+        specMismatch: true,
+        requestedSize: "1024x1024",
+        requestId: "req_123",
+      }),
+    );
+    await render();
+    expect(modeButton(mode).disabled).toBe(true);
+    await render({ id: "saved", dirty: true });
+    expect(modeButton(mode).disabled).toBe(true);
+    await render({ id: "saved" });
+    await choose(mode);
+    if (offset) checkRequest(0, { forceRefresh: false }, "get_codex_image_models");
+    expect(button("probeRun")).toBeUndefined();
+    await click("check");
+    const model = offset ? { chatModel: result.model } : {};
+    expect(fetchSpy).toHaveBeenCalledTimes(1 + offset);
+    checkRequest(offset, { mode, ...model });
+    expect(container.textContent).toContain(t("probeCost"));
+    const confirm = button("probeRun")!;
+    await act(async () => {
+      confirm.click();
+      confirm.click();
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2 + offset);
+    checkRequest(offset + 1, { mode, ...model, ticket: "once" });
+    expect(button("probeRun")).toBeUndefined();
+    expect(container.querySelector("a[download]")).not.toBeNull();
+    expect(container.textContent).toContain("1254 × 1254");
+    expect(container.textContent).toContain("1024 × 1024");
+    expect(container.textContent).toContain("13.9");
+    expect(container.querySelector("details:not([open])")?.textContent).toContain("req_123");
+    const link = container.querySelector<HTMLAnchorElement>("a[target='_blank']");
+    if (offset) {
+      const dest = new URL(link!.href);
+      expect(Object.fromEntries(dest.searchParams)).toEqual({
+        tab: "mine",
+        focusKind: "share",
+        action: "connect",
+        focusId: "test/share",
+        imageTest: "auto",
+        chatModel: "gpt-6.2-sol",
+        imageProvider: "saved",
+      });
+      expect(link?.rel).toContain("noreferrer");
+    } else expect(link).toBeNull();
+    await render({ id: "other" });
+    expect(container.querySelector("a[download]")).toBeNull();
+    expect(container.querySelector("a[target='_blank']")).toBeNull();
+    expect(container.textContent).not.toContain(t("sharePending"));
+    expect(change).not.toHaveBeenCalled();
+  },
+);
+
+it("requires an explicit alternate model when the default is missing and keeps the choice out of settings", async () => {
+  fetchSpy
+    .mockResolvedValueOnce(response({ ...menu, models: ["gpt-5.6-luna"] }))
+    .mockResolvedValueOnce(response({ ...guarded, model: "gpt-5.6-luna", ticket: "two" }))
+    .mockResolvedValueOnce(
+      response({
+        ...guarded,
+        model: "gpt-5.6-luna",
+        ok: false,
+        error: "missing_final_image",
+        status: 200,
+        evidence: "supported",
+        evidenceRemainingMs: 50000,
+        routerUrl: "https://router.test/",
+      }),
+    );
+  await render({ id: "saved" });
+  await choose("chat");
+  expect(button("check")!.disabled).toBe(true);
+  const field = container.querySelector<HTMLSelectElement>(".image-tests select")!;
+  await act(async () => {
+    field.value = "gpt-5.6-luna";
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await click("check");
+  await click("probeRun");
+  checkRequest(2, { mode: "chat", chatModel: "gpt-5.6-luna", ticket: "two" });
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain(t("noImage"));
+  expect(container.querySelector("a[download]")).toBeNull();
+  expect(container.querySelector("a[target='_blank']")).toBeNull();
+  expect(container.textContent).not.toContain(t("sharePending"));
+  expect(change).not.toHaveBeenCalled();
+});
+
+it("does not enable generation after a failed catalog read, stale ticket or changed settings", async () => {
+  vi.useFakeTimers();
+  fetchSpy
+    .mockResolvedValueOnce(response({ error: "not ready" }, 502))
+    .mockResolvedValueOnce(response(menu))
+    .mockResolvedValueOnce(
+      response({ ...guarded, model: "gpt-5.6-luna", ticket: "temporary", ticketTtlMs: 120000 }),
+    )
+    .mockResolvedValueOnce(response({ ...guarded, model: "gpt-5.6-luna", ticket: "new" }));
+  const props = { id: "saved", fixedModel: "gpt-5.6-luna" };
+  await render(props);
+  await choose("chat");
+  expect(button("check")!.disabled).toBe(true);
+  expect(container.textContent).toContain(t("catalogFailed"));
+  await click("refresh");
+  checkRequest(1, { forceRefresh: true }, "get_codex_image_models");
+  expect(container.querySelector<HTMLSelectElement>(".image-tests select")!.disabled).toBe(true);
+  await click("check");
+  expect(button("probeRun")).toBeDefined();
+  await act(async () => {
+    vi.advanceTimersByTime(120001);
+  });
+  expect(container.textContent).toContain(t("expired"));
+  expect(button("probeRun")).toBeUndefined();
+  await click("recheck");
+  await render({ ...props, revision: 8 });
+  expect(button("probeRun")).toBeUndefined();
+  expect(fetchSpy).toHaveBeenCalledTimes(4);
+});
+
+it("discards confirmation when leaving the selected mode and never renders raw upstream errors", async () => {
+  fetchSpy
+    .mockResolvedValueOnce(response({ ...guarded, mode: "images-bridge", ticket: "temporary" }))
+    .mockResolvedValueOnce(response({ error: "arbitrary private diagnostic" }, 502));
+  await render({ id: "saved" });
+  await click("check");
+  expect(button("probeRun")).toBeDefined();
+  await choose("images");
+  await choose("images-bridge");
+  expect(button("probeRun")).toBeUndefined();
+  await click("check");
+  expect(container.textContent).toContain(t("checkFailed"));
+  expect(container.textContent).not.toContain("private diagnostic");
+});
+
+it("rejects unsafe Router origins and discards private query strings", () => {
+  for (const url of ["javascript:alert(1)", "https://user:pw@router.test/", "relative", ""]) {
+    expect(shareImageTestUrl(url, "s", "p", "m")).toBeUndefined();
+  }
+  expect(shareImageTestUrl("https://router.test/?key=private#data", "s", "p", "m")).not.toContain(
+    "private",
+  );
+});
+
+it("withholds confirmation on negative evidence and expires a successful Share link", async () => {
+  vi.useFakeTimers();
+  fetchSpy
+    .mockResolvedValueOnce(response(menu))
+    .mockResolvedValueOnce(
+      response({ ...guarded, evidence: "unsupported", evidenceRemainingMs: 12000 }),
+    )
+    .mockResolvedValueOnce(
+      response({
+        ...guarded,
+        evidence: "supported",
+        evidenceRemainingMs: 20000,
+        routerUrl: "https://router.test/",
+        ticket: "once",
+      }),
+    );
+  await render({ id: "saved" });
+  await choose("chat");
+  await click("check");
+  expect(container.textContent).toContain(t("evidence_unsupported"));
+  expect(button("probeRun")).toBeUndefined();
+  await act(async () => {
+    vi.advanceTimersByTime(13000);
+  });
+  await click("recheck");
+  expect(container.querySelector("a[target='_blank']")).not.toBeNull();
+  await act(async () => {
+    vi.advanceTimersByTime(21000);
+  });
+  expect(container.querySelector("a[target='_blank']")).toBeNull();
+  expect(button("probeRun")).toBeDefined();
+});
+
+it("keeps a successful preview while comparing modes and clears it on a draft change", async () => {
+  fetchSpy
+    .mockResolvedValueOnce(response({ ...guarded, mode: "images-bridge", ticket: "one" }))
+    .mockResolvedValueOnce(
+      response({
+        ...guarded,
+        mode: "images-bridge",
+        ok: true,
+        preview: "data:image/png;base64,AA==",
+        width: 1254,
+        height: 1254,
+        requestedSize: "1024x1024",
+      }),
+    );
+  await render({ id: "saved" });
+  expect(
+    Array.from(container.querySelectorAll("datalist option"), (option) => option.getAttribute("value")),
+  ).toEqual(["gpt-6.2-sol", "gpt-5.6-luna"]);
+  await click("check");
+  await click("probeRun");
+  await choose("images");
+  expect(container.querySelector("a[download]")).toBeNull();
+  await choose("images-bridge");
+  expect(container.querySelector("a[download]")).not.toBeNull();
+  expect(fetchSpy).toHaveBeenCalledTimes(2);
+  await render({ id: "saved", dirty: true });
+  await render({ id: "saved" });
+  expect(container.querySelector("a[download]")).toBeNull();
 });

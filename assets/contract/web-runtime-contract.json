@@ -2003,6 +2003,15 @@
       "notes": "Server web runtime shim."
     },
     {
+      "name": "get_codex_image_models",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "providers",
+      "endpoint": "POST /web-api/invoke/get_codex_image_models",
+      "notes": "List visible chat models permitted for a saved Codex image test."
+    },
+    {
       "name": "test_codex_image",
       "workspaceAccess": "tenant",
       "support": "native",

@@ -17,10 +17,14 @@ import { ConfigCard } from "./ConfigCard";
 export function ProviderFeaturesSection({
   state,
   providerId,
+  revision,
+  driverModels,
   codexDriverOptions,
   grokDriverOptions,
 }: {
   providerId?: string;
+  revision?: number;
+  driverModels?: string[];
   state: ReturnType<typeof useProviderDraft>;
   codexDriverOptions: boolean;
   grokDriverOptions: boolean;
@@ -64,6 +68,11 @@ export function ProviderFeaturesSection({
   const options = (active.length ? active : codexSurfaces).map((surface) => surface.driverOptions);
   const codex = active.find((surface) => surface.app === "codex");
   const policy = draft.modelPolicyScope === "global" ? draft : codex;
+  const share = state.existingShare;
+  const shareId = providerId && share?.bindings?.codex === providerId &&
+    !state.shareDirty && !state.shareSavePending && !state.remoteChanged &&
+    (!share.routerSync || share.routerSync.status === "synced") && share.status === "active"
+    ? share.id : undefined;
   const primary = codex?.driverOptions ?? options[0];
   const codexImages = !!primary && (primary.codexImagesApiEnabled ?? primary.codexImageGenerationEnabled ?? true);
   const codexWebsocket = options.some((o) => o.codexWebsocketEnabled !== false);
@@ -133,6 +142,10 @@ export function ProviderFeaturesSection({
             {codexDriverOptions ? (
               <CodexFeatureOptions
                 providerId={codex ? providerId : undefined}
+                revision={revision}
+                driverModels={driverModels}
+                dirty={state.providerDirty}
+                shareId={shareId}
                 fixedModel={policy?.modelPolicy === "single" ? policy.upstreamModel : undefined}
                 values={{
                   codexServiceTier: serviceTier,

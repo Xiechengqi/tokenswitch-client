@@ -1128,11 +1128,19 @@ async fn codex_image_probe_is_offline_until_run_and_pins_the_selected_mode() {
             upstream.endpoint.clone(),
         )
         .await;
+        let mut execution = execution;
+        // Like production, the health check has a reasoning suffix.
+        std::sync::Arc::make_mut(&mut execution.plan).test_model = Some("gpt-5.6-luna@low".into());
         let before = execution.plan.driver_options.clone();
+        super::super::codex_models::update_manifest_models(
+            &execution.runtime_stored_view(),
+            br#"{"models":[{"slug":"gpt-6.2-sol"}]}"#,
+        );
         let info = Box::pin(codex_image_probe(
             state.clone(),
             execution.clone(),
             mode,
+            None,
             false,
         ))
         .await
@@ -1143,12 +1151,27 @@ async fn codex_image_probe_is_offline_until_run_and_pins_the_selected_mode() {
             state.clone(),
             execution.clone(),
             mode,
+            None,
             true,
         ))
         .await
         .unwrap();
         assert_eq!(result["ok"], true, "{mode} {result}");
         assert_eq!(result["width"], 1);
+        assert_eq!(result["specMismatch"], true);
+        assert_eq!(result["format"], "png");
+        if mode == "chat" {
+            assert_eq!(info["model"], "gpt-6.2-sol");
+            assert_eq!(result["evidence"], "supported");
+            assert!(matches!(
+                result["evidenceRemainingMs"].as_i64(),
+                Some(1..=1_800_000)
+            ));
+            let wire = &upstream.captures.lock().unwrap()[0].body;
+            assert_eq!(wire["model"], info["model"]);
+            assert!(wire.pointer("/reasoning/effort").is_none());
+            assert_eq!(wire["tools"][0]["model"], "gpt-image-2");
+        }
         assert_eq!(execution.plan.driver_options, before);
         let log = state.usage.read().await.logs.last().cloned().unwrap();
         let facts = log.resolved_image_summary().unwrap();
@@ -1181,4 +1204,77 @@ async fn codex_image_entry_switches_are_independent_and_legacy_opt_out_is_preser
         .insert("codexChatImageMode".into(), json!("disabled"));
     assert!(codex_images_api(plan));
     assert_eq!(codex_chat_images(plan), CodexChatImageMode::Disabled);
+}
+
+#[tokio::test]
+async fn codex_image_chat_selection_cannot_override_policy_or_stale_catalog() {
+    use crate::domain::providers::runtime::RuntimeModelPolicy;
+    let (state, mut execution) =
+        codex_bridge_test_context("image-policy-selection", "http://127.0.0.1:1".into()).await;
+    let probe = |execution: ProviderExecution, model| {
+        Box::pin(codex_image_probe(
+            state.clone(),
+            execution,
+            "chat",
+            model,
+            false,
+        ))
+    };
+    assert_eq!(
+        probe(execution.clone(), None).await.unwrap_err().message,
+        "image_test_catalog_unavailable"
+    );
+    let stored = execution.runtime_stored_view();
+    super::super::codex_models::update_manifest_models(
+        &stored,
+        br#"{"models":[{"slug":"allowed"},{"slug":"denied"}]}"#,
+    );
+    assert_eq!(
+        probe(execution.clone(), None).await.unwrap_err().message,
+        "image_test_model_missing"
+    );
+    std::sync::Arc::make_mut(&mut execution.plan).model_policy = RuntimeModelPolicy::Passthrough {
+        request_filter: Some(
+            serde_json::from_value(json!({"mode":"allowlist","models":["allowed"]})).unwrap(),
+        ),
+    };
+    let menu = codex_image_models(&state, &execution, false).await.unwrap();
+    assert_eq!(menu["models"], json!(["allowed"]));
+    assert!(menu["preferred"].is_null());
+    assert_eq!(
+        probe(execution.clone(), Some("denied"))
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        probe(execution.clone(), Some("allowed")).await.unwrap()["model"],
+        "allowed"
+    );
+    std::sync::Arc::make_mut(&mut execution.plan).model_policy = RuntimeModelPolicy::Single {
+        upstream_model: "denied".into(),
+    };
+    assert_eq!(
+        probe(execution.clone(), Some("allowed"))
+            .await
+            .unwrap_err()
+            .message,
+        "image_test_fixed_model"
+    );
+    assert_eq!(
+        probe(execution.clone(), None).await.unwrap()["model"],
+        "denied"
+    );
+    super::super::codex_models::update_manifest_models(&stored, br#"{"models":[]}"#);
+    let err = Box::pin(codex_image_probe(
+        state,
+        execution,
+        "chat",
+        Some("denied"),
+        true,
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(err.message, "image_test_model_missing");
 }

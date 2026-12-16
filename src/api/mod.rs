@@ -7032,7 +7032,10 @@ async fn web_invoke_http(
     body: Bytes,
 ) -> Response {
     // Image tests return either a single-use ticket or a private image.
-    let no_store = command.as_str() == "test_codex_image";
+    let no_store = matches!(
+        command.as_str(),
+        "test_codex_image" | "get_codex_image_models"
+    );
     let mut response = web_invoke_compat(state, headers, command, body)
         .await
         .into_response();

@@ -610,12 +610,22 @@ export type ProviderCredentialPatch =
 export type ProviderCredentialPatches = Record<string, ProviderCredentialPatch>;
 
 export type CodexProbeMode = "images" | "images-bridge" | "chat";
+export interface CodexImageModels {
+  models: string[];
+  preferred?: string | null;
+}
 export interface CodexImageTest {
   mode: CodexProbeMode;
   active: boolean;
   model: string;
   imageModel: string;
   evidence: "unknown" | "supported" | "unsupported";
+  evidenceRemainingMs?: number | null;
+  routerUrl?: string | null;
+  ticketTtlMs?: number;
+  requestedSize?: string;
+  format?: string;
+  specMismatch?: boolean;
   ticket?: string;
   ok?: boolean;
   requestId?: string;
@@ -628,8 +638,15 @@ export interface CodexImageTest {
 }
 
 export const providersApi = {
-  testCodexImage(providerId: string, mode: CodexProbeMode, ticket?: string): Promise<CodexImageTest> {
-    return invokeCommand("test_codex_image", { providerId, mode, ticket }, { cache: "no-store" });
+  codexImageModels(providerId: string, expectedRevision: number | undefined, forceRefresh: boolean, signal: AbortSignal): Promise<CodexImageModels> {
+    return invokeCommand("get_codex_image_models", { providerId, expectedRevision, forceRefresh }, { cache: "no-store", signal });
+  },
+  testCodexImage(providerId: string, mode: CodexProbeMode, options: {
+    expectedRevision?: number;
+    chatModel?: string;
+    ticket?: string;
+  } = {}): Promise<CodexImageTest> {
+    return invokeCommand("test_codex_image", { providerId, mode, ...options }, { cache: "no-store" });
   },
   async fetchOAuthModelMenu(scope: OAuthModelMenuScope, forceRefresh = false, signal?: AbortSignal): Promise<OAuthModelMenu> {
     const result = await invokeCommand<OAuthModelMenu>("fetch_oauth_model_menu",

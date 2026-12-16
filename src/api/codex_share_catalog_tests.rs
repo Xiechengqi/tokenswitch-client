@@ -416,17 +416,29 @@ async fn codex_image_tunnel_requires_admin_and_one_confirmation_per_generation()
     const PATH: &str = "/web-api/invoke/test_codex_image";
     let state = catalog_test_state("image-test");
     configure_test_router(&state).await;
+    let mut config = state.config_snapshot().await;
+    config.router.url = Some("https://router.test/login?private=1#fragment".into());
+    state.replace_config(config).await.unwrap();
     crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let hits = Arc::new(AtomicUsize::new(0));
-    let upstream = Router::new().fallback(post({
+    let models = get(|| async {
+        Json(json!({"models":[
+            {"slug":"gpt-6.2-sol"}, {"slug":"gpt-5.6-luna"},
+            {"slug":"hidden","visibility":"hide"}, {"slug":"gpt-image-2"}
+        ]}))
+    });
+    let images = post({
         let hits = hits.clone();
         move || async move {
             hits.fetch_add(1, Ordering::SeqCst);
-            Json(json!({"data":[{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]}))
+            Json(
+                json!({"data":[{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]}),
+            )
         }
-    }));
+    });
+    let upstream = Router::new().route("/models", models).fallback(images);
     let server = tokio::spawn(axum::serve(listener, upstream).into_future());
     bind_oauth_catalog(
         &state,
@@ -450,7 +462,10 @@ async fn codex_image_tunnel_requires_admin_and_one_confirmation_per_generation()
     };
     let invoke = |args: Value, expected| {
         let app = app_router(state.clone());
-        let req = request(args);
+        let mut req = request(args.clone());
+        if args.get("mode").is_none() && args.get("providerId").is_some() {
+            *req.uri_mut() = "/web-api/invoke/get_codex_image_models".parse().unwrap();
+        }
         async move {
             let signed = signed_catalog_request(
                 req,
@@ -472,6 +487,9 @@ async fn codex_image_tunnel_requires_admin_and_one_confirmation_per_generation()
             serde_json::from_slice::<Value>(&bytes).unwrap()
         }
     };
+    let mut catalog = request(json!({"providerId": PROVIDER}));
+    *catalog.uri_mut() = "/web-api/invoke/get_codex_image_models".parse().unwrap();
+    request_json(&state, catalog, StatusCode::UNAUTHORIZED).await;
     let mut args = json!({"providerId":PROVIDER,"mode":"images"});
     request_json(&state, request(args.clone()), StatusCode::UNAUTHORIZED).await;
     let share =
@@ -480,6 +498,46 @@ async fn codex_image_tunnel_requires_admin_and_one_confirmation_per_generation()
     invoke(json!({"mode":"chat"}), StatusCode::BAD_REQUEST).await;
     invoke(
         json!({"providerId":PROVIDER,"mode":"images","run":true}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let menu = invoke(
+        json!({"providerId":PROVIDER, "expectedRevision":1}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(menu["preferred"], "gpt-6.2-sol");
+    assert_eq!(menu["models"].as_array().unwrap().len(), 2);
+    let mut chat = json!({"providerId":PROVIDER,"mode":"chat","chatModel":"gpt-5.6-luna"});
+    let info = invoke(chat.clone(), StatusCode::OK).await;
+    assert_eq!(info["model"], "gpt-5.6-luna");
+    assert_eq!(info["ticketTtlMs"], 120000);
+    assert_eq!(info["routerUrl"], "https://router.test");
+    chat["ticket"] = info["ticket"].clone();
+    chat["chatModel"] = json!("gpt-6.2-sol");
+    invoke(chat.clone(), StatusCode::CONFLICT).await;
+    chat["chatModel"] = json!("gpt-5.6-luna");
+    invoke(chat, StatusCode::CONFLICT).await;
+    invoke(
+        json!({"providerId":PROVIDER,"mode":"chat","expectedRevision":2}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    for invalid in [
+        "hidden",
+        "not-in-catalog",
+        "gpt-image-2",
+        "gpt-6.2-sol@low",
+        "gpt-6.2-sol#high",
+    ] {
+        invoke(
+            json!({"providerId":PROVIDER,"mode":"chat","chatModel":invalid}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    invoke(
+        json!({"providerId":PROVIDER,"mode":"images","chatModel":"gpt-6.2-sol"}),
         StatusCode::BAD_REQUEST,
     )
     .await;

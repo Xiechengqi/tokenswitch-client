@@ -1620,8 +1620,16 @@ pub(crate) async fn refresh_codex_model_capabilities(
     state: &ServerState,
     execution: &ProviderExecution,
 ) {
+    let _ = refresh_codex_manifest(state, execution, false).await;
+}
+
+async fn refresh_codex_manifest(
+    state: &ServerState,
+    execution: &ProviderExecution,
+    force: bool,
+) -> Result<(), ProxyError> {
     if !execution.driver_is("oauth.openai_codex") {
-        return;
+        return Ok(());
     }
     #[cfg(test)]
     if !execution
@@ -1629,17 +1637,21 @@ pub(crate) async fn refresh_codex_model_capabilities(
         .driver_options
         .contains_key("testCodexModelsUrl")
     {
-        return;
+        return Ok(());
     }
     let stored = execution.runtime_stored_view();
     let Some(guard) = super::codex_models::manifest_refresh_guard(&stored).await else {
-        return;
+        return Err(ProxyError::bad_gateway("image_test_catalog_unavailable"));
     };
-    if !guard.should_refresh() {
-        return;
+    if !guard.should_refresh(force) {
+        return if force {
+            guard.check_refresh_result()
+        } else {
+            Ok(())
+        };
     }
     let version = guard.client_version().to_string();
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         let endpoint = codex_models_manifest_url(execution);
         let request_started = Instant::now();
         for attempt in 0..2 {
@@ -1666,7 +1678,9 @@ pub(crate) async fn refresh_codex_model_capabilities(
                 continue;
             }
             if !response.status().is_success() {
-                return Ok::<(), ProxyError>(());
+                return Err(ProxyError::bad_gateway(
+                    "Codex model catalog request was rejected",
+                ));
             }
             let body = read_codex_manifest_response(&mut response).await?;
             // Revalidate after I/O so a reauthorized account cannot publish an
@@ -1674,19 +1688,24 @@ pub(crate) async fn refresh_codex_model_capabilities(
             let accounts = accounts_snapshot_for_execution_auth(state, execution).await?;
             execution.materialize_auth(&accounts)?;
             ensure_codex_catalog_account(execution, &accounts)?;
-            if let Some(body) = body {
-                super::codex_models::update_manifest_models_for_version(
-                    &stored,
-                    &version,
-                    &body,
-                    request_started,
-                )?;
-            }
+            let body =
+                body.ok_or_else(|| ProxyError::bad_gateway("Incomplete Codex model catalog"))?;
+            super::codex_models::update_manifest_models_for_version(
+                &stored,
+                &version,
+                &body,
+                request_started,
+            )?;
             break;
         }
         Ok(())
     })
-    .await;
+    .await
+    .map_err(|_| ProxyError::bad_gateway("Codex model catalog timed out"))??;
+    if force {
+        guard.check_refresh_result()?;
+    }
+    Ok(())
 }
 
 async fn read_codex_manifest_response(

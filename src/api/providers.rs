@@ -63,7 +63,65 @@ pub(in crate::api) struct ProviderInferenceTestResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(in crate::api) struct CodexImageTestInput {
     mode: String,
+    chat_model: Option<String>,
+    expected_revision: Option<u64>,
     ticket: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in crate::api) struct CodexImageModelsInput {
+    provider_id: String,
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    force_refresh: bool,
+}
+
+async fn image_test_execution(
+    state: &ServerState,
+    id: &str,
+    revision: Option<u64>,
+) -> Result<proxy::provider_ops::ProviderExecution, ApiError> {
+    let execution = resolve_provider_execution_by_key(state, AppKind::Codex, id).await?;
+    if !execution.driver_is("oauth.openai_codex") {
+        return Err(ApiError::bad_request("Codex OAuth provider required"));
+    }
+    if revision.is_some_and(|r| r != execution.plan.provider_revision) {
+        return Err(ApiError::conflict("image_test_revision_changed"));
+    }
+    execution.ensure_ready().map_err(ApiError::proxy)?;
+    ensure_stored_provider_outbound_allowed(state, &execution.stored).await?;
+    let execution = execution.with_quota_source_fence(&state.accounts_snapshot().await);
+    if execution.codex_catalog_identity().is_none() {
+        return Err(ApiError::conflict("image_test_binding_changed"));
+    }
+    Ok(execution)
+}
+
+pub(in crate::api) async fn get_codex_image_models(
+    state: &ServerState,
+    input: CodexImageModelsInput,
+) -> Result<Value, ApiError> {
+    let execution =
+        image_test_execution(state, &input.provider_id, input.expected_revision).await?;
+    let models = Box::pin(proxy::codex_image_models(
+        state,
+        &execution,
+        input.force_refresh,
+    ))
+    .await
+    .map_err(ApiError::proxy)?;
+    if !state
+        .provider_runtime_plan(AppKind::Codex, &input.provider_id)
+        .await
+        .is_some_and(|current| {
+            current.provider_revision == execution.plan.provider_revision
+                && current.runtime_fingerprint == execution.plan.runtime_fingerprint
+        })
+    {
+        return Err(ApiError::conflict("image_test_revision_changed"));
+    }
+    Ok(models)
 }
 
 pub(in crate::api) async fn test_codex_image(
@@ -86,14 +144,27 @@ pub(in crate::api) async fn run_codex_image_test(
     use std::time::{Duration, Instant};
     // Tickets expire on configuration changes or process restart. Consume
     // before dispatch, including when a client abandons its HTTP response.
-    type Tickets = std::collections::HashMap<String, (Instant, String, String, String)>;
+    const TTL: Duration = Duration::from_secs(120);
+    #[derive(PartialEq)]
+    struct Target {
+        provider: String,
+        revision: u64,
+        runtime: String,
+        catalog: Option<crate::domain::providers::model::CodexCatalogIdentity>,
+        mode: String,
+        chat_model: Option<String>,
+    }
+    type Tickets = std::collections::HashMap<String, (Instant, Target)>;
     static TICKETS: OnceLock<Mutex<Tickets>> = OnceLock::new();
-    let execution = resolve_provider_execution_by_key(&state, AppKind::Codex, &id).await?;
-    ensure_stored_provider_outbound_allowed(&state, &execution.stored).await?;
-    let fingerprint = format!(
-        "{}:{}",
-        execution.plan.runtime_fingerprint, execution.plan.provider_revision
-    );
+    let execution = image_test_execution(&state, &id, input.expected_revision).await?;
+    let target = Target {
+        provider: id,
+        revision: execution.plan.provider_revision,
+        runtime: execution.plan.runtime_fingerprint.clone(),
+        catalog: execution.codex_catalog_identity().cloned(),
+        mode: input.mode,
+        chat_model: input.chat_model,
+    };
     let tickets = TICKETS.get_or_init(Default::default);
     let run = input.ticket.is_some();
     if let Some(ticket) = input.ticket {
@@ -101,34 +172,47 @@ pub(in crate::api) async fn run_codex_image_test(
             .lock()
             .map_err(|_| ApiError::internal("image test unavailable"))?
             .remove(&ticket)
-            .is_some_and(|(start, provider, rev, mode)| {
-                start.elapsed() < Duration::from_secs(120)
-                    && id == provider
-                    && rev == fingerprint
-                    && mode == input.mode
-            });
+            .is_some_and(|(start, saved)| start.elapsed() < TTL && saved == target);
         if !valid {
-            return Err(ApiError::conflict(
-                "Check saved provider again before testing",
-            ));
+            return Err(ApiError::conflict("image_test_confirmation_invalid"));
         }
     }
-    let mut result = Box::pin(proxy::codex_image_probe(state, execution, &input.mode, run))
-        .await
-        .map_err(ApiError::proxy)?;
+    let mut result = Box::pin(proxy::codex_image_probe(
+        state.clone(),
+        execution,
+        &target.mode,
+        target.chat_model.as_deref(),
+        run,
+    ))
+    .await
+    .map_err(ApiError::proxy)?;
+    if target.mode == "chat" {
+        let origin = state
+            .config_snapshot()
+            .await
+            .router
+            .url
+            .as_deref()
+            .and_then(|value| reqwest::Url::parse(value).ok())
+            .filter(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+            .map(|url| url.origin().ascii_serialization());
+        result["routerUrl"] = json!(origin);
+    }
     if !run && result["evidence"] != "unsupported" {
         let mut guard = tickets
             .lock()
             .map_err(|_| ApiError::internal("image test unavailable"))?;
-        guard.retain(|_, v| v.0.elapsed() < Duration::from_secs(120));
+        guard.retain(|_, v| v.0.elapsed() < TTL);
         if guard.len() >= 256 {
             return Err(ApiError::conflict("Too many pending tests"));
         }
         let ticket = uuid::Uuid::new_v4().to_string();
-        guard.insert(
-            ticket.clone(),
-            (Instant::now(), id, fingerprint, input.mode),
-        );
+        guard.insert(ticket.clone(), (Instant::now(), target));
+        result["ticketTtlMs"] = json!(TTL.as_millis());
         result["ticket"] = serde_json::json!(ticket);
     }
     Ok(result)

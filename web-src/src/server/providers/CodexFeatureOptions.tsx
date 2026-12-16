@@ -1,10 +1,12 @@
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { providersApi, type CodexProbeMode, type CodexImageTest } from "@/lib/api/providers";
-import { Button } from "@/components/ui/button";
+import { Check, Settings2 } from "lucide-react";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+import { CodexImageTests } from "./CodexImageTests";
 import { FeatureToggleList, FeatureToggleRow } from "./FeatureToggleRow";
+import "./codex-images.css";
 
 export interface CodexFeatureOptionValues {
   codexServiceTier: "standard" | "priority" | "ultrafast";
@@ -19,52 +21,22 @@ export type CodexFeatureOptionKey = keyof CodexFeatureOptionValues;
 
 interface CodexFeatureOptionsProps {
   providerId?: string;
+  revision?: number;
+  dirty?: boolean;
+  shareId?: string;
   fixedModel?: string;
+  driverModels?: string[];
   values: CodexFeatureOptionValues;
   onChange: <K extends CodexFeatureOptionKey>(key: K, value: CodexFeatureOptionValues[K]) => void;
 }
 
-function ImageTest({ providerId, mode }: { providerId?: string; mode: CodexProbeMode }) {
-  const { t } = useTranslation();
-  const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<CodexImageTest>();
-  const [error, setError] = useState("");
-  const run = async (ticket?: string) => {
-    if (!providerId || busy) return;
-    setBusy(true);
-    setResult(undefined);
-    setError("");
-    try {
-      setResult(await providersApi.testCodexImage(providerId, mode, ticket));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t("codexOauth.probeFailed"));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return <div aria-live="polite" className="min-w-0 space-y-2 px-3 py-2 text-xs">
-    <Button type="button" size="sm" variant="outline" disabled={!providerId || busy}
-      onClick={() => void run()}>{busy ? t("codexOauth.probeBusy") : t(("codexOauth.probe_" + mode) as "codexOauth.probe_chat")}</Button>
-    {!providerId && <p className="text-muted-foreground">{t("codexOauth.probeSave")}</p>}
-    {result && <div className="space-y-2 break-words">
-      <p>{[result.model, result.imageModel].filter((v,i,a)=>a.indexOf(v)===i).join(" → ")} · {t(("codexOauth.evidence_" + result.evidence) as "codexOauth.evidence_unknown")}</p>
-      {!result.active && <p>{t("codexOauth.probeTemporary")}</p>}
-      {result.ticket && <>
-        <p>{t("codexOauth.probeCost")}</p>
-        <Button type="button" variant="outline" size="sm" onClick={() => void run(result.ticket)}>{t("codexOauth.probeRun")}</Button>
-      </>}
-      {result.requestId && <p className="break-all">HTTP {result.status} · {result.latencyMs} ms · {result.requestId}</p>}
-      {result.ok && result.preview && <a href={result.preview} download="codex-image" className="block w-fit underline">
-        <img className="mb-1 h-28 w-28 rounded border object-contain" src={result.preview} alt={t("codexOauth.probeDownload")} />
-        {t("codexOauth.probeDownload")} · {result.width} × {result.height}</a>}
-      {result.error && <p className="text-destructive">{t("codexOauth.probeFailed")} · {result.error}</p>}
-    </div>}
-    {error && <p role="alert" className="text-destructive">{error}</p>}
-  </div>;
-}
-
 function FeatureSelect<T extends string>({
-  id, label, description, value, choices, onChange,
+  id,
+  label,
+  description,
+  value,
+  choices,
+  onChange,
 }: {
   id: string;
   label: string;
@@ -76,7 +48,9 @@ function FeatureSelect<T extends string>({
   return (
     <div className="min-w-0 space-y-1.5 px-3 py-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <label htmlFor={id} className="shrink-0 whitespace-nowrap text-sm">{label}</label>
+        <label htmlFor={id} className="shrink-0 whitespace-nowrap text-sm">
+          {label}
+        </label>
         <select
           id={id}
           className="w-auto min-w-[min(100%,9.5rem)] max-w-full rounded-md border border-input bg-background px-2 py-1 text-sm"
@@ -85,7 +59,9 @@ function FeatureSelect<T extends string>({
           onChange={(event) => onChange(event.target.value as T)}
         >
           {(Object.keys(choices) as T[]).map((key) => (
-            <option key={key} value={key}>{choices[key]}</option>
+            <option key={key} value={key}>
+              {choices[key]}
+            </option>
           ))}
         </select>
       </div>
@@ -96,97 +72,181 @@ function FeatureSelect<T extends string>({
   );
 }
 
-export function CodexFeatureOptions({ values, onChange, providerId, fixedModel }: CodexFeatureOptionsProps) {
+export function CodexFeatureOptions({
+  values,
+  onChange,
+  providerId,
+  fixedModel,
+  driverModels,
+  dirty,
+  revision,
+  shareId,
+}: CodexFeatureOptionsProps) {
   const { t } = useTranslation();
   const idPrefix = useId();
   const transport = values.codexImageTransport ?? "responses";
+  const [busy, setBusy] = useState(false);
+  const drivers = fixedModel
+    ? []
+    : [...new Set(driverModels)].filter(
+        (model) => !/^gpt-image-/i.test(model) && /^[a-zA-Z0-9._-]{1,128}$/.test(model),
+      );
 
   return (
     <div className="space-y-3" key={providerId}>
-    <FeatureToggleList>
-      <FeatureSelect
-        id={`${idPrefix}-tier`}
-        label={t("codexOauth.serviceTier")}
-        description={t("codexOauth.serviceTierDescription")}
-        value={values.codexServiceTier}
-        choices={{
-          standard: t("codexOauth.serviceTierStandard"),
-          priority: t("codexOauth.serviceTierPriority"),
-          ultrafast: t("codexOauth.serviceTierUltrafast"),
-        }}
-        onChange={(tier) => onChange("codexServiceTier", tier)}
-      />
-      <FeatureToggleRow
-        id={idPrefix + "-codexWebsocketEnabled"}
-        label={t("codexOauth.websocket")}
-        description={t("codexOauth.websocketDescription")}
-        checked={values.codexWebsocketEnabled}
-        onCheckedChange={(enabled) => onChange("codexWebsocketEnabled", enabled)}
-      />
-    </FeatureToggleList>
-    <FeatureToggleList>
-      <FeatureToggleRow
-        id={idPrefix + "-codexImagesApiEnabled"}
-        label={t("codexOauth.apiImages")}
-        description={t("codexOauth.imageGenerationDescription")}
-        checked={values.codexImagesApiEnabled}
-        onCheckedChange={(enabled) => onChange("codexImagesApiEnabled", enabled)}
-      />
-      {values.codexImagesApiEnabled && (
-        <>
+      <fieldset className="min-w-0 space-y-3" disabled={busy}>
+        <FeatureToggleList>
           <FeatureSelect
-            id={`${idPrefix}-image-transport`}
-            label={t("codexOauth.imageTransport")}
-            description={t("codexOauth.imageTransportDescription")}
-            value={transport}
+            id={`${idPrefix}-tier`}
+            label={t("codexOauth.serviceTier")}
+            description={t("codexOauth.serviceTierDescription")}
+            value={values.codexServiceTier}
             choices={{
-              responses: t("codexOauth.imageTransportResponses"),
-              images: t("codexOauth.imageTransportImages"),
+              standard: t("codexOauth.serviceTierStandard"),
+              priority: t("codexOauth.serviceTierPriority"),
+              ultrafast: t("codexOauth.serviceTierUltrafast"),
             }}
-            onChange={(method) => onChange("codexImageTransport", method)}
+            onChange={(tier) => onChange("codexServiceTier", tier)}
           />
-          {transport === "responses" && (
-            <div className="min-w-0 space-y-1.5 px-3 py-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label htmlFor={`${idPrefix}-image-model`} className="text-sm">
-                  {t("codexOauth.imageResponsesModel")}
-                </label>
-                <Input
-                  id={`${idPrefix}-image-model`}
-                  className="w-52 max-w-full"
-                  value={fixedModel || values.codexImageResponsesModel || ""}
-                  disabled={!!fixedModel}
-                  placeholder={fixedModel || "gpt-6.2-sol"}
-                  maxLength={128}
-                  aria-describedby={`${idPrefix}-image-model-description`}
-                  onChange={(event) => onChange("codexImageResponsesModel", event.target.value)}
-                />
-              </div>
-              <p id={`${idPrefix}-image-model-description`} className="text-xs leading-5 text-muted-foreground">
-                {t("codexOauth.imageResponsesModelDescription")}
-              </p>
+          <FeatureToggleRow
+            id={idPrefix + "-codexWebsocketEnabled"}
+            label={t("codexOauth.websocket")}
+            description={t("codexOauth.websocketDescription")}
+            checked={values.codexWebsocketEnabled}
+            onCheckedChange={(enabled) => onChange("codexWebsocketEnabled", enabled)}
+          />
+        </FeatureToggleList>
+        <section
+          className="codex-images rounded-lg border border-border"
+          aria-labelledby={idPrefix + "-settings"}
+        >
+          <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
+            <h3 className="flex items-center gap-2 text-sm font-semibold" id={idPrefix + "-settings"}>
+              <Settings2 className="size-4" aria-hidden />
+              {t("codexOauth.settings")}
+            </h3>
+            {providerId &&
+              (dirty ? (
+                <span className="text-xs text-muted-foreground">{t("providerBundle.unsaved")}</span>
+              ) : (
+                <span className="flex items-center gap-1 text-xs text-emerald-700 dark:text-emerald-400">
+                  <Check className="size-4" aria-hidden />
+                  {t("codexOauth.saved")}
+                </span>
+              ))}
+          </header>
+          <div className="image-setting border-b border-border">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor={idPrefix + "-codexImagesApiEnabled"} className="text-sm font-medium">
+                {t("codexOauth.apiImages")}
+              </label>
+              <Switch
+                id={idPrefix + "-codexImagesApiEnabled"}
+                checked={values.codexImagesApiEnabled}
+                aria-describedby={idPrefix + "-api-note"}
+                onCheckedChange={(v) => onChange("codexImagesApiEnabled", v)}
+              />
             </div>
-          )}
-          <ImageTest providerId={providerId} mode="images" />
-          <ImageTest providerId={providerId} mode="images-bridge" />
-        </>
+            {values.codexImagesApiEnabled && (
+              <>
+                <label className="image-field">
+                  <span>{t("codexOauth.imageTransport")}</span>
+                  <select
+                    id={idPrefix + "-image-transport"}
+                    value={transport}
+                    aria-describedby={idPrefix + "-api-note"}
+                    onChange={(e) =>
+                      onChange("codexImageTransport", e.target.value as "images" | "responses")
+                    }
+                  >
+                    <option value="responses">{t("codexOauth.imageTransportResponses")}</option>
+                    <option value="images">{t("codexOauth.imageTransportImages")}</option>
+                  </select>
+                </label>
+                {transport === "responses" && (
+                  <label className="image-field">
+                    <span>{t("codexOauth.driver")}</span>
+                    <Input
+                      id={idPrefix + "-image-model"}
+                      list={drivers.length ? idPrefix + "-driver-models" : undefined}
+                      value={fixedModel || values.codexImageResponsesModel || ""}
+                      disabled={!!fixedModel}
+                      placeholder="gpt-6.2-sol"
+                      maxLength={128}
+                      aria-describedby={idPrefix + "-api-note"}
+                      onChange={(e) => onChange("codexImageResponsesModel", e.target.value)}
+                    />
+                    {drivers.length > 0 && (
+                      <datalist id={idPrefix + "-driver-models"}>
+                        {drivers.map((model) => (
+                          <option key={model} value={model} />
+                        ))}
+                      </datalist>
+                    )}
+                  </label>
+                )}
+              </>
+            )}
+            <p
+              id={idPrefix + "-api-note"}
+              className="col-span-full text-xs leading-5 text-muted-foreground"
+            >
+              {t(
+                !values.codexImagesApiEnabled
+                  ? "codexOauth.apiOff"
+                  : transport === "images"
+                    ? "codexOauth.directNote"
+                    : "codexOauth.bridgeSettings",
+              )}
+            </p>
+          </div>
+          <div className="image-setting">
+            <label htmlFor={idPrefix + "-chat-mode"} className="text-sm font-medium">
+              {t("codexOauth.chatImages")}
+            </label>
+            <label className="image-field">
+              <span>{t("codexOauth.trigger")}</span>
+              <select
+                id={idPrefix + "-chat-mode"}
+                value={values.codexChatImageMode}
+                aria-describedby={idPrefix + "-chat-note"}
+                onChange={(e) =>
+                  onChange(
+                    "codexChatImageMode",
+                    e.target.value as CodexFeatureOptionValues["codexChatImageMode"],
+                  )
+                }
+              >
+                <option value="disabled">{t("codexOauth.chatOff")}</option>
+                <option value="explicit">{t("codexOauth.chatExplicit")}</option>
+                <option value="auto">{t("codexOauth.chatImageAutoInject")}</option>
+              </select>
+            </label>
+            <p id={idPrefix + "-chat-note"} className="text-xs leading-5 text-muted-foreground">
+              {t(
+                values.codexChatImageMode === "auto"
+                  ? "codexOauth.chatAutoNote"
+                  : values.codexChatImageMode === "explicit"
+                    ? "codexOauth.chatNote"
+                    : "codexOauth.offNote",
+              )}
+            </p>
+          </div>
+        </section>
+      </fieldset>
+      {(values.codexImagesApiEnabled || values.codexChatImageMode !== "disabled") && (
+        <CodexImageTests
+          key={JSON.stringify([providerId, revision, dirty, fixedModel, values])}
+          providerId={providerId}
+          revision={revision}
+          busy={busy}
+          setBusy={setBusy}
+          dirty={dirty}
+          fixedModel={fixedModel}
+          shareId={shareId}
+          values={values}
+        />
       )}
-    </FeatureToggleList>
-    <FeatureToggleList>
-      <FeatureSelect
-        id={idPrefix + "-chat-mode"}
-        label={t("codexOauth.chatImages")}
-        description={values.codexChatImageMode === "auto" ? t("codexOauth.chatAutoNote") : t("codexOauth.chatNote")}
-        value={values.codexChatImageMode}
-        choices={{
-          disabled: t("codexOauth.chatOff"),
-          explicit: t("codexOauth.chatExplicit"),
-          auto: t("codexOauth.chatImageAutoInject"),
-        }}
-        onChange={(mode) => onChange("codexChatImageMode", mode)}
-      />
-      {values.codexChatImageMode !== "disabled" && <ImageTest providerId={providerId} mode="chat" />}
-    </FeatureToggleList>
     </div>
   );
 }

@@ -359,18 +359,24 @@ function ActiveProviderBundleEditor({
   );
   const testFieldsOpen =
     isCardOpen("diagnostics") && enabledTestApps.some((app) => !bundleProbeModel(draft, app).fixedModel);
+  const codexDriverOptions = draft.surfaces.some((surface) => {
+    const profile = profileById(surface.profileId);
+    return profile ? driverForProfile(profile)?.driverId === "oauth.openai_codex" : false;
+  });
+  const driverFieldOpen = codexDriverOptions && isCardOpen("features") && draft.surfaces.some(
+    (surface) => surface.app === "codex" && surface.enabled &&
+      (surface.driverOptions.codexImagesApiEnabled ?? surface.driverOptions.codexImageGenerationEnabled ?? true) &&
+      surface.driverOptions.codexImageTransport !== "images" && effectiveSurfacePolicy(draft, surface).modelPolicy !== "single",
+  );
   const modelCatalogs = useBundleModelCatalogs(
     family,
     draft,
     savedBundle,
     accountsQuery.isError ? undefined : accountsQuery.data,
-    showSupplyStep && (isCardOpen("surfaces") || testFieldsOpen),
+    showSupplyStep && (isCardOpen("surfaces") || testFieldsOpen || driverFieldOpen),
   );
   const { accounts } = modelCatalogs;
-  const codexDriverOptions = draft.surfaces.some((surface) => {
-    const profile = profileById(surface.profileId);
-    return profile ? driverForProfile(profile)?.driverId === "oauth.openai_codex" : false;
-  });
+  const driverMenu = driverFieldOpen ? modelCatalogs.oauthCatalog(["codex"], "fixed")?.control.data : undefined;
   const codexControlTarget = codexDriverOptions
     ? resolvePersistedCodexControlTarget(savedBundle, draft, !savedBundle)
     : null;
@@ -943,6 +949,10 @@ function ActiveProviderBundleEditor({
             <ProviderFeaturesSection
               state={state}
               providerId={savedBundle?.surfaces.codex?.provider.id}
+              revision={savedBundle?.surfaces.codex?.revision}
+              driverModels={driverMenu?.status === "ready"
+                ? driverMenu.apps.codex?.fixed?.map((row) => row.upstreamModel)
+                : undefined}
               codexDriverOptions={codexDriverOptions}
               grokDriverOptions={grokDriverOptions}
             />
