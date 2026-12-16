@@ -214,6 +214,7 @@ async fn update_stream_usage_with_parse_status(
             if let Some(evidence) = &response_model {
                 evidence.apply(log);
             }
+            let old_image = log.resolved_image_summary();
             if resources.is_some() {
                 log.value_resources = resources.clone();
             }
@@ -230,7 +231,7 @@ async fn update_stream_usage_with_parse_status(
                 usage_estimated,
                 stream_status,
             );
-            if router_visible_changed {
+            if router_visible_changed || old_image != log.resolved_image_summary() {
                 log.reset_router_sync_state();
             }
         })

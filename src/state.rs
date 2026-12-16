@@ -975,6 +975,7 @@ struct NegotiatedShareCapabilities {
     value_quotas: bool,
     cache_creation_ttl: bool,
     service_terminal: bool,
+    image_summary: bool,
     share_termination: bool,
     provider_identity: bool,
     gemini_ingress: bool,
@@ -20457,6 +20458,7 @@ impl ServerStateInner {
                         market_trials: capability.market_trials(),
                         value_quotas: capability.value_quotas(),
                         cache_creation_ttl: capability.cache_creation_ttl(),
+                        image_summary: capability.capabilities.iter().any(|v| v == "codexImagesV1"),
                         service_terminal: capability
                             .capabilities
                             .iter()
@@ -20622,6 +20624,12 @@ impl ServerStateInner {
 
     /// Omit new nested fields for strict old Router readers, including runtime/claim paths.
     pub(crate) async fn project_router_provider_identity(&self, descriptor: &mut ShareDescriptor) {
+        project_images(
+            descriptor,
+            self.router_log_capabilities()
+                .await
+                .is_some_and(|c| c.image_summary),
+        );
         project_gemini_ingress(descriptor, self.router_supports_gemini_ingress().await);
         project_configured_support(descriptor, self.router_supports_configured_support().await);
         project_provider_identity_capability(
@@ -22955,6 +22963,20 @@ fn project_configured_support(descriptor: &mut ShareDescriptor, negotiated: bool
     }
 }
 
+fn project_images(descriptor: &mut ShareDescriptor, negotiated: bool) {
+    if !negotiated {
+        for provider in descriptor
+            .app_providers
+            .claude
+            .iter_mut()
+            .chain(&mut descriptor.app_providers.codex)
+            .chain(&mut descriptor.app_providers.gemini)
+        {
+            provider.codex_image_policy = None;
+        }
+    }
+}
+
 fn project_gemini_ingress(descriptor: &mut ShareDescriptor, negotiated: bool) {
     if negotiated {
         return;
@@ -24603,6 +24625,10 @@ fn build_router_share_upsert_ops_with_policy<'a>(
         let resources_supported = state.resource_value_router_negotiated().await;
         let unpriced_policy_supported = state.value_unpriced_policy_router_negotiated().await;
         let conversions_supported = state.quota_conversion_router_negotiated().await;
+        let images_supported = state
+            .router_log_capabilities()
+            .await
+            .is_some_and(|c| c.image_summary);
         let provider_identity_supported = state.router_supports_provider_identity().await;
         let gemini_ingress_supported = state.router_supports_gemini_ingress().await;
         let configured_support_supported = state.router_supports_configured_support().await;
@@ -24731,6 +24757,7 @@ fn build_router_share_upsert_ops_with_policy<'a>(
                             &mut descriptor,
                             provider_identity_supported,
                         );
+                        project_images(&mut descriptor, images_supported);
                         project_gemini_ingress(&mut descriptor, gemini_ingress_supported);
                         project_configured_support(&mut descriptor, configured_support_supported);
                         project_share_quota_capabilities(
@@ -25214,6 +25241,9 @@ pub(crate) async fn share_request_log_entry(
     };
     Some(ShareRequestLogEntry {
         service_terminal,
+        image_summary: capabilities
+            .filter(|c| c.image_summary)
+            .and_then(|_| log.resolved_image_summary()),
         started_at_ms: i64::try_from(log.started_at_ms).ok(),
         quota_attribution: log.quota_attribution.clone(),
         export_sequence: log.router_export_sequence,

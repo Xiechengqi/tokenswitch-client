@@ -1,4 +1,5 @@
 import React from "react";
+import { Timer } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -68,7 +69,7 @@ export function CodexResetSchedule({
   const policy = query.data;
   return (
     <ScheduleEditor
-      key={policy.identity + "/" + policy.policyRevision}
+      key={policy.identity + "/" + policy.policyRevision + "/" + policy.mode}
       policy={policy}
       busy={save.isPending}
       onSave={(enabled, minutes) => save.mutate({ policy, enabled, minutes })}
@@ -92,7 +93,9 @@ function ScheduleEditor({ policy, busy, onSave }: {
   const minutes = Number(lead);
   const valid = Number.isInteger(minutes) && minutes >= 1 && minutes <= 10080;
   const changed = enabled !== scheduled || (enabled && minutes !== policy.leadMinutes);
-  const format = (ms: number) => new Date(ms).toLocaleString(i18n.language);
+  const format = (ms: number) => new Date(ms).toLocaleString(i18n.language, {
+    dateStyle: "medium", timeStyle: "short",
+  });
   const status = policy.lastStatus === "confirmed" || policy.lastStatus === "rejected"
     ? policy.lastStatus : "unknown";
   const commit = () => {
@@ -101,38 +104,53 @@ function ScheduleEditor({ policy, busy, onSave }: {
   };
 
   return (
-    <div className="space-y-3 border-t pt-3">
+    <div className="min-w-0 space-y-2 rounded-md border border-border-default bg-background p-3">
       <div className="flex items-center justify-between gap-3">
-        <Label htmlFor={switchId}>{t(prefix + "title")}</Label>
-        <Switch id={switchId} disabled={busy} checked={enabled} onCheckedChange={setEnabled} />
+        <Label htmlFor={switchId} className="flex items-center gap-2 leading-5">
+          <Timer className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+          {t(prefix + "title")}
+        </Label>
+        <Switch id={switchId} disabled={busy} checked={enabled} onCheckedChange={setEnabled}
+          aria-describedby={switchId + "-scope"} />
       </div>
-      <p className="text-xs text-muted-foreground">{t(prefix + "scope")}</p>
+      <p id={switchId + "-scope"} className="text-xs leading-5 text-muted-foreground">{t(prefix + "scope")}</p>
       {inherited && (
         <div className="rounded-md bg-muted p-2 text-xs">
           <p>{t(prefix + "legacy")}</p>
           {!enabled && (
-            <Button type="button" size="sm" variant="outline" className="mt-2" disabled={busy} onClick={commit}>
+            <Button type="button" size="sm" variant="outline" className="mt-2 h-auto max-w-full whitespace-normal" disabled={busy} onClick={commit}>
               {t(prefix + "disableAll")}
             </Button>
           )}
         </div>
       )}
-      {enabled && (
-        <div className="flex flex-wrap items-center gap-2">
-          <Label htmlFor={inputId}>{t(prefix + "lead")}</Label>
-          <Input id={inputId} type="number" min={1} max={10080} step={1} className="h-8 w-24"
-            disabled={busy} value={lead} aria-invalid={!valid}
-            onChange={(event) => setLead(event.target.value)} />
-          {!valid && <span role="alert" className="text-xs text-destructive">{t(prefix + "range")}</span>}
+      {(enabled || changed) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {enabled && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Label htmlFor={inputId} className="font-normal">{t(prefix + "lead")}</Label>
+              <div className="flex items-center gap-2">
+                <Input id={inputId} type="number" min={1} max={10080} step={1} className="h-8 w-24 tabular-nums"
+                  disabled={busy} value={lead} aria-invalid={!valid}
+                  aria-describedby={valid ? inputId + "-unit" : inputId + "-range"}
+                  onChange={(event) => setLead(event.target.value)} />
+                <span id={inputId + "-unit"} className="text-sm text-muted-foreground">{t(prefix + "minutes")}</span>
+              </div>
+            </div>
+          )}
+          {changed && (
+            <Button type="button" size="sm" variant={enabled ? "default" : "outline"}
+              className="ml-auto h-auto max-w-full whitespace-normal" disabled={busy || (enabled && !valid)}
+              onClick={() => enabled ? setConfirm(true) : commit()}>
+              {enabled ? t("common.save") : t(prefix + "disableAll")}
+            </Button>
+          )}
         </div>
       )}
-      {changed && (
-        <Button type="button" size="sm" disabled={busy || (enabled && !valid)}
-          onClick={() => enabled ? setConfirm(true) : commit()}>
-          {enabled ? t("common.save") : t(prefix + "disableAll")}
-        </Button>
+      {enabled && !valid && (
+        <p id={inputId + "-range"} role="alert" className="text-xs text-destructive">{t(prefix + "range")}</p>
       )}
-      <div className="space-y-1 text-xs text-muted-foreground" aria-live="polite">
+      <div className="space-y-1 rounded-md bg-muted/60 px-2.5 py-2 text-xs leading-5 text-muted-foreground empty:hidden" aria-live="polite">
         {policy.needsReconcile && <p className="text-amber-600">{t("codexBankedReset.needsReconcile")}</p>}
         {scheduled && !policy.needsReconcile && (
           !policy.providerEnabled ? <p>{t(prefix + "paused")}</p> :

@@ -205,13 +205,18 @@ describe("Provider Bundle drafts", () => {
     expect(legacy.surfaces.every(surface => surface.driverOptions?.codexImageTransport === undefined)).toBe(true);
     expect(legacy.surfaces.every(surface => surface.driverOptions?.codexImageResponsesModel === undefined)).toBe(true);
     expect(legacy.surfaces.every(surface => surface.driverOptions?.codexChatImageAutoInject === undefined)).toBe(true);
+    expect(legacy.surfaces.every(surface => surface.driverOptions?.codexChatImageMode === undefined
+      && surface.driverOptions?.codexImagesApiEnabled === undefined)).toBe(true);
     const bundle = openAiOAuthBundle();
     for (const resource of Object.values(bundle.surfaces)) {
       if (resource) resource.provider.meta = { ...resource.provider.meta,
+        codexImagesApiEnabled: false, codexChatImageMode: "explicit",
         codexImageGenerationEnabled: true, codexChatImageAutoInject: true, codexImageTransport: "images", codexImageResponsesModel: "gpt-6.2-astra" };
     }
     const draft = editProviderBundleDraft(bundle);
     const write = toProviderBundleWriteDraft(draft);
+    expect(write.surfaces.every(surface => surface.driverOptions?.codexImagesApiEnabled === false
+      && surface.driverOptions?.codexChatImageMode === "explicit")).toBe(true);
     expect(write.surfaces.every(surface => surface.driverOptions?.codexImageTransport === "images")).toBe(true);
     expect(write.surfaces.every(surface => surface.driverOptions?.codexChatImageAutoInject === true)).toBe(true);
     expect(write.surfaces.every(surface => surface.driverOptions?.codexImageResponsesModel === "gpt-6.2-astra")).toBe(true);
@@ -401,6 +406,23 @@ describe("Provider Bundle drafts", () => {
     expect(validateProviderBundleDraft(global)).toBeNull();
   });
 
+  it("defaults OpenAI OAuth images on and preserves explicit per-surface opt-outs", () => {
+    const created = createProviderBundleDraft(familyById("family.openai_oauth")!);
+    const legacy = openAiOAuthBundle();
+    expect(created.surfaces.map(s => s.driverOptions.codexImageGenerationEnabled)).toEqual([true, true]);
+    expect(toProviderBundleWriteDraft(created).surfaces.map(s => s.driverOptions?.codexImageGenerationEnabled))
+      .toEqual([true, true]);
+    expect(toProviderBundleWriteDraft(editProviderBundleDraft(legacy)).surfaces
+      .map(s => s.driverOptions?.codexImageGenerationEnabled)).toEqual([undefined, undefined]);
+    for (const surface of Object.values(legacy.surfaces)) {
+      if (surface) surface.provider.meta = { ...surface.provider.meta, codexImageGenerationEnabled: false };
+    }
+    expect(toProviderBundleWriteDraft(editProviderBundleDraft(legacy)).surfaces
+      .map(s => s.driverOptions?.codexImageGenerationEnabled)).toEqual([false, false]);
+    const other = createProviderBundleDraft(familyById("family.openrouter")!);
+    expect(other.surfaces.every(s => s.driverOptions.codexImageGenerationEnabled === undefined)).toBe(true);
+  });
+
   it("defaults new OpenAI OAuth WebSocket options on without affecting other drivers", () => {
     const openai = createProviderBundleDraft(
       familyById("family.openai_oauth")!,
@@ -427,7 +449,7 @@ describe("Provider Bundle drafts", () => {
   });
 
   it.each([
-    ["missing", undefined, true],
+    ["missing", undefined, undefined],
     ["enabled", true, true],
     ["disabled", false, false],
   ] as const)(

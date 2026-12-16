@@ -900,7 +900,7 @@ async fn codex_wire_images_stream_shares_the_account_window() {
     let state = codex_hosted_image_share(
         "wire-image-limit",
         format!("http://{}", upstream.address),
-        false,
+        HostedImageAccess::Explicit,
     )
     .await;
     let request = json!({"model":"gpt-image-2","prompt":"draw a tree","stream":true});

@@ -76,6 +76,9 @@ export function GrantCapabilityFields({ shareId, revision, email, operations, re
             </div>
             {quota === "usd" && row.codexBilling?.map(entry => <div key={entry.binding + entry.app} className="break-all text-xs text-muted-foreground">
               <p>{entry.app} · {t(`share.grantMedia.billing.${entry.status}`)} {entry.routes.join(", ")}</p>
+              {entry.imagePrices?.map(check => <p key={check.surface + check.variant}>
+                {check.surface === "images" ? t("codexOauth.imageTransportImages") : check.surface === "images-bridge" ? t("codexOauth.imageTransportResponses") : t("codexOauth.chatImages") + " " + check.surface.toUpperCase()} · {check.model} · {check.variant} · {t(`share.grantMedia.billing.${check.status}`)}
+              </p>)}
               {entry.status !== "container" && <details><summary className="cursor-pointer">{t("share.grantMedia.billing.binding")}</summary><code>{entry.binding}</code></details>}
             </div>)}
             {checked && row.needsReconfirm && !unavailable && !reconfirm.includes(row.operation) && (

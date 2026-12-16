@@ -155,7 +155,9 @@ Run the checks manually at:
 
 ## Accounts, OAuth, Quota
 
-- OpenAI OAuth → Banked Reset 使用本地模拟明细。新账号默认关闭，开启时显示 3 分钟和跨入口扣券确认。取消不写入，越界值不能提交，其他关联供应商重开可见同一策略。检查旧 Share 提示、关闭所有自动重置、下次检查、预计执行、最近回执和待核对提示。切换工作区后旧页面保存必须冲突。
+- OpenAI OAuth → 功能开关。窄屏下“服务档位”保持横排。图片接口、Responses WebSocket 默认开启，明确关闭后重开仍关闭。聊天自动生图默认关闭，关闭图片接口时隐藏相关子选项，折叠摘要只计算生效项。直连图片方式不显示文本驱动模型。用模拟请求核对未授权用户无法生成或编辑图片。
+- OpenAI OAuth → 账号运维。Banked Reset 与邀请奖励各有独立卡片。使用本地模拟明细确认新账号和未配置账号默认开启，提前 3 分钟，打开页面不写入。关闭后重新进入仍关闭。重新开启或修改时间时显示跨入口扣券确认。取消不写入，越界值不能提交，其他关联供应商重开可见同一策略。检查旧 Share 提示、关闭所有自动重置、下次检查、预计执行、最近回执和待核对提示。切换工作区后旧页面保存必须冲突。
+- 邀请奖励仅用模拟数据。中文界面月度发送规则显示“本月已使用 0 / 10 个邀请”。分别检查奖励次数为 0、只有奖励规则、只有邀请规则和无次数信息的情况。不可把邀请余额当作奖励余额，查看时不得发送邀请。
 - Manual/import-only account templates, refresh plan, quota refresh, Codex banked reset, Copilot/Kiro device flow, and OAuth preview/finish states are visible where supported.
 - In Server mode, AuthCenter and every managed-account Provider editor use `/api/accounts/capabilities` as the authority. Loading or request failure must not expose an unverified binding control; metadata-only, deprecated, missing, or `inferenceBindingSupported=false` account types remain hidden or disabled. Static API Key/AWS credentials stay in the Provider form.
 - CodeBuddy OAuth and WorkBuddy OAuth appear as separate AuthCenter entries with their local product logos, including before any account or Provider exists. Each uses the existing browser login/poll/cancel, credential preview/import, list/default/remove/logout operations and the correct product type.

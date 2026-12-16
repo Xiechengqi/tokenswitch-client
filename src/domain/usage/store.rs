@@ -417,6 +417,8 @@ pub struct UsageLog {
     pub credit_usage: Option<f64>,
     #[serde(default)]
     pub image_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_summary: Option<Box<super::image::ImageSummary>>,
     #[serde(default)]
     pub image_bytes: Option<u64>,
     #[serde(default)]
@@ -710,6 +712,7 @@ impl ResponseModelEvidence {
 
 #[derive(Debug, Clone, Default)]
 pub struct UsageLogContext {
+    pub image_summary: Option<Box<super::image::ImageSummary>>,
     /// Authenticated ingress App, retained across internal generations.
     pub quota_app: Option<AppKind>,
     pub value_resources: Option<super::value_pricing::ResourceUsage>,
@@ -1576,6 +1579,7 @@ impl UsageLog {
             total_tokens: usage.total_tokens,
             credit_usage: usage.credit_usage,
             image_count: None,
+            image_summary: None,
             image_bytes: None,
             image_format: None,
             image_width: None,
@@ -1620,6 +1624,7 @@ impl UsageLog {
     }
 
     pub fn apply_context(&mut self, context: UsageLogContext) {
+        self.image_summary = context.image_summary;
         self.value_resources = context.value_resources.clone();
         self.value_streamed_text_bytes = context.value_streamed_text_bytes;
         if let Some(evidence) = context.response_model {

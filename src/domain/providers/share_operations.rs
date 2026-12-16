@@ -1,8 +1,10 @@
 //! Executable Share operations derive from the compiled Registry runtime contract.
-use super::{registry::UpstreamProtocol, runtime::ProviderRuntimePlan};
+use super::{
+    model::ProviderType, registry::UpstreamProtocol, runtime::ProviderRuntimePlan,
+    store::StoredProvider,
+};
 use crate::domain::sharing::capabilities::ShareOperation;
 use serde_json::json;
-use serde_json::Value;
 
 use super::runtime::RuntimeAuthRef;
 use crate::domain::accounts::capability_evidence::{self, AccountCapabilityObservationState};
@@ -163,6 +165,63 @@ pub fn driver_implements(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool
     }
 }
 
+const CODEX_IMAGES_OPTION: &str = "codexImageGenerationEnabled";
+const CODEX_IMAGES_DEFAULT: bool = true;
+
+impl StoredProvider {
+    /// This controls provider availability only. Each user still needs the
+    /// corresponding image generation or edit grant on the Share.
+    pub(crate) fn codex_images_enabled(&self) -> bool {
+        self.provider_type == ProviderType::CodexOAuth
+            && self
+                .provider
+                .meta
+                .as_ref()
+                .and_then(|meta| {
+                    meta.codex_images_api_enabled
+                        .or(meta.codex_image_generation_enabled)
+                })
+                .unwrap_or(CODEX_IMAGES_DEFAULT)
+    }
+}
+
+/// Independent policies fall back to the old master switch only when absent.
+/// Reading old providers never materializes defaults in the grant fingerprint.
+pub fn codex_images_api(plan: &ProviderRuntimePlan) -> bool {
+    plan.driver_options
+        .get("codexImagesApiEnabled")
+        .or_else(|| plan.driver_options.get(CODEX_IMAGES_OPTION))
+        .is_none_or(|value| value == true)
+}
+
+pub fn codex_chat_images(plan: &ProviderRuntimePlan) -> super::model::CodexChatImageMode {
+    use super::model::CodexChatImageMode::*;
+    match plan.driver_options.get("codexChatImageMode") {
+        Some(value) if value == "auto" => Auto,
+        Some(value) if value == "explicit" => Explicit,
+        Some(_) => Disabled,
+        None if plan
+            .driver_options
+            .get(CODEX_IMAGES_OPTION)
+            .is_some_and(|v| v != true) =>
+        {
+            Disabled
+        }
+        None if plan
+            .driver_options
+            .get("codexChatImageAutoInject")
+            .is_some_and(|v| v == true) =>
+        {
+            Auto
+        }
+        None => Explicit,
+    }
+}
+
+pub fn codex_chat_enabled(plan: &ProviderRuntimePlan) -> bool {
+    codex_chat_images(plan) != super::model::CodexChatImageMode::Disabled
+}
+
 /// Provider configuration is separate from implementation and account evidence.
 pub fn required_provider_option(
     plan: &ProviderRuntimePlan,
@@ -173,14 +232,26 @@ pub fn required_provider_option(
         ("oauth.grok_responses", ImageGenerate) => Some("grokImageGenerationEnabled"),
         ("oauth.grok_responses", ImageEdit) => Some("grokImageEditEnabled"),
         ("oauth.grok_responses", VideoGenerate) => Some("grokVideoGenerationEnabled"),
-        ("oauth.openai_codex", ImageGenerate | ImageEdit) => Some("codexImageGenerationEnabled"),
+        ("oauth.openai_codex", ImageGenerate | ImageEdit) => Some(CODEX_IMAGES_OPTION),
         _ => None,
     }
 }
 
 pub fn provider_enabled(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool {
-    required_provider_option(plan, op)
-        .is_none_or(|key| plan.driver_options.get(key).and_then(Value::as_bool) == Some(true))
+    if plan.driver_id.as_str() == "oauth.openai_codex"
+        && matches!(
+            op,
+            ShareOperation::ImageGenerate | ShareOperation::ImageEdit
+        )
+    {
+        return codex_images_api(plan) || codex_chat_enabled(plan);
+    }
+    // Defaults are evaluated on read. Materializing them in driver_options
+    // would change the binding fingerprint of unrelated existing grants.
+    required_provider_option(plan, op).is_none_or(|key| match plan.driver_options.get(key) {
+        Some(value) => value.as_bool() == Some(true),
+        None => key == CODEX_IMAGES_OPTION && CODEX_IMAGES_DEFAULT,
+    })
 }
 
 /// Used by both preview and admission. A catalogue entry alone grants nothing.

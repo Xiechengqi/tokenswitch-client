@@ -25,6 +25,7 @@ const DEFAULT_SHARE_MODEL_COOLDOWN_MS: i64 = 5 * 60_000;
 
 #[derive(Clone, Copy)]
 enum LimitScope {
+    Image,
     UsageWindow(&'static str),
     ExhaustedWindow,
     Turn,
@@ -42,6 +43,9 @@ pub(in crate::proxy) struct RateLimit {
 }
 
 impl RateLimit {
+    pub(in crate::proxy) fn image_window(&self) -> bool {
+        matches!(self.scope, LimitScope::Image)
+    }
     pub(in crate::proxy) fn from_body(headers: &HeaderMap, body: &[u8], now: i64) -> Self {
         let values = openai_payload_values(body);
         let reset = values.iter().find_map(|v| window_reset_from_value(v, now));
@@ -53,9 +57,18 @@ impl RateLimit {
                 .into_iter()
                 .filter_map(|key| error.get(key).and_then(Value::as_str))
         });
-        Self::new(headers, now, reset, retry, codes, || {
+        let mut limit = Self::new(headers, now, reset, retry, codes, || {
             model_capacity_error(&String::from_utf8_lossy(body))
-        })
+        });
+        if values.iter().flat_map(error_objects).any(|v| {
+            matches!(
+                v["limit_id"].as_str(),
+                Some("image_gen" | "imagegen_premium")
+            )
+        }) {
+            limit.scope = LimitScope::Image;
+        }
+        limit
     }
 
     pub(in crate::proxy) fn from_failure(headers: &HeaderMap, failure: &SemanticFailure) -> Self {
@@ -111,7 +124,30 @@ impl RateLimit {
                 _ => billing = true,
             }
         }
-        let scope = if let Some(code) = usage {
+        let scope = if let Some(window) = headers
+            .get("x-codex-active-limit")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| matches!(*s, "image_gen" | "imagegen_premium"))
+        {
+            let key = format!("x-{}-primary-reset-at", window.replace('_', "-"));
+            let at = reset
+                .or_else(|| {
+                    headers
+                        .get(&key)?
+                        .to_str()
+                        .ok()?
+                        .parse::<i64>()
+                        .ok()?
+                        .checked_mul(1000)
+                })
+                .unwrap_or(until);
+            return Self {
+                observed_at_ms: now,
+                until_ms: bounded_upstream_rate_limit_until(now, at),
+                source,
+                scope: LimitScope::Image,
+            };
+        } else if let Some(code) = usage {
             LimitScope::UsageWindow(code)
         } else if exhausted.is_some() {
             LimitScope::ExhaustedWindow
@@ -155,7 +191,7 @@ impl RateLimit {
     }
 
     pub(in crate::proxy) fn install_account_retry_after(&self, headers: &mut HeaderMap) {
-        if self.account_window() {
+        if self.account_window() || self.image_window() {
             headers.insert(
                 axum::http::header::RETRY_AFTER,
                 self.retry_after_seconds().into(),
@@ -212,7 +248,7 @@ impl RateLimit {
                 );
                 return;
             }
-            LimitScope::Billing => return,
+            LimitScope::Billing | LimitScope::Image => return,
             _ => {}
         }
         let model_family = if model.is_some_and(|model| {
@@ -728,6 +764,29 @@ pub(in crate::proxy) fn window_reset_from_value(value: &Value, now_ms: i64) -> O
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codex_image_quota_never_exhausts_the_text_account() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-codex-active-limit", "image_gen".parse().unwrap());
+        headers.insert(
+            "x-image-gen-primary-reset-at",
+            "1800000120".parse().unwrap(),
+        );
+        let observed = super::RateLimit::from_body(
+            &headers,
+            br#"{"error":{"code":"usage_limit_reached"}}"#,
+            1800000000000,
+        );
+        assert!(observed.image_window() && !observed.account_window());
+        assert_eq!(observed.retry_after_seconds(), 120);
+        let body = super::RateLimit::from_body(
+            &axum::http::HeaderMap::new(),
+            br#"{"error":{"limit_id":"imagegen_premium","code":"usage_limit_reached"}}"#,
+            1800000000000,
+        );
+        assert!(body.image_window() && !body.account_window());
+    }
+
     use super::reported_model_mismatch;
 
     #[test]

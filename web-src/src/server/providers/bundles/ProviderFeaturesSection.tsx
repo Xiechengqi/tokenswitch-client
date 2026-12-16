@@ -12,7 +12,6 @@ import {
 } from "@/server/providers/CodexFeatureOptions";
 import { GrokFeatureOptions, type GrokFeatureOptionKey } from "@/server/providers/GrokFeatureOptions";
 import { useProviderDraft } from "./useProviderDraft";
-import { type BundleSurfaceEditorDraft } from "./bundleDraft";
 import { ConfigCard } from "./ConfigCard";
 
 export function ProviderFeaturesSection({
@@ -55,24 +54,32 @@ export function ProviderFeaturesSection({
       }),
     }));
 
+  // Disabled surfaces can have unset options. Their defaults must not mask
+  // an explicit opt-out on the active provider.
+  const codexSurfaces = draft.surfaces.filter(({ profileId }) => {
+    const profile = profileById(profileId);
+    return profile && driverForProfile(profile)?.driverId === "oauth.openai_codex";
+  });
+  const active = codexSurfaces.filter((surface) => surface.enabled);
+  const options = (active.length ? active : codexSurfaces).map((surface) => surface.driverOptions);
+  const codex = active.find((surface) => surface.app === "codex");
+  const policy = draft.modelPolicyScope === "global" ? draft : codex;
+  const primary = codex?.driverOptions ?? options[0];
+  const codexImages = !!primary && (primary.codexImagesApiEnabled ?? primary.codexImageGenerationEnabled ?? true);
+  const codexWebsocket = options.some((o) => o.codexWebsocketEnabled !== false);
+  const chatMode = primary?.codexChatImageMode ?? (!primary || primary.codexImageGenerationEnabled === false
+    ? "disabled" : primary.codexChatImageAutoInject ? "auto" : "explicit");
+  const serviceTier = options.find((o) => o.codexServiceTier)?.codexServiceTier ??
+    (options.some((o) => o.codexFastMode) ? "priority" : "standard");
   const enabledFeatureCount = [
-    "traeToolSimulationEnabled",
-    "codexFastMode",
-    "codexImageGenerationEnabled",
-    "codexChatImageAutoInject",
-    "codexWebsocketEnabled",
-    "grokImageGenerationEnabled",
-    "grokImageEditEnabled",
-    "grokVideoGenerationEnabled",
-  ].filter((key) =>
-    draft.surfaces.some((surface) =>
-      key === "codexFastMode"
-        ? surface.driverOptions.codexServiceTier
-          ? surface.driverOptions.codexServiceTier !== "standard"
-          : surface.driverOptions.codexFastMode === true
-        : surface.driverOptions[key as keyof BundleSurfaceEditorDraft["driverOptions"]] === true,
-    ),
-  ).length;
+    codexImages,
+    codexWebsocket,
+    chatMode !== "disabled",
+    serviceTier !== "standard",
+    ...(["traeToolSimulationEnabled", "grokImageGenerationEnabled", "grokImageEditEnabled",
+      "grokVideoGenerationEnabled"] as const)
+      .map((key) => draft.surfaces.some(({ driverOptions }) => driverOptions[key])),
+  ].filter(Boolean).length;
   const featuresSummary = enabledFeatureCount
     ? t("providerBundle.featuresEnabledCount", {
         defaultValue: "已开启 {{count}} 项",
@@ -125,28 +132,17 @@ export function ProviderFeaturesSection({
 
             {codexDriverOptions ? (
               <CodexFeatureOptions
+                providerId={codex ? providerId : undefined}
+                fixedModel={policy?.modelPolicy === "single" ? policy.upstreamModel : undefined}
                 values={{
-                  codexServiceTier:
-                    draft.surfaces.find((surface) => surface.driverOptions.codexServiceTier)?.driverOptions
-                      .codexServiceTier ??
-                    (draft.surfaces.some((surface) => surface.driverOptions.codexFastMode === true)
-                      ? "priority"
-                      : "standard"),
-                  codexImageGenerationEnabled: draft.surfaces.some(
-                    (surface) => surface.driverOptions.codexImageGenerationEnabled === true,
-                  ),
-                  codexChatImageAutoInject: draft.surfaces.some(
-                    (surface) => surface.driverOptions.codexChatImageAutoInject === true,
-                  ),
+                  codexServiceTier: serviceTier,
+                  codexImagesApiEnabled: codexImages,
+                  codexWebsocketEnabled: codexWebsocket,
+                  codexChatImageMode: chatMode,
                   codexImageResponsesModel:
-                    draft.surfaces.find((surface) => surface.driverOptions.codexImageResponsesModel)
-                      ?.driverOptions.codexImageResponsesModel ?? "",
+                    primary?.codexImageResponsesModel ?? "",
                   codexImageTransport:
-                    draft.surfaces.find((surface) => surface.driverOptions.codexImageTransport)?.driverOptions
-                      .codexImageTransport ?? "responses",
-                  codexWebsocketEnabled: draft.surfaces.some(
-                    (surface) => surface.driverOptions.codexWebsocketEnabled === true,
-                  ),
+                    primary?.codexImageTransport ?? "responses",
                 }}
                 onChange={setDriverOption}
               />

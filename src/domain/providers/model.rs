@@ -74,6 +74,14 @@ pub enum CodexImageTransport {
     Images,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexChatImageMode {
+    Disabled,
+    Explicit,
+    Auto,
+}
+
 pub const DEFAULT_CODEX_IMAGE_RESPONSES_MODEL: &str = "gpt-6.2-sol";
 
 pub fn normalize_codex_image_responses_model(
@@ -335,6 +343,10 @@ pub struct ProviderMeta {
     pub codex_image_generation_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_chat_image_auto_inject: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_images_api_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_chat_image_mode: Option<CodexChatImageMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_image_responses_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

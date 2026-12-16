@@ -452,7 +452,25 @@ pub fn verification_key(binding: &str, key: &str) -> String {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageResult {
+    pub count: u32,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub bytes: u64,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostedToolReceipt {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_called: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_result: Option<ImageResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_image_quality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_credits: Option<String>,
     pub inventory_complete: bool,
     pub driver: Option<ValueTokens>,
     pub image_tokens: Option<(u64, u64)>,
@@ -461,8 +479,94 @@ pub struct HostedToolReceipt {
     pub search_actions: Option<u64>,
 }
 
+// Estimate only the image tool, never the Share debit or a plan balance.
+// GPT-Image-2 Dec 2026 rate card, in hundredths of credits per million tokens.
+fn subscription_estimate(u: &Value) -> Option<String> {
+    let d = &u["input_tokens_details"];
+    let i = d["image_tokens"].as_u64()?;
+    let t = d["text_tokens"].as_u64()?;
+    if i.checked_add(t)? != u["input_tokens"].as_u64()? {
+        return None;
+    }
+    let (ci, ct) = if d["cached_tokens"].as_u64()? == 0 {
+        (0, 0)
+    } else {
+        let c = &d["cached_tokens_details"];
+        let a = c["image_tokens"].as_u64()?;
+        let b = c["text_tokens"].as_u64()?;
+        if a.checked_add(b)? != d["cached_tokens"].as_u64()? {
+            return None;
+        }
+        (a, b)
+    };
+    let o = u["output_tokens"].as_u64()?;
+    let ot = match u.get("output_tokens_details") {
+        None => 0,
+        Some(details) => match (details.get("text_tokens"), details.get("image_tokens")) {
+            (Some(text), _) => text.as_u64()?,
+            (None, Some(image)) => o.checked_sub(image.as_u64()?)?,
+            _ => return None,
+        },
+    };
+    let oi = o.checked_sub(ot)?;
+    if u["output_tokens_details"]
+        .get("image_tokens")
+        .is_some_and(|v| v.as_u64() != Some(oi))
+    {
+        return None;
+    }
+    let total = u128::from(i.checked_sub(ci)?) * 20000
+        + u128::from(t.checked_sub(ct)?) * 12500
+        + u128::from(ci) * 5000
+        + u128::from(ct) * 3125
+        + u128::from(oi) * 75000
+        + u128::from(ot) * 25000;
+    Some(format!("{}.{:08}", total / 100000000, total % 100000000))
+}
+
 impl HostedToolReceipt {
+    pub(super) fn observe_result(&mut self, item: &Value) {
+        self.image_called = true;
+        let Some(data) = item["result"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 64 * 1024 * 1024)
+        else {
+            return;
+        };
+        use std::io::Read;
+        let mut decoder = base64::read::DecoderReader::new(
+            data.as_bytes(),
+            &base64::engine::general_purpose::STANDARD,
+        );
+        let mut head = Vec::new();
+        if decoder.by_ref().take(65536).read_to_end(&mut head).is_err() {
+            return;
+        }
+        let Ok(tail) = std::io::copy(&mut decoder, &mut std::io::sink()) else {
+            return;
+        };
+        let format = match imagesize::image_type(&head) {
+            Ok(imagesize::ImageType::Png) => "png",
+            Ok(imagesize::ImageType::Jpeg) => "jpeg",
+            Ok(imagesize::ImageType::Webp) => "webp",
+            _ => return,
+        };
+        let Ok(dim) = imagesize::blob_size(&head) else {
+            return;
+        };
+        let result = self.image_result.get_or_insert_with(Default::default);
+        result.count = result.count.saturating_add(1);
+        result.bytes = result.bytes.saturating_add(tail + head.len() as u64);
+        result.width = u32::try_from(dim.width).ok();
+        result.height = u32::try_from(dim.height).ok();
+        result.format = format.into();
+        self.reported_image_quality = reported_quality(item);
+    }
+
     pub(super) fn observe_image_usage(&mut self, usage: &Value) {
+        if usage.is_object() {
+            self.image_credits = subscription_estimate(usage);
+        }
         if let Some(tokens) = usage["input_tokens"]
             .as_u64()
             .zip(usage["output_tokens"].as_u64())
@@ -485,13 +589,16 @@ impl HostedToolReceipt {
         let mut receipt = self.clone();
         // Image work can be reported even when the terminal output list is empty.
         // Without a counted result, neither output nor reference costs are known.
-        if receipt.has_image_usage()
-            && raw
+        if (receipt.has_image_usage() || receipt.image_called)
+            && (raw
                 .quantities
                 .get("image.output")
                 .copied()
                 .unwrap_or_default()
                 == 0
+                || (raw.source != "upstream.image"
+                    && receipt.image_called
+                    && receipt.image_result.is_none()))
             && plan
                 .quantities
                 .keys()
@@ -514,12 +621,19 @@ impl HostedToolReceipt {
         ResourceUsage {
             response_id: raw.response_id.clone(),
             quantities,
-            estimated: raw.estimated,
+            estimated: raw.estimated || (receipt.image_called && !receipt.inventory_complete),
             source: "upstream.protocol".into(),
             version: RESOURCE_ESTIMATE_VERSION.into(),
             codex_receipt: Some(receipt),
         }
     }
+}
+
+fn reported_quality(item: &Value) -> Option<String> {
+    item["quality"]
+        .as_str()
+        .filter(|q| matches!(*q, "low" | "medium" | "high"))
+        .map(str::to_owned)
 }
 
 /// Dedicated Images validates the output separately (its parser supports
@@ -536,6 +650,10 @@ pub(crate) fn image_receipt(response: &Value, count: usize, direct: bool) -> Res
         driver: if direct { None } else { driver_tokens(usage) },
         ..Default::default()
     };
+    receipt.image_called = true;
+    receipt.reported_image_quality = reported_quality(response)
+        .or_else(|| reported_quality(&response["data"][0]))
+        .or_else(|| reported_quality(&response["output"][0]));
     receipt.observe_image_usage(image);
     ResourceUsage {
         response_id: response["id"]
@@ -612,6 +730,30 @@ mod tests {
     use super::*;
     use crate::domain::usage::value_pricing::ResourceUsageObserver;
     const PNG:&str="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    #[test]
+    fn codex_image_usage_receipts_separate_generation_from_declaration() {
+        let item = json!({"type":"image_generation_call","status":"completed","result":PNG.split_once(',').unwrap().1,"id":"img1"});
+        let mut observer = ResourceUsageObserver::default();
+        observer.observe(&json!({"type":"response.output_item.done","item":item}));
+        observer.observe(&json!({"type":"response.completed","response":{"output":[item]}}));
+        let receipt = observer.usage().unwrap().codex_receipt.unwrap();
+        assert_eq!(receipt.image_result.as_ref().unwrap().count, 1);
+        assert_eq!(receipt.image_result.unwrap().width, Some(1));
+        let usage = json!({"input_tokens":100,"input_tokens_details":{"text_tokens":100,"image_tokens":0,"cached_tokens":0},"output_tokens":1000});
+        assert_eq!(subscription_estimate(&usage).as_deref(), Some("0.76250000"));
+        assert!(subscription_estimate(&json!({"input_tokens":0,"output_tokens":1})).is_none());
+        let mut missing = ResourceUsageObserver::default();
+        missing.observe(&json!({"type":"response.completed","response":{"output":[{"type":"image_generation_call","status":"completed","id":"i"}]}}));
+        let raw = missing.usage().unwrap();
+        let mut plan = ResourcePlan::default();
+        plan.quantities.insert(
+            "image.output/codex-v1/http/gpt-image-2/1024x1024/medium".into(),
+            1,
+        );
+        let billed = raw.codex_receipt.as_ref().unwrap().quantities(&raw, &plan);
+        assert!(billed.estimated && !billed.codex_receipt.unwrap().inventory_complete);
+    }
 
     #[test]
     fn search_actions_deduplicate_stream_and_summary_and_require_complete_inventory() {

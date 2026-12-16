@@ -128,6 +128,8 @@ export type ProviderDriverOptionField =
   | "codexFastMode"
   | "codexServiceTier"
   | "codexImageGenerationEnabled"
+  | "codexImagesApiEnabled"
+  | "codexChatImageMode"
   | "codexChatImageAutoInject"
   | "codexImageResponsesModel"
   | "codexImageTransport"

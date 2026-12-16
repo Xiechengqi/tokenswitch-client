@@ -97,6 +97,7 @@ pub(crate) mod web_session_runtime;
 
 use serde_json::Value;
 
+pub(crate) use forwarder::codex_image_probe;
 pub(crate) use forwarder::fetch_codex_model_menu_manifest;
 pub use forwarder::forward;
 pub(crate) use forwarder::forward_admitted_responses_ws;

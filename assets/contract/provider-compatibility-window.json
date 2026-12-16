@@ -13,11 +13,11 @@
   "currentSourceEvidence": [
     {
       "path": "src/api/mod.rs",
-      "sha256": "a757bc791d2809f0cf3828cb506969d0303cfc4fd0062c3a3820bb2617446e5d"
+      "sha256": "cc1334e6473a75e1212e2b3d559bb432eb2812fd31ac00cab2456389e42a1fc0"
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "b17f4f9f73a2d5c788482a1110057eceb15e2a5d125ad22275c4c99d12d1dcb0"
+      "sha256": "917e7a7765912817e564bd35bb884fcb42aaee5f88bfa78fe2e848cbc3e167a4"
     },
     {
       "path": "src/domain/providers/credentials.rs",
@@ -25,7 +25,7 @@
     },
     {
       "path": "src/domain/providers/model.rs",
-      "sha256": "5e3afe67c847ce71b4019ec0e6ea311a43cf727719b1f25175440a652c808d0c"
+      "sha256": "bdcb85b51faec24be0b1895f194fd6ebcc5c8c26e383518757982a726ed9520f"
     },
     {
       "path": "src/domain/providers/model_routing.rs",
@@ -33,7 +33,7 @@
     },
     {
       "path": "src/domain/providers/runtime.rs",
-      "sha256": "1c493dc314fb9541208860d2c08151e6071b8fcf2bc2555c2546f09928803fe0"
+      "sha256": "01e72a00e175b9353e55b04822d69951cde72e2d1d02f83fcf6801bc31c26eba"
     },
     {
       "path": "src/domain/providers/store.rs",

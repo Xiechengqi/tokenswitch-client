@@ -105,7 +105,8 @@ Content-Type: application/json
 邀请能力位于 OpenAI OAuth Provider 配置页，不属于 Share 推理数据面。管理员调用 eligibility、send 或 tracking 时必须提交 Provider id 和当前 expected revision；Server 只解析该 Provider/Bundle 已提交的唯一 Codex OAuth 账号、身份代际和 verified workspace。
 
 - 固定访问 ChatGPT consumer referral endpoint，默认 program/entrypoint 为 `codex_referral_consumer` / `persistent`。
-- eligibility 返回的 offer、grant、发送/奖励容量、规则和确认要求是唯一权益依据；UI 不把“邀请必得 1000 credits”写成固定承诺。
+- eligibility 返回的 offer、grant、发送/奖励容量、规则和确认要求是唯一权益依据。邀请奖励卡片优先显示各自的剩余次数，保留明确的 0。字段缺失时，只使用同类且完整的周期规则计算剩余次数。多个周期取最小值，最低为 0。
+- `capacity_type=send` 只表示邀请次数，`reward` 表示奖励名额。缺少相应规则时提示 OpenAI 未提供次数。周期名称随界面语言显示，例如 `month` 显示为“本月”。奖励名额用尽不会禁止仍有发送次数的账号发送邀请。
 - 每次最多发送 10 个规范化且去重的邮箱；响应体上限 1 MiB，并区分业务 403 与 Cloudflare HTML challenge。
 - cookie client 按 Provider 绑定身份、identity generation 和 workspace 隔离且有界复用，不能跨账号共享。
 - 首次 401 只强刷同一 Provider 账号并重读同一 expected revision 后重试一次；Provider 已变更、账号代际变化或 workspace 变化时直接冲突。
@@ -126,7 +127,11 @@ Grok OAuth 没有对应的 Banked Reset credit 协议。TokenRouter 也明确标
 
 ### 到期前自动重置
 
-在已保存的 OpenAI OAuth 供应商编辑页打开 Banked Reset。新账号默认关闭。开启时确认真实扣券，提前时间默认为 3 分钟，范围为 1 到 10080 的整数。策略立即保存到账号，同一账号、已验证用户和工作区的 Claude、Codex 入口以及关联 Share 共用。普通令牌轮换保留授权，身份或工作区变化、删除后重建账号须重新授权。至少一个已启用的供应商须明确绑定该账号。停用全部绑定、需要重新登录、凭据持久化异常时暂停执行。
+在已保存的 OpenAI OAuth 供应商编辑页打开“账号运维”中的 Banked Reset。新账号和没有设置策略的账号默认在重置券到期前 **3 分钟**自动使用，即使额度还有剩余也会消耗一张真实重置券。默认策略由服务端执行，无需打开页面或点击保存。可调整为 1 到 10080 的整数分钟。重新开启或修改提前时间时需要确认。
+
+同一账号、已验证用户和工作区的 Claude、Codex 入口以及关联 Share 共用策略。已保存的关闭状态和自定义提前时间优先。旧版创建时写入的初始占位记录（首次身份、无所有者、版本 0、3 分钟）采用新默认值。没有账号策略且已有自动重置规则的旧 Share 沿用原规则，即使分享暂时停用也不会额外启动定时任务。
+
+普通令牌轮换保留设置。账号身份或工作区变更时关闭原定时策略，需重新开启。删除后重新添加会按新账号处理，旧策略和在途任务不会继承。至少一个已启用的供应商须明确绑定该账号。停用全部绑定、需要重新登录、凭据持久化异常时暂停执行。
 
 服务运行期间，无需活跃 Share、用户请求或额度耗尽。调度器复用正常配额快照，在无明细时查询绑定账号，正常每 30 分钟补查。每 30 秒的本地检查不固定请求上游。默认到期前 5 分钟预检，前 3 分钟进入执行窗口。自定义提前时间时在执行前 2 分钟预检，最迟在到期前 5 分钟预检。启动时已进入窗口会立即补查。调度按最早截止时间排序，最多并行检查 4 个账号。
 
@@ -204,7 +209,7 @@ OpenAI OAuth 上游最终会删除不支持的 `previous_response_id`。Share �
 
 - Responses/Chat 请求先执行 Codex body sanitizer、model capability 和官方 CLI identity contract。最终出站契约始终覆盖为 `store=false`，OpenAI OAuth Responses（包括 compact body-signal）上游始终使用 `stream=true`，不信任 Claude/Codex/Gemini 入站适配器或客户端传入的这两个字段。
 - 客户端 `stream=true` 时继续得到协议转换后的 SSE；客户端 `stream=false` 时，Server 增量消费同一上游 SSE，在收到合法终止事件后聚合为单个 Responses JSON 文档。终止事件中的 usage 同时写入本地日志和 Router 同步；解析错误、缺终止事件、上游失败、超时或断流也各自写入一条终态日志并完成 Share/Provider outcome 收尾，不把“上游必须流”误报成“客户端请求了流”。
-- FAST 完全由 Provider 的 `codexFastMode` 控制：客户端的 `service_tier`/`serviceTier` 不能开启或关闭它。推理等级仍由客户端选择，OpenAI `reasoning.effort`/`reasoning_effort`、Claude `output_config.effort`/`thinking.effort` 和 Gemini `generationConfig.thinkingConfig.thinkingLevel` 的显式值均记录为 requested effort，转换后的最终出站值记录为 effective effort；`low`、`medium`、`high`、`xhigh`、`max` 保持不变，`ultra` 与 `persistent` 按本文开头的档位规则转换。
+- 供应商的 `codexServiceTier` 控制服务档位，缺省时兼容旧的 `codexFastMode`。标准档使用上游常规处理。优先档在模型明确支持时发送 `priority`，否则按标准处理。超快档要求模型明确支持 `ultrafast`，不满足时拒绝请求。美元限额下超快档使用独立价格。客户端的 `service_tier` 和 `serviceTier` 不能覆盖管理员设置。推理等级仍由客户端选择，OpenAI `reasoning.effort`/`reasoning_effort`、Claude `output_config.effort`/`thinking.effort` 和 Gemini `generationConfig.thinkingConfig.thinkingLevel` 的显式值均记录为 requested effort，转换后的最终出站值记录为 effective effort；`low`、`medium`、`high`、`xhigh`、`max` 保持不变，`ultra` 与 `persistent` 按本文开头的档位规则转换。
 - 首次 401 只允许对原账号强制 refresh 一次，再以同一 Provider、账号、workspace、session 和请求 body 重放。
 - 第二次 401、429、403、5xx、网络错误或流内错误都不能切换 Provider/账号。
 - `server_is_overloaded` / `slow_down` 是请求级容量降载，不是账号故障。HTTP SSE、下游非流聚合、Images 和 WS→HTTP fallback 在尚未向下游提交业务输出时，允许对同一 binding 做有界重试（最多再发两次，含短抖动，仍受总 retry 预算约束）。Share pin 禁止换号，但不禁止这条同账号重试。重试成功不得留下第一次失败的 Provider outcome；用尽后也不得因此写入账号 cooldown。
@@ -241,7 +246,19 @@ OpenAI OAuth 上游最终会删除不支持的 `previous_response_id`。Share �
 
 ### Images 兼容与资源边界
 
-Codex OAuth 图片入口覆盖 Share URL 下的 `POST /v1/images/generations`、`POST /images/generations`、`POST /v1/images/edits` 和 `POST /images/edits`。Provider 的 `codexImageTransport` 在发送前固定本次传输：默认 `responses` 将请求转换成同一绑定账号的 Responses `image_generation` tool 调用；显式 `images` 是实验性专用 Images 直连，访问同一 Codex origin 下的 `/images/generations` 或 `/images/edits`。两种方式均发送 `stream=true`、`response_format=b64_json`（专用 Images）和唯一的 `Accept: text/event-stream`。Responses 成功 body 必须为 SSE；直连另接受完整 Images JSON，按实际线格式增量解析，不依据 `Content-Type` 猜测成功。下游 generation/edit 仍分别回放为 `image_generation.*` / `image_edit.*` 或 Images JSON。`n` 当前只接受 `1`。
+供应商分别控制 API 接口生图与对话生图。API 的 `codexImagesApiEnabled` 默认开启，控制 Share 的 `POST /v1/images/generations`、`POST /v1/images/edits` 和不带 `/v1` 的别名。对话的 `codexChatImageMode` 可设为 `disabled`、`explicit`（默认）或 `auto`。任一入口开启都不会给用户自动授予 `image.generate` 或 `image.edit`。旧 Share 没有工具授权时两个操作都拒绝。
+
+未填写新字段时，API 沿用 `codexImageGenerationEnabled`。对话先尊重旧总开关的显式关闭，否则按 `codexChatImageAutoInject` 决定自动或仅客户端声明。独立修改任一入口不影响另一入口。Responses WebSocket 仍有独立开关。
+
+`codexImageTransport` 只影响 API。
+
+| 生图方式 | 上游 | 文本驱动 | USD 资源入口 |
+|---|---|---|---|
+| 兼容（默认） | 同一账号的 Responses `image_generation`，上游 SSE | 默认 `gpt-6.2-sol`，固定模型优先 | `images-bridge` |
+| 直接 | Codex 的 `/images/generations` 或 `/images/edits`，请求 JSON | 无 | `images` |
+| 对话 | 聊天请求中的工具 | 实际聊天模型 | `http` 或 `ws` |
+
+直接生图按订阅端的单张请求发送 `Accept: application/json` 和 `X-Codex-Image-Turn-Id`。原账号在 401 后刷新时复用本次标识。省略 `stream`、`n`、`response_format` 和默认 PNG 选择器，拒绝非零 `partial_images`。专属限额 `image_gen` 和 `imagegen_premium` 只影响图片请求。保留对完整 JSON 与旧 SSE 回执的解析，下游仍可分别选择 Images JSON、SSE 或 URL。公开 API Key 供应商保持原有出站行为。账号类型和模型目录都不能单独证明生图权益。
 
 - Responses 文本驱动默认 **`gpt-6.2-sol`**；`codexImageResponsesModel` 可为透传模式配置独立文本驱动，留空恢复默认。已有显式 single-model 策略优先，图片内联继续处理策略执行后的请求体；实发模型、额度准入和 `actualModel` 始终一致，`requestedModel` 保留图像模型及尺寸别名。
 - 专用 Images 的顶层 `model` 是图像模型，普通文本 single-model 映射不改写该字段；它没有文本驱动，`actualModelSource=codex_images_direct`。切换传输不迁移文本模型设置。
@@ -289,11 +306,18 @@ Cloudflare 524 是否消失、Worker 是否实际 flush 小 chunk、订阅账号
 
 `/metrics` 暴露 capability insert/hit/miss/expiry/corruption/eviction、当前条目与字节数，以及 Responses/Images/Grok 图片传输的首字节、心跳次数和最大静默时间。共享目录下的 size gauge 是各进程最近一次扫描到的 store 快照，不是跨副本聚合值。
 
+### 生图测试与计费
+
+- 供应商编辑页的三个预检按钮调用 `POST /api/providers/:id/codex-image-test`。首次只传 `mode`（`images`、`images-bridge`、`chat`），在本地检查已保存的账号绑定、目录和近期证据。确认后提交同一模式与 120 秒内有效的单次 `ticket`。测试使用已保存的供应商版本，只对本次请求选择传输。测试图片可能消耗订阅额度，不使用 Share 授权或余额。对话测试会显式指定工具，成功证据可以用于后续自动模式。
+- 在 Router 的 Share 连接测试中单独验证生成、编辑、显式对话或自动添加工具。每次确认只测试一个操作，走本人令牌、正常权限、额度、计费和日志。模型仅回复文字仍可能消耗文本额度。HTTP 200 或部分图不足以通过，测试必须能解码最终图片。
+- 美元计价使用 `image.output/codex-v1/<入口>/gpt-image-2/1024x1024/medium`。编辑另核验 `image.output/codex-v1/<入口>/gpt-image-2/reference/{high|low}/{plain|mask}`。直接入口在图片模型下配价，兼容和对话入口在实际文本模型下配价并计文本用量。仅允许一张中等质量的 1024 × 1024 输出和可测量的单张参考图。须按安装实例与运行配置核实价格绑定。预检显示当前驱动或测试模型的各项覆盖，实际准入重新核验本次请求。
+- 余额为正即可按既有软限额逻辑继续，结算最多扣至零，超出部分由分享方承担。工具声明、实际调用、有效出图分别记录。相同输出项的事件和最终汇总按 ID 去重，缺少有效回执时保守估算。`subscriptionCredits` 仅在有足够分类用量时估算图片工具消耗，不能换算成实际美元扣款或账号余额。
+
 ### Chat 生图与账号权限
 
 Codex OAuth 的 Chat Completions 兼容入口接受显式 `image_generation` 声明。流通过 `choices[].delta.images` 发送预览和最终图，普通 JSON 通过 `choices[].message.images` 返回最终图。这两种扩展字段需要客户端支持。流按输出项稳定编号，预览与最终图相同时只发送一次图片数据，完成计数由上游结果和 usage 决定。
 
-Provider 的 `codexChatImageAutoInject` 默认关闭。开启后，标准 Chat 请求只有在现有图片开关、Share 生图权限、已启用的 USD 额度计价和该模型的近期账号证据齐备时才会自动声明 `action=generate` 的图片工具。遇到限制性的工具选择、续接或显式推理等级，沿用客户端声明。权限证据按 workspace、凭证代次、模型、操作和传输隔离，30 分钟后过期。缺少证据的显式请求由上游判断，套餐标签仅供展示。最终请求中的图片工具，包括原生 Responses 的 `additional_tools`，在发送前统一校验权限和额度。
+选择 `codexChatImageMode=auto` 后，只有 Chat Completions 请求在 Share 生图权限、已启用的 USD 额度计价和该模型的近期账号证据齐备时才会自动声明 `action=generate` 的图片工具。遇到限制性的工具选择、续接或显式推理等级，沿用客户端声明。权限证据按 workspace、凭证代次、模型、操作和传输隔离，30 分钟后过期。缺少证据的显式请求由上游判断，套餐标签仅供展示。最终请求中的图片工具，包括原生 Responses 的 `additional_tools`，在发送前统一校验权限和额度。
 
 最终使用 Responses Lite 或管理员设为始终移除图片工具时，强制生图会返回请求级错误，并提示专用 Images 入口。原生 WebSocket、HTTP 和 WS→HTTP fallback 都在发出生成请求前检查强制选择。
 

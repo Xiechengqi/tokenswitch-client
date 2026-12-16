@@ -57,8 +57,13 @@ impl Binding {
         })
     }
 
-    fn policy(&self, accounts: &AccountStore) -> ResetPolicy {
-        ResetPolicy::effective(accounts.codex_reset_policies.get(&self.id), &self.owner)
+    fn policy(&self, accounts: &AccountStore, legacy_share: bool) -> ResetPolicy {
+        ResetPolicy::effective(
+            accounts.codex_reset_policies.get(&self.id),
+            &self.owner,
+            self.generation,
+            legacy_share,
+        )
     }
 
     fn fingerprint(&self, credit: &str) -> String {
@@ -162,7 +167,7 @@ fn eligible_provider(stored: &StoredProvider, accounts: &AccountStore, id: &str)
 }
 
 fn share_provider(share: &crate::domain::sharing::shares::Share) -> Option<&str> {
-    if !share.enabled || share.status != "active" || !share.auto_consume_banked_reset {
+    if !share.auto_consume_banked_reset {
         return None;
     }
     share
@@ -173,13 +178,33 @@ fn share_provider(share: &crate::domain::sharing::shares::Share) -> Option<&str>
         .or_else(|| (share.app == AppKind::Codex).then_some(share.provider_id.as_str()))
 }
 
+// A paused legacy Share must not accidentally turn on an independent timer.
+fn has_legacy_rule(
+    account_id: &str,
+    providers: &ProviderStore,
+    accounts: &AccountStore,
+    shares: &ShareStore,
+) -> bool {
+    shares.shares.iter().filter_map(share_provider).any(|id| {
+        providers.providers.iter().any(|s| {
+            s.app == AppKind::Codex
+                && s.provider.id == id
+                && s.provider_type == ProviderType::CodexOAuth
+                && authoritative_managed_account(s, accounts).is_some_and(|a| a.id == account_id)
+        })
+    })
+}
+
 impl Automatic {
     fn scheduled(
         binding: Binding,
         providers: &ProviderStore,
         accounts: &AccountStore,
+        shares: &ShareStore,
     ) -> Option<Self> {
-        let policy = binding.policy(accounts);
+        let legacy = !accounts.codex_reset_policies.contains_key(&binding.id)
+            && has_legacy_rule(&binding.id, providers, accounts, shares);
+        let policy = binding.policy(accounts, legacy);
         if policy.mode != ResetMode::BeforeExpiry {
             return None;
         }
@@ -209,6 +234,9 @@ impl Automatic {
         shares: &ShareStore,
     ) -> Option<Self> {
         let share = shares.get(id)?;
+        if !share.enabled || share.status != "active" {
+            return None;
+        }
         let provider_id = share_provider(share)?;
         let stored = providers
             .providers
@@ -216,7 +244,7 @@ impl Automatic {
             .find(|s| s.app == AppKind::Codex && s.provider.id == provider_id)?;
         let account = authoritative_managed_account(stored, accounts)?;
         let binding = Binding::new(account, accounts)?;
-        let policy = binding.policy(accounts);
+        let policy = binding.policy(accounts, true);
         if policy.mode != ResetMode::InheritShare
             || !eligible_provider(stored, accounts, &binding.id)
         {
@@ -300,7 +328,6 @@ impl ServerStateInner {
         let providers = self.providers.read().await;
         let accounts = self.accounts.read().await;
         let binding = control.resolve(&providers, &accounts)?;
-        let policy = binding.policy(&accounts);
         let account = accounts
             .find_for_provider(ProviderType::CodexOAuth, Some(&binding.id))
             .context("Codex account missing")?;
@@ -309,13 +336,8 @@ impl ServerStateInner {
             .iter()
             .any(|s| eligible_provider(s, &accounts, &binding.id));
         let shares = self.shares.read().await;
-        let legacy = shares.shares.iter().filter_map(share_provider).any(|id| {
-            providers.providers.iter().any(|s| {
-                s.app == AppKind::Codex
-                    && s.provider.id == id
-                    && eligible_provider(s, &accounts, &binding.id)
-            })
-        });
+        let legacy = has_legacy_rule(&binding.id, &providers, &accounts, &shares);
+        let policy = binding.policy(&accounts, legacy);
         let history = History::read(&binding, &shares.quota_cycle_ledger);
         let now = now_ms_i64();
         let probe = self
@@ -347,10 +369,17 @@ impl ServerStateInner {
         {
             let _references = self.reference_mutations.lock().await;
             let providers = self.providers_snapshot().await;
+            let legacy = if change.mode == ResetMode::InheritShare {
+                let accounts = self.accounts.read().await;
+                let shares = self.shares.read().await;
+                has_legacy_rule(&control.account_id, &providers, &accounts, &shares)
+            } else {
+                false
+            };
             self.try_mutate_accounts_immediate_under_reference_guard(
                 |accounts| -> anyhow::Result<()> {
                     let binding = control.resolve(&providers, accounts)?;
-                    let current = binding.policy(accounts);
+                    let current = binding.policy(accounts, legacy);
                     anyhow::ensure!(
                         binding.id == change.account_id
                             && binding.workspace == change.workspace_id
@@ -433,11 +462,11 @@ impl ServerStateInner {
                 control.resolve(&providers, &accounts)?;
             }
             Origin::Auto(auth) => {
+                let shares = self.shares.read().await;
                 let current = if let Some((id, _)) = &auth.share {
-                    let shares = self.shares.read().await;
                     Automatic::legacy(id, &providers, &accounts, &shares)
                 } else {
-                    Automatic::scheduled(binding.clone(), &providers, &accounts)
+                    Automatic::scheduled(binding.clone(), &providers, &accounts, &shares)
                 };
                 anyhow::ensure!(
                     current.as_ref() == Some(*auth),

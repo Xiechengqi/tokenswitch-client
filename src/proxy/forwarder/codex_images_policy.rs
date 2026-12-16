@@ -105,13 +105,29 @@ fn codex_images_direct_body(
         .cloned()
         .ok_or_else(|| ProxyError::bad_request("Codex Images prompt is missing"))?;
     target.insert("prompt".to_string(), prompt);
-    target.insert("stream".to_string(), json!(true));
-    // GPT Image models on the public API always return base64. The
-    // optional URL presentation is handled by the downstream adapter.
-    if !public_api {
-        target.insert("response_format".to_string(), json!("b64_json"));
+    if public_api {
+        target.insert("stream".into(), json!(true));
+        target.insert("n".into(), json!(1));
+    } else {
+        // Codex Images returns a single JSON document. Downstream streaming
+        // and URL presentation are handled locally, independent of this wire.
+        if target
+            .remove("partial_images")
+            .is_some_and(|v| v.as_u64() != Some(0))
+        {
+            return Err(ProxyError::bad_request(
+                "Partial previews require the Responses image bridge",
+            ));
+        }
+        // PNG is the subscription endpoint's native default. Its typed
+        // Codex request omits the optional format selector for this case.
+        if target.get("output_format").is_some_and(|v| v == "png") {
+            target.remove("output_format");
+        }
+        target.entry("background").or_insert(json!("opaque"));
+        target.entry("quality").or_insert(json!("auto"));
+        target.entry("size").or_insert(json!("auto"));
     }
-    target.insert("n".to_string(), json!(1));
     if operation == CodexImagesOperation::Edit {
         let images: Vec<Value> = content
             .iter()

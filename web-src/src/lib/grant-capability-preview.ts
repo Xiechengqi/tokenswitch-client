@@ -2,11 +2,21 @@ import { OPERATION_LABELS, SHARE_OPERATIONS, type CapabilityConsent, type ShareO
 import type { ShareUserGrantMap, ShareUserPolicy } from "./api/share";
 import i18n from "@/i18n";
 
-export type CodexBilling = { app: string; binding: string; status: "ready" | "upgrade" | "container" | "price" | "verification"; routes: string[] };
+export type CodexBilling = { app: string; binding: string; status: "ready" | "upgrade" | "container" | "price" | "verification"; routes: string[]; imagePrices?: {
+  surface: "images" | "images-bridge" | "http" | "ws";
+  model: string;
+  variant: string;
+  status: "price" | "verification" | "ready";
+}[] };
 function validCodexBilling(rows: CodexBilling[] | undefined) {
   return rows === undefined || Array.isArray(rows) && rows.length <= 3 && rows.every(row =>
     row && typeof row.app === "string" && typeof row.binding === "string" && /^[a-f0-9]{64}$/.test(row.binding)
     && ["ready", "upgrade", "container", "price", "verification"].includes(row.status)
+    && (row.imagePrices === undefined || Array.isArray(row.imagePrices) && row.imagePrices.length <= 16 && row.imagePrices.every(item =>
+      item && ["images", "images-bridge", "http", "ws"].includes(item.surface)
+      && typeof item.model === "string" && item.model.length <= 256
+      && ["1024x1024/medium","high/plain","high/mask","low/plain","low/mask"].includes(item.variant)
+      && ["ready","price","verification"].includes(item.status)))
     && Array.isArray(row.routes) && row.routes.length <= 32 && row.routes.every(route => typeof route === "string"));
 }
 

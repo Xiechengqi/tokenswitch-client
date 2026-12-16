@@ -887,13 +887,7 @@ impl ProviderExecution {
         let explicit_compact = route == ProxyRoute::CodexResponsesCompact;
         let body_signal =
             super::forwarder::codex_responses_body_has_compaction_trigger(&request.body);
-        let image_tool_strip_policy = self
-            .stored
-            .provider
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.codex_image_tool_strip_policy)
-            .unwrap_or(CodexImageToolStripPolicy::Never);
+        let image_tool_strip_policy = super::forwarder::codex_image_tool_strip_policy(&self.stored);
         super::codex_hosted_images::validate_bytes(
             &request.body,
             responses_lite,

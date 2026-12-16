@@ -966,13 +966,11 @@ function ActiveProviderBundleEditor({
                   expectedRevision={codexControlTarget.expectedRevision}
                   workspaceId={codexControlWorkspaceId}
                 />
-                <div className="space-y-3 border-t pt-5">
-                  <h3 className="text-sm font-semibold">{t("codexReferrals.sectionTitle")}</h3>
-                  <CodexReferralPanel
-                    providerId={codexControlTarget.providerId}
-                    expectedRevision={codexControlTarget.expectedRevision}
-                  />
-                </div>
+                <CodexReferralPanel
+                  key={JSON.stringify(codexControlTarget)}
+                  providerId={codexControlTarget.providerId}
+                  expectedRevision={codexControlTarget.expectedRevision}
+                />
               </ProviderAccountOpsCard>
             ) : null}
           </div>

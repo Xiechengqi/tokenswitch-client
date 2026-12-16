@@ -443,6 +443,7 @@ pub fn app_router(state: ServerState) -> Router {
             "/api/providers/:id/inference-test",
             post(test_provider_inference),
         )
+        .route("/api/providers/:id/codex-image-test",post(test_codex_image))
         .route(
             "/api/providers/:id/coding-plan-quota",
             get(get_coding_plan_quota).post(refresh_coding_plan_quota),

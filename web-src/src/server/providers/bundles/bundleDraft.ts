@@ -113,6 +113,8 @@ export interface BundleSurfaceEditorDraft {
     codexServiceTier?: "standard" | "priority" | "ultrafast";
     codexImageGenerationEnabled?: boolean;
     codexChatImageAutoInject?: boolean;
+    codexImagesApiEnabled?: boolean;
+    codexChatImageMode?: "disabled" | "explicit" | "auto";
     codexImageResponsesModel?: string;
     codexImageTransport?: "responses" | "images";
     grokImageGenerationEnabled?: boolean;
@@ -572,12 +574,10 @@ function surfaceFromResource(
   });
   const runtimeOptions = runtime?.driverOptions ?? {};
   const configuredMeta = resource?.provider.meta ?? preset.meta ?? {};
-  const codexWebsocketEnabled =
-    booleanOption(runtimeOptions.codexWebsocketEnabled) ??
-    configuredMeta.codexWebsocketEnabled ??
-    (driverForProfile(profile)?.driverId === "oauth.openai_codex"
-      ? true
-      : undefined);
+  // Materialize defaults for new surfaces only. Adding an option to an
+  // existing provider on an unrelated save would change its grant fingerprint.
+  const codexDefaultOn = !resource && driverForProfile(profile)?.driverId === "oauth.openai_codex"
+    ? true : undefined;
   const endpoint = runtime?.endpoint ?? readEndpoint(settings, app);
   const modelPolicy =
     runtime?.modelPolicy.mode ?? readModelPolicy(settings, profile);
@@ -612,7 +612,12 @@ function surfaceFromResource(
         configuredMeta.codexFastMode,
       codexImageGenerationEnabled:
         booleanOption(runtimeOptions.codexImageGenerationEnabled) ??
-        configuredMeta.codexImageGenerationEnabled,
+        configuredMeta.codexImageGenerationEnabled ??
+        codexDefaultOn,
+      codexImagesApiEnabled: booleanOption(runtimeOptions.codexImagesApiEnabled) ?? configuredMeta.codexImagesApiEnabled,
+      codexChatImageMode: (["disabled", "explicit", "auto"] as const).find(
+        (mode) => mode === (runtimeOptions.codexChatImageMode ?? configuredMeta.codexChatImageMode),
+      ),
       codexChatImageAutoInject:
         booleanOption(runtimeOptions.codexChatImageAutoInject) ??
         configuredMeta.codexChatImageAutoInject,
@@ -633,7 +638,10 @@ function surfaceFromResource(
         booleanOption(runtimeOptions.grokVideoGenerationEnabled) ??
         configuredMeta.grokVideoGenerationEnabled ??
         false,
-      codexWebsocketEnabled,
+      codexWebsocketEnabled:
+        booleanOption(runtimeOptions.codexWebsocketEnabled) ??
+        configuredMeta.codexWebsocketEnabled ??
+        codexDefaultOn,
       codexResponsesKeepaliveIntervalMs:
         numberOption(runtimeOptions.codexResponsesKeepaliveIntervalMs) ??
         configuredMeta.codexResponsesKeepaliveIntervalMs,
@@ -1086,6 +1094,8 @@ function typedDriverOptions(surface: BundleSurfaceEditorDraft) {
     codexImageGenerationEnabled: fields.has("codexImageGenerationEnabled")
       ? surface.driverOptions.codexImageGenerationEnabled
       : undefined,
+    codexImagesApiEnabled: fields.has("codexImagesApiEnabled") ? surface.driverOptions.codexImagesApiEnabled : undefined,
+    codexChatImageMode: fields.has("codexChatImageMode") ? surface.driverOptions.codexChatImageMode : undefined,
     codexChatImageAutoInject: fields.has("codexChatImageAutoInject")
       ? surface.driverOptions.codexChatImageAutoInject
       : undefined,

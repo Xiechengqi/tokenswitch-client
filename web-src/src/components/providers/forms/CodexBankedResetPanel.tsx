@@ -2,7 +2,7 @@ import React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { Gift, Loader2, RefreshCw, RotateCcw } from "lucide-react";
+import { Loader2, RefreshCw, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { CodexResetSchedule } from "./CodexResetSchedule";
@@ -210,16 +210,14 @@ export const CodexBankedResetPanel: React.FC<CodexBankedResetPanelProps> = ({
     (refreshMutation.isPending && refreshTargetsCurrentAccount);
 
   return (
-    <section className="space-y-3 rounded-md border border-border-default bg-muted/20 p-3">
+    <section aria-label={t("codexBankedReset.title")} className="min-w-0 space-y-3 rounded-md border border-border-default bg-muted/20 p-3">
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-0 items-start gap-2">
           <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-emerald-500 text-white">
-            <Gift className="h-4 w-4" />
+            <RotateCcw className="h-4 w-4" aria-hidden="true" />
           </div>
           <div className="min-w-0">
-            <Label className="text-sm font-medium">
-              {t("codexBankedReset.title")}
-            </Label>
+            <h3 className="text-sm font-semibold">{t("codexBankedReset.title")}</h3>
             <p className="mt-1 text-xs text-muted-foreground">
               {t("codexBankedReset.description")}
             </p>

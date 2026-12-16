@@ -48,6 +48,8 @@ export interface ProviderMeta {
     codexServiceTier?: "standard" | "priority" | "ultrafast";
   codexImageGenerationEnabled?: boolean;
   codexChatImageAutoInject?: boolean;
+  codexImagesApiEnabled?: boolean;
+  codexChatImageMode?: "disabled" | "explicit" | "auto";
   codexImageResponsesModel?: string;
   codexImageTransport?: "responses" | "images";
   grokImageGenerationEnabled?: boolean;

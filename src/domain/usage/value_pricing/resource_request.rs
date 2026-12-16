@@ -331,6 +331,7 @@ pub struct ResourceUsageObserver {
     quantities: BTreeMap<String, u64>,
     items: BTreeMap<String, String>,
     search_ids: std::collections::BTreeSet<String>,
+    image_results: std::collections::BTreeSet<String>,
     overflow: bool,
 }
 impl ResourceUsageObserver {
@@ -367,6 +368,14 @@ impl ResourceUsageObserver {
             .get("response")
             .or_else(|| value.get("message"))
             .unwrap_or(value);
+        if value["type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("response.image_generation_call."))
+        {
+            self.codex_receipt
+                .get_or_insert_with(Default::default)
+                .image_called = true;
+        }
         let completed = matches!(
             value["type"].as_str(),
             Some("response.completed" | "response.done")
@@ -503,6 +512,21 @@ impl ResourceUsageObserver {
                 .into_iter()
                 .flatten(),
         ) {
+            if entry["type"] == "image_generation_call" {
+                let receipt = self.codex_receipt.get_or_insert_with(Default::default);
+                receipt.image_called = true;
+                if entry.get("status").is_none_or(|s| s == "completed")
+                    && entry["result"].as_str().is_some_and(|s| !s.is_empty())
+                {
+                    let id = entry["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && s.len() <= 200)
+                        .unwrap_or("$no_id");
+                    if self.image_results.len() < 64 && self.image_results.insert(id.into()) {
+                        receipt.observe_result(entry);
+                    }
+                }
+            }
             let Some(id) = entry.get("id").and_then(Value::as_str) else {
                 continue;
             };
@@ -700,6 +724,7 @@ impl ResourceUsageObserver {
                 .iter()
                 .map(|id| id.capacity() + 48)
                 .sum::<usize>()
+            + self.image_results.len() * 256
             + self.quantities.len() * 192
     }
 }

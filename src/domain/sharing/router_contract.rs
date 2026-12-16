@@ -992,6 +992,8 @@ pub struct ShareAppProvider {
     #[serde(default, skip_serializing_if = "is_false")]
     pub codex_image_generation_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_image_policy: Option<crate::domain::usage::image::CodexImagePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_email: Option<String>,
@@ -1212,6 +1214,8 @@ pub struct ShareRequestLogEntry {
     pub is_health_check: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_terminal: Option<ShareServiceTerminal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_summary: Option<crate::domain::usage::image::ImageSummary>,
 }
 
 fn default_request_kind() -> String {
@@ -1787,12 +1791,9 @@ fn app_provider(input: AppProviderInput<'_>) -> ShareAppProvider {
         provider_type: Some(provider_type_id),
         is_current,
         enabled,
-        codex_image_generation_enabled: provider
-            .provider
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.codex_image_generation_enabled)
-            .unwrap_or(false),
+        codex_image_generation_enabled: provider.codex_images_enabled(),
+        codex_image_policy: runtime_plan
+            .and_then(crate::domain::usage::image::CodexImagePolicy::from_plan),
         account_label: account_context.account_label,
         account_email: account_context.account_email,
         subscription_level: account_context.subscription_level,
@@ -3108,6 +3109,38 @@ mod tests {
         assert_eq!(provider["subscriptionLevel"], "pro");
         assert!(provider.get("quotaPercent").is_none());
         assert!(provider.get("quotaBlocked").is_none());
+    }
+
+    #[test]
+    fn codex_images_default_on_consistently_for_router_and_permissions() {
+        use crate::domain::providers::share_operations::provider_enabled;
+        use crate::domain::sharing::capabilities::ShareOperation::{ImageEdit, ImageGenerate};
+        for configured in [None, Some(false), Some(true)] {
+            let mut stored = test_provider(ProviderType::CodexOAuth);
+            stored
+                .provider
+                .meta
+                .get_or_insert_with(Default::default)
+                .codex_image_generation_enabled = configured;
+            let plan = crate::domain::providers::runtime::compile_runtime_plan(
+                &stored,
+                &AccountStore::default(),
+            )
+            .unwrap();
+            let expected = configured.unwrap_or(true);
+            assert_eq!(provider_enabled(&plan, ImageGenerate), expected);
+            assert_eq!(provider_enabled(&plan, ImageEdit), expected);
+            let share = test_share(ProviderType::CodexOAuth, None);
+            let providers = ProviderStore {
+                providers: vec![stored],
+                ..Default::default()
+            };
+            let descriptor = descriptor_for_share_with_usage(&share, &providers, None);
+            assert_eq!(
+                descriptor.app_providers.codex[0].codex_image_generation_enabled,
+                expected
+            );
+        }
     }
 
     #[test]

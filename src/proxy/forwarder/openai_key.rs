@@ -196,6 +196,7 @@ pub(super) async fn http_fallback(
     execution.finalize_outbound_identity(&mut headers)?;
     let sent: Value = serde_json::from_slice(&request.body)?;
     let facts = WebsocketGenerationFacts {
+        image_summary: None,
         model: codex_model_from_value(&sent),
         service_tier: sent["service_tier"].as_str().map(str::to_owned),
         estimate: crate::domain::usage::value_pricing::RiskEstimate::from_request(

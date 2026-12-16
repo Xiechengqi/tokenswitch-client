@@ -1,5 +1,19 @@
 # Protocol evidence policy
 
+## 2026-12-16 · OpenAI OAuth 生图与订阅额度
+
+只读核对官方 [Codex 0.178.0](https://github.com/openai/codex/tree/rust-v0.178.0/codex-rs) 的 `ext/image-generation/src/tool.rs`、`codex-api/src/endpoint/images.rs`、`model-provider-info/src/lib.rs` 及 `app-server/tests/suite/v2/imagegen_extension.rs`。ChatGPT 凭据存在使用 `gpt-image-2` 的原生路径，具体 workspace 权限仍需逐项验证。`CLIProxyAPI@dfe8b182c` 与 `codex2api@7f29ac51` 作为独立图片接口和 Responses 工具的对照。外部仓库仅供协议研究。
+
+[ChatGPT rate card](https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business) 的 `gpt-image-2` 订阅估算按每百万 token 计算。图片未缓存输入、缓存输入、输出分别取 200、50、750 credits，文本分别取 125、31.25、250 credits。缺少输入分类或缓存分摊不显示估算。产品侧 Share 美元价格由所有者核实，账本不依赖该表。
+
+本地回环验证覆盖三种测试入口、请求形状、完整图片解码、按请求记账和图片限额隔离。账号套餐、生图成功率、真实扣费与上游未公开参数仍为 `live_pending`。保留兼容生图为默认。
+
+## 2026-12-16 · OpenAI OAuth 默认设置与邀请次数
+
+只读核对 `codex2api@1ab1ac63` 的 `proxy/codex_invite.go` 与 `proxy/codex_invite_test.go`。邀请发送次数与奖励次数是两个可选字段，对应的 `time_frame_rules` 以 `capacity_type` 区分 `send` 和 `reward`。本仓用完整的同类规则补充显示缺失次数，保留明确的 0。未获取真实账号的邀请响应，真实上游保持 `live_pending`。
+
+[OpenAI OAuth](codex-oauth.md) 的图片接口、Responses WebSocket 和到期前 3 分钟自动重置是本产品默认设置。图片生成、编辑仍分别校验用户授权。使用本地模拟上游验证，外仓不参与构建、测试或运行。
+
 ## 2026-12-16 · WorkBuddy 供应商配置与管理会话
 
 用户要求将签到配置集中到供应商页面并默认开启。此项更新取代 11 月记录中的默认关闭和双入口选择。中国站个人账号的有效绑定默认每天北京时间 09:00 执行，按账号共享。迁移保留显式设置、当日预算和历史。协议来源、上游地址与活动范围不变，历史 CB-R2 保持原样，详见[账号级签到合同](workbuddy-oauth.md#中国站个人账号每日签到)。

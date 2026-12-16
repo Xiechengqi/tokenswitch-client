@@ -190,18 +190,15 @@ impl ServerStateInner {
         let accounts = self.accounts.read().await;
         let shares = self.shares.read().await;
         let mut owners = BTreeSet::new();
-        for (id, policy) in &accounts.codex_reset_policies {
-            if policy.mode != ResetMode::BeforeExpiry {
+        for account in &accounts.accounts {
+            if account.provider_type != ProviderType::CodexOAuth {
                 continue;
             }
-            let Some(account) = accounts.find_for_provider(ProviderType::CodexOAuth, Some(id))
-            else {
-                continue;
-            };
+            let id = &account.id;
             let Some(binding) = Binding::new(account, &accounts) else {
                 continue;
             };
-            let Some(auth) = Automatic::scheduled(binding, &providers, &accounts) else {
+            let Some(auth) = Automatic::scheduled(binding, &providers, &accounts, &shares) else {
                 continue;
             };
             owners.insert(auth.binding.owner.clone());

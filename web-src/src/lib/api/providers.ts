@@ -510,6 +510,8 @@ export interface ProviderBundleSurfaceWriteDraft {
     codexServiceTier?: "standard" | "priority" | "ultrafast";
     codexImageGenerationEnabled?: boolean;
     codexChatImageAutoInject?: boolean;
+    codexImagesApiEnabled?: boolean;
+    codexChatImageMode?: "disabled" | "explicit" | "auto";
     codexImageResponsesModel?: string;
     codexImageTransport?: "responses" | "images";
     grokImageGenerationEnabled?: boolean;
@@ -607,7 +609,32 @@ export type ProviderCredentialPatch =
 
 export type ProviderCredentialPatches = Record<string, ProviderCredentialPatch>;
 
+export type CodexProbeMode = "images" | "images-bridge" | "chat";
+export interface CodexImageTest {
+  mode: CodexProbeMode;
+  active: boolean;
+  model: string;
+  imageModel: string;
+  evidence: "unknown" | "supported" | "unsupported";
+  ticket?: string;
+  ok?: boolean;
+  requestId?: string;
+  latencyMs?: number;
+  preview?: string;
+  width?: number;
+  height?: number;
+  status?: number;
+  error?: string;
+}
+
 export const providersApi = {
+  testCodexImage(providerId: string, mode: CodexProbeMode, ticket?: string): Promise<CodexImageTest> {
+    return jsonFetch(`/api/providers/${encodeURIComponent(providerId)}/codex-image-test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode, ticket }),
+    });
+  },
   async fetchOAuthModelMenu(scope: OAuthModelMenuScope, forceRefresh = false, signal?: AbortSignal): Promise<OAuthModelMenu> {
     const result = await invokeCommand<OAuthModelMenu>("fetch_oauth_model_menu",
       { scope, forceRefresh }, { cache: "no-store", signal });

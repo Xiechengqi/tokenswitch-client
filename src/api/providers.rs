@@ -59,6 +59,72 @@ pub(in crate::api) struct ProviderInferenceTestResponse {
     body_truncated: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in crate::api) struct CodexImageTestInput {
+    mode: String,
+    ticket: Option<String>,
+}
+
+pub(in crate::api) async fn test_codex_image(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<CodexImageTestInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    // Tickets expire on configuration changes or process restart. Consume
+    // before dispatch, including when a client abandons its HTTP response.
+    type Tickets = std::collections::HashMap<String, (Instant, String, String, String)>;
+    static TICKETS: OnceLock<Mutex<Tickets>> = OnceLock::new();
+    require_session(&state, &headers).await?;
+    let execution = resolve_provider_execution_by_key(&state, AppKind::Codex, &id).await?;
+    ensure_stored_provider_outbound_allowed(&state, &execution.stored).await?;
+    let fingerprint = format!(
+        "{}:{}",
+        execution.plan.runtime_fingerprint, execution.plan.provider_revision
+    );
+    let tickets = TICKETS.get_or_init(Default::default);
+    let run = input.ticket.is_some();
+    if let Some(ticket) = input.ticket {
+        let valid = tickets
+            .lock()
+            .map_err(|_| ApiError::internal("image test unavailable"))?
+            .remove(&ticket)
+            .is_some_and(|(start, provider, rev, mode)| {
+                start.elapsed() < Duration::from_secs(120)
+                    && id == provider
+                    && rev == fingerprint
+                    && mode == input.mode
+            });
+        if !valid {
+            return Err(ApiError::conflict(
+                "Check saved provider again before testing",
+            ));
+        }
+    }
+    let mut result = Box::pin(proxy::codex_image_probe(state, execution, &input.mode, run))
+        .await
+        .map_err(ApiError::proxy)?;
+    if !run && result["evidence"] != "unsupported" {
+        let mut guard = tickets
+            .lock()
+            .map_err(|_| ApiError::internal("image test unavailable"))?;
+        guard.retain(|_, v| v.0.elapsed() < Duration::from_secs(120));
+        if guard.len() >= 256 {
+            return Err(ApiError::conflict("Too many pending tests"));
+        }
+        let ticket = uuid::Uuid::new_v4().to_string();
+        guard.insert(
+            ticket.clone(),
+            (Instant::now(), id, fingerprint, input.mode),
+        );
+        result["ticket"] = serde_json::json!(ticket);
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+}
+
 pub(in crate::api) async fn test_provider_inference(
     State(state): State<ServerState>,
     headers: HeaderMap,

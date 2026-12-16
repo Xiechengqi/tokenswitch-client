@@ -70,14 +70,12 @@ fn change(policy: &Value, mode: ResetMode) -> ResetPolicyChange {
 
 async fn enable(state: &ServerState, control: &ResetControl) -> Automatic {
     let view = state.codex_reset_policy(control).await.unwrap();
-    assert_eq!(view["mode"], "disabled");
+    assert_eq!(view["mode"], "before_expiry");
     assert_eq!(view["leadMinutes"], 3);
     assert!(!view.to_string().contains("reset-account-subject"));
-    assert!(state
-        .scheduled_resets(&BTreeSet::new(), now_ms_i64())
-        .await
-        .0
-        .is_empty());
+    let (due, _) = state.scheduled_resets(&BTreeSet::new(), now_ms_i64()).await;
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].1.lead, 3);
     state
         .set_codex_reset_policy(control, change(&view, ResetMode::BeforeExpiry))
         .await
@@ -139,6 +137,62 @@ async fn mock(state: &ServerState, payload: Value, status: StatusCode, receipt: 
 }
 
 #[tokio::test]
+async fn default_timer_runs_without_a_policy_write_and_explicit_opt_out_survives_restart() {
+    let (state, control) = fixture().await;
+    let path = state.config_dir.clone();
+    for record in [
+        Some(ResetPolicy::default()),
+        Some(ResetPolicy {
+            mode: ResetMode::Disabled,
+            ..Default::default()
+        }),
+        None,
+    ] {
+        state
+            .mutate_accounts_immediate(|store| {
+                store.codex_reset_policies.remove(ID);
+                if let Some(policy) = record {
+                    store.codex_reset_policies.insert(ID.into(), policy);
+                }
+            })
+            .await
+            .unwrap();
+        let view = state.codex_reset_policy(&control).await.unwrap();
+        assert_eq!(view["mode"], "before_expiry");
+        assert_eq!(view["policyRevision"], 0);
+        let (due, _) = state.scheduled_resets(&BTreeSet::new(), now_ms_i64()).await;
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].1.lead, 3);
+        assert_eq!(due[0].1.policy.owner, view["identity"]);
+    }
+    let view = state.codex_reset_policy(&control).await.unwrap();
+    let disabled = state
+        .set_codex_reset_policy(&control, change(&view, ResetMode::Disabled))
+        .await
+        .unwrap();
+    assert_eq!(disabled["mode"], "disabled");
+    drop(state);
+    let state = test_state_at(path.clone());
+    let control = ResetControl {
+        incarnation: state
+            .accounts_snapshot()
+            .await
+            .account_incarnation(ID)
+            .unwrap(),
+        ..control
+    };
+    let view = state.codex_reset_policy(&control).await.unwrap();
+    assert_eq!(view["mode"], "disabled");
+    assert!(state
+        .scheduled_resets(&BTreeSet::new(), now_ms_i64())
+        .await
+        .0
+        .is_empty());
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[tokio::test]
 async fn authorization_is_bound_durable_and_stale_edits_fail() {
     let (state, control) = fixture().await;
     let auth = enable(&state, &control).await;
@@ -171,7 +225,7 @@ async fn authorization_is_bound_durable_and_stale_edits_fail() {
         &store,
     )
     .unwrap();
-    assert_eq!(binding.policy(&store), auth.policy);
+    assert_eq!(binding.policy(&store, false), auth.policy);
     store.delete(ID);
     store.upsert(active_codex_test_account(ID, WORKSPACE));
     let new = Binding::new(
@@ -182,7 +236,8 @@ async fn authorization_is_bound_durable_and_stale_edits_fail() {
     )
     .unwrap();
     assert_ne!(binding.owner, new.owner);
-    assert_eq!(new.policy(&store).mode, ResetMode::Disabled);
+    assert_eq!(new.policy(&store, false).mode, ResetMode::BeforeExpiry);
+    assert_eq!(new.policy(&store, false).revision, 0);
     let path = state.config_dir.clone();
     drop(state);
     let restarted = test_state_at(path.clone());
@@ -382,10 +437,13 @@ async fn legacy_share_cannot_override_the_account_and_binding_changes_cancel_tim
             .lead,
         60
     );
-    assert!(Automatic::scheduled(auth.binding.clone(), &providers, &accounts).is_none());
+    assert!(Automatic::scheduled(auth.binding.clone(), &providers, &accounts, &shares).is_none());
+    shares.shares[0].enabled = false;
+    assert!(Automatic::legacy("legacy", &providers, &accounts, &shares).is_none());
+    assert!(Automatic::scheduled(auth.binding.clone(), &providers, &accounts, &shares).is_none());
     accounts.codex_reset_policies.insert(ID.into(), auth.policy);
     providers.providers.clear();
-    assert!(Automatic::scheduled(auth.binding, &providers, &accounts).is_none());
+    assert!(Automatic::scheduled(auth.binding, &providers, &accounts, &shares).is_none());
 }
 
 #[tokio::test]

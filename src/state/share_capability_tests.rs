@@ -660,6 +660,10 @@ async fn capability_display_separates_driver_configuration_account_and_price_evi
         .clone();
     plan.driver_id = DriverId::parse("oauth.openai_codex").unwrap();
     assert!(driver_implements(&plan, ImageGenerate));
+    assert!(provider_enabled(&plan, ImageGenerate));
+    assert!(implemented(&plan, ImageEdit));
+    plan.driver_options
+        .insert("codexImageGenerationEnabled".into(), json!(false));
     assert!(!provider_enabled(&plan, ImageGenerate));
     assert!(!implemented(&plan, ImageGenerate));
     plan.driver_options

@@ -329,12 +329,7 @@ fn account_concurrency_limit_error(
 pub(super) fn codex_image_generation_provider(provider: &StoredProvider) -> bool {
     match provider.provider_type {
         ProviderType::MuseWeb | ProviderType::GrokOAuth => true,
-        ProviderType::CodexOAuth => provider
-            .provider
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.codex_image_generation_enabled)
-            .unwrap_or(false),
+        ProviderType::CodexOAuth => provider.codex_images_enabled(),
         _ => false,
     }
 }

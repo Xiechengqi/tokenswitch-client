@@ -171,16 +171,21 @@ describe("Provider editor disclosures", () => {
   const control = (key: string, root: ParentNode = document) =>
     Array.from(root.querySelectorAll("button")).find((b) => b.textContent === i18n.t(key))!;
 
-  it("keeps OpenAI OAuth feature switches in the provider draft and counts them once across apps", async () => {
+  it.each([
+    { imageOption: undefined, singleApp: false },
+    { imageOption: false, singleApp: false },
+    { imageOption: false, singleApp: true },
+  ])("counts OpenAI OAuth switches once for enabled apps ($imageOption, $singleApp)", async ({ imageOption, singleApp }) => {
     const view = editorFixture();
     const family = familyById("family.openai_oauth")!;
     const bundle = fixture();
     bundle.familyId = family.familyId;
-    bundle.enabledApps = family.surfaces.map(({ app }) => app);
+    bundle.enabledApps = singleApp ? ["codex"] : family.surfaces.map(({ app }) => app);
     bundle.surfaces = Object.fromEntries(family.surfaces.map(({ app, profileId }) => [app, {
       app, profileId, revision: 1, providerType: "codex_oauth", providerTypeId: "codex_oauth",
       provider: { id: bundle.id, name: family.label, settingsConfig: {},
-        meta: { providerType: "codex_oauth", codexWebsocketEnabled: true, codexImageGenerationEnabled: false,
+        meta: { providerType: "codex_oauth", codexImageGenerationEnabled: bundle.enabledApps.includes(app) ? imageOption : undefined,
+          codexWebsocketEnabled: singleApp && app === "codex" ? false : undefined,
           authBinding: { source: "managed_account", authProvider: "codex_oauth", accountId: "openai-account" } } },
       identity: { status: "bound" }, credentialConfigured: false, credentialSlots: [],
     }]));
@@ -192,13 +197,41 @@ describe("Provider editor disclosures", () => {
       expect(ops.textContent).not.toContain(i18n.t("workBuddyCheckin.auto"));
       const features = view.container.querySelector<HTMLButtonElement>("#bundle-card-features")!;
       expect(features.textContent).toContain(i18n.t("providerBundle.cardFeatures"));
-      expect(features.textContent).toContain(i18n.t("providerBundle.featuresEnabledCount", { count: 1 }));
+      expect(features.textContent).toContain(singleApp
+        ? i18n.t("providerBundle.featuresAllOff")
+        : i18n.t("providerBundle.featuresEnabledCount", { count: imageOption === false ? 1 : 3 }));
       await openPanel(view.container, "#bundle-card-features");
       const content = document.getElementById(features.getAttribute("aria-controls")!)!;
       expect(content.textContent).not.toContain(i18n.t("workBuddyCheckin.auto"));
+      const images = content.querySelector<HTMLButtonElement>('[role="switch"][id$="-codexImagesApiEnabled"]')!;
+      expect(images.getAttribute("aria-checked")).toBe(String(imageOption ?? true));
+      if (imageOption === false) await act(async () => images.click());
+      const chat = content.querySelector<HTMLSelectElement>('select[id$="-chat-mode"]')!;
+      expect(chat.value).toBe(imageOption === false ? "disabled" : "explicit");
+      const tier = content.querySelector<HTMLSelectElement>('select[id$="-tier"]')!;
+      expect(tier.value).toBe("standard");
+      expect(document.getElementById(tier.getAttribute("aria-describedby")!)?.textContent)
+        .toBe(i18n.t("codexOauth.serviceTierDescription"));
+      const method = content.querySelector<HTMLSelectElement>('select[id$="-image-transport"]')!;
+      expect(method.value).toBe("responses");
+      await act(async () => {
+        method.value = "images";
+        method.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(content.querySelector('input[id$="-image-model"]')).toBeNull();
+      const changeChat = (value: string) => act(async () => {
+        chat.value = value;
+        chat.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await changeChat("auto");
+      await act(async () => images.click());
+      expect(chat.value).toBe("auto");
+      expect(content.querySelector('select[id$="-image-transport"]')).toBeNull();
+      expect(content.textContent).toContain(i18n.t("codexOauth.probe_chat"));
+      await changeChat("disabled");
       const websocket = content.querySelector<HTMLButtonElement>('[role="switch"][id$="-codexWebsocketEnabled"]')!;
-      expect(websocket.getAttribute("aria-checked")).toBe("true");
-      await act(async () => websocket.click());
+      expect(websocket.getAttribute("aria-checked")).toBe(String(!singleApp));
+      if (!singleApp) await act(async () => websocket.click());
       expect(websocket.getAttribute("aria-checked")).toBe("false");
       await act(async () => features.click());
       expect(features.textContent).toContain(i18n.t("providerBundle.featuresAllOff"));

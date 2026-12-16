@@ -57,6 +57,24 @@ afterEach(async () => {
 });
 
 describe("Banked Reset schedule", () => {
+  it("shows the server default without writing and allows a durable opt-out", async () => {
+    const defaults = { ...current, mode: "before_expiry", policyRevision: 0, nextExecutionAtMs: 1234 };
+    api.getPolicy.mockResolvedValue(defaults);
+    await mount();
+    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    const input = container.querySelector<HTMLInputElement>('input[type="number"]')!;
+    expect(input.value).toBe("3");
+    expect(container.textContent).toContain(i18n.t("codexBankedReset.schedule.minutes"));
+    expect(api.setPolicy).not.toHaveBeenCalled();
+    await act(async () => toggle.click());
+    await act(async () => button(container, "codexBankedReset.schedule.disableAll").click());
+    await settle();
+    expect(api.setPolicy).toHaveBeenCalledWith(target, defaults, "disabled", 3);
+    expect(container.querySelector("input")).toBeNull();
+    expect(api.consumeCodexBankedReset).not.toHaveBeenCalled();
+  });
+
   it("requires confirmation before enabling and sends the exact policy shown", async () => {
     await mount();
     const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]')!;

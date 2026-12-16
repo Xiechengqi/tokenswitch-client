@@ -1,0 +1,230 @@
+//! Metadata only. Never export input, prompt, URLs or encoded output.
+use super::store::{UsageLog, UsageOutcome, UsageState};
+use crate::domain::providers::{
+    model::{CodexChatImageMode, DEFAULT_CODEX_IMAGE_RESPONSES_MODEL},
+    runtime::{ProviderRuntimePlan, RuntimeModelPolicy},
+    share_operations::{codex_chat_images, codex_images_api},
+};
+use serde_json::Value;
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ImageSummary {
+    pub entry: String,
+    pub transport: String,
+    pub trigger: String,
+    pub action: String,
+    pub status: String,
+    pub image_model: Option<String>,
+    pub driver_model: Option<String>,
+    pub requested_size: Option<String>,
+    pub quality: Option<String>,
+    pub format: Option<String>,
+    pub output_count: Option<u32>,
+    pub reference_count: Option<u32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub bytes: Option<u64>,
+    pub is_test: bool,
+    pub spec_mismatch: bool,
+    pub upstream_request_id: Option<String>,
+    pub subscription_credits: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexImagePolicy {
+    pub api: String,
+    pub chat: String,
+    pub driver: String,
+}
+
+impl CodexImagePolicy {
+    pub fn from_plan(plan: &ProviderRuntimePlan) -> Option<Self> {
+        if plan.driver_id.as_str() != "oauth.openai_codex" {
+            return None;
+        }
+        let driver = match &plan.model_policy {
+            RuntimeModelPolicy::Single { upstream_model } => upstream_model,
+            _ => plan
+                .driver_options
+                .get("codexImageResponsesModel")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_CODEX_IMAGE_RESPONSES_MODEL),
+        };
+        Some(Self {
+            api: if !codex_images_api(plan) {
+                "disabled"
+            } else if plan
+                .driver_options
+                .get("codexImageTransport")
+                .is_some_and(|v| v == "images")
+            {
+                "images"
+            } else {
+                "images-bridge"
+            }
+            .into(),
+            chat: match codex_chat_images(plan) {
+                CodexChatImageMode::Disabled => "disabled",
+                CodexChatImageMode::Auto => "auto",
+                CodexChatImageMode::Explicit => "explicit",
+            }
+            .into(),
+            driver: driver.into(),
+        })
+    }
+}
+
+fn word(s: &Value) -> Option<String> {
+    s.as_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+        })
+        .map(str::to_owned)
+}
+
+impl ImageSummary {
+    pub fn request(body: &Value, transport: &str, auto: bool, test: bool) -> Option<Box<Self>> {
+        let direct = transport == "images";
+        let api = direct || transport == "images-bridge";
+        let tool = if direct {
+            body
+        } else {
+            crate::domain::sharing::capability_intent::declared_tools(body)
+                .find(|t| matches!(t["type"].as_str(), Some("image_generation" | "image_gen")))?
+        };
+        let refs = if direct {
+            body["images"].as_array().map_or(0, Vec::len)
+        } else {
+            body["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|v| {
+                    std::iter::once(v)
+                        .chain(v["content"].as_array().into_iter().flatten())
+                        .chain(v["output"].as_array().into_iter().flatten())
+                })
+                .filter(|v| {
+                    matches!(
+                        v["type"].as_str(),
+                        Some("input_image" | "computer_screenshot")
+                    )
+                })
+                .count()
+        };
+        Some(Box::new(Self {
+            entry: if api { "api" } else { "chat" }.into(),
+            transport: transport.into(),
+            trigger: if api {
+                "api"
+            } else if auto {
+                "auto"
+            } else {
+                "explicit"
+            }
+            .into(),
+            action: if direct {
+                if refs > 0 {
+                    "edit"
+                } else {
+                    "generate"
+                }
+            } else {
+                match tool["action"].as_str() {
+                    Some("edit") => "edit",
+                    Some("generate") => "generate",
+                    _ => "auto",
+                }
+            }
+            .into(),
+            driver_model: (!direct).then(|| word(&body["model"])).flatten(),
+            image_model: word(&tool["model"]),
+            quality: word(&tool["quality"]),
+            requested_size: word(&tool["size"]),
+            reference_count: u32::try_from(refs).ok(),
+            is_test: test,
+            status: if api { "pending" } else { "declared" }.to_owned(),
+            ..Self::default()
+        }))
+    }
+}
+
+impl UsageLog {
+    pub fn resolved_image_summary(&self) -> Option<ImageSummary> {
+        let mut m = self.image_summary.as_deref()?.clone();
+        let receipt = self
+            .value_resources
+            .as_ref()
+            .and_then(|r| r.codex_receipt.as_ref());
+        let pending =
+            self.outcome == UsageOutcome::Pending || self.usage_state == UsageState::Pending;
+        let interrupted = matches!(
+            self.outcome,
+            UsageOutcome::Interrupted | UsageOutcome::Timeout
+        ) || matches!(
+            self.stream_status.as_deref(),
+            Some("client_cancelled" | "interrupted" | "timeout" | "cancelled")
+        );
+        let failed = self.status_code >= 400
+            || self.outcome != UsageOutcome::Success
+            || matches!(
+                self.stream_status.as_deref(),
+                Some("failed" | "error" | "upstream_error" | "protocol_error" | "incomplete")
+            );
+        let called = m.entry == "api"
+            || receipt.is_some_and(|r| r.image_called || r.has_image_usage())
+            || self
+                .value_resources
+                .as_ref()
+                .is_some_and(|r| r.quantities.get("image.output").copied().unwrap_or(0) > 0);
+        let complete = receipt.is_some_and(|r| r.inventory_complete);
+        let image = receipt.and_then(|r| r.image_result.as_ref());
+        m.output_count = self
+            .image_count
+            .or_else(|| image.map(|i| i.count))
+            .or_else(|| (complete && !called).then_some(0));
+        m.width = self.image_width.or_else(|| image.and_then(|i| i.width));
+        m.height = self.image_height.or_else(|| image.and_then(|i| i.height));
+        m.bytes = self.image_bytes.or_else(|| image.map(|i| i.bytes));
+        m.format = self
+            .image_format
+            .clone()
+            .or_else(|| image.map(|i| i.format.clone()));
+        m.subscription_credits = receipt
+            .filter(|_| m.image_model.as_deref() == Some("gpt-image-2"))
+            .and_then(|r| r.image_credits.clone());
+        m.spec_mismatch = matches!((m.width,m.height,m.requested_size.as_deref()),(Some(w),Some(h),Some(size)) if size!="auto"&&size!=format!("{w}x{h}"))
+            || m.output_count.is_some_and(|n| n > 1)
+            || receipt.is_some_and(|r| {
+                r.reported_image_quality
+                    .as_deref()
+                    .zip(m.quality.as_deref())
+                    .is_some_and(|(got, requested)| requested != "auto" && got != requested)
+            });
+        m.status = if pending && self.status_code < 400 {
+            if called {
+                "pending"
+            } else {
+                "declared"
+            }
+        } else if interrupted {
+            "cancelled"
+        } else if failed && (called || m.trigger == "explicit") {
+            "failed"
+        } else if m.output_count.unwrap_or(0) > 0 {
+            "completed"
+        } else if called {
+            "unknown"
+        } else if complete {
+            "unused"
+        } else {
+            "declared"
+        }
+        .into();
+        Some(m)
+    }
+}

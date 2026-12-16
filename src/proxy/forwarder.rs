@@ -164,8 +164,10 @@ use crate::domain::accounts::store::{active_account_capacity_pool_limit, CLAUDE_
 
 const CODEX_IMAGES_RESPONSES_MAIN_MODEL: &str =
     crate::domain::providers::model::DEFAULT_CODEX_IMAGE_RESPONSES_MODEL;
-use crate::domain::providers::model::CodexImageTransport;
+use crate::domain::providers::model::{CodexChatImageMode, CodexImageTransport};
+use crate::domain::providers::share_operations::{codex_chat_images, codex_images_api};
 use crate::domain::providers::share_operations::{CodexImageOperation, CodexImageScope};
+use crate::domain::usage::image::ImageSummary;
 include!("forwarder/codex_images_policy.rs");
 const CODEX_IMAGES_DEFAULT_TOOL_MODEL: &str = "gpt-image-2";
 const CODEX_IMAGES_LIVE_PENDING_25_MODELS: &[&str] = &[
@@ -3605,6 +3607,9 @@ async fn forward_with_attempt_inner(
         };
         let mut codex_previous_response_cache_write = None;
         let mut codex_hosted_image_scope = None;
+        // Only the authenticated Share test needs to distinguish missing
+        // prerequisites from a model that chose to answer in text.
+        let mut image_test_trigger = None;
         let mut claude_thread_mode = None;
         let mut grok_catalog_hint = None;
         let mut claude_thread_declared_betas = Vec::new();
@@ -3695,16 +3700,7 @@ async fn forward_with_attempt_inner(
             {
                 let auto = route == ProxyRoute::CodexChatCompletions
                     && value_metering
-                    && execution
-                        .plan
-                        .driver_options
-                        .get("codexChatImageAutoInject")
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                    && crate::domain::providers::share_operations::provider_enabled(
-                        &execution.plan,
-                        crate::domain::sharing::capabilities::ShareOperation::ImageGenerate,
-                    )
+                    && codex_chat_images(&execution.plan) == CodexChatImageMode::Auto
                     && codex_image_tool_strip_policy(&stored) != CodexImageToolStripPolicy::Always;
                 if auto
                     || adapter_request
@@ -3730,6 +3726,7 @@ async fn forward_with_attempt_inner(
                         &accounts,
                         now,
                     )?;
+                    let explicit = super::codex_hosted_images::requested(&image_body);
                     if auto && !codex_responses_lite && codex_hosted_image_scope.is_none() {
                         codex_hosted_image_scope = super::codex_hosted_images::auto_inject(
                             &state,
@@ -3744,7 +3741,39 @@ async fn forward_with_attempt_inner(
                             adapter_request.body = super::codex_hosted_images::encode(&image_body)?;
                         }
                     }
+                    if explicit || codex_hosted_image_scope.is_some() {
+                        request_context.image_summary = ImageSummary::request(
+                            &image_body,
+                            "http",
+                            !explicit,
+                            attempt_context.provider_test
+                                || request_context
+                                    .request_id
+                                    .as_deref()
+                                    .is_some_and(|s| s.starts_with("req_image_test_")),
+                        );
+                    }
                 }
+            }
+            if route == ProxyRoute::CodexChatCompletions
+                && execution.driver_is("oauth.openai_codex")
+                && request_context.share_id.is_some()
+                && request_context
+                    .request_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("req_image_test_"))
+            {
+                image_test_trigger = Some(HeaderValue::from_static(
+                    match request_context
+                        .image_summary
+                        .as_ref()
+                        .map(|s| s.trigger.as_str())
+                    {
+                        Some("auto") => "auto",
+                        Some("explicit") => "explicit",
+                        _ => "none",
+                    },
+                ));
             }
             if route == ProxyRoute::ClaudeMessages && execution.driver_is("oauth.kimi_code") {
                 if let Some((ProviderType::KimiCode, account_id, _)) =
@@ -7280,6 +7309,11 @@ async fn forward_with_attempt_inner(
             {
                 apply_openai_responses_streaming_headers(&mut response);
             }
+            if let Some(trigger) = image_test_trigger {
+                response
+                    .headers_mut()
+                    .insert("x-tokenswitch-image-trigger", trigger);
+            }
             if responses_image_transport {
                 apply_codex_images_streaming_headers(&mut response);
             }
@@ -8025,6 +8059,11 @@ async fn forward_with_attempt_inner(
             }
         }
         copy_safe_upstream_response_headers(&response_headers, &mut response);
+        if let Some(trigger) = image_test_trigger {
+            response
+                .headers_mut()
+                .insert("x-tokenswitch-image-trigger", trigger);
+        }
         if let Some(window) = grok_context_window {
             response
                 .headers_mut()
@@ -8963,6 +9002,8 @@ async fn forward_grok_media_for_test_surface(
     )
     .await
 }
+
+include!("forwarder/codex_image_probe.rs");
 
 pub(crate) async fn forward_grok_media_provider_test(
     state: ServerState,
@@ -10873,6 +10914,12 @@ async fn forward_codex_images_request(
     account_in_flight_guard: Option<AccountInFlightGuard>,
     share_invocation_guard: Option<ShareInFlightGuard>,
 ) -> Result<Response, ProxyError> {
+    if execution.driver_is("oauth.openai_codex") && !codex_images_api(&execution.plan) {
+        return Err(ProxyError::bad_request(
+            "Images API disabled for this provider",
+        ));
+    }
+    let image_turn_id = uuid::Uuid::new_v4().to_string();
     ProxyError::check_requested_model(
         &execution.plan.model_policy,
         Some(&prepared.requested_model),
@@ -11012,6 +11059,23 @@ async fn forward_codex_images_request(
             openai_key::enabled(&execution),
         )?;
     }
+    if execution.driver_is("oauth.openai_codex") {
+        let body: Value =
+            serde_json::from_slice(&adapter_request.body).map_err(ProxyError::bad_gateway)?;
+        request_context.image_summary = ImageSummary::request(
+            &body,
+            if prepared.transport == CodexImageTransport::Images {
+                "images"
+            } else {
+                "images-bridge"
+            },
+            false,
+            request_context
+                .request_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("req_image_test_")),
+        );
+    }
     prepared.body = adapter_request.body.clone();
     let public_origin = if prepared.response_format == "url" {
         Some(codex_images_public_origin(&headers)?)
@@ -11123,6 +11187,7 @@ async fn forward_codex_images_request(
             &adapter_request,
             &prepared,
             session_id.as_deref(),
+            &image_turn_id,
             header_timeout,
         )
         .await
@@ -11234,6 +11299,17 @@ async fn forward_codex_images_request(
         .await;
     }
     let mut response_headers = upstream.headers().clone();
+    if let Some(summary) = request_context.image_summary.as_mut() {
+        summary.upstream_request_id = response_headers
+            .get("x-codex-imagegen-request-id")
+            .and_then(|h| h.to_str().ok())
+            .filter(|v| {
+                v.len() <= 128
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            })
+            .map(str::to_owned);
+    }
     strip_hop_by_hop_response_headers(&mut response_headers);
     let content_type = response_headers
         .get(CONTENT_TYPE)
@@ -11349,6 +11425,7 @@ async fn forward_codex_images_request(
             &decoded.body,
             &mut request_context,
         );
+        let mut image_window = false;
         if status == StatusCode::TOO_MANY_REQUESTS {
             if let Some(limit) = maybe_mark_upstream_rate_limited(
                 &state,
@@ -11361,6 +11438,7 @@ async fn forward_codex_images_request(
             )
             .await
             {
+                image_window = limit.image_window();
                 limit.prepare_http_response(&mut response_headers, &mut decoded.body);
             }
         }
@@ -11408,7 +11486,7 @@ async fn forward_codex_images_request(
             usage,
         )
         .await;
-        if !text_driver_rejected && !access_denied {
+        if !text_driver_rejected && !access_denied && !image_window {
             record_provider_outcome(&state, &stored, provider_outcome_from_status(status_code))
                 .await;
         }
@@ -11541,6 +11619,7 @@ struct CodexImagesAttempt {
     access_token: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_codex_images_attempt(
     state: &ServerState,
     execution: &ProviderExecution,
@@ -11548,6 +11627,7 @@ async fn send_codex_images_attempt(
     adapter_request: &adapters::AdapterRequest,
     prepared: &CodexImagesPreparedRequest,
     session_id: Option<&str>,
+    image_turn_id: &str,
     header_timeout: Duration,
 ) -> Result<CodexImagesAttempt, ProxyError> {
     let accounts = accounts_snapshot_for_execution_auth(state, execution).await?;
@@ -11588,7 +11668,21 @@ async fn send_codex_images_attempt(
         );
     }
     target_headers.retain(|(name, _)| !name.eq_ignore_ascii_case(ACCEPT.as_str()));
-    target_headers.push((ACCEPT.as_str().to_string(), "text/event-stream".to_string()));
+    let native =
+        prepared.transport == CodexImageTransport::Images && !openai_key::enabled(execution);
+    if native {
+        target_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-codex-image-turn-id"));
+        target_headers.push(("x-codex-image-turn-id".into(), image_turn_id.to_owned()));
+    }
+    target_headers.push((
+        ACCEPT.as_str().to_string(),
+        if native {
+            "application/json"
+        } else {
+            "text/event-stream"
+        }
+        .to_string(),
+    ));
     let access_token = bearer_token_from_owned_headers(&target_headers).map(str::to_string);
     let http_client = state.http_client().await;
     let mut request = http_client
@@ -13698,6 +13792,7 @@ struct ResponsesWebsocketUsageTurn {
 }
 
 struct WebsocketGenerationFacts {
+    image_summary: Option<Box<ImageSummary>>,
     estimate: crate::domain::usage::value_pricing::RiskEstimate,
     resources: crate::domain::usage::value_pricing::ResourcePlan,
     model: Option<String>,
@@ -13715,6 +13810,7 @@ impl WebsocketGenerationFacts {
 
         Self {
             estimate: RiskEstimate::from_request(body_len, Some(body)),
+            image_summary: ImageSummary::request(body, surface, false, false),
             resources: request_plan(body, operation, surface),
             model: codex_model_from_value(body),
             service_tier: body
@@ -14085,6 +14181,18 @@ impl ResponsesWebsocketUsageTurn {
             .checked_add(1)
             .ok_or_else(|| ProxyError::bad_gateway("monetary attempt identity exhausted"))?;
         self.request_context.attempt_count = Some(self.generation_count);
+        if self.stored.provider_type == ProviderType::CodexOAuth && facts.image_summary.is_some() {
+            self.request_context.image_summary = facts.image_summary.clone();
+            self.state
+                .update_usage_log(&self.request_id, |log| {
+                    if log.image_summary != facts.image_summary {
+                        log.image_summary = facts.image_summary.clone();
+                        log.reset_router_sync_state();
+                    }
+                })
+                .await
+                .map_err(ProxyError::bad_gateway)?;
+        }
         let mut plan = facts.resources;
         plan.binding_fingerprint = self.capability_binding.clone();
         plan.invalid_reason = plan
@@ -33014,7 +33122,17 @@ fn codex_oauth_hosted_tool_type(tool_type: &str) -> bool {
         )
 }
 
-fn codex_image_tool_strip_policy(stored: &StoredProvider) -> CodexImageToolStripPolicy {
+pub(super) fn codex_image_tool_strip_policy(stored: &StoredProvider) -> CodexImageToolStripPolicy {
+    if stored.provider_type == ProviderType::CodexOAuth
+        && stored.provider.meta.as_ref().is_some_and(|meta| {
+            meta.codex_chat_image_mode
+                .map_or(meta.codex_image_generation_enabled == Some(false), |mode| {
+                    mode == CodexChatImageMode::Disabled
+                })
+        })
+    {
+        return CodexImageToolStripPolicy::Always;
+    }
     stored
         .provider
         .meta
@@ -48298,27 +48416,29 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
     #[test]
     fn share_image_generation_honors_provider_capability() {
         let (providers, shares, accounts) =
-            share_image_generation_fixture(ProviderType::CodexOAuth, None);
+            share_image_generation_fixture(ProviderType::CodexOAuth, Some(false));
         let error = select_share_image_generation_execution(
             &providers,
             &shares,
             &accounts,
             "codex_oauth-share-image",
         )
-        .expect_err("Codex image generation must be disabled by default for a Share");
+        .expect_err("an explicit Codex opt-out must disable Share image generation");
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert!(error.message.contains("image generation enabled"));
 
-        let (providers, shares, accounts) =
-            share_image_generation_fixture(ProviderType::CodexOAuth, Some(true));
-        let (execution, _) = select_share_image_generation_execution(
-            &providers,
-            &shares,
-            &accounts,
-            "codex_oauth-share-image",
-        )
-        .expect("an explicitly enabled Codex Provider must support Share image generation");
-        assert_eq!(execution.stored.provider_type, ProviderType::CodexOAuth);
+        for configured in [None, Some(true)] {
+            let (providers, shares, accounts) =
+                share_image_generation_fixture(ProviderType::CodexOAuth, configured);
+            let (execution, _) = select_share_image_generation_execution(
+                &providers,
+                &shares,
+                &accounts,
+                "codex_oauth-share-image",
+            )
+            .expect("the Codex Provider allows images unless explicitly disabled");
+            assert_eq!(execution.stored.provider_type, ProviderType::CodexOAuth);
+        }
 
         let (providers, shares, accounts) =
             share_image_generation_fixture(ProviderType::GrokOAuth, None);

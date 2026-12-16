@@ -890,6 +890,25 @@ impl ServerStateInner {
         let app = context.quota_app;
         let operation = context.operation;
         if share.grant_capabilities.is_none() && share.capability_policy.is_none() {
+            // Pre-migration Shares have no tool permissions. Enabling Images
+            // by default must not grant generation or editing on those links.
+            let codex = app
+                .and_then(|app| share.bound_provider_type(app))
+                .unwrap_or(share.provider_type)
+                == ProviderType::CodexOAuth;
+            if codex {
+                use crate::domain::usage::store::InferenceOperation::{ImageEdit, ImageGeneration};
+                let image = matches!(operation, ImageGeneration | ImageEdit)
+                    || resource_plan.is_some_and(|p| {
+                        p.operations.iter().any(|op| {
+                            matches!(
+                                op,
+                                ShareOperation::ImageGenerate | ShareOperation::ImageEdit
+                            )
+                        })
+                    });
+                anyhow::ensure!(!image, "SHARE_CAPABILITY_DISABLED");
+            }
             return Ok(());
         }
         if let Some(policy) = &share.capability_policy {
@@ -938,6 +957,25 @@ impl ServerStateInner {
             .providers
             .runtime_plan(app, &binding.provider_id)
             .context("CAPABILITY_STATE_CHANGED")?;
+        if runtime.driver_id.as_str() == "oauth.openai_codex"
+            && operations.iter().any(|op| {
+                matches!(
+                    op,
+                    ShareOperation::ImageGenerate | ShareOperation::ImageEdit
+                )
+            })
+        {
+            use crate::domain::providers::share_operations::{
+                codex_chat_enabled, codex_images_api,
+            };
+            use crate::domain::usage::store::InferenceOperation::{ImageEdit, ImageGeneration};
+            let enabled = if matches!(operation, ImageEdit | ImageGeneration) {
+                codex_images_api(&runtime)
+            } else {
+                codex_chat_enabled(&runtime)
+            };
+            anyhow::ensure!(enabled, "SHARE_CAPABILITY_DISABLED");
+        }
         let fingerprint = binding_fingerprint(&runtime);
         anyhow::ensure!(
             resource_plan.and_then(|p| p.binding_fingerprint.as_ref()) == Some(&fingerprint),

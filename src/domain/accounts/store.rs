@@ -2202,7 +2202,13 @@ fn advance_account_generations(
     if account_auth_identity_changed(&previous_identity, &current_identity) {
         current.auth_identity_generation = current.auth_identity_generation.saturating_add(1);
         if current.provider_type == ProviderType::CodexOAuth {
-            policies.insert(current.id.clone(), Default::default());
+            policies.insert(
+                current.id.clone(),
+                super::banked_reset::ResetPolicy {
+                    mode: super::banked_reset::ResetMode::Disabled,
+                    ..Default::default()
+                },
+            );
             codex_quota_owners.insert(current.id.clone(), new_protocol_owner_id());
         } else if previous.provider_type == ProviderType::CodexOAuth {
             policies.remove(&current.id);

@@ -12153,7 +12153,7 @@ async fn codex_banked_reset_policy_commands_require_admin_and_both_revisions() {
     let response = request(get, target.clone(), true).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let mut policy = json_body(response).await;
-    assert_eq!(policy["mode"], "disabled");
+    assert_eq!(policy["mode"], "before_expiry");
     assert_eq!(policy["leadMinutes"], 3);
     assert_eq!(policy["workspaceId"], "workspace");
     policy

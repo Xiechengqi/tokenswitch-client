@@ -13,6 +13,7 @@ import {
   codexReferralsApi,
   type CodexReferralEligibility,
   type CodexReferralGrant,
+  type CodexReferralTimeFrameRule,
 } from "@/lib/api";
 
 interface CodexReferralPanelProps {
@@ -43,9 +44,57 @@ function responseError(
   return new Error(message);
 }
 
-function grantLabel(grant: CodexReferralGrant): string {
-  const amount = grant.amount == null ? "" : String(grant.amount);
-  return [amount, grant.grantType, grant.recipient].filter(Boolean).join(" ");
+type Translate = ReturnType<typeof useTranslation>["t"];
+
+function grantLabel(grant: CodexReferralGrant, t: Translate): string {
+  const kind = grant.grantType === "personal_credits"
+    ? t("codexReferrals.personalCredits") : grant.grantType;
+  const recipient = grant.recipient === "referrer" ? t("codexReferrals.referrer")
+    : grant.recipient === "referee" ? t("codexReferrals.referee") : grant.recipient;
+  return [grant.amount == null ? "" : String(grant.amount), kind, recipient].filter(Boolean).join(" ");
+}
+
+function isCount(value?: number | null): value is number {
+  return value != null && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function referralCapacity(
+  eligibility: CodexReferralEligibility,
+  kind: "send" | "reward",
+): number | null {
+  const reported = kind === "send" ? eligibility.remainingSendCapacity : eligibility.remainingRewardCapacity;
+  if (isCount(reported)) return reported;
+  // Sending and earning have independent limits. Only use complete rules
+  // for this dimension, and respect the tightest overlapping period.
+  let remaining: number | null = null;
+  for (const rule of eligibility.timeFrameRules) {
+    if (rule.capacityType?.trim().toLowerCase() !== kind) continue;
+    if (!isCount(rule.invitesSent) || !isCount(rule.invitesTotal)) return null;
+    const available = Math.max(0, rule.invitesTotal - rule.invitesSent);
+    remaining = Math.min(remaining ?? available, available);
+  }
+  return remaining;
+}
+
+function periodKey(value?: string | null) {
+  switch (value?.trim().toLowerCase()) {
+    case "day": case "daily": return "day";
+    case "week": case "weekly": return "week";
+    case "month": case "monthly": return "month";
+    case "year": case "yearly": return "year";
+    case "all_time": case "lifetime": return "lifetime";
+    default: return "period";
+  }
+}
+
+function ruleLabel(rule: CodexReferralTimeFrameRule, t: Translate) {
+  if (!isCount(rule.invitesSent) || !isCount(rule.invitesTotal)) return null;
+  const reward = rule.capacityType?.trim().toLowerCase() === "reward";
+  return t(reward ? "codexReferrals.rewardRule" : "codexReferrals.timeFrameRule", {
+    sent: rule.invitesSent,
+    total: rule.invitesTotal,
+    period: t(`codexReferrals.periods.${periodKey(rule.timeFrame)}`),
+  });
 }
 
 export function formatReferralDate(
@@ -142,7 +191,8 @@ export const CodexReferralPanel: React.FC<CodexReferralPanelProps> = ({
     if (eligibility.isSuccess) await trackingQuery.refetch();
   };
   const eligibility = eligibilityQuery.data;
-  const sendCapacity = eligibility?.remainingSendCapacity;
+  const sendCapacity = eligibility && referralCapacity(eligibility, "send");
+  const rewardCapacity = eligibility && referralCapacity(eligibility, "reward");
   const canSend =
     eligibility?.shouldShow === true &&
     emails.length > 0 &&
@@ -154,18 +204,17 @@ export const CodexReferralPanel: React.FC<CodexReferralPanelProps> = ({
   const refreshing = eligibilityQuery.isFetching || trackingQuery.isFetching;
 
   return (
-    <div className="space-y-4">
+    <section aria-label={t("codexReferrals.sectionTitle")}
+      className="min-w-0 space-y-3 rounded-md border border-border-default bg-muted/20 p-3">
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-0 items-start gap-2">
           <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-emerald-600 text-white">
-            <Gift className="h-4 w-4" />
+            <Gift className="h-4 w-4" aria-hidden="true" />
           </div>
           <div className="min-w-0">
-            <Label className="text-sm font-medium">
+            <h3 className="text-sm font-semibold">{t("codexReferrals.sectionTitle")}</h3>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground [overflow-wrap:anywhere]">
               {eligibility?.title || t("codexReferrals.title")}
-            </Label>
-            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-              {eligibility?.description || t("codexReferrals.description")}
             </p>
           </div>
         </div>
@@ -198,24 +247,27 @@ export const CodexReferralPanel: React.FC<CodexReferralPanelProps> = ({
         </div>
       ) : eligibility ? (
         <>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="rounded-md border border-border-default bg-background p-3">
-              <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                <span>{t("codexReferrals.sendCapacity")}</span>
-                <MailPlus className="h-4 w-4" />
-              </div>
-              <div className="mt-2 text-2xl font-semibold">
-                {eligibility.remainingSendCapacity ?? t("common.notSet")}
-              </div>
-            </div>
-            <div className="rounded-md border border-border-default bg-background p-3">
-              <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                <span>{t("codexReferrals.rewardCapacity")}</span>
-                <Users className="h-4 w-4" />
-              </div>
-              <div className="mt-2 text-2xl font-semibold">
-                {eligibility.remainingRewardCapacity ?? t("common.notSet")}
-              </div>
+          <div className="space-y-2 rounded-md border border-border-default bg-background p-3">
+            <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] gap-3 empty:hidden">
+              {[
+                { label: t("codexReferrals.sendCapacity"), amount: sendCapacity, Icon: MailPlus },
+                { label: t("codexReferrals.rewardCapacity"), amount: rewardCapacity, Icon: Users },
+              ].map(({ label, amount, Icon }) => amount == null ? null : (
+                <div key={label}>
+                  <dt className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />{label}
+                  </dt>
+                  <dd className="mt-1 text-2xl font-semibold tabular-nums">{amount}</dd>
+                </div>
+              ))}
+            </dl>
+            <div className="space-y-1 text-xs leading-5 text-muted-foreground empty:hidden">
+              {eligibility.timeFrameRules.map((rule, index) => {
+                const label = ruleLabel(rule, t);
+                return label && <p key={index}>{label}</p>;
+              })}
+              {sendCapacity == null && <p>{t("codexReferrals.sendUnknown")}</p>}
+              {rewardCapacity == null && <p>{t("codexReferrals.rewardUnknown")}</p>}
             </div>
           </div>
 
@@ -223,31 +275,20 @@ export const CodexReferralPanel: React.FC<CodexReferralPanelProps> = ({
             <div className="flex flex-wrap gap-2">
               {eligibility.grants.map((grant, index) => (
                 <Badge
-                  key={grant.rewardId || `${grantLabel(grant)}-${index}`}
+                  key={grant.rewardId || `${grantLabel(grant, t)}-${index}`}
                   variant="secondary"
+                  className="max-w-full [overflow-wrap:anywhere]"
                 >
-                  {grantLabel(grant) || t("codexReferrals.reward")}
+                  {grantLabel(grant, t) || t("codexReferrals.reward")}
                 </Badge>
               ))}
             </div>
           ) : null}
 
-          {eligibility.rules.length || eligibility.timeFrameRules.length ? (
-            <div className="space-y-1 text-xs leading-relaxed text-muted-foreground">
-              {eligibility.rules.map((rule) => (
-                <p key={rule}>{rule}</p>
-              ))}
-              {eligibility.timeFrameRules.map((rule, index) => (
-                <p key={`${rule.ruleType || "rule"}-${index}`}>
-                  {t("codexReferrals.timeFrameRule", {
-                    sent: rule.invitesSent ?? 0,
-                    total: rule.invitesTotal ?? "?",
-                    period: rule.timeFrame ?? "",
-                  })}
-                </p>
-              ))}
-            </div>
-          ) : null}
+          <div className="space-y-1 text-xs leading-5 text-muted-foreground [overflow-wrap:anywhere]">
+            <p>{eligibility.description || t("codexReferrals.description")}</p>
+            {eligibility.rules.map((rule) => <p key={rule}>{rule}</p>)}
+          </div>
 
           {!eligibility.shouldShow ? (
             <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-sm text-amber-700 dark:text-amber-300">
@@ -269,7 +310,7 @@ export const CodexReferralPanel: React.FC<CodexReferralPanelProps> = ({
                 placeholder={t("codexReferrals.recipientPlaceholder")}
                 hidePlaceholderOnFocus
               />
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs text-muted-foreground">
                   {t("codexReferrals.recipientLimit", {
                     count: emails.length,
@@ -351,7 +392,7 @@ export const CodexReferralPanel: React.FC<CodexReferralPanelProps> = ({
         }}
         onCancel={() => setConfirmOpen(false)}
       />
-    </div>
+    </section>
   );
 };
 
