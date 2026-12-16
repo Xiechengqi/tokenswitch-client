@@ -30,6 +30,7 @@ export function FeatureToggleRow({
   label,
   description,
   checked,
+  disabled,
   onCheckedChange,
   action,
 }: {
@@ -37,6 +38,7 @@ export function FeatureToggleRow({
   label: string;
   description: string;
   checked: boolean;
+  disabled?: boolean;
   onCheckedChange: (enabled: boolean) => void;
   action?: ReactNode;
 }) {
@@ -69,6 +71,7 @@ export function FeatureToggleRow({
         id={id}
         className="shrink-0"
         checked={checked}
+        disabled={disabled}
         onCheckedChange={onCheckedChange}
         aria-describedby={descriptionId}
       />

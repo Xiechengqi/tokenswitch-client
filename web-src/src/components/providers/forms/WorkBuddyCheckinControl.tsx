@@ -3,13 +3,34 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { authCheckin, authGetCheckin, authSetCheckinPolicy, type ManagedAuthAccount } from "@/lib/api/auth";
 import { oauthQuotaRootKey } from "@/lib/query/oauthQuotaKeys";
+import { managedAuthAccountLabel } from "@/lib/authBinding";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Switch } from "@/components/ui/switch";
+import { Label } from "@/components/ui/label";
+import { FeatureToggleList, FeatureToggleRow } from "@/server/providers/FeatureToggleRow";
+import { ProviderAccountOpsCard } from "@/server/providers/bundles/ProviderAccountOpsCard";
+
+export function WorkBuddyCheckinNotice({
+  message, reload,
+}: {
+  message: string;
+  reload?: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <p className="text-xs text-muted-foreground" role="status">
+      {message}
+      {reload && <Button type="button" size="sm" variant="ghost" onClick={reload}>
+        {t("workBuddyCheckin.reload")}
+      </Button>}
+    </p>
+  );
+}
 
 export function WorkBuddyCheckinControl({ account, editable = false }: { account: ManagedAuthAccount; editable?: boolean }) {
   const { t, i18n } = useTranslation();
   const client = useQueryClient();
+  const id = React.useId();
   const key = ["account-checkin", account.id, account.authIdentityGeneration];
   const query = useQuery({
     queryKey: key,
@@ -64,11 +85,18 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
     onError: () => { void client.invalidateQueries({ queryKey: key }); },
   });
   if (account.provider !== "workbuddy_oauth") return null;
-  if (!view || query.isError) return <p className="text-xs text-muted-foreground" role="status">
-    {t(query.isError ? "workBuddyCheckin.loadError" : "workBuddyCheckin.loading")}
-    {query.isError ? <Button type="button" size="sm" variant="ghost" onClick={() => void query.refetch()}>{t("workBuddyCheckin.reload")}</Button> : null}
-  </p>;
-  if (!view.supported) return !editable ? null : <p className="text-xs text-muted-foreground">{t("workBuddyCheckin.unsupported")}</p>;
+  if (!view || query.isError || !view.supported) {
+    if (!editable && !query.isError && view && !view.supported) return null;
+    const message = t(query.isError ? "workBuddyCheckin.loadError"
+      : !view ? "workBuddyCheckin.loading" : "workBuddyCheckin.unsupported");
+    const notice = (
+      <WorkBuddyCheckinNotice
+        message={message}
+        reload={query.isError ? () => void query.refetch() : undefined}
+      />
+    );
+    return editable ? <ProviderAccountOpsCard summary={message} wrapSummary>{notice}</ProviderAccountOpsCard> : notice;
+  }
   const busy = policy.isPending || run.isPending;
   const waiting = view.nextRetryAt != null && view.nextRetryAt > Date.now();
   const needsLogin = account.requiresReauthorization || revoked;
@@ -85,43 +113,67 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
   }).format(at);
   const schedule = !view.enabled ? "disabled" : needsLogin ? "pausedAuth"
     : view.pauseReason === "unbound" ? "pausedBinding" : "scheduled";
-  return <div className="space-y-2 text-xs" data-account-checkin={account.id}>
+  const scheduleLabel = t(`workBuddyCheckin.${schedule}`, { time: view.time });
+  const statusLine = (
     <p role="status" className="text-muted-foreground">
       {!editable && `${t("workBuddyCheckin.title")} · `}
       {t(`workBuddyCheckin.status.${shownStatus}`)}
       {view.quotaPending ? ` · ${t("workBuddyCheckin.quotaPending")}` : ""}
-      {" · "}{t(`workBuddyCheckin.${schedule}`, { time: view.time })}
+      {" · "}{scheduleLabel}
     </p>
-    {editable ? <>
-      <div className="flex flex-wrap items-center gap-2">
-        <label className="flex items-center gap-2">
-          <Switch checked={view.enabled} disabled={busy || !validTime} onCheckedChange={(enabled) => policy.mutate(enabled)} aria-label={t("workBuddyCheckin.auto")} />
-          {t("workBuddyCheckin.auto")}
-        </label>
-        <Input type="time" value={time} onChange={(e) => setDraft({
-            time: e.target.value, revision: draft?.revision ?? view.revision,
-          })} disabled={busy}
-          aria-label={t("workBuddyCheckin.time")} className="h-8 w-28" />
-        <span className="text-muted-foreground">{t("workBuddyCheckin.timezone")}</span>
-        <Button type="button" size="sm" variant="outline" disabled={busy || !validTime || time === view.time}
-          onClick={() => policy.mutate(view.enabled)}>{t("workBuddyCheckin.save")}</Button>
-        <Button type="button" size="sm" variant="outline" disabled={busy || waiting || exhausted || view.todayCheckedIn || needsLogin || view.pauseReason === "unbound"}
-          onClick={() => run.mutate()}>{t("workBuddyCheckin.now")}</Button>
+  );
+  if (!editable) return <div className="text-xs" data-account-checkin={account.id}>{statusLine}</div>;
+
+  // Keep the draft and in-flight mutations above the collapsible content.
+  const summary = schedule === "scheduled" ? `${t("workBuddyCheckin.auto")} · ${scheduleLabel}` : scheduleLabel;
+  return (
+    <ProviderAccountOpsCard summary={summary} accountLabel={managedAuthAccountLabel(account)} wrapSummary>
+      <div className="space-y-2 text-xs" data-account-checkin={account.id}>
+        <FeatureToggleList>
+          <FeatureToggleRow
+            id={`${id}-auto`}
+            label={t("workBuddyCheckin.auto")}
+            description={t("workBuddyCheckin.hint")}
+            checked={view.enabled}
+            disabled={busy || !validTime}
+            onCheckedChange={(enabled) => policy.mutate(enabled)}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+            <Label htmlFor={`${id}-time`} className="flex items-baseline gap-2 font-normal">
+              {t("workBuddyCheckin.time")}
+              <span className="text-xs text-muted-foreground">{t("workBuddyCheckin.timezone")}</span>
+            </Label>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input id={`${id}-time`} type="time" value={time} onChange={(event) => setDraft({
+                time: event.target.value, revision: draft?.revision ?? view.revision,
+              })} disabled={busy} className="h-8 w-28" />
+              <Button type="button" size="sm" variant="outline" disabled={busy || !validTime || time === view.time}
+                onClick={() => policy.mutate(view.enabled)}>{t("workBuddyCheckin.save")}</Button>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+            <div className="min-w-0 flex-1 space-y-1 [overflow-wrap:anywhere]">
+              {statusLine}
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground empty:hidden">
+                {view.lastAttemptAt != null && <span>{t("workBuddyCheckin.lastAttempt", {
+                  time: format(view.lastAttemptAt), count: view.attemptsToday ?? 0,
+                })}</span>}
+                {view.lastConfirmedAt != null && <span>{t("workBuddyCheckin.lastConfirmed", { time: format(view.lastConfirmedAt) })}</span>}
+                {view.effectiveEnabled && view.nextScheduledAt != null && !needsLogin && <span>
+                  {view.nextScheduledAt <= Date.now() ? t("workBuddyCheckin.due")
+                    : t("workBuddyCheckin.next", { time: format(view.nextScheduledAt) })}
+                </span>}
+                {view.lastErrorCode && <span>{t("workBuddyCheckin.lastError", { code: view.lastErrorCode })}</span>}
+              </div>
+            </div>
+            <Button type="button" size="sm" variant="outline"
+              disabled={busy || waiting || exhausted || view.todayCheckedIn || needsLogin || view.pauseReason === "unbound"}
+              onClick={() => run.mutate()}>{t("workBuddyCheckin.now")}</Button>
+          </div>
+        </FeatureToggleList>
+        {exhausted && <p className="text-amber-700">{t("workBuddyCheckin.exhausted")}</p>}
+        {policy.isError || run.isError ? <p role="alert" className="text-destructive">{t("workBuddyCheckin.actionError")}</p> : null}
       </div>
-      <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
-        {view.lastAttemptAt != null && <span>{t("workBuddyCheckin.lastAttempt", {
-          time: format(view.lastAttemptAt), count: view.attemptsToday ?? 0,
-        })}</span>}
-        {view.lastConfirmedAt != null && <span>{t("workBuddyCheckin.lastConfirmed", { time: format(view.lastConfirmedAt) })}</span>}
-        {view.effectiveEnabled && view.nextScheduledAt != null && !needsLogin && <span>
-          {view.nextScheduledAt <= Date.now() ? t("workBuddyCheckin.due")
-            : t("workBuddyCheckin.next", { time: format(view.nextScheduledAt) })}
-        </span>}
-        {view.lastErrorCode && <span>{t("workBuddyCheckin.lastError", { code: view.lastErrorCode })}</span>}
-      </div>
-      {exhausted && <p className="text-amber-700">{t("workBuddyCheckin.exhausted")}</p>}
-      <p className="text-muted-foreground">{t("workBuddyCheckin.hint")}</p>
-      {policy.isError || run.isError ? <p role="alert" className="text-destructive">{t("workBuddyCheckin.actionError")}</p> : null}
-    </> : null}
-  </div>;
+    </ProviderAccountOpsCard>
+  );
 }

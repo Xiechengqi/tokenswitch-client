@@ -190,7 +190,7 @@ describe("Buddy provider check-in entry", () => {
     } finally { await reopened.close(); }
   });
 
-  it("keeps the default-on check-in controls only in provider settings and saves separately", async () => {
+  it("keeps the default-on check-in controls only in provider settings under account operations and saves separately", async () => {
     mocks.accounts = [account("workbuddy_oauth", "cn")];
     const view = await mount(fixture("workbuddy_oauth"));
     try {
@@ -198,9 +198,23 @@ describe("Buddy provider check-in entry", () => {
       expect(mocks.getCheckin).toHaveBeenCalledWith("buddy-account", 1, expect.any(AbortSignal));
       expect(mocks.setCheckinPolicy).not.toHaveBeenCalled();
       expect(mocks.runCheckin).not.toHaveBeenCalled();
-      const toggle = view.container.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${i18n.t("workBuddyCheckin.auto")}"]`)!;
+      const ops = view.container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
+      expect(ops.textContent).toContain(i18n.t("providerBundle.cardAccountOps"));
+      expect(ops.textContent).toContain(i18n.t("workBuddyCheckin.auto"));
+      expect(ops.textContent).toContain(i18n.t("workBuddyCheckin.scheduled", { time: "09:00" }));
+      expect(ops.textContent).not.toContain(i18n.t("providerBundle.cardAccountOpsSummary"));
+      expect(ops.getAttribute("aria-expanded")).toBe("false");
+      expect(view.container.querySelector("#bundle-card-features, #bundle-card-workbuddy-checkin, [data-account-checkin]")).toBeNull();
+      await act(async () => ops.click());
+      const content = document.getElementById(ops.getAttribute("aria-controls")!)!;
+      expect(content.textContent).toContain(i18n.t("providerEdit.opsTarget", { account: "Fixture Account" }));
+      const toggle = content.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      expect(content.querySelector("label")?.htmlFor).toBe(toggle.id);
+      expect(content.querySelector("label")?.textContent).toBe(i18n.t("workBuddyCheckin.auto"));
+      expect(document.getElementById(toggle.getAttribute("aria-describedby")!)?.textContent)
+        .toBe(i18n.t("workBuddyCheckin.hint"));
+      expect(content.querySelector<HTMLInputElement>('input[type="time"]')?.value).toBe("09:00");
       expect(toggle.getAttribute("aria-checked")).toBe("true");
-      expect(toggle.closest("#bundle-card-workbuddy-checkin")).not.toBeNull();
       const connection = view.container.querySelector<HTMLButtonElement>("#bundle-card-connection")!;
       await act(async () => connection.click());
       expect(view.container.querySelectorAll("[data-account-checkin]")).toHaveLength(1);
@@ -208,7 +222,12 @@ describe("Buddy provider check-in entry", () => {
       await act(async () => toggle.click());
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
       expect(mocks.setCheckinPolicy).toHaveBeenCalledWith("buddy-account", 1, 0, false, "09:00");
-      const run = Array.from(view.container.querySelectorAll<HTMLButtonElement>("button"))
+      await act(async () => ops.click());
+      expect(ops.textContent).toContain(i18n.t("workBuddyCheckin.disabled"));
+      expect(view.container.querySelector("[data-account-checkin]")).toBeNull();
+      await act(async () => ops.click());
+      expect(mocks.getCheckin).toHaveBeenCalledTimes(1);
+      const run = Array.from(content.querySelectorAll<HTMLButtonElement>("button"))
         .find((button) => button.textContent === i18n.t("workBuddyCheckin.now"))!;
       expect(run).toBeDefined();
       await act(async () => run.click());
@@ -224,7 +243,7 @@ describe("Buddy provider check-in entry", () => {
     mocks.accounts = [account("codebuddy_oauth", "cn")];
     const view = await mount(fixture("codebuddy_oauth"));
     try {
-      expect(view.container.querySelector("#bundle-card-workbuddy-checkin")).toBeNull();
+      expect(view.container.querySelector("#bundle-card-account-ops, [data-account-checkin]")).toBeNull();
       expect(mocks.getCheckin).not.toHaveBeenCalled();
       expect(mocks.runCheckin).not.toHaveBeenCalled();
     } finally { await view.close(); }
@@ -236,7 +255,10 @@ describe("Buddy provider check-in entry", () => {
     const view = await mount(fixture("workbuddy_oauth", "cn"));
     try {
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-      expect(view.container.textContent).toContain(i18n.t("workBuddyCheckin.unsupported"));
+      const ops = view.container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
+      expect(ops.textContent).toContain(i18n.t("workBuddyCheckin.unsupported"));
+      await act(async () => ops.click());
+      expect(view.container.querySelector("[data-account-checkin]")).toBeNull();
       expect(Array.from(view.container.querySelectorAll("button"))
         .some((button) => button.textContent === i18n.t("workBuddyCheckin.now"))).toBe(false);
       expect(mocks.runCheckin).not.toHaveBeenCalled();
@@ -248,6 +270,8 @@ describe("Buddy provider check-in entry", () => {
     mocks.accounts = [account("workbuddy_oauth", "cn"), { ...account("workbuddy_oauth", "cn"), id: "alternative" }];
     const view = await mount(fixture("workbuddy_oauth"));
     try {
+      await act(async () => view.container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!.click());
+      expect(view.container.querySelector("[data-account-checkin]")).not.toBeNull();
       const select = Array.from(view.container.querySelectorAll("select")).find((s) => s.value === "buddy-account")!;
       await act(async () => {
         select.value = "alternative";
@@ -280,6 +304,11 @@ describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s login site", 
       const models = view.container.querySelector<HTMLButtonElement>("#bundle-card-surfaces")!;
       if (models.getAttribute("aria-expanded") === "false") await act(async () => models.click());
       expect(mocks.models).not.toHaveBeenCalled();
+      if (product === "workbuddy_oauth") {
+        const ops = view.container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
+        expect(ops.getAttribute("aria-expanded")).toBe("false");
+        expect(ops.textContent).toContain(i18n.t("workBuddyCheckin.pausedAuth"));
+      }
       const repair = Array.from(view.container.querySelectorAll("button"))
         .find((button) => button.textContent === i18n.t("buddyAuth.reauthorize"))!;
       await act(async () => repair.click());

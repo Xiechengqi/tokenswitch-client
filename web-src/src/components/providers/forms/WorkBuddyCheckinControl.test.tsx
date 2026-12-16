@@ -22,6 +22,8 @@ async function mount(editable = true, account = a) {
     {editable ? <WorkBuddyCheckinControl account={account} /> : null}
   </QueryClientProvider>));
   await settle(); await settle();
+  const ops = container.querySelector<HTMLButtonElement>("#bundle-card-account-ops");
+  if (ops?.getAttribute("aria-expanded") === "false") await act(async () => ops.click());
 }
 beforeEach(() => {
   vi.resetAllMocks(); mocks.get.mockResolvedValue(initial);
@@ -41,11 +43,55 @@ describe("WorkBuddy account check-in", () => {
     expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
     expect(container.querySelector<HTMLInputElement>('input[type="time"]')?.value).toBe("09:00");
   });
+  it("retries a failed status read inside the account operations card without writing a policy", async () => {
+    mocks.get.mockRejectedValueOnce(new Error("unavailable"));
+    await mount();
+    const panel = container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
+    const content = document.getElementById(panel.getAttribute("aria-controls")!)!;
+    expect(content.textContent).toContain(i18n.t("workBuddyCheckin.loadError"));
+    expect(content.querySelector('[role="switch"]')).toBeNull();
+    const retry = content.querySelector("button")!;
+    expect(retry.textContent).toBe(i18n.t("workBuddyCheckin.reload"));
+    await act(async () => retry.click());
+    await settle();
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+    expect(content.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+    expect(mocks.set).not.toHaveBeenCalled();
+    expect(mocks.run).not.toHaveBeenCalled();
+  });
   it("saves an explicit opt-in with identity generation and policy revision", async () => {
     await mount();
     await act(async () => (container.querySelector('[role="switch"]') as HTMLButtonElement).click()); await settle();
     expect(mocks.set).toHaveBeenCalledWith(a.id, 3, 0, true, "09:00");
     expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(mocks.run).not.toHaveBeenCalled();
+  });
+  it("keeps the unsaved time and pending policy locked when the account operations card is reopened", async () => {
+    let complete!: (value: WorkBuddyCheckinView) => void;
+    mocks.set.mockReturnValueOnce(new Promise<WorkBuddyCheckinView>((resolve) => { complete = resolve; }));
+    await mount();
+    const panel = container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
+    const toggle = () => container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    const time = () => container.querySelector<HTMLInputElement>('input[type="time"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(time(), "10:15");
+      time().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => panel.click());
+    await act(async () => panel.click());
+    expect(time().value).toBe("10:15");
+    await act(async () => toggle().click());
+    await settle();
+    await act(async () => panel.click());
+    await act(async () => panel.click());
+    expect(toggle().disabled).toBe(true);
+    await act(async () => toggle().click());
+    expect(mocks.set).toHaveBeenCalledTimes(1);
+    expect(mocks.set).toHaveBeenCalledWith(a.id, 3, 0, true, "10:15");
+    await act(async () => complete({ ...initial, enabled: true, revision: 1, time: "10:15" }));
+    await settle();
+    expect(toggle().disabled).toBe(false);
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
     expect(mocks.run).not.toHaveBeenCalled();
   });
   it("distinguishes a paused authorization and exhausted budget from a disabled policy", async () => {
@@ -103,7 +149,8 @@ describe("WorkBuddy account check-in", () => {
     expect(container.querySelector("button, input")).toBeNull();
     mocks.get.mockResolvedValue({ ...initial, supported: false, reason: "unsupported_site" });
     await mount(true, { ...a, id: "account-intl", buddy: { site: "intl" } });
-    expect(container.querySelector("button, input")).toBeNull();
+    expect(container.querySelector("#bundle-card-account-ops")).not.toBeNull();
+    expect(container.querySelector("button:not(#bundle-card-account-ops), input")).toBeNull();
     expect(container.textContent).toContain(i18n.t("workBuddyCheckin.unsupported"));
     expect(mocks.run).not.toHaveBeenCalled(); expect(mocks.set).not.toHaveBeenCalled();
   });

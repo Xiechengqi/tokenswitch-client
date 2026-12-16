@@ -2,14 +2,15 @@ import { draftModelSummary, providerChangeWarnings } from "./modelPolicySummary"
 import { ProviderDiagnosticsSection } from "./ProviderDiagnosticsSection";
 import { ProviderFeaturesSection } from "./ProviderFeaturesSection";
 import { ProviderConnectionSection } from "./ProviderConnectionSection";
-import { BuddyAccountSettings } from "./BuddyAccountSettings";
+import { BuddyReauthorization, WorkBuddyAccountOps } from "./BuddyAccountSettings";
+import { ProviderAccountOpsCard } from "./ProviderAccountOpsCard";
 import { protocolLabel, authSchemeLabel } from "./bundleFields";
 import { SurfaceEditor } from "./SurfaceEditor";
 import { ProviderShareSection } from "./ProviderShareSection";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { ArrowLeft, Bot, Layers, LoaderCircle, Save, Share2, Wrench, NotebookPen } from "lucide-react";
+import { ArrowLeft, Bot, Layers, LoaderCircle, Save, Share2, NotebookPen } from "lucide-react";
 import { toast } from "sonner";
 import { BundleModelPolicyFields, sharedModelPolicySurfaces } from "./BundleModelPolicyFields";
 import { useBundleModelCatalogs } from "./useBundleModelCatalogs";
@@ -78,7 +79,7 @@ import {
   unlockCreateStep,
   type CreateStep,
 } from "./createStepNavigation";
-import { draftClientCoverage, isRetiredBundle, isRetiredCursorBundle } from "./bundleCard";
+import { draftClientCoverage, isRetiredBundle, isRetiredCursorBundle, savedBuddyAccount } from "./bundleCard";
 import { readUpstreamModel, readModelPolicy } from "@/server/providers/editor/providerDraft";
 import { BundleClientSummary } from "./BundleClientSummary";
 import { BundleClientsPanel } from "./BundleClientsPanel";
@@ -591,6 +592,10 @@ function ActiveProviderBundleEditor({
   const selectedAccount = accounts.find((account) => account.id === draft.accountId &&
     (!["workbuddy_oauth", "codebuddy_oauth"].includes(account.provider) ||
       account.authIdentityGeneration === draft.accountGeneration));
+  // Both reauthorization and check-in must target the persisted account, never a draft rebind.
+  const boundBuddy = savedBundle?.id === draft.id && savedBundle.familyId === draft.familyId &&
+    !accountsQuery.isError && selectedAccount
+    ? savedBuddyAccount(savedBundle, [selectedAccount]) : undefined;
   const clientCoverage = draftClientCoverage(draft, selectedAccount);
   const surfacesSummary = draftModelSummary(draft, t);
   const syncStatus = sync ? t("providerEdit." + sync.status) : "";
@@ -822,15 +827,9 @@ function ActiveProviderBundleEditor({
               gap={readiness.connection}
             />
 
-            <BuddyAccountSettings
-              draft={draft}
-              saved={savedBundle}
-              account={selectedAccount}
-              loading={accountsQuery.isPending}
-              failed={accountsQuery.isError}
-              reload={() => void accountsQuery.refetch()}
-              catalogError={modelCatalogs.buddyCatalog.error}
-            />
+            {boundBuddy && <BuddyReauthorization
+              bound={boundBuddy} catalogError={modelCatalogs.buddyCatalog.error}
+            />}
 
             <ConfigCard
               id="bundle-card-surfaces"
@@ -947,42 +946,34 @@ function ActiveProviderBundleEditor({
               codexDriverOptions={codexDriverOptions}
               grokDriverOptions={grokDriverOptions}
             />
-            {codexControlTarget ? (
-              <ConfigCard
-                id="bundle-card-account-ops"
-                title={t("providerBundle.cardAccountOps", {
-                  defaultValue: "账号运维",
-                })}
-                icon={<Wrench className="h-4 w-4 text-muted-foreground" />}
-                summary={t("providerBundle.cardAccountOpsSummary", {
-                  defaultValue: "额度重置 · 邀请码",
-                })}
-                open={isCardOpen("accountOps")}
-                onOpenChange={(open) => setCardOpen("accountOps", open)}
+            {draft.familyId === "family.workbuddy_oauth" ? (
+              <WorkBuddyAccountOps
+                bound={boundBuddy}
+                loading={accountsQuery.isPending}
+                bindingUnavailable={!!draft.accountId && !selectedAccount}
+                reload={accountsQuery.isError ? () => void accountsQuery.refetch() : undefined}
+              />
+            ) : codexControlTarget ? (
+              <ProviderAccountOpsCard
+                summary={t("providerBundle.cardAccountOpsSummary")}
+                accountLabel={codexControlAccount
+                  ? managedAuthAccountLabel(codexControlAccount)
+                  : codexControlTarget.accountId}
               >
-                <div className="space-y-6">
-                  <p className="text-sm text-muted-foreground break-all">
-                    {t("providerEdit.opsTarget", {
-                      account: codexControlAccount
-                        ? managedAuthAccountLabel(codexControlAccount)
-                        : codexControlTarget.accountId,
-                    })}
-                  </p>
-                  <CodexBankedResetPanel
-                    accountId={codexControlTarget.accountId}
+                <CodexBankedResetPanel
+                  accountId={codexControlTarget.accountId}
+                  providerId={codexControlTarget.providerId}
+                  expectedRevision={codexControlTarget.expectedRevision}
+                  workspaceId={codexControlWorkspaceId}
+                />
+                <div className="space-y-3 border-t pt-5">
+                  <h3 className="text-sm font-semibold">{t("codexReferrals.sectionTitle")}</h3>
+                  <CodexReferralPanel
                     providerId={codexControlTarget.providerId}
                     expectedRevision={codexControlTarget.expectedRevision}
-                    workspaceId={codexControlWorkspaceId}
                   />
-                  <div className="space-y-3 border-t pt-5">
-                    <h3 className="text-sm font-semibold">{t("codexReferrals.sectionTitle")}</h3>
-                    <CodexReferralPanel
-                      providerId={codexControlTarget.providerId}
-                      expectedRevision={codexControlTarget.expectedRevision}
-                    />
-                  </div>
                 </div>
-              </ConfigCard>
+              </ProviderAccountOpsCard>
             ) : null}
           </div>
         ) : null}

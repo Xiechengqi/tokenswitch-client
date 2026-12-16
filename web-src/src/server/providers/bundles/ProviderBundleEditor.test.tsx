@@ -171,6 +171,43 @@ describe("Provider editor disclosures", () => {
   const control = (key: string, root: ParentNode = document) =>
     Array.from(root.querySelectorAll("button")).find((b) => b.textContent === i18n.t(key))!;
 
+  it("keeps OpenAI OAuth feature switches in the provider draft and counts them once across apps", async () => {
+    const view = editorFixture();
+    const family = familyById("family.openai_oauth")!;
+    const bundle = fixture();
+    bundle.familyId = family.familyId;
+    bundle.enabledApps = family.surfaces.map(({ app }) => app);
+    bundle.surfaces = Object.fromEntries(family.surfaces.map(({ app, profileId }) => [app, {
+      app, profileId, revision: 1, providerType: "codex_oauth", providerTypeId: "codex_oauth",
+      provider: { id: bundle.id, name: family.label, settingsConfig: {},
+        meta: { providerType: "codex_oauth", codexWebsocketEnabled: true, codexImageGenerationEnabled: false,
+          authBinding: { source: "managed_account", authProvider: "codex_oauth", accountId: "openai-account" } } },
+      identity: { status: "bound" }, credentialConfigured: false, credentialSlots: [],
+    }]));
+    try {
+      await view.render(bundle);
+      const ops = view.container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
+      expect(ops.textContent).toContain(i18n.t("providerBundle.cardAccountOps"));
+      expect(ops.textContent).toContain(i18n.t("providerBundle.cardAccountOpsSummary"));
+      expect(ops.textContent).not.toContain(i18n.t("workBuddyCheckin.auto"));
+      const features = view.container.querySelector<HTMLButtonElement>("#bundle-card-features")!;
+      expect(features.textContent).toContain(i18n.t("providerBundle.cardFeatures"));
+      expect(features.textContent).toContain(i18n.t("providerBundle.featuresEnabledCount", { count: 1 }));
+      await openPanel(view.container, "#bundle-card-features");
+      const content = document.getElementById(features.getAttribute("aria-controls")!)!;
+      expect(content.textContent).not.toContain(i18n.t("workBuddyCheckin.auto"));
+      const websocket = content.querySelector<HTMLButtonElement>('[role="switch"][id$="-codexWebsocketEnabled"]')!;
+      expect(websocket.getAttribute("aria-checked")).toBe("true");
+      await act(async () => websocket.click());
+      expect(websocket.getAttribute("aria-checked")).toBe("false");
+      await act(async () => features.click());
+      expect(features.textContent).toContain(i18n.t("providerBundle.featuresAllOff"));
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+    } finally {
+      await view.close();
+    }
+  });
+
   it("keeps draft changes while searching, blocks hidden selections, and confirms a deliberate switch", async () => {
     const view = editorFixture();
     const { container } = view;
