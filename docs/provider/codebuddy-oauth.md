@@ -904,7 +904,8 @@ CodeBuddy 与 WorkBuddy 的 AccountPublicView / ManagedAuthAccount 增加可选 
 
 CodeBuddy、WorkBuddy 两端同时显示资源包额度和官方请求 credits，均为绑定账号级，
 包含其他 Share/客户端活动。Server Web 默认卡片使用“已用/总额”金额口径，有金额时不重复显示百分比。
-2026-11-06 展示规则：已知完整名称“CodeBuddy个人版拉新权益包”“CodeBuddy个人版国内运营裂变包”
+WorkBuddy 的汇总与最近到期规则见 [WorkBuddy OAuth](workbuddy-oauth.md)。以下按包显示的规则适用于 CodeBuddy。
+已知完整名称“CodeBuddy个人版拉新权益包”“CodeBuddy个人版国内运营裂变包”
 “CodeBuddy个人体验版”分别显示为“注册积分奖励”“签到”“基础积分”（允许名称空格变体）。
 “签到”是本次用户指定的现有包展示别名，不构成对其他裂变活动来源的协议推断；未知名称保留原名，
 不按关键词或未经核对的套餐代码扩展映射。仅当前绑定账号快照中的已知签到 credits 包汇总已用与总额，

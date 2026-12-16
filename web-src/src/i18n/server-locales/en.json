@@ -2058,6 +2058,10 @@
     "unreachableHint": "Could not establish a connection (DNS / connect / TLS / timeout). Check the base_url and your network."
   },
   "subscription": {
+    "workBuddyCreditUsage": "Used {{used}}/{{limit}} credits",
+    "workBuddyPartialUsage": "Used {{used}}/{{limit}} credits (partial data)",
+    "workBuddyNoCredits": "No credits available",
+    "workBuddyCreditsUnavailable": "Credit balance unavailable",
     "buddyRegistrationCredits": "Registration reward",
     "buddyCheckinCredits": "Check-in",
     "buddyBaseCredits": "Base credits",

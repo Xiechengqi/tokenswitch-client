@@ -2051,6 +2051,10 @@
     "unreachableHint": "接続を確立できませんでした（DNS / 接続 / TLS / タイムアウト）。base_url とネットワークを確認してください。"
   },
   "subscription": {
+    "workBuddyCreditUsage": "使用済み {{used}}/{{limit}} クレジット",
+    "workBuddyPartialUsage": "使用済み {{used}}/{{limit}} クレジット（一部のデータ）",
+    "workBuddyNoCredits": "利用可能なクレジットはありません",
+    "workBuddyCreditsUnavailable": "クレジット残高を取得できません",
     "buddyRegistrationCredits": "登録ボーナス",
     "buddyCheckinCredits": "チェックイン",
     "buddyBaseCredits": "基本クレジット",

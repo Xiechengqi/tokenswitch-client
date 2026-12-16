@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import i18n from "@/i18n";
 import type { QuotaTier } from "@/types/subscription";
-import { buildBuddyQuotaSummary } from "./buddyQuotaSummary";
+import { buildBuddyQuotaSummary, buildWorkBuddyQuotaSummary } from "./buddyQuotaSummary";
 
 const now = Date.parse("2026-11-06T00:00:00Z");
 const deadline = (days: number, hours = 0) => new Date(now + (days * 24 + hours) * 3_600_000).toISOString();
@@ -11,7 +11,60 @@ const tier = (label: string, used = 0, limit = 100, expiresAt: string | null = d
 });
 const checkin = "CodeBuddy个人版国内运营裂变包";
 
-describe("Buddy display-only quota summary", () => {
+describe("WorkBuddy account credits", () => {
+  it("merges live credit grants across plans in any order before rounding, without changing the snapshot", () => {
+    const tiers = [
+      tier("Bonus Pack", 5.123, 80, deadline(3)),
+      tier("Spent", 50, 50, deadline(0, 1)),
+      tier("Expired", 1, 180, deadline(0)),
+      { ...tier("Free Plan Subscription", 7.123, 120, deadline(1)), unit: " Credit ", resetsAt: deadline(0, 2) },
+      tier("Bonus Pack", 0, 80, deadline(3)),
+    ];
+    const before = structuredClone(tiers);
+    const result = buildWorkBuddyQuotaSummary(tiers, t, now);
+    expect(result.text).toBe("已用 12.25/280 credits · 最近到期 1d0h");
+    expect(result.details).toBe(`已用 12.25/280 credits\n剩余 267.75 credits\n最近到期 ${new Date(deadline(1)).toLocaleString()}`);
+    expect(buildWorkBuddyQuotaSummary([...tiers].reverse(), t, now)).toEqual(result);
+    expect(tiers).toEqual(before);
+  });
+
+  it("excludes exhausted batches before assessing the next known expiry", () => {
+    const known = tier("Plan", 3, 100, deadline(4));
+    const noDate = { ...tier("Bonus", 0, 10, null), resetsAt: deadline(1) };
+    expect(buildWorkBuddyQuotaSummary([tier("Spent", 100, 100, null), known], t, now).text)
+      .toBe("已用 3/100 credits · 最近到期 4d0h");
+    expect(buildWorkBuddyQuotaSummary([noDate, known], t, now).text)
+      .toBe("已用 3/110 credits · 最近已知到期 4d0h");
+    expect(buildWorkBuddyQuotaSummary([noDate], t, now).text).toBe("已用 0/10 credits · 到期时间未知");
+    expect(buildWorkBuddyQuotaSummary([{ ...known, expiresAt: "bad" }], t, now).details)
+      .toContain("到期时间未知");
+    expect(buildWorkBuddyQuotaSummary([known], t, now, true).text).toContain("最近已知到期");
+  });
+
+  it("distinguishes unavailable data from spent credits and skips invalid amounts, units and scopes", () => {
+    const valid = tier("Plan", 0, 100, deadline(7));
+    const unreliable = [
+      { ...tier("USD"), unit: "USD" },
+      { ...tier("Other"), scope: "model_family" as const },
+      { ...tier("No amount"), used: null },
+      tier("NaN", NaN), tier("Negative", -1), tier("Over limit", 101),
+    ];
+    expect(buildWorkBuddyQuotaSummary([...unreliable, valid], t, now).text)
+      .toBe("已用 0/100 credits（部分数据） · 最近已知到期 7d0h");
+    for (const tiers of [[], unreliable, [tier("a", 0, Number.MAX_VALUE), tier("b", 0, Number.MAX_VALUE)]]) {
+      expect(buildWorkBuddyQuotaSummary(tiers, t, now).text).toBe("积分余额暂不可用");
+    }
+    expect(buildWorkBuddyQuotaSummary([tier("zero", 0, 0), tier("spent", 100)], t, now).text)
+      .toBe("暂无可用积分");
+  });
+
+  it("retains a positive balance even when utilization rounds to 100%", () => {
+    const grant = { ...tier("Bonus", 99.9999, 100, deadline(1)), utilization: 100 };
+    expect(buildWorkBuddyQuotaSummary([grant], t, now).text).toBe("剩余 <0.01 credits · 最近到期 1d0h");
+  });
+});
+
+describe("CodeBuddy display-only quota summary", () => {
   it("summarizes the reported account and excludes the exhausted earliest batch", () => {
     const tiers = [tier("CodeBuddy个人版拉新权益包", 291.97, 1500, deadline(28, 4)),
       tier(checkin, 0, 100, deadline(28, 23)), tier(checkin, 0, 100, deadline(29, 23)),

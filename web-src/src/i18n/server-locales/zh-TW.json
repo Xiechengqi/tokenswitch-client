@@ -2051,6 +2051,10 @@
     "unreachableHint": "無法建立連線（DNS / 連線 / TLS / 逾時）。請檢查 base_url 與網路。"
   },
   "subscription": {
+    "workBuddyCreditUsage": "已用 {{used}}/{{limit}} credits",
+    "workBuddyPartialUsage": "已用 {{used}}/{{limit}} credits（部分資料）",
+    "workBuddyNoCredits": "暫無可用積分",
+    "workBuddyCreditsUnavailable": "暫時無法取得積分餘額",
     "buddyRegistrationCredits": "註冊積分獎勵",
     "buddyCheckinCredits": "簽到",
     "buddyBaseCredits": "基礎積分",

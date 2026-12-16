@@ -926,6 +926,7 @@ describe("Provider Bundle editor save stages", () => {
       }]));
       mocks.accounts = [{ id: "buddy-local-id", provider: product, authIdentityGeneration: 1,
         login: "buddy-local-id", email: null, displayName: "旧账号昵称", avatar_url: null,
+        subscriptionLevel: "CodeBuddy个人体验版",
         authenticated_at: 1, is_default: true, github_domain: "",
         subscriptionExpiry: { capability: "automatic", rule:null, ruleNextExpiresAt:null, automaticExpiresAt:null,
           legacyManualExpiresAt:null, manualExpiresAt:null, effectiveExpiresAt:null, source:null, kind:null },
@@ -945,6 +946,7 @@ describe("Provider Bundle editor save stages", () => {
         </QueryClientProvider>));
         await openPanel(container, "#bundle-card-connection");
         expect(container.textContent).toContain("旧账号昵称");
+        expect(container.textContent!.includes("CodeBuddy个人体验版")).toBe(product === "codebuddy_oauth");
         await openPanel(container, "#bundle-card-diagnostics");
         const model = container.querySelector<HTMLInputElement>("#provider-bundle-test-model")!;
         expect(model.value).toBe("auto");

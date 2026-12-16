@@ -45,10 +45,10 @@ describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s quota", (prod
     const view = await render(product, inline);
     try {
       const text = view.container.textContent!;
-      expect(text).toContain("Base credits");
-      expect(text).toContain("Base credits 0.5/500 credits · Next expiry 20d12h · Official usage (account): today 0.45 · this month 0.45 credits");
+      const usage = product === "workbuddy_oauth" ? "Used" : "Base credits";
+      expect(text).toContain(`${usage} 0.5/500 credits · Next expiry 20d12h · Official usage (account): today 0.45 · this month 0.45 credits`);
       expect(view.container.querySelector("button")?.parentElement?.textContent).toContain("Official usage (account)");
-      expect(text.match(/Base credits/g)).toHaveLength(1);
+      expect(text.match(/0\.5\/500 credits/g)).toHaveLength(1);
       expect(text).not.toMatch(/Resource packages:|%|cycle ends|expires|7 days|requests|collected|2026-|UTC|including other shares/);
     } finally { await view.close(); }
   });
@@ -64,8 +64,16 @@ describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s quota", (prod
     ];
     const view = await render(product, inline);
     try {
-      expect(view.container.textContent).toContain("注册积分奖励 291.97/1500 credits · 签到 0/200 credits · 基础积分 500/500 credits · 最近到期 28d4h · 官方用量（账号）：今日 0.45 · 本月 0.45 credits");
       const help = view.container.querySelector("span[title]")!.getAttribute("title")!;
+      if (product === "workbuddy_oauth") {
+        expect(view.container.textContent).toBe("已用 291.97/1700 credits · 最近到期 28d4h · 官方用量（账号）：今日 0.45 · 本月 0.45 credits");
+        expect(help).toContain("剩余 1408.03 credits");
+        expect(help.match(/最近到期/g)).toHaveLength(1);
+        expect(help).toContain(new Date("2026-12-02T04:00:00Z").toLocaleString());
+        expect(help).not.toMatch(/CodeBuddy|500\/500|周期重置|100 credits/);
+        return;
+      }
+      expect(view.container.textContent).toContain("注册积分奖励 291.97/1500 credits · 签到 0/200 credits · 基础积分 500/500 credits · 最近到期 28d4h · 官方用量（账号）：今日 0.45 · 本月 0.45 credits");
       expect(help).toContain("已用 / 总额");
       expect(help.match(/CodeBuddy个人版国内运营裂变包/g)).toHaveLength(2);
       expect(help).toContain("剩余 1208.03 credits");
@@ -139,8 +147,66 @@ describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s quota", (prod
     mocks.quota!.tiers[0].expiresAt = "2026-11-24T12:00:00Z";
     const view = await render(product);
     try {
-      expect(view.container.textContent).toContain("基础积分 0.5/500 credits · 最近到期 20d12h · 官方用量（账号）：今日 0.45 · 本月 0.45 credits");
+      const label = product === "workbuddy_oauth" ? "已用" : "基础积分";
+      expect(view.container.textContent).toContain(`${label} 0.5/500 credits · 最近到期 20d12h · 官方用量（账号）：今日 0.45 · 本月 0.45 credits`);
       expect(view.container.textContent).not.toMatch(/资源包：|采集|请求数|7 日|周期结束|2026-|132 次/);
     } finally { await view.close(); }
   });
+});
+
+it("uses only the available WorkBuddy grants for a partial snapshot with unfamiliar names", async () => {
+  mocks.quota!.quotaStatus = "partial";
+  mocks.quota!.tiers[0].name = "other_grant";
+  const view = await render("workbuddy_oauth");
+  try {
+    expect(view.container.textContent).toBe("Used 0.5/500 credits (partial data) · Next known expiry 20d12h · Official usage (account): today 0.45 · this month 0.45 credits");
+  } finally { await view.close(); }
+});
+
+it.each([
+  ["Package refresh unavailable", "Package refresh unavailable"],
+  ["CodeBuddy个人体验版", "Credit balance unavailable"],
+])("keeps a failed WorkBuddy snapshot from using the first package or billing cycle (%s)", async (error, message) => {
+  mocks.quota!.success = false;
+  mocks.quota!.error = error;
+  mocks.quota!.subscription = { planLabel: "Spent", expiresAt: "2026-11-05T00:00:00Z" };
+  const view = await render("workbuddy_oauth");
+  try {
+    expect(view.container.textContent).toContain(message);
+    expect(view.container.textContent).toContain("today 0.45");
+    expect(view.container.textContent).not.toMatch(/Spent|CodeBuddy|expiry|expire|1d/);
+  } finally { await view.close(); }
+});
+
+it("moves to the next WorkBuddy grant as the first one expires, without fetching", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const start = Date.now();
+  const original = mocks.quota!.tiers[0];
+  const first = new Date(start + 30_000).toISOString();
+  mocks.quota!.tiers = [
+    original,
+    { ...original, name: "codebuddy_package_3", used: 0, limit: 100, expiresAt: first },
+  ];
+  const view = await render("workbuddy_oauth");
+  try {
+    const summary = view.container.querySelector("span[title]")!;
+    expect(summary.textContent).toContain("Used 0.5/600 credits · Next expiry 1m");
+    expect(summary.getAttribute("title")).toContain(new Date(first).toLocaleString());
+    vi.mocked(Date.now).mockReturnValue(start + 30_000);
+    await act(async () => { vi.advanceTimersByTime(30_000); });
+    expect(summary.textContent).toContain("Used 0.5/500 credits · Next expiry 20d11h · Official usage");
+    expect(summary.getAttribute("title")).toContain(new Date(original.expiresAt!).toLocaleString());
+    expect(summary.getAttribute("title")).not.toContain(new Date(first).toLocaleString());
+    expect(mocks.refresh).not.toHaveBeenCalled();
+  } finally { await view.close(); }
+});
+
+it("keeps official usage and refresh when WorkBuddy has only spent credits", async () => {
+  mocks.quota!.tiers[0].used = 500;
+  const view = await render("workbuddy_oauth");
+  try {
+    expect(view.container.textContent).toBe("No credits available · Official usage (account): today 0.45 · this month 0.45 credits");
+    expect(view.container.querySelector("span[title]")?.getAttribute("title")).toBe("No credits available");
+    expect(view.container.querySelector("button")?.disabled).toBe(false);
+  } finally { await view.close(); }
 });

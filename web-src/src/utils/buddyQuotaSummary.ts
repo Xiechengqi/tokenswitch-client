@@ -15,7 +15,7 @@ function number(value: number): string {
   return numberFormat.format(value);
 }
 
-function amount(tier: QuotaTier): boolean {
+function amount(tier: QuotaTier): tier is QuotaTier & { used: number; limit: number } {
   return typeof tier.used === "number" && Number.isFinite(tier.used) && tier.used >= 0
     && typeof tier.limit === "number" && Number.isFinite(tier.limit) && tier.limit >= tier.used;
 }
@@ -33,7 +33,74 @@ function countdown(at: number, now: number): string {
   return hours > 0 ? `${hours}h${minutes % 60}m` : `${minutes}m`;
 }
 
-/** Display-only: keep batches intact; expiry never falls back to a cycle reset. */
+/** A single WorkBuddy account can receive credits under many different package names. */
+export function buildWorkBuddyQuotaSummary(
+  tiers: QuotaTier[],
+  t: Translate,
+  now: number,
+  partial = false,
+): { text: string; details: string } {
+  let used = 0;
+  let limit = 0;
+  let remaining = 0;
+  let nextExpiry: number | null = null;
+  let missingExpiry = false;
+  let expired = false;
+  let hasSpentCredits = false;
+
+  for (const tier of tiers) {
+    if (tier.scope && tier.scope !== "account") continue;
+    if (!/^credits?$/i.test(tier.unit?.trim() ?? "") || !amount(tier)) {
+      partial = true;
+      continue;
+    }
+    if (tier.used === tier.limit) {
+      hasSpentCredits = true;
+      continue;
+    }
+    const expiry = time(tier.expiresAt);
+    if (expiry !== null && expiry <= now) {
+      expired = true;
+      continue;
+    }
+    used += tier.used;
+    limit += tier.limit;
+    remaining += tier.limit - tier.used;
+    if (expiry === null) missingExpiry = true;
+    else if (nextExpiry === null || expiry < nextExpiry) nextExpiry = expiry;
+  }
+
+  if (limit === 0 || !Number.isFinite(limit)) {
+    let text = t("subscription.workBuddyCreditsUnavailable");
+    if (limit === 0 && !partial) {
+      if (expired) text = t("subscription.buddyExpiryPending");
+      else if (hasSpentCredits) text = t("subscription.workBuddyNoCredits");
+    }
+    return { text, details: text };
+  }
+
+  const usedText = number(used);
+  const limitText = number(limit);
+  const remainingText = number(remaining);
+  const balance = t("subscription.buddyRemaining", {
+    amount: remainingText === "0" ? "<0.01" : remainingText, unit: "credits",
+  });
+  // Don't render an apparently exhausted 100/100 when a tiny balance remains.
+  const usage = usedText === limitText ? balance : t(
+    partial ? "subscription.workBuddyPartialUsage" : "subscription.workBuddyCreditUsage",
+    { used: usedText, limit: limitText },
+  );
+  const expiryKey = partial || missingExpiry ? "subscription.buddyNextKnownExpiry" : "subscription.buddyNextExpiry";
+  const deadline = (absolute: boolean) => nextExpiry === null
+    ? t("subscription.buddyExpiryUnknown")
+    : t(expiryKey, { time: absolute ? new Date(nextExpiry).toLocaleString() : countdown(nextExpiry, now) });
+  return {
+    text: [usage, deadline(false)].join(" · "),
+    details: [usage, usage !== balance && balance, deadline(true)].filter(Boolean).join("\n"),
+  };
+}
+
+/** CodeBuddy retains its package breakdown and separate check-in details. */
 export function buildBuddyQuotaSummary(
   tiers: QuotaTier[],
   t: Translate,

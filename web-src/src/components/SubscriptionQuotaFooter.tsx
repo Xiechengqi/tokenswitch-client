@@ -17,7 +17,7 @@ import type {
   SubscriptionQuota,
 } from "@/types/subscription";
 import { cn } from "@/lib/utils";
-import { buildBuddyQuotaSummary } from "@/utils/buddyQuotaSummary";
+import { buildBuddyQuotaSummary, buildWorkBuddyQuotaSummary } from "@/utils/buddyQuotaSummary";
 import {
   PROVIDER_REFRESH_TITLE_KEY,
   resolveQuotaQueriedAt,
@@ -568,6 +568,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
 
   if (!quota) return null;
   if (quota.credentialStatus === "not_found" && !retryDelay) return null;
+  const workBuddy = appIdForExpiredHint === "workbuddy_oauth";
 
   // 凭据过期
   if (quota.credentialStatus === "expired" && !quota.success) {
@@ -632,13 +633,16 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
 
   // API 调用失败
   if (!quota.success) {
+    const packageAsError = workBuddy && quota.error && quota.tiers?.some((tier) => tier.label === quota.error);
     const credentialError =
+      packageAsError ? t("subscription.workBuddyCreditsUnavailable") :
       quota.credentialStatus === "parse_error"
         ? quota.error || t("subscription.credentialParseFailed")
         : quota.credentialStatus === "not_found"
           ? quota.error || t("subscription.queryFailed")
           : quota.error;
-    const subscriptionSummary = quota.subscription
+    // WorkBuddy's legacy plan label is just its first package, possibly spent.
+    const subscriptionSummary = !workBuddy && quota.subscription
       ? formatQuotaSummary(quota, [], t, now)
       : null;
     const hasQueryError = Boolean(credentialError) || !subscriptionSummary;
@@ -711,10 +715,11 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
 
   // 成功获取数据
   const allowUnknownTierNames =
+    workBuddy ||
     appIdForExpiredHint === "devin_oauth" ||
     appIdForExpiredHint === "kimi_code" ||
     appIdForExpiredHint === "grok_oauth";
-  const buddy = appIdForExpiredHint === "workbuddy_oauth" || appIdForExpiredHint === "codebuddy_oauth";
+  const buddy = workBuddy || appIdForExpiredHint === "codebuddy_oauth";
   const tiers = (quota.tiers || []).filter((tier) => {
     if (!allowUnknownTierNames && !(tier.name in TIER_I18N_KEYS)
       && !(buddy && /^codebuddy_package_[1-9]\d*$/.test(tier.name))) return false;
@@ -736,32 +741,20 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
   const summaryUnobservedTiers = inline
     ? unobservedTiers.filter((tier) => !HIDDEN_INLINE_TIERS.has(tier.name))
     : unobservedTiers;
-  const buddySummary = buddy ? buildBuddyQuotaSummary(summaryTiers, t, now,
-    quota.quotaStatus === "partial" || summaryUnobservedTiers.length > 0
-      || (quota.staleTierNames?.length ?? 0) > 0) : null;
-  const summaryText = buddy
-    ? [
-        buddySummary?.text,
-        ...summaryUnobservedTiers.map((tier) => formatUnobservedQuotaTier(tier, t)),
-        quota.quotaStatus === "partial" ? t("subscription.quotaPartial") : null,
-      ].filter(Boolean).join(" · ") || t("subscription.numericQuotaNotExposed")
-    : formatQuotaSummary(quota, summaryTiers, t, now, summaryUnobservedTiers);
-  const fablePoolHelp =
-    summaryTiers.some((tier) => tier.name === "seven_day_fable") ||
-    summaryUnobservedTiers.some((tier) => tier.name === "seven_day_fable")
-    ? t("subscription.fablePoolHelp")
-    : undefined;
-  const { periodStartAt, periodEndAt } = quota.subscription ?? {};
-  const planPeriodHelp = quota.tool === "devin_oauth" && periodStartAt && periodEndAt
-    ? `${new Date(periodStartAt).toLocaleString()} – ${new Date(periodEndAt).toLocaleString()}`
-    : undefined;
-  if (tiers.length === 0 && unobservedTiers.length === 0 && !summaryText)
-    return null;
-
   if (buddy) {
+    const partial = quota.quotaStatus === "partial" || summaryUnobservedTiers.length > 0
+      || (quota.staleTierNames?.length ?? 0) > 0;
+    const summary = workBuddy
+      ? buildWorkBuddyQuotaSummary(tiers, t, now, partial)
+      : buildBuddyQuotaSummary(summaryTiers, t, now, partial);
+    const summaryText = workBuddy ? summary.text : [
+      summary.text,
+      ...summaryUnobservedTiers.map((tier) => formatUnobservedQuotaTier(tier, t)),
+      quota.quotaStatus === "partial" ? t("subscription.quotaPartial") : null,
+    ].filter(Boolean).join(" · ") || t("subscription.numericQuotaNotExposed");
     return (
       <div className="flex min-w-0 items-start justify-between gap-2 text-xs">
-        <span className="min-w-0 break-words" title={buddySummary?.details}>
+        <span className="min-w-0 break-words" title={summary.details}>
           {summaryText}
           {buddyUsageSummary ? <> · {buddyUsageSummary}</> : null}
         </span>
@@ -780,6 +773,19 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
       </div>
     );
   }
+
+  const summaryText = formatQuotaSummary(quota, summaryTiers, t, now, summaryUnobservedTiers);
+  const fablePoolHelp =
+    summaryTiers.some((tier) => tier.name === "seven_day_fable") ||
+    summaryUnobservedTiers.some((tier) => tier.name === "seven_day_fable")
+    ? t("subscription.fablePoolHelp")
+    : undefined;
+  const { periodStartAt, periodEndAt } = quota.subscription ?? {};
+  const planPeriodHelp = quota.tool === "devin_oauth" && periodStartAt && periodEndAt
+    ? `${new Date(periodStartAt).toLocaleString()} – ${new Date(periodEndAt).toLocaleString()}`
+    : undefined;
+  if (tiers.length === 0 && unobservedTiers.length === 0 && !summaryText)
+    return null;
 
   // ── inline 模式：紧凑两行显示 ──
   if (inline) {

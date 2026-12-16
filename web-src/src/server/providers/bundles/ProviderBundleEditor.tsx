@@ -599,7 +599,8 @@ function ActiveProviderBundleEditor({
   const accountLabel = selectedAccount
     ? [
         managedAuthAccountLabel(selectedAccount),
-        selectedAccount.subscriptionLevel,
+        // WorkBuddy reports the first billing package here, even after it is spent.
+        selectedAccount.provider !== "workbuddy_oauth" && selectedAccount.subscriptionLevel,
         selectedAccount.requiresReauthorization && t("providerEdit.reauth"),
       ]
         .filter(Boolean)
