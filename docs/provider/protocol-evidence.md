@@ -1,5 +1,11 @@
 # Protocol evidence policy
 
+## 2026-12-16 · OpenAI OAuth 显式对话生图测试
+
+同一绑定账号的兼容生图成功，显式对话测试两次收到 HTTP 400。两种请求都使用 `gpt-6.2-sol` 和 `gpt-image-2`。历史记录没有上游错误正文，无法据此确定被拒的字段。修复前的本地回环抓到了管理页对话测试额外发送的 `max_tool_calls=1`，并复现了只有 `detail` 的 400 被误报为缺图。
+
+只读核对 `CLIProxyAPI@88bc4f757` 的 `internal/runtime/executor/codex_openai_images.go` 和 `codex2api@1ab1ac63` 的 `proxy/images.go`。两者构造生图 Responses 请求时都显式选择 `image_generation`，未设置 `max_tool_calls`。[9router #5485](https://github.com/decolua/9router/issues/5485) 与 [claude-codex #8](https://github.com/azalio/claude-codex/pull/8) 记录了 Codex 在搜索工具请求中拒绝该参数的情况。显式生图测试据此省略这个可选参数，保留工具选择，关闭并行调用。Share 的工具次数与计费校验保持原样。真实订阅生图验证仍为 `live_pending`。
+
 ## 2026-12-16 · OpenAI OAuth 生图与订阅额度
 
 只读核对官方 [Codex 0.178.0](https://github.com/openai/codex/tree/rust-v0.178.0/codex-rs) 的 `ext/image-generation/src/tool.rs`、`codex-api/src/endpoint/images.rs`、`model-provider-info/src/lib.rs` 及 `app-server/tests/suite/v2/imagegen_extension.rs`。ChatGPT 凭据存在使用 `gpt-image-2` 的原生路径，具体 workspace 权限仍需逐项验证。`CLIProxyAPI@dfe8b182c` 与 `codex2api@7f29ac51` 作为独立图片接口和 Responses 工具的对照。外部仓库仅供协议研究。

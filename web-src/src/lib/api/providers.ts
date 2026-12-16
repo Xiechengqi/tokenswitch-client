@@ -635,6 +635,7 @@ export interface CodexImageTest {
   height?: number;
   status?: number;
   error?: string;
+  param?: string;
 }
 
 export const providersApi = {

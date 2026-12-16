@@ -192,6 +192,43 @@ it("requires an explicit alternate model when the default is missing and keeps t
   expect(change).not.toHaveBeenCalled();
 });
 
+it.each([
+  [400, "missing_final_image", undefined, "rejected"],
+  [400, "unsupported_parameter", "max_tool_calls", "unsupportedParam"],
+  [422, "invalid_request_error", "tools[0].quality", "rejected"],
+  [429, "rate_limit_exceeded", undefined, "imageRateLimited"],
+  [502, "image_request_failed", undefined, "probeFailed"],
+] as const)("explains HTTP %s (%s) separately from a text-only result", async (status, error, param, label) => {
+  fetchSpy
+    .mockResolvedValueOnce(response(menu))
+    .mockResolvedValueOnce(response({ ...guarded, ticket: "once" }))
+    .mockResolvedValueOnce(
+      response({
+        ...guarded,
+        ok: false,
+        status,
+        error,
+        param,
+        requestId: "req_image_test_example",
+        latencyMs: 400,
+      }),
+    );
+  await render({ id: "saved" });
+  await choose("chat");
+  await click("check");
+  await click("probeRun");
+  const message = container.querySelector('[role="alert"]')?.textContent;
+  expect(message).toContain(t(label));
+  expect(message).not.toContain(t("noImage"));
+  const details = container.querySelector("details")?.textContent;
+  expect(details).toContain("HTTP " + status);
+  expect(details).toContain("req_image_test_example");
+  expect(details).not.toContain("missing_final_image");
+  if (param) expect(details).toContain(param);
+  expect(container.querySelector("a[download]")).toBeNull();
+  expect(button("probeRun")).toBeUndefined();
+});
+
 it("does not enable generation after a failed catalog read, stale ticket or changed settings", async () => {
   vi.useFakeTimers();
   fetchSpy

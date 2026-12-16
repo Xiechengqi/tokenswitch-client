@@ -4703,6 +4703,10 @@ async fn forward_with_attempt_inner(
                         }
                     }
                 } else {
+                    if request_context.error_message.is_none() {
+                        request_context.error_message =
+                            codex_probe_error_log(&request_context, status, &original_decoded.body);
+                    }
                     record_provider_outcome(
                         &state,
                         &stored,
@@ -7869,6 +7873,9 @@ async fn forward_with_attempt_inner(
         } else {
             bytes
         };
+        if !status.is_success() && request_context.error_message.is_none() {
+            request_context.error_message = codex_probe_error_log(&request_context, status, &bytes);
+        }
         let codex_image_access_denied = codex_hosted_image_scope.is_some()
             && super::codex_hosted_images::access_denied(status, &bytes);
         if codex_hosted_image_scope.is_some() {
@@ -11474,14 +11481,17 @@ async fn forward_codex_images_request(
             super::codex_hosted_images::record(&state, image_scope, ImageObservation::Unsupported)
                 .await;
         }
-        let error_message = if text_driver_rejected {
-            bounded_codex_image_message(format!(
-                "image_text_model_unavailable: {}",
+        let error_message =
+            if let Some(reason) = codex_probe_error_log(&request_context, status, &decoded.body) {
+                reason
+            } else if text_driver_rejected {
+                bounded_codex_image_message(format!(
+                    "image_text_model_unavailable: {}",
+                    bounded_codex_image_error_message(&decoded.body)
+                ))
+            } else {
                 bounded_codex_image_error_message(&decoded.body)
-            ))
-        } else {
-            bounded_codex_image_error_message(&decoded.body)
-        };
+            };
         log_usage(
             &state,
             &stored,

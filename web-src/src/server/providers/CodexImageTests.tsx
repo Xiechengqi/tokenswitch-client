@@ -63,6 +63,10 @@ const errors: Record<string, string> = {
   model_not_found: "codexOauth.missing",
   permission_denied: "codexOauth.noAccess",
   provider_access_denied: "codexOauth.noAccess",
+  unsupported_parameter: "codexOauth.unsupportedParam",
+  unknown_parameter: "codexOauth.unsupportedParam",
+  invalid_request_error: "codexOauth.rejected",
+  rate_limit_exceeded: "codexOauth.imageRateLimited",
   missing_final_image: "codexOauth.noImage",
 };
 
@@ -112,6 +116,19 @@ export function shareImageTestUrl(
 function ImageResult({ result }: { result: CodexImageTest }) {
   const { t } = useTranslation();
   const [copyState, setCopyState] = useState<"copy" | "copied" | "copyFailed">("copy");
+  // Older clients used missing_final_image for HTTP errors without an error code.
+  const status = result.status ?? 0;
+  const error =
+    result.error === "missing_final_image" && (status < 200 || status >= 300)
+      ? undefined
+      : result.error;
+  const failure =
+    errorTranslation(error) ??
+    (status === 429
+      ? "codexOauth.imageRateLimited"
+      : status === 400 || status === 422
+        ? "codexOauth.rejected"
+        : "codexOauth.probeFailed");
   const size = result.width + " × " + result.height;
   const preview = result.ok && result.preview;
   const format = result.format || "png";
@@ -183,7 +200,7 @@ function ImageResult({ result }: { result: CodexImageTest }) {
         </Dialog>
       ) : (
         <p className="break-words text-sm text-red-800 dark:text-red-300" role="alert">
-          {t(errorTranslation(result.error) ?? "codexOauth.probeFailed", { model: result.model })}
+          {t(failure, { model: result.model })}
         </p>
       )}
       <details className="text-xs text-muted-foreground">
@@ -191,7 +208,8 @@ function ImageResult({ result }: { result: CodexImageTest }) {
         <div className="mt-1 space-y-2 rounded-md bg-muted/50 p-3">
           <p>
             HTTP {result.status} · {result.latencyMs} ms{" "}
-            {result.error && <code className="break-all">{result.error}</code>}
+            {error && <code className="break-all">{error}</code>}
+            {result.param && <code className="break-all"> · {result.param}</code>}
           </p>
           {result.requestedSize && (
             <p>{t("codexOauth.spec", { size: result.requestedSize.replace("x", " × ") })}</p>

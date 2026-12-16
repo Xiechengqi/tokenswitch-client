@@ -35,6 +35,110 @@ fn codex_probe_chat_enabled(execution: &ProviderExecution) -> bool {
         && codex_image_tool_strip_policy(&execution.stored) != CodexImageToolStripPolicy::Always
 }
 
+// A Codex rejection may only contain {"detail":"Unsupported parameter: ..."}.
+// Never return or persist arbitrary messages, prompts, or parameter values.
+fn codex_probe_failure(status: StatusCode, body: &Value) -> (&'static str, Option<&'static str>) {
+    if status.is_success() && body["error"].is_null() && body["detail"].is_null() {
+        return if body.is_object() {
+            ("missing_final_image", None)
+        } else {
+            ("invalid_image_response", None)
+        };
+    }
+    let error = [&body["error"], &body["detail"]["error"], &body["detail"]]
+        .into_iter()
+        .find(|v| v.is_object())
+        .unwrap_or(body);
+    let rejected = [&error["message"], &body["detail"], &body["error"], body]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find_map(|s| {
+            let (label, field) = s.split_once(':')?;
+            let label = label.trim();
+            (label.eq_ignore_ascii_case("Unsupported parameter")
+                || label.eq_ignore_ascii_case("Unknown parameter"))
+            .then(|| field.trim().trim_matches(['\'', '"', '`', '.']))
+        });
+    let field = error["param"].as_str().or(rejected);
+    let param = [
+        "max_tool_calls",
+        "parallel_tool_calls",
+        "tool_choice",
+        "tools",
+        "tools[0].type",
+        "tools[0].action",
+        "tools[0].model",
+        "tools[0].size",
+        "tools[0].quality",
+        "tools[0].output_format",
+        "image_generation",
+        "model",
+        "input",
+        "size",
+        "quality",
+        "output_format",
+        "reasoning.effort",
+        "service_tier",
+        "stream",
+        "store",
+    ]
+    .into_iter()
+    .find(|name| Some(*name) == field);
+    let code = error["code"].as_str().or_else(|| error["type"].as_str());
+    let reason = match code {
+        Some("unsupported_parameter" | "unknown_parameter") => "unsupported_parameter",
+        _ if rejected.is_some() => "unsupported_parameter",
+        _ => [
+            "model_not_found",
+            "image_text_model_unavailable",
+            "permission_denied",
+            "provider_access_denied",
+            "content_policy_violation",
+            "rate_limit_exceeded",
+            "insufficient_quota",
+            "invalid_request_error",
+            "image_generation_failed",
+            "image_generation_unavailable",
+            "image_response_error",
+        ]
+        .into_iter()
+        .find(|name| Some(*name) == code)
+        .unwrap_or(match status {
+            StatusCode::TOO_MANY_REQUESTS => "rate_limit_exceeded",
+            _ if status.is_client_error() => "image_request_rejected",
+            _ => "image_request_failed",
+        }),
+    };
+    (reason, param)
+}
+
+fn codex_probe_response_body(status: StatusCode, bytes: &[u8]) -> Value {
+    if status.is_success() {
+        return serde_json::from_slice(bytes).unwrap_or(Value::Null);
+    }
+    if bytes.len() > 64 * 1024 {
+        return Value::Null;
+    }
+    serde_json::from_slice(bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned()))
+}
+
+fn codex_probe_error_log(
+    context: &UsageLogContext,
+    status: StatusCode,
+    bytes: &[u8],
+) -> Option<String> {
+    if status.is_success() || !context.image_summary.as_ref()?.is_test {
+        return None;
+    }
+    let body = codex_probe_response_body(status, bytes);
+    let (code, param) = codex_probe_failure(status, &body);
+    Some(match param {
+        Some(name) => format!("{code} ({name})"),
+        None => code.to_owned(),
+    })
+}
+
 pub(crate) async fn codex_image_models(
     state: &ServerState,
     execution: &ProviderExecution,
@@ -155,7 +259,19 @@ pub(crate) async fn codex_image_probe(
     let prompt = "Generate one image of a small blue circle centered on a plain white background.";
     let started = Instant::now();
     let response = if chat {
-        let body = json!({"model":model,"messages":[{"role":"user","content":prompt}],"tools":[{"type":"image_generation","model":"gpt-image-2","action":"generate","size":"1024x1024","quality":"medium","output_format":"png"}],"tool_choice":{"type":"image_generation"},"max_tool_calls":1,"stream":false});
+        // Codex OAuth can reject max_tool_calls before starting generation.
+        // This saved-account test has no Share or associated tool billing plan.
+        let body = json!({
+            "model": model,
+            "messages": [{"role":"user","content":prompt}],
+            "tools": [{
+                "type":"image_generation", "model":"gpt-image-2", "action":"generate",
+                "size":"1024x1024", "quality":"medium", "output_format":"png"
+            }],
+            "tool_choice": {"type":"image_generation"},
+            "parallel_tool_calls": false,
+            "stream": false
+        });
         Box::pin(forward_provider_test(
             state.clone(),
             ProxyRoute::CodexChatCompletions,
@@ -198,8 +314,7 @@ pub(crate) async fn codex_image_probe(
     let bytes = axum::body::to_bytes(response.into_body(), CODEX_IMAGES_MAX_OUTPUT_BYTES * 2)
         .await
         .map_err(|_| ProxyError::bad_gateway("Invalid or oversized image test response"))?;
-    let body: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| ProxyError::bad_gateway("Invalid image test response"))?;
+    let body = codex_probe_response_body(status, &bytes);
     result["requestId"] = json!(request_id);
     result["latencyMs"] = json!(started.elapsed().as_millis());
     result["status"] = json!(status.as_u16());
@@ -210,7 +325,7 @@ pub(crate) async fn codex_image_probe(
     } else {
         body.pointer("/data/0/b64_json").and_then(Value::as_str)
     };
-    if let Some(data) = image.filter(|_| status.is_success() && body.get("error").is_none()) {
+    if let Some(data) = image.filter(|_| status.is_success() && body["error"].is_null()) {
         let mime = super::codex_hosted_images::image_mime(data, None)?;
         let encoded = data.to_owned();
         let (width, height, preview) = tokio::task::spawn_blocking(move || {
@@ -245,11 +360,11 @@ pub(crate) async fn codex_image_probe(
         result["ok"] = json!(true);
     } else {
         result["ok"] = json!(false);
-        result["error"] = json!(body
-            .pointer("/error/code")
-            .and_then(Value::as_str)
-            .filter(|s| s.len() < 96 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-            .unwrap_or("missing_final_image"));
+        let (code, param) = codex_probe_failure(status, &body);
+        result["error"] = json!(code);
+        if let Some(name) = param {
+            result["param"] = json!(name);
+        }
     }
     // Either a success or an explicit rejection can change the stored
     // observation. Deduplication need not start a new 30 minute window.

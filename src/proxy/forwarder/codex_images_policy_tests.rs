@@ -1171,6 +1171,12 @@ async fn codex_image_probe_is_offline_until_run_and_pins_the_selected_mode() {
             assert_eq!(wire["model"], info["model"]);
             assert!(wire.pointer("/reasoning/effort").is_none());
             assert_eq!(wire["tools"][0]["model"], "gpt-image-2");
+            assert_eq!(wire["tools"][0]["action"], "generate");
+            assert_eq!(wire["tools"][0]["quality"], "medium");
+            assert_eq!(wire["tools"][0]["size"], "1024x1024");
+            assert_eq!(wire["tool_choice"], json!({"type":"image_generation"}));
+            assert_eq!(wire["parallel_tool_calls"], false);
+            assert!(wire.get("max_tool_calls").is_none(), "{wire}");
         }
         assert_eq!(execution.plan.driver_options, before);
         let log = state.usage.read().await.logs.last().cloned().unwrap();
@@ -1182,6 +1188,112 @@ async fn codex_image_probe_is_offline_until_run_and_pins_the_selected_mode() {
         assert!(log.share_id.is_none());
         assert_eq!(upstream.captures.lock().unwrap().len(), 1);
         upstream.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn codex_image_probe_distinguishes_upstream_rejection_from_no_image() {
+    let upstream = codex_images_policy_upstream(
+        StatusCode::BAD_REQUEST,
+        json!({"detail":"Unsupported parameter: max_tool_calls"}).to_string(),
+    )
+    .await;
+    let (state, execution) =
+        codex_bridge_test_context("codex-image-probe-400", upstream.endpoint.clone()).await;
+    super::super::codex_models::update_manifest_models(
+        &execution.runtime_stored_view(),
+        br#"{"models":[{"slug":"gpt-6.2-sol"}]}"#,
+    );
+    let result = Box::pin(codex_image_probe(
+        state.clone(),
+        execution,
+        "chat",
+        None,
+        true,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result["status"], 400);
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["error"], "unsupported_parameter");
+    assert_eq!(result["param"], "max_tool_calls");
+    assert_eq!(result["evidence"], "unknown");
+    assert!(result.get("preview").is_none());
+    assert!(!result.to_string().contains("Unsupported parameter:"));
+    assert_eq!(upstream.captures.lock().unwrap().len(), 1);
+    let usage = state.usage.read().await;
+    let log = usage.logs.last().unwrap();
+    assert_eq!(result["requestId"], log.request_id);
+    assert_eq!(
+        log.error_message.as_deref(),
+        Some("unsupported_parameter (max_tool_calls)")
+    );
+    upstream.task.abort();
+}
+
+#[test]
+fn codex_image_probe_exposes_only_known_error_fields() {
+    let bad_request = StatusCode::BAD_REQUEST;
+    for (status, body, code, param) in [
+        (
+            bad_request,
+            json!({"error":{"code":null, "type":"invalid_request_error",
+            "message":"Unknown parameter: 'tools[0].quality'."}}),
+            "unsupported_parameter",
+            Some("tools[0].quality"),
+        ),
+        (
+            bad_request,
+            json!({"error":{"code":"model_not_found","param":"model"}}),
+            "model_not_found",
+            Some("model"),
+        ),
+        (
+            bad_request,
+            json!({"error":{"code":"private_code","param":"private_field",
+            "message":"private text"}}),
+            "image_request_rejected",
+            None,
+        ),
+        (
+            bad_request,
+            json!({"detail":"Unsupported parameter: secret.value"}),
+            "unsupported_parameter",
+            None,
+        ),
+        (
+            bad_request,
+            codex_probe_response_body(bad_request, b"Unsupported parameter: max_tool_calls"),
+            "unsupported_parameter",
+            Some("max_tool_calls"),
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({}),
+            "rate_limit_exceeded",
+            None,
+        ),
+        (
+            StatusCode::BAD_GATEWAY,
+            Value::Null,
+            "image_request_failed",
+            None,
+        ),
+        (
+            StatusCode::OK,
+            json!({"choices":[{"message":{"content":"text"}}]}),
+            "missing_final_image",
+            None,
+        ),
+        (
+            StatusCode::OK,
+            json!({"error":{"code":"permission_denied"}}),
+            "permission_denied",
+            None,
+        ),
+        (StatusCode::OK, Value::Null, "invalid_image_response", None),
+    ] {
+        assert_eq!(codex_probe_failure(status, &body), (code, param));
     }
 }
 
