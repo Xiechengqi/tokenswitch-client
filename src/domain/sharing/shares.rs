@@ -2649,9 +2649,9 @@ impl ShareStore {
                 .expires_at
                 .is_some_and(|at| share_expired(at, applied_at_ms)))
             || (saved.status == "exhausted"
-                && !saved
+                && saved
                     .token_limit
-                    .is_some_and(|limit| saved.tokens_used >= limit))
+                    .is_none_or(|limit| saved.tokens_used < limit))
         {
             saved.status = "paused".into();
             saved.enabled = false;
