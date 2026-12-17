@@ -26,6 +26,7 @@ struct Entry {
     images: bool,
     tools: Option<bool>,
     context: Option<u64>,
+    public: Option<openai_api::Features>,
 }
 
 impl From<OpenAiModel> for Entry {
@@ -42,6 +43,7 @@ impl From<OpenAiModel> for Entry {
                 .is_some_and(|m| m.iter().any(|v| v.eq_ignore_ascii_case("image"))),
             tools: row.supports_tools,
             context: row.context_window,
+            public: None,
             name: None,
         }
     }
@@ -95,6 +97,27 @@ impl Entry {
             .filter(|v| *v > 0)
         {
             row["context_window"] = json!(context);
+        }
+        if let Some(cap) = self.public {
+            row["max_output_tokens"] = json!(cap.output);
+            row["max_context_window"] = json!(self.context);
+            if cap.audio {
+                row["input_modalities"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("audio"));
+            }
+            if cap.custom && self.tools == Some(true) {
+                row["apply_patch_tool_type"] = json!("freeform");
+            }
+            let mut tiers = Vec::new();
+            if cap.fast {
+                tiers.push(json!({"id":"priority","name":"Fast","description":"Fast processing at a higher token price"}));
+            }
+            if cap.ultrafast {
+                tiers.push(json!({"id":"ultrafast","name":"Ultrafast","description":"Ultrafast processing at a higher token price"}));
+            }
+            row["service_tiers"] = json!(tiers);
         }
         if devin {
             row["use_responses_lite"] = json!(true);
@@ -275,6 +298,7 @@ fn devin_entries(
                     images: model.images,
                     context: model.context_window,
                     tools: Some(true),
+                    public: None,
                 },
             );
         }
@@ -430,6 +454,18 @@ fn descriptor_tools(raw: &Value) -> Option<bool> {
         .reduce(|a, b| a && b)
 }
 
+fn function_tool_support<'a>(
+    sources: impl Iterator<Item = &'a Value>,
+    public_model: Option<openai_api::Model>,
+) -> Option<bool> {
+    // OpenAI's public list often contains IDs only. Use verified capabilities
+    // for that profile alone. Every explicit restriction still wins.
+    sources
+        .filter_map(descriptor_tools)
+        .chain(public_model.map(openai_api::Model::supports_function_calling))
+        .reduce(|a, b| a && b)
+}
+
 fn descriptor_context(raw: &Value) -> Option<u64> {
     [
         "/capabilities/contextWindow",
@@ -486,9 +522,56 @@ fn descriptor_efforts<'a>(
     (allowed, default_effort)
 }
 
-/// The SDK catalog retains its configured IDs. Use the same public effort
-/// contract as the CLI for each resolved target, even for an alias.
-pub(super) fn apply_public_efforts(
+fn public_limits<'a>(
+    id: &str,
+    sources: impl Iterator<Item = &'a Value> + Clone,
+) -> Option<openai_api::Features> {
+    let mut cap = openai_api::features(id)?;
+    for row in sources {
+        if let Some(n) = descriptor_context(row) {
+            cap.context = cap.context.min(n);
+        }
+        for p in [
+            "/max_output_tokens",
+            "/maxOutputTokens",
+            "/capabilities/maxOutputTokens",
+        ] {
+            if let Some(n) = row.pointer(p).and_then(Value::as_u64).filter(|n| *n > 0) {
+                cap.output = cap.output.min(n);
+            }
+        }
+        cap.custom &= row["supportsCustomTools"] != false
+            && row["capabilities"]["customTools"] != false
+            && row["apply_patch_tool_type"] != "disabled";
+        for path in [
+            "/inputModalities",
+            "/input_modalities",
+            "/capabilities/inputModalities",
+            "/supported_input_types",
+            "/architecture/input_modalities",
+            "/modalities/input",
+            "/input",
+        ] {
+            if let Some(values) = row.pointer(path).and_then(Value::as_array) {
+                cap.audio &= values.iter().any(|v| v == "audio");
+            }
+        }
+        cap.audio &= row["supportsAudio"] != false && row["capabilities"]["audio"] != false;
+        if let Some(tiers) = row["service_tiers"]
+            .as_array()
+            .or_else(|| row["serviceTiers"].as_array())
+        {
+            let tier = |id: &str| tiers.iter().any(|v| v == id || v["id"] == id);
+            cap.fast &= tier("priority") || tier("fast");
+            cap.ultrafast &= tier("ultrafast");
+        }
+    }
+    Some(cap)
+}
+
+/// The SDK catalog retains its configured IDs. Use the same public model
+/// capabilities as the CLI for each resolved target, even for an alias.
+pub(super) fn apply_public_capabilities(
     row: &mut OpenAiModel,
     provider: &crate::domain::providers::store::StoredProvider,
     descriptors: &BTreeMap<String, Value>,
@@ -497,7 +580,21 @@ pub(super) fn apply_public_efforts(
     let Some(model) = openai_api::lookup(&target) else {
         return;
     };
-    let (allowed, default) = descriptor_efforts(descriptors.get(&target).into_iter(), Some(model));
+    let configured = descriptors.get(&target);
+    if let Some(cap) = public_limits(&target, configured.into_iter()) {
+        row.context_window = Some(cap.context);
+        row.max_output_tokens = Some(cap.output);
+        let mut inputs = vec!["text".into()];
+        if configured.and_then(descriptor_images) != Some(false) {
+            inputs.push("image".into());
+        }
+        if cap.audio {
+            inputs.push("audio".into());
+        }
+        row.input_modalities = Some(inputs);
+    }
+    row.supports_tools = function_tool_support(configured.into_iter(), Some(model));
+    let (allowed, default) = descriptor_efforts(configured.into_iter(), Some(model));
     row.reasoning_efforts = (!allowed.is_empty()).then_some(allowed);
     if let openai_api::Model::Reasoning { levels, .. } = model {
         row.route_details.default_reasoning_effort = levels
@@ -514,6 +611,17 @@ fn descriptor_entry(
 ) -> Entry {
     let sources = std::iter::once(&model.raw).chain(configured);
     let (allowed, default_effort) = descriptor_efforts(sources.clone(), public_model);
+    let public = public_model.and_then(|_| public_limits(&model.upstream_model, sources.clone()));
+    // A model may support function calls while shell access is explicitly off.
+    let tools = if public_model.is_some()
+        && sources
+            .clone()
+            .any(|row| row["shell_type"] == "disabled" || row["shellType"] == "disabled")
+    {
+        Some(false)
+    } else {
+        function_tool_support(sources.clone(), public_model)
+    };
     Entry {
         name: model.display_name.clone().or_else(|| {
             configured
@@ -525,13 +633,14 @@ fn descriptor_entry(
         images: sources
             .clone()
             .filter_map(descriptor_images)
+            .chain(public.map(|_| true))
             .reduce(|a, b| a && b)
             == Some(true),
-        tools: sources
-            .clone()
-            .filter_map(descriptor_tools)
-            .reduce(|a, b| a && b),
-        context: sources.filter_map(descriptor_context).min(),
+        tools,
+        context: public
+            .map(|c| c.context)
+            .or_else(|| sources.filter_map(descriptor_context).min()),
+        public,
     }
 }
 
@@ -589,6 +698,40 @@ mod tests {
     }
 
     #[test]
+    fn codex_share_catalog_public_shell_honors_local_and_upstream_restrictions() {
+        let id = "gpt-6.3-astra";
+        let render = |raw: Value, configured: Value| {
+            let model = FetchedProviderModel {
+                id: id.into(),
+                upstream_model: id.into(),
+                display_name: None,
+                raw,
+            };
+            descriptor_entry(&model, Some(&configured), openai_api::lookup(id))
+                .render(id.into(), false)
+        };
+        let bare = json!({"id":id});
+        let allow = json!({"capabilities":{"tools":true}});
+        assert_eq!(render(bare.clone(), bare)["shell_type"], "shell_command");
+        for denied in [
+            json!({"supports_tools":false}),
+            json!({"supportsTools":false}),
+            json!({"capabilities":{"tools":false}}),
+            json!({"supported_parameters":["temperature"]}),
+            json!({"shell_type":"disabled"}),
+            json!({"shellType":"disabled"}),
+        ] {
+            for row in [
+                render(denied.clone(), allow.clone()),
+                render(allow.clone(), denied),
+            ] {
+                assert_eq!(row["shell_type"], "disabled");
+                assert_eq!(row["default_reasoning_level"], "low");
+            }
+        }
+    }
+
+    #[test]
     fn codex_share_catalog_api_efforts_respect_explicit_restrictions_and_defaults() {
         let mut model = FetchedProviderModel {
             id: "gpt-6.3-astra".into(),
@@ -629,4 +772,14 @@ mod tests {
             assert_eq!(catalog["models"].as_array().unwrap().len(), count);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn public_catalog_honors_explicit_lower_limits_and_denials() {
+    let source = json!({"context_window":8192,"maxOutputTokens":1024,"supportsCustomTools":false,"input_modalities":["text"],"service_tiers":["default"]});
+    let cap = public_limits("gpt-6.3-astra", std::iter::once(&source)).unwrap();
+    assert_eq!((cap.context, cap.output), (8192, 1024));
+    assert!(!cap.audio && !cap.fast && !cap.custom);
+    assert!(public_limits("gpt-6.3-astra-private", std::iter::once(&source)).is_none());
 }

@@ -896,6 +896,19 @@ impl ServerStateInner {
                 .and_then(|app| share.bound_provider_type(app))
                 .unwrap_or(share.provider_type)
                 == ProviderType::CodexOAuth;
+            if let Some(plan) = resource_plan.filter(|p| p.openai_public) {
+                anyhow::ensure!(plan.invalid_reason.is_none(), "CAPABILITY_REQUEST_INVALID");
+                anyhow::ensure!(
+                    plan.operations.is_empty()
+                        && plan.quantities.is_empty()
+                        && !matches!(
+                            operation,
+                            crate::domain::usage::store::InferenceOperation::ImageGeneration
+                                | crate::domain::usage::store::InferenceOperation::ImageEdit
+                        ),
+                    "SHARE_CAPABILITY_DISABLED"
+                );
+            }
             if codex {
                 use crate::domain::usage::store::InferenceOperation::{ImageEdit, ImageGeneration};
                 let image = matches!(operation, ImageGeneration | ImageEdit)

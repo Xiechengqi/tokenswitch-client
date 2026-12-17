@@ -51,6 +51,7 @@ pub(super) async fn catalog_scope(state: &ServerState, id: &str) -> Result<Strin
         providers.store_generation,
         identities,
         crate::codex_identity::configured_version(),
+        crate::proxy::codex_models::openai_api::CATALOG_REVISION,
     ))
     .map_err(ApiError::internal)?;
     Ok(format!("{:x}", Sha256::digest(bytes)))

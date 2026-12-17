@@ -1752,6 +1752,10 @@ fn admit_versioned_in_tx(
     // carrying its reason; a later covering tariff re-prices it while its
     // window is open. Market contracts (entitlement scopes) bind money and
     // keep refusing before any upstream I/O.
+    let paid_public_resource = a.enforce
+        && a.resource_plan
+            .as_ref()
+            .is_some_and(|p| p.openai_public && p.requires_v2);
     let unpriced = |reason: &'static str| -> anyhow::Result<&'static str> {
         let rejection = tariff::price_rejection(
             tx,
@@ -1762,7 +1766,8 @@ fn admit_versioned_in_tx(
             reason,
             a.resource_plan.as_ref(),
         );
-        if a.scope.entitlement_id.is_none()
+        if !paid_public_resource
+            && a.scope.entitlement_id.is_none()
             && a.quota.unpriced_usage != crate::domain::usage::value_pricing::UnpricedUsage::Reject
         {
             Ok(rejection.reason_code)
@@ -1788,6 +1793,33 @@ fn admit_versioned_in_tx(
             None
         }
     };
+    // An older Router duplicated the short OpenAI price into the long
+    // slot. Do not freeze such a tariff for a USD-enforced public request.
+    if a.enforce && a.resource_plan.as_ref().is_some_and(|p|p.openai_public)
+        && matches!(a.effective_model,"gpt-5.6-luna"|"gpt-5.6-sol"|"gpt-5.6-terra"|"gpt-6-luna"|"gpt-6-sol"|"gpt-6-astra"|"gpt-6.1-sol"|"gpt-6.1-terra"|"gpt-6.2-astra"|"gpt-6.2-sol"|"gpt-6.3-astra")
+        && model.is_some_and(|price|price.rates.iter().any(|(key,r)|{
+            let read=|v:&Option<String>|v.as_deref().and_then(|s|s.parse::<u64>().ok()).map(u128::from);
+            key.split('/').next()==Some(a.effective_tier) &&
+              matches!((read(&r.input),read(&r.cache_write5m),read(&r.cache_write1h)),(Some(input),Some(short),Some(long)) if short>0 && 5*input==4*short && short==long)
+        })) {
+        return Err(tariff::price_rejection(tx,a.scope,a.pricing_revision,a.effective_model,a.effective_tier,"tier_unpriced",a.resource_plan.as_ref()).into());
+    }
+    if let (Some(plan), Some(model)) = (
+        a.resource_plan.as_ref().filter(|_| paid_public_resource),
+        model,
+    ) {
+        for key in plan.quantities.keys() {
+            let base = key.split('/').next().unwrap_or(key);
+            if model
+                .resources
+                .get(key)
+                .or_else(|| model.resources.get(base))
+                .is_none_or(|rate| rate == "0")
+            {
+                unpriced("resource_unpriced")?;
+            }
+        }
+    }
     if let Some(plan) = a
         .resource_plan
         .as_ref()
@@ -2439,12 +2471,12 @@ fn partial_tokens(
     meta: Option<&AttemptMeta>,
 ) -> ValueTokens {
     let cache = log.cache_creation_tokens.unwrap_or(0);
-    let (cache_write5m, cache_write1h, cache_write_unknown) = match log.cache_creation_details {
-        Some(d) if d.five_minutes.checked_add(d.one_hour) == Some(cache) => {
-            (d.five_minutes, d.one_hour, 0)
-        }
-        _ => (0, 0, cache),
-    };
+    let (cache_write5m, cache_write1h, cache_write_unknown) =
+        crate::domain::usage::store::CacheCreationDetails::pricing(
+            log.cache_creation_details,
+            cache,
+        )
+        .unwrap_or((0, 0, cache));
     if meta.is_some_and(|m| m.evidence_only) {
         // Byte estimates and requested ceilings describe admission risk only.
         if log.usage_estimated {
@@ -2668,6 +2700,28 @@ fn classify_log(
     }
     (ObservedOutcome::Unknown, uncertain_tokens, observed_tier)
 }
+/// The background index and its financial task must become visible at the
+/// same commit as the original pending Usage record. Some personal shares
+/// have no monetary ledger, in which case the Usage record is sufficient.
+pub(super) fn attach_openai_task(
+    tx: &Transaction<'_>,
+    log: &UsageLog,
+    id: &str,
+    expires: i64,
+) -> anyhow::Result<()> {
+    let attempt = log.attempt_count.max(1).to_string();
+    let metered: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM value_quota_attempts WHERE request_id=?1 AND attempt_id=?2
+            UNION ALL SELECT 1 FROM quota_metering_facts WHERE request_id=?1 AND attempt_id=?2)",
+        params![log.request_id, attempt],
+        |r| r.get(0),
+    )?;
+    if metered {
+        resource_tasks::attach_task_in_tx(tx, &log.request_id, &attempt, id, expires)?;
+    }
+    Ok(())
+}
+
 /// The usage log of one request settles the admitted attempt it belongs to
 /// (`attempt_id == attempt_count`) and nothing else.
 pub(super) fn settle_usage_log(
@@ -2677,7 +2731,7 @@ pub(super) fn settle_usage_log(
     settle_log_in_tx(tx, log, false)?;
     // Muse stores the original generation log in its durable outbox. The normal
     // ledger path above has already checked the scope and settled this attempt.
-    if log.provider_type.as_str() == "muse_web" {
+    if log.openai_background.is_some() || log.provider_type.as_str() == "muse_web" {
         if let (Some(task), Some(status)) = (&log.media_task_id, log.media_status.as_deref()) {
             if matches!(status, "completed" | "cancelled" | "interrupted" | "failed") {
                 tx.execute("UPDATE value_async_tasks SET status=? WHERE task_id=? AND request_id=? AND attempt_id=? AND status='pending'",
@@ -2866,6 +2920,22 @@ fn resource_usage_for_log(
                 .flatten()
                 .map(|n| u64::from(n) * 1000)
             });
+        let exact = exact.or_else(|| {
+            // A complete Responses output inventory is positive evidence that
+            // an advertised hosted tool did not run. Never infer that from EOF.
+            (plan.openai_public
+                && !evidence_estimated
+                && (base.starts_with("tool.") || base == "image.output")
+                && log
+                    .value_resources
+                    .as_ref()
+                    .and_then(|r| r.codex_receipt.as_ref())
+                    .is_some_and(|r| {
+                        r.inventory_complete
+                            && !(base == "tool.code_execution" && r.unattributed_shell)
+                    }))
+            .then_some(0)
+        });
         // Partial/heuristic protocol counts are lower bounds, not proof that
         // fewer resources executed. Only trusted evidence may reduce the
         // versioned request bound; larger observed quantities always win.
@@ -2919,13 +2989,11 @@ fn tokens_for_log(log: &crate::domain::usage::store::UsageLog) -> Option<ValueTo
     let output = log.output_tokens?;
     let cache_read = log.cache_read_tokens.unwrap_or(0);
     let cache = log.cache_creation_tokens.unwrap_or(0);
-    let (cache_write5m, cache_write1h, cache_write_unknown) = match log.cache_creation_details {
-        Some(d) if d.five_minutes.checked_add(d.one_hour)? == cache => {
-            (d.five_minutes, d.one_hour, 0)
-        }
-        Some(_) => return None,
-        None => (0, 0, cache),
-    };
+    let (cache_write5m, cache_write1h, cache_write_unknown) =
+        crate::domain::usage::store::CacheCreationDetails::pricing(
+            log.cache_creation_details,
+            cache,
+        )?;
     let tokens = ValueTokens {
         fresh_input,
         output,

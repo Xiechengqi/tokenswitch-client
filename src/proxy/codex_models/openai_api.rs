@@ -12,6 +12,17 @@ pub(crate) enum Model {
     ChatOnly,
 }
 
+impl Model {
+    /// Public function calling lets Codex offer its own local tools. This
+    /// does not grant access to hosted code execution or any other service.
+    pub(crate) fn supports_function_calling(self) -> bool {
+        match self {
+            Self::Reasoning { .. } | Self::NonReasoning => true,
+            Self::ChatOnly => false,
+        }
+    }
+}
+
 const NONE_TO_HIGH: &[&str] = &["none", "low", "medium", "high"];
 const NONE_TO_XHIGH: &[&str] = &["none", "low", "medium", "high", "xhigh"];
 const NONE_TO_MAX: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
@@ -57,9 +68,88 @@ pub(crate) fn lookup(id: &str) -> Option<Model> {
     Some(Model::Reasoning { levels, default })
 }
 
+/// Bump when the public Share projection changes. Used by Router cache scopes.
+pub(crate) const CATALOG_REVISION: u32 = 2;
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Features {
+    pub context: u64,
+    pub output: u64,
+    pub streaming: bool,
+    pub audio: bool,
+    pub custom: bool,
+    pub structured: bool,
+    pub fast: bool,
+    pub ultrafast: bool,
+    pub persistent: bool,
+}
+
+/// Only IDs admitted by lookup() may inherit a family default. Never guess
+/// capabilities from a user alias, deployment name or an unpublished snapshot.
+pub(crate) fn features(id: &str) -> Option<Features> {
+    let model = lookup(id)?;
+    if model == Model::ChatOnly {
+        return None;
+    }
+    let (context, output) = if id.starts_with("gpt-4o") {
+        (128_000, 16_384)
+    } else if id.starts_with("gpt-4.1") {
+        (1_047_576, 32_768)
+    } else if [
+        "gpt-5.1",
+        "gpt-5.2",
+        "gpt-5.3",
+        "gpt-5.4-mini",
+        "gpt-5.4-nano",
+    ]
+    .iter()
+    .any(|prefix| id.starts_with(prefix))
+    {
+        (400_000, 128_000)
+    } else {
+        (1_050_000, 128_000)
+    };
+    let astra = id == "gpt-6.3-astra";
+    let ultrafast = matches!(
+        id,
+        "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6-astra" | "gpt-6.1-sol"
+    );
+    Some(Features {
+        context,
+        output,
+        streaming: !id.starts_with("gpt-5.5-pro"),
+        audio: astra,
+        custom: matches!(model, Model::Reasoning { .. }) && !id.contains("-pro"),
+        structured: !id.starts_with("gpt-5.2-pro") && !id.starts_with("gpt-5.4-pro"),
+        fast: astra
+            || ultrafast
+            || id.starts_with("gpt-5.6-")
+            || matches!(id, "gpt-6-luna" | "gpt-6-sol" | "gpt-6.1-terra"),
+        ultrafast,
+        persistent: astra,
+    })
+}
+
+pub(crate) fn fixed(provider: &crate::domain::providers::store::StoredProvider) -> bool {
+    provider
+        .resource
+        .profile_id
+        .as_ref()
+        .is_some_and(|p| p.as_str() == crate::domain::providers::openai_account::PROFILE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_fast_is_independent_of_ultrafast() {
+        for id in ["gpt-6-luna", "gpt-6-sol", "gpt-6.1-terra", "gpt-6.3-astra"] {
+            let cap = features(id).unwrap();
+            assert!(cap.fast && !cap.ultrafast, "{id}");
+        }
+    }
 
     #[test]
     fn public_api_models_match_exact_ids_and_defaults_belong_to_the_menu() {

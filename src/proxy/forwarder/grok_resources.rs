@@ -127,7 +127,7 @@ pub(crate) async fn lookup(
     state: ServerState,
     headers: HeaderMap,
     id: String,
-    delete: bool,
+    method: Method,
 ) -> Result<Response, ProxyError> {
     let ctx = request_context_from_headers(&headers);
     let share_id = ctx
@@ -150,6 +150,13 @@ pub(crate) async fn lookup(
         let shares = state.shares.read().await;
         select_share_execution(&providers, &shares, &accounts, AppKind::Codex, share_id)?.0
     };
+    if openai_key::enabled(&execution) {
+        return super::openai_background::lookup(&state, &execution, &ctx, &id, method).await;
+    }
+    if method == Method::POST {
+        return Err(ProxyError::response_context_unavailable());
+    }
+    let delete = method == Method::DELETE;
     ensure_managed_credential_persistence_available(&state, &execution)?;
     let scope = resource_scope(&state, &execution, &headers).await?;
     let document = state.grok_resources.lookup(scope, &id, delete)?;

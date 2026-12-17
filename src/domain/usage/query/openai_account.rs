@@ -51,13 +51,18 @@ fn estimate(log: &UsageLog, prices: &PricingSnapshot) -> Option<i128> {
     if log.processed_tokens() == 0 {
         return (extras > 0).then_some(extras);
     }
+    let (cache_write5m, cache_write1h, cache_write_unknown) =
+        super::super::store::CacheCreationDetails::pricing(
+            log.cache_creation_details,
+            log.cache_creation_tokens.unwrap_or_default(),
+        )?;
     let tokens = ValueTokens {
         fresh_input: log.input_tokens?,
         output: log.output_tokens?,
         cache_read: log.cache_read_tokens.unwrap_or_default(),
-        cache_write_unknown: log.cache_creation_tokens.unwrap_or_default(),
-        cache_write5m: 0,
-        cache_write1h: 0,
+        cache_write_unknown,
+        cache_write5m,
+        cache_write1h,
     };
     let tier = canonical_service_tier(
         log.reported_service_tier

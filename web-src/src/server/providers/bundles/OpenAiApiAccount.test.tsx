@@ -60,6 +60,43 @@ afterEach(async () => {
 });
 
 describe("OpenAI API account", () => {
+  it("discards unsaved feature edits when switching users and submits only the selected scope", async () => {
+    const allow = { audio: false, video: false, persistent: false, background: false };
+    command.mockResolvedValue({ ...view, policy: { revision: "initial", rows: [
+      { scope: "one", share: "Test", email: "one@example.com", allow },
+      { scope: "two", share: "Test", email: "two@example.com", allow },
+    ] } });
+    await render();
+    const controls = () => container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    expect(controls()).toHaveLength(4);
+    await act(async () => controls()[0].click());
+    const users = container.querySelector<HTMLSelectElement>('select[aria-label="Share 高级功能授权"]')!;
+    await act(async () => {
+      users.value = "1";
+      users.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(controls()[0].checked).toBe(false);
+    expect(command).toHaveBeenCalledTimes(1);
+    await act(async () => controls()[3].click());
+    await click("保存授权");
+    expect(command.mock.calls.map(call => call[1]?.action)).toEqual(["status", "policy", "status"]);
+    expect(command.mock.calls[1][1]?.policy).toEqual({
+      revision: "initial", scope: "two", allow: { ...allow, background: true },
+    });
+  });
+  it("requires two explicit clicks for a billable probe and never submits a prompt", async () => {
+    const account = { ...view, capabilities: { model: "gpt-6.3-astra", permitted: true, fixed: false,
+      efforts: ["low", "max"], features: { context: 1050000, output: 128000, structured: true } } };
+    command.mockResolvedValue(account);
+    await render();
+    await click("运行测试");
+    expect(command).toHaveBeenCalledTimes(1);
+    command.mockResolvedValueOnce({ verified: true, httpStatus: 200, elapsedMs: 510, tokens: 42 });
+    await click("确认并发起付费请求");
+    expect(command.mock.calls[1][1]?.probe).toEqual({ kind: "text", model: "gpt-6.3-astra", confirmCharge: true });
+    expect(container.textContent).toContain("验证通过");
+    expect(container.textContent).toContain("42 Token");
+  });
   it("only reads the saved credential and checks models on demand", async () => {
     await render(true);
     expect(command).not.toHaveBeenCalled();

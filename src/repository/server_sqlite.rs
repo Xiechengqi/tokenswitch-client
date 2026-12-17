@@ -26,6 +26,7 @@ use crate::domain::usage::store::{usage_directory, UsageLog, UsageStore};
 pub(crate) mod archive;
 pub(crate) mod capability_context;
 mod history;
+pub(crate) mod openai_tasks;
 pub(crate) use history::acknowledge_router_logs;
 pub(crate) mod market_termination;
 mod payload;
@@ -1234,6 +1235,7 @@ pub(crate) fn upsert_usage_log(
     quota::upsert_log(&transaction, log)?;
     value_quota::evidence::capture_log(&transaction, log, None)?;
     capability_context::observe(&transaction, log)?;
+    openai_tasks::index(&transaction, log)?;
     let value_degraded = value_quota::settle_usage_log_isolated(&transaction, log)?;
     market_termination::finalize_log_in(&transaction, log)?;
     bump_repository_generation(&transaction)?;

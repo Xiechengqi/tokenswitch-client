@@ -463,6 +463,10 @@ pub(crate) struct ValueAttemptGuard {
     enforced: bool,
 }
 impl ValueAttemptGuard {
+    /// SQLite has committed the OpenAI task together with its Usage row.
+    pub(crate) fn task_committed(mut self) {
+        self.request_id.clear();
+    }
     pub(crate) async fn handoff_task(
         mut self,
         task_id: String,
@@ -496,12 +500,13 @@ impl ValueAttemptGuard {
             return Ok(());
         };
         let cache = usage.cache_creation_tokens.unwrap_or(0);
-        let (five, hour, unknown) = match usage.cache_creation_details {
-            Some(details) if details.five_minutes.checked_add(details.one_hour) == Some(cache) => {
-                (details.five_minutes, details.one_hour, 0)
-            }
-            Some(_) => return Ok(()),
-            None => (0, 0, cache),
+        let Some((five, hour, unknown)) =
+            crate::domain::usage::store::CacheCreationDetails::pricing(
+                usage.cache_creation_details,
+                cache,
+            )
+        else {
+            return Ok(());
         };
         let tokens = crate::domain::usage::value_pricing::ValueTokens {
             fresh_input: input,
@@ -2364,6 +2369,53 @@ impl ServerStateInner {
             let has_operation_policy = grant_capabilities || share.capability_policy.is_some();
             if let Some(plan) = &mut resource_plan {
                 plan.policy_revision = has_operation_policy.then_some(share.config_revision);
+                plan.openai_public = share
+                    .bindings
+                    .iter()
+                    .filter(|b| Some(b.app) == context.quota_app)
+                    .filter_map(|b| providers.runtime_plan(b.app, &b.provider_id))
+                    .any(|p| {
+                        p.profile_id.as_str() == crate::domain::providers::openai_account::PROFILE
+                    });
+                plan.public_model = plan.openai_public.then(|| effective_model.to_owned());
+                if !plan.public_features.is_empty() {
+                    let binding = share
+                        .bindings
+                        .iter()
+                        .find(|b| Some(b.app) == context.quota_app)
+                        .context("CAPABILITY_STATE_CHANGED")?;
+                    let runtime = providers
+                        .runtime_plan(binding.app, &binding.provider_id)
+                        .context("CAPABILITY_STATE_CHANGED")?;
+                    anyhow::ensure!(
+                        plan.openai_public
+                            && super::openai_account::access::permitted(
+                                &self.config_dir,
+                                &config,
+                                &runtime,
+                                share,
+                                context.user_email.as_deref().unwrap_or_default(),
+                                &plan.public_features
+                            ),
+                        "SHARE_CAPABILITY_DISABLED"
+                    );
+                    if plan
+                        .public_features
+                        .iter()
+                        .any(|f| f == "audio" || f == "video")
+                    {
+                        anyhow::ensure!(
+                            effective_model == "gpt-6.3-astra",
+                            "CAPABILITY_REQUEST_INVALID"
+                        );
+                    }
+                }
+                if plan.openai_public && !has_operation_policy {
+                    anyhow::ensure!(
+                        !plan.continuation || plan.socket_parent,
+                        "CAPABILITY_CONTEXT_REQUIRED"
+                    );
+                }
                 if !matches!(
                     context.operation,
                     crate::domain::usage::store::InferenceOperation::ImageEdit
@@ -2400,6 +2452,22 @@ impl ServerStateInner {
                                     .context("CAPABILITY_CONTEXT_REQUIRED")?,
                                 now_ms_i64(),
                             )?;
+                        if plan.openai_public {
+                            anyhow::ensure!(
+                                inherited.openai_public
+                                    && inherited.public_model.as_deref() == Some(effective_model),
+                                "CAPABILITY_CONTEXT_REQUIRED"
+                            );
+                            // These controls can keep running on a continuation.
+                            // Require them to be explicit and reauthorized.
+                            for feature in ["persistent", "video"] {
+                                anyhow::ensure!(
+                                    !inherited.public_features.iter().any(|f| f == feature)
+                                        || plan.public_features.iter().any(|f| f == feature),
+                                    "CAPABILITY_CONTEXT_REQUIRED"
+                                );
+                            }
+                        }
                         // Only executable controls survive continuation. Prior
                         // understanding inputs are not a new audio/image debit.
                         crate::domain::usage::value_pricing::codex_tools::inherit(plan, &inherited);
@@ -2433,7 +2501,8 @@ impl ServerStateInner {
                 },
                 &config,
             )?;
-            let personal_usd = grant_capabilities
+            let personal_usd = (grant_capabilities
+                || resource_plan.as_ref().is_some_and(|p| p.openai_public))
                 && context
                     .user_email
                     .as_ref()
@@ -2446,6 +2515,9 @@ impl ServerStateInner {
             if let Some(plan) = resource_plan.as_mut().filter(|_| personal_usd) {
                 // All new attempts sharing this allowance allocate from the same balance.
                 let mut executing_codex = false;
+                // Public API resources use the ordinary v2 tariff. Only the
+                // balance cap is shared with subscriptions, never their prices.
+                plan.soft_limit |= plan.openai_public;
                 for binding in &share.bindings {
                     if providers
                         .runtime_plan(binding.app, &binding.provider_id)

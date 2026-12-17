@@ -8,7 +8,7 @@ import { useWorkspaceCommand, useWorkspaceScope } from "@/lib/workspaceScope";
 import type { ProviderResource } from "@/lib/api/providers";
 import {
   accountAction, discoverBilling, type AccountView, type Billing, type Discovery,
-  type LocalPeriod, type NamedResource, type Report,
+  type LocalPeriod, type NamedResource, type Report, type ProbeKind, type ProbeResult,
 } from "@/lib/api/openaiAccount";
 import { ProviderAccountOpsCard } from "./ProviderAccountOpsCard";
 
@@ -246,6 +246,84 @@ function BillingSetup({ resource, run, busy, done }: {
   );
 }
 
+type FeatureProps = { resource: ProviderResource; data: AccountView; busy: boolean; run: Run };
+
+function CapabilityTest({ resource, data, busy, run }: FeatureProps) {
+  const text = useText();
+  const info = data.capabilities;
+  const [model, setModel] = useState(info?.model ?? "");
+  const [kind, setKind] = useState<ProbeKind>("text");
+  const [confirming, setConfirming] = useState(false);
+  const [result, setResult] = useState<ProbeResult>();
+  if (!info) return null;
+  const current = info.model === model.trim();
+  const disabled = busy || !model.trim() || (current && (!info.permitted || !info.features || (kind === "structured" && !info.features.structured)));
+  const reset = () => { setResult(undefined); setConfirming(false); };
+  return <section className={box}>
+    <h3 className="font-medium">{text("featureTitle")}</h3>
+    <p className={muted}>{text("featureNote")}</p>
+    <div className="grid min-w-0 gap-2 sm:grid-cols-2">
+      <Input aria-label={text("probeModel")} maxLength={128} disabled={busy || info.fixed} value={model}
+        onChange={e => { reset(); setModel(e.target.value); }} />
+      <select aria-label={text("probeKind")} className={selector} disabled={busy} value={kind}
+        onChange={e => { reset(); setKind(e.target.value as ProbeKind); }}>
+        {(["text", "function", "structured"] as const).map(k => <option key={k} value={k}>{text("probe_" + k)}</option>)}
+      </select>
+    </div>
+    {current && info.features && <div className={muted}>
+      <p>{text("featureLimits")} · {number(info.features.context)} / {number(info.features.output)}</p>
+      {!!info.efforts.length && <p>{info.efforts.join(" · ")}</p>}
+    </div>}
+    {!busy && disabled && <p className={warning}>{text("probe_denied")}</p>}
+    {confirming ? <>
+      <p className={warning}>{text("probeExplain")}</p>
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" size="sm" disabled={disabled} onClick={() => {
+          reset();
+          run("probe", async () => setResult(await accountAction<ProbeResult>(resource, "probe", {
+            probe: { model: model.trim(), kind, confirmCharge: true },
+          })));
+        }}>{text("probeConfirm")}</Button>
+        <Button type="button" size="sm" variant="ghost" onClick={reset}>{text("cancel")}</Button>
+      </div>
+    </> : <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => setConfirming(true)}>{text("probeStart")}</Button>}
+    {result && <p role="status" className={result.verified ? muted : warning}>
+      {text(result.verified ? "probePass" : "probeFail")} · HTTP {result.httpStatus} · {number(result.elapsedMs)} ms
+      {result.tokens != null && " · " + number(result.tokens) + " Token"}
+    </p>}
+  </section>;
+}
+
+function FeaturePolicy({ resource, data, busy, run }: FeatureProps) {
+  const text = useText();
+  const [index, setIndex] = useState(0);
+  const rows = data.policy?.rows;
+  const row = rows?.[index];
+  const [draft, setDraft] = useState<typeof row>();
+  if (!rows || !row || !data.policy) return null;
+  const { revision } = data.policy;
+  const allow = draft?.scope === row.scope ? draft.allow : row.allow;
+  return <section className={box}>
+    <h3 className="font-medium">{text("featurePolicy")}</h3>
+    <select aria-label={text("featurePolicy")} value={index} className={selector} disabled={busy}
+      onChange={e => { setDraft(undefined); setIndex(Number(e.target.value)); }}>
+      {rows.map((r, i) => <option key={r.scope} value={i}>{r.share} · {r.email}</option>)}
+    </select>
+    <div className="grid gap-2 sm:grid-cols-2">
+      {(["audio", "video", "persistent", "background"] as const).map(k => <label key={k} className="flex items-center gap-2">
+        <input type="checkbox" disabled={busy} checked={allow[k]} onChange={e =>
+          setDraft({ ...row, allow: { ...allow, [k]: e.target.checked } })} />{text("feature_" + k)}
+      </label>)}
+    </div>
+    <p className={muted}>{text("featurePolicyNote")}</p>
+    <Button type="button" size="sm" variant="outline" disabled={busy || draft?.scope !== row.scope}
+      onClick={() => run("policy", async () => {
+        await accountAction(resource, "policy", { policy: { revision, scope: row.scope, allow } });
+        setDraft(undefined);
+      })}>{text("featureSave")}</Button>
+  </section>;
+}
+
 function AccountPanel({ resource }: { resource: ProviderResource }) {
   const text = useText();
   const { data, isError, refetch } = useAccount(resource);
@@ -263,7 +341,7 @@ function AccountPanel({ resource }: { resource: ProviderResource }) {
       const code = cause instanceof Error ? cause.message : "";
       setError(/^[a-z_]+$/.test(code) ? code : "unavailable");
     } finally {
-      if (["catalog", "sync", "bind", "disable"].includes(action)) await refetch();
+      if (["catalog", "sync", "bind", "disable", "policy", "probe"].includes(action)) await refetch();
       setBusy("");
     }
   };
@@ -301,6 +379,8 @@ function AccountPanel({ resource }: { resource: ProviderResource }) {
       </div>
       {busy === "catalog" && <p role="status" className={muted}>{text("loading")}</p>}
     </section>
+    <CapabilityTest data={data} resource={resource} run={run} busy={!!busy} />
+    <FeaturePolicy key={data.policy?.revision} data={data} resource={resource} run={run} busy={!!busy} />
     <LocalReport data={data} />
     <Limits data={data} />
     <section className={box}>

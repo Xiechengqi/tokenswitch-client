@@ -1,5 +1,20 @@
 # Protocol evidence policy
 
+## 2026-12-17 · 固定 OpenAI API Key 的 Responses、缓存和后台任务
+
+- 以 [OpenAI 模型卡片](https://developers.openai.com/api/docs/models/gpt-6.3-astra)、[函数调用](https://developers.openai.com/api/docs/guides/function-calling)、[Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)、[WebSocket](https://developers.openai.com/api/docs/guides/websocket-mode) 和 [Background mode](https://developers.openai.com/api/docs/guides/background) 描述公开接口。模型卡片给出协议能力，具体 Key 能否调用仍由项目授权、Share 权限和上游响应决定。5.5 Pro 的非流式限制见[模型卡片](https://developers.openai.com/api/docs/models/gpt-5.5-pro)。
+- [Fast 模式说明](https://developers.openai.com/api/docs/guides/fast-mode)确认 `fast` 与 `priority` 在支持的型号上等价。另核对 [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)、[GPT-6 Sol](https://developers.openai.com/api/docs/models/gpt-6-sol) 和 [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) 的 Fast 价格与 Router 的 priority 分档。Ultrafast 按明确列出的型号独立处理。
+- 只读核对 CLIProxyAPI 的 `b2b8f863e`，重点是 `internal/runtime/executor/helps/usage_helpers.go` 中的缓存写入统计。核对 codex2api 的 `1ab1ac63`，重点是 `proxy/translator.go`、`proxy/responses_ws_multiplex.go`、`proxy/openai_responses_ws.go`、`proxy/executor.go`、`proxy/response_binding.go` 和 `proxy/background_response.go`。这些实现提供转换、分流与任务归属的参考，不能据此推断 API Key 具备 ChatGPT 订阅权益。外部仓库不参与构建、测试或运行。
+- Server 按最终上游 ID 校验参数。固定 API 的 Chat 桥复用工具名映射，保留公开缓存和输出控制。命名流由 Server 在下游拆分，使用独立上游连接。后台任务使用原生 Responses 资源，原请求用量与索引同事务保存。授权通过管理员显式配置，后续读取仍需验证当前权限。设计约束见[固定 OpenAI API Key 的边界](codex-oauth.md#固定-openai-api-key-的边界)。
+- `input_tokens_details` 与 `prompt_tokens_details` 中的 `cache_write_tokens_details` 记录 30 分钟和 12 小时两类写入。[用量解析](../../src/domain/usage/store.rs)保留原始总量及可验证的分项，Router 通过协商后的短、长槽位接收。费率由 Router 的模型价格和当前已生效的价目决定。缓存时间、流式重放、后台过期和授权测试使用本机数据或环回服务，真实账号计费结果保持 `live_pending`。
+
+## 2026-12-17 · OpenAI API Key 的 Codex CLI 本机 Shell
+
+- 只读检查测试 Share 的 `GET /v1/models?client_version=0.177.3` 和 CLI 缓存，48 个模型的 `shell_type` 均为 `disabled`，包括 `gpt-6.3-astra`。原投影逻辑将缺少工具声明视为禁用。[公开模型目录](https://developers.openai.com/api/reference/resources/models/methods/list)没有要求每行提供工具能力。
+- 按[函数调用指南](https://developers.openai.com/api/docs/guides/function-calling)和各基础型号的模型卡片（如 [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)、[GPT-5.5 Pro](https://developers.openai.com/api/docs/models/gpt-5.5-pro)、[GPT-4o](https://developers.openai.com/api/docs/models/gpt-4o)），[能力表](../../src/proxy/codex_models/openai_api.rs)中的 25 个 Responses 基础型号均支持函数调用，含已列快照共 39 个 ID。只补充缺失的能力证据，不据此推断账号权益、流式支持或托管工具权限。
+- 只读核对 Codex 的 [Shell 工具注册](https://github.com/openai/codex/blob/1d81b7db0f9f5e63556f922043a321676a1ae1a7/codex-rs/core/src/tools/spec_plan.rs#L1516)和[目录别名解析](https://github.com/openai/codex/blob/1d81b7db0f9f5e63556f922043a321676a1ae1a7/codex-rs/protocol/src/openai_models.rs#L335)。本机 Codex CLI 0.177.3 接回环模拟上游时，`disabled` 使请求缺少 `exec_command` 和 `write_stdin`。改为 `shell_command` 后两项均出现，模拟上游发出一次 `exec_command`，CLI 在只读沙箱执行 `printf` 并在下一次请求回传结果。客户端显式关闭 `features.shell_tool` 后不会注册命令工具。另按能力表构造 39 个 ID 的模拟目录，逐个运行 CLI，均能在回环中执行并回传。该检查只验证客户端行为。
+- `src/api/models/codex.rs` 和 `src/api/codex_share_catalog_tests.rs` 覆盖显式禁用、固定和透传模型、签名目录、普通 SDK、供应商隔离及发布版 CLI 发往模拟上游的工具声明。真实上游生成复验为 `live_pending`。
+
 ## 2026-12-17 · OpenAI API Key 选模菜单与推理档位
 
 - [公开模型目录](https://developers.openai.com/api/reference/resources/models/methods/list)的模型条目可以只有基础元数据。只读检查发现，修复前的 Codex Share 菜单为 `gpt-6.3-astra` 返回空的 `supported_reasoning_levels` 和空默认值。该账号的公开 Responses 请求收到 `unsupported_value`，明确列出 `low`、`medium`、`high`、`xhigh`、`max` 五个合法档位。

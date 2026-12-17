@@ -206,7 +206,9 @@ impl StreamEventTransformer {
             (Some(UpstreamFormat::OpenAiResponses), UpstreamFormat::OpenAiChat) => {
                 let mut state = ResponsesChatState::new(downstream_include_usage);
                 state.grok_search = grok_search;
-                if stored.provider_type == ProviderType::CodexOAuth {
+                if stored.provider_type == ProviderType::CodexOAuth
+                    || super::codex_models::openai_api::fixed(stored)
+                {
                     state.images = Some(Vec::new());
                     state.declared = responses_tool_context.codex_chat.clone();
                 }

@@ -43,7 +43,15 @@ export interface Billing {
   costs: Record<"key" | "project" | "organization", Cost>;
   usage: Record<"completions" | "images" | "searches", Report>;
 }
+export type ProbeKind = "text" | "function" | "structured";
+export type ProbeResult = { verified: boolean; httpStatus: number; elapsedMs: number; tokens: number | null };
+export type FeatureAccess = Record<"audio" | "video" | "persistent" | "background", boolean>;
 export interface AccountView {
+  capabilities?: {
+    model: string; permitted: boolean; fixed: boolean; efforts: string[];
+    features: { context: number; output: number; structured: boolean } | null;
+  };
+  policy?: { revision: string; rows: Array<{ scope: string; share: string; email: string; allow: FeatureAccess }> };
   signals: {
     catalog: (Status & { count: number | null; visible: boolean | null; model: string }) | null;
     inference: Status | null;
@@ -66,8 +74,11 @@ export interface AccountView {
   official: { lastAttempt: number | null; lastError: string | null; data: Billing | null } | null;
 }
 
-export type Action = "status" | "catalog" | "prepare" | "discover" | "keys" | "bind" | "disable" | "sync";
-type Selection = { challenge?: string; ciphertext?: string; projectId?: string; keyId?: string };
+export type Action = "probe" | "policy" | "status" | "catalog" | "prepare" | "discover" | "keys" | "bind" | "disable" | "sync";
+type Selection = {
+  probe?: { model: string; kind: ProbeKind; confirmCharge: true };
+  policy?: { revision: string; scope: string; allow: FeatureAccess };
+  challenge?: string; ciphertext?: string; projectId?: string; keyId?: string };
 
 export function accountAction<T = void>(
   resource: ProviderResource, action: Action, input: Selection = {}, signal?: AbortSignal,

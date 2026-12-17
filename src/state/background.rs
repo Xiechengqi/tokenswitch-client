@@ -1256,6 +1256,27 @@ pub fn spawn_share_edit_event_listener(state: ServerState) {
 }
 
 pub fn spawn_account_quota_refresh(state: ServerState) {
+    // A stalled response lookup must not delay billing synchronisation.
+    let jobs = Arc::downgrade(&state);
+    let mut stop_jobs = state.subscribe_shutdown();
+    tokio::spawn(async move {
+        loop {
+            {
+                let Some(state) = jobs.upgrade() else { break };
+                if state.is_shutting_down() {
+                    break;
+                }
+                tokio::select! {
+                    _ = stop_jobs.changed() => break,
+                    _ = crate::proxy::poll_openai_responses(&state) => {}
+                }
+            }
+            tokio::select! {
+                _ = stop_jobs.changed() => break,
+                _ = sleep(Duration::from_secs(60)) => {}
+            }
+        }
+    });
     let weak = Arc::downgrade(&state);
     let mut shutdown = state.subscribe_shutdown();
     tokio::spawn(async move {

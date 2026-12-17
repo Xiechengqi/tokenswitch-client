@@ -58,7 +58,11 @@ fn additional_tool_groups(body: &Value) -> impl Iterator<Item = &Value> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+        .filter(|item| {
+            item.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| matches!(kind, "additional_tools" | "configuration_update"))
+        })
 }
 
 pub(crate) fn declared_tools(body: &Value) -> impl Iterator<Item = &Value> {
@@ -222,6 +226,10 @@ pub fn operations(body: &Value, operation: InferenceOperation) -> Vec<Op> {
 /// Unknown hosted tool types cannot acquire permission merely by passing through
 /// a newer upstream schema. Known client-executed tools remain unrestricted.
 pub fn invalid_control(body: &Value) -> Option<&'static str> {
+    check_control(body, false)
+}
+
+pub(crate) fn check_control(body: &Value, public: bool) -> Option<&'static str> {
     if let Some(reason) = additional_tool_groups(body).find_map(invalid_control) {
         return Some(reason);
     }
@@ -276,6 +284,11 @@ pub fn invalid_control(body: &Value) -> Option<&'static str> {
                 return Some("invalid tool");
             };
             let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
+            // Only top-level public controls are eligible. Nested tools and
+            // selectors do not implicitly inherit these exceptions.
+            if public && matches!(kind, "clock" | "video_read") {
+                continue;
+            }
             if kind == "tool_search"
                 && tool.get("execution").and_then(Value::as_str) == Some("client")
             {

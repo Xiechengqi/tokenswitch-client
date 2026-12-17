@@ -448,6 +448,8 @@ async fn capability_continuation_inherits_hosted_controls_without_recharging_old
         ("hosted", vec![ShareOperation::WebSearch], "tool.web_search"),
     ] {
         let parent = ResourcePlan {
+            openai_public: true,
+            public_model: Some("text-model".into()),
             operations,
             binding_fingerprint: Some(fingerprint.clone()),
             requires_v2: true,
@@ -472,6 +474,19 @@ async fn capability_continuation_inherits_hosted_controls_without_recharging_old
         context.operation,
     );
     plan.binding_fingerprint = Some(fingerprint.clone());
+    let changed = state
+        .admit_share_value_request(
+            &context,
+            "different-model",
+            Some("standard"),
+            Default::default(),
+            true,
+            Some(plan.clone()),
+        )
+        .await
+        .err()
+        .expect("a different upstream model must never reuse a public parent");
+    assert!(changed.to_string().contains("CAPABILITY_CONTEXT_REQUIRED"));
     assert!(state
         .admit_share_value_request(
             &context,

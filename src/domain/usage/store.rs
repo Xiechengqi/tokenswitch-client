@@ -431,6 +431,9 @@ pub struct UsageLog {
     pub image_size: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_task_id: Option<String>,
+    /// Local, opaque owner and credential binding for native background Responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_background: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -538,7 +541,8 @@ impl UsageLog {
     }
 
     pub(crate) fn needs_restart_recovery(&self) -> bool {
-        self.is_user_inference()
+        self.openai_background.is_none()
+            && self.is_user_inference()
             && (self.usage_state == UsageState::Pending
                 || self.outcome == UsageOutcome::Pending
                 // Earlier recovery closed Usage but left its stream open.
@@ -1586,6 +1590,7 @@ impl UsageLog {
             image_height: None,
             image_size: None,
             media_task_id: None,
+            openai_background: None,
             media_status: None,
             video_duration_seconds: None,
             video_resolution: None,
@@ -1827,11 +1832,64 @@ pub struct TokenUsage {
     pub credit_usage: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CacheCreationDetails {
-    pub five_minutes: u64,
-    pub one_hour: u64,
+/// Keep the provider's actual TTLs in durable usage. The legacy variant
+/// serializes exactly as before. Only the tariff boundary uses short/long slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum CacheCreationDetails {
+    Anthropic {
+        five_minutes: u64,
+        one_hour: u64,
+    },
+    OpenAi {
+        thirty_minutes: u64,
+        twelve_hours: u64,
+    },
+}
+impl CacheCreationDetails {
+    pub(crate) fn buckets(self) -> (u64, u64) {
+        match self {
+            Self::Anthropic {
+                five_minutes,
+                one_hour,
+            } => (five_minutes, one_hour),
+            Self::OpenAi {
+                thirty_minutes,
+                twelve_hours,
+            } => (thirty_minutes, twelve_hours),
+        }
+    }
+    fn total(self) -> Option<u64> {
+        let (short, long) = self.buckets();
+        short.checked_add(long)
+    }
+    pub(crate) fn checked_add(self, other: Self) -> Option<Self> {
+        let (s, l) = self.buckets();
+        let (a, b) = other.buckets();
+        let (short, long) = (s.checked_add(a)?, l.checked_add(b)?);
+        short.checked_add(long)?;
+        match (self, other) {
+            (Self::Anthropic { .. }, Self::Anthropic { .. }) => Some(Self::Anthropic {
+                five_minutes: short,
+                one_hour: long,
+            }),
+            (Self::OpenAi { .. }, Self::OpenAi { .. }) => Some(Self::OpenAi {
+                thirty_minutes: short,
+                twelve_hours: long,
+            }),
+            _ => None,
+        }
+    }
+    pub(crate) fn pricing(details: Option<Self>, total: u64) -> Option<(u64, u64, u64)> {
+        match details {
+            Some(d) if d.total() == Some(total) => {
+                let (short, long) = d.buckets();
+                Some((short, long, 0))
+            }
+            Some(_) => None,
+            None => Some((0, 0, total)),
+        }
+    }
 }
 
 impl TokenUsage {
@@ -1959,12 +2017,39 @@ pub(crate) fn reported_usage_from_json(
                 ],
             )
         });
-    let cache_creation_details = usage.get("cache_creation").and_then(|detail| {
-        Some(CacheCreationDetails {
-            five_minutes: detail.get("ephemeral_5m_input_tokens")?.as_u64()?,
-            one_hour: detail.get("ephemeral_1h_input_tokens")?.as_u64()?,
+    let openai_ttl = [
+        "/input_tokens_details/cache_write_tokens_details",
+        "/prompt_tokens_details/cache_write_tokens_details",
+    ]
+    .iter()
+    .find_map(|p| usage.pointer(p));
+    let cache_creation_details = if let Some(detail) = openai_ttl {
+        let read = |k: &str| detail.get(k).map_or(Some(0), serde_json::Value::as_u64);
+        read("ttl_30m_tokens").zip(read("ttl_12h_tokens")).and_then(
+            |(thirty_minutes, twelve_hours)| {
+                let object = detail.as_object()?;
+                if object.is_empty()
+                    || object
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "ttl_30m_tokens" | "ttl_12h_tokens"))
+                {
+                    return None;
+                }
+                thirty_minutes.checked_add(twelve_hours)?;
+                Some(CacheCreationDetails::OpenAi {
+                    thirty_minutes,
+                    twelve_hours,
+                })
+            },
+        )
+    } else {
+        usage.get("cache_creation").and_then(|detail| {
+            Some(CacheCreationDetails::Anthropic {
+                five_minutes: detail.get("ephemeral_5m_input_tokens")?.as_u64()?,
+                one_hour: detail.get("ephemeral_1h_input_tokens")?.as_u64()?,
+            })
         })
-    });
+    };
     let cache_creation_tokens = first_u64(usage, &["cache_write_tokens", "cacheWriteTokens"])
         .or_else(|| {
             usage
@@ -2006,7 +2091,11 @@ pub(crate) fn reported_usage_from_json(
             )
         });
     let cache_creation_tokens = cache_creation_tokens
-        .or_else(|| cache_creation_details.and_then(|d| d.five_minutes.checked_add(d.one_hour)));
+        .or_else(|| cache_creation_details.and_then(CacheCreationDetails::total));
+    // An inconsistent breakdown cannot replace an authoritative write total.
+    let cache_creation_details = cache_creation_details.filter(|d| {
+        !matches!(d, CacheCreationDetails::OpenAi { .. }) || d.total() == cache_creation_tokens
+    });
     let semantics = match semantics {
         InputTokenSemantics::Auto => infer_input_token_semantics(usage),
         explicit => explicit,
@@ -2606,7 +2695,7 @@ mod tests {
         assert_eq!(usage.cache_creation_tokens, Some(30));
         assert_eq!(
             usage.cache_creation_details,
-            Some(CacheCreationDetails {
+            Some(CacheCreationDetails::Anthropic {
                 five_minutes: 10,
                 one_hour: 20
             })
@@ -2616,6 +2705,35 @@ mod tests {
         );
         assert!(old.cache_creation_details.is_none());
         assert_eq!(old.cache_creation_tokens, Some(30));
+    }
+
+    #[test]
+    fn public_cache_ttls_do_not_double_count_and_preserve_unknowns() {
+        for (key, input) in [
+            ("input_tokens_details", "input_tokens"),
+            ("prompt_tokens_details", "prompt_tokens"),
+        ] {
+            let mut value = json!({"usage":{(input):12000,"output_tokens":0,(key):{"cached_tokens":4000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}}});
+            let u = usage_from_json(&value);
+            assert_eq!(
+                (u.raw_input_tokens, u.input_tokens, u.cache_creation_tokens),
+                (Some(12000), Some(1000), Some(7000))
+            );
+            assert_eq!(
+                CacheCreationDetails::pricing(u.cache_creation_details, 7000),
+                Some((3000, 4000, 0))
+            );
+            assert_eq!(
+                serde_json::to_value(u.cache_creation_details).unwrap(),
+                json!({"thirtyMinutes":3000,"twelveHours":4000})
+            );
+            value["usage"][key]["cache_write_tokens"] = json!(6000);
+            let u = usage_from_json(&value);
+            assert_eq!(u.input_tokens, Some(2000));
+            assert!(u.cache_creation_details.is_none());
+            value["usage"][key]["cache_write_tokens_details"]["ttl_30m_tokens"] = json!(u64::MAX);
+            assert!(usage_from_json(&value).cache_creation_details.is_none());
+        }
     }
 
     #[test]

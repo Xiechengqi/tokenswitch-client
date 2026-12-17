@@ -113,7 +113,8 @@ async fn codex_r4_http_fallback_records_actual_downstream_write_without_semantic
     let app = axum::Router::new().route("/bridge", axum::routing::get(move |ws: WebSocketUpgrade| {
         let budget = budget.clone();
         let finished = finished.clone();
-        async move { ws.on_upgrade(move |mut socket| async move {
+        async move { ws.on_upgrade(move |socket| async move {
+            let mut socket=ResponsesClient::Socket(Box::new(socket));
             let result = relay_codex_http_fallback_event(&mut socket, &mut CodexWebsocketOutputPatcher::default(),
                 json!({"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"hello"}).to_string(),
                 Some(&budget), None).await;

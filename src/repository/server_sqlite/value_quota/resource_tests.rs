@@ -39,6 +39,10 @@ fn resource_admission<'a>(
             codex_tools: None,
             soft_limit: false,
             codex_tool_billing: false,
+            openai_public: false,
+            public_model: None,
+            public_features: vec![],
+            socket_parent: false,
             text_output_only: false,
             gemini_image_input: false,
             invalid_reason: None,
@@ -1013,4 +1017,29 @@ fn overlapping_hosted_and_plain_attempts_allocate_the_same_window_once() {
         status_in_tx(&tx, &scope, &w).unwrap().used_picos,
         "30000000000"
     );
+}
+
+#[test]
+fn public_tool_price_must_exist_even_for_a_permissive_owner() {
+    let (mut conn, scope, window, quota, revision) = resource_fixture();
+    let tx = conn.transaction().unwrap();
+    let mut admission = resource_admission(
+        &scope,
+        &window,
+        &quota,
+        &revision,
+        "public-key",
+        ("tool.web_search", 1),
+        true,
+    );
+    admission.resource_plan.as_mut().unwrap().openai_public = true;
+    assert!(admit_in_tx(&tx, &admission).is_err());
+    let count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM value_quota_attempts WHERE request_id='public-key'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
 }

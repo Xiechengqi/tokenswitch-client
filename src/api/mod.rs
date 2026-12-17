@@ -863,6 +863,7 @@ fn inference_router(state: ServerState) -> Router<ServerState> {
             "/v1/responses/:id",
             get(proxy_response_resource).delete(proxy_response_resource),
         )
+        .route("/v1/responses/:id/cancel", post(proxy_response_resource))
         .route(
             "/v1/responses/compact",
             post(proxy_codex_responses_compact).get(proxy_codex_responses_compact_ws),
@@ -7414,7 +7415,7 @@ async fn proxy_response_resource(
     Path(id): Path<String>,
 ) -> Result<Response, InferenceApiError> {
     let request = inference_request_id(&headers);
-    proxy::lookup_grok_response(state, headers, id, method == Method::DELETE)
+    proxy::lookup_response(state, headers, id, method)
         .await
         .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request, error))
 }

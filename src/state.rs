@@ -14414,7 +14414,9 @@ impl ServerStateInner {
             .update_usage_log(&request_id, |log| {
                 // A media submission accepts a task. HTTP completion, late cancellation
                 // or a lost response must never replace the worker's durable outcome.
-                if log.provider_type == ProviderType::MuseWeb && log.media_task_id.is_some() {
+                if log.openai_background.is_some()
+                    || log.provider_type == ProviderType::MuseWeb && log.media_task_id.is_some()
+                {
                     return;
                 }
                 // The DeepSeek driver settles generation independently of the downstream HTTP
@@ -25374,13 +25376,13 @@ pub(crate) async fn share_request_log_entry(
         cache_creation_tokens: clamp_u64_to_u32(log.cache_creation_tokens.unwrap_or(0)),
         cache_creation_5m_tokens: if capabilities.is_some_and(|caps| caps.cache_creation_ttl) {
             log.cache_creation_details
-                .and_then(|d| u32::try_from(d.five_minutes).ok())
+                .and_then(|d| u32::try_from(d.buckets().0).ok())
         } else {
             None
         },
         cache_creation_1h_tokens: if capabilities.is_some_and(|caps| caps.cache_creation_ttl) {
             log.cache_creation_details
-                .and_then(|d| u32::try_from(d.one_hour).ok())
+                .and_then(|d| u32::try_from(d.buckets().1).ok())
         } else {
             None
         },
@@ -38015,7 +38017,7 @@ mod tests {
                 input_tokens: Some(10),
                 output_tokens: Some(1),
                 cache_creation_tokens: Some(30),
-                cache_creation_details: Some(CacheCreationDetails {
+                cache_creation_details: Some(CacheCreationDetails::Anthropic {
                     five_minutes: 10,
                     one_hour: 20,
                 }),

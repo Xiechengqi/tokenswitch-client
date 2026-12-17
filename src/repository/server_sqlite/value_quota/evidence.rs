@@ -324,6 +324,10 @@ pub(crate) fn capture_log(
         resource_plan: log.value_resources.as_ref().map(|r| ResourcePlan {
             soft_limit: false,
             codex_tool_billing: false,
+            openai_public: false,
+            public_model: None,
+            public_features: vec![],
+            socket_parent: false,
             codex_tools: None,
             text_output_only: false,
             gemini_image_input: false,

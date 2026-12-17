@@ -961,10 +961,7 @@ fn zen_add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
         cache_read_tokens: add(a.cache_read_tokens, b.cache_read_tokens),
         cache_creation_tokens: add(a.cache_creation_tokens, b.cache_creation_tokens),
         cache_creation_details: match (a.cache_creation_details, b.cache_creation_details) {
-            (Some(a), Some(b)) => Some(crate::domain::usage::store::CacheCreationDetails {
-                five_minutes: a.five_minutes.saturating_add(b.five_minutes),
-                one_hour: a.one_hour.saturating_add(b.one_hour),
-            }),
+            (Some(a), Some(b)) => a.checked_add(b),
             (None, None) => None,
             _ => None,
         },

@@ -472,6 +472,10 @@ pub struct HostedToolReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_credits: Option<String>,
     pub inventory_complete: bool,
+    /// Some public shell_call receipts omit whether a local or hosted
+    /// environment was used. This cannot prove zero on a hosted plan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattributed_shell: bool,
     pub driver: Option<ValueTokens>,
     pub image_tokens: Option<(u64, u64)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

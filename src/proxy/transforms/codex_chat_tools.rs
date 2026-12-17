@@ -89,7 +89,7 @@ struct PendingCall {
     explicit: bool,
 }
 
-fn hosted_chat_tool(tool: &Value) -> bool {
+pub(super) fn hosted_chat_tool(tool: &Value) -> bool {
     super::super::codex_hosted_images::is_tool(tool)
         || tool["type"].as_str().is_some_and(|kind| {
             search_variant(kind) || matches!(kind, "file_search" | "code_interpreter")

@@ -1724,6 +1724,121 @@ pub fn openai_chat_to_codex_oauth_responses(input: &Value) -> Result<Value, Tran
     codex_chat_request(input.clone(), &mut ResponsesToolContext::default())
 }
 
+/// Public Responses shares the reversible call-name table with Codex, but
+/// retains public include fields and Chat's non-strict function defaults.
+pub(super) fn public_chat_request(
+    mut input: Value,
+    context: &mut ResponsesToolContext,
+) -> Result<Value, TransformError> {
+    if input
+        .get("n")
+        .is_some_and(|n| !n.is_null() && n.as_u64() != Some(1))
+    {
+        return Err(TransformError::new(
+            "Responses supports a single Chat choice (n=1)",
+        ));
+    }
+    for field in [
+        "stop",
+        "prediction",
+        "audio",
+        "background",
+        "background_options",
+        "stream_id",
+        "generate",
+    ] {
+        if !input[field].is_null() {
+            return Err(TransformError::new(format!(
+                "Cannot represent Chat parameter {field} on Responses"
+            )));
+        }
+    }
+    if input["modalities"]
+        .as_array()
+        .is_some_and(|m| m.iter().any(|v| v != "text"))
+    {
+        return Err(TransformError::new(
+            "Only text output modalities are supported by the Chat bridge",
+        ));
+    }
+    if let Some(tool_list) = input.get_mut("tools").filter(|v| !v.is_null()) {
+        let list = tool_list
+            .as_array_mut()
+            .ok_or_else(|| TransformError::new("tools must be an array"))?;
+        for tool in list {
+            match tool["type"].as_str() {
+                Some("function") => {
+                    if tool["function"]["strict"].is_null() && tool["strict"].is_null() {
+                        if tool["function"].is_object() {
+                            tool["function"]["strict"] = json!(false);
+                        } else {
+                            tool["strict"] = json!(false);
+                        }
+                    }
+                }
+                Some("custom") => {}
+                _ if codex_chat_tools::hosted_chat_tool(tool) => {}
+                _ => {
+                    return Err(TransformError::new(
+                        "Unsupported Chat tool type for OpenAI Responses",
+                    ))
+                }
+            }
+        }
+    }
+    if !input["functions"].is_null() {
+        if !input["tools"].is_null() {
+            return Err(TransformError::new("Declare tools or functions, not both"));
+        }
+        let functions = input["functions"]
+            .as_array()
+            .ok_or_else(|| TransformError::new("functions must be an array"))?;
+        input["tools"] = Value::Array(
+            functions
+                .iter()
+                .map(|v| json!({"type":"function","function":v,"strict":false}))
+                .collect(),
+        );
+    }
+    if !input["function_call"].is_null() {
+        if !input["tool_choice"].is_null() {
+            return Err(TransformError::new("Conflicting Chat tool selectors"));
+        }
+        input["tool_choice"] = if input["function_call"].is_object() {
+            json!({"type":"function","function":input["function_call"]})
+        } else {
+            input["function_call"].clone()
+        };
+    }
+    let object = input
+        .as_object_mut()
+        .ok_or_else(|| TransformError::new("Chat request must be an object"))?;
+    let extra = [
+        "include",
+        "prompt_cache_retention",
+        "prompt_cache_options",
+        "client_metadata",
+    ]
+    .into_iter()
+    .filter_map(|name| object.remove(name).map(|v| (name, v)))
+    .collect::<Vec<_>>();
+    let verbosity = object.remove("verbosity");
+    let mut wire = codex_chat_request(input, context)?;
+    for (name, value) in extra {
+        wire[name] = value;
+    }
+    if let Some(verbosity) = verbosity.filter(|v| !v.is_null()) {
+        if wire["text"].is_null() {
+            wire["text"] = json!({});
+        }
+        let text = wire["text"]
+            .as_object_mut()
+            .ok_or_else(|| TransformError::new("text must be an object"))?;
+        text.insert("verbosity".into(), verbosity);
+    }
+    Ok(wire)
+}
+
 pub(super) fn codex_chat_request(
     mut input: Value,
     context: &mut ResponsesToolContext,
@@ -8217,6 +8332,26 @@ pub(super) fn openai_responses_usage_from_anthropic_usage(usage: Option<&Value>)
     output
 }
 
+fn copy_public_input_details(usage: Option<&Value>, target: &mut Value) {
+    let Some(details) = usage.and_then(|u| {
+        u.get("input_tokens_details")
+            .or_else(|| u.get("prompt_tokens_details"))
+    }) else {
+        return;
+    };
+    for key in [
+        "cache_write_tokens",
+        "cache_write_tokens_details",
+        "audio_tokens",
+        "image_tokens",
+        "text_tokens",
+    ] {
+        if let Some(value) = details.get(key).filter(|_| target.get(key).is_none()) {
+            target[key] = value.clone();
+        }
+    }
+}
+
 pub(super) fn openai_chat_usage_from_responses_usage(usage: Option<&Value>) -> Value {
     let prompt_tokens = usage_number(usage, &[&["input_tokens"], &["prompt_tokens"]]).unwrap_or(0);
     let completion_tokens =
@@ -8255,6 +8390,7 @@ pub(super) fn openai_chat_usage_from_responses_usage(usage: Option<&Value>) -> V
         output["prompt_tokens_details"]["cached_creation_tokens"] = json!(cache_creation);
         output["prompt_tokens_details"]["cache_write_tokens"] = json!(cache_creation);
     }
+    copy_public_input_details(usage, &mut output["prompt_tokens_details"]);
     if let Some(details) = usage
         .and_then(|usage| usage.get("output_tokens_details"))
         .or_else(|| usage.and_then(|usage| usage.get("completion_tokens_details")))
@@ -8288,6 +8424,7 @@ pub(super) fn openai_responses_usage_from_chat_usage(usage: Option<&Value>) -> V
         );
         output["input_tokens_details"]["cache_write_tokens"] = json!(cache_creation);
     }
+    copy_public_input_details(usage, &mut output["input_tokens_details"]);
     if let Some(details) = usage
         .and_then(|usage| usage.get("completion_tokens_details"))
         .or_else(|| usage.and_then(|usage| usage.get("output_tokens_details")))
@@ -8484,6 +8621,34 @@ fn usage_number(usage: Option<&Value>, paths: &[&[&str]]) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn public_chat_bridge_preserves_tool_contract_and_usage_details() {
+        let mut ctx = ResponsesToolContext::default();
+        let name = "long_function_".repeat(7);
+        let input = json!({"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],
+            "include":["web_search_call.action.sources"],"verbosity":"low","web_search_options":{"search_context_size":"low"},
+            "tools":[{"type":"function","function":{"name":name,"parameters":{"type":"object"}}},{"type":"custom","custom":{"name":"patch"}}],
+            "tool_choice":{"type":"function","function":{"name":name}}});
+        let wire = public_chat_request(input.clone(), &mut ctx).unwrap();
+        assert_eq!(wire["tools"][0]["strict"], false);
+        assert_eq!(wire["tools"][0]["name"], wire["tool_choice"]["name"]);
+        assert!(wire["tools"][0]["name"].as_str().unwrap().len() <= 64);
+        assert_eq!(wire["include"], input["include"]);
+        assert_eq!(wire["tools"][1]["type"], "custom");
+        assert_eq!(wire["text"]["verbosity"], "low");
+        assert_eq!(wire["tools"][2]["search_context_size"], "low");
+        for fields in [
+            json!({"n":2}),
+            json!({"stop":"x"}),
+            json!({"tools":[{"type":"unknown"}]}),
+        ] {
+            assert!(public_chat_request(fields, &mut ctx).is_err());
+        }
+        let usage = json!({"input_tokens":10,"output_tokens":3,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":5,"cache_write_tokens_details":{"ttl_30m_tokens":2,"ttl_12h_tokens":3}}});
+        let chat = openai_chat_usage_from_responses_usage(Some(&usage));
+        let back = openai_responses_usage_from_chat_usage(Some(&chat));
+        assert_eq!(back["input_tokens_details"], usage["input_tokens_details"]);
+    }
     use super::*;
     use crate::domain::usage::store::usage_from_json;
 

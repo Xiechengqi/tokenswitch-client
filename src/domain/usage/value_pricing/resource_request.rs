@@ -113,11 +113,65 @@ fn output_modality(body: &Value, modality: &str) -> bool {
     })
 }
 pub fn resource_request_plan(body: &Value, operation: InferenceOperation) -> ResourcePlan {
-    let body = body
-        .get("request")
-        .or_else(|| body.get("response"))
-        .filter(|value| value.is_object())
-        .unwrap_or(body);
+    build_plan(body, operation, false)
+}
+
+pub(crate) fn public_response_plan(body: &Value, operation: InferenceOperation) -> ResourcePlan {
+    let mut plan = build_plan(body, operation, true);
+    let tool = |kind: &str| {
+        body["tools"]
+            .as_array()
+            .is_some_and(|ts| ts.iter().any(|v| v["type"] == kind))
+    };
+    let video = tool("video_read")
+        || body["input"].as_array().is_some_and(|items| {
+            items.iter().any(|v| {
+                v["type"] == "input_video_reference"
+                    || v["content"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|p| p["type"] == "input_video_reference")
+                    })
+            })
+        });
+    if let Some(limit) = body.get("max_tool_calls").filter(|v| !v.is_null()) {
+        if let Some(count) = limit.as_u64().filter(|n| (1..=1024).contains(n)) {
+            for (key, qty) in &mut plan.quantities {
+                if key.starts_with("tool.") || key.starts_with("image.output") {
+                    *qty = count;
+                }
+            }
+        } else {
+            plan.invalid_reason = Some("invalid max_tool_calls".into());
+        }
+    }
+    if plan.quantities.contains_key("audio.input_token") {
+        plan.public_features.push("audio".into());
+    }
+    if video {
+        plan.public_features.push("video".into());
+        // Decoded video may include audio. There is no per-video_read fee.
+        plan.quantities
+            .entry("audio.input_token".into())
+            .or_insert(AUDIO_TOKEN_BOUND);
+        plan.requires_v2 = true;
+    }
+    if tool("clock") || !body["reasoning"]["experimental"]["persistent"].is_null() {
+        plan.public_features.push("persistent".into());
+    }
+    if body["background"] == true {
+        plan.public_features.push("background".into());
+    }
+    plan
+}
+
+fn build_plan(body: &Value, operation: InferenceOperation, public: bool) -> ResourcePlan {
+    let body = if public {
+        body
+    } else {
+        body.get("request")
+            .or_else(|| body.get("response"))
+            .filter(|value| value.is_object())
+            .unwrap_or(body)
+    };
     let mut plan = ResourcePlan {
         text_tokens: true,
         requires_v2: false,
@@ -274,7 +328,7 @@ pub fn resource_request_plan(body: &Value, operation: InferenceOperation) -> Res
         plan.invalid_reason = Some("invalid candidateCount".into());
     }
     plan.invalid_reason = plan.invalid_reason.or_else(|| {
-        crate::domain::sharing::capability_intent::invalid_control(body).map(str::to_owned)
+        crate::domain::sharing::capability_intent::check_control(body, public).map(str::to_owned)
     });
     plan.operations = crate::domain::sharing::capability_intent::operations(body, operation);
     if plan.gemini_image_input
@@ -489,7 +543,8 @@ impl ResourceUsageObserver {
                 let cached_audio = root
                     .pointer(&format!("{prefix}/cached_tokens_details/audio_tokens"))
                     .and_then(Value::as_u64);
-                if cached_audio.is_none()
+                if total > 0
+                    && cached_audio.is_none()
                     && root
                         .pointer(&format!("{prefix}/cached_tokens"))
                         .and_then(Value::as_u64)
@@ -500,7 +555,12 @@ impl ResourceUsageObserver {
                 }
                 let cached = cached_audio.unwrap_or(0);
                 if let Some(fresh) = total.checked_sub(cached) {
-                    self.counter("audio.input_token", fresh);
+                    // An explicit audio zero is evidence even for video input.
+                    // Keep it distinct from an absent (unknown) audio count.
+                    self.quantities
+                        .entry("audio.input_token".into())
+                        .and_modify(|n| *n = (*n).max(fresh))
+                        .or_insert(fresh);
                 } else {
                     self.overflow = true;
                 }
@@ -535,6 +595,20 @@ impl ResourceUsageObserver {
                 "web_fetch_call" => "tool.web_fetch",
                 "file_search_call" => "tool.file_search",
                 "code_interpreter_call" => "tool.code_execution",
+                "shell_call"
+                    if matches!(
+                        entry.pointer("/environment/type").and_then(Value::as_str),
+                        Some("container_auto" | "container_reference")
+                    ) =>
+                {
+                    "tool.code_execution"
+                }
+                "shell_call" if entry["environment"]["type"] != "local" => {
+                    self.codex_receipt
+                        .get_or_insert_with(Default::default)
+                        .unattributed_shell = true;
+                    continue;
+                }
                 "computer_call" => "tool.computer",
                 "mcp_call" => "tool.mcp",
                 "image_generation_call" => "image.output",
@@ -732,6 +806,46 @@ impl ResourceUsageObserver {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn public_media_and_persistent_controls_stay_profile_scoped() {
+        let body = json!({"input":[{"type":"message","content":[{"type":"input_video_reference","id":"v"}]}],
+            "tools":[{"type":"video_read"},{"type":"clock"}],"background":true});
+        let plan = public_response_plan(&body, InferenceOperation::Responses);
+        assert_eq!(plan.public_features, ["video", "persistent", "background"]);
+        assert!(plan.invalid_reason.is_none());
+        assert_eq!(plan.quantities.len(), 1);
+        assert_eq!(plan.quantities["audio.input_token"], AUDIO_TOKEN_BOUND);
+        assert!(resource_request_plan(&body, InferenceOperation::Responses)
+            .invalid_reason
+            .is_some());
+        let body = json!({"input":[{"type":"function_call_output","output":{"type":"input_video_reference"}}],"tools":[{"type":"shell","environment":{"type":"local"}}]});
+        let plan = public_response_plan(&body, InferenceOperation::Responses);
+        assert!(plan.public_features.is_empty() && plan.operations.is_empty());
+        let update =
+            json!({"input":[{"type":"configuration_update","tools":[{"type":"web_search"}]}]});
+        assert!(public_response_plan(&update, InferenceOperation::Responses)
+            .quantities
+            .contains_key("tool.web_search"));
+    }
+
+    #[test]
+    fn public_zero_audio_and_unattributed_shell_are_distinct_from_paid_calls() {
+        let mut observer = ResourceUsageObserver::default();
+        observer.observe(&json!({"object":"response","status":"completed",
+            "output":[{"id":"s","type":"shell_call"}],
+            "usage":{"input_tokens_details":{"audio_tokens":0,"cached_tokens":7}}}));
+        assert!(!observer.has_positive_usage());
+        let usage = observer.usage().unwrap();
+        assert_eq!(usage.quantities["audio.input_token"], 0);
+        assert!(!usage.estimated);
+        assert!(usage.codex_receipt.unwrap().unattributed_shell);
+        assert!(!usage.quantities.contains_key("tool.code_execution"));
+        observer.observe(&json!({"output":[{"id":"s","type":"shell_call","environment":{"type":"container_auto"}}]}));
+        assert_eq!(
+            observer.usage().unwrap().quantities["tool.code_execution"],
+            1
+        );
+    }
     #[test]
     fn declarations_require_prices_client_schemas_do_not() {
         let plan = resource_request_plan(

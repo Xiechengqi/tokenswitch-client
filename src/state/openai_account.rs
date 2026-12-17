@@ -10,6 +10,8 @@ use crate::domain::providers::{
 use crate::domain::usage::query::openai_account::LocalUsage;
 use serde_json::json;
 use zeroize::Zeroizing;
+pub(crate) mod access;
+mod diagnostics;
 mod vault;
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -55,6 +57,7 @@ struct Slot {
     official: Mutex<Official>,
     // Serializes setup, mutation and synchronization for this provider only.
     gate: AsyncMutex<Option<Setup>>,
+    last_probe: Mutex<Option<Instant>>,
 }
 
 type Slots = BTreeMap<(String, String), Arc<Slot>>;
@@ -126,6 +129,8 @@ impl Accounts {
 pub(crate) enum Action {
     Status,
     Catalog,
+    Probe,
+    Policy,
     Prepare,
     Discover,
     Keys,
@@ -144,6 +149,8 @@ pub(crate) struct Command {
     ciphertext: Option<String>,
     project_id: Option<String>,
     key_id: Option<String>,
+    probe: Option<diagnostics::Probe>,
+    policy: Option<access::Policy>,
 }
 
 fn plan_for(store: &ProviderStore, request: &Command) -> Result<Arc<ProviderRuntimePlan>> {
@@ -305,7 +312,15 @@ impl ServerStateInner {
             .map(|rows| rows.get(id).cloned().unwrap_or_default())
     }
 
-    pub(crate) async fn openai_account_command(&self, request: Command) -> Result<Value> {
+    pub(crate) async fn openai_account_command(
+        self: &Arc<Self>,
+        request: Command,
+    ) -> Result<Value> {
+        if request.action == Action::Probe {
+            return tokio::time::timeout(Duration::from_secs(45), self.run_openai_probe(&request))
+                .await
+                .map_err(|_| "timeout")?;
+        }
         tokio::time::timeout(
             Duration::from_secs(45),
             self.run_openai_account_command(&request, false),
@@ -331,13 +346,20 @@ impl ServerStateInner {
         let result = if request.action == Action::Status {
             let usage = self.local_openai_usage(id).await;
             let enabled = vault::file(dir, id).is_file();
+            let policy = self.openai_access_policy(&plan).await?;
             let official = lock(&slot.official);
             json!({"signals":lock(&slot.signals).current(now()),"local":usage,
+                "capabilities":diagnostics::describe(&plan),"policy":policy,
                 "enabled":enabled,"official":enabled.then_some(&*official)})
         } else {
             let mut setup = slot.gate.try_lock().map_err(|_| "busy")?;
             let store = self.providers.read().await;
             plan_for(&store, request)?;
+            if request.action == Action::Policy {
+                drop(store);
+                let policy = request.policy.as_ref().ok_or("invalid_policy")?;
+                return self.save_openai_access_policy(&plan, policy).await;
+            }
             if request.action == Action::Disable {
                 vault::remove(dir, id)?;
                 *lock(&slot.official) = Official::default();
@@ -465,7 +487,7 @@ impl ServerStateInner {
                     }
                     json!({})
                 }
-                Action::Disable | Action::Status => unreachable!(),
+                Action::Disable | Action::Status | Action::Policy | Action::Probe => unreachable!(),
             }
         };
         let store = self.providers.read().await;
@@ -511,6 +533,8 @@ impl ServerStateInner {
                         ciphertext: None,
                         project_id: None,
                         key_id: None,
+                        probe: None,
+                        policy: None,
                     })
                 })
                 .collect::<Vec<_>>()

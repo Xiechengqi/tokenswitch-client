@@ -358,7 +358,7 @@ async fn openai_api_catalog_state() -> ServerState {
                     "modelMapping":{"mode":"passthrough"},
                     "models":[
                         "gpt-5.6-sol",
-                        {"id":"gpt-5.5-pro","capabilities":{"reasoningEfforts":["medium","xhigh"]}}
+                        {"id":"gpt-5.5-pro","capabilities":{"reasoningEfforts":["medium","xhigh"],"tools":false}}
                     ]
                 }),
                 meta: None,
@@ -433,10 +433,16 @@ async fn codex_share_catalog_openai_api_picker_uses_the_public_responses_contrac
         set_openai_catalog_test_origin(&state, &origin).await;
         let menu = signed_catalog_get(&state, "api-menu", SHARE_MENU_PATH, StatusCode::OK).await;
         let rows = menu["models"].as_array().unwrap();
-        assert_eq!(rows.len(), if fixed { 1 } else { 8 });
+        assert_eq!(rows.len(), if fixed { 1 } else { 7 });
         let find = |id: &str| rows.iter().find(|r| r["slug"] == id).unwrap();
         let astra = find("gpt-6.3-astra");
         assert_eq!(astra["slug"], "gpt-6.3-astra");
+        assert_eq!(astra["shell_type"], "shell_command");
+        assert_eq!(astra["input_modalities"], json!(["text", "image", "audio"]));
+        assert_eq!(astra["context_window"], 1_050_000);
+        assert_eq!(astra["max_output_tokens"], 128_000);
+        assert_eq!(astra["apply_patch_tool_type"], "freeform");
+        assert!(!menu_slugs(&menu).contains(&"gpt-5.5-pro-2026-04-23"));
         assert_eq!(astra["default_reasoning_level"], "low");
         assert_eq!(
             astra["supported_reasoning_levels"]
@@ -454,6 +460,8 @@ async fn codex_share_catalog_openai_api_picker_uses_the_public_responses_contrac
             let plain = signed_catalog_get(&state, "api-menu", "/v1/models", StatusCode::OK).await;
             let data = plain["data"].as_array().unwrap();
             let sdk = |id: &str| data.iter().find(|row| row["id"] == id).unwrap();
+            assert_eq!(sdk("gpt-5.6-sol")["supportsTools"], true);
+            assert_eq!(sdk("gpt-5.5-pro")["supportsTools"], false);
             assert_eq!(sdk("gpt-5.6-sol")["defaultReasoningEffort"], "medium");
             assert_eq!(
                 sdk("gpt-5.6-sol")["reasoningEfforts"],
@@ -468,13 +476,17 @@ async fn codex_share_catalog_openai_api_picker_uses_the_public_responses_contrac
                 ("gpt-6.2-sol", "low", "low", "max"),
                 ("gpt-6.1-terra", "medium", "none", "max"),
                 ("gpt-5.4-mini", "none", "none", "xhigh"),
-                ("gpt-5.5-pro-2026-04-23", "high", "medium", "xhigh"),
             ] {
                 let row = find(id);
                 assert_eq!(row["default_reasoning_level"], default);
+                assert_eq!(row["shell_type"], "shell_command");
                 let levels = row["supported_reasoning_levels"].as_array().unwrap();
                 assert_eq!(levels.first().unwrap()["effort"], first);
                 assert_eq!(levels.last().unwrap()["effort"], last);
+            }
+            assert_eq!(find("gpt-4o")["shell_type"], "shell_command");
+            for id in ["gpt-6.3-astra-preview", "gpt-6.2-astra-healthcare"] {
+                assert_eq!(find(id)["shell_type"], "disabled");
             }
             for id in [
                 "gpt-4o",
@@ -498,6 +510,7 @@ async fn codex_share_catalog_openai_api_picker_uses_the_public_responses_contrac
         .find(|row| row["slug"] == "gpt-6.3-astra")
         .unwrap();
     assert_eq!(astra["supported_reasoning_levels"], json!([]));
+    assert_eq!(astra["shell_type"], "disabled");
     assert!(astra["default_reasoning_level"].is_null());
     assert!(menu_slugs(&menu).contains(&"gpt-5-search-api"));
     server.abort();
@@ -1079,7 +1092,11 @@ async fn exercise_released_codex_cli(public_api: bool) {
     })).route("/v1/responses",post(move |Json(input):Json<Value>| {
         let captured=captured.clone();
         async move {
-            captured.lock().unwrap().push((input["model"].clone(), input["reasoning"]["effort"].clone()));
+            let has_shell = input["tools"].as_array().is_some_and(|tools| {
+                tools.iter().any(|tool| tool["type"] == "function"
+                    && matches!(tool["name"].as_str(), Some("exec_command" | "shell_command")))
+            });
+            captured.lock().unwrap().push((input["model"].clone(), input["reasoning"]["effort"].clone(), has_shell));
             let item=json!({"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]});
             let result=json!({"id":"resp_1","object":"response","model":input["model"],"created_at":1,"status":"completed","output":[item],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}});
             let events=[
@@ -1149,8 +1166,10 @@ async fn exercise_released_codex_cli(public_api: bool) {
     if public_api {
         let bytes = run(vec!["debug", "models"]).await;
         let menu: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(menu_slugs(&menu), ["gpt-5.5-pro", "gpt-6.3-astra"]);
-        assert_eq!(menu["models"][1]["default_reasoning_level"], "low");
+        assert_eq!(menu_slugs(&menu), ["gpt-6.3-astra"]);
+        assert_eq!(menu["models"][0]["default_reasoning_level"], "low");
+        // The released CLI canonicalizes the server's shell_command alias.
+        assert_eq!(menu["models"][0]["shell_type"], "unified_exec");
         assert!(selected.lock().unwrap().is_empty());
         let output = run(vec![
             "exec",
@@ -1168,12 +1187,30 @@ async fn exercise_released_codex_cli(public_api: bool) {
         assert_eq!(String::from_utf8_lossy(&output).trim(), "OK");
         assert_eq!(
             *selected.lock().unwrap(),
-            [(json!("gpt-6.3-astra"), json!("low"))]
+            [(json!("gpt-6.3-astra"), json!("low"), true)]
         );
         let usage = state.usage_snapshot().await;
         let log = usage.logs.last().unwrap();
         assert_eq!(log.requested_reasoning_effort.as_deref(), Some("none"));
         assert_eq!(log.effective_reasoning_effort.as_deref(), Some("low"));
+        // Local CLI policy must still be able to withhold command tools.
+        let disabled = run(vec![
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--model",
+            "gpt-6.3-astra",
+            "-c",
+            "features.shell_tool=false",
+            "Reply with OK.",
+        ])
+        .await;
+        assert_eq!(String::from_utf8_lossy(&disabled).trim(), "OK");
+        let calls = selected.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(!calls[1].2);
         proxy.abort();
         upstream.abort();
         return;
@@ -1224,6 +1261,7 @@ async fn exercise_released_codex_cli(public_api: bool) {
     let calls = selected.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, "text-b");
+    assert!(!calls[0].2);
     proxy.abort();
     upstream.abort();
 }

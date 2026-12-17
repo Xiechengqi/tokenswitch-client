@@ -461,7 +461,7 @@ pub fn canonical_service_tier(raw: Option<&str>) -> Option<&'static str> {
             .any(|tier| raw.eq_ignore_ascii_case(tier))
     {
         Some("standard")
-    } else if raw.eq_ignore_ascii_case("priority") {
+    } else if raw.eq_ignore_ascii_case("priority") || raw.eq_ignore_ascii_case("fast") {
         Some("priority")
     } else if raw.eq_ignore_ascii_case("ultrafast") {
         Some("ultrafast")
@@ -1739,6 +1739,7 @@ mod tests {
         ] {
             assert_eq!(canonical_service_tier(raw), Some("standard"), "{raw:?}");
         }
+        assert_eq!(canonical_service_tier(Some("Fast")), Some("priority"));
         assert_eq!(canonical_service_tier(Some("priority")), Some("priority"));
         assert_eq!(canonical_service_tier(Some("flex")), Some("flex"));
         assert_eq!(canonical_service_tier(Some("scale")), None);

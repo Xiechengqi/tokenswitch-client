@@ -296,39 +296,46 @@ async fn value_quota_native_text_surfaces_admit_before_send_and_settle_exactly()
                         }
                         let hosted = Bytes::from(serde_json::to_vec(&hosted).unwrap());
                         if matches!(route, ProxyRoute::CodexChatCompletions) {
-                            // This compatibility adapter does not implement Chat's
-                            // web_search_options. Check the wire body rather than
-                            // claiming a hosted operation survives conversion.
+                            // Public Chat maps web_search_options to a hosted
+                            // Responses tool. The normal ACL must block it.
                             let providers = state.providers_snapshot().await;
                             let runtime_stored =
                                 ProviderExecution::from_store(&providers, stored.clone())
                                     .unwrap()
                                     .runtime_stored_view();
                             let prepared = adapters::adapter_for(app, runtime_stored.provider_type)
-                                .transform_request_for_route(hosted, &runtime_stored, route, None)
+                                .transform_request_for_route(
+                                    hosted.clone(),
+                                    &runtime_stored,
+                                    route,
+                                    None,
+                                )
                                 .unwrap();
                             let outbound: Value = serde_json::from_slice(&prepared.body).unwrap();
                             assert!(outbound.get("web_search_options").is_none());
-                            assert!(crate::domain::sharing::capability_intent::operations(
-                                &outbound,
-                                crate::domain::usage::store::InferenceOperation::Responses
-                            )
-                            .is_empty());
-                        } else {
-                            let error = forward(
-                                state.clone(),
-                                route,
-                                gemini_path.clone(),
-                                headers.clone(),
-                                hosted,
-                            )
-                            .await
-                            .expect_err(&format!("disabled hosted operation: {app:?} {route:?}"));
-                            assert!(
-                                error.status.is_client_error(),
-                                "{app:?} {route:?}: {error:?}"
+                            assert_eq!(
+                                crate::domain::sharing::capability_intent::operations(
+                                    &outbound,
+                                    crate::domain::usage::store::InferenceOperation::Responses
+                                ),
+                                vec![
+                                    crate::domain::sharing::capabilities::ShareOperation::WebSearch
+                                ]
                             );
                         }
+                        let error = forward(
+                            state.clone(),
+                            route,
+                            gemini_path.clone(),
+                            headers.clone(),
+                            hosted,
+                        )
+                        .await
+                        .expect_err(&format!("disabled hosted operation: {app:?} {route:?}"));
+                        assert!(
+                            error.status.is_client_error(),
+                            "{app:?} {route:?}: {error:?}"
+                        );
                         assert_eq!(
                             calls.load(Ordering::SeqCst),
                             0,
@@ -424,7 +431,23 @@ async fn value_quota_native_text_surfaces_admit_before_send_and_settle_exactly()
                         server.abort();
                         continue;
                     }
-                    assert_eq!(status.observed_picos, "18000000000", "{label}");
+                    if profile == "codex.openai_api_key" {
+                        // Keep the actual tariff amount and independently cap
+                        // the personal balance debit. No subscription tariff.
+                        let db = rusqlite::Connection::open(
+                            crate::repository::server_sqlite::database_path(&state.config_dir),
+                        )
+                        .unwrap();
+                        let gross: String = db.query_row(
+                            "SELECT gross_picos FROM value_quota_tool_charges WHERE evidence_json IS NULL",
+                            [],
+                            |r| r.get(0),
+                        ).unwrap();
+                        assert_eq!(gross, "18000000000", "{label}");
+                        assert_eq!(status.observed_picos, "100000000", "{label}");
+                    } else {
+                        assert_eq!(status.observed_picos, "18000000000", "{label}");
+                    }
                     assert_eq!(status.pending_risk_picos, "0", "{label}");
                     assert_eq!(status.metering_status, "observed", "{label}");
                     // A soft-limit overshoot is settled exactly; the next request must

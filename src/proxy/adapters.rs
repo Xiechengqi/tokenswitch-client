@@ -1451,6 +1451,8 @@ fn transform_body_for_upstream_with_context(
         (AppKind::Codex, UpstreamFormat::OpenAiResponses) => {
             if input.get("input").is_some() {
                 Ok(input)
+            } else if super::codex_models::openai_api::fixed(stored) {
+                transforms::public_chat_request(input, tool_context)
             } else if stored.provider_type == ProviderType::CodexOAuth {
                 transforms::codex_chat_request(input, tool_context)
             } else if stored.provider_type == ProviderType::GrokOAuth {
@@ -1637,7 +1639,8 @@ fn transform_response_for_downstream(
         (UpstreamFormat::OpenAiResponses, UpstreamFormat::OpenAiChat) => {
             transforms::responses_to_chat_with_provider_tools(
                 &input,
-                stored.provider_type == ProviderType::CodexOAuth,
+                stored.provider_type == ProviderType::CodexOAuth
+                    || super::codex_models::openai_api::fixed(stored),
                 &responses_tool_context.codex_chat,
                 grok_search,
             )

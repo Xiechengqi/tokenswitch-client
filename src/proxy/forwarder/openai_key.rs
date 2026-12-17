@@ -72,6 +72,19 @@ pub(super) fn effort(body: &Value) -> Option<String> {
     .then(|| effort.to_owned())
 }
 
+pub(super) fn tier(body: &Value) -> Option<String> {
+    controls(body)
+        .rev()
+        .find_map(|c| c["service_tier"].as_str())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        })
+        .map(str::to_owned)
+}
+
 fn normalize_control(value: &mut Value, model: openai_api::Model) -> bool {
     match model {
         openai_api::Model::Reasoning { levels, .. } => {
@@ -114,8 +127,127 @@ fn normalize_cli_efforts(body: &mut Value) -> bool {
     changed
 }
 
-/// Inspect the adapter's existing parsed input. Only parse the outgoing
-/// request again when the final model may need a compatibility correction.
+/// Validate only protocol controls on the final wire model. Tool arguments,
+/// metadata and function outputs are untrusted user data, never configuration.
+pub(super) fn validate_wire(body: &Value, websocket: bool) -> Result<(), ProxyError> {
+    if body
+        .get("background")
+        .is_some_and(|v| !v.is_null() && !v.is_boolean())
+        || body.get("generate").is_some_and(|v| !v.is_boolean())
+    {
+        return Err(ProxyError::bad_request(
+            "background and generate must be boolean",
+        ));
+    }
+    if !websocket && (!body["stream_id"].is_null() || !body["generate"].is_null()) {
+        return Err(ProxyError::bad_request(
+            "stream_id and generate require WebSocket response.create",
+        ));
+    }
+    if !body["background_options"].is_null()
+        || (body["background"] == true
+            && (websocket || body["stream"] == true || body["store"] == false))
+    {
+        return Err(ProxyError::bad_request(
+            "Background Responses require stored, non-streaming HTTP without background_options",
+        ));
+    }
+    if !body["conversation"].is_null()
+        || body["input"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v["type"] == "item_reference"))
+    {
+        return Err(ProxyError::bad_request(
+            "Use explicit input history or a scoped previous_response_id",
+        ));
+    }
+    let id = body["model"].as_str().unwrap_or_default();
+    if openai_api::lookup(id) == Some(openai_api::Model::ChatOnly) {
+        return Err(ProxyError::bad_request(
+            "Chat-only model does not support Responses",
+        ));
+    }
+    let features = openai_api::features(id);
+    if features.is_some_and(|f| {
+        body["max_output_tokens"]
+            .as_u64()
+            .is_some_and(|n| n > f.output)
+    }) {
+        return Err(ProxyError::bad_request(
+            "max_output_tokens exceeds the model output limit",
+        ));
+    }
+    if features.is_some_and(|f| !f.streaming) && (websocket || body["stream"] == true) {
+        return Err(ProxyError::bad_request(
+            "Selected model requires non-streaming Responses",
+        ));
+    }
+    if features.is_some_and(|f| !f.structured) && body["text"]["format"]["type"] == "json_schema" {
+        return Err(ProxyError::bad_request(
+            "Selected model does not support structured output",
+        ));
+    }
+    let tool = |kind: &str| {
+        body["tools"]
+            .as_array()
+            .is_some_and(|ts| ts.iter().any(|v| v["type"] == kind))
+    };
+    let persistent = &body["reasoning"]["experimental"]["persistent"];
+    if (!persistent.is_null() || tool("clock"))
+        && (!features.is_some_and(|f| f.persistent)
+            || persistent["deadline"] != "24h"
+            || !tool("clock")
+            || controls(body).any(|c| control_effort(c).is_some() || !c["truncation"].is_null())
+            || !body["multi_agent"].is_null()
+            || tool("multi_agent"))
+    {
+        return Err(ProxyError::bad_request("Persistent reasoning requires gpt-6.3-astra, deadline=24h and clock without effort, truncation or multi-agent"));
+    }
+    if tool("video_read") && id != "gpt-6.3-astra" {
+        return Err(ProxyError::bad_request("video_read requires gpt-6.3-astra"));
+    }
+    for control in controls(body) {
+        if !std::ptr::eq(control, body)
+            && !control["reasoning"]["experimental"]["persistent"].is_null()
+        {
+            return Err(ProxyError::bad_request(
+                "Persistent reasoning requires explicit authorization",
+            ));
+        }
+        if id == "gpt-6.3-astra"
+            && (control["service_tier"] == "ultrafast" || control["reasoning"]["mode"] == "pro")
+        {
+            return Err(ProxyError::bad_request(
+                "gpt-6.3-astra does not support service_tier=ultrafast or reasoning.mode=pro",
+            ));
+        }
+        let Some(model) = openai_api::lookup(id) else {
+            continue;
+        };
+        for value in [
+            &control["reasoning"]["effort"],
+            &control["reasoning_effort"],
+        ]
+        .into_iter()
+        .filter(|v| !v.is_null())
+        {
+            let openai_api::Model::Reasoning { levels, .. } = model else {
+                return Err(ProxyError::bad_request(
+                    "Selected model does not support reasoning.effort",
+                ));
+            };
+            if !value.as_str().is_some_and(|s| levels.contains(&s)) {
+                return Err(ProxyError::bad_request(format!(
+                    "Unsupported reasoning.effort for {id}. Supported values are {}",
+                    levels.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The compatibility hint is populated only for recognized non-strict CLI clients.
 #[derive(Default)]
 pub(super) struct CliControls {
     has_reasoning: bool,
@@ -141,7 +273,7 @@ impl CliControls {
         request: &mut adapters::AdapterRequest,
         context: &mut UsageLogContext,
         memory: Option<&RequestMemoryBudget>,
-    ) -> Result<(), ProxyError> {
+    ) -> Result<bool, ProxyError> {
         context.effective_reasoning_effort = context.requested_reasoning_effort.clone();
         let target = request.actual_model.as_deref().or(request.model.as_deref());
         let needs_repair = match target.and_then(openai_api::lookup) {
@@ -151,9 +283,6 @@ impl CliControls {
             Some(openai_api::Model::NonReasoning) => self.has_reasoning,
             _ => false,
         };
-        if !needs_repair {
-            return Ok(());
-        }
         let _working = memory
             .map(|budget| {
                 budget
@@ -165,11 +294,14 @@ impl CliControls {
             })
             .transpose()?;
         let mut wire: Value = serde_json::from_slice(&request.body)?;
-        if normalize_cli_efforts(&mut wire) {
+        if needs_repair && normalize_cli_efforts(&mut wire) {
             request.body = Bytes::from(serde_json::to_vec(&wire)?);
         }
+        validate_wire(&wire, false)?;
         context.effective_reasoning_effort = effort(&wire);
-        Ok(())
+        context.effective_service_tier = tier(&wire);
+        context.client_service_tier = context.effective_service_tier.clone();
+        Ok(wire["background"] == true)
     }
 }
 
@@ -226,7 +358,7 @@ pub(super) fn insert_cache_key(
     Ok(())
 }
 
-fn endpoint(execution: &ProviderExecution) -> Result<String, ProxyError> {
+pub(super) fn endpoint(execution: &ProviderExecution) -> Result<String, ProxyError> {
     if !enabled(execution) {
         return Err(ProxyError::bad_request("OpenAI API Key profile required"));
     }
@@ -307,11 +439,24 @@ pub(super) fn native_frame(
         return Err(ProxyError::bad_request("expected response.create"));
     }
     if let Some(response) = value.get_mut("response") {
-        value = response.take();
-        if !value.is_object() {
+        let mut body = response.take();
+        if !body.is_object() {
             return Err(ProxyError::bad_request("expected a response object"));
         }
-        value["type"] = json!("response.create");
+        // Never drop a warm-up, parent binding or storage control when
+        // flattening a wrapped create. Conflicting controls are ambiguous.
+        for field in ["generate", "previous_response_id", "background", "store"] {
+            if let Some(outer) = value.get(field) {
+                if body.get(field).is_some_and(|inner| inner != outer) {
+                    return Err(ProxyError::bad_request(format!(
+                        "Conflicting {field} controls"
+                    )));
+                }
+                body[field] = outer.clone();
+            }
+        }
+        body["type"] = json!("response.create");
+        value = body;
     }
     if let Some(model) = single {
         value["model"] = json!(model);
@@ -323,6 +468,7 @@ pub(super) fn native_frame(
     if let Some(object) = value.as_object_mut() {
         object.remove("stream");
     }
+    validate_wire(&value, true)?;
     Ok(value.to_string())
 }
 
@@ -336,8 +482,18 @@ pub(super) async fn http_fallback(
     if codex_continuation::has_parent(body)? {
         return Err(ProxyError::codex_parent_unavailable());
     }
+    if body["generate"] == false {
+        return Err(ProxyError::bad_request(
+            "WebSocket warm-up cannot fall back to a billable HTTP generation",
+        ));
+    }
     let mut url = endpoint(execution)?;
     let mut wire = body.clone();
+    if let Some(map) = wire.as_object_mut() {
+        for field in ["type", "stream_id", "generate"] {
+            map.remove(field);
+        }
+    }
     wire["stream"] = json!(true);
     let mut request = adapters::adapter_for(AppKind::Codex, execution.stored.provider_type)
         .transform_request_for_route(
@@ -363,15 +519,16 @@ pub(super) async fn http_fallback(
     )?;
     execution.finalize_outbound_identity(&mut headers)?;
     let sent: Value = serde_json::from_slice(&request.body)?;
+    validate_wire(&sent, false)?;
     let facts = WebsocketGenerationFacts {
         image_summary: None,
         model: codex_model_from_value(&sent),
-        service_tier: sent["service_tier"].as_str().map(str::to_owned),
+        service_tier: tier(&sent),
         estimate: crate::domain::usage::value_pricing::RiskEstimate::from_request(
             request.body.len(),
             Some(&sent),
         ),
-        resources: crate::domain::usage::value_pricing::resource_request_plan(
+        resources: crate::domain::usage::value_pricing::public_response_plan(
             &sent,
             InferenceOperation::Responses,
         ),
@@ -436,10 +593,10 @@ mod tests {
             ],"metadata":{"reasoning_effort":"none"}
         }});
         let wire: Value = serde_json::from_str(
-            &native_frame(&raw.to_string(), Some("gpt-5.5-pro"), true).unwrap(),
+            &native_frame(&raw.to_string(), Some("gpt-5.4-pro"), true).unwrap(),
         )
         .unwrap();
-        assert_eq!(wire["model"], "gpt-5.5-pro");
+        assert_eq!(wire["model"], "gpt-5.4-pro");
         assert_eq!(
             wire["reasoning"],
             json!({"effort":"medium","summary":"auto"})
@@ -481,6 +638,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn final_wire_rejects_only_real_protocol_controls() {
+        for invalid in [
+            json!({"reasoning":{"effort":"none"}}),
+            json!({"input":[{"type":"configuration_update","reasoning_effort":"ultra"}]}),
+            json!({"reasoning":{"mode":"pro"}}),
+            json!({"service_tier":"ultrafast"}),
+            json!({"background":true,"store":false}),
+            json!({"stream_id":"a"}),
+            json!({"generate":false}),
+            json!({"input":[{"type":"item_reference","id":"foreign"}]}),
+        ] {
+            let mut body = invalid;
+            body["model"] = json!("gpt-6.3-astra");
+            assert!(validate_wire(&body, false).is_err(), "{body}");
+        }
+        assert!(validate_wire(&json!({"model":"gpt-6.3-astra","service_tier":"fast","input":[{"type":"function_call_output","output":{"reasoning":{"effort":"none"}}}]}),false).is_ok());
+        assert!(validate_wire(&json!({"model":"gpt-5.5-pro"}), true).is_err());
+        assert!(validate_wire(&json!({"model":"gpt-5.5-pro"}), false).is_ok());
+    }
+    #[test]
+    fn public_persistent_reasoning_requires_one_complete_control_set() {
+        let valid = json!({"model":"gpt-6.3-astra","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}]});
+        assert!(validate_wire(&valid, false).is_ok());
+        for (key, value) in [
+            ("tools", json!([])),
+            ("model", json!("gpt-6.2-sol")),
+            (
+                "input",
+                json!([{"type":"configuration_update","reasoning":{"effort":"high"}}]),
+            ),
+            ("truncation", json!("auto")),
+        ] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            assert!(validate_wire(&bad, false).is_err(), "{key}");
+        }
+        assert_eq!(tier(&json!({"service_tier":"default","input":[{"type":"configuration_update","service_tier":"fast"},{"type":"function_call_output","output":{"service_tier":"ultrafast"}}]})).as_deref(),Some("fast"));
+    }
     #[test]
     fn codex_key_non_reasoning_cleanup_preserves_other_controls_and_data() {
         let mut body = json!({
@@ -530,6 +726,13 @@ mod tests {
             frame,
             json!({"type":"response.create","model":"fixed","input":"hello","temperature":0.3,"store":true})
         );
+        let mut warmup =
+            json!({"type":"response.create","generate":false,"response":{"model":"client"}});
+        let frame: Value =
+            serde_json::from_str(&native_frame(&warmup.to_string(), None, false).unwrap()).unwrap();
+        assert_eq!(frame["generate"], false);
+        warmup["response"]["generate"] = json!(true);
+        assert!(native_frame(&warmup.to_string(), None, false).is_err());
         assert!(validate_turn(
             Some(&json!({"previous_response_id":"another-session"})),
             None

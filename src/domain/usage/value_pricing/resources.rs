@@ -89,6 +89,16 @@ pub struct ResourcePlan {
     pub codex_tool_billing: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub soft_limit: bool,
+    /// Derived only from the bound runtime, never from an input body.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub openai_public: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_features: Vec<String>,
+    /// The bridge validated the parent against this exact physical upstream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub socket_parent: bool,
     /// Executable limits and price dimensions derived from the final outbound request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_tools: Option<super::codex_tools::HostedToolRequest>,

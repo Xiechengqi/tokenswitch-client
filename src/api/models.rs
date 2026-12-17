@@ -533,7 +533,7 @@ pub(in crate::api) fn openai_model_list(
                 max_output_tokens: None,
             };
             if let Some(descriptors) = &public_descriptors {
-                codex::apply_public_efforts(&mut row, provider, descriptors);
+                codex::apply_public_capabilities(&mut row, provider, descriptors);
             }
             models.entry(key).or_insert(row);
         }

@@ -94,7 +94,14 @@ pub(super) fn entries(
             let model = public_api
                 .then(|| openai_api::lookup(&m.upstream_model))
                 .flatten();
-            (model != Some(openai_api::Model::ChatOnly)).then_some((m.id.as_str(), (m, model)))
+            let streaming = model.is_none()
+                || (openai_api::features(&m.upstream_model).is_some_and(|f| f.streaming)
+                    && std::iter::once(&m.raw).chain(config.get(&m.id)).all(|r| {
+                        r["capabilities"]["stream"] != false
+                            && r["supportsStreaming"] != false
+                            && r["supports_streaming"] != false
+                    }));
+            streaming.then_some((m.id.as_str(), (m, model)))
         })
         .collect();
     if let Some(target) = fixed {

@@ -5,7 +5,10 @@ pub(crate) mod grok_resources;
 pub(crate) mod grok_voice;
 pub(crate) mod muse_cli;
 pub(crate) mod muse_web;
+pub(crate) mod openai_background;
 mod openai_key;
+mod openai_streams;
+use super::execution::transport::ResponsesClient;
 use super::sse_transport::replace_first_sse_data_payload;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
@@ -3277,6 +3280,7 @@ async fn forward_with_attempt_inner(
                     | ProxyRoute::CodexChatCompletions
             );
         let mut cli_controls = openai_key::CliControls::default();
+        let mut background_scope = None;
         let api_key_session = (route == ProxyRoute::CodexChatCompletions && public_responses)
             .then(|| openai_key::session(&headers, &body))
             .flatten();
@@ -3674,11 +3678,25 @@ async fn forward_with_attempt_inner(
         } else {
             execution.finalize_request(&mut adapter_request)?;
             if public_responses {
-                cli_controls.finalize_effort(
+                let background = cli_controls.finalize_effort(
                     &mut adapter_request,
                     &mut request_context,
                     attempt_context.request_memory(),
                 )?;
+                if background {
+                    if route != ProxyRoute::CodexResponses
+                        || !value_metering
+                        || request_context.is_health_check
+                    {
+                        return Err(ProxyError::bad_request(
+                            "Background processing requires a Share Responses request",
+                        ));
+                    }
+                    background_scope = Some(
+                        openai_background::scope(&state, &execution, &request_context, true)
+                            .await?,
+                    );
+                }
             }
             if execution.driver_is("oauth.kimi_code") {
                 request_context.effective_reasoning_effort =
@@ -4195,9 +4213,19 @@ async fn forward_with_attempt_inner(
                     .map(|facts| facts.estimate)
                     .unwrap_or_default(),
                 value_text_capable,
-                serde_json::from_slice(&adapter_request.body).ok().map(|body| { let mut plan = if execution.driver_is("oauth.openai_codex") {
-                    crate::domain::usage::value_pricing::codex_tools::request_plan(&body, request_context.operation,"http")
-                } else {crate::domain::usage::value_pricing::resource_request_plan(&body, request_context.operation)}; plan.binding_fingerprint = Some(crate::domain::sharing::capability_intent::binding_fingerprint(&execution.plan)); plan }),
+                serde_json::from_slice(&adapter_request.body).ok().map(|body| {
+                    use crate::domain::usage::value_pricing;
+                    let operation = request_context.operation;
+                    let mut plan = if execution.driver_is("oauth.openai_codex") {
+                        value_pricing::codex_tools::request_plan(&body, operation, "http")
+                    } else if public_responses {
+                        value_pricing::public_response_plan(&body, operation)
+                    } else {
+                        value_pricing::resource_request_plan(&body, operation)
+                    };
+                    plan.binding_fingerprint = Some(crate::domain::sharing::capability_intent::binding_fingerprint(&execution.plan));
+                    plan
+                }),
             )
             .await
             .map_err(|error| {
@@ -4415,6 +4443,24 @@ async fn forward_with_attempt_inner(
             }
         };
         // A failed stream may contain a 401 after the upstream already executed the request.
+        if let Some(scope) = background_scope
+            .as_deref()
+            .filter(|_| upstream.status().is_success())
+        {
+            if let Some(guard) = &value_attempt_guard {
+                guard.mark_upstream_status(upstream.status().as_u16());
+            }
+            return Box::pin(openai_background::accepted(
+                &state,
+                &execution,
+                request_context,
+                scope,
+                upstream,
+                value_attempt_guard.take(),
+                final_model.as_deref().unwrap_or(""),
+            ))
+            .await;
+        }
         let muse_in_band = muse_request.is_some() && upstream.status().is_success();
         if let Some((scope, account, _, _)) = muse_request {
             let observation = super::muse::ModelObservation {
@@ -13837,6 +13883,7 @@ fn responses_websocket_http_replay_allowed(
         && (!response_create_committed || matches!(mode, ResponsesWebsocketMode::Grok))
 }
 
+#[derive(Clone)]
 struct ResponsesWebsocketBridgeOptions<'a> {
     strict_compatibility: bool,
     headers: Vec<(String, String)>,
@@ -14213,10 +14260,13 @@ impl ResponsesWebsocketUsageTurn {
             "ws",
         );
         if self.stored.provider_type == ProviderType::Codex {
-            facts.resources = crate::domain::usage::value_pricing::resource_request_plan(
+            facts.service_tier = openai_key::tier(body);
+            facts.resources = crate::domain::usage::value_pricing::public_response_plan(
                 body,
                 self.request_context.operation,
             );
+            facts.resources.socket_parent = facts.resources.continuation
+                && super::codex_models::openai_api::fixed(&self.stored);
         }
         self.admit_generation_with_facts(facts).await
     }
@@ -14887,6 +14937,16 @@ fn bridge_responses_websocket<'a>(
     downstream: WebSocket,
     options: ResponsesWebsocketBridgeOptions<'a>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ProxyError>> + Send + 'a>> {
+    if matches!(options.mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
+        return Box::pin(openai_streams::serve(downstream, options));
+    }
+    bridge_responses_stream(ResponsesClient::Socket(Box::new(downstream)), options)
+}
+
+fn bridge_responses_stream<'a>(
+    downstream: ResponsesClient,
+    options: ResponsesWebsocketBridgeOptions<'a>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ProxyError>> + Send + 'a>> {
     Box::pin(async move {
         let timing = TimingSlot::default();
         timing
@@ -14903,7 +14963,7 @@ fn bridge_responses_websocket<'a>(
 }
 
 async fn bridge_responses_websocket_inner(
-    downstream: WebSocket,
+    downstream: ResponsesClient,
     options: ResponsesWebsocketBridgeOptions<'_>,
     timing_slot: TimingSlot,
 ) -> Result<(), ProxyError> {
@@ -15265,6 +15325,10 @@ async fn bridge_responses_websocket_inner(
                                 )
                                 .await;
                             }
+                            Err(error) if matches!(mode,ResponsesWebsocketMode::OpenAiKey{..}) && error.status.is_client_error()=>{
+                                downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await.map_err(|e|ProxyError::bad_gateway(e.to_string()))?;
+                                continue;
+                            }
                             Err(error) => return Err(error),
                         };
                         let starts_response = responses_websocket_request_starts_response(&message);
@@ -15599,6 +15663,8 @@ async fn bridge_responses_websocket_inner(
                             } else if matches!(mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
                                 turn_context.requested_reasoning_effort = openai_key::effort(requested_response_body);
                                 turn_context.effective_reasoning_effort = openai_key::effort(&effective_response_body);
+                                turn_context.client_service_tier=openai_key::tier(requested_response_body);
+                                turn_context.effective_service_tier=openai_key::tier(&effective_response_body);
                             }
                             if let Some(metadata) = policy_metadata {
                                 apply_codex_policy_metadata(&mut turn_context, metadata);
@@ -15906,7 +15972,7 @@ async fn bridge_responses_websocket_inner(
                             if let (Some(turn), Some(body)) = (active_usage_turn.as_mut(), active_response_body.as_ref()) {
                                 // Paid tools declared on response.create belong to this turn. Explicit
                                 // continuations recover their controls from the admitted response ID.
-                                if !billed_turn {
+                                if !billed_turn && !matches!(mode,ResponsesWebsocketMode::OpenAiKey{..}) {
                                     capability_session_operations.extend(crate::domain::sharing::capability_intent::operations(body,request_context.operation));
                                 }
                                 turn.inherited_operations=capability_session_operations.iter().copied().collect();
@@ -17391,7 +17457,7 @@ enum ResponsesWebsocketSendFailure {
 
 async fn send_responses_upstream_while_serving_downstream(
     upstream: &ResponsesUpstreamWebSocket,
-    downstream: &mut WebSocket,
+    downstream: &mut ResponsesClient,
     message: TungsteniteMessage,
     request_memory: Option<&RequestMemoryBudget>,
     allow_codex_steering: bool,
@@ -18011,7 +18077,7 @@ fn reserve_codex_http_fallback_memory(
 
 #[allow(clippy::too_many_arguments)] // Fallback preserves the active bridge, identity, timeout, and patch state.
 fn run_codex_websocket_http_fallback<'a>(
-    downstream: &'a mut WebSocket,
+    downstream: &'a mut ResponsesClient,
     state: &'a ServerState,
     execution: &'a mut ProviderExecution,
     response_body: &'a Value,
@@ -19171,7 +19237,7 @@ fn run_codex_websocket_http_fallback<'a>(
 
 #[allow(clippy::too_many_arguments)]
 async fn terminate_codex_http_fallback_with_error(
-    downstream: &mut WebSocket,
+    downstream: &mut ResponsesClient,
     state: &ServerState,
     execution: &ProviderExecution,
     output_patcher: &mut CodexWebsocketOutputPatcher,
@@ -19987,7 +20053,7 @@ async fn prepare_codex_responses_websocket_request(
 
 #[allow(clippy::too_many_arguments)] // The relay owns one downstream stream and its request-scoped guards.
 async fn relay_codex_http_fallback_stream(
-    downstream: &mut WebSocket,
+    downstream: &mut ResponsesClient,
     upstream: reqwest::Response,
     policy: CodexHttpRelayPolicy,
     output_patcher: &mut CodexWebsocketOutputPatcher,
@@ -20291,7 +20357,7 @@ async fn relay_codex_http_fallback_stream(
 
 #[allow(clippy::too_many_arguments)] // Keep transport decoding state explicit at the relay boundary.
 async fn relay_codex_http_fallback_transport_items(
-    downstream: &mut WebSocket,
+    downstream: &mut ResponsesClient,
     output_patcher: &mut CodexWebsocketOutputPatcher,
     items: Vec<CodexHttpFallbackTransportItem>,
     pending_lifecycle_payloads: &mut Vec<String>,
@@ -20350,7 +20416,7 @@ async fn relay_codex_http_fallback_transport_items(
 
 #[allow(clippy::too_many_arguments)] // Payload relay applies the same stream, usage, and memory guards.
 async fn relay_codex_http_fallback_payloads(
-    downstream: &mut WebSocket,
+    downstream: &mut ResponsesClient,
     output_patcher: &mut CodexWebsocketOutputPatcher,
     payloads: Vec<String>,
     pending_lifecycle_payloads: &mut Vec<String>,
@@ -20515,7 +20581,7 @@ fn codex_http_fallback_batch_provider_failure(
 }
 
 async fn relay_codex_http_fallback_semantic_event(
-    downstream: &mut WebSocket,
+    downstream: &mut ResponsesClient,
     output_patcher: &mut CodexWebsocketOutputPatcher,
     payload: String,
     pending_lifecycle_payloads: &mut Vec<String>,
@@ -20675,7 +20741,7 @@ fn remember_codex_http_fallback_transport_error_frames(
 }
 
 async fn send_responses_websocket_memory_error_and_close(
-    downstream: &mut WebSocket,
+    downstream: &mut ResponsesClient,
     error: &ProxyError,
 ) {
     let body = websocket_stream_error_body(error.client_message(), error.error_code());
@@ -20689,7 +20755,7 @@ async fn send_responses_websocket_memory_error_and_close(
 }
 
 async fn relay_codex_http_fallback_event(
-    downstream: &mut WebSocket,
+    downstream: &mut ResponsesClient,
     output_patcher: &mut CodexWebsocketOutputPatcher,
     payload: String,
     request_memory: Option<&RequestMemoryBudget>,
@@ -20906,7 +20972,7 @@ fn codex_interrupt_failed_body(id: &str, code: &str, message: &str) -> String {
 
 #[allow(clippy::too_many_arguments)] // Preserve explicit usage/terminal ownership.
 async fn terminate_codex_interrupt_ack_timeout(
-    downstream: &mut WebSocket,
+    downstream: &mut ResponsesClient,
     output_patcher: &mut CodexWebsocketOutputPatcher,
     mode: ResponsesWebsocketMode,
     state: &ServerState,
@@ -21167,7 +21233,7 @@ fn sanitize_openai_capacity_shed_websocket_message(message: &mut TungsteniteMess
 }
 
 async fn send_responses_websocket_message(
-    downstream: &mut WebSocket,
+    downstream: &mut ResponsesClient,
     output_patcher: &mut CodexWebsocketOutputPatcher,
     mode: ResponsesWebsocketMode,
     mut message: TungsteniteMessage,
@@ -21228,7 +21294,7 @@ async fn send_responses_websocket_message(
 
 #[allow(clippy::too_many_arguments)]
 async fn terminate_responses_websocket_without_terminal(
-    downstream: &mut WebSocket,
+    downstream: &mut ResponsesClient,
     output_patcher: &mut CodexWebsocketOutputPatcher,
     mode: ResponsesWebsocketMode,
     state: &ServerState,
@@ -21275,7 +21341,7 @@ async fn terminate_responses_websocket_without_terminal(
 
 #[allow(clippy::too_many_arguments)]
 fn terminate_responses_websocket_with_error<'a>(
-    downstream: &'a mut WebSocket,
+    downstream: &'a mut ResponsesClient,
     output_patcher: &'a mut CodexWebsocketOutputPatcher,
     mode: ResponsesWebsocketMode,
     state: &'a ServerState,
@@ -21459,7 +21525,7 @@ impl CodexWebsocketOutputPatcher {
 
     async fn send_frame(
         &mut self,
-        downstream: &mut WebSocket,
+        downstream: &mut ResponsesClient,
         message: AxumWsMessage,
     ) -> Result<(), axum::Error> {
         let update = self

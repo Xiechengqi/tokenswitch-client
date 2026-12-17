@@ -459,7 +459,7 @@ async fn grok_proxy_compaction_storage_and_context_error_roundtrip() {
             state.clone(),
             headers,
             local.clone(),
-            delete,
+            if delete { Method::DELETE } else { Method::GET },
         ))
     };
     let copy = get(headers.clone(), false).await.unwrap();
