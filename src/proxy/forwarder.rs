@@ -3269,10 +3269,17 @@ async fn forward_with_attempt_inner(
         } else {
             None
         };
-        let api_key_session = (route == ProxyRoute::CodexChatCompletions
-            && openai_key::enabled(&execution))
-        .then(|| openai_key::session(&headers, &body))
-        .flatten();
+        let public_responses = openai_key::enabled(&execution)
+            && matches!(
+                route,
+                ProxyRoute::CodexResponses
+                    | ProxyRoute::CodexResponsesCompact
+                    | ProxyRoute::CodexChatCompletions
+            );
+        let mut cli_controls = openai_key::CliControls::default();
+        let api_key_session = (route == ProxyRoute::CodexChatCompletions && public_responses)
+            .then(|| openai_key::session(&headers, &body))
+            .flatten();
         let mut copilot_inference_plan = None;
         let adapter_request = if execution.driver_is("special.copilot") {
             use crate::domain::accounts::copilot::CopilotEndpoint;
@@ -3349,6 +3356,11 @@ async fn forward_with_attempt_inner(
                         request_context.requested_reasoning_effort =
                             super::claude_oauth::reasoning_effort_for_diagnostics(input)
                                 .map(str::to_owned);
+                    } else if public_responses {
+                        request_context.requested_reasoning_effort = openai_key::effort(input);
+                        if openai_key::cli_compatibility(&headers) {
+                            cli_controls = openai_key::CliControls::inspect(input);
+                        }
                     } else if execution.driver_is("oauth.grok_responses") {
                         request_context.requested_reasoning_effort =
                             super::codex_request_policy::extract_intent(input)
@@ -3661,6 +3673,13 @@ async fn forward_with_attempt_inner(
             )
         } else {
             execution.finalize_request(&mut adapter_request)?;
+            if public_responses {
+                cli_controls.finalize_effort(
+                    &mut adapter_request,
+                    &mut request_context,
+                    attempt_context.request_memory(),
+                )?;
+            }
             if execution.driver_is("oauth.kimi_code") {
                 request_context.effective_reasoning_effort =
                     super::kimi::wire_effort_for_diagnostics(app, &adapter_request.body);
@@ -8237,7 +8256,9 @@ pub(crate) async fn forward_admitted_responses_ws(
         }
     }
     let ws_mode = if openai_key::enabled(&execution) {
-        ResponsesWebsocketMode::OpenAiKey
+        ResponsesWebsocketMode::OpenAiKey {
+            codex_cli: openai_key::cli_compatibility(&headers),
+        }
     } else if execution.driver_is("oauth.grok_responses") {
         ResponsesWebsocketMode::Grok
     } else {
@@ -8252,7 +8273,7 @@ pub(crate) async fn forward_admitted_responses_ws(
         matches!(ws_mode, ResponsesWebsocketMode::Codex) && super::codex_compat::strict(&headers)?;
     let client_headers = if matches!(ws_mode, ResponsesWebsocketMode::Codex) {
         codex_responses_client_headers(&headers)?
-    } else if ws_mode == ResponsesWebsocketMode::OpenAiKey {
+    } else if matches!(ws_mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
         Vec::new()
     } else {
         let mut forwarded = Vec::new();
@@ -13802,7 +13823,7 @@ fn codex_image_format_from_mime(mime_type: &str) -> Result<&'static str, CodexIm
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResponsesWebsocketMode {
-    OpenAiKey,
+    OpenAiKey { codex_cli: bool },
     Codex,
     Grok,
 }
@@ -14739,7 +14760,7 @@ async fn prepare_responses_websocket_target_with_client_headers(
     let accounts = accounts_snapshot_for_execution_auth(state, execution).await?;
     let adapter = adapters::adapter_for(stored.app, stored.provider_type);
     let mut headers = adapter.build_headers(stored.app, &stored, &accounts)?;
-    if mode == ResponsesWebsocketMode::OpenAiKey {
+    if matches!(mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
         return openai_key::websocket_target(execution, &accounts, owned_headers(headers));
     }
     append_codex_oauth_session_headers(&mut headers, session_id);
@@ -15107,7 +15128,7 @@ async fn bridge_responses_websocket_inner(
                                     .flatten()
                             });
                         let raw_starts_response = original_response_body.is_some();
-                        if mode == ResponsesWebsocketMode::OpenAiKey {
+                        if matches!(mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
                             if let Err(error) = openai_key::validate_turn(original_response_body.as_ref(), entry.as_ref()) {
                                 downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await
                                     .map_err(|error| ProxyError::bad_gateway(error.to_string()))?;
@@ -15510,7 +15531,7 @@ async fn bridge_responses_websocket_inner(
                             let requested_response_body = original_response_body
                                 .as_ref()
                                 .unwrap_or(&effective_response_body);
-                            if matches!(mode, ResponsesWebsocketMode::Codex | ResponsesWebsocketMode::OpenAiKey) {
+                            if matches!(mode, ResponsesWebsocketMode::Codex | ResponsesWebsocketMode::OpenAiKey { .. }) {
                                 if let Some(model) = codex_model_from_value(&effective_response_body) {
                                     codex_session_model = Some(model);
                                 }
@@ -15575,6 +15596,9 @@ async fn bridge_responses_websocket_inner(
                             if matches!(mode, ResponsesWebsocketMode::Grok) {
                                 turn_context.requested_reasoning_effort = intent.requested_reasoning_effort.clone();
                                 turn_context.effective_reasoning_effort = super::grok::wire_effort(&effective_response_body);
+                            } else if matches!(mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
+                                turn_context.requested_reasoning_effort = openai_key::effort(requested_response_body);
+                                turn_context.effective_reasoning_effort = openai_key::effort(&effective_response_body);
                             }
                             if let Some(metadata) = policy_metadata {
                                 apply_codex_policy_metadata(&mut turn_context, metadata);
@@ -15895,7 +15919,7 @@ async fn bridge_responses_websocket_inner(
                             }
                         }
                         // A failed socket write can still have reached the upstream.
-                        if starts_response && mode == ResponsesWebsocketMode::OpenAiKey {
+                        if starts_response && matches!(mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
                             response_create_committed = true;
                         }
                         let send_result = {
@@ -16611,7 +16635,7 @@ async fn bridge_responses_websocket_inner(
                                 }
                             }
                         }
-                        if matches!(mode, ResponsesWebsocketMode::Codex | ResponsesWebsocketMode::OpenAiKey) {
+                        if matches!(mode, ResponsesWebsocketMode::Codex | ResponsesWebsocketMode::OpenAiKey { .. }) {
                             if semantic_observation == Some(SemanticObservation::Control) {
                                 let value = serde_json::from_slice::<Value>(websocket_message_payload(&message).expect("control payload"))
                                     .expect("classified control JSON");
@@ -17065,7 +17089,7 @@ async fn bridge_responses_websocket_inner(
                         let terminal = semantic_terminal.is_some()
                             || (semantic_observation.is_none()
                                 && responses_websocket_response_is_terminal(&message));
-                        if matches!(mode, ResponsesWebsocketMode::Codex | ResponsesWebsocketMode::OpenAiKey) && response_in_flight && terminal {
+                        if matches!(mode, ResponsesWebsocketMode::Codex | ResponsesWebsocketMode::OpenAiKey { .. }) && response_in_flight && terminal {
                                 if let (Some(entry), Some(id)) =
                                     (entry.as_mut(), codex_interrupt.response_id())
                                 {
@@ -17877,7 +17901,9 @@ fn websocket_connect_fallback_source(
             StatusCode::UPGRADE_REQUIRED | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_FOUND,
             _,
             _,
-        )) if mode == ResponsesWebsocketMode::OpenAiKey => Some("handshake_unsupported"),
+        )) if matches!(mode, ResponsesWebsocketMode::OpenAiKey { .. }) => {
+            Some("handshake_unsupported")
+        }
         Some((status, _, _)) if status.is_server_error() => Some("handshake_server_error"),
         Some(_) => None,
         None => Some("connect_transport"),
@@ -21644,8 +21670,8 @@ fn transform_responses_websocket_request(
     single_upstream_model: Option<&str>,
     grok_reasoning_capability: Option<&super::grok::GrokReasoningCapability>,
 ) -> Result<Option<String>, ProxyError> {
-    if mode == ResponsesWebsocketMode::OpenAiKey {
-        return openai_key::native_frame(text, single_upstream_model).map(Some);
+    if let ResponsesWebsocketMode::OpenAiKey { codex_cli } = mode {
+        return openai_key::native_frame(text, single_upstream_model, codex_cli).map(Some);
     }
     if matches!(mode, ResponsesWebsocketMode::Codex)
         && serde_json::from_str::<Value>(text)

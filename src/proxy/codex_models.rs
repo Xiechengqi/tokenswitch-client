@@ -1,3 +1,5 @@
+pub(crate) mod openai_api;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};

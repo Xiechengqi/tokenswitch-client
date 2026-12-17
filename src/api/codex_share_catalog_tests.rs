@@ -343,6 +343,166 @@ async fn codex_share_catalog_rechecks_access_after_slow_discovery() {
     }
 }
 
+async fn openai_api_catalog_state() -> ServerState {
+    use crate::domain::providers::credentials::ProviderWriteDraft;
+    let state = catalog_test_state("openai-api-picker");
+    configure_test_router(&state).await;
+    crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+    let stored = state
+        .upsert_provider_draft_command(ProviderWriteDraft {
+            app: AppKind::Codex,
+            provider: Provider {
+                id: "openai-menu".into(),
+                name: "API key".into(),
+                settings_config: json!({
+                    "modelMapping":{"mode":"passthrough"},
+                    "models":[
+                        "gpt-5.6-sol",
+                        {"id":"gpt-5.5-pro","capabilities":{"reasoningEfforts":["medium","xhigh"]}}
+                    ]
+                }),
+                meta: None,
+                category: None,
+                extra: Default::default(),
+            },
+            profile_id: Some(ProfileId::parse("codex.openai_api_key").unwrap()),
+            custom_binding: None,
+            expected_revision: None,
+            client_request_id: None,
+            credential_patches: std::collections::BTreeMap::from([(
+                "/settingsConfig/apiKey".into(),
+                CredentialPatch::Replace {
+                    value: "catalog-fixture".into(),
+                },
+            )]),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    configure_test_share_binding(
+        &state,
+        "api-menu",
+        AppKind::Codex,
+        stored.provider.id,
+        stored.provider_type,
+    )
+    .await;
+    state
+}
+
+async fn set_openai_catalog_test_origin(state: &ServerState, origin: &str) {
+    assert!(origin.starts_with("http://127.0.0.1:"));
+    let mut providers = state.providers_snapshot().await;
+    let mut plan = providers
+        .runtime_plan(AppKind::Codex, "openai-menu")
+        .unwrap()
+        .as_ref()
+        .clone();
+    plan.endpoint = origin.to_owned();
+    Arc::make_mut(&mut providers.runtime_index).insert_plan_for_test(plan);
+    state.replace_provider_store_for_test(providers).await;
+}
+
+#[tokio::test]
+async fn codex_share_catalog_openai_api_picker_uses_the_public_responses_contract() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = Router::new().route(
+        "/v1/models",
+        get(|| async {
+            Json(json!({"object":"list","data":[
+                {"id":"gpt-6.3-astra","object":"model","owned_by":"openai"},
+                {"id":"gpt-6.3-astra-preview","object":"model","owned_by":"openai"},
+                {"id":"gpt-5.5-pro-2026-04-23"},
+                {"id":"gpt-6.2-sol"},
+                {"id":"gpt-6.1-terra"},
+                {"id":"gpt-5.4-mini"},
+                {"id":"gpt-6.2-astra-healthcare"},
+                {"id":"gpt-4o","capabilities":{"reasoningEfforts":["high"]}},
+                {"id":"gpt-5-search-api"},
+                {"id":"gpt-5-search-api-2025-10-14"}
+            ]}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let state = openai_api_catalog_state().await;
+    for fixed in [false, true] {
+        if fixed {
+            set_catalog_policy(&state, "openai-menu", Some("gpt-6.3-astra")).await;
+        }
+        set_openai_catalog_test_origin(&state, &origin).await;
+        let menu = signed_catalog_get(&state, "api-menu", SHARE_MENU_PATH, StatusCode::OK).await;
+        let rows = menu["models"].as_array().unwrap();
+        assert_eq!(rows.len(), if fixed { 1 } else { 8 });
+        let find = |id: &str| rows.iter().find(|r| r["slug"] == id).unwrap();
+        let astra = find("gpt-6.3-astra");
+        assert_eq!(astra["slug"], "gpt-6.3-astra");
+        assert_eq!(astra["default_reasoning_level"], "low");
+        assert_eq!(
+            astra["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["effort"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert!(astra.get("use_responses_lite").is_none());
+        if !fixed {
+            // The SDK list uses configured IDs. Supplementing it must not
+            // advertise those IDs in the independently fetched CLI menu.
+            let plain = signed_catalog_get(&state, "api-menu", "/v1/models", StatusCode::OK).await;
+            let data = plain["data"].as_array().unwrap();
+            let sdk = |id: &str| data.iter().find(|row| row["id"] == id).unwrap();
+            assert_eq!(sdk("gpt-5.6-sol")["defaultReasoningEffort"], "medium");
+            assert_eq!(
+                sdk("gpt-5.6-sol")["reasoningEfforts"],
+                json!(["none", "low", "medium", "high", "xhigh", "max"])
+            );
+            assert_eq!(sdk("gpt-5.5-pro")["defaultReasoningEffort"], "medium");
+            assert_eq!(
+                sdk("gpt-5.5-pro")["reasoningEfforts"],
+                json!(["medium", "xhigh"])
+            );
+            for (id, default, first, last) in [
+                ("gpt-6.2-sol", "low", "low", "max"),
+                ("gpt-6.1-terra", "medium", "none", "max"),
+                ("gpt-5.4-mini", "none", "none", "xhigh"),
+                ("gpt-5.5-pro-2026-04-23", "high", "medium", "xhigh"),
+            ] {
+                let row = find(id);
+                assert_eq!(row["default_reasoning_level"], default);
+                let levels = row["supported_reasoning_levels"].as_array().unwrap();
+                assert_eq!(levels.first().unwrap()["effort"], first);
+                assert_eq!(levels.last().unwrap()["effort"], last);
+            }
+            for id in [
+                "gpt-4o",
+                "gpt-6.3-astra-preview",
+                "gpt-6.2-astra-healthcare",
+            ] {
+                assert_eq!(find(id)["supported_reasoning_levels"], json!([]));
+                assert!(find(id)["default_reasoning_level"].is_null());
+            }
+            assert!(!menu_slugs(&menu)
+                .iter()
+                .any(|id| id.starts_with("gpt-5-search-api")));
+        }
+    }
+    let custom = custom_catalog_with_policy(&origin, json!({"mode":"passthrough"})).await;
+    let menu = signed_catalog_get(&custom, "catalog-share", SHARE_MENU_PATH, StatusCode::OK).await;
+    let astra = menu["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "gpt-6.3-astra")
+        .unwrap();
+    assert_eq!(astra["supported_reasoning_levels"], json!([]));
+    assert!(astra["default_reasoning_level"].is_null());
+    assert!(menu_slugs(&menu).contains(&"gpt-5-search-api"));
+    server.abort();
+}
+
 #[tokio::test]
 async fn codex_share_catalog_devin_fixed_uid_advertises_only_the_executed_effort() {
     let state = catalog_test_state("fixed-devin-uid");
@@ -883,17 +1043,43 @@ async fn codex_share_catalog_native_preserves_rows_scopes_and_conditional_respon
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set TOKENSWITCH_TEST_CODEX_CLI to an installed release binary"]
 async fn released_codex_cli_reads_signed_share_and_selects_cached_model() {
+    exercise_released_codex_cli(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "set TOKENSWITCH_TEST_CODEX_CLI to an installed release binary"]
+async fn released_codex_cli_uses_public_api_picker_and_repairs_saved_none() {
+    exercise_released_codex_cli(true).await;
+}
+
+async fn exercise_released_codex_cli(public_api: bool) {
     let binary = std::env::var("TOKENSWITCH_TEST_CODEX_CLI").expect("Codex binary path");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let state = custom_catalog_state(&format!("http://{}", listener.local_addr().unwrap())).await;
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (state, share_id, catalog_rows) = if public_api {
+        let state = openai_api_catalog_state().await;
+        set_openai_catalog_test_origin(&state, &origin).await;
+        (
+            state,
+            "api-menu",
+            json!([{"id":"gpt-6.3-astra"},{"id":"gpt-5.5-pro"},{"id":"gpt-5-search-api"}]),
+        )
+    } else {
+        (
+            custom_catalog_state(&origin).await,
+            "catalog-share",
+            json!([{"id":"text-a","type":"chat"},{"id":"text-b","type":"chat"}]),
+        )
+    };
     let selected = Arc::new(Mutex::new(Vec::new()));
     let captured = selected.clone();
-    let fixture=Router::new().route("/v1/models",get(|| async {
-        Json(json!({"data":[{"id":"text-a","type":"chat"},{"id":"text-b","type":"chat"}]}))
+    let fixture=Router::new().route("/v1/models",get(move || {
+        let rows = catalog_rows.clone();
+        async move { Json(json!({"data":rows})) }
     })).route("/v1/responses",post(move |Json(input):Json<Value>| {
         let captured=captured.clone();
         async move {
-            captured.lock().unwrap().push(input["model"].as_str().unwrap().to_owned());
+            captured.lock().unwrap().push((input["model"].clone(), input["reasoning"]["effort"].clone()));
             let item=json!({"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]});
             let result=json!({"id":"resp_1","object":"response","model":input["model"],"created_at":1,"status":"completed","output":[item],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}});
             let events=[
@@ -924,8 +1110,7 @@ async fn released_codex_cli_reads_signed_share_and_selects_cached_model() {
                     .unwrap()
                     .push(request.uri().query().unwrap_or("").to_owned());
             }
-            let signed =
-                router_ingress_request(request, "installed-cli", Some("catalog-share")).await;
+            let signed = router_ingress_request(request, "installed-cli", Some(share_id)).await;
             app_router(bound).oneshot(signed).await.unwrap()
         }
     }));
@@ -939,7 +1124,11 @@ async fn released_codex_cli_reads_signed_share_and_selects_cached_model() {
         let mut cmd = tokio::process::Command::new(&binary);
         cmd.env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", cli_dir.as_path())
             .env("CODEX_HOME", cli_dir.as_path())
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1,localhost")
             .env("CATALOG_TEST_KEY", "cli-fixture")
             .current_dir(cli_dir.as_path())
             .args(args)
@@ -957,6 +1146,38 @@ async fn released_codex_cli_reads_signed_share_and_selects_cached_model() {
             output.stdout
         }
     };
+    if public_api {
+        let bytes = run(vec!["debug", "models"]).await;
+        let menu: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(menu_slugs(&menu), ["gpt-5.5-pro", "gpt-6.3-astra"]);
+        assert_eq!(menu["models"][1]["default_reasoning_level"], "low");
+        assert!(selected.lock().unwrap().is_empty());
+        let output = run(vec![
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--model",
+            "gpt-6.3-astra",
+            "-c",
+            "model_reasoning_effort=\"none\"",
+            "Reply with OK.",
+        ])
+        .await;
+        assert_eq!(String::from_utf8_lossy(&output).trim(), "OK");
+        assert_eq!(
+            *selected.lock().unwrap(),
+            [(json!("gpt-6.3-astra"), json!("low"))]
+        );
+        let usage = state.usage_snapshot().await;
+        let log = usage.logs.last().unwrap();
+        assert_eq!(log.requested_reasoning_effort.as_deref(), Some("none"));
+        assert_eq!(log.effective_reasoning_effort.as_deref(), Some("low"));
+        proxy.abort();
+        upstream.abort();
+        return;
+    }
     let version = String::from_utf8(run(vec!["--version"]).await).unwrap();
     for expected_calls in [1, 1, 2] {
         if expected_calls == 2 {
@@ -1000,7 +1221,9 @@ async fn released_codex_cli_reads_signed_share_and_selects_cached_model() {
     ])
     .await;
     assert_eq!(String::from_utf8_lossy(&answer).trim(), "OK");
-    assert_eq!(*selected.lock().unwrap(), ["text-b"]);
+    let calls = selected.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "text-b");
     proxy.abort();
     upstream.abort();
 }

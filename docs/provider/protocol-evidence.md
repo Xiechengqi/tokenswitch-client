@@ -1,5 +1,14 @@
 # Protocol evidence policy
 
+## 2026-12-17 · OpenAI API Key 选模菜单与推理档位
+
+- [公开模型目录](https://developers.openai.com/api/reference/resources/models/methods/list)的模型条目可以只有基础元数据。只读检查发现，修复前的 Codex Share 菜单为 `gpt-6.3-astra` 返回空的 `supported_reasoning_levels` 和空默认值。该账号的公开 Responses 请求收到 `unsupported_value`，明确列出 `low`、`medium`、`high`、`xhigh`、`max` 五个合法档位。
+- 只读核对 [Codex 的 ModelPreset 转换](https://github.com/openai/codex/blob/1d81b7db0f9f5e63556f922043a321676a1ae1a7/codex-rs/protocol/src/openai_models.rs#L1188) 和 [选模逻辑](https://github.com/openai/codex/blob/1d81b7db0f9f5e63556f922043a321676a1ae1a7/codex-rs/tui/src/chatwidget/model_popups.rs#L530)。在本地 HTTPS 回环中，Codex CLI 0.177.3 的 `model/list` 将空菜单解析为默认 `none`，补齐五档和默认值后解析为 `low`。`codex exec` 会把这两种已保存的值分别原样发给 `/v1/responses`。
+- 参考[推理指南](https://developers.openai.com/api/docs/guides/reasoning)、[最新模型指南](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra)及模型卡片，特别是 [5.2 Pro](https://developers.openai.com/api/docs/models/gpt-5.2-pro)、[5.4 Pro](https://developers.openai.com/api/docs/models/gpt-5.4-pro)、[5.5 Pro](https://developers.openai.com/api/docs/models/gpt-5.5-pro)、[5.3 Codex](https://developers.openai.com/api/docs/models/gpt-5.3-codex)、[5.6 Sol](https://developers.openai.com/api/docs/models/gpt-5.6-sol)、[6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra)。已检查的 48 个 ID 含快照，30 个推理模型中有 12 个不接受 `none`、18 个接受，另有 9 个非推理模型。[网页搜索指南](https://developers.openai.com/api/docs/guides/tools-web-search)将 2 个搜索专用 ID 对应到 Chat Completions。7 个医疗变体缺少单独证据，保持原有行为。
+- [固定 API Key 的兼容规则](codex-oauth.md#codex-cli-选模与旧配置兼容)将菜单默认值与旧 `none` 的最低可用替代值分开。默认值属于服务端选模策略。模型 ID 不代表授权，档位表也不证明每个账号都能调用。只对可识别的 Codex CLI 在最终模型确定后处理旧配置。真实请求可能消耗推理 Token。
+- `src/proxy/codex_models/openai_api.rs` 按精确 ID 核对档位。`src/api/codex_share_catalog_tests.rs` 与 `src/api/models/codex.rs` 覆盖签名目录、默认值和显式限制。`src/proxy/forwarder/openai_key.rs` 和 `src/proxy/forwarder/openai_key_tests.rs` 以回环请求核对 HTTP、WebSocket、握手回退、日志和隔离边界。
+- 本机 Codex CLI 0.177.3 的 `model/list` 读取由能力表构造的回环菜单，30 个推理模型的默认值和档位列表均与表中一致。另以 `released_codex_cli_uses_public_api_picker_and_repairs_saved_none` 连接本地签名 Share 和模拟上游，验证 `codex exec` 请求 `gpt-6.3-astra` 并指定 `none` 时，上游只收到一次 `low`，用量日志保留原值和发送值。真实生成复验为 `live_pending`。
+
 ## 2026-12-17 · 固定 OpenAI API Key 账号、费用和额度
 
 - [官方请求头说明](https://developers.openai.com/api/reference/overview)与 [速率限制](https://developers.openai.com/api/docs/guides/rate-limits) 说明了组织、处理耗时及请求和 Token 窗口。仅采集真实上游响应。模型目录只验证可见性，不能据此确认推理授权或预付余额。

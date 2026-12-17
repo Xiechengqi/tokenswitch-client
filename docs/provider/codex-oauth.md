@@ -39,6 +39,28 @@ HTTP 400 明确拒绝请求模型时，用量日志记录上游结构化原因�
 
 ## 固定 OpenAI API Key 的边界
 
+### Codex CLI 选模与旧配置兼容
+
+固定 `codex.openai_api_key` 的 `GET /v1/models?client_version=...` 只为 Share 已可见的模型补充推理档位。普通 `/v1/models` 保留原有配置列表。两处都按映射后的实际模型 ID 匹配[公开 API 能力表](../../src/proxy/codex_models/openai_api.rs)，日期快照逐一列出。CLI 菜单取模型档位、上游声明和本地配置的交集，优先使用交集内的显式默认值，其次使用下表默认值，仍不可用时选择交集内最低档。禁用推理或交集为空时不提供档位。
+
+| 已核实的模型系列 | 菜单默认 | 旧 `none` 的处理 |
+|---|---|---|
+| GPT-6.3 Astra、6.2 Astra、6.2 Sol、6 Astra、5.3 Codex | `low` | `low` |
+| GPT-6.1 Sol | `medium` | `low` |
+| GPT-5.2 Pro、5.4 Pro | `medium` | `medium` |
+| GPT-5.5 Pro | `high` | `medium` |
+| GPT-5.1、5.2、5.4、5.4 mini、5.4 nano | `none` | 保留 |
+| GPT-5.5、5.6 Luna/Terra/Sol、6 Luna/Sol、6.1 Terra | `medium` | 保留 |
+| GPT-4.1、4.1 mini、4o、4o mini | 无 | 移除推理参数 |
+
+`gpt-5-search-api` 和已核实的快照只支持 Chat Completions，Codex Responses 菜单不展示它们。未核实的型号（包括医疗变体）沿用原有行为。能力表不会为账号增加模型授权。
+
+Codex CLI 0.177.3 可能把缺少档位的旧菜单保存成 `model_reasoning_effort = "none"`。Server 仅对可识别的 Codex CLI 请求执行上表兼容处理。识别依据是 `User-Agent` 首个产品标识和可选的 `originator`，只影响兼容行为。普通 SDK、严格模式（`X-Codex-Strict-Compatibility: true`）、自定义供应商和 ChatGPT OAuth 均不应用此修正。Server 不修改客户端配置，不补写缺省推理档位。已开启推理的请求可能消耗推理 Token，可在刷新菜单后重新选档。
+
+该规则覆盖 Responses、Compact、转为 Responses 的 Chat Completions、WebSocket 和握手失败后的 HTTP 回退。只检查请求根字段和 `input` 内直接的 `configuration_update`，保留工具数据。用量记录分别展示请求和实际发送的档位，存在多次更新时以最后一次指定档位为准。
+
+### WebSocket 与图片接口
+
 固定 `codex.openai_api_key` 通过公开 Responses 端点处理 WebSocket。连接只服务当前下游，逐轮检查绑定、模型、权限与额度。父 ID 必须来自这条连接的近期成功轮次。仅在提交生成之前的握手失败且没有父 ID 时允许回退 HTTP，写入失败后不重放。Chat 已有的 `prompt_cache_key` 原样保留，缺失时只根据显式会话与已验证身份生成隔离摘要。单次请求 ID 不参与生成。
 
 图片生成和编辑走公开 Images 接口，使用绑定的 API Key。复用图片输入限制、每次一张、Share 授权、资源计量、JSON 与 SSE 结果处理。不会发出 ChatGPT 账号身份头。自定义兼容供应商保持原有协议。真实上游验收状态为 `live_pending`。

@@ -459,6 +459,12 @@ pub(in crate::api) fn openai_model_list(
             // account's ListAvailableModels response has been validated.
             provider_models.clear();
         }
+        let public_descriptors = provider
+            .resource
+            .profile_id
+            .as_ref()
+            .filter(|id| id.as_str() == crate::domain::providers::openai_account::PROFILE)
+            .map(|_| codex::configured_descriptors(provider));
         for model_id in dedupe_non_empty(provider_models) {
             let capability = (provider.app == AppKind::Codex)
                 .then(|| {
@@ -486,7 +492,7 @@ pub(in crate::api) fn openai_model_list(
                         .collect::<Vec<_>>()
                 });
             let key = format!("{model_id}\u{0}{owned_by}");
-            models.entry(key).or_insert(OpenAiModel {
+            let mut row = OpenAiModel {
                 route_details: Default::default(),
                 gemini_methods: None,
                 id: model_id,
@@ -525,7 +531,11 @@ pub(in crate::api) fn openai_model_list(
                     .or_else(|| claude_capability.map(|capability| capability.context_window)),
                 supports_tools: claude_capability.map(|_| true),
                 max_output_tokens: None,
-            });
+            };
+            if let Some(descriptors) = &public_descriptors {
+                codex::apply_public_efforts(&mut row, provider, descriptors);
+            }
+            models.entry(key).or_insert(row);
         }
     }
     models.into_values().collect()

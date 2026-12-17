@@ -1,5 +1,6 @@
 //! Project the executable catalog of one bound Codex Share into the CLI wire format.
 mod http;
+pub(super) use http::configured_descriptors;
 
 use super::{buddy_share_models, catalog_strings, ApiError, FetchedProviderModel, OpenAiModel};
 use crate::api::{kimi_share_rows, providers};
@@ -11,7 +12,7 @@ use crate::domain::providers::{
     registry::{profile_by_id, provider_registry, CreationPolicy, DriverBinding, ProfileSpec},
     runtime::RuntimeModelPolicy,
 };
-use crate::proxy::{self, provider_ops::ProviderExecution};
+use crate::proxy::{self, codex_models::openai_api, provider_ops::ProviderExecution};
 use crate::state::ServerState;
 use axum::http::StatusCode;
 use serde_json::{json, Value};
@@ -357,7 +358,7 @@ fn catalog_entries(
         {
             continue;
         }
-        let mut row = descriptor_entry(m, None);
+        let mut row = descriptor_entry(m, None, None);
         if matches!(product, ProviderType::TraeRaw | ProviderType::TraeIntl) {
             row.tools = Some(
                 execution
@@ -444,8 +445,10 @@ fn descriptor_context(raw: &Value) -> Option<u64> {
     .find_map(|path| raw.pointer(path)?.as_u64().filter(|v| *v > 0))
 }
 
-fn descriptor_entry(model: &FetchedProviderModel, configured: Option<&Value>) -> Entry {
-    let sources = std::iter::once(&model.raw).chain(configured);
+fn descriptor_efforts<'a>(
+    sources: impl Iterator<Item = &'a Value> + Clone,
+    public_model: Option<openai_api::Model>,
+) -> (Vec<String>, Option<String>) {
     let mut efforts = sources.clone().filter_map(|raw| {
         if raw["capabilities"]["supportsReasoningEffort"] == false {
             return Some(Vec::new());
@@ -460,10 +463,57 @@ fn descriptor_entry(model: &FetchedProviderModel, configured: Option<&Value>) ->
                     .collect::<Vec<_>>()
             })
     });
-    let mut allowed = efforts.next().unwrap_or_default();
+    let (mut allowed, fallback) = match public_model {
+        Some(openai_api::Model::Reasoning { levels, default }) => (
+            levels.iter().copied().map(str::to_owned).collect(),
+            Some(default),
+        ),
+        Some(openai_api::Model::NonReasoning | openai_api::Model::ChatOnly) => (Vec::new(), None),
+        None => (efforts.next().unwrap_or_default(), None),
+    };
     for subset in efforts {
         allowed.retain(|effort| subset.contains(effort));
     }
+    // Codex interprets a missing default as the literal "none". Respect the
+    // intersection of the declarations before selecting a verified default.
+    let default_effort = sources
+        .clone()
+        .filter_map(|raw| raw["capabilities"]["reasoningDefault"].as_str())
+        .chain(fallback)
+        .find(|value| public_model.is_none() || allowed.iter().any(|effort| effort == *value))
+        .map(str::to_owned)
+        .or_else(|| fallback.and_then(|_| allowed.first().cloned()));
+    (allowed, default_effort)
+}
+
+/// The SDK catalog retains its configured IDs. Use the same public effort
+/// contract as the CLI for each resolved target, even for an alias.
+pub(super) fn apply_public_efforts(
+    row: &mut OpenAiModel,
+    provider: &crate::domain::providers::store::StoredProvider,
+    descriptors: &BTreeMap<String, Value>,
+) {
+    let target = proxy::adapters::responses_catalog_target(provider, &row.id);
+    let Some(model) = openai_api::lookup(&target) else {
+        return;
+    };
+    let (allowed, default) = descriptor_efforts(descriptors.get(&target).into_iter(), Some(model));
+    row.reasoning_efforts = (!allowed.is_empty()).then_some(allowed);
+    if let openai_api::Model::Reasoning { levels, .. } = model {
+        row.route_details.default_reasoning_effort = levels
+            .iter()
+            .copied()
+            .find(|effort| Some(*effort) == default.as_deref());
+    }
+}
+
+fn descriptor_entry(
+    model: &FetchedProviderModel,
+    configured: Option<&Value>,
+    public_model: Option<openai_api::Model>,
+) -> Entry {
+    let sources = std::iter::once(&model.raw).chain(configured);
+    let (allowed, default_effort) = descriptor_efforts(sources.clone(), public_model);
     Entry {
         name: model.display_name.clone().or_else(|| {
             configured
@@ -471,11 +521,7 @@ fn descriptor_entry(model: &FetchedProviderModel, configured: Option<&Value>) ->
                 .map(str::to_owned)
         }),
         efforts: allowed,
-        default_effort: sources.clone().find_map(|raw| {
-            raw["capabilities"]["reasoningDefault"]
-                .as_str()
-                .map(str::to_owned)
-        }),
+        default_effort,
         images: sources
             .clone()
             .filter_map(descriptor_images)
@@ -502,7 +548,7 @@ mod tests {
             raw: json!({"supported_input_types":["TEXT","IMAGE"]}),
         };
         let modalities = |model: &FetchedProviderModel| {
-            descriptor_entry(model, None).render(model.id.clone(), false)["input_modalities"]
+            descriptor_entry(model, None, None).render(model.id.clone(), false)["input_modalities"]
                 .clone()
         };
         assert_eq!(modalities(&model), json!(["text", "image"]));
@@ -522,7 +568,7 @@ mod tests {
             raw: json!({"id":"custom"}),
         };
         let render = |model: &FetchedProviderModel| {
-            descriptor_entry(model, Some(&local)).render(model.id.clone(), false)
+            descriptor_entry(model, Some(&local), None).render(model.id.clone(), false)
         };
         let declared = render(&model);
         assert_eq!(declared["input_modalities"], json!(["text", "image"]));
@@ -540,6 +586,35 @@ mod tests {
             json!([{"effort":"low","description":"low"}])
         );
         assert_eq!(restricted["default_reasoning_level"], "low");
+    }
+
+    #[test]
+    fn codex_share_catalog_api_efforts_respect_explicit_restrictions_and_defaults() {
+        let mut model = FetchedProviderModel {
+            id: "gpt-6.3-astra".into(),
+            upstream_model: "gpt-6.3-astra".into(),
+            display_name: None,
+            raw: json!({"capabilities":{"reasoningEfforts":["none","medium","high","max"]}}),
+        };
+        let public_model = openai_api::lookup(&model.upstream_model);
+        let mut config = json!({"capabilities":{
+            "reasoningEfforts":["low","high","medium","ultra"],"reasoningDefault":"high"
+        }});
+        let row = descriptor_entry(&model, Some(&config), public_model);
+        assert_eq!(row.efforts, ["medium", "high"]);
+        assert_eq!(row.default_effort.as_deref(), Some("high"));
+        config["capabilities"]["reasoningDefault"] = json!("none");
+        let row = descriptor_entry(&model, Some(&config), public_model);
+        assert_eq!(row.default_effort.as_deref(), Some("medium"));
+        for caps in [
+            json!({"supportsReasoningEffort":false}),
+            json!({"reasoningEfforts":[]}),
+        ] {
+            model.raw["capabilities"] = caps;
+            let row = descriptor_entry(&model, Some(&config), public_model);
+            assert!(row.efforts.is_empty());
+            assert!(row.default_effort.is_none());
+        }
     }
 
     #[test]

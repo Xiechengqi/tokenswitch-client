@@ -2,13 +2,14 @@ use super::{descriptor_entry, Entries, FetchedProviderModel, ProviderExecution, 
 use crate::api::models::{model_id_from_value, settings_model_string, string_field};
 use crate::api::providers::ProviderModelsFetchResult;
 use crate::domain::providers::{registry::UpstreamProtocol, runtime::RuntimeModelPolicy};
-use crate::proxy::adapters;
+use crate::proxy::{adapters, codex_models::openai_api};
 use std::collections::BTreeMap;
 
 type Configured = BTreeMap<String, Value>;
 
-fn configured(execution: &ProviderExecution) -> Configured {
-    let stored = &execution.stored;
+pub(in crate::api::models) fn configured_descriptors(
+    stored: &crate::domain::providers::store::StoredProvider,
+) -> Configured {
     let settings = &stored.provider.settings_config;
     let mut targets = BTreeMap::new();
     let catalog = settings
@@ -35,6 +36,13 @@ fn configured(execution: &ProviderExecution) -> Configured {
             }
         }
     }
+    targets
+}
+
+fn configured(execution: &ProviderExecution) -> Configured {
+    let stored = &execution.stored;
+    let settings = &stored.provider.settings_config;
+    let mut targets = configured_descriptors(stored);
     for (_, target) in adapters::responses_catalog_aliases(stored) {
         targets.entry(target).or_default();
     }
@@ -74,17 +82,25 @@ pub(super) fn entries(
     registry_default: Option<&str>,
 ) -> Entries {
     let config = configured(execution);
+    let public_api =
+        execution.plan.profile_id.as_str() == crate::domain::providers::openai_account::PROFILE;
     let eligible: BTreeMap<_, _> = models
         .iter()
         .filter(|m| {
             valid_slug(&m.id) && supports_text(execution, m, config.get(&m.id), registry_default)
         })
-        .map(|m| (m.id.as_str(), m))
+        .filter_map(|m| {
+            // Only supplement an eligible upstream row, never a client alias.
+            let model = public_api
+                .then(|| openai_api::lookup(&m.upstream_model))
+                .flatten();
+            (model != Some(openai_api::Model::ChatOnly)).then_some((m.id.as_str(), (m, model)))
+        })
         .collect();
     if let Some(target) = fixed {
         return eligible
             .get(target)
-            .map(|m| (m.id.clone(), descriptor_entry(m, config.get(&m.id))))
+            .map(|(m, model)| (m.id.clone(), descriptor_entry(m, config.get(&m.id), *model)))
             .into_iter()
             .collect();
     }
@@ -96,8 +112,8 @@ pub(super) fn entries(
         .chain(aliases.iter().map(|(alias, _)| alias.as_str()))
     {
         let target = adapters::responses_catalog_target(&execution.stored, slug);
-        if let Some(m) = eligible.get(target.as_str()).filter(|_| valid_slug(slug)) {
-            let mut row = descriptor_entry(m, config.get(&m.id));
+        if let Some((m, model)) = eligible.get(target.as_str()).filter(|_| valid_slug(slug)) {
+            let mut row = descriptor_entry(m, config.get(&m.id), *model);
             if slug != m.id {
                 row.name = None;
             }

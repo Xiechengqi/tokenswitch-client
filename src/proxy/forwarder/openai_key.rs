@@ -3,14 +3,174 @@
 //! inherits ChatGPT headers, connection pooling or OAuth body rewriting.
 use super::*;
 use crate::domain::providers::runtime::RuntimeAuthRef;
+use crate::proxy::codex_models::openai_api;
 
 pub(super) fn enabled(execution: &ProviderExecution) -> bool {
-    execution.plan.profile_id.as_str() == "codex.openai_api_key"
+    execution.plan.profile_id.as_str() == crate::domain::providers::openai_account::PROFILE
         && execution.driver_is("http.openai_responses")
         && matches!(
             execution.plan.auth_ref,
             RuntimeAuthRef::StaticCredential { .. }
         )
+}
+
+/// A picker compatibility hint only. Never use it to grant access. The
+/// original headers are available before the public WS handshake is built.
+pub(super) fn cli_compatibility(headers: &HeaderMap) -> bool {
+    let Some((product, version)) = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ua| ua.split_ascii_whitespace().next())
+        .and_then(|product| product.split_once('/'))
+    else {
+        return false;
+    };
+    matches!(product, "codex_cli_rs" | "codex-tui" | "codex_exec")
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && headers.get("originator").is_none_or(|origin| {
+            matches!(
+                origin.as_bytes(),
+                b"codex_cli_rs" | b"codex-tui" | b"codex_exec" | b"codex_cli" | b"codex"
+            )
+        })
+        && matches!(crate::proxy::codex_compat::strict(headers), Ok(false))
+}
+
+fn control_effort(value: &Value) -> Option<&str> {
+    value["reasoning"]["effort"]
+        .as_str()
+        .or_else(|| value["reasoning_effort"].as_str())
+}
+
+fn controls(body: &Value) -> impl DoubleEndedIterator<Item = &Value> {
+    std::iter::once(body).chain(
+        body["input"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["type"] == "configuration_update"),
+    )
+}
+
+/// Match the final typed configuration update, without inspecting tool data or
+/// copying arbitrary caller-provided strings into usage logs.
+pub(super) fn effort(body: &Value) -> Option<String> {
+    let effort = controls(body).rev().find_map(control_effort)?;
+    matches!(
+        effort,
+        "none"
+            | "minimal"
+            | "low"
+            | "medium"
+            | "high"
+            | "xhigh"
+            | "max"
+            | "ultra"
+            | "persistent"
+            | "disabled"
+    )
+    .then(|| effort.to_owned())
+}
+
+fn normalize_control(value: &mut Value, model: openai_api::Model) -> bool {
+    match model {
+        openai_api::Model::Reasoning { levels, .. } => {
+            // An empty menu used to persist "none". Pick the least expensive
+            // supported level, not the normal default (e.g. high on 5.5 Pro).
+            if control_effort(value) != Some("none") || levels.contains(&"none") {
+                return false;
+            }
+            move_codex_reasoning_effort_alias(value);
+            value["reasoning"]["effort"] = json!(levels[0]);
+            true
+        }
+        openai_api::Model::NonReasoning => {
+            let Some(object) = value.as_object_mut() else {
+                return false;
+            };
+            let reasoning = object.remove("reasoning");
+            let alias = object.remove("reasoning_effort");
+            reasoning.is_some() || alias.is_some()
+        }
+        openai_api::Model::ChatOnly => false,
+    }
+}
+
+fn normalize_cli_efforts(body: &mut Value) -> bool {
+    let Some(model) = body["model"].as_str().and_then(openai_api::lookup) else {
+        return false;
+    };
+    let mut changed = normalize_control(body, model);
+    if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+        items.retain_mut(|item| {
+            if item["type"] != "configuration_update" || !normalize_control(item, model) {
+                return true;
+            }
+            changed = true;
+            // Drop only an update we just emptied. Other controls survive.
+            item.as_object().is_none_or(|object| object.len() != 1)
+        });
+    }
+    changed
+}
+
+/// Inspect the adapter's existing parsed input. Only parse the outgoing
+/// request again when the final model may need a compatibility correction.
+#[derive(Default)]
+pub(super) struct CliControls {
+    has_reasoning: bool,
+    has_none: bool,
+}
+
+impl CliControls {
+    pub(super) fn inspect(input: &Value) -> Self {
+        let mut hint = Self::default();
+        for value in controls(input) {
+            hint.has_reasoning |=
+                value.get("reasoning").is_some() || value.get("reasoning_effort").is_some();
+            if control_effort(value) == Some("none") {
+                hint.has_none = true;
+                break;
+            }
+        }
+        hint
+    }
+
+    pub(super) fn finalize_effort(
+        self,
+        request: &mut adapters::AdapterRequest,
+        context: &mut UsageLogContext,
+        memory: Option<&RequestMemoryBudget>,
+    ) -> Result<(), ProxyError> {
+        context.effective_reasoning_effort = context.requested_reasoning_effort.clone();
+        let target = request.actual_model.as_deref().or(request.model.as_deref());
+        let needs_repair = match target.and_then(openai_api::lookup) {
+            Some(openai_api::Model::Reasoning { levels, .. }) => {
+                self.has_none && !levels.contains(&"none")
+            }
+            Some(openai_api::Model::NonReasoning) => self.has_reasoning,
+            _ => false,
+        };
+        if !needs_repair {
+            return Ok(());
+        }
+        let _working = memory
+            .map(|budget| {
+                budget
+                    .reserve(
+                        RequestMemoryComponent::NormalizedBody,
+                        crate::proxy::request_memory::json_parse_working_bytes(&request.body),
+                    )
+                    .map_err(|error| error.into_proxy_error())
+            })
+            .transpose()?;
+        let mut wire: Value = serde_json::from_slice(&request.body)?;
+        if normalize_cli_efforts(&mut wire) {
+            request.body = Bytes::from(serde_json::to_vec(&wire)?);
+        }
+        context.effective_reasoning_effort = effort(&wire);
+        Ok(())
+    }
 }
 
 pub(super) fn session(headers: &HeaderMap, body: &[u8]) -> Option<String> {
@@ -136,7 +296,11 @@ pub(super) fn validate_turn(
     Ok(())
 }
 
-pub(super) fn native_frame(text: &str, single: Option<&str>) -> Result<String, ProxyError> {
+pub(super) fn native_frame(
+    text: &str,
+    single: Option<&str>,
+    codex_cli: bool,
+) -> Result<String, ProxyError> {
     let mut value: Value = serde_json::from_str(text)
         .map_err(|_| ProxyError::bad_request("invalid OpenAI response.create frame"))?;
     if value["type"] != "response.create" {
@@ -151,6 +315,10 @@ pub(super) fn native_frame(text: &str, single: Option<&str>) -> Result<String, P
     }
     if let Some(model) = single {
         value["model"] = json!(model);
+    }
+    // The handshake fallback consumes this same normalized response body.
+    if codex_cli {
+        normalize_cli_efforts(&mut value);
     }
     if let Some(object) = value.as_object_mut() {
         object.remove("stream");
@@ -226,6 +394,120 @@ pub(super) async fn http_fallback(
 mod tests {
     use super::*;
     #[test]
+    fn codex_key_cli_gate_excludes_sdk_desktop_and_strict_requests() {
+        let mut headers = HeaderMap::new();
+        assert!(!cli_compatibility(&headers));
+        for ua in [
+            "codex_exec/0.177.3",
+            "codex_cli_rs/0.177.3",
+            "codex-tui/0.177.3",
+        ] {
+            headers.insert("user-agent", ua.parse().unwrap());
+            assert!(cli_compatibility(&headers));
+        }
+        headers.insert("originator", "codex_atlas".parse().unwrap());
+        assert!(!cli_compatibility(&headers));
+        headers.insert("originator", "codex_cli_rs".parse().unwrap());
+        for ua in [
+            "OpenAI/Python 1.0 codex_cli_rs/0.177.3",
+            "codex_vscode/0.177.3",
+            "codex_cli_rs/",
+        ] {
+            headers.insert("user-agent", ua.parse().unwrap());
+            assert!(!cli_compatibility(&headers));
+        }
+        headers.insert(
+            "user-agent",
+            "codex_cli_rs/0.177.3 (Linux; x86) tty".parse().unwrap(),
+        );
+        assert!(cli_compatibility(&headers));
+        headers.insert("x-codex-strict-compatibility", "true".parse().unwrap());
+        assert!(!cli_compatibility(&headers));
+    }
+
+    #[test]
+    fn codex_key_final_model_controls_legacy_effort_and_keeps_unrelated_json() {
+        let raw = json!({"type":"response.create","response":{
+            "model":"gpt-5.4", "reasoning":{"effort":"none","summary":"auto"},
+            "input":[
+              {"type":"configuration_update","reasoning_effort":"none"},
+              {"type":"function_call_output","call_id":"abc","output":{"reasoning":{"effort":"none"}}},
+              {"type":"configuration_update","reasoning":{"effort":"high"}}
+            ],"metadata":{"reasoning_effort":"none"}
+        }});
+        let wire: Value = serde_json::from_str(
+            &native_frame(&raw.to_string(), Some("gpt-5.5-pro"), true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wire["model"], "gpt-5.5-pro");
+        assert_eq!(
+            wire["reasoning"],
+            json!({"effort":"medium","summary":"auto"})
+        );
+        assert_eq!(
+            wire["input"][0],
+            json!({"type":"configuration_update","reasoning":{"effort":"medium"}})
+        );
+        assert_eq!(wire["input"][1], raw["response"]["input"][1]);
+        assert_eq!(wire["metadata"], raw["response"]["metadata"]);
+        assert_eq!(effort(&wire).as_deref(), Some("high"));
+        let mut again = wire.clone();
+        assert!(!normalize_cli_efforts(&mut again));
+        assert_eq!(again, wire);
+        let original = raw["response"].clone();
+        for id in [
+            "gpt-6.3-astra-healthcare",
+            "gpt-5.5-pro-2099-01-01",
+            "gpt-5.4",
+            "gpt-6-sol",
+            "gpt-5.6-terra",
+        ] {
+            let mut body = original.clone();
+            body["model"] = json!(id);
+            let before = body.clone();
+            assert!(!normalize_cli_efforts(&mut body));
+            assert_eq!(body, before);
+        }
+        for val in [
+            json!({}),
+            json!({"reasoning":{"summary":"auto"}}),
+            json!({"reasoning":{"effort":"minimal"}}),
+        ] {
+            let mut body = val;
+            body["model"] = json!("gpt-6.2-sol");
+            let before = body.clone();
+            assert!(!normalize_cli_efforts(&mut body));
+            assert_eq!(body, before);
+        }
+    }
+
+    #[test]
+    fn codex_key_non_reasoning_cleanup_preserves_other_controls_and_data() {
+        let mut body = json!({
+            "model":"gpt-4o-mini-2024-07-18", "reasoning":{"summary":"auto"},
+            "input":[
+                {"type":"configuration_update","reasoning_effort":"none"},
+                {"type":"configuration_update","reasoning":{"effort":"low"},"instructions":"keep"},
+                {"type":"function_call_output","output":{"reasoning":{"effort":"none"}}}
+            ]
+        });
+        let hint = CliControls::inspect(&body);
+        assert!(hint.has_none && hint.has_reasoning);
+        assert_eq!(effort(&body).as_deref(), Some("low"));
+        assert!(normalize_cli_efforts(&mut body));
+        assert_eq!(
+            body,
+            json!({"model":"gpt-4o-mini-2024-07-18","input":[
+                {"type":"configuration_update","instructions":"keep"},
+                {"type":"function_call_output","output":{"reasoning":{"effort":"none"}}}
+            ]})
+        );
+        assert!(effort(&body).is_none());
+        assert!(!CliControls::inspect(&body).has_reasoning);
+        assert!(!normalize_cli_efforts(&mut body));
+    }
+
+    #[test]
     fn codex_public_api_keeps_native_fields_and_does_not_guess_a_session() {
         let mut headers = HeaderMap::new();
         headers.insert("x-client-request-id", "per-request".parse().unwrap());
@@ -242,7 +524,8 @@ mod tests {
         assert_eq!(session(&headers, b"{}").as_deref(), Some("stable"));
         let raw = json!({"type":"response.create","response":{"model":"client","input":"hello","temperature":0.3,"store":true,"stream":false}});
         let frame: Value =
-            serde_json::from_str(&native_frame(&raw.to_string(), Some("fixed")).unwrap()).unwrap();
+            serde_json::from_str(&native_frame(&raw.to_string(), Some("fixed"), false).unwrap())
+                .unwrap();
         assert_eq!(
             frame,
             json!({"type":"response.create","model":"fixed","input":"hello","temperature":0.3,"store":true})
@@ -254,7 +537,7 @@ mod tests {
         .is_err());
         assert!(validate_turn(None, None).is_err());
         assert!(!responses_websocket_http_replay_allowed(
-            ResponsesWebsocketMode::OpenAiKey,
+            ResponsesWebsocketMode::OpenAiKey { codex_cli: false },
             false,
             true
         ));

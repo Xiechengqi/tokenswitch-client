@@ -136,9 +136,92 @@ async fn codex_key_chat_cache_scopes_explicit_sessions_and_preserves_explicit_ke
     upstream.task.abort();
 }
 
+fn codex_key_headers(cli: bool) -> HeaderMap {
+    let mut headers = test_share_headers("key-share");
+    let ua = if cli {
+        "codex_cli_rs/0.177.3 (Linux 6.1; x86_64) xterm"
+    } else {
+        "OpenAI/Python 2.1.0"
+    };
+    headers.insert("user-agent", ua.parse().unwrap());
+    headers
+}
+
+#[tokio::test]
+async fn codex_key_effort_repair_on_http_and_chat_is_scoped_and_logged() {
+    let upstream = codex_images_policy_upstream(
+        StatusCode::OK,
+        codex_r6_completed("r")["response"].to_string(),
+    )
+    .await;
+    let (state, execution) = codex_key_fixture(upstream.endpoint.clone()).await;
+    let cases = [
+        ("gpt-6.3-astra", true, "none", Some("low")),
+        ("gpt-6.2-sol", true, "none", Some("low")),
+        ("gpt-6.2-sol", false, "none", Some("none")),
+        ("gpt-5.5-pro-2026-04-23", true, "none", Some("medium")),
+        ("gpt-6.1-sol", true, "high", Some("high")),
+        ("gpt-5.6-luna", true, "none", Some("none")),
+        ("gpt-4.1", true, "none", None),
+        ("gpt-6.3-astra-healthcare", true, "none", Some("none")),
+    ];
+    let mut count = 0;
+    for route in [
+        ProxyRoute::CodexResponses,
+        ProxyRoute::CodexResponsesCompact,
+        ProxyRoute::CodexChatCompletions,
+    ] {
+        for (model, cli, requested, expected) in cases {
+            let body = if route == ProxyRoute::CodexChatCompletions {
+                json!({"model":model, "messages":[{"role":"user","content":"hello"}], "reasoning_effort":requested})
+            } else {
+                json!({"model":model, "input":"hello", "reasoning":{"effort":requested}})
+            };
+            let response = forward_with_attempt(
+                state.clone(),
+                route,
+                None,
+                codex_key_headers(cli),
+                Bytes::from(body.to_string()),
+                ForwardAttemptContext {
+                    execution: Some(execution.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let _ = collect_response_body(response).await;
+            count += 1;
+            let logs = state.usage_snapshot().await.logs;
+            let log = logs.last().unwrap();
+            assert_eq!(
+                log.requested_reasoning_effort.as_deref(),
+                Some(requested),
+                "{model}"
+            );
+            assert_eq!(
+                log.effective_reasoning_effort.as_deref(),
+                expected,
+                "{model}"
+            );
+            let sent = upstream.captures.lock().unwrap();
+            assert_eq!(sent.len(), count);
+            let wire = &sent.last().unwrap().body;
+            assert_eq!(wire["model"], model);
+            assert_eq!(wire["reasoning"]["effort"].as_str(), expected, "{model}");
+            assert!(wire.get("reasoning_effort").is_none());
+            if expected.is_none() {
+                assert!(wire.get("reasoning").is_none());
+            }
+        }
+    }
+    upstream.task.abort();
+}
+
 #[tokio::test]
 async fn codex_key_websocket_and_handshake_fallback_keep_the_native_contract() {
-    for fallback in [false, true] {
+    for (fallback, cli) in [(false, false), (true, false), (false, true), (true, true)] {
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (state, _) =
             codex_key_fixture(format!("http://{}", upstream.local_addr().unwrap())).await;
@@ -187,14 +270,14 @@ async fn codex_key_websocket_and_handshake_fallback_keep_the_native_contract() {
         let proxy = axum::Router::new().route(
             "/responses",
             axum::routing::get(move |ws: WebSocketUpgrade| async move {
-                forward_codex_responses_ws(state_copy, test_share_headers("key-share"), ws)
+                forward_codex_responses_ws(state_copy, codex_key_headers(cli), ws)
                     .await
                     .unwrap()
             }),
         );
         let server = tokio::spawn(async move { axum::serve(local, proxy).await.unwrap() });
         let (mut client, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        let request = json!({"type":"response.create","model":"gpt-5.4","input":"hi","store":true,"temperature":0.4});
+        let request = json!({"type":"response.create","model":"gpt-6.2-sol","input":"hi","store":true,"temperature":0.4,"reasoning":{"effort":"none"}});
         client
             .send(TungsteniteMessage::Text(request.to_string()))
             .await
@@ -232,7 +315,15 @@ async fn codex_key_websocket_and_handshake_fallback_keep_the_native_contract() {
             }
         }
         let _ = client.close(None).await;
+        let expected = if cli { "low" } else { "none" };
+        let logs = state.usage_snapshot().await.logs;
+        let first = logs.first().unwrap();
+        assert_eq!(first.requested_reasoning_effort.as_deref(), Some("none"));
+        assert_eq!(first.effective_reasoning_effort.as_deref(), Some(expected));
         let calls = seen.lock().unwrap();
+        assert!(calls
+            .iter()
+            .all(|call| call["reasoning"]["effort"] == expected));
         assert_eq!(calls.len(), if fallback { 1 } else { 2 });
         if !fallback {
             assert_eq!(calls[1]["previous_response_id"], "r");
