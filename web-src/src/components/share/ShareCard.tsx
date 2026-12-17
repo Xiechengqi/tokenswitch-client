@@ -117,6 +117,7 @@ export function ShareCard({
     tunnelConfigured,
     tunnelStatus,
   );
+  const standalone = share.personalOnly === undefined;
   const canDelete = share.status === "paused";
 
   const handleCopy = async (value: string, key: string) => {
@@ -244,7 +245,7 @@ export function ShareCard({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {!readOnly && !hideRuntimeActions && canDisable ? (
+            {!readOnly && !hideRuntimeActions && standalone && canDisable ? (
               <Button
                 variant="outline"
                 size="sm"
@@ -254,7 +255,7 @@ export function ShareCard({
                 <Power className="h-4 w-4" />
                 {t("share.disable")}
               </Button>
-            ) : !readOnly && !hideRuntimeActions ? (
+            ) : !readOnly && !hideRuntimeActions && standalone ? (
               <Button
                 variant="outline"
                 size="sm"
@@ -276,7 +277,7 @@ export function ShareCard({
                 {t("share.resetUsage")}
               </Button>
             ) : null}
-            {!readOnly && !hideRuntimeActions ? (
+            {!readOnly && !hideRuntimeActions && standalone ? (
               <Button
                 variant="outline"
                 size="sm"

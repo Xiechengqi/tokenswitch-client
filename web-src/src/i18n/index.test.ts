@@ -136,7 +136,7 @@ describe("i18n resources", () => {
   it("uses the Server Provider creation wording", () => {
     expect(serverZh.providerBundle.stepFamily).toBe("选择类型");
     expect(serverZh.providerBundle.stepSupply).toBe("配置");
-    expect(serverZh.providerBundle.stepShare).toBe("远程分享");
+    expect(serverZh.providerBundle.stepShare).toBe("接入与授权");
     expect(serverZh.providerBundle.categorySubscription).toBe("订阅账号");
     expect(serverZh.providerBundle.categoryApiKey).toBe("API Key");
     expect(serverZh.providerBundle.categoryCustom).toBe("自定义");

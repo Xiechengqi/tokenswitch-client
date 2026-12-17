@@ -115,8 +115,8 @@ afterEach(async () => {
 describe("Client console role parity", () => {
   it.each([
     { state: "empty", bundles: [], shares: [], label: "provider.noProviders" },
-    { state: "populated", bundles: [bundle], shares: [], label: "provider.share.enable" },
-    { state: "sharing", bundles: [bundle], shares: [share], label: "provider.share.sharing" },
+    { state: "populated", bundles: [bundle], shares: [], label: "connection.connect" },
+    { state: "sharing", bundles: [bundle], shares: [share], label: "bundleActions.connected" },
   ])("shows the same $state providers page except for Terminal", async ({ bundles, shares, label }) => {
     await mount("owner", bundles, shares);
     expect(toolbarButton(i18n.t("terminal.nav"))).toBeDefined();
@@ -132,6 +132,24 @@ describe("Client console role parity", () => {
     expect(requests).not.toContain("/web-api/auth/methods");
     if (bundles.length) expect(embeddedAuth.reportTenantProvider).toHaveBeenCalledWith("lease-1");
     else expect(embeddedAuth.reportTenantProvider).not.toHaveBeenCalled();
+  });
+
+  it("keeps destructive actions off the card and offers diagnostics before sync", async () => {
+    for (const state of ["pending", "rejected", "synced"]) {
+      const record = { ...share, routerSync: { status: state } };
+      await mount("owner", [bundle], [record]);
+      const labels = pageContent().buttons;
+      expect(labels).toContain(i18n.t("bundleActions.more"));
+      expect(labels).not.toContain(i18n.t("bundleActions.stop"));
+      expect(labels).not.toContain(i18n.t("bundleActions.clone"));
+      expect(labels).not.toContain(i18n.t("providerBundle.testModel"));
+      if (state === "synced") expect(labels).toContain(i18n.t("connection.connect"));
+      else {
+        expect(labels).not.toContain(i18n.t("connection.connect"));
+        expect(labels).toContain(i18n.t("bundleActions.diagnose"));
+      }
+      expect(requests.some(path => /stream_check_provider|model_test_provider|share-connection/.test(path))).toBe(false);
+    }
   });
 
   it("does not count a retired provider as a configured workspace", async () => {

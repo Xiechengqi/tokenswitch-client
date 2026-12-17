@@ -27,7 +27,9 @@ interface ProviderShareStatusTagProps {
 
 export function ProviderShareStatusTag({ share }: ProviderShareStatusTagProps) {
   const { t } = useTranslation();
-  const status = getProviderCardShareDisplayStatus(share);
+  const phase = getProviderCardShareDisplayStatus(share);
+  const status = phase !== "sharing" ? phase : share.routerSync?.status === "pending"
+    ? "connecting" : share.routerSync && share.routerSync.status !== "synced" ? "connection_error" : phase;
 
   return (
     <span
@@ -36,7 +38,7 @@ export function ProviderShareStatusTag({ share }: ProviderShareStatusTagProps) {
         COMPACT_STATUS_STYLES[status],
       )}
     >
-      {t(`share.displayStatuses.${status}`, {
+      {status === "sharing" ? t("bundleActions.connected") : t(`share.displayStatuses.${status}`, {
         defaultValue: status.replace(/_/g, " "),
       })}
     </span>

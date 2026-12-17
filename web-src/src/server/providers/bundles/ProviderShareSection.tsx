@@ -231,24 +231,8 @@ export const ProviderShareSection = memo(function ProviderShareSection({
               .filter(Boolean)
               .join(" · ")
       }
-      title={t("provider.share.sectionTitle", { defaultValue: "远程分享" })}
+      title={t("provider.share.sectionTitle", { defaultValue: "接入与授权" })}
       icon={<Share2 className="h-4 w-4" />}
-      status={
-        !loading && (
-          <Switch
-            id="bundle-share-enabled"
-            checked={draft.enabled}
-            aria-label={t("provider.share.enableShare", {
-              defaultValue: "启用远程分享",
-            })}
-            disabled={disabled}
-            onCheckedChange={(enabled) => {
-              updateDraft({ enabled });
-              if (enabled) panel.show(true);
-            }}
-          />
-        )
-      }
     >
       {loading ? null : draft.enabled || draft.baseline ? (
         <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2 [&>*]:min-w-0">
@@ -289,6 +273,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
             <div className="flex items-center gap-2">
               <Input
                 id="bundle-share-subdomain"
+                placeholder={t("bundleActions.automatic")}
                 value={draft.subdomain}
                 aria-invalid={slugInvalid}
                 aria-describedby={slugInvalid ? "bundle-share-subdomain-error" : undefined}
@@ -352,6 +337,44 @@ export const ProviderShareSection = memo(function ProviderShareSection({
                 updateDraft({ freeAccess });
               }}
             />
+            <div className="flex items-center justify-between gap-3">
+              <Label htmlFor="bundle-public">{t("bundleActions.publicListing")}</Label>
+              <Switch id="bundle-public" checked={draft.freeAccess || !draft.personalOnly}
+                disabled={disabled || draft.freeAccess}
+                onCheckedChange={(visible) => updateDraft({ personalOnly: !visible })} />
+            </div>
+            <p className="text-xs text-muted-foreground">{t("bundleActions.visibilityHint")}</p>
+            {(draft.freeAccess || !draft.personalOnly || Object.values(draft.userGrants).some(
+              (grant) => grant.role === "shareto" && grant.active !== false,
+            )) && (
+              <Button
+                variant="outline"
+                type="button"
+                size="sm"
+                disabled={disabled || routerManagedEmails.size > 0}
+                onClick={() => {
+                  onAccessErrorDismiss?.();
+                  const retained = Object.entries(draft.userGrants).filter(
+                    ([email, grant]) => grant.role !== "shareto" ||
+                      grant.manager === "routerShareMarket" || email.toLowerCase() === normalizedOwnerEmail,
+                  );
+                  const keep = new Set(retained.map(([email]) => email));
+                  updateDraft({
+                    freeAccess: false,
+                    personalOnly: true,
+                    userGrants: Object.fromEntries(retained),
+                    userUsageEdits: Object.fromEntries(
+                      Object.entries(draft.userUsageEdits).filter(([email]) => keep.has(email)),
+                    ),
+                    userValueUsageInitializations: Object.fromEntries(
+                      Object.entries(draft.userValueUsageInitializations).filter(([email]) => keep.has(email)),
+                    ),
+                  });
+                }}
+              >
+                {t("bundleActions.restorePrivate")}
+              </Button>
+            )}
           </div>
           <div className="space-y-3 border-t border-border-default/70 pt-4 md:col-span-2">
             <ShareSubheading

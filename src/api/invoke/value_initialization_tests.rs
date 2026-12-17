@@ -83,6 +83,12 @@ async fn fixture() -> (ServerState, Value) {
         .unwrap()
         .unwrap();
     crate::state::stop_share_tunnel(&state, &share.id).await;
+    // Model a previously paused Share. Permission and quota edits must
+    // preserve the pause, but cannot initiate it through the Bundle editor.
+    let share = state
+        .mutate_shares_immediate(|store| store.pause(&share.id).unwrap())
+        .await
+        .unwrap();
     command["shareId"] = json!(share.id);
     command["expectedConfigRevision"] = json!(share.config_revision);
     command["enabled"] = json!(false);
@@ -111,7 +117,7 @@ async fn fixture() -> (ServerState, Value) {
 }
 
 #[tokio::test]
-async fn native_bundle_applies_reviewed_permissions_when_pausing_a_share() {
+async fn native_bundle_applies_reviewed_permissions_without_resuming_a_paused_share() {
     let (state, mut command) = fixture().await;
     let config = state.config_snapshot().await;
     state
@@ -278,7 +284,7 @@ async fn native_bundle_opening_usd_usage_is_atomic_replayable_and_never_succeeds
         StatusCode::CONFLICT
     );
     state
-        .delete_share_immediate(&saved.id)
+        .delete_share_immediate_at_revision(&saved.id, saved.config_revision)
         .await
         .unwrap()
         .unwrap();

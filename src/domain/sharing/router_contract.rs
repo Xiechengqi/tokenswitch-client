@@ -619,6 +619,9 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShareDescriptor {
+    /// Absent on legacy Shares. Free access and active listings override discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination_archive_since_ms: Option<i64>,
     pub contract_version: u16,
@@ -1515,6 +1518,7 @@ pub fn descriptor_for_share_with_accounts_and_usage(
             .unwrap_or_else(|| share.id.clone()),
         owner_email: share.owner_email.clone(),
         description: share.description.clone(),
+        personal_only: share.personal_only,
         free_access: share.free_access,
         subdomain: share
             .tunnel_subdomain

@@ -674,6 +674,9 @@ pub struct RouterSharePruneMarker {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharePolicy {
+    /// Absent on legacy Shares. Free access and active listings override discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_only: Option<bool>,
     #[serde(default)]
     pub token_limit: Option<u64>,
     #[serde(default)]
@@ -705,6 +708,7 @@ impl Default for SharePolicy {
             token_limit: None,
             parallel_limit: None,
             expires_at: None,
+            personal_only: None,
             free_access: false,
             allow_personal_credits: false,
             auto_consume_banked_reset: false,
@@ -1335,6 +1339,15 @@ impl ShareStore {
             .as_deref()
             .and_then(|id| self.shares.iter().find(|share| share.id == id))
         {
+            if existing.personal_only.is_some()
+                && (input.enabled == Some(false)
+                    || input.status.as_deref().is_some_and(|s| s != "active")
+                    || input.auto_start == Some(false))
+            {
+                return Err(SharePatchError::Invalid(
+                    "Manage access through the Provider".into(),
+                ));
+            }
             let binding_changed = existing.app != input.app
                 || existing.provider_id != input.provider_id
                 || existing.provider_type != input.provider_type
@@ -1487,6 +1500,7 @@ impl ShareStore {
                 token_limit: input.token_limit,
                 parallel_limit: input.parallel_limit,
                 expires_at: input.expires_at,
+                personal_only: existing_policy.personal_only,
                 free_access: input.free_access.unwrap_or(false),
                 allow_personal_credits: input
                     .allow_personal_credits
@@ -2610,10 +2624,14 @@ impl ShareStore {
                 }
             }
         }
-        share.enabled = enabled;
-        share.status = if enabled { "active" } else { "paused" }.to_string();
-        if enabled {
-            share.last_error = None;
+        // Editing an address or permissions must not resume a blocked Share.
+        // Once the owner corrects a limit, require an explicit resume.
+        if share.status == "active" || share.status == "paused" {
+            share.enabled = enabled;
+            share.status = if enabled { "active" } else { "paused" }.to_string();
+            if enabled {
+                share.last_error = None;
+            }
         }
         crate::domain::sharing::invariants::validate_share_import(&share)?;
         candidate.shares[index] = share;
@@ -2625,10 +2643,20 @@ impl ShareStore {
             applied_at_ms,
             operator,
         )?;
-        let saved = candidate
-            .get(share_id)
-            .cloned()
-            .ok_or(SharePatchError::NotFound)?;
+        let saved = &mut candidate.shares[index];
+        if (saved.status == "expired"
+            && !saved
+                .expires_at
+                .is_some_and(|at| share_expired(at, applied_at_ms)))
+            || (saved.status == "exhausted"
+                && !saved
+                    .token_limit
+                    .is_some_and(|limit| saved.tokens_used >= limit))
+        {
+            saved.status = "paused".into();
+            saved.enabled = false;
+        }
+        let saved = saved.clone();
         *self = candidate;
         Ok(saved)
     }
@@ -3827,19 +3855,6 @@ impl ShareStore {
             mark_share_config_pending(share);
         }
         Some(share.clone())
-    }
-
-    pub fn restore_auto_start(&mut self) -> Vec<Share> {
-        for share in self.shares.iter_mut().filter(|item| item.auto_start) {
-            let changed = share.status != "active" || !share.enabled || share.last_error.is_some();
-            share.status = "active".to_string();
-            share.enabled = true;
-            share.last_error = None;
-            if changed {
-                mark_share_config_pending(share);
-            }
-        }
-        self.shares.clone()
     }
 
     pub fn refresh_runtime_snapshots(

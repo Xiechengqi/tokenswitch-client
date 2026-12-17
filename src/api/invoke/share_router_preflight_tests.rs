@@ -384,10 +384,10 @@ fn upsert_command(share: &Share) -> Value {
         "providerId": share.provider_id,
         "providerType": share.provider_type,
         "bindings": share.bindings,
-        "enabled": false,
-        "status": "paused",
+        "enabled": true,
+        "status": "active",
         "freeAccess": true,
-        "autoStart": false
+        "autoStart": true
     })
 }
 
@@ -907,4 +907,97 @@ async fn a_valid_public_restore_discards_backup_acks_and_publishes_above_the_rou
         *router.access_at_publish.lock().unwrap(),
         vec![(true, true)]
     );
+}
+
+#[tokio::test]
+async fn bundle_personal_discovery_and_confirmed_cleanup() {
+    let state = fixture_state("bundle-personal-access").await;
+    let share = create_bundle_share(&state).await;
+    assert_eq!(share.personal_only, Some(true));
+    assert!(share.enabled && share.auto_start);
+    for command in ["disable_share", "stop_share_tunnel", "delete_share"] {
+        let (status, _) = post_share_save(
+            &state,
+            &format!("/web-api/invoke/{command}"),
+            json!({"shareId":share.id}),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{command}");
+    }
+    assert!(stored_share(&state, &share.id).await.enabled);
+    assert!(state
+        .delete_share_immediate(&share.id)
+        .await
+        .unwrap()
+        .is_err());
+    let mut patch = bundle_command(Some(&share));
+    patch["enabled"] = json!(false);
+    assert!(web_save_provider_bundle_share(&state, &patch, None)
+        .await
+        .is_err());
+    patch["enabled"] = json!(true);
+    patch["personalOnly"] = json!(false);
+    let updated = web_save_provider_bundle_share(&state, &patch, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.personal_only, Some(false));
+    assert!(!updated.free_access);
+    let revision = state
+        .provider_bundle_reference_preview(BUNDLE)
+        .await
+        .unwrap()
+        .revision;
+    assert!(state
+        .delete_provider_bundle_with_share(
+            BUNDLE.into(),
+            revision,
+            Some((share.id.clone(), share.config_revision))
+        )
+        .await
+        .unwrap()
+        .is_err());
+    assert!(state
+        .delete_provider_bundle_with_share(
+            BUNDLE.into(),
+            revision,
+            Some((share.id.clone(), updated.config_revision))
+        )
+        .await
+        .unwrap()
+        .unwrap());
+    assert!(state.shares.read().await.get(&share.id).is_none());
+}
+
+#[tokio::test]
+async fn automatic_access_uses_tenant_identity_and_allocates_one_address() {
+    let state = fixture_state("tenant-personal-access").await;
+    let mut config = state.config_snapshot().await;
+    config.workspace = Some(crate::market_lease::Grant {
+        lease_id: "fixture-lease".into(),
+        buyer_id: None,
+        tenant_email: "buyer@example.test".into(),
+        alias: "tenant-host".into(),
+        expires_at: 4102444800,
+    });
+    state.replace_config(config.clone()).await.unwrap();
+    let mut command = bundle_command(None);
+    command["subdomain"] = json!("");
+    let share = web_save_provider_bundle_share(&state, &command, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(share.owner_email.as_deref(), Some("buyer@example.test"));
+    assert_eq!(share.user_grants.len(), 1);
+    assert!(share.user_grants["buyer@example.test"].active);
+    let web = web_share_json(&config, &share).unwrap();
+    assert!(web["subdomain"]
+        .as_str()
+        .unwrap()
+        .ends_with("--tenant-host"));
+    assert_eq!(web["personalOnly"], true);
+    assert!(web_save_provider_bundle_share(&state, &command, None)
+        .await
+        .is_err());
+    assert_eq!(state.shares.read().await.shares.len(), 1);
 }

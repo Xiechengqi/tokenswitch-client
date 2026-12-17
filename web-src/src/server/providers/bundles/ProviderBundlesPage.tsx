@@ -1,3 +1,5 @@
+import { SavedChecks } from "./SavedChecks";
+import { Dialog,DialogContent,DialogTitle,DialogHeader,DialogDescription,DialogClose } from "@/components/ui/dialog";
 import { ShareConnectionDialog } from "@/components/ShareConnectionDialog";
 import { canConnect } from "@/lib/shareConnection";
 import {
@@ -45,16 +47,7 @@ import {
 } from "@/lib/query";
 import { cn } from "@/lib/utils";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
-import {
-  isProviderShareDeleteConfirmSkipped,
-  setProviderShareDeleteConfirmSkipped,
-} from "@/utils/providerShareDeleteConfirm";
-import { getProviderSharePhase } from "@/utils/shareUtils";
-import {
-  deleteBundleShare,
-  shareForBundle,
-  toggleBundleShare,
-} from "./bundleShare";
+import { enableBundleShare, shareForBundle } from "./bundleShare";
 import { isRetiredBundle } from "./bundleCard";
 import { ProviderBundleCard } from "./ProviderBundleCard";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
@@ -70,7 +63,7 @@ interface ProviderBundlesPageProps {
 
 type BundleEditorRequest =
   | { mode: "create"; familyId?: string }
-  | { mode: "edit"; bundle: ProviderBundleView; initialSection?: "share" | "model" }
+  | { mode: "edit"; bundle: ProviderBundleView; initialSection?: "share" | "model" | "clients" | "repair" }
   | { mode: "duplicate"; bundle: ProviderBundleView };
 
 function SortableProviderBundleCard(
@@ -110,21 +103,21 @@ export function ProviderBundlesPage({
     queryFn: providersApi.getBundles,
   });
   const sharesQuery = useSharesQuery();
-  const [connectionId, setConnectionId] = useState<string>();
-  const connection = sharesQuery.data?.find(item => item.id === connectionId);
+  const [dialog, setDialog] = useState<{ id: string; diagnose?: boolean }>();
+  const active = bundlesQuery.data?.find((item) => item.id === dialog?.id);
+  const connection = active && shareForBundle(sharesQuery.data, active.id);
+  const checks = active && (
+    <SavedChecks key={active.id + ":" + active.revision} bundle={active} dirty={false} />
+  );
   const [awaitingBundle, setAwaitingBundle] = useState<string>();
   const accountsQuery = useManagedAccountsQuery();
   const [editing, setEditing] = useState<BundleEditorRequest | null>(null);
-  const [deleting, setDeleting] = useState<ProviderBundleView | null>(null);
+  const [deleting, setDeleting] = useState<{bundle: ProviderBundleView; share?: ShareRecord} | null>(null);
   const [deletePending, setDeletePending] = useState(false);
   const [sortPending, setSortPending] = useState(false);
   const [sharePendingBundleId, setSharePendingBundleId] = useState<
     string | null
   >(null);
-  const [shareDeleting, setShareDeleting] = useState<{
-    bundle: ProviderBundleView;
-    share: ShareRecord;
-  } | null>(null);
   useEffect(() => {
     if (!bundlesQuery.data) return;
     const url = new URL(window.location.href);
@@ -211,84 +204,27 @@ export function ProviderBundlesPage({
     [bundles, queryClient, sortPending, t],
   );
 
-  const handleToggleShare = async (bundle: ProviderBundleView) => {
+  const handlePrepareAccess = async (bundle: ProviderBundleView) => {
     if (sharePendingBundleId) return;
     const share = sharesByBundle.get(bundle.id);
-    const stopping = getProviderSharePhase(share) === "sharing";
+    if (share && share.status !== "paused") return;
     setSharePendingBundleId(bundle.id);
     try {
-      const result = await toggleBundleShare(bundle.id, share);
+      const saved = await enableBundleShare(bundle.id, share);
       await queryClient.invalidateQueries({ queryKey: shareKeys.list() });
-      const latest = shareForBundle(queryClient.getQueryData<ShareRecord[]>(shareKeys.list()), bundle.id);
-      setAwaitingBundle(result === "enabled" ? bundle.id : undefined);
-      if (result === "enabled" && !canConnect(latest)) {
-        toast.warning(t("connection.wait"));
+      if (!saved) throw new Error(t("connection.unavailable"));
+      if (saved.routerSync?.status === "rejected") {
+        toast.error(saved.routerSync.message || t("connection.unavailable"));
         return;
       }
-      toast.success(
-        result === "disabled"
-          ? t("share.toast.disableSuccess", { defaultValue: "分享已关闭" })
-          : t("share.toast.enableSuccess", { defaultValue: "分享已开启" }),
-      );
+      setAwaitingBundle(bundle.id);
+      if (!canConnect(saved)) toast.warning(t("connection.wait"));
     } catch (error) {
       void queryClient.invalidateQueries({ queryKey: shareKeys.list() });
-      toast.error(
-        t(stopping ? "share.toast.disableError" : "share.toast.enableError", {
-          defaultValue: stopping
-            ? "关闭分享失败：{{error}}"
-            : "开启分享失败：{{error}}",
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      toast.error(error instanceof Error ? error.message : t("connection.unavailable"));
     } finally {
       setSharePendingBundleId(null);
     }
-  };
-
-  const handleDeleteShare = async (
-    bundle: ProviderBundleView,
-    share: ShareRecord,
-  ) => {
-    if (sharePendingBundleId) return;
-    setSharePendingBundleId(bundle.id);
-    try {
-      await deleteBundleShare(share);
-      await queryClient.invalidateQueries({ queryKey: shareKeys.list() });
-      toast.success(
-        t("share.toast.deleteSuccess", { defaultValue: "分享已删除" }),
-      );
-    } catch (error) {
-      void queryClient.invalidateQueries({ queryKey: shareKeys.list() });
-      toast.error(
-        t("share.toast.deleteError", {
-          defaultValue: "删除分享失败：{{error}}",
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
-    } finally {
-      setSharePendingBundleId(null);
-    }
-  };
-
-  const handleShareDeleteRequest = (
-    bundle: ProviderBundleView,
-    share: ShareRecord,
-  ) => {
-    if (isProviderShareDeleteConfirmSkipped()) {
-      void handleDeleteShare(bundle, share);
-      return;
-    }
-    setShareDeleting({ bundle, share });
-  };
-
-  const confirmShareDelete = (remember: boolean) => {
-    const target = shareDeleting;
-    if (!target) return;
-    if (remember) {
-      setProviderShareDeleteConfirmSkipped(true);
-    }
-    setShareDeleting(null);
-    void handleDeleteShare(target.bundle, target.share);
   };
 
   // Only a user-initiated transition can open the dialog. Wait for the
@@ -297,7 +233,7 @@ export function ProviderBundlesPage({
     if (!awaitingBundle || editing) return;
     const share = shareForBundle(sharesQuery.data, awaitingBundle);
     if (share && canConnect(share)) {
-      setConnectionId(share.id);
+      setDialog({id:awaitingBundle});
       setAwaitingBundle(undefined);
       return;
     }
@@ -336,16 +272,15 @@ export function ProviderBundlesPage({
     if (!deleting) return;
     setDeletePending(true);
     try {
-      const preview = await providersApi.getBundleDeletePreview(deleting.id);
-      if (preview.blocked) {
-        toast.error(
-          t("providerBundle.deleteBlocked", {
-            defaultValue: "请先删除或解绑该供应商的远程分享",
-          }),
-        );
+      const { bundle, share } = deleting;
+      const preview = await providersApi.getBundleDeletePreview(bundle.id);
+      if (preview.revision !== bundle.revision || (preview.blocked &&
+          (!share || preview.shareIds.length !== 1 || preview.shareIds[0] !== share.id))) {
+        toast.error(t("providerBundle.deleteBlocked"));
         return;
       }
-      await providersApi.deleteBundle(deleting.id, preview.revision);
+      await providersApi.deleteBundle(bundle.id, bundle.revision,
+        share ? [share.id, share.configRevision ?? 0] : undefined);
       await queryClient.invalidateQueries({ queryKey: providerBundleKeys.all });
       setDeleting(null);
       toast.success(
@@ -354,6 +289,7 @@ export function ProviderBundlesPage({
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
+      void queryClient.invalidateQueries({ queryKey: shareKeys.list() });
       setDeletePending(false);
     }
   };
@@ -378,19 +314,10 @@ export function ProviderBundlesPage({
             title={t("common.refresh")}
             disabled={bundlesQuery.isFetching}
             onClick={() =>
-              void Promise.all([
-                bundlesQuery.refetch(),
-                sharesQuery.refetch(),
-                accountsQuery.refetch(),
-              ])
+              void Promise.all([bundlesQuery.refetch(), sharesQuery.refetch(), accountsQuery.refetch()])
             }
           >
-            <RefreshCw
-              className={cn(
-                "h-4 w-4",
-                bundlesQuery.isFetching && "animate-spin",
-              )}
-            />
+            <RefreshCw className={cn("h-4 w-4", bundlesQuery.isFetching && "animate-spin")} />
           </Button>
           <Button
             type="button"
@@ -430,10 +357,7 @@ export function ProviderBundlesPage({
           <p className="mt-1 max-w-lg text-sm text-muted-foreground">
             {t("provider.noProvidersDescriptionSnippet")}
           </p>
-          <Button
-            className="mt-6"
-            onClick={() => setEditing({ mode: "create" })}
-          >
+          <Button className="mt-6" onClick={() => setEditing({ mode: "create" })}>
             <Plus className="mr-2 h-4 w-4" />
             {t("providers.addProvider", { defaultValue: "添加供应商" })}
           </Button>
@@ -444,10 +368,7 @@ export function ProviderBundlesPage({
           collisionDetection={closestCenter}
           onDragEnd={(event) => void handleDragEnd(event)}
         >
-          <SortableContext
-            items={bundles.map((bundle) => bundle.id)}
-            strategy={verticalListSortingStrategy}
-          >
+          <SortableContext items={bundles.map((bundle) => bundle.id)} strategy={verticalListSortingStrategy}>
             <div className="space-y-3">
               {bundles.map((bundle) => (
                 <SortableProviderBundleCard
@@ -455,8 +376,12 @@ export function ProviderBundlesPage({
                   bundle={bundle}
                   share={sharesByBundle.get(bundle.id)}
                   accounts={accountsQuery.data ?? []}
-                  onConnect={canConnect(sharesByBundle.get(bundle.id))
-                    ? () => setConnectionId(sharesByBundle.get(bundle.id)?.id) : undefined}
+                  onConnect={
+                    canConnect(sharesByBundle.get(bundle.id)) ? () => setDialog({ id: bundle.id }) : undefined
+                  }
+                  onDiagnose={() => setDialog({ id: bundle.id, diagnose: true })}
+                  onRepair={() => setEditing({ mode: "edit", bundle, initialSection: "repair" })}
+                  onClients={() => setEditing({ mode: "edit", bundle, initialSection: "clients" })}
                   onEdit={() => setEditing({ mode: "edit", bundle })}
                   onEditShare={() =>
                     setEditing({
@@ -468,16 +393,10 @@ export function ProviderBundlesPage({
                   onDuplicate={() => setEditing({ mode: "duplicate", bundle })}
                   sharePending={sharePendingBundleId === bundle.id}
                   shareActionDisabled={
-                    sharesQuery.isLoading ||
-                    sharesQuery.isError ||
-                    sharePendingBundleId !== null
+                    sharesQuery.isLoading || sharesQuery.isError || sharePendingBundleId !== null
                   }
-                  onToggleShare={() => void handleToggleShare(bundle)}
-                  onDeleteShare={() => {
-                    const share = sharesByBundle.get(bundle.id);
-                    if (share) handleShareDeleteRequest(bundle, share);
-                  }}
-                  onDelete={() => setDeleting(bundle)}
+                  onPrepareAccess={() => void handlePrepareAccess(bundle)}
+                  onDelete={() => setDeleting({ bundle, share: sharesByBundle.get(bundle.id) })}
                 />
               ))}
             </div>
@@ -485,33 +404,39 @@ export function ProviderBundlesPage({
         </DndContext>
       )}
 
-      {connection && (
-        <ShareConnectionDialog share={connection} close={() => setConnectionId(undefined)} />
-      )}
-      <ConfirmDialog
-        isOpen={shareDeleting !== null}
-        title={t("provider.share.deleteConfirmTitle", {
-          defaultValue: "删除分享",
-        })}
-        message={t("provider.share.deleteConfirmMessage", {
-          defaultValue: "删除后该分享将从 Share 页移除，且无法恢复。",
-        })}
-        confirmText={t("provider.share.deleteShort", {
-          defaultValue: "删除分享",
-        })}
-        checkboxLabel={t("provider.share.deleteRemember", {
-          defaultValue: "记住选择，之后不再询问",
-        })}
-        onConfirm={confirmShareDelete}
-        onCancel={() => setShareDeleting(null)}
-      />
-
+      {active &&
+        (connection && canConnect(connection) ? (
+          <ShareConnectionDialog
+            key={active.id + ":" + active.revision + ":" + connection.id}
+            share={connection}
+            bundle={active}
+            diagnostics={checks}
+            diagnose={dialog?.diagnose}
+            close={() => setDialog(undefined)}
+          />
+        ) : (
+          <Dialog
+            open
+            onOpenChange={(open) => {
+              if (!open) setDialog(undefined);
+            }}
+          >
+            <DialogContent className="overflow-y-auto rounded-lg p-4">
+              <DialogHeader>
+                <DialogTitle className="break-all">{active.name}</DialogTitle>
+                <DialogDescription>{t("bundleActions.upstream")}</DialogDescription>
+                <DialogClose>{t("common.close")}</DialogClose>
+              </DialogHeader>
+              {checks}
+            </DialogContent>
+          </Dialog>
+        ))}
       <ConfirmDialog
         isOpen={deleting !== null}
         title={t("confirm.deleteProvider", { defaultValue: "删除供应商" })}
-        message={t("confirm.deleteProviderMessage", {
+        message={t(deleting?.share ? "bundleActions.deleteAccess" : "confirm.deleteProviderMessage", {
           defaultValue: "确定删除 {{name}}？此操作无法撤销。",
-          name: deleting?.name ?? "",
+          name: deleting?.bundle.name ?? "",
         })}
         confirmText={deletePending ? t("common.loading") : t("common.delete")}
         variant="destructive"

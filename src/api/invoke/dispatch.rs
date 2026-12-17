@@ -408,7 +408,15 @@ async fn web_invoke_dispatch(
             let id = web_arg_string_any(&args, &["id", "bundleId"])?;
             let expected_revision = web_arg_value(&args, "expectedRevision")?;
             let deleted = state
-                .delete_provider_bundle_command(id, expected_revision)
+                .delete_provider_bundle_with_share(
+                    id,
+                    expected_revision,
+                    args.get("confirmedShare")
+                        .map(|value| {
+                            serde_json::from_value(value.clone()).map_err(ApiError::bad_request)
+                        })
+                        .transpose()?,
+                )
                 .await
                 .map_err(ApiError::provider_write)?
                 .map_err(map_provider_command_error)?;

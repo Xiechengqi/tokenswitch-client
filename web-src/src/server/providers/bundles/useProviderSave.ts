@@ -176,6 +176,7 @@ export function useProviderSave({
         session,
         attempt: shareSaveAttempt,
       });
+      if (effectiveShare.enabled && !savedShare) throw new Error(t("connection.unavailable"));
       const savedShareDraft = savedShare ? createBundleShareDraft(savedShare) : shareDraft;
       resetShare(savedShareDraft);
       setReceipt(
@@ -210,7 +211,8 @@ export function useProviderSave({
           description: notice.detail,
           duration: 15_000,
         });
-        openShare();
+        if (!existingShare && savedShare) onSaved(saved, true);
+        else openShare();
         return;
       } else {
         toast.success(t("providerBundle.saved", { defaultValue: "供应商已保存" }));

@@ -39,7 +39,6 @@ import type {
   ProviderRequestDefaults,
 } from "@/lib/api/providers";
 import { providersApi } from "@/lib/api/providers";
-import { shareApi } from "@/lib/api/share";
 import { managedAuthAccountLabel } from "@/lib/authBinding";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
@@ -96,7 +95,7 @@ interface ProviderBundleEditorProps {
   onCreateGrok?: () => void;
   bundle?: ProviderBundleView;
   duplicate?: boolean;
-  initialSection?: "share" | "model";
+  initialSection?: "share" | "model" | "clients" | "repair";
   onCancel: () => void;
   onSaved: (bundle: ProviderBundleView, opened?: boolean) => void;
   onOpenShareSettings?: () => void;
@@ -447,6 +446,15 @@ function ActiveProviderBundleEditor({
   }, [accounts, credentialProfile?.credentialPolicy.mode, draft.accountGeneration, draft.accountId]);
 
   useEffect(() => {
+    if (initialSection === "repair") {
+      focusWhenRendered(editorRef.current, "bundle-card-repair", "start");
+      return;
+    }
+    if (initialSection === "clients") {
+      disclosures.reveal({ clients: true });
+      focusWhenRendered(editorRef.current, "bundle-card-clients", "start");
+      return;
+    }
     if (initialSection === "model") {
       if (hasSharedPanel) {
         disclosures.reveal({ surfaces: true, sharedPolicy: true });
@@ -467,28 +475,6 @@ function ActiveProviderBundleEditor({
     return () => cancelAnimationFrame(frame);
   }, [initialSection]); // A link navigates once, even if the draft or a disclosure changes later.
 
-  useEffect(() => {
-    if (!shareDraft.enabled || shareDraft.subdomain.trim() || existingShare) return;
-    let active = true;
-    void shareApi
-      .suggestShareSlug()
-      .then((result) => {
-        if (active)
-          setShareDraft((current) => ({
-            ...current,
-            subdomain: result.subdomain,
-          }));
-      })
-      .catch((error) => {
-        if (active) {
-          toast.error(error instanceof Error ? error.message : String(error));
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [existingShare, shareDraft.enabled, shareDraft.subdomain]);
-
   const [copied, setCopied] = useState(Boolean(duplicate));
   const applyFamily = (familyId: string) => {
     if (persisted) return;
@@ -499,7 +485,7 @@ function ActiveProviderBundleEditor({
     setShareAccessError(null);
     resetProvider(nextDraft);
     setMergingPolicies(false);
-    resetShare(createBundleShareDraft());
+    resetShare(createBundleShareDraft(undefined, true));
     setSaveError(null);
     setValidation(null);
     setCreateStep("family");
@@ -579,7 +565,7 @@ function ActiveProviderBundleEditor({
   const advanceCreateStep = () => {
     const next = nextCreateStep(createStep);
     if (!next) return;
-    setHighestCreateStep((current) => unlockCreateStep(current, next));
+    setHighestCreateStep((current) => unlockCreateStep(current, next === "supply" ? "share" : next));
     navigateToStep(next);
   };
 
@@ -632,8 +618,6 @@ function ActiveProviderBundleEditor({
     .filter(Boolean)
     .join(" · ");
   const impacts = persisted && providerDirty ? providerChangeWarnings(baseline, draft, t) : [];
-  if (shareDraft.baseline && existingShare?.status === "active" && !shareDraft.enabled)
-    impacts.push(t("providerEdit.impactPause"));
   if (shareDraft.enabled && shareDraft.freeAccess && !existingShare?.freeAccess)
     impacts.push(t("providerEdit.impactPublic"));
   const form = (
@@ -690,11 +674,7 @@ function ActiveProviderBundleEditor({
         {persisted && (
           <Button type="button" variant="outline" className="shrink-0" size="sm" onClick={() => openShare()}>
             <Share2 className="mr-1 h-4 w-4" />
-            {shareUnavailable
-              ? t("providerBundle.stepShare")
-              : shareDraft.enabled
-                ? t("provider.share.sharing")
-                : t(shareDraft.baseline ? "providerEdit.paused" : "provider.share.enable")}
+            {t("providerBundle.stepShare")}
           </Button>
         )}
       </div>
@@ -740,12 +720,12 @@ function ActiveProviderBundleEditor({
               )}
               onClick={() => selectCreateStep(step)}
             >
-              {index + 1}.{" "}
+              {step !== "share" && `${index + 1}. `}
               {step === "family"
                 ? t("providerBundle.stepFamily", { defaultValue: "选择类型" })
                 : step === "supply"
                   ? t("providerBundle.stepSupply", { defaultValue: "配置" })
-                  : t("providerBundle.stepShare", { defaultValue: "远程分享" })}
+                  : t("bundleActions.advanced")}
             </button>
           ))}
         </div>
@@ -1122,6 +1102,9 @@ function ActiveProviderBundleEditor({
             </button>
           )}
         </div>
+        {!persisted && createStep !== "family" && (
+          <span className="text-xs text-muted-foreground">{t(shareDraft.freeAccess ? "providerEdit.impactPublic" : shareDraft.personalOnly && !Object.keys(shareDraft.userGrants).length ? "bundleActions.personalHint" : "providerBundle.stepShare")}</span>
+        )}
         <Button type="button" variant="outline" onClick={closeGuard.requestClose} disabled={saving}>
           {t("common.cancel")}
         </Button>
@@ -1130,7 +1113,7 @@ function ActiveProviderBundleEditor({
             {t("common.previous")}
           </Button>
         ) : null}
-        {!persisted && createStep !== "share" ? (
+        {!persisted && createStep === "family" ? (
           <Button
             type="button"
             onClick={advanceCreateStep}
@@ -1142,14 +1125,14 @@ function ActiveProviderBundleEditor({
           <Button
             type="button"
             onClick={() => void submit()}
-            disabled={saving || mergingPolicies || shareUnavailable || shareConflict || (persisted && !dirty)}
+            disabled={saving || mergingPolicies || shareUnavailable || shareConflict || (persisted && !dirty && sync?.status !== "rejected")}
           >
             {saving ? (
               <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />
             ) : (
               <Save className="mr-2 h-4 w-4" />
             )}
-            {t("common.save")}
+            {t(persisted ? "common.save" : "bundleActions.saveConnect")}
           </Button>
         )}
       </div>

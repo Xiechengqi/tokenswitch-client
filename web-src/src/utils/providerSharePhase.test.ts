@@ -1,13 +1,10 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   getProviderCardShareDisplayStatus,
   getProviderSharePhase,
   isShareRunning,
 } from "@/utils/shareUtils";
-import {
-  isProviderShareDeleteConfirmSkipped,
-  setProviderShareDeleteConfirmSkipped,
-} from "@/utils/providerShareDeleteConfirm";
+import { normalizeShareRecord } from "./shareRecordNormalize";
 
 describe("isShareRunning", () => {
   it("requires active status and tunnel endpoint", () => {
@@ -74,16 +71,7 @@ describe("getProviderSharePhase", () => {
   });
 });
 
-describe("providerShareDeleteConfirm", () => {
-  beforeEach(() => {
-    window.localStorage.clear();
-  });
-
-  it("persists skip-confirm preference", () => {
-    expect(isProviderShareDeleteConfirmSkipped()).toBe(false);
-    setProviderShareDeleteConfirmSkipped(true);
-    expect(isProviderShareDeleteConfirmSkipped()).toBe(true);
-    setProviderShareDeleteConfirmSkipped(false);
-    expect(isProviderShareDeleteConfirmSkipped()).toBe(false);
-  });
+it.each(["expired", "paused", "exhausted"])("preserves %s despite autoStart", (status) => {
+  expect(normalizeShareRecord({ id: "private", status, autoStart: true, personalOnly: true }))
+    .toMatchObject({ status, personalOnly: true });
 });

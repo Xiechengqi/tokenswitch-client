@@ -17,7 +17,7 @@
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "c0fd02ef8b4b23fd7d698e172bff28c9fa44026f7152ab21d7c5351d49614978"
+      "sha256": "8f881d8595fe6c855b2302f209d3b971afc0572ce85cbd2ac6c538a3478a04a9"
     },
     {
       "path": "src/domain/providers/credentials.rs",

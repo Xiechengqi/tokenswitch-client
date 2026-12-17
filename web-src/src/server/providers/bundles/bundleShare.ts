@@ -18,7 +18,6 @@ import {
   sharePolicyKey,
 } from "@/utils/shareFormUtils";
 import {
-  getProviderSharePhase,
   PERMANENT_EXPIRES_AT,
   UNLIMITED_PARALLEL_LIMIT,
   UNLIMITED_TOKEN_LIMIT,
@@ -43,6 +42,7 @@ export interface ProviderBundleShareDraft {
     tokenLimit: string;
     parallelLimit: string;
   };
+  personalOnly: boolean;
   enabled: boolean;
   subdomain: string;
   description: string;
@@ -180,6 +180,7 @@ export function shareForBundle(
 
 export function createBundleShareDraft(
   share?: ShareRecord,
+  creatingProvider = false,
 ): ProviderBundleShareDraft {
   const expiresAt = share?.expiresAt ? Date.parse(share.expiresAt) : Number.NaN;
   // A saved finite expiry is shown as the real date, never rounded to a preset.
@@ -220,9 +221,9 @@ export function createBundleShareDraft(
       tokenLimit,
       parallelLimit,
     } : undefined,
-    enabled: Boolean(
-      share && share.status !== "paused" && share.status !== "deleted",
-    ),
+    // Absence on a legacy Share means public discovery, never Free access.
+    personalOnly: share ? share.personalOnly ?? false : true,
+    enabled: share ? share.status !== "paused" && share.status !== "deleted" : creatingProvider,
     subdomain: share?.shareSlug ?? "",
     description: share?.description ?? "",
     freeAccess: share?.freeAccess ?? false,
@@ -532,6 +533,7 @@ export async function saveBundleShare(
     shareId: draft.baseline?.shareId,
     expectedConfigRevision: draft.baseline?.configRevision,
     enabled: draft.enabled,
+    personalOnly: draft.personalOnly,
     subdomain: subdomain || existing?.shareSlug || "",
     description: draft.description.trim() || undefined,
     freeAccess: draft.freeAccess,
@@ -614,21 +616,4 @@ export async function enableBundleShare(
     draft.subdomain = suggestion.subdomain;
   }
   return saveBundleShare(bundleId, draft, existing);
-}
-
-export async function toggleBundleShare(
-  bundleId: string,
-  existing?: ShareRecord,
-): Promise<"enabled" | "disabled"> {
-  if (existing && getProviderSharePhase(existing) === "sharing") {
-    await shareApi.disable(existing.id);
-    return "disabled";
-  }
-
-  await enableBundleShare(bundleId, existing);
-  return "enabled";
-}
-
-export async function deleteBundleShare(share: ShareRecord): Promise<void> {
-  await shareApi.delete(share.id);
 }

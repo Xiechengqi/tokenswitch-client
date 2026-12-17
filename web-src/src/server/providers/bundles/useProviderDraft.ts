@@ -12,7 +12,7 @@ import { createBundleShareDraft, shareForBundle } from "./bundleShare";
 export function useProviderDraft(initial: () => ProviderBundleEditorDraft, shares?: ShareRecord[]) {
   const [draft, setDraft] = useState(initial);
   const existingShare = shareForBundle(shares, draft.id);
-  const [shareDraft, setShareDraft] = useState(() => createBundleShareDraft(existingShare));
+  const [shareDraft, setShareDraft] = useState(() => createBundleShareDraft(existingShare, draft.expectedRevision === undefined));
   const [shareSavePending, setShareSavePending] = useState(false);
   const [baseline, setBaseline] = useState(draft);
   const [shareBaseline, setShareBaseline] = useState(shareDraft);

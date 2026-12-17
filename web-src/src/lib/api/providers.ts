@@ -804,8 +804,9 @@ export const providersApi = {
     return await invokeCommand("get_provider_bundle_delete_preview", { id });
   },
 
-  async deleteBundle(id: string, expectedRevision: number): Promise<boolean> {
+  async deleteBundle(id: string, expectedRevision: number, confirmedShare?: [string, number]): Promise<boolean> {
     return await invokeCommand("delete_provider_bundle", {
+      confirmedShare,
       id,
       expectedRevision,
     });

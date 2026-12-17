@@ -1,18 +1,14 @@
 import { OpenAiApiSummary } from "./OpenAiApiAccount";
 import { savedModelSummary } from "./modelPolicySummary";
-import { operationResource, supportsConnectivity, supportsModelTest } from "./bundleChecks";
-import {
-  Activity,
-  Wrench,
-  Image as ImageIcon,
-  Copy,
-  GripVertical,
-  Link,
-  LoaderCircle,
-  Pencil,
-  Share2,
-  Trash2,
-} from "lucide-react";
+import { GripVertical, Link, Pencil, Share2, Stethoscope, Ellipsis } from "lucide-react";
+import { useState } from "react";
+import { toast } from "sonner";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { getShareConnectInfo } from "@/lib/api/share";
+import { shareLink } from "@/lib/shareConnection";
+import { copyText } from "@/lib/clipboard";
+import { AgentMark } from "@/components/AgentClientName";
+import { agentClientDisplayName, clientSummary, PROTOCOL_NAMES } from "@/lib/agentClients";
 import { useTranslation } from "react-i18next";
 import { resolveBundleIcon } from "./bundleIcon";
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
@@ -29,13 +25,10 @@ import { ProviderIcon } from "@/components/ProviderIcon";
 import CodingPlanQuotaFooter from "@/components/providers/CodingPlanQuotaFooter";
 import { ProviderHealthBadge } from "@/components/providers/ProviderHealthBadge";
 import { ProviderShareStatusTag } from "@/components/providers/ProviderShareStatusTag";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { ManagedAuthAccount } from "@/lib/api/auth";
 import type { ProviderBundleView, ProviderResource } from "@/lib/api/providers";
 import type { ShareRecord } from "@/lib/api/share";
-import { useModelTest } from "@/hooks/useModelTest";
-import { useStreamCheck } from "@/hooks/useStreamCheck";
 import { useProviderHealth } from "@/lib/query/providerHealth";
 import { cn } from "@/lib/utils";
 import { getProviderQuotaSource } from "@/utils/providerMetaUtils";
@@ -49,8 +42,6 @@ import {
   providerBundleTestResource,
   savedBuddyAccount,
 } from "./bundleCard";
-import { APP_LABELS, AppLogo } from "./bundleApps";
-import { BundleClientSummary } from "./BundleClientSummary";
 import { WorkBuddyCheckinControl } from "@/components/providers/forms/WorkBuddyCheckinControl";
 
 function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
@@ -96,14 +87,16 @@ interface ProviderBundleCardProps {
   bundle: ProviderBundleView;
   share?: ShareRecord;
   accounts: ManagedAuthAccount[];
+  onDiagnose: () => void;
+  onRepair: () => void;
+  onClients: () => void;
   onConnect?: () => void;
   onEdit: () => void;
   onEditShare?: () => void;
   onDuplicate: () => void;
   sharePending?: boolean;
   shareActionDisabled?: boolean;
-  onToggleShare: () => void;
-  onDeleteShare: () => void;
+  onPrepareAccess: () => void;
   onDelete: () => void;
   dragHandleProps?: {
     attributes: DraggableAttributes;
@@ -117,79 +110,54 @@ export function ProviderBundleCard({
   share,
   accounts,
   onConnect,
+  onDiagnose,
+  onRepair,
+  onClients,
   onEdit,
   onEditShare,
   onDuplicate,
   sharePending = false,
   shareActionDisabled = false,
-  onToggleShare,
-  onDeleteShare,
+  onPrepareAccess,
   onDelete,
   dragHandleProps,
 }: ProviderBundleCardProps) {
   const { t } = useTranslation();
   const retired = isRetiredBundle(bundle);
   const primaryResource = providerBundlePrimaryResource(bundle);
-  const connectivityResource = operationResource(bundle, supportsConnectivity);
-  const configuredModelResource = providerBundleTestResource(bundle);
-  const modelResource =
-    configuredModelResource && supportsModelTest(configuredModelResource)
-      ? configuredModelResource
-      : undefined;
-  const connectivityApp = connectivityResource?.app ?? primaryResource?.app ?? "claude";
-  const { checkProvider, isChecking } = useStreamCheck(connectivityApp);
-  const claudeModelTest = useModelTest("claude");
-  const codexModelTest = useModelTest("codex");
-  const geminiModelTest = useModelTest("gemini");
-  const modelTests = {
-    claude: claudeModelTest,
-    codex: codexModelTest,
-    gemini: geminiModelTest,
-  };
-  const modelTest = modelTests[bundle.testApp];
-  const healthResource = configuredModelResource ?? primaryResource;
+  const healthResource = providerBundleTestResource(bundle) ?? primaryResource;
   const { data: health } = useProviderHealth(
     healthResource?.provider.id ?? bundle.id,
     healthResource?.app ?? bundle.testApp,
   );
   const buddy = savedBuddyAccount(bundle, accounts);
   const target = providerBundleDisplayTarget(bundle, accounts);
-  const targetText =
-    target.kind === "oauth_account"
-      ? target.value
-        ? t("provider.oauthAccountDisplay", {
-            account: target.value,
-            defaultValue: `OAuth account: ${target.value}`,
-          })
-        : t("provider.oauthAccountResolving", {
-            defaultValue: "OAuth account",
-          })
-      : target.kind === "api_key_account"
-        ? target.value
-          ? t("provider.apiKeyAccountDisplay", {
-              account: target.value,
-              defaultValue: `API key account: ${target.value}`,
-            })
-          : t("provider.apiKeyAccountResolving", {
-              defaultValue: "API key account",
-            })
-        : (target.value ??
-          t("providerBundle.apiUrlUnavailable", {
-            defaultValue: "API 地址未配置",
-          }));
+  let targetText =
+    target.value ||
+    t(
+      target.kind === "oauth_account"
+        ? "provider.oauthAccountResolving"
+        : target.kind === "api_key_account"
+          ? "provider.apiKeyAccountResolving"
+          : "providerBundle.apiUrlUnavailable",
+    );
+  if (target.kind === "api_url" && target.value) {
+    try {
+      targetText = new URL(target.value).host || targetText;
+    } catch {
+      /* Custom endpoints */
+    }
+  }
   const sharePhase = getProviderSharePhase(share);
   const isSharing = sharePhase === "sharing";
-  const shareButtonLabel =
-    sharePhase === "sharing"
-      ? t("provider.share.sharing", { defaultValue: "分享中" })
-      : sharePhase === "stopped"
-        ? t("provider.share.resumeShort", { defaultValue: "开启分享" })
-        : t("provider.share.enable", { defaultValue: "分享" });
-  const connectivityId = connectivityResource?.provider.id ?? bundle.id;
-  const modelTesting = Boolean(modelResource && modelTest.isTesting(modelResource.provider.id));
+  const authorized = Object.values(share?.userGrants ?? {}).filter(
+    (grant) => grant.role === "shareto" && grant.active !== false,
+  );
+  const seats = authorized.filter(g => g.manager === "routerShareMarket").length;
+  const canPrepare = !share || share.status === "paused";
+  const syncing = share?.routerSync?.status === "pending";
+  const disabled = sharePending || shareActionDisabled;
   const compactModelSummary = savedModelSummary(bundle, t);
-  const iconButtonClass = "h-8 w-8 p-1";
-
   if (retired) {
     return (
       <article className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4">
@@ -203,15 +171,6 @@ export function ProviderBundleCard({
           <Button variant="outline" onClick={onEdit}>
             {t(isRetiredCursorBundle(bundle) ? "cursorRetirement.preview" : "providerRetirement.details")}
           </Button>
-          {share && (
-            <Button
-              variant="outline"
-              disabled={sharePending || shareActionDisabled}
-              onClick={sharePhase === "sharing" ? onToggleShare : onDeleteShare}
-            >
-              {t(sharePhase === "sharing" ? "provider.share.stop" : "provider.share.delete")}
-            </Button>
-          )}
           <Button variant="ghost" onClick={onDelete}>
             {t("common.delete")}
           </Button>
@@ -236,7 +195,7 @@ export function ProviderBundleCard({
           isSharing ? "opacity-100" : "opacity-0",
         )}
       />
-      <div className="relative flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+      <div className="relative flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           {dragHandleProps ? (
             <button
@@ -265,29 +224,15 @@ export function ProviderBundleCard({
           </div>
 
           <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-2">
+            <div className="flex min-h-7 pr-9 md:pr-0 min-w-0 flex-wrap items-center gap-2">
               <h2 className="truncate text-base font-semibold leading-none">{bundle.name}</h2>
-              <div className="flex shrink-0 items-center gap-1">
-                {bundle.supportedApps.map((app) => (
-                  <span
-                    key={app}
-                    className={cn(
-                      "flex h-5 w-5 items-center justify-center",
-                      bundle.enabledApps.includes(app) ? "opacity-100" : "opacity-30 grayscale",
-                    )}
-                    title={`${APP_LABELS[app]}${bundle.enabledApps.includes(app) ? "" : " (disabled)"}`}
-                  >
-                    <AppLogo app={app} size={17} />
-                  </span>
-                ))}
-              </div>
               {share ? (
                 onEditShare ? (
                   <button
                     type="button"
                     className="inline-flex"
                     title={t("providerBundle.editShare", {
-                      defaultValue: "编辑远程分享",
+                      defaultValue: "接入与授权",
                     })}
                     onClick={onEditShare}
                   >
@@ -297,260 +242,218 @@ export function ProviderBundleCard({
                   <ProviderShareStatusTag share={share} />
                 )
               ) : null}
-              {health ? <ProviderHealthBadge health={health} /> : null}
-              <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
-                {bundle.modelPolicyScope === "global"
-                  ? t("providerBundle.modelScopeGlobal")
-                  : t("providerBundle.modelScopePerApp")}
-              </Badge>
-            </div>
-            <BundleClientSummary coverage={bundleClientCoverage(bundle, accounts)} label />
-
-            <button
-              type="button"
-              disabled={target.kind !== "api_url" || !target.value}
-              className={cn(
-                "inline-flex max-w-full items-center overflow-hidden text-left text-sm",
-                target.kind === "api_url" && target.value
-                  ? "cursor-pointer text-blue-500 transition-colors hover:underline dark:text-blue-400"
-                  : "cursor-default text-muted-foreground",
+              {health && (
+                <button type="button" onClick={onDiagnose} title={t("bundleActions.diagnostics")}>
+                  <ProviderHealthBadge health={health} />
+                </button>
               )}
-              title={targetText}
-              onClick={() => {
-                if (target.kind === "api_url" && target.value) {
-                  window.open(target.value, "_blank", "noopener,noreferrer");
-                }
-              }}
-            >
-              <span className="min-w-0 truncate">{targetText}</span>
-            </button>
+            </div>
+            {target.kind === "api_url" && target.value && /^https?:\/\//i.test(target.value) ? (
+              <a
+                className="block truncate text-sm text-blue-600 hover:underline dark:text-blue-400"
+                title={target.value}
+                href={target.value}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {targetText}
+              </a>
+            ) : (
+              <p className="truncate text-sm text-foreground/80" title={targetText}>
+                {targetText}
+              </p>
+            )}
+            {share?.routerSync?.status === "rejected" && (
+              <p className="break-words text-xs text-destructive">
+                {share.routerSync.message || share.routerSync.code || t("connection.unavailable")}
+              </p>
+            )}
             {buddy?.requiresReauthorization && (
-              <p className="text-xs font-medium text-amber-700 dark:text-amber-400">{t("buddyAuth.required")}</p>
+              <button
+                type="button"
+                className="text-xs font-medium text-amber-700 underline dark:text-amber-400"
+                onClick={onRepair}
+              >
+                {t("buddyAuth.reauthorize")}
+              </button>
             )}
             {buddy?.provider === "workbuddy_oauth" && buddy.buddy?.site === "cn" && (
               <WorkBuddyCheckinControl account={buddy} />
             )}
             {compactModelSummary ? (
-              <p className="truncate text-xs text-muted-foreground" title={compactModelSummary}>
+              <p className="break-all text-xs text-muted-foreground md:truncate" title={compactModelSummary}>
                 {compactModelSummary}
               </p>
             ) : null}
+            {share && (!share.routerSync || share.routerSync.status === "synced") && (
+              <p className="text-xs text-muted-foreground">
+                {share.freeAccess
+                  ? t("share.freeAccess.public")
+                  : authorized.length
+                    ? t("providerEdit.grants", { count: authorized.length })
+                    : t("bundleActions.onlyMe")}
+                {seats > 0 && " · " + t("bundleActions.seats", { count: seats })}
+                {!share.freeAccess && !share.personalOnly && " · " + t("bundleActions.publicListing")}
+              </p>
+            )}
+            <AgentLogos coverage={bundleClientCoverage(bundle, accounts)} onOpen={onClients} />
           </div>
         </div>
 
-        <div className="flex w-full min-w-0 flex-col gap-2 sm:ml-auto sm:w-auto sm:max-w-[58%]">
-          <div className="flex min-h-5 min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1 gap-y-1">
+        <div className="flex w-full min-w-0 flex-col gap-2 md:ml-auto md:w-auto md:max-w-[48%]">
+          <div className="flex empty:hidden min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1 gap-y-1">
             <BundleQuotaSummary resource={primaryResource} />
           </div>
 
-          <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
-            {sharePhase === "stopped" ? (
+          <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 [&>button:not(:last-child)]:max-md:flex-1">
+            {isSharing && onConnect ? (
+              <Button size="sm" disabled={disabled} onClick={onConnect}>
+                <Link className="size-4" />
+                {t("connection.connect")}
+              </Button>
+            ) : (
               <>
                 <Button
-                  type="button"
                   size="sm"
-                  variant="default"
-                  className="min-w-[4.5rem] bg-violet-500 px-2.5 hover:bg-violet-600 dark:bg-violet-600 dark:hover:bg-violet-700"
-                  title={t("provider.share.resume", {
-                    defaultValue: "重新开启分享",
-                  })}
-                  disabled={sharePending || shareActionDisabled}
-                  onClick={onToggleShare}
+                  disabled={disabled}
+                  onClick={canPrepare && !syncing ? onPrepareAccess : onEditShare}
                 >
-                  {sharePending ? (
-                    <LoaderCircle className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Share2 className="h-4 w-4" />
+                  <Share2 className="size-4" />
+                  {t(
+                    sharePending
+                      ? "common.loading"
+                      : syncing
+                        ? "bundleActions.sync"
+                        : !canPrepare
+                          ? "bundleActions.fix"
+                          : share
+                            ? "bundleActions.resume"
+                            : "connection.connect",
                   )}
-                  {shareButtonLabel}
                 </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="min-w-[4.5rem] px-2.5 text-destructive hover:text-destructive"
-                  title={t("provider.share.delete", {
-                    defaultValue: "删除分享",
-                  })}
-                  disabled={sharePending || shareActionDisabled}
-                  onClick={onDeleteShare}
-                >
-                  {sharePending ? (
-                    <LoaderCircle className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Trash2 className="h-4 w-4" />
-                  )}
-                  {t("provider.share.deleteShort", {
-                    defaultValue: "删除分享",
-                  })}
+                <Button size="sm" variant="outline" onClick={onDiagnose}>
+                  <Stethoscope className="size-4" />
+                  {t("bundleActions.diagnose")}
                 </Button>
               </>
-            ) : (
-              <Button
-                type="button"
-                size="sm"
-                variant={isSharing ? "secondary" : "default"}
-                className={cn(
-                  "min-w-[4.5rem] px-2.5",
-                  isSharing
-                    ? "bg-violet-100 text-violet-600 hover:bg-violet-200 dark:bg-violet-900/50 dark:text-violet-400 dark:hover:bg-violet-900/70"
-                    : "bg-violet-500 hover:bg-violet-600 dark:bg-violet-600 dark:hover:bg-violet-700",
-                )}
-                title={
-                  isSharing
-                    ? t("provider.share.stop", {
-                        defaultValue: "点击停止分享",
-                      })
-                    : t("provider.share.sectionTitle", {
-                        defaultValue: "远程分享",
-                      })
-                }
-                disabled={sharePending || shareActionDisabled}
-                onClick={onToggleShare}
-              >
-                {sharePending ? (
-                  <LoaderCircle className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Share2 className="h-4 w-4" />
-                )}
-                {shareButtonLabel}
-              </Button>
             )}
-
-            <div className="flex items-center gap-1">
-              {onConnect && isSharing && (
-                <Button type="button" size="sm" variant="ghost" className="h-8 gap-1 px-2"
-                  disabled={sharePending || shareActionDisabled} onClick={onConnect}>
-                  <Link className="size-4" />
-                  {t("connection.connect")}
-                </Button>
-              )}
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                className={iconButtonClass}
-                title={t("common.edit")}
-                onClick={onEdit}
-              >
-                <Pencil className="h-4 w-4" />
-              </Button>
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                className={iconButtonClass}
-                title={t("provider.duplicate", { defaultValue: "复制" })}
-                onClick={onDuplicate}
-              >
-                <Copy className="h-4 w-4" />
-              </Button>
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                className={cn(
-                  iconButtonClass,
-                  !connectivityResource && "cursor-not-allowed text-muted-foreground opacity-40",
-                )}
-                disabled={!connectivityResource || isChecking(connectivityId)}
-                title={
-                  connectivityResource
-                    ? t("provider.testLink", { defaultValue: "测试链接" })
-                    : t("provider.testLinkUnavailable", {
-                        defaultValue: "当前供应商不支持连通性测试",
-                      })
-                }
-                onClick={() => {
-                  if (connectivityResource) {
-                    void checkProvider(connectivityId, bundle.name);
-                  }
-                }}
-              >
-                {isChecking(connectivityId) ? (
-                  <LoaderCircle className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Link className="h-4 w-4" />
-                )}
-              </Button>
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                className={cn(
-                  iconButtonClass,
-                  !modelResource && "cursor-not-allowed text-muted-foreground opacity-40",
-                )}
-                disabled={!modelResource || modelTesting}
-                title={t("providerBundle.testModel")}
-                onClick={() => {
-                  if (!modelResource) return;
-                  void modelTest.testProvider(
-                    modelResource.provider.id,
-                    `${bundle.name} / ${APP_LABELS[modelResource.app]}`,
-                  );
-                }}
-              >
-                {modelTesting ? (
-                  <LoaderCircle className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Activity className="h-4 w-4" />
-                )}
-              </Button>
-              {bundle.familyId === "family.opencode_zen" && modelResource ? (
-                <>
-                  <Button
-                    type="button"
-                    size="icon"
-                    variant="ghost"
-                    className={iconButtonClass}
-                    disabled={modelTesting}
-                    title={t("zenModels.imageProbe")}
-                    aria-label={t("zenModels.imageProbe")}
-                    onClick={() =>
-                      void modelTest.testProvider(
-                        modelResource.provider.id,
-                        `${bundle.name} / ${APP_LABELS[modelResource.app]} · ${t("zenModels.imageTest")}`,
-                        "images",
-                      )
-                    }
-                  >
-                    <ImageIcon className="h-4 w-4" />
-                  </Button>
-                  <Button
-                    type="button"
-                    size="icon"
-                    variant="ghost"
-                    className={iconButtonClass}
-                    disabled={modelTesting}
-                    title={t("zenModels.toolProbe")}
-                    aria-label={t("zenModels.toolProbe")}
-                    onClick={() =>
-                      void modelTest.testProvider(
-                        modelResource.provider.id,
-                        `${bundle.name} / ${APP_LABELS[modelResource.app]} · ${t("zenModels.tool_roundtrip")}`,
-                        "tools",
-                      )
-                    }
-                  >
-                    <Wrench className="h-4 w-4" />
-                  </Button>
-                </>
-              ) : null}
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                className={cn(iconButtonClass, "hover:text-red-500 dark:hover:text-red-400")}
-                title={t("common.delete")}
-                onClick={onDelete}
-              >
-                <Trash2 className="h-4 w-4" />
-              </Button>
-            </div>
+            <Button size="sm" variant="outline" onClick={onEdit}>
+              <Pencil className="size-4" />
+              {t("common.edit")}
+            </Button>
+            <MoreActions
+              {...{ share, disabled, onEditShare, onDuplicate, onDelete }}
+              connected={!!onConnect}
+            />
           </div>
         </div>
       </div>
     </article>
+  );
+}
+
+function AgentLogos({
+  coverage,
+  onOpen,
+}: {
+  coverage: ReturnType<typeof bundleClientCoverage>;
+  onOpen: () => void;
+}) {
+  const { t } = useTranslation();
+  const clients = [...clientSummary(coverage)].filter(([, status]) => status === "supported");
+  if (!clients.length) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-1" aria-label={t("providerBundle.cardClients")}>
+      {clients.map(([family]) => {
+        const protocols = new Set(
+          coverage.flatMap((item) =>
+            item.reviews
+              .filter((row) => row.client === family && row.verificationLevel !== "fixture_verified")
+              .map((row) => PROTOCOL_NAMES[row.protocol]),
+          ),
+        );
+        const label = [
+          agentClientDisplayName(family),
+          t("providerBundle.clientStatus.supported"),
+          ...protocols,
+        ].join(" · ");
+        return (
+          <button
+            key={family}
+            type="button"
+            onClick={onOpen}
+            title={label}
+            aria-label={label}
+            className="inline-flex size-7 items-center justify-center rounded hover:bg-muted focus-visible:ring-inset"
+          >
+            <AgentMark family={family} />
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function MoreActions({
+  share,
+  disabled,
+  connected,
+  onEditShare,
+  onDuplicate,
+  onDelete,
+}: Pick<
+  ProviderBundleCardProps,
+  "share" | "onEditShare" | "onDuplicate" | "onDelete"
+> & { disabled: boolean; connected: boolean }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  async function copyLink() {
+    if (!share) return;
+    try {
+      const info = await getShareConnectInfo(share.id);
+      if (info.shareId !== share.id || info.subdomain !== share.subdomain) throw new Error();
+      await copyText(shareLink(info));
+      toast.success(t("connection.copied"));
+    } catch {
+      toast.error(t("connection.copyFailed"));
+    }
+  }
+  function item(label: string, action: () => void, danger = false, blocked = false) {
+    return (
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        disabled={blocked}
+        className={cn("w-full justify-start", danger && "text-destructive hover:text-destructive")}
+        onClick={() => {
+          setOpen(false);
+          action();
+        }}
+      >
+        {label}
+      </Button>
+    );
+  }
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          size="icon"
+          variant="ghost"
+          className="absolute right-0 top-0 size-8 md:static"
+          aria-label={t("bundleActions.more")}
+        >
+          <Ellipsis className="size-4" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-auto min-w-44 p-1">
+        {share && onEditShare && item(t("providerBundle.editShare"), onEditShare, false, disabled)}
+        {connected && item(t("connection.link"), copyLink, false, disabled)}
+        {item(t("bundleActions.clone"), onDuplicate)}
+        <hr className="my-1" />
+        {item(t("confirm.deleteProvider"), onDelete, true, disabled)}
+      </PopoverContent>
+    </Popover>
   );
 }

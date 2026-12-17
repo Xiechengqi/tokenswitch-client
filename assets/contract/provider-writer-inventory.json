@@ -9,15 +9,15 @@
     },
     {
       "path": "src/api/invoke/dispatch.rs",
-      "sha256": "8eb4582a3c129dcd2413503b89c811b75faa0f676dd8865910d5cd262704267f"
+      "sha256": "fb4b6de0f52b3221204fde13904b69cce5b062f7f14cd7d3a5df348304cabf98"
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "c0fd02ef8b4b23fd7d698e172bff28c9fa44026f7152ab21d7c5351d49614978"
+      "sha256": "8f881d8595fe6c855b2302f209d3b971afc0572ce85cbd2ac6c538a3478a04a9"
     },
     {
       "path": "src/api/types/providers.rs",
-      "sha256": "ea35ee5e11982c32d33e09d977c4438815bf900ae4e488da8f782a7a6c117e98"
+      "sha256": "ea6580cf69d031a97b67c464a7b4d89dd88e23e4007f04deb39e2d9e77c5fda4"
     },
     {
       "path": "src/domain/providers/credentials.rs",
@@ -53,7 +53,7 @@
     },
     {
       "path": "src/state.rs",
-      "sha256": "59e6cdf51e0d060ab581e708485a5340aa69d1385b7da96db3119354e8849a49"
+      "sha256": "8fe839afcf4b87ba3653fda1ce0769c942b86ba9b4f4e1b085a47152c822949f"
     },
     {
       "path": "src/state/antigravity_retirement.rs",

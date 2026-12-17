@@ -504,8 +504,17 @@ pub(in crate::api) async fn delete_provider_bundle(
 ) -> Result<Json<DeleteProviderBundleResponse>, ApiError> {
     require_session(&state, &headers).await?;
     require_provider_write_contract(&state, &headers)?;
+    let confirmation = match (query.share_id, query.expected_config_revision) {
+        (Some(id), Some(revision)) => Some((id, revision)),
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::bad_request(
+                "shareId and expectedConfigRevision must be provided together",
+            ))
+        }
+    };
     let deleted = state
-        .delete_provider_bundle_command(id, query.expected_revision)
+        .delete_provider_bundle_with_share(id, query.expected_revision, confirmation)
         .await
         .map_err(ApiError::provider_write)?
         .map_err(map_provider_command_error)?;

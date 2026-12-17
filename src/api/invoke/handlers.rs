@@ -1656,6 +1656,9 @@ fn ensure_router_domain_matches(
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SaveProviderBundleShareCommand {
+    /// Absent on legacy Shares. Free access and active listings override discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_only: Option<bool>,
     #[serde(default)]
     capability_policy: Option<crate::domain::sharing::capabilities::ShareCapabilityPolicy>,
     #[serde(default)]
@@ -1945,6 +1948,14 @@ fn stage_provider_bundle_share(
     if current.is_none() && !command.enabled {
         return Ok(None);
     }
+    if current
+        .as_ref()
+        .is_some_and(|share| share.enabled && !command.enabled)
+    {
+        return Err(provider_bundle_share_conflict(
+            "Provider access cannot be paused separately",
+        ));
+    }
     let (token_limit, parallel_limit) = provider_bundle_share_limits(command)?;
     let expires_at = provider_bundle_share_expiration(&command.expires_at)?;
     // An omitted flag keeps the existing Share's access; a new Share is private.
@@ -1965,6 +1976,14 @@ fn stage_provider_bundle_share(
     if let Some(current) = current {
         // The Share keeps its own exposed Apps (a Router edit may have narrowed
         // them); the Bundle's Surface switches only limit what is callable.
+        if let Some(personal) = command.personal_only {
+            store
+                .shares
+                .iter_mut()
+                .find(|s| s.id == current.id)
+                .expect("existing bundle share")
+                .personal_only = Some(personal);
+        }
         let share_apps = provider_bundle_share_apps(&current, &bound_apps, enabled_apps);
         let share = store
             .replace_bundle_configuration_with_usage(
@@ -2064,6 +2083,12 @@ fn stage_provider_bundle_share(
             Some(capacity_pool_id.to_string()),
         )
         .map_err(map_share_patch_error)?;
+    store
+        .shares
+        .iter_mut()
+        .find(|s| s.id == share.id)
+        .expect("created bundle share")
+        .personal_only = Some(command.personal_only.unwrap_or(true));
     if let Some(edits) = command.user_usage_edits.as_ref() {
         let original = store
             .get(&share.id)
@@ -2247,9 +2272,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
 
     let config = state.config.read().await.clone();
     let owner_email = config
-        .owner
-        .email
-        .as_deref()
+        .share_owner_email()
         .ok_or_else(|| ApiError::conflict("client owner email is not configured"))?
         .to_string();
     let reference_guard = state.lock_reference_mutations().await;
@@ -3257,9 +3280,7 @@ pub(in crate::api) fn web_share_json(
     let slug = crate::domain::router::ShareSlug::parse(slug)
         .map_err(|error| ApiError::conflict(error.to_string()))?;
     let client = config
-        .client
-        .tunnel_subdomain
-        .as_deref()
+        .share_client_subdomain()
         .ok_or_else(|| ApiError::conflict("client subdomain is not configured"))
         .and_then(|value| {
             crate::domain::router::ClientSubdomain::parse(value)

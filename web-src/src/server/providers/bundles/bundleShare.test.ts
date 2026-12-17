@@ -23,7 +23,6 @@ import {
   BUNDLE_SHARE_EXPIRY_PRESETS,
   createBundleShareDraft,
   changedBundleUserGrants,
-  deleteBundleShare,
   enableBundleShare,
   isValidShareSlug,
   MalformedValueQuotaGrantError,
@@ -31,7 +30,6 @@ import {
   shareForBundle,
   shareLimitInput,
   shareLimitState,
-  toggleBundleShare,
 } from "./bundleShare";
 
 function share(
@@ -164,9 +162,10 @@ describe("Provider Bundle sharing", () => {
     shareApiMock.preflightProviderBundleShare.mockResolvedValue({ canShare: true });
   });
 
-  it("persists a staged permission revocation when the Share is paused in the same save", async () => {
+  it("persists a staged permission revocation for a previously paused Share", async () => {
     const existing = share({ codex: "bundle-1" }, 7);
     const email = "u@example.com";
+    existing.status = "paused";
     existing.grantCapabilityPolicy = true;
     existing.userGrants = {
       [email]: { email, role: "shareto", active: true, revision: 3,
@@ -470,55 +469,9 @@ describe("Provider Bundle sharing", () => {
     );
   });
 
-  it("stops a running Bundle Share through the existing disable command", async () => {
-    const existing = {
-      ...share({ claude: "bundle-1" }, 7),
-      subdomain: "bundle-share",
-      tunnelUrl: "https://bundle-share.example.com",
-    };
-    shareApiMock.disable.mockResolvedValue(undefined);
-
-    const result = await toggleBundleShare("bundle-1", existing);
-
-    expect(result).toBe("disabled");
-    expect(shareApiMock.disable).toHaveBeenCalledWith("share-1");
-    expect(shareApiMock.saveProviderBundleShare).not.toHaveBeenCalled();
-  });
-
-  it("resumes a stopped Bundle Share through the Bundle-scoped command", async () => {
-    const existing = {
-      ...share({ claude: "bundle-1" }, 7),
-      status: "paused",
-      tunnelUrl: null,
-    };
-    shareApiMock.saveProviderBundleShare.mockResolvedValue({
-      ...existing,
-      status: "active",
-    });
-
-    const result = await toggleBundleShare("bundle-1", existing);
-
-    expect(result).toBe("enabled");
-    expect(shareApiMock.disable).not.toHaveBeenCalled();
-    expect(shareApiMock.saveProviderBundleShare).toHaveBeenCalledWith(
-      expect.objectContaining({
-        bundleId: "bundle-1",
-        shareId: "share-1",
-        enabled: true,
-      }),
-    );
-  });
-
-  it("deletes a stopped Bundle Share through the existing delete command", async () => {
-    const existing = {
-      ...share({ claude: "bundle-1" }),
-      status: "paused",
-    };
-    shareApiMock.delete.mockResolvedValue(undefined);
-
-    await deleteBundleShare(existing);
-
-    expect(shareApiMock.delete).toHaveBeenCalledWith("share-1");
+  it("automatically provisions new providers without changing legacy visibility", () => {
+    expect(createBundleShareDraft(undefined,true)).toMatchObject({enabled:true, personalOnly:true, freeAccess:false, userGrants:{}});
+    expect(createBundleShareDraft(share({claude:"bundle-1"}))).toMatchObject({personalOnly:false});
   });
 
   it("does not send a Share-total usage correction from the provider share form", async () => {

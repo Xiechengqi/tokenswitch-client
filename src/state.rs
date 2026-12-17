@@ -768,6 +768,7 @@ pub(crate) enum ConditionalShareDeleteError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShareDeleteError {
+    ProviderManaged,
     InFlight,
     MarketSettlementPending,
 }
@@ -10745,6 +10746,16 @@ impl ServerStateInner {
         bundle_id: String,
         expected_revision: u64,
     ) -> anyhow::Result<Result<bool, ProviderCommandError>> {
+        self.delete_provider_bundle_with_share(bundle_id, expected_revision, None)
+            .await
+    }
+
+    pub(crate) async fn delete_provider_bundle_with_share(
+        self: &Arc<Self>,
+        bundle_id: String,
+        expected_revision: u64,
+        confirmed_share: Option<(String, u64)>,
+    ) -> anyhow::Result<Result<bool, ProviderCommandError>> {
         let reference_guard = self.reference_mutations.clone().lock_owned().await;
         let preview = match self.provider_bundle_reference_preview(&bundle_id).await {
             Ok(preview) => preview,
@@ -10756,7 +10767,61 @@ impl ServerStateInner {
                 preview.revision,
             )));
         }
-        if preview.blocked {
+        if let Some((id, revision)) = confirmed_share {
+            // Never cascade a stale confirmation or a Share spanning multiple bundles.
+            let exclusive = {
+                let providers = self.providers.read().await;
+                let shares = self.shares.read().await;
+                preview.share_ids.as_slice() == [id.as_str()]
+                    && shares.get(&id).is_some_and(|s| {
+                        !s.bindings.is_empty()
+                            && s.bindings.iter().all(|b| {
+                                providers.providers.iter().any(|p| {
+                                    p.app == b.app
+                                        && p.provider.id == b.provider_id
+                                        && is_explicit_bundle_surface(&p.provider)
+                                        && provider_bundle_id(&p.provider)
+                                            == Some(bundle_id.as_str())
+                                })
+                            })
+                    })
+            };
+            if !exclusive {
+                return Ok(Err(ProviderCommandError::Conflict {
+                    code: "tokenswitch_provider_bundle_in_use",
+                    message: "Share bindings changed or span multiple Providers".into(),
+                }));
+            }
+            // Persist the deletion outbox first. A failed Provider write can be retried safely.
+            let tombstone = match self
+                .delete_share_immediate_at_revision(&id, revision)
+                .await?
+            {
+                Ok(t) => t,
+                Err(error) => {
+                    return Ok(Err(ProviderCommandError::Conflict {
+                        code: "tokenswitch_provider_bundle_in_use",
+                        message: match error {
+                            ConditionalShareDeleteError::MarketSettlementPending => {
+                                "End market rentals and wait for settlement"
+                            }
+                            ConditionalShareDeleteError::InFlight => {
+                                "Wait for active requests to finish"
+                            }
+                            _ => "Share changed. Refresh and confirm again",
+                        }
+                        .into(),
+                    }))
+                }
+            };
+            stop_share_tunnel(self, &id).await;
+            spawn_router_share_delete_retry(self.clone(), tombstone);
+            self.emit_event(
+                ServerEvent::new("share.deleted", "share")
+                    .id(id)
+                    .message("provider removed"),
+            );
+        } else if preview.blocked {
             return Ok(Err(ProviderCommandError::Conflict {
                 code: "tokenswitch_provider_bundle_in_use",
                 message: format!(
@@ -21374,6 +21439,12 @@ impl ServerStateInner {
             })
         });
         self.try_mutate_shares_immediate(|store| {
+            if store
+                .get(share_id)
+                .is_some_and(|s| s.personal_only.is_some())
+            {
+                return Err(ShareDeleteError::ProviderManaged);
+            }
             if store.get(share_id).is_some() && self.share_in_flight.has_in_flight(share_id) {
                 return Err(ShareDeleteError::InFlight);
             }

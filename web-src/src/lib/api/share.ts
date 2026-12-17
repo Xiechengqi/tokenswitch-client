@@ -177,6 +177,7 @@ export type ShareUserGrant = {
 export type ShareUserGrantMap = Record<string, ShareUserGrant>;
 
 export interface ShareRecord {
+  personalOnly?: boolean;
   grantCapabilityPolicy?: boolean;
   id: string;
   capacityPoolId: string;
@@ -340,6 +341,7 @@ export interface SaveProviderShareParams {
 
 /** Bundle-scoped Share payload; enabled Surface bindings are derived by the Server. */
 export interface SaveProviderBundleShareParams {
+  personalOnly?: boolean;
   grantCapabilityEdits?: Record<string, GrantCapabilityEdit>;
   capabilityConsent?: CapabilityConsent;
   expectedAccountCycle?: AccountQuotaCycle;

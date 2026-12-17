@@ -63,6 +63,8 @@ pub(in crate::api) struct UpdateProviderBundleOrderResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct DeleteProviderBundleQuery {
+    pub(in crate::api) share_id: Option<String>,
+    pub(in crate::api) expected_config_revision: Option<u64>,
     pub(in crate::api) expected_revision: u64,
 }
 

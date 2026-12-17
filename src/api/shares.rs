@@ -693,6 +693,9 @@ pub(in crate::api) async fn remove_share_binding(
     {
         return Err(ApiError::bad_request("provider is not bound to this Share"));
     }
+    if current.personal_only.is_some() {
+        return Err(ApiError::conflict("Manage bindings through the Provider"));
+    }
     if current.bindings.len() == 1 {
         let tombstone = match state
             .delete_share_immediate_at_revision(&id, input.expected_config_revision)
@@ -1011,6 +1014,7 @@ pub(in crate::api) async fn delete_share(
         .await
         .map_err(ApiError::internal)?
         .map_err(|error| match error {
+            crate::state::ShareDeleteError::ProviderManaged => ApiError::conflict("Delete the Provider to remove its access"),
             crate::state::ShareDeleteError::InFlight => share_in_flight_error(),
             crate::state::ShareDeleteError::MarketSettlementPending => ApiError::conflict_code(
                 "tokenswitch_share_market_settlement_pending",
@@ -1046,6 +1050,9 @@ pub(in crate::api) async fn pause_share(
     require_session(&state, &headers).await?;
     let share = state
         .mutate_shares_immediate(|store| {
+            if store.get(&id).is_some_and(|s| s.personal_only.is_some()) {
+                return Err(ApiError::conflict("Manage access through the Provider"));
+            }
             store
                 .pause(&id)
                 .ok_or_else(|| ApiError::not_found("share not found"))
@@ -1108,6 +1115,9 @@ pub(in crate::api) async fn stop_share_tunnel(
     require_session(&state, &headers).await?;
     let share = state
         .mutate_shares_immediate(|store| {
+            if store.get(&id).is_some_and(|s| s.personal_only.is_some()) {
+                return Err(ApiError::conflict("Manage access through the Provider"));
+            }
             store
                 .set_share_tunnel_status(&id, "stopped", None)
                 .ok_or_else(|| ApiError::not_found("share not found"))
@@ -1126,10 +1136,8 @@ pub(in crate::api) async fn restore_share_tunnels(
     headers: HeaderMap,
 ) -> Result<Json<ListSharesResponse>, ApiError> {
     require_session(&state, &headers).await?;
-    let shares = state
-        .mutate_shares_immediate(|store| store.restore_auto_start())
-        .await
-        .map_err(ApiError::internal)?;
+    // Restoring transport must not change permission or quota state.
+    let shares = state.shares.read().await.shares.clone();
     for share in shares
         .iter()
         .filter(|share| crate::state::should_restore_share_tunnel(share))

@@ -432,8 +432,9 @@ export function normalizeShareRecord(raw: unknown): ShareRecord | null {
       "directUrl",
       "direct_url",
     ) ?? null;
-  const status = readString(record, "status") ?? "paused";
-  const enabled = readBool(record, "enabled", "autoStart", "auto_start");
+  // Explicit runtime states always win over the legacy auto-start preference.
+  const status = readString(record, "status") ??
+    (readBool(record, "enabled", "autoStart", "auto_start") ? "active" : "paused");
 
   return {
     id,
@@ -443,6 +444,7 @@ export function normalizeShareRecord(raw: unknown): ShareRecord | null {
     name: readString(record, "name", "displayName", "display_name") ?? id,
     ownerEmail: readString(record, "ownerEmail", "owner_email") ?? "",
     description: readString(record, "description") ?? null,
+    personalOnly: readBool(record, "personalOnly", "personal_only") ?? undefined,
     freeAccess: normalizeFreeAccess(record),
     grantCapabilityPolicy: readBool(record, "grantCapabilityPolicy", "grant_capability_policy") ?? false,
     grokMediaPolicy: normalizeGrokMediaPolicy(record.grokMediaPolicy ?? record.grok_media_policy),
@@ -458,12 +460,7 @@ export function normalizeShareRecord(raw: unknown): ShareRecord | null {
     shareSlug,
     subdomain,
     tunnelUrl,
-    status:
-      status === "active" || enabled === true
-        ? "active"
-        : status === "paused" || status === "stopped"
-          ? "paused"
-          : status,
+    status: status === "stopped" ? "paused" : status,
     autoStart: readBool(record, "autoStart", "auto_start") ?? false,
     createdAt:
       readString(record, "createdAt", "created_at") ??

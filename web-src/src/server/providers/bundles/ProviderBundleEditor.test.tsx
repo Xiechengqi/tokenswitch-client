@@ -241,6 +241,30 @@ describe("Provider editor disclosures", () => {
     }
   });
 
+  it("allows direct save from configuration with optional owner-only access settings", async () => {
+    const view = editorFixture();
+    try {
+      await view.render(fixture(), OWNER_SCOPE, { duplicate: true });
+      await act(async () => control("common.next").click());
+      expect(control("bundleActions.saveConnect")).toBeDefined();
+      expect(view.container.textContent).toContain(i18n.t("bundleActions.personalHint"));
+      const access = view.container.querySelector<HTMLButtonElement>("#bundle-tab-share")!;
+      expect(access.disabled).toBe(false);
+      await act(async () => access.click());
+      await openPanel(view.container, "#bundle-card-share");
+      expect(view.container.querySelector("#bundle-share-enabled")).toBeNull();
+      const visibility = view.container.querySelector<HTMLButtonElement>("#bundle-public")!;
+      expect(visibility.getAttribute("aria-checked")).toBe("false");
+      await act(async () => visibility.click());
+      expect(visibility.getAttribute("aria-checked")).toBe("true");
+      await act(async () => control("bundleActions.restorePrivate").click());
+      expect(visibility.getAttribute("aria-checked")).toBe("false");
+      expect(mocks.shareSave).not.toHaveBeenCalled();
+    } finally {
+      await view.close();
+    }
+  });
+
   it("keeps draft changes while searching, blocks hidden selections, and confirms a deliberate switch", async () => {
     const view = editorFixture();
     const { container } = view;
@@ -344,7 +368,7 @@ describe("Provider editor disclosures", () => {
     }
   });
 
-  it("checks a paused Share before any Provider or Share write and clears the local error on correction", async () => {
+  it("checks an active Share before any Provider or Share write and clears the local error on correction", async () => {
     const view = editorFixture(),
       bundle = fixture();
     const { container } = view;
@@ -368,7 +392,7 @@ describe("Provider editor disclosures", () => {
       await openPanel(container, "#bundle-card-share");
       const parallel = container.querySelector<HTMLInputElement>("#bundle-share-parallel-limit")!;
       await act(async () => inputValue(parallel, "-2"));
-      await act(async () => container.querySelector<HTMLButtonElement>("#bundle-share-enabled")!.click());
+      expect(container.querySelector("#bundle-share-enabled")).toBeNull();
       expect(parallel.isConnected).toBe(true);
       await act(async () => saveButton().click());
       expect(container.querySelector('[role="alert"]')?.textContent).toContain(
@@ -383,14 +407,14 @@ describe("Provider editor disclosures", () => {
       await act(async () => saveButton().click());
       expect(mocks.upsertBundle).toHaveBeenCalledOnce();
       expect(mocks.shareSave).toHaveBeenCalledWith(
-        expect.objectContaining({ enabled: false, parallelLimit: 7, expectedConfigRevision: 3 }),
+        expect.objectContaining({ enabled: true, parallelLimit: 7, expectedConfigRevision: 3 }),
       );
     } finally {
       await view.close();
     }
   });
 
-  it("does not write hidden values when an unsaved Share is switched back off", async () => {
+  it("leaves legacy providers without access unchanged on unrelated edits", async () => {
     const view = editorFixture(),
       bundle = fixture();
     const { container } = view;
@@ -400,12 +424,7 @@ describe("Provider editor disclosures", () => {
       await act(async () =>
         inputValue(container.querySelector<HTMLInputElement>("#bundle-field-name")!, "Updated"),
       );
-      const toggle = container.querySelector<HTMLButtonElement>("#bundle-share-enabled")!;
-      await act(async () => toggle.click());
-      await act(async () =>
-        inputValue(container.querySelector<HTMLInputElement>("#bundle-share-parallel-limit")!, "-2"),
-      );
-      await act(async () => toggle.click());
+      expect(container.querySelector("#bundle-share-enabled")).toBeNull();
       await act(async () => saveButton().click());
       expect(mocks.upsertBundle).toHaveBeenCalledOnce();
       expect(mocks.shareSave).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
