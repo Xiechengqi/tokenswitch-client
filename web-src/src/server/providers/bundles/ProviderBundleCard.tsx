@@ -183,18 +183,10 @@ export function ProviderBundleCard({
     <article
       className={cn(
         "group relative overflow-hidden rounded-xl border bg-card p-4 text-card-foreground transition-all duration-300",
-        isSharing
-          ? "border-violet-500/60 shadow-sm shadow-violet-500/10"
-          : "border-border hover:border-border-active hover:shadow-sm",
+        "border-border hover:border-border-active hover:shadow-sm",
         dragHandleProps?.isDragging && "z-10 scale-[1.01] cursor-grabbing border-primary shadow-lg",
       )}
     >
-      <div
-        className={cn(
-          "pointer-events-none absolute inset-0 bg-gradient-to-r from-violet-500/10 to-transparent transition-opacity duration-500",
-          isSharing ? "opacity-100" : "opacity-0",
-        )}
-      />
       <div className="relative flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           {dragHandleProps ? (

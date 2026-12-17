@@ -1,9 +1,10 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AnimatePresence, motion } from "framer-motion";
-import { ArrowLeft, Settings, Share2, ShieldCheck, Terminal } from "lucide-react";
+import { ArrowUp, Settings, Share2, ShieldCheck, Terminal, X } from "lucide-react";
 
+import { AuthCenterPanel } from "@/components/settings/AuthCenterPanel";
+import { Dialog, DialogClose, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { SettingsPage, type SettingsPageHandle, type SettingsTab } from "@/components/settings/SettingsPage";
 import { SharePage } from "@/components/share/SharePage";
@@ -12,7 +13,6 @@ import { useOauthQuotaRefreshBridge } from "@/hooks/useOauthQuotaRefreshBridge";
 import { useProviderHealthRefreshBridge } from "@/hooks/useProviderHealthRefreshBridge";
 import {
   APP_VIEWPORT_PADDING_Y,
-  PAGE_HEADER_CONTENT_GAP,
   PAGE_SHELL_CLASS,
   PAGE_SHELL_PADDING_X,
 } from "@/lib/layout";
@@ -20,17 +20,16 @@ import {
   isEmbeddedServerView,
   requestedSettingsSection,
   requestedServerView,
-  resolveInitialServerView,
-  SERVER_VIEW_STORAGE_KEY,
+  SERVER_VIEW_QUERY_PARAM,
+  SERVER_SETTINGS_SECTION_PARAM,
   type ServerSettingsSection,
-  type ServerView,
 } from "@/lib/serverView";
 import { cn } from "@/lib/utils";
 import { ProviderBundlesPage } from "@/server/providers/bundles/ProviderBundlesPage";
 
 const TerminalPage = lazy(() => import("@/components/terminal/TerminalPage"));
 
-type View = ServerView;
+type Panel = "auth" | "shares" | "settings";
 
 interface ServerAppProps {
   onSignOut: () => void;
@@ -51,6 +50,8 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
   const { t } = useTranslation();
   useOauthQuotaRefreshBridge();
   useProviderHealthRefreshBridge();
+  const scrollArea = useRef<HTMLElement>(null);
+  const [showBackToTop, setShowBackToTop] = useState(false);
   const [launch] = useState(
     () =>
       typeof window !== "undefined" &&
@@ -61,14 +62,11 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
     () => launch && isEmbeddedServerView(window.location.search) && window.parent !== window,
   );
   const [terminal, setTerminal] = useState<"open" | "minimized" | "closed">(launch ? "open" : "closed");
-  // A terminal is a separate surface. A previous tab preference must never attach a shell.
-  const [currentView, setCurrentView] = useState<View>(() =>
-    resolveInitialServerView(
-      false,
-      typeof window === "undefined" ? "" : window.location.search,
-      typeof window === "undefined" ? null : localStorage.getItem(SERVER_VIEW_STORAGE_KEY),
-    ),
-  );
+  const [panel, setPanel] = useState<Panel | null>(() => {
+    const view = requestedServerView(typeof window === "undefined" ? "" : window.location.search);
+    return view === "settings" || view === "shares" ? view : null;
+  });
+  const opener = useRef<HTMLElement | null>(null);
   const [settingsDefaultTab, setSettingsDefaultTab] = useState<SettingsTab>("general");
   // `?view=settings&section=server-storage` scrolls to that section once;
   // opening Settings from the toolbar clears it.
@@ -79,34 +77,37 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
   const [embedded] = useState(() =>
     typeof window === "undefined" ? false : isEmbeddedServerView(window.location.search),
   );
-  const viewClassName = cn(PAGE_SHELL_CLASS, "h-full");
-
-  useEffect(() => {
-    // An embedded visit is driven by the query string; letting it write the
-    // stored view would change what a standalone tab opens next.
-    if (embedded) return;
-    localStorage.setItem(SERVER_VIEW_STORAGE_KEY, currentView);
-  }, [currentView, embedded]);
-
   useEffect(() => {
     if (!enableWebTerminal) {
       setTerminal("closed");
     }
   }, [enableWebTerminal]);
 
-  const openSettings = useCallback((tab: SettingsTab) => {
+  const openPanel = useCallback((next: Panel, tab: SettingsTab = "general") => {
+    if (!panel && document.activeElement instanceof HTMLElement) {
+      opener.current = document.activeElement;
+    }
     setSettingsDefaultTab(tab);
     setSettingsSection(null);
-    setCurrentView("settings");
-  }, []);
+    setPanel(next);
+  }, [panel]);
 
-  const handleBack = useCallback(() => {
-    if (currentView === "settings") {
-      settingsPageRef.current?.requestClose();
-      return;
+  const closePanel = () => {
+    setPanel(null);
+    const view = requestedServerView(window.location.search);
+    if (view === "settings" || view === "shares") {
+      const url = new URL(window.location.href);
+      url.searchParams.delete(SERVER_VIEW_QUERY_PARAM);
+      if (view === "settings") url.searchParams.delete(SERVER_SETTINGS_SECTION_PARAM);
+      window.history.replaceState(window.history.state, "", url);
     }
-    setCurrentView("providers");
-  }, [currentView]);
+  };
+
+  const titles = {
+    auth: t("settings.tabAuth", { defaultValue: "认证" }),
+    shares: t("share.title"),
+    settings: t("settings.title"),
+  };
 
   if (bareTerminal && enableWebTerminal)
     return (
@@ -114,117 +115,139 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
         <TerminalPage bare />
       </Suspense>
     );
-  const content = (() => {
-    if (currentView === "settings") {
-      return (
-        <SettingsPage
-          ref={settingsPageRef}
-          open
-          embedded={embedded}
-          onOpenChange={() => setCurrentView("providers")}
-          defaultTab={settingsDefaultTab}
-          focusSection={settingsSection}
-          onSignOut={onSignOut}
-        />
-      );
-    }
-    if (currentView === "shares") {
-      return <SharePage defaultApp="claude" onOpenShareSettings={() => openSettings("share")} />;
-    }
-    return (
-      <div className={cn(PAGE_SHELL_PADDING_X, "flex h-full min-h-0 flex-col overflow-y-auto")}>
-        <ProviderBundlesPage
-          onOpenShareSettings={() => openSettings("share")}
-          toolbarActions={
-            <div className="flex shrink-0 items-center gap-1">
+
+  return (
+    <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground selection:bg-primary/30">
+      <main
+        ref={scrollArea}
+        className="scrollbar-hidden min-h-0 flex-1 overflow-y-auto"
+        onScroll={event => setShowBackToTop(event.currentTarget.scrollTop > 0)}
+      >
+        <div className={cn(PAGE_SHELL_CLASS, PAGE_SHELL_PADDING_X, APP_VIEWPORT_PADDING_Y, "min-h-full")}>
+          <ProviderBundlesPage
+            onOpenShareSettings={() => openPanel("settings", "share")}
+            backToTop={showBackToTop && !panel && (
               <Button
-                variant="ghost"
+                type="button"
+                variant="outline"
                 size="icon"
-                onClick={() => openSettings("auth")}
-                title={t("settings.tabAuth", { defaultValue: "认证" })}
+                className={cn(
+                  "fixed right-4 z-30 size-11 rounded-full bg-background shadow-md sm:right-6",
+                  terminal === "minimized" ? "bottom-24" : "bottom-[max(1rem,env(safe-area-inset-bottom))]",
+                )}
+                title={t("common.backToTop")}
+                aria-label={t("common.backToTop")}
+                onClick={() => scrollArea.current?.scrollTo({
+                  top: 0,
+                  behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+                })}
               >
-                <ShieldCheck className="h-4 w-4" />
+                <ArrowUp className="size-5" />
               </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                onClick={() => setCurrentView("shares")}
-                title={t("share.title")}
-              >
-                <Share2 className="h-4 w-4" />
-              </Button>
-              {enableWebTerminal ? (
+            )}
+            toolbarActions={
+              <div className="flex shrink-0 items-center gap-1">
                 <Button
                   variant="ghost"
                   size="icon"
-                  className={terminal !== "closed" ? "bg-muted text-primary" : undefined}
-                  data-terminal-launch
-                  aria-pressed={terminal !== "closed"}
-                  onClick={() => setTerminal(terminal === "open" ? "minimized" : "open")}
-                  title={t("terminal.nav")}
+                  onClick={() => openPanel("auth")}
+                  aria-haspopup="dialog"
+                  aria-label={titles.auth}
+                  title={titles.auth}
                 >
-                  <Terminal className="h-4 w-4" />
+                  <ShieldCheck className="h-4 w-4" />
                 </Button>
-              ) : null}
-              <Button
-                variant="ghost"
-                size="icon"
-                onClick={() => openSettings("general")}
-                title={t("common.settings")}
-              >
-                <Settings className="h-4 w-4" />
-              </Button>
-            </div>
-          }
-        />
-      </div>
-    );
-  })();
-
-  return (
-    <div
-      className={cn(
-        "flex flex-col overflow-hidden bg-background text-foreground selection:bg-primary/30",
-        "h-screen",
-        APP_VIEWPORT_PADDING_Y,
-        PAGE_HEADER_CONTENT_GAP,
-      )}
-    >
-      {currentView !== "providers" ? (
-        <header className="sticky top-0 z-50 w-full shrink-0 bg-background/90 backdrop-blur-md">
-          <div className={cn(PAGE_SHELL_CLASS, PAGE_SHELL_PADDING_X, "flex min-h-14 items-center gap-2")}>
-            <Button variant="outline" size="icon" onClick={handleBack} title={t("common.back")}>
-              <ArrowLeft className="h-4 w-4" />
-            </Button>
-            <h1 className="truncate text-lg font-semibold">
-              {currentView === "settings" && t("settings.title")}
-              {currentView === "shares" && t("share.title")}
-            </h1>
-          </div>
-        </header>
-      ) : null}
-
-      <main className="min-h-0 flex-1 overflow-hidden">
-        {/* An iframe may have its animation frames suspended by the browser. */}
-        {embedded ? (
-          <div key={currentView} className={viewClassName}>
-            {content}
-          </div>
-        ) : (
-          <AnimatePresence mode="wait" initial={false}>
-            <motion.div
-              key={currentView}
-              className={viewClassName}
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.16 }}
-            >
-              {content}
-            </motion.div>
-          </AnimatePresence>
-        )}
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => openPanel("shares")}
+                  aria-haspopup="dialog"
+                  aria-label={titles.shares}
+                  title={titles.shares}
+                >
+                  <Share2 className="h-4 w-4" />
+                </Button>
+                {enableWebTerminal ? (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className={terminal !== "closed" ? "bg-muted text-primary" : undefined}
+                    data-terminal-launch
+                    aria-pressed={terminal !== "closed"}
+                    onClick={() => setTerminal(terminal === "open" ? "minimized" : "open")}
+                    title={t("terminal.nav")}
+                  >
+                    <Terminal className="h-4 w-4" />
+                  </Button>
+                ) : null}
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => openPanel("settings")}
+                  aria-haspopup="dialog"
+                  aria-label={t("common.settings")}
+                  title={t("common.settings")}
+                >
+                  <Settings className="h-4 w-4" />
+                </Button>
+              </div>
+            }
+          />
+        </div>
       </main>
+      {panel && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (open) return;
+            if (panel === "settings") settingsPageRef.current?.requestClose();
+            else closePanel();
+          }}
+        >
+          <DialogContent
+            aria-describedby={undefined}
+            className={cn(
+              "max-h-[90dvh] w-[calc(100%-1rem)] overflow-hidden rounded-xl",
+              panel === "settings" && "h-[90dvh]",
+              panel === "auth" ? "max-w-3xl" : "max-w-6xl",
+            )}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              opener.current?.focus({ preventScroll: true });
+            }}
+          >
+            <DialogHeader className="flex-row items-center justify-between gap-3 space-y-0 px-4 py-3 sm:px-6 lg:px-8">
+              <DialogTitle>{titles[panel]}</DialogTitle>
+              <DialogClose asChild>
+                <Button variant="ghost" size="icon" aria-label={t("common.close")}>
+                  <X className="size-4" />
+                </Button>
+              </DialogClose>
+            </DialogHeader>
+            {panel === "auth" && (
+              <div className={cn(PAGE_SHELL_PADDING_X, "min-h-0 overflow-y-auto py-4")}>
+                <AuthCenterPanel serverMode />
+              </div>
+            )}
+            {panel === "shares" && (
+              <SharePage defaultApp="claude" onOpenShareSettings={() => openPanel("settings", "share")} />
+            )}
+            {panel === "settings" && (
+              <div className="min-h-0 flex-1 py-4">
+                <SettingsPage
+                  ref={settingsPageRef}
+                  open
+                  embedded={embedded}
+                  onOpenChange={closePanel}
+                  defaultTab={settingsDefaultTab}
+                  focusSection={settingsSection}
+                  onSignOut={onSignOut}
+                />
+              </div>
+            )}
+          </DialogContent>
+        </Dialog>
+      )}
       {enableWebTerminal && terminal !== "closed" && (
         <Suspense fallback={null}>
           <TerminalPage

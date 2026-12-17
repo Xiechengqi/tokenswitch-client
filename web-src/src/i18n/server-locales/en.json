@@ -746,6 +746,7 @@
     "all": "All",
     "authStatusLoadFailed": "Failed to load authentication status.",
     "back": "Back",
+    "backToTop": "Back to top",
     "cancel": "Cancel",
     "close": "Close",
     "confirm": "Confirm",

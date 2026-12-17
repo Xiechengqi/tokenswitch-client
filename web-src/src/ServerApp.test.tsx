@@ -6,7 +6,6 @@ import { ThemeProvider } from "@/components/theme-provider";
 import i18n from "@/i18n";
 import * as embeddedAuth from "@/lib/embeddedAuth";
 import { SERVER_DEFAULT_SETTINGS } from "@/lib/serverDefaultSettings";
-import { SERVER_VIEW_STORAGE_KEY } from "@/lib/serverView";
 import type { WorkspaceRole } from "@/lib/workspaceScope";
 import App from "./App";
 
@@ -75,6 +74,17 @@ function toolbarButton(label: string) {
   );
 }
 
+function dialog() {
+  return document.querySelector<HTMLElement>('[role="dialog"]')!;
+}
+
+async function closeDialog() {
+  const close = dialog().querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("common.close")}"]`)!;
+  await act(async () => close.click());
+  await settle();
+  expect(dialog()).toBeNull();
+}
+
 async function navigate(label: string) {
   await act(async () => toolbarButton(label)!.click());
   await settle();
@@ -134,6 +144,55 @@ describe("Client console role parity", () => {
     else expect(embeddedAuth.reportTenantProvider).not.toHaveBeenCalled();
   });
 
+  it("shows the return button only while the provider list is scrolled", async () => {
+    await mount("owner", [bundle]);
+    const main = container.querySelector("main")!;
+    const back = () => toolbarButton(i18n.t("common.backToTop"));
+    const scrollTo = vi.fn();
+    main.scrollTo = scrollTo;
+    expect(back()).toBeUndefined();
+    main.scrollTop = 90;
+    await act(async () => { main.dispatchEvent(new Event("scroll")); });
+    await act(async () => back()!.click());
+    expect(scrollTo).toHaveBeenCalledWith({ top: 0, behavior: "smooth" });
+    main.scrollTop = 0;
+    await act(async () => { main.dispatchEvent(new Event("scroll")); });
+    expect(back()).toBeUndefined();
+  });
+
+  it("filters by multiple provider families without changing the full counts", async () => {
+    await mount("owner", [
+      { ...bundle, id: "a", name: "Alpha", familyId: "family.openai_oauth" },
+      { ...bundle, id: "b", name: "Beta", familyId: "family.devin_oauth" },
+      { ...bundle, id: "c", name: "Gamma", familyId: "family.openai_oauth" },
+      { ...bundle, id: "d", name: "Delta" },
+    ]);
+    expect(container.querySelector('main a img')?.getAttribute("src")).toBe("./favicon.png");
+    const row = container.querySelector(`[role="group"][aria-label="${i18n.t("usage.providerType")}"]`)!;
+    const [all, first, second, third] = row.querySelectorAll<HTMLButtonElement>("button");
+    expect(all.textContent).toBe(i18n.t("common.all"));
+    expect(all.getAttribute("aria-pressed")).toBe("true");
+    expect(first.title).toContain("(2)");
+    const cards = () => Array.from(container.querySelectorAll("main article"));
+    await act(async () => first.click());
+    expect(cards()).toHaveLength(2);
+    expect(cards()[0].textContent).toContain("Alpha");
+    expect(cards()[1].textContent).toContain("Gamma");
+    await act(async () => second.click());
+    expect(cards()).toHaveLength(3);
+    expect(third.title).toContain("(1)");
+    expect(all.getAttribute("aria-pressed")).toBe("false");
+    await act(async () => first.click());
+    expect(cards()).toHaveLength(1);
+    expect(first.title).toContain("(2)");
+    await act(async () => second.click());
+    expect(cards()).toHaveLength(4);
+    expect(all.getAttribute("aria-pressed")).toBe("true");
+    await act(async () => third.click());
+    await act(async () => all.click());
+    expect(cards()).toHaveLength(4);
+  });
+
   it("keeps destructive actions off the card and offers diagnostics before sync", async () => {
     for (const state of ["pending", "rejected", "synced"]) {
       const record = { ...share, routerSync: { status: state } };
@@ -164,17 +223,38 @@ describe("Client console role parity", () => {
     expect(embeddedAuth.reportTenantProvider).toHaveBeenCalledWith("lease-1");
   });
 
-  it("opens the same Share page and navigates back in either embedded console", async () => {
-    const pages = [];
-    for (const role of ["owner", "tenant"] as const) {
-      await mount(role);
-      await navigate(i18n.t("share.title"));
-      expect(pageContent().text).toContain(i18n.t("share.empty"));
-      pages.push(pageContent());
-      await navigate(i18n.t("common.back"));
-      expect(pageContent().text).toContain(i18n.t("provider.noProviders"));
-    }
-    expect(pages[1]).toEqual(pages[0]);
+  it.each(["owner", "tenant"] as const)("opens Share above the existing %s provider list", async role => {
+    await mount(role);
+    const trigger = toolbarButton(i18n.t("share.title"))!;
+    trigger.focus();
+    await navigate(i18n.t("share.title"));
+    expect(dialog().textContent).toContain(i18n.t("share.empty"));
+    expect(pageContent().text).toContain(i18n.t("provider.noProviders"));
+    await closeDialog();
+    expect(toolbarButton(i18n.t("share.title"))).toBe(trigger);
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("opens authentication directly without Settings tabs and closes with Escape", async () => {
+    window.history.replaceState(null, "", "/");
+    localStorage.setItem("tokenswitch-client-view", "settings");
+    await mount("owner", [bundle]);
+    expect(dialog()).toBeNull();
+    await navigate(i18n.t("settings.tabAuth"));
+    expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t("settings.tabAuth"));
+    expect(dialog().querySelector('[role="tablist"]')).toBeNull();
+    expect(pageContent().text).toContain(bundle.name);
+    await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    await settle();
+    expect(dialog()).toBeNull();
+  });
+
+  it.each(["settings", "shares"])("keeps %s deep links usable without reopening after close", async view => {
+    window.history.replaceState(null, "", `/?embed=1&view=${view}#test`);
+    await mount("owner");
+    expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t(view === "settings" ? "settings.title" : "share.title"));
+    await closeDialog();
+    expect(window.location.search + window.location.hash).toBe("?embed=1#test");
   });
 
   it("keeps Settings navigation and sign-out common while isolating host controls", async () => {
@@ -182,17 +262,18 @@ describe("Client console role parity", () => {
     for (const role of ["owner", "tenant"] as const) {
       await mount(role);
       await navigate(i18n.t("common.settings"));
-      const currentTabs = Array.from(container.querySelectorAll('[role="tab"]'), tab => tab.textContent);
-      expect(currentTabs).toHaveLength(5);
+      const currentTabs = Array.from(dialog().querySelectorAll('[role="tab"]'), tab => tab.textContent);
+      expect(currentTabs).toHaveLength(4);
+      expect(currentTabs).not.toContain(i18n.t("settings.tabAuth"));
       tabs.push(currentTabs);
-      const buttons = Array.from(container.querySelectorAll("button")).filter(
+      const buttons = Array.from(dialog().querySelectorAll("button")).filter(
         button => button.textContent === i18n.t("settings.serverSecurity.signOut"),
       );
       expect(buttons).toHaveLength(1);
       expect(requests.includes("/web-api/invoke/get_server_store_authority")).toBe(role === "owner");
       expect(requests.includes("/web-api/market/workspace")).toBe(role === "tenant");
       if (role === "tenant") {
-        expect(container.querySelector('input[type="password"]')).toBeNull();
+        expect(dialog().querySelector('input[type="password"]')).toBeNull();
         await act(async () => buttons[0].click());
         expect(container.querySelector("h1")?.textContent).toBe(i18n.t("lease.signIn"));
         expect(client.getQueryCache().getAll()).toHaveLength(0);
@@ -203,7 +284,7 @@ describe("Client console role parity", () => {
 
   it.each(["/", "/?embed=1&view=terminal"])("denies stored and requested tenant terminal views at %s", async path => {
     window.history.replaceState(null, "", path);
-    localStorage.setItem(SERVER_VIEW_STORAGE_KEY, "terminal");
+    localStorage.setItem("tokenswitch-client-view", "terminal");
     await mount("tenant");
     expect(container.querySelector('[data-page="terminal"]')).toBeNull();
     expect(toolbarButton(i18n.t("terminal.nav"))).toBeUndefined();

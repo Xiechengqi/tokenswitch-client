@@ -20,7 +20,7 @@ export function LanguageSettings({ value, onChange }: LanguageSettingsProps) {
           {t("settings.languageHint")}
         </p>
       </header>
-      <div className="inline-flex gap-1 rounded-md border border-border-default bg-background p-1">
+      <div className="grid grid-cols-2 gap-1 sm:inline-flex rounded-md border border-border-default bg-background p-1">
         <LanguageButton active={value === "zh"} onClick={() => onChange("zh")}>
           {t("settings.languageOptionChinese")}
         </LanguageButton>
@@ -55,7 +55,7 @@ function LanguageButton({ active, onClick, children }: LanguageButtonProps) {
       size="sm"
       variant={active ? "default" : "ghost"}
       className={cn(
-        "min-w-[96px]",
+        "min-w-0 px-1 sm:min-w-[96px] sm:px-3",
         active
           ? "shadow-sm"
           : "text-muted-foreground hover:text-foreground hover:bg-muted",

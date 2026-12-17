@@ -16,7 +16,7 @@ export function ThemeSettings() {
           {t("settings.themeHint")}
         </p>
       </header>
-      <div className="inline-flex gap-1 rounded-md border border-border-default bg-background p-1">
+      <div className="grid grid-cols-3 gap-1 sm:inline-flex rounded-md border border-border-default bg-background p-1">
         <ThemeButton
           active={theme === "light"}
           onClick={() => setTheme("light")}
@@ -63,7 +63,7 @@ function ThemeButton({
       size="sm"
       variant={active ? "default" : "ghost"}
       className={cn(
-        "min-w-[96px] gap-1.5",
+        "min-w-0 px-1 sm:min-w-[96px] sm:px-3 gap-1.5",
         active
           ? "shadow-sm"
           : "text-muted-foreground hover:text-foreground hover:bg-muted",

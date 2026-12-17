@@ -111,9 +111,6 @@ vi.mock("@/components/settings/ServerVersionSettings", () => ({
 vi.mock("@/components/settings/ServerUpgradePolicySettings", () => ({
   ServerUpgradePolicySettings: sharedPanel("upgradePolicy"),
 }));
-vi.mock("@/components/settings/AuthCenterPanel", () => ({
-  AuthCenterPanel: sharedPanel("auth"),
-}));
 vi.mock("@/components/settings/ProviderRuntimeDefaultsPanel", () => ({
   ProviderRuntimeDefaultsPanel: sharedPanel("providerDefaults"),
 }));
@@ -226,7 +223,7 @@ describe("SettingsPage in tenant scope", () => {
     await mount(OWNER_SCOPE);
     const owner = tabLabels();
     await remount(TENANT_SCOPE);
-    expect(owner).toHaveLength(5);
+    expect(owner).toHaveLength(4);
     expect(tabLabels()).toEqual(owner);
   });
 

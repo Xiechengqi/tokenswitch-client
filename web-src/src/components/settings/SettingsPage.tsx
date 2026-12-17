@@ -46,7 +46,6 @@ import { ProviderRuntimeDefaultsPanel } from "@/components/settings/ProviderRunt
 import { UsageDashboard } from "@/components/usage/UsageDashboard";
 import { LogConfigPanel } from "@/components/settings/LogConfigPanel";
 import { ApiManagementPanel } from "@/components/settings/ApiManagementPanel";
-import { AuthCenterPanel } from "@/components/settings/AuthCenterPanel";
 import { ServerSecuritySettings } from "@/components/settings/ServerSecuritySettings";
 import { ServerUpgradePolicySettings } from "@/components/settings/ServerUpgradePolicySettings";
 import { ServerVersionSettings } from "@/components/settings/ServerVersionSettings";
@@ -70,7 +69,7 @@ import { useTranslation } from "react-i18next";
 import type { SettingsFormState } from "@/hooks/useSettings";
 
 export type SettingsTab =
-  "general" | "proxy" | "auth" | "share" | "advanced" | "usage";
+  "general" | "proxy" | "share" | "advanced" | "usage";
 
 interface SettingsDialogProps {
   open: boolean;
@@ -302,16 +301,13 @@ export const SettingsPage = forwardRef<
         <Tabs
           value={activeTab}
           onValueChange={handleTabChange}
-          className="flex flex-col h-full"
+          className="flex min-h-0 flex-1 flex-col"
         >
           <TabsList
-            className={cn("grid w-full mb-6 glass rounded-lg", "grid-cols-5")}
+            className="glass mb-4 grid w-full grid-cols-4 rounded-lg sm:mb-6 [&>button]:min-w-0 [&>button]:whitespace-normal [&>button]:px-1 [&>button]:text-xs sm:[&>button]:text-sm"
           >
             <TabsTrigger value="general">
               {t("settings.tabGeneral")}
-            </TabsTrigger>
-            <TabsTrigger value="auth">
-              {t("settings.tabAuth", { defaultValue: "认证" })}
             </TabsTrigger>
             <TabsTrigger value="share">
               {t("settings.tabShare", { defaultValue: "分享" })}
@@ -368,12 +364,6 @@ export const SettingsPage = forwardRef<
                     })}
                   </p>
                 )}
-              </TabsContent>
-
-              <TabsContent value="auth" className="space-y-6 mt-0 pb-4">
-                <motion.div {...tabMotion} className="space-y-6">
-                  <AuthCenterPanel serverMode />
-                </motion.div>
               </TabsContent>
 
               <TabsContent value="share" className="space-y-6 mt-0 pb-4">

@@ -746,6 +746,7 @@
     "all": "すべて",
     "authStatusLoadFailed": "認証状態を読み込めませんでした。",
     "back": "戻る",
+    "backToTop": "先頭に戻る",
     "cancel": "キャンセル",
     "close": "閉じる",
     "confirm": "確認",

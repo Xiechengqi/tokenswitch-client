@@ -1,4 +1,3 @@
-export const SERVER_VIEW_STORAGE_KEY = "tokenswitch-client-view";
 export const SERVER_VIEW_QUERY_PARAM = "view";
 export const SERVER_VIEW_EMBED_PARAM = "embed";
 export const SERVER_SETTINGS_SECTION_PARAM = "section";
@@ -89,36 +88,6 @@ export function isEmbeddedServerView(
   const query = search.startsWith("?") ? search.slice(1) : search;
   const value = new URLSearchParams(query).get(SERVER_VIEW_EMBED_PARAM);
   return value === "1" || value === "true";
-}
-
-export function preferredServerView(
-  enableWebTerminal: boolean,
-  requested: ServerView | null,
-): ServerView | null {
-  if (!requested) return null;
-  if (requested === "terminal" && !enableWebTerminal) return "providers";
-  return requested;
-}
-
-export function storedServerView(
-  stored: string | null | undefined,
-  enableWebTerminal: boolean,
-): ServerView | null {
-  if (!isServerView(stored)) return null;
-  if (stored === "terminal" && !enableWebTerminal) return "providers";
-  return stored;
-}
-
-export function resolveInitialServerView(
-  enableWebTerminal: boolean,
-  search: string | null | undefined,
-  stored: string | null | undefined,
-): ServerView {
-  return (
-    preferredServerView(enableWebTerminal, requestedServerView(search)) ??
-    storedServerView(stored, enableWebTerminal) ??
-    "providers"
-  );
 }
 
 export function clientWebTerminalUrl(baseUrl: string): string {

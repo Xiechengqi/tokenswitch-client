@@ -21,7 +21,6 @@ import {
   type DragEndEvent,
 } from "@dnd-kit/core";
 import {
-  arrayMove,
   sortableKeyboardCoordinates,
   SortableContext,
   useSortable,
@@ -34,6 +33,11 @@ import { LoaderCircle, Plus, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 
 import { ClaudeIcon, CodexIcon, GeminiIcon } from "@/components/BrandIcons";
+import { ProviderIcon } from "@/components/ProviderIcon";
+import { familyById } from "@/server/providerRegistry";
+import { familyLabel } from "./familyCatalog";
+import { resolveBundleIcon } from "./bundleIcon";
+import { moveVisibleBundle } from "./bundleFilters";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import type { ProviderBundleView } from "@/lib/api/providers";
@@ -59,6 +63,7 @@ export const providerBundleKeys = {
 interface ProviderBundlesPageProps {
   onOpenShareSettings?: () => void;
   toolbarActions?: ReactNode;
+  backToTop?: ReactNode;
 }
 
 type BundleEditorRequest =
@@ -95,6 +100,7 @@ function SortableProviderBundleCard(
 export function ProviderBundlesPage({
   onOpenShareSettings,
   toolbarActions,
+  backToTop,
 }: ProviderBundlesPageProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -138,6 +144,22 @@ export function ProviderBundlesPage({
     }
   }, [role, leaseId, bundlesQuery.isSuccess, bundlesQuery.data]);
   const bundles = bundlesQuery.data ?? [];
+  const [selectedFamilies, setSelectedFamilies] = useState<string[]>([]);
+  const filters = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const { familyId } of bundles) {
+      counts.set(familyId, (counts.get(familyId) ?? 0) + 1);
+    }
+    return Array.from(counts, ([id, count]) => {
+      const family = familyById(id);
+      return { id, count, label: family ? familyLabel(family, t) : id };
+    }).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  }, [bundles, t]);
+  const selected = selectedFamilies.filter(id => filters.some(filter => filter.id === id));
+  const visible = selected.length
+    ? bundles.filter(bundle => selected.includes(bundle.familyId))
+    : bundles;
+
   const sensors = useSensors(
     useSensor(PointerSensor, {
       activationConstraint: { distance: 8 },
@@ -159,11 +181,11 @@ export function ProviderBundlesPage({
   const handleDragEnd = useCallback(
     async ({ active, over }: DragEndEvent) => {
       if (sortPending || !over || active.id === over.id) return;
-      const oldIndex = bundles.findIndex((bundle) => bundle.id === active.id);
-      const newIndex = bundles.findIndex((bundle) => bundle.id === over.id);
+      const oldIndex = visible.findIndex((bundle) => bundle.id === active.id);
+      const newIndex = visible.findIndex((bundle) => bundle.id === over.id);
       if (oldIndex < 0 || newIndex < 0) return;
 
-      const reordered = arrayMove(bundles, oldIndex, newIndex);
+      const reordered = moveVisibleBundle(bundles, visible, oldIndex, newIndex);
       queryClient.setQueryData<ProviderBundleView[]>(
         providerBundleKeys.all,
         reordered,
@@ -201,7 +223,7 @@ export function ProviderBundlesPage({
         setSortPending(false);
       }
     },
-    [bundles, queryClient, sortPending, t],
+    [bundles, visible, queryClient, sortPending, t],
   );
 
   const handlePrepareAccess = async (bundle: ProviderBundleView) => {
@@ -261,6 +283,9 @@ export function ProviderBundlesPage({
         onCancel={() => setEditing(null)}
         onSaved={(saved, opened) => {
           setEditing(null);
+          if (selected.length && !selected.includes(saved.familyId)) {
+            setSelectedFamilies([...selected, saved.familyId]);
+          }
           if (opened) setAwaitingBundle(saved.id);
         }}
         onOpenShareSettings={onOpenShareSettings}
@@ -294,41 +319,95 @@ export function ProviderBundlesPage({
     }
   };
 
+  const changeFilter = (button: HTMLButtonElement, ids: string[]) => {
+    setSelectedFamilies(ids);
+    const list = button.closest("main");
+    if (list) list.scrollTop = 0;
+  };
+
+  const filterClass = (pressed: boolean) => cn(
+    "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary",
+    pressed
+      ? "bg-sky-100 font-semibold text-sky-800 dark:bg-sky-900 dark:text-sky-100"
+      : "bg-muted text-muted-foreground hover:bg-accent hover:text-foreground",
+  );
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col pb-12">
-      <div className="sticky top-0 z-30 mb-4 flex min-h-14 shrink-0 items-center gap-3 bg-background/95 backdrop-blur-md">
-        <a
-          href="https://tokenswitch.org"
-          target="_blank"
-          rel="noreferrer"
-          className="hidden shrink-0 text-lg font-semibold text-foreground transition-colors hover:text-primary sm:block"
-        >
-          TokenSwitch Client
-        </a>
-        {toolbarActions}
-        <div className="ml-auto flex shrink-0 items-center gap-1">
-          <Button
-            type="button"
-            size="icon"
-            variant="outline"
-            title={t("common.refresh")}
-            disabled={bundlesQuery.isFetching}
-            onClick={() =>
-              void Promise.all([bundlesQuery.refetch(), sharesQuery.refetch(), accountsQuery.refetch()])
-            }
+    <div className="flex min-h-full flex-col pb-16">
+      <div className="sticky top-0 z-30 mb-3 shrink-0 bg-background/95 backdrop-blur-md">
+        <div className="flex min-h-14 items-center gap-1 sm:gap-3">
+          <a
+            href="https://tokenswitch.org"
+            target="_blank"
+            rel="noreferrer"
+            className="shrink-0 rounded-lg focus-visible:outline-primary"
           >
-            <RefreshCw className={cn("h-4 w-4", bundlesQuery.isFetching && "animate-spin")} />
-          </Button>
-          <Button
-            type="button"
-            size="icon"
-            className="h-8 w-8 shrink-0 rounded-full bg-orange-500 text-white shadow-lg shadow-orange-500/30 hover:bg-orange-600 dark:bg-orange-500 dark:shadow-orange-500/40 dark:hover:bg-orange-600"
-            title={t("providers.addProvider", { defaultValue: "添加供应商" })}
-            onClick={() => setEditing({ mode: "create" })}
-          >
-            <Plus className="h-5 w-5" />
-          </Button>
+            <img src="./favicon.png" alt="TokenSwitch Client" className="size-7 sm:size-8" />
+          </a>
+          {toolbarActions}
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            <Button
+              type="button"
+              size="icon"
+              variant="outline"
+              title={t("common.refresh")}
+              disabled={bundlesQuery.isFetching}
+              onClick={() =>
+                void Promise.all([bundlesQuery.refetch(), sharesQuery.refetch(), accountsQuery.refetch()])
+              }
+            >
+              <RefreshCw className={cn("h-4 w-4", bundlesQuery.isFetching && "animate-spin")} />
+            </Button>
+            <Button
+              type="button"
+              size="icon"
+              className="h-8 w-8 shrink-0 rounded-full bg-orange-500 text-white shadow-lg shadow-orange-500/30 hover:bg-orange-600 dark:bg-orange-500 dark:shadow-orange-500/40 dark:hover:bg-orange-600"
+              title={t("providers.addProvider", { defaultValue: "添加供应商" })}
+              onClick={() => setEditing({ mode: "create" })}
+            >
+              <Plus className="h-5 w-5" />
+            </Button>
+          </div>
         </div>
+        {filters.length > 0 && (
+          <div
+            role="group"
+            aria-label={t("usage.providerType")}
+            className="flex items-center gap-1 pb-2"
+          >
+            <button
+              type="button"
+              className={filterClass(!selected.length)}
+              aria-pressed={!selected.length}
+              onClick={event => changeFilter(event.currentTarget, [])}
+            >
+              {t("common.all")}
+            </button>
+            <div className="scrollbar-hidden flex min-w-0 items-center gap-1 overflow-x-auto">
+              {filters.map(({ id, label, count }) => {
+                const pressed = selected.includes(id);
+                const title = `${label} (${count})`;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    title={title}
+                    aria-label={title}
+                    aria-pressed={pressed}
+                    className={filterClass(pressed)}
+                    onClick={event => changeFilter(
+                      event.currentTarget,
+                      pressed ? selected.filter(key => key !== id) : [...selected, id],
+                    )}
+                  >
+                    <ProviderIcon icon={resolveBundleIcon(id)} name={label} size={16} />
+                    <span className="tabular-nums">{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {bundlesQuery.isLoading ? (
@@ -368,9 +447,9 @@ export function ProviderBundlesPage({
           collisionDetection={closestCenter}
           onDragEnd={(event) => void handleDragEnd(event)}
         >
-          <SortableContext items={bundles.map((bundle) => bundle.id)} strategy={verticalListSortingStrategy}>
+          <SortableContext items={visible.map((bundle) => bundle.id)} strategy={verticalListSortingStrategy}>
             <div className="space-y-3">
-              {bundles.map((bundle) => (
+              {visible.map((bundle) => (
                 <SortableProviderBundleCard
                   key={bundle.id}
                   bundle={bundle}
@@ -404,6 +483,7 @@ export function ProviderBundlesPage({
         </DndContext>
       )}
 
+      {backToTop}
       {active &&
         (connection && canConnect(connection) ? (
           <ShareConnectionDialog
