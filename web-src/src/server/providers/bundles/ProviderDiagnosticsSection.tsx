@@ -1,9 +1,7 @@
-import { operationResource, supportsConnectivity, supportsModelTest } from "./bundleChecks";
+import { Button } from "@/components/ui/button";
 import { ProviderHealthBadge } from "@/components/providers/ProviderHealthBadge";
 import { useProviderHealth } from "@/lib/query/providerHealth";
 import { providerBundleTestResource, providerBundlePrimaryResource } from "./bundleCard";
-import { useModelTest } from "@/hooks/useModelTest";
-import { useStreamCheck } from "@/hooks/useStreamCheck";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, Stethoscope } from "lucide-react";
 import { useBundleModelCatalogs } from "./useBundleModelCatalogs";
@@ -11,7 +9,6 @@ import { UpstreamModelInput } from "./UpstreamModelInput";
 
 import { useProviderPanel } from "@/components/providers/providerDisclosures";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Label } from "@/components/ui/label";
 import type { ProviderBundleView, ProviderHealthCheckConfig } from "@/lib/api/providers";
@@ -21,48 +18,7 @@ import { automaticBundleProbeApp, bundleProbeModel } from "./bundleDraft";
 import { APP_LABELS, AppLogo } from "./bundleApps";
 import { ConfigCard } from "./ConfigCard";
 
-function SavedChecks({ bundle, dirty }: { bundle: ProviderBundleView; dirty: boolean }) {
-  const { t } = useTranslation();
-  const link = operationResource(bundle, supportsConnectivity);
-  const configured = providerBundleTestResource(bundle);
-  const model = configured && supportsModelTest(configured) ? configured : undefined;
-  const { checkProvider, isChecking } = useStreamCheck(link?.app ?? bundle.testApp);
-  const modelTest = useModelTest(bundle.testApp);
-  return (
-    <div className="space-y-2 border-b pb-4">
-      <p className="text-xs text-muted-foreground">
-        {t(dirty ? "providerEdit.savedOnly" : "providerEdit.checkSaved")}
-      </p>
-      <div className="flex flex-wrap gap-2">
-        {link && (
-          <Button
-            variant="outline"
-            type="button"
-            size="sm"
-            disabled={isChecking(link.provider.id)}
-            onClick={() => void checkProvider(link.provider.id, bundle.name)}
-          >
-            {t("provider.testLink")} · {APP_LABELS[link.app]}
-          </Button>
-        )}
-        {model && (
-          <Button
-            variant="outline"
-            size="sm"
-            type="button"
-            disabled={modelTest.isTesting(model.provider.id)}
-            onClick={() =>
-              void modelTest.testProvider(model.provider.id, bundle.name + " / " + APP_LABELS[model.app])
-            }
-          >
-            {t("providerBundle.testModel")} · {APP_LABELS[model.app]}
-          </Button>
-        )}
-        {!link && !model && <span className="text-xs">{t("health.unsupported")}</span>}
-      </div>
-    </div>
-  );
-}
+import { SavedChecks } from "./SavedChecks";
 export function ProviderDiagnosticsSection({
   state,
   healthCheckConfig,

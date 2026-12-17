@@ -2,7 +2,7 @@ import { ClaudeIcon, CodexIcon, GeminiIcon } from "@/components/BrandIcons";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { agentClientDisplayName } from "@/lib/agentClients";
 
-function Mark({ family }: { family: string }) {
+export function AgentMark({ family }: { family: string }) {
   switch (family) {
     case "claude-code":
       return <ClaudeIcon />;
@@ -32,7 +32,7 @@ export function AgentClientName({ family, label }: { family: string; label?: str
   return (
     <span className="inline-flex max-w-full items-center gap-1 align-middle">
       <span aria-hidden className="inline-flex shrink-0 items-center empty:hidden">
-        <Mark family={family} />
+        <AgentMark family={family} />
       </span>
       <span className="break-words">{label ?? agentClientDisplayName(family)}</span>
     </span>

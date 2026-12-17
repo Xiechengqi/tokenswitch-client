@@ -81,7 +81,22 @@ export function savedModelSummary(bundle: ProviderBundleView, t: TFunction) {
           : { modelPolicy: "passthrough", upstreamModel: "", requestFilter: policy.requestFilter },
     });
   }
-  return entries.length ? summarize(entries, bundle.modelPolicyScope === "global", t) : "";
+  const groups = new Map<string, Entry[]>();
+  for (const entry of entries) {
+    const signature = modelPolicySignature(entry.policy);
+    const group = groups.get(signature) ?? [];
+    group.push(entry);
+    groups.set(signature, group);
+  }
+  return [...groups.values()]
+    .map((group) => {
+      const policy = group[0].policy;
+      const apps = group.map((entry) => APP_LABELS[entry.app]).join(" / ");
+      return policy.modelPolicy === "single" && policy.upstreamModel
+        ? apps + " → " + policy.upstreamModel
+        : apps + " · " + policySummary(policy, t, true);
+    })
+    .join(" · ");
 }
 
 export function providerChangeWarnings(

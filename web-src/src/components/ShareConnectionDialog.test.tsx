@@ -82,9 +82,7 @@ async function render(tenant = false) {
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
-        <WorkspaceScope.Provider
-          value={{ role: tenant ? "tenant" : "owner", commands: null }}
-        >
+        <WorkspaceScope.Provider value={{ role: tenant ? "tenant" : "owner", commands: null }}>
           <ShareConnectionDialog share={share} close={close} />
         </WorkspaceScope.Provider>
       </QueryClientProvider>,
@@ -105,40 +103,48 @@ it("uses the saved app URL, separates the public link and quotes shell secrets",
   expect(canConnect(share)).toBe(true);
   for (const status of ["pending", "rejected", "local_only"] as const)
     expect(canConnect({ ...share, routerSync: { status } })).toBe(false);
-  expect(shareLink(info)).toBe(
-    "https://example.com/?focusKind=share&focusId=s%261",
-  );
-  expect(configuration(info, info.snippets[0]).toml).toContain(
-    base + "/v1/models",
-  );
-  expect(configuration(info, info.snippets[1], "a'b").shell).toContain(
-    "'a'\\''b'",
-  );
+  expect(shareLink(info)).toBe("https://example.com/?focusKind=share&focusId=s%261");
+  expect(configuration(info, info.snippets[0]).toml).toContain(base + "/v1/models");
+  expect(configuration(info, info.snippets[1], "a'b").shell).toContain("'a'\\''b'");
 });
 it("never requests a key on mount and clears it when changing apps", async () => {
   await render();
   expect(auth.send).not.toHaveBeenCalled();
   expect(document.body.textContent).not.toContain(share.apiKey);
-  auth.send.mockResolvedValueOnce(
-    Response.json({ apiToken: "example-secret" }),
-  );
+  auth.send.mockResolvedValueOnce(Response.json({ apiToken: "example-secret" }));
   await act(async () => button("Show API key").click());
   expect(document.body.textContent).toContain("example-secret");
   expect(
-    JSON.stringify(
-      client.getQueryData([
-        "share",
-        "connect-info",
-        share.id,
-        share.configRevision,
-      ]),
-    ),
+    JSON.stringify(client.getQueryData(["share", "connect-info", share.id, share.configRevision])),
   ).not.toContain("example-secret");
   await act(async () => button("claude").click());
   expect(document.body.textContent).not.toContain("example-secret");
   await act(async () => button("Copy Share link").click());
   expect(copy).toHaveBeenCalledWith(shareLink(info));
 });
+it("isolates diagnostics, secrets and model results across app switches", async () => {
+  await render();
+  auth.send.mockResolvedValueOnce(Response.json({ apiToken: "visible-only" }));
+  await act(async () => button("Show API key").click());
+  await act(async () => button(i18n.t("bundleActions.diagnostics")).click());
+  expect(document.body.textContent).not.toContain("visible-only");
+  expect(auth.send).toHaveBeenCalledTimes(1);
+  auth.send.mockResolvedValueOnce(Response.json({ success: true, durationMs: 54, status: 200 }));
+  await act(async () => button(i18n.t("connection.start")).click());
+  expect(JSON.parse(auth.send.mock.calls[1][1].body)).toMatchObject({ action: "test", app: "codex" });
+  expect(document.body.textContent).toContain("HTTP 200");
+  await act(async () => button("claude").click());
+  expect(document.body.textContent).not.toContain("HTTP 200");
+  auth.send.mockResolvedValueOnce(
+    Response.json({ apps: [{ app: "claude", state: "ready", models: [{ id: "example-model" }] }] }),
+  );
+  await act(async () => button(i18n.t("connection.models")).click());
+  expect(document.body.textContent).toContain("example-model");
+  await act(async () => button("codex").click());
+  expect(document.body.textContent).not.toContain("example-model");
+  expect(document.body.textContent).not.toContain("visible-only");
+});
+
 it("continues the original copy after a single-use code without changing session", async () => {
   await render();
   auth.send
@@ -147,19 +153,14 @@ it("continues the original copy after a single-use code without changing session
   auth.email.mockResolvedValueOnce({ cooldownSecs: 60 });
   await act(async () => button(i18n.t("common.copy") + " API Key").click());
   expect(copy).not.toHaveBeenCalled();
-  await act(async () =>
-    button(i18n.t("server.auth.clientWeb.sendCode")).click(),
-  );
+  await act(async () => button(i18n.t("server.auth.clientWeb.sendCode")).click());
   expect(auth.email).toHaveBeenCalledWith(share.ownerEmail, {
     clientWeb: true,
   });
   const input = document.querySelector("input")!;
   expect(document.activeElement).toBe(input);
   await act(async () => {
-    Object.getOwnPropertyDescriptor(
-      HTMLInputElement.prototype,
-      "value",
-    )!.set!.call(input, "123456");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "123456");
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
   await act(async () => button("Verify and continue").click());

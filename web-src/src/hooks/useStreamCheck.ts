@@ -22,11 +22,13 @@ export function useStreamCheck(appId: AppId) {
     async (
       providerId: string,
       providerName: string,
+      signal?: AbortSignal,
     ): Promise<StreamCheckResult | null> => {
       setCheckingIds((prev) => new Set(prev).add(providerId));
 
       try {
-        const result = await streamCheckProvider(appId, providerId);
+        const result = await streamCheckProvider(appId, providerId, signal);
+        if (signal?.aborted) return null;
 
         if (result.status === "operational") {
           toast.success(
@@ -66,6 +68,7 @@ export function useStreamCheck(appId: AppId) {
 
         return result;
       } catch (e) {
+        if (signal?.aborted) return null;
         toast.error(
           t("streamCheck.error", {
             providerName: providerName,

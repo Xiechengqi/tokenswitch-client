@@ -1,3 +1,5 @@
+import type { ReactNode } from "react";
+import type { ProviderBundleView } from "@/lib/api/providers";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Copy, Eye, EyeOff, Share2, X } from "lucide-react";
@@ -31,22 +33,23 @@ type Task = "show" | "copy" | "shell" | "curl" | "test" | "models" | "refresh";
 
 export function ShareConnectionDialog({
   share,
+  bundle,
+  diagnostics,
+  diagnose,
   close,
 }: {
   share: ShareRecord;
+  bundle?: ProviderBundleView;
+  diagnostics?: ReactNode;
+  diagnose?: boolean;
   close: () => void;
 }) {
   const { t } = useTranslation();
   const enabled = canConnect(share);
-  const query = useShareConnectInfoQuery(
-    share.id,
-    enabled,
-    share.configRevision,
-  );
+  const query = useShareConnectInfoQuery(share.id, enabled, share.configRevision);
   const info = query.data;
   const [selected, setSelected] = useState<string>();
-  const snippet =
-    info?.snippets.find((s) => s.app === selected) ?? info?.snippets[0];
+  const snippet = info?.snippets.find((s) => s.app === selected) ?? info?.snippets[0];
   return (
     <Dialog
       open
@@ -57,7 +60,7 @@ export function ShareConnectionDialog({
       <DialogContent className="w-[calc(100%-1rem)] max-w-xl rounded-lg">
         <DialogHeader className="relative pr-14">
           <DialogTitle className="break-all">
-            {t("connection.connect")} · {share.subdomain}
+            {bundle?.name ?? t("connection.connect")} · {share.subdomain}
           </DialogTitle>
           <DialogDescription>
             {t(share.freeAccess ? "connection.public" : "connection.private")}
@@ -77,11 +80,11 @@ export function ShareConnectionDialog({
         <div className="min-w-0 space-y-4 overflow-y-auto p-5 text-sm">
           {!enabled ||
           query.isError ||
-          (info &&
-            (info.shareId !== share.id ||
-              info.subdomain !== share.subdomain ||
-              !snippet)) ? (
-            <p role="alert">{t("connection.unavailable")}</p>
+          (info && (info.shareId !== share.id || info.subdomain !== share.subdomain || !snippet)) ? (
+            <>
+              <p role="alert">{t("connection.unavailable")}</p>
+              {diagnostics}
+            </>
           ) : !info || !snippet ? (
             t("common.loading")
           ) : (
@@ -102,12 +105,10 @@ export function ShareConnectionDialog({
                 </div>
               )}
               <ConnectionPanel
-                key={JSON.stringify([
-                  share.id,
-                  share.configRevision,
-                  info.subdomain,
-                  snippet.app,
-                ])}
+                key={JSON.stringify([share.id, share.configRevision, info.subdomain, snippet.app])}
+                bundle={bundle}
+                diagnostics={diagnostics}
+                diagnose={diagnose}
                 info={info}
                 snippet={snippet}
                 ownerEmail={share.ownerEmail}
@@ -122,12 +123,18 @@ export function ShareConnectionDialog({
 }
 
 function ConnectionPanel({
+  bundle,
+  diagnostics,
+  diagnose,
   info,
   snippet,
   ownerEmail,
   close,
 }: {
   info: ConnectInfo;
+  bundle?: ProviderBundleView;
+  diagnostics?: ReactNode;
+  diagnose?: boolean;
   snippet: Snippet;
   ownerEmail: string;
   close: () => void;
@@ -140,9 +147,13 @@ function ConnectionPanel({
   const [seconds, setSeconds] = useState(0);
   const [error, setError] = useState("");
   const [test, setTest] = useState<ConnectionResult>();
-  const [catalog, setCatalog] =
-    useState<NonNullable<ConnectionResult["apps"]>[number]>();
-  const [tab, setTab] = useState<"setup" | "test" | "models">("setup");
+  const [catalog, setCatalog] = useState<NonNullable<ConnectionResult["apps"]>[number]>();
+  const [tab, setTab] = useState<"setup" | "test" | "models">(diagnose ? "test" : "setup");
+  const [search, setSearch] = useState("");
+  const filter = search.trim().toLowerCase();
+  const models = catalog?.models.filter((m) => m.id.toLowerCase().includes(filter));
+  const policy = bundle?.surfaces[snippet.app]?.runtime?.modelPolicy;
+  const [format, setFormat] = useState<"shell" | "curl" | "toml">("shell");
   const request = useRef<AbortController | null>(null);
   // A rented host must never receive either party's personal key.
   const tenant = useIsTenant();
@@ -201,6 +212,15 @@ function ConnectionPanel({
     }
   }
 
+  function selectTab(next: typeof tab) {
+    setTab(next);
+    setKey("");
+    setTask(undefined);
+    setCode("");
+    setError("");
+    if (next === "models" && !catalog) void run("models");
+  }
+
   async function run(next: Task, proof?: string) {
     if (busy) return;
     setBusy(true);
@@ -209,17 +229,8 @@ function ConnectionPanel({
     const controller = new AbortController();
     request.current = controller;
     try {
-      const action =
-        next === "models" || next === "refresh" || next === "test"
-          ? next
-          : "key";
-      const data = await connectionAction(
-        info,
-        snippet.app,
-        action,
-        controller.signal,
-        proof,
-      );
+      const action = next === "models" || next === "refresh" || next === "test" ? next : "key";
+      const data = await connectionAction(info, snippet.app, action, controller.signal, proof);
       if (data.requiresVerification) {
         setTask(next);
         return;
@@ -269,56 +280,60 @@ function ConnectionPanel({
   );
   return (
     <>
-      <div>
-        <strong>API Base URL · {snippet.title}</strong>
-        <div className="flex items-center gap-1 rounded-lg bg-muted/50 pl-3">
-          <code className="min-w-0 flex-1 break-all">{config.base}</code>
-          {copyButton(
-            t("common.copy") + " API URL",
-            () => void copy(config.base),
-          )}
+      {remote && (
+        <div className="flex flex-wrap gap-1 border-t pt-3">
+          {(["setup", "models", "test"] as const).map((item) => (
+            <Button
+              key={item}
+              size="sm"
+              variant={item === tab ? "secondary" : "ghost"}
+              aria-pressed={tab === item}
+              disabled={busy}
+              onClick={() => selectTab(item)}
+            >
+              {t(item === "test" ? "bundleActions.diagnostics" : "connection." + item)}
+            </Button>
+          ))}
         </div>
-      </div>
-      <div className="flex justify-end">
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => void copy(shareLink(info))}
-        >
-          <Share2 className="size-4" />
-          {t("connection.link")}
-        </Button>
-      </div>
-      {remote ? (
+      )}
+      {(!remote || tab === "setup") && (
         <>
           <div>
-            <strong>{t("connection.myKey")}</strong>
-            <div className="flex items-center rounded-lg bg-muted/50 pl-3">
-              <code className="min-w-0 flex-1 break-all">
-                {key || "••••••••••••••••"}
-              </code>
-              <Button
-                size="icon"
-                variant="ghost"
-                disabled={busy}
-                aria-label={t(key ? "connection.hide" : "connection.show")}
-                onClick={() => (key ? setKey("") : void run("show"))}
-              >
-                {key ? (
-                  <EyeOff className="size-4" />
-                ) : (
-                  <Eye className="size-4" />
-                )}
-              </Button>
-              {copyButton(
-                t("common.copy") + " API Key",
-                () => void run("copy"),
-              )}
+            <strong>API Base URL · {snippet.title}</strong>
+            <div className="flex items-center gap-1 rounded-lg bg-muted/50 pl-3">
+              <code className="min-w-0 flex-1 break-all">{config.base}</code>
+              {copyButton(t("common.copy") + " API URL", () => void copy(config.base))}
             </div>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {t("connection.secret")}
-            </p>
           </div>
+          <div className="flex justify-end">
+            <Button size="sm" variant="outline" onClick={() => void copy(shareLink(info))}>
+              <Share2 className="size-4" />
+              {t("connection.link")}
+            </Button>
+          </div>
+        </>
+      )}
+      {remote ? (
+        <>
+          {tab === "setup" && (
+            <div>
+              <strong>{t("connection.myKey")}</strong>
+              <div className="flex items-center rounded-lg bg-muted/50 pl-3">
+                <code className="min-w-0 flex-1 break-all">{key || "••••••••••••••••"}</code>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  disabled={busy}
+                  aria-label={t(key ? "connection.hide" : "connection.show")}
+                  onClick={() => (key ? setKey("") : void run("show"))}
+                >
+                  {key ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                </Button>
+                {copyButton(t("common.copy") + " API Key", () => void run("copy"))}
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">{t("connection.secret")}</p>
+            </div>
+          )}
           {task && (
             <form
               className="grid gap-2 rounded-lg border border-input p-3"
@@ -328,9 +343,7 @@ function ConnectionPanel({
                 void run(task, code.trim());
               }}
             >
-              <p className="break-all">
-                {t("connection.verify", { email: ownerEmail })}
-              </p>
+              <p className="break-all">{t("connection.verify", { email: ownerEmail })}</p>
               <div className="flex gap-2">
                 <Input
                   autoFocus
@@ -348,9 +361,7 @@ function ConnectionPanel({
                   disabled={busy || seconds > 0}
                   onClick={() => void sendCode()}
                 >
-                  {seconds
-                    ? seconds + "s"
-                    : t("server.auth.clientWeb.sendCode")}
+                  {seconds ? seconds + "s" : t("server.auth.clientWeb.sendCode")}
                 </Button>
               </div>
               <Button type="submit" disabled={busy || !/^\d{6}$/.test(code)}>
@@ -363,111 +374,118 @@ function ConnectionPanel({
               {error}
             </p>
           )}
-          <div className="flex flex-wrap gap-1 border-t pt-3">
-            {(["setup", "test", "models"] as const).map((item) => (
-              <Button
-                key={item}
-                size="sm"
-                variant={item === tab ? "secondary" : "ghost"}
-                aria-pressed={tab === item}
-                disabled={busy}
-                onClick={() => {
-                  setTab(item);
-                  setTask(undefined);
-                  setCode("");
-                  setError("");
-                  if (item === "models" && !catalog) void run("models");
-                }}
-              >
-                {t("connection." + item)}
-              </Button>
-            ))}
-          </div>
           {tab === "setup" && (
             <>
-              {config.toml && (
+              <div className="flex flex-wrap gap-1">
+                {(["shell", "toml", "curl"] as const).map(
+                  (f) =>
+                    config[f] && (
+                      <Button
+                        key={f}
+                        size="sm"
+                        variant={format === f ? "secondary" : "ghost"}
+                        aria-pressed={format === f}
+                        onClick={() => setFormat(f)}
+                      >
+                        {f === "shell" ? t("connection.shell") : f === "toml" ? "config.toml" : "cURL"}
+                      </Button>
+                    ),
+                )}
+              </div>
+              {format === "toml" && config.toml && (
                 <div>
                   <div className="flex items-center justify-between">
                     ~/.codex/config.toml{" "}
-                    {copyButton(
-                      t("common.copy") + " TOML",
-                      () => void copy(config.toml!),
-                    )}
+                    {copyButton(t("common.copy") + " TOML", () => void copy(config.toml!))}
                   </div>
                   <pre className="whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 text-xs">
                     {config.toml}
                   </pre>
                 </div>
               )}
-              {(["shell", "curl"] as const).map((item) => (
-                <div key={item}>
-                  <div className="flex items-center justify-between">
-                    {item === "shell"
-                      ? t("connection.shell")
-                      : "curl · /v1/models"}
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => void run(item)}
-                    >
-                      {t("connection.withKey")}
-                    </Button>
-                  </div>
-                  <pre className="mt-2 whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 text-xs">
-                    {config[item]}
-                  </pre>
-                </div>
-              ))}
+              {(["shell", "curl"] as const).map(
+                (item) =>
+                  format === item && (
+                    <div key={item}>
+                      <div className="flex items-center justify-between">
+                        {item === "shell" ? t("connection.shell") : "curl · /v1/models"}
+                        <Button variant="outline" size="sm" disabled={busy} onClick={() => void run(item)}>
+                          {t("connection.withKey")}
+                        </Button>
+                      </div>
+                      <pre className="mt-2 whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 text-xs">
+                        {config[item]}
+                      </pre>
+                    </div>
+                  ),
+              )}
+              <Button
+                variant="outline"
+                disabled={busy}
+                title={t("connection.charge")}
+                onClick={() => {
+                  selectTab("test");
+                  void run("test");
+                }}
+              >
+                {t("connection.test")}
+              </Button>
+              <p className="text-xs text-muted-foreground">{t("connection.charge")}</p>
             </>
           )}
           {tab === "test" && (
             <div className="space-y-2">
+              <strong>Share · {t("connection.test")}</strong>
+              <p>Router → Client → {bundle?.name ?? info.subdomain}</p>
               <p>{t("connection.charge")}</p>
-              <Button
-                variant="outline"
-                disabled={busy}
-                onClick={() => void run("test")}
-              >
+              <Button variant="outline" disabled={busy} onClick={() => void run("test")}>
                 {busy ? t("common.loading") : t("connection.start")}
               </Button>
               {test && (
                 <p role="status">
-                  {t(test.success ? "connection.ok" : "connection.failed")} ·{" "}
-                  {test.durationMs} ms {test.status && "· HTTP " + test.status}{" "}
-                  {test.failure}
+                  {t(test.success ? "connection.ok" : "connection.failed")} · {test.durationMs} ms{" "}
+                  {test.status && "· HTTP " + test.status} {test.failure}
                 </p>
+              )}
+              {diagnostics && (
+                <details open={diagnose} className="border-t pt-3">
+                  <summary className="cursor-pointer font-medium">{t("bundleActions.upstream")}</summary>
+                  {diagnostics}
+                </details>
               )}
             </div>
           )}
           {tab === "models" && (
-            <div>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={() => void run("refresh")}
-              >
+            <div className="space-y-2">
+              {policy?.mode === "single" && (
+                <p className="break-all">
+                  {t("providerBundle.modelSingle")} → {policy.upstreamModel}
+                </p>
+              )}
+              <Input
+                aria-label={t("bundleActions.search")}
+                placeholder={t("bundleActions.search")}
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+              />
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void run("refresh")}>
                 {t("connection.refresh")}
               </Button>
               {catalog?.state === "stale" && <p>{t("connection.stale")}</p>}
-              {catalog?.models.map(({ id }) => (
-                <div
-                  key={id}
-                  className="flex items-center justify-between gap-2 border-b"
-                >
+              {!!catalog?.models.length && !models?.length && <p>{t("bundleActions.noMatch")}</p>}
+              {models?.map(({ id }) => (
+                <div key={id} className="flex items-center justify-between gap-2 border-b">
                   <code className="break-all">{id}</code>
                   {copyButton(t("common.copy") + " " + id, () => void copy(id))}
                 </div>
               ))}
-              {!catalog?.models.length && (
-                <p>{t(busy ? "common.loading" : "connection.empty")}</p>
-              )}
+              {!catalog?.models.length && <p>{t(busy ? "common.loading" : "connection.empty")}</p>}
             </div>
           )}
         </>
       ) : (
         <div className="space-y-2">
+          {diagnostics}
           <p>{t(tenant ? "connection.tenant" : "connection.remote")}</p>
           <Button asChild variant="outline">
             <a href={shareLink(info)} target="_blank" rel="noopener noreferrer">

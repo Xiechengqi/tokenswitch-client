@@ -1,11 +1,7 @@
 import { useState, useCallback } from "react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
-import {
-  modelTestProvider,
-  type StreamCheckResult,
-  type ZenDiagnostic,
-} from "@/lib/api/model-test";
+import { modelTestProvider, type StreamCheckResult, type ZenDiagnostic } from "@/lib/api/model-test";
 import type { AppId } from "@/lib/api";
 
 /**
@@ -23,19 +19,27 @@ export function useModelTest(appId: AppId) {
       providerId: string,
       providerName: string,
       zenDiagnostic?: ZenDiagnostic,
+      signal?: AbortSignal,
     ): Promise<StreamCheckResult | null> => {
       setTestingIds((prev) => new Set(prev).add(providerId));
 
       try {
-        const result = zenDiagnostic
-          ? await modelTestProvider(appId, providerId, zenDiagnostic)
-          : await modelTestProvider(appId, providerId);
-        const retryHint = typeof result.retryAfterSeconds === "number" &&
-          Number.isFinite(result.retryAfterSeconds) && result.retryAfterSeconds > 0
-          ? t("streamCheck.retryAt", {
-              time: new Date(Date.now() + Math.min(result.retryAfterSeconds, 86400) * 1000).toLocaleString(),
-            })
-          : "";
+        const result = signal
+          ? await modelTestProvider(appId, providerId, zenDiagnostic, signal)
+          : zenDiagnostic
+            ? await modelTestProvider(appId, providerId, zenDiagnostic)
+            : await modelTestProvider(appId, providerId);
+        if (signal?.aborted) return null;
+        const retryHint =
+          typeof result.retryAfterSeconds === "number" &&
+          Number.isFinite(result.retryAfterSeconds) &&
+          result.retryAfterSeconds > 0
+            ? t("streamCheck.retryAt", {
+                time: new Date(
+                  Date.now() + Math.min(result.retryAfterSeconds, 86400) * 1000,
+                ).toLocaleString(),
+              })
+            : "";
         const testedModel = result.modelUsed
           ? t("streamCheck.testedModel", { model: result.modelUsed })
           : undefined;
@@ -74,8 +78,10 @@ export function useModelTest(appId: AppId) {
             },
           );
         } else if (
-          result.errorCategory === "zenRequestGate" || result.errorCategory === "zenLocalCapacity" ||
-          result.errorCategory === "zenRegionRejected" || result.errorCategory === "zenFrontProxyRefused"
+          result.errorCategory === "zenRequestGate" ||
+          result.errorCategory === "zenLocalCapacity" ||
+          result.errorCategory === "zenRegionRejected" ||
+          result.errorCategory === "zenFrontProxyRefused"
         ) {
           toast.warning(t(`streamCheck.${result.errorCategory}`, { providerName }), {
             description: [retryHint, result.message].filter(Boolean).join("\n"),
@@ -87,7 +93,9 @@ export function useModelTest(appId: AppId) {
           result.errorCategory === "zenFreeTierGate"
         ) {
           toast.warning(t("streamCheck.zenFreeAccess", { providerName }), {
-            description: [t("streamCheck.zenFreeAccessHint"), retryHint, result.message].filter(Boolean).join("\n"),
+            description: [t("streamCheck.zenFreeAccessHint"), retryHint, result.message]
+              .filter(Boolean)
+              .join("\n"),
             duration: 10000,
             closeButton: true,
           });
@@ -99,23 +107,20 @@ export function useModelTest(appId: AppId) {
           const localCooldown = result.errorCategory === "zenLocalCooldown";
           const rateLimited = result.errorCategory === "rateLimit" || localCooldown;
           const hint = t(
-            localCooldown ? "streamCheck.zenLocalCooldownHint" : rateLimited
-              ? "streamCheck.rateLimitHint"
-              : "streamCheck.quotaExceededHint",
+            localCooldown
+              ? "streamCheck.zenLocalCooldownHint"
+              : rateLimited
+                ? "streamCheck.rateLimitHint"
+                : "streamCheck.quotaExceededHint",
             { defaultValue: "" },
           );
           toast.warning(
-            t(
-              rateLimited
-                ? "streamCheck.rateLimit"
-                : "streamCheck.quotaExceeded",
-              {
-                providerName,
-                defaultValue: rateLimited
-                  ? `${providerName} requests are limited; try again later`
-                  : `${providerName} upstream quota is insufficient`,
-              },
-            ),
+            t(rateLimited ? "streamCheck.rateLimit" : "streamCheck.quotaExceeded", {
+              providerName,
+              defaultValue: rateLimited
+                ? `${providerName} requests are limited; try again later`
+                : `${providerName} upstream quota is insufficient`,
+            }),
             {
               description: [hint, retryHint, result.message].filter(Boolean).join("\n"),
               duration: 10000,
@@ -145,8 +150,7 @@ export function useModelTest(appId: AppId) {
             }),
             {
               description: t("streamCheck.tokenInvalidatedHint", {
-                defaultValue:
-                  "Refresh the managed account sign-in and try again.",
+                defaultValue: "Refresh the managed account sign-in and try again.",
               }),
               duration: 10000,
               closeButton: true,
@@ -168,6 +172,7 @@ export function useModelTest(appId: AppId) {
 
         return result;
       } catch (e) {
+        if (signal?.aborted) return null;
         toast.error(
           t("streamCheck.error", {
             providerName,
@@ -187,10 +192,7 @@ export function useModelTest(appId: AppId) {
     [appId, t],
   );
 
-  const isTesting = useCallback(
-    (providerId: string) => testingIds.has(providerId),
-    [testingIds],
-  );
+  const isTesting = useCallback((providerId: string) => testingIds.has(providerId), [testingIds]);
 
   return { testProvider, isTesting };
 }

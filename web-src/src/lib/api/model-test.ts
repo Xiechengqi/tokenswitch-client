@@ -34,8 +34,9 @@ export interface StreamCheckResult {
 export async function streamCheckProvider(
   appType: AppId,
   providerId: string,
+  signal?: AbortSignal,
 ): Promise<StreamCheckResult> {
-  return invokeCommand("stream_check_provider", { appType, providerId });
+  return invokeCommand("stream_check_provider", { appType, providerId }, {signal});
 }
 
 /**
@@ -61,13 +62,17 @@ export async function modelTestProvider(
   appType: AppId,
   providerId: string,
   zenDiagnostic?: ZenDiagnostic,
+  signal?: AbortSignal,
 ): Promise<StreamCheckResult> {
-  return invokeCommand("model_test_provider", {
+  const args = {
     appType,
     providerId,
     ...(zenDiagnostic === "images" && { zenImageProbe: true }),
     ...(zenDiagnostic === "tools" && { zenToolProbe: true }),
-  });
+  };
+  return signal
+    ? invokeCommand("model_test_provider", args, { signal })
+    : invokeCommand("model_test_provider", args);
 }
 
 /**

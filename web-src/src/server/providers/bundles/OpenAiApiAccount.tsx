@@ -63,7 +63,7 @@ export function OpenAiApiSummary({ resource }: { resource: ProviderResource }) {
   const local = data.local?.month;
   const issue = billing || (inference?.status !== "ok" && inference);
   return (
-    <div className="flex min-w-0 flex-wrap justify-end gap-x-2 gap-y-1 text-xs text-muted-foreground">
+    <div className="flex min-w-0 flex-col items-end gap-1 text-right text-xs tabular-nums text-muted-foreground">
       {issue ? <span className={warning} title={date(issue.at)}>{text(issue.status)}</span>
         : inference ? <span title={date(inference.at)}>{text("inferenceOk")}</span> : null}
       {catalog && <span title={date(catalog.at)}>{catalog.status === "ok"
@@ -72,7 +72,7 @@ export function OpenAiApiSummary({ resource }: { resource: ProviderResource }) {
         <span className={warning}>{text("key_inactive")}</span>}
       {key?.month ? <span>{text("officialMonth")} {money(key.month.usd)}
         {key.remainingUsd != null && " · " + text("remaining") + " " + money(key.remainingUsd)}</span>
-        : local ? <span>{text("localMonth")} {number(local.tokens)} {text("tokens")} {estimate(local, text)}</span> : null}
+        : local ? <span>{text("localMonth")} <span title={number(local.tokens)}>{new Intl.NumberFormat("en", {notation:"compact", maximumFractionDigits:2}).format(local.tokens)}</span> {text("tokens")} · {estimate(local, text)}</span> : null}
       {key?.limitStatus === "enforcing" && <span className={warning}>{text("blocking")}</span>}
       {data.official?.lastError && <span className={warning}>{text("stale")}</span>}
     </div>

@@ -44,7 +44,7 @@ export function BuddyReauthorization({
   if (!bound.requiresReauthorization && !requiresProviderReauthorization(catalogError)) return null;
   const site = bound.buddy?.site;
   return (
-    <section className="space-y-2 rounded-lg border border-amber-500/50 bg-amber-500/5 p-4">
+    <section id="bundle-card-repair" className="space-y-2 rounded-lg border border-amber-500/50 bg-amber-500/5 p-4">
       <h3 className="text-sm font-semibold">{t("buddyAuth.required")}</h3>
       <p className="text-sm">{t("buddyAuth.repairHint", {
         account: managedAuthAccountLabel(bound),

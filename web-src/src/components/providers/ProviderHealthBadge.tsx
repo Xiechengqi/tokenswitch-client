@@ -69,7 +69,12 @@ export function ProviderHealthBadge({
   };
 
   const statusConfig = getStatus();
-  const label = t(statusConfig.labelKey, {
+  const reasons: Record<string,string> = {
+    auth: "auth", timeout: "timeout", modelNotFound: "modelNotFound", rateLimit: "rateLimit",
+    quotaBlocked: "quotaBlocked", network: "networkError", upstream: "serverError",
+  };
+  const reason = statusConfig.labelKey === "health.unavailable" && reasons[health.error_category ?? ""];
+  const label = reason ? t("bundleActions." + reason) : t(statusConfig.labelKey, {
     defaultValue: statusConfig.labelFallback,
   });
 
@@ -108,7 +113,7 @@ export function ProviderHealthBadge({
   ].filter((value): value is string => Boolean(value));
 
   return (
-    <div
+    <span
       className={cn(
         "inline-flex items-center gap-1.5 px-2 py-1 rounded-full text-xs font-medium",
         statusConfig.bgColor,
@@ -117,8 +122,8 @@ export function ProviderHealthBadge({
       )}
       title={details.join("\n")}
     >
-      <div className={cn("w-2 h-2 rounded-full", statusConfig.color)} />
+      <span className={cn("w-2 h-2 rounded-full", statusConfig.color)} />
       <span>{label}</span>
-    </div>
+    </span>
   );
 }

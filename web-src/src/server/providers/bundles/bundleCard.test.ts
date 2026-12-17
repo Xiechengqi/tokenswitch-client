@@ -1,3 +1,5 @@
+import { savedModelSummary } from "./modelPolicySummary";
+import i18n from "@/i18n";
 import { createProviderBundleDraft } from "./bundleDraft";
 import { familyById } from "@/server/providerRegistry";
 import { describe, expect, it } from "vitest";
@@ -278,6 +280,16 @@ describe("Provider Bundle card data", () => {
       subscriptionLevel: "Cursor Pro+",
     });
   });
+});
+
+it("combines identical fixed models without hiding different mappings", () => {
+  const view = bundle("family.devin_oauth", {
+    claude: resource("claude", "claude.devin_oauth", {}, undefined, "https://example.com"),
+    codex: resource("codex", "codex.devin_oauth", {}, undefined, "https://example.com"),
+  });
+  expect(savedModelSummary(view, i18n.t)).toBe("Claude / Codex → model");
+  view.surfaces.codex!.runtime!.modelPolicy = { mode: "single", upstreamModel: "other" };
+  expect(savedModelSummary(view, i18n.t)).toBe("Claude → model · Codex → other");
 });
 
 describe("bundleClientCoverage", () => {

@@ -425,6 +425,23 @@ export function formatCompactTier(
   return [label, amount, utilization, countdown].filter(Boolean).join(" ");
 }
 
+function quotaCountdown(
+  timestamp: string | null | undefined,
+  now: number,
+  t: (key: string) => string,
+) {
+  if (!timestamp) return null;
+  const minutes = Math.ceil((Date.parse(timestamp) - now) / 60000);
+  if (!Number.isFinite(minutes) || minutes <= 0) return null;
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+  return [
+    days ? days + t("bundleActions.day") : "",
+    hours % 24 ? hours % 24 + t("bundleActions.hour") : "",
+    !days && minutes % 60 ? minutes % 60 + t("bundleActions.minute") : "",
+  ].join("");
+}
+
 function formatDevinPlanCountdown(quota: SubscriptionQuota, nowMs: number): string | null {
   const periodEndAt = quota.subscription?.periodEndAt;
   if (!quota.success || !periodEndAt) return null;
@@ -449,8 +466,12 @@ export function formatQuotaSummary(
     resolvedPlanLabel && quota.subscription?.planStale
       ? `${resolvedPlanLabel} ${t ? t("subscription.planCached") : "(cached)"}`
       : resolvedPlanLabel;
+  const remaining = quota.tool === "devin_oauth" && quota.success && t
+    ? quotaCountdown(quota.subscription?.periodEndAt, nowMs, t) : null;
   const expirySummary = quota.tool === "devin_oauth"
-    ? formatDevinPlanCountdown(quota, nowMs)
+    ? t && remaining
+      ? t("bundleActions.expires", { time: remaining })
+      : formatDevinPlanCountdown(quota, nowMs)
     : quota.subscription && formatSubscriptionExpirySummary(quota.subscription, t, nowMs);
   const segments = [
     planLabel,
@@ -787,8 +808,15 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
   if (tiers.length === 0 && unobservedTiers.length === 0 && !summaryText)
     return null;
 
-  // ── inline 模式：紧凑两行显示 ──
   if (inline) {
+    const bars = summaryTiers.filter((tier) => Number.isFinite(tier.utilization)).slice(0, 3);
+    const heading = formatQuotaSummary(
+      quota,
+      summaryTiers.filter((tier) => !bars.includes(tier)),
+      t,
+      now,
+      summaryUnobservedTiers,
+    );
     return (
       <div className="flex min-w-0 max-w-full flex-col items-end gap-1 text-xs">
         {/* 第一行：查询时间 + 刷新 */}
@@ -806,13 +834,58 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
           refreshTitle={refreshTitle}
         />
 
-        {/* 第二行：plan · expire · tiers */}
-        <div
-          className="min-w-0 max-w-full text-right text-[10px] font-medium text-gray-700 dark:text-gray-200 break-words"
-          title={planPeriodHelp ?? fablePoolHelp}
-        >
-          {summaryText}
-        </div>
+        {heading && (
+          <div
+            className="max-w-full break-words text-right font-medium"
+            title={planPeriodHelp ?? fablePoolHelp}
+          >
+            {heading}
+          </div>
+        )}
+        {bars.map((tier) => {
+          const label =
+            quota.tool === "devin_oauth" && (tier.name === "daily" || tier.name === "weekly")
+              ? t("bundleActions." + tier.name)
+              : tier.label || (TIER_I18N_KEYS[tier.name] ? t(TIER_I18N_KEYS[tier.name]) : tier.name);
+          const reset = quotaCountdown(tier.resetsAt, now, t);
+          const amount = tier.unit?.toLowerCase() === "percent" ? null : formatCompactTierAmount(tier);
+          const value = Number(tier.utilization.toFixed(quota.tool === "kimi_code" ? 2 : 1));
+          return (
+            <div
+              key={tier.name}
+              className="flex w-80 max-w-full flex-wrap items-center gap-x-2 gap-y-1 tabular-nums"
+            >
+              <span className="min-w-12 max-w-full break-words">{label}</span>
+              <div
+                className="h-1.5 min-w-10 flex-1 overflow-hidden rounded-full bg-muted-foreground/20"
+                role="meter"
+                aria-label={label + " · " + t("bundleActions.used")}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.max(0, Math.min(100, value))}
+                aria-valuetext={value + "%"}
+              >
+                <div
+                  className={
+                    value >= 90
+                      ? "h-full bg-red-500"
+                      : value >= 70
+                        ? "h-full bg-amber-500"
+                        : "h-full bg-emerald-500"
+                  }
+                  style={{ width: Math.max(0, Math.min(100, value)) + "%" }}
+                />
+              </div>
+              <span className="font-medium">
+                {t("bundleActions.used")} {value}%
+              </span>
+              {reset && (
+                <span className="text-muted-foreground">{t("subscription.resetsIn", { time: reset })}</span>
+              )}
+              {amount && <span className="break-all text-muted-foreground">{amount}</span>}
+            </div>
+          );
+        })}
       </div>
     );
   }
