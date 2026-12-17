@@ -6,7 +6,7 @@ async fn checkin_rest_and_web_share_admin_auth_identity_and_policy_revision() {
         "profile":{"site":"cn","uid":"fixture-uid","domain":"www.codebuddy.cn","productPlatform":"workbuddy"}
     })).unwrap())).await.unwrap();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let rest = "/api/accounts/checkin-control-account/checkin?authIdentityGeneration=1";
     let response = app
         .clone()

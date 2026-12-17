@@ -1292,25 +1292,19 @@ export async function loginWithApiToken(apiToken: string): Promise<LoginResponse
   return invokeCommand<LoginResponse>("login_with_api_token", { apiToken });
 }
 
-/**
- * 直接设置管理员密码，**不需要旧密码**（设计如此，见 AGENTS.md）。
- *
- * `/web-api/auth/password/set` 只校验当前请求携带的管理员会话，改完后端会清空
- * 全部会话。不要改成 `/web-api/auth/password/change`——那条路径要求
- * `currentPassword`，而邮箱验证码 / API Token / Router SSO 登录时前端没有明文
- * 密码可填。
- */
+// The Router checks recent owner email verification before forwarding this request.
 export async function changeServerPassword(
   newPassword: string,
+  disable = false,
 ): Promise<void> {
   const trimmed = newPassword.trim();
-  if (Array.from(trimmed).length < 8) {
+  if (!disable && Array.from(trimmed).length < 8) {
     throw new Error("新密码至少 8 位");
   }
   await jsonFetch<{ ok: boolean }>("/web-api/auth/password/set", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ newPassword: trimmed }),
+    body: JSON.stringify(disable ? {newPassword:"",disable:true} : { newPassword: trimmed }),
   });
 }
 

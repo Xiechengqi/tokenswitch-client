@@ -57,17 +57,17 @@ wget() {
             elapsed = int((root / "clock").read_text().split(".")[0]) - 800
             return result.returncode, elapsed, (root / "actions").read_text().splitlines()
 
-    def test_sign_in_modes_keep_legacy_stdin_and_offline_fixtures(self):
+    def test_sign_in_modes_ignore_stdin_even_offline(self):
         script = Path(__file__).resolve().parents[3] / "deploy/alpine/install.sh"
         source = script.read_text()
         start = source.index("        mode=")
         adapter = source[start:source.index("        esac", start)] + "        esac\n"
         stub = 'set -eu\nstage=client\nas_owner() { printf "%s\\n" "$@"; cat; }\n'
         for flag, expected in [
-            ([], ["--password-stdin", "sample"]),
+            ([], ["--no-password"]),
             (["--no-password"], ["--no-password"]),
-            (["--offline"], ["--password-stdin", "--allow-offline", "--skip-router-claim",
-                             "--client-subdomain", "edgefixture", "sample"]),
+            (["--offline"], ["--no-password", "--allow-offline", "--skip-router-claim",
+                             "--client-subdomain", "edgefixture"]),
         ]:
             with self.subTest(flag=flag):
                 result = subprocess.run(

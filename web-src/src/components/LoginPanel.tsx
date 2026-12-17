@@ -49,23 +49,28 @@ function formatSetupError(error: unknown): string {
 }
 
 async function saveSetupConfig(input: {
-  password: string;
   ownerEmail: string;
   routerDomain: string;
   clientTunnelSubdomain?: string;
 }): Promise<{
+  clientUrl?: string;
   claimStatus?: string;
   warnings: string[];
 }> {
   const routerUrl = shareRouterUrlFromDomain(input.routerDomain);
   try {
     const outcome = await completeServerSetup({
-      password: input.password,
+      password: "",
       ownerEmail: input.ownerEmail,
       routerUrl,
       clientTunnelSubdomain: input.clientTunnelSubdomain,
     });
     return {
+      clientUrl:
+        outcome.clientTunnelClaimStatus === "claimed" &&
+        /^[a-z0-9-]{1,63}$/.test(outcome.clientTunnelSubdomain ?? "")
+          ? routerUrl.replace("://", `://${outcome.clientTunnelSubdomain}.`)
+          : undefined,
       claimStatus: outcome.clientTunnelClaimStatus,
       warnings: outcome.warnings ?? [],
     };
@@ -107,6 +112,7 @@ export function LoginPanel({
   const [resendCooldown, setResendCooldown] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [clientUrl, setClientUrl] = useState<string>();
   const [setupNotice, setSetupNotice] = useState<string | null>(null);
   const loginOwnerEmail = context.auth?.ownerEmail?.trim() ?? "";
 
@@ -226,11 +232,11 @@ export function LoginPanel({
           return;
         }
         const setupOutcome = await saveSetupConfig({
-          password,
           ownerEmail,
           routerDomain: normalizedRouterDomain,
           clientTunnelSubdomain: clientTunnelSubdomain.trim() || undefined,
         });
+        setClientUrl(setupOutcome.clientUrl);
         const notices = [...setupOutcome.warnings];
         if (
           setupOutcome.claimStatus &&
@@ -247,7 +253,6 @@ export function LoginPanel({
         if (notices.length > 0) {
           setSetupNotice(notices.join("\n"));
         }
-        await loginWithPassword(password);
         await onAuthenticated();
         return;
       }
@@ -345,10 +350,13 @@ export function LoginPanel({
               </div>
               <p className="auth-panel-subtitle">{t("server.auth.openRouterConsole")}</p>
             </div>
+            {clientUrl && (
+              <a className="break-all text-sm underline" href={clientUrl} rel="noreferrer">
+                {clientUrl}
+              </a>
+            )}
+            {setupNotice && <p role="status">{setupNotice}</p>}
             <p className="text-sm text-muted-foreground">{t("server.auth.localRecovery")}</p>
-            <code className="whitespace-pre-wrap break-words text-sm" dir="ltr">
-              {"read -rs -p 'Password: ' client_pw &&\n  printf '%s\\n' \"$client_pw\" | tokenswitch-client password reset --stdin\nunset client_pw"}
-            </code>
           </section>
         </div>
       </div>
@@ -387,7 +395,7 @@ export function LoginPanel({
             <p className="auth-panel-subtitle">
               {setupRequired
                 ? t("server.auth.setupSubtitle", {
-                    defaultValue: "设置 Owner 邮箱、Router 与管理员密码。",
+                    defaultValue: "设置 Owner 邮箱、Router 和 Client 子域名，启动后验证邮箱。",
                   })
                 : t("server.auth.loginSubtitlePasswordOnly")}
             </p>
@@ -518,12 +526,6 @@ export function LoginPanel({
                   </span>
                 ) : null}
               </label>
-              <AuthPasswordInput
-                label={t("server.common.password")}
-                autoComplete="new-password"
-                value={password}
-                onChange={setPassword}
-              />
             </div>
           ) : null}
 
@@ -625,7 +627,7 @@ export function LoginPanel({
                 type="submit"
                 disabled={
                   busy !== null ||
-                  !password ||
+                  (!setupRequired && !password) ||
                   (setupRequired &&
                     (!ownerEmail.trim() || !routerDomain.trim()))
                 }

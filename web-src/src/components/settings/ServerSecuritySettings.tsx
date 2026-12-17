@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { useState } from "react";
 import { Loader2, Shield } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -14,27 +14,19 @@ import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { writeToken } from "@/lib/runtime";
 import { SecretInput } from "@/server/ui/SecretInput";
 
-/**
- * 管理员密码修改。
- *
- * 设计如此：**不要求输入旧密码**，只填新密码即可直接改。凭据是当前这个管理员
- * 会话本身（后端 `/web-api/auth/password/set` 用 `require_web_admin_session`
- * 校验），因此邮箱验证码 / API Token / Router SSO 等没有本地明文密码的登录方式
- * 也能改密码。改完后端会清空所有会话，前端随即清 token 并要求重新登录。
- *
- * 详见 AGENTS.md「管理员密码修改」一节，不要再加回「当前密码」「确认新密码」。
- */
-export function ServerSecuritySettings() {
+export function ServerSecuritySettings({
+  prompt = false,
+}: { prompt?: boolean } = {}) {
   const { t } = useTranslation();
   const { passwordConfigured } = useWorkspaceScope();
   const [newPassword, setNewPassword] = useState("");
   const [busy, setBusy] = useState(false);
 
-  async function handleChangePassword(event: FormEvent) {
-    event.preventDefault();
-
+  const [confirmation, setConfirmation] = useState("");
+  const [verify, setVerify] = useState(false);
+  async function change(disable = false) {
     const trimmedNew = newPassword.trim();
-    if (Array.from(trimmedNew).length < 8) {
+    if (!disable && Array.from(trimmedNew).length < 8) {
       toast.error(
         t("settings.serverSecurity.passwordMinLength", {
           defaultValue: "新密码至少 8 位",
@@ -43,21 +35,28 @@ export function ServerSecuritySettings() {
       return;
     }
 
+    if (!disable && prompt && confirmation !== newPassword) {
+      toast.error(t("activation.mismatch"));
+      return;
+    }
     setBusy(true);
     try {
-      await changeServerPassword(trimmedNew);
+      await changeServerPassword(trimmedNew, disable);
       setNewPassword("");
       writeToken(null);
       if (isRemoteWebMode()) {
         clearRouterSessionTokens();
       }
       toast.success(
-        t("settings.serverSecurity.passwordChangedSignOut", {
-          defaultValue: "密码已修改，请使用新密码重新登录",
-        }),
+        disable
+          ? t("activation.disabled")
+          : t("settings.serverSecurity.passwordChangedSignOut", {
+              defaultValue: "密码已修改，请使用新密码重新登录",
+            }),
       );
       window.dispatchEvent(new CustomEvent(SERVER_AUTH_EXPIRED_EVENT));
     } catch (reason) {
+      setVerify(true);
       toast.error(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setBusy(false);
@@ -67,8 +66,12 @@ export function ServerSecuritySettings() {
   return (
     <section className="space-y-4">
       <form
-        className="flex items-center justify-between gap-4 rounded-xl border border-border bg-card/50 p-4 transition-colors hover:bg-muted/50"
-        onSubmit={handleChangePassword}
+        className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-card/50 p-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void change();
+        }}
       >
         <input
           type="text"
@@ -100,7 +103,11 @@ export function ServerSecuritySettings() {
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div
+          className={
+            prompt ? "grid w-full gap-3" : "flex flex-wrap items-center gap-2"
+          }
+        >
           <SecretInput
             id="server-new-password"
             type="password"
@@ -111,10 +118,20 @@ export function ServerSecuritySettings() {
             placeholder={t("settings.serverSecurity.newPassword", {
               defaultValue: "新密码",
             })}
-            className="h-9 w-44 placeholder:text-muted-foreground/50 sm:w-52"
+            className={prompt ? "h-10 w-full" : "h-9 w-44 sm:w-52"}
             value={newPassword}
             onChange={(event) => setNewPassword(event.target.value)}
           />
+          {prompt && (
+            <SecretInput
+              type="password"
+              autoComplete="new-password"
+              aria-label={t("activation.confirm")}
+              placeholder={t("activation.confirm")}
+              value={confirmation}
+              onChange={(e) => setConfirmation(e.target.value)}
+            />
+          )}
           <Button
             type="submit"
             size="sm"
@@ -125,7 +142,35 @@ export function ServerSecuritySettings() {
             {t("common.save", { defaultValue: "保存" })}
           </Button>
         </div>
+        {passwordConfigured && (
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              if (window.confirm(t("activation.disableConfirm")))
+                void change(true);
+            }}
+          >
+            {t("activation.disable")}
+          </Button>
+        )}
       </form>
+      {verify && (
+        <p role="alert" className="text-sm">
+          {t("activation.required")}
+        </p>
+      )}
+      {isRemoteWebMode() && !prompt && (
+        <a
+          className="text-sm underline"
+          target="_blank"
+          rel="noopener noreferrer"
+          href="/?verify-password=1"
+        >
+          {t("activation.verify")}
+        </a>
+      )}
     </section>
   );
 }

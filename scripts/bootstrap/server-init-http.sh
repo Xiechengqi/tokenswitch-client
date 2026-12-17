@@ -4,9 +4,10 @@ set -euo pipefail
 
 SERVER_URL="${TOKENSWITCH_CLIENT_URL:-http://127.0.0.1:15721}"
 OWNER_EMAIL="${TOKENSWITCH_OWNER_EMAIL:?TOKENSWITCH_OWNER_EMAIL is required}"
-unset ADMIN_PASSWORD
-ADMIN_PASSWORD="${TOKENSWITCH_ADMIN_PASSWORD:?TOKENSWITCH_ADMIN_PASSWORD is required}"
-unset TOKENSWITCH_ADMIN_PASSWORD
+if [[ -v TOKENSWITCH_ADMIN_PASSWORD ]]; then
+  echo "Remove TOKENSWITCH_ADMIN_PASSWORD. Passwords can only be set after email verification." >&2
+  exit 1
+fi
 ROUTER_URL="${TOKENSWITCH_ROUTER_URL:?TOKENSWITCH_ROUTER_URL is required}"
 CLIENT_SUBDOMAIN="${TOKENSWITCH_CLIENT_SUBDOMAIN:-}"
 
@@ -31,11 +32,9 @@ if [[ "$needs_setup" == false ]]; then
 fi
 
 echo "== bootstrap setup =="
-# Send both the password and the bootstrap response through pipes. Neither
-# belongs in process arguments, a trace, or the terminal output.
-printf '%s' "$ADMIN_PASSWORD" | node -e '
+node -e '
 const payload = {
-  password: require("node:fs").readFileSync(0, "utf8"),
+  password: "",
   ownerEmail: process.argv[1],
   routerUrl: process.argv[2],
   clientTunnelSubdomain: process.argv[3] || "",
@@ -46,10 +45,9 @@ process.stdout.write(JSON.stringify(payload));
     -H 'content-type: application/json' --data-binary @- |
   node -e '
     const r = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-    if (!r.sessionToken && !r.alreadyComplete) {
-      console.error("bootstrap did not issue a session");
+    if (!r.ok || r.sessionToken || r.apiToken) {
+      console.error("failed or incompatible bootstrap response");
       process.exit(1);
     }
-    console.log("server setup complete");
+    console.log("server setup complete. Open the Client URL to verify ownership.");
   '
-unset ADMIN_PASSWORD

@@ -142,15 +142,7 @@ pub(in crate::api) async fn setup_bootstrap(
     State(state): State<ServerState>,
     Json(input): Json<SetupInput>,
 ) -> Result<Json<SetupResponse>, ApiError> {
-    run_setup(
-        &state,
-        input,
-        crate::setup::SetupExecution {
-            issue_session_token: true,
-            ..Default::default()
-        },
-    )
-    .await
+    run_setup(&state, input, crate::setup::SetupExecution::default()).await
 }
 
 pub(in crate::api) async fn setup(
@@ -339,39 +331,11 @@ pub(in crate::api) async fn web_password_login(
         .map_err(map_web_auth_error)
 }
 
-pub(in crate::api) async fn web_password_setup(
-    State(state): State<ServerState>,
-    Json(input): Json<WebPasswordRequest>,
-) -> Result<Json<crate::domain::web_auth::PasswordLoginResponse>, ApiError> {
-    let _setup = state.lock_setup().await;
-    let previous = {
-        let config = state.config.read().await;
-        if config.is_initialized() {
-            return Err(ApiError::conflict_code(
-                "setup_already_complete",
-                "use authenticated password settings",
-            ));
-        }
-        config.credential_snapshot()
-    };
-    let mut next = previous.clone();
-    let mut published = edge::hash_work(None, move || {
-        WebAuthStore::prepare_password(&mut next, &input.password)?;
-        Ok::<_, crate::domain::web_auth::WebAuthError>(next)
-    })
-    .await?
-    .map_err(map_web_auth_error)?;
-    state
-        .publish_credentials(previous, published.clone())
-        .await
-        .map_err(ApiError::internal)?;
-    published.remember_local_initialization();
-    let _current = edge::recheck(&state, &published).await?;
-    let response = state
-        .web_auth
-        .create_session()
-        .map_err(map_web_auth_error)?;
-    Ok(Json(response))
+pub(in crate::api) async fn web_password_setup() -> Result<Json<Value>, ApiError> {
+    Err(ApiError::conflict_code(
+        "setup_already_complete",
+        "Use email verification at the Client URL",
+    ))
 }
 
 pub(in crate::api) async fn web_password_refresh(
@@ -402,7 +366,7 @@ pub(in crate::api) async fn web_password_change(
     Json(input): Json<WebPasswordChangeRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let previous = state.config.read().await.credential_snapshot();
-    require_web_admin_session(&state, &headers).await?;
+    require_password_owner(&state, &headers, &previous).await?;
     if !crate::domain::web_auth::is_password_configured(&previous) {
         return Err(ApiError::unauthorized("password login is disabled"));
     }
@@ -553,10 +517,7 @@ pub(in crate::api) async fn change_password(
     headers: HeaderMap,
     Json(input): Json<ChangePasswordRequest>,
 ) -> Result<Json<ChangePasswordResponse>, ApiError> {
-    let previous = state.config.read().await.credential_snapshot();
-    require_session(&state, &headers).await?;
-    set_admin_password(&state, previous, input.new_password).await?;
-    Ok(Json(ChangePasswordResponse { ok: true }))
+    web_password_set(State(state), headers, Json(input)).await
 }
 
 pub(in crate::api) async fn web_password_set(
@@ -565,9 +526,41 @@ pub(in crate::api) async fn web_password_set(
     Json(input): Json<ChangePasswordRequest>,
 ) -> Result<Json<ChangePasswordResponse>, ApiError> {
     let previous = state.config.read().await.credential_snapshot();
-    require_web_admin_session(&state, &headers).await?;
-    set_admin_password(&state, previous, input.new_password).await?;
+    require_password_owner(&state, &headers, &previous).await?;
+    if input.disable && input.new_password.is_empty() {
+        let mut next = previous.clone();
+        next.auth.password_hash = None;
+        state
+            .publish_credentials(previous, next)
+            .await
+            .map_err(ApiError::internal)?;
+    } else {
+        set_admin_password(&state, previous, input.new_password).await?;
+    }
     Ok(Json(ChangePasswordResponse { ok: true }))
+}
+
+// Router enforces recent email authentication before forwarding these routes.
+async fn require_password_owner(
+    state: &ServerState,
+    headers: &HeaderMap,
+    config: &ServerConfig,
+) -> Result<(), ApiError> {
+    let actor = require_web_admin_session(state, headers).await?;
+    if !matches!(
+        actor.source,
+        crate::api::session::WebPrincipalSource::Router
+    ) || !config
+        .owner
+        .email
+        .as_deref()
+        .is_some_and(|owner| owner.eq_ignore_ascii_case(actor.user_email()))
+    {
+        return Err(ApiError::forbidden(
+            "Verify your owner email at the Client URL first",
+        ));
+    }
+    Ok(())
 }
 
 async fn set_admin_password(

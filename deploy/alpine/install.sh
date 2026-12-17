@@ -108,13 +108,11 @@ if [ "$action" = upgrade ]; then
 else
     as_owner "$stage" version --json >/dev/null
     if [ ! -s "$dir/server.json" ]; then
-        # Preserve stdin for existing automation and disconnected fixtures.
         mode=${6:-}
         set -- init --router-url "$4" --owner-email "$5"
         case "$mode" in
-            --no-password) as_owner "$stage" "$@" --no-password </dev/null ;;
-            --offline) as_owner "$stage" "$@" --password-stdin --allow-offline --skip-router-claim --client-subdomain edgefixture ;;
-            '') as_owner "$stage" "$@" --password-stdin ;;
+            ''|--no-password) as_owner "$stage" "$@" --no-password </dev/null ;;
+            --offline) as_owner "$stage" "$@" --no-password --allow-offline --skip-router-claim --client-subdomain edgefixture </dev/null ;;
             *) fail "Unknown install option." ;;
         esac
     fi

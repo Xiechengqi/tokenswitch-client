@@ -111,7 +111,7 @@ cat /proc/pressure/memory
 
 ## 安装、停机维护与回退
 
-在独立 Alpine/OpenRC 系统上准备 BusyBox、CA、准确时钟、可用 DNS、`flock` 和持久磁盘。保留 `install.sh`、`deploy/alpine/install.sh` 与 `deploy/alpine/tokenswitch-client` 的相对路径。使用 root，客户端资产放在独立文件，摘要从可信发布渠道单独核对。新安装可传 `--no-password`，由 Owner 从 Router 控制台进入。已有脚本省略这个选项时仍从标准输入读取独立密码。下面用环境变量表示测试 Router、所有者邮箱、路径与预期小写 SHA-256。
+在独立 Alpine/OpenRC 系统上准备 BusyBox、CA、准确时钟、可用 DNS、`flock` 和持久磁盘。保留 `install.sh`、`deploy/alpine/install.sh` 与 `deploy/alpine/tokenswitch-client` 的相对路径。使用 root，客户端资产放在独立文件，摘要从可信发布渠道单独核对。新安装一律使用 `--no-password`，不读取标准输入。启动后打开 Client URL，在 Router 主站验证邮箱。下面用环境变量表示测试 Router、所有者邮箱、路径与预期小写 SHA-256。
 
 ```sh
 sh ./install.sh --alpine install "$ASSET" "$EXPECTED_SHA256" "$ROUTER_HTTPS" "$OWNER_EMAIL" --no-password

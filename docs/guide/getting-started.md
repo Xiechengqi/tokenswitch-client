@@ -26,7 +26,7 @@ cargo run -- serve --host 127.0.0.1 --port 15721
 
 登录 Router，在 Client 列表里选择「加入」。确认命令中的邮箱属于应该管理这台主机的账号。该账号能进入控制台，启用 Web 终端时还能以服务账号执行命令。只在新主机上运行 Router 生成的命令。
 
-新 Client 默认关闭本机密码登录。安装后从 Router 的 Client 列表进入「控制台」。如需独立密码，到 Client「设置 → 密码修改」保存新密码，随后重新登录。已有节点保留原密码；用过旧安装命令示例密码的节点应尽快改密。
+新 Client 不能在安装时设密。打开 Client URL，在 Router 主站验证 Owner 邮箱并确认服务器归属。进入控制台后，可按提示设置独立密码或跳过。既有节点保留原密码。
 
 ### 2.2 本机 CLI 初始化
 
@@ -42,7 +42,7 @@ tokenswitch-client init \
 
 ### 2.3 独立 Web 或 HTTP 初始化
 
-尚未初始化的服务可以在 `http://127.0.0.1:15721` 完成向导，或使用 `scripts/bootstrap/server-init-http.sh`。两种方式都必须设置独立强密码。仅在受信任的本机或私有管理通道上执行。`POST /api/setup/bootstrap` 首次成功返回的 `sessionToken` 是管理凭据，禁止写入日志。初始化完成后，缺失密码不会重新开放初始化。
+尚未初始化的服务可以在 `http://127.0.0.1:15721` 完成向导，或使用 `scripts/bootstrap/server-init-http.sh`。请仅在受信任的本机或私有管理通道执行。初始化不签发登录凭据。完成后打开公网 Client URL 验证邮箱。
 
 ## 3. 远程 OpenAI CLI OAuth
 

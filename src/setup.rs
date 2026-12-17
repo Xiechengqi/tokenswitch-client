@@ -5,7 +5,7 @@ use rand::RngCore;
 use serde::Serialize;
 
 use crate::api::error::ApiError;
-use crate::api::session::generate_session_token;
+
 use crate::client_tunnel_provision::{
     check_subdomain_for_router, provision_client_tunnel, resolve_setup_subdomain,
     subdomain_conflict_error,
@@ -14,17 +14,13 @@ use crate::domain::settings::config::{
     ServerConfig, SetupCompletionNotificationState, SetupCompletionNotificationStatus, SetupInput,
     SetupOptions,
 };
-use crate::state::{ServerState, Session};
+use crate::state::ServerState;
 
 #[derive(Debug, Clone)]
 pub struct SetupExecution {
     pub idempotent: bool,
     pub start_client_tunnel: bool,
-    pub issue_session_token: bool,
-    pub issue_api_token: bool,
     pub skip_router_claim: bool,
-    /// Operator-only choice, never deserialized from a public bootstrap body.
-    pub no_password: bool,
 }
 
 impl Default for SetupExecution {
@@ -32,10 +28,7 @@ impl Default for SetupExecution {
         Self {
             idempotent: false,
             start_client_tunnel: true,
-            issue_session_token: false,
-            issue_api_token: false,
             skip_router_claim: false,
-            no_password: false,
         }
     }
 }
@@ -120,9 +113,6 @@ pub async fn complete_setup(
     let options = input.options.clone().unwrap_or_default();
     let dry_run = options.dry_run;
     let allow_offline = options.allow_offline;
-    let issue_session_token = exec.issue_session_token || options.issue_session_token;
-    let issue_api_token = exec.issue_api_token || options.issue_api_token;
-
     {
         let config = state.config.read().await;
         if config.is_initialized() {
@@ -152,29 +142,10 @@ pub async fn complete_setup(
         None
     };
 
-    let no_password = exec.no_password;
-    let needs_hash = !no_password || (issue_api_token && !dry_run);
-    let configure = move || {
-        let mut config = if no_password {
-            ServerConfig::from_router_setup(input)?
-        } else {
-            ServerConfig::from_setup(input)?
-        };
-        let token = if issue_api_token && !dry_run {
-            let token = generate_session_token();
-            config.set_api_token(&token)?;
-            Some(token)
-        } else {
-            None
-        };
-        anyhow::Ok((config, token))
-    };
-    let (mut config, api_token) = if needs_hash {
-        crate::api::edge::hash_work(None, configure).await?
-    } else {
-        configure()
-    }
-    .map_err(map_setup_error)?;
+    // Legacy Web clients may still submit password and token options. They
+    // never confer authority before Router activation.
+    input.password.clear();
+    let mut config = ServerConfig::from_router_setup(input).map_err(map_setup_error)?;
     config.setup_completion_notification = setup_completion_notification;
 
     if dry_run {
@@ -245,34 +216,15 @@ pub async fn complete_setup(
         crate::state::start_client_tunnel(state.clone()).await;
     }
 
-    let mut session_token = None;
-    if issue_session_token {
-        let _current = crate::api::edge::recheck(state, &final_config).await?;
-        let token = generate_session_token();
-        state
-            .push_session(Session {
-                token: token.clone(),
-            })
-            .await;
-        session_token = Some(token);
-    }
-
-    let message = if session_token.is_some() {
-        "setup complete; session token issued".to_string()
-    } else if no_password {
-        "setup complete; open the Client console in Router".to_string()
-    } else {
-        "setup complete; use password login to enter tokenswitch-client".to_string()
-    };
-
+    let message = "setup complete; activate at the Client URL with an email code";
     Ok(SetupOutcome::from_provision(
         &final_config,
         claim_status,
         warnings,
         false,
         message,
-        session_token,
-        api_token,
+        None,
+        None,
     ))
 }
 
@@ -307,6 +259,14 @@ fn generate_setup_id() -> String {
         &hex[16..20],
         &hex[20..32]
     )
+}
+
+pub(crate) fn installation_mail_status(config: &ServerConfig) -> &str {
+    config
+        .setup_completion_notification
+        .as_ref()
+        .map(|n| n.router_ack_status.as_deref().unwrap_or(n.status.as_str()))
+        .unwrap_or("unknown")
 }
 
 fn setup_completion_notification_status(config: &ServerConfig) -> Option<String> {
@@ -375,27 +335,12 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
     use crate::logging::{LogCapture, RING_BUFFER_CAPACITY};
     use std::sync::Arc;
 
-    let no_password = args.no_password || (args.password.is_none() && !args.password_stdin);
-    let password = if args.password_stdin {
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .context("read password from stdin")?;
-        line.trim_end_matches(['\n', '\r']).to_string()
-    } else {
-        args.password.unwrap_or_default()
-    };
-
-    if !no_password && password.trim().is_empty() {
-        anyhow::bail!("password must not be empty");
-    }
-
     let log_capture = Arc::new(LogCapture::new(RING_BUFFER_CAPACITY));
     let state = crate::state::ServerStateInner::load(cli.clone(), log_capture)
         .context("load server state for init")?;
 
     let input = SetupInput {
-        password,
+        password: String::new(),
         owner_email: args.owner_email.clone(),
         router_url: args.router_url.clone(),
         client_tunnel_subdomain: args.client_subdomain.clone(),
@@ -413,15 +358,15 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
         SetupExecution {
             idempotent: !args.force,
             start_client_tunnel: true,
-            issue_session_token: false,
-            issue_api_token: false,
             skip_router_claim: args.skip_router_claim,
-            no_password,
         },
     )
     .await
     .map_err(|error| anyhow::anyhow!(error.message))?;
 
+    if args.install_summary && outcome.already_complete {
+        anyhow::bail!("Client is already initialized; no credentials were changed");
+    }
     if outcome.already_complete {
         println!("setup already complete in {}", state.config_dir.display());
         if let Some(status) = outcome.setup_completion_notification_status.as_deref() {
@@ -445,20 +390,62 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
         return Ok(());
     }
 
-    println!(
-        "setup complete in {}; client subdomain={}",
-        state.config_dir.display(),
+    let config = state.config_snapshot().await;
+    let subdomain = outcome
+        .client_tunnel_subdomain
+        .as_deref()
+        .unwrap_or_default();
+    let mut url = reqwest::Url::parse(
         outcome
-            .client_tunnel_subdomain
+            .router_url
             .as_deref()
-            .unwrap_or_default()
+            .context("missing Router URL")?,
+    )?;
+    let host = url.host_str().context("missing Router host")?;
+    url.set_host(Some(&format!("{subdomain}.{host}")))?;
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+    let password = crate::domain::web_auth::is_password_configured(&config);
+    let notification = installation_mail_status(&config);
+    if args.install_summary {
+        println!("clientUrl={url}");
+        println!("passwordConfigured={password}");
+        println!(
+            "claimStatus={}",
+            outcome
+                .client_tunnel_claim_status
+                .as_deref()
+                .unwrap_or("unknown")
+        );
+        println!("notificationStatus={notification}");
+        for warning in &outcome.warnings {
+            eprintln!("warning: {warning}");
+        }
+        return Ok(());
+    }
+    println!(
+        "setup complete in {}; client subdomain={subdomain}",
+        state.config_dir.display()
     );
-    if let Some(status) = outcome.setup_completion_notification_status.as_deref() {
-        println!("setup completion email status: {status}");
+    if outcome.client_tunnel_claim_status.as_deref() == Some("claimed") {
+        println!("Client URL: {url}");
+        println!(
+            "Owner: {}",
+            outcome.owner_email.as_deref().unwrap_or_default()
+        );
+        println!(
+            "Sign in: {}",
+            if password {
+                "Client password or email verification code"
+            } else {
+                "email verification code"
+            }
+        );
     }
-    if no_password {
-        println!("Open this Client from your Router dashboard. Password login is off until you set a password in Settings.");
-    }
+    println!("setup completion email status: {notification}");
     if !outcome.warnings.is_empty() {
         for warning in &outcome.warnings {
             println!("warning: {warning}");
@@ -660,7 +647,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_setups_keep_one_password_and_one_hint_free_receipt() {
+    async fn concurrent_setups_keep_no_password_and_one_hint_free_receipt() {
         async fn available() -> Json<Value> {
             Json(json!({"available": true}))
         }
@@ -692,7 +679,8 @@ mod tests {
             AxumState(receipts): AxumState<Arc<TokioMutex<Vec<String>>>>,
             Json(request): Json<Value>,
         ) -> Json<Value> {
-            assert_eq!(request["setup"]["protocolVersion"], 2);
+            assert_eq!(request["setup"]["protocolVersion"], 3);
+            assert_eq!(request["setup"]["loginMethods"]["email"], true);
             assert!(request["setup"].get("passwordHint").is_none());
             receipts
                 .lock()
@@ -761,10 +749,7 @@ mod tests {
                 warning.contains("email notifications are disabled")
                     && warning.contains("no email was queued")
             }));
-        assert_ne!(
-            config.verify_password("alpha-password-1"),
-            config.verify_password("beta-password-2")
-        );
+        assert!(config.auth.password_hash.is_none());
         assert_eq!(
             receipts.lock().await.as_slice(),
             std::slice::from_ref(

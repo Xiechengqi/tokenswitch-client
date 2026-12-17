@@ -1,9 +1,11 @@
-import { OpenAiApiAccount } from "./OpenAiApiAccount";
+import { ShareConnectionDialog } from "@/components/ShareConnectionDialog";
+import { canConnect } from "@/lib/shareConnection";
 import { draftModelSummary, providerChangeWarnings } from "./modelPolicySummary";
 import { ProviderDiagnosticsSection } from "./ProviderDiagnosticsSection";
 import { ProviderFeaturesSection } from "./ProviderFeaturesSection";
 import { ProviderConnectionSection } from "./ProviderConnectionSection";
 import { BuddyReauthorization, WorkBuddyAccountOps } from "./BuddyAccountSettings";
+import { OpenAiApiAccount } from "./OpenAiApiAccount";
 import { ProviderAccountOpsCard } from "./ProviderAccountOpsCard";
 import { protocolLabel, authSchemeLabel } from "./bundleFields";
 import { SurfaceEditor } from "./SurfaceEditor";
@@ -96,7 +98,7 @@ interface ProviderBundleEditorProps {
   duplicate?: boolean;
   initialSection?: "share" | "model";
   onCancel: () => void;
-  onSaved: (bundle: ProviderBundleView) => void;
+  onSaved: (bundle: ProviderBundleView, opened?: boolean) => void;
   onOpenShareSettings?: () => void;
 }
 
@@ -586,6 +588,7 @@ function ActiveProviderBundleEditor({
     if (previous) navigateToStep(previous);
   };
 
+  const [connecting, setConnecting] = useState(false);
   const shareUrl = existingShare?.tunnelUrl ?? existingShare?.subdomain;
   const showFamilyStep = !persisted && createStep === "family";
   const showShareStep = persisted || createStep === "share";
@@ -1049,7 +1052,9 @@ function ActiveProviderBundleEditor({
               </div>
             ) : null}
             <fieldset disabled={saving || shareUnavailable} className="min-w-0">
+              {connecting && existingShare && <ShareConnectionDialog share={existingShare} close={() => setConnecting(false)} />}
               <ProviderShareSection
+                onConnect={!shareDirty && canConnect(existingShare) ? () => setConnecting(true) : undefined}
                 syncStatus={
                   shareUnavailable
                     ? t(sharesQuery.isError ? "providerEdit.shareLoadFailed" : "providerEdit.shareLoading")

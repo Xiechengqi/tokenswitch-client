@@ -1441,12 +1441,14 @@ pub(in crate::api) async fn web_email_auth_verify_code(
 }
 
 pub(in crate::api) async fn web_email_auth_request_owner_change_code(
-    _state: &ServerState,
-    _args: &Value,
+    state: &ServerState,
+    args: &Value,
 ) -> Result<crate::clients::router::email_auth::EmailCodeRequestResponse, ApiError> {
-    Err(ApiError::bad_request(
-        "owner change no longer requires email verification; call email_auth_change_owner_email directly",
-    ))
+    let config = ensure_email_router_config(state).await?;
+    let email = web_arg_string_any(args, &["newEmail", "new_email"])?;
+    crate::clients::router::email_auth::request_code(&state.http_client().await, &config, &email)
+        .await
+        .map_err(map_email_auth_error)
 }
 
 pub(in crate::api) async fn web_email_auth_change_owner_email(
@@ -1461,11 +1463,18 @@ pub(in crate::api) async fn web_email_auth_change_owner_email(
     let (current_email, new_email) =
         ensure_owner_change_allowed(&config, &current_email, &new_email)?;
     let http_client = state.http_client().await;
+    let code = web_arg_string_any(args, &["code"])?;
+    if code.len() != 6 || !code.bytes().all(|v| v.is_ascii_digit()) {
+        return Err(ApiError::bad_request(
+            "Enter the new owner's verification code",
+        ));
+    }
     let remote = crate::clients::router::email_auth::change_owner_email_at_installation(
         &http_client,
         &config,
         &current_email,
         &new_email,
+        &code,
     )
     .await
     .map_err(map_email_auth_error)?;

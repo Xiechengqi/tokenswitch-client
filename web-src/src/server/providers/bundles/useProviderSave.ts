@@ -52,7 +52,7 @@ export function useProviderSave({
   validationState: ReturnType<typeof useProviderValidation>;
   focusIssue: (issue: BundleValidationIssue) => void;
   openShare: (field?: string) => void;
-  onSaved: (bundle: ProviderBundleView) => void;
+  onSaved: (bundle: ProviderBundleView, opened?: boolean) => void;
   mergingPolicies: boolean;
   shareUnavailable: boolean;
 }) {
@@ -215,7 +215,11 @@ export function useProviderSave({
       } else {
         toast.success(t("providerBundle.saved", { defaultValue: "供应商已保存" }));
       }
-      onSaved(saved);
+      if (effectiveShare.enabled && savedShare && (!existingShare || existingShare.status === "paused")) {
+        onSaved(saved, true);
+      } else {
+        onSaved(saved);
+      }
     } catch (error) {
       setRebindConfirmation(null);
       if (error instanceof BundleSaveUncertainError && error.latest) {

@@ -1,0 +1,200 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import i18n from "@/i18n";
+import { WorkspaceScope } from "@/lib/workspaceScope";
+import { shareApi, type ShareRecord, type ConnectInfo } from "@/lib/api/share";
+import { canConnect, configuration, shareLink } from "@/lib/shareConnection";
+import { ShareConnectionDialog } from "./ShareConnectionDialog";
+vi.mock("@/lib/api/auth", () => ({ isRemoteWebMode: () => true }));
+const auth = vi.hoisted(() => ({
+  actor: "session",
+  send: vi.fn(),
+  email: vi.fn(),
+}));
+vi.mock("@/lib/routerAuth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/routerAuth")>()),
+  readRouterAccessToken: () => auth.actor,
+  routerAuthFetch: auth.send,
+  requestRouterEmailCode: auth.email,
+}));
+const host = "alpha--client";
+const base = "https://alpha--client.example.com";
+const info: ConnectInfo = {
+  shareId: "s&1",
+  subdomain: host,
+  tunnelUrl: base,
+  routerDomain: "example.com",
+  note: "",
+  snippets: [
+    {
+      app: "codex",
+      title: "Codex",
+      env: {
+        OPENAI_BASE_URL: base + "/v1",
+        OPENAI_API_KEY: "<user_api_token>",
+      },
+    },
+    {
+      app: "claude",
+      title: "Claude",
+      env: {
+        ANTHROPIC_BASE_URL: base,
+        ANTHROPIC_AUTH_TOKEN: "<user_api_token>",
+      },
+    },
+  ],
+};
+const share = {
+  id: info.shareId,
+  status: "active",
+  routerSync: { status: "synced" },
+  ownerEmail: "test@example.com",
+  subdomain: host,
+  apiKey: "never-use-this",
+} as ShareRecord;
+let root: Root, client: QueryClient;
+const copy = vi.fn();
+const close = vi.fn();
+beforeEach(async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  await i18n.changeLanguage("en");
+  auth.actor = "session";
+  vi.spyOn(shareApi, "getConnectInfo").mockResolvedValue(info);
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText: copy },
+    configurable: true,
+  });
+  root = createRoot(document.body.appendChild(document.createElement("div")));
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  client.clear();
+  document.body.replaceChildren();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+  vi.unstubAllGlobals();
+  Reflect.deleteProperty(navigator, "clipboard");
+});
+async function render(tenant = false) {
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <WorkspaceScope.Provider
+          value={{ role: tenant ? "tenant" : "owner", commands: null }}
+        >
+          <ShareConnectionDialog share={share} close={close} />
+        </WorkspaceScope.Provider>
+      </QueryClientProvider>,
+    ),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+}
+function button(label: string) {
+  const node = Array.from(document.querySelectorAll("button")).find(
+    (b) => b.getAttribute("aria-label") === label || b.textContent === label,
+  );
+  if (!node) throw new Error("Missing " + label);
+  return node;
+}
+it("uses the saved app URL, separates the public link and quotes shell secrets", () => {
+  expect(canConnect(share)).toBe(true);
+  for (const status of ["pending", "rejected", "local_only"] as const)
+    expect(canConnect({ ...share, routerSync: { status } })).toBe(false);
+  expect(shareLink(info)).toBe(
+    "https://example.com/?focusKind=share&focusId=s%261",
+  );
+  expect(configuration(info, info.snippets[0]).toml).toContain(
+    base + "/v1/models",
+  );
+  expect(configuration(info, info.snippets[1], "a'b").shell).toContain(
+    "'a'\\''b'",
+  );
+});
+it("never requests a key on mount and clears it when changing apps", async () => {
+  await render();
+  expect(auth.send).not.toHaveBeenCalled();
+  expect(document.body.textContent).not.toContain(share.apiKey);
+  auth.send.mockResolvedValueOnce(
+    Response.json({ apiToken: "example-secret" }),
+  );
+  await act(async () => button("Show API key").click());
+  expect(document.body.textContent).toContain("example-secret");
+  expect(
+    JSON.stringify(
+      client.getQueryData([
+        "share",
+        "connect-info",
+        share.id,
+        share.configRevision,
+      ]),
+    ),
+  ).not.toContain("example-secret");
+  await act(async () => button("claude").click());
+  expect(document.body.textContent).not.toContain("example-secret");
+  await act(async () => button("Copy Share link").click());
+  expect(copy).toHaveBeenCalledWith(shareLink(info));
+});
+it("continues the original copy after a single-use code without changing session", async () => {
+  await render();
+  auth.send
+    .mockResolvedValueOnce(Response.json({ requiresVerification: true }))
+    .mockResolvedValueOnce(Response.json({ apiToken: "verified-key" }));
+  auth.email.mockResolvedValueOnce({ cooldownSecs: 60 });
+  await act(async () => button(i18n.t("common.copy") + " API Key").click());
+  expect(copy).not.toHaveBeenCalled();
+  await act(async () =>
+    button(i18n.t("server.auth.clientWeb.sendCode")).click(),
+  );
+  expect(auth.email).toHaveBeenCalledWith(share.ownerEmail, {
+    clientWeb: true,
+  });
+  const input = document.querySelector("input")!;
+  expect(document.activeElement).toBe(input);
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!.call(input, "123456");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => button("Verify and continue").click());
+  const [path, init] = auth.send.mock.calls[1];
+  expect(path).toBe("/web-api/router/share-connection");
+  expect(JSON.parse(init.body)).toEqual({
+    action: "key",
+    app: "codex",
+    code: "123456",
+    shareId: info.shareId,
+    subdomain: host,
+  });
+  expect(copy).toHaveBeenCalledWith("verified-key");
+  expect(document.body.textContent).not.toContain("verified-key");
+});
+it("drops delayed secrets after an account switch", async () => {
+  await render();
+  auth.send.mockImplementationOnce(async () => {
+    auth.actor = "another";
+    return Response.json({ apiToken: "late-secret" });
+  });
+  await act(async () => button(i18n.t("common.copy") + " API Key").click());
+  expect(copy).not.toHaveBeenCalled();
+  expect(document.body.textContent).not.toContain("late-secret");
+});
+it("keeps tenant windows outside owner controls", async () => {
+  await render(true);
+  expect(document.body.textContent).toContain(base);
+  expect(document.querySelector("a")?.href).toBe(shareLink(info));
+  expect(document.body.textContent).not.toContain("My API key");
+  expect(auth.send).not.toHaveBeenCalled();
+});
+
+it("allows closing the dialog without a keyboard", async () => {
+  await render();
+  await act(async () => button(i18n.t("common.close")).click());
+  expect(close).toHaveBeenCalledOnce();
+});

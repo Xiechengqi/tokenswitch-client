@@ -35,7 +35,7 @@ it("shows local recovery only when password login is explicitly unavailable", as
       />,
     ));
     const disabled = methods !== undefined && !methods.includes("password");
-    expect(container.textContent?.includes("password reset --stdin")).toBe(disabled);
+    expect(container.textContent?.includes(i18n.t("server.auth.localRecovery"))).toBe(disabled);
     expect(!!container.querySelector("form")).toBe(!disabled);
   }
 });
@@ -47,7 +47,7 @@ it("keeps independent email and token login without a password or setup form", a
   }));
   vi.stubGlobal("fetch", fetchMethods);
   await act(async () => root.render(<ClientWebLoginPage onAuthenticated={onAuthenticated} />));
-  expect(container.textContent).toContain(i18n.t("server.auth.openRouterConsole"));
+  expect(container.textContent).toContain(i18n.t("server.auth.emailLoginHint"));
   expect(container.textContent).toContain(i18n.t("server.auth.methodEmail"));
   expect(container.textContent).toContain(i18n.t("server.auth.methodApiToken"));
   expect(container.querySelector('input[autocomplete$="password"]')).toBeNull();

@@ -9,7 +9,7 @@ async fn bundle_grok_media_writes_round_trip_only_for_shares_that_enforce_them()
         .await
         .unwrap();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let bundle = "media-bundle";
     let post = async |path: &str, input: Value| {
         custom_share_api(&app, &token, Method::POST, path, input).await

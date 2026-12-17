@@ -5,7 +5,7 @@ async fn opencode_zen_web_bundle_saves_reloads_and_shares_without_credentials() 
     use tokenswitch_client::domain::sharing::credential_source::resolve_provider_credential_source;
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let mut identities = Vec::new();
     for (index, enabled) in [vec!["claude", "codex"], vec!["claude"], vec!["codex"]]
         .iter()

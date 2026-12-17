@@ -26,6 +26,13 @@ export function reportTenantReady(leaseId: string) {
   }, handshake.origin);
 }
 
+let ownerWindow = false;
+let prompt: "first" | "password" | undefined;
+export function takePasswordPrompt() {
+  const value = prompt;
+  prompt = undefined;
+  return value;
+}
 let standalone = false;
 let enteredStandalone = false;
 let tenantContext = false;
@@ -101,6 +108,7 @@ export function clearEmbeddedSession(): void {
   const token = credential?.token;
   credential = null;
   disabled = true;
+  prompt = undefined;
   workspaceHandshake = undefined;
   if (token) void fetch("/web-api/auth/router-logout", {
     method: "POST", headers: { [HEADER]: token }, keepalive: true,
@@ -108,6 +116,35 @@ export function clearEmbeddedSession(): void {
 }
 
 export async function initializeEmbeddedAuth(): Promise<void> {
+  if (window.parent === window && !disabled) {
+    if (pending) return pending;
+    const meta = (name:string) => document.querySelector<HTMLMetaElement>(`meta[name="cc-owner-${name}"]`);
+    const value = meta("ticket");
+    if (value) {
+      const ticket=value.content;
+      const nonce = meta("nonce")?.content;
+      const intent = meta("prompt")?.content;
+      value.remove();
+      meta("nonce")?.remove();
+      meta("prompt")?.remove();
+      history.replaceState(null, "", "/");
+      pending = (async () => {
+        const ok = await acceptCredential(await fetch("/web-api/auth/router-exchange", {
+          method: "POST", cache: "no-store", redirect: "error",
+          headers: { "content-type": "application/json" }, body: JSON.stringify({ ticket, nonce }),
+        }));
+        if (ok) {
+          ownerWindow = true;
+          if (intent === "first" || intent === "password") prompt = intent;
+        }
+      })().finally(() => { pending = null; });
+      return pending;
+    }
+    if (ownerWindow && credential && credential.expiresAt <= Date.now() + 30000) {
+      pending = standaloneHandshake().finally(() => { pending = null; });
+      return pending;
+    }
+  }
   if (window.parent === window && (standalone || document.querySelector('meta[name="cc-lease-ticket"]'))) {
     standalone = true;
     if (disabled || (credential && credential.expiresAt > Date.now() + 30_000)) return;
@@ -177,7 +214,7 @@ export async function embeddedAuthHeaders(): Promise<Record<string, string>> {
 
 export async function renewEmbeddedSession(): Promise<boolean> {
   if (disabled || !credential) return false;
-  if (standalone) {
+  if (standalone || ownerWindow) {
     if (!pending)
       pending = standaloneHandshake().finally(() => {
         pending = null;

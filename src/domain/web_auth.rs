@@ -282,8 +282,6 @@ pub fn auth_methods(config: &ServerConfig) -> AuthMethods {
     }
     if password_configured {
         methods.push("password");
-    } else if !config.is_initialized() && config.auth.password_hash.is_none() {
-        methods.push("passwordSetup");
     }
     AuthMethods {
         router_available,

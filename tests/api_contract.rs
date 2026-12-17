@@ -1671,6 +1671,7 @@ async fn auth_routes_cover_password_api_token_and_email_paths() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
+    seed_activated_password(&state).await;
     let response = app
         .clone()
         .oneshot(json_request(
@@ -1996,8 +1997,8 @@ async fn account_capabilities_expose_structured_login_flows_and_derived_legacy_f
 #[tokio::test]
 async fn grok_browser_login_ignores_a_caller_supplied_redirect_uri() {
     let state = test_state();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let response = app
         .oneshot(json_request(
@@ -2029,8 +2030,8 @@ async fn grok_browser_login_ignores_a_caller_supplied_redirect_uri() {
 #[tokio::test]
 async fn oauth_login_cancel_is_authenticated_idempotent_and_terminal() {
     let state = test_state();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let response = app
         .clone()
@@ -2144,8 +2145,8 @@ async fn oauth_login_cancel_is_authenticated_idempotent_and_terminal() {
 #[tokio::test]
 async fn oauth_error_callback_cancels_the_matching_login_session() {
     let state = test_state();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let response = app
         .clone()
@@ -2201,7 +2202,7 @@ async fn oauth_error_callback_cancels_the_matching_login_session() {
 async fn managed_auth_cancel_releases_copilot_and_kiro_device_flows() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let principal_id = "owner@example.com:admin";
 
     for (provider_type, auth_provider, device_code) in [
@@ -2267,7 +2268,7 @@ async fn managed_auth_logout_preflights_all_accounts_before_deleting_any() {
         .await
         .unwrap();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     configure_share_router_identity(&state).await;
     let created = app
         .clone()
@@ -2327,7 +2328,7 @@ async fn managed_auth_logout_cancels_in_flight_exchange_and_deletes_accounts_tog
         .await
         .unwrap();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let response = app
         .clone()
         .oneshot(json_request(
@@ -2394,8 +2395,8 @@ async fn managed_auth_logout_cancels_in_flight_exchange_and_deletes_accounts_tog
 #[tokio::test]
 async fn provider_specific_oauth_callback_rejects_mismatch_without_consuming_session() {
     let state = test_state();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let response = app
         .clone()
@@ -2457,8 +2458,8 @@ async fn provider_specific_oauth_callback_rejects_mismatch_without_consuming_ses
 #[tokio::test]
 async fn non_loopback_bind_rejects_spoofed_loopback_host_for_manual_codex_login() {
     let state = test_state_with_host(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let mut request = json_request(
         Method::POST,
@@ -2481,7 +2482,7 @@ async fn non_loopback_bind_rejects_spoofed_loopback_host_for_manual_codex_login(
 async fn remote_manual_codex_login_uses_fixed_localhost_redirect_and_https_gate() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     let mut insecure = json_request(
         Method::POST,
@@ -2832,6 +2833,7 @@ async fn provider_network_test_reports_redacted_upstream_4xx_body() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
+    seed_activated_password(&state).await;
     let response = app
         .clone()
         .oneshot(json_request(
@@ -2916,7 +2918,7 @@ async fn provider_network_test_covers_4xx_5xx_and_empty_bodies() {
 
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     upsert_test_provider(
         &state,
@@ -2973,7 +2975,7 @@ async fn provider_network_test_timeout_is_configurable_and_redacted() {
 
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     upsert_test_provider(
         &state,
@@ -3834,7 +3836,7 @@ async fn claude_oauth_legacy_forward_and_typed_plan_share_the_contract() {
         .await
         .unwrap();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let created = app
         .clone()
         .oneshot(json_request(
@@ -5813,7 +5815,7 @@ async fn router_heartbeat_probes_router_before_marking_online() {
 
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let mut config = state.config_snapshot().await;
     config.router.url = Some(format!("http://{router_addr}"));
     config.router.identity = Some(
@@ -5868,7 +5870,7 @@ async fn router_heartbeat_records_probe_failure_without_marking_online() {
 
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let mut config = state.config_snapshot().await;
     config.router.url = Some(format!("http://{router_addr}"));
     config.router.identity = Some(
@@ -5966,7 +5968,7 @@ async fn client_tunnel_status_queries_remote_tunnel_when_registered() {
 
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let mut config = state.config_snapshot().await;
     config.router.url = Some(format!("http://{router_addr}"));
     config.router.identity = Some(
@@ -6035,7 +6037,7 @@ async fn stop_client_tunnel_releases_remote_tunnel_without_blocking_local_stop()
 
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let mut config = state.config_snapshot().await;
     config.router.url = Some(format!("http://{router_addr}"));
     config.router.identity = Some(
@@ -6167,7 +6169,7 @@ async fn router_log_retry_syncs_canonical_uuid_request_ids() {
 
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let mut config = state.config_snapshot().await;
     config.router.url = Some(format!("http://{router_addr}"));
     config.router.identity = Some(
@@ -6307,7 +6309,7 @@ async fn provider_share_settings_are_saved_atomically() {
     });
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let mut config = state.config_snapshot().await;
     config.router.url = Some(format!("http://{router_addr}"));
     config.router.identity = Some(
@@ -6597,7 +6599,7 @@ async fn share_subdomain_update_releases_a_reservation_lost_to_a_concurrent_edit
 
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let mut config = state.config_snapshot().await;
     config.router.url = Some(format!("http://{router_addr}"));
     config.router.identity = Some(
@@ -6697,9 +6699,10 @@ async fn web_runtime_context_reports_setup_and_authenticated_admin() {
     let body = json_body(response).await;
     assert_eq!(body["mode"].as_str(), Some("client-login"));
     assert_eq!(body["status"].as_str(), Some("setup-required"));
+    assert_eq!(body["auth"]["methods"], serde_json::json!([]));
     assert_eq!(body["uiAutomation"]["allowed"].as_bool(), Some(false));
 
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let response = app
         .clone()
         .oneshot(
@@ -6756,7 +6759,7 @@ async fn web_runtime_context_reports_setup_and_authenticated_admin() {
 async fn web_terminal_routes_can_be_disabled_explicitly() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let mut config = state.config_snapshot().await;
     config.enable_web_terminal = false;
     state.replace_config(config).await.unwrap();
@@ -6791,8 +6794,9 @@ async fn web_terminal_routes_can_be_disabled_explicitly() {
 
 #[tokio::test]
 async fn web_terminal_uses_authenticated_http_stream_and_controls() {
-    let app = app_router(test_state());
-    let token = setup_and_login(&app).await;
+    let state = test_state();
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let anonymous = app
         .clone()
@@ -6881,8 +6885,9 @@ async fn web_terminal_uses_authenticated_http_stream_and_controls() {
 
 #[tokio::test]
 async fn web_runtime_context_treats_invalid_token_as_auth_required() {
-    let app = app_router(test_state());
-    let _token = setup_and_login(&app).await;
+    let state = test_state();
+    let app = app_router(state.clone());
+    let _token = setup_and_login(&app, &state).await;
 
     let response = app
         .oneshot(json_request(
@@ -6939,7 +6944,7 @@ async fn web_invoke_complete_server_setup_works_without_session_before_setup() {
 }
 
 #[tokio::test]
-async fn setup_bootstrap_issues_session_token_without_prior_login() {
+async fn setup_bootstrap_never_issues_admin_credentials() {
     let app = app_router(test_state());
 
     let response = app
@@ -6960,9 +6965,8 @@ async fn setup_bootstrap_issues_session_token_without_prior_login() {
         .unwrap();
     let body = json_body(response).await;
     assert_eq!(body["ok"].as_bool(), Some(true));
-    assert!(body["sessionToken"]
-        .as_str()
-        .is_some_and(|value| !value.is_empty()));
+    assert!(body["sessionToken"].is_null());
+    assert!(body["apiToken"].is_null());
 }
 
 #[tokio::test]
@@ -7014,7 +7018,7 @@ async fn offline_setup_exposes_waiting_notification_without_persisting_plaintext
     assert_eq!(notification["attemptCount"], 0);
     assert!(notification["lastAttemptAtMs"].is_null());
     assert!(notification["nextAttemptAtMs"].is_null());
-    assert!(state
+    assert!(!state
         .config_snapshot()
         .await
         .verify_password("setup-secret-9"));
@@ -7106,7 +7110,7 @@ async fn setup_completed_delivery_is_deferred_after_authoritative_setup() {
     assert_eq!(requests.load(Ordering::SeqCst), 0);
     let config = state.config_snapshot().await;
     assert!(config.is_initialized());
-    assert!(config.verify_password("setup-secret-9"));
+    assert!(!config.verify_password("setup-secret-9"));
     assert_eq!(
         config.client.tunnel_status.as_deref(),
         Some("claimed_remote")
@@ -7171,8 +7175,9 @@ async fn setup_validate_is_dry_run_without_persisting_config() {
 
 #[tokio::test]
 async fn setup_rejects_repeat_initialization_with_code() {
-    let app = app_router(test_state());
-    let _ = setup_and_login(&app).await;
+    let state = test_state();
+    let app = app_router(state.clone());
+    let _ = setup_and_login(&app, &state).await;
 
     let response = app
         .oneshot(json_request(
@@ -7234,8 +7239,9 @@ async fn web_invoke_email_auth_works_without_session_after_setup() {
 
 #[tokio::test]
 async fn web_invoke_registry_returns_stable_errors() {
-    let app = app_router(test_state());
-    let token = setup_and_login(&app).await;
+    let state = test_state();
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let response = app
         .clone()
@@ -7321,8 +7327,8 @@ async fn web_invoke_registry_returns_stable_errors() {
 async fn provider_settings_web_invoke_use_seconds_validate_and_persist() {
     let state = test_state();
     let config_dir = state.config_dir.clone();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let request_defaults = json_body(
         app.clone()
@@ -7465,7 +7471,7 @@ async fn web_usage_requests_uses_stable_filters_and_cursor_pagination() {
     let start_ms = tokenswitch_client::infra::time::now_ms().saturating_sub(10_000);
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     let make_log = |request_id: &str, started_at_ms: u128| {
         let mut log = UsageLog::new(
@@ -7632,7 +7638,7 @@ async fn web_usage_requests_uses_stable_filters_and_cursor_pagination() {
 #[tokio::test]
 async fn web_usage_rest_contract_requires_session_and_valid_ranges() {
     let state = test_state();
-    let app = app_router(state);
+    let app = app_router(state.clone());
     for path in [
         "/web-api/usage/overview",
         "/web-api/usage/trends",
@@ -7652,7 +7658,7 @@ async fn web_usage_rest_contract_requires_session_and_valid_ranges() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
 
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     for path in [
         "/web-api/usage/overview?fromMs=100&toMs=100",
         "/web-api/usage/overview?fromMs=0&toMs=2764800001",
@@ -7687,7 +7693,7 @@ async fn web_usage_rest_aggregates_bundles_surfaces_models_and_share_users() {
     let to_ms = start_ms.saturating_add(2_000);
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     let make_log = |app_kind: AppKind,
                     provider_id: &str,
@@ -7976,7 +7982,7 @@ async fn web_invoke_get_providers_returns_legacy_record_shape() {
     )
     .await;
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     let response = app
         .clone()
@@ -8027,7 +8033,7 @@ async fn web_invoke_get_providers_returns_legacy_record_shape() {
 async fn provider_registry_and_resource_views_publish_stable_identity() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     let registry = app
         .clone()
@@ -8231,8 +8237,8 @@ async fn provider_registry_and_resource_views_publish_stable_identity() {
 #[tokio::test]
 async fn coding_plan_quota_web_invoke_uses_the_exact_provider_contract() {
     let state = test_state();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
     let secret = "api-contract-mimo-key";
 
     let created = app
@@ -8372,8 +8378,8 @@ async fn ollama_device_creation_obeys_the_authoritative_store_format() {
             drop(state);
             state = load_test_state(host, dir.clone());
         }
-        let app = app_router(state);
-        let token = setup_and_login(&app).await;
+        let app = app_router(state.clone());
+        let token = setup_and_login(&app, &state).await;
         let (code, body) = custom_share_api(
             &app,
             &token,
@@ -8397,8 +8403,8 @@ async fn ollama_device_creation_obeys_the_authoritative_store_format() {
 #[tokio::test]
 async fn ollama_device_enrollment_is_admin_scoped_and_revision_checked() {
     let state = test_state();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
     let (code, created) = custom_share_api(
         &app,
         &token,
@@ -8441,7 +8447,7 @@ async fn ollama_device_enrollment_is_admin_scoped_and_revision_checked() {
 async fn ollama_account_usage_is_session_scoped_provider_owned_and_secret_free() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let secret = "api-contract-ollama\nsecret";
     let provider_id = "api-contract-ollama";
 
@@ -8561,8 +8567,8 @@ async fn openai_oauth_bundle_defaults_to_per_app_model_policies() {
         })
         .await
         .unwrap();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let mut global = openai_oauth_provider_bundle_draft(
         "bundle-openai-global",
@@ -8647,7 +8653,7 @@ async fn provider_bundle_contract_is_atomic_idempotent_revisioned_and_shareable(
         .await
         .unwrap();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let draft = grok_provider_bundle_draft(
         "bundle-grok",
         "bundle-grok-account",
@@ -9132,7 +9138,7 @@ async fn provider_bundle_contract_is_atomic_idempotent_revisioned_and_shareable(
 async fn provider_and_bundle_ids_use_one_global_management_namespace() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     let ordinary_first = app
         .clone()
@@ -9250,7 +9256,7 @@ async fn provider_and_bundle_ids_use_one_global_management_namespace() {
 async fn disabled_custom_bundle_surfaces_do_not_require_credentials_or_runtime_plans() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let draft = json!({
         "id": "bundle-custom-claude-only",
         "familyId": "family.custom_http",
@@ -9375,7 +9381,7 @@ async fn disabled_custom_bundle_surfaces_do_not_require_credentials_or_runtime_p
 async fn custom_bundle_rebind_is_previewed_atomic_and_persistent() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let draft = custom_rebind_bundle_draft("custom-rebind");
     for attempt in 0..2 {
         let response = app
@@ -9712,7 +9718,7 @@ async fn custom_share_api(
 async fn custom_bundle_draft_validation_is_authenticated_read_only_and_tunnel_compatible() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let draft = custom_shared_bundle_draft("draft-preflight");
     let file = state.config_dir.join("providers.json");
     let before = std::fs::read(&file).ok();
@@ -9793,7 +9799,7 @@ async fn custom_bundle_draft_validation_is_authenticated_read_only_and_tunnel_co
 async fn custom_bundle_draft_validation_reports_unsaved_share_conflicts_without_writes() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let file = state.config_dir.join("providers.json");
     let before = std::fs::read(&file).ok();
     for (reason, field, value) in [
@@ -9861,7 +9867,7 @@ async fn custom_bundle_draft_validation_reports_unsaved_share_conflicts_without_
 async fn custom_bundle_draft_validation_fences_existing_shares_and_rebinds() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let id = "draft-shared";
     let mut draft = custom_shared_bundle_draft(id);
     let (status, saved) = custom_share_api(
@@ -9990,7 +9996,7 @@ async fn custom_shared_bundle_routes_each_app_with_the_verified_key() {
     });
     let state = committed_test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let id = "custom-loopback";
     let mut draft = custom_shared_bundle_draft(id);
     draft["surfaces"][0]["endpoint"] = json!(format!("http://{address}"));
@@ -10061,7 +10067,7 @@ async fn custom_shared_bundle_routes_each_app_with_the_verified_key() {
 async fn custom_shared_bundle_preflight_save_rotation_rebind_and_restart() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let id = "custom-sharing";
     let draft = custom_shared_bundle_draft(id);
     let (status, body) = custom_share_api(
@@ -10341,7 +10347,7 @@ async fn custom_shared_bundle_preflight_and_save_reject_mismatches_without_write
     ] {
         let state = test_state();
         let app = app_router(state.clone());
-        let token = setup_and_login(&app).await;
+        let token = setup_and_login(&app, &state).await;
         let id = format!("custom-reject-{suffix}");
         let mut draft = custom_shared_bundle_draft(&id);
         match suffix {
@@ -10404,7 +10410,7 @@ async fn custom_shared_bundle_preflight_and_save_reject_mismatches_without_write
 async fn custom_bundle_rebind_fences_draft_share_and_provider_changes() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let id = "custom-rebind-fenced";
     let response = app
         .clone()
@@ -10515,7 +10521,7 @@ async fn custom_bundle_rebind_fences_draft_share_and_provider_changes() {
 async fn custom_bundle_rebind_rejects_invalid_or_implicit_actions_without_writes() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let id = "custom-rebind-invalid";
     let response = app
         .clone()
@@ -10729,8 +10735,8 @@ async fn retired_gemini_sibling_keeps_mixed_share_editable_and_other_apps_routab
         .provider_runtime_plan(AppKind::Gemini, ID)
         .await
         .is_none());
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
     let connection = app
         .clone()
         .oneshot(json_request(
@@ -10775,7 +10781,7 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
         .await
         .unwrap();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let draft = grok_provider_bundle_draft(
         "bundle-share-grok",
         "bundle-share-grok-account",
@@ -11018,7 +11024,7 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
 async fn provider_credential_reveal_is_authenticated_and_slot_scoped() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let secret = "api-contract-visible-openai-key";
 
     let created = app
@@ -11127,7 +11133,7 @@ async fn every_create_allowed_provider_profile_has_a_working_creation_bridge() {
         .await
         .unwrap();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     for profile in provider_registry()
         .profiles
@@ -11221,8 +11227,8 @@ async fn every_create_allowed_provider_profile_has_a_working_creation_bridge() {
 #[tokio::test]
 async fn provider_point_operations_use_app_scoped_provider_keys() {
     let state = test_state();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     for (provider_app, profile_id, name) in [
         ("claude", "claude.custom_http", "Claude duplicate"),
@@ -11296,8 +11302,8 @@ async fn provider_point_operations_use_app_scoped_provider_keys() {
 #[tokio::test]
 async fn external_web_provider_writes_require_matching_contract_version() {
     let state = test_state_with_external_web_dist();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
     let provider = json!({
         "id": "contract-provider",
         "name": "Contract Provider",
@@ -11376,8 +11382,9 @@ async fn paginated_model_discovery_discards_the_old_catalog_after_key_rotation()
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
 
-    let app = app_router(committed_test_state());
-    let token = setup_and_login(&app).await;
+    let state = committed_test_state();
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
     let patch = |key: &str| json!({"/settingsConfig/apiKey": {"action": "replace", "value": key}});
     let (status, created) = custom_share_api(&app, &token, Method::POST, "/api/providers", json!({
         "app": "codex", "profileId": "codex.custom_http",
@@ -11421,7 +11428,7 @@ async fn paginated_model_discovery_discards_the_old_catalog_after_key_rotation()
 async fn provider_rest_resource_uses_redacted_views_and_shared_write_command() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     let response = app
         .clone()
@@ -11551,7 +11558,7 @@ async fn provider_rest_resource_uses_redacted_views_and_shared_write_command() {
 async fn provider_delete_preview_blocks_referenced_provider_without_cascading_share() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let provider = Provider {
         id: "referenced-provider".to_string(),
         name: "Referenced Provider".to_string(),
@@ -11655,7 +11662,7 @@ async fn provider_identity_actions_and_account_binding_migration_are_previewed_a
 
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let legacy = Provider {
         id: "legacy-openrouter".to_string(),
         name: "OpenRouter".to_string(),
@@ -11967,7 +11974,7 @@ async fn codex_active_account_selection_is_exposed_and_enforced_by_provider_writ
         .await
         .unwrap();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     let accounts = app
         .clone()
@@ -12054,8 +12061,8 @@ async fn codex_active_account_selection_is_exposed_and_enforced_by_provider_writ
 #[tokio::test]
 async fn codex_provider_control_commands_require_expected_revision() {
     let state = test_state();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     for (command, mut body) in [
         ("codex_referral_eligibility", json!({})),
@@ -12131,8 +12138,8 @@ async fn codex_banked_reset_policy_commands_require_admin_and_both_revisions() {
         .await
         .unwrap()
         .unwrap();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
     let target = json!({"providerId":"reset-policy","accountId":"policy-account","expectedRevision":stored.resource.revision});
     let get = "/web-api/invoke/get_codex_banked_reset_policy";
     let set = "/web-api/invoke/set_codex_banked_reset_policy";
@@ -12218,6 +12225,7 @@ async fn codex_banked_reset_rejects_inactive_accounts_and_replays_before_oauth_r
     )
     .await
     .unwrap();
+    seed_activated_password(&state).await;
     let login = app
         .clone()
         .oneshot(json_request(
@@ -12488,7 +12496,7 @@ async fn account_delete_preview_blocks_bound_account() {
         .await
         .unwrap();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     let created = app
         .clone()
@@ -12569,7 +12577,7 @@ async fn share_delete_returns_conflict_until_in_flight_request_finishes() {
         .await
         .unwrap();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     let blocked = app
         .clone()
@@ -12623,7 +12631,7 @@ async fn share_delete_returns_conflict_until_in_flight_request_finishes() {
 async fn provider_import_requires_preview_and_applies_atomically_without_secret_echo() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let provider = json!({
         "app": "claude",
         "provider": {
@@ -12740,8 +12748,8 @@ async fn provider_import_requires_preview_and_applies_atomically_without_secret_
 #[tokio::test]
 async fn admin_logs_tail_honors_api_management_gate() {
     let state = test_state();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let disabled = app
         .clone()
@@ -12797,8 +12805,8 @@ async fn admin_logs_tail_honors_api_management_gate() {
 #[tokio::test]
 async fn debug_api_uses_scoped_expiring_token_without_admin_session() {
     let state = test_state();
-    let app = app_router(state);
-    let admin_token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let admin_token = setup_and_login(&app, &state).await;
 
     let configured = app
         .clone()
@@ -12891,8 +12899,8 @@ async fn debug_api_uses_scoped_expiring_token_without_admin_session() {
 #[tokio::test]
 async fn client_web_streams_require_authorization_headers() {
     let state = test_state();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let query_token = app
         .clone()
@@ -13021,7 +13029,37 @@ fn test_state_with_external_web_dist() -> ServerState {
     .unwrap()
 }
 
-async fn setup_and_login(app: &Router) -> String {
+// Password login contracts exercise an already activated fixture. Bootstrap
+// itself must never install a credential or create an administrator session.
+async fn seed_activated_password(state: &ServerState) {
+    let before = state.config_snapshot().await;
+    assert!(!before.verify_password("password123"));
+    let mut config = before.clone();
+    config.client.tunnel_subdomain = Some("client".into());
+    config.router.domain = Some("example".into());
+    config.router.identity = Some(
+        tokenswitch_client::domain::settings::config::RouterIdentity {
+            installation_id: "inst-cli-oauth".into(),
+            public_key: "public-key".into(),
+            private_key: "private-key".into(),
+            control_secret: Some("cli-oauth-control-secret".into()),
+        },
+    );
+    state.replace_config(config).await.unwrap();
+    let req = json_request(
+        Method::POST,
+        "/web-api/auth/password/set",
+        json!({"newPassword":"password123"}),
+        None,
+    );
+    let response = app_router(state.clone())
+        .oneshot(client_router_ingress_request(req, "seed-owner").await)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    state.replace_config(before).await.unwrap();
+}
+async fn setup_and_login(app: &Router, state: &ServerState) -> String {
     let response = app
         .clone()
         .oneshot(json_request(
@@ -13040,6 +13078,7 @@ async fn setup_and_login(app: &Router) -> String {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
+    seed_activated_password(state).await;
     login_test_admin(app).await
 }
 
@@ -13065,7 +13104,7 @@ async fn login_test_admin(app: &Router) -> String {
 async fn managed_auth_manual_subscription_expiry_updates_account_and_share_metadata() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     state
         .mutate_accounts_immediate(|accounts| {
             accounts.upsert(test_account_input(
@@ -13219,7 +13258,7 @@ async fn managed_auth_manual_subscription_expiry_updates_account_and_share_metad
 async fn managed_auth_recurring_subscription_expiry_rule_is_validated_and_synced() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     state
         .mutate_accounts_immediate(|accounts| {
             accounts.upsert(test_account_input(
@@ -13383,7 +13422,7 @@ async fn managed_auth_recurring_subscription_expiry_rule_is_validated_and_synced
 async fn managed_auth_grok_manual_subscription_expiry_is_available_as_fallback() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     state
         .mutate_accounts_immediate(|accounts| {
             accounts.upsert(test_account_input(
@@ -13490,7 +13529,7 @@ async fn managed_auth_grok_manual_subscription_expiry_is_available_as_fallback()
 async fn managed_auth_list_accounts_returns_sanitized_subscription_views() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     state
         .mutate_accounts_immediate(|accounts| {
             let mut input = test_account_input("acct-claude-sanitized", ProviderType::ClaudeOAuth);
@@ -13551,7 +13590,7 @@ async fn managed_auth_list_accounts_returns_sanitized_subscription_views() {
 async fn account_control_api_returns_public_views_without_credentials() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     state
         .mutate_accounts_immediate(|accounts| {
             let mut input = test_account_input("acct-public-view", ProviderType::ClaudeOAuth);
@@ -13637,7 +13676,7 @@ async fn account_control_api_returns_public_views_without_credentials() {
 async fn deepseek_account_write_paths_reject_missing_access_token_without_mutation() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     let missing_create = app
         .clone()
@@ -13713,7 +13752,7 @@ async fn deepseek_account_write_paths_reject_missing_access_token_without_mutati
 async fn managed_oauth_quota_rejects_cross_provider_account_binding() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     state
         .mutate_accounts_immediate(|accounts| {
             accounts.upsert(test_account_input(
@@ -13748,7 +13787,7 @@ async fn managed_oauth_quota_rejects_cross_provider_account_binding() {
 async fn managed_oauth_quota_rejects_stale_auth_identity_generation() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     state
         .mutate_accounts_immediate(|accounts| {
             accounts.upsert(test_account_input(
@@ -13803,7 +13842,7 @@ async fn managed_oauth_quota_rejects_stale_auth_identity_generation() {
 async fn cursor_quota_is_readable_but_manual_refresh_is_retired() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let previous_refresh_at = now_ms() as i64 - 60_000;
     let cooldown_until = now_ms() as i64 + 600_000;
     state
@@ -13875,7 +13914,7 @@ async fn cursor_quota_is_readable_but_manual_refresh_is_retired() {
 async fn managed_auth_manual_subscription_expiry_rejects_non_manual_accounts() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     state
         .mutate_accounts_immediate(|accounts| {
             accounts.upsert(test_account_input(
@@ -13934,7 +13973,7 @@ async fn managed_auth_manual_subscription_expiry_rejects_non_manual_accounts() {
 async fn oauth_share_requires_an_explicit_provider_account_binding() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     upsert_test_provider(
         &state,
         AppKind::Claude,
@@ -13984,7 +14023,7 @@ async fn oauth_share_requires_an_explicit_provider_account_binding() {
 async fn managed_auth_account_removal_does_not_refresh_unbound_provider_shares() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     state
         .mutate_accounts_immediate(|accounts| {
             accounts.upsert(test_account_input(
@@ -14260,7 +14299,7 @@ async fn account_rate_limit_refreshes_share_once_per_block_transition() {
 async fn unshared_codex_workspace_selection_repins_every_bound_provider() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     state
         .mutate_accounts_immediate(|accounts| {
             let mut input =
@@ -14394,7 +14433,7 @@ async fn unshared_codex_workspace_selection_repins_every_bound_provider() {
 async fn paused_share_codex_workspace_rebind_updates_identity_and_history() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     state
         .mutate_accounts_immediate(|accounts| {
             let mut input =
@@ -14581,7 +14620,7 @@ async fn share_reuse_is_explicit_and_shared_configuration_is_app_agnostic() {
     });
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     configure_share_router_identity(&state).await;
     let mut config = state.config_snapshot().await;
     config.router.url = Some(format!("http://{router_addr}"));
@@ -14880,7 +14919,7 @@ async fn share_reuse_is_explicit_and_shared_configuration_is_app_agnostic() {
 async fn oauth_share_write_contracts_allow_independent_urls_and_control_rebinding() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
 
     state
         .mutate_accounts_immediate(|accounts| {
@@ -15257,7 +15296,7 @@ async fn spawn_broken_chunked_payload_upstream(
 async fn web_invoke_direct_owner_update_is_compatibility_noop_only() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     state
         .mutate_shares_immediate(|store| {
             let _ = store.upsert(test_share_input(
@@ -15324,6 +15363,7 @@ async fn web_invoke_email_auth_owner_change_updates_config_and_shares() {
                         headers.get(axum::http::header::AUTHORIZATION).is_none(),
                         "installation-signed owner change must not require bearer token"
                     );
+                    assert_eq!(headers["x-tokenswitch-transfer-code"], "123456");
                     assert_eq!(body["installationId"].as_str(), Some("inst-owner-change"));
                     assert_eq!(body["oldEmail"].as_str(), Some("owner@example.com"));
                     assert_eq!(body["newEmail"].as_str(), Some("new-owner@example.com"));
@@ -15351,7 +15391,7 @@ async fn web_invoke_email_auth_owner_change_updates_config_and_shares() {
 
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let mut config = state.config_snapshot().await;
     config.router.url = Some(format!("http://{router_addr}"));
     config.router.identity = Some(
@@ -15380,7 +15420,8 @@ async fn web_invoke_email_auth_owner_change_updates_config_and_shares() {
             "/web-api/invoke/email_auth_change_owner_email",
             json!({
                 "currentEmail": "owner@example.com",
-                "newEmail": "new-owner@example.com"
+                "newEmail": "new-owner@example.com",
+                "code": "123456"
             }),
             Some(&token),
         ))
@@ -15416,23 +15457,11 @@ async fn router_only_setup_survives_restart_and_only_an_authenticated_owner_can_
     let state = test_state();
     let config_dir = state.config_dir.clone();
     let input = json!({"password":"","ownerEmail":"owner@example.com","routerUrl":"http://127.0.0.1:9","clientTunnelSubdomain":"client","options":{"allowOffline":true}});
-    // Public bootstrap cannot opt into the CLI-only setup policy.
-    let response = app_router(state.clone())
-        .oneshot(json_request(
-            Method::POST,
-            "/api/setup/bootstrap",
-            input.clone(),
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     tokenswitch_client::setup::complete_setup(
         &state,
         serde_json::from_value(input.clone()).unwrap(),
         tokenswitch_client::setup::SetupExecution {
             start_client_tunnel: false,
-            no_password: true,
             ..Default::default()
         },
     )
@@ -15543,8 +15572,9 @@ async fn router_only_setup_survives_restart_and_only_an_authenticated_owner_can_
 
 #[tokio::test]
 async fn web_password_login_authenticates_invoke() {
-    let app = app_router(test_state());
-    let _ = setup_and_login(&app).await;
+    let state = test_state();
+    let app = app_router(state.clone());
+    let _ = setup_and_login(&app, &state).await;
 
     let response = app
         .clone()
@@ -15573,9 +15603,10 @@ async fn web_password_login_authenticates_invoke() {
 }
 
 #[tokio::test]
-async fn web_password_change_updates_login_password() {
-    let app = app_router(test_state());
-    let token = setup_and_login(&app).await;
+async fn local_password_session_cannot_replace_password() {
+    let state = test_state();
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let response = app
         .clone()
@@ -15590,7 +15621,7 @@ async fn web_password_change_updates_login_password() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     let response = app
         .clone()
@@ -15602,7 +15633,7 @@ async fn web_password_change_updates_login_password() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     let response = app
         .clone()
@@ -15614,13 +15645,14 @@ async fn web_password_change_updates_login_password() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
 async fn unsigned_router_identity_headers_do_not_authenticate_invoke() {
-    let app = app_router(test_state());
-    let _ = setup_and_login(&app).await;
+    let state = test_state();
+    let app = app_router(state.clone());
+    let _ = setup_and_login(&app, &state).await;
 
     let response = app
         .oneshot(
@@ -15998,8 +16030,8 @@ async fn body_text(response: Response) -> String {
 #[tokio::test]
 async fn qoder_web_managed_auth_preserves_site_state_and_cancel_contract() {
     let state = test_state();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
 
     let response = app
         .clone()
@@ -16258,7 +16290,7 @@ async fn share_user_usage_rebase_round_trips_over_the_invoke_wire_inner() {
 
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let mut config = state.config_snapshot().await;
     config.router.url = Some(format!("http://{router_addr}"));
     config.router.identity = Some(

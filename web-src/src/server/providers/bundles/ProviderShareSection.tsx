@@ -132,6 +132,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
   onChange,
   ownerEmail,
   shareUrl,
+  onConnect,
   disabled = false,
   accessError,
   onAccessErrorDismiss,
@@ -149,6 +150,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
   onChange: Dispatch<SetStateAction<ProviderBundleShareDraft>>;
   ownerEmail: string;
   shareUrl?: string | null;
+  onConnect?: () => void;
   disabled?: boolean;
   /** A Router refusal of the access mode, shown beside the access field. */
   accessError?: string | null;
@@ -274,6 +276,9 @@ export const ProviderShareSection = memo(function ProviderShareSection({
                 >
                   <Copy className="h-4 w-4" />
                 </Button>
+                {onConnect && <Button type="button" size="sm" variant="outline" onClick={onConnect}>
+                  {t("connection.connect")}
+                </Button>}
               </div>
             </div>
           ) : null}

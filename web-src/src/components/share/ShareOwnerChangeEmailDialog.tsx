@@ -1,3 +1,5 @@
+import { emailAuthApi } from "@/lib/api/emailAuth";
+import { toast } from "sonner";
 import { useEffect, useRef, useState } from "react";
 import { Server, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -46,6 +48,8 @@ export function ShareOwnerChangeEmailDialog({
   const [routerDomainError, setRouterDomainError] = useState<string | null>(
     null,
   );
+  const [code, setCode] = useState("");
+  const [sending, setSending] = useState(false);
   const [newEmail, setNewEmail] = useState("");
   const wasOpenRef = useRef(false);
 
@@ -55,6 +59,7 @@ export function ShareOwnerChangeEmailDialog({
       setRouterDomain(tunnelConfig.domain);
       setRouterDomainError(null);
       setNewEmail("");
+      setCode("");
     }
     wasOpenRef.current = open;
   }, [open, tunnelConfig.domain]);
@@ -96,12 +101,13 @@ export function ShareOwnerChangeEmailDialog({
   };
 
   const handleChangeOwner = async () => {
-    if (!canSubmitChange) return;
+    if (!canSubmitChange || !/^\d{6}$/.test(code)) return;
     try {
       await changeOwnerMutation.mutateAsync({
         routerDomain: normalizeShareRouterDomain(routerDomain),
         currentEmail: normalizedCurrentEmail,
         newEmail: normalizedNewEmail,
+        code,
       });
       await onChanged?.();
       onOpenChange(false);
@@ -122,7 +128,7 @@ export function ShareOwnerChangeEmailDialog({
           <DialogDescription>
             {t("share.ownerChange.description", {
               defaultValue:
-                "Choose a router, enter the new owner email, then confirm. Server installation credentials authorize this change without email verification.",
+                "Verify the new owner email before transferring this Client.",
             })}
           </DialogDescription>
           <DialogClose
@@ -218,6 +224,34 @@ export function ShareOwnerChangeEmailDialog({
                   }}
                 />
               </div>
+              <div className="flex gap-2">
+                <Input
+                  aria-label={t("server.auth.clientWeb.verificationCode")}
+                  placeholder={t("server.auth.clientWeb.verificationCode")}
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  value={code}
+                  maxLength={6}
+                  onChange={(e) => setCode(e.target.value)}
+                />
+                <Button
+                  type="button"
+                  disabled={sending || !canSubmitChange}
+                  onClick={async () => {
+                    setSending(true);
+                    try {
+                      await emailAuthApi.requestCode(normalizedNewEmail);
+                      toast.success(t("server.auth.clientWeb.codeSent"));
+                    } catch {
+                      toast.error(t("connection.emailFailed"));
+                    } finally {
+                      setSending(false);
+                    }
+                  }}
+                >
+                  {t("server.auth.clientWeb.sendCode")}
+                </Button>
+              </div>
               {normalizedNewEmail === normalizedCurrentEmail ? (
                 <div className="text-xs text-amber-600 dark:text-amber-400">
                   {t("share.ownerChange.sameEmailHint", {
@@ -265,7 +299,11 @@ export function ShareOwnerChangeEmailDialog({
             <Button
               type="button"
               onClick={() => void handleChangeOwner()}
-              disabled={!canSubmitChange || changeOwnerMutation.isPending}
+              disabled={
+                !canSubmitChange ||
+                !/^\d{6}$/.test(code) ||
+                changeOwnerMutation.isPending
+              }
             >
               {t("share.ownerChange.submit", {
                 defaultValue: "Change Owner",

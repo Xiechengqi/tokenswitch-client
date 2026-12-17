@@ -332,6 +332,15 @@ pub struct InstallationSetupCompletedPayload {
     pub setup_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    login_methods: Option<SetupLoginMethods>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupLoginMethods {
+    email: bool,
+    password: bool,
 }
 
 impl InstallationSetupCompletedPayload {
@@ -340,6 +349,7 @@ impl InstallationSetupCompletedPayload {
         Ok(Self {
             protocol_version: 2,
             setup_id,
+            login_methods: None,
             password_hint: None,
         })
     }
@@ -1219,6 +1229,13 @@ pub async fn send_installation_setup_completed(
     })?;
     let requested_setup_id = setup.setup_id.clone();
     let mut payload = setup;
+    if crate::domain::web_auth::router_available(config) {
+        payload.protocol_version = 3;
+        payload.login_methods = Some(SetupLoginMethods {
+            email: true,
+            password: crate::domain::web_auth::is_password_configured(config),
+        });
+    }
     let response = loop {
         let version = payload.protocol_version;
         let request = build_installation_setup_completed_request(identity, payload)
@@ -1238,6 +1255,16 @@ pub async fn send_installation_setup_completed(
         let body = read_bounded_router_error_body(response)
             .await
             .map_err(InstallationSetupCompletedError::Request)?;
+        if version == 3
+            && status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            && (body.contains("unknown field `loginMethods`")
+                || body.contains("missing field `passwordHint`"))
+        {
+            payload = InstallationSetupCompletedPayload::new(requested_setup_id.clone()).map_err(
+                |error| InstallationSetupCompletedError::InvalidResponse(error.to_string()),
+            )?;
+            continue;
+        }
         // Older Routers reject the missing v1 field during JSON extraction.
         // Re-sign exactly once with a fresh nonce and a constant mask. Never
         // retry a signature failure, auth error or arbitrary 4xx as v1.
@@ -1248,6 +1275,7 @@ pub async fn send_installation_setup_completed(
             payload = InstallationSetupCompletedPayload {
                 protocol_version: 1,
                 setup_id: requested_setup_id.clone(),
+                login_methods: None,
                 password_hint: Some("********".to_string()),
             };
             continue;
@@ -1326,6 +1354,7 @@ fn build_installation_setup_completed_request_at(
         match setup.protocol_version {
             1 => "installation_setup_completed_v1",
             2 => "installation_setup_completed_v2",
+            3 => "installation_setup_completed_v3",
             _ => bail!("unsupported setup completion version"),
         },
         &setup,
@@ -4126,6 +4155,7 @@ mod tests {
         let setup = InstallationSetupCompletedPayload {
             protocol_version: 1,
             setup_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+            login_methods: None,
             password_hint: Some("p******w".into()),
         };
 
@@ -4183,11 +4213,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn setup_completed_v3_signature_fixture() {
+        let mut identity = generate_identity_without_installation();
+        identity.installation_id = "fixture-installation".into();
+        identity.private_key = STANDARD.encode([7_u8; 32]);
+        let setup = InstallationSetupCompletedPayload {
+            protocol_version: 3,
+            setup_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+            login_methods: Some(SetupLoginMethods {
+                email: true,
+                password: false,
+            }),
+            password_hint: None,
+        };
+        let req = build_installation_setup_completed_request_at(
+            &identity,
+            setup,
+            1_700_000_000_789,
+            "fixture-setup-123".into(),
+        )
+        .unwrap();
+        assert_eq!(req.signature,"ieeZdwNI675fZ6qYlOfCR/fKE395z0FTD5j3Yp1SVBAJZ8SD2mEV5OqThYn6JvpCBfmEvfu2g+OidEOo7KwMCw==");
+    }
+
     #[tokio::test]
     async fn setup_completed_old_router_receives_only_a_fixed_mask() {
         use axum::response::IntoResponse;
         async fn legacy(Json(request): Json<Value>) -> axum::response::Response {
             let setup = &request["setup"];
+            if setup["protocolVersion"] == 3 {
+                assert_eq!(
+                    setup["loginMethods"],
+                    json!({"email":true,"password":false})
+                );
+                return (
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    "unknown field `loginMethods`",
+                )
+                    .into_response();
+            }
             if setup["protocolVersion"] == 2 {
                 assert!(setup.get("passwordHint").is_none());
                 return (axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -4203,6 +4268,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut config = ServerConfig::empty();
         config.router.url = Some(format!("http://{addr}"));
+        config.client.tunnel_subdomain = Some("figode".into());
         let mut identity = generate_identity_without_installation();
         identity.installation_id = "fixture-installation".into();
         config.router.identity = Some(identity);
@@ -4227,7 +4293,7 @@ mod tests {
             let app = Router::new().route(
                 "/v1/installations/setup-completed",
                 post(move |Json(request): Json<Value>| async move {
-                    assert_eq!(request["setup"]["protocolVersion"], 2);
+                    assert_eq!(request["setup"]["protocolVersion"], 3);
                     (status, body)
                 }),
             );
@@ -4236,6 +4302,7 @@ mod tests {
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let mut config = ServerConfig::empty();
             config.router.url = Some(format!("http://{addr}"));
+            config.client.tunnel_subdomain = Some("figode".into());
             let mut identity = generate_identity_without_installation();
             identity.installation_id = "fixture-installation".into();
             config.router.identity = Some(identity);

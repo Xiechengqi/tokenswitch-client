@@ -100,10 +100,11 @@ export function useShareTunnelStatusQuery(
 export function useShareConnectInfoQuery(
   shareId?: string | null,
   enabled = false,
+  revision?: number,
 ) {
   return useQuery<ConnectInfo>({
     queryKey: shareId
-      ? shareKeys.connectInfo(shareId)
+      ? [...shareKeys.connectInfo(shareId), revision]
       : [...shareKeys.all, "connect-info"],
     queryFn: () => shareApi.getConnectInfo(shareId!),
     enabled: Boolean(shareId) && enabled,

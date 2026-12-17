@@ -108,9 +108,11 @@ Client 身份恢复与市场离线下架遵循 [专项契约](client-identity-re
 
 #### 初始化和本机凭据
 
-`ServerConfig::is_initialized` 独立于本机密码。新安装持久化 `initializedAtMs`，旧节点可通过安装回执、已有凭据或注册身份恢复已初始化状态。隧道恢复还检查 Owner、Router 地址和子域名。CLI 引导安装默认没有密码，独立 Web 初始化仍要求密码。已初始化节点不公开 `passwordSetup`，只有通过身份校验的管理员可以调用 `/web-api/auth/password/set`。
+`ServerConfig::is_initialized` 独立于本机密码。新安装持久化 `initializedAtMs`，旧节点可通过安装回执、已有凭据或注册身份恢复已初始化状态。隧道恢复还检查 Owner、Router 地址和子域名。CLI 和 Web 引导均不设置密码或发放登录凭据。Owner 必须在 Router 主站验证邮箱并确认首次归属。只有经 Router 校验的近期邮箱认证 Owner 才能调用 `/web-api/auth/password/set`。
 
-未启用密码时，运行时的密码哈希为空。保存到安装配置时写入不可验证的 `!` 标记，防止回滚到旧二进制文件后重新开放匿名设密。密码登录会话文件在启动时按凭据可用性和出租状态检查。安装完成回执 v2 仅签署版本号和 `setupId`，旧版 Router 明确拒绝缺少 `passwordHint` 时使用固定全掩码签发一次 v1 请求。
+未启用密码时，运行时的密码哈希为空。保存到安装配置时写入不可验证的 `!` 标记，防止回滚到旧二进制文件后重新开放匿名设密。密码登录会话文件在启动时按凭据可用性和出租状态检查。支持 Router 登录时，安装完成回执 v3 签署版本号、`setupId` 和登录方式 `loginMethods`。仅旧 Router 明确返回字段不兼容的 422 时依次回退至 v2 和固定全掩码的 v1。回执不含密码。安装脚本从 `init --install-summary` 获取公网地址和登录配置，从 `config installation-status` 读取通知提交状态。
+
+直接打开安装摘要或邮件中的 Client URL，使用 Owner 邮箱验证码或已配置的密码登录。供应商启用分享并同步后，使用「连接」查看应用地址、复制配置、查询模型或发起真实测试。个人 Key 由 Router 同源接口按需返回，本机密码登录需另行验证邮箱。分享链接仅定位卡片。租户及本地访问通过链接前往 Router，以自己的身份连接。
 
 ### 3.2 proxy/
 

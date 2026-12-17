@@ -7066,7 +7066,7 @@ async fn web_runtime_context(
                 "authenticated": false,
                 "setupRequired": true,
                 "ownerEmail": config.owner.email,
-                "methods": ["passwordSetup"]
+                "methods": []
             },
             "features": {
                 "retained": contract.retained_features,

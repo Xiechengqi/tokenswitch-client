@@ -30,7 +30,7 @@ async fn buddy_login_site_round_trip_preserves_account_identity_runtime_and_lega
             }).await.unwrap();
             let accounts_before = serde_json::to_value(state.accounts_snapshot().await).unwrap();
             let app = app_router(state.clone());
-            let token = setup_and_login(&app).await;
+            let token = setup_and_login(&app, &state).await;
             let mut draft = buddy_site_bundle_draft(product, "buddy-site-provider");
             let created = app
                 .clone()
@@ -229,8 +229,8 @@ async fn buddy_login_site_projection_does_not_guess_from_invalid_or_unrelated_pr
         })
         .await
         .unwrap();
-    let app = app_router(state);
-    let token = setup_and_login(&app).await;
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
     let response = app
         .oneshot(json_request(
             Method::POST,
@@ -256,7 +256,7 @@ async fn buddy_login_site_projection_does_not_guess_from_invalid_or_unrelated_pr
 async fn buddy_login_site_rejects_invalid_values_wrong_families_and_unauthenticated_writes() {
     let state = test_state();
     let app = app_router(state.clone());
-    let token = setup_and_login(&app).await;
+    let token = setup_and_login(&app, &state).await;
     let mut draft = buddy_site_bundle_draft(ProviderType::WorkBuddyOAuth, "invalid-site");
     draft["buddyLoginSite"] = json!("cn");
     let denied = app
@@ -358,8 +358,8 @@ async fn buddy_login_site_survives_server_restart() {
         )),
     )
     .unwrap();
-    let app = app_router(reloaded);
-    let token = setup_and_login(&app).await;
+    let app = app_router(reloaded.clone());
+    let token = setup_and_login(&app, &reloaded).await;
     for (product, site) in [("codebuddy_oauth", "cn"), ("workbuddy_oauth", "intl")] {
         let response = app
             .clone()

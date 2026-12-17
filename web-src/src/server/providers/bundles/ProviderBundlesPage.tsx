@@ -1,3 +1,5 @@
+import { ShareConnectionDialog } from "@/components/ShareConnectionDialog";
+import { canConnect } from "@/lib/shareConnection";
 import {
   useCallback,
   useEffect,
@@ -108,6 +110,9 @@ export function ProviderBundlesPage({
     queryFn: providersApi.getBundles,
   });
   const sharesQuery = useSharesQuery();
+  const [connectionId, setConnectionId] = useState<string>();
+  const connection = sharesQuery.data?.find(item => item.id === connectionId);
+  const [awaitingBundle, setAwaitingBundle] = useState<string>();
   const accountsQuery = useManagedAccountsQuery();
   const [editing, setEditing] = useState<BundleEditorRequest | null>(null);
   const [deleting, setDeleting] = useState<ProviderBundleView | null>(null);
@@ -214,6 +219,12 @@ export function ProviderBundlesPage({
     try {
       const result = await toggleBundleShare(bundle.id, share);
       await queryClient.invalidateQueries({ queryKey: shareKeys.list() });
+      const latest = shareForBundle(queryClient.getQueryData<ShareRecord[]>(shareKeys.list()), bundle.id);
+      setAwaitingBundle(result === "enabled" ? bundle.id : undefined);
+      if (result === "enabled" && !canConnect(latest)) {
+        toast.warning(t("connection.wait"));
+        return;
+      }
       toast.success(
         result === "disabled"
           ? t("share.toast.disableSuccess", { defaultValue: "分享已关闭" })
@@ -280,6 +291,27 @@ export function ProviderBundlesPage({
     void handleDeleteShare(target.bundle, target.share);
   };
 
+  // Only a user-initiated transition can open the dialog. Wait for the
+  // authoritative list so a pending or rejected save never looks connected.
+  useEffect(() => {
+    if (!awaitingBundle || editing) return;
+    const share = shareForBundle(sharesQuery.data, awaitingBundle);
+    if (share && canConnect(share)) {
+      setConnectionId(share.id);
+      setAwaitingBundle(undefined);
+      return;
+    }
+    if (share?.routerSync?.status === "rejected") {
+      setAwaitingBundle(undefined);
+      toast.error(t("connection.unavailable"));
+    }
+  }, [awaitingBundle, editing, sharesQuery.data, t]);
+  useEffect(() => {
+    if (!awaitingBundle) return;
+    const timer = setTimeout(() => setAwaitingBundle(undefined), 30000);
+    return () => clearTimeout(timer);
+  }, [awaitingBundle]);
+
   if (editing) {
     return (
       <ProviderBundleEditor
@@ -291,7 +323,10 @@ export function ProviderBundlesPage({
           editing.mode === "edit" ? editing.initialSection : undefined
         }
         onCancel={() => setEditing(null)}
-        onSaved={() => setEditing(null)}
+        onSaved={(saved, opened) => {
+          setEditing(null);
+          if (opened) setAwaitingBundle(saved.id);
+        }}
         onOpenShareSettings={onOpenShareSettings}
       />
     );
@@ -420,6 +455,8 @@ export function ProviderBundlesPage({
                   bundle={bundle}
                   share={sharesByBundle.get(bundle.id)}
                   accounts={accountsQuery.data ?? []}
+                  onConnect={canConnect(sharesByBundle.get(bundle.id))
+                    ? () => setConnectionId(sharesByBundle.get(bundle.id)?.id) : undefined}
                   onEdit={() => setEditing({ mode: "edit", bundle })}
                   onEditShare={() =>
                     setEditing({
@@ -448,6 +485,9 @@ export function ProviderBundlesPage({
         </DndContext>
       )}
 
+      {connection && (
+        <ShareConnectionDialog share={connection} close={() => setConnectionId(undefined)} />
+      )}
       <ConfirmDialog
         isOpen={shareDeleting !== null}
         title={t("provider.share.deleteConfirmTitle", {

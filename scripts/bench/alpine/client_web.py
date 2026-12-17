@@ -292,14 +292,27 @@ def main():
         launch(router, "user", "password", "set", "--email", EMAIL, "--env-file", config,
                "--password-stdin", "--yes", stdin=password + "\n")
         launch(client, "init", "--router-url", f"http://localhost:{PORT}", "--owner-email", EMAIL,
-               "--client-subdomain", "nodeabc", "--no-password" if args.chrome else "--password-stdin",
-               stdin="" if args.chrome else password + "\n")
+               "--client-subdomain", "nodeabc", "--no-password", stdin="")
+        # This benchmark starts from a previously activated disposable node.
+        path = Path(tmp) / ".tokenswitch-client" / "server.json"
+        data = json.loads(path.read_bytes())
+        installation = data["router"]["identity"]["installationId"]
+        if not args.chrome:
+            data["auth"]["passwordHash"] = "$argon2id$v=19$m=19456,t=2,p=1$bG9vcGJhY2stYmVuY2gwMQ$RYx+55fSBP4F7II15ahV1YRdjenn2JfkboCTgkTv/5I"
+            path.write_text(json.dumps(data))
+        with closing(sqlite3.connect(db)) as conn, conn:
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            if conn.execute("DELETE FROM client_owner_claims WHERE installation_id=? "
+                            "AND state='pending' AND email=?", (installation, EMAIL)).rowcount != 1:
+                raise RuntimeError("expected a pending disposable Client")
+            conn.execute("UPDATE installations SET owner_email=?, owner_verified_at=?, "
+                         "client_activated_at=? WHERE id=?", (EMAIL, now, now, installation))
         node = launch(client, TOKENSWITCH_MEMORY_LIMIT_MB=str(args.memory), TOKENSWITCH_MAX_WORKERS="1")
         wait_ready("/web-api/auth/methods", HOST, node)
         if args.chrome:
             browser_test(args.chrome, password, args.cold, args.clicks, args.inject_busy)
         else:
-            burst(password, args.rounds, args.interval, args.terminal)
+            burst("isolatedfixture", args.rounds, args.interval, args.terminal)
         with closing(sqlite3.connect(db)) as conn:
             probes = conn.execute("SELECT status,reason,count(*) FROM installation_health_checks "
                                   "GROUP BY 1,2").fetchall()

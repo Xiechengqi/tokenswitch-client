@@ -8,7 +8,7 @@ async fn antigravity_retirement_migrates_file_and_sqlite_stores_and_old_backups(
 async fn verify_antigravity_upgrade(committed: bool) {
     let initial = test_state_with_store_authority(IpAddr::V4(Ipv4Addr::LOCALHOST), committed);
     let app = app_router(initial.clone());
-    let _ = setup_and_login(&app).await;
+    let _ = setup_and_login(&app, &initial).await;
     configure_share_router_identity(&initial).await;
     let config_dir = initial.config_dir.clone();
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

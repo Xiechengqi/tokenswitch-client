@@ -103,22 +103,7 @@ export interface WebAuthMethods {
   setupTokenRequired: boolean;
   initialClientSetupRequired: boolean;
   ownerEmail?: string | null;
-  methods: Array<"email" | "apiToken" | "password" | "passwordSetup">;
-}
-
-export interface InitialWebSetupInput {
-  password: string;
-  ownerEmail: string;
-  routerDomain: string;
-  clientSubdomain?: string;
-}
-
-export interface InitialWebSetupSummary {
-  ownerEmail: string;
-  routerDomain: string;
-  clientSubdomain: string;
-  clientUrl: string;
-  clientTunnelStarted: boolean;
+  methods: Array<"email" | "apiToken" | "password">;
 }
 
 interface PasswordAuthResponse {
@@ -126,10 +111,6 @@ interface PasswordAuthResponse {
   refreshToken: string;
   expiresAt: string;
   refreshExpiresAt: string;
-}
-
-export interface InitialWebSetupResponse extends PasswordAuthResponse {
-  setup: InitialWebSetupSummary;
 }
 
 export async function getWebAuthMethods(): Promise<WebAuthMethods> {
@@ -516,29 +497,6 @@ export async function loginWithWebPassword(password: string): Promise<void> {
       body: JSON.stringify({ password }),
     }),
   );
-}
-
-export async function setupWebPassword(password: string): Promise<void> {
-  await applyPasswordAuthResponseOrThrow(
-    await fetch("/web-api/auth/password/setup", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ password }),
-    }),
-  );
-}
-
-export async function setupInitialClientWeb(
-  input: InitialWebSetupInput,
-): Promise<InitialWebSetupSummary> {
-  const data = await applyPasswordAuthResponseOrThrow<InitialWebSetupResponse>(
-    await fetch("/web-api/auth/initial-setup", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(input),
-    }),
-  );
-  return data.setup;
 }
 
 async function applyRefreshResponse(response: Response): Promise<boolean> {

@@ -96,6 +96,7 @@ interface ProviderBundleCardProps {
   bundle: ProviderBundleView;
   share?: ShareRecord;
   accounts: ManagedAuthAccount[];
+  onConnect?: () => void;
   onEdit: () => void;
   onEditShare?: () => void;
   onDuplicate: () => void;
@@ -115,6 +116,7 @@ export function ProviderBundleCard({
   bundle,
   share,
   accounts,
+  onConnect,
   onEdit,
   onEditShare,
   onDuplicate,
@@ -416,6 +418,13 @@ export function ProviderBundleCard({
             )}
 
             <div className="flex items-center gap-1">
+              {onConnect && isSharing && (
+                <Button type="button" size="sm" variant="ghost" className="h-8 gap-1 px-2"
+                  disabled={sharePending || shareActionDisabled} onClick={onConnect}>
+                  <Link className="size-4" />
+                  {t("connection.connect")}
+                </Button>
+              )}
               <Button
                 type="button"
                 size="icon"

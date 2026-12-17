@@ -1238,6 +1238,7 @@ fn connect_info_for_share(
         .or_else(|| router_domain_from_url(config.router.url.as_deref()))
         .ok_or_else(|| ApiError::conflict("router domain is not configured"))?;
     let tunnel_url = format!("https://{subdomain}.{router_domain}");
+    let callable = crate::domain::sharing::shares::callable_bindings(share, providers);
     let snippets = [
         (
             AppKind::Claude,
@@ -1268,20 +1269,7 @@ fn connect_info_for_share(
         ),
     ]
     .into_iter()
-    .filter(|(app, _, _)| {
-        let Some(binding) = share.bindings.iter().find(|binding| binding.app == *app) else {
-            return false;
-        };
-        !binding.provider_type.is_retired()
-            && (*app != AppKind::Gemini
-                || (crate::domain::sharing::shares::share_app_api_enabled(share, *app)
-                    && providers.providers.iter().any(|p| {
-                        p.app == *app
-                            && p.provider.id == binding.provider_id
-                            && p.supports_client_app()
-                            && crate::domain::providers::bundle::surface_enabled(&p.provider)
-                    })))
-    })
+    .filter(|(app, _, _)| callable.contains_key(app))
     .map(|(app, title, values)| {
         let env = values
             .into_iter()
@@ -1348,5 +1336,18 @@ mod tests {
             "https://codex-pro--client-alpha.router.example.com"
         );
         assert_eq!(response.router_domain, "router.example.com");
+        assert_eq!(response.snippets.len(), 1);
+        assert_eq!(
+            response.snippets[0].env["OPENAI_API_KEY"],
+            "<user_api_token>"
+        );
+        let mut disabled = share;
+        disabled.enabled_apps = Some(Default::default());
+        assert!(
+            connect_info_for_share(&config, &disabled, &Default::default())
+                .unwrap()
+                .snippets
+                .is_empty()
+        );
     }
 }

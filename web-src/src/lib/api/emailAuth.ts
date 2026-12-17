@@ -18,6 +18,7 @@ async function changeOwnerEmail(params: {
   routerDomain?: string;
   currentEmail: string;
   newEmail: string;
+  code: string;
 }): Promise<EmailAuthStatus> {
   return invokeCommand("email_auth_change_owner_email", params);
 }
@@ -32,6 +33,7 @@ async function sessionMe(): Promise<EmailSessionMeResponse> {
 
 export const emailAuthApi = {
   changeOwnerEmail,
+  requestCode: (newEmail: string) => invokeCommand("email_auth_request_owner_change_code", {newEmail}),
   getStatus,
   sessionMe,
 };

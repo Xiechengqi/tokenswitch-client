@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import { getWebRuntimeContext, WebRuntimeContext, writeToken } from "@/lib/runtime";
 import { clearRouterSessionTokens, SERVER_AUTH_EXPIRED_EVENT } from "@/lib/routerAuth";
+import { PasswordPrompt } from "@/components/PasswordPrompt";
 import { clearEmbeddedSession, initializeEmbeddedAuth, isTenantWindow, reportTenantReady } from "@/lib/embeddedAuth";
 import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/workspaceScope";
 
@@ -189,6 +190,7 @@ export default function App() {
   }
   return (
     <WorkspaceScope.Provider value={scope}>
+      {!tenant && <PasswordPrompt />}
       {/* A new lease remounts the console so no state leaks between tenants. */}
       <ServerApp
         key={workspaceEpoch}

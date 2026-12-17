@@ -25474,7 +25474,7 @@ pub(crate) async fn ensure_router_installation_owner_bound(
     {
         Ok(binding)
             if binding.ok
-                && binding.owner_verified
+                && (binding.owner_verified || binding.activation_pending)
                 && binding.owner_email.eq_ignore_ascii_case(expected_owner) =>
         {
             return Ok(());

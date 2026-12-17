@@ -20,6 +20,7 @@ export function useEmailAuthChangeOwnerEmailMutation() {
       routerDomain?: string;
       currentEmail: string;
       newEmail: string;
+      code: string;
     }) => emailAuthApi.changeOwnerEmail(params),
     onSuccess: async (status) => {
       await Promise.all([

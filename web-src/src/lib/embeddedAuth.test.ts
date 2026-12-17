@@ -232,3 +232,24 @@ it("reports the Provider milestone once per authenticated frame without sending 
     { type: "cc-client-workspace-provider", nonce, leaseId: "lease" }, origin,
   );
 });
+
+it("exchanges an owner activation ticket once and keeps the password prompt out of tenant mode", async () => {
+  vi.stubGlobal("parent", window);
+  window.history.replaceState(null,"","/web-api/auth/router-launch");
+  for (const [name, content] of Object.entries({ticket:"one-use",nonce:"nonce",prompt:"first"})) {
+    const tag = document.createElement("meta");
+    tag.name = "cc-owner-" + name;
+    tag.content = content;
+    document.head.append(tag);
+  }
+  const auth=await import("./embeddedAuth");
+  await Promise.all([auth.initializeEmbeddedAuth(),auth.initializeEmbeddedAuth()]);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(location.pathname).toBe("/");
+  expect(document.querySelector('meta[name^="cc-owner-"]')).toBeNull();
+  expect(auth.isTenantWindow()).toBe(false);
+  expect(auth.takePasswordPrompt()).toBe("first");
+  expect(auth.takePasswordPrompt()).toBeUndefined();
+  expect(auth.embeddedSessionToken()).toBe("client-window-only");
+  expect(localStorage.length).toBe(0);
+});

@@ -421,6 +421,10 @@ export interface TunnelConfig {
 }
 
 export interface ConnectInfo {
+  shareId: string;
+  routerDomain: string;
+  snippets: { app: "codex" | "claude" | "gemini"; title: string; env: Record<string, string> }[];
+  note: string;
   tunnelUrl: string;
   subdomain: string;
 }

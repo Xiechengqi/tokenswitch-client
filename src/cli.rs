@@ -68,11 +68,6 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Manage the local web admin password stored in server.json.
-    Password {
-        #[command(subcommand)]
-        command: PasswordCommand,
-    },
     /// Initialize server.json for first-time setup without starting HTTP.
     Init(InitArgs),
     /// Clear a shutdown requested from the Router and start the Client again.
@@ -100,14 +95,11 @@ pub struct InitArgs {
     #[arg(long)]
     pub client_subdomain: Option<String>,
     /// Use Router sign-in without a local password (default).
-    #[arg(long, conflicts_with_all = ["password", "password_stdin"])]
-    pub no_password: bool,
-    /// Legacy Web admin password argument. Prefer --password-stdin.
-    #[arg(long, conflicts_with = "password_stdin")]
-    pub password: Option<String>,
-    /// Read the web admin password from stdin.
     #[arg(long)]
-    pub password_stdin: bool,
+    pub no_password: bool,
+    /// Emit stable key=value lines for the Linux installer, without credentials.
+    #[arg(long, conflicts_with_all = ["dry_run","skip_router_claim","allow_offline"])]
+    pub install_summary: bool,
     /// Validate input without writing server.json.
     #[arg(long)]
     pub dry_run: bool,
@@ -126,6 +118,8 @@ pub struct InitArgs {
 pub enum ConfigCommand {
     /// Print resolved config paths and bind address.
     Path,
+    /// Print the installation email acknowledgement without opening stores.
+    InstallationStatus,
     /// Print a redacted JSON summary of server configuration and stores.
     Print,
     /// Parse and validate local JSON stores.
@@ -156,19 +150,6 @@ pub enum ConfigCommand {
         /// Export the committed SQLite authority to a new legacy-format directory.
         #[arg(long, value_name = "DIRECTORY", conflicts_with = "apply")]
         rollback_export: Option<PathBuf>,
-    },
-}
-
-#[derive(Debug, Clone, Subcommand)]
-pub enum PasswordCommand {
-    /// Set a new web admin password and revoke active web sessions.
-    Reset {
-        /// New password (at least 8 characters).
-        #[arg(long)]
-        password: Option<String>,
-        /// Read the new password from stdin instead of --password.
-        #[arg(long)]
-        stdin: bool,
     },
 }
 
@@ -445,25 +426,20 @@ mod tests {
     }
 
     #[test]
-    fn parses_password_reset_subcommand() {
-        let cli = Cli::try_parse_from([
-            "tokenswitch-client",
-            "password",
-            "reset",
-            "--password",
-            "new-password-123",
-        ])
-        .unwrap();
-
-        assert!(matches!(
-            cli.effective_command(),
-            Command::Password {
-                command: PasswordCommand::Reset {
-                    password: Some(value),
-                    stdin: false,
-                }
-            } if value == "new-password-123"
-        ));
+    fn rejects_install_and_reset_passwords() {
+        for option in ["--password", "--password-stdin"] {
+            assert!(Cli::try_parse_from([
+                "client",
+                "init",
+                "--owner-email",
+                "test@example.com",
+                "--router-url",
+                "https://example.com",
+                option
+            ])
+            .is_err());
+        }
+        assert!(Cli::try_parse_from(["client", "password", "reset", "--stdin"]).is_err());
     }
 
     #[test]
@@ -477,8 +453,7 @@ mod tests {
             "owner@example.com",
             "--router-url",
             "https://sgptokenswitch.cc",
-            "--password",
-            "password123",
+            "--no-password",
         ])
         .unwrap();
 
@@ -487,23 +462,7 @@ mod tests {
             Command::Init(args)
                 if args.owner_email == "owner@example.com"
                 && args.router_url == "https://sgptokenswitch.cc"
-                && args.password.as_deref() == Some("password123")
-        ));
-    }
-
-    #[test]
-    fn parses_password_reset_stdin_subcommand() {
-        let cli =
-            Cli::try_parse_from(["tokenswitch-client", "password", "reset", "--stdin"]).unwrap();
-
-        assert!(matches!(
-            cli.effective_command(),
-            Command::Password {
-                command: PasswordCommand::Reset {
-                    password: None,
-                    stdin: true,
-                }
-            }
+                && args.no_password
         ));
     }
 }

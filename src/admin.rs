@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::web::assets as web_assets;
 use crate::api::web::coverage::ProviderCoverage;
-use crate::cli::{Cli, ConfigCommand, PasswordCommand};
+use crate::cli::{Cli, ConfigCommand};
 use crate::clients::router::tunnel::{tunnels_path, TunnelRuntimeStatus};
 use crate::domain::accounts::store::{accounts_path, AccountStore};
 use crate::domain::providers::store::{providers_path, ProviderStore};
@@ -19,6 +19,11 @@ use crate::domain::usage::store::{usage_path, UsageStore};
 pub fn run_config_command(cli: &Cli, command: ConfigCommand) -> anyhow::Result<()> {
     match command {
         ConfigCommand::Path => print_config_paths(cli),
+        ConfigCommand::InstallationStatus => {
+            let config = ServerConfig::load_or_default(&cli.resolved_config_dir()?)?;
+            println!("{}", crate::setup::installation_mail_status(&config));
+            Ok(())
+        }
         ConfigCommand::Print => {
             println!("{}", config_print_json(cli)?);
             Ok(())
@@ -249,56 +254,6 @@ fn migrate_providers(cli: &Cli, apply: bool) -> anyhow::Result<()> {
             "applied": changed,
             "preview": preview,
         })
-    );
-    Ok(())
-}
-
-pub fn run_password_command(cli: &Cli, command: PasswordCommand) -> anyhow::Result<()> {
-    match command {
-        PasswordCommand::Reset { password, stdin } => reset_password(cli, password, stdin),
-    }
-}
-
-fn reset_password(cli: &Cli, password: Option<String>, stdin: bool) -> anyhow::Result<()> {
-    if password.is_some() && stdin {
-        anyhow::bail!("use either --password or --stdin, not both");
-    }
-
-    let new_password = if stdin {
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .context("read password from stdin")?;
-        line.trim_end_matches(['\n', '\r']).to_string()
-    } else {
-        password.context("password is required; pass --password or --stdin")?
-    };
-
-    if new_password.is_empty() {
-        anyhow::bail!("password must not be empty");
-    }
-
-    let config_dir = cli.resolved_config_dir()?;
-    anyhow::ensure!(
-        config_path(&config_dir).is_file(),
-        "no server.json in {}; specify the Client service's --config-dir",
-        config_dir.display()
-    );
-    let mut config = ServerConfig::load_or_default(&config_dir)?;
-    config
-        .set_password(&new_password)
-        .context("hash new web admin password")?;
-    config
-        .save(&config_dir)
-        .context("save server.json with new password")?;
-    crate::domain::web_auth::WebAuthStore::load(config_dir.clone())
-        .revoke_all_sessions()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
-        .context("revoke active web auth sessions")?;
-
-    println!(
-        "web admin password reset in {}; active web sessions revoked",
-        config_dir.display()
     );
     Ok(())
 }
@@ -1083,40 +1038,6 @@ mod tests {
 
         crate::repository::server_sqlite::remove_migrated_test_dir(&config_dir).unwrap();
         fs::remove_dir_all(export_dir).unwrap();
-    }
-
-    #[test]
-    fn reset_password_refuses_to_create_an_unrelated_installation() {
-        let dir = temp_config_dir("password-reset-missing");
-        assert!(
-            reset_password(&test_cli(dir.clone()), Some("new-password-2".into()), false).is_err()
-        );
-        assert!(!config_path(&dir).exists());
-    }
-
-    #[test]
-    fn reset_password_updates_hash_and_revokes_web_sessions() {
-        let config_dir = temp_config_dir("password-reset");
-        fs::create_dir_all(&config_dir).unwrap();
-        let mut config = ServerConfig::load_or_default(&config_dir).unwrap();
-        config.set_password("old-password-1").unwrap();
-        config.save(&config_dir).unwrap();
-        let sessions_path = config_dir.join("web-auth-sessions.json");
-        fs::write(
-            &sessions_path,
-            r#"[{"id":"1","accessTokenHash":"abc","refreshTokenHash":"def","accessExpiresAt":"2999-01-01T00:00:00Z","refreshExpiresAt":"2999-01-01T00:00:00Z","createdAt":"2026-01-01T00:00:00Z","lastUsedAt":"2026-01-01T00:00:00Z","revokedAt":null}]"#,
-        )
-        .unwrap();
-
-        let cli = test_cli(config_dir.clone());
-        reset_password(&cli, Some("new-password-2".to_string()), false).unwrap();
-
-        let updated = ServerConfig::load_or_default(&config_dir).unwrap();
-        assert!(updated.verify_password("new-password-2"));
-        assert!(!updated.verify_password("old-password-1"));
-        let raw = fs::read_to_string(&sessions_path).unwrap();
-        assert!(raw.contains(r#""revokedAt":"#));
-        fs::remove_dir_all(config_dir).unwrap();
     }
 
     #[test]

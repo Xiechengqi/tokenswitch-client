@@ -35,6 +35,15 @@ def request(path, body=None, token=None):
 
 def provision(log):
     cmd = [str(BINARY), "--config-dir", str(CONFIG)]
+    subprocess.run(cmd + ["init", "--router-url", "http://127.0.0.1:9", "--owner-email",
+                          "fixture@example.com", "--client-subdomain", "ownertest",
+                          "--no-password", "--allow-offline", "--skip-router-claim"],
+                   env=ENV, stdout=log, stderr=log, stdin=subprocess.DEVNULL, check=True)
+    # Model an existing password on the disposable, loopback-only baseline.
+    path = CONFIG / "server.json"
+    data = json.loads(path.read_bytes())
+    data["auth"]["passwordHash"] = "$argon2id$v=19$m=19456,t=2,p=1$bG9vcGJhY2stYmVuY2gwMQ$RYx+55fSBP4F7II15ahV1YRdjenn2JfkboCTgkTv/5I"
+    path.write_text(json.dumps(data))
     proc = subprocess.Popen(cmd + ["--host", LOCAL, "--port", "18766"],
                             env=ENV, stdout=log, stderr=log)
     try:
@@ -48,11 +57,6 @@ def provision(log):
                 time.sleep(0.02)
         else:
             raise TimeoutError("ready")
-        request("/api/setup", {
-            "password": "isolatedfixture", "ownerEmail": "fixture@example.com",
-            "routerUrl": "http://127.0.0.1:9", "clientTunnelSubdomain": "ownertest",
-            "options": {"allowOffline": True},
-        })
         token = request("/api/auth/login", {
             "method": "password", "password": "isolatedfixture",
         })["token"]

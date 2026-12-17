@@ -39,9 +39,6 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             startup_contracts_only,
         } => tokenswitch_client::admin::run_doctor(&cli, check_port, startup_contracts_only),
         Command::Version { json } => print_version(json),
-        Command::Password { command } => {
-            tokenswitch_client::admin::run_password_command(&cli, command)
-        }
         Command::Init(args) => tokenswitch_client::setup::run_cli_init(&cli, args).await,
         Command::Resume { no_start } => tokenswitch_client::self_update::shutdown::run_resume(
             &cli.resolved_config_dir()?,

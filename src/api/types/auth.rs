@@ -18,6 +18,8 @@ pub(in crate::api) struct LoginRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct ChangePasswordRequest {
+    #[serde(default)]
+    pub(in crate::api) disable: bool,
     pub(in crate::api) new_password: String,
 }
 

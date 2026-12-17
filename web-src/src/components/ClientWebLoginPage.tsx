@@ -12,14 +12,13 @@ import {
   loginWithWebPassword,
   requestRouterEmailCodeWithIdentityRetry,
   setRouterApiToken,
-  setupWebPassword,
   verifyRouterEmailCode,
   type WebAuthMethods,
 } from "@/lib/routerAuth";
 import { type WebRuntimeContext } from "@/lib/runtime";
 import { extractErrorMessage } from "@/utils/errorUtils";
 
-type LoginMode = "email" | "token" | "password" | "setup";
+type LoginMode = "email" | "token" | "password";
 
 const AUTH_SECRET_PLACEHOLDER_CLASS =
   "placeholder:text-slate-400 dark:placeholder:text-slate-500";
@@ -35,7 +34,12 @@ export function ClientWebLoginPage({
   const [code, setCode] = useState("");
   const [apiToken, setApiToken] = useState("");
   const [password, setPassword] = useState("");
-  const [setupPasswordValue, setSetupPasswordValue] = useState("");
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    if (!seconds) return;
+    const timer = setTimeout(() => setSeconds(seconds - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [seconds]);
   const [codeSent, setCodeSent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -46,9 +50,7 @@ export function ClientWebLoginPage({
       .then((methods) => {
         if (!active) return;
         setAuthMethods(methods);
-        if (methods.methods.includes("passwordSetup")) {
-          setMode("setup");
-        } else if (methods.methods.includes("password")) {
+        if (methods.methods.includes("password")) {
           setMode("password");
         } else if (methods.methods.includes("email")) {
           setMode("email");
@@ -80,11 +82,12 @@ export function ClientWebLoginPage({
     setBusy(true);
     setError("");
     try {
-      await requestRouterEmailCodeWithIdentityRetry(ownerEmail, {
+      const result = await requestRouterEmailCodeWithIdentityRetry(ownerEmail, {
         clientWeb: true,
       });
       setCode("");
       setCodeSent(true);
+      setSeconds(result.cooldownSecs || 60);
       toast.success(t("server.auth.clientWeb.codeSent"));
     } catch (err) {
       setError(extractErrorMessage(err));
@@ -141,35 +144,12 @@ export function ClientWebLoginPage({
     }
   }, [busy, finishAuth, password, t]);
 
-  const setupPasswordOnly = useCallback(async () => {
-    if (!setupPasswordValue || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      await setupWebPassword(setupPasswordValue);
-      await finishAuth();
-      toast.success(t("server.auth.clientWeb.passwordSet"));
-    } catch (err) {
-      clearRouterSessionTokens();
-      setError(extractErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  }, [busy, finishAuth, setupPasswordValue, t]);
-
   const canUseEmail = authMethods?.methods.includes("email") ?? false;
   const canUseToken = authMethods?.methods.includes("apiToken") ?? false;
   const canUsePassword = authMethods?.methods.includes("password") ?? false;
-  const needsPasswordSetup =
-    authMethods?.methods.includes("passwordSetup") ?? false;
   const tabCount = [canUsePassword, canUseEmail, canUseToken].filter(
     Boolean,
   ).length;
-
-  const handleSetupSubmit = (event: FormEvent) => {
-    event.preventDefault();
-    void setupPasswordOnly();
-  };
 
   const handleEmailSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -198,21 +178,15 @@ export function ClientWebLoginPage({
             className="mx-auto mb-3 h-12 w-12"
           />
           <div className="text-lg font-semibold">
-            {needsPasswordSetup
-              ? t("server.auth.clientWeb.setupTitle")
-              : t("server.auth.clientWeb.loginTitle")}
+            {t("server.auth.clientWeb.loginTitle")}
           </div>
-          {needsPasswordSetup ? (
+          {canUseEmail ? (
             <div className="mt-1 text-sm text-muted-foreground">
-              {t("server.auth.clientWeb.setupSubtitle")}
-            </div>
-          ) : authMethods && !canUsePassword ? (
-            <div className="mt-1 text-sm text-muted-foreground">
-              {t("server.auth.openRouterConsole")}
+              {t(canUsePassword ? "connection.forgot" : "server.auth.emailLoginHint")}
             </div>
           ) : null}
         </div>
-        {needsPasswordSetup ? null : tabCount > 1 ? (
+        {tabCount > 1 ? (
           <div
             className="mb-4 grid gap-2"
             style={{
@@ -248,28 +222,7 @@ export function ClientWebLoginPage({
             ) : null}
           </div>
         ) : null}
-        {needsPasswordSetup ? (
-          <form className="grid gap-3" onSubmit={handleSetupSubmit}>
-            <SecretInput
-              value={setupPasswordValue}
-              placeholder={t("server.auth.clientWeb.setupPasswordPlaceholder")}
-              autoComplete="new-password"
-              disabled={busy}
-              className={AUTH_SECRET_PLACEHOLDER_CLASS}
-              onChange={(event) =>
-                setSetupPasswordValue(event.currentTarget.value)
-              }
-            />
-            <div className="auth-panel-footer">
-              <Button
-                type="submit"
-                disabled={busy || Array.from(setupPasswordValue.trim()).length < 8}
-              >
-                {t("server.auth.clientWeb.setupAndLogin")}
-              </Button>
-            </div>
-          </form>
-        ) : mode === "email" && canUseEmail ? (
+        {mode === "email" && canUseEmail ? (
           <form className="grid gap-3" onSubmit={handleEmailSubmit}>
             <label className="grid gap-2">
               <span className="text-sm font-medium">{t("server.auth.ownerEmail")}</span>
@@ -290,7 +243,10 @@ export function ClientWebLoginPage({
               />
             ) : null}
             <div className="auth-panel-footer">
-              <Button type="submit" disabled={busy || !ownerEmail}>
+              {codeSent && <Button type="button" variant="outline" onClick={() => void sendCode()} disabled={busy || seconds > 0}>
+                {seconds ? seconds + "s" : t("server.auth.clientWeb.sendCode")}
+              </Button>}
+              <Button type="submit" disabled={busy || !ownerEmail || (codeSent && !/^\d{6}$/.test(code.trim()))}>
                 {codeSent
                   ? t("server.auth.clientWeb.verifyAndLogin")
                   : t("server.auth.clientWeb.sendCode")}

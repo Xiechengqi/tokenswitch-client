@@ -77,6 +77,8 @@ pub struct RouterVerifyEmailCodeResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BindOwnerEmailResponse {
+    #[serde(default)]
+    pub activation_pending: bool,
     pub ok: bool,
     pub owner_email: String,
     pub owner_verified: bool,
@@ -432,9 +434,9 @@ pub async fn bind_owner_email_at_setup(
             EmailAuthError::bad_gateway(format!("bind installation owner email failed: {error}"))
         })?;
     let binding: BindOwnerEmailResponse = handle_json_response(response).await?;
-    if !binding.owner_verified {
+    if !binding.owner_verified && !binding.activation_pending {
         return Err(EmailAuthError::conflict(
-            "router accepted owner binding without verifying the email; upgrade tokenswitch-router to the latest release that trusts installation-signed owner bind",
+            "Router did not reserve a Client activation",
         ));
     }
     Ok(binding)
@@ -445,6 +447,7 @@ pub async fn change_owner_email_at_installation(
     config: &ServerConfig,
     old_email: &str,
     new_email: &str,
+    code: &str,
 ) -> Result<ChangeOwnerEmailResponse, EmailAuthError> {
     let old_email = normalize_email(old_email)?;
     let new_email = normalize_email(new_email)?;
@@ -471,6 +474,7 @@ pub async fn change_owner_email_at_installation(
     let api_base = router_api_base(config)?;
     let response = http
         .post(format!("{api_base}/v1/installations/change-owner-email"))
+        .header("x-tokenswitch-transfer-code", code)
         .json(&json!({
             "installationId": identity.installation_id.as_str(),
             "oldEmail": old_email,
