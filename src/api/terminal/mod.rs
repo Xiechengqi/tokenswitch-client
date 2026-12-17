@@ -20,7 +20,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::api::error::ApiError;
-use crate::api::session::{require_web_admin_session, WebAdminPrincipal};
+use crate::api::session::{require_web_admin_session, WebPrincipalSource};
 use crate::state::ServerState;
 
 use self::manager::{AttachError, SessionAccessError};
@@ -45,11 +45,10 @@ pub(crate) async fn terminal_stream(
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let admission = state.market_workspace.commands.lock().await;
-    ensure_enabled(&state).await?;
-    let principal = require_web_admin_session(&state, &headers).await?;
+    let owner = terminal_owner(&state, &headers).await?;
     let session = state
         .terminal
-        .attach_or_create(principal.user_email(), &state.config_dir)
+        .attach_or_create(&owner, &state.config_dir)
         .await
         .map_err(map_attach_error)?;
 
@@ -109,10 +108,9 @@ pub(crate) async fn terminal_input(
     Json(payload): Json<TerminalInputPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _admission = state.market_workspace.commands.lock().await;
-    ensure_enabled(&state).await?;
-    let principal = require_web_admin_session(&state, &headers).await?;
+    let owner = terminal_owner(&state, &headers).await?;
     let bytes = decode_input_payload(&payload.d).map_err(ApiError::bad_request)?;
-    request_for_principal(&state, &principal, SessionCommand::Input(bytes)).await?;
+    request_for_owner(&state, &owner, SessionCommand::Input(bytes)).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -122,11 +120,10 @@ pub(crate) async fn terminal_resize(
     Json(payload): Json<TerminalResizePayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _admission = state.market_workspace.commands.lock().await;
-    ensure_enabled(&state).await?;
-    let principal = require_web_admin_session(&state, &headers).await?;
-    request_for_principal(
+    let owner = terminal_owner(&state, &headers).await?;
+    request_for_owner(
         &state,
-        &principal,
+        &owner,
         SessionCommand::Resize {
             cols: payload.c,
             rows: payload.r,
@@ -141,13 +138,12 @@ pub(crate) async fn terminal_session_end(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _admission = state.market_workspace.commands.lock().await;
-    ensure_enabled(&state).await?;
-    let principal = require_web_admin_session(&state, &headers).await?;
-    if let Some(owner) = state.terminal.current_owner().await {
-        if owner != principal.user_email() {
+    let owner = terminal_owner(&state, &headers).await?;
+    if let Some(current) = state.terminal.current_owner().await {
+        if current != owner {
             return Err(ApiError::conflict_code(
                 "terminal_busy",
-                format!("terminal session is owned by {owner}"),
+                format!("terminal session is owned by {current}"),
             ));
         }
     }
@@ -155,7 +151,7 @@ pub(crate) async fn terminal_session_end(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn ensure_enabled(state: &ServerState) -> Result<(), ApiError> {
+async fn terminal_owner(state: &ServerState, headers: &HeaderMap) -> Result<String, ApiError> {
     let config = state.config.read().await;
     if state.market_workspace.management_locked() {
         return Err(ApiError::forbidden("Web Terminal is closed during rental"));
@@ -165,17 +161,33 @@ async fn ensure_enabled(state: &ServerState) -> Result<(), ApiError> {
             "web terminal is disabled; set enableWebTerminal=true or unset TOKENSWITCH_ENABLE_WEB_TERMINAL=0",
         ));
     }
-    Ok(())
+    drop(config);
+    let principal = require_web_admin_session(state, headers).await?;
+    // Local Web access tokens carry a synthetic admin address. Only local
+    // owners may use the installation email. Keep signed Router identities distinct.
+    if principal.source == WebPrincipalSource::LocalOwner {
+        let config = state.config.read().await;
+        if let Some(email) = config
+            .owner
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return Ok(email.to_ascii_lowercase());
+        }
+    }
+    Ok(principal.user_email().to_owned())
 }
 
-async fn request_for_principal(
+async fn request_for_owner(
     state: &ServerState,
-    principal: &WebAdminPrincipal,
+    owner: &str,
     command: SessionCommand,
 ) -> Result<(), ApiError> {
     state
         .terminal
-        .request_for_owner(principal.user_email(), command)
+        .request_for_owner(owner, command)
         .await
         .map_err(map_session_access_error)
 }

@@ -3454,6 +3454,58 @@ mod grok_catalog_provider_tests {
     }
 
     #[tokio::test]
+    async fn terminal_local_and_signed_router_owner_share_one_session() {
+        let state = catalog_test_state("terminal-owner");
+        configure_test_router(&state).await;
+        let mut config = state.config_snapshot().await;
+        config.owner.email = Some("Owner@example.com".into());
+        config.client.tunnel_subdomain = Some("seller-client".into());
+        config.enable_web_terminal = true;
+        state.replace_config(config).await.unwrap();
+        let session = state.web_auth.create_session().unwrap();
+        let app = app_router(state.clone());
+        let local = Request::builder()
+            .uri("/web-api/terminal/stream")
+            .header("authorization", format!("Bearer {}", session.access_token))
+            .body(Body::empty())
+            .unwrap();
+        let stream = app.clone().oneshot(local).await.unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        drop(stream);
+
+        let owner = "owner@example.com";
+        let other = "other@example.com";
+        for (email, path, body, expected) in [
+            (other, "stream", "", StatusCode::CONFLICT),
+            (other, "session/end", "", StatusCode::CONFLICT),
+            (owner, "stream", "", StatusCode::OK),
+            (owner, "resize", r#"{"c":100,"r":30}"#, StatusCode::OK),
+            (owner, "input", r#"{"d":"Cg=="}"#, StatusCode::OK),
+            (owner, "session/end", "", StatusCode::OK),
+        ] {
+            let request = Request::builder()
+                .method(if path == "stream" { "GET" } else { "POST" })
+                .uri(format!("/web-api/terminal/{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let signed = signed_catalog_request(
+                request,
+                &unique_test_ingress_request_id("terminal"),
+                None,
+                crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+                chrono::Utc::now().timestamp_millis(),
+                "seller-client.router.test",
+                email,
+            )
+            .await;
+            let response = app.clone().oneshot(signed).await.unwrap();
+            assert_eq!(response.status(), expected, "{email} {path}");
+        }
+        assert!(state.terminal.current_owner().await.is_none());
+    }
+
+    #[tokio::test]
     async fn market_workspace_roles_and_export_use_the_live_lease() {
         use crate::market_lease::{Command, Grant, Operation, Workspace};
         let physical = catalog_test_state("market-roles");
