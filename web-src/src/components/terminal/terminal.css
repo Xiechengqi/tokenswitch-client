@@ -1,0 +1,203 @@
+html.ts-terminal-frame,
+html.ts-terminal-frame body,
+html.ts-terminal-frame #root,
+html.ts-terminal-frame #root > div:has(.ts-terminal.bare),
+.ts-terminal .xterm-viewport {
+  background: transparent !important;
+}
+.ts-terminal {
+  position: fixed;
+  z-index: 38;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid #64748b;
+  border-radius: 14px;
+  box-shadow: 0 14px 52px #02061740;
+  color: #f8fafc;
+  isolation: isolate;
+}
+.ts-terminal.bare {
+  inset: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.ts-terminal header,
+.ts-term-dock,
+.ts-term-keys,
+.ts-term-settings,
+.ts-term-options,
+.ts-term-note {
+  background: #111827f5;
+  color: #f1f5f9;
+  font-size: 12px;
+}
+.ts-terminal header,
+.ts-term-dock,
+.ts-term-keys {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  user-select: none;
+}
+.ts-terminal header {
+  touch-action: none;
+  cursor: move;
+  border-bottom: 1px solid #64748b70;
+}
+.ts-terminal header span {
+  white-space: nowrap;
+}
+.ts-terminal header [role="status"] {
+  flex-shrink: 0;
+  max-width: 38%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ts-terminal header span:first-of-type {
+  margin-right: 5px;
+}
+.ts-terminal header svg,
+.ts-term-options svg {
+  height: 16px;
+  width: 16px;
+  flex: none;
+}
+.ts-terminal button {
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  height: 30px;
+  padding: 0 5px;
+  touch-action: manipulation;
+}
+.ts-terminal button:hover {
+  background: #475569;
+}
+.ts-terminal button[aria-pressed="true"] {
+  background: #075985;
+  color: #e0f2fe;
+}
+.ts-terminal button:focus-visible {
+  outline: 2px solid #7dd3fc;
+  outline-offset: -2px;
+}
+.ts-term-settings,
+.ts-term-options,
+.ts-term-note {
+  position: absolute;
+  right: 10px;
+  top: 46px;
+  border: 1px solid #64748b;
+  border-radius: 10px;
+  z-index: 12;
+  padding: 10px;
+}
+.ts-term-settings {
+  width: min(260px, 94%);
+  max-height: calc(100% - 56px);
+  overflow: auto;
+  box-shadow: 0 8px 24px #0004;
+}
+.ts-terminal.bare .ts-term-settings,
+.ts-term-options,
+.ts-term-note {
+  top: 8px;
+}
+.ts-term-options {
+  padding: 0;
+}
+.ts-term-note {
+  left: 8px;
+  right: auto;
+  max-width: 85%;
+  overflow-wrap: anywhere;
+  z-index: 11;
+}
+.ts-term-settings label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 10px 0;
+  min-height: 24px;
+  cursor: pointer;
+}
+.ts-term-settings input[type="range"] {
+  width: 43%;
+  padding: 0;
+  height: 22px;
+  accent-color: #7dd3fc;
+}
+.ts-term-settings input[type="checkbox"] {
+  flex: 0 0 17px;
+  width: 17px;
+  height: 17px;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  accent-color: #7dd3fc;
+}
+.ts-term-settings button {
+  padding: 0 8px;
+  border: 1px solid #64748b;
+}
+.ts-term-settings button + button {
+  margin-left: 4px;
+}
+.ts-term-settings select {
+  width: 96px;
+  height: 30px;
+  color: #0f172a;
+  background: #fff;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+.ts-term-dock {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 38;
+  gap: 8px;
+  border-radius: 12px;
+  padding: 10px 14px;
+}
+.ts-term-keys {
+  display: none;
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+.ts-term-keys button {
+  flex: 1 0 auto;
+  border: 1px solid #475569;
+}
+@media (max-width: 700px), (pointer: coarse) {
+  .ts-term-keys {
+    display: flex;
+  }
+  .ts-terminal header {
+    gap: 2px;
+    padding: 7px 9px;
+  }
+  .ts-terminal header > svg {
+    display: none;
+  }
+}
+
+.ts-term-notice {
+  position: absolute;
+  right: 12px;
+  bottom: 54px;
+  z-index: 11;
+  background: #111827;
+  border: 1px solid #64748b;
+  color: #f1f5f9;
+  font-size: 12px;
+  border-radius: 8px;
+  padding: 6px 10px;
+  pointer-events: none;
+}

@@ -1,21 +1,15 @@
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Loader2, Square } from "lucide-react";
+import { TerminalWindow, useTerminalPrefs, type WindowProps } from "./terminalWindow";
+import { terminalSelection } from "./terminalSelection";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import "@fontsource/source-code-pro/latin-400.css";
 
-import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
-import { PAGE_SHELL_PADDING_X } from "@/lib/layout";
-import { useDarkMode } from "@/hooks/useDarkMode";
 import { jsonFetch } from "@/lib/runtime";
-import {
-  consumeAuthenticatedSse,
-  isAbortError,
-  type ServerSentEvent,
-} from "@/lib/sse";
+import { consumeAuthenticatedSse, isAbortError, type ServerSentEvent } from "@/lib/sse";
 
 type ConnState = "connecting" | "replaying" | "live" | "closed" | "error";
 
@@ -29,10 +23,10 @@ const MIN_FONT = 12;
 const MAX_FONT = 18;
 const TARGET_COLS = 100;
 const INPUT_BATCH_MS = 12;
-const RESIZE_DEBOUNCE_MS = 100;
+const RESIZE_INTERVAL = 60;
 
 const LIGHT_TERMINAL_THEME: ITheme = {
-  background: "#f6f8fa",
+  background: "#00000000",
   foreground: "#1f2328",
   cursor: "#1f2328",
   selectionBackground: "#0969da55",
@@ -55,7 +49,7 @@ const LIGHT_TERMINAL_THEME: ITheme = {
 };
 
 const DARK_TERMINAL_THEME: ITheme = {
-  background: "#0d1117",
+  background: "#00000000",
   foreground: "#e6edf3",
   cursor: "#e6edf3",
   selectionBackground: "#58a6ff55",
@@ -77,19 +71,8 @@ const DARK_TERMINAL_THEME: ITheme = {
   brightWhite: "#f0f6fc",
 };
 
-const STATUS_CLASS_NAME: Record<ConnState, string> = {
-  connecting:
-    "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-  replaying:
-    "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-  live: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-  closed: "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
-  error: "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
-};
-
 function encodeBytes(data: string | Uint8Array): string {
-  const bytes =
-    typeof data === "string" ? new TextEncoder().encode(data) : data;
+  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
   let binary = "";
   bytes.forEach((byte) => {
     binary += String.fromCharCode(byte);
@@ -139,9 +122,19 @@ function readableError(error: unknown, fallback: string): string {
   return message;
 }
 
-export default function TerminalPage({ bare = false }: { bare?: boolean } = {}) {
+export default function TerminalPage(props: WindowProps) {
   const { t } = useTranslation();
-  const isDarkMode = useDarkMode();
+  const translate = useRef(t);
+  translate.current = t;
+  const preferences = useTerminalPrefs();
+  const prefs = useRef(preferences.prefs);
+  prefs.current = preferences.prefs;
+  const [attempt, retry] = useState(0);
+  const [notice, setNotice] = useState("");
+  const [ctrl, setCtrl] = useState(false);
+  const ctrlRef = useRef(false);
+  const noticeTimer = useRef<number>();
+  const visible = useRef(!props.minimized);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -151,14 +144,15 @@ export default function TerminalPage({ bare = false }: { bare?: boolean } = {}) 
   const disposedRef = useRef(false);
   const [connState, setConnState] = useState<ConnState>("connecting");
   const [error, setError] = useState<string | null>(null);
+  const [confirmEnd, setConfirmEnd] = useState(false);
   const [ending, setEnding] = useState(false);
 
   const fitAndResize = useCallback(() => {
     const term = termRef.current;
     const fit = fitRef.current;
     const host = hostRef.current;
-    if (!term || !fit || !host) return;
-    const nextFont = computeFontSize(host.clientWidth);
+    if (!visible.current || !term || !fit || !host || host.clientWidth < 32 || host.clientHeight < 32) return;
+    const nextFont = prefs.current.font || computeFontSize(host.clientWidth);
     if (term.options.fontSize !== nextFont) {
       term.options.fontSize = nextFont;
     }
@@ -170,15 +164,30 @@ export default function TerminalPage({ bare = false }: { bare?: boolean } = {}) 
     requestResizeRef.current?.();
   }, []);
 
+  const onVisible = useCallback(
+    (shown: boolean) => {
+      visible.current = shown;
+      if (!shown) {
+        ctrlRef.current = false;
+        setCtrl(false);
+        termRef.current?.blur();
+        return;
+      }
+      requestAnimationFrame(fitAndResize);
+    },
+    [fitAndResize],
+  );
   useEffect(() => {
-    if (termRef.current) {
-      termRef.current.options.theme = isDarkMode
-        ? DARK_TERMINAL_THEME
-        : LIGHT_TERMINAL_THEME;
-    }
-  }, [isDarkMode]);
-
+    onVisible(!props.minimized);
+    if (!props.bare && !props.minimized) termRef.current?.focus();
+  }, [props.bare, props.minimized, onVisible]);
   useEffect(() => {
+    if (termRef.current)
+      termRef.current.options.theme = preferences.prefs.light ? LIGHT_TERMINAL_THEME : DARK_TERMINAL_THEME;
+  }, [preferences.prefs.light]);
+  useEffect(fitAndResize, [fitAndResize, preferences.prefs.font]);
+  useEffect(() => {
+    const t = (key: string) => translate.current(key);
     disposedRef.current = false;
     streamReadyRef.current = false;
     setError(null);
@@ -189,27 +198,36 @@ export default function TerminalPage({ bare = false }: { bare?: boolean } = {}) 
       convertEol: true,
       cursorBlink: true,
       scrollback: 1000,
-      fontFamily:
-        '"Source Code Pro", ui-monospace, SFMono-Regular, Menlo, monospace',
-      fontSize: computeFontSize(host.clientWidth),
-      theme: document.documentElement.classList.contains("dark")
-        ? DARK_TERMINAL_THEME
-        : LIGHT_TERMINAL_THEME,
+      fontFamily: '"Source Code Pro", ui-monospace, SFMono-Regular, Menlo, monospace',
+      fontSize: prefs.current.font || computeFontSize(host.clientWidth),
+      allowTransparency: true,
+      theme: prefs.current.light ? LIGHT_TERMINAL_THEME : DARK_TERMINAL_THEME,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
     termRef.current = term;
     fitRef.current = fit;
-    // No surrounding UI to click in bare mode, so hand over the keyboard now.
-    if (bare) term.focus();
+    if (visible.current && !document.querySelector('[role="alertdialog"],[aria-modal="true"]')) term.focus();
+    const releaseSelection = terminalSelection(
+      term,
+      host,
+      () => prefs.current.autoCopy,
+      (ok) => {
+        setNotice(t(ok ? "terminal.copied" : "terminal.manual"));
+        clearTimeout(noticeTimer.current);
+        noticeTimer.current = window.setTimeout(() => setNotice(""), ok ? 900 : 4000);
+      },
+    );
 
     const controller = new AbortController();
     streamAbortRef.current = controller;
     let inputBuffer = "";
     let inputTimer: number | null = null;
     let inputSending = false;
-    let resizeTimer: number | null = null;
+    let fitTimer: number | undefined;
+    let lastSize = "";
+    let resizing = false;
 
     const failConnection = (cause: unknown) => {
       if (disposedRef.current || controller.signal.aborted) return;
@@ -223,11 +241,7 @@ export default function TerminalPage({ bare = false }: { bare?: boolean } = {}) 
       if (inputSending || !streamReadyRef.current || !inputBuffer) return;
       inputSending = true;
       try {
-        while (
-          inputBuffer &&
-          streamReadyRef.current &&
-          !controller.signal.aborted
-        ) {
+        while (inputBuffer && streamReadyRef.current && !controller.signal.aborted) {
           const data = inputBuffer;
           inputBuffer = "";
           await jsonFetch("/web-api/terminal/input", {
@@ -245,7 +259,7 @@ export default function TerminalPage({ bare = false }: { bare?: boolean } = {}) 
     };
 
     const scheduleInput = (data: string) => {
-      if (!streamReadyRef.current || controller.signal.aborted) return;
+      if (!visible.current || !streamReadyRef.current || controller.signal.aborted) return;
       inputBuffer += data;
       if (inputSending || inputTimer !== null) return;
       inputTimer = window.setTimeout(() => {
@@ -254,24 +268,30 @@ export default function TerminalPage({ bare = false }: { bare?: boolean } = {}) 
       }, INPUT_BATCH_MS);
     };
 
-    requestResizeRef.current = () => {
-      if (!streamReadyRef.current || controller.signal.aborted) return;
-      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
-      resizeTimer = window.setTimeout(() => {
-        resizeTimer = null;
-        void jsonFetch("/web-api/terminal/resize", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ c: term.cols, r: term.rows }),
-          signal: controller.signal,
-        }).catch((cause) => {
-          if (!isAbortError(cause)) failConnection(cause);
-        });
-      }, RESIZE_DEBOUNCE_MS);
+    requestResizeRef.current = async () => {
+      if (resizing || !visible.current || !streamReadyRef.current || controller.signal.aborted) return;
+      resizing = true;
+      try {
+        while (visible.current && streamReadyRef.current && !controller.signal.aborted) {
+          const body = JSON.stringify({ c: term.cols, r: term.rows });
+          if (lastSize === body) break;
+          await jsonFetch("/web-api/terminal/resize", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body,
+            signal: controller.signal,
+          });
+          lastSize = body;
+        }
+      } catch (cause) {
+        if (!isAbortError(cause)) failConnection(cause);
+      } finally {
+        resizing = false;
+      }
     };
 
     const handleEvent = (event: ServerSentEvent) => {
-      if (disposedRef.current) return;
+      if (disposedRef.current || controller.signal.aborted) return;
       const message = parseTerminalMessage(event);
       if (!message) return;
       switch (message.t) {
@@ -289,8 +309,7 @@ export default function TerminalPage({ bare = false }: { bare?: boolean } = {}) 
         case "exit":
           streamReadyRef.current = false;
           setConnState("closed");
-          term.writeln("");
-          term.writeln(t("terminal.sessionEnded"));
+          setError(t("terminal.detached"));
           break;
         case "err":
           failConnection(message.m || t("terminal.unknownError"));
@@ -314,13 +333,22 @@ export default function TerminalPage({ bare = false }: { bare?: boolean } = {}) 
         if (!isAbortError(cause)) failConnection(cause);
       });
 
-    const dataSub = term.onData(scheduleInput);
-    const ro = new ResizeObserver(() => {
-      window.clearTimeout((ro as unknown as { _timer?: number })._timer);
-      (ro as unknown as { _timer?: number })._timer = window.setTimeout(() => {
-        fitAndResize();
-      }, RESIZE_DEBOUNCE_MS);
+    const dataSub = term.onData((data) => {
+      if (ctrlRef.current) {
+        ctrlRef.current = false;
+        setCtrl(false);
+        if (/^[a-z@\[\]\\^_]$/i.test(data)) data = String.fromCharCode(data.toUpperCase().charCodeAt(0) & 31);
+      }
+      scheduleInput(data);
     });
+    const ro = new ResizeObserver(() => {
+      if (fitTimer === undefined)
+        fitTimer = window.setTimeout(() => {
+          fitTimer = undefined;
+          fitAndResize();
+        }, RESIZE_INTERVAL);
+    });
+    window.addEventListener("pointerup", fitAndResize);
     ro.observe(host);
     window.addEventListener("resize", fitAndResize);
 
@@ -330,33 +358,31 @@ export default function TerminalPage({ bare = false }: { bare?: boolean } = {}) 
       controller.abort();
       window.removeEventListener("resize", fitAndResize);
       ro.disconnect();
+      window.removeEventListener("pointerup", fitAndResize);
+      releaseSelection();
+      clearTimeout(noticeTimer.current);
       dataSub.dispose();
       if (inputTimer !== null) window.clearTimeout(inputTimer);
-      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      clearTimeout(fitTimer);
       requestResizeRef.current = null;
       streamAbortRef.current = null;
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [bare, fitAndResize, t]);
-
-  useEffect(() => {
-    // Bare mode has no banner to host an error, so report it the way a shell
-    // would — as a line in the session itself.
-    if (!bare || !error) return;
-    const term = termRef.current;
-    if (!term) return;
-    term.writeln("");
-    term.writeln(`\u001b[31m${error}\u001b[0m`);
-  }, [bare, error]);
+  }, [attempt, fitAndResize]);
 
   const endSession = useCallback(async () => {
+    if (ending || !streamReadyRef.current) return;
+    setConfirmEnd(false);
+    const session = streamAbortRef.current;
     setEnding(true);
     try {
       await jsonFetch("/web-api/terminal/session/end", { method: "POST" });
+      if (session !== streamAbortRef.current) return;
       streamReadyRef.current = false;
-      streamAbortRef.current?.abort();
+      session?.abort();
+      setError(null);
       setConnState("closed");
       termRef.current?.writeln("");
       termRef.current?.writeln(t("terminal.sessionEnded"));
@@ -365,7 +391,7 @@ export default function TerminalPage({ bare = false }: { bare?: boolean } = {}) 
     } finally {
       setEnding(false);
     }
-  }, [t]);
+  }, [t, ending]);
 
   const statusLabel = (() => {
     switch (connState) {
@@ -384,62 +410,81 @@ export default function TerminalPage({ bare = false }: { bare?: boolean } = {}) 
     }
   })();
 
-  if (bare) {
-    return (
-      <div
-        ref={hostRef}
-        className="h-full min-h-0 w-full overflow-hidden bg-[#f6f8fa] p-2 dark:bg-[#0d1117]"
-      />
-    );
-  }
-
   return (
-    <div
-      className={cn(
-        PAGE_SHELL_PADDING_X,
-        "flex h-full min-h-0 flex-col gap-3 pb-4",
-      )}
+    <TerminalWindow
+      {...props}
+      {...preferences}
+      status={statusLabel}
+      live={connState === "live"}
+      end={() => setConfirmEnd(true)}
+      focus={() => termRef.current?.focus()}
+      onVisible={onVisible}
     >
-      <div className="flex shrink-0 flex-wrap items-center gap-2">
-        <span
-          className={cn(
-            "inline-flex h-7 items-center rounded-md border px-2.5 text-xs font-medium",
-            STATUS_CLASS_NAME[connState],
+      <ConfirmDialog
+        title={t("terminal.endSession")}
+        message={t("terminal.confirmEnd")}
+        isOpen={confirmEnd && connState==="live"}
+        onCancel={()=>setConfirmEnd(false)}
+        confirmDisabled={ending}
+        onConfirm={endSession}
+        confirmText={t("terminal.endSession")}
+      />
+      {notice && <span className="ts-term-notice" role="status">{notice}</span>}
+      {(error || connState === "closed") && (
+        <div className="ts-term-note" role="status" style={props.bare ? undefined : { top: 50 }}>
+          {error || statusLabel}
+          {(connState === "closed" || connState === "error") && (
+            <button
+              disabled={ending}
+              onClick={() => {
+                setConfirmEnd(false);
+                setNotice("");
+                setCtrl(false);
+                ctrlRef.current = false;
+                retry((n) => n + 1);
+              }}
+            >
+              {t("terminal.retry")}
+            </button>
           )}
-        >
-          {statusLabel}
-        </span>
-        <div className="min-w-0 flex-1" />
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => void endSession()}
-          disabled={ending || connState === "connecting"}
-          className="gap-1.5 rounded-lg"
-          title={t("terminal.endSession")}
-        >
-          {ending ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : (
-            <Square className="h-3.5 w-3.5" />
-          )}
-          {t("terminal.endSession")}
-        </Button>
-      </div>
-
-      {error && (
-        <div className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
-          {error}
         </div>
       )}
-
-      <div
-        ref={hostRef}
-        className={cn(
-          "min-h-0 flex-1 overflow-hidden rounded-lg border border-border",
-          "bg-[#f6f8fa] dark:bg-[#0d1117]",
-        )}
-      />
-    </div>
+      <div ref={hostRef} className="min-h-0 flex-1 overflow-hidden p-2" />
+      {preferences.prefs.shortcuts && (
+        <div className="ts-term-keys" onPointerDown={(e) => e.preventDefault()}>
+          <button
+            aria-pressed={ctrl}
+            onClick={() => {
+              ctrlRef.current = !ctrl;
+              setCtrl(!ctrl);
+              termRef.current?.focus();
+            }}
+          >
+            Ctrl
+          </button>
+          {Object.entries({
+            Esc: "\x1b",
+            Tab: "\t",
+            "^C": "\x03",
+            "←": "\x1b[D",
+            "↑": "\x1b[A",
+            "↓": "\x1b[B",
+            "→": "\x1b[C",
+            Home: "\x1b[H",
+            End: "\x1b[F",
+          }).map(([label, data]) => (
+            <button
+              key={label}
+              onClick={() => {
+                termRef.current?.input(data, true);
+                termRef.current?.focus();
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+    </TerminalWindow>
   );
 }
