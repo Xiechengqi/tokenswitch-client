@@ -219,6 +219,10 @@ pub struct ClientConfig {
     pub tunnel_subdomain: Option<String>,
     #[serde(default)]
     pub tunnel_status: Option<String>,
+    /// The Router retired this installation key. A tunnel status update or
+    /// reboot must never provision another identity on its behalf.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delisted: bool,
     #[serde(default)]
     pub last_heartbeat_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -668,6 +672,9 @@ impl ServerConfig {
     }
 
     pub fn is_router_client_ready(&self) -> bool {
+        if self.client.delisted {
+            return false;
+        }
         if self
             .router
             .url
@@ -699,17 +706,14 @@ impl ServerConfig {
     }
 
     pub fn has_registered_router_identity(&self) -> bool {
-        self.router
-            .identity
-            .as_ref()
-            .is_some_and(RouterIdentity::is_registered)
+        self.registered_router_identity().is_some()
     }
 
     pub fn registered_router_identity(&self) -> Option<&RouterIdentity> {
         self.router
             .identity
             .as_ref()
-            .filter(|identity| identity.is_registered())
+            .filter(|identity| !self.client.delisted && identity.is_registered())
     }
 
     /// Capture only the credentials and the installation they belong to.
@@ -855,6 +859,7 @@ impl ServerConfig {
             client: ClientConfig {
                 tunnel_subdomain: Some(tunnel_subdomain),
                 tunnel_status: Some("claimed".to_string()),
+                delisted: false,
                 last_heartbeat_ms: None,
                 claim_pending: None,
                 subdomain_adoption: None,
@@ -894,6 +899,9 @@ impl ServerConfig {
     }
 
     pub fn router_api_base(&self) -> Option<&str> {
+        if self.client.delisted {
+            return None;
+        }
         self.router
             .api_base
             .as_deref()

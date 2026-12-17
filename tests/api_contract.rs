@@ -1226,6 +1226,7 @@ async fn control_process_shutdown_requires_signature_and_is_idempotent() {
     };
     let state = test_state();
     let mut config = state.config_snapshot().await;
+    config.owner.email = Some("owner@example.com".into());
     config.router.identity = Some(
         tokenswitch_client::domain::settings::config::RouterIdentity {
             installation_id: "inst-ctl".to_string(),
@@ -15591,6 +15592,7 @@ async fn web_password_login_authenticates_invoke() {
     let access_token = body["accessToken"].as_str().unwrap();
 
     let response = app
+        .clone()
         .oneshot(json_request(
             Method::POST,
             "/web-api/invoke/get_tool_versions",
@@ -15600,10 +15602,26 @@ async fn web_password_login_authenticates_invoke() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let rotate = || {
+        json_request(
+            Method::POST,
+            "/web-api/auth/password/set",
+            json!({"newPassword":"replacement-password"}),
+            Some(access_token),
+        )
+    };
+    assert_eq!(
+        app.clone().oneshot(rotate()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.oneshot(rotate()).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
-async fn local_password_session_cannot_replace_password() {
+async fn legacy_session_cannot_replace_password() {
     let state = test_state();
     let app = app_router(state.clone());
     let token = setup_and_login(&app, &state).await;
@@ -16644,4 +16662,155 @@ async fn share_user_usage_rebase_round_trips_over_the_invoke_wire_inner() {
     .await;
     assert_eq!(status, StatusCode::OK, "response body: {saved}");
     assert_eq!(saved["tokensUsed"].as_u64(), Some(0));
+}
+
+#[tokio::test]
+async fn control_process_uninstall_requires_live_owner_and_does_not_delete_at_preview() {
+    let state = committed_test_state();
+    let mut config = state.config_snapshot().await;
+    config.owner.email = Some("owner@example.com".into());
+    config.router.url = Some("https://router.invalid".into());
+    config.router.identity = Some(
+        tokenswitch_client::domain::settings::config::RouterIdentity {
+            installation_id: "inst-ctl".into(),
+            public_key: "pub".into(),
+            private_key: "private".into(),
+            control_secret: Some("control-secret".into()),
+        },
+    );
+    state.replace_config(config).await.unwrap();
+    let app = app_router(state.clone());
+    let path = "/_ctl/process/uninstall";
+    let request = |email: &str, nonce: &str, preview: bool| {
+        let body=serde_json::to_vec(&json!({"installationId":"inst-ctl","requestId":"req-uninstall-001","actorEmail":email,"receipt":"a".repeat(64),"preview":preview})).unwrap();
+        let time = now_ms() as i64;
+        let signature = BASE64_STANDARD
+            .encode(control_signature(path, "control-secret", &body, time, nonce).unwrap());
+        control_request(path, body, time, nonce, &signature)
+    };
+    let response = app
+        .clone()
+        .oneshot(request("admin@example.com", "wrong-owner", false))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = app
+        .clone()
+        .oneshot(request("owner@example.com", "preview-test", true))
+        .await
+        .unwrap();
+    let status = response.status();
+    let data = json_body(response).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["preview"], true);
+    assert!(!tokenswitch_client::self_update::uninstall::pending(
+        &state.config_dir
+    ));
+    assert!(state.config_dir.join("server-store.sqlite3").exists());
+    let response = app
+        .oneshot(request("owner@example.com", "uninstall-test", false))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(tokenswitch_client::self_update::uninstall::pending(
+        &state.config_dir
+    ));
+}
+
+#[tokio::test]
+async fn client_lifecycle_local_api_keys_cannot_issue_commands_or_download_workspace() {
+    let state = test_state();
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
+    let mut cfg = state.config_snapshot().await;
+    cfg.router.identity = Some(
+        tokenswitch_client::domain::settings::config::RouterIdentity {
+            installation_id: "backup-id".into(),
+            private_key: "private".into(),
+            public_key: "public".into(),
+            control_secret: Some("test".into()),
+        },
+    );
+    state.replace_config(cfg).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(json_request(
+            Method::POST,
+            "/api/auth/api-token",
+            json!(null),
+            Some(&token),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let api_key = json_body(response).await["apiToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let response = app
+        .clone()
+        .oneshot(json_request(
+            Method::POST,
+            "/api/auth/login",
+            json!({"method": "api_token", "apiToken": api_key}),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let api_session = json_body(response).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for path in [
+        "/web-api/lifecycle/preview",
+        "/web-api/lifecycle/uninstall",
+        "/web-api/lifecycle/shutdown",
+        "/web-api/owner/backup",
+    ] {
+        for credential in ["invalid", &api_key, &api_session] {
+            let response = app
+                .clone()
+                .oneshot(json_request(
+                    Method::POST,
+                    path,
+                    json!({}),
+                    Some(credential),
+                ))
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    response.status(),
+                    StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+                ),
+                "{path} returned {}",
+                response.status()
+            );
+        }
+    }
+    let response = app
+        .clone()
+        .oneshot(json_request(
+            Method::POST,
+            "/web-api/owner/backup",
+            json!({}),
+            Some(&token),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024 * 1024)
+        .await
+        .unwrap();
+    let archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    assert!(archive.file_names().any(|n| n.ends_with("/manifest.json")));
+    assert!(!archive.file_names().any(|n| [
+        "server.json",
+        "email-auth.json",
+        "web-auth-sessions.json",
+        "tunnels.json"
+    ]
+    .iter()
+    .any(|s| n.ends_with(s))));
 }

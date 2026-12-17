@@ -335,6 +335,11 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
     use crate::logging::{LogCapture, RING_BUFFER_CAPACITY};
     use std::sync::Arc;
 
+    let root = cli.resolved_config_dir()?;
+    anyhow::ensure!(
+        !crate::self_update::uninstall::pending(&root),
+        "Client cleanup incomplete"
+    );
     let log_capture = Arc::new(LogCapture::new(RING_BUFFER_CAPACITY));
     let state = crate::state::ServerStateInner::load(cli.clone(), log_capture)
         .context("load server state for init")?;
@@ -364,6 +369,9 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
     .await
     .map_err(|error| anyhow::anyhow!(error.message))?;
 
+    if !outcome.dry_run {
+        crate::self_update::uninstall::reinitialize(&root)?;
+    }
     if args.install_summary && outcome.already_complete {
         anyhow::bail!("Client is already initialized; no credentials were changed");
     }

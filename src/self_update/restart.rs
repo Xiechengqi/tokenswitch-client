@@ -263,7 +263,7 @@ fn service_unit_from_cgroup(cgroup: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn service_main_pid(unit: &str) -> Option<u32> {
+pub(super) fn service_main_pid(unit: &str) -> Option<u32> {
     let mut command = Command::new("systemctl");
     command.args(["show", "--property=MainPID", "--value", unit]);
     let output = run_command_with_timeout(command, SERVICE_DETECTION_TIMEOUT).ok()?;

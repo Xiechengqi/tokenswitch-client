@@ -173,6 +173,9 @@ pub(super) async fn control(
     let mut hardware = None;
     match path {
         "/_ctl/market/command" => {
+            if state.config.read().await.client.delisted {
+                return Err(ApiError::forbidden("Client has been delisted"));
+            }
             let command: Command = serde_json::from_slice(&body).map_err(ApiError::bad_request)?;
             // A retried command that already took effect is acknowledged as is. The
             // tenant may have rented out a Share since the original reply was lost.
@@ -780,12 +783,47 @@ pub(super) async fn export(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    use std::io::{Read, Write};
     let grant = tenant(&state, &headers).await?;
-    let manifest = state
-        .create_consistent_backup(Some("Tenant workspace export".into()))
+    export_zip(&state, Some(grant.lease_id)).await
+}
+
+pub(super) async fn owner_export(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let _command = state.market_workspace.commands.lock().await;
+    let config = state.config_snapshot().await;
+    if state.market_workspace.management_locked()
+        || state.lifecycle_stopping()
+        || !config.has_registered_router_identity()
+    {
+        return Err(ApiError::forbidden("installation owner required"));
+    }
+    if !super::lifecycle::interactive_owner(&state, &headers).await {
+        super::settings::require_password_owner(&state, &headers, &config).await?;
+    }
+    export_zip(&state, None).await
+}
+
+async fn export_zip(state: &ServerState, lease: Option<String>) -> Result<Response, ApiError> {
+    use std::io::{Read, Write};
+    let mut manifest = state
+        .create_consistent_backup(Some(
+            if lease.is_some() {
+                "Tenant workspace export"
+            } else {
+                "Owner workspace export"
+            }
+            .into(),
+        ))
         .await
         .map_err(ApiError::internal)?;
+    // Do not include installation keys, tunnel credentials or Web login sessions.
+    if lease.is_none() {
+        manifest
+            .files
+            .retain(|file| crate::market_lease::portable_name(&file.file_name));
+    }
     let dir = state.config_dir.join("backups").join(&manifest.id);
     let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -823,7 +861,10 @@ pub(super) async fn export(
             ),
             (
                 axum::http::header::CONTENT_DISPOSITION,
-                format!("attachment; filename=workspace-{}.zip", grant.lease_id),
+                format!(
+                    "attachment; filename=workspace-{}.zip",
+                    lease.as_deref().unwrap_or("owner")
+                ),
             ),
             (axum::http::header::CACHE_CONTROL, "no-store".into()),
         ],

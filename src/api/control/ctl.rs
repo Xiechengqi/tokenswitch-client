@@ -656,6 +656,7 @@ pub(crate) async fn verify_control_request_for_method(
         .router
         .identity
         .as_ref()
+        .filter(|_| !config.client.delisted)
         .ok_or_else(|| ApiError::unauthorized("router identity is not registered"))?;
     if identity.installation_id != installation_id {
         return Err(ApiError::unauthorized("control installation mismatch"));

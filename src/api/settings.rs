@@ -202,7 +202,11 @@ pub(in crate::api) async fn login(
         _ => return Err(ApiError::bad_request("unsupported auth method")),
     }
     let _current = edge::recheck(&state, &config).await?;
-    Ok(Json(issue_login_response(&state).await))
+    Ok(Json(if input.method == "password" {
+        issue_local_owner_session(&state).await
+    } else {
+        issue_login_response(&state).await
+    }))
 }
 
 pub(in crate::api) async fn request_email_login_code(
@@ -439,7 +443,7 @@ pub(in crate::api) async fn complete_email_login(
     crate::clients::router::email_auth::save_state(&state.config_dir, &email_state)
         .map_err(ApiError::internal)?;
 
-    Ok(Json(issue_login_response(state).await))
+    Ok(Json(issue_local_owner_session(state).await))
 }
 
 pub(in crate::api) async fn ensure_email_router_config(
@@ -498,8 +502,13 @@ pub(in crate::api) fn require_configured_owner_email(
     Ok(email)
 }
 
+async fn issue_local_owner_session(state: &ServerState) -> LoginResponse {
+    remember_session(state, format!("owner_{}", generate_session_token())).await
+}
 pub(crate) async fn issue_login_response(state: &ServerState) -> LoginResponse {
-    let token = generate_session_token();
+    remember_session(state, generate_session_token()).await
+}
+async fn remember_session(state: &ServerState, token: String) -> LoginResponse {
     state
         .push_session(Session {
             token: token.clone(),
@@ -540,12 +549,22 @@ pub(in crate::api) async fn web_password_set(
     Ok(Json(ChangePasswordResponse { ok: true }))
 }
 
-// Router enforces recent email authentication before forwarding these routes.
-async fn require_password_owner(
+// Initial setup requires a delegated owner. An existing Web password session
+// may rotate or disable that password, but a legacy session or API key may not.
+pub(super) async fn require_password_owner(
     state: &ServerState,
     headers: &HeaderMap,
     config: &ServerConfig,
 ) -> Result<(), ApiError> {
+    if !state.market_workspace.management_locked()
+        && !session::is_router_delegated_session(headers)
+        && crate::domain::web_auth::is_password_configured(config)
+        && session::bearer_token(headers).is_some_and(|token| {
+            matches!(state.web_auth.authenticate_access_token(token), Ok(Some(_)))
+        })
+    {
+        return Ok(());
+    }
     let actor = require_web_admin_session(state, headers).await?;
     if !matches!(
         actor.source,

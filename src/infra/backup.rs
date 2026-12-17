@@ -473,7 +473,7 @@ fn generate_backup_id() -> String {
     format!("backup-{}-{suffix}", now_ms())
 }
 
-fn is_generated_backup_id(value: &str) -> bool {
+pub(crate) fn is_generated_backup_id(value: &str) -> bool {
     let Some((timestamp, suffix)) = value
         .strip_prefix("backup-")
         .and_then(|value| value.rsplit_once('-'))

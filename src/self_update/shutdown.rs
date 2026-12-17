@@ -4,8 +4,7 @@
 //! runs `tokenswitch-client resume`. The service manager is told to stop and
 //! not start the unit at boot, but supervisors differ (Docker restart
 //! policies, OpenRC respawn, ad-hoc scripts). The latch file is the guarantee:
-//! while it exists, a started process parks without opening the listener, the
-//! tunnel or any Router traffic, and waits to be stopped.
+//! a process that finds it exits before opening the listener or the tunnel.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -123,9 +122,20 @@ pub fn detect_shutdown_target() -> (ShutdownStrategy, Option<String>) {
         return (ShutdownStrategy::Container, None);
     }
     match detect_restart_target() {
-        (RestartStrategy::Systemd, unit) => (ShutdownStrategy::Systemd, unit),
-        (RestartStrategy::OpenRc, unit) => (ShutdownStrategy::OpenRc, unit),
-        (RestartStrategy::Standalone, _) => (ShutdownStrategy::Standalone, None),
+        (RestartStrategy::Systemd, Some(unit))
+            if super::restart::service_main_pid(&unit) == Some(std::process::id()) =>
+        {
+            (ShutdownStrategy::Systemd, Some(unit))
+        }
+        (RestartStrategy::OpenRc, unit)
+            if std::fs::read_to_string("/run/tokenswitch-client.pid")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                == Some(std::process::id()) =>
+        {
+            (ShutdownStrategy::OpenRc, unit)
+        }
+        _ => (ShutdownStrategy::Standalone, None),
     }
 }
 
@@ -204,63 +214,34 @@ pub fn stop_service(latch: &ShutdownLatch) -> bool {
     }
 }
 
-/// Runs instead of the server while the latch exists. Opens nothing and only
-/// waits for SIGTERM or Ctrl-C, so whatever relaunched the process can stop it.
-pub async fn park(config_dir: &Path, state: LatchState) -> anyhow::Result<()> {
-    let latch_file = latch_path(config_dir);
+/// Keep the old parked PID field readable for resumes across upgrades. New
+/// processes exit even when an external supervisor repeatedly starts them.
+pub fn stay_stopped(state: LatchState) {
     match state {
-        LatchState::Present(mut latch) => {
-            tracing::warn!(
-                path = %latch_file.display(),
-                requested_at = %latch.requested_at,
-                actor_role = ?latch.actor_role,
-                "tokenswitch-client was shut down from the Router and stays stopped; run `tokenswitch-client resume` on this machine to start it again"
-            );
-            latch.parked_pid = Some(std::process::id());
-            if let Err(error) = write_json_atomic(&latch_file, &latch) {
-                tracing::warn!(%error, "could not record the parked process");
-            }
-            let (strategy, unit) = detect_shutdown_target();
-            if let (ShutdownStrategy::Systemd, Some(unit)) = (strategy, unit) {
-                // Started at boot or by hand after a shutdown: stop the unit
-                // again so it does not sit "active" while doing nothing.
-                let latch = ShutdownLatch {
-                    strategy,
-                    service_unit: Some(unit),
-                    ..latch
-                };
-                tokio::task::spawn_blocking(move || stop_service(&latch));
-            }
+        LatchState::Present(_) => {
+            tracing::warn!("Client is stopped. Run tokenswitch-client resume on this host")
         }
         LatchState::Unreadable(error) => {
-            tracing::error!(
-                %error,
-                path = %latch_file.display(),
-                "shutdown latch is unreadable; staying stopped. Run `tokenswitch-client resume` to clear it"
-            );
+            tracing::error!(%error,"Unreadable stop marker. Check the installation before resuming")
         }
-        LatchState::Absent => return Ok(()),
+        LatchState::Absent => {}
     }
-    wait_for_stop_signal().await;
-    Ok(())
 }
 
-async fn wait_for_stop_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = terminate.recv() => {}
-                    _ = tokio::signal::ctrl_c() => {}
-                }
-                return;
-            }
-            Err(error) => tracing::warn!(%error, "SIGTERM handler unavailable"),
+/// Disable automatic startup without signalling the process during deletion.
+pub fn disable_startup() {
+    let result = match detect_shutdown_target() {
+        (ShutdownStrategy::Systemd, Some(unit)) => {
+            service_command("systemctl", &["disable", &unit])
         }
+        (ShutdownStrategy::OpenRc, Some(unit)) => {
+            service_command("rc-update", &["del", &unit, "default"])
+        }
+        _ => return,
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error,"Could not disable service. Uninstall marker will prevent startup");
     }
-    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// `tokenswitch-client resume`: clear the latch and start the Client again

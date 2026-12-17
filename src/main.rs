@@ -7,6 +7,20 @@ use tokenswitch_client::state::ServerStateInner;
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse_args();
+    use tokenswitch_client::self_update::uninstall;
+    let serving = matches!(cli.effective_command(), Command::Serve);
+    let root = if serving {
+        cli.resolved_config_dir()?
+    } else {
+        std::path::PathBuf::new()
+    };
+    if serving && uninstall::pending(&root) {
+        tokenswitch_client::self_update::shutdown::disable_startup();
+        return uninstall::finish(&root);
+    }
+    if serving && uninstall::stopped(&root) {
+        return Ok(());
+    }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();
     runtime.worker_threads(tokenswitch_client::infra::resources::worker_threads()?);
@@ -21,10 +35,15 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or_default()
             .max(8 * 1024 * 1024),
     );
-    runtime
+    let result = runtime
         .build()
         .context("initialize async runtime")?
-        .block_on(run(cli))
+        .block_on(run(cli));
+    if serving && uninstall::pending(&root) {
+        tokenswitch_client::self_update::shutdown::disable_startup();
+        uninstall::finish(&root)?;
+    }
+    result
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
@@ -58,7 +77,10 @@ async fn serve(cli: Cli, log_capture: Arc<LogCapture>) -> anyhow::Result<()> {
     let config_dir = cli.resolved_config_dir()?;
     match shutdown::read_latch(&config_dir) {
         shutdown::LatchState::Absent => {}
-        latch => return shutdown::park(&config_dir, latch).await,
+        latch => {
+            shutdown::stay_stopped(latch);
+            return Ok(());
+        }
     }
     let _startup = tokenswitch_client::infra::startup::StartupGuard::begin(&config_dir);
     tokenswitch_client::metrics::init()?;
@@ -157,7 +179,9 @@ async fn serve(cli: Cli, log_capture: Arc<LogCapture>) -> anyhow::Result<()> {
     });
     tokenswitch_client::state::spawn_share_edit_event_listener(state.clone());
     tokenswitch_client::api::serve(state.clone()).await?;
-    if state.market_workspace.switch_required() {
+    if state.market_workspace.switch_required()
+        && !tokenswitch_client::self_update::uninstall::pending(&config_dir)
+    {
         use std::os::unix::process::CommandExt;
         let error = std::process::Command::new(workspace_switch_executable()?)
             .args(std::env::args_os().skip(1))

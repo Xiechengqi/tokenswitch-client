@@ -372,6 +372,25 @@ impl Workspace {
         let journal = self.journal.read().expect("lease journal");
         journal.grant.is_some() || journal.awaiting_return.is_some() || self.boot_lease.is_some()
     }
+    /// A permanently retired installation will never receive an unlist command.
+    /// Preserve the command watermark and fail closed during workspace handback.
+    pub(crate) fn retire_listing(&self) -> anyhow::Result<()> {
+        let mut journal = self.journal.write().expect("lease journal");
+        ensure!(
+            self.boot_lease.is_none()
+                && journal.grant.is_none()
+                && journal.awaiting_return.is_none()
+                && !journal.purging,
+            "workspace is leased or being returned"
+        );
+        if journal.owner.is_some() {
+            let mut next = journal.clone();
+            next.owner = None;
+            write_json_pretty(&self.root.join("market-lease.json"), &next)?;
+            *journal = next;
+        }
+        Ok(())
+    }
     pub fn access(&self) -> (Option<String>, Option<Grant>, bool) {
         let j = self.journal.read().expect("lease journal");
         let live = j.grant.as_ref().is_some_and(|g| {
@@ -655,6 +674,42 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delisting_only_unlocks_an_idle_listing_and_preserves_the_watermark() {
+        let tmp = std::env::temp_dir().join(format!("cc-market-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let owner = "owner@example.com";
+        let workspace = Workspace::open(tmp.clone()).unwrap();
+        let list = Command {
+            sequence: 7,
+            action: Operation::List {
+                owner_email: owner.into(),
+            },
+        };
+        workspace.apply(list.clone(), owner, 0, false).unwrap();
+        workspace.retire_listing().unwrap();
+        let workspace = Workspace::open(tmp.clone()).unwrap();
+        workspace.apply(list.clone(), owner, 0, false).unwrap();
+        assert_eq!(workspace.view().last, Some(list));
+        assert!(workspace.view().owner.is_none());
+        workspace
+            .apply(
+                Command {
+                    sequence: 8,
+                    action: Operation::List {
+                        owner_email: owner.into(),
+                    },
+                },
+                owner,
+                0,
+                false,
+            )
+            .unwrap();
+        workspace.journal.write().unwrap().awaiting_return = Some("lease".into());
+        assert!(workspace.retire_listing().is_err());
+        assert_eq!(workspace.view().owner.as_deref(), Some(owner));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
     #[test]
     fn a_lease_may_hand_the_tenant_this_clients_own_subdomain_only() {
         let tmp = std::env::temp_dir().join(format!("cc-market-{}", rand::random::<u64>()));

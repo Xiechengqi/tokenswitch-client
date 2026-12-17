@@ -1,5 +1,6 @@
 pub mod restart;
 pub mod shutdown;
+pub mod uninstall;
 pub mod upgrade;
 pub mod version;
 

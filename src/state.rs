@@ -1167,6 +1167,7 @@ pub struct ServerStateInner {
     pub http_client: RwLock<reqwest::Client>,
     pub events: broadcast::Sender<ServerEvent>,
     shutdown: watch::Sender<bool>,
+    lifecycle_accepted: std::sync::atomic::AtomicBool,
     pub tunnels: Arc<TunnelSupervisor>,
     pub web_auth: crate::domain::web_auth::WebAuthStore,
     pub debounced_saves: Arc<DebouncedStoreSaves>,
@@ -6425,8 +6426,43 @@ impl ServerStateInner {
         crate::proxy::refresh_codex_model_capabilities(self, execution).await;
     }
 
+    pub(crate) fn lifecycle_stopping(&self) -> bool {
+        self.is_shutting_down()
+            || self
+                .lifecycle_accepted
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Stop admitting work as soon as the on-disk operation is durable. The
+    /// control response still has to reach the Router before we drain HTTP.
+    pub(crate) fn accept_lifecycle_operation(&self) {
+        self.lifecycle_accepted
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) async fn check_lifecycle(&self) -> anyhow::Result<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self
+            .backup_operations
+            .try_lock()
+            .context("backup or restore running")?;
+        anyhow::ensure!(
+            !self
+                .shares
+                .read()
+                .await
+                .shares
+                .iter()
+                .any(share_market_deletion_blocked),
+            "active Share rental or pending settlement"
+        );
+        anyhow::ensure!(
+            !crate::infra::backup::restore_pending(&self.market_workspace.root),
+            "backup recovery pending"
+        );
+        Ok(guard)
+    }
     pub(crate) async fn client_update_in_progress(&self) -> bool {
-        self.upgrade.busy().await
+        self.lifecycle_stopping()
+            || self.upgrade.busy().await
             || crate::self_update::restart::restart_in_progress(&self.market_workspace.root)
     }
 
@@ -7807,6 +7843,7 @@ impl ServerStateInner {
             http_client: RwLock::new(http_client),
             events,
             shutdown,
+            lifecycle_accepted: std::sync::atomic::AtomicBool::new(false),
             tunnels,
             web_auth,
             debounced_saves: Arc::new(DebouncedStoreSaves::default()),
@@ -8034,6 +8071,10 @@ impl ServerStateInner {
         preserve_setup_completion_from_stale_snapshot(&current, &mut config);
         preserve_client_tunnel_claim_from_stale_snapshot(&current, &mut config);
         preserve_client_subdomain_adoption_from_stale_snapshot(&current, &mut config);
+        if current.client.delisted && current.router.identity == config.router.identity {
+            config.client.delisted = true;
+            config.client.tunnel_status = Some("delisted".into());
+        }
         config.provider_request_defaults = current.provider_request_defaults.clone();
         config.provider_health_check = current.provider_health_check.clone();
         self.validate_market_installation_config(&current, &config)?;
@@ -8784,7 +8825,19 @@ impl ServerStateInner {
             .trim_end_matches('/')
             .to_string();
         let http = self.http_client().await;
-        let response = client::register_installation(&http, &api_base, &identity).await?;
+        let response = client::register_installation(&http, &api_base, &identity).await;
+        if let Err(client::RegisterInstallationAttemptError::Rejected { status, body }) = &response
+        {
+            if status.as_u16() == 403
+                && serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .is_some_and(|v| v["code"] == "client_delisted")
+            {
+                self.retire_router_registration(&api_base, &identity.public_key)
+                    .await?;
+            }
+        }
+        let response = response?;
         ensure_complete_router_registration_response(&response)?;
         let registered_at_ms = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
         let identity = self
@@ -8803,8 +8856,49 @@ impl ServerStateInner {
         })
     }
 
+    async fn retire_router_registration(
+        &self,
+        api_base: &str,
+        public_key: &str,
+    ) -> anyhow::Result<()> {
+        // Registration may itself be awaited by a market command. In that case
+        // let the next heartbeat retry, without changing a lease in flight.
+        let _command = self
+            .market_workspace
+            .commands
+            .try_lock()
+            .context("market command pending during Client delisting")?;
+        let retired = self
+            .mutate_config_immediate(|current| {
+                if current
+                    .router_api_base()
+                    .is_none_or(|v| v.trim().trim_end_matches('/') != api_base)
+                    || current
+                        .router
+                        .identity
+                        .as_ref()
+                        .is_none_or(|i| i.public_key != public_key)
+                {
+                    return Ok(false);
+                }
+                self.market_workspace.retire_listing()?;
+                current.client.delisted = true;
+                current.client.tunnel_status = Some("delisted".into());
+                current.router.last_register_error = Some("client_delisted".into());
+                Ok(true)
+            })
+            .await?;
+        if retired {
+            for status in self.tunnels.statuses().await {
+                self.tunnels.stop(&status.key, "delisted").await;
+            }
+        }
+        Ok(())
+    }
+
     async fn ensure_pending_router_identity(&self) -> anyhow::Result<RouterIdentity> {
         self.mutate_config_immediate(|config| {
+            anyhow::ensure!(!config.client.delisted, "client_delisted");
             if let Some(identity) = config.router.identity.as_ref() {
                 if !identity.has_keypair() {
                     anyhow::bail!("router installation identity keypair is incomplete");
@@ -8889,7 +8983,9 @@ impl ServerStateInner {
 
     async fn record_router_registration_error(&self, message: String) -> anyhow::Result<()> {
         self.mutate_config_immediate(|config| {
-            config.router.last_register_error = Some(message);
+            if !config.client.delisted {
+                config.router.last_register_error = Some(message);
+            }
             Ok(())
         })
         .await
@@ -9145,6 +9241,7 @@ impl ServerStateInner {
         let _maintenance =
             crate::infra::resources::start(crate::infra::resources::Work::Maintenance)?;
         let _backup_operation = self.backup_operations.lock().await;
+        anyhow::ensure!(!self.lifecycle_stopping(), "Client is stopping");
         self.usage_finalizers.drain().await;
         let _references = self.reference_mutations.lock().await;
         let _lifecycle = self.share_lifecycle.lock().await;
@@ -22114,6 +22211,9 @@ pub fn enable_fresh_install_sqlite_authority() {
 }
 
 pub async fn restore_tunnels(state: ServerState) {
+    if state.config.read().await.client.delisted {
+        return;
+    }
     if let Err(error) = resume_client_subdomain_adoption(state.clone()).await {
         tracing::error!(%error, "resume Client subdomain adoption failed");
     }
@@ -22385,7 +22485,9 @@ fn should_restore_client_tunnel(
     config: &ServerConfig,
     status: Option<&crate::clients::router::tunnel::TunnelRuntimeStatus>,
 ) -> bool {
-    config.is_local_setup_complete() && status.is_none_or(|status| status.status != "stopped")
+    !config.client.delisted
+        && config.is_local_setup_complete()
+        && status.is_none_or(|status| status.status != "stopped")
 }
 
 pub(crate) fn should_restore_share_tunnel(share: &crate::domain::sharing::shares::Share) -> bool {
@@ -22441,6 +22543,9 @@ pub async fn ensure_share_tunnel_running_for(
     share_id: &str,
     reason: &str,
 ) -> Option<tunnel::TunnelStartOutcome> {
+    if state.config.read().await.client.delisted {
+        return None;
+    }
     let (share, binding_error) = {
         let providers = state.providers.read().await;
         let accounts = state.accounts.read().await;
@@ -22482,6 +22587,9 @@ pub async fn start_client_tunnel(state: ServerState) {
 }
 
 pub async fn ensure_client_tunnel_running(state: ServerState, reason: &str) {
+    if state.config.read().await.client.delisted {
+        return;
+    }
     let local_addr = tunnel::local_forward_addr(state.bind_addr);
     let spec_id = client_tunnel_spec_id(&state, &local_addr).await;
     let (lease_fn, activate_tunnel_fn, tunnel_state_fn, renew_lease_fn) =
@@ -22511,6 +22619,9 @@ async fn replace_client_tunnel(
     reason: &str,
     mode: tunnel::TunnelReplacementMode,
 ) {
+    if state.config.read().await.client.delisted {
+        return;
+    }
     let local_addr = tunnel::local_forward_addr(state.bind_addr);
     let spec_id = client_tunnel_spec_id(&state, &local_addr).await;
     let (lease_fn, activate_tunnel_fn, tunnel_state_fn, renew_lease_fn) =
@@ -26435,6 +26546,43 @@ mod tests {
         state.replace_config(config).await.unwrap();
         let spec = client_tunnel_spec_id(state, &tunnel::local_forward_addr(state.bind_addr)).await;
         state.tunnels.mock_active_client_tunnel(spec).await;
+    }
+
+    #[tokio::test]
+    async fn delisting_disables_only_the_matching_registration_and_keeps_local_settings() {
+        let state = test_state();
+        let base = "http://127.0.0.1:9";
+        configure_registered_test_router(&state, base, "original").await;
+        let before = state.config_snapshot().await;
+        let key = &before.router.identity.as_ref().unwrap().public_key;
+        state
+            .retire_router_registration(base, "stale-key")
+            .await
+            .unwrap();
+        assert!(state
+            .config_snapshot()
+            .await
+            .has_registered_router_identity());
+        state.retire_router_registration(base, key).await.unwrap();
+        state.replace_config(before.clone()).await.unwrap();
+        let config = state.config_snapshot().await;
+        assert_eq!(config.router.url, before.router.url);
+        assert_eq!(config.router.identity, before.router.identity);
+        assert_eq!(
+            config.client.tunnel_subdomain,
+            before.client.tunnel_subdomain
+        );
+        assert_eq!(config.client.tunnel_status.as_deref(), Some("delisted"));
+        assert!(config.router_api_base().is_none());
+        assert!(!config.has_registered_router_identity());
+        assert!(!should_restore_client_tunnel(&config, None));
+        assert!(
+            !state
+                .tunnels
+                .has_live_actor(&tunnel::client_tunnel_key())
+                .await
+        );
+        assert!(state.ensure_pending_router_identity().await.is_err());
     }
 
     #[tokio::test]

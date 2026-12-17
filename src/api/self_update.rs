@@ -144,6 +144,9 @@ pub(in crate::api) async fn admin_restart(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _command = state.market_workspace.commands.lock().await;
     require_session(&state, &headers).await?;
+    if state.lifecycle_stopping() {
+        return Err(ApiError::conflict("Client is stopping"));
+    }
     if state.market_workspace.management_locked() {
         super::market_workspace::tenant(&state, &headers).await?;
         if state.client_update_in_progress().await {
@@ -182,8 +185,7 @@ pub(in crate::api) async fn restart_service(state: &ServerState) -> Result<Strin
 }
 
 /// `POST /_ctl/process/shutdown`: the Router asks this Client to exit and stay
-/// down. The Router decides who may ask (the installation owner or the Router
-/// owner); the signed control channel proves the request came from it. A
+/// down. Only the verified installation owner may request this. A
 /// leased workspace never reaches this handler: the market gate denies it.
 pub(in crate::api) async fn control_process_shutdown(
     State(state): State<ServerState>,
@@ -208,7 +210,19 @@ pub(in crate::api) async fn control_process_shutdown(
     if !shutdown::valid_request_id(&request.request_id) {
         return Err(ApiError::bad_request("invalid requestId"));
     }
+    let _command = state.market_workspace.commands.lock().await;
     let actor_email = request.actor_email.trim();
+    let config = state.config_snapshot().await;
+    if !matches!(request.actor_role, ShutdownActorRole::ClientOwner)
+        || config.client.delisted
+        || !config
+            .owner
+            .email
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(actor_email))
+    {
+        return Err(ApiError::forbidden("installation owner required"));
+    }
     if actor_email.is_empty() || actor_email.len() > 254 {
         return Err(ApiError::bad_request("invalid actorEmail"));
     }
@@ -224,8 +238,10 @@ pub(in crate::api) async fn control_process_shutdown(
                 .collect::<String>()
         });
 
-    let _command = state.market_workspace.commands.lock().await;
     let root = state.market_workspace.root.clone();
+    if crate::self_update::uninstall::pending(&root) {
+        return Err(ApiError::conflict("uninstall in progress"));
+    }
     match shutdown::read_latch(&root) {
         // A retried request whose reply was lost: the shutdown is under way.
         LatchState::Present(latch) if latch.request_id == request.request_id => {
@@ -247,6 +263,10 @@ pub(in crate::api) async fn control_process_shutdown(
     if state.client_update_in_progress().await {
         return Err(ApiError::conflict("Client update in progress"));
     }
+    let _backup = state
+        .check_lifecycle()
+        .await
+        .map_err(|e| ApiError::conflict(e.to_string()))?;
     let latch = map_self_update_error(shutdown::write_latch(
         &root,
         ShutdownRequest {
@@ -256,6 +276,7 @@ pub(in crate::api) async fn control_process_shutdown(
             reason,
         },
     ))?;
+    state.accept_lifecycle_operation();
     tracing::warn!(
         request_id = %latch.request_id,
         actor_role = ?latch.actor_role,
@@ -273,6 +294,7 @@ pub(in crate::api) async fn control_process_shutdown(
     tokio::spawn(async move {
         // Let the reply reach the Router before the listener starts draining.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        stopping.terminal.end_session().await;
         let managed = tokio::task::spawn_blocking(move || shutdown::stop_service(&latch))
             .await
             .unwrap_or(false);
@@ -285,12 +307,114 @@ pub(in crate::api) async fn control_process_shutdown(
     Ok(Json(reply))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UninstallRequest {
+    request_id: String,
+    actor_email: String,
+    installation_id: String,
+    receipt: String,
+    preview: bool,
+}
+
+pub(in crate::api) async fn control_process_uninstall(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    super::control::verify_control_request(&state, "/_ctl/process/uninstall", &headers, &body)
+        .await?;
+    let request: UninstallRequest = serde_json::from_slice(&body).map_err(ApiError::bad_request)?;
+    // A tunnel disconnect while prepare() runs must not orphan a durable job
+    // or release the backup and market locks before the marker is written.
+    tokio::spawn(accept_uninstall(state, request))
+        .await
+        .map_err(ApiError::internal)?
+}
+
+async fn accept_uninstall(
+    state: ServerState,
+    request: UninstallRequest,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::self_update::{shutdown, uninstall};
+    let _command = state.market_workspace.commands.lock().await;
+    let config = state.config_snapshot().await;
+    let root = &state.market_workspace.root;
+    if !shutdown::valid_request_id(&request.request_id)
+        || request.receipt.len() != 64
+        || request.actor_email.is_empty()
+        || !config
+            .owner
+            .email
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(&request.actor_email))
+        || config
+            .registered_router_identity()
+            .is_none_or(|i| i.installation_id != request.installation_id)
+    {
+        return Err(ApiError::forbidden("installation owner required"));
+    }
+    if !request.preview
+        && uninstall::pending(root)
+        && uninstall::same_job(root, &request.request_id, &request.receipt)
+    {
+        return Ok(Json(
+            serde_json::json!({"requestId":request.request_id,"accepted":true,"preview":false}),
+        ));
+    }
+    if state.market_workspace.management_locked()
+        || state.client_update_in_progress().await
+        || !matches!(shutdown::read_latch(root), shutdown::LatchState::Absent)
+    {
+        return Err(ApiError::conflict("Client busy or leased"));
+    }
+    let _backup = state
+        .check_lifecycle()
+        .await
+        .map_err(|e| ApiError::conflict(e.to_string()))?;
+    let job = uninstall::Job {
+        request_id: request.request_id.clone(),
+        api_base: config
+            .router_api_base()
+            .ok_or_else(|| ApiError::conflict("Router not configured"))?
+            .to_owned(),
+        receipt: request.receipt,
+    };
+    let path = root.clone();
+    let preview = request.preview;
+    tokio::task::spawn_blocking(move || {
+        if preview {
+            uninstall::preview(&path)
+        } else {
+            uninstall::prepare(&path, &job)
+        }
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::conflict(e.to_string()))?;
+    if !preview {
+        state.accept_lifecycle_operation();
+        let stopping = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            stopping.terminal.end_session().await;
+            stopping.begin_shutdown();
+        });
+    }
+    Ok(Json(
+        serde_json::json!({"requestId":request.request_id,"accepted":true,"preview":preview}),
+    ))
+}
+
 pub(in crate::api) async fn admin_rollback(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _command = state.market_workspace.commands.lock().await;
     require_session(&state, &headers).await?;
+    if state.lifecycle_stopping() {
+        return Err(ApiError::conflict("Client is stopping"));
+    }
     if state.market_workspace.management_locked() {
         super::market_workspace::tenant(&state, &headers).await?;
         if state.client_update_in_progress().await {
@@ -404,7 +528,9 @@ pub(super) async fn start_authorized_upgrade(
     task_id: Option<String>,
     expected_commit: Option<String>,
 ) -> Result<String, ApiError> {
-    if crate::self_update::restart::restart_in_progress(&state.market_workspace.root) {
+    if state.lifecycle_stopping()
+        || crate::self_update::restart::restart_in_progress(&state.market_workspace.root)
+    {
         return Err(ApiError::conflict("Client restart in progress"));
     }
     map_self_update_error(ensure_binary_writable())?;

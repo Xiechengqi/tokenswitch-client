@@ -13,6 +13,7 @@ pub(crate) mod edge;
 pub(crate) mod error;
 pub(in crate::api) mod events;
 pub(crate) mod invoke;
+mod lifecycle;
 pub(in crate::api) mod logs;
 mod market_workspace;
 pub(in crate::api) mod models;
@@ -288,6 +289,7 @@ pub fn app_router(state: ServerState) -> Router {
         .route("/_ctl/market/upgrade-status", post(market_workspace::control))
         .route("/_ctl/market/restart", post(market_workspace::control))
         .route("/_ctl/market/restart-status", post(market_workspace::control))
+        .route("/_ctl/process/uninstall", post(self_update::control_process_uninstall))
         .route(PROCESS_SHUTDOWN_PATH, post(self_update::control_process_shutdown))
         .route("/web-api/market/workspace", get(market_workspace::view))
         .route("/web-api/market/upgrade-policy", post(market_workspace::upgrade_policy))
@@ -735,6 +737,8 @@ pub fn app_router(state: ServerState) -> Router {
             get(openai_cli_oauth_callback),
         )
         .route("/web-api/context", get(web_runtime_context))
+        .route("/web-api/owner/backup",post(market_workspace::owner_export))
+        .route("/web-api/lifecycle/:path",post(lifecycle::local))
         .route("/web-api/debug/*path", axum::routing::any(debug_api))
         .route("/web-api/usage/overview", get(usage_overview))
         .route("/web-api/usage/trends", get(usage_trends))
@@ -1042,6 +1046,15 @@ async fn verify_router_ingress(
 ) -> Response {
     use crate::clients::router::ingress::{INGRESS_CONTEXT_HEADER, INGRESS_SIGNATURE_HEADER};
 
+    if state.is_shutting_down()
+        || (state.lifecycle_stopping()
+            && !matches!(
+                request.uri().path(),
+                PROCESS_SHUTDOWN_PATH | "/_ctl/process/uninstall"
+            ))
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Client is stopping").into_response();
+    }
     let transport_request_id = new_transport_request_id();
     request
         .extensions_mut()
@@ -7141,6 +7154,15 @@ async fn web_runtime_context(
     if state.market_workspace.management_locked() && !tenant {
         return Err(ApiError::forbidden("Client is rented"));
     }
+    let can_manage_process = !tenant
+        && config.has_registered_router_identity()
+        && (lifecycle::interactive_owner(&state, &headers).await
+            || principal.source == session::WebPrincipalSource::Router
+                && config
+                    .owner
+                    .email
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(principal.user_email())));
     let leased_role = tenant.then_some("tenant");
     let language = state.ui_settings.read().await.language().to_owned();
     let commands: Vec<_> = contract
@@ -7149,7 +7171,7 @@ async fn web_runtime_context(
         .filter(|cmd| !tenant || market_workspace::workspace_command(&cmd.name))
         .collect();
     Ok(Json(json!({
-        "mode": "local-admin","workspaceRole":leased_role,
+        "mode": "local-admin","workspaceRole":leased_role,"canManageProcess":can_manage_process,
         "localOwner":principal.source == session::WebPrincipalSource::LocalOwner, "leaseId":grant.as_ref().map(|g|&g.lease_id),
         "marketListed": listed_owner.is_some(), "leaseExpiresAt":grant.as_ref().map(|g|g.expires_at),
         // Only the tenant sees whom the lease signs in; the owner never learns it here.
