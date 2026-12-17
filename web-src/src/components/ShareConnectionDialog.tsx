@@ -16,7 +16,6 @@ import {
 import { Input } from "@/components/ui/input";
 import { copyText } from "@/lib/clipboard";
 import { useShareConnectInfoQuery } from "@/lib/query/share";
-import { requestRouterEmailCode } from "@/lib/routerAuth";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import { useIsTenant } from "@/lib/workspaceScope";
 import type { ConnectInfo, ShareRecord } from "@/lib/api/share";
@@ -111,7 +110,6 @@ export function ShareConnectionDialog({
                 diagnose={diagnose}
                 info={info}
                 snippet={snippet}
-                ownerEmail={share.ownerEmail}
                 close={close}
               />
             </>
@@ -128,7 +126,6 @@ function ConnectionPanel({
   diagnose,
   info,
   snippet,
-  ownerEmail,
   close,
 }: {
   info: ConnectInfo;
@@ -136,15 +133,12 @@ function ConnectionPanel({
   diagnostics?: ReactNode;
   diagnose?: boolean;
   snippet: Snippet;
-  ownerEmail: string;
   close: () => void;
 }) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
   const [key, setKey] = useState("");
-  const [task, setTask] = useState<Task>();
-  const [code, setCode] = useState("");
-  const [seconds, setSeconds] = useState(0);
+  const [shareScoped, setShareScoped] = useState(false);
   const [error, setError] = useState("");
   const [test, setTest] = useState<ConnectionResult>();
   const [catalog, setCatalog] = useState<NonNullable<ConnectionResult["apps"]>[number]>();
@@ -181,12 +175,6 @@ function ConnectionPanel({
       window.removeEventListener("blur", hide);
     };
   }, [key]);
-  useEffect(() => {
-    if (!seconds) return;
-    const timer = setTimeout(() => setSeconds(seconds - 1), 1000);
-    return () => clearTimeout(timer);
-  }, [seconds]);
-
   async function copy(text: string) {
     try {
       await copyText(text);
@@ -196,32 +184,14 @@ function ConnectionPanel({
     }
   }
 
-  async function sendCode() {
-    setBusy(true);
-    setError("");
-    try {
-      const result = await requestRouterEmailCode(ownerEmail, {
-        clientWeb: true,
-      });
-      setSeconds(result.cooldownSecs || 60);
-      toast.success(t("server.auth.clientWeb.codeSent"));
-    } catch {
-      setError(t("connection.emailFailed"));
-    } finally {
-      setBusy(false);
-    }
-  }
-
   function selectTab(next: typeof tab) {
     setTab(next);
     setKey("");
-    setTask(undefined);
-    setCode("");
     setError("");
     if (next === "models" && !catalog) void run("models");
   }
 
-  async function run(next: Task, proof?: string) {
+  async function run(next: Task) {
     if (busy) return;
     setBusy(true);
     setError("");
@@ -230,13 +200,8 @@ function ConnectionPanel({
     request.current = controller;
     try {
       const action = next === "models" || next === "refresh" || next === "test" ? next : "key";
-      const data = await connectionAction(info, snippet.app, action, controller.signal, proof);
-      if (data.requiresVerification) {
-        setTask(next);
-        return;
-      }
-      setTask(undefined);
-      setCode("");
+      const data = await connectionAction(info, snippet.app, action, controller.signal);
+      if (action === "key") setShareScoped(data.shareScoped === true);
       if (action === "test") setTest(data);
       else if (action !== "key")
         setCatalog(
@@ -251,15 +216,8 @@ function ConnectionPanel({
       else if (next === "shell" || next === "curl")
         await copy(configuration(info, snippet, data.apiToken)[next]);
       else await copy(data.apiToken);
-    } catch (err) {
-      if (!controller.signal.aborted)
-        setError(
-          t(
-            proof && err instanceof Error && err.message === "400"
-              ? "connection.invalid"
-              : "connection.unavailable",
-          ),
-        );
+    } catch {
+      if (!controller.signal.aborted) setError(t("connection.unavailable"));
     } finally {
       if (!controller.signal.aborted) setBusy(false);
     }
@@ -331,43 +289,8 @@ function ConnectionPanel({
                 </Button>
                 {copyButton(t("common.copy") + " API Key", () => void run("copy"))}
               </div>
-              <p className="mt-1 text-xs text-muted-foreground">{t("connection.secret")}</p>
+              <p className="mt-1 text-xs text-muted-foreground">{t(shareScoped ? "connection.shareSecret" : "connection.secret")}</p>
             </div>
-          )}
-          {task && (
-            <form
-              className="grid gap-2 rounded-lg border border-input p-3"
-              onSubmit={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                void run(task, code.trim());
-              }}
-            >
-              <p className="break-all">{t("connection.verify", { email: ownerEmail })}</p>
-              <div className="flex gap-2">
-                <Input
-                  autoFocus
-                  className="min-w-0 border-input focus-visible:ring-inset"
-                  autoComplete="one-time-code"
-                  inputMode="numeric"
-                  placeholder={t("server.auth.clientWeb.verificationCode")}
-                  value={code}
-                  maxLength={6}
-                  onChange={(e) => setCode(e.target.value)}
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={busy || seconds > 0}
-                  onClick={() => void sendCode()}
-                >
-                  {seconds ? seconds + "s" : t("server.auth.clientWeb.sendCode")}
-                </Button>
-              </div>
-              <Button type="submit" disabled={busy || !/^\d{6}$/.test(code)}>
-                {t("connection.continue")}
-              </Button>
-            </form>
           )}
           {error && (
             <p role="alert" className="text-destructive">

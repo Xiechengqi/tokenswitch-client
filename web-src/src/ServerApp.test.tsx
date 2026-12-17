@@ -40,6 +40,7 @@ async function mount(role: WorkspaceRole, bundles: typeof bundle[] = [], shares:
       case "/web-api/context":
         return Response.json({
           mode: "local-admin", status: "authenticated",
+          router: { domain: "router.example.test:8443", url: "https://internal.example.test" },
           workspaceRole: tenant ? "tenant" : null, leaseId: tenant ? "lease-1" : null,
           runtime: { language: "en", enableWebTerminal: true },
         });
@@ -168,6 +169,7 @@ describe("Client console role parity", () => {
       { ...bundle, id: "d", name: "Delta" },
     ]);
     expect(container.querySelector('main a img')?.getAttribute("src")).toBe("./favicon.png");
+    expect(container.querySelector("main a")?.getAttribute("href")).toBe("https://router.example.test:8443/");
     const row = container.querySelector(`[role="group"][aria-label="${i18n.t("usage.providerType")}"]`)!;
     const [all, first, second, third] = row.querySelectorAll<HTMLButtonElement>("button");
     expect(all.textContent).toBe(i18n.t("common.all"));

@@ -105,3 +105,17 @@ export function clientWebTerminalUrl(baseUrl: string): string {
     return hash ? `${next}#${hash}` : next;
   }
 }
+
+/** The public Router domain may differ from the internal registration URL. */
+export function routerHome(router?: { domain?: string | null; url?: string | null }): string | undefined {
+  const domain = router?.domain?.trim();
+  const base = router?.url?.trim();
+  try {
+    const protocol = base?.startsWith("http://") ? "http:" : "https:";
+    const url = new URL(domain ? `${protocol}//${domain}` : base || "");
+    if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return;
+    return url.origin + "/";
+  } catch {
+    return;
+  }
+}

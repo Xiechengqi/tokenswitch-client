@@ -58,6 +58,7 @@ export interface WebRuntimeCommand {
 
 export interface WebRuntimeContext {
   localOwner?: boolean;
+  canManageProcess?: boolean;
   leaseId?: string;
   openUrl?: string;
   marketListed?: boolean;

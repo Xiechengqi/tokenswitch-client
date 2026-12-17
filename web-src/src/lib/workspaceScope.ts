@@ -20,6 +20,8 @@ export interface WorkspaceScopeValue {
   marketListed?: boolean;
   configDir?: string;
   passwordConfigured?: boolean;
+  routerHome?: string;
+  canManageProcess?: boolean;
 }
 
 export const OWNER_SCOPE: WorkspaceScopeValue = { role: "owner", commands: null };

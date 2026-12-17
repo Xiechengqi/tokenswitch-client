@@ -26,6 +26,9 @@ const DialogOverlay = React.forwardRef<
   return (
     <DialogPrimitive.Overlay
       ref={ref}
+      // Give touch hit testing a clickable backdrop even in narrow gutters.
+      // Radix handles dismissal and chooses the topmost dialog.
+      onClick={() => {}}
       className={cn(
         "fixed inset-0 bg-black/50 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
         zIndexMap[zIndex],
@@ -76,10 +79,6 @@ const DialogContent = React.forwardRef<
         <DialogPrimitive.Content
           ref={ref}
           className={cn(variantClass, zIndexMap[zIndex], className)}
-          onInteractOutside={(e) => {
-            // 防止点击遮罩层关闭对话框
-            e.preventDefault();
-          }}
           {...props}
         >
           {children}

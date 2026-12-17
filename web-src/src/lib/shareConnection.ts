@@ -5,7 +5,7 @@ export type App = "codex" | "claude" | "gemini";
 export type Action = "key" | "models" | "refresh" | "test";
 export type Snippet = ConnectInfo["snippets"][number];
 export type ConnectionResult = {
-  requiresVerification?: boolean;
+  shareScoped?: boolean;
   apiToken?: string;
   apps?: { app: App; state: string; models: { id: string }[] }[];
   success?: boolean;
@@ -71,7 +71,6 @@ export async function connectionAction(
   app: App,
   action: Action,
   signal: AbortSignal,
-  code?: string,
 ) {
   const actor = readRouterAccessToken();
   const response = await routerAuthFetch("/web-api/router/share-connection", {
@@ -85,7 +84,6 @@ export async function connectionAction(
       subdomain: info.subdomain,
       app,
       action,
-      code,
     }),
   });
   if (!response.ok) throw new Error(String(response.status));

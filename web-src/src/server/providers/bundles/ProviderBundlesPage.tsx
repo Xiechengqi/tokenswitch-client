@@ -135,7 +135,7 @@ export function ProviderBundlesPage({
     url.searchParams.delete("editBundle");
     window.history.replaceState(window.history.state, "", url);
   }, [bundlesQuery.data]);
-  const { role, leaseId } = useWorkspaceScope();
+  const { role, leaseId, routerHome } = useWorkspaceScope();
   // The Router tracks the first usable Provider independently of Share setup.
   useEffect(() => {
     if (role === "tenant" && leaseId && bundlesQuery.isSuccess &&
@@ -337,12 +337,12 @@ export function ProviderBundlesPage({
       <div className="sticky top-0 z-30 mb-3 shrink-0 bg-background/95 backdrop-blur-md">
         <div className="flex min-h-14 items-center gap-1 sm:gap-3">
           <a
-            href="https://tokenswitch.org"
+            href={routerHome}
             target="_blank"
             rel="noreferrer"
             className="shrink-0 rounded-lg focus-visible:outline-primary"
           >
-            <img src="./favicon.png" alt="TokenSwitch Client" className="size-7 sm:size-8" />
+            <img src="./favicon.png" alt="TokenSwitch Router" className="size-7 sm:size-8" />
           </a>
           {toolbarActions}
           <div className="ml-auto flex shrink-0 items-center gap-1">

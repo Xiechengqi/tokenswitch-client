@@ -11,13 +11,11 @@ vi.mock("@/lib/api/auth", () => ({ isRemoteWebMode: () => true }));
 const auth = vi.hoisted(() => ({
   actor: "session",
   send: vi.fn(),
-  email: vi.fn(),
 }));
 vi.mock("@/lib/routerAuth", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/routerAuth")>()),
   readRouterAccessToken: () => auth.actor,
   routerAuthFetch: auth.send,
-  requestRouterEmailCode: auth.email,
 }));
 const host = "alpha--client";
 const base = "https://alpha--client.example.com";
@@ -107,6 +105,18 @@ it("uses the saved app URL, separates the public link and quotes shell secrets",
   expect(configuration(info, info.snippets[0]).toml).toContain(base + "/v1/models");
   expect(configuration(info, info.snippets[1], "a'b").shell).toContain("'a'\\''b'");
 });
+it("dismisses the connection dialog only when clicking outside its content", async () => {
+  await render();
+  const content = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  const overlay = content.previousElementSibling as HTMLElement;
+  for (const target of [content, overlay]) {
+    await act(async () => {
+      target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      target.click();
+    });
+    expect(close).toHaveBeenCalledTimes(target === content ? 0 : 1);
+  }
+});
 it("never requests a key on mount and clears it when changing apps", async () => {
   await render();
   expect(auth.send).not.toHaveBeenCalled();
@@ -145,31 +155,18 @@ it("isolates diagnostics, secrets and model results across app switches", async 
   expect(document.body.textContent).not.toContain("visible-only");
 });
 
-it("continues the original copy after a single-use code without changing session", async () => {
+it("copies a Share key using only the existing session", async () => {
   await render();
-  auth.send
-    .mockResolvedValueOnce(Response.json({ requiresVerification: true }))
-    .mockResolvedValueOnce(Response.json({ apiToken: "verified-key" }));
-  auth.email.mockResolvedValueOnce({ cooldownSecs: 60 });
+  auth.send.mockResolvedValueOnce(Response.json({ apiToken: "verified-key", shareScoped: true }));
   await act(async () => button(i18n.t("common.copy") + " API Key").click());
-  expect(copy).not.toHaveBeenCalled();
-  await act(async () => button(i18n.t("server.auth.clientWeb.sendCode")).click());
-  expect(auth.email).toHaveBeenCalledWith(share.ownerEmail, {
-    clientWeb: true,
-  });
-  const input = document.querySelector("input")!;
-  expect(document.activeElement).toBe(input);
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "123456");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  await act(async () => button("Verify and continue").click());
-  const [path, init] = auth.send.mock.calls[1];
+  expect(auth.send).toHaveBeenCalledTimes(1);
+  expect(document.querySelector('[autocomplete="one-time-code"]')).toBeNull();
+  expect(document.body.textContent).toContain(i18n.t("connection.shareSecret"));
+  const [path, init] = auth.send.mock.calls[0];
   expect(path).toBe("/web-api/router/share-connection");
   expect(JSON.parse(init.body)).toEqual({
     action: "key",
     app: "codex",
-    code: "123456",
     shareId: info.shareId,
     subdomain: host,
   });

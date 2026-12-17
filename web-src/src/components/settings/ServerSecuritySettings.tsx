@@ -23,7 +23,6 @@ export function ServerSecuritySettings({
   const [busy, setBusy] = useState(false);
 
   const [confirmation, setConfirmation] = useState("");
-  const [verify, setVerify] = useState(false);
   async function change(disable = false) {
     const trimmedNew = newPassword.trim();
     if (!disable && Array.from(trimmedNew).length < 8) {
@@ -56,7 +55,6 @@ export function ServerSecuritySettings({
       );
       window.dispatchEvent(new CustomEvent(SERVER_AUTH_EXPIRED_EVENT));
     } catch (reason) {
-      setVerify(true);
       toast.error(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setBusy(false);
@@ -156,21 +154,6 @@ export function ServerSecuritySettings({
           </Button>
         )}
       </form>
-      {verify && (
-        <p role="alert" className="text-sm">
-          {t("activation.required")}
-        </p>
-      )}
-      {isRemoteWebMode() && !prompt && (
-        <a
-          className="text-sm underline"
-          target="_blank"
-          rel="noopener noreferrer"
-          href="/?verify-password=1"
-        >
-          {t("activation.verify")}
-        </a>
-      )}
     </section>
   );
 }

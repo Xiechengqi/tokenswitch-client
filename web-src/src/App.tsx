@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import { EmbeddedModelPolicy, policyEmbedTarget } from "@/server/providers/bundles/EmbeddedModelPolicy";
 import ServerApp from "@/ServerApp";
 import i18n, { normalizeLanguage } from "@/i18n";
-import { isEmbeddedServerView } from "@/lib/serverView";
+import { isEmbeddedServerView, routerHome } from "@/lib/serverView";
 import { ClientWebLoginPage } from "@/components/ClientWebLoginPage";
 import { LoginPanel } from "@/components/LoginPanel";
 import { Button } from "@/components/ui/button";
@@ -17,7 +17,29 @@ import { PasswordPrompt } from "@/components/PasswordPrompt";
 import { clearEmbeddedSession, initializeEmbeddedAuth, isTenantWindow, reportTenantReady } from "@/lib/embeddedAuth";
 import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/workspaceScope";
 
+import { CLIENT_STOPPING, type ClientResult } from "@/lib/clientLifecycle";
+import { ClientStopResult } from "@/components/settings/ClientLifecycleSettings";
+import { initializeClientBinding } from "@/lib/clientBinding";
+import { usingApiToken } from "@/lib/routerAuth";
+
 export default function App() {
+  const [result, setResult] = useState<{ operation: ClientResult; home?: string }>();
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    function stopped(event: Event) {
+      const { home, ...operation } = (event as CustomEvent<ClientResult & { home?: string }>).detail;
+      setResult({ operation, home });
+      queryClient.clear();
+      writeToken(null);
+      if (isRemoteWebMode()) clearRouterSessionTokens();
+    }
+    window.addEventListener(CLIENT_STOPPING, stopped);
+    return () => window.removeEventListener(CLIENT_STOPPING, stopped);
+  }, [queryClient]);
+  return result ? <ClientStopResult result={result.operation} home={result.home} /> : <ClientConsole />;
+}
+
+function ClientConsole() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [policyTarget] = useState(policyEmbedTarget);
@@ -30,6 +52,7 @@ export default function App() {
   const loadContext = useCallback(async (background = false) => {
     const current = ++generation.current;
     try {
+      if (isRemoteWebMode() && !isTenantWindow()) await initializeClientBinding();
       await initializeEmbeddedAuth();
       const next = await getWebRuntimeContext();
       if (current === generation.current) {
@@ -125,6 +148,7 @@ export default function App() {
     if (context?.workspaceRole === "tenant")
       return {
         role: "tenant",
+        routerHome: routerHome(context.router),
         commands: new Set(context.commands?.map((c) => c.name)),
         leaseId: context.leaseId,
         configDir: context.runtime?.configDir,
@@ -133,6 +157,8 @@ export default function App() {
       };
     return {
       ...OWNER_SCOPE,
+      canManageProcess: context?.canManageProcess === true && (!isRemoteWebMode() || !usingApiToken()),
+      routerHome: routerHome(context?.router),
       marketListed: context?.marketListed,
       configDir: context?.runtime?.configDir,
       passwordConfigured: context?.auth?.methods?.includes("password"),

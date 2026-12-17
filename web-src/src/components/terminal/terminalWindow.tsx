@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Contrast, Maximize2, Minimize2, Minus, Pin, RotateCcw, TerminalSquare, X } from "lucide-react";
 import { useWindowBounds, workArea, type Rect } from "./useWindowBounds";
@@ -92,7 +92,6 @@ export function TerminalWindow({
   const [layout, set] = useState(readLayout);
   const [settings, show] = useState(false);
   const [hosted, setHosted] = useState(false);
-  const root = useRef<HTMLDivElement>(null);
   const bounds = workArea();
   const saved =
     layout.rect && layout.ratio
@@ -153,17 +152,10 @@ export function TerminalWindow({
     function outside(e: PointerEvent) {
       if (!(e.target instanceof Element)) return;
       if (!e.target.closest("[data-term-settings]")) show(false);
-      if (
-        !bare &&
-        !layout.pinned &&
-        !root.current?.contains(e.target) &&
-        !e.target.closest('[data-terminal-launch],[role="dialog"],[role="alertdialog"]')
-      )
-        onMinimize?.(true);
     }
     document.addEventListener("pointerdown", outside, true);
     return () => document.removeEventListener("pointerdown", outside, true);
-  }, [minimized, layout.pinned, bare, onMinimize]);
+  }, [minimized]);
   function control(key: string, icon: ReactNode, run: () => void, pressed?: boolean) {
     return (
       <button
@@ -187,8 +179,14 @@ export function TerminalWindow({
   );
   return (
     <>
+      {!bare && !minimized && !layout.pinned && (
+        <div
+          className="fixed inset-0 z-[37]"
+          aria-hidden="true"
+          onClick={onClose}
+        />
+      )}
       <div
-        ref={root}
         className={"ts-terminal" + (bare ? " bare" : "")}
         role={bare ? undefined : "dialog"}
         aria-label={t("terminal.title")}

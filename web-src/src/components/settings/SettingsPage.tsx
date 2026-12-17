@@ -46,6 +46,7 @@ import { ProviderRuntimeDefaultsPanel } from "@/components/settings/ProviderRunt
 import { UsageDashboard } from "@/components/usage/UsageDashboard";
 import { LogConfigPanel } from "@/components/settings/LogConfigPanel";
 import { ApiManagementPanel } from "@/components/settings/ApiManagementPanel";
+import { ClientLifecycleSettings } from "./ClientLifecycleSettings";
 import { ServerSecuritySettings } from "@/components/settings/ServerSecuritySettings";
 import { ServerUpgradePolicySettings } from "@/components/settings/ServerUpgradePolicySettings";
 import { ServerVersionSettings } from "@/components/settings/ServerVersionSettings";
@@ -356,6 +357,7 @@ export const SettingsPage = forwardRef<
                       <ServerStorageSettings />
                     )}
                     <ServerUpgradePolicySettings />
+                    {!tenant && scope.canManageProcess && <ClientLifecycleSettings />}
                   </motion.div>
                 ) : (
                   <p className="text-sm text-muted-foreground">

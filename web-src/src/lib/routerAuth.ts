@@ -1,3 +1,4 @@
+import { clientBindingHeaders } from "./clientBinding";
 import { isProviderUnauthorized } from "./providerErrors";
 import {
   isTenantWindow,
@@ -382,6 +383,10 @@ function authBearerHeaders(): Record<string, string> {
   return token ? { authorization: `Bearer ${token}` } : {};
 }
 
+export function usingApiToken(): boolean {
+  return !embeddedSessionToken() && readAuthState().authProvider === "apiToken";
+}
+
 export function readRouterAccessToken(): string | null {
   const embedded = embeddedSessionToken();
   if (embedded || isTenantWindow()) return embedded;
@@ -401,6 +406,7 @@ async function fetchWithAuth(
 ): Promise<Response> {
   const headers = new Headers(init.headers || {});
   if (clientRequestUrl(input).pathname.startsWith("/web-api/")) {
+    Object.entries(clientBindingHeaders()).forEach(([key, value]) => headers.set(key, value));
     Object.entries(await embeddedAuthHeaders()).forEach(([key, value]) => headers.set(key, value));
   }
   // An embedded session may be a tenant on a previously owner-managed host.
@@ -421,7 +427,7 @@ async function refreshAccessToken(): Promise<boolean> {
       if (state.authProvider === "password") {
         const response = await fetch("/web-api/auth/password/refresh", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { ...clientBindingHeaders(), "content-type": "application/json" },
           body: JSON.stringify({
             refreshToken: state.refreshToken,
           }),
@@ -438,7 +444,7 @@ async function refreshAccessToken(): Promise<boolean> {
       if (await applyRefreshResponse(response)) return true;
       const clientWebResponse = await fetch("/web-api/auth/session/refresh", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...clientBindingHeaders(), "content-type": "application/json" },
         body: JSON.stringify({
           refreshToken: state.refreshToken,
         }),
@@ -493,7 +499,7 @@ export async function loginWithWebPassword(password: string): Promise<void> {
   await applyPasswordAuthResponseOrThrow(
     await fetch("/web-api/auth/password/login", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { ...clientBindingHeaders(), "content-type": "application/json" },
       body: JSON.stringify({ password }),
     }),
   );
@@ -578,7 +584,7 @@ export async function requestRouterEmailCode(
   if (options?.clientWeb) {
     const response = await fetch("/web-api/auth/email/request-code", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { ...clientBindingHeaders(), "content-type": "application/json" },
       body: JSON.stringify({ email: normalizedEmail }),
     });
     return parseJsonResponse(response);
@@ -633,7 +639,7 @@ export async function verifyRouterEmailCode(
     : await ensureAuthDeviceIdentity();
   const response = await fetch(endpoint, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { ...(options?.clientWeb ? clientBindingHeaders() : {}), "content-type": "application/json" },
     body: JSON.stringify({
       email: email.trim().toLowerCase(),
       code: code.trim(),
