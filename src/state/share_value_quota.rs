@@ -33,7 +33,11 @@ mod conversion;
 mod initialization;
 mod tariff;
 pub(crate) use initialization::{InitializedShareSnapshot, ValueUsageInitializationRequest};
-fn scope(config: &ServerConfig, share_id: &str, email: &str) -> anyhow::Result<ledger::Scope> {
+pub(super) fn scope(
+    config: &ServerConfig,
+    share_id: &str,
+    email: &str,
+) -> anyhow::Result<ledger::Scope> {
     let identity = config
         .registered_router_identity()
         .context("VALUE_QUOTA_ROUTER_BINDING_REQUIRED")?;

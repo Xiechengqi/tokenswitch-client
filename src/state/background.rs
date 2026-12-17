@@ -1256,6 +1256,25 @@ pub fn spawn_share_edit_event_listener(state: ServerState) {
 }
 
 pub fn spawn_account_quota_refresh(state: ServerState) {
+    let weak = Arc::downgrade(&state);
+    let mut shutdown = state.subscribe_shutdown();
+    tokio::spawn(async move {
+        loop {
+            {
+                let Some(state) = weak.upgrade() else {
+                    break;
+                };
+                if state.is_shutting_down() {
+                    break;
+                }
+                state.refresh_openai_accounts().await;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = sleep(Duration::from_secs(60)) => {}
+            }
+        }
+    });
     tokio::spawn(async move {
         let mut previous_expiry_scan_ms = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
         state

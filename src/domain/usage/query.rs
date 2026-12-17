@@ -4,6 +4,8 @@ use serde::Serialize;
 
 use crate::domain::providers::model::{AppKind, ProviderType};
 
+pub(crate) mod openai_account;
+
 use super::store::{UsageLog, UsageOutcome, UsageRecordKind, UsageState, UsageStore};
 
 #[derive(Debug, Clone, Default)]
@@ -1234,6 +1236,55 @@ mod tests {
             ..UsageLogContext::default()
         });
         log
+    }
+
+    #[test]
+    fn openai_account_reports_utc_boundaries_coverage_and_cached_tokens() {
+        let log = |id: &str, at: u128| {
+            let mut log = usage_log(AppKind::Codex, id, at);
+            log.profile_id = Some("codex.openai_api_key".into());
+            log.actual_model = Some("text-model".into());
+            log.usage_state = UsageState::Observed;
+            log.cache_creation_tokens = None;
+            log
+        };
+        let mut unpriced = log("unpriced", 201);
+        unpriced.actual_model = Some("unknown".into());
+        let mut probe = log("probe", 202);
+        probe.is_health_check = true;
+        let mut other = log("other", 203);
+        other.profile_id = Some("codex.openai_oauth".into());
+        let store = UsageStore {
+            logs: vec![
+                log("too-early", 99),
+                log("month", 100),
+                log("today", 200),
+                unpriced,
+                probe,
+                other,
+                log("future", 205),
+            ],
+            ..UsageStore::default()
+        };
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/share-value-pricing-v1.json"
+        ))
+        .unwrap();
+        let snapshot = serde_json::from_value(fixture["snapshot"].clone()).unwrap();
+        let view = serde_json::to_value(
+            store
+                .openai_account_usage(100, 200, 204, Some(&snapshot))
+                .unwrap(),
+        )
+        .unwrap();
+        let row = &view["surface-provider"];
+        assert_eq!(row["month"]["requests"], 3);
+        assert_eq!(row["today"]["tokens"], 36);
+        assert_eq!(row["today"]["pricedRequests"], 1);
+        assert_eq!(row["today"]["estimatedUsd"], 0.0001059);
+        let view =
+            serde_json::to_value(store.openai_account_usage(100, 200, 204, None).unwrap()).unwrap();
+        assert!(view["surface-provider"]["month"]["estimatedUsd"].is_null());
     }
 
     #[test]

@@ -1755,6 +1755,17 @@ pub(in crate::api) async fn test_provider_inner(
         match request.send().await {
             Ok(mut response) => {
                 let status = response.status().as_u16();
+                state.observe_openai_api(
+                    &execution.plan,
+                    actual_model.as_deref(),
+                    response.headers(),
+                    if stream && response.status().is_success() {
+                        0
+                    } else {
+                        status
+                    },
+                    &[],
+                );
                 network_status_code = Some(status);
                 network_latency_ms = Some(started.elapsed().as_millis());
                 if !response.status().is_success() {
@@ -1765,6 +1776,13 @@ pub(in crate::api) async fn test_provider_inner(
                     .await
                     {
                         Ok(body) => {
+                            state.observe_openai_api(
+                                &execution.plan,
+                                actual_model.as_deref(),
+                                response.headers(),
+                                status,
+                                &body,
+                            );
                             let class = if execution.driver_is("oauth.grok_responses") {
                                 proxy::classify_grok_error(
                                     response.status(),
@@ -1795,6 +1813,15 @@ pub(in crate::api) async fn test_provider_inner(
                                 stored.app,
                                 &String::from_utf8_lossy(&body),
                             );
+                            if completed {
+                                state.observe_openai_api(
+                                    &execution.plan,
+                                    None,
+                                    response.headers(),
+                                    status,
+                                    &[],
+                                );
+                            }
                             network_stream_completed = Some(completed);
                             if !completed {
                                 network_error = Some(

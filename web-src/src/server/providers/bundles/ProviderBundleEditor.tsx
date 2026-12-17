@@ -1,3 +1,4 @@
+import { OpenAiApiAccount } from "./OpenAiApiAccount";
 import { draftModelSummary, providerChangeWarnings } from "./modelPolicySummary";
 import { ProviderDiagnosticsSection } from "./ProviderDiagnosticsSection";
 import { ProviderFeaturesSection } from "./ProviderFeaturesSection";
@@ -956,7 +957,13 @@ function ActiveProviderBundleEditor({
               codexDriverOptions={codexDriverOptions}
               grokDriverOptions={grokDriverOptions}
             />
-            {draft.familyId === "family.workbuddy_oauth" ? (
+            {draft.familyId === "family.openai_api_key" ? (
+              <OpenAiApiAccount
+                resource={persisted && savedBundle?.id === draft.id && savedBundle?.familyId === draft.familyId
+                  ? savedBundle.surfaces.codex : undefined}
+                changed={Object.values(draft.secrets).some(secret => !!secret.value.trim() || secret.clear)}
+              />
+            ) : draft.familyId === "family.workbuddy_oauth" ? (
               <WorkBuddyAccountOps
                 bound={boundBuddy}
                 loading={accountsQuery.isPending}

@@ -1318,13 +1318,9 @@ fn static_credential_slot_allowed(execution: &ProviderExecution, slot: &str) -> 
                 | "/settingsConfig/env/API_KEY"
                 | "/settingsConfig/env/AWS_BEARER_TOKEN_BEDROCK"
         ),
-        crate::domain::providers::model::AppKind::Codex => matches!(
-            slot,
-            "/settingsConfig/auth/OPENAI_API_KEY"
-                | "/settingsConfig/env/OPENAI_API_KEY"
-                | "/settingsConfig/env/CODEX_API_KEY"
-                | "/settingsConfig/env/API_KEY"
-        ),
+        crate::domain::providers::model::AppKind::Codex => {
+            crate::domain::providers::static_auth::codex_static_slot(slot)
+        }
         crate::domain::providers::model::AppKind::Gemini => matches!(
             slot,
             "/settingsConfig/env/GEMINI_API_KEY"

@@ -27,6 +27,24 @@ pub(crate) use reprice::{reprice_due, reprice_page};
 pub(crate) use resource_tasks::attach_task;
 pub(crate) use tariff::{activate_due_tariff, model_coverage, schedule_tariff};
 
+/// Diagnostics only. Reading a report must never activate a pending tariff.
+pub(crate) fn reporting_snapshot(
+    dir: &Path,
+    scope: &Scope,
+) -> anyhow::Result<Option<Arc<PricingSnapshot>>> {
+    let conn = open_database(&database_path(dir), true)?;
+    let revision: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key=?1",
+            [tariff::active_key(scope)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    revision
+        .map(|rev| cached_snapshot(&conn, &scope.router_url, &scope.installation_id, &rev))
+        .transpose()
+}
+
 pub(crate) fn resource_tariff_ready(dir: &Path, scope: &Scope) -> anyhow::Result<bool> {
     let Some(revision) = active_revision(dir, scope)? else {
         return Ok(false);

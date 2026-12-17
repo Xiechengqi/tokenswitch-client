@@ -470,6 +470,18 @@ async fn web_invoke_dispatch(
                 .map_err(map_provider_command_error)?;
             Ok(json!(snapshot))
         }
+        "openai_api_account" => {
+            use crate::state::openai_account::{Action, Command};
+            require_web_admin_session(state, headers).await?;
+            let request: Command = serde_json::from_value(args)
+                .map_err(|_| ApiError::bad_request("invalid OpenAI account request"))?;
+            if request.action != Action::Status {
+                require_provider_write_contract(state, headers)?;
+            }
+            Box::pin(state.openai_account_command(request))
+                .await
+                .map_err(ApiError::bad_request)
+        }
         "manage_ollama_device" => {
             use crate::state::ollama_device::OllamaDeviceAction;
             require_web_admin_session(state, headers).await?;

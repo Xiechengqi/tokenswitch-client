@@ -10,6 +10,7 @@ pub mod model;
 pub mod model_routing;
 pub mod ollama_cloud;
 pub mod ollama_device;
+pub(crate) mod openai_account;
 pub mod presentation;
 pub mod probe;
 pub mod registry;

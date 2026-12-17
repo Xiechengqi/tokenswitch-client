@@ -168,6 +168,7 @@ mod in_flight;
 mod model_filters;
 mod muse_web;
 pub mod ollama_device;
+pub(crate) mod openai_account;
 mod provider_bundle;
 pub(crate) mod provider_model_menu;
 mod share_capability;
@@ -1082,6 +1083,7 @@ pub struct ServerStateInner {
     coding_plan_quota_refreshes:
         Mutex<BTreeMap<CodingPlanQuotaCacheKey, Weak<CodingPlanQuotaRefreshFlight>>>,
     coding_plan_quota_http_client: reqwest::Client,
+    openai_accounts: openai_account::Accounts,
     ollama_cloud_cache: Mutex<OllamaCloudCache>,
     ollama_cloud_refreshes: Mutex<BTreeMap<OllamaCloudCacheKey, Weak<OllamaCloudRefreshFlight>>>,
     ollama_cloud_client: RwLock<OllamaCloudClient>,
@@ -7719,6 +7721,7 @@ impl ServerStateInner {
             coding_plan_quota_cache: Mutex::new(CodingPlanQuotaCache::default()),
             coding_plan_quota_refreshes: Mutex::new(BTreeMap::new()),
             coding_plan_quota_http_client,
+            openai_accounts: openai_account::Accounts::default(),
             ollama_cloud_cache: Mutex::new(OllamaCloudCache::default()),
             ollama_cloud_refreshes: Mutex::new(BTreeMap::new()),
             ollama_cloud_client: RwLock::new(ollama_cloud_client),
@@ -9086,7 +9089,13 @@ impl ServerStateInner {
         *self.web_session_http_client.write().await = web_session_http_client;
         *self.config.write().await = config;
         finish_step("publish_config");
-        *self.providers.write().await = providers;
+        {
+            let mut current = self.providers.write().await;
+            self.openai_accounts
+                .committed(&self.config_dir, &current, &providers);
+            self.openai_accounts.reset();
+            *current = providers;
+        }
         self.web_session_runtime
             .write()
             .await
@@ -11629,6 +11638,8 @@ impl ServerStateInner {
 
         {
             let mut providers = self.providers.write().await;
+            self.openai_accounts
+                .committed(&self.config_dir, &providers, &candidate);
             *providers = candidate;
             self.ollama_cloud_cache
                 .lock()

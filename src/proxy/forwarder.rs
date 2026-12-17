@@ -4435,6 +4435,13 @@ async fn forward_with_attempt_inner(
         let mut status_code = status.as_u16();
         let mut response_headers = upstream.headers().clone();
         strip_hop_by_hop_response_headers(&mut response_headers);
+        state.observe_openai_api(
+            &execution.plan,
+            final_model.as_deref(),
+            &response_headers,
+            if status.is_success() { 0 } else { status_code },
+            &[],
+        );
         codex::record_quota_response_headers(&state, &execution, &response_headers);
         claude::record_quota_response_headers(
             &state,
@@ -5116,6 +5123,9 @@ async fn forward_with_attempt_inner(
             {
                 Ok(aggregation) => aggregation,
                 Err(mut failure) => {
+                    if let Some(error) = &failure.semantic_failure {
+                        state.observe_openai_terminal(&stored, Some(&error.code));
+                    }
                     if !failure.saw_business_output
                         && failure.semantic_failure.as_ref().is_some_and(|failure| {
                             super::overflow_compact::is_context_length_failure(
@@ -6008,6 +6018,7 @@ async fn forward_with_attempt_inner(
                             | Some(SemanticObservation::ErrorFrame(failure)) => Some(failure),
                             _ => None,
                         } {
+                            state.observe_openai_terminal(&stored, Some(&failure.code));
                             if !pending_chunk_saw_business_output
                                 && super::overflow_compact::is_context_length_failure(
                                     &failure.code,
@@ -7459,6 +7470,15 @@ async fn forward_with_attempt_inner(
             &decoded.body,
             &mut request_context,
         );
+        if !status.is_success() {
+            state.observe_openai_api(
+                &execution.plan,
+                final_model.as_deref(),
+                &response_headers,
+                status_code,
+                &decoded.body,
+            );
+        }
         let mut preserve_content_encoding = decoded.preserve_content_encoding;
         let mut bytes = decoded.body;
         let next_body_retry_stage = if route == ProxyRoute::ClaudeMessages
@@ -7646,6 +7666,7 @@ async fn forward_with_attempt_inner(
             if let SemanticObservation::Failure(failure)
             | SemanticObservation::ErrorFrame(failure) = &observation
             {
+                state.observe_openai_terminal(&stored, Some(&failure.code));
                 if super::overflow_compact::is_context_length_failure(
                     &failure.code,
                     &failure.message,
@@ -7873,6 +7894,9 @@ async fn forward_with_attempt_inner(
         } else {
             bytes
         };
+        if status.is_success() {
+            state.observe_openai_api(&execution.plan, None, &HeaderMap::new(), status_code, &[]);
+        }
         if !status.is_success() && request_context.error_message.is_none() {
             request_context.error_message = codex_probe_error_log(&request_context, status, &bytes);
         }
@@ -11325,6 +11349,13 @@ async fn forward_codex_images_request(
         .await;
     }
     let mut response_headers = upstream.headers().clone();
+    state.observe_openai_api(
+        &execution.plan,
+        final_model.as_deref(),
+        &response_headers,
+        status_code,
+        &[],
+    );
     if let Some(summary) = request_context.image_summary.as_mut() {
         summary.upstream_request_id = response_headers
             .get("x-codex-imagegen-request-id")
@@ -11450,6 +11481,13 @@ async fn forward_codex_images_request(
             status.as_u16(),
             &decoded.body,
             &mut request_context,
+        );
+        state.observe_openai_api(
+            &execution.plan,
+            final_model.as_deref(),
+            &response_headers,
+            status_code,
+            &decoded.body,
         );
         let mut image_window = false;
         if status == StatusCode::TOO_MANY_REQUESTS {
@@ -14392,6 +14430,7 @@ impl ResponsesWebsocketUsageTurn {
     }
 
     async fn finish_terminal(&mut self, terminal: &SemanticTerminal) {
+        record_openai_key_terminal(&self.state, &self.stored, terminal);
         match terminal {
             SemanticTerminal::Success => self.finish(200, "completed", None).await,
             SemanticTerminal::Incomplete => self.finish(200, "incomplete", None).await,
@@ -21841,6 +21880,9 @@ async fn maybe_mark_upstream_rate_limited(
     share_id: Option<&str>,
     model: Option<&str>,
 ) -> Option<codex::RateLimit> {
+    if !status.is_success() {
+        state.observe_openai_api(&execution.plan, model, headers, status.as_u16(), body);
+    }
     if kiro_provider::handle_subscription_throttle(state, execution, status, headers, body).await {
         return None;
     }
@@ -33505,6 +33547,20 @@ fn normalize_bedrock_stream(
     .boxed())
 }
 
+fn record_openai_key_terminal(
+    state: &ServerState,
+    stored: &StoredProvider,
+    terminal: &SemanticTerminal,
+) {
+    match terminal {
+        SemanticTerminal::Success => state.observe_openai_terminal(stored, None),
+        SemanticTerminal::Failure(error) => {
+            state.observe_openai_terminal(stored, Some(&error.code))
+        }
+        SemanticTerminal::Incomplete => {}
+    }
+}
+
 struct StreamForwardState {
     inner: BoxStream<'static, Result<Bytes, StreamReadError>>,
     stored: StoredProvider,
@@ -34278,6 +34334,11 @@ impl StreamForwardState {
             }
         }
 
+        if let Some(terminal) = &semantic_terminal {
+            record_openai_key_terminal(&self.state, &self.stored, terminal);
+        } else if fallback_terminal == Some(UpstreamTerminal::Completed) {
+            self.state.observe_openai_terminal(&self.stored, None);
+        }
         let semantic_rate_limit_failure = semantic_terminal.as_ref().and_then(|terminal| {
             let SemanticTerminal::Failure(failure) = terminal else {
                 return None;

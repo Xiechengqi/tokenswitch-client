@@ -25,6 +25,17 @@ impl StaticAuthCarrier {
     }
 }
 
+pub(crate) fn codex_static_slot(slot: &str) -> bool {
+    matches!(
+        slot,
+        "/settingsConfig/apiKey"
+            | "/settingsConfig/auth/OPENAI_API_KEY"
+            | "/settingsConfig/env/OPENAI_API_KEY"
+            | "/settingsConfig/env/CODEX_API_KEY"
+            | "/settingsConfig/env/API_KEY"
+    )
+}
+
 pub fn static_auth_carrier(
     protocol: UpstreamProtocol,
     scheme: AuthScheme,

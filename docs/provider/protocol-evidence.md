@@ -1,5 +1,13 @@
 # Protocol evidence policy
 
+## 2026-12-17 · 固定 OpenAI API Key 账号、费用和额度
+
+- [官方请求头说明](https://developers.openai.com/api/reference/overview)与 [速率限制](https://developers.openai.com/api/docs/guides/rate-limits) 说明了组织、处理耗时及请求和 Token 窗口。仅采集真实上游响应。模型目录只验证可见性，不能据此确认推理授权或预付余额。
+- [组织身份](https://developers.openai.com/api/reference/resources/admin/subresources/organization/methods/retrieve)与 [项目 Key 详情](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/projects/subresources/api_keys/methods/retrieve) 需要管理权限。详情提供脱敏值、所有者、状态、失效时间及消费上限。绑定需要明确选择项目和 Key 并由服务端复核，禁止仅凭尾号自动关联。
+- [Costs](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs) 已记录 `api_key_ids` 与 `group_by=api_key_id`。使用 UTC 日桶和 `next_page`。Key 和项目返回分组必须与请求一致。美元费用与 [月度硬上限](https://developers.openai.com/api/docs/guides/spend-limits) 的美分单位分别处理。官方拦截状态和实际错误码各自保留。未发现可读取实时预付余额的公开接口。
+- [Usage](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/completions) 的完成请求、图片、网页搜索各自按 Key 聚合。项目速率配置和响应头中的实时剩余量分别展示。单项权限不足不回填零。第三方兼容反代的私有余额协议没有移植。
+- 离线证据位于 `src/clients/openai_account.rs`、`src/domain/providers/openai_account.rs`、`src/domain/usage/query.rs`、`src/state/openai_account.rs` 与 `web-src/src/server/providers/bundles/OpenAiApiAccount.test.tsx`。管理密钥和真实账单尚未联调，状态为 `live_pending`。
+
 ## 2026-12-16 · OpenAI OAuth 显式对话生图测试
 
 同一绑定账号的兼容生图成功，显式对话测试两次收到 HTTP 400。两种请求都使用 `gpt-6.2-sol` 和 `gpt-image-2`。历史记录没有上游错误正文，无法据此确定被拒的字段。修复前的本地回环抓到了管理页对话测试额外发送的 `max_tool_calls=1`，并复现了只有 `detail` 的 400 被误报为缺图。

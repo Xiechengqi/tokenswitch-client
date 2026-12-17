@@ -1,3 +1,4 @@
+import { OpenAiApiSummary } from "./OpenAiApiAccount";
 import { savedModelSummary } from "./modelPolicySummary";
 import { operationResource, supportsConnectivity, supportsModelTest } from "./bundleChecks";
 import {
@@ -54,6 +55,9 @@ import { WorkBuddyCheckinControl } from "@/components/providers/forms/WorkBuddyC
 
 function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
   if (!resource) return null;
+  if (resource.profileId === "codex.openai_api_key" && resource.runtime && resource.credentialConfigured) {
+    return <OpenAiApiSummary resource={resource} />;
+  }
   if (resource.runtime?.codingPlan) {
     return <CodingPlanQuotaFooter resource={resource} inline />;
   }
