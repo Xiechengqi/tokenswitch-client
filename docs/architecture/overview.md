@@ -204,6 +204,8 @@ Server 与 Router 的自动监测固定使用 **Codex → Claude → Gemini**，
 
 Router 主调度 UTC 半小时槽，Server 本地 scheduler 兜底：同一 App/Provider 最近 45 分钟已有相同 health fingerprint 的 Router cycle 结果时不主动探测。两者使用同一 Provider 执行锁；本地先检查时，Router 可复用同 UTC 半小时、同 health fingerprint 的原始 scheduled 结果，保留原测试时间、状态和重试次数，持久化后才通知 Router。手动测试和后续确认不替换已固定的周期结果；等待执行的本地目标和 Router batch 在持锁后重新核对当前选择。既有同接口重试和瞬态失败确认仍可能消耗额外请求，单代表接口不等于强制每槽一次网络调用。
 
+真实流量即健康证据：Router 在当前 UTC 半小时槽内已观察到该 Share 任一到达上游的成功请求（不限 App、模型、账号或任务类型；模型目录、健康端点、count_tokens 等本地应答除外）时，直接把该槽记为请求验证成功并跳过探测。Server 本地兜底同理：最近 45 分钟内，该 App/Provider 直接服务过、或绑定它的任一活跃 Share（不限 App 与 Provider）经过过一次到达上游的成功请求时，不主动探测。成功指非健康检查请求（用户请求与内部补充请求均可）以 2xx 完成、流正常结束（`completed` 或非流式）、未被中断、取消或交付失败；不比对 health fingerprint 或模型。
+
 旧 `testApp` 字段只保留 wire/storage 兼容，不再允许人工指定自动检查接口；Web UI 只读显示自动结果，无探针时显示不支持。旧接口的 Bundle 测试模型不自动迁到新的代表 App；模型优先级为本 App override → 属于本 App 的 Bundle override → 本 App Server 默认值。每 App 的 `modelProbe` 仍服务手动诊断，手动连接测试可逐接口执行，不改变自动调度策略。历史其他接口记录保持真实，不删除或重写为新策略的结果。代表性探测不证明其他未测接口可用；本策略减少重复探测，不消除上游免费模型的全局限流。
 
 手动验证与周期统计分层：受认证的 `/_share-router/share-runtime` 根响应可额外返回 `manualModelHealth`（最新真实手动结果及有效期内最新非正常结果，最多两条）和 Server 当前 `modelHealthDegradedThresholdMs`。证据来自当前代表 App、Provider、测试模型及 health fingerprint 完全匹配的已接受 `tokenswitch-manual` 检查日志，有效期 65 分钟；保留原始检查状态和耗时，不用调度的容错可用状态替代，也不传出错误正文或账号。Router 用它更新独立 `liveModelHealthStatus` 卡片投影，不改写周期槽、热力图、信誉、service readiness、调度或结算。最新非正常结果随同交付，避免断线期间多次成功点击掩盖先前失败。该扩展仅在控制响应根对象，不改变 descriptor 签名或旧契约结构，支持新旧版本交错升级。

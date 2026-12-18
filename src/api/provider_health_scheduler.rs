@@ -383,6 +383,15 @@ async fn recent_router_cycle_covers_provider(
 ) -> bool {
     let providers = state.providers_snapshot().await;
     let plan = providers.runtime_plan(provider.app, &provider.provider.id);
+    // The Router treats any successful request through a Share as health
+    // evidence for that Share, whatever App or Provider served it.
+    let share_ids = {
+        let shares = state.shares.read().await;
+        active_shares_for_provider(&shares.shares, provider.app, &provider.provider.id)
+            .into_iter()
+            .map(|share| share.id)
+            .collect::<HashSet<_>>()
+    };
     let provider = provider.clone();
     state
         .query_usage(move |usage| {
@@ -399,6 +408,7 @@ async fn recent_router_cycle_covers_provider(
                     now_ms().saturating_sub(checked_at) < ROUTER_PROBE_FALLBACK_AFTER_MS
                 });
             Ok(recent_snapshot
+                || recent_upstream_success_covers_provider(usage, &provider, &share_ids, now_ms())
                 || plan.as_ref().is_some_and(|plan| {
                     usage
                         .select_logs(&crate::domain::usage::history::UsageSelection {
@@ -416,6 +426,68 @@ async fn recent_router_cycle_covers_provider(
         })
         .await
         .unwrap_or(false)
+}
+
+/// A real request that reached upstream and completed successfully proves the
+/// Provider target healthy for the fallback window, exactly like a Router cycle
+/// result. It counts when this Provider served it directly, or when it went
+/// through any active Share bound to this target (any App, model or account;
+/// the Router applies the same Share-level rule).
+fn recent_upstream_success_covers_provider(
+    usage: &UsageStore,
+    provider: &StoredProvider,
+    share_ids: &HashSet<String>,
+    now: u128,
+) -> bool {
+    let from = now.saturating_sub(ROUTER_PROBE_FALLBACK_AFTER_MS);
+    let mut found = false;
+    // The selection cannot express the outcome or a Share set, so stop at the
+    // first match instead of decoding the whole window.
+    let _ = usage.visit_logs(
+        &crate::domain::usage::history::UsageSelection {
+            app: share_ids.is_empty().then_some(provider.app),
+            provider_id: share_ids.is_empty().then(|| provider.provider.id.clone()),
+            is_health_check: Some(false),
+            from_ms: Some(from),
+            ..Default::default()
+        },
+        |log| {
+            let covers_target = (log.app == provider.app
+                && log.provider_id == provider.provider.id)
+                || log
+                    .share_id
+                    .as_ref()
+                    .is_some_and(|share_id| share_ids.contains(share_id));
+            if covers_target && is_successful_upstream_request(log, from) {
+                found = true;
+                anyhow::bail!("recent successful upstream request found");
+            }
+            Ok(())
+        },
+    );
+    found
+}
+
+/// Mirrors the Router's successful service terminal: a user request (local
+/// answers such as count_tokens are never logged) whose 2xx response finished
+/// normally, with no interrupted, cancelled, failed or undelivered stream.
+fn is_successful_upstream_request(log: &UsageLog, from: u128) -> bool {
+    use crate::domain::usage::store::{UsageOutcome, UsageRecordKind, UsageState};
+    !log.is_health_check
+        && log.record_kind != UsageRecordKind::HealthProbe
+        && log.created_at_ms >= from
+        && log.completed_at_ms > 0
+        && (200..300).contains(&log.status_code)
+        && log.outcome == UsageOutcome::Success
+        && !matches!(
+            log.usage_state,
+            UsageState::Pending | UsageState::Interrupted
+        )
+        && log.delivery_failure.is_none()
+        && log
+            .stream_status
+            .as_deref()
+            .is_none_or(|status| status == "completed")
 }
 
 async fn confirm_health_target(
@@ -2280,6 +2352,197 @@ mod tests {
             "health-fingerprint-new",
         )
         .is_empty());
+    }
+
+    fn real_request_log(
+        provider: &StoredProvider,
+        status: u16,
+        stream_status: &str,
+        created_at_ms: u128,
+    ) -> UsageLog {
+        let mut log = UsageLog::new(
+            provider.app,
+            provider.provider.id.clone(),
+            provider.provider.name.clone(),
+            provider.provider_type,
+            status,
+            40,
+            UsageModelMetadata {
+                model: Some("any-model".to_string()),
+                requested_model: Some("any-model".to_string()),
+                ..UsageModelMetadata::default()
+            },
+            Default::default(),
+        );
+        log.apply_context(UsageLogContext {
+            share_id: Some("share-1".to_string()),
+            data_source: Some("router_share".to_string()),
+            is_streaming: true,
+            stream_status: Some(stream_status.to_string()),
+            completed_at_ms: Some(created_at_ms.saturating_add(40)),
+            ..UsageLogContext::default()
+        });
+        log.created_at_ms = created_at_ms;
+        log.started_at_ms = created_at_ms;
+        log
+    }
+
+    fn usage_with(logs: Vec<UsageLog>) -> UsageStore {
+        let mut usage = UsageStore::default();
+        usage.logs.extend(logs);
+        usage
+    }
+
+    #[test]
+    fn recent_successful_real_request_covers_the_provider() {
+        let provider = provider();
+        let now = 10 * ROUTER_PROBE_FALLBACK_AFTER_MS;
+        let log = real_request_log(&provider, 200, "completed", now - 60_000);
+        assert!(is_successful_upstream_request(
+            &log,
+            now - ROUTER_PROBE_FALLBACK_AFTER_MS
+        ));
+        assert!(recent_upstream_success_covers_provider(
+            &usage_with(vec![log]),
+            &provider,
+            &HashSet::new(),
+            now
+        ));
+
+        let mut direct = real_request_log(&provider, 200, "completed", now - 60_000);
+        direct.share_id = None;
+        direct.data_source = None;
+        direct.is_streaming = false;
+        direct.stream_status = None;
+        assert!(recent_upstream_success_covers_provider(
+            &usage_with(vec![direct]),
+            &provider,
+            &HashSet::new(),
+            now
+        ));
+    }
+
+    #[test]
+    fn failed_or_interrupted_real_requests_do_not_cover_the_provider() {
+        let provider = provider();
+        let now = 10 * ROUTER_PROBE_FALLBACK_AFTER_MS;
+        let at = now - 60_000;
+        let mut undelivered = real_request_log(&provider, 200, "completed", at);
+        undelivered.delivery_failure = Some("client_disconnected".to_string());
+        let failures = vec![
+            real_request_log(&provider, 500, "provider_failed", at),
+            real_request_log(&provider, 429, "completed", at),
+            real_request_log(&provider, 200, "client_cancelled", at),
+            real_request_log(&provider, 200, "interrupted", at),
+            real_request_log(&provider, 200, "failed", at),
+            real_request_log(&provider, 200, "pending", at),
+            undelivered,
+        ];
+        for log in &failures {
+            assert!(
+                !is_successful_upstream_request(log, now - ROUTER_PROBE_FALLBACK_AFTER_MS),
+                "{:?} / {:?} must not count",
+                log.stream_status,
+                log.outcome
+            );
+        }
+        assert!(!recent_upstream_success_covers_provider(
+            &usage_with(failures),
+            &provider,
+            &HashSet::new(),
+            now
+        ));
+    }
+
+    #[test]
+    fn health_check_logs_do_not_cover_through_the_real_request_branch() {
+        let provider = provider();
+        let share = share("share-1", "p1", true, "active");
+        let now = 10 * ROUTER_PROBE_FALLBACK_AFTER_MS;
+        let mut result = failed_probe_result(
+            &provider,
+            "gpt-test".to_string(),
+            "unused".to_string(),
+            "network",
+            Some(200),
+            0,
+        );
+        result.status = HealthStatus::Operational;
+        result.success = true;
+        result.http_status = Some(200);
+        result.error_category = None;
+        result.tested_at = i64::try_from((now - 60_000) / 1_000).unwrap();
+        let log = health_usage_log(&share, &provider, &result, SCHEDULED_SOURCE, true, None);
+        assert!(log.is_health_check);
+        assert!(!is_successful_upstream_request(
+            &log,
+            now - ROUTER_PROBE_FALLBACK_AFTER_MS
+        ));
+        assert!(!recent_upstream_success_covers_provider(
+            &usage_with(vec![log]),
+            &provider,
+            &HashSet::new(),
+            now
+        ));
+    }
+
+    #[test]
+    fn real_requests_outside_the_window_or_on_another_provider_do_not_cover() {
+        let provider = provider();
+        let now = 10 * ROUTER_PROBE_FALLBACK_AFTER_MS;
+        let stale = real_request_log(
+            &provider,
+            200,
+            "completed",
+            now - ROUTER_PROBE_FALLBACK_AFTER_MS - 1,
+        );
+        assert!(!recent_upstream_success_covers_provider(
+            &usage_with(vec![stale]),
+            &provider,
+            &HashSet::new(),
+            now
+        ));
+
+        let other_id = provider_with(AppKind::Codex, "p2");
+        let other_app = provider_with(AppKind::Claude, "p1");
+        let others = vec![
+            real_request_log(&other_id, 200, "completed", now - 60_000),
+            real_request_log(&other_app, 200, "completed", now - 60_000),
+        ];
+        assert!(!recent_upstream_success_covers_provider(
+            &usage_with(others),
+            &provider,
+            &HashSet::new(),
+            now
+        ));
+    }
+
+    #[test]
+    fn any_app_success_through_a_bound_share_covers_the_target() {
+        let provider = provider();
+        let now = 10 * ROUTER_PROBE_FALLBACK_AFTER_MS;
+        // A Claude request served by another Provider, through share-1.
+        let sibling = provider_with(AppKind::Claude, "p2");
+        let log = real_request_log(&sibling, 200, "completed", now - 60_000);
+        let usage = usage_with(vec![log]);
+        assert!(!recent_upstream_success_covers_provider(
+            &usage,
+            &provider,
+            &HashSet::new(),
+            now
+        ));
+        assert!(recent_upstream_success_covers_provider(
+            &usage,
+            &provider,
+            &HashSet::from(["share-1".to_string()]),
+            now
+        ));
+        assert!(!recent_upstream_success_covers_provider(
+            &usage,
+            &provider,
+            &HashSet::from(["share-2".to_string()]),
+            now
+        ));
     }
 
     #[test]
