@@ -162,7 +162,7 @@ async fn deepseek_generation_settles_each_wire_result_once_with_share_usage() {
             } else {
                 assert_eq!(
                     status,
-                    if stream && !tools {
+                    if stream {
                         StatusCode::OK
                     } else {
                         StatusCode::BAD_GATEWAY
@@ -182,7 +182,7 @@ async fn deepseek_cancellation_during_read_or_aggregation_settles_the_same_reque
         let (state, observed, server, forward) =
             deepseek_settlement_request(DeepSeekFixtureEnd::Hold, stream, tools).await;
         tokio::time::timeout(Duration::from_secs(5), async {
-            if stream && !tools {
+            if stream {
                 let mut body = forward
                     .await
                     .unwrap()

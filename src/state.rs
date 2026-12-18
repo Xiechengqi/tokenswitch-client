@@ -2288,6 +2288,16 @@ pub enum DeepSeekUpstreamError {
     IdentityChanged,
     CredentialPersistenceDegraded,
     MissingToken,
+    UserMuted {
+        operation: &'static str,
+        mute_until: Option<i64>,
+        message: String,
+    },
+    WafChallenge {
+        operation: &'static str,
+        kind: &'static str,
+        status_code: u16,
+    },
     Network {
         operation: &'static str,
         message: String,
@@ -2309,6 +2319,24 @@ fn deepseek_client_runtime_error(
     use crate::clients::deepseek::client::DeepSeekClientError;
     match error {
         DeepSeekClientError::PowCapacity => DeepSeekUpstreamError::PowCapacity,
+        DeepSeekClientError::UserMuted {
+            operation,
+            mute_until,
+            message,
+        } => DeepSeekUpstreamError::UserMuted {
+            operation,
+            mute_until,
+            message,
+        },
+        DeepSeekClientError::WafChallenge {
+            operation,
+            kind,
+            status_code,
+        } => DeepSeekUpstreamError::WafChallenge {
+            operation,
+            kind,
+            status_code,
+        },
         DeepSeekClientError::Network { operation, message } => {
             DeepSeekUpstreamError::Network { operation, message }
         }
@@ -2325,6 +2353,69 @@ fn deepseek_client_runtime_error(
             DeepSeekUpstreamError::Protocol { operation, message }
         }
     }
+}
+
+pub(crate) struct DeepSeekStartedCompletion {
+    pub response: reqwest::Response,
+    pub scope: crate::proxy::deepseek_runtime::DeepSeekRuntimeScope,
+    pub session_id: String,
+    pub full_prompt: String,
+    pub uploaded_files: std::collections::BTreeMap<[u8; 32], String>,
+    pub diverged: bool,
+}
+
+async fn upload_deepseek_session_images(
+    client: &crate::clients::deepseek::DeepSeekWebClient,
+    token: &str,
+    images: &[crate::proxy::deepseek::DeepSeekPreparedImage],
+    existing: &std::collections::BTreeMap<[u8; 32], String>,
+    model: &str,
+    thinking_enabled: bool,
+) -> Result<
+    (
+        std::collections::BTreeMap<[u8; 32], String>,
+        Vec<String>,
+        Vec<String>,
+    ),
+    DeepSeekUpstreamError,
+> {
+    use crate::clients::deepseek::files::DeepSeekUploadInput;
+    let mut uploaded_files = existing.clone();
+    let mut new_file_ids = Vec::new();
+    let mut all_ref_file_ids = Vec::new();
+    for image in images {
+        let file_id = if let Some(existing_id) = uploaded_files.get(&image.sha256) {
+            existing_id.clone()
+        } else {
+            let id = client
+                .upload_file(
+                    token,
+                    &DeepSeekUploadInput {
+                        bytes: image.bytes.clone(),
+                        filename: image.filename.clone(),
+                        mime_type: image.mime_type.clone(),
+                        sha256: image.sha256,
+                    },
+                    model,
+                    thinking_enabled,
+                )
+                .await
+                .map_err(deepseek_client_runtime_error)?;
+            uploaded_files.insert(image.sha256, id.clone());
+            new_file_ids.push(id.clone());
+            id
+        };
+        if !all_ref_file_ids.contains(&file_id) {
+            all_ref_file_ids.push(file_id);
+        }
+    }
+    if !new_file_ids.is_empty() {
+        client
+            .wait_files_ready(token, &new_file_ids)
+            .await
+            .map_err(deepseek_client_runtime_error)?;
+    }
+    Ok((uploaded_files, new_file_ids, all_ref_file_ids))
 }
 
 #[derive(Debug, Clone)]
@@ -20099,6 +20190,8 @@ impl ServerStateInner {
             client_session_id,
             model,
             prompt,
+            &[],
+            true,
             thinking_enabled,
             search_enabled,
             None,
@@ -20107,6 +20200,31 @@ impl ServerStateInner {
             || {},
         )
         .await
+        .map(|started| started.response)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn commit_deepseek_turn(
+        &self,
+        scope: &crate::proxy::deepseek_runtime::DeepSeekRuntimeScope,
+        session_id: &str,
+        response_message_id: Option<i64>,
+        full_prompt: &str,
+        uploaded_files: &std::collections::BTreeMap<[u8; 32], String>,
+        diverged: bool,
+    ) {
+        let now_ms = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
+        self.deepseek_runtime
+            .commit_turn(
+                scope,
+                session_id,
+                now_ms,
+                response_message_id,
+                Some(full_prompt),
+                uploaded_files,
+                diverged,
+            )
+            .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -20123,6 +20241,8 @@ impl ServerStateInner {
         client_session_id: &str,
         model: &str,
         prompt: &str,
+        images: &[crate::proxy::deepseek::DeepSeekPreparedImage],
+        stream: bool,
         thinking_enabled: bool,
         search_enabled: bool,
         mut metering: Option<&mut ValueGenerationAdmission<'_>>,
@@ -20130,8 +20250,9 @@ impl ServerStateInner {
             + Send,
         observe_headers: impl Fn() + Send + Sync,
         observe_session_repair: impl Fn() + Send + Sync,
-    ) -> Result<reqwest::Response, DeepSeekUpstreamError> {
+    ) -> Result<DeepSeekStartedCompletion, DeepSeekUpstreamError> {
         use crate::clients::deepseek::client::DeepSeekCompletionRequest;
+        use crate::proxy::deepseek::prompt::{delta_prompt, DeltaPromptResult};
         use crate::proxy::deepseek_runtime::{DeepSeekCachedSession, DeepSeekRuntimeScope};
 
         let accounts = self
@@ -20253,6 +20374,45 @@ impl ServerStateInner {
                 }
             };
 
+        let (uploaded_files, new_file_ids, all_ref_file_ids) = if images.is_empty() {
+            (session.uploaded_files.clone(), Vec::new(), Vec::new())
+        } else {
+            Box::pin(upload_deepseek_session_images(
+                &client,
+                &token,
+                images,
+                &session.uploaded_files,
+                model,
+                thinking_enabled,
+            ))
+            .await?
+        };
+
+        let (mut active_prompt, mut diverged) = if reused {
+            match session.sent_prompt.as_deref() {
+                Some(prev) => match delta_prompt(prev, prompt) {
+                    DeltaPromptResult::Delta(tail) => (tail, false),
+                    DeltaPromptResult::ExactRetry => (prompt.to_string(), false),
+                    DeltaPromptResult::Diverged => (prompt.to_string(), true),
+                },
+                None => (prompt.to_string(), false),
+            }
+        } else {
+            (prompt.to_string(), false)
+        };
+        let mut active_parent_id = if reused {
+            session.parent_message_id
+        } else {
+            None
+        };
+        let mut active_ref_file_ids = if reused && !diverged && !new_file_ids.is_empty() {
+            new_file_ids.clone()
+        } else if reused && !diverged && session.sent_prompt.is_some() {
+            Vec::new()
+        } else {
+            all_ref_file_ids.clone()
+        };
+
         let mut rebuilt = false;
         loop {
             let pow_header = client
@@ -20289,8 +20449,11 @@ impl ServerStateInner {
                     &pow_header,
                     DeepSeekCompletionRequest {
                         session_id: &session.session_id,
+                        parent_message_id: active_parent_id,
                         model,
-                        prompt,
+                        prompt: &active_prompt,
+                        ref_file_ids: &active_ref_file_ids,
+                        stream,
                         thinking_enabled,
                         search_enabled,
                     },
@@ -20324,7 +20487,15 @@ impl ServerStateInner {
                 observe_session_repair();
                 rebuilt = true;
                 reused = false;
-                self.deepseek_runtime.invalidate_session(&scope).await;
+                if let Some(stale_id) = self.deepseek_runtime.take_session(&scope).await {
+                    let delete_client = client.clone();
+                    let delete_token = token.clone();
+                    tokio::spawn(async move {
+                        delete_client
+                            .delete_sessions(&delete_token, &[stale_id])
+                            .await;
+                    });
+                }
                 let _session_guard = self
                     .deepseek_runtime
                     .session_lock(&scope)
@@ -20360,12 +20531,23 @@ impl ServerStateInner {
                     .insert_session(scope.clone(), session)
                     .await
                     .map_err(|_| DeepSeekUpstreamError::RuntimeCapacity)?;
+                active_parent_id = None;
+                active_prompt = prompt.to_string();
+                active_ref_file_ids = all_ref_file_ids.clone();
+                diverged = false;
                 continue;
             }
             if matches!(status, 400 | 401 | 403 | 404 | 409) {
                 self.deepseek_runtime.invalidate_session(&scope).await;
             }
-            return Ok(response);
+            return Ok(DeepSeekStartedCompletion {
+                response,
+                scope,
+                session_id: session.session_id.clone(),
+                full_prompt: prompt.to_string(),
+                uploaded_files,
+                diverged,
+            });
         }
     }
 

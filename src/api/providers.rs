@@ -3104,6 +3104,24 @@ fn deepseek_provider_test_upstream_error(
             None,
             "DeepSeek imported bearer token is missing".to_string(),
         ),
+        DeepSeekUpstreamError::UserMuted {
+            operation,
+            mute_until: _,
+            message,
+        } => (
+            ProviderOperationOutcome::Upstream,
+            Some(429),
+            format!("DeepSeek {operation} account is muted: {message}"),
+        ),
+        DeepSeekUpstreamError::WafChallenge {
+            operation,
+            kind,
+            status_code,
+        } => (
+            ProviderOperationOutcome::Upstream,
+            Some(status_code),
+            format!("DeepSeek {operation} hit {kind} challenge (HTTP {status_code})"),
+        ),
         DeepSeekUpstreamError::Network { operation, message } => (
             ProviderOperationOutcome::Network,
             None,

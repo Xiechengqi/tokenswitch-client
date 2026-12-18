@@ -8,6 +8,7 @@ use thiserror::Error;
 pub(crate) const COMPLETION_TARGET_PATH: &str = "/api/v0/chat/completion";
 const DEEPSEEK_WEB_ORIGIN: &str = "https://chat.deepseek.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const DELETE_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPLETION_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
 
@@ -15,6 +16,18 @@ const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
 pub enum DeepSeekClientError {
     #[error("DeepSeek local proof-of-work capacity is exhausted")]
     PowCapacity,
+    #[error("DeepSeek {operation} account is muted: {message}")]
+    UserMuted {
+        operation: &'static str,
+        mute_until: Option<i64>,
+        message: String,
+    },
+    #[error("DeepSeek {operation} hit {kind} challenge (HTTP {status_code})")]
+    WafChallenge {
+        operation: &'static str,
+        kind: &'static str,
+        status_code: u16,
+    },
     #[error("DeepSeek {operation} network error: {message}")]
     Network {
         operation: &'static str,
@@ -36,19 +49,30 @@ pub enum DeepSeekClientError {
 impl DeepSeekClientError {
     pub fn status_code(&self) -> Option<u16> {
         match self {
-            Self::Upstream { status_code, .. } => Some(*status_code),
+            Self::Upstream { status_code, .. } | Self::WafChallenge { status_code, .. } => {
+                Some(*status_code)
+            }
+            Self::UserMuted { .. } => Some(429),
             Self::PowCapacity | Self::Network { .. } | Self::Protocol { .. } => None,
         }
     }
 
     pub fn is_authentication_failure(&self) -> bool {
-        matches!(self.status_code(), Some(401 | 403))
+        matches!(
+            self,
+            Self::Upstream {
+                status_code: 401 | 403,
+                ..
+            }
+        )
     }
 
     pub fn operation(&self) -> &'static str {
         match self {
             Self::PowCapacity => "create_pow",
-            Self::Network { operation, .. }
+            Self::UserMuted { operation, .. }
+            | Self::WafChallenge { operation, .. }
+            | Self::Network { operation, .. }
             | Self::Upstream { operation, .. }
             | Self::Protocol { operation, .. } => operation,
         }
@@ -58,8 +82,11 @@ impl DeepSeekClientError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeepSeekCompletionRequest<'a> {
     pub session_id: &'a str,
+    pub parent_message_id: Option<i64>,
     pub model: &'a str,
     pub prompt: &'a str,
+    pub ref_file_ids: &'a [String],
+    pub stream: bool,
     pub thinking_enabled: bool,
     pub search_enabled: bool,
 }
@@ -106,6 +133,14 @@ impl DeepSeekWebClient {
         Self { http, api_base }
     }
 
+    pub(crate) fn http_client(&self) -> &Client {
+        &self.http
+    }
+
+    pub(crate) fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
     pub async fn start_completion(
         &self,
         token: &str,
@@ -119,13 +154,31 @@ impl DeepSeekWebClient {
             &pow,
             DeepSeekCompletionRequest {
                 session_id: &session_id,
+                parent_message_id: None,
                 model,
                 prompt,
+                ref_file_ids: &[],
+                stream: true,
                 thinking_enabled: false,
                 search_enabled: false,
             },
         )
         .await
+    }
+
+    pub(crate) async fn delete_sessions(&self, token: &str, session_ids: &[String]) {
+        if session_ids.is_empty() {
+            return;
+        }
+        let _ = self
+            .http
+            .post(format!("{}/api/v0/chat_session/delete", self.api_base))
+            .headers(deepseek_base_headers())
+            .bearer_auth(token)
+            .json(&serde_json::json!({"chat_session_ids": session_ids}))
+            .timeout(DELETE_SESSION_TIMEOUT)
+            .send()
+            .await;
     }
 
     pub(crate) async fn create_session(&self, token: &str) -> Result<String, DeepSeekClientError> {
@@ -147,11 +200,20 @@ impl DeepSeekWebClient {
         &self,
         token: &str,
     ) -> Result<String, DeepSeekClientError> {
+        self.create_pow_header_for_path(token, COMPLETION_TARGET_PATH)
+            .await
+    }
+
+    pub(crate) async fn create_pow_header_for_path(
+        &self,
+        token: &str,
+        target_path: &str,
+    ) -> Result<String, DeepSeekClientError> {
         let value = self
             .post_json(
                 &format!("{}/api/v0/chat/create_pow_challenge", self.api_base),
                 token,
-                &serde_json::json!({"target_path": COMPLETION_TARGET_PATH}),
+                &serde_json::json!({"target_path": target_path}),
             )
             .await?;
         ensure_ok(&value, "create_pow")?;
@@ -220,6 +282,13 @@ impl DeepSeekWebClient {
                 message: error.to_string(),
             })?;
         observe_headers();
+        if let Some(kind) = detect_waf_challenge(response.status(), response.headers()) {
+            return Err(DeepSeekClientError::WafChallenge {
+                operation: "completion",
+                kind,
+                status_code: response.status().as_u16(),
+            });
+        }
         if response
             .content_length()
             .is_some_and(|length| length > 64 * 1024 * 1024)
@@ -253,6 +322,13 @@ impl DeepSeekWebClient {
             })?;
         let status = resp.status();
         let operation = control_operation(url);
+        if let Some(kind) = detect_waf_challenge(status, resp.headers()) {
+            return Err(DeepSeekClientError::WafChallenge {
+                operation,
+                kind,
+                status_code: status.as_u16(),
+            });
+        }
         let body = read_bounded_body(resp, operation).await?;
         if !status.is_success() {
             return Err(DeepSeekClientError::Upstream {
@@ -275,6 +351,15 @@ impl Default for DeepSeekWebClient {
 }
 
 pub fn deepseek_base_headers() -> HeaderMap {
+    let mut headers = deepseek_multipart_base_headers();
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    headers
+}
+
+pub(crate) fn deepseek_multipart_base_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(
         reqwest::header::USER_AGENT,
@@ -282,10 +367,6 @@ pub fn deepseek_base_headers() -> HeaderMap {
     );
     headers.insert(
         reqwest::header::ACCEPT,
-        reqwest::header::HeaderValue::from_static("application/json"),
-    );
-    headers.insert(
-        reqwest::header::CONTENT_TYPE,
         reqwest::header::HeaderValue::from_static("application/json"),
     );
     headers.insert(
@@ -307,7 +388,33 @@ pub fn deepseek_base_headers() -> HeaderMap {
     headers
 }
 
-fn ensure_ok(value: &Value, op: &str) -> Result<(), DeepSeekClientError> {
+pub(crate) fn detect_waf_challenge(
+    status: reqwest::StatusCode,
+    headers: &HeaderMap,
+) -> Option<&'static str> {
+    let aws_action = headers
+        .get("x-amzn-waf-action")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if status.as_u16() == 405 && aws_action.eq_ignore_ascii_case("captcha") {
+        return Some("aws_waf_captcha");
+    }
+    if status.as_u16() == 202 && aws_action.eq_ignore_ascii_case("challenge") {
+        return Some("aws_waf_challenge");
+    }
+    let cf_mitigated = headers
+        .get("cf-mitigated")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if matches!(status.as_u16(), 403 | 429) && cf_mitigated.eq_ignore_ascii_case("challenge") {
+        return Some("cloudflare_challenge");
+    }
+    None
+}
+
+pub(crate) fn ensure_ok(value: &Value, op: &str) -> Result<(), DeepSeekClientError> {
     let code = value.get("code").and_then(Value::as_i64).unwrap_or(0);
     let biz_code = value
         .pointer("/data/biz_code")
@@ -321,12 +428,26 @@ fn ensure_ok(value: &Value, op: &str) -> Result<(), DeepSeekClientError> {
         .or_else(|| value.get("msg"))
         .and_then(Value::as_str)
         .unwrap_or("unknown error");
+    let operation = match op {
+        "create_session" => "create_session",
+        "create_pow" => "create_pow",
+        "upload_file" => "upload_file",
+        "fetch_files" => "fetch_files",
+        _ => "control",
+    };
+    if biz_code == 5 || msg.to_ascii_lowercase().contains("mute") {
+        let mute_until = value
+            .pointer("/data/biz_data/mute_until")
+            .or_else(|| value.pointer("/data/mute_until"))
+            .and_then(Value::as_i64);
+        return Err(DeepSeekClientError::UserMuted {
+            operation,
+            mute_until,
+            message: msg.to_string(),
+        });
+    }
     Err(DeepSeekClientError::Protocol {
-        operation: match op {
-            "create_session" => "create_session",
-            "create_pow" => "create_pow",
-            _ => "control",
-        },
+        operation,
         message: format!("code={code} biz_code={biz_code} msg={msg}"),
     })
 }
@@ -344,13 +465,14 @@ fn extract_session_id(value: &Value) -> Option<String> {
 fn completion_payload(request: &DeepSeekCompletionRequest<'_>) -> Value {
     serde_json::json!({
         "chat_session_id": request.session_id,
-        "parent_message_id": null,
+        "parent_message_id": request.parent_message_id,
+        "model_type": model_type(request.model),
         "prompt": request.prompt,
-        "ref_file_ids": [],
+        "ref_file_ids": request.ref_file_ids,
+        "stream": request.stream,
         "thinking_enabled": request.thinking_enabled,
         "search_enabled": request.search_enabled,
         "preempt": false,
-        "model_type": model_type(request.model),
     })
 }
 
@@ -359,12 +481,16 @@ fn control_operation(url: &str) -> &'static str {
         "create_session"
     } else if url.ends_with("/chat/create_pow_challenge") {
         "create_pow"
+    } else if url.ends_with("/file/upload_file") {
+        "upload_file"
+    } else if url.ends_with("/file/fetch_files") {
+        "fetch_files"
     } else {
         "control"
     }
 }
 
-async fn read_bounded_body(
+pub(crate) async fn read_bounded_body(
     response: Response,
     operation: &'static str,
 ) -> Result<Vec<u8>, DeepSeekClientError> {
@@ -395,7 +521,7 @@ async fn read_bounded_body(
     Ok(body)
 }
 
-fn sanitized_upstream_message(body: &[u8]) -> String {
+pub(crate) fn sanitized_upstream_message(body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body);
     let text = text.trim();
     if text.is_empty() {
@@ -405,12 +531,8 @@ fn sanitized_upstream_message(body: &[u8]) -> String {
     }
 }
 
-fn model_type(model: &str) -> &'static str {
+pub(crate) fn model_type(model: &str) -> &'static str {
     match model {
-        "deepseek-v4-pro"
-        | "deepseek-v4-pro-nothinking"
-        | "deepseek-v4-pro-search"
-        | "deepseek-v4-pro-search-nothinking" => "expert",
         "deepseek-v4-vision" | "deepseek-v4-vision-nothinking" => "vision",
         _ => "default",
     }
@@ -525,5 +647,93 @@ mod tests {
         let body = response.text().await.unwrap_or_default();
         assert!(body.contains("hello"));
         assert_eq!(completion_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn completion_payload_includes_parent_message_id_refs_stream_and_default_model_type() {
+        let refs = vec!["file-1".to_string()];
+        let payload = completion_payload(&DeepSeekCompletionRequest {
+            session_id: "sess-1",
+            parent_message_id: Some(42),
+            model: "deepseek-v4-pro",
+            prompt: "hello",
+            ref_file_ids: &refs,
+            stream: true,
+            thinking_enabled: true,
+            search_enabled: false,
+        });
+        assert_eq!(payload["chat_session_id"], "sess-1");
+        assert_eq!(payload["parent_message_id"], 42);
+        assert_eq!(payload["model_type"], "default");
+        assert_eq!(payload["ref_file_ids"], json!(["file-1"]));
+        assert_eq!(payload["stream"], true);
+        assert_eq!(payload["thinking_enabled"], true);
+        assert_eq!(payload["search_enabled"], false);
+    }
+
+    #[test]
+    fn detect_waf_challenge_identifies_aws_and_cloudflare_markers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amzn-waf-action",
+            reqwest::header::HeaderValue::from_static("captcha"),
+        );
+        assert_eq!(
+            detect_waf_challenge(reqwest::StatusCode::METHOD_NOT_ALLOWED, &headers),
+            Some("aws_waf_captcha")
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amzn-waf-action",
+            reqwest::header::HeaderValue::from_static("challenge"),
+        );
+        assert_eq!(
+            detect_waf_challenge(reqwest::StatusCode::ACCEPTED, &headers),
+            Some("aws_waf_challenge")
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cf-mitigated",
+            reqwest::header::HeaderValue::from_static("challenge"),
+        );
+        assert_eq!(
+            detect_waf_challenge(reqwest::StatusCode::FORBIDDEN, &headers),
+            Some("cloudflare_challenge")
+        );
+        assert_eq!(
+            detect_waf_challenge(reqwest::StatusCode::TOO_MANY_REQUESTS, &headers),
+            Some("cloudflare_challenge")
+        );
+        assert_eq!(
+            detect_waf_challenge(reqwest::StatusCode::OK, &headers),
+            None
+        );
+    }
+
+    #[test]
+    fn ensure_ok_maps_biz_code_5_and_mute_msg_to_user_muted() {
+        let value = json!({
+            "code": 0,
+            "data": {
+                "biz_code": 5,
+                "biz_msg": "user is muted",
+                "biz_data": {"mute_until": 1_800_000_000}
+            }
+        });
+        let error = ensure_ok(&value, "create_session").unwrap_err();
+        match error {
+            DeepSeekClientError::UserMuted {
+                operation,
+                mute_until,
+                message,
+            } => {
+                assert_eq!(operation, "create_session");
+                assert_eq!(mute_until, Some(1_800_000_000));
+                assert!(message.contains("muted"));
+            }
+            other => panic!("expected UserMuted, got {other:?}"),
+        }
     }
 }

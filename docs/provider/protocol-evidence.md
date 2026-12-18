@@ -4332,3 +4332,12 @@ Qoder、Kiro、Amazon Q 和 Copilot 的模型探测经原生转发器，要求�
 - OpenAI OAuth 的 Codex 接口。签名 Share 回归 `codex_share_catalog_native_preserves_rows_scopes_and_conditional_responses` 使用 `client_version=0.175.0`。测试覆盖账号目录隔离、条件请求、筛选与原始字段保留。没有启动该版本 CLI，也没有验证生成。
 - Claude OAuth 的 Messages 接口。`claude_unsigned_blank_thinking_history_survives_parallel_tools_and_repeated_sessions` 使用 Claude Code 2.1.329 形状的请求头和合成会话，验证普通响应、流式终态及带历史工具块的连续轮次。没有验证真实上游接受性或工具执行。
 - Devin OAuth 的 Messages、Responses 和 Chat Completions 接口。已安装的 Pi Agent 1.7.0 在独立目录、空环境、禁用工具和扩展的离线模式下，使用假密钥和显式模型分别完成一次请求。进程内测试网关签名，Server 走真实 Share 入口和 Devin 适配器，本地 Connect 上游返回分片文本。三次均以 SSE 成功结束，CLI 解码出的多字节文本与预期一致。没有经过独立 Router、真实 Devin 或真实授权用户，没有验证模型发现、工具或多轮。回归为 `released_pi_cli_streams_through_signed_devin_share`。
+
+## 2026-12-18 · DeepSeek Web 单账号反代增强（P0–P3）
+
+只读审计 `https://github.com/snake-aabb-wtf/deepseek-web2api-free.git`（v4.2.0）作为协议证据，不引入其为构建、测试或运行时依赖，保持本仓单账号 bearer-only 固定身份、`ResidentMemoryBudget` 计费、PoW 有界协作取消与 Claude Native Surface 边界：
+
+- `src/clients/deepseek/`：PoW target 白名单扩展为 `/api/v0/chat/completion` 与 `/api/v0/file/upload_file`；completion 请求体补充 `parent_message_id`、`ref_file_ids`、`stream` 及默认 `model_type: "default"`；新增 AWS/Cloudflare WAF 检测、200 静音 JSON 识别、`delete_sessions` 最佳努力清理与 `files.rs` multipart 上传及重复 `file_ids` 轮询。
+- `src/proxy/deepseek/`：拆分为 `mod.rs`、`sse.rs`、`prompt.rs`、`tools.rs`、`sieve.rs`、`media.rs`，补齐 `event: ready` / 纯 `{"v":str}` / `fragments/-1/content` lane 分流 / 静音与 hint/toast 错误分类、88k 代码围栏感知压缩与 `delta_prompt`、DSML + CDATA + Nonce 解析与 1 MiB 有界 `StreamSieve` 实时流式筛分，以及 Claude 图片归一化与 SHA-256 去重。
+- `src/proxy/deepseek_runtime.rs`、`src/state.rs`、`src/proxy/forwarder.rs`：会话缓存纳入 `parent_message_id`、有界 `sent_prompt`、`uploaded_files` 与 `diverged_turns`（计入 `ResidentMemoryBudget`），成功完成后提交；同账号单次重建清零 `parent_message_id` 并切回完整 prompt；流式工具请求不再强制全量缓冲。详见 [DeepSeek Web Account 单账号反代](deepseek-web.md)。
+- 本地验证仅基于单元测试与回环 fixture，未提供真实授权 bearer 凭据，状态继续保持 `fixture_verified` / `live_pending`。

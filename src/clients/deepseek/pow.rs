@@ -86,6 +86,11 @@ const MAX_DIFFICULTY: i64 = 1_000_000;
 const MAX_CLOCK_SKEW_SECS: i64 = 30;
 const MAX_FUTURE_EXPIRY_SECS: i64 = 15 * 60;
 const COMPLETION_TARGET_PATH: &str = "/api/v0/chat/completion";
+const UPLOAD_FILE_TARGET_PATH: &str = "/api/v0/file/upload_file";
+
+fn is_allowed_target_path(path: &str) -> bool {
+    matches!(path, COMPLETION_TARGET_PATH | UPLOAD_FILE_TARGET_PATH)
+}
 
 pub fn deepseek_hash_v1(data: &[u8]) -> [u8; 32] {
     const RATE: usize = 136;
@@ -151,9 +156,9 @@ fn validate_challenge(challenge: &DeepSeekPowChallenge, now_secs: i64) -> anyhow
             challenge.algorithm
         );
     }
-    if challenge.target_path != COMPLETION_TARGET_PATH {
+    if !is_allowed_target_path(&challenge.target_path) {
         anyhow::bail!(
-            "DeepSeek PoW target path must be {COMPLETION_TARGET_PATH}, got {}",
+            "DeepSeek PoW target path must be in the reviewed allowlist, got {}",
             challenge.target_path
         );
     }
@@ -456,6 +461,21 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
         assert_eq!(value["answer"], 42);
         assert_eq!(value["target_path"], COMPLETION_TARGET_PATH);
+    }
+
+    #[tokio::test]
+    async fn pow_accepts_file_upload_target_path_and_rejects_unreviewed_paths() {
+        let mut upload = challenge(1_700_000_000, 7);
+        upload.target_path = UPLOAD_FILE_TARGET_PATH.to_string();
+        let encoded = solve_and_build_header_at(&upload, 1_700_000_000)
+            .await
+            .unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(value["answer"], 7);
+        assert_eq!(value["target_path"], UPLOAD_FILE_TARGET_PATH);
     }
 
     #[tokio::test]

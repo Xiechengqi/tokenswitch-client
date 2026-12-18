@@ -57,3 +57,14 @@ Provider test dry-run 只做本地检查：固定 origin、reviewed model、bear
 
 
 R5 CORE-02：session/cache index 与最多64个活动 distinct session-flight 接进程父预算，session快照共享不可变payload；256条/30分钟边界保留。失效、替换或淘汰后，仍被当前转发持有的session延续计费至最后引用；父预算/flight容量拒绝返回503，不写needsRelogin、不触发额外修复或账号切换。PoW的既有真实worker准入、取消及到期规则保持。计时的completion headers不包含session创建与PoW准备。公共本仓合同见 `assets/contract/r5-shared-core.json`；真实接受性仍live_pending。
+
+## 2026-12-18 DeepSeek Web 协议增强（P0–P3）
+
+基于 `deepseek-web2api-free` v4.2.0 的只读协议审计，在不改变单账号 bearer-only 固定身份、`ResidentMemoryBudget` 计费与 Claude Native Surface 边界的前提下，完成以下增强：
+
+- **P0（SSE 与错误治理）**：`DeepSeekSseDecoder` 支持 `event: ready`（提取 `response_message_id`）、纯 `{"v":str}` token 帧、`response/fragments/-1/content` 按当前 lane 分流、fragment 切换首帧 seed，以及 200 OK 隐藏错误（`biz_code == 5`/静音 → `UserMuted` 429、`event: hint` 限流 → 429、`event: toast` → 502）与 AWS/Cloudflare WAF 识别；`completion` 请求体携带 `parent_message_id`、`ref_file_ids`、`stream` 与 `"default"` `model_type`。
+- **P1（多轮链、增量 Prompt 与压缩）**：`DeepSeekSessionData` 纳入 `parent_message_id`、有界 `sent_prompt`、`uploaded_files`（按 SHA-256 去重）与 `diverged_turns` 并全部计入 `ResidentMemoryBudget`，仅在响应成功后提交；复用 session 时按前缀计算 `delta_prompt`，发散时保留链并重发完整 prompt；单次同账号重建强制清零 `parent_message_id` 并切回完整 prompt 及全量 `ref_file_ids`，同时异步最佳努力清理旧上游 session；新增 88,000 加权字符三段式 Prompt 压缩（代码围栏感知）。
+- **P2（DSML + Nonce 与 `StreamSieve` 真实流式）**：工具契约升级为 DSML + CDATA + 单次请求随机 nonce（兼容半角/全角/重复竖线与 legacy `<tool>` 降级），支持 Claude `tool_choice`；流式路径接入有界（1 MiB）迭代式 `StreamSieve`，普通文本实时下发，仅缓冲疑似工具块并在整批通过 nonce/白名单校验后流式发射 `tool_use` 块，移除原 `prepared.has_tools()` 的强制全量缓冲。
+- **P3（多模态图片上传）**：PoW `target_path` 白名单扩展至 `/api/v0/chat/completion` 与 `/api/v0/file/upload_file`；复用 `remote_image.rs` 的 SSRF/DNS/大小校验，将 Claude `image` block（含 `tool_result` 嵌套）归一化为稳定 SHA-256 marker，通过 multipart `/api/v0/file/upload_file` + 重复 `file_ids` 参数轮询 `/api/v0/file/fetch_files` 至 `SUCCESS`，会话内按摘要去重。Codex/Gemini Surface 仍按现有合同保持未展开。
+
+以上变更全部由本地单元测试与回环 fixture 覆盖，无真实授权 bearer 实测前继续保持 `fixture_verified` / `live_pending`。

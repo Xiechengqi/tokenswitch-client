@@ -11,6 +11,8 @@ use crate::infra::resident_memory::{
 
 const MAX_SESSION_SCOPES: usize = 256;
 const MAX_ACTIVE_SESSION_FLIGHTS: usize = 64;
+const MAX_SENT_PROMPT_BYTES: usize = 256 * 1024;
+const MAX_UPLOADED_FILES_PER_SESSION: usize = 64;
 pub const DEEPSEEK_SESSION_TTL_MS: i64 = 30 * 60 * 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -78,6 +80,10 @@ pub struct DeepSeekSessionData {
     pub session_id: String,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
+    pub parent_message_id: Option<i64>,
+    pub sent_prompt: Option<Arc<str>>,
+    pub uploaded_files: BTreeMap<[u8; 32], String>,
+    pub diverged_turns: u32,
     _memory: Option<ResidentMemoryReservation>,
 }
 
@@ -93,6 +99,10 @@ impl PartialEq for DeepSeekCachedSession {
         self.session_id == other.session_id
             && self.created_at_ms == other.created_at_ms
             && self.expires_at_ms == other.expires_at_ms
+            && self.parent_message_id == other.parent_message_id
+            && self.sent_prompt == other.sent_prompt
+            && self.uploaded_files == other.uploaded_files
+            && self.diverged_turns == other.diverged_turns
     }
 }
 impl Eq for DeepSeekCachedSession {}
@@ -107,6 +117,10 @@ impl DeepSeekCachedSession {
             session_id,
             created_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(DEEPSEEK_SESSION_TTL_MS),
+            parent_message_id: None,
+            sent_prompt: None,
+            uploaded_files: BTreeMap::new(),
+            diverged_turns: 0,
             _memory: None,
         })))
     }
@@ -114,6 +128,28 @@ impl DeepSeekCachedSession {
     fn is_fresh(&self, now_ms: i64) -> bool {
         self.expires_at_ms > now_ms
     }
+}
+
+fn session_entry_bytes(
+    scope: &DeepSeekRuntimeScope,
+    session_id: &str,
+    sent_prompt: Option<&Arc<str>>,
+    uploaded_files: &BTreeMap<[u8; 32], String>,
+) -> usize {
+    let files_bytes: usize = uploaded_files
+        .values()
+        .map(|id| 32usize.saturating_add(id.len()).saturating_add(64))
+        .sum();
+    node_bytes::<DeepSeekRuntimeScope, DeepSeekCachedSession>(
+        scope
+            .0
+            .capacity()
+            .saturating_add(std::mem::size_of::<DeepSeekSessionData>())
+            .saturating_add(std::mem::size_of::<usize>() * 2)
+            .saturating_add(session_id.len())
+            .saturating_add(sent_prompt.map_or(0, |prompt| prompt.len()))
+            .saturating_add(files_bytes),
+    )
 }
 
 #[derive(Debug)]
@@ -170,13 +206,11 @@ impl DeepSeekRuntimeCache {
                 sessions.remove(&oldest);
             }
         }
-        let bytes = node_bytes::<DeepSeekRuntimeScope, DeepSeekCachedSession>(
-            scope
-                .0
-                .capacity()
-                .saturating_add(std::mem::size_of::<DeepSeekSessionData>())
-                .saturating_add(std::mem::size_of::<usize>() * 2)
-                .saturating_add(session.session_id.len()),
+        let bytes = session_entry_bytes(
+            &scope,
+            &session.session_id,
+            session.sent_prompt.as_ref(),
+            &session.uploaded_files,
         );
         let Some(memory) = self.parent.reserve(bytes) else {
             crate::metrics::record_resident_retention_refused("deepseek_session");
@@ -186,10 +220,93 @@ impl DeepSeekRuntimeCache {
             session_id: session.session_id.as_str().into(),
             created_at_ms: session.created_at_ms,
             expires_at_ms: session.expires_at_ms,
+            parent_message_id: session.parent_message_id,
+            sent_prompt: session.sent_prompt.clone(),
+            uploaded_files: session.uploaded_files.clone(),
+            diverged_turns: session.diverged_turns,
             _memory: Some(memory),
         }));
         sessions.insert(scope, session.clone());
         Ok(session)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_turn(
+        &self,
+        scope: &DeepSeekRuntimeScope,
+        session_id: &str,
+        now_ms: i64,
+        response_message_id: Option<i64>,
+        sent_prompt: Option<&str>,
+        uploaded_files: &BTreeMap<[u8; 32], String>,
+        diverged: bool,
+    ) {
+        let mut sessions = self.sessions.write().await;
+        let Some(existing) = sessions.get(scope).cloned() else {
+            return;
+        };
+        if existing.session_id != session_id {
+            return;
+        }
+        let mut merged_files = existing.uploaded_files.clone();
+        for (digest, file_id) in uploaded_files {
+            if merged_files.len() >= MAX_UPLOADED_FILES_PER_SESSION
+                && !merged_files.contains_key(digest)
+            {
+                break;
+            }
+            merged_files.insert(*digest, file_id.clone());
+        }
+        let mut next_prompt: Option<Arc<str>> = sent_prompt
+            .filter(|prompt| !prompt.is_empty() && prompt.len() <= MAX_SENT_PROMPT_BYTES)
+            .map(Arc::from);
+        let next_parent = response_message_id.or(existing.parent_message_id);
+        let next_diverged = if diverged {
+            existing.diverged_turns.saturating_add(1)
+        } else {
+            existing.diverged_turns
+        };
+        let bytes = session_entry_bytes(
+            scope,
+            &existing.session_id,
+            next_prompt.as_ref(),
+            &merged_files,
+        );
+        let memory = match self.parent.reserve(bytes) {
+            Some(reservation) => reservation,
+            None => {
+                // Fall back to retaining parent_message_id without caching the prompt text.
+                next_prompt = None;
+                let fallback_bytes =
+                    session_entry_bytes(scope, &existing.session_id, None, &merged_files);
+                match self.parent.reserve(fallback_bytes) {
+                    Some(reservation) => reservation,
+                    None => {
+                        crate::metrics::record_resident_retention_refused("deepseek_session");
+                        return;
+                    }
+                }
+            }
+        };
+        let updated = DeepSeekCachedSession(Arc::new(DeepSeekSessionData {
+            session_id: existing.session_id.clone(),
+            created_at_ms: existing.created_at_ms,
+            expires_at_ms: now_ms.saturating_add(DEEPSEEK_SESSION_TTL_MS),
+            parent_message_id: next_parent,
+            sent_prompt: next_prompt,
+            uploaded_files: merged_files,
+            diverged_turns: next_diverged,
+            _memory: Some(memory),
+        }));
+        sessions.insert(scope.clone(), updated);
+    }
+
+    pub async fn take_session(&self, scope: &DeepSeekRuntimeScope) -> Option<String> {
+        self.sessions
+            .write()
+            .await
+            .remove(scope)
+            .map(|session| session.session_id.clone())
     }
 
     pub async fn invalidate_session(&self, scope: &DeepSeekRuntimeScope) {
@@ -424,5 +541,57 @@ mod tests {
             .session_lock(&scope("account", 1, "zero"))
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn commit_turn_updates_parent_prompt_files_and_releases_memory_on_drop() {
+        let parent = ResidentMemoryBudget::new(None);
+        let cache = DeepSeekRuntimeCache::with_parent(parent.clone());
+        let key = scope("account", 1, "share-commit");
+        cache
+            .insert_session(
+                key.clone(),
+                DeepSeekCachedSession::new("sess-1".into(), 1_000).unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut files = BTreeMap::new();
+        files.insert([7u8; 32], "file-a".to_string());
+        cache
+            .commit_turn(
+                &key,
+                "sess-1",
+                2_000,
+                Some(99),
+                Some("User: hi"),
+                &files,
+                false,
+            )
+            .await;
+        // Stale session_id commit must be ignored.
+        cache
+            .commit_turn(
+                &key,
+                "sess-old",
+                3_000,
+                Some(100),
+                Some("wrong"),
+                &files,
+                true,
+            )
+            .await;
+
+        let updated = cache.session(&key, 2_500).await.unwrap();
+        assert_eq!(updated.session_id, "sess-1");
+        assert_eq!(updated.parent_message_id, Some(99));
+        assert_eq!(updated.sent_prompt.as_deref(), Some("User: hi"));
+        assert_eq!(
+            updated.uploaded_files.get(&[7u8; 32]).map(String::as_str),
+            Some("file-a")
+        );
+        assert_eq!(updated.diverged_turns, 0);
+        drop(updated);
+        drop(cache);
+        assert_eq!(parent.snapshot().used_bytes, 0);
     }
 }

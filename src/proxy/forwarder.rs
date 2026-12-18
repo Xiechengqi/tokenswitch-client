@@ -3095,7 +3095,7 @@ async fn forward_with_attempt_inner(
             .await;
         }
         if app == AppKind::Claude && execution.driver_is("special.deepseek_account") {
-            return forward_claude_deepseek(ClaudeDeepSeekForwardOptions {
+            return Box::pin(forward_claude_deepseek(ClaudeDeepSeekForwardOptions {
                 state,
                 execution,
                 stored,
@@ -3105,7 +3105,7 @@ async fn forward_with_attempt_inner(
                 share_invocation_guard,
                 started,
                 timing: attempt_context.timing.clone(),
-            })
+            }))
             .await;
         }
         if execution.driver_is("special.opencode_zen") {
@@ -27579,7 +27579,11 @@ async fn forward_claude_deepseek_metered(
         .unwrap_or(false);
     let input_tokens = deepseek::estimate_billable_user_input_tokens(&request_body);
     let deepseek_model = deepseek::resolve_model(&routed_model)?;
-    let prepared = deepseek::prepare_request(&request_body, &deepseek_model)?;
+    let prepared = Box::pin(deepseek::prepare_request_with_media(
+        &request_body,
+        &deepseek_model,
+    ))
+    .await?;
     let model_metadata = routed_model_metadata(
         &response_model,
         &deepseek_model,
@@ -27671,75 +27675,84 @@ async fn forward_claude_deepseek_metered(
     let received_timing = timing.clone();
     let repair_wait = headers_wait.clone();
     let repair_timing = timing.clone();
-    let upstream = state
-        .start_deepseek_chat_completion_metered(
-            stored.app,
-            &stored.provider.id,
-            stored.resource.revision,
-            &execution.plan.runtime_fingerprint,
-            account_id,
-            expected_generation,
-            &share_id,
-            &user_identity,
-            &client_session_id,
-            &deepseek_model,
-            &prepared.prompt,
-            prepared.thinking_enabled,
-            prepared.search_enabled,
-            Some(&mut metering),
-            |bytes, context| {
-                if let Some(context) = context {
-                    generation.sent(context);
-                }
-                drop(
-                    send_wait
+    let started_completion = Box::pin(state.start_deepseek_chat_completion_metered(
+        stored.app,
+        &stored.provider.id,
+        stored.resource.revision,
+        &execution.plan.runtime_fingerprint,
+        account_id,
+        expected_generation,
+        &share_id,
+        &user_identity,
+        &client_session_id,
+        &deepseek_model,
+        &prepared.prompt,
+        &prepared.images,
+        stream_requested,
+        prepared.thinking_enabled,
+        prepared.search_enabled,
+        Some(&mut metering),
+        |bytes, context| {
+            if let Some(context) = context {
+                generation.sent(context);
+            }
+            drop(
+                send_wait
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take(),
+            );
+            if let Some(timing) = send_timing.get() {
+                timing.mark(Milestone::SendStarted);
+                *send_wait.lock().unwrap_or_else(|error| error.into_inner()) =
+                    Some(timing.wait(WaitKind::Headers));
+            }
+            send_timing.retain_bytes(bytes)
+        },
+        move || {
+            drop(
+                received_wait
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take(),
+            );
+            if let Some(timing) = received_timing.get() {
+                timing.mark(Milestone::Headers);
+            }
+        },
+        move || {
+            if let Some(previous) = repair_timing.get() {
+                if let Some(next) = repair_timing.begin_for_provider(
+                    ProviderType::DeepSeekAccount,
+                    previous.surface(),
+                    Instant::now(),
+                ) {
+                    next.mark(Milestone::Admission);
+                    *repair_wait
                         .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .take(),
-                );
-                if let Some(timing) = send_timing.get() {
-                    timing.mark(Milestone::SendStarted);
-                    *send_wait.lock().unwrap_or_else(|error| error.into_inner()) =
-                        Some(timing.wait(WaitKind::Headers));
+                        .unwrap_or_else(|error| error.into_inner()) =
+                        Some(next.wait(WaitKind::Retry));
                 }
-                send_timing.retain_bytes(bytes)
-            },
-            move || {
-                drop(
-                    received_wait
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .take(),
-                );
-                if let Some(timing) = received_timing.get() {
-                    timing.mark(Milestone::Headers);
-                }
-            },
-            move || {
-                if let Some(previous) = repair_timing.get() {
-                    if let Some(next) = repair_timing.begin_for_provider(
-                        ProviderType::DeepSeekAccount,
-                        previous.surface(),
-                        Instant::now(),
-                    ) {
-                        next.mark(Milestone::Admission);
-                        *repair_wait
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner()) =
-                            Some(next.wait(WaitKind::Retry));
-                    }
-                }
-            },
-        )
-        .await;
-    let upstream = match upstream {
-        Ok(response) => response,
+            }
+        },
+    ))
+    .await;
+    let started_completion = match started_completion {
+        Ok(started) => started,
         Err(error) => {
             let error = deepseek_upstream_error_to_proxy_error(error);
             generation.fail(&error).await;
             return Err(error);
         }
     };
+    let crate::state::DeepSeekStartedCompletion {
+        response: upstream,
+        scope: turn_scope,
+        session_id: turn_session_id,
+        full_prompt: turn_full_prompt,
+        uploaded_files: turn_uploaded_files,
+        diverged: turn_diverged,
+    } = started_completion;
     drop(headers_wait);
     let status = upstream.status();
     let status_code = status.as_u16();
@@ -27766,9 +27779,7 @@ async fn forward_claude_deepseek_metered(
     }
 
     generation.accepted = true;
-    let stream: BoxStream<'static, Result<Bytes, std::io::Error>> = if !stream_requested
-        || prepared.has_tools()
-    {
+    if !stream_requested {
         let collected = {
             let _read_wait = timing
                 .get()
@@ -27788,33 +27799,40 @@ async fn forward_claude_deepseek_metered(
                 return Err(error);
             }
         };
-        if !stream_requested {
-            let message = deepseek::claude_message_json(&collected, &response_model, input_tokens);
-            if let Some(timing) = timing.get() {
-                timing.observe_anthropic_value(&message);
-                timing.observe_terminal(TimingResult::Complete);
-            }
-            generation.usage.observe_json(&message);
-            generation.complete().await;
-            return Ok(axum::Json(message).into_response());
+        state
+            .commit_deepseek_turn(
+                &turn_scope,
+                &turn_session_id,
+                collected.response_message_id,
+                &turn_full_prompt,
+                &turn_uploaded_files,
+                turn_diverged,
+            )
+            .await;
+        let message = deepseek::claude_message_json(&collected, &response_model, input_tokens);
+        if let Some(timing) = timing.get() {
+            timing.observe_anthropic_value(&message);
+            timing.observe_terminal(TimingResult::Complete);
         }
-        stream::iter(
-            deepseek::collected_response_to_claude_sse(&collected, &response_model, input_tokens)
-                .into_iter()
-                .map(Ok),
-        )
-        .boxed()
-    } else {
-        deepseek::deepseek_bytes_stream_to_claude_sse(
+        generation.usage.observe_json(&message);
+        generation.complete().await;
+        return Ok(axum::Json(message).into_response());
+    }
+
+    let ready_tracker = deepseek::DeepSeekReadyTracker::default();
+    let stream: BoxStream<'static, Result<Bytes, std::io::Error>> =
+        deepseek::deepseek_bytes_stream_to_claude_sse_with_tools(
             upstream.bytes_stream(),
             response_model,
             input_tokens,
             prepared.thinking_enabled,
+            prepared.tool_contract,
             generation.estimate.clone(),
+            ready_tracker.clone(),
         )
-        .boxed()
-    };
+        .boxed();
     let forward_timing = timing.get();
+    let commit_state = state.clone();
     let stream = async_stream::stream! {
         let _account = account_in_flight_guard;
         let _share = share_invocation_guard;
@@ -27832,6 +27850,16 @@ async fn forward_claude_deepseek_metered(
                     if !chunk.is_empty() { generation.first_token_ms.get_or_insert_with(|| started.elapsed().as_millis()); }
                     // Once the terminal frame is offered to the caller it might never poll for EOF.
                     if detector.terminal() == Some(UpstreamTerminal::Completed) {
+                        commit_state
+                            .commit_deepseek_turn(
+                                &turn_scope,
+                                &turn_session_id,
+                                ready_tracker.get(),
+                                &turn_full_prompt,
+                                &turn_uploaded_files,
+                                turn_diverged,
+                            )
+                            .await;
                         if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Complete); }
                         generation.complete().await;
                     }
@@ -28008,6 +28036,32 @@ fn deepseek_upstream_error_to_proxy_error(error: DeepSeekUpstreamError) -> Proxy
         DeepSeekUpstreamError::MissingToken => ProxyError {
             status: StatusCode::UNAUTHORIZED,
             message: "deepseek account access token is missing".to_string(),
+        },
+        DeepSeekUpstreamError::UserMuted {
+            operation,
+            mute_until,
+            message,
+        } => {
+            let now_secs = chrono::Utc::now().timestamp();
+            let retry_after = mute_until
+                .map(|until| until.saturating_sub(now_secs).max(60) as u64)
+                .unwrap_or(300);
+            ProxyError::rate_limited(
+                format!("DeepSeek {operation} account is muted: {message}"),
+                retry_after,
+            )
+        }
+        DeepSeekUpstreamError::WafChallenge {
+            operation,
+            kind,
+            status_code,
+        } => ProxyError {
+            status: if status_code == 429 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
+            message: format!("DeepSeek {operation} hit {kind} challenge (HTTP {status_code})"),
         },
         DeepSeekUpstreamError::Network { operation, message } => {
             ProxyError::bad_gateway(format!("DeepSeek {operation} network error: {message}"))

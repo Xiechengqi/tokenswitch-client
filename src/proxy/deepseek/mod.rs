@@ -1,22 +1,33 @@
+pub(crate) mod media;
+pub(crate) mod prompt;
+pub(crate) mod sieve;
+pub(crate) mod sse;
+pub(crate) mod tools;
+
 use crate::proxy::ProxyError;
 use async_stream::{stream, try_stream};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use rand::RngCore;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::time::{Duration, Instant};
 
-const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_TOOL_SCHEMA_BYTES: usize = 512 * 1024;
-const MAX_TOOL_CALLS: usize = 64;
-const MAX_TOOL_NAME_BYTES: usize = 128;
+pub use media::DeepSeekPreparedImage;
+pub use tools::DeepSeekToolCall;
+
+use prompt::{compress_prompt, DEFAULT_PROMPT_WEIGHT_LIMIT};
+use sieve::{SieveEvent, StreamSieve};
+use sse::{
+    DeepSeekDelta, DeepSeekSseDecoder, DeepSeekStreamError, StrictLineBuffer, MAX_STREAM_BYTES,
+};
+use tools::{parse_tool_calls, prepare_tool_contract, random_nonce, DeepSeekToolContract};
 
 static MESSAGE_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
-static TOOL_CALL_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+// DeepSeek can leave HTTP open after FINISHED while sending trailing search citations.
+const CITATION_TAIL: Duration = Duration::from_millis(750);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeepSeekReviewedModel {
@@ -68,346 +79,68 @@ pub struct PreparedDeepSeekRequest {
     pub prompt: String,
     pub thinking_enabled: bool,
     pub search_enabled: bool,
-    tool_contract: Option<DeepSeekToolContract>,
+    pub images: Vec<DeepSeekPreparedImage>,
+    pub(crate) tool_contract: Option<DeepSeekToolContract>,
 }
 
 impl PreparedDeepSeekRequest {
     pub fn has_tools(&self) -> bool {
         self.tool_contract.is_some()
     }
-}
 
-#[derive(Debug, Clone)]
-struct DeepSeekToolContract {
-    nonce: String,
-    allowed_names: BTreeSet<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeepSeekToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: Value,
+    pub fn has_images(&self) -> bool {
+        !self.images.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeepSeekCollectedResponse {
     output_tokens: u32,
+    pub response_message_id: Option<i64>,
     pub thinking: String,
     pub content: String,
     pub tool_calls: Vec<DeepSeekToolCall>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutputLane {
-    Thinking,
-    Content,
-}
+#[derive(Clone, Default)]
+pub struct DeepSeekReadyTracker(Arc<Mutex<Option<i64>>>);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DeepSeekDelta {
-    Thinking(String),
-    Content(String),
-}
-
-#[derive(Debug, Clone, Default)]
-struct SearchResult {
-    cite_index: Option<u64>,
-    title: String,
-    url: String,
-}
-
-#[derive(Debug)]
-struct DeepSeekSseDecoder {
-    current_lane: Option<OutputLane>,
-    content_started: bool,
-    finished_marker: bool,
-    done_marker: bool,
-    search_results: Vec<SearchResult>,
-}
-
-impl DeepSeekSseDecoder {
-    fn new(thinking_expected: bool) -> Self {
-        Self {
-            current_lane: thinking_expected.then_some(OutputLane::Thinking),
-            content_started: false,
-            finished_marker: false,
-            done_marker: false,
-            search_results: Vec::new(),
+impl DeepSeekReadyTracker {
+    pub fn record(&self, message_id: Option<i64>) {
+        if let Some(id) = message_id {
+            let mut guard = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_none() {
+                *guard = Some(id);
+            }
         }
     }
 
-    fn consume_line(&mut self, line: &str) -> Result<Vec<DeepSeekDelta>, String> {
-        let Some(data) = line.trim_start().strip_prefix("data:") else {
-            return Ok(Vec::new());
+    pub fn get(&self) -> Option<i64> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct DeepSeekOutputEstimate(Arc<AtomicU64>);
+
+impl DeepSeekOutputEstimate {
+    fn observe(&self, delta: &DeepSeekDelta) {
+        let text = match delta {
+            DeepSeekDelta::Thinking(text) | DeepSeekDelta::Content(text) => text,
+            DeepSeekDelta::Ready { .. } => return,
         };
-        let data = data.trim();
-        if data.is_empty() {
-            return Ok(Vec::new());
-        }
-        if self.done_marker {
-            return Err("DeepSeek stream contains data after [DONE]".to_string());
-        }
-        if data == "[DONE]" {
-            self.done_marker = true;
-            return Ok(Vec::new());
-        }
-        let value: Value = serde_json::from_str(data)
-            .map_err(|error| format!("DeepSeek SSE data is not valid JSON: {error}"))?;
-        let path = value.get("p").and_then(Value::as_str).unwrap_or("").trim();
-        let operation = value.get("o").and_then(Value::as_str).unwrap_or("");
-        let payload = value.get("v").unwrap_or(&Value::Null);
-
-        if path == "response/status"
-            && payload
-                .as_str()
-                .is_some_and(|status| status.eq_ignore_ascii_case("FINISHED"))
-        {
-            if self.finished_marker {
-                return Err("DeepSeek stream contains a duplicate FINISHED marker".to_string());
-            }
-            self.finished_marker = true;
-            return Ok(Vec::new());
-        }
-        if self.finished_marker
-            && !matches!(path, "response/search_results" | "response/search_status")
-        {
-            return Err(format!(
-                "DeepSeek stream contains business data after FINISHED: {path:?}"
-            ));
-        }
-        if path == "response/search_status" || should_ignore_path(path) {
-            return Ok(Vec::new());
-        }
-        if path == "response/search_results" {
-            self.apply_search_results(payload, operation);
-            return Ok(Vec::new());
-        }
-
-        let mut deltas = Vec::new();
-        if path == "response/fragments" {
-            for fragment in values(payload) {
-                self.push_fragment(fragment, &mut deltas)?;
-            }
-            return Ok(deltas);
-        }
-        if path == "response/content" || path.ends_with("/content") {
-            if let Some(text) = string_payload(payload) {
-                self.push_text(OutputLane::Content, text, &mut deltas)?;
-            }
-            return Ok(deltas);
-        }
-        if path.contains("thinking") || path.contains("reasoning") {
-            if let Some(text) = string_payload(payload) {
-                self.push_text(OutputLane::Thinking, text, &mut deltas)?;
-            }
-            return Ok(deltas);
-        }
-        if path == "response" {
-            self.consume_response_value(payload, &mut deltas)?;
-            return Ok(deltas);
-        }
-        if path.is_empty() {
-            if let Some(text) = value
-                .pointer("/choices/0/delta/content")
-                .or_else(|| value.pointer("/choices/0/message/content"))
-                .and_then(Value::as_str)
-            {
-                self.push_text(OutputLane::Content, text.to_string(), &mut deltas)?;
-                return Ok(deltas);
-            }
-        }
-        Ok(deltas)
+        let chars = text.chars().filter(|c| !c.is_whitespace()).count() as u64;
+        self.0.fetch_add(chars, Ordering::Relaxed);
     }
 
-    fn consume_response_value(
-        &mut self,
-        payload: &Value,
-        deltas: &mut Vec<DeepSeekDelta>,
-    ) -> Result<(), String> {
-        if let Some(response) = payload.get("response") {
-            if response.get("thinking_enabled").and_then(Value::as_bool) == Some(true) {
-                self.current_lane = Some(OutputLane::Thinking);
-            } else if response.get("thinking_enabled").and_then(Value::as_bool) == Some(false) {
-                self.current_lane = Some(OutputLane::Content);
-            }
-            if let Some(fragments) = response.get("fragments") {
-                for fragment in values(fragments) {
-                    self.push_fragment(fragment, deltas)?;
-                }
-            }
-            return Ok(());
-        }
-        for entry in values(payload) {
-            if entry.get("p").and_then(Value::as_str) == Some("response") {
-                if entry
-                    .pointer("/v/thinking_enabled")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                {
-                    self.current_lane = Some(OutputLane::Thinking);
-                }
-                if let Some(fragments) = entry.pointer("/v/fragments") {
-                    for fragment in values(fragments) {
-                        self.push_fragment(fragment, deltas)?;
-                    }
-                }
-            } else if let Some(fragments) = entry.get("v").and_then(Value::as_array) {
-                for fragment in fragments {
-                    self.push_fragment(fragment, deltas)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn push_fragment(
-        &mut self,
-        fragment: &Value,
-        deltas: &mut Vec<DeepSeekDelta>,
-    ) -> Result<(), String> {
-        let Some(object) = fragment.as_object() else {
-            return Err("DeepSeek response fragment must be an object".to_string());
-        };
-        let kind = object
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let lane = match kind.as_str() {
-            "THINK" | "THINKING" | "REASONING" => OutputLane::Thinking,
-            "ANSWER" | "RESPONSE" | "CONTENT" => OutputLane::Content,
-            "" => self.current_lane.unwrap_or(OutputLane::Content),
-            _ => return Ok(()),
-        };
-        self.current_lane = Some(lane);
-        if let Some(text) = object.get("content").and_then(Value::as_str) {
-            self.push_text(lane, text.to_string(), deltas)?;
-        }
-        Ok(())
-    }
-
-    fn push_text(
-        &mut self,
-        lane: OutputLane,
-        text: String,
-        deltas: &mut Vec<DeepSeekDelta>,
-    ) -> Result<(), String> {
-        if text.is_empty() || text.eq_ignore_ascii_case("FINISHED") {
-            return Ok(());
-        }
-        if lane == OutputLane::Thinking && self.content_started {
-            return Err("DeepSeek stream returned thinking after answer content".to_string());
-        }
-        self.current_lane = Some(lane);
-        self.content_started |= lane == OutputLane::Content;
-        deltas.push(match lane {
-            OutputLane::Thinking => DeepSeekDelta::Thinking(text),
-            OutputLane::Content => DeepSeekDelta::Content(text),
-        });
-        Ok(())
-    }
-
-    fn apply_search_results(&mut self, payload: &Value, operation: &str) {
-        let Some(entries) = payload.as_array() else {
-            return;
-        };
-        if operation.eq_ignore_ascii_case("BATCH") {
-            for entry in entries {
-                let path = entry.get("p").and_then(Value::as_str).unwrap_or("");
-                let Some((index, field)) = path.split_once('/') else {
-                    continue;
-                };
-                let Ok(index) = index.parse::<usize>() else {
-                    continue;
-                };
-                let Some(result) = self.search_results.get_mut(index) else {
-                    continue;
-                };
-                if field == "cite_index" {
-                    result.cite_index = entry.get("v").and_then(Value::as_u64);
-                }
-            }
-            return;
-        }
-        self.search_results = entries
-            .iter()
-            .filter_map(|entry| {
-                let object = entry.as_object()?;
-                Some(SearchResult {
-                    cite_index: object
-                        .get("cite_index")
-                        .or_else(|| object.get("citeIndex"))
-                        .and_then(Value::as_u64),
-                    title: bounded_string(object.get("title"), 1_024),
-                    url: bounded_https_url(object.get("url")),
-                })
-            })
-            .take(128)
-            .collect();
-    }
-
-    fn finish(self) -> Result<String, String> {
-        if !self.finished_marker && !self.done_marker {
-            return Err("DeepSeek stream ended without FINISHED or [DONE]".to_string());
-        }
-        let mut results = self
-            .search_results
-            .into_iter()
-            .filter(|result| result.cite_index.is_some() && !result.url.is_empty())
-            .collect::<Vec<_>>();
-        results.sort_by_key(|result| result.cite_index);
-        results.dedup_by_key(|result| result.cite_index);
-        Ok(results
-            .into_iter()
-            .map(|result| {
-                let index = result.cite_index.unwrap_or_default();
-                let title = if result.title.is_empty() {
-                    result.url.clone()
-                } else {
-                    result.title
-                };
-                format!("[{index}]: [{title}]({})", result.url)
-            })
-            .collect::<Vec<_>>()
-            .join("\n"))
-    }
-}
-
-#[derive(Debug, Default)]
-struct StrictLineBuffer {
-    pending: Vec<u8>,
-}
-
-impl StrictLineBuffer {
-    fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
-        if self.pending.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
-            return Err("DeepSeek SSE line exceeds 2 MiB".to_string());
-        }
-        self.pending.extend_from_slice(bytes);
-        let mut lines = Vec::new();
-        while let Some(index) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let mut line = self.pending.drain(..=index).collect::<Vec<_>>();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            let line = String::from_utf8(line)
-                .map_err(|_| "DeepSeek SSE contains invalid UTF-8".to_string())?;
-            if !line.trim().is_empty() {
-                lines.push(line);
-            }
-        }
-        Ok(lines)
-    }
-
-    fn finish(self) -> Result<Option<String>, String> {
-        if self.pending.is_empty() {
-            return Ok(None);
-        }
-        let line = String::from_utf8(self.pending)
-            .map_err(|_| "DeepSeek SSE tail contains invalid UTF-8".to_string())?;
-        Ok((!line.trim().is_empty()).then_some(line))
+    pub fn tokens(&self) -> u32 {
+        self.0.load(Ordering::Relaxed).div_ceil(4) as u32
     }
 }
 
@@ -448,6 +181,13 @@ pub fn prepare_request(
     body: &Value,
     resolved_model: &str,
 ) -> Result<PreparedDeepSeekRequest, ProxyError> {
+    prepare_request_inner(body, resolved_model, Vec::new(), BTreeMap::new())
+}
+
+pub async fn prepare_request_with_media(
+    body: &Value,
+    resolved_model: &str,
+) -> Result<PreparedDeepSeekRequest, ProxyError> {
     let messages = body
         .get("messages")
         .and_then(Value::as_array)
@@ -457,7 +197,76 @@ pub fn prepare_request(
             "DeepSeek message history exceeds 1024 entries",
         ));
     }
-    let (tool_prompt, tool_contract, web_search_tool) = prepare_tool_contract(body.get("tools"))?;
+    let mut images = Vec::new();
+    let mut markers = BTreeMap::<(usize, usize, Option<usize>), String>::new();
+    let mut total_image_bytes = 0usize;
+    let mut image_index = 0usize;
+
+    for (msg_idx, message) in messages.iter().enumerate() {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(items) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for (item_idx, item) in items.iter().enumerate() {
+            match item.get("type").and_then(Value::as_str) {
+                Some("image") => {
+                    image_index += 1;
+                    let prepared = media::resolve_claude_image_block(
+                        item,
+                        image_index,
+                        &mut total_image_bytes,
+                    )
+                    .await?;
+                    markers.insert((msg_idx, item_idx, None), prepared.marker.clone());
+                    images.push(prepared);
+                }
+                Some("tool_result") => {
+                    if let Some(nested) = item.get("content").and_then(Value::as_array) {
+                        for (sub_idx, sub_item) in nested.iter().enumerate() {
+                            if sub_item.get("type").and_then(Value::as_str) == Some("image") {
+                                image_index += 1;
+                                let prepared = media::resolve_claude_image_block(
+                                    sub_item,
+                                    image_index,
+                                    &mut total_image_bytes,
+                                )
+                                .await?;
+                                markers.insert(
+                                    (msg_idx, item_idx, Some(sub_idx)),
+                                    prepared.marker.clone(),
+                                );
+                                images.push(prepared);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    prepare_request_inner(body, resolved_model, images, markers)
+}
+
+fn prepare_request_inner(
+    body: &Value,
+    resolved_model: &str,
+    images: Vec<DeepSeekPreparedImage>,
+    image_markers: BTreeMap<(usize, usize, Option<usize>), String>,
+) -> Result<PreparedDeepSeekRequest, ProxyError> {
+    let messages = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ProxyError::bad_request("messages must be an array"))?;
+    if messages.len() > 1_024 {
+        return Err(ProxyError::bad_request(
+            "DeepSeek message history exceeds 1024 entries",
+        ));
+    }
+    let (tool_prompt, tool_contract, web_search_tool) =
+        prepare_tool_contract(body.get("tools"), body.get("tool_choice"))?;
     let mut system_parts = Vec::new();
     if let Some(system) = body.get("system") {
         let text = text_from_content(system);
@@ -471,12 +280,16 @@ pub fn prepare_request(
 
     let mut transcript = Vec::new();
     let mut tool_names = BTreeMap::<String, String>::new();
-    for message in messages {
+    for (msg_idx, message) in messages.iter().enumerate() {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         let content = message.get("content").unwrap_or(&Value::Null);
         match role {
             "user" => {
-                for item in content_items(content) {
+                for (item_idx, item) in content_items(content, msg_idx, &image_markers)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let _ = item_idx;
                     match item {
                         ContentItem::Text(text) if !text.trim().is_empty() => {
                             transcript.push(format!("User: {}", text.trim()));
@@ -491,7 +304,7 @@ pub fn prepare_request(
             }
             "assistant" => {
                 let mut parts = Vec::new();
-                for item in content_items(content) {
+                for item in content_items(content, msg_idx, &image_markers) {
                     match item {
                         ContentItem::Text(text) | ContentItem::Thinking(text)
                             if !text.trim().is_empty() =>
@@ -536,10 +349,11 @@ pub fn prepare_request(
                 .to_string(),
         );
     }
-    let prompt = prompt_parts.join("\n\n");
-    if prompt.trim().is_empty() {
+    let raw_prompt = prompt_parts.join("\n\n");
+    if raw_prompt.trim().is_empty() {
         return Err(ProxyError::bad_request("text prompt is empty"));
     }
+    let prompt = compress_prompt(&raw_prompt, DEFAULT_PROMPT_WEIGHT_LIMIT);
     let explicit_thinking = body
         .get("thinking")
         .and_then(Value::as_object)
@@ -556,6 +370,7 @@ pub fn prepare_request(
         prompt,
         thinking_enabled,
         search_enabled,
+        images,
         tool_contract,
     })
 }
@@ -590,21 +405,28 @@ pub fn estimate_tokens(text: &str) -> u32 {
     }
 }
 
-// DeepSeek can leave HTTP open after FINISHED while sending trailing search citations.
-const CITATION_TAIL: Duration = Duration::from_millis(750);
-
-#[derive(Clone, Default)]
-pub struct DeepSeekOutputEstimate(Arc<AtomicU64>);
-
-impl DeepSeekOutputEstimate {
-    fn observe(&self, delta: &DeepSeekDelta) {
-        let (DeepSeekDelta::Thinking(text) | DeepSeekDelta::Content(text)) = delta;
-        let chars = text.chars().filter(|c| !c.is_whitespace()).count() as u64;
-        self.0.fetch_add(chars, Ordering::Relaxed);
-    }
-
-    pub fn tokens(&self) -> u32 {
-        self.0.load(Ordering::Relaxed).div_ceil(4) as u32
+fn stream_error_to_proxy_error(error: DeepSeekStreamError) -> ProxyError {
+    match error {
+        DeepSeekStreamError::UserMuted {
+            mute_until,
+            message,
+        } => {
+            let now_secs = chrono::Utc::now().timestamp();
+            let retry_after = mute_until
+                .map(|until| until.saturating_sub(now_secs).max(60) as u64)
+                .unwrap_or(300);
+            ProxyError::rate_limited(format!("DeepSeek account is muted: {message}"), retry_after)
+        }
+        DeepSeekStreamError::RateLimited(message) => {
+            ProxyError::rate_limited(format!("DeepSeek upstream rate limited: {message}"), 30)
+        }
+        DeepSeekStreamError::ToastError {
+            finish_reason,
+            message,
+        } => ProxyError::bad_gateway(format!(
+            "DeepSeek upstream toast error ({finish_reason}): {message}"
+        )),
+        DeepSeekStreamError::Protocol(message) => ProxyError::bad_gateway(message),
     }
 }
 
@@ -612,7 +434,8 @@ fn response_deltas<S>(
     upstream: S,
     thinking_expected: bool,
     estimate: DeepSeekOutputEstimate,
-) -> impl Stream<Item = Result<DeepSeekDelta, std::io::Error>> + Send
+    ready_tracker: DeepSeekReadyTracker,
+) -> impl Stream<Item = Result<DeepSeekDelta, DeepSeekStreamError>> + Send
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send,
 {
@@ -627,37 +450,45 @@ where
                 None => upstream.next().await,
                 Some(end) => tokio::select! {
                     biased;
-                    // Only a real EOF completes an unterminated line. At the deadline a
-                    // partial citation can still be in flight after the terminal marker.
                     _ = tokio::time::sleep_until(end) => break,
                     item = upstream.next() => item,
                 },
             };
             let eof = item.is_none();
             let lines = if let Some(chunk) = item {
-                let bytes = chunk.map_err(|e| std::io::Error::other(format!("DeepSeek upstream stream failed: {e}")))?;
+                let bytes = chunk.map_err(|e| DeepSeekStreamError::Protocol(format!("DeepSeek upstream stream failed: {e}")))?;
                 received = received.saturating_add(bytes.len());
                 if received > MAX_STREAM_BYTES {
-                    Err(std::io::Error::other("DeepSeek stream exceeds 64 MiB"))?;
+                    Err(DeepSeekStreamError::Protocol("DeepSeek stream exceeds 64 MiB".to_string()))?;
                 }
-                line_buffer.push(&bytes).map_err(std::io::Error::other)?
+                line_buffer.push(&bytes).map_err(DeepSeekStreamError::Protocol)?
             } else {
-                std::mem::take(&mut line_buffer).finish().map_err(std::io::Error::other)?.into_iter().collect()
+                std::mem::take(&mut line_buffer)
+                    .finish()
+                    .map_err(DeepSeekStreamError::Protocol)?
+                    .into_iter()
+                    .collect()
             };
             for line in lines {
-                let deltas = decoder.consume_line(&line).map_err(std::io::Error::other)?;
+                let deltas = decoder.consume_line(&line)?;
                 if deadline.is_none() && (decoder.finished_marker || decoder.done_marker) {
                     deadline = Some(Instant::now() + CITATION_TAIL);
                 }
                 for delta in deltas {
+                    if let DeepSeekDelta::Ready { response_message_id } = delta {
+                        ready_tracker.record(response_message_id);
+                    }
                     estimate.observe(&delta);
                     yield delta;
                 }
             }
             if eof { break; }
         }
+        if decoder.response_message_id.is_some() {
+            ready_tracker.record(decoder.response_message_id);
+        }
         let has_content = decoder.content_started;
-        let citations = decoder.finish().map_err(std::io::Error::other)?;
+        let citations = decoder.finish()?;
         if !citations.is_empty() {
             let delta = DeepSeekDelta::Content(if has_content { format!("\n\n{citations}") } else { citations });
             estimate.observe(&delta);
@@ -674,12 +505,14 @@ pub async fn collect_deepseek_response<S>(
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send,
 {
-    let deltas = response_deltas(upstream, thinking_expected, estimate.clone());
+    let ready = DeepSeekReadyTracker::default();
+    let deltas = response_deltas(upstream, thinking_expected, estimate.clone(), ready.clone());
     tokio::pin!(deltas);
     let mut output = DeepSeekCollectedResponse::default();
     while let Some(delta) = deltas.next().await {
-        append_delta(&mut output, delta.map_err(ProxyError::bad_gateway)?);
+        append_delta(&mut output, delta.map_err(stream_error_to_proxy_error)?);
     }
+    output.response_message_id = ready.get();
     output.output_tokens = estimate.tokens();
     Ok(output)
 }
@@ -763,21 +596,7 @@ pub fn collected_response_to_claude_sse(
         index += 1;
     }
     for call in &collected.tool_calls {
-        output.push(sse_event(
-            "content_block_start",
-            &json!({
-                "type":"content_block_start","index":index,
-                "content_block":{"type":"tool_use","id":call.id,"name":call.name,"input":{}}
-            }),
-        ));
-        output.push(sse_event(
-            "content_block_delta",
-            &json!({
-                "type":"content_block_delta","index":index,
-                "delta":{"type":"input_json_delta","partial_json":call.arguments.to_string()}
-            }),
-        ));
-        output.push(content_block_stop(index));
+        output.extend(tool_use_block_events(index, call));
         index += 1;
     }
     let output_tokens = collected.output_tokens;
@@ -802,21 +621,48 @@ pub fn deepseek_bytes_stream_to_claude_sse<S>(
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
 {
+    deepseek_bytes_stream_to_claude_sse_with_tools(
+        upstream,
+        response_model,
+        input_tokens,
+        thinking_expected,
+        None,
+        estimate,
+        DeepSeekReadyTracker::default(),
+    )
+}
+
+pub(crate) fn deepseek_bytes_stream_to_claude_sse_with_tools<S>(
+    upstream: S,
+    response_model: String,
+    input_tokens: u32,
+    thinking_expected: bool,
+    tool_contract: Option<DeepSeekToolContract>,
+    estimate: DeepSeekOutputEstimate,
+    ready_tracker: DeepSeekReadyTracker,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+{
     stream! {
         yield Ok(message_start(&response_model, input_tokens));
         let mut thinking_index = None;
-        let mut content_index = None;
+        let mut content_index: Option<usize> = None;
         let mut thinking_open = false;
         let mut content_open = false;
         let mut next_index = 0usize;
-        let deltas = response_deltas(upstream, thinking_expected, estimate.clone());
+        let mut saw_tool_calls = false;
+        let mut sieve = tool_contract.map(StreamSieve::new);
+
+        let deltas = response_deltas(upstream, thinking_expected, estimate.clone(), ready_tracker);
         tokio::pin!(deltas);
         while let Some(item) = deltas.next().await {
             let delta = match item {
                 Ok(delta) => delta,
-                Err(error) => { yield Err(error); return; }
+                Err(error) => { yield Err(std::io::Error::other(error.to_string())); return; }
             };
             match delta {
+                DeepSeekDelta::Ready { .. } => {}
                 DeepSeekDelta::Thinking(text) => {
                     let was_none = thinking_index.is_none();
                     let index = *thinking_index.get_or_insert_with(|| {
@@ -837,169 +683,153 @@ where
                     })));
                 }
                 DeepSeekDelta::Content(text) => {
-                    let was_none = content_index.is_none();
-                    let index = *content_index.get_or_insert_with(|| {
-                        let index = next_index;
-                        next_index += 1;
-                        index
-                    });
-                    if was_none {
+                    let events = if let Some(sieve) = sieve.as_mut() {
+                        match sieve.feed(&text) {
+                            Ok(events) => events,
+                            Err(error) => {
+                                yield Err(std::io::Error::other(error.message));
+                                return;
+                            }
+                        }
+                    } else {
+                        vec![SieveEvent::Text(text)]
+                    };
+                    for event in events {
+                        match event {
+                            SieveEvent::Text(piece) if !piece.is_empty() => {
+                                if thinking_open {
+                                    yield Ok(content_block_stop(thinking_index.expect("thinking index exists while open")));
+                                    thinking_open = false;
+                                }
+                                let index = match content_index {
+                                    Some(idx) if content_open => idx,
+                                    _ => {
+                                        let idx = next_index;
+                                        next_index += 1;
+                                        content_index = Some(idx);
+                                        content_open = true;
+                                        yield Ok(text_block_start(idx));
+                                        idx
+                                    }
+                                };
+                                yield Ok(text_delta(index, &piece));
+                            }
+                            SieveEvent::Text(_) => {}
+                            SieveEvent::ToolCalls(calls) => {
+                                if thinking_open {
+                                    yield Ok(content_block_stop(thinking_index.expect("thinking index exists while open")));
+                                    thinking_open = false;
+                                }
+                                if content_open {
+                                    yield Ok(content_block_stop(content_index.expect("content index exists while open")));
+                                    content_open = false;
+                                }
+                                for call in calls {
+                                    saw_tool_calls = true;
+                                    let idx = next_index;
+                                    next_index += 1;
+                                    for frame in tool_use_block_events(idx, &call) {
+                                        yield Ok(frame);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(sieve) = sieve.as_mut() {
+            let tail_events = match sieve.flush() {
+                Ok(events) => events,
+                Err(error) => {
+                    yield Err(std::io::Error::other(error.message));
+                    return;
+                }
+            };
+            for event in tail_events {
+                match event {
+                    SieveEvent::Text(piece) if !piece.is_empty() => {
                         if thinking_open {
                             yield Ok(content_block_stop(thinking_index.expect("thinking index exists while open")));
                             thinking_open = false;
                         }
-                        yield Ok(text_block_start(index));
-                        content_open = true;
+                        let index = match content_index {
+                            Some(idx) if content_open => idx,
+                            _ => {
+                                let idx = next_index;
+                                next_index += 1;
+                                content_index = Some(idx);
+                                content_open = true;
+                                yield Ok(text_block_start(idx));
+                                idx
+                            }
+                        };
+                        yield Ok(text_delta(index, &piece));
                     }
-                    yield Ok(text_delta(index, &text));
+                    SieveEvent::Text(_) => {}
+                    SieveEvent::ToolCalls(calls) => {
+                        if thinking_open {
+                            yield Ok(content_block_stop(thinking_index.expect("thinking index exists while open")));
+                            thinking_open = false;
+                        }
+                        if content_open {
+                            yield Ok(content_block_stop(content_index.expect("content index exists while open")));
+                            content_open = false;
+                        }
+                        for call in calls {
+                            saw_tool_calls = true;
+                            let idx = next_index;
+                            next_index += 1;
+                            for frame in tool_use_block_events(idx, &call) {
+                                yield Ok(frame);
+                            }
+                        }
+                    }
                 }
             }
         }
         if thinking_open { yield Ok(content_block_stop(thinking_index.expect("thinking index exists while open"))); }
         if content_open { yield Ok(content_block_stop(content_index.expect("content index exists while open"))); }
-        if thinking_index.is_none() && content_index.is_none() {
+        if thinking_index.is_none() && content_index.is_none() && !saw_tool_calls {
             yield Ok(text_block_start(0));
             yield Ok(content_block_stop(0));
         }
-        for event in terminal_events("end_turn", estimate.tokens()) {
+        let stop_reason = if saw_tool_calls { "tool_use" } else { "end_turn" };
+        for event in terminal_events(stop_reason, estimate.tokens()) {
             yield Ok(event);
         }
     }
 }
 
-fn prepare_tool_contract(
-    tools: Option<&Value>,
-) -> Result<(Option<String>, Option<DeepSeekToolContract>, bool), ProxyError> {
-    let Some(tools) = tools.and_then(Value::as_array) else {
-        return Ok((None, None, false));
-    };
-    if tools.len() > MAX_TOOL_CALLS {
-        return Err(ProxyError::bad_request("DeepSeek tool count exceeds 64"));
-    }
-    let nonce = random_nonce();
-    let mut definitions = Vec::new();
-    let mut names = BTreeSet::new();
-    let mut web_search = false;
-    let mut schema_bytes = 0usize;
-    for tool in tools {
-        if tool
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|kind| kind.starts_with("web_search"))
-        {
-            web_search = true;
-            continue;
-        }
-        let Some(name) = tool.get("name").and_then(Value::as_str).map(str::trim) else {
-            return Err(ProxyError::bad_request(
-                "DeepSeek client tool is missing a name",
-            ));
-        };
-        if name.is_empty() || name.len() > MAX_TOOL_NAME_BYTES || !names.insert(name.to_string()) {
-            return Err(ProxyError::bad_request(
-                "DeepSeek client tool name is invalid or duplicated",
-            ));
-        }
-        let input_schema = tool
-            .get("input_schema")
-            .cloned()
-            .unwrap_or_else(|| json!({"type":"object"}));
-        if !input_schema.is_object() {
-            return Err(ProxyError::bad_request(
-                "DeepSeek tool input_schema must be an object",
-            ));
-        }
-        let definition = json!({
-            "name":name,
-            "description":tool.get("description").and_then(Value::as_str).unwrap_or(""),
-            "input_schema":input_schema
-        });
-        schema_bytes = schema_bytes.saturating_add(definition.to_string().len());
-        if schema_bytes > MAX_TOOL_SCHEMA_BYTES {
-            return Err(ProxyError::bad_request(
-                "DeepSeek tool schemas exceed 512 KiB",
-            ));
-        }
-        definitions.push(definition);
-    }
-    if definitions.is_empty() {
-        return Ok((None, None, web_search));
-    }
-    let prompt = format!(
-        "You may call only the tools below. To call a tool, output only one or more exact blocks with no markdown:\n<tool>{{\"name\":\"tool_name\",\"arguments\":{{}},\"_nonce\":\"{nonce}\"}}</tool>\nThe name must be listed, arguments must be a JSON object, and _nonce must match exactly.\nTools:\n{}",
-        serde_json::to_string(&definitions)
-            .map_err(|error| ProxyError::bad_gateway(error.to_string()))?
-    );
-    Ok((
-        Some(prompt),
-        Some(DeepSeekToolContract {
-            nonce,
-            allowed_names: names,
-        }),
-        web_search,
-    ))
-}
-
-fn parse_tool_calls(
-    text: &str,
-    contract: &DeepSeekToolContract,
-) -> Result<(String, Vec<DeepSeekToolCall>), ProxyError> {
-    let mut cursor = 0usize;
-    let mut cleaned = String::new();
-    let mut calls = Vec::new();
-    while let Some(relative) = text[cursor..].find("<tool>") {
-        let start = cursor + relative;
-        cleaned.push_str(&text[cursor..start]);
-        let body_start = start + "<tool>".len();
-        let Some(end_relative) = text[body_start..].find("</tool>") else {
-            return Err(ProxyError::bad_gateway("DeepSeek tool block is not closed"));
-        };
-        let end = body_start + end_relative;
-        let value: Value = serde_json::from_str(text[body_start..end].trim()).map_err(|error| {
-            ProxyError::bad_gateway(format!("DeepSeek tool JSON is invalid: {error}"))
-        })?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| ProxyError::bad_gateway("DeepSeek tool block must be a JSON object"))?;
-        let name = object
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| contract.allowed_names.contains(*name))
-            .ok_or_else(|| ProxyError::bad_gateway("DeepSeek returned an unknown tool name"))?;
-        if object.get("_nonce").and_then(Value::as_str) != Some(contract.nonce.as_str()) {
-            return Err(ProxyError::bad_gateway(
-                "DeepSeek tool nonce does not match the request",
-            ));
-        }
-        let arguments = object
-            .get("arguments")
-            .filter(|arguments| arguments.is_object())
-            .cloned()
-            .ok_or_else(|| ProxyError::bad_gateway("DeepSeek tool arguments must be an object"))?;
-        calls.push(DeepSeekToolCall {
-            id: next_tool_call_id(),
-            name: name.to_string(),
-            arguments,
-        });
-        if calls.len() > MAX_TOOL_CALLS {
-            return Err(ProxyError::bad_gateway(
-                "DeepSeek returned more than 64 tool calls",
-            ));
-        }
-        cursor = end + "</tool>".len();
-    }
-    cleaned.push_str(&text[cursor..]);
-    if cleaned.contains("<tool") || cleaned.contains("</tool") {
-        return Err(ProxyError::bad_gateway(
-            "DeepSeek returned a non-canonical tool wrapper",
-        ));
-    }
-    Ok((cleaned.trim().to_string(), calls))
+fn tool_use_block_events(index: usize, call: &DeepSeekToolCall) -> [Bytes; 3] {
+    [
+        sse_event(
+            "content_block_start",
+            &json!({
+                "type":"content_block_start","index":index,
+                "content_block":{"type":"tool_use","id":call.id,"name":call.name,"input":{}}
+            }),
+        ),
+        sse_event(
+            "content_block_delta",
+            &json!({
+                "type":"content_block_delta","index":index,
+                "delta":{"type":"input_json_delta","partial_json":call.arguments.to_string()}
+            }),
+        ),
+        content_block_stop(index),
+    ]
 }
 
 fn append_delta(output: &mut DeepSeekCollectedResponse, delta: DeepSeekDelta) {
     match delta {
+        DeepSeekDelta::Ready {
+            response_message_id,
+        } => {
+            if output.response_message_id.is_none() {
+                output.response_message_id = response_message_id;
+            }
+        }
         DeepSeekDelta::Thinking(text) => output.thinking.push_str(&text),
         DeepSeekDelta::Content(text) => output.content.push_str(&text),
     }
@@ -1068,17 +898,6 @@ fn next_message_id() -> String {
     format!("msg_deepseek_{counter}")
 }
 
-fn next_tool_call_id() -> String {
-    let counter = TOOL_CALL_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("toolu_deepseek_{counter}")
-}
-
-fn random_nonce() -> String {
-    let mut bytes = [0u8; 24];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    hex::encode(bytes)
-}
-
 enum ContentItem {
     Text(String),
     Thinking(String),
@@ -1093,33 +912,76 @@ enum ContentItem {
     },
 }
 
-fn content_items(content: &Value) -> Vec<ContentItem> {
+fn content_items(
+    content: &Value,
+    msg_idx: usize,
+    image_markers: &BTreeMap<(usize, usize, Option<usize>), String>,
+) -> Vec<ContentItem> {
     match content {
         Value::String(text) => vec![ContentItem::Text(text.clone())],
         Value::Array(items) => items
             .iter()
-            .filter_map(|item| match item.get("type").and_then(Value::as_str) {
-                Some("text") => item
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(|text| ContentItem::Text(text.to_string())),
-                Some("thinking") => item
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .map(|text| ContentItem::Thinking(text.to_string())),
-                Some("tool_use") => Some(ContentItem::ToolUse {
-                    id: item.get("id")?.as_str()?.to_string(),
-                    name: item.get("name")?.as_str()?.to_string(),
-                    input: item.get("input").filter(|input| input.is_object())?.clone(),
-                }),
-                Some("tool_result") => Some(ContentItem::ToolResult {
-                    id: item.get("tool_use_id")?.as_str()?.to_string(),
-                    content: text_from_content(item.get("content").unwrap_or(&Value::Null)),
-                }),
-                _ => None,
-            })
+            .enumerate()
+            .filter_map(
+                |(item_idx, item)| match item.get("type").and_then(Value::as_str) {
+                    Some("text") => item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(|text| ContentItem::Text(text.to_string())),
+                    Some("image") => image_markers
+                        .get(&(msg_idx, item_idx, None))
+                        .map(|marker| ContentItem::Text(marker.clone())),
+                    Some("thinking") => item
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .map(|text| ContentItem::Thinking(text.to_string())),
+                    Some("tool_use") => Some(ContentItem::ToolUse {
+                        id: item.get("id")?.as_str()?.to_string(),
+                        name: item.get("name")?.as_str()?.to_string(),
+                        input: item.get("input").filter(|input| input.is_object())?.clone(),
+                    }),
+                    Some("tool_result") => {
+                        let result_content = tool_result_text(
+                            item.get("content").unwrap_or(&Value::Null),
+                            msg_idx,
+                            item_idx,
+                            image_markers,
+                        );
+                        Some(ContentItem::ToolResult {
+                            id: item.get("tool_use_id")?.as_str()?.to_string(),
+                            content: result_content,
+                        })
+                    }
+                    _ => None,
+                },
+            )
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+fn tool_result_text(
+    content: &Value,
+    msg_idx: usize,
+    item_idx: usize,
+    image_markers: &BTreeMap<(usize, usize, Option<usize>), String>,
+) -> String {
+    match content {
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .filter_map(
+                |(sub_idx, item)| match item.get("type").and_then(Value::as_str) {
+                    Some("text") => item.get("text").and_then(Value::as_str).map(str::to_string),
+                    Some("image") => image_markers
+                        .get(&(msg_idx, item_idx, Some(sub_idx)))
+                        .cloned(),
+                    _ => None,
+                },
+            )
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => text_from_content(other),
     }
 }
 
@@ -1139,61 +1001,11 @@ fn text_from_content(content: &Value) -> String {
     }
 }
 
-fn values(value: &Value) -> Vec<&Value> {
-    match value {
-        Value::Array(values) => values.iter().collect(),
-        Value::Object(_) => vec![value],
-        _ => Vec::new(),
-    }
-}
-
-fn string_payload(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Object(object) => object
-            .get("content")
-            .or_else(|| object.get("text"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        _ => None,
-    }
-}
-
-fn should_ignore_path(path: &str) -> bool {
-    path.contains("quasi_status")
-        || path.contains("elapsed_secs")
-        || path.contains("pending_fragment")
-        || path.contains("conversation_mode")
-        || (path.starts_with("response/fragments/") && path.ends_with("/status"))
-}
-
-fn bounded_string(value: Option<&Value>, max_chars: usize) -> String {
-    value
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .chars()
-        .take(max_chars)
-        .collect()
-}
-
-fn bounded_https_url(value: Option<&Value>) -> String {
-    let Some(value) = value.and_then(Value::as_str).map(str::trim) else {
-        return String::new();
-    };
-    if value.len() > 8 * 1024 {
-        return String::new();
-    }
-    url::Url::parse(value)
-        .ok()
-        .filter(|url| url.scheme() == "https" && url.host_str().is_some())
-        .map(|url| url.to_string())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use futures_util::stream;
+    use std::collections::BTreeSet;
 
     fn parse_claude_sse(text: &str) -> Vec<(String, Value)> {
         text.split("\n\n")
@@ -1239,7 +1051,7 @@ mod tests {
         assert!(prepared
             .prompt
             .contains("Tool result (read_file): contents"));
-        assert!(prepared.prompt.contains("_nonce"));
+        assert!(prepared.prompt.contains("nonce=\""));
     }
 
     #[tokio::test]
@@ -1371,5 +1183,66 @@ mod tests {
             &contract
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn claude_stream_with_tools_streams_prose_and_dsml_tool_use_in_order() {
+        let contract = DeepSeekToolContract {
+            nonce: "nonce-stream".to_string(),
+            allowed_names: BTreeSet::from(["read_file".to_string()]),
+        };
+        let fixture = concat!(
+            "event: ready\n",
+            "data: {\"response_message_id\": 77}\n\n",
+            "data: {\"p\":\"response/fragments\",\"v\":[{\"type\":\"RESPONSE\",\"content\":\"Let me check. \"}]}\n",
+            "data: {\"v\":\"<|DSML|tool_calls nonce=\\\"nonce-stream\\\"><|DSML|invoke name=\\\"read_file\\\"><|DSML|parameter name=\\\"path\\\" string=\\\"true\\\">a.rs</|DSML|parameter></|DSML|invoke></|DSML|tool_calls>\"}\n",
+            "data: {\"p\":\"response/status\",\"v\":\"FINISHED\"}\n"
+        );
+        let ready = DeepSeekReadyTracker::default();
+        let output = deepseek_bytes_stream_to_claude_sse_with_tools(
+            stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from_static(
+                fixture.as_bytes(),
+            ))]),
+            "deepseek-v4-pro".to_string(),
+            5,
+            false,
+            Some(contract),
+            Default::default(),
+            ready.clone(),
+        );
+        tokio::pin!(output);
+        let mut chunks = Vec::new();
+        while let Some(chunk) = output.next().await {
+            chunks.push(chunk.unwrap());
+        }
+        assert_eq!(ready.get(), Some(77));
+        let text = String::from_utf8(chunks.concat()).unwrap();
+        let events = parse_claude_sse(&text);
+        assert!(events.iter().any(|(e, d)| {
+            e == "content_block_delta" && d["delta"]["text"] == "Let me check. "
+        }));
+        assert!(events.iter().any(|(e, d)| {
+            e == "content_block_start"
+                && d["content_block"]["type"] == "tool_use"
+                && d["content_block"]["name"] == "read_file"
+        }));
+        assert!(events
+            .iter()
+            .any(|(e, d)| { e == "message_delta" && d["delta"]["stop_reason"] == "tool_use" }));
+    }
+
+    #[tokio::test]
+    async fn collect_response_maps_200_json_mute_to_429() {
+        let fixture = r#"{"code":0,"data":{"biz_code":5,"biz_msg":"user is muted","biz_data":{"mute_until":1900000000}}}"#;
+        let error = collect_deepseek_response(
+            stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from_static(
+                fixture.as_bytes(),
+            ))]),
+            false,
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
     }
 }
