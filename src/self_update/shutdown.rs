@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::self_update::restart::{
@@ -242,6 +243,72 @@ pub fn disable_startup() {
     if let Err(error) = result {
         tracing::warn!(%error,"Could not disable service. Uninstall marker will prevent startup");
     }
+}
+
+/// Uninstall: delete the service definition this process runs under. The
+/// process is already exiting, so nothing is stopped. `Ok(false)` means the
+/// host must keep the stop marker (a container restarts the same image).
+pub fn remove_service() -> anyhow::Result<bool> {
+    match detect_shutdown_target() {
+        (ShutdownStrategy::Systemd, Some(unit)) => remove_systemd_unit(&unit).map(|()| true),
+        (ShutdownStrategy::OpenRc, Some(service)) => remove_openrc_service(&service).map(|()| true),
+        (ShutdownStrategy::Container, _) => Ok(false),
+        _ => Ok(true),
+    }
+}
+
+fn remove_systemd_unit(unit: &str) -> anyhow::Result<()> {
+    if let Err(error) = service_command("systemctl", &["disable", unit]) {
+        tracing::warn!(%error, unit, "could not disable the service before removing it");
+    }
+    let mut command = Command::new("systemctl");
+    command
+        .args(["show", "--property=FragmentPath", "--value", unit])
+        .stdin(Stdio::null());
+    let output = run_command_with_timeout(command, SERVICE_COMMAND_TIMEOUT)?;
+    let fragment = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    // Only a unit file named after this unit in a standard unit directory.
+    anyhow::ensure!(
+        fragment.file_name().and_then(|name| name.to_str()) == Some(unit)
+            && [
+                "/etc/systemd/system",
+                "/lib/systemd/system",
+                "/usr/lib/systemd/system"
+            ]
+            .iter()
+            .any(|dir| fragment.parent() == Some(Path::new(dir))),
+        "unexpected unit file {}",
+        fragment.display()
+    );
+    remove_path(&fragment)?;
+    remove_path(&Path::new("/etc/systemd/system").join(format!("{unit}.d")))?;
+    service_command("systemctl", &["daemon-reload"])
+}
+
+fn remove_openrc_service(service: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !service.is_empty() && !service.contains('/') && !service.starts_with('.'),
+        "unexpected OpenRC service name"
+    );
+    if let Ok(levels) = std::fs::read_dir("/etc/runlevels") {
+        for level in levels.flatten() {
+            remove_path(&level.path().join(service))?;
+        }
+    }
+    remove_path(&Path::new("/etc/init.d").join(service))?;
+    remove_path(&Path::new("/etc/conf.d").join(service))?;
+    remove_path(Path::new("/run/tokenswitch-client.pid"))
+}
+
+/// Remove a file, link or directory; a missing path is already removed.
+pub(crate) fn remove_path(path: &Path) -> anyhow::Result<()> {
+    let result = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => Err(error),
+    };
+    result.with_context(|| format!("remove {}", path.display()))
 }
 
 /// `tokenswitch-client resume`: clear the latch and start the Client again

@@ -350,6 +350,7 @@ pub fn finish(root: &Path) -> anyhow::Result<()> {
         Ok(())
     })();
     // A one-use receipt is independent of the installation being retired.
+    let cleaned = result.is_ok();
     if super::shutdown::valid_request_id(&job.request_id) && !job.api_base.is_empty() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -381,7 +382,61 @@ pub fn finish(root: &Path) -> anyhow::Result<()> {
             }
         });
     }
+    // Unit tests must not touch the host's service manager or binaries.
+    if cleaned && cfg!(not(test)) {
+        remove_installation(root);
+    }
     result
+}
+
+/// After the data is gone, return the host to a never-installed state:
+/// remove the program, the service and the data directory itself. Only a
+/// service that could not be removed, or a container that restarts the same
+/// image, keeps the stop marker so the Client cannot come back on its own.
+fn remove_installation(root: &Path) {
+    if let Err(error) = remove_binaries() {
+        tracing::warn!(%error, "could not remove the Client program");
+    }
+    remove_data_directory(root, super::shutdown::remove_service());
+}
+
+/// Remove the stop marker, the lock and the empty data directory once no
+/// service can start the Client again.
+fn remove_data_directory(root: &Path, service_removed: anyhow::Result<bool>) {
+    match service_removed {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            tracing::warn!(%error, "could not remove the Client service; keeping the stop marker");
+            return;
+        }
+    }
+    let removed = [STOPPED, ".tokenswitch-client.lock"]
+        .iter()
+        .try_for_each(|name| super::shutdown::remove_path(&root.join(name)))
+        .and_then(|()| fs::remove_dir(root).context("remove the Client data directory"));
+    if let Err(error) = removed {
+        tracing::warn!(%error, "could not remove the Client data directory");
+    }
+}
+
+/// Delete the installed binary with its rollback and staging copies. A Client
+/// started from elsewhere (a build tree, a custom path) keeps its binary.
+fn remove_binaries() -> anyhow::Result<()> {
+    use super::version::{BINARY_INSTALL_PATH, BINARY_ROLLBACK_PATH, BINARY_STAGING_PATH};
+    let exe = std::env::current_exe()?;
+    let exe = exe.to_string_lossy();
+    if exe.strip_suffix(" (deleted)").unwrap_or(&exe) != BINARY_INSTALL_PATH {
+        return Ok(());
+    }
+    for path in [
+        BINARY_INSTALL_PATH,
+        BINARY_ROLLBACK_PATH,
+        BINARY_STAGING_PATH,
+    ] {
+        super::shutdown::remove_path(Path::new(path))?;
+    }
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -426,5 +481,28 @@ mod tests {
         reinitialize(root).unwrap();
         assert!(!stopped(root));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uninstall_removes_the_data_directory_once_no_service_remains() {
+        let dir = std::env::temp_dir().join(format!("uninstall-{}", rand::random::<u64>()));
+        let root = dir.as_path();
+        drop(acquire_data_directory_lock(root).unwrap());
+        fs::write(root.join("server.json"), b"{}").unwrap();
+        let job = Job {
+            request_id: "test-uninstall".into(),
+            receipt: String::new(),
+            api_base: String::new(),
+        };
+        prepare(root, &job).unwrap();
+        finish(root).unwrap();
+        assert!(stopped(root));
+        // A service that could not be removed, or a container, keeps the marker.
+        remove_data_directory(root, Err(anyhow::anyhow!("systemctl failed")));
+        assert!(stopped(root));
+        remove_data_directory(root, Ok(false));
+        assert!(stopped(root));
+        remove_data_directory(root, Ok(true));
+        assert!(!root.exists());
     }
 }

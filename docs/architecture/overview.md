@@ -121,7 +121,7 @@ Client Web「设置」按 `/web-api/context` 返回的 `canManageProcess` 显示
 执行前检查未结束的 Client 或 Share 租约、待结算事项、备份恢复、升级和并发操作。关闭前先停止挂售。卸载前可通过 `POST /web-api/owner/backup` 下载可迁移的工作区 ZIP，压缩前文件总量上限为 128 MiB。备份可能含供应商凭据和 `accounts.key`，请单独妥善保存。导出排除 `server.json`、安装私钥、隧道配置及登录会话。
 
 - **关闭** 会先写入 `shutdown-latch.json`，停止接收新请求、结束终端会话并退出。Client 仅对实际托管当前进程的 systemd 或 OpenRC 服务尝试禁用自启。停用标记存在时，服务再次启动会直接退出。数据和子域名保留。在主机运行 `tokenswitch-client resume` 可恢复，`resume --no-start` 仅清除关闭标记。
-- **卸载** 需要输入当前子域名确认。Client 在响应前持久化 `.tokenswitch-uninstall.json`，停止服务请求并等待数据库和后台写入任务退出，清理完成后回报结果并退出进程。卸载清理应用持有的本地配置、密钥、业务数据、日志和备份。保留可执行文件、服务定义、空的 `.tokenswitch-client.lock` 以及不含身份信息的 `.tokenswitch-uninstalled`。成功执行新的 `init` 后才能重新启用，`resume` 不能恢复已卸载的数据。
+- **卸载** 需要输入当前子域名确认。Client 在响应前持久化 `.tokenswitch-uninstall.json`，停止服务请求并等待数据库和后台写入任务退出，清理完成后回报结果并退出进程。卸载把主机还原到未安装状态：先清理应用持有的本地配置、密钥、业务数据、日志和备份，回报结果后删除 `/usr/local/bin` 下的程序（含回滚和暂存副本）、systemd／OpenRC 服务定义，最后删除数据目录本身。从其他路径启动的程序不删除。服务定义删除失败或运行在容器中时，保留空的 `.tokenswitch-client.lock` 和不含身份信息的 `.tokenswitch-uninstalled`，防止被重新拉起；此时成功执行新的 `init` 后才能重新启用，`resume` 不能恢复已卸载的数据。
 - **下架** 可在卸载时勾选，也可单独从 Router 发起。默认卸载保留 Router 的身份记录和子域名。本人在线下架会请求本机清理。离线下架或 Router 所有者下架他人 Client 时，Router 释放域名并隔离旧公钥，本机保留数据。旧身份收到 `403 client_delisted` 后停止隧道和自动注册，保留本机设置，只有工作区无租约和待交接事项时才解除挂售锁。
 
 远程卸载依赖 Linux 的 `/proc/self/fd` 和挂载信息。预检和执行都校验数据目录及子项，遇到未知文件、符号链接、嵌套挂载或自定义外部图片存储时拒绝自动清理。执行中断时保留待清理标记，下次启动优先重试，完成前不提供服务。公网页面可在隧道断开后向 Router 查询独立回执。本机直连在服务退出后无法继续查询，需在 Router 核实结果。仅收到受理响应或连接断开均不能确认清理完成。
