@@ -11,6 +11,7 @@
     "codebuddy": ["chat"],
     "grok": ["messages", "responses"],
     "gemini-cli": ["generateContent"],
-    "agy": ["chat", "generateContent"]
+    "agy": ["chat", "generateContent"],
+    "freehand": ["messages", "responses", "chat"]
   }
 }

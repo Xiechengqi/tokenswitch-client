@@ -1,6 +1,8 @@
 import { ClaudeIcon, CodexIcon, GeminiIcon } from "@/components/BrandIcons";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { agentClientDisplayName } from "@/lib/agentClients";
+// Unmodified microsoft/FreeHand favicon (MIT), see docs/legal/third-party-notices.md.
+import FreeHandSvg from "../../../assets/third-party/readme-icons/freehand.svg?url";
 
 export function AgentMark({ family }: { family: string }) {
   switch (family) {
@@ -17,6 +19,9 @@ export function AgentMark({ family }: { family: string }) {
       return <ProviderIcon icon={family} name={agentClientDisplayName(family)} size={16} />;
     case "pi":
       return <span className="text-base font-bold leading-none">π</span>;
+    case "freehand":
+      // Multicolour mark with gradient ids: an <img> keeps it isolated.
+      return <img src={FreeHandSvg} alt="" width={16} height={16} className="h-4 w-4 object-contain" />;
     case "agy":
       return (
         <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round">

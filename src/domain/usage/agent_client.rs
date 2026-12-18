@@ -35,6 +35,8 @@ pub enum AgentClientFamily {
     Pi,
     #[serde(rename = "agy")]
     Agy,
+    #[serde(rename = "freehand")]
+    FreeHand,
     /// Any request whose headers match no known client, including SDKs and
     /// plain HTTP tools such as curl.
     #[serde(rename = "other")]
@@ -42,7 +44,7 @@ pub enum AgentClientFamily {
 }
 
 impl AgentClientFamily {
-    pub const ALL: [AgentClientFamily; 10] = [
+    pub const ALL: [AgentClientFamily; 11] = [
         AgentClientFamily::ClaudeCode,
         AgentClientFamily::Codex,
         AgentClientFamily::WorkBuddy,
@@ -52,6 +54,7 @@ impl AgentClientFamily {
         AgentClientFamily::GeminiCli,
         AgentClientFamily::Pi,
         AgentClientFamily::Agy,
+        AgentClientFamily::FreeHand,
         AgentClientFamily::Other,
     ];
 
@@ -66,6 +69,7 @@ impl AgentClientFamily {
             AgentClientFamily::GeminiCli => "gemini-cli",
             AgentClientFamily::Pi => "pi",
             AgentClientFamily::Agy => "agy",
+            AgentClientFamily::FreeHand => "freehand",
             AgentClientFamily::Other => "other",
         }
     }

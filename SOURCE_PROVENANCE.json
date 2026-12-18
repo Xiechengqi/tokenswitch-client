@@ -62,6 +62,23 @@
       }
     },
     {
+      "id": "freehand-product-icon",
+      "repository": "https://github.com/microsoft/FreeHand",
+      "commit": "f0e2395f46d07c3b55b51c285fd200db9df9979c",
+      "path": "src/freehand/web/favicon.svg",
+      "license": "MIT",
+      "copyright": "Copyright (c) Microsoft Corporation",
+      "scope": ["assets/third-party/readme-icons/freehand.svg"],
+      "technicalInput": false,
+      "notice": "docs/legal/third-party-notices.md",
+      "icons": {
+        "freehand": {
+          "name": "freehand.svg",
+          "sha256": "d1dc05d0a29946bf085045cfd2bbff9a8d1a21503de9ae9b83263462e5611077"
+        }
+      }
+    },
+    {
       "id": "buddy-product-icons",
       "repository": "https://github.com/lobehub/lobe-icons",
       "license": "MIT",

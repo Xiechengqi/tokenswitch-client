@@ -14,7 +14,7 @@ const requirementsPath = "assets/contract/server-provider-requirements.json";
 const familySourcePath = "src/domain/usage/agent_client.rs";
 
 /** Keys of the Router's `agent_detect::AgentKey`. */
-export const ROUTER_AGENT_KEYS = ["claude-code", "codex", "grok", "agy", "opencode", "pi", "codebuddy", "workbuddy"];
+export const ROUTER_AGENT_KEYS = ["claude-code", "codex", "grok", "agy", "opencode", "pi", "codebuddy", "workbuddy", "freehand"];
 export const STATUSES = ["supported", "partial", "known_issue", "unsupported"];
 export const VERIFICATION_LEVELS = [
   "fixture_verified",

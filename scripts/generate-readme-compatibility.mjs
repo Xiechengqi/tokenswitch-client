@@ -11,7 +11,10 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const read = (name) => JSON.parse(readFileSync(path.join(root, name), "utf8"));
 const presentation = read("assets/generated/provider-presentation.json");
 const labels = new Map(read("assets/contract/provider-registry.json").families.map((f) => [f.familyId, f.label]));
-const products = read("SOURCE_PROVENANCE.json").adaptedSources.find((s) => s.id === "readme-product-icons").icons;
+// Local product marks: the LobeHub set plus FreeHand's own MIT favicon.
+const PRODUCT_ICON_SOURCES = new Set(["readme-product-icons", "freehand-product-icon"]);
+const products = Object.assign({}, ...read("SOURCE_PROVENANCE.json").adaptedSources
+  .filter((s) => PRODUCT_ICON_SOURCES.has(s.id)).map((s) => s.icons));
 const sha = (value) => createHash("sha256").update(value).digest("hex");
 const assetDir = "docs/assets/compatibility";
 const start = "<!-- BEGIN GENERATED AGENT COMPATIBILITY -->";

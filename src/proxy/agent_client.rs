@@ -85,7 +85,35 @@ pub(crate) fn detect(headers: &HeaderMap) -> AgentClient {
         let version = rest.split_whitespace().next();
         return AgentClient::new(AgentClientFamily::Agy, version);
     }
+    if let Some(client) = freehand(headers, user_agent) {
+        return client;
+    }
     AgentClient::other()
+}
+
+/// FreeHand's own OpenAI-compatible requests (Responses, Chat Completions,
+/// model list) send exactly `freehand/<version>`, or a bare `freehand` from
+/// the model list when package metadata is missing, and never SDK headers.
+/// Its Claude requests go through the Anthropic Python SDK and stay `other`.
+/// Mirrors the Router rule `agent_detect::rules::freehand`.
+fn freehand(headers: &HeaderMap, user_agent: &str) -> Option<AgentClient> {
+    let user_agent = user_agent.trim();
+    if headers
+        .keys()
+        .any(|name| name.as_str().starts_with("x-stainless-"))
+    {
+        return None;
+    }
+    if user_agent == "freehand" {
+        return (header(headers, "accept") == Some("application/json"))
+            .then(|| AgentClient::new(AgentClientFamily::FreeHand, None));
+    }
+    let version = user_agent.strip_prefix("freehand/")?;
+    if version.is_empty() || version.contains(char::is_whitespace) {
+        return None;
+    }
+    let client = AgentClient::new(AgentClientFamily::FreeHand, Some(version));
+    client.version.is_some().then_some(client)
 }
 
 fn codex(headers: &HeaderMap, user_agent: &str, products: &[(&str, &str)]) -> Option<AgentClient> {
@@ -268,6 +296,42 @@ mod tests {
             )]),
             some(Agy, "1.5.20")
         );
+    }
+
+    /// FreeHand 0.1.5 (microsoft/FreeHand `src/freehand/runtime/agent.py:715`,
+    /// `runtime/providers.py:694-697`, `runtime/auth.py:36-40,122-123`).
+    #[test]
+    fn agent_client_detects_freehand_openai_compatible_requests() {
+        use AgentClientFamily::*;
+        assert_eq!(
+            detected(&[
+                ("user-agent", "freehand/0.1.5"),
+                ("session_id", "3f2a8c1e-5b7d-4e9a-8c21-6d4f0b9a7e13"),
+            ]),
+            some(FreeHand, "0.1.5")
+        );
+        assert_eq!(
+            detected(&[("user-agent", "freehand"), ("accept", "application/json")]),
+            (FreeHand, None)
+        );
+        for pairs in [
+            // Claude requests go through the Anthropic Python SDK.
+            vec![
+                ("user-agent", "Anthropic/Python 1.13.0"),
+                ("x-stainless-lang", "python"),
+            ],
+            vec![
+                ("user-agent", "freehand/0.1.5"),
+                ("x-stainless-lang", "python"),
+            ],
+            vec![("user-agent", "freehand")],
+            vec![("user-agent", "Freehand/0.1.5")],
+            vec![("user-agent", "freehand/0.1.5 python-requests/2.32")],
+            vec![("user-agent", "freehand/dev")],
+            vec![("user-agent", "freehand/0.1.5/extra")],
+        ] {
+            assert_eq!(detected(&pairs), (Other, None), "{pairs:?}");
+        }
     }
 
     #[test]

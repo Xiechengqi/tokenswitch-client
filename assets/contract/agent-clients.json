@@ -86,6 +86,15 @@
       }
     },
     {
+      "key": "freehand",
+      "displayName": "FreeHand",
+      "routerAgentKey": "freehand",
+      "detection": {
+        "en": "The whole User-Agent is freehand/<version> (a bare freehand with Accept: application/json on the model list) and no x-stainless-* headers. Covers its Responses, Chat Completions and model list requests; its Claude requests use the Anthropic SDK and stay Other.",
+        "zh": "整个 User-Agent 为 freehand/<版本>（模型列表请求也可能是不带版本的 freehand，且 Accept 为 application/json），并且没有 x-stainless-* 请求头。覆盖 Responses、Chat Completions 和模型列表请求；Claude 请求经 Anthropic SDK 发出，仍归为 Other。"
+      }
+    },
+    {
       "key": "other",
       "displayName": "Other",
       "routerAgentKey": null,

@@ -80,6 +80,16 @@
         "chat",
         "generateContent"
       ]
+    },
+    {
+      "key": "freehand",
+      "displayName": "FreeHand",
+      "agentKey": "freehand",
+      "protocols": [
+        "messages",
+        "responses",
+        "chat"
+      ]
     }
   ],
   "protocols": {
@@ -812,5 +822,5 @@
       }
     }
   ],
-  "catalogVersion": "2701676ffd2947087e96ce927c38adab1c9facb3f2244acae9b01f74e272d19b"
+  "catalogVersion": "1a86be2eb8035324dd6e4ed31e33b11c70fb51fa36876ee75e303e748616e16b"
 }
