@@ -208,33 +208,17 @@ async fn web_invoke_dispatch(
                 State(state.clone()),
                 Json(LoginRequest {
                     method: "api_token".to_string(),
-                    password: String::new(),
                     api_token: Some(api_token),
-                    email: None,
-                    code: None,
                 }),
             )
             .await?;
             Ok(json!(response.0))
         }
-        "request_admin_email_login_code" => {
-            let email = web_arg_string_any(&args, &["email"])?;
-            let response = crate::api::settings::request_email_login_code(
-                State(state.clone()),
-                Json(EmailLoginCodeRequest { email }),
-            )
-            .await?;
-            Ok(json!(response.0))
-        }
-        "verify_admin_email_login_code" => {
-            let email = web_arg_string_any(&args, &["email"])?;
-            let code = web_arg_string_any(&args, &["code"])?;
-            let response = crate::api::settings::verify_email_login_code(
-                State(state.clone()),
-                Json(EmailLoginVerifyCodeRequest { email, code }),
-            )
-            .await?;
-            Ok(json!(response.0))
+        // Email sign-in moved to the Router; older bundles get a clear answer.
+        "request_admin_email_login_code" | "verify_admin_email_login_code" => {
+            crate::api::settings::local_sign_in_removed()
+                .await
+                .map(|json| json.0)
         }
         "get_settings" => {
             let config = state.config.read().await.clone();

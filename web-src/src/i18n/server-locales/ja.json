@@ -1385,25 +1385,22 @@
       "clientSubdomainTaken": "サブドメインは使用中です。別の名前にするかランダム生成してください。",
       "clientWeb": {
         "codeSent": "認証コードを送信しました",
-        "loggedIn": "client にログインしました",
-        "loggedInWithPassword": "Web パスワードでログインしました",
-        "loggedInWithToken": "API token で client にログインしました",
-        "login": "ログイン",
-        "loginTitle": "Client Web ログイン",
-        "passwordSet": "Web パスワードを設定しました",
+        "loginTitle": "Client にサインイン",
         "sendCode": "コードを送信",
-        "unauthorizedCredential": "この認証情報では現在の client にアクセスできません",
         "verificationCode": "認証コード",
-        "verifyAndLogin": "確認してログイン",
-        "webPassword": "Web パスワード"
+        "reopenTopLevel": "この Client を別ウィンドウで開き、Router でサインインしてください。",
+        "routerUnavailable": "Router のサインインページを開けませんでした。Router に接続できることを確認して再試行してください。",
+        "redirecting": "Router のサインインページへ移動しています…",
+        "openInNewWindow": "新しいウィンドウで開く",
+        "retry": "再試行"
       },
       "codeSentTo": "認証コードを {{destination}} に送信しました",
       "emailLoginHint": "Router が設定済み Owner メールに認証コードを送信します。",
       "generateSubdomain": "サブドメインを生成",
       "generateSubdomainFailed": "サブドメインの生成に失敗しました",
-      "localPasswordOff": "パスワードログインは無効です",
-      "openRouterConsole": "インストールメールまたは端末の Client URL を開いてください。",
-      "localRecovery": "メール認証で有効化後、設定でパスワードを有効にできます。",
+      "localPasswordOff": "Router でサインインしてください",
+      "openRouterConsole": "インストールメールまたはターミナルの Client URL を開き、Router で TokenSwitch アカウントにサインインしてください。",
+      "localRecovery": "Client にはローカルパスワードがありません。Router のサインインページでメールコードまたは Router パスワードを使えます。",
       "loginSubtitlePasswordOnly": "Web パスワードでログインします。",
       "loginTitle": "管理コンソールにログイン",
       "methodApiToken": "API Token",
@@ -1633,13 +1630,9 @@
       "title": "Server 設定ディレクトリ"
     },
     "serverSecurity": {
-      "enablePasswordDescription": "新しいパスワードを保存するとパスワードログインが有効になり、再ログインが必要です。",
-      "changePasswordDescription": "管理者ログインパスワードを変更します。",
-      "changePasswordTitle": "パスワード変更",
-      "newPassword": "新しいパスワード",
-      "passwordChangedSignOut": "パスワードを変更しました。新しいパスワードで再ログインしてください。",
-      "passwordMinLength": "新しいパスワードは 8 文字以上である必要があります",
-      "signOut": "ログアウト"
+      "signOut": "ログアウト",
+      "routerSignInTitle": "Router 経由でサインイン",
+      "routerSignInDescription": "この Client には独自のパスワードがありません。パスワードとサインイン方法は Router のアカウントページで管理します。"
     },
     "serverVersion": {
       "adminFallbackHint": "基本バージョン情報のみ表示しています。オンラインアップグレードにはサーバーのアップグレード API が必要です。",
@@ -2723,17 +2716,5 @@
     "accessDenied": "アクセスが拒否されました。アカウントの権限またはプランを確認してください。",
     "rateLimited": "リクエストが制限されました。しばらくしてからお試しください。",
     "unavailable": "プロバイダーは一時的に利用できません。しばらくしてからお試しください。"
-  },
-  "activation": {
-    "title": "Client を有効化しました",
-    "hint": "専用パスワードを設定するか、メール認証を引き続き利用できます。",
-    "confirm": "新しいパスワードを確認",
-    "mismatch": "パスワードが一致しません",
-    "skip": "後で設定",
-    "disable": "パスワードログインを無効化",
-    "disableConfirm": "パスワードログインを無効にしてメール認証を使いますか？",
-    "disabled": "パスワードログインを無効にしました。メール認証でログインしてください。",
-    "required": "公開 Client URL で所有者のメールを確認してください。",
-    "verify": "メールを確認してパスワードを管理"
   }
 }

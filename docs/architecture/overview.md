@@ -108,15 +108,15 @@ Client 身份恢复与市场离线下架遵循 [专项契约](client-identity-re
 
 #### 初始化和本机凭据
 
-`ServerConfig::is_initialized` 独立于本机密码。新安装持久化 `initializedAtMs`，旧节点可通过安装回执、已有凭据或注册身份恢复已初始化状态。隧道恢复还检查 Owner、Router 地址和子域名。CLI 和 Web 引导均不设置密码或发放登录凭据。Owner 必须在 Router 主站验证邮箱并确认首次归属。首次设密使用已激活的 Owner 会话。已登录的 Owner 可在设置里改密或关闭密码，Client Web 密码会话也可用于此操作，无需再次验证邮箱。密码变更会撤销旧密码会话。
+`ServerConfig::is_initialized` 独立于本机密码。新安装持久化 `initializedAtMs`，旧节点可通过安装回执、已有凭据或注册身份恢复已初始化状态。隧道恢复还检查 Owner、Router 地址和子域名。CLI 和 Web 引导均不设置密码或发放登录凭据。Client 没有本机密码，也不在自身页面接收邮箱验证码：Owner 在 Router 登录页用邮箱验证码或 Router 密码登录，Router 签发一次性票据换取 Client 窗口会话（内存保存，重启失效）。首次登录同时确认归属，要求 10 分钟内的新登录。旧版留下的密码哈希在加载时丢弃，已初始化配置固定写入 `!`，防止回滚后出现首次设密。旧的密码与邮箱登录接口返回 410 `client_sign_in_moved`。
 
 未启用密码时，运行时的密码哈希为空。保存到安装配置时写入不可验证的 `!` 标记，防止回滚到旧二进制文件后重新开放匿名设密。密码登录会话文件在启动时按凭据可用性和出租状态检查。支持 Router 登录时，安装完成回执 v3 签署版本号、`setupId` 和登录方式 `loginMethods`。仅旧 Router 明确返回字段不兼容的 422 时依次回退至 v2 和固定全掩码的 v1。回执不含密码。安装脚本从 `init --install-summary` 获取公网地址和登录配置，从 `config installation-status` 读取通知提交状态。
 
-直接打开安装摘要或邮件中的 Client URL，使用 Owner 邮箱验证码或已配置的密码登录。供应商启用分享并同步后，使用「连接」查看应用地址、复制配置、查询模型或发起真实测试。Router 通过同源接口按需返回 Key，查看、复制、刷新模型和测试均复用当前会话。使用 Client 密码登录时，Router 通过隧道核验当前会话并返回仅可直连当前 Share 的专用 Key。重置个人 API Key 会使已复制的专用 Key 失效。分享链接仅定位卡片。租户及本地访问通过链接前往 Router，以自己的身份连接。
+直接打开安装摘要或邮件中的 Client URL，跳转到 Router 登录。供应商启用分享并同步后，使用「连接」查看应用地址、复制配置、查询模型或发起真实测试。Router 通过同源接口按需返回 Key，查看、复制、刷新模型和测试均复用当前会话。使用 Client 窗口会话时，Router 通过隧道核验当前会话并返回仅可直连当前 Share 的专用 Key。重置个人 API Key 会使已复制的专用 Key 失效。分享链接仅定位卡片。租户及本地访问通过链接前往 Router，以自己的身份连接。
 
 #### 关闭、卸载与平台下架
 
-Client Web「设置」按 `/web-api/context` 返回的 `canManageProcess` 显示关闭和卸载。已激活的 Client 所有者可使用现有交互式登录会话，租户、API Token 及其登录产生的会话均无此权限。公网请求由 Router 在当前子域名上处理。直连本机由 Client 核验会话、签署请求并交给 Router 检查当前归属和租约。两种方式都要求 Router 与控制隧道在线。建议先升级 Router，再升级 Client。
+Client Web「设置」按 `/web-api/context` 返回的 `canManageProcess` 显示关闭和卸载。只有经 Router 签名转发、邮箱与 Owner 一致的会话有此权限，租户、API Token 及其登录产生的会话均无此权限。请求由 Router 在当前子域名上处理并检查当前归属和租约，要求 Router 与控制隧道在线。直连本机没有登录会话，不提供此入口。建议先升级 Router，再升级 Client。
 
 执行前检查未结束的 Client 或 Share 租约、待结算事项、备份恢复、升级和并发操作。关闭前先停止挂售。卸载前可通过 `POST /web-api/owner/backup` 下载可迁移的工作区 ZIP，压缩前文件总量上限为 128 MiB。备份可能含供应商凭据和 `accounts.key`，请单独妥善保存。导出排除 `server.json`、安装私钥、隧道配置及登录会话。
 
@@ -258,4 +258,4 @@ DeepSeek session 与 Trae catalog 使用共享不可变 payload，索引、paylo
 | `/web-api/market/upgrade-policy` 与受控运维命令 | 租户在本租约目录保存自动升级策略，可重启、升级和回滚至支持独占管理的版本。操作回执按租约保存。 |
 | 静态 Web、版本、健康与登录引导 | 可以启动页面和认证流程。其余管理请求按默认拒绝处理。 |
 
-owner 的操作系统 root 权限仍能直接读盘。买家在结账时确认该边界。可选的本机密码哈希只保存在 installation 中。Router 确认交还后，owner 可重新从控制台登录，也可以使用原先启用的独立密码。控制消息、报价和退租线格式见 Router 的 docs/architecture/protocol.md。
+owner 的操作系统 root 权限仍能直接读盘。买家在结账时确认该边界。Router 确认交还后，owner 重新在 Router 登录即可进入控制台。控制消息、报价和退租线格式见 Router 的 docs/architecture/protocol.md。

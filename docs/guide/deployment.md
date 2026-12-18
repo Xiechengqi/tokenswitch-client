@@ -91,7 +91,7 @@ tokenswitch-client --config-dir /path/to/data resume
 
 Router 引导安装仅需要 Router URL 和 Owner 邮箱。请确认 Router 可信且邮箱正确。控制台会按账号的所有权和租约授权。安装不会验证你能否接收该邮箱的邮件。切勿复制他人的邮箱。
 
-服务首次启动前，以服务账号使用实际数据目录执行以下命令。省略密码与显式 `--no-password` 等效，启动后打开安装摘要或邮件中的 Client URL。
+服务首次启动前，以服务账号使用实际数据目录执行以下命令。省略密码与显式 `--no-password` 等效。Client 没有本机密码，启动后打开安装摘要或邮件中的 Client URL。
 
 ```bash
 tokenswitch-client init --router-url "$TOKENSWITCH_ROUTER_URL" \
@@ -102,12 +102,11 @@ tokenswitch-client init --router-url "$TOKENSWITCH_ROUTER_URL" \
 
 ### 登录与恢复
 
-- 在 Router 主站核对 Client 地址并验证邮箱。只认领自己控制或信任的主机。陌生安装可在验证后拒绝并关闭隧道。
-- 确认后进入 Client，可按提示设置独立密码或跳过。安装邮件不包含密码或 API Key。未启用密码时请使用公网入口登录。
-- Owner 可从设置中启用、更新或关闭密码，需要最近 10 分钟内的邮箱验证。过期后按提示重新验证。租户不能修改宿主密码。
-- 忘记密码请从公网 Client 地址验证邮箱后重设。CLI 不支持重置。Router 不可用时请先恢复连接。
+- 打开 Client URL 会跳到 Router 登录页，用 TokenSwitch 账号的邮箱验证码或 Router 密码登录。首次登录同时完成认领，需要 10 分钟内的新登录，旧会话不能认领。只认领自己控制或信任的主机。陌生安装可点「不是我安装的？」拒绝并关闭隧道。
+- Client 没有本机密码，也不在自身页面接收邮箱验证码。安装邮件不包含密码或 API Key。改密和找回密码都在 Router 账号页完成。
+- Router 不可用时无法登录 Client Web，请先恢复连接。本地 API Token 仍可用于脚本。
 
-升级和重复初始化保留既有凭据。若旧节点使用安装示例中的占位密码，请立即改密。配置中 `passwordHash` 为 `!` 表示禁用本机密码，旧版回滚可以显示密码框，但无法用此标记登录或匿名设密。请勿手工清除字段。
+升级时旧版本设置的本机密码会被忽略，下次保存配置时清除。已初始化节点的 `passwordHash` 固定写为 `!`，旧版回滚不会因此显示首次设密框，也无法用此标记登录。请勿手工清除字段。
 
 ## systemd
 
@@ -190,7 +189,7 @@ scripts/smoke/router-share-smoke.sh
 
 ## TLS/反代
 
-建议外层使用 Caddy/Nginx/Cloudflare Tunnel 终止 TLS，再反代到 `127.0.0.1:15721` 或内网地址。`router` tunnel 暴露的 public URL 与本机管理入口可以并存，请尽量将本机管理入口限制在回环地址。启用密码时使用独立强密码。
+建议外层使用 Caddy/Nginx/Cloudflare Tunnel 终止 TLS，再反代到 `127.0.0.1:15721` 或内网地址。`router` tunnel 暴露的 public URL 与本机管理入口可以并存，请尽量将本机管理入口限制在回环地址。本地 API Token 请按密钥保管。
 
 Codex OAuth 的普通 Responses SSE 和 Images 穿过 Nginx/Cloudflare 时，反代必须流式透传源站 Body并关闭响应缓冲。Nginx 至少应对这些路径设置 `proxy_buffering off`、`proxy_cache off`，并让 `proxy_read_timeout` 高于 Server 的上游 idle timeout；不要依赖把超时设得很短来发现断流。Cloudflare Worker 不能调用 `.text()`、`.json()` 或 `.arrayBuffer()`，必须直接返回上游 `ReadableStream`，并确认约 15 秒一次的 SSE comment/JSON 空白能立即 flush。普通文本 keepalive 只在首个业务或终态事件已提交后启动，不会掩盖首包前真实错误，也不会延长 Server 对上游的 first-event/idle deadline。Server 会固定 Responses 下游的 `Content-Type`、`Cache-Control: no-store, no-cache, must-revalidate, no-transform`、`X-Accel-Buffering: no` 与 `X-Content-Type-Options: nosniff`，中间层不得覆盖或重新压缩/聚合这些小帧。
 

@@ -19,7 +19,6 @@ export interface WorkspaceScopeValue {
   /** Owner only: the Client is listed on the Client Market. */
   marketListed?: boolean;
   configDir?: string;
-  passwordConfigured?: boolean;
   routerHome?: string;
   canManageProcess?: boolean;
 }

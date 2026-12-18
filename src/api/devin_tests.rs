@@ -2478,7 +2478,9 @@ async fn devin_claude_messages_completes_a_client_tool_round_trip() {
     assert_eq!(requests[0].system, system);
     assert_eq!(
         requests[1].system,
-        format!("{system}\n\nMake at most one tool call per turn. Wait for its result before choosing another tool call.")
+        format!(
+            "{system}\n\nMake at most one tool call per turn. Wait for its result before choosing another tool call."
+        )
     );
     assert!(requests[1].prompts.iter().any(|p| p.source == 4
         && p.result_id == "devin/task-output"
@@ -2547,11 +2549,13 @@ async fn devin_claude_code_requests_omit_client_lines_that_devin_rejects() {
                 .prompts
                 .iter()
                 .any(|prompt| prompt.text.as_deref() == Some(environment)));
-            assert!(sent.prompts.iter().all(|prompt| !prompt
-                .text
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Claude Code")));
+            assert!(sent.prompts.iter().all(|prompt| {
+                !prompt
+                    .text
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Claude Code")
+            }));
         }
     }
     server.abort();
@@ -3202,18 +3206,27 @@ async fn debug_capture_signed_codebuddy_share_roundtrip() {
     let state = catalog_test_state("debug-capture");
     let (origin, upstream, server) = serve_devin_fixture().await;
     install_devin_fixture(&state, &origin).await;
-    let token = state.web_auth.create_session().unwrap().access_token;
     let app = app_router(state.clone());
+    // The owner reaches the debug API through a Router-signed window.
     let send = |method: Method, path: String, body: Value| {
         let req = Request::builder()
             .method(method)
             .uri(format!("/web-api/debug/{path}"))
-            .header("authorization", format!("Bearer {token}"))
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
         let router = app.clone();
         async move {
+            let req = signed_catalog_request(
+                req,
+                &unique_test_ingress_request_id("debug-capture"),
+                None,
+                crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+                chrono::Utc::now().timestamp_millis(),
+                "client.router.test",
+                "owner@example.com",
+            )
+            .await;
             let r = router.oneshot(req).await.unwrap();
             let status = r.status();
             let bytes = axum::body::to_bytes(r.into_body(), 1024 * 1024)
@@ -3239,6 +3252,23 @@ async fn debug_capture_signed_codebuddy_share_roundtrip() {
         .unwrap()
         .status()
         .is_success());
+    let stranger = signed_catalog_request(
+        Request::builder()
+            .uri("/web-api/debug/status")
+            .body(Body::empty())
+            .unwrap(),
+        &unique_test_ingress_request_id("debug-capture"),
+        None,
+        crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+        chrono::Utc::now().timestamp_millis(),
+        "client.router.test",
+        "other@example.com",
+    )
+    .await;
+    assert_eq!(
+        app.clone().oneshot(stranger).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     let sid = uuid::Uuid::new_v4().to_string();
     send(
         Method::POST,

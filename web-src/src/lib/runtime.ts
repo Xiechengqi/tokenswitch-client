@@ -176,28 +176,6 @@ export function writeToken(token: string | null): void {
   }
 }
 
-export async function loginWithPassword(password: string): Promise<string> {
-  const response = await apiFetch("/api/auth/login", {
-    method: "POST",
-    headers: {
-      accept: "application/json",
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({ method: "password", password }),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw httpResponseError(data, response.status);
-  }
-  const token = String(data?.token ?? "");
-  if (!token) {
-    throw new Error("login response is missing token");
-  }
-  clearRouterSessionTokens();
-  writeToken(token);
-  return token;
-}
-
 async function localApiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   if (clientRequestUrl(input).origin !== window.location.origin) return fetch(input, init);
   const request = () => {
@@ -212,7 +190,7 @@ async function localApiFetch(input: RequestInfo | URL, init: RequestInit = {}): 
     return response;
   }
 
-  if (!resolveRequestPath(input).startsWith("/web-api/auth/password/")) writeToken(null);
+  writeToken(null);
   return response;
 }
 

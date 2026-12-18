@@ -13,7 +13,6 @@ pub(crate) mod edge;
 pub(crate) mod error;
 pub(in crate::api) mod events;
 pub(crate) mod invoke;
-mod lifecycle;
 pub(in crate::api) mod logs;
 mod market_workspace;
 pub(in crate::api) mod models;
@@ -56,8 +55,8 @@ pub(crate) use error::{
     map_codex_active_account_selection_error, map_codex_device_error,
     map_codex_workspace_rebind_error, map_copilot_device_error, map_email_auth_error,
     map_grok_device_error, map_kimi_device_error, map_kiro_device_error, map_qoder_client_error,
-    map_share_patch_error, map_subscription_binding_error, map_trae_client_error,
-    map_web_auth_error, ErrorResponse, InferenceApiError, InferenceSurface,
+    map_share_patch_error, map_subscription_binding_error, map_trae_client_error, ErrorResponse,
+    InferenceApiError, InferenceSurface,
 };
 pub(in crate::api) use events::*;
 pub(in crate::api) use invoke::dispatch::web_invoke_compat;
@@ -68,8 +67,8 @@ pub(in crate::api) use providers::*;
 pub(in crate::api) use router::*;
 pub(in crate::api) use self_update::*;
 pub(crate) use session::{
-    bearer_token, generate_session_token, require_event_session, require_session,
-    require_web_admin_session, resolve_web_admin_principal,
+    generate_session_token, require_event_session, require_session, require_web_admin_session,
+    resolve_web_admin_principal,
 };
 pub(in crate::api) use settings::*;
 pub(in crate::api) use shares::*;
@@ -371,12 +370,10 @@ pub fn app_router(state: ServerState) -> Router {
         .route("/api/setup/bootstrap", post(setup_bootstrap))
         .route("/api/setup", post(setup))
         .route("/api/auth/login", post(login))
-        .route("/api/auth/password", put(change_password))
-        .route(
-            "/api/auth/email/request-code",
-            post(request_email_login_code),
-        )
-        .route("/api/auth/email/verify-code", post(verify_email_login_code))
+        // Local password and email sign-in were removed; owners sign in on the Router.
+        .route("/api/auth/password", put(local_sign_in_removed))
+        .route("/api/auth/email/request-code", post(local_sign_in_removed))
+        .route("/api/auth/email/verify-code", post(local_sign_in_removed))
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/api-token", post(rotate_api_token))
         .route("/api/admin/version", get(admin_version))
@@ -718,29 +715,18 @@ pub fn app_router(state: ServerState) -> Router {
             post(router_pull_share_edits),
         )
         .route("/api/proxy/capabilities", get(proxy_capabilities))
-        .route(
-            "/web-api/auth/email/request-code",
-            post(request_email_login_code),
-        )
-        .route(
-            "/web-api/auth/email/verify-code",
-            post(web_verify_email_login_code),
-        )
         .route("/web-api/auth/methods", get(web_auth_methods))
-        .route("/web-api/auth/password/login", post(web_password_login))
-        .route("/web-api/auth/password/setup", post(web_password_setup))
-        .route("/web-api/auth/password/refresh", post(web_password_refresh))
-        .route("/web-api/auth/password/logout", post(web_password_logout))
-        .route("/web-api/auth/password/change", post(web_password_change))
-        .route("/web-api/auth/password/set", post(web_password_set))
-        .route("/web-api/auth/session/refresh", post(web_session_refresh))
+        // Older Web bundles: answer with a clear "sign in on the Router" error.
+        .route("/web-api/auth/email/request-code", post(local_sign_in_removed))
+        .route("/web-api/auth/email/verify-code", post(local_sign_in_removed))
+        .route("/web-api/auth/password/*path", post(local_sign_in_removed))
+        .route("/web-api/auth/session/refresh", post(local_sign_in_removed))
         .route(
             "/web-api/oauth/openai-cli/callback",
             get(openai_cli_oauth_callback),
         )
         .route("/web-api/context", get(web_runtime_context))
         .route("/web-api/owner/backup",post(market_workspace::owner_export))
-        .route("/web-api/lifecycle/:path",post(lifecycle::local))
         .route("/web-api/debug/*path", axum::routing::any(debug_api))
         .route("/web-api/usage/overview", get(usage_overview))
         .route("/web-api/usage/trends", get(usage_trends))
@@ -1132,7 +1118,7 @@ async fn verify_router_ingress(
                         &transport_request_id,
                         "router_binding_invalid",
                         None,
-                    )
+                    );
                 }
             };
             let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1172,7 +1158,7 @@ async fn verify_router_ingress(
                 &transport_request_id,
                 "headers_incomplete",
                 None,
-            )
+            );
         }
     };
 
@@ -3069,9 +3055,7 @@ mod grok_catalog_provider_tests {
         let state = catalog_test_state("credential-race");
         let before = state.config.read().await.credential_snapshot();
         let mut changed = before.clone();
-        changed.set_password("fresh-local-owner").unwrap();
-        let session = state.web_auth.create_session().unwrap();
-        let legacy = issue_login_response(&state).await;
+        changed.set_api_token("fresh-local-api-token").unwrap();
         state
             .publish_credentials(before.clone(), changed.clone())
             .await
@@ -3081,19 +3065,8 @@ mod grok_catalog_provider_tests {
             .publish_credentials(before.clone(), before)
             .await
             .is_err());
-        assert!(state
-            .web_auth
-            .authenticate_access_token(&session.access_token)
-            .unwrap()
-            .is_none());
-        assert!(!state
-            .sessions
-            .read()
-            .await
-            .iter()
-            .any(|s| s.token == legacy.token));
         let auth = state.config.read().await.credential_snapshot();
-        assert!(auth.verify_password("fresh-local-owner"));
+        assert!(auth.verify_api_token("fresh-local-api-token"));
         let dir = state.config_dir.clone();
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
@@ -3478,11 +3451,12 @@ mod grok_catalog_provider_tests {
         config.client.tunnel_subdomain = Some("seller-client".into());
         config.enable_web_terminal = true;
         state.replace_config(config).await.unwrap();
-        let session = state.web_auth.create_session().unwrap();
+        // A local API token session stands in for the installation owner.
+        let session = issue_login_response(&state).await;
         let app = app_router(state.clone());
         let local = Request::builder()
             .uri("/web-api/terminal/stream")
-            .header("authorization", format!("Bearer {}", session.access_token))
+            .header("authorization", format!("Bearer {}", session.token))
             .body(Body::empty())
             .unwrap();
         let stream = app.clone().oneshot(local).await.unwrap();
@@ -7158,13 +7132,12 @@ async fn web_runtime_context(
     }
     let can_manage_process = !tenant
         && config.has_registered_router_identity()
-        && (lifecycle::interactive_owner(&state, &headers).await
-            || principal.source == session::WebPrincipalSource::Router
-                && config
-                    .owner
-                    .email
-                    .as_deref()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(principal.user_email())));
+        && principal.source == session::WebPrincipalSource::Router
+        && config
+            .owner
+            .email
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(principal.user_email()));
     let leased_role = tenant.then_some("tenant");
     let language = state.ui_settings.read().await.language().to_owned();
     let commands: Vec<_> = contract
@@ -7674,18 +7647,20 @@ async fn debug_api(
     body: bytes::Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    // A delegated Router login or an API token must not unlock captured bodies.
-    if state.market_workspace.management_locked()
-        || session::is_router_delegated_session(&headers)
-        || !session::bearer_token(&headers).is_some_and(|token| {
-            matches!(state.web_auth.authenticate_access_token(token), Ok(Some(_)))
-        })
-    {
-        return axum::http::StatusCode::FORBIDDEN.into_response();
-    }
+    // Only the installation owner, signed in through the Router, may read
+    // captured bodies. Tenants, other Router users and API tokens may not.
     let Some(owner) = state.config.read().await.owner.email.clone() else {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     };
+    let owner_window = matches!(
+        session::resolve_web_admin_principal(&state, &headers).await,
+        Ok(Some(principal))
+            if principal.source == session::WebPrincipalSource::Router
+                && principal.user_email().eq_ignore_ascii_case(&owner)
+    );
+    if state.market_workspace.management_locked() || !owner_window {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
     crate::debug_capture::api(
         &state.config_dir,
         &owner,

@@ -1,36 +1,22 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
-import { KeyRound, Loader2, Mail, Shield } from "lucide-react";
+import { FormEvent, useEffect, useState } from "react";
+import { KeyRound, Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { AuthLanguageSwitcher } from "@/components/AuthLanguageSwitcher";
-import { AuthPasswordInput } from "@/components/AuthPasswordInput";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { ShareRouterSelector } from "@/components/share/ShareRouterSelector";
 import { SubdomainGeneratorButton } from "@/components/SubdomainGeneratorButton";
 import {
   checkSetupRouter,
   checkSetupSubdomain,
   completeServerSetup,
-  loginWithApiToken,
-  requestEmailLoginCode,
   suggestSetupSubdomain,
-  verifyEmailLoginCode,
 } from "@/lib/server-legacy-api";
 import { DEFAULT_SHARE_ROUTER_DOMAIN } from "@/config/shareRegions";
-import { loginWithPassword, WebRuntimeContext, writeToken } from "@/lib/runtime";
+import { WebRuntimeContext } from "@/lib/runtime";
 import {
   normalizeShareRouterDomain,
   shareRouterUrlFromDomain,
 } from "@/utils/shareRouter";
-
-type LoginMethod = "password" | "email" | "apiToken";
-
-function normalizeMethods(): LoginMethod[] {
-  // Direct server access (IP/loopback:15721) supports password login only.
-  // Email/API Token login stays on ClientWebLoginPage (client tunnel URL).
-  return ["password"];
-}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -82,6 +68,11 @@ async function saveSetupConfig(input: {
   }
 }
 
+/**
+ * Direct local access (loopback or LAN). It only runs first-time setup.
+ * Clients have no local password: an initialized Client is opened through
+ * its Client URL, which sends the owner to the Router to sign in.
+ */
 export function LoginPanel({
   context,
   onAuthenticated,
@@ -92,11 +83,6 @@ export function LoginPanel({
   const { t } = useTranslation();
   const setupRequired =
     context.status === "setup-required" || context.auth?.setupRequired;
-  const availableMethods = useMemo(() => normalizeMethods(), []);
-  const [activeMethod, setActiveMethod] = useState<LoginMethod>(
-    availableMethods[0] ?? "password",
-  );
-  const [password, setPassword] = useState("");
   const [ownerEmail, setOwnerEmail] = useState(context.auth?.ownerEmail ?? "");
   const [routerDomain, setRouterDomain] = useState(DEFAULT_SHARE_ROUTER_DOMAIN);
   const [routerDomainError, setRouterDomainError] = useState<string | null>(null);
@@ -106,15 +92,10 @@ export function LoginPanel({
   >("idle");
   const [subdomainHint, setSubdomainHint] = useState<string | null>(null);
   const [routerReachable, setRouterReachable] = useState<boolean | null>(null);
-  const [verificationCode, setVerificationCode] = useState("");
-  const [apiToken, setApiToken] = useState("");
-  const [codeHint, setCodeHint] = useState<string | null>(null);
-  const [resendCooldown, setResendCooldown] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [clientUrl, setClientUrl] = useState<string>();
   const [setupNotice, setSetupNotice] = useState<string | null>(null);
-  const loginOwnerEmail = context.auth?.ownerEmail?.trim() ?? "";
 
   useEffect(() => {
     if (!setupRequired) return;
@@ -185,159 +166,58 @@ export function LoginPanel({
   }, [routerDomain, setupRequired]);
 
   useEffect(() => {
-    if (!availableMethods.includes(activeMethod)) {
-      setActiveMethod(availableMethods[0] ?? "password");
-    }
-  }, [activeMethod, availableMethods]);
-
-  useEffect(() => {
     if (context.auth?.ownerEmail) {
       setOwnerEmail(context.auth.ownerEmail);
     }
   }, [context.auth?.ownerEmail]);
 
-  useEffect(() => {
-    if (resendCooldown <= 0) return;
-    const timer = window.setTimeout(() => {
-      setResendCooldown((value) => Math.max(0, value - 1));
-    }, 1000);
-    return () => window.clearTimeout(timer);
-  }, [resendCooldown]);
-
-  async function completeLogin(token: string) {
-    writeToken(token);
-    await onAuthenticated();
-  }
-
-  async function submitPassword(event?: FormEvent) {
+  async function submitSetup(event?: FormEvent) {
     event?.preventDefault();
     setError(null);
     setSetupNotice(null);
     setRouterDomainError(null);
-    if (setupRequired && subdomainStatus === "unavailable") {
+    if (subdomainStatus === "unavailable") {
       setError(t("server.auth.clientSubdomainTaken"));
       return;
     }
-    setBusy("password");
+    setBusy("setup");
     try {
-      if (setupRequired) {
-        let normalizedRouterDomain: string;
-        try {
-          normalizedRouterDomain = normalizeShareRouterDomain(routerDomain);
-        } catch (reason) {
-          const key = errorMessage(reason);
-          setRouterDomainError(
-            t(key, { defaultValue: "Router 域名无效" }),
-          );
-          return;
-        }
-        const setupOutcome = await saveSetupConfig({
-          ownerEmail,
-          routerDomain: normalizedRouterDomain,
-          clientTunnelSubdomain: clientTunnelSubdomain.trim() || undefined,
-        });
-        setClientUrl(setupOutcome.clientUrl);
-        const notices = [...setupOutcome.warnings];
-        if (
-          setupOutcome.claimStatus &&
-          setupOutcome.claimStatus !== "claimed"
-        ) {
-          notices.push(
-            t("server.auth.setupClaimPending", {
-              defaultValue:
-                "Router client 注册状态：{{status}}。请检查 Router 连接或稍后重试。",
-              status: setupOutcome.claimStatus,
-            }),
-          );
-        }
-        if (notices.length > 0) {
-          setSetupNotice(notices.join("\n"));
-        }
-        await onAuthenticated();
+      let normalizedRouterDomain: string;
+      try {
+        normalizedRouterDomain = normalizeShareRouterDomain(routerDomain);
+      } catch (reason) {
+        const key = errorMessage(reason);
+        setRouterDomainError(t(key, { defaultValue: "Router 域名无效" }));
         return;
       }
-      await loginWithPassword(password);
+      const setupOutcome = await saveSetupConfig({
+        ownerEmail,
+        routerDomain: normalizedRouterDomain,
+        clientTunnelSubdomain: clientTunnelSubdomain.trim() || undefined,
+      });
+      setClientUrl(setupOutcome.clientUrl);
+      const notices = [...setupOutcome.warnings];
+      if (setupOutcome.claimStatus && setupOutcome.claimStatus !== "claimed") {
+        notices.push(
+          t("server.auth.setupClaimPending", {
+            defaultValue:
+              "Router client 注册状态：{{status}}。请检查 Router 连接或稍后重试。",
+            status: setupOutcome.claimStatus,
+          }),
+        );
+      }
+      if (notices.length > 0) {
+        setSetupNotice(notices.join("\n"));
+      }
       await onAuthenticated();
     } catch (reason) {
-      setError(
-        setupRequired ? formatSetupError(reason) : errorMessage(reason),
-      );
+      setError(formatSetupError(reason));
     } finally {
       setBusy(null);
     }
   }
 
-  async function submitApiToken(event?: FormEvent) {
-    event?.preventDefault();
-    setError(null);
-    setBusy("apiToken");
-    try {
-      const login = await loginWithApiToken(apiToken.trim());
-      await completeLogin(login.token);
-    } catch (reason) {
-      setError(errorMessage(reason));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function requestCode() {
-    if (!loginOwnerEmail) return;
-    setError(null);
-    setBusy("requestCode");
-    try {
-      const response = await requestEmailLoginCode(loginOwnerEmail);
-      setCodeHint(
-        t("server.auth.codeSentTo", {
-          defaultValue: "验证码已发送至 {{destination}}",
-          destination: response.maskedDestination,
-        }),
-      );
-      setResendCooldown(Math.max(response.cooldownSecs ?? 60, 1));
-    } catch (reason) {
-      setError(errorMessage(reason));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function submitEmail(event?: FormEvent) {
-    event?.preventDefault();
-    const normalizedCode = verificationCode.trim();
-    if (!loginOwnerEmail || !normalizedCode) return;
-    setError(null);
-    setBusy("email");
-    try {
-      const login = await verifyEmailLoginCode({
-        email: loginOwnerEmail,
-        code: normalizedCode,
-      });
-      await completeLogin(login.token);
-    } catch (reason) {
-      setError(errorMessage(reason));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  const handleSubmit = (event: FormEvent) => {
-    event.preventDefault();
-    if (setupRequired || activeMethod === "password") {
-      void submitPassword();
-      return;
-    }
-    if (activeMethod === "email") {
-      void submitEmail();
-      return;
-    }
-    if (activeMethod === "apiToken") {
-      void submitApiToken();
-    }
-  };
-
-  // Older servers may omit methods. Only hide the direct form when the
-  // initialized server explicitly reports that it has no password login.
-  if (!setupRequired && context.auth?.methods && !context.auth.methods.includes("password")) {
+  if (!setupRequired) {
     return (
       <div className="auth-shell">
         <div className="auth-shell-card">
@@ -363,13 +243,11 @@ export function LoginPanel({
     );
   }
 
-  const showMethodTabs = !setupRequired && availableMethods.length > 1;
-
   return (
     <div className="auth-shell">
       <div className="auth-shell-card">
         <AuthLanguageSwitcher />
-        <form className="auth-panel" onSubmit={handleSubmit}>
+        <form className="auth-panel" onSubmit={(event) => void submitSetup(event)}>
           <div className="auth-panel-header">
             <div className="auth-panel-brand">
               <img
@@ -382,70 +260,16 @@ export function LoginPanel({
               <div>
                 <strong>{t("server.common.server")}</strong>
                 <span>
-                  {setupRequired
-                    ? t("server.auth.setupTitle", {
-                        defaultValue: "初始化 Server",
-                      })
-                    : t("server.auth.loginTitle", {
-                        defaultValue: "登录管理控制台",
-                      })}
+                  {t("server.auth.setupTitle", { defaultValue: "初始化 Server" })}
                 </span>
               </div>
             </div>
             <p className="auth-panel-subtitle">
-              {setupRequired
-                ? t("server.auth.setupSubtitle", {
-                    defaultValue: "设置 Owner 邮箱、Router 和 Client 子域名，启动后验证邮箱。",
-                  })
-                : t("server.auth.loginSubtitlePasswordOnly")}
+              {t("server.auth.setupSubtitle", {
+                defaultValue: "设置 Owner 邮箱、Router 和 Client 子域名，启动后验证邮箱。",
+              })}
             </p>
           </div>
-
-          {showMethodTabs ? (
-            <div
-              className="segmented auth-method-tabs"
-              style={{
-                gridTemplateColumns: `repeat(${availableMethods.length}, minmax(0, 1fr))`,
-              }}
-            >
-              {availableMethods.includes("password") ? (
-                <button
-                  type="button"
-                  className={activeMethod === "password" ? "active" : ""}
-                  onClick={() => {
-                    setActiveMethod("password");
-                    setError(null);
-                  }}
-                >
-                  {t("server.auth.methodPassword", { defaultValue: "密码" })}
-                </button>
-              ) : null}
-              {availableMethods.includes("email") ? (
-                <button
-                  type="button"
-                  className={activeMethod === "email" ? "active" : ""}
-                  onClick={() => {
-                    setActiveMethod("email");
-                    setError(null);
-                  }}
-                >
-                  {t("server.auth.methodEmail", { defaultValue: "邮箱验证码" })}
-                </button>
-              ) : null}
-              {availableMethods.includes("apiToken") ? (
-                <button
-                  type="button"
-                  className={activeMethod === "apiToken" ? "active" : ""}
-                  onClick={() => {
-                    setActiveMethod("apiToken");
-                    setError(null);
-                  }}
-                >
-                  {t("server.auth.methodApiToken", { defaultValue: "API Token" })}
-                </button>
-              ) : null}
-            </div>
-          ) : null}
 
           {setupRequired ? (
             <div className="auth-grid">
@@ -529,90 +353,6 @@ export function LoginPanel({
             </div>
           ) : null}
 
-          {!setupRequired && activeMethod === "password" ? (
-            <AuthPasswordInput
-              label={t("server.common.password")}
-              autoComplete="current-password"
-              value={password}
-              onChange={setPassword}
-            />
-          ) : null}
-
-          {!setupRequired && activeMethod === "email" ? (
-            <div className="auth-grid">
-              <label className="auth-grid-span-2">
-                <span>{t("server.auth.ownerEmail")}</span>
-                <input
-                  readOnly
-                  value={loginOwnerEmail}
-                  className="auth-readonly-input"
-                />
-              </label>
-              <label>
-                <span>{t("server.settings.verificationCode")}</span>
-                <input
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  value={verificationCode}
-                  onChange={(event) => setVerificationCode(event.target.value)}
-                  placeholder="123456"
-                />
-              </label>
-              <div className="auth-inline-actions">
-                <button
-                  className="secondary-button"
-                  type="button"
-                  disabled={
-                    !loginOwnerEmail || busy !== null || resendCooldown > 0
-                  }
-                  onClick={() => void requestCode()}
-                >
-                  {busy === "requestCode" ? (
-                    <Loader2 size={15} className="spin" />
-                  ) : (
-                    <Mail size={15} />
-                  )}
-                  <span>
-                    {resendCooldown > 0
-                      ? t("server.auth.resendIn", {
-                          defaultValue: "{{seconds}} 秒后可重发",
-                          seconds: resendCooldown,
-                        })
-                      : t("server.settings.requestCode")}
-                  </span>
-                </button>
-              </div>
-              {codeHint ? (
-                <p className="auth-hint auth-grid-span-2">{codeHint}</p>
-              ) : null}
-              <p className="auth-hint auth-grid-span-2">
-                {t("server.auth.emailLoginHint", {
-                  defaultValue:
-                    "验证码由 Router 发送到已配置的 Owner 邮箱。",
-                })}
-              </p>
-            </div>
-          ) : null}
-
-          {!setupRequired && activeMethod === "apiToken" ? (
-            <div className="auth-grid">
-              <AuthPasswordInput
-                className="auth-grid-span-2"
-                label={t("server.auth.apiToken", { defaultValue: "API Token" })}
-                autoComplete="off"
-                placeholder="ccs_..."
-                value={apiToken}
-                onChange={setApiToken}
-              />
-              <p className="auth-hint auth-grid-span-2">
-                {t("server.auth.apiTokenHint", {
-                  defaultValue:
-                    "使用初始化或设置页轮换得到的 API Token 登录。",
-                })}
-              </p>
-            </div>
-          ) : null}
-
           {setupNotice ? (
             <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100 whitespace-pre-wrap">
               {setupNotice}
@@ -621,61 +361,18 @@ export function LoginPanel({
           {error ? <div className="form-error">{error}</div> : null}
 
           <div className="auth-panel-footer">
-            {setupRequired || activeMethod === "password" ? (
-              <button
-                className="primary-button"
-                type="submit"
-                disabled={
-                  busy !== null ||
-                  (!setupRequired && !password) ||
-                  (setupRequired &&
-                    (!ownerEmail.trim() || !routerDomain.trim()))
-                }
-              >
-                {busy === "password" ? (
-                  <Loader2 size={16} className="spin" />
-                ) : (
-                  <KeyRound size={16} />
-                )}
-                <span>
-                  {setupRequired
-                    ? t("server.common.setup")
-                    : t("server.common.login")}
-                </span>
-              </button>
-            ) : null}
-
-            {!setupRequired && activeMethod === "email" ? (
-              <button
-                className="primary-button"
-                type="submit"
-                disabled={
-                  busy !== null || !loginOwnerEmail || !verificationCode.trim()
-                }
-              >
-                {busy === "email" ? (
-                  <Loader2 size={16} className="spin" />
-                ) : (
-                  <Shield size={16} />
-                )}
-                <span>{t("server.settings.verify")}</span>
-              </button>
-            ) : null}
-
-            {!setupRequired && activeMethod === "apiToken" ? (
-              <button
-                className="primary-button"
-                type="submit"
-                disabled={busy !== null || !apiToken.trim()}
-              >
-                {busy === "apiToken" ? (
-                  <Loader2 size={16} className="spin" />
-                ) : (
-                  <KeyRound size={16} />
-                )}
-                <span>{t("server.common.login")}</span>
-              </button>
-            ) : null}
+            <button
+              className="primary-button"
+              type="submit"
+              disabled={busy !== null || !ownerEmail.trim() || !routerDomain.trim()}
+            >
+              {busy === "setup" ? (
+                <Loader2 size={16} className="spin" />
+              ) : (
+                <KeyRound size={16} />
+              )}
+              <span>{t("server.common.setup")}</span>
+            </button>
           </div>
         </form>
       </div>

@@ -3,9 +3,9 @@
 #[tokio::test]
 async fn identity_recovery_keeps_local_login_available_and_bootstrap_closed() {
     let state = catalog_test_state("identity-recovery-login");
-    let mut config = crate::domain::settings::config::ServerConfig::from_setup(
+    let mut config = crate::domain::settings::config::ServerConfig::from_router_setup(
         crate::domain::settings::config::SetupInput {
-            password: "existing-password-123".into(),
+            password: String::new(),
             owner_email: "owner@example.com".into(),
             router_url: "http://127.0.0.1:9".into(),
             client_tunnel_subdomain: Some("original-client".into()),
@@ -105,9 +105,9 @@ fn identity_recovery_error_is_visible_without_a_tunnel_url() {
 #[tokio::test]
 async fn identity_recovery_diagnostics_distinguish_registration_and_claim() {
     let state = catalog_test_state("identity-recovery-diagnostics");
-    let mut config = crate::domain::settings::config::ServerConfig::from_setup(
+    let mut config = crate::domain::settings::config::ServerConfig::from_router_setup(
         crate::domain::settings::config::SetupInput {
-            password: "existing-password-123".into(),
+            password: String::new(),
             owner_email: "owner@example.com".into(),
             router_url: "http://127.0.0.1:9".into(),
             client_tunnel_subdomain: Some("original-client".into()),

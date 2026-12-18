@@ -13,7 +13,6 @@ import { Button } from "@/components/ui/button";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import { getWebRuntimeContext, WebRuntimeContext, writeToken } from "@/lib/runtime";
 import { clearRouterSessionTokens, SERVER_AUTH_EXPIRED_EVENT } from "@/lib/routerAuth";
-import { PasswordPrompt } from "@/components/PasswordPrompt";
 import { clearEmbeddedSession, initializeEmbeddedAuth, isTenantWindow, reportTenantReady } from "@/lib/embeddedAuth";
 import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/workspaceScope";
 
@@ -161,7 +160,6 @@ function ClientConsole() {
       routerHome: routerHome(context?.router),
       marketListed: context?.marketListed,
       configDir: context?.runtime?.configDir,
-      passwordConfigured: context?.auth?.methods?.includes("password"),
     };
   }, [context]);
   useEffect(() => {
@@ -209,14 +207,13 @@ function ClientConsole() {
       );
     }
     return isRemoteWebMode() ? (
-      <ClientWebLoginPage onAuthenticated={refreshContext} />
+      <ClientWebLoginPage />
     ) : (
       <LoginPanel context={context} onAuthenticated={refreshContext} />
     );
   }
   return (
     <WorkspaceScope.Provider value={scope}>
-      {!tenant && <PasswordPrompt />}
       {/* A new lease remounts the console so no state leaks between tenants. */}
       <ServerApp
         key={workspaceEpoch}

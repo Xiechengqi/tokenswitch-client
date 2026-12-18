@@ -26,7 +26,7 @@ cargo run -- serve --host 127.0.0.1 --port 15721
 
 登录 Router，在 Client 列表里选择「加入」。确认命令中的邮箱属于应该管理这台主机的账号。该账号能进入控制台，启用 Web 终端时还能以服务账号执行命令。只在新主机上运行 Router 生成的命令。
 
-新 Client 不能在安装时设密。打开 Client URL，在 Router 主站验证 Owner 邮箱并确认服务器归属。进入控制台后，可按提示设置独立密码或跳过。既有节点保留原密码。
+Client 没有本机密码。打开 Client URL 会跳到 Router 登录页，用 Owner 的 TokenSwitch 账号（邮箱验证码或密码）登录。首次登录同时确认服务器归属。升级的旧节点也改为在 Router 登录，原本机密码不再生效。
 
 ### 2.2 本机 CLI 初始化
 
@@ -38,7 +38,7 @@ tokenswitch-client init \
   --router-url "$TOKENSWITCH_ROUTER_URL"
 ```
 
-也可运行 `scripts/bootstrap/server-init-local.sh`。未提供子域名时自动生成。需要独立密码或离线恢复时参见[部署说明](deployment.md#cli-初始化)。
+也可运行 `scripts/bootstrap/server-init-local.sh`。未提供子域名时自动生成。登录与恢复参见[部署说明](deployment.md#cli-初始化)。
 
 ### 2.3 独立 Web 或 HTTP 初始化
 

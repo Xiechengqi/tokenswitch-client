@@ -4,14 +4,13 @@ Router 与 Client 分别验证 Owner 凭据，调试只匹配本人的指定 Sha
 
 ## 操作
 
-在 Router 仓库使用 Node.js 22 或更高版本。登录脚本默认读取 `/root/TEST/TokenSwitch测试环境.md`，也可以通过 `--env` 指定受信任的文件。文件使用以下格式，密码仅放在本机访问受限的文件中。不要提交实际凭据。每次运行都会建立两个独立的 HTTPS 会话，退出时尝试注销。Linux 下脚本在 `~/.cache/tokenswitch-debug/` 按 Router 地址和账号复用 Ed25519 设备私钥（目录 0700、文件 0600）。此目录不保存密码或访问令牌。
+在 Router 仓库使用 Node.js 22 或更高版本。登录脚本默认读取 `/root/TEST/TokenSwitch测试环境.md`，也可以通过 `--env` 指定受信任的文件。文件使用以下格式，密码仅放在本机访问受限的文件中。不要提交实际凭据。Client 没有本机密码：脚本先登录 Router，再用 Router 签发的一次性票据换取 Client 窗口会话。退出时两边都尝试注销。Linux 下脚本在 `~/.cache/tokenswitch-debug/` 按 Router 地址和账号复用 Ed25519 设备私钥（目录 0700、文件 0600）。此目录不保存密码或访问令牌。
 
 ```text
 * router web url: https://router.example.org
 * router owner: owner@example.org
 * router owner 密码: <owner password>
 * client web url: https://client.router.example.org
-* client owner 密码: <host password>
 ```
 
 ```bash
@@ -56,7 +55,7 @@ Client 对识别为 CodeBuddy 的 Devin Chat 请求检查以下条件。上游�
 
 ## 管理 API
 
-Router 使用 `/v1/admin/debug/` 和 Router Owner Bearer。Client 使用 `/web-api/debug/` 和本地密码会话 Bearer，拒绝租户、代理身份及 API Key。首次 POST sessions 时传入调用者生成的小写标准 UUID 作为 sessionId，同一配置和 ID 可重复提交。
+Router 使用 `/v1/admin/debug/` 和 Router Owner Bearer。Client 使用 `/web-api/debug/` 和 Owner 窗口会话（`x-tokenswitch-client-web-session`），只接受 Router 签名转发、邮箱与 Owner 一致的身份，拒绝租户及 API Key。首次 POST sessions 时传入调用者生成的小写标准 UUID 作为 sessionId，同一配置和 ID 可重复提交。
 
 ```json
 {"sessionId":"2daf2c75-975a-43d1-aade-64ae3bea57b7","shareId":"share-example","level":"wire","durationSeconds":900,"maxRequests":50,"maxStorageMiB":512,"retentionSeconds":86400}

@@ -1631,7 +1631,7 @@ async fn control_refresh_skips_retired_cursor_and_preserves_historical_usage() {
 }
 
 #[tokio::test]
-async fn auth_routes_cover_password_api_token_and_email_paths() {
+async fn auth_routes_cover_api_token_and_removed_local_sign_in() {
     let state = test_state();
     let app = app_router(state.clone());
 
@@ -1672,35 +1672,34 @@ async fn auth_routes_cover_password_api_token_and_email_paths() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    seed_activated_password(&state).await;
+    seed_local_api_token(&state).await;
+    // Password and email sign-in moved to the Router.
+    for body in [
+        json!({"method": "password", "password": "password123"}),
+        json!({"method": "email", "email": "owner@example.com", "code": "123456"}),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(json_request(Method::POST, "/api/auth/login", body, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GONE);
+        assert_eq!(json_body(response).await["code"], "client_sign_in_moved");
+    }
+
     let response = app
         .clone()
         .oneshot(json_request(
             Method::POST,
             "/api/auth/login",
-            json!({"method": "password", "password": "bad"}),
+            json!({"method": "api_token", "apiToken": "bad"}),
             None,
         ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-    let response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/api/auth/login",
-            json!({"method": "password", "password": "password123"}),
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let token = json_body(response).await["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
+    let token = login_test_admin(&app).await;
     let response = app
         .clone()
         .oneshot(json_request(
@@ -1740,42 +1739,6 @@ async fn auth_routes_cover_password_api_token_and_email_paths() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-
-    let response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/api/auth/login",
-            json!({"method": "api_token", "apiToken": "bad"}),
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-
-    let response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/api/auth/login",
-            json!({"method": "email", "email": "owner@example.com"}),
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-    let response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/api/auth/login",
-            json!({"method": "email", "email": "OWNER@example.com", "code": "123456"}),
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
 }
 
 #[tokio::test]
@@ -2834,13 +2797,13 @@ async fn provider_network_test_reports_redacted_upstream_4xx_body() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    seed_activated_password(&state).await;
+    seed_local_api_token(&state).await;
     let response = app
         .clone()
         .oneshot(json_request(
             Method::POST,
             "/api/auth/login",
-            json!({"method": "password", "password": "password123"}),
+            json!({"method": "api_token", "apiToken": TEST_API_TOKEN}),
             None,
         ))
         .await
@@ -7019,10 +6982,7 @@ async fn offline_setup_exposes_waiting_notification_without_persisting_plaintext
     assert_eq!(notification["attemptCount"], 0);
     assert!(notification["lastAttemptAtMs"].is_null());
     assert!(notification["nextAttemptAtMs"].is_null());
-    assert!(!state
-        .config_snapshot()
-        .await
-        .verify_password("setup-secret-9"));
+    assert!(state.config_snapshot().await.auth.password_hash.is_none());
 }
 
 #[tokio::test]
@@ -7111,7 +7071,7 @@ async fn setup_completed_delivery_is_deferred_after_authoritative_setup() {
     assert_eq!(requests.load(Ordering::SeqCst), 0);
     let config = state.config_snapshot().await;
     assert!(config.is_initialized());
-    assert!(!config.verify_password("setup-secret-9"));
+    assert!(config.auth.password_hash.is_none());
     assert_eq!(
         config.client.tunnel_status.as_deref(),
         Some("claimed_remote")
@@ -12226,13 +12186,13 @@ async fn codex_banked_reset_rejects_inactive_accounts_and_replays_before_oauth_r
     )
     .await
     .unwrap();
-    seed_activated_password(&state).await;
+    seed_local_api_token(&state).await;
     let login = app
         .clone()
         .oneshot(json_request(
             Method::POST,
             "/api/auth/login",
-            json!({"method":"password","password":"password123"}),
+            json!({"method":"api_token","apiToken":TEST_API_TOKEN}),
             None,
         ))
         .await
@@ -13030,35 +12990,15 @@ fn test_state_with_external_web_dist() -> ServerState {
     .unwrap()
 }
 
-// Password login contracts exercise an already activated fixture. Bootstrap
-// itself must never install a credential or create an administrator session.
-async fn seed_activated_password(state: &ServerState) {
-    let before = state.config_snapshot().await;
-    assert!(!before.verify_password("password123"));
-    let mut config = before.clone();
-    config.client.tunnel_subdomain = Some("client".into());
-    config.router.domain = Some("example".into());
-    config.router.identity = Some(
-        tokenswitch_client::domain::settings::config::RouterIdentity {
-            installation_id: "inst-cli-oauth".into(),
-            public_key: "public-key".into(),
-            private_key: "private-key".into(),
-            control_secret: Some("cli-oauth-control-secret".into()),
-        },
-    );
+// Clients have no local password. Contracts that need a local session use
+// the local API token. Bootstrap itself never installs a credential.
+const TEST_API_TOKEN: &str = "contract-local-api-token";
+
+async fn seed_local_api_token(state: &ServerState) {
+    let mut config = state.config_snapshot().await;
+    assert!(config.auth.password_hash.is_none());
+    config.set_api_token(TEST_API_TOKEN).unwrap();
     state.replace_config(config).await.unwrap();
-    let req = json_request(
-        Method::POST,
-        "/web-api/auth/password/set",
-        json!({"newPassword":"password123"}),
-        None,
-    );
-    let response = app_router(state.clone())
-        .oneshot(client_router_ingress_request(req, "seed-owner").await)
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    state.replace_config(before).await.unwrap();
 }
 async fn setup_and_login(app: &Router, state: &ServerState) -> String {
     let response = app
@@ -13079,7 +13019,7 @@ async fn setup_and_login(app: &Router, state: &ServerState) -> String {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    seed_activated_password(state).await;
+    seed_local_api_token(state).await;
     login_test_admin(app).await
 }
 
@@ -13089,7 +13029,7 @@ async fn login_test_admin(app: &Router) -> String {
         .oneshot(json_request(
             Method::POST,
             "/api/auth/login",
-            json!({"method": "password", "password": "password123"}),
+            json!({"method": "api_token", "apiToken": TEST_API_TOKEN}),
             None,
         ))
         .await
@@ -15454,7 +15394,7 @@ async fn web_invoke_email_auth_owner_change_updates_config_and_shares() {
 }
 
 #[tokio::test]
-async fn router_only_setup_survives_restart_and_only_an_authenticated_owner_can_enable_login() {
+async fn router_only_setup_survives_restart_and_local_sign_in_is_gone() {
     let state = test_state();
     let config_dir = state.config_dir.clone();
     let input = json!({"password":"","ownerEmail":"owner@example.com","routerUrl":"http://127.0.0.1:9","clientTunnelSubdomain":"client","options":{"allowOffline":true}});
@@ -15468,22 +15408,16 @@ async fn router_only_setup_survives_restart_and_only_an_authenticated_owner_can_
     )
     .await
     .unwrap();
-    // A sessions file left by a previous password-enabled installation
-    // must not grant access on restart.
-    let mut legacy = tokenswitch_client::domain::settings::config::ServerConfig::empty();
-    let stale = state
-        .web_auth
-        .setup_password(&mut legacy, "discarded-secret")
-        .unwrap();
+    // Password sessions left by an older release are deleted on restart.
+    std::fs::write(
+        config_dir.join("web-auth-sessions.json"),
+        r#"[{"id":"legacy","accessTokenHash":"x","refreshTokenHash":"y"}]"#,
+    )
+    .unwrap();
     drop(state);
-    let state = load_test_state(IpAddr::V4(Ipv4Addr::LOCALHOST), config_dir);
-    assert!(state
-        .web_auth
-        .authenticate_access_token(&stale.access_token)
-        .unwrap()
-        .is_none());
-    assert!(state.web_auth.refresh(&stale.refresh_token).is_err());
-    let mut config = state.config_snapshot().await;
+    let state = load_test_state(IpAddr::V4(Ipv4Addr::LOCALHOST), config_dir.clone());
+    assert!(!config_dir.join("web-auth-sessions.json").exists());
+    let config = state.config_snapshot().await;
     assert!(config.is_local_setup_complete());
     assert!(config.auth.password_hash.is_none());
     assert!(
@@ -15506,28 +15440,53 @@ async fn router_only_setup_survives_restart_and_only_an_authenticated_owner_can_
     )
     .await;
     assert_eq!(methods["passwordConfigured"], false);
-    assert_eq!(methods["methods"], json!(["email", "apiToken"]));
-    for (path, body, status) in [
-        ("/api/setup/bootstrap", input, StatusCode::CONFLICT),
+    assert_eq!(methods["methods"], json!(["email"]));
+    let response = app
+        .clone()
+        .oneshot(json_request(
+            Method::POST,
+            "/api/setup/bootstrap",
+            input,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    // Every local sign-in route answers that sign-in moved to the Router,
+    // even for a caller holding a Router-signed owner window.
+    for (path, body) in [
         (
             "/web-api/auth/password/setup",
             json!({"password":"example123"}),
-            StatusCode::CONFLICT,
         ),
         (
             "/web-api/auth/password/set",
             json!({"newPassword":"example123"}),
-            StatusCode::UNAUTHORIZED,
         ),
         (
             "/web-api/auth/password/login",
             json!({"password":"example123"}),
-            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "/web-api/auth/password/change",
+            json!({"currentPassword":"a","newPassword":"b"}),
+        ),
+        (
+            "/web-api/auth/email/request-code",
+            json!({"email":"owner@example.com"}),
+        ),
+        (
+            "/web-api/auth/email/verify-code",
+            json!({"email":"owner@example.com","code":"123456"}),
+        ),
+        ("/web-api/auth/session/refresh", json!({"refreshToken":"x"})),
+        (
+            "/api/auth/email/request-code",
+            json!({"email":"owner@example.com"}),
         ),
         (
             "/api/auth/login",
             json!({"method":"password","password":"example123"}),
-            StatusCode::UNAUTHORIZED,
         ),
     ] {
         let response = app
@@ -15535,8 +15494,9 @@ async fn router_only_setup_survives_restart_and_only_an_authenticated_owner_can_
             .oneshot(json_request(Method::POST, path, body, None))
             .await
             .unwrap();
-        assert_eq!(response.status(), status, "{path}");
+        assert_eq!(response.status(), StatusCode::GONE, "{path}");
     }
+    let mut config = state.config_snapshot().await;
     config.router.domain = Some("example".into());
     config.router.identity = Some(
         tokenswitch_client::domain::settings::config::RouterIdentity {
@@ -15558,112 +15518,42 @@ async fn router_only_setup_survives_restart_and_only_an_authenticated_owner_can_
         .oneshot(client_router_ingress_request(request, "password-enable").await)
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let response = app
-        .oneshot(json_request(
-            Method::POST,
-            "/api/auth/login",
-            json!({"method":"password","password":"enable-local-login"}),
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::GONE);
+    assert!(state.config_snapshot().await.auth.password_hash.is_none());
 }
 
 #[tokio::test]
-async fn web_password_login_authenticates_invoke() {
+async fn local_api_token_sessions_authenticate_invoke() {
     let state = test_state();
     let app = app_router(state.clone());
-    let _ = setup_and_login(&app, &state).await;
-
-    let response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/web-api/auth/password/login",
-            json!({ "password": "password123" }),
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = json_body(response).await;
-    let access_token = body["accessToken"].as_str().unwrap();
-
+    let token = setup_and_login(&app, &state).await;
     let response = app
         .clone()
         .oneshot(json_request(
             Method::POST,
             "/web-api/invoke/get_tool_versions",
             json!({ "tools": [] }),
-            Some(access_token),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let rotate = || {
-        json_request(
-            Method::POST,
-            "/web-api/auth/password/set",
-            json!({"newPassword":"replacement-password"}),
-            Some(access_token),
-        )
-    };
-    assert_eq!(
-        app.clone().oneshot(rotate()).await.unwrap().status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        app.oneshot(rotate()).await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
-}
-
-#[tokio::test]
-async fn legacy_session_cannot_replace_password() {
-    let state = test_state();
-    let app = app_router(state.clone());
-    let token = setup_and_login(&app, &state).await;
-
-    let response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/web-api/auth/password/change",
-            json!({
-                "currentPassword": "password123",
-                "newPassword": "newpassword9"
-            }),
             Some(&token),
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-    let response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/api/auth/login",
-            json!({"method": "password", "password": "newpassword9"}),
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-
-    let response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/api/auth/login",
-            json!({"method": "password", "password": "password123"}),
-            None,
-        ))
-        .await
-        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    for command in [
+        "request_admin_email_login_code",
+        "verify_admin_email_login_code",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                &format!("/web-api/invoke/{command}"),
+                json!({"email":"owner@example.com","code":"123456"}),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GONE, "{command}");
+    }
 }
 
 #[tokio::test]
@@ -16805,12 +16695,14 @@ async fn client_lifecycle_local_api_keys_cannot_issue_commands_or_download_works
         .unwrap();
     let archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     assert!(archive.file_names().any(|n| n.ends_with("/manifest.json")));
-    assert!(!archive.file_names().any(|n| [
-        "server.json",
-        "email-auth.json",
-        "web-auth-sessions.json",
-        "tunnels.json"
-    ]
-    .iter()
-    .any(|s| n.ends_with(s))));
+    assert!(!archive.file_names().any(|n| {
+        [
+            "server.json",
+            "email-auth.json",
+            "web-auth-sessions.json",
+            "tunnels.json",
+        ]
+        .iter()
+        .any(|s| n.ends_with(s))
+    }));
 }

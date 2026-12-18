@@ -1385,25 +1385,22 @@
       "clientSubdomainTaken": "子網域已被佔用，請更換或隨機生成。",
       "clientWeb": {
         "codeSent": "驗證碼已發送",
-        "loggedIn": "已登入 client",
-        "loggedInWithPassword": "已使用 Web 密碼登入",
-        "loggedInWithToken": "已使用 API token 登入 client",
-        "login": "登入",
-        "loginTitle": "Client Web 登入",
-        "passwordSet": "Web 密碼已設定",
+        "loginTitle": "登入 Client",
         "sendCode": "發送驗證碼",
-        "unauthorizedCredential": "登入憑證無權存取目前 client",
         "verificationCode": "驗證碼",
-        "verifyAndLogin": "驗證並登入",
-        "webPassword": "Web 密碼"
+        "reopenTopLevel": "請在獨立視窗中開啟此 Client，再到 Router 登入。",
+        "routerUnavailable": "未能開啟 Router 登入頁。請確認 Router 可以連線後重試。",
+        "redirecting": "正在前往 Router 登入…",
+        "openInNewWindow": "在新視窗開啟",
+        "retry": "重試"
       },
       "codeSentTo": "驗證碼已發送至 {{destination}}",
       "emailLoginHint": "驗證碼由 Router 發送到已設定的 Owner 信箱。",
       "generateSubdomain": "隨機生成子網域",
       "generateSubdomainFailed": "隨機生成子網域失敗",
-      "localPasswordOff": "密碼登入尚未啟用",
-      "openRouterConsole": "請開啟安裝郵件或終端中的 Client URL。",
-      "localRecovery": "使用信箱驗證碼啟用後，可在設定中啟用密碼登入。",
+      "localPasswordOff": "請透過 Router 登入",
+      "openRouterConsole": "開啟安裝郵件或終端機中的 Client URL，然後在 Router 用 TokenSwitch 帳號登入。",
+      "localRecovery": "Client 沒有本機密碼。在 Router 登入頁可用信箱驗證碼或 Router 密碼登入。",
       "loginSubtitlePasswordOnly": "使用 Web 密碼登入。",
       "loginTitle": "登入管理控制台",
       "methodApiToken": "API Token",
@@ -1633,13 +1630,9 @@
       "title": "Server 設定目錄"
     },
     "serverSecurity": {
-      "enablePasswordDescription": "儲存新密碼後將啟用密碼登入，並要求重新登入。",
-      "changePasswordDescription": "修改管理員登入密碼。",
-      "changePasswordTitle": "密碼修改",
-      "newPassword": "新密碼",
-      "passwordChangedSignOut": "密碼已修改，請使用新密碼重新登入",
-      "passwordMinLength": "新密碼至少 8 位",
-      "signOut": "登出"
+      "signOut": "登出",
+      "routerSignInTitle": "透過 Router 登入",
+      "routerSignInDescription": "此 Client 沒有獨立密碼。請在 Router 帳號頁管理密碼與登入方式。"
     },
     "serverVersion": {
       "adminFallbackHint": "目前僅顯示基礎版本資訊；線上升級需伺服器支援升級介面。",
@@ -2723,17 +2716,5 @@
     "accessDenied": "供應商拒絕存取，請核對帳號權限或方案。",
     "rateLimited": "供應商請求受限，請稍後重試。",
     "unavailable": "供應商暫時無法使用，請稍後重試。"
-  },
-  "activation": {
-    "title": "Client 已啟用",
-    "hint": "設定此 Client 的獨立登入密碼。略過後仍可使用電子郵件驗證碼登入。",
-    "confirm": "確認新密碼",
-    "mismatch": "兩次輸入的密碼不同",
-    "skip": "暫時略過",
-    "disable": "關閉密碼登入",
-    "disableConfirm": "確認關閉密碼登入？日後請使用電子郵件驗證碼登入。",
-    "disabled": "已關閉密碼登入，請使用電子郵件驗證碼登入。",
-    "required": "請前往公開 Client 網址驗證擁有者信箱。",
-    "verify": "驗證信箱並管理密碼"
   }
 }

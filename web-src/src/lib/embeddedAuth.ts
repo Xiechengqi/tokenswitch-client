@@ -27,12 +27,6 @@ export function reportTenantReady(leaseId: string) {
 }
 
 let ownerWindow = false;
-let prompt: "first" | "password" | undefined;
-export function takePasswordPrompt() {
-  const value = prompt;
-  prompt = undefined;
-  return value;
-}
 let standalone = false;
 let enteredStandalone = false;
 let tenantContext = false;
@@ -108,7 +102,6 @@ export function clearEmbeddedSession(): void {
   const token = credential?.token;
   credential = null;
   disabled = true;
-  prompt = undefined;
   workspaceHandshake = undefined;
   if (token) void fetch("/web-api/auth/router-logout", {
     method: "POST", headers: { [HEADER]: token }, keepalive: true,
@@ -123,7 +116,8 @@ export async function initializeEmbeddedAuth(): Promise<void> {
     if (value) {
       const ticket=value.content;
       const nonce = meta("nonce")?.content;
-      const intent = meta("prompt")?.content;
+      // The Router still sends a first-sign-in hint. Clients have no local
+      // password to offer, so it is only removed from the document.
       value.remove();
       meta("nonce")?.remove();
       meta("prompt")?.remove();
@@ -133,10 +127,7 @@ export async function initializeEmbeddedAuth(): Promise<void> {
           method: "POST", cache: "no-store", redirect: "error",
           headers: { "content-type": "application/json" }, body: JSON.stringify({ ticket, nonce }),
         }));
-        if (ok) {
-          ownerWindow = true;
-          if (intent === "first" || intent === "password") prompt = intent;
-        }
+        if (ok) ownerWindow = true;
       })().finally(() => { pending = null; });
       return pending;
     }

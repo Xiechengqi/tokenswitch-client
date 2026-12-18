@@ -20,7 +20,7 @@ let authDeviceIdentityInitialization: Promise<AuthDeviceIdentity> | null = null;
 let authExpiryNotified = false;
 
 export interface RouterAuthState {
-  authProvider?: "router" | "apiToken" | "password" | null;
+  authProvider?: "router" | "apiToken" | null;
   authDeviceId?: string | null;
   publicKey?: string | null;
   privateKey?: string | null;
@@ -104,14 +104,7 @@ export interface WebAuthMethods {
   setupTokenRequired: boolean;
   initialClientSetupRequired: boolean;
   ownerEmail?: string | null;
-  methods: Array<"email" | "apiToken" | "password">;
-}
-
-interface PasswordAuthResponse {
-  accessToken: string;
-  refreshToken: string;
-  expiresAt: string;
-  refreshExpiresAt: string;
+  methods: Array<"email" | "apiToken">;
 }
 
 export async function getWebAuthMethods(): Promise<WebAuthMethods> {
@@ -424,16 +417,6 @@ async function refreshAccessToken(): Promise<boolean> {
     try {
       const state = readAuthState();
       if (!state.refreshToken) return false;
-      if (state.authProvider === "password") {
-        const response = await fetch("/web-api/auth/password/refresh", {
-          method: "POST",
-          headers: { ...clientBindingHeaders(), "content-type": "application/json" },
-          body: JSON.stringify({
-            refreshToken: state.refreshToken,
-          }),
-        });
-        return applyPasswordAuthResponse(response);
-      }
       const response = await fetch("/v1/auth/session/refresh", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -441,68 +424,12 @@ async function refreshAccessToken(): Promise<boolean> {
           refreshToken: state.refreshToken,
         }),
       });
-      if (await applyRefreshResponse(response)) return true;
-      const clientWebResponse = await fetch("/web-api/auth/session/refresh", {
-        method: "POST",
-        headers: { ...clientBindingHeaders(), "content-type": "application/json" },
-        body: JSON.stringify({
-          refreshToken: state.refreshToken,
-        }),
-      });
-      return applyRefreshResponse(clientWebResponse);
+      return applyRefreshResponse(response);
     } finally {
       refreshInFlight.promise = null;
     }
   })();
   return refreshInFlight.promise;
-}
-
-async function applyPasswordAuthResponse(response: Response): Promise<boolean> {
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) return false;
-  if (!data.accessToken || !data.refreshToken) return false;
-  mergeAuthState({
-    authProvider: "password",
-    email: "local-admin@tokenswitch.local",
-    accessToken: data.accessToken,
-    refreshToken: data.refreshToken,
-    apiToken: null,
-    expiresAt: data.expiresAt,
-    refreshExpiresAt: data.refreshExpiresAt,
-  });
-  return true;
-}
-
-async function applyPasswordAuthResponseOrThrow<T extends PasswordAuthResponse = PasswordAuthResponse>(
-  response: Response,
-): Promise<T> {
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data?.message || data?.error || `HTTP ${response.status}`);
-  }
-  if (!data.accessToken || !data.refreshToken) {
-    throw new Error("password login response is missing tokens");
-  }
-  mergeAuthState({
-    authProvider: "password",
-    email: "local-admin@tokenswitch.local",
-    accessToken: data.accessToken,
-    refreshToken: data.refreshToken,
-    apiToken: null,
-    expiresAt: data.expiresAt,
-    refreshExpiresAt: data.refreshExpiresAt,
-  });
-  return data as T;
-}
-
-export async function loginWithWebPassword(password: string): Promise<void> {
-  await applyPasswordAuthResponseOrThrow(
-    await fetch("/web-api/auth/password/login", {
-      method: "POST",
-      headers: { ...clientBindingHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ password }),
-    }),
-  );
 }
 
 async function applyRefreshResponse(response: Response): Promise<boolean> {
@@ -526,7 +453,6 @@ export async function routerAuthFetch(
   if (url.origin !== window.location.origin) return fetch(input, init);
   let response = await fetchWithAuth(input, init);
   const path = url.pathname;
-  if (path === "/web-api/auth/password/login" || path === "/web-api/auth/password/refresh") return response;
   if (response.status === 410 && isTenantWindow()) {
     const body = await response
       .clone()
@@ -578,17 +504,8 @@ export async function getRouterSessionStatus(): Promise<RouterSessionStatus> {
 
 export async function requestRouterEmailCode(
   email: string,
-  options?: { clientWeb?: boolean },
 ): Promise<{ maskedDestination: string; cooldownSecs?: number }> {
   const normalizedEmail = email.trim().toLowerCase();
-  if (options?.clientWeb) {
-    const response = await fetch("/web-api/auth/email/request-code", {
-      method: "POST",
-      headers: { ...clientBindingHeaders(), "content-type": "application/json" },
-      body: JSON.stringify({ email: normalizedEmail }),
-    });
-    return parseJsonResponse(response);
-  }
   const identity = await ensureAuthDeviceIdentity();
   return requestRouterEmailCodeWithIdentity(normalizedEmail, identity);
 }
@@ -611,9 +528,7 @@ async function requestRouterEmailCodeWithIdentity(
 
 export async function requestRouterEmailCodeWithIdentityRetry(
   email: string,
-  options?: { clientWeb?: boolean },
 ): Promise<{ maskedDestination: string; cooldownSecs?: number }> {
-  if (options?.clientWeb) return requestRouterEmailCode(email, options);
   const normalizedEmail = email.trim().toLowerCase();
   let identity = await ensureAuthDeviceIdentity();
   try {
@@ -629,21 +544,15 @@ export async function requestRouterEmailCodeWithIdentityRetry(
 export async function verifyRouterEmailCode(
   email: string,
   code: string,
-  options?: { clientWeb?: boolean },
 ): Promise<RouterSessionStatus> {
-  const endpoint = options?.clientWeb
-    ? "/web-api/auth/email/verify-code"
-    : "/v1/auth/email/verify-code";
-  const identity = options?.clientWeb
-    ? null
-    : await ensureAuthDeviceIdentity();
-  const response = await fetch(endpoint, {
+  const identity = await ensureAuthDeviceIdentity();
+  const response = await fetch("/v1/auth/email/verify-code", {
     method: "POST",
-    headers: { ...(options?.clientWeb ? clientBindingHeaders() : {}), "content-type": "application/json" },
+    headers: { "content-type": "application/json" },
     body: JSON.stringify({
       email: email.trim().toLowerCase(),
       code: code.trim(),
-      ...(identity ? { authDeviceId: identity.authDeviceId } : {}),
+      authDeviceId: identity.authDeviceId,
     }),
   });
   const data = await parseJsonResponse<{
@@ -662,15 +571,5 @@ export async function verifyRouterEmailCode(
     expiresAt: data.expiresAt,
     refreshExpiresAt: data.refreshExpiresAt,
   });
-  if (options?.clientWeb) {
-    return {
-      authenticated: true,
-      user: data.user || {
-        id: email.trim().toLowerCase(),
-        email: email.trim().toLowerCase(),
-      },
-      expiresAt: data.expiresAt,
-    };
-  }
   return getRouterSessionStatus();
 }

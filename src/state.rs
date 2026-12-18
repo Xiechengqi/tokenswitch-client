@@ -1172,7 +1172,6 @@ pub struct ServerStateInner {
     shutdown: watch::Sender<bool>,
     lifecycle_accepted: std::sync::atomic::AtomicBool,
     pub tunnels: Arc<TunnelSupervisor>,
-    pub web_auth: crate::domain::web_auth::WebAuthStore,
     pub debounced_saves: Arc<DebouncedStoreSaves>,
     pub started_at: std::time::Instant,
     pub process_instance_id: String,
@@ -6863,7 +6862,9 @@ impl ServerStateInner {
         .await
         .is_ok_and(|result| result.unwrap_or(false));
         if !committed {
-            tracing::warn!("Claude Thread protocol snapshot could not be committed; full-history replay required");
+            tracing::warn!(
+                "Claude Thread protocol snapshot could not be committed; full-history replay required"
+            );
         }
         committed
     }
@@ -7768,16 +7769,10 @@ impl ServerStateInner {
         rand::thread_rng().fill_bytes(&mut provider_import_preview_key);
 
         let tunnels = TunnelSupervisor::load_or_default(&config_dir)?;
-        let web_auth = crate::domain::web_auth::WebAuthStore::load(market_workspace.root.clone());
-        // These persisted sessions are issued only by password login/setup.
-        // Never revive them from an old sessions file after a passwordless
-        // install or a restore with a missing/damaged credential.
-        if market_workspace.management_locked()
-            || !crate::domain::web_auth::is_password_configured(&config)
-        {
-            web_auth
-                .revoke_all_sessions()
-                .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+        // Clients have no local password; drop sessions an older release kept.
+        crate::domain::web_auth::remove_legacy_sessions(&market_workspace.root);
+        if config_dir != market_workspace.root {
+            crate::domain::web_auth::remove_legacy_sessions(&config_dir);
         }
         let upgrade = Arc::new(crate::self_update::upgrade::UpgradeRegistry::load(
             &market_workspace.root,
@@ -7939,7 +7934,6 @@ impl ServerStateInner {
             shutdown,
             lifecycle_accepted: std::sync::atomic::AtomicBool::new(false),
             tunnels,
-            web_auth,
             debounced_saves: Arc::new(DebouncedStoreSaves::default()),
             started_at: std::time::Instant::now(),
             process_instance_id,
@@ -8118,22 +8112,16 @@ impl ServerStateInner {
         let state = self.clone();
         tokio::spawn(async move {
             let _auth = state.lock_managed_auth_operations().await;
-            let password_changed = previous.auth.password_hash != next.auth.password_hash;
             state
                 .mutate_config_immediate(move |config| {
                     anyhow::ensure!(
                         config.same_credentials(&previous),
                         "credentials changed, retry authentication"
                     );
-                    config.auth.password_hash = next.auth.password_hash;
                     config.auth.api_token_hash = next.auth.api_token_hash;
                     Ok(())
                 })
                 .await?;
-            if password_changed {
-                state.clear_sessions().await;
-                state.web_auth.revoke_all_sessions()?;
-            }
             anyhow::Ok(())
         })
         .await?
@@ -11019,7 +11007,7 @@ impl ServerStateInner {
                             _ => "Share changed. Refresh and confirm again",
                         }
                         .into(),
-                    }))
+                    }));
                 }
             };
             stop_share_tunnel(self, &id).await;
@@ -22030,7 +22018,9 @@ impl ServerStateInner {
                 })
                 .is_some_and(|grant| grant.policy.token_limit.is_some())
             {
-                tracing::warn!("exact quota ledger capacity limit reached; preserve history and restrict new finite admissions");
+                tracing::warn!(
+                    "exact quota ledger capacity limit reached; preserve history and restrict new finite admissions"
+                );
                 return Err(ShareInvocationRejection {
                     reason: ShareRejectReason::QuotaUnavailable,
                     message: "QUOTA_LEDGER_CAPACITY_LIMIT: exact history must be retained".into(),
@@ -29892,7 +29882,7 @@ mod tests {
         let mut identity = client::generate_identity_without_installation();
         identity.installation_id = "fixture-installation".to_string();
         config.router.identity = Some(identity);
-        config.set_password("supersecret9").unwrap();
+        config.initialized_at_ms = Some(1);
         config.setup_completion_notification = Some(
             crate::domain::settings::config::SetupCompletionNotificationState::new(
                 "123e4567-e89b-42d3-a456-426614174000".to_string(),

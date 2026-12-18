@@ -224,10 +224,6 @@ pub(super) async fn control(
             .map_err(|e| ApiError::conflict(e.to_string()))?;
             if beginning && !replay {
                 state.terminal.end_session().await;
-                // The next boot revokes persistent credentials before serving requests.
-                if let Err(err) = state.web_auth.revoke_all_sessions() {
-                    tracing::warn!(%err,"defer session revocation to lease startup");
-                }
                 state.clear_sessions().await;
             }
             if state.market_workspace.switch_required() {
@@ -799,9 +795,7 @@ pub(super) async fn owner_export(
     {
         return Err(ApiError::forbidden("installation owner required"));
     }
-    if !super::lifecycle::interactive_owner(&state, &headers).await {
-        super::settings::require_password_owner(&state, &headers, &config).await?;
-    }
+    super::settings::require_installation_owner(&state, &headers, &config).await?;
     export_zip(&state, None).await
 }
 

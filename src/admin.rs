@@ -719,7 +719,6 @@ impl From<ServerConfig> for RedactedServerConfigSummary {
     fn from(config: ServerConfig) -> Self {
         Self {
             auth: RedactedAuthSummary {
-                password_configured: crate::domain::web_auth::is_password_configured(&config),
                 api_token_configured: config.auth.api_token_hash.is_some(),
             },
             owner: RedactedOwnerSummary {
@@ -753,7 +752,6 @@ impl From<ServerConfig> for RedactedServerConfigSummary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RedactedAuthSummary {
-    password_configured: bool,
     api_token_configured: bool,
 }
 
@@ -991,7 +989,7 @@ mod tests {
         assert!(!output.contains("secret-private-key"));
         assert!(!output.contains("secret-control"));
         assert!(!output.contains("public-key-value"));
-        assert!(output.contains("\"passwordConfigured\": true"));
+        assert!(!output.contains("passwordConfigured"));
         assert!(output.contains("\"privateKeyConfigured\": true"));
         assert!(output.contains("\"controlSecretConfigured\": true"));
     }

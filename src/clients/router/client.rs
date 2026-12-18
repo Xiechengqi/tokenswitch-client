@@ -1233,7 +1233,7 @@ pub async fn send_installation_setup_completed(
         payload.protocol_version = 3;
         payload.login_methods = Some(SetupLoginMethods {
             email: true,
-            password: crate::domain::web_auth::is_password_configured(config),
+            password: false,
         });
     }
     let response = loop {
@@ -4205,7 +4205,10 @@ mod tests {
             "fixture-setup-123".into(),
         )
         .unwrap();
-        assert_eq!(request.signature, "DnM2s93Bx5xNaZZ0IY3xRdX8kdJskRUccKdfNhmbKwIztjKw91dt1SlVl6MUY/vXLUfsPDuEPNjgNSWtS0QjDA==");
+        assert_eq!(
+            request.signature,
+            "DnM2s93Bx5xNaZZ0IY3xRdX8kdJskRUccKdfNhmbKwIztjKw91dt1SlVl6MUY/vXLUfsPDuEPNjgNSWtS0QjDA=="
+        );
         let value = serde_json::to_value(request).unwrap();
         assert_eq!(
             value["setup"],
@@ -4234,7 +4237,10 @@ mod tests {
             "fixture-setup-123".into(),
         )
         .unwrap();
-        assert_eq!(req.signature,"ieeZdwNI675fZ6qYlOfCR/fKE395z0FTD5j3Yp1SVBAJZ8SD2mEV5OqThYn6JvpCBfmEvfu2g+OidEOo7KwMCw==");
+        assert_eq!(
+            req.signature,
+            "ieeZdwNI675fZ6qYlOfCR/fKE395z0FTD5j3Yp1SVBAJZ8SD2mEV5OqThYn6JvpCBfmEvfu2g+OidEOo7KwMCw=="
+        );
     }
 
     #[tokio::test]

@@ -233,7 +233,7 @@ it("reports the Provider milestone once per authenticated frame without sending 
   );
 });
 
-it("exchanges an owner activation ticket once and keeps the password prompt out of tenant mode", async () => {
+it("exchanges an owner sign-in ticket once and drops the first-sign-in hint", async () => {
   vi.stubGlobal("parent", window);
   window.history.replaceState(null,"","/web-api/auth/router-launch");
   for (const [name, content] of Object.entries({ticket:"one-use",nonce:"nonce",prompt:"first"})) {
@@ -248,8 +248,6 @@ it("exchanges an owner activation ticket once and keeps the password prompt out 
   expect(location.pathname).toBe("/");
   expect(document.querySelector('meta[name^="cc-owner-"]')).toBeNull();
   expect(auth.isTenantWindow()).toBe(false);
-  expect(auth.takePasswordPrompt()).toBe("first");
-  expect(auth.takePasswordPrompt()).toBeUndefined();
   expect(auth.embeddedSessionToken()).toBe("client-window-only");
   expect(localStorage.length).toBe(0);
 });

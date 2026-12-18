@@ -5,10 +5,9 @@ pub(crate) fn deepseek_hash_v1(data: &[u8]) -> [u8; 32] {
 #[cfg(target_os = "linux")]
 mod codex_server_probe;
 
+/// A real Argon2 hash, as an older release would have stored it.
 pub(crate) fn fixture_password_hash() -> String {
-    let mut config = crate::domain::settings::config::ServerConfig::empty();
-    config.set_password("local-fixture").unwrap();
-    config.auth.password_hash.unwrap()
+    crate::domain::settings::config::hash_secret("local-fixture", 8).unwrap()
 }
 
 /// Assemble the real API middleware here so the SSH bridge fixture only

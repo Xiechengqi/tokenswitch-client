@@ -1385,25 +1385,22 @@
       "clientSubdomainTaken": "Subdomain is already in use. Choose another or generate one.",
       "clientWeb": {
         "codeSent": "Verification code sent",
-        "loggedIn": "Signed in to client",
-        "loggedInWithPassword": "Signed in with Web password",
-        "loggedInWithToken": "Signed in to client with API token",
-        "login": "Sign in",
-        "loginTitle": "Client Web sign in",
-        "passwordSet": "Web password set",
+        "loginTitle": "Client sign in",
         "sendCode": "Send code",
-        "unauthorizedCredential": "These credentials cannot access this client",
         "verificationCode": "Verification code",
-        "verifyAndLogin": "Verify and sign in",
-        "webPassword": "Web password"
+        "reopenTopLevel": "Open this Client in its own window to sign in on the Router.",
+        "routerUnavailable": "The Router sign-in page did not open. Check that the Router is reachable, then try again.",
+        "redirecting": "Taking you to the Router to sign in…",
+        "openInNewWindow": "Open in new window",
+        "retry": "Try again"
       },
       "codeSentTo": "Verification code sent to {{destination}}",
       "emailLoginHint": "Router sends a code to the configured owner email.",
       "generateSubdomain": "Generate subdomain",
       "generateSubdomainFailed": "Failed to generate a subdomain",
-      "localPasswordOff": "Password login is off",
-      "openRouterConsole": "Open the Client URL in the installation email or terminal.",
-      "localRecovery": "Activate with an email code before enabling password login in Settings.",
+      "localPasswordOff": "Sign in through the Router",
+      "openRouterConsole": "Open the Client URL from the installation email or terminal, then sign in on the Router with your TokenSwitch account.",
+      "localRecovery": "Clients have no local password. Your email code or Router password works on the Router sign-in page.",
       "loginSubtitlePasswordOnly": "Sign in with your Web password.",
       "loginTitle": "Sign in to admin console",
       "methodApiToken": "API Token",
@@ -1633,13 +1630,9 @@
       "title": "Server configuration directory"
     },
     "serverSecurity": {
-      "enablePasswordDescription": "Save a new password to enable password login. You’ll need to sign in again.",
-      "changePasswordDescription": "Update the admin login password.",
-      "changePasswordTitle": "Change Password",
-      "newPassword": "New password",
-      "passwordChangedSignOut": "Password updated. Please sign in again with the new password.",
-      "passwordMinLength": "New password must be at least 8 characters",
-      "signOut": "Sign out"
+      "signOut": "Sign out",
+      "routerSignInTitle": "Signed in through the Router",
+      "routerSignInDescription": "This Client has no password of its own. Manage your password and sign-in on the Router account page."
     },
     "serverVersion": {
       "adminFallbackHint": "Showing basic version info only. Online upgrade requires server upgrade API support.",
@@ -2730,17 +2723,5 @@
     "accessDenied": "Access denied by the provider. Check account permissions or subscription.",
     "rateLimited": "Provider rate limit reached. Try again later.",
     "unavailable": "Provider temporarily unavailable. Try again later."
-  },
-  "activation": {
-    "title": "Client activated",
-    "hint": "Set a separate password for this Client or keep using email codes.",
-    "confirm": "Confirm new password",
-    "mismatch": "Passwords do not match",
-    "skip": "Skip for now",
-    "disable": "Disable password login",
-    "disableConfirm": "Disable password login and use email codes instead?",
-    "disabled": "Password login disabled. Sign in with an email code.",
-    "required": "Verify your owner email at the public Client URL and try again.",
-    "verify": "Verify email and manage password"
   }
 }

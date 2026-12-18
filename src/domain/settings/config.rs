@@ -17,8 +17,10 @@ use crate::domain::providers::runtime::{
     ProviderHealthCheckConfig, ProviderRequestDefaults, ProviderRuntimeDefaults,
 };
 
-// Older releases expose first-password setup whenever the stored field is empty.
-// This non-PHC lock marker cannot verify and keeps that route closed on rollback.
+// Clients have no local password: every Web sign-in happens on the Router.
+// Older releases still read `auth.passwordHash` and expose first-password
+// setup whenever it is empty, so initialized nodes keep this non-PHC marker.
+// It never verifies and keeps that route closed after a rollback.
 const LOCKED_PASSWORD: &str = "!";
 const CONFIG_FILE_NAME: &str = "server.json";
 pub const ROUTER_CONTROL_DB_FILE_NAME: &str = "router-control.sqlite";
@@ -574,15 +576,9 @@ impl ServerConfig {
             .validate_provider_settings()
             .with_context(|| format!("validate config {}", config_path.display()))?;
         config.remember_local_initialization();
-        if config.is_initialized()
-            && config
-                .auth
-                .password_hash
-                .as_deref()
-                .is_some_and(|hash| hash == LOCKED_PASSWORD || hash.trim().is_empty())
-        {
-            config.auth.password_hash = None;
-        }
+        // A password set by an older release is ignored and replaced with the
+        // lock marker on the next save.
+        config.auth.password_hash = None;
         Ok(config)
     }
 
@@ -604,15 +600,7 @@ impl ServerConfig {
         } else {
             stored = self.clone();
             stored.remember_local_initialization();
-            if stored.is_initialized()
-                && stored
-                    .auth
-                    .password_hash
-                    .as_deref()
-                    .is_none_or(|hash| hash.trim().is_empty())
-            {
-                stored.auth.password_hash = Some(LOCKED_PASSWORD.into());
-            }
+            stored.auth.password_hash = stored.is_initialized().then(|| LOCKED_PASSWORD.to_owned());
             &stored
         };
         crate::infra::storage::write_json_pretty(&config_path, value)
@@ -738,18 +726,6 @@ impl ServerConfig {
             && self.initialized_at_ms == snapshot.initialized_at_ms
     }
 
-    pub fn verify_password(&self, password: &str) -> bool {
-        let password = password.trim();
-        if password.is_empty() {
-            return false;
-        }
-        let Some(hash) = self.auth.password_hash.as_deref() else {
-            return false;
-        };
-
-        verify_secret(hash, password)
-    }
-
     pub fn preview_client_subdomain(subdomain: &str) -> anyhow::Result<String> {
         normalize_subdomain(subdomain)
     }
@@ -800,40 +776,16 @@ impl ServerConfig {
         Ok(())
     }
 
-    pub fn set_password(&mut self, new_password: &str) -> anyhow::Result<()> {
-        self.auth.password_hash = Some(hash_web_password(new_password)?);
-        Ok(())
-    }
-
-    pub fn change_password(
-        &mut self,
-        current_password: &str,
-        new_password: &str,
-    ) -> anyhow::Result<()> {
-        if !self.verify_password(current_password) {
-            bail!("invalid current password");
-        }
-        self.set_password(new_password)
-    }
-
-    pub fn from_setup(input: SetupInput) -> anyhow::Result<Self> {
-        let hash = hash_web_password(&input.password)?;
-        Self::initialized_config(input, Some(hash))
-    }
-
-    /// Only the operator's local CLI can opt out of provisioning a credential.
+    /// Setup never provisions a local credential; the owner signs in on the Router.
     pub(crate) fn from_router_setup(input: SetupInput) -> anyhow::Result<Self> {
         anyhow::ensure!(
             input.password.is_empty(),
             "unexpected password for Router setup"
         );
-        Self::initialized_config(input, None)
+        Self::initialized_config(input)
     }
 
-    fn initialized_config(
-        input: SetupInput,
-        password_hash: Option<String>,
-    ) -> anyhow::Result<Self> {
+    fn initialized_config(input: SetupInput) -> anyhow::Result<Self> {
         let owner_email = normalize_email(&input.owner_email)?;
         let router = router_config_from_setup_url(&input.router_url)?;
         let tunnel_subdomain = match input.client_tunnel_subdomain {
@@ -847,7 +799,7 @@ impl ServerConfig {
             workspace: None,
             initialized_at_ms: Some(crate::infra::time::now_ms().min(i64::MAX as u128) as i64),
             auth: AuthConfig {
-                password_hash,
+                password_hash: None,
                 api_token_hash: None,
                 debug_token_hash: None,
                 debug_token_expires_at_ms: None,
@@ -1039,21 +991,7 @@ fn verify_secret(hash: &str, secret: &str) -> bool {
         .is_ok()
 }
 
-fn hash_web_password(password: &str) -> anyhow::Result<String> {
-    let password = password.trim();
-    if matches!(
-        password,
-        "web登录密码" | "web-login-password" | "[Web_Login_Password]"
-    ) {
-        bail!("choose a private password instead of the installation placeholder");
-    }
-    if password.chars().count() < 8 {
-        bail!("secret must be at least 8 characters");
-    }
-    hash_secret(password, 8)
-}
-
-fn hash_secret(secret: &str, min_len: usize) -> anyhow::Result<String> {
+pub(crate) fn hash_secret(secret: &str, min_len: usize) -> anyhow::Result<String> {
     if secret.len() < min_len {
         bail!("secret must be at least {min_len} characters");
     }
@@ -1189,8 +1127,8 @@ mod tests {
 
     #[test]
     fn setup_generates_memorable_subdomain_when_blank() {
-        let config = ServerConfig::from_setup(SetupInput {
-            password: "password123".to_string(),
+        let config = ServerConfig::from_router_setup(SetupInput {
+            password: String::new(),
             owner_email: "Alice.Example@Example.COM".to_string(),
             router_url: "https://router.example.com/".to_string(),
             client_tunnel_subdomain: None,
@@ -1210,14 +1148,13 @@ mod tests {
         let subdomain = config.client.tunnel_subdomain.as_deref().unwrap();
         assert!(subdomain.len() >= 6);
         assert!(subdomain.chars().all(|ch| ch.is_ascii_lowercase()));
-        assert!(config.verify_password("password123"));
-        assert!(!config.verify_password("wrong-password"));
+        assert!(config.auth.password_hash.is_none());
     }
 
     #[test]
     fn setup_accepts_custom_subdomain() {
-        let config = ServerConfig::from_setup(SetupInput {
-            password: "password123".to_string(),
+        let config = ServerConfig::from_router_setup(SetupInput {
+            password: String::new(),
             owner_email: "owner@example.com".to_string(),
             router_url: "http://router.local".to_string(),
             client_tunnel_subdomain: Some("route-abc12".to_string()),
@@ -1253,8 +1190,8 @@ mod tests {
 
     #[test]
     fn client_subdomain_is_immutable_after_setup() {
-        let mut config = ServerConfig::from_setup(SetupInput {
-            password: "password123".to_string(),
+        let mut config = ServerConfig::from_router_setup(SetupInput {
+            password: String::new(),
             owner_email: "owner@example.com".to_string(),
             router_url: "https://router.example.com".to_string(),
             client_tunnel_subdomain: Some("client-alpha".to_string()),
@@ -1285,8 +1222,8 @@ mod tests {
 
     #[test]
     fn setup_resolves_known_share_router_domain_and_region() {
-        let config = ServerConfig::from_setup(SetupInput {
-            password: "password123".to_string(),
+        let config = ServerConfig::from_router_setup(SetupInput {
+            password: String::new(),
             owner_email: "owner@example.com".to_string(),
             router_url: "https://sgptokenswitch.cc/".to_string(),
             client_tunnel_subdomain: Some("us-east".to_string()),
@@ -1300,8 +1237,8 @@ mod tests {
 
     #[test]
     fn setup_rejects_invalid_email() {
-        let result = ServerConfig::from_setup(SetupInput {
-            password: "password123".to_string(),
+        let result = ServerConfig::from_router_setup(SetupInput {
+            password: String::new(),
             owner_email: "not-an-email".to_string(),
             router_url: "https://router.example.com".to_string(),
             client_tunnel_subdomain: None,
@@ -1312,8 +1249,8 @@ mod tests {
     }
 
     fn sample_local_complete_config() -> ServerConfig {
-        let mut config = ServerConfig::from_setup(SetupInput {
-            password: "password123".to_string(),
+        let mut config = ServerConfig::from_router_setup(SetupInput {
+            password: String::new(),
             owner_email: "owner@example.com".to_string(),
             router_url: "https://router.example.com".to_string(),
             client_tunnel_subdomain: Some("client-alpha".to_string()),
@@ -1331,39 +1268,36 @@ mod tests {
     }
 
     #[test]
-    fn initialized_without_password_stays_locked_across_restart_and_rollback() {
+    fn initialized_nodes_stay_locked_across_restart_and_rollback() {
         let dir = std::env::temp_dir().join(format!("ts-auth-{}", rand::random::<u64>()));
         let mut config = sample_local_complete_config();
         config.auth.password_hash = None;
         config.save(&dir).unwrap();
         let legacy: ServerConfig =
             serde_json::from_slice(&std::fs::read(config_path(&dir)).unwrap()).unwrap();
+        // Older releases read this marker and keep first-password setup closed.
         assert_eq!(legacy.auth.password_hash.as_deref(), Some("!"));
-        assert!(!legacy.verify_password("!"));
-        let mut loaded = ServerConfig::load_or_default(&dir).unwrap();
+        let loaded = ServerConfig::load_or_default(&dir).unwrap();
         assert!(loaded.is_initialized() && loaded.is_local_setup_complete());
         assert!(loaded.auth.password_hash.is_none());
-        assert!(!loaded.verify_password("anything"));
-        loaded.set_password("local-admin-test").unwrap();
-        loaded.save(&dir).unwrap();
-        assert!(ServerConfig::load_or_default(&dir)
-            .unwrap()
-            .verify_password("local-admin-test"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn new_passwords_reject_example_values_and_short_unicode() {
-        let mut config = ServerConfig::empty();
-        for value in [
-            "web登录密码",
-            " web-login-password ",
-            "[Web_Login_Password]",
-            "短密码",
-        ] {
-            assert!(config.set_password(value).is_err());
-        }
-        assert!(config.auth.password_hash.is_none());
+    fn a_password_from_an_older_release_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("ts-auth-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = sample_local_complete_config();
+        config.auth.password_hash = Some(hash_secret("older-release-password", 8).unwrap());
+        crate::infra::storage::write_json_pretty(&config_path(&dir), &config).unwrap();
+        let loaded = ServerConfig::load_or_default(&dir).unwrap();
+        assert!(loaded.is_initialized());
+        assert!(loaded.auth.password_hash.is_none());
+        loaded.save(&dir).unwrap();
+        let stored: ServerConfig =
+            serde_json::from_slice(&std::fs::read(config_path(&dir)).unwrap()).unwrap();
+        assert_eq!(stored.auth.password_hash.as_deref(), Some("!"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1405,27 +1339,6 @@ mod tests {
         assert!(config.is_router_client_ready());
         assert!(!config.is_local_setup_complete());
         assert!(config.is_setup_complete());
-    }
-
-    #[test]
-    fn change_password_updates_hash_and_rejects_invalid_current() {
-        let mut config = ServerConfig::from_setup(SetupInput {
-            password: "password123".to_string(),
-            owner_email: "owner@example.com".to_string(),
-            router_url: "https://router.example.com".to_string(),
-            client_tunnel_subdomain: Some("owner1".to_string()),
-            options: None,
-        })
-        .unwrap();
-
-        assert!(config
-            .change_password("password123", "newpassword1")
-            .is_ok());
-        assert!(config.verify_password("newpassword1"));
-        assert!(!config.verify_password("password123"));
-        assert!(config
-            .change_password("wrong-password", "anotherpass1")
-            .is_err());
     }
 
     #[test]

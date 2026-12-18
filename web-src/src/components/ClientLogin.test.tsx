@@ -2,15 +2,23 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
-import { OWNER_SCOPE, WorkspaceScope } from "@/lib/workspaceScope";
-import { SERVER_AUTH_EXPIRED_EVENT } from "@/lib/routerAuth";
 import { LoginPanel } from "./LoginPanel";
-import { ClientWebLoginPage } from "./ClientWebLoginPage";
+import { ClientWebLoginPage, ROUTER_SIGN_IN_PATH } from "./ClientWebLoginPage";
 import { ServerSecuritySettings } from "./settings/ServerSecuritySettings";
 
 let root: Root;
 let container: HTMLDivElement;
 const onAuthenticated = vi.fn();
+const originalLocation = window.location;
+
+function stubLocation(search: string) {
+  const replace = vi.fn();
+  Object.defineProperty(window, "location", {
+    configurable: true,
+    value: { ...originalLocation, search, replace },
+  });
+  return replace;
+}
 
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -23,60 +31,41 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  Object.defineProperty(window, "location", { configurable: true, value: originalLocation });
   vi.unstubAllGlobals();
 });
 
-it("shows local recovery only when password login is explicitly unavailable", async () => {
-  for (const methods of [[], ["email", "apiToken"], ["password"], undefined]) {
-    await act(async () => root.render(
-      <LoginPanel
-        context={{ mode: "client-login", status: "auth-required", auth: { methods } }}
-        onAuthenticated={onAuthenticated}
-      />,
-    ));
-    const disabled = methods !== undefined && !methods.includes("password");
-    expect(container.textContent?.includes(i18n.t("server.auth.localRecovery"))).toBe(disabled);
-    expect(!!container.querySelector("form")).toBe(!disabled);
-  }
-});
-
-it("keeps independent email and token login without a password or setup form", async () => {
-  const fetchMethods = vi.fn().mockResolvedValue(Response.json({
-    routerAvailable: true, passwordConfigured: false,
-    ownerEmail: "owner@example.com", methods: ["email", "apiToken"],
-  }));
-  vi.stubGlobal("fetch", fetchMethods);
-  await act(async () => root.render(<ClientWebLoginPage onAuthenticated={onAuthenticated} />));
-  expect(container.textContent).toContain(i18n.t("server.auth.emailLoginHint"));
-  expect(container.textContent).toContain(i18n.t("server.auth.methodEmail"));
-  expect(container.textContent).toContain(i18n.t("server.auth.methodApiToken"));
-  expect(container.querySelector('input[autocomplete$="password"]')).toBeNull();
-  expect(fetchMethods).toHaveBeenCalledTimes(1);
-});
-
-it("enables password login with a single new password and requires reauthentication", async () => {
-  const send = vi.fn().mockResolvedValue(Response.json({ ok: true }));
-  vi.stubGlobal("fetch", send);
-  const expired = vi.fn();
-  window.addEventListener(SERVER_AUTH_EXPIRED_EVENT, expired, { once: true });
+it("offers no local sign-in once the Client is set up", async () => {
   await act(async () => root.render(
-    <WorkspaceScope.Provider value={{ ...OWNER_SCOPE, passwordConfigured: false }}>
-      <ServerSecuritySettings />
-    </WorkspaceScope.Provider>,
+    <LoginPanel
+      context={{ mode: "client-login", status: "auth-required", auth: { methods: ["email"] } }}
+      onAuthenticated={onAuthenticated}
+    />,
   ));
-  expect(container.textContent).toContain(i18n.t("settings.serverSecurity.enablePasswordDescription"));
-  expect(container.querySelectorAll('input[type="password"]')).toHaveLength(1);
-  const input = container.querySelector("input#server-new-password")!;
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "independent-secret");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  await act(async () => {
-    container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-  });
-  expect(send).toHaveBeenCalledTimes(1);
-  const [url, options] = send.mock.calls[0];
-  expect(String(url)).toContain("/web-api/auth/password/set");
-  expect(JSON.parse(options.body)).toEqual({ newPassword: "independent-secret" });
-  expect(expired).toHaveBeenCalledTimes(1);
+  expect(container.textContent).toContain(i18n.t("server.auth.openRouterConsole"));
+  expect(container.querySelector("form")).toBeNull();
+  expect(container.querySelector("input")).toBeNull();
+});
+
+it("sends the browser to the Router instead of asking for credentials", async () => {
+  const replace = stubLocation("");
+  await act(async () => root.render(<ClientWebLoginPage />));
+  expect(replace).toHaveBeenCalledWith(ROUTER_SIGN_IN_PATH);
+  expect(container.querySelector("input")).toBeNull();
+});
+
+it("does not loop when the Router sent the browser back", async () => {
+  const replace = stubLocation("?login=1");
+  await act(async () => root.render(<ClientWebLoginPage />));
+  expect(replace).not.toHaveBeenCalled();
+  expect(container.textContent).toContain(i18n.t("server.auth.clientWeb.routerUnavailable"));
+});
+
+it("has no password form in the security settings", async () => {
+  const send = vi.fn();
+  vi.stubGlobal("fetch", send);
+  await act(async () => root.render(<ServerSecuritySettings />));
+  expect(container.textContent).toContain(i18n.t("settings.serverSecurity.routerSignInDescription"));
+  expect(container.querySelector('input[type="password"]')).toBeNull();
+  expect(send).not.toHaveBeenCalled();
 });

@@ -643,7 +643,10 @@ impl ApiError {
             return Self::conflict_code("quota_conversion_conflict", message);
         }
         if let Some(json) = message.strip_prefix("VALUE_QUOTA_PRICE_COVERAGE: ") {
-            let mut error = Self::bad_request_code("invalid_policy","The configured execution model is not priced in the active tariff. Set its price or wait for activation.");
+            let mut error = Self::bad_request_code(
+                "invalid_policy",
+                "The configured execution model is not priced in the active tariff. Set its price or wait for activation.",
+            );
             error.details = serde_json::from_str(json).ok();
             return error;
         }
@@ -674,8 +677,10 @@ impl ApiError {
             );
         }
         if message.contains("RESOURCE_POLICY_REQUIRED") {
-            return Self::bad_request_code("resource_policy_required",
-                "This operation requires an explicitly selected resource-metering USD policy and its resource prices");
+            return Self::bad_request_code(
+                "resource_policy_required",
+                "This operation requires an explicitly selected resource-metering USD policy and its resource prices",
+            );
         }
         if message == "price_unavailable" {
             let mut error = Self::new(
@@ -686,7 +691,10 @@ impl ApiError {
             return error;
         }
         tracing::warn!(%message, "USD-equivalent quota control unavailable");
-        let mut error=Self::new(StatusCode::SERVICE_UNAVAILABLE,"USD-equivalent metering is unavailable; check coverage, storage and acknowledged tariff readiness");
+        let mut error = Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "USD-equivalent metering is unavailable; check coverage, storage and acknowledged tariff readiness",
+        );
         error.code = Some("quota_unavailable");
         error
     }
@@ -764,21 +772,6 @@ pub(crate) fn map_email_auth_error(error: EmailAuthError) -> ApiError {
         StatusCode::from_u16(error.status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
         error.message,
     )
-}
-
-pub(crate) fn map_web_auth_error(error: crate::domain::web_auth::WebAuthError) -> ApiError {
-    let message = error.to_string();
-    if message.contains("invalid password")
-        || message.contains("invalid current password")
-        || message.contains("not configured")
-        || message.contains("not found")
-        || message.contains("expired")
-        || message.contains("too many")
-    {
-        ApiError::unauthorized(message)
-    } else {
-        ApiError::bad_request(message)
-    }
 }
 
 pub(crate) fn map_share_patch_error(
@@ -1090,7 +1083,9 @@ mod tests {
                 );
             }
         }
-        let rejected=ApiError::value_quota("VALUE_QUOTA_PRICE_COVERAGE: {\"code\":\"model_price_coverage\",\"reasonCode\":\"model_unpriced\",\"model\":\"qiniu/conatus-free\"}");
+        let rejected = ApiError::value_quota(
+            "VALUE_QUOTA_PRICE_COVERAGE: {\"code\":\"model_price_coverage\",\"reasonCode\":\"model_unpriced\",\"model\":\"qiniu/conatus-free\"}",
+        );
         assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
         assert_eq!(rejected.code, Some("invalid_policy"));
         assert_eq!(rejected.details.unwrap()["reasonCode"], "model_unpriced");

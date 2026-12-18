@@ -1385,25 +1385,22 @@
       "clientSubdomainTaken": "子域名已被占用，请更换或随机生成。",
       "clientWeb": {
         "codeSent": "验证码已发送",
-        "loggedIn": "已登录 client",
-        "loggedInWithPassword": "已使用 Web 密码登录",
-        "loggedInWithToken": "已使用 API token 登录 client",
-        "login": "登录",
-        "loginTitle": "Client Web 登录",
-        "passwordSet": "Web 密码已设置",
+        "loginTitle": "登录 Client",
         "sendCode": "发送验证码",
-        "unauthorizedCredential": "登录凭证无权访问当前 client",
         "verificationCode": "验证码",
-        "verifyAndLogin": "验证并登录",
-        "webPassword": "Web 密码"
+        "reopenTopLevel": "请在独立窗口中打开此 Client，再到 Router 登录。",
+        "routerUnavailable": "未能打开 Router 登录页。请确认 Router 可以访问后重试。",
+        "redirecting": "正在前往 Router 登录…",
+        "openInNewWindow": "在新窗口打开",
+        "retry": "重试"
       },
       "codeSentTo": "验证码已发送至 {{destination}}",
       "emailLoginHint": "验证码由 Router 发送到已配置的 Owner 邮箱。",
       "generateSubdomain": "随机生成子域名",
       "generateSubdomainFailed": "随机生成子域名失败",
-      "localPasswordOff": "密码登录未启用",
-      "openRouterConsole": "请打开安装邮件或终端中的 Client URL。",
-      "localRecovery": "使用邮箱验证码激活后，可在设置中启用密码登录。",
+      "localPasswordOff": "请通过 Router 登录",
+      "openRouterConsole": "打开安装邮件或终端里的 Client URL，然后在 Router 用 TokenSwitch 账号登录。",
+      "localRecovery": "Client 没有本机密码。在 Router 登录页可用邮箱验证码或 Router 密码登录。",
       "loginSubtitlePasswordOnly": "使用 Web 密码登录。",
       "loginTitle": "登录管理控制台",
       "methodApiToken": "API Token",
@@ -1633,13 +1630,9 @@
       "title": "Server 配置目录"
     },
     "serverSecurity": {
-      "enablePasswordDescription": "保存新密码后将启用密码登录，并要求重新登录。",
-      "changePasswordDescription": "修改管理员登录密码",
-      "changePasswordTitle": "密码修改",
-      "newPassword": "新密码",
-      "passwordChangedSignOut": "密码已修改，请使用新密码重新登录",
-      "passwordMinLength": "新密码至少 8 位",
-      "signOut": "登出"
+      "signOut": "登出",
+      "routerSignInTitle": "通过 Router 登录",
+      "routerSignInDescription": "此 Client 没有独立密码。请在 Router 账号页管理密码和登录方式。"
     },
     "serverVersion": {
       "adminFallbackHint": "当前仅显示基础版本信息；在线升级需服务端支持升级接口。",
@@ -2728,17 +2721,5 @@
     "accessDenied": "供应商拒绝访问，请核对账号权限或套餐。",
     "rateLimited": "供应商请求受限，请稍后重试。",
     "unavailable": "供应商暂时不可用，请稍后重试。"
-  },
-  "activation": {
-    "title": "Client 已激活",
-    "hint": "设置此 Client 的独立登录密码。跳过后仍可使用邮箱验证码登录。",
-    "confirm": "确认新密码",
-    "mismatch": "两次输入的密码不一致",
-    "skip": "暂时跳过",
-    "disable": "关闭密码登录",
-    "disableConfirm": "确认关闭密码登录？以后请使用邮箱验证码登录。",
-    "disabled": "已关闭密码登录，请使用邮箱验证码登录。",
-    "required": "请在公网 Client 地址验证归属邮箱后重试。",
-    "verify": "验证邮箱并管理密码"
   }
 }

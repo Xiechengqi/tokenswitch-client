@@ -416,11 +416,11 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
     url.set_path("/");
     url.set_query(None);
     url.set_fragment(None);
-    let password = crate::domain::web_auth::is_password_configured(&config);
     let notification = installation_mail_status(&config);
     if args.install_summary {
         println!("clientUrl={url}");
-        println!("passwordConfigured={password}");
+        // Installers older than Router-only sign-in still read this line.
+        println!("passwordConfigured=false");
         println!(
             "claimStatus={}",
             outcome
@@ -445,12 +445,7 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
             outcome.owner_email.as_deref().unwrap_or_default()
         );
         println!(
-            "Sign in: {}",
-            if password {
-                "Client password or email verification code"
-            } else {
-                "email verification code"
-            }
+            "Sign in: open the Client URL and sign in on the Router with your TokenSwitch account"
         );
     }
     println!("setup completion email status: {notification}");
@@ -505,7 +500,7 @@ mod tests {
 
     fn test_setup_input() -> SetupInput {
         SetupInput {
-            password: "password123".to_string(),
+            password: String::new(),
             owner_email: "owner@example.com".to_string(),
             router_url: "http://127.0.0.1:9".to_string(),
             client_tunnel_subdomain: Some("ownerabcde".to_string()),
@@ -629,7 +624,7 @@ mod tests {
     #[tokio::test]
     async fn idempotent_already_complete_setup_does_not_create_notification() {
         let state = test_state();
-        let mut config = ServerConfig::from_setup(test_setup_input()).unwrap();
+        let mut config = ServerConfig::from_router_setup(test_setup_input()).unwrap();
         config.client.tunnel_status = Some("claim_skipped".to_string());
         state.replace_config(config).await.unwrap();
 

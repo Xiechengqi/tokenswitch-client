@@ -54,4 +54,4 @@ mv -f "$stage" "$bin"
 trap - EXIT
 "$bin" "${args[@]}" </dev/null
 nohup "$bin" </dev/null >/dev/null 2>&1 &
-echo "Open the Client URL and verify the owner email on Router. You can then set a password or skip."
+echo "Open the Client URL and sign in on the Router with your TokenSwitch account."
