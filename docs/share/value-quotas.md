@@ -149,7 +149,7 @@ Server Web 管理 invoke：`preview_share_value_quota`、`get_share_value_quota_
 schema 9 增加维护索引，schema 11 增加结算版本、回执等待期限、到期索引和修订审计。每次 admission、修订同步更新按 UTC 日的检查点，带校验和及记录数核对；损坏的检查点只让该用户准入失败，经 `set` 对账重建。金额从不对 SQLite TEXT 做浮点 SUM。
 
 故障作用域：
-- 结算无法应用时，只回滚 USD savepoint（Usage／Token 证据照常提交），并写 `meta` 键 `value_quota_blocked:{scope}:{windowId}`；其他用户、其他窗口不受影响。旧的全局 `value_quota_degraded_v1` 不再写入也不再强制。旧版 shadow 计量写入的 `share-value-quota-degraded.json` 不再加载或强制：启动时删除并记 info（预览 `metering_storage` 只看 Token 体系的 `quota_usage_degraded`）。连作用域阻断都写不进时，整条用量写入失败并按普通存储错误处理。
+- 结算无法应用时，只回滚 USD savepoint（Usage／Token 证据照常提交），并写 `meta` 键 `value_quota_blocked:{scope}:{windowId}`；其他用户、其他窗口不受影响。旧的全局 `value_quota_degraded_v1` 不再写入也不再强制。旧版 shadow 计量写入的 `share-value-quota-degraded.json` 不再加载或强制：启动时删除并记 info。预览 `metering_storage` 检查当前 Share 和所选用户的计量异常，单位转换另行校验原始计价证据。断连结算、重试和历史累计校正见[账号重置周期](account-reset.md)。连作用域阻断都写不进时，整条用量写入失败并按普通存储错误处理。
 - Router ACK 水位领先本地时只阻断该 scope 的该窗口（后续窗口照常），阻断记录（JSON）保存 Router 已确认的最高水位，供 `set` 对账越过它。
 - 托管 backup restore 前写入的 `share-value-quota-restore-fence.json` 仍保留：fence 覆盖的窗口状态报告 `blocked`、准入拒绝；Owner 核对真实历史后对该窗口执行 `set` 即清除该 scope 的 fence。
 

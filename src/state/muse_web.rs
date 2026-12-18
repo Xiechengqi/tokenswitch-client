@@ -147,16 +147,8 @@ impl ServerStateInner {
             }
         }
         if !duplicate {
+            log.include_in_share_counters();
             self.push_usage_log(log.clone()).await?;
-            if let Some(share) = &log.share_id {
-                self.record_share_invocation_result(
-                    share,
-                    log.user_email.as_deref(),
-                    0,
-                    log.started_at_ms as i64,
-                )
-                .await;
-            }
             self.emit_event(
                 ServerEvent::new("usage.created", "usage")
                     .id(log.request_id.clone())

@@ -456,6 +456,8 @@ impl ValueGenerationAdmission<'_> {
 /// races a still-pending row. Settlement is idempotent with usage-log
 /// settlement.
 pub(crate) struct ValueAttemptGuard {
+    share_id: String,
+    user: String,
     state: ServerState,
     request_id: String,
     attempt_id: String,
@@ -485,7 +487,9 @@ impl ValueAttemptGuard {
             if self.enforced {
                 return Err(error);
             }
-            self.state.mark_quota_usage_degraded();
+            self.state
+                .mark_conversion_recovery(&self.share_id, &self.user, Some(&self.request_id))
+                .await;
             tracing::error!(%error,"Token async request continues; quota conversion needs evidence recovery");
         }
         self.request_id.clear();
@@ -538,7 +542,9 @@ impl ValueAttemptGuard {
             if self.enforced {
                 return Err(error);
             }
-            self.state.mark_quota_usage_degraded();
+            self.state
+                .mark_conversion_recovery(&self.share_id, &self.user, Some(&self.request_id))
+                .await;
             tracing::error!(%error,"Token generation continues; quota conversion needs evidence recovery");
             return Ok(());
         }
@@ -972,7 +978,7 @@ impl ServerStateInner {
         let mut checks = vec![
             serde_json::json!({"code":"router_protocol", "ready":router_negotiated}),
             serde_json::json!({"code":"sqlite_authority", "ready":storage == "committed", "state":storage}),
-            serde_json::json!({"code":"metering_storage", "ready":!prepared_state.quota_usage_degraded.load(std::sync::atomic::Ordering::Acquire)}),
+            serde_json::json!({"code":"metering_storage", "ready":!prepared_state.usage_recovery.settings_blocked(share_id,None) && policies.keys().all(|email|!prepared_state.usage_recovery.settings_blocked(share_id,Some(email)))}),
             tariff_check,
         ];
         if surfaces.is_empty() {
@@ -2142,8 +2148,11 @@ impl ServerStateInner {
                 self.value_watermark_dirty.notify_one();
                 // Mirror terminal evidence to the one-time trial budget.
                 if let Err(error) = self.sync_market_trial_value(Some(request_id), false).await {
-                    tracing::error!(%error, %request_id, "USD trial usage could not be mirrored; Market admission is paused until restart re-derives it");
-                    self.mark_quota_usage_degraded();
+                    tracing::error!(%error, %request_id, "USD trial usage could not be mirrored; Market admission awaits verification");
+                    let shares = self.shares.read().await;
+                    for (_, share, _, _) in market_trial_value_requests(&shares, Some(request_id)) {
+                        self.mark_market_recovery(Some(request_id), Some(&share));
+                    }
                 }
             }
             Ok(Ok(false)) => {}
@@ -2889,6 +2898,8 @@ impl ServerStateInner {
             .await
             .context("value quota admission task panicked")??;
             Ok::<_, anyhow::Error>(ValueAttemptGuard {
+                share_id: share_id.to_owned(),
+                user: email.to_owned(),
                 state: self.clone(),
                 request_id,
                 attempt_id,
@@ -2906,7 +2917,8 @@ impl ServerStateInner {
         });
         if let Err(error) = &result {
             if !enforce {
-                self.mark_quota_usage_degraded();
+                self.mark_conversion_recovery(share_id, email, context.request_id.as_deref())
+                    .await;
                 tracing::error!(%error, share_id, "Token request metering evidence could not be persisted; conversions remain unavailable");
                 return Ok(None);
             }

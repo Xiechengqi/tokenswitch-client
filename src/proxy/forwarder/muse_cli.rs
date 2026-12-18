@@ -286,7 +286,7 @@ pub(crate) async fn forward(
                 });
             }
             let status = reply.as_ref().err().map_or(status, |e| e.status);
-            log_usage(
+            log_invocation_usage(
                 &state,
                 &execution.stored,
                 status.as_u16(),
@@ -298,14 +298,6 @@ pub(crate) async fn forward(
                 },
                 TokenUsage::default(),
                 ctx.clone(),
-            )
-            .await;
-            record_share_invocation_result(
-                &state,
-                Some(share),
-                ctx.user_email.as_deref(),
-                ctx.started_at_ms,
-                TokenUsage::default(),
             )
             .await;
         }

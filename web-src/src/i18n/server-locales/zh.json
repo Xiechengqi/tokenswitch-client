@@ -2176,6 +2176,44 @@
         "equivalentAmount": "{{amount}} 等值"
       },
       "accountReset": {
+        "cycleConfirmed": "周期已确认",
+        "cycleWaiting": "等待确认周期",
+        "cycleUnknown": "暂未确认周期",
+        "cause": {
+          "store": "无法验证本地存储，请由管理员检查客户端日志。",
+          "write": "请求用量尚未确认写入。",
+          "conflict": "同一请求的计量记录不一致。",
+          "provenance": "请求归属存在冲突，请由管理员核对账号与授权。",
+          "counters": "有已结算的用量等待计入 Share 累计。",
+          "projection": "需要重新计算当前周期用量。",
+          "conversion": "缺少额度单位换算所需的计价记录。",
+          "integrity": "额度账本未通过完整性检查，请由管理员核对。"
+        },
+        "lastKnown": "已保存的周期",
+        "recovering": "正在核对额度账本，部分额度操作暂不可用。",
+        "needsReview": "额度账本有 {{issues}} 项异常需要核对，相关额度操作已暂停。",
+        "checkDetails": "首次发现于 {{time}}，已检查 {{attempts}} 次",
+        "nextCheck": "下次自动检查 {{time}}",
+        "recheck": "重新检查",
+        "checking": "检查中…",
+        "resync": "重新同步",
+        "reviewTitle": "核对历史累计用量",
+        "totalChange": "Share 累计用量从 {{before}} 变为 {{after}} Token。达到总限额后，Share 将停用。",
+        "reviewHint": "检查已结算的中断请求。校正只影响 Share 和用户累计 Token，保留周期用量与美元结算。",
+        "checkTotals": "预览差额",
+        "applyTotals": "确认校正",
+        "reviewFailed": "数据已变化或核对失败，请重新预览。",
+        "blocked": {
+          "coverage": "完整历史覆盖不足，无法安全校正。",
+          "unresolved": "存在未确认的计量记录，暂时无法校正。",
+          "baseline": "涉及人工调整、市场租约或其他额度策略，需人工核对。",
+          "mismatch": "现有差额无法完全由中断请求解释，已保留原值。"
+        },
+        "review": {
+          "matched": "累计用量一致，无需校正。",
+          "ready": "涉及 {{users}} 位用户的 {{requests}} 笔请求，累计用量将增加 {{tokens}} Token。",
+          "applied": "已校正累计用量，增加 {{tokens}} Token。"
+        },
         "label": "账号重置周期",
         "pending": "等待账号周期 / 完整历史",
         "noEnd": "下次重置待确认",
@@ -2199,7 +2237,7 @@
           "routerUpgradeRequired": "Router 版本过旧，升级后才能使用账号重置周期",
           "unsupported": "此 Share 绑定的账号不支持账号重置周期",
           "ledgerCapacityLimit": "额度账本已达容量上限，暂不能新增账号周期用户",
-          "ledgerUnavailable": "额度账本暂不可用，请稍后重试",
+          "ledgerUnavailable": "额度账本需要核对，相关额度操作已暂停",
           "cycleConflict": "账号周期已变化，请重新打开后再保存",
           "quotaExhausted": "本周期额度已用尽",
           "unknown": "账号周期暂不可用",

@@ -415,6 +415,17 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, error.into())
     }
 
+    pub(crate) fn counter_repair(error: anyhow::Error) -> Self {
+        match error.to_string().as_str() {
+            "COUNTER_PREVIEW_STALE" | "QUOTA_CYCLE_CONFLICT" => Self::conflict_code(
+                "COUNTER_PREVIEW_STALE",
+                "Usage changed. Review the current differences again.",
+            ),
+            "QUOTA_LEDGER_UNAVAILABLE" => Self::account_quota_preview(error),
+            _ => Self::internal(error),
+        }
+    }
+
     pub(crate) fn conflict_code(code: &'static str, error: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,

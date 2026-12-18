@@ -229,9 +229,36 @@ struct UsageJournalRecord {
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedUsageAppend {
     record: UsageJournalRecord,
+    pub(crate) previous_revision: Option<u64>,
+    pub(crate) counter: Option<ShareCounterChange>,
     /// This revision is the request's first terminal outcome: there was no
     /// earlier revision, or the earlier one was still pending.
     first_terminal: bool,
+}
+
+/// The cumulative counter contribution of a single metering record. Only
+/// differences are applied to Share totals, which may have an operator baseline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ShareCounterChange {
+    pub request_id: String,
+    pub revision: u64,
+    pub share_id: String,
+    pub user: Option<String>,
+    pub started_at_ms: i64,
+    pub before: Option<u64>,
+    pub after: u64,
+    pub user_request: bool,
+}
+
+impl ShareCounterChange {
+    pub fn same_record(&self, other: &Self) -> bool {
+        self.request_id == other.request_id
+            && self.share_id == other.share_id
+            && self.user == other.user
+            && self.started_at_ms == other.started_at_ms
+            && self.user_request == other.user_request
+    }
 }
 
 impl PreparedUsageAppend {
@@ -389,6 +416,16 @@ pub struct UsageLog {
     pub outcome: UsageOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_kind: Option<String>,
+    /// A consumer can disconnect after the provider has already billed a
+    /// completed generation. Keep delivery evidence separate from metering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_failure: Option<String>,
+    /// Set by the invocation owner. SQLite durably enqueues the difference
+    /// from the previous receipt in the same transaction as this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) share_counter_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prior_generation_tokens: Option<u64>,
     #[serde(default)]
     pub error_message: Option<String>,
     pub duration_ms: u128,
@@ -501,6 +538,111 @@ pub struct UsageLog {
 }
 
 impl UsageLog {
+    /// Exact accounting evidence excludes transport timings, delivery errors,
+    /// local projection metadata and Router ACKs. A cache hit and a fresh
+    /// input token must never compare equal simply because totals match.
+    pub(crate) fn metering_digest(&self) -> anyhow::Result<String> {
+        use sha2::{Digest, Sha256};
+        let data = serde_json::to_vec(&(
+            (
+                &self.request_id,
+                &self.parent_request_id,
+                self.record_kind,
+                self.app,
+                &self.provider_id,
+                self.provider_type,
+                &self.account_ref,
+                self.auth_identity_generation,
+                &self.share_id,
+                &self.user_email,
+                self.started_at_ms,
+                &self.quota_attribution,
+                self.attempt_count,
+                self.is_health_check,
+                self.is_streaming,
+            ),
+            (
+                &self.model,
+                &self.actual_model,
+                &self.reported_model,
+                self.reported_model_mismatch,
+                self.reported_model_conflict,
+                &self.effective_service_tier,
+                &self.reported_service_tier,
+                self.reported_service_tier_conflict,
+                self.usage_state,
+                self.usage_estimated,
+                self.status_code,
+                &self.stream_status,
+                self.request_kind,
+                self.operation,
+            ),
+            (
+                self.raw_input_tokens,
+                self.input_tokens,
+                self.output_tokens,
+                self.cache_read_tokens,
+                self.cache_creation_tokens,
+                self.cache_creation_details,
+                self.total_tokens,
+                self.prior_generation_tokens,
+                self.credit_usage,
+                self.value_streamed_text_bytes,
+                &self.value_resources,
+                &self.value_generation_usage,
+                &self.image_summary,
+                self.image_count,
+            ),
+        ))?;
+        Ok(hex::encode(Sha256::digest(data)))
+    }
+
+    fn same_metering_owner(&self, other: &Self) -> bool {
+        self.share_id == other.share_id
+            && self.user_email == other.user_email
+            && self.app == other.app
+            && self.provider_id == other.provider_id
+            && self.provider_type == other.provider_type
+            && self.account_ref == other.account_ref
+            && self.auth_identity_generation == other.auth_identity_generation
+            && self.started_at_ms == other.started_at_ms
+            && self.record_kind == other.record_kind
+            && self.parent_request_id == other.parent_request_id
+            && self.is_health_check == other.is_health_check
+            && self.quota_attribution == other.quota_attribution
+    }
+
+    pub(crate) fn include_in_share_counters(&mut self) {
+        if self.share_id.is_some()
+            && !self.is_health_check
+            && self.usage_state != UsageState::Pending
+        {
+            self.share_counter_tokens = Some(self.quota_tokens());
+        }
+    }
+
+    fn counter_change(&self, before: Option<u64>) -> anyhow::Result<Option<ShareCounterChange>> {
+        let (Some(share_id), Some(after)) = (&self.share_id, self.share_counter_tokens) else {
+            return Ok(None);
+        };
+        if before == Some(after) {
+            return Ok(None);
+        }
+        Ok(Some(ShareCounterChange {
+            request_id: self.request_id.clone(),
+            revision: self.usage_revision,
+            share_id: share_id.clone(),
+            user: self
+                .user_email
+                .as_ref()
+                .map(|u| u.trim().to_ascii_lowercase()),
+            started_at_ms: self.started_at_ms.try_into()?,
+            before,
+            after,
+            user_request: self.is_user_inference(),
+        }))
+    }
+
     pub fn is_user_inference(&self) -> bool {
         self.record_kind == UsageRecordKind::UserInference
     }
@@ -513,13 +655,19 @@ impl UsageLog {
             .saturating_add(self.cache_creation_tokens.unwrap_or(0))
     }
 
-    pub fn quota_tokens(&self) -> u64 {
+    pub(crate) fn generation_tokens(&self) -> u64 {
         let processed = self.processed_tokens();
         if processed > 0 {
             processed
         } else {
             self.total_tokens.unwrap_or(0)
         }
+    }
+
+    pub fn quota_tokens(&self) -> u64 {
+        self.prior_generation_tokens
+            .unwrap_or_default()
+            .saturating_add(self.generation_tokens())
     }
 
     /// Ordinary Share quota includes supplemental tokens but counts only
@@ -716,6 +864,7 @@ impl ResponseModelEvidence {
 
 #[derive(Debug, Clone, Default)]
 pub struct UsageLogContext {
+    pub project_share_usage: bool,
     pub image_summary: Option<Box<super::image::ImageSummary>>,
     /// Authenticated ingress App, retained across internal generations.
     pub quota_app: Option<AppKind>,
@@ -1328,11 +1477,67 @@ impl UsageStore {
         )
     }
 
-    pub(crate) fn prepare_append(&self, mut log: UsageLog) -> anyhow::Result<PreparedUsageAppend> {
+    /// Unlike in-place edits, submissions can be retries of an already
+    /// durable result. A replay must not discard Router ACKs or append a
+    /// second admission. Only the owner of the same attempt may replay it.
+    pub(crate) fn prepare_submission(
+        &self,
+        log: UsageLog,
+    ) -> anyhow::Result<Option<PreparedUsageAppend>> {
+        let previous = self.find_request(&log.request_id)?;
+        if let Some(saved) = previous.as_ref().filter(|s| {
+            s.usage_revision >= log.usage_revision
+                && (s.share_counter_tokens.is_some() || s.quota_attribution.is_some())
+        }) {
+            if saved.usage_state == UsageState::Observed && saved.completed_at_ms > 0 {
+                anyhow::ensure!(saved.same_metering_owner(&log), "quota_attribution_changed");
+            }
+            if saved.metering_digest()? == log.metering_digest()?
+                && (saved.share_counter_tokens.is_some() || log.share_counter_tokens.is_none())
+            {
+                return Ok(None);
+            }
+            if saved.completed_at_ms > 0
+                && saved.usage_state == UsageState::Observed
+                && !saved.usage_estimated
+            {
+                if saved.is_streaming
+                    && log.is_streaming
+                    && saved.attempt_count == log.attempt_count
+                    && log.quota_tokens() == 0
+                    && log.value_resources.is_none()
+                    && log.value_generation_usage.is_none()
+                    && log.image_summary.is_none()
+                    && log.image_count.is_none()
+                    && log.credit_usage.is_none()
+                    && (log.usage_state == UsageState::Pending
+                        || (log.usage_state == UsageState::Interrupted
+                            && matches!(
+                                log.stream_status.as_deref(),
+                                Some("client_cancelled" | "interrupted")
+                            )))
+                {
+                    return Ok(None);
+                }
+                anyhow::bail!("quota_revision_conflict");
+            }
+        }
+        self.prepare_against(log, previous).map(Some)
+    }
+
+    pub(crate) fn prepare_append(&self, log: UsageLog) -> anyhow::Result<PreparedUsageAppend> {
+        let previous = self.find_request(&log.request_id)?;
+        self.prepare_against(log, previous)
+    }
+
+    fn prepare_against(
+        &self,
+        mut log: UsageLog,
+        durable_previous: Option<UsageLog>,
+    ) -> anyhow::Result<PreparedUsageAppend> {
         // Admission creates a durable pending revision. A later first result
         // replaces that placeholder, it is not a second request or a conflict
         // with its initial (zero) Token value.
-        let durable_previous = self.find_request(&log.request_id)?;
         if let Some(existing) = durable_previous.as_ref() {
             if existing.quota_attribution.is_some()
                 && log.usage_revision <= existing.usage_revision
@@ -1343,6 +1548,26 @@ impl UsageStore {
                     .usage_revision
                     .checked_add(1)
                     .context("usage revision overflow")?;
+            }
+            if existing.share_counter_tokens.is_some() {
+                anyhow::ensure!(
+                    existing.share_id == log.share_id
+                        && existing.user_email == log.user_email
+                        && existing.started_at_ms == log.started_at_ms
+                        && existing.record_kind == log.record_kind,
+                    "quota_attribution_changed"
+                );
+                log.share_counter_tokens = Some(log.quota_tokens());
+            }
+            anyhow::ensure!(
+                log.usage_revision >= existing.usage_revision,
+                "stale_usage_revision"
+            );
+            if existing.usage_revision == log.usage_revision
+                && existing.share_counter_tokens.is_some()
+                && existing.quota_tokens() != log.quota_tokens()
+            {
+                anyhow::bail!("quota_revision_conflict");
             }
         }
         self.quota_ledger
@@ -1363,7 +1588,10 @@ impl UsageStore {
         }
         let first_terminal = log.outcome != UsageOutcome::Pending
             && existing.is_none_or(|existing| existing.outcome == UsageOutcome::Pending);
+        let counter = log.counter_change(existing.and_then(|prev| prev.share_counter_tokens))?;
         Ok(PreparedUsageAppend {
+            previous_revision: existing.map(|previous| previous.usage_revision),
+            counter,
             record: UsageJournalRecord {
                 version: USAGE_JOURNAL_VERSION,
                 generation: checkpoint.generation.clone(),
@@ -1566,6 +1794,9 @@ impl UsageLog {
             status_code,
             outcome,
             failure_kind: None,
+            delivery_failure: None,
+            share_counter_tokens: None,
+            prior_generation_tokens: None,
             error_message: None,
             duration_ms,
             started_at_ms,

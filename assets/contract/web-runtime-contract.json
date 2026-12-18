@@ -1768,6 +1768,24 @@
       "notes": "Server-native Web compatibility command."
     },
     {
+      "name": "preview_share_counter_repair",
+      "workspaceAccess": "host",
+      "support": "native",
+      "implemented": true,
+      "feature": "shares",
+      "endpoint": "POST /web-api/invoke/preview_share_counter_repair",
+      "notes": "Owner review of verified historical interrupted-stream counter gaps."
+    },
+    {
+      "name": "apply_share_counter_repair",
+      "workspaceAccess": "host",
+      "support": "native",
+      "implemented": true,
+      "feature": "shares",
+      "endpoint": "POST /web-api/invoke/apply_share_counter_repair",
+      "notes": "Recheck the preview and correct Share and user lifetime counters once. Monetary and account-cycle entries remain unchanged."
+    },
+    {
       "name": "get_share_account_reset_details",
       "workspaceAccess": "tenant",
       "support": "native",

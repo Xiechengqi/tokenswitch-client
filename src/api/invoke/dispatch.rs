@@ -801,6 +801,24 @@ async fn web_invoke_dispatch(
                     .0;
             Ok(json!(response))
         }
+        "preview_share_counter_repair" | "apply_share_counter_repair" => {
+            let principal = require_web_admin_session(state, headers).await?;
+            if principal.source == crate::api::session::WebPrincipalSource::LeaseTenant {
+                return Err(ApiError::forbidden("Client owner required"));
+            }
+            let id = web_arg_share_id(&args)?;
+            let revision = web_optional_u64(&args, &["expectedConfigRevision"])
+                .ok_or_else(|| ApiError::bad_request("expectedConfigRevision is required"))?;
+            let fingerprint = if command == "apply_share_counter_repair" {
+                Some(web_arg_string_any(&args, &["fingerprint"])?)
+            } else {
+                None
+            };
+            state
+                .review_share_counters(id, revision, fingerprint, principal.user_email())
+                .await
+                .map_err(ApiError::counter_repair)
+        }
         "get_share_account_reset_details" => {
             let id = web_arg_share_id(&args)?;
             let revision = web_optional_u64(&args, &["expectedConfigRevision"])

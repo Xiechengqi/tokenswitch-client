@@ -393,7 +393,36 @@ export function ShareUserGrantsEditor({
     }
     return () => { cancelled = true; };
   }, [shareId, configRevision, accountAttempt]);
-  const refreshAccountReset = () => { if (shareSaved) setAccountAttempt((n) => n + 1); };
+  const refreshAccountReset = () => {
+    if (!shareSaved) return;
+    setPreviewIntent("");
+    setAccountAttempt((n) => n + 1);
+  };
+  const [checkingLedger, setCheckingLedger] = useState(false);
+  const recheckLedger = async () => {
+    if (!shareId || configRevision == null || checkingLedger || previewBusy) return;
+    const seq = ++accountRequestSeq.current;
+    setCheckingLedger(true);
+    setPreviewIntent("");
+    try {
+      const result = await shareApi.previewAccountReset(shareId, configRevision, {});
+      if (seq !== accountRequestSeq.current) return;
+      setAccountDetails(result);
+      setAccountLoadFailed(false);
+    } catch {
+      if (seq === accountRequestSeq.current) setAccountLoadFailed(true);
+    } finally {
+      setCheckingLedger(false);
+    }
+  };
+  useEffect(() => {
+    const diagnostics = accountPreview?.diagnostics;
+    const recovery = diagnostics?.recovery;
+    if (!diagnostics || previewIntent || checkingLedger || previewBusy || accountLoadFailed || recovery?.status !== "recovering" || !recovery.nextRetryAtMs) return;
+    const delay = Math.max(5000, recovery.nextRetryAtMs - diagnostics.readAtMs + 5500);
+    const timer = window.setTimeout(() => setAccountAttempt(n => n + 1), delay);
+    return () => window.clearTimeout(timer);
+  }, [accountPreview, previewIntent, checkingLedger, previewBusy, accountLoadFailed]);
   const accountState = effectiveAccountResetCapability(accountPreview?.accountResetCapability, accountPreview?.accountQuotaCycle);
   const accountReady = !accountLoadFailed && accountState?.syncStatus === "ready";
   const accountSelectable = !accountLoadFailed && accountResetSelectable(accountState);
@@ -409,6 +438,7 @@ export function ShareUserGrantsEditor({
   };
   const confirmAccountPreview = async (policies: Record<string, ShareUserPolicy>, intent: string) => {
     if (!shareId || configRevision == null) throw new Error(t("share.userLimit.accountReset.saveFirst"));
+    if (checkingLedger || previewBusy) return false;
     if (previewIntent === intent && accountReady) return true;
     setPreviewBusy(true);
     const seq = ++accountRequestSeq.current;
@@ -418,6 +448,7 @@ export function ShareUserGrantsEditor({
       if (seq !== accountRequestSeq.current) return false;
       setAccountPreview(result);
       setAccountLoadFailed(false);
+      setPreviewIntent("");
       const refused = result.rows.find((row) => row.reason);
       const state = effectiveAccountResetCapability(result.accountResetCapability, result.accountQuotaCycle);
       if (refused) throw new Error(accountResetError(refused.reason, refused.email));
@@ -1122,9 +1153,9 @@ export function ShareUserGrantsEditor({
           </Button>
         </>}
       />
-      {accountResetShown ? <ShareAccountResetStatus preview={accountPreview} saveFirst={!shareSaved}
+      {accountResetShown ? <ShareAccountResetStatus allowReview={!disabled} preview={accountPreview} saveFirst={!shareSaved}
         cycle={Object.values(value).find((grant) => grant.accountQuotaCycle)?.accountQuotaCycle}
-        loadFailed={accountLoadFailed} onRetry={refreshAccountReset} /> : null}
+        loadFailed={accountLoadFailed} onRetry={refreshAccountReset} onRecheck={disabled ? undefined : recheckLedger} checking={checkingLedger || previewBusy} /> : null}
       {valueStatus.diagnostics ? <details open={diagnosticsPanel.open} className="rounded-md border p-2 text-xs text-muted-foreground"><summary onClick={diagnosticsPanel.toggle}>{t("share.userLimit.valueQuota.diagnostics")}</summary>
         <p className="mt-2">{t("share.userLimit.valueQuota.diagnosticsSummary",{attempts:valueStatus.diagnostics.attempts,pending:valueStatus.diagnostics.pendingAttempts,
           unavailable:valueStatus.diagnostics.unavailableAttempts,gaps:valueStatus.diagnostics.coverageGaps,checkpoints:valueStatus.diagnostics.dailyCheckpoints})}</p>
@@ -1477,7 +1508,7 @@ export function ShareUserGrantsEditor({
                 </Select>
               </div>
               {accountResetShown || draft.tokenPeriod === "accountReset" ? <ShareAccountResetStatus className="sm:col-span-2" preview={accountPreview}
-                cycle={draftCycle} saveFirst={!shareSaved} loadFailed={accountLoadFailed} onRetry={refreshAccountReset} /> : null}
+                cycle={draftCycle} saveFirst={!shareSaved} loadFailed={accountLoadFailed} onRetry={refreshAccountReset} onRecheck={disabled ? undefined : recheckLedger} checking={checkingLedger || previewBusy} /> : null}
               {ANCHORED_PERIODS.has(draft.tokenPeriod) ? (
                 <div className="space-y-2 sm:col-span-2">
                   <Label htmlFor="share-user-period-anchor">
@@ -1635,7 +1666,7 @@ export function ShareUserGrantsEditor({
                   label: batchDraft.quotaUnit === "usdEquivalent" ? t("share.userLimit.valueQuota.limit") : t("share.tokenLimit") })}</p> : null}
               </div>
               {batchDraft.applyTokenLimit && (accountResetShown || batchDraft.tokenPeriod === "accountReset") ? <ShareAccountResetStatus className="sm:col-span-2"
-                preview={accountPreview} cycle={batchCycle} saveFirst={!shareSaved} loadFailed={accountLoadFailed} onRetry={refreshAccountReset} /> : null}
+                preview={accountPreview} cycle={batchCycle} saveFirst={!shareSaved} loadFailed={accountLoadFailed} onRetry={refreshAccountReset} onRecheck={disabled ? undefined : recheckLedger} checking={checkingLedger || previewBusy} /> : null}
               <div className="space-y-2 sm:col-span-2">
                 <div className="flex items-center gap-2">
                   <Checkbox

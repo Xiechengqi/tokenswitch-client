@@ -1,5 +1,8 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { AccountQuotaCycle, AccountResetPreview } from "@/lib/api/share";
+import { Button } from "@/components/ui/button";
+import { shareApi, type AccountQuotaCycle, type AccountResetPreview, type ShareCounterReview } from "@/lib/api/share";
+import { isTenantWindow } from "@/lib/embeddedAuth";
 import {
   accountCycleEnded,
   accountResetBasisKey,
@@ -26,12 +29,15 @@ const DOT: Record<string, string> = {
  * cycle in local time, and the evidence (basis, last observation, caveat,
  * original code) behind ⓘ. Visible wherever the provider supports this period.
  */
-export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed, onRetry, className }: {
+export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed, onRetry, onRecheck, checking, allowReview, className }: {
   preview?: AccountResetPreview;
   cycle?: AccountQuotaCycle;
   saveFirst?: boolean;
   loadFailed?: boolean;
   onRetry?: () => void;
+  onRecheck?: () => void;
+  checking?: boolean;
+  allowReview?: boolean;
   className?: string;
 }) {
   const { t, i18n } = useTranslation();
@@ -41,10 +47,27 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
     return <p className={cn("text-xs text-muted-foreground", className)}>{label} · {t(p + "saveFirst")}</p>;
   }
   const shownCycle = preview?.accountQuotaCycle ?? cycle;
-  const state = effectiveAccountResetCapability(preview?.accountResetCapability, shownCycle);
-  const reasonKey = accountResetReasonKey(state?.reason);
-  const rawReason = state?.reason && !isKnownAccountResetReason(state.reason) ? state.reason : undefined;
   const diagnostics = preview?.diagnostics;
+  const recovery = diagnostics?.recovery;
+  const capability = preview?.accountResetCapability;
+  const state = effectiveAccountResetCapability(capability && diagnostics?.cycleSyncStatus
+    ? { ...capability, syncStatus: diagnostics.cycleSyncStatus, reason: diagnostics.cycleReason }
+    : capability, shownCycle);
+  const legacyLedger = state?.reason === "QUOTA_LEDGER_UNAVAILABLE";
+  const cycleLabel = () => {
+    if (loadFailed) return t(p + "loadFailed");
+    if (legacyLedger) return t(p + (shownCycle ? "lastKnown" : "cycleUnknown"));
+    if (diagnostics?.cycleSyncStatus && state?.syncStatus === "ready") return t(p + "cycleConfirmed");
+    if (diagnostics?.cycleSyncStatus && state?.syncStatus === "initializing") return t(p + "cycleWaiting");
+    return state ? t(accountResetStatusKey(state.syncStatus)) : t(p + "loading");
+  };
+  const cause = recovery?.cause;
+  const causeKnown = cause && ["store", "write", "conflict", "provenance", "counters", "projection", "conversion", "integrity"].includes(cause);
+  const manualOnly = recovery?.count === 1 && ["store", "integrity", "provenance"].includes(cause ?? "");
+  const historyGap = !diagnostics?.ledgerError && capability?.reason === "QUOTA_HISTORY_INCOMPLETE"
+    && !diagnostics?.pendingRequests && diagnostics?.coverageFromMs == null;
+  const reasonKey = legacyLedger ? undefined : accountResetReasonKey(state?.reason);
+  const rawReason = state?.reason && !isKnownAccountResetReason(state.reason) ? state.reason : undefined;
   const observed = diagnostics ? diagnostics.lastObservedAtMs : shownCycle?.observedAtMs;
   const ended = accountCycleEnded(shownCycle);
   const time = (ms: number | null | undefined) => formatAccountResetTime(ms, i18n.language);
@@ -52,7 +75,7 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
     <div className="flex flex-wrap items-center gap-x-1.5" role="status">
       <span aria-hidden="true" className={cn("h-1.5 w-1.5 rounded-full", DOT[state?.syncStatus ?? ""] ?? "bg-muted-foreground/50")} />
       <span className="font-medium text-foreground">{label}</span>
-      <span>· {loadFailed ? t(p + "loadFailed") : state ? t(accountResetStatusKey(state.syncStatus)) : t(p + "loading")}</span>
+      <span>· {cycleLabel()}</span>
       {reasonKey ? <span>· {t(reasonKey)}</span> : null}
       <ShareValueInfo label={t(p + "details")}>
         {shownCycle ? <>
@@ -62,17 +85,20 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
         </> : null}
         <p className="text-muted-foreground">{t(p + "caveat")}</p>
         {rawReason ? <p className="break-all font-mono text-muted-foreground">{t(p + "code", { code: rawReason })}</p> : null}
+        {causeKnown && !manualOnly && <p>{t(p + "cause." + cause)}</p>}
+        {recovery?.firstAtMs != null && <p>{t(p + "checkDetails", { time: time(recovery.firstAtMs), attempts: recovery.attempts ?? 0 })}</p>}
+        {recovery?.nextRetryAtMs != null && <p>{t(p + "nextCheck", { time: time(recovery.nextRetryAtMs) })}</p>}
       </ShareValueInfo>
       {loadFailed && onRetry ? <button type="button" onClick={onRetry}
-        className="rounded px-1 font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        className="rounded px-1 font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
         {t(p + "retry")}
       </button> : null}
     </div>
     {diagnostics && shownCycle && diagnostics.coverageFromMs != null && diagnostics.coverageFromMs > shownCycle.startsAtMs
       ? <p>{t(p + "coverageGap", { start: new Date(shownCycle.startsAtMs).toISOString(), coverage: new Date(diagnostics.coverageFromMs).toISOString() })}</p> : null}
+    {historyGap && state?.reason !== capability?.reason && <p>{t(p + "reason.historyIncomplete")}</p>}
     {diagnostics?.pendingRequests ? <p>{t(p + "pendingRequests", { count: diagnostics.pendingRequests })}</p> : null}
     {diagnostics?.boundaryNeedsReconcile ? <p>{t(p + "boundaryPending")}</p> : null}
-    {diagnostics?.ledgerError ? <p>{t(p + "reason.ledgerUnavailable")}</p> : null}
     {shownCycle ? <p>
       {t(accountResetBucketKey(shownCycle.bucketId))}{": "}
       {ended
@@ -81,8 +107,69 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
           ? t(p + "cycleRange", { start: time(shownCycle.startsAtMs), end: time(shownCycle.endsAtMs) })
           : t(p + "cycleOpen", { start: time(shownCycle.startsAtMs) })}
     </p> : null}
+    {(diagnostics?.ledgerError || legacyLedger) && <div className="flex flex-wrap items-center gap-x-2 rounded-md bg-amber-50 px-2 py-1 text-amber-900" role="status">
+      <span>{manualOnly ? t(p + "cause." + cause) : recovery?.status === "recovering" ? t(p + "recovering") : recovery?.status === "needsReview"
+        ? t(p + "needsReview", { issues: recovery.count }) : t(p + "reason.ledgerUnavailable")}</span>
+      {recovery && !manualOnly && onRecheck && !loadFailed && <Button type="button" variant="outline" size="sm" disabled={checking} onClick={onRecheck}>
+        {t(p + (checking ? "checking" : "recheck"))}
+      </Button>}
+    </div>}
+    {!diagnostics?.ledgerError && !loadFailed && state?.syncStatus === "stale" && onRecheck && (
+      <Button type="button" variant="outline" size="sm" disabled={checking} onClick={onRecheck}>
+        {t(p + (checking ? "checking" : "resync"))}
+      </Button>
+    )}
+    {allowReview && preview && diagnostics?.supportsCounterReview && !loadFailed && !isTenantWindow() &&
+      <CounterReview key={`${preview.shareId}:${preview.configRevision}`} preview={preview} onApplied={onRetry} />}
     {preview?.ledgerHealth?.capacityWarning ? <p className="text-warning" role="status">
       {t(p + "capacityWarning", { count: preview.ledgerHealth.revisionCount, limit: preview.ledgerHealth.admissionLimit })}
     </p> : null}
   </div>;
+}
+
+function CounterReview({ preview, onApplied }: { preview: AccountResetPreview; onApplied?: () => void }) {
+  const { t, i18n } = useTranslation();
+  const p = "share.userLimit.accountReset.";
+  const [result, setResult] = useState<ShareCounterReview>();
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const run = async (fingerprint?: string) => {
+    if (pending) return;
+    setPending(true);
+    setFailed(false);
+    try {
+      const { shareId, configRevision } = preview;
+      const review = fingerprint ? await shareApi.repairCounters(shareId, configRevision, fingerprint)
+        : await shareApi.reviewCounters(shareId, configRevision);
+      setResult(review);
+      if (review.status === "applied") onApplied?.();
+    } catch {
+      setResult(undefined);
+      setFailed(true);
+    } finally {
+      setPending(false);
+    }
+  };
+  return <details className="pt-1">
+    <summary className="cursor-pointer text-foreground">{t(p + "reviewTitle")}</summary>
+    <div className="mt-1 grid justify-items-start gap-1 rounded-md border border-input p-2">
+      <p>{t(p + "reviewHint")}</p>
+      {result && <p role="status">{t(p + (result.status === "blocked" ? "blocked." + result.reason : "review." + result.status), {
+        requests: result.requests, users: result.users, tokens: result.deltaTokens?.toLocaleString(i18n.language),
+      })}</p>}
+      {result?.status === "ready" && result.beforeTokens != null && result.afterTokens != null && (
+        <p className="tabular-nums">{t(p + "totalChange", {
+          before: result.beforeTokens.toLocaleString(i18n.language), after: result.afterTokens.toLocaleString(i18n.language),
+        })}</p>
+      )}
+      {failed && <p role="alert" className="text-destructive">{t(p + "reviewFailed")}</p>}
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" variant="outline" size="sm" disabled={pending} onClick={() => void run()}>
+          {t(p + (pending ? "checking" : "checkTotals"))}
+        </Button>
+        {result?.status === "ready" && result.fingerprint && <Button type="button" variant="outline" size="sm" disabled={pending}
+          onClick={() => void run(result.fingerprint)}>{t(p + "applyTotals")}</Button>}
+      </div>
+    </div>
+  </details>;
 }

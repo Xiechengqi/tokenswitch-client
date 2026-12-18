@@ -37,8 +37,28 @@ export type AccountResetCapability = {
   syncStatus: "ready" | "initializing" | "stale" | "error" | "needsReconcile";
   reason?: string | null; minimumContractVersion: number;
 };
+export type ShareCounterReview = {
+  status: "ready" | "matched" | "blocked" | "applied";
+  reason?: "coverage" | "unresolved" | "baseline" | "mismatch";
+  deltaTokens?: number;
+  beforeTokens?: number;
+  afterTokens?: number;
+  users?: number;
+  requests?: number;
+  fingerprint?: string;
+};
+
 export type AccountResetPreview = {
-  diagnostics?: { coverageFromMs?: number | null; lastObservedAtMs?: number | null; pendingRequests?: number | null; ledgerError: boolean; boundaryNeedsReconcile: boolean; capacityLimited: boolean; readAtMs: number };
+  diagnostics?: {
+    coverageFromMs?: number | null; lastObservedAtMs?: number | null; pendingRequests?: number | null;
+    ledgerError: boolean; boundaryNeedsReconcile: boolean; capacityLimited: boolean; readAtMs: number;
+    cycleSyncStatus?: AccountResetCapability["syncStatus"]; cycleReason?: string | null;
+    supportsCounterReview?: boolean;
+    recovery?: {
+      status: "healthy" | "recovering" | "needsReview"; count: number; cause?: string | null;
+      firstAtMs?: number | null; lastAtMs?: number | null; nextRetryAtMs?: number | null; attempts?: number;
+    };
+  };
   ledgerHealth?: { revisionCount: number; capacityWarning: boolean; admissionLimit: number; retentionPolicy: string };
   shareId: string; configRevision: number; accountQuotaCycle?: AccountQuotaCycle;
   accountResetCapability: AccountResetCapability; complete: boolean; usageWatermark: number;
@@ -849,6 +869,10 @@ export const shareApi = {
   valueQuotaStatus: (shareId:string) => invokeCommand<{items:import("../share-value-quota").ValueStatus[];diagnostics?:import("../share-value-quota").ValueDiagnostics}>("get_share_value_quota_status",{shareId}),
   accountResetDetails: (shareId: string, expectedConfigRevision: number) =>
     invokeCommand<AccountResetPreview>("get_share_account_reset_details", { shareId, expectedConfigRevision }),
+  reviewCounters: (shareId: string, expectedConfigRevision: number) =>
+    invokeCommand<ShareCounterReview>("preview_share_counter_repair", { shareId, expectedConfigRevision }),
+  repairCounters: (shareId: string, expectedConfigRevision: number, fingerprint: string) =>
+    invokeCommand<ShareCounterReview>("apply_share_counter_repair", { shareId, expectedConfigRevision, fingerprint }),
   previewAccountReset: (shareId: string, expectedConfigRevision: number, policies?: Record<string, ShareUserPolicy>) =>
     invokeCommand<AccountResetPreview>("preview_share_account_reset", { shareId, expectedConfigRevision, policies }),
   create,

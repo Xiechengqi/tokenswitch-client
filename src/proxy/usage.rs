@@ -59,6 +59,28 @@ pub(super) async fn prepare_usage_log(
     log
 }
 
+pub(super) async fn log_invocation_usage(
+    state: &ServerState,
+    stored: &StoredProvider,
+    status_code: u16,
+    duration_ms: u128,
+    model: UsageModelMetadata,
+    usage: TokenUsage,
+    mut context: UsageLogContext,
+) -> String {
+    context.project_share_usage = true;
+    log_usage(
+        state,
+        stored,
+        status_code,
+        duration_ms,
+        model,
+        usage,
+        context,
+    )
+    .await
+}
+
 pub(super) async fn log_usage(
     state: &ServerState,
     stored: &StoredProvider,
@@ -68,7 +90,8 @@ pub(super) async fn log_usage(
     usage: TokenUsage,
     context: UsageLogContext,
 ) -> String {
-    let log = prepare_usage_log(
+    let project = context.project_share_usage;
+    let mut log = prepare_usage_log(
         state,
         stored,
         status_code,
@@ -78,6 +101,9 @@ pub(super) async fn log_usage(
         context,
     )
     .await;
+    if project {
+        log.include_in_share_counters();
+    }
     let request_id = log.request_id.clone();
     let account_ref = stored
         .provider
@@ -123,8 +149,8 @@ pub(super) async fn log_usage(
         );
     }
     if let Err(error) = state.push_usage_log(log).await {
-        state.mark_quota_usage_degraded();
-        tracing::warn!("failed to persist usage log: {error}");
+        tracing::warn!(request_ref=%opaque_ref("request",&request_id),%error,"failed to persist usage log");
+        return request_id;
     }
     state.emit_event(
         ServerEvent::new("usage.created", "usage")
@@ -174,7 +200,7 @@ pub(super) async fn update_stream_usage_result(
     first_token_ms: Option<u128>,
     result: StreamUsageResult,
     stream_status: Option<&str>,
-) {
+) -> bool {
     update_stream_usage_with_parse_status(
         state,
         stored,
@@ -190,7 +216,7 @@ pub(super) async fn update_stream_usage_result(
         (result.streamed_text_bytes > 0).then_some(result.streamed_text_bytes),
         stream_status,
     )
-    .await;
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -208,66 +234,88 @@ async fn update_stream_usage_with_parse_status(
     resources: Option<crate::domain::usage::value_pricing::ResourceUsage>,
     streamed_text_bytes: Option<u64>,
     stream_status: Option<&str>,
-) {
-    let persisted = state
-        .update_usage_log(request_id, |log| {
-            if let Some(evidence) = &response_model {
-                evidence.apply(log);
+) -> bool {
+    // Bridge streams release their Drop guard before yielding here. Keep the
+    // terminal evidence alive even during the initial lookup and gate wait.
+    let owner = state.clone();
+    let app = stored.app;
+    let id = request_id.to_owned();
+    let terminal = stream_status.map(str::to_owned);
+    let task = state.track_usage_finalizer(async move {
+        let state = &owner;
+        let request_id = id.as_str();
+        let stream_status = terminal.as_deref();
+        let mut streaming = None;
+        let persisted = state
+            .update_usage_log_if(request_id, |log| {
+                if superseded_stream_update(log, stream_status) {
+                    return false;
+                }
+                streaming = Some(log.is_streaming);
+                if let Some(evidence) = &response_model {
+                    evidence.apply(log);
+                }
+                let old_image = log.resolved_image_summary();
+                if resources.is_some() {
+                    log.value_resources = resources.clone();
+                }
+                if streamed_text_bytes.is_some() {
+                    log.value_streamed_text_bytes = streamed_text_bytes;
+                }
+                let router_visible_changed = apply_stream_usage_fields(
+                    log,
+                    status_code,
+                    duration_ms,
+                    first_token_ms,
+                    usage,
+                    usage_parse_error,
+                    usage_estimated,
+                    stream_status,
+                );
+                if stream_status != Some("not_sent") {
+                    log.include_in_share_counters();
+                }
+                if router_visible_changed || old_image != log.resolved_image_summary() {
+                    log.reset_router_sync_state();
+                }
+                true
+            })
+            .await;
+        match persisted {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(error) => {
+                tracing::warn!(request_ref=%opaque_ref("request",request_id),%error,"failed to persist stream usage update");
+                return false;
             }
-            let old_image = log.resolved_image_summary();
-            if resources.is_some() {
-                log.value_resources = resources.clone();
-            }
-            if streamed_text_bytes.is_some() {
-                log.value_streamed_text_bytes = streamed_text_bytes;
-            }
-            let router_visible_changed = apply_stream_usage_fields(
-                log,
-                status_code,
-                duration_ms,
-                first_token_ms,
-                usage,
-                usage_parse_error,
-                usage_estimated,
-                stream_status,
-            );
-            if router_visible_changed || old_image != log.resolved_image_summary() {
-                log.reset_router_sync_state();
-            }
-        })
-        .await;
-    state.enrich_audit_request(
-        request_id,
-        AuditRequestDetails {
-            upstream_status: Some(status_code),
-            first_token_ms: first_token_ms.map(|value| u64::try_from(value).unwrap_or(u64::MAX)),
-            streaming: persisted
-                .as_ref()
-                .ok()
-                .and_then(Option::as_ref)
-                .map(|log| log.is_streaming),
-            stream_status: stream_status.map(str::to_string),
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            total_tokens: usage.total_tokens,
-            ..AuditRequestDetails::default()
-        },
-    );
-    match persisted {
-        Ok(Some(_)) => {}
-        Ok(None) => return,
-        Err(error) => {
-            state.mark_quota_usage_degraded();
-            tracing::warn!("failed to persist stream usage update: {error}");
         }
-    }
-    state.emit_event(
-        ServerEvent::new("usage.updated", "usage")
-            .id(request_id.to_string())
-            .app(stored.app)
-            .message(stream_status.unwrap_or("stream")),
-    );
-    crate::state::notify_router_share_log_sync(state);
+        state.enrich_audit_request(
+            request_id,
+            AuditRequestDetails {
+                upstream_status: Some(status_code),
+                first_token_ms: first_token_ms.map(|value| u64::try_from(value).unwrap_or(u64::MAX)),
+                streaming,
+                stream_status: stream_status.map(str::to_string),
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                total_tokens: usage.total_tokens,
+                ..AuditRequestDetails::default()
+            },
+        );
+        state.emit_event(
+            ServerEvent::new("usage.updated", "usage")
+                .id(request_id.to_string())
+                .app(app)
+                .message(stream_status.unwrap_or("stream")),
+        );
+        crate::state::notify_router_share_log_sync(state);
+        true
+    });
+    tokio::spawn(task).await.unwrap_or_else(|error| {
+        tracing::error!(%error, "stream evidence owner stopped");
+        state.mark_quota_usage_degraded();
+        false
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,7 +333,10 @@ pub(super) async fn update_image_stream_usage(
     raw: Option<StreamUsageResult>,
 ) {
     let persisted = state
-        .update_usage_log(request_id, |log| {
+        .update_usage_log_if(request_id, |log| {
+            if superseded_stream_update(log, Some(stream_status)) {
+                return false;
+            }
             let mut router_visible_changed = apply_stream_usage_fields(
                 log,
                 status_code,
@@ -321,8 +372,18 @@ pub(super) async fn update_image_stream_usage(
             if router_visible_changed {
                 log.reset_router_sync_state();
             }
+            log.include_in_share_counters();
+            true
         })
         .await;
+    match persisted {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            tracing::warn!(request_ref=%opaque_ref("request",request_id),%error,"failed to persist image stream usage update");
+            return;
+        }
+    }
     state.enrich_audit_request(
         request_id,
         AuditRequestDetails {
@@ -336,11 +397,6 @@ pub(super) async fn update_image_stream_usage(
             ..AuditRequestDetails::default()
         },
     );
-    match persisted {
-        Ok(Some(_)) => {}
-        Ok(None) => return,
-        Err(error) => tracing::warn!("failed to persist image stream usage update: {error}"),
-    }
     state.emit_event(
         ServerEvent::new("usage.updated", "usage")
             .id(request_id.to_string())
@@ -364,7 +420,10 @@ pub(super) async fn update_websocket_stream_usage(
     raw: Option<StreamUsageResult>,
 ) {
     let persisted = state
-        .update_usage_log(request_id, |log| {
+        .update_usage_log_if(request_id, |log| {
+            if superseded_stream_update(log, Some(stream_status)) {
+                return false;
+            }
             let mut router_visible_changed = apply_stream_usage_fields(
                 log,
                 status_code,
@@ -386,8 +445,18 @@ pub(super) async fn update_websocket_stream_usage(
             if router_visible_changed {
                 log.reset_router_sync_state();
             }
+            log.include_in_share_counters();
+            true
         })
         .await;
+    match persisted {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            tracing::warn!(request_ref=%opaque_ref("request",request_id),%error,"failed to persist websocket stream usage update");
+            return;
+        }
+    }
     state.enrich_audit_request(
         request_id,
         AuditRequestDetails {
@@ -401,11 +470,6 @@ pub(super) async fn update_websocket_stream_usage(
             ..AuditRequestDetails::default()
         },
     );
-    match persisted {
-        Ok(Some(_)) => {}
-        Ok(None) => return,
-        Err(error) => tracing::warn!("failed to persist websocket stream usage update: {error}"),
-    }
     state.emit_event(
         ServerEvent::new("usage.updated", "usage")
             .id(request_id.to_string())
@@ -413,6 +477,19 @@ pub(super) async fn update_websocket_stream_usage(
             .message(stream_status),
     );
     crate::state::notify_router_share_log_sync(state);
+}
+
+fn superseded_stream_update(log: &UsageLog, status: Option<&str>) -> bool {
+    log.completed_at_ms > 0
+        && !matches!(
+            log.stream_status.as_deref(),
+            None | Some("pending" | "streaming")
+        )
+        && log.usage_state != UsageState::Pending
+        && matches!(
+            status,
+            Some("pending" | "streaming" | "client_cancelled" | "interrupted")
+        )
 }
 
 #[allow(clippy::too_many_arguments)] // Stream completion fields are applied atomically to one log.

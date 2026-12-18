@@ -261,7 +261,7 @@ fn restart_recovery_closes_unfinished_text_facts_once() -> anyhow::Result<()> {
     late.failure_kind = None;
     late.output_tokens = Some(5);
     late.total_tokens = Some(9);
-    super::super::upsert_usage_log(&dir, &late)?;
+    super::super::upsert_test_usage_log(&dir, &late)?;
     let conn = open_database(&database_path(&dir), true)?;
     let fact = evidence::read_fact(&conn, "streaming", "1")?.unwrap();
     assert_eq!(fact.outcome, ObservedOutcome::Final);
@@ -300,4 +300,73 @@ fn restart_recovery_respects_media_non_streams_and_finished_statuses() {
         assert_eq!(item.usage_state, UsageState::Interrupted);
         assert!(!UsageStore::from_authoritative_logs(vec![item]).1);
     }
+}
+
+#[test]
+fn websocket_generation_facts_sum_to_the_request_once() {
+    let (mut conn, scope, window, quota, revision) = setup();
+    let tx = conn.transaction().unwrap();
+    let mut admission = retention_admission(&scope, &window, &quota, &revision, "retry-turn", 1);
+    let mut log = log_for(&scope, admission.request_id);
+    log.is_streaming = true;
+    log.input_tokens = Some(4);
+    log.output_tokens = Some(1);
+    log.started_at_ms = 1;
+    log.created_at_ms = 1;
+    log.attempt_count = 1;
+    log.stream_status = Some("interrupted".into());
+    evidence::record_admission(&tx, &admission, true).unwrap();
+    evidence::capture_log(&tx, &log, None).unwrap();
+    admission.attempt_id = "2";
+    evidence::record_admission(&tx, &admission, true).unwrap();
+    log.prior_generation_tokens = Some(log.quota_tokens());
+    log.attempt_count = 2;
+    log.usage_revision += 1;
+    log.input_tokens = Some(7);
+    log.output_tokens = Some(2);
+    log.stream_status = Some("completed".into());
+    evidence::capture_log(&tx, &log, None).unwrap();
+    evidence::capture_log(&tx, &log, None).unwrap();
+    assert_eq!(log.quota_tokens(), 14);
+    let totals:(i64,i64) = tx.query_row(
+        "SELECT sum(quota_tokens),sum(request_count) FROM quota_metering_facts WHERE request_id=?1",
+        [&log.request_id],|r| Ok((r.get(0)?,r.get(1)?))
+    ).unwrap();
+    assert_eq!(totals, (14, 1));
+}
+
+#[test]
+fn quota_recovery_requires_matching_observed_value_facts_and_scope() {
+    use super::super::counters::verify_metering;
+    use crate::domain::usage::store::UsageState;
+    let (mut conn, scope, window, quota, revision) = setup();
+    let tx = conn.transaction().unwrap();
+    let a = retention_admission(&scope, &window, &quota, &revision, "confirmed", 1);
+    let mut log = log_for(&scope, a.request_id);
+    log.is_streaming = true;
+    log.usage_state = UsageState::Observed;
+    log.stream_status = Some("completed".into());
+    log.input_tokens = Some(4);
+    log.output_tokens = Some(1);
+    log.attempt_count = 1;
+    log.usage_revision = 6;
+    log.started_at_ms = 1;
+    log.created_at_ms = 1;
+    evidence::record_admission(&tx, &a, true).unwrap();
+    admit_in_tx(&tx, &a).unwrap();
+    evidence::capture_log(&tx, &log, None).unwrap();
+    assert!(verify_metering(&tx, &log, true, true).is_err());
+    settle_usage_log(&tx, &log).unwrap();
+    let before = status_in_tx(&tx, &scope, &window).unwrap();
+    verify_metering(&tx, &log, true, true).unwrap();
+    let mut foreign = log.clone();
+    foreign.user_email = Some("someone-else@example.com".into());
+    assert!(verify_metering(&tx, &foreign, true, true).is_err());
+    assert_eq!(status_in_tx(&tx, &scope, &window).unwrap(), before);
+    tx.execute(
+        "UPDATE quota_metering_facts SET fact_sha256=?1 WHERE request_id=?2",
+        params!["0".repeat(64), log.request_id],
+    )
+    .unwrap();
+    assert!(verify_metering(&tx, &log, true, true).is_err());
 }

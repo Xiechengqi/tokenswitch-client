@@ -539,9 +539,6 @@ async fn forward_captured(
         stored: options.stored.clone(),
         request_id,
         status_code: 200,
-        share_id: context.share_id.clone(),
-        user_email: context.user_email.clone(),
-        quota_started_at_ms: context.started_at_ms,
         started: options.started,
         first_token_ms: Some(first_token_ms),
         usage: initial_usage,
@@ -635,7 +632,7 @@ async fn settle(
     status: StatusCode,
     usage: TokenUsage,
 ) {
-    log_usage(
+    log_invocation_usage(
         &options.state,
         &options.stored,
         status.as_u16(),
@@ -643,14 +640,6 @@ async fn settle(
         model,
         usage,
         context.clone(),
-    )
-    .await;
-    record_share_invocation_result(
-        &options.state,
-        context.share_id.as_deref(),
-        context.user_email.as_deref(),
-        context.started_at_ms,
-        usage,
     )
     .await;
     record_provider_outcome(
@@ -1194,7 +1183,6 @@ fn retain_event(budget: Option<&RequestMemoryBudget>, bytes: Bytes) -> Result<By
 async fn finish_stream(guard: &mut ShareStreamInterruptGuard, status: u16, stream_status: &str) {
     guard.disarm();
     let usage = std::mem::take(&mut guard.usage).finish_with_status();
-    let tokens = usage.usage;
     // A Connect auth trailer arrived after HTTP accepted the stream.
     let log_status = if status == 401 {
         guard.status_code
@@ -1210,14 +1198,6 @@ async fn finish_stream(guard: &mut ShareStreamInterruptGuard, status: u16, strea
         guard.first_token_ms,
         usage,
         Some(stream_status),
-    )
-    .await;
-    record_share_invocation_result(
-        &guard.state,
-        guard.share_id.as_deref(),
-        guard.user_email.as_deref(),
-        guard.quota_started_at_ms,
-        tokens,
     )
     .await;
     record_provider_outcome(

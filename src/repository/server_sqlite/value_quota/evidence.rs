@@ -423,14 +423,18 @@ pub(crate) fn capture_log(
         log.record_kind,
         UsageRecordKind::UserInference | UsageRecordKind::InternalSupplemental
     );
+    // A retried WebSocket turn carries earlier generations in the exact
+    // request total. Each fact contributes only its own generation, and the
+    // first generation owns the single request count.
+    let count_request = log.is_user_inference() && log.prior_generation_tokens.is_none();
     tx.execute("INSERT INTO quota_metering_facts(scope,request_id,attempt_id,started_at_ms,accounted_at_ms,usage_revision,quota_tokens,request_count,fact_json,fact_sha256,account_key)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(request_id,attempt_id) DO UPDATE SET
         accounted_at_ms=excluded.accounted_at_ms,usage_revision=excluded.usage_revision,quota_tokens=excluded.quota_tokens,
         request_count=excluded.request_count,account_key=excluded.account_key,fact_json=excluded.fact_json,fact_sha256=excluded.fact_sha256
         WHERE excluded.usage_revision>=quota_metering_facts.usage_revision AND scope=excluded.scope",
         params![identity.key()?,log.request_id,attempt,to_sql_u128(log.started_at_ms)?,to_sql_u128(log.created_at_ms)?,
-            to_sql_u64(log.usage_revision)?,to_sql_u64(if quota_record {log.quota_tokens()} else {0})?,
-            i64::from(log.record_kind==UsageRecordKind::UserInference),json,sha256_hex(json.as_bytes()),attribution_key(fact.attribution.as_ref())?])?;
+            to_sql_u64(log.usage_revision)?,to_sql_u64(if quota_record {log.generation_tokens()} else {0})?,
+            i64::from(count_request),json,sha256_hex(json.as_bytes()),attribution_key(fact.attribution.as_ref())?])?;
     Ok(())
 }
 

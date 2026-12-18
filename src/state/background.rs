@@ -1093,6 +1093,22 @@ pub fn spawn_periodic_share_sync_retry(state: ServerState) {
 /// every attempt started before this process; afterwards anything older than
 /// the longest provider request timeout plus five minutes.
 pub fn spawn_value_quota_sweeper(state: ServerState) {
+    let recovery = state.clone();
+    tokio::spawn(async move {
+        let mut shutdown = recovery.subscribe_shutdown();
+        while !recovery.lifecycle_stopping() {
+            recovery
+                .track_usage_finalizer({
+                    let state = recovery.clone();
+                    async move { state.recover_usage(None).await }
+                })
+                .await;
+            tokio::select! {
+                _=sleep(Duration::from_secs(5))=>{},
+                _=shutdown.changed()=>break,
+            }
+        }
+    });
     ServerStateInner::spawn_value_tariff_activation(state.clone());
     // Push loop: a settlement that changed a USD projection is synced within
     // seconds (batched) instead of on the next heartbeat. One push covers all

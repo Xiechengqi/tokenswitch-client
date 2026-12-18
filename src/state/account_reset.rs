@@ -596,7 +596,28 @@ impl ServerStateInner {
         expected_revision: u64,
         policies: BTreeMap<String, crate::domain::sharing::router_contract::ShareUserPolicy>,
     ) -> anyhow::Result<Value> {
-        self.refresh_share_account_quota(share_id).await?;
+        // An empty, owner-authorized POST is the explicit recheck. Opening a
+        // dialog uses the read-only details path and never schedules repairs.
+        if policies.is_empty() {
+            anyhow::ensure!(
+                self.shares
+                    .read()
+                    .await
+                    .get(share_id)
+                    .is_some_and(|s| s.config_revision == expected_revision),
+                "QUOTA_CYCLE_CONFLICT"
+            );
+            let state = self.clone();
+            let id = share_id.to_owned();
+            tokio::spawn(self.track_usage_finalizer(async move {
+                state.recover_usage(Some(&id)).await;
+            }))
+            .await?;
+        }
+        if let Err(error) = self.refresh_share_account_quota(share_id).await {
+            self.mark_projection_recovery(share_id);
+            tracing::warn!(%error,"quota projection refresh deferred");
+        }
         self.read_share_account_reset(share_id, expected_revision, Some(policies))
             .await
     }
@@ -610,11 +631,11 @@ impl ServerStateInner {
         >,
     ) -> anyhow::Result<Value> {
         let negotiated = self.router_supports_account_reset().await;
-        let degraded = self.quota_usage_is_degraded();
         let _quota = self.share_quota_mutations.lock().await;
         let _commit = self.usage_persistence.gate.lock().await;
         let shares = self.shares.read().await.clone();
         let share_id = share_id.to_string();
+        let state = self.self_weak.upgrade().context("quota owner stopped")?;
         self.query_usage(move |usage| {
         let share = shares.get(&share_id).context("share not found")?;
         let source = shares
@@ -651,8 +672,22 @@ impl ServerStateInner {
             expired,
             fresh,
         });
-        let ledger_error = degraded || usage.quota_ledger.integrity_error.is_some();
-        if ledger_error && negotiated && source.is_some() {
+        // Display the source and its clock independently from readiness to
+        // enforce a finite limit. A valid cycle can have incomplete history.
+        let (cycle_reason, cycle_status) = preview_account_reset_status(PreviewCycleFacts {
+            negotiated, has_source: source.is_some(), has_cycle: cycle.is_some(),
+            capacity_limited: false, complete: cycle.is_some(), expired, fresh,
+        });
+        let integrity_error = usage.quota_ledger.integrity_error.is_some();
+        let mut recovery = state.usage_recovery.diagnostics(&share_id);
+        if integrity_error {
+            recovery = json!({"status":"needsReview","cause":"integrity","count":1});
+        }
+        let ledger_error = recovery["status"] != "healthy";
+        // Retain the legacy safety gate for older readers. New readers render
+        // the cycle facts separately from the availability of accounting.
+        let blocked = integrity_error || state.usage_recovery.settings_blocked(&share_id,None);
+        if blocked && negotiated && source.is_some() {
             reason = Some("QUOTA_LEDGER_UNAVAILABLE");
             sync_status = "error";
         }
@@ -680,6 +715,9 @@ impl ServerStateInner {
             },
             minimum_contract_version: 8,
         };
+        let cycle_reason = if source.is_none() { capability.reason.as_deref() } else { cycle_reason };
+        let supports_counter_review = share.provider_type == ProviderType::CodexOAuth ||
+            share.bindings.iter().any(|binding|binding.provider_type == ProviderType::CodexOAuth);
         let details_only = policies.is_none();
         let policies = policies.unwrap_or_default();
         let policies = if !details_only && policies.is_empty() {
@@ -695,6 +733,7 @@ impl ServerStateInner {
         let rows: Vec<_> = policies.into_iter().map(|(email, policy)| {
             let email = email.trim().to_ascii_lowercase();
             let current = share.user_grants.get(&email);
+            let row_blocked = state.usage_recovery.settings_blocked(&share_id,Some(&email));
             let observed = cycle.filter(|_| complete).map(|cycle| usage.quota_ledger.query(cycle, &share_id, &email, usage.quota_ledger.watermark))
                 .transpose().map_err(|_|anyhow::anyhow!("QUOTA_LEDGER_UNAVAILABLE"))?.map(|value|value.0);
             let baseline = current.and_then(|grant| grant.account_usage_baseline.as_ref()).filter(|baseline|
@@ -711,7 +750,7 @@ impl ServerStateInner {
             Ok(json!({ "email": email, "currentTokens": current.and_then(|grant| current_grant_tokens(grant, now)),
                 "expectedTokens": effective, "tokenLimit": policy.token_limit,
                 "wouldExceed": effective.zip(policy.token_limit).map(|(used, limit)| used >= limit),
-                "reason": if locked { Some("market_contract_read_only") } else { reason } }))
+                "reason": if locked { Some("market_contract_read_only") } else if row_blocked { Some("QUOTA_LEDGER_UNAVAILABLE") } else { reason } }))
         }).collect::<anyhow::Result<_>>()?;
         let coverage = source.and_then(|s| usage.quota_ledger.coverage_from_ms.get(&s.source_ref));
         let pending = cycle.map(|c| usage.quota_ledger.recovery_required.values().filter(|a|
@@ -721,6 +760,8 @@ impl ServerStateInner {
         Ok(
             json!({"diagnostics":{"sourceRef":source.map(|s| &s.source_ref), "coverageFromMs":coverage, "lastObservedAtMs":source.map(|s|s.last_observed_at_ms).filter(|at|*at>0),
                 "pendingRequests":pending,"ledgerError":ledger_error,"boundaryNeedsReconcile":reconcile,
+                "cycleSyncStatus":cycle_status,"cycleReason":cycle_reason,"recovery":recovery,
+                "supportsCounterReview":supports_counter_review,
                 "capacityLimited":usage.quota_ledger.capacity_limited(), "readAtMs":now},
                 "shareId":share_id,"configRevision":share.config_revision,"accountQuotaCycle":cycle,
             "accountResetCapability":capability,

@@ -217,6 +217,7 @@ pub async fn serve(state: ServerState) -> anyhow::Result<()> {
                 "managed OAuth refresh owners did not drain before the shutdown deadline"
             );
         }
+        state.drain_usage_finalizers().await;
         flush_kiro_prompt_cache().await;
         return result.context("serve http");
     }
@@ -228,6 +229,7 @@ pub async fn serve(state: ServerState) -> anyhow::Result<()> {
     if !refreshes_drained {
         tracing::error!("managed OAuth refresh owners did not drain before the shutdown deadline");
     }
+    state.drain_usage_finalizers().await;
     flush_kiro_prompt_cache().await;
     match server_result {
         Ok(result) => result.context("serve http"),

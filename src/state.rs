@@ -172,8 +172,10 @@ pub(crate) mod openai_account;
 mod provider_bundle;
 pub(crate) mod provider_model_menu;
 mod share_capability;
+mod share_counter_repair;
 mod share_value_quota;
 mod usage_finalizers;
+mod usage_recovery;
 
 pub(crate) use grok_media_resident::GrokMediaMemoryCapacity;
 use grok_media_resident::GrokMediaResidentSnapshot;
@@ -468,6 +470,7 @@ struct PreparedProviderIdentityChange {
 }
 
 struct ShareCommitContext {
+    counter_receipt: Option<crate::repository::server_sqlite::counters::Receipt>,
     reviewed_values: Vec<crate::repository::server_sqlite::value_quota::ReviewedWindow>,
     value_config: ServerConfig,
     value_capable: bool,
@@ -1050,7 +1053,7 @@ pub struct ServerStateInner {
     pub(crate) config: RwLock<ServerConfig>,
     pub(crate) providers: RwLock<ProviderStore>,
     provider_commits: AsyncMutex<()>,
-    codex_workspace_rebind_transactions: AsyncMutex<()>,
+    codex_workspace_rebind_transactions: Arc<AsyncMutex<()>>,
     reference_mutations: Arc<AsyncMutex<()>>,
     provider_import_preview_key: [u8; 32],
     #[cfg(test)]
@@ -1066,7 +1069,7 @@ pub struct ServerStateInner {
     shares_persistence: StorePersistenceCoordinator,
     pub(crate) shares: RwLock<ShareStore>,
     share_quota_mutations: AsyncMutex<()>,
-    quota_usage_degraded: std::sync::atomic::AtomicBool,
+    usage_recovery: usage_recovery::UsageRecovery,
     /// Router API bases whose value-pricing fetch rejected `knownRevision`
     /// (pre-knownRevision Routers answer 400). In memory only: cleared on
     /// restart or when the Router advertises `valuePricingKnownRevisionV1`.
@@ -7708,6 +7711,8 @@ impl ServerStateInner {
         );
 
         share_value_quota::remove_legacy_degraded_marker(&config_dir);
+        let usage_recovery =
+            usage_recovery::UsageRecovery::load(&config_dir, market_trial_value_unavailable)?;
         let web_session_http_client =
             build_web_session_http_client().context("build Web Session HTTP client")?;
         Ok(Arc::new_cyclic(|weak| Self {
@@ -7726,7 +7731,7 @@ impl ServerStateInner {
             config: RwLock::new(config),
             providers: RwLock::new(providers),
             provider_commits: AsyncMutex::new(()),
-            codex_workspace_rebind_transactions: AsyncMutex::new(()),
+            codex_workspace_rebind_transactions: Arc::new(AsyncMutex::new(())),
             reference_mutations: Arc::new(AsyncMutex::new(())),
             provider_import_preview_key,
             #[cfg(test)]
@@ -7742,9 +7747,7 @@ impl ServerStateInner {
             shares_persistence: StorePersistenceCoordinator::default(),
             shares: RwLock::new(shares),
             share_quota_mutations: AsyncMutex::new(()),
-            quota_usage_degraded: std::sync::atomic::AtomicBool::new(
-                market_trial_value_unavailable,
-            ),
+            usage_recovery,
             value_pricing_known_revision_unsupported: std::sync::Mutex::new(BTreeSet::new()),
             share_lifecycle: AsyncMutex::new(()),
             ui_settings_persistence: StorePersistenceCoordinator::default(),
@@ -9180,6 +9183,22 @@ impl ServerStateInner {
             persist_state_snapshot(&self.config_dir, config.clone()).await?;
         }
 
+        let market_unavailable = match share_value_quota::reconcile_market_trial_value_on_load(
+            &self.config_dir,
+            &mut shares,
+        ) {
+            Ok(changed) => {
+                if changed {
+                    persist_state_snapshot(&self.config_dir, shares.clone()).await?;
+                }
+                false
+            }
+            Err(error) => {
+                tracing::error!(%error, "market trial recovery deferred after reload");
+                true
+            }
+        };
+        let recovery = usage_recovery::UsageRecovery::load(&self.config_dir, market_unavailable)?;
         finish_step("reconcile_shares");
         let web_session_scopes = web_session_scopes_from_store(&providers);
         *self.http_client.write().await = http_client;
@@ -9206,6 +9225,7 @@ impl ServerStateInner {
             .grok_media_tasks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = grok_media_tasks;
+        self.usage_recovery.replace_from(recovery, restored_backup);
         finish_step("publish_usage_shares");
         self.config_persistence.mark_published();
         self.accounts_persistence.mark_published();
@@ -14193,25 +14213,80 @@ impl ServerStateInner {
     }
 
     pub async fn push_usage_log(&self, log: UsageLog) -> anyhow::Result<()> {
-        let _workspace = self.codex_workspace_rebind_transactions.lock().await;
+        let workspace = self
+            .codex_workspace_rebind_transactions
+            .clone()
+            .lock_owned()
+            .await;
         self.recover_pending_codex_workspace_rebind_transaction("Usage commit")?;
-        let _commit = self.usage_persistence.gate.lock().await;
+        let commit = self.usage_persistence.gate.clone().lock_owned().await;
         #[cfg(test)]
         self.usage_persistence.apply_test_persist_delay().await;
-        let append = self
-            .query_usage(move |usage| usage.prepare_append(log))
-            .await?;
-        self.commit_usage_append(append).await?;
+        let candidate = log.clone();
+        match self
+            .query_usage(move |usage| usage.prepare_submission(candidate))
+            .await
+        {
+            Ok(Some(append)) => {
+                self.commit_usage_append(append, (workspace, commit))
+                    .await?;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.failed_usage(&log, &error, "submission").await;
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
-    async fn commit_usage_append(&self, append: PreparedUsageAppend) -> anyhow::Result<UsageLog> {
-        let first_terminal = append.first_terminal_user_outcome();
-        let log = self.commit_usage_append_once(append).await?;
-        if first_terminal {
-            crate::metrics::record_provider_client_outcome(&log);
+    async fn usage_for_update(&self, request_id: &str) -> anyhow::Result<Option<UsageLog>> {
+        let id = request_id.to_owned();
+        self.query_usage(move |usage| usage.find_request(&id)).await.inspect_err(|error| {
+            // No trustworthy owner can be obtained from an unreadable record.
+            tracing::error!(request_ref=%crate::logging::opaque_ref("request",request_id),%error,"cannot read Usage for settlement");
+            self.mark_quota_usage_degraded();
+        })
+    }
+
+    async fn prepare_usage_change(&self, log: UsageLog) -> anyhow::Result<PreparedUsageAppend> {
+        let candidate = log.clone();
+        match self
+            .query_usage(move |usage| usage.prepare_append(candidate))
+            .await
+        {
+            Ok(append) => Ok(append),
+            Err(error) => {
+                self.failed_usage(&log, &error, "prepare").await;
+                Err(error)
+            }
         }
-        Ok(log)
+    }
+
+    async fn commit_usage_append(
+        &self,
+        append: PreparedUsageAppend,
+        gates: usage_finalizers::WriteGates,
+    ) -> anyhow::Result<UsageLog> {
+        let state = self.self_weak.upgrade().context("Usage owner stopped")?;
+        tokio::spawn(self.track_usage_finalizer(async move {
+            let _gates = gates;
+            let first_terminal = append.first_terminal_user_outcome();
+            let evidence = append.log().clone();
+            let log = match state.commit_usage_append_once(append).await {
+                Ok(log) => log,
+                Err(error) => {
+                    state.failed_usage(&evidence, &error, "commit").await;
+                    return Err(error);
+                }
+            };
+            if first_terminal {
+                crate::metrics::record_provider_client_outcome(&log);
+            }
+            Ok(log)
+        }))
+        .await
+        .context("Usage commit coordinator stopped")?
     }
 
     async fn commit_usage_append_once(
@@ -14219,6 +14294,16 @@ impl ServerStateInner {
         append: PreparedUsageAppend,
     ) -> anyhow::Result<UsageLog> {
         let expected_log = append.log().clone();
+        let counter = if let Some(change) = append.counter.clone() {
+            self.shares.read().await.get(&change.share_id).map(|s| {
+                crate::repository::server_sqlite::counters::Receipt {
+                    share_created_at_ms: s.created_at_ms,
+                    change,
+                }
+            })
+        } else {
+            None
+        };
         let has_market_receipt = self.shares.read().await.shares.iter().any(|share| {
             share.market_requests.contains_key(&expected_log.request_id)
                 || (expected_log.record_kind == UsageRecordKind::InternalSupplemental
@@ -14238,22 +14323,25 @@ impl ServerStateInner {
                 })
                 .await
                 .and_then(|result| result);
-            if let Err(error) = result {
-                self.mark_quota_usage_degraded();
-                return Err(error);
-            }
+            result?;
             self.router_share_sync_wakeup.notify_one();
         }
         if crate::repository::server_sqlite::is_committed(&self.config_dir)? {
             let config_dir = self.config_dir.clone();
             let persisted_log = expected_log.clone();
+            let previous_revision = append.previous_revision;
             let result = tokio::task::spawn_blocking(move || {
-                crate::repository::server_sqlite::upsert_usage_log(&config_dir, &persisted_log)
+                crate::repository::server_sqlite::upsert_usage_log(
+                    &config_dir,
+                    &persisted_log,
+                    Some(previous_revision),
+                    counter.as_ref().map(|r| (&r.change, r.share_created_at_ms)),
+                )
             })
             .await
             .context("Usage SQLite persistence task panicked")
             .and_then(|result| result);
-            let (value_degraded, quota) = match result {
+            let (value_degraded, quota, receipt) = match result {
                 Ok(receipt) => receipt,
                 Err(error) => {
                     let reconciled = reconcile_usage_store_after_persistence_error(
@@ -14262,9 +14350,17 @@ impl ServerStateInner {
                         error,
                     )
                     .await?;
-                    (false, reconciled.quota_ledger)
+                    let dir = self.config_dir.clone();
+                    let id = expected_log.request_id.clone();
+                    let receipt = tokio::task::spawn_blocking(move || {
+                        crate::repository::server_sqlite::counters::outstanding(&dir, &id)
+                    })
+                    .await??;
+                    (false, reconciled.quota_ledger, receipt)
                 }
             };
+            #[cfg(test)]
+            self.usage_finalizers.pause_publication().await;
             if value_degraded {
                 // Settlement failures are scoped to one (scope, window)
                 // block; there is no global USD degraded state any more.
@@ -14278,6 +14374,9 @@ impl ServerStateInner {
                 usage.apply_append(append);
             }
             self.usage_persistence.mark_published();
+            if let Some(receipt) = receipt {
+                self.publish_counter(receipt, true).await;
+            }
             if expected_log.share_id.is_some() {
                 // A Share request may have settled a USD attempt: push the
                 // changed projection instead of waiting for the heartbeat.
@@ -14309,8 +14408,11 @@ impl ServerStateInner {
                     .await
                 {
                     tracing::error!(%error, request_id = %expected_log.request_id,
-                        "USD trial usage could not be mirrored; Market admission is paused until restart re-derives it");
-                    self.mark_quota_usage_degraded();
+                        "USD trial usage could not be mirrored; Market admission awaits verification");
+                    self.mark_market_recovery(
+                        Some(&expected_log.request_id),
+                        expected_log.share_id.as_deref(),
+                    );
                 }
             }
             return Ok(expected_log);
@@ -14329,6 +14431,9 @@ impl ServerStateInner {
             .await?;
             *self.usage.write().await = reconciled;
             self.usage_persistence.mark_published();
+            if let Some(receipt) = counter {
+                self.publish_counter(receipt, false).await;
+            }
             return Ok(expected_log);
         }
 
@@ -14365,6 +14470,9 @@ impl ServerStateInner {
             }
         }
         self.usage_persistence.mark_published();
+        if let Some(receipt) = counter {
+            self.publish_counter(receipt, false).await;
+        }
         Ok(expected_log)
     }
 
@@ -14374,9 +14482,13 @@ impl ServerStateInner {
         min_interval_ms: u128,
     ) -> anyhow::Result<UsageLog> {
         anyhow::ensure!(log.is_health_check, "usage log is not a health check");
-        let _workspace = self.codex_workspace_rebind_transactions.lock().await;
+        let workspace = self
+            .codex_workspace_rebind_transactions
+            .clone()
+            .lock_owned()
+            .await;
         self.recover_pending_codex_workspace_rebind_transaction("Health Usage commit")?;
-        let _commit = self.usage_persistence.gate.lock().await;
+        let commit = self.usage_persistence.gate.clone().lock_owned().await;
         let prepared = self
             .query_usage(move |usage| {
                 let latest = usage
@@ -14409,7 +14521,7 @@ impl ServerStateInner {
             })
             .await?;
         match prepared {
-            Ok(append) => self.commit_usage_append(append).await,
+            Ok(append) => self.commit_usage_append(append, (workspace, commit)).await,
             Err(existing) => Ok(existing),
         }
     }
@@ -14419,42 +14531,47 @@ impl ServerStateInner {
         request_id: &str,
         update: impl FnOnce(&mut UsageLog),
     ) -> anyhow::Result<Option<UsageLog>> {
-        let _workspace = self.codex_workspace_rebind_transactions.lock().await;
+        let workspace = self
+            .codex_workspace_rebind_transactions
+            .clone()
+            .lock_owned()
+            .await;
         self.recover_pending_codex_workspace_rebind_transaction("Usage update")?;
-        let _commit = self.usage_persistence.gate.lock().await;
-        let id = request_id.to_string();
-        let Some(mut updated) = self
-            .query_usage(move |usage| usage.find_request(&id))
-            .await?
-        else {
+        let commit = self.usage_persistence.gate.clone().lock_owned().await;
+        let Some(mut updated) = self.usage_for_update(request_id).await? else {
             return Ok(None);
         };
         update(&mut updated);
-        let append = self
-            .query_usage(move |usage| usage.prepare_append(updated))
-            .await?;
-        self.commit_usage_append(append).await.map(Some)
+        let append = self.prepare_usage_change(updated).await?;
+        self.commit_usage_append(append, (workspace, commit))
+            .await
+            .map(Some)
     }
 
     async fn publish_router_ack_page(
         &self,
         revisions: Vec<(String, u64)>,
     ) -> anyhow::Result<usize> {
-        let _workspace = self.codex_workspace_rebind_transactions.lock().await;
-        self.recover_pending_codex_workspace_rebind_transaction("Router ACK commit")?;
-        let _commit = self.usage_persistence.gate.lock().await;
-        let dir = self.config_dir.clone();
-        let at = crate::infra::time::now_ms();
-        let applied = tokio::task::spawn_blocking(move || {
-            crate::repository::server_sqlite::acknowledge_router_logs(&dir, &revisions, at)
-        })
+        let state = self.self_weak.upgrade().context("Usage owner stopped")?;
+        tokio::spawn(self.track_usage_finalizer(async move {
+            let _workspace = state.codex_workspace_rebind_transactions.lock().await;
+            state.recover_pending_codex_workspace_rebind_transaction("Router ACK commit")?;
+            let _commit = state.usage_persistence.gate.lock().await;
+            let dir = state.config_dir.clone();
+            let at = crate::infra::time::now_ms();
+            let applied = tokio::task::spawn_blocking(move || {
+                crate::repository::server_sqlite::acknowledge_router_logs(&dir, &revisions, at)
+            })
+            .await
+            .context("Router ACK persistence task panicked")??;
+            if !applied.is_empty() {
+                state.usage.write().await.publish_router_acks(&applied, at);
+                state.usage_persistence.mark_published();
+            }
+            Ok(applied.len())
+        }))
         .await
-        .context("Router ACK persistence task panicked")??;
-        if !applied.is_empty() {
-            self.usage.write().await.publish_router_acks(&applied, at);
-            self.usage_persistence.mark_published();
-        }
-        Ok(applied.len())
+        .context("Router ACK commit coordinator stopped")?
     }
 
     pub(crate) async fn update_usage_log_if(
@@ -14462,23 +14579,22 @@ impl ServerStateInner {
         request_id: &str,
         update: impl FnOnce(&mut UsageLog) -> bool,
     ) -> anyhow::Result<bool> {
-        let _workspace = self.codex_workspace_rebind_transactions.lock().await;
+        let workspace = self
+            .codex_workspace_rebind_transactions
+            .clone()
+            .lock_owned()
+            .await;
         self.recover_pending_codex_workspace_rebind_transaction("Usage conditional update")?;
-        let _commit = self.usage_persistence.gate.lock().await;
-        let id = request_id.to_string();
-        let Some(mut updated) = self
-            .query_usage(move |usage| usage.find_request(&id))
-            .await?
-        else {
+        let commit = self.usage_persistence.gate.clone().lock_owned().await;
+        let Some(mut updated) = self.usage_for_update(request_id).await? else {
             return Ok(false);
         };
         if !update(&mut updated) {
             return Ok(false);
         }
-        let append = self
-            .query_usage(move |usage| usage.prepare_append(updated))
+        let append = self.prepare_usage_change(updated).await?;
+        self.commit_usage_append(append, (workspace, commit))
             .await?;
-        self.commit_usage_append(append).await?;
         Ok(true)
     }
 
@@ -14514,6 +14630,19 @@ impl ServerStateInner {
                 if log.openai_background.is_some()
                     || log.provider_type == ProviderType::MuseWeb && log.media_task_id.is_some()
                 {
+                    return;
+                }
+                if interrupted && log.is_streaming {
+                    // A dropped HTTP body has no authority to settle an open
+                    // stream, or to undo evidence from its upstream terminal.
+                    // The stream owner also handles the early-cancel path.
+                    if log.delivery_failure != update_failure_kind {
+                        log.delivery_failure = update_failure_kind;
+                        log.end_to_end_duration_ms = log.end_to_end_duration_ms.max(duration_ms);
+                        log.attempt_count = log.attempt_count.max(attempt_count);
+                        log.usage_revision = log.usage_revision.saturating_add(1);
+                        log.reset_router_sync_state();
+                    }
                     return;
                 }
                 // The DeepSeek driver settles generation independently of the downstream HTTP
@@ -20350,6 +20479,7 @@ impl ServerStateInner {
 
     async fn share_commit_context(&self) -> ShareCommitContext {
         ShareCommitContext {
+            counter_receipt: None,
             reviewed_values: Vec::new(),
             value_config: self.config_snapshot().await,
             value_capable: self.router_supports_value_quotas().await,
@@ -20370,12 +20500,25 @@ impl ServerStateInner {
         commit: Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> anyhow::Result<()> {
         let ShareCommitContext {
+            counter_receipt,
             reviewed_values,
             value_config,
             value_capable,
             value_providers,
             account_reset_capable,
         } = context;
+        if counter_receipt.is_none() {
+            self.usage_recovery
+                .validate_changes(&value_previous, &candidate)?;
+        }
+        if let Some(request) = &initializations {
+            anyhow::ensure!(
+                request.edits.keys().all(|email| !self
+                    .usage_recovery
+                    .settings_blocked(&request.share_id, Some(email))),
+                "QUOTA_LEDGER_UNAVAILABLE"
+            );
+        }
         let value_usage_changed = initializations.is_some();
         let previous_quota_revision = value_previous.quota_cycle_ledger.revision;
         let previous_account_policies: BTreeMap<_, _> = value_previous
@@ -20484,7 +20627,7 @@ impl ServerStateInner {
         candidate = candidate_next;
         #[cfg(test)]
         self.shares_persistence.apply_test_persist_delay().await;
-        if initializations.is_some() || !reviewed_values.is_empty() {
+        if initializations.is_some() || !reviewed_values.is_empty() || counter_receipt.is_some() {
             let now = now_ms_i64();
             let settings_receipt = initializations.as_ref().and_then(|request| {
                 let receipt = candidate
@@ -20506,6 +20649,7 @@ impl ServerStateInner {
                 share_value_quota::InitializedShareSnapshot {
                     shares: candidate.clone(),
                     edits: crate::repository::server_sqlite::ShareValueEdits {
+                        counter_receipt,
                         initializations: prepared_initializations.unwrap_or_default(),
                         conversions: prepared_conversions,
                         reviewed_values,
@@ -20543,7 +20687,7 @@ impl ServerStateInner {
         initializations: Option<ValueUsageInitializationRequest>,
         mutate: impl FnOnce(&mut ShareStore, &UsageStore) -> Result<R, E> + Send + 'static,
     ) -> anyhow::Result<Result<R, E>> {
-        self.try_commit_reviewed_shares(initializations, move |shares, usage, _| {
+        self.try_commit_reviewed_shares(initializations, None, move |shares, usage, _| {
             mutate(shares, usage)
         })
         .await
@@ -20552,6 +20696,7 @@ impl ServerStateInner {
     async fn try_commit_reviewed_shares<R: Send + 'static, E: Send + 'static>(
         &self,
         initializations: Option<ValueUsageInitializationRequest>,
+        counter_receipt: Option<crate::repository::server_sqlite::counters::Receipt>,
         mutate: impl FnOnce(
                 &mut ShareStore,
                 &UsageStore,
@@ -20561,6 +20706,7 @@ impl ServerStateInner {
             + 'static,
     ) -> anyhow::Result<Result<R, E>> {
         let mut context = self.share_commit_context().await;
+        context.counter_receipt = counter_receipt;
         let usage = self.usage.read().await.read_snapshot();
         let commit = Arc::new(self.shares_persistence.gate.clone().lock_owned().await);
         let mut candidate = self.shares.read().await.clone();
@@ -20598,16 +20744,6 @@ impl ServerStateInner {
         })
         .await?
         .map_err(|never| match never {})
-    }
-
-    pub(crate) fn quota_usage_is_degraded(&self) -> bool {
-        self.quota_usage_degraded
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub(crate) fn mark_quota_usage_degraded(&self) {
-        self.quota_usage_degraded
-            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) async fn record_router_quota_capability(
@@ -21027,7 +21163,11 @@ impl ServerStateInner {
         if context.is_health_check {
             return Ok(());
         }
-        let _workspace = self.codex_workspace_rebind_transactions.lock().await;
+        let workspace = self
+            .codex_workspace_rebind_transactions
+            .clone()
+            .lock_owned()
+            .await;
         self.recover_pending_codex_workspace_rebind_transaction("Market Usage admission")?;
         let request_id = context
             .request_id
@@ -21063,8 +21203,8 @@ impl ServerStateInner {
             );
             anyhow::ensure!(
                 !self
-                    .quota_usage_degraded
-                    .load(std::sync::atomic::Ordering::Acquire),
+                    .usage_recovery
+                    .blocks(share_id, context.user_email.as_deref(), None, true),
                 "MARKET_USAGE_UNAVAILABLE"
             );
             self.try_mutate_shares_in_workspace_transaction(|store| {
@@ -21103,7 +21243,7 @@ impl ServerStateInner {
                 format!("quota_{}", crate::domain::sharing::quota_cycle::opaque_id())
             })
             .clone();
-        let _commit = self.usage_persistence.gate.lock().await;
+        let commit = self.usage_persistence.gate.clone().lock_owned().await;
         let lookup_id = request_id.clone();
         if let Some(existing) = self
             .query_usage(move |usage| usage.find_request(&lookup_id))
@@ -21143,13 +21283,9 @@ impl ServerStateInner {
         pending_context.outcome = Some(UsageOutcome::Pending);
         pending_context.failure_kind = Some("quota_admission".into());
         pending.apply_context(pending_context);
-        let append = self
-            .query_usage(move |usage| usage.prepare_append(pending))
+        let append = self.prepare_usage_change(pending).await?;
+        self.commit_usage_append(append, (workspace, commit))
             .await?;
-        if let Err(error) = self.commit_usage_append(append).await {
-            self.mark_quota_usage_degraded();
-            return Err(error);
-        }
         Ok(())
     }
 
@@ -21678,23 +21814,22 @@ impl ServerStateInner {
         }
         if let Err(error) = self.refresh_share_account_quota(share_id).await {
             tracing::warn!(%error, "account quota projection refresh failed");
-            self.mark_quota_usage_degraded();
+            self.mark_projection_recovery(share_id);
         }
-        if self
-            .quota_usage_degraded
-            .load(std::sync::atomic::Ordering::Acquire)
         {
             let shares = self.shares.read().await;
-            if shares
-                .get(share_id)
-                .and_then(|share| {
-                    user_email.and_then(|email| share.user_grants.get(&email.to_ascii_lowercase()))
-                })
-                .is_some_and(|grant| {
-                    grant.policy.token_period
-                        == crate::domain::sharing::router_contract::ShareTokenPeriod::AccountReset
-                        && grant.policy.token_limit.is_some()
-                })
+            let share = shares.get(share_id);
+            let grant = share.and_then(|s| {
+                user_email.and_then(|email| s.user_grants.get(&email.to_ascii_lowercase()))
+            });
+            let limited = share.is_some_and(|s| s.token_limit.is_some())
+                || grant.is_some_and(|g| {
+                    g.policy.token_limit.is_some() || g.policy.value_quota.is_some()
+                });
+            if limited
+                && self
+                    .usage_recovery
+                    .blocks(share_id, user_email, grant, false)
             {
                 return Err(ShareInvocationRejection {
                     reason: ShareRejectReason::QuotaUnavailable,
@@ -25418,6 +25553,7 @@ pub(crate) async fn share_request_log_entry(
             Some("failed" | "error") if log.outcome == UsageOutcome::Success => {
                 UsageOutcome::Interrupted
             }
+            _ if log.delivery_failure.is_some() => UsageOutcome::Interrupted,
             _ => log.outcome,
         };
         i64::try_from(log.completed_at_ms)
@@ -25426,9 +25562,14 @@ pub(crate) async fn share_request_log_entry(
                 |completed_at_ms| crate::domain::sharing::router_contract::ShareServiceTerminal {
                     completed_at_ms,
                     outcome: outcome.as_str().to_string(),
-                    failure_kind: log.failure_kind.clone().filter(|s| {
-                        s.len() <= 96 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                    }),
+                    failure_kind: log
+                        .delivery_failure
+                        .clone()
+                        .or_else(|| log.failure_kind.clone())
+                        .filter(|s| {
+                            s.len() <= 96
+                                && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        }),
                 },
             )
     } else {
@@ -26398,7 +26539,7 @@ mod tests {
             .await;
     }
 
-    fn router_share_usage_log(request_id: &str, share_id: &str) -> UsageLog {
+    pub(super) fn router_share_usage_log(request_id: &str, share_id: &str) -> UsageLog {
         let mut log = UsageLog::new(
             AppKind::Codex,
             format!("provider-{share_id}"),
@@ -36982,6 +37123,7 @@ mod tests {
 
     include!("state/share_value_quota/resource_policy_tests.rs");
     include!("state/share_capability_tests.rs");
+    include!("state/usage_recovery_tests.rs");
 
     #[tokio::test]
     async fn value_quota_readiness_ignores_bound_but_disabled_apps() {

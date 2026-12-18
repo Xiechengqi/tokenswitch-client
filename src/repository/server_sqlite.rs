@@ -25,6 +25,7 @@ use crate::domain::usage::store::{usage_directory, UsageLog, UsageStore};
 
 pub(crate) mod archive;
 pub(crate) mod capability_context;
+pub(crate) mod counters;
 mod history;
 pub(crate) mod openai_tasks;
 pub(crate) use history::acknowledge_router_logs;
@@ -1042,6 +1043,7 @@ pub(crate) fn persist_shares(config_dir: &Path, shares: &ShareStore) -> anyhow::
 
 #[derive(Clone, Default)]
 pub(crate) struct ShareValueEdits {
+    pub counter_receipt: Option<counters::Receipt>,
     pub initializations: Vec<value_quota::Initialization>,
     pub conversions: Vec<value_quota::conversion::Conversion>,
     pub actor: String,
@@ -1082,6 +1084,9 @@ pub(crate) fn persist_shares_with_value_initializations(
     value_quota::conversion::finalize_in_tx(&transaction, &edits.conversions, shares)?;
     if let Some(receipt) = &edits.settings_receipt {
         capability_context::persist_settings_receipt(&transaction, receipt)?;
+    }
+    if let Some(receipt) = &edits.counter_receipt {
+        counters::acknowledge(&transaction, receipt)?;
     }
     transaction.execute("DELETE FROM share_bindings", [])?;
     transaction.execute("DELETE FROM shares", [])?;
@@ -1219,18 +1224,44 @@ pub(crate) fn persist_reference_graph(
     Ok(())
 }
 
+#[cfg(test)]
+fn upsert_test_usage_log(
+    config_dir: &Path,
+    log: &UsageLog,
+) -> anyhow::Result<(bool, crate::domain::usage::quota_ledger::QuotaUsageLedger)> {
+    let (degraded, ledger, _) = upsert_usage_log(config_dir, log, None, None)?;
+    Ok((degraded, ledger))
+}
+
 /// Return the committed accounting metadata with the scoped USD recovery result.
 /// Publication uses the exact metadata captured in the same write transaction.
 pub(crate) fn upsert_usage_log(
     config_dir: &Path,
     log: &UsageLog,
-) -> anyhow::Result<(bool, crate::domain::usage::quota_ledger::QuotaUsageLedger)> {
+    expected_revision: Option<Option<u64>>,
+    counter: Option<(&crate::domain::usage::store::ShareCounterChange, u128)>,
+) -> anyhow::Result<(
+    bool,
+    crate::domain::usage::quota_ledger::QuotaUsageLedger,
+    Option<counters::Receipt>,
+)> {
     let mut observation = CommitObservation::start("usage_upsert");
     assert_committed(config_dir)?;
     let mut connection = open_database(&database_path(config_dir), false)?;
     let transaction = connection
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .context("begin Usage SQLite UPSERT")?;
+    if let Some(expected) = expected_revision {
+        use rusqlite::OptionalExtension;
+        let current: Option<u64> = transaction
+            .query_row(
+                "SELECT usage_revision FROM usage_records WHERE request_id=?1",
+                [&log.request_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        ensure!(current == expected, "stale_usage_revision");
+    }
     upsert_usage_row(&transaction, log)?;
     quota::upsert_log(&transaction, log)?;
     value_quota::evidence::capture_log(&transaction, log, None)?;
@@ -1238,11 +1269,14 @@ pub(crate) fn upsert_usage_log(
     openai_tasks::index(&transaction, log)?;
     let value_degraded = value_quota::settle_usage_log_isolated(&transaction, log)?;
     market_termination::finalize_log_in(&transaction, log)?;
+    let receipt = counter
+        .map(|(change, created)| counters::enqueue(&transaction, change, created))
+        .transpose()?;
     bump_repository_generation(&transaction)?;
     let quota = quota::load_runtime(config_dir, &transaction)?;
     transaction.commit().context("commit Usage SQLite UPSERT")?;
     observation.succeed();
-    Ok((value_degraded, quota))
+    Ok((value_degraded, quota, receipt))
 }
 
 pub(crate) fn replace_usage_records(config_dir: &Path, usage: &UsageStore) -> anyhow::Result<()> {
@@ -3231,7 +3265,7 @@ mod tests {
         let writer_dir = dir.clone();
         let writer = std::thread::spawn(move || {
             for sequence in 0..256 {
-                upsert_usage_log(&writer_dir, &usage_log(sequence)).unwrap();
+                upsert_test_usage_log(&writer_dir, &usage_log(sequence)).unwrap();
                 writer_completed.store(sequence + 1, Ordering::Release);
             }
         });
@@ -3366,7 +3400,7 @@ mod tests {
         runtime.retain(&dir);
         let db = database_path(&dir);
         let wal = db.with_extension("sqlite3-wal");
-        upsert_usage_log(&dir, &usage_log(1))?;
+        upsert_test_usage_log(&dir, &usage_log(1))?;
         let mut prior = fs::metadata(&wal)?.len();
         for heartbeat in [11, 12] {
             let shares = ShareStore {
@@ -3417,7 +3451,7 @@ mod tests {
         runtime.retain(&dir);
         let db = database_path(&dir);
         let wal = db.with_extension("sqlite3-wal");
-        upsert_usage_log(&dir, &usage_log(1))?;
+        upsert_test_usage_log(&dir, &usage_log(1))?;
         let reader = open_database(&db, true)?;
         reader.execute_batch("BEGIN; SELECT value FROM meta LIMIT 1;")?;
         // Exceed even the largest soft budget while staying below SQLite's
@@ -3483,7 +3517,7 @@ mod tests {
         let wal = db.with_extension("sqlite3-wal");
 
         for i in 0..8 {
-            upsert_usage_log(&dir, &usage_log(i)).unwrap();
+            upsert_test_usage_log(&dir, &usage_log(i)).unwrap();
         }
         let first_size = fs::metadata(&wal).unwrap().len();
         assert!(first_size > 32);
@@ -3505,7 +3539,7 @@ mod tests {
             assert_eq!(busy, 0);
             assert!(frames > 0 && frames == copied);
         }
-        upsert_usage_log(&dir, &usage_log(8)).unwrap();
+        upsert_test_usage_log(&dir, &usage_log(8)).unwrap();
         assert!((33..first_size).contains(&fs::metadata(&wal).unwrap().len()));
         validate_wal_if_present(&db).unwrap();
 
@@ -3529,13 +3563,13 @@ mod tests {
                 .len(),
             9
         );
-        upsert_usage_log(&dir, &usage_log(9)).unwrap();
+        upsert_test_usage_log(&dir, &usage_log(9)).unwrap();
         assert!(runtime.release());
         checkpoint_authority(&dir).unwrap();
         assert!(!wal.exists() || fs::metadata(&wal).unwrap().len() == 0);
         fs::rename(&backup, &db).unwrap();
         runtime.retain(&dir);
-        upsert_usage_log(&dir, &usage_log(10)).unwrap();
+        upsert_test_usage_log(&dir, &usage_log(10)).unwrap();
         let records = load_usage_logs(&open_database(&db, true).unwrap()).unwrap();
         assert_eq!(records.len(), 10);
         assert!(!records
@@ -3777,7 +3811,7 @@ mod tests {
         log.output_tokens = Some(5);
         log.total_tokens = Some(6);
         let append = usage.prepare_append(log).unwrap();
-        let (_, quota) = upsert_usage_log(&dir, append.log()).unwrap();
+        let (_, quota) = upsert_test_usage_log(&dir, append.log()).unwrap();
         let committed_watermark = quota.watermark;
         assert_eq!(committed_watermark, 2);
         assert!(usage.history.is_none());
@@ -3853,7 +3887,7 @@ mod tests {
         previous.output_tokens = Some(5);
         previous.total_tokens = Some(6);
         let append = runtime.prepare_append(previous).unwrap();
-        upsert_usage_log(&dir, append.log()).unwrap();
+        upsert_test_usage_log(&dir, append.log()).unwrap();
         runtime.quota_ledger = runtime_quota(&dir).unwrap();
         runtime.apply_append(append);
         assert_eq!(
@@ -3890,7 +3924,7 @@ mod tests {
         };
         let mut added = usage_log(2056);
         added.created_at_ms = now;
-        upsert_usage_log(&dir, &added).unwrap();
+        upsert_test_usage_log(&dir, &added).unwrap();
         assert_eq!(
             snapshot
                 .query_overview(&Default::default())
@@ -3934,7 +3968,7 @@ mod tests {
         )
         .unwrap();
         activate_authority(&dir).unwrap();
-        upsert_usage_log(&dir, &pending).unwrap();
+        upsert_test_usage_log(&dir, &pending).unwrap();
         let verified = || {
             let connection = open_database(&database_path(&dir), true).unwrap();
             validate_payload_digests(&connection).unwrap()

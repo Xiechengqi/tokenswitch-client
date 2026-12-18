@@ -158,8 +158,8 @@ use super::streaming::{
 use super::terminal_detector::{UpstreamTerminal, UpstreamTerminalDetector};
 use super::transforms::{self, StreamPayload};
 use super::usage::{
-    log_usage, update_image_stream_usage, update_stream_usage, update_stream_usage_result,
-    update_websocket_stream_usage,
+    log_invocation_usage, log_usage, update_image_stream_usage, update_stream_usage,
+    update_stream_usage_result, update_websocket_stream_usage,
 };
 use super::{setting, ProxyConcurrencyScope, ProxyError};
 #[cfg(test)]
@@ -2355,7 +2355,7 @@ pub async fn forward_codex_alpha_search(
         if status == StatusCode::UNAUTHORIZED {
             request_context.failure_kind = Some("upstream_auth_rejected".into());
         }
-        log_usage(
+        log_invocation_usage(
             &state,
             &context.stored,
             status.as_u16(),
@@ -2368,14 +2368,6 @@ pub async fn forward_codex_alpha_search(
             },
             usage,
             request_context.clone(),
-        )
-        .await;
-        record_share_invocation_result(
-            &state,
-            request_context.share_id.as_deref(),
-            request_context.user_email.as_deref(),
-            request_context.started_at_ms,
-            usage,
         )
         .await;
         let mut response = Response::new(Body::from(decoded.body));
@@ -2721,7 +2713,6 @@ async fn summarize_codex_overflow(
             })
             .await
         {
-            state.mark_quota_usage_degraded();
             tracing::warn!(%error, "failed to persist summary error billing evidence");
         }
     }
@@ -2731,7 +2722,6 @@ async fn summarize_codex_overflow(
     ));
     usage.push(&body);
     let raw = usage.finish_with_status();
-    let usage = raw.usage;
     update_stream_usage_result(
         state,
         &stored,
@@ -2744,14 +2734,6 @@ async fn summarize_codex_overflow(
     )
     .await;
     settle_value_attempt_before_retry(&mut value_attempt).await;
-    record_share_supplemental_usage(
-        state,
-        request_context.share_id.as_deref(),
-        request_context.user_email.as_deref(),
-        request_context.started_at_ms,
-        usage,
-    )
-    .await;
 
     if status != StatusCode::OK.as_u16() {
         return None;
@@ -5058,10 +5040,7 @@ async fn forward_with_attempt_inner(
                 crate::metrics::record_claude_count_tokens_outcome("rate_limited");
             } else {
                 let usage = adapter.parse_usage(&decoded.body, &stored, route);
-                let quota_started_at_ms = request_context.started_at_ms;
-                let share_id_for_record = request_context.share_id.clone();
-                let user_email_for_record = request_context.user_email.clone();
-                log_usage(
+                log_invocation_usage(
                     &state,
                     &stored,
                     status_code,
@@ -5078,14 +5057,6 @@ async fn forward_with_attempt_inner(
                             .or_else(|| Some("upstream_rate_limited".into())),
                         ..request_context
                     },
-                )
-                .await;
-                record_share_invocation_result(
-                    &state,
-                    share_id_for_record.as_deref(),
-                    user_email_for_record.as_deref(),
-                    quota_started_at_ms,
-                    usage,
                 )
                 .await;
             }
@@ -6277,7 +6248,6 @@ async fn forward_with_attempt_inner(
             .await;
 
             let stream_stored = stored.clone();
-            let interrupted_update_armed = Arc::new(AtomicBool::new(true));
             if let (Some(reservation), Some(inspector)) = (
                 semantic_transport_memory.as_ref(),
                 responses_semantics.as_ref(),
@@ -6396,8 +6366,6 @@ async fn forward_with_attempt_inner(
                 request_id,
                 status_code,
                 share_id: request_context.share_id.clone(),
-                user_email: request_context.user_email.clone(),
-                quota_started_at_ms: request_context.started_at_ms,
                 codex_hosted_image_scope,
                 codex_rate_limit: (execution.driver_is("oauth.openai_codex")
                     && inspect_responses_semantics)
@@ -6449,8 +6417,8 @@ async fn forward_with_attempt_inner(
                 anthropic_semantics,
                 semantic_provider_outcome_recorded,
                 terminal_frame_sent: false,
-                terminal_usage_published: false,
-                interrupted_update_armed,
+                terminal_usage_claimed: false,
+                finalizer_runtime: tokio::runtime::Handle::current(),
                 pending_image_transport_chunk: responses_image_transport
                     .then(|| Bytes::from_static(b": connected\n\n")),
                 image_upstream_deadline: responses_image_transport
@@ -7326,37 +7294,12 @@ async fn forward_with_attempt_inner(
                     }
                     Err(error) => {
                         Box::pin(async move {
-                            let usage_result =
-                                std::mem::take(&mut stream_state.usage).finish_with_status();
-                            let usage = usage_result.usage;
                             let status = error.status_code();
                             let stream_status = error.stream_status();
                             let message = error.to_string();
-                            update_stream_usage_result(
-                                &stream_state.state,
-                                &stream_state.stored,
-                                &stream_state.request_id,
-                                status,
-                                stream_state.started.elapsed().as_millis(),
-                                stream_state.first_token_ms,
-                                usage_result,
-                                Some(stream_status),
-                            )
-                            .await;
-                            update_terminal_usage_error(
-                                &stream_state.state,
-                                &stream_state.request_id,
-                                message.clone(),
-                            )
-                            .await;
-                            record_share_invocation_result(
-                                &stream_state.state,
-                                stream_state.share_id.as_deref(),
-                                stream_state.user_email.as_deref(),
-                                stream_state.quota_started_at_ms,
-                                usage,
-                            )
-                            .await;
+                            stream_state
+                                .finish_usage(status, stream_status, None, Some(message.clone()))
+                                .await;
                             record_provider_outcome(
                                 &stream_state.state,
                                 &stream_state.stored,
@@ -7369,10 +7312,6 @@ async fn forward_with_attempt_inner(
                                     stream_state.started.elapsed(),
                                 );
                             }
-                            stream_state.terminal_usage_published = true;
-                            stream_state
-                                .interrupted_update_armed
-                                .store(false, Ordering::Relaxed);
                             stream_state.terminal_frame_sent = true;
                             if let Some(frame) = stream_terminal_error_with_identity(
                                 stream_state.route,
@@ -8046,13 +7985,10 @@ async fn forward_with_attempt_inner(
             status
         };
         let status_code = status.as_u16();
-        let quota_started_at_ms = request_context.started_at_ms;
-        let share_id_for_record = request_context.share_id.clone();
         if route == ProxyRoute::ClaudeCountTokens {
             crate::metrics::record_claude_count_tokens_outcome(count_tokens_metric_outcome(status));
         } else if !is_count_tokens_request {
-            let user_email_for_record = request_context.user_email.clone();
-            let request_id = log_usage(
+            let request_id = log_invocation_usage(
                 &state,
                 &stored,
                 claude_thread_commit_error
@@ -8090,14 +8026,6 @@ async fn forward_with_attempt_inner(
                 codex_sent_model.as_deref(),
                 codex_reported_model,
                 "json.model",
-            )
-            .await;
-            record_share_invocation_result(
-                &state,
-                share_id_for_record.as_deref(),
-                user_email_for_record.as_deref(),
-                quota_started_at_ms,
-                usage,
             )
             .await;
         }
@@ -10925,24 +10853,20 @@ impl Drop for GrokImageLifecycleGuard {
         }
         let state = self.state.clone();
         let stored = self.stored.clone();
-        let quota_started_at_ms = self.request_context.started_at_ms;
-        let share_id = self.share_id.clone();
-        let user_email = self.user_email.clone();
         let request_context = self.request_context.clone();
         let media_model = self.media_model.clone();
         let started = self.started;
         let account_in_flight_guard = self.account_in_flight_guard.take();
         let share_invocation_guard = self.share_invocation_guard.take();
-        tokio::spawn(async move {
+        tokio::spawn(self.state.track_usage_finalizer(async move {
             let mut request_context = request_context;
-            let is_health_check = request_context.is_health_check;
             request_context.is_streaming = true;
             request_context.stream_status = Some("client_cancelled".to_string());
             request_context.usage_state = Some(UsageState::Interrupted);
             request_context.outcome = Some(UsageOutcome::Interrupted);
             request_context.failure_kind = Some("client_cancelled".to_string());
             request_context.error_message = Some(IMAGE_CLIENT_CANCELLED_MESSAGE.to_string());
-            log_usage(
+            log_invocation_usage(
                 &state,
                 &stored,
                 499,
@@ -10952,20 +10876,10 @@ impl Drop for GrokImageLifecycleGuard {
                 request_context,
             )
             .await;
-            if !is_health_check {
-                record_share_invocation_result(
-                    &state,
-                    share_id.as_deref(),
-                    user_email.as_deref(),
-                    quota_started_at_ms,
-                    TokenUsage::default(),
-                )
-                .await;
-            }
             drop(account_in_flight_guard);
             drop(share_invocation_guard);
             crate::metrics::record_stream_client_cancelled(stored.app.as_str());
-        });
+        }));
     }
 }
 
@@ -11597,7 +11511,7 @@ async fn forward_codex_images_request(
             } else {
                 bounded_codex_image_error_message(&decoded.body)
             };
-        log_usage(
+        log_invocation_usage(
             &state,
             &stored,
             status_code,
@@ -11610,14 +11524,6 @@ async fn forward_codex_images_request(
                 error_message: Some(error_message),
                 ..request_context.clone()
             },
-        )
-        .await;
-        record_share_invocation_result(
-            &state,
-            request_context.share_id.as_deref(),
-            request_context.user_email.as_deref(),
-            request_context.started_at_ms,
-            usage,
         )
         .await;
         if !text_driver_rejected && !access_denied && !image_window {
@@ -11856,7 +11762,7 @@ async fn record_codex_images_prebody_failure(
     metric_outcome: &'static str,
 ) {
     let usage = TokenUsage::default();
-    log_usage(
+    log_invocation_usage(
         state,
         stored,
         status_code,
@@ -11869,14 +11775,6 @@ async fn record_codex_images_prebody_failure(
             error_message: Some(bounded_codex_image_message(error_message.to_string())),
             ..request_context.clone()
         },
-    )
-    .await;
-    record_share_invocation_result(
-        state,
-        request_context.share_id.as_deref(),
-        request_context.user_email.as_deref(),
-        request_context.started_at_ms,
-        usage,
     )
     .await;
     if let Some(provider_outcome) = provider_outcome {
@@ -12793,28 +12691,42 @@ impl CodexImagesLifecycleGuard {
         provider_outcome: Option<ProviderOutcome>,
         metric_outcome: &'static str,
     ) {
-        update_image_stream_usage(
-            &self.state,
-            &self.stored,
-            &self.request_id,
-            status_code,
-            self.started.elapsed().as_millis(),
-            self.first_token_ms,
-            usage,
-            stream_status,
-            error_message,
-            image.clone(),
-            self.raw_observed.take(),
-        )
-        .await;
-        record_share_invocation_result(
-            &self.state,
-            self.request_context.share_id.as_deref(),
-            self.request_context.user_email.as_deref(),
-            self.request_context.started_at_ms,
-            usage,
-        )
-        .await;
+        self.armed = false;
+        let state = self.state.clone();
+        let stored = self.stored.clone();
+        let id = self.request_id.clone();
+        let raw = self.raw_observed.take();
+        let first = self.first_token_ms;
+        let elapsed = self.started.elapsed().as_millis();
+        let terminal = stream_status.to_owned();
+        let message = error_message.map(str::to_owned);
+        let evidence = image.clone();
+        let guards = (
+            self.account_in_flight_guard.take(),
+            self.share_invocation_guard.take(),
+        );
+        let task = self.state.track_usage_finalizer(async move {
+            let _guards = guards;
+            update_image_stream_usage(
+                &state,
+                &stored,
+                &id,
+                status_code,
+                elapsed,
+                first,
+                usage,
+                &terminal,
+                message.as_deref(),
+                evidence,
+                raw,
+            )
+            .await;
+        });
+        if let Err(error) = tokio::spawn(task).await {
+            self.state.mark_quota_usage_degraded();
+            tracing::error!(%error, "image settlement task stopped");
+            return;
+        }
         if let Some(provider_outcome) = provider_outcome {
             record_provider_outcome(&self.state, &self.stored, provider_outcome).await;
         }
@@ -12831,9 +12743,6 @@ impl CodexImagesLifecycleGuard {
                 image.bytes,
             );
         }
-        self.armed = false;
-        self.account_in_flight_guard.take();
-        self.share_invocation_guard.take();
     }
 }
 
@@ -12845,7 +12754,6 @@ impl Drop for CodexImagesLifecycleGuard {
         let state = self.state.clone();
         let stored = self.stored.clone();
         let request_id = self.request_id.clone();
-        let request_context = self.request_context.clone();
         let duration_ms = self.started.elapsed().as_millis();
         let first_token_ms = self.first_token_ms;
         let raw = self
@@ -12857,7 +12765,7 @@ impl Drop for CodexImagesLifecycleGuard {
         let downstream_stream = self.downstream_stream;
         let account_in_flight_guard = self.account_in_flight_guard.take();
         let share_invocation_guard = self.share_invocation_guard.take();
-        tokio::spawn(async move {
+        tokio::spawn(self.state.track_usage_finalizer(async move {
             update_image_stream_usage(
                 &state,
                 &stored,
@@ -12872,14 +12780,6 @@ impl Drop for CodexImagesLifecycleGuard {
                 Some(raw),
             )
             .await;
-            record_share_invocation_result(
-                &state,
-                request_context.share_id.as_deref(),
-                request_context.user_email.as_deref(),
-                request_context.started_at_ms,
-                usage,
-            )
-            .await;
             drop(account_in_flight_guard);
             drop(share_invocation_guard);
             crate::metrics::record_codex_images_request(
@@ -12888,7 +12788,7 @@ impl Drop for CodexImagesLifecycleGuard {
                 "client_cancelled",
             );
             crate::metrics::record_stream_client_cancelled(stored.app.as_str());
-        });
+        }));
     }
 }
 
@@ -14302,14 +14202,6 @@ impl ResponsesWebsocketUsageTurn {
                 raw,
             )
             .await;
-            record_share_supplemental_usage(
-                &self.state,
-                self.request_context.share_id.as_deref(),
-                self.request_context.user_email.as_deref(),
-                self.request_context.started_at_ms,
-                self.usage,
-            )
-            .await;
         }
         if let Some(previous) = self.value_attempt.take() {
             previous.settle_now().await;
@@ -14400,6 +14292,9 @@ impl ResponsesWebsocketUsageTurn {
                 log.usage_state = UsageState::Pending;
                 log.stream_status = Some("pending".into());
                 if count > 1 {
+                    // Counters and exact Token quota cover the whole turn; USD
+                    // settlement continues to price each attempt independently.
+                    log.prior_generation_tokens = Some(log.quota_tokens());
                     log.raw_input_tokens = None;
                     log.input_tokens = None;
                     log.output_tokens = None;
@@ -14537,31 +14432,41 @@ impl ResponsesWebsocketUsageTurn {
         if let Some(raw) = &raw {
             self.usage = raw.usage;
         }
-        if stream_status == "completed"
-            && raw
-                .as_ref()
-                .is_some_and(|usage| usage.codex_image_output_observed)
-        {
-            super::codex_hosted_images::record(
-                &self.state,
-                self.codex_hosted_image_scope.take(),
-                ImageObservation::Supported,
+        self.armed = false;
+        let state = self.state.clone();
+        let stored = self.stored.clone();
+        let id = self.request_id.clone();
+        let first = self.first_token_ms;
+        let elapsed = self.started.elapsed().as_millis();
+        let terminal = stream_status.to_owned();
+        let usage = self.usage;
+        let scope = self.codex_hosted_image_scope.take();
+        let task = self.state.track_usage_finalizer(async move {
+            let image = terminal == "completed"
+                && raw.as_ref().is_some_and(|r| r.codex_image_output_observed);
+            update_websocket_stream_usage(
+                &state,
+                &stored,
+                &id,
+                status_code,
+                elapsed,
+                first,
+                usage,
+                &terminal,
+                error.as_deref(),
+                raw,
             )
             .await;
+            if image {
+                super::codex_hosted_images::record(&state, scope, ImageObservation::Supported)
+                    .await;
+            }
+        });
+        if let Err(error) = tokio::spawn(task).await {
+            self.state.mark_quota_usage_degraded();
+            tracing::error!(%error, "websocket settlement task stopped");
+            return;
         }
-        update_websocket_stream_usage(
-            &self.state,
-            &self.stored,
-            &self.request_id,
-            status_code,
-            self.started.elapsed().as_millis(),
-            self.first_token_ms,
-            self.usage,
-            stream_status,
-            error.as_deref(),
-            raw,
-        )
-        .await;
         if self.stored.provider_type == ProviderType::CodexOAuth {
             persist_codex_reported_model(
                 &self.state,
@@ -14585,15 +14490,6 @@ impl ResponsesWebsocketUsageTurn {
             self.first_token_ms,
             stream_status,
         );
-        record_share_invocation_result(
-            &self.state,
-            self.request_context.share_id.as_deref(),
-            self.request_context.user_email.as_deref(),
-            self.request_context.started_at_ms,
-            self.usage,
-        )
-        .await;
-        self.armed = false;
     }
 }
 
@@ -14660,7 +14556,6 @@ impl Drop for ResponsesWebsocketUsageTurn {
         );
         let state = self.state.clone();
         let stored = self.stored.clone();
-        let request_context = self.request_context.clone();
         let request_id = self.request_id.clone();
         let first_token_ms = self.first_token_ms;
         let raw = self
@@ -14671,7 +14566,7 @@ impl Drop for ResponsesWebsocketUsageTurn {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        runtime.spawn(async move {
+        runtime.spawn(self.state.track_usage_finalizer(async move {
             update_websocket_stream_usage(
                 &state,
                 &stored,
@@ -14685,15 +14580,7 @@ impl Drop for ResponsesWebsocketUsageTurn {
                 raw,
             )
             .await;
-            record_share_invocation_result(
-                &state,
-                request_context.share_id.as_deref(),
-                request_context.user_email.as_deref(),
-                request_context.started_at_ms,
-                usage,
-            )
-            .await;
-        });
+        }));
     }
 }
 
@@ -22377,7 +22264,7 @@ async fn finish_web_session_failure(
                 | StatusCode::BAD_GATEWAY
                 | StatusCode::GATEWAY_TIMEOUT
         );
-    log_usage(
+    log_invocation_usage(
         state,
         stored,
         error.status.as_u16(),
@@ -22421,14 +22308,6 @@ async fn finish_web_session_failure(
             error_message: Some(error.client_message().to_string()),
             ..request_context.clone()
         },
-    )
-    .await;
-    record_share_invocation_result(
-        state,
-        request_context.share_id.as_deref(),
-        request_context.user_email.as_deref(),
-        request_context.started_at_ms,
-        TokenUsage::default(),
     )
     .await;
     if provider_failure {
@@ -22590,7 +22469,7 @@ async fn forward_web_session_metered(
         total_tokens: Some(result.input_tokens.saturating_add(result.output_tokens)),
         ..TokenUsage::default()
     };
-    log_usage(
+    log_invocation_usage(
         &state,
         &stored,
         StatusCode::OK.as_u16(),
@@ -22613,14 +22492,6 @@ async fn forward_web_session_metered(
             outcome: Some(UsageOutcome::Success),
             ..request_context.clone()
         },
-    )
-    .await;
-    record_share_invocation_result(
-        &state,
-        request_context.share_id.as_deref(),
-        request_context.user_email.as_deref(),
-        request_context.started_at_ms,
-        usage,
     )
     .await;
     if !result.local_only {
@@ -23312,7 +23183,7 @@ async fn record_codebuddy_metered_failure(
         "upstream_error"
     };
     failure.stream_status = request.stream_requested.then(|| status.into());
-    log_usage(
+    log_invocation_usage(
         state,
         stored,
         error.status.as_u16(),
@@ -23320,14 +23191,6 @@ async fn record_codebuddy_metered_failure(
         model_metadata(request),
         usage,
         failure,
-    )
-    .await;
-    record_share_invocation_result(
-        state,
-        context.share_id.as_deref(),
-        context.user_email.as_deref(),
-        context.started_at_ms,
-        usage,
     )
     .await;
     record_provider_outcome(state, stored, qoder_failure_provider_outcome(error)).await;
@@ -23632,7 +23495,6 @@ async fn mark_codebuddy_declared_stream_rejection(
         })
         .await
     {
-        stream.state.mark_quota_usage_degraded();
         tracing::warn!(%error, "failed to persist a declared WorkBuddy rejection");
     }
 }
@@ -23909,9 +23771,6 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
         },
     )
     .await;
-    let quota_started_at_ms = request_context.started_at_ms;
-    let share_id = request_context.share_id.clone();
-    let user_email = request_context.user_email.clone();
     // Construct before the async body is polled: dropping an unread body must
     // also finalize its already-persisted pending log, not wait for a sweep.
     let mut interrupt_guard = ShareStreamInterruptGuard {
@@ -23920,9 +23779,6 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
         stored: stored.clone(),
         request_id: request_id.clone(),
         status_code: StatusCode::OK.as_u16(),
-        share_id: share_id.clone(),
-        user_email: user_email.clone(),
-        quota_started_at_ms,
         started,
         first_token_ms: None,
         usage: initial_usage,
@@ -25121,9 +24977,6 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
         },
     )
     .await;
-    let quota_started_at_ms = request_context.started_at_ms;
-    let share_id = request_context.share_id.clone();
-    let user_email = request_context.user_email.clone();
     let stream = async_stream::stream! {
         let _timing_owner = _timing_owner;
         let _account_in_flight_guard = account_in_flight_guard;
@@ -25134,9 +24987,6 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
             stored: stored.clone(),
             request_id: request_id.clone(),
             status_code: StatusCode::OK.as_u16(),
-            share_id: share_id.clone(),
-            user_email: user_email.clone(),
-            quota_started_at_ms,
             started,
             first_token_ms: None,
             usage: StreamUsageAccumulator::default(),
@@ -26495,7 +26345,7 @@ async fn record_qoder_nonstream_failure(
         context.failure_kind = Some("memory_capacity".to_string());
         context.error_message = Some(error.client_message().to_string());
     }
-    log_usage(
+    log_invocation_usage(
         state,
         stored,
         error.status.as_u16(),
@@ -26503,14 +26353,6 @@ async fn record_qoder_nonstream_failure(
         model_metadata(request),
         usage,
         context,
-    )
-    .await;
-    record_share_invocation_result(
-        state,
-        request_context.share_id.as_deref(),
-        request_context.user_email.as_deref(),
-        request_context.started_at_ms,
-        usage,
     )
     .await;
     record_provider_outcome(state, stored, qoder_failure_provider_outcome(error)).await;
@@ -26754,7 +26596,7 @@ async fn finish_qoder_nonstream(
             .await;
         }
     }
-    log_usage(
+    log_invocation_usage(
         &state,
         &stored,
         StatusCode::OK.as_u16(),
@@ -26765,14 +26607,6 @@ async fn finish_qoder_nonstream(
             is_streaming: false,
             ..request_context.clone()
         },
-    )
-    .await;
-    record_share_invocation_result(
-        &state,
-        request_context.share_id.as_deref(),
-        request_context.user_email.as_deref(),
-        request_context.started_at_ms,
-        usage,
     )
     .await;
     record_provider_outcome(
@@ -27010,9 +26844,6 @@ async fn forward_qoder_stream(options: QoderStreamOptions) -> Result<Response, P
         },
     )
     .await;
-    let quota_started_at_ms = request_context.started_at_ms;
-    let share_id = request_context.share_id.clone();
-    let user_email = request_context.user_email.clone();
     let stream = async_stream::stream! {
         let _account_in_flight_guard = account_in_flight_guard;
         let _share_invocation_guard = share_invocation_guard;
@@ -27025,9 +26856,6 @@ async fn forward_qoder_stream(options: QoderStreamOptions) -> Result<Response, P
             stored: stored.clone(),
             request_id: request_id.clone(),
             status_code: StatusCode::OK.as_u16(),
-            share_id: share_id.clone(),
-            user_email: user_email.clone(),
-                        quota_started_at_ms,
             started,
             first_token_ms: None,
             usage: initial_usage,
@@ -27439,8 +27267,8 @@ async fn finish_translated_stream(
     } else {
         StatusCode::OK
     };
+    guard.disarm();
     let usage_result = std::mem::take(&mut guard.usage).finish_with_status();
-    let usage = usage_result.usage;
     update_stream_usage_result(
         &guard.state,
         &guard.stored,
@@ -27457,14 +27285,6 @@ async fn finish_translated_stream(
             },
             chat_failure_stream_status,
         )),
-    )
-    .await;
-    record_share_invocation_result(
-        &guard.state,
-        guard.share_id.as_deref(),
-        guard.user_email.as_deref(),
-        guard.quota_started_at_ms,
-        usage,
     )
     .await;
     record_provider_outcome(
@@ -27494,8 +27314,8 @@ async fn finish_bridge_stream_failure(
     identity: &super::response_semantics::DeliveredResponseIdentity,
 ) -> Option<Bytes> {
     let memory_exhausted = error.is_request_memory_exhausted();
+    guard.disarm();
     let usage_result = std::mem::take(&mut guard.usage).finish_with_status();
-    let usage = usage_result.usage;
     update_stream_usage_result(
         &guard.state,
         &guard.stored,
@@ -27531,21 +27351,12 @@ async fn finish_bridge_stream_failure(
             })
             .await;
     }
-    record_share_invocation_result(
-        &guard.state,
-        guard.share_id.as_deref(),
-        guard.user_email.as_deref(),
-        guard.quota_started_at_ms,
-        usage,
-    )
-    .await;
     record_provider_outcome(
         &guard.state,
         &guard.stored,
         qoder_failure_provider_outcome(error),
     )
     .await;
-    guard.disarm();
     stream_terminal_error_with_identity(
         route,
         if memory_exhausted {
@@ -27565,9 +27376,6 @@ struct KiroStreamReceipt {
     stored: StoredProvider,
     request_id: Option<String>,
     status_code: u16,
-    share_id: Option<String>,
-    user_email: Option<String>,
-    quota_started_at_ms: Option<u128>,
     started: Instant,
     first_token_ms: Option<u128>,
     usage: StreamUsageAccumulator,
@@ -27583,9 +27391,6 @@ impl KiroStreamReceipt {
         let id = self.request_id.take()?;
         let state = self.state.clone();
         let stored = self.stored.clone();
-        let share = self.share_id.take();
-        let email = self.user_email.take();
-        let started = self.quota_started_at_ms;
         let duration = self.started.elapsed().as_millis();
         let first = self.first_token_ms;
         let code = error.map_or(self.status_code, |e| e.status.as_u16());
@@ -27593,8 +27398,7 @@ impl KiroStreamReceipt {
         let outcome = error.map(kiro_failure_provider_outcome);
         let mut result = std::mem::take(&mut self.usage).finish_with_status();
         result.usage = self.observation.snapshot().unwrap_or_default();
-        let usage = result.usage;
-        Some(tokio::spawn(async move {
+        Some(tokio::spawn(self.state.track_usage_finalizer(async move {
             update_stream_usage_result(
                 &state,
                 &stored,
@@ -27609,14 +27413,6 @@ impl KiroStreamReceipt {
             if let Some(message) = failure {
                 update_terminal_usage_error(&state, &id, message).await;
             }
-            record_share_invocation_result(
-                &state,
-                share.as_deref(),
-                email.as_deref(),
-                started,
-                usage,
-            )
-            .await;
             if status != "client_cancelled" && code != 400 {
                 record_provider_outcome(
                     &state,
@@ -27625,7 +27421,7 @@ impl KiroStreamReceipt {
                 )
                 .await;
             }
-        }))
+        })))
     }
 }
 
@@ -28089,7 +27885,7 @@ impl DeepSeekGenerationLog {
             stream_status: Some("pending".into()),
             ..context.clone()
         };
-        self.pending = Some(tokio::spawn(async move {
+        self.pending = Some(tokio::spawn(self.state.track_usage_finalizer(async move {
             log_usage(
                 &state,
                 &stored,
@@ -28100,7 +27896,7 @@ impl DeepSeekGenerationLog {
                 context,
             )
             .await
-        }));
+        })));
     }
 
     async fn complete(&mut self) {
@@ -28146,7 +27942,7 @@ impl DeepSeekGenerationLog {
                 ..Default::default()
             };
         }
-        Some(tokio::spawn(async move {
+        Some(tokio::spawn(self.state.track_usage_finalizer(async move {
             let Ok(id) = pending.await else {
                 state.mark_quota_usage_degraded();
                 return;
@@ -28160,7 +27956,6 @@ impl DeepSeekGenerationLog {
                     })
                     .await;
             }
-            let usage = result.usage;
             update_stream_usage_result(
                 &state,
                 &stored,
@@ -28172,21 +27967,13 @@ impl DeepSeekGenerationLog {
                 Some(terminal),
             )
             .await;
-            record_share_invocation_result(
-                &state,
-                context.share_id.as_deref(),
-                context.user_email.as_deref(),
-                context.started_at_ms,
-                usage,
-            )
-            .await;
             if terminal == "client_cancelled" {
                 crate::metrics::record_stream_client_cancelled(stored.app.as_str());
             } else {
                 record_provider_outcome(&state, &stored, ProviderOutcome::from_status(status))
                     .await;
             }
-        }))
+        })))
     }
 }
 
@@ -28248,22 +28035,12 @@ async fn record_kiro_memory_exhaustion(
     error: &ProxyError,
 ) {
     record_provider_outcome(state, stored, capacity_shed_provider_outcome()).await;
-    if !request_context.is_health_check {
-        record_share_invocation_result(
-            state,
-            request_context.share_id.as_deref(),
-            request_context.user_email.as_deref(),
-            request_context.started_at_ms,
-            TokenUsage::default(),
-        )
-        .await;
-    }
     let mut context = request_context.clone();
     context.stream_status = Some("memory_capacity".to_string());
     context.outcome = Some(UsageOutcome::InternalError);
     context.failure_kind = Some("memory_capacity".to_string());
     context.error_message = Some(error.client_message().to_string());
-    log_usage(
+    log_invocation_usage(
         state,
         stored,
         error.status.as_u16(),
@@ -28984,10 +28761,7 @@ async fn forward_claude_kiro_inner_metered(
                 apply_kiro_event_failure(&state, &execution, &mut proxy_error).await;
             }
             if receipt.is_none() {
-                let quota_started_at_ms = request_context.started_at_ms;
-                let share_id = request_context.share_id.clone();
-                let user_email = request_context.user_email.clone();
-                log_usage(
+                log_invocation_usage(
                     &state,
                     &stored,
                     proxy_error.status.as_u16(),
@@ -28998,14 +28772,6 @@ async fn forward_claude_kiro_inner_metered(
                         is_streaming: false,
                         ..request_context
                     },
-                )
-                .await;
-                record_share_invocation_result(
-                    &state,
-                    share_id.as_deref(),
-                    user_email.as_deref(),
-                    quota_started_at_ms,
-                    TokenUsage::default(),
                 )
                 .await;
             }
@@ -29084,10 +28850,7 @@ async fn forward_claude_kiro_inner_metered(
         response_bytes
     };
     if receipt.is_none() {
-        let quota_started_at_ms = request_context.started_at_ms;
-        let share_id_for_record = request_context.share_id.clone();
-        let user_email_for_record = request_context.user_email.clone();
-        log_usage(
+        log_invocation_usage(
             &state,
             &stored,
             status_code,
@@ -29099,14 +28862,6 @@ async fn forward_claude_kiro_inner_metered(
                 usage_estimated: request_context.usage_estimated || cache_usage_estimated,
                 ..request_context
             },
-        )
-        .await;
-        record_share_invocation_result(
-            &state,
-            share_id_for_record.as_deref(),
-            user_email_for_record.as_deref(),
-            quota_started_at_ms,
-            usage,
         )
         .await;
     }
@@ -29213,18 +28968,12 @@ async fn forward_claude_kiro_stream(
         },
     )
     .await;
-    let quota_started_at_ms = request_context.started_at_ms;
-    let share_id = request_context.share_id.clone();
-    let user_email = request_context.user_email.clone();
     let observation = kiro::StreamObservation::default();
     let receipt = KiroStreamReceipt {
         state: state.clone(),
         stored: stored.clone(),
         request_id: Some(request_id.clone()),
         status_code,
-        share_id,
-        user_email,
-        quota_started_at_ms,
         started,
         first_token_ms: None,
         usage: StreamUsageAccumulator::default(),
@@ -29540,9 +29289,6 @@ struct ShareStreamInterruptGuard {
     stored: StoredProvider,
     request_id: String,
     status_code: u16,
-    share_id: Option<String>,
-    user_email: Option<String>,
-    quota_started_at_ms: Option<u128>,
     started: Instant,
     first_token_ms: Option<u128>,
     usage: StreamUsageAccumulator,
@@ -29563,14 +29309,10 @@ impl Drop for ShareStreamInterruptGuard {
         let stored = self.stored.clone();
         let request_id = self.request_id.clone();
         let status_code = self.status_code;
-        let quota_started_at_ms = self.quota_started_at_ms;
-        let share_id = self.share_id.clone();
-        let user_email = self.user_email.clone();
         let usage_result = std::mem::take(&mut self.usage).finish_with_status();
-        let usage = usage_result.usage;
         let duration_ms = self.started.elapsed().as_millis();
         let first_token_ms = self.first_token_ms;
-        tokio::spawn(async move {
+        tokio::spawn(self.state.track_usage_finalizer(async move {
             update_stream_usage_result(
                 &state,
                 &stored,
@@ -29582,16 +29324,8 @@ impl Drop for ShareStreamInterruptGuard {
                 Some("client_cancelled"),
             )
             .await;
-            record_share_invocation_result(
-                &state,
-                share_id.as_deref(),
-                user_email.as_deref(),
-                quota_started_at_ms,
-                usage,
-            )
-            .await;
             crate::metrics::record_stream_client_cancelled(stored.app.as_str());
-        });
+        }));
     }
 }
 
@@ -29995,28 +29729,6 @@ pub(super) async fn record_share_invocation_result(
     };
     state
         .record_share_invocation_result(
-            share_id,
-            user_email,
-            share_usage_tokens(usage),
-            started_at_ms
-                .and_then(|time| i64::try_from(time).ok())
-                .unwrap_or(0),
-        )
-        .await;
-}
-
-async fn record_share_supplemental_usage(
-    state: &ServerState,
-    share_id: Option<&str>,
-    user_email: Option<&str>,
-    started_at_ms: Option<u128>,
-    usage: TokenUsage,
-) {
-    let Some(share_id) = share_id else {
-        return;
-    };
-    state
-        .record_share_supplemental_usage(
             share_id,
             user_email,
             share_usage_tokens(usage),
@@ -31787,6 +31499,7 @@ impl ResponsesImageJsonLifecycleGuard {
         error_message: Option<&str>,
         provider_outcome: Option<ProviderOutcome>,
     ) {
+        self.armed = false;
         update_stream_usage_result(
             &self.state,
             &self.stored,
@@ -31815,18 +31528,9 @@ impl ResponsesImageJsonLifecycleGuard {
                 })
                 .await;
         }
-        record_share_invocation_result(
-            &self.state,
-            self.request_context.share_id.as_deref(),
-            self.request_context.user_email.as_deref(),
-            self.request_context.started_at_ms,
-            usage,
-        )
-        .await;
         if let Some(outcome) = provider_outcome {
             record_provider_outcome(&self.state, &self.stored, outcome).await;
         }
-        self.armed = false;
         self.account_in_flight_guard.take();
         self.share_invocation_guard.take();
     }
@@ -31839,13 +31543,12 @@ impl Drop for ResponsesImageJsonLifecycleGuard {
         }
         let state = self.state.clone();
         let stored = self.stored.clone();
-        let request_context = self.request_context.clone();
         let request_id = self.request_id.clone();
         let duration_ms = self.started.elapsed().as_millis();
         let first_token_ms = self.first_token_ms;
         let account_in_flight_guard = self.account_in_flight_guard.take();
         let share_invocation_guard = self.share_invocation_guard.take();
-        tokio::spawn(async move {
+        tokio::spawn(self.state.track_usage_finalizer(async move {
             update_stream_usage(
                 &state,
                 &stored,
@@ -31863,18 +31566,10 @@ impl Drop for ResponsesImageJsonLifecycleGuard {
                 IMAGE_CLIENT_CANCELLED_MESSAGE.to_string(),
             )
             .await;
-            record_share_invocation_result(
-                &state,
-                request_context.share_id.as_deref(),
-                request_context.user_email.as_deref(),
-                request_context.started_at_ms,
-                TokenUsage::default(),
-            )
-            .await;
             drop(account_in_flight_guard);
             drop(share_invocation_guard);
             crate::metrics::record_stream_client_cancelled(stored.app.as_str());
-        });
+        }));
     }
 }
 
@@ -32057,7 +31752,7 @@ async fn record_openai_responses_aggregation_failure(
     started: Instant,
     failure: &OpenAiResponsesAggregationFailure,
 ) {
-    log_usage(
+    log_invocation_usage(
         state,
         stored,
         failure.error.status.as_u16(),
@@ -32071,14 +31766,6 @@ async fn record_openai_responses_aggregation_failure(
             error_message: Some(failure.error.client_message().to_string()),
             ..request_context.clone()
         },
-    )
-    .await;
-    record_share_invocation_result(
-        state,
-        request_context.share_id.as_deref(),
-        request_context.user_email.as_deref(),
-        request_context.started_at_ms,
-        failure.usage,
     )
     .await;
     if let Some(provider_outcome) = failure.provider_outcome {
@@ -32353,7 +32040,7 @@ async fn record_gemini_failed_usage(
     usage: TokenUsage,
 ) {
     if usage.has_observation() {
-        log_usage(
+        log_invocation_usage(
             state,
             stored,
             error.status.as_u16(),
@@ -32366,14 +32053,6 @@ async fn record_gemini_failed_usage(
                 error_message: Some(error.client_message().to_string()),
                 ..context.clone()
             },
-        )
-        .await;
-        record_share_invocation_result(
-            state,
-            context.share_id.as_deref(),
-            context.user_email.as_deref(),
-            context.started_at_ms,
-            usage,
         )
         .await;
     }
@@ -33661,8 +33340,6 @@ struct StreamForwardState {
     request_id: String,
     status_code: u16,
     share_id: Option<String>,
-    user_email: Option<String>,
-    quota_started_at_ms: Option<u128>,
     codex_hosted_image_scope: Option<CodexImageScope>,
     codex_rate_limit: Option<CodexRateLimitContext>,
     started: Instant,
@@ -33694,8 +33371,8 @@ struct StreamForwardState {
     anthropic_semantics: Option<AnthropicSseInspector>,
     semantic_provider_outcome_recorded: bool,
     terminal_frame_sent: bool,
-    terminal_usage_published: bool,
-    interrupted_update_armed: Arc<AtomicBool>,
+    terminal_usage_claimed: bool,
+    finalizer_runtime: tokio::runtime::Handle,
     pending_image_transport_chunk: Option<Bytes>,
     image_upstream_deadline: Option<tokio::time::Instant>,
     image_transport: Option<ImageTransportMetrics>,
@@ -34373,7 +34050,7 @@ impl StreamForwardState {
         &mut self,
         allow_eof_without_semantic_terminal: bool,
     ) -> Result<bool, ProxyError> {
-        if self.terminal_usage_published {
+        if self.terminal_usage_claimed {
             return Ok(true);
         }
 
@@ -34510,46 +34187,11 @@ impl StreamForwardState {
                 .or(self.terminal_detector.generation_failure())
                 .map(str::to_owned),
         };
-        let usage_result = std::mem::take(&mut self.usage).finish_with_status();
-        let usage = usage_result.usage;
-        if stream_status == "completed" && usage_result.codex_image_output_observed {
-            super::codex_hosted_images::record(
-                &self.state,
-                self.codex_hosted_image_scope.take(),
-                ImageObservation::Supported,
-            )
-            .await;
-        }
-        update_stream_usage_result(
-            &self.state,
-            &self.stored,
-            &self.request_id,
+        self.finish_usage(
             terminal_status_code,
-            self.started.elapsed().as_millis(),
-            self.first_token_ms,
-            usage_result,
-            Some(stream_status),
-        )
-        .await;
-        if let Some(context) = self.codex_rate_limit.as_ref() {
-            persist_codex_reported_model(
-                &self.state,
-                &self.request_id,
-                context.model.as_deref(),
-                reported_model,
-                "sse.response.model",
-            )
-            .await;
-        }
-        if let Some(message) = terminal_error_message {
-            update_terminal_usage_error(&self.state, &self.request_id, message).await;
-        }
-        record_share_invocation_result(
-            &self.state,
-            self.share_id.as_deref(),
-            self.user_email.as_deref(),
-            self.quota_started_at_ms,
-            usage,
+            stream_status,
+            reported_model,
+            terminal_error_message,
         )
         .await;
         if self.stored.provider_type == ProviderType::ClaudeOAuth {
@@ -34621,11 +34263,6 @@ impl StreamForwardState {
             },
         }
         self.terminal_frame_sent |= bridge_failure.is_some();
-        self.terminal_usage_published = true;
-        self.interrupted_update_armed
-            .store(false, Ordering::Relaxed);
-        drop(self.account_in_flight_guard.take());
-        drop(self.share_invocation_guard.take());
         Ok(true)
     }
 
@@ -34701,29 +34338,9 @@ impl StreamForwardState {
         } else {
             "transform_error"
         };
-        let usage_result = std::mem::take(&mut self.usage).finish_with_status();
-        let usage = usage_result.usage;
         let status = error.status.as_u16();
-        update_stream_usage_result(
-            &self.state,
-            &self.stored,
-            &self.request_id,
-            status,
-            self.started.elapsed().as_millis(),
-            self.first_token_ms,
-            usage_result,
-            Some(stream_status),
-        )
-        .await;
-        update_terminal_usage_error(&self.state, &self.request_id, message.clone()).await;
-        record_share_invocation_result(
-            &self.state,
-            self.share_id.as_deref(),
-            self.user_email.as_deref(),
-            self.quota_started_at_ms,
-            usage,
-        )
-        .await;
+        self.finish_usage(status, stream_status, None, Some(message.clone()))
+            .await;
         if !error.is_request_memory_exhausted() {
             record_provider_outcome(
                 &self.state,
@@ -34737,9 +34354,6 @@ impl StreamForwardState {
         if self.stored.provider_type == ProviderType::ClaudeOAuth {
             crate::metrics::record_claude_stream_duration(stream_status, self.started.elapsed());
         }
-        self.terminal_usage_published = true;
-        self.interrupted_update_armed
-            .store(false, Ordering::Relaxed);
         self.terminal_frame_sent = true;
         match stream_terminal_error_with_identity(
             self.route,
@@ -35573,67 +35187,128 @@ impl StreamTimeoutKind {
     }
 }
 
-impl Drop for StreamForwardState {
-    fn drop(&mut self) {
-        if !self.interrupted_update_armed.load(Ordering::Relaxed) {
-            return;
+impl StreamForwardState {
+    // Claim synchronously, before taking the accumulator or awaiting anything.
+    // The spawned owner outlives polling of the HTTP body and holds the leases
+    // through durable accounting even when its JoinHandle is dropped.
+    fn claim_usage(
+        &mut self,
+        status: u16,
+        terminal: &'static str,
+        model: Option<ReportedResponseModel>,
+        message: Option<String>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if std::mem::replace(&mut self.terminal_usage_claimed, true) {
+            return None;
         }
         let state = self.state.clone();
         let stored = self.stored.clone();
-        let request_id = self.request_id.clone();
-        let image_transport = self.image_transport.is_some();
-        let status_code = if image_transport {
-            499
-        } else {
-            self.status_code
-        };
-        let quota_started_at_ms = self.quota_started_at_ms;
-        let share_id = self.share_id.clone();
-        let user_email = self.user_email.clone();
-        let usage_result = std::mem::take(&mut self.usage).finish_with_status();
-        let usage = usage_result.usage;
-        let duration_ms = self.started.elapsed().as_millis();
-        if self.stored.provider_type == ProviderType::ClaudeOAuth {
-            crate::metrics::record_claude_stream_duration(
-                "client_cancelled",
-                self.started.elapsed(),
-            );
-        }
-        let first_token_ms = self.first_token_ms;
-        let account_in_flight_guard = self.account_in_flight_guard.take();
-        let share_invocation_guard = self.share_invocation_guard.take();
-        tokio::spawn(async move {
-            update_stream_usage_result(
-                &state,
-                &stored,
-                &request_id,
-                status_code,
-                duration_ms,
-                first_token_ms,
-                usage_result,
-                Some("client_cancelled"),
-            )
-            .await;
-            if image_transport {
-                update_terminal_usage_error(
-                    &state,
-                    &request_id,
-                    IMAGE_CLIENT_CANCELLED_MESSAGE.to_string(),
-                )
-                .await;
+        let id = self.request_id.clone();
+        let duration = self.started.elapsed().as_millis();
+        let first = self.first_token_ms;
+        let usage = std::mem::take(&mut self.usage).finish_with_status();
+        let scope = self.codex_hosted_image_scope.take();
+        let sent = self.codex_rate_limit.as_ref().map(|c| c.model.clone());
+        let guards = (
+            self.account_in_flight_guard.take(),
+            self.share_invocation_guard.take(),
+        );
+        Some(
+            self.finalizer_runtime
+                .spawn(self.state.track_usage_finalizer(async move {
+                    let _guards = guards;
+                    let image = terminal == "completed" && usage.codex_image_output_observed;
+                    if !update_stream_usage_result(
+                        &state,
+                        &stored,
+                        &id,
+                        status,
+                        duration,
+                        first,
+                        usage,
+                        Some(terminal),
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    if image {
+                        super::codex_hosted_images::record(
+                            &state,
+                            scope,
+                            ImageObservation::Supported,
+                        )
+                        .await;
+                    }
+                    if let Some(sent) = sent {
+                        persist_codex_reported_model(
+                            &state,
+                            &id,
+                            sent.as_deref(),
+                            model,
+                            "sse.response.model",
+                        )
+                        .await;
+                    }
+                    if let Some(message) = message {
+                        update_terminal_usage_error(&state, &id, message).await;
+                    }
+                })),
+        )
+    }
+    async fn finish_usage(
+        &mut self,
+        status: u16,
+        terminal: &'static str,
+        model: Option<ReportedResponseModel>,
+        message: Option<String>,
+    ) {
+        if let Some(owner) = self.claim_usage(status, terminal, model, message) {
+            if let Err(error) = owner.await {
+                self.state.mark_quota_usage_degraded();
+                tracing::error!(%error,"stream settlement task failed");
             }
-            record_share_invocation_result(
-                &state,
-                share_id.as_deref(),
-                user_email.as_deref(),
-                quota_started_at_ms,
-                usage,
-            )
-            .await;
-            drop(account_in_flight_guard);
-            drop(share_invocation_guard);
-            crate::metrics::record_stream_client_cancelled(stored.app.as_str());
-        });
+        }
+    }
+}
+
+impl Drop for StreamForwardState {
+    fn drop(&mut self) {
+        if self.terminal_usage_claimed {
+            return;
+        }
+        // A final frame can have been parsed just before a transform or a
+        // provider-specific side effect yielded. Preserve that evidence too.
+        let completed = self
+            .responses_semantics
+            .as_ref()
+            .and_then(ResponsesSseInspector::terminal)
+            .is_some_and(|t| t.stream_status() == "completed")
+            || self
+                .anthropic_semantics
+                .as_ref()
+                .and_then(AnthropicSseInspector::terminal)
+                .is_some_and(|t| t.stream_status() == "completed");
+        let terminal = if completed {
+            "completed"
+        } else {
+            "client_cancelled"
+        };
+        let image = self.image_transport.is_some() && !completed;
+        let model = self
+            .responses_semantics
+            .as_ref()
+            .and_then(ResponsesSseInspector::reported_model);
+        drop(self.claim_usage(
+            if image { 499 } else { self.status_code },
+            terminal,
+            model,
+            image.then(|| IMAGE_CLIENT_CANCELLED_MESSAGE.to_owned()),
+        ));
+        if self.stored.provider_type == ProviderType::ClaudeOAuth {
+            crate::metrics::record_claude_stream_duration(terminal, self.started.elapsed());
+        }
+        crate::metrics::record_stream_client_cancelled(self.stored.app.as_str());
     }
 }
 
@@ -35918,10 +35593,7 @@ async fn record_local_protocol_rejection(
     error: &ProxyError,
 ) {
     debug_assert!(error.is_protocol_incompatible());
-    let quota_started_at_ms = request_context.started_at_ms;
-    let share_id = request_context.share_id.clone();
-    let user_email = request_context.user_email.clone();
-    log_usage(
+    log_invocation_usage(
         state,
         stored,
         error.status.as_u16(),
@@ -35938,14 +35610,6 @@ async fn record_local_protocol_rejection(
             error_message: Some(error.client_message().to_string()),
             ..request_context.clone()
         },
-    )
-    .await;
-    record_share_invocation_result(
-        state,
-        share_id.as_deref(),
-        user_email.as_deref(),
-        quota_started_at_ms,
-        TokenUsage::default(),
     )
     .await;
     tracing::info!(

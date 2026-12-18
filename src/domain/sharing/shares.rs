@@ -34,6 +34,30 @@ fn default_banked_reset_expiry_lead_minutes() -> u32 {
 }
 
 impl ShareUserUsage {
+    /// Roll a revision back only in buckets which still contain the request.
+    /// In particular, a late correction must not reopen last week's bucket.
+    fn subtract_revision(&mut self, tokens: u64, at: i64, policy: &ShareUserPolicy) {
+        self.lifetime.tokens_used = self.lifetime.tokens_used.saturating_sub(tokens);
+        for (bucket, start) in [
+            (&mut self.day, utc_day_start_ms(at)),
+            (&mut self.week, utc_week_start_ms(at)),
+            (&mut self.calendar_month, utc_calendar_month_start_ms(at)),
+        ] {
+            if bucket.started_at_ms == start {
+                bucket.tokens_used = bucket.tokens_used.saturating_sub(tokens);
+            }
+        }
+        if let Some(bucket) = self.anchored.as_mut() {
+            if policy.token_period == bucket.period
+                && policy.token_period_anchor_at_ms == Some(bucket.anchor_at_ms)
+                && token_period_window(policy, at)
+                    .is_ok_and(|w| w.starts_at_ms == Some(bucket.started_at_ms))
+            {
+                bucket.tokens_used = bucket.tokens_used.saturating_sub(tokens);
+            }
+        }
+    }
+
     pub fn tokens_for(&self, period: ShareTokenPeriod, now_ms: i64) -> u64 {
         match period {
             ShareTokenPeriod::Lifetime => self.lifetime.tokens_used,
@@ -582,6 +606,12 @@ fn utc_calendar_month_start_ms(now_ms: i64) -> i64 {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareStore {
+    /// Incarnation fences and receipts are local accounting metadata. They
+    /// never become part of the Router descriptor or a user policy.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub manual_total_baselines: BTreeMap<String, (u128, u64)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub counter_repair_receipts: BTreeMap<String, Value>,
     #[serde(default)]
     pub quota_cycle_ledger: super::quota_cycle::QuotaCycleLedger,
     #[serde(default)]
@@ -1930,6 +1960,10 @@ impl ShareStore {
 
     pub fn reset_usage(&mut self, share_id: &str) -> Option<Share> {
         let share = self.shares.iter_mut().find(|item| item.id == share_id)?;
+        self.manual_total_baselines
+            .entry(share_id.to_owned())
+            .and_modify(|item| *item = (share.created_at_ms, item.1.saturating_add(1)))
+            .or_insert((share.created_at_ms, 1));
         share.tokens_used = 0;
         share.requests_count = 0;
         let reset_at = now_ms();
@@ -2194,6 +2228,104 @@ impl ShareStore {
 
     pub fn record_invocation_result(&mut self, share_id: &str, tokens: u64) -> Option<Share> {
         self.record_user_invocation_result(share_id, None, tokens, now_ms() as i64)
+    }
+
+    pub(crate) fn apply_counter_change(
+        &mut self,
+        change: &crate::domain::usage::store::ShareCounterChange,
+        created: u128,
+        usage: &UsageStore,
+        now: i64,
+    ) -> Result<(), SharePatchError> {
+        let Some(share) = self
+            .shares
+            .iter_mut()
+            .find(|s| s.id == change.share_id && s.created_at_ms == created)
+        else {
+            // Deleted Shares (including a later re-use of the name) cannot
+            // inherit pending totals from a previous incarnation.
+            return Ok(());
+        };
+        let previous = change.before.unwrap_or(0);
+        let add = change.after.saturating_sub(previous);
+        let subtract = previous.saturating_sub(change.after);
+        let count = change.user_request && change.before.is_none();
+        share.requests_count = share.requests_count.saturating_add(u64::from(count));
+        share.tokens_used = share
+            .tokens_used
+            .saturating_add(add)
+            .saturating_sub(subtract);
+        if share
+            .token_limit
+            .is_some_and(|limit| share.tokens_used >= limit)
+        {
+            share.enabled = false;
+            share.status = "exhausted".into();
+        }
+        if let Some(snapshot) = share
+            .runtime_snapshot
+            .as_mut()
+            .and_then(Value::as_object_mut)
+        {
+            snapshot.insert("tokensUsed".into(), json!(share.tokens_used));
+            snapshot.insert("requestsCount".into(), json!(share.requests_count));
+            snapshot.insert("shareStatus".into(), json!(share.status));
+        }
+        let Some(grant) = change
+            .user
+            .as_ref()
+            .and_then(|email| share.user_grants.get_mut(email))
+            .filter(|g| {
+                g.entitlement_id
+                    .as_ref()
+                    .is_none_or(|id| !share.market_entitlements.contains_key(id))
+            })
+        else {
+            return Ok(());
+        };
+        let at = change.started_at_ms;
+        // Preserve an operator's higher baseline for the current window. A
+        // late correction from last week must never re-open that bucket.
+        if grant.policy.token_period != ShareTokenPeriod::AccountReset
+            && token_period_window(&grant.policy, now).is_ok_and(|w| {
+                w.starts_at_ms.is_none_or(|start| at >= start)
+                    && w.ends_at_ms.is_none_or(|end| at < end)
+            })
+        {
+            let baseline = effective_grant_tokens_for_policy(grant, now);
+            if baseline > grant.usage.tokens_for_policy(&grant.policy, now) {
+                let requests = grant.usage_quota.map_or(0, |q| q.observed_requests_count);
+                let _ = grant.usage.rebuild_current_policy_bucket(
+                    &grant.policy,
+                    now,
+                    baseline,
+                    requests,
+                );
+            }
+        }
+        grant
+            .usage
+            .record_market_delta(&grant.policy, add, at, count);
+        if subtract != 0 {
+            grant.usage.subtract_revision(subtract, at, &grant.policy);
+        }
+        grant.updated_at_ms = now.max(0) as u128;
+        if grant.policy.token_period != ShareTokenPeriod::AccountReset {
+            if let Some(quota) = grant.usage_quota.as_mut().filter(|q| {
+                q.window_starts_at_ms.is_none_or(|start| at >= start)
+                    && q.window_ends_at_ms.is_none_or(|end| at < end)
+            }) {
+                quota.effective_tokens_used = grant.usage.tokens_for_policy(&grant.policy, now);
+                quota.observed_tokens_used = quota
+                    .observed_tokens_used
+                    .saturating_add(add)
+                    .saturating_sub(subtract);
+                quota.observed_requests_count = quota
+                    .observed_requests_count
+                    .saturating_add(u64::from(count));
+            }
+        }
+        self.rebuild_user_anchored_usage(&change.share_id, usage, now)
     }
 
     pub fn record_user_invocation_result(
@@ -3527,6 +3659,10 @@ impl ShareStore {
         if share.tokens_used == tokens_used {
             return Ok(());
         }
+        self.manual_total_baselines
+            .entry(share_id.to_owned())
+            .and_modify(|item| *item = (share.created_at_ms, item.1.saturating_add(1)))
+            .or_insert((share.created_at_ms, 1));
         share.tokens_used = tokens_used;
         let exhausted = share
             .token_limit

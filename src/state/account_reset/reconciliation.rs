@@ -424,8 +424,16 @@ impl ServerStateInner {
                 );
                 return Ok(audit);
             }
+            anyhow::ensure!(
+                !self.quota_usage_is_degraded()
+                    && current
+                        .quota_cycle_sources
+                        .iter()
+                        .all(|(share, source)| source != &previous.source_ref
+                            || !self.usage_recovery.has_issues(share)),
+                "QUOTA_LEDGER_UNAVAILABLE"
+            );
             drop(current);
-            anyhow::ensure!(!self.quota_usage_is_degraded(), "QUOTA_LEDGER_UNAVAILABLE");
             anyhow::ensure!(
                 requested.is_some() && !note.trim().is_empty() && note.len() <= 1024,
                 "a boundary and reconciliation evidence are required"
@@ -435,6 +443,7 @@ impl ServerStateInner {
             let commit_dir = dir.clone();
             let result = self
                 .try_commit_reviewed_shares(
+                    None,
                     None,
                     move |shares, usage, checks| -> anyhow::Result<Value> {
                         let op = for_commit(shares)?;
@@ -489,6 +498,15 @@ impl ServerStateInner {
         }
         anyhow::ensure!(!self.quota_usage_is_degraded(), "QUOTA_LEDGER_UNAVAILABLE");
         let shares = self.shares.read().await.clone();
+        let operation = resolve(&shares)?;
+        anyhow::ensure!(
+            shares
+                .quota_cycle_sources
+                .iter()
+                .all(|(share, source)| source != &operation.source_ref
+                    || !self.usage_recovery.has_issues(share)),
+            "QUOTA_LEDGER_UNAVAILABLE"
+        );
         let preview = self
             .query_usage(move |usage| {
                 let op = resolve(&shares)?;

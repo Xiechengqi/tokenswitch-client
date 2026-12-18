@@ -2178,6 +2178,44 @@
         "equivalentAmount": "{{amount}} equiv."
       },
       "accountReset": {
+        "cycleConfirmed": "Cycle confirmed",
+        "cycleWaiting": "Waiting for cycle information",
+        "cycleUnknown": "Cycle unconfirmed",
+        "cause": {
+          "store": "Storage could not be verified. Ask the administrator to check the Client logs.",
+          "write": "The usage write is unconfirmed.",
+          "conflict": "Metering records disagree for the same request.",
+          "provenance": "The request owner is unclear. Ask the administrator to verify the account and grant.",
+          "counters": "Settled usage is waiting to be added to Share totals.",
+          "projection": "Current cycle usage needs to be recalculated.",
+          "conversion": "Pricing records for quota conversion are missing.",
+          "integrity": "The ledger failed an integrity check and needs administrator review."
+        },
+        "lastKnown": "Saved cycle",
+        "recovering": "Checking the usage ledger. Some quota actions are paused.",
+        "needsReview": "The usage ledger has {{issues}} issues to review. Affected quota actions are paused.",
+        "checkDetails": "First detected {{time}} · {{attempts}} checks",
+        "nextCheck": "Next automatic check {{time}}",
+        "recheck": "Check again",
+        "checking": "Checking…",
+        "resync": "Sync again",
+        "reviewTitle": "Review lifetime usage",
+        "totalChange": "Share total changes from {{before}} to {{after}} tokens. Reaching the overall limit disables the Share.",
+        "reviewHint": "Check interrupted requests with confirmed usage. Corrections change Share and user lifetime token totals only. Cycle usage and USD charges stay intact.",
+        "checkTotals": "Preview difference",
+        "applyTotals": "Confirm correction",
+        "reviewFailed": "The data changed or the check failed. Preview again.",
+        "blocked": {
+          "coverage": "There is too little history for a safe correction.",
+          "unresolved": "Some metering records are unresolved.",
+          "baseline": "Manual adjustments, rentals or other quota policies require a manual review.",
+          "mismatch": "Interrupted requests do not explain the entire difference. Totals are unchanged."
+        },
+        "review": {
+          "matched": "Lifetime totals match. No correction needed.",
+          "ready": "{{requests}} requests across {{users}} users will add {{tokens}} tokens to the lifetime totals.",
+          "applied": "Added {{tokens}} tokens to the lifetime totals."
+        },
         "label": "Account reset cycle",
         "pending": "Waiting for account cycle / verified history",
         "noEnd": "Next reset not yet confirmed",
@@ -2201,7 +2239,7 @@
           "routerUpgradeRequired": "The Router must be upgraded before account reset periods can be used",
           "unsupported": "The account behind this Share does not support account reset periods",
           "ledgerCapacityLimit": "The quota ledger is full; no more account-cycle users can be added for now",
-          "ledgerUnavailable": "The quota ledger is unavailable; try again shortly",
+          "ledgerUnavailable": "The usage ledger needs review. Affected quota actions are paused.",
           "cycleConflict": "The account cycle changed; reopen and save again",
           "quotaExhausted": "This cycle's quota is used up",
           "unknown": "The account cycle is unavailable",

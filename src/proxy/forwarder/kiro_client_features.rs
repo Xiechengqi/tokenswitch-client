@@ -145,33 +145,10 @@ impl KiroFeatureReceipt {
         let stored = self.stored.clone();
         let model = self.model.clone();
         let usage = self.usage;
-        let supplemental = self.supplemental;
         let elapsed = self.started.elapsed().as_millis();
-        Some(tokio::spawn(async move {
-            let share = context.share_id.clone();
-            let email = context.user_email.clone();
-            let started = context.started_at_ms;
-            log_usage(&state, &stored, status, elapsed, model, usage, context).await;
-            if supplemental {
-                record_share_supplemental_usage(
-                    &state,
-                    share.as_deref(),
-                    email.as_deref(),
-                    started,
-                    usage,
-                )
-                .await;
-            } else {
-                record_share_invocation_result(
-                    &state,
-                    share.as_deref(),
-                    email.as_deref(),
-                    started,
-                    usage,
-                )
-                .await;
-            }
-        }))
+        Some(tokio::spawn(self.state.track_usage_finalizer(async move {
+            log_invocation_usage(&state, &stored, status, elapsed, model, usage, context).await;
+        })))
     }
 
     async fn finish(&mut self, status: u16) -> Result<(), ProxyError> {

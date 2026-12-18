@@ -2171,6 +2171,44 @@
         "equivalentAmount": "{{amount}} 相当"
       },
       "accountReset": {
+        "cycleConfirmed": "期間を確認済み",
+        "cycleWaiting": "期間の確認待ち",
+        "cycleUnknown": "期間は未確認",
+        "cause": {
+          "store": "ストレージを検証できません。管理者にクライアントログの確認を依頼してください。",
+          "write": "使用量の保存を確認できていません。",
+          "conflict": "同じリクエストの計量記録が一致しません。",
+          "provenance": "リクエストの帰属が不明です。管理者にアカウントと権限の確認を依頼してください。",
+          "counters": "確定済みの使用量を Share 累計に反映中です。",
+          "projection": "現在の期間の使用量を再計算する必要があります。",
+          "conversion": "上限の単位換算に必要な料金記録がありません。",
+          "integrity": "利用台帳の整合性チェックに失敗しました。管理者による確認が必要です。"
+        },
+        "lastKnown": "保存された期間",
+        "recovering": "利用記録を照合中です。一部の操作を停止しています。",
+        "needsReview": "利用記録に確認が必要な項目が {{issues}} 件あります。関連する操作を停止しています。",
+        "checkDetails": "初回検出 {{time}} · 確認 {{attempts}} 回",
+        "nextCheck": "次回の自動確認 {{time}}",
+        "recheck": "再確認",
+        "checking": "確認中…",
+        "resync": "再同期",
+        "reviewTitle": "累計使用量を照合",
+        "totalChange": "Share 累計は {{before}} から {{after}} トークンになります。上限に達すると Share は無効になります。",
+        "reviewHint": "中断したリクエストの確定済み使用量を確認します。Share とユーザーの累計のみを修正し、期間内使用量とドル換算額は維持します。",
+        "checkTotals": "差分を確認",
+        "applyTotals": "修正を確定",
+        "reviewFailed": "データの変更または確認失敗のため、再度プレビューしてください。",
+        "blocked": {
+          "coverage": "履歴が不足しているため安全に修正できません。",
+          "unresolved": "未確認の計量記録があります。",
+          "baseline": "手動調整、レンタル、他の上限設定は個別に確認してください。",
+          "mismatch": "中断したリクエストでは差分を説明できないため、累計を維持しました。"
+        },
+        "review": {
+          "matched": "累計は一致しています。",
+          "ready": "{{users}} 人の {{requests}} 件で、累計に {{tokens}} トークンを追加します。",
+          "applied": "累計に {{tokens}} トークンを追加しました。"
+        },
         "label": "アカウントのリセット周期",
         "pending": "アカウント周期・履歴の確認待ち",
         "noEnd": "次回リセットは未確認",
@@ -2194,7 +2232,7 @@
           "routerUpgradeRequired": "アカウントリセット周期を使うには Router のアップグレードが必要です",
           "unsupported": "この Share のアカウントはアカウントリセット周期に対応していません",
           "ledgerCapacityLimit": "クォータ台帳が上限に達したため、アカウント周期のユーザーは追加できません",
-          "ledgerUnavailable": "クォータ台帳が一時的に利用できません。しばらくしてから再試行してください",
+          "ledgerUnavailable": "利用記録の確認が必要です。関連する操作を停止しました。",
           "cycleConflict": "アカウント周期が変わりました。開き直してから保存してください",
           "quotaExhausted": "この周期のクォータを使い切りました",
           "unknown": "アカウント周期は利用できません",

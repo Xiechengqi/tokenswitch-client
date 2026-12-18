@@ -2171,6 +2171,44 @@
         "equivalentAmount": "{{amount}} 等值"
       },
       "accountReset": {
+        "cycleConfirmed": "週期已確認",
+        "cycleWaiting": "等待確認週期",
+        "cycleUnknown": "尚未確認週期",
+        "cause": {
+          "store": "無法驗證本機儲存，請由管理員檢查用戶端記錄。",
+          "write": "請求用量尚未確認寫入。",
+          "conflict": "同一請求的計量記錄不一致。",
+          "provenance": "請求歸屬有衝突，請由管理員核對帳號與授權。",
+          "counters": "有已結算的用量等待計入 Share 累計。",
+          "projection": "需要重新計算目前週期用量。",
+          "conversion": "缺少額度單位換算所需的計價記錄。",
+          "integrity": "額度帳本未通過完整性檢查，請由管理員核對。"
+        },
+        "lastKnown": "已儲存的週期",
+        "recovering": "正在核對額度帳本，部分額度操作暫時無法使用。",
+        "needsReview": "額度帳本有 {{issues}} 項異常需要核對，相關額度操作已暫停。",
+        "checkDetails": "首次發現於 {{time}}，已檢查 {{attempts}} 次",
+        "nextCheck": "下次自動檢查 {{time}}",
+        "recheck": "重新檢查",
+        "checking": "檢查中…",
+        "resync": "重新同步",
+        "reviewTitle": "核對歷史累計用量",
+        "totalChange": "Share 累計用量從 {{before}} 變為 {{after}} Token。達到總上限後，Share 將停用。",
+        "reviewHint": "檢查已結算的中斷請求。校正只影響 Share 和使用者累計 Token，保留週期用量與美元結算。",
+        "checkTotals": "預覽差額",
+        "applyTotals": "確認校正",
+        "reviewFailed": "資料已變更或核對失敗，請重新預覽。",
+        "blocked": {
+          "coverage": "歷史涵蓋範圍不足，無法安全校正。",
+          "unresolved": "存在未確認的計量記錄，暫時無法校正。",
+          "baseline": "涉及人工調整、市場租約或其他額度政策，需人工核對。",
+          "mismatch": "現有差額無法完全由中斷請求解釋，已保留原值。"
+        },
+        "review": {
+          "matched": "累計用量一致，無需校正。",
+          "ready": "涉及 {{users}} 位使用者的 {{requests}} 筆請求，累計用量將增加 {{tokens}} Token。",
+          "applied": "已校正累計用量，增加 {{tokens}} Token。"
+        },
         "label": "帳號重置週期",
         "pending": "等待帳號週期 / 完整歷史",
         "noEnd": "下次重置待確認",
@@ -2194,7 +2232,7 @@
           "routerUpgradeRequired": "Router 版本過舊，升級後才能使用帳號重置週期",
           "unsupported": "此 Share 綁定的帳號不支援帳號重置週期",
           "ledgerCapacityLimit": "額度帳本已達容量上限，暫不能新增帳號週期使用者",
-          "ledgerUnavailable": "額度帳本暫不可用，請稍後重試",
+          "ledgerUnavailable": "額度帳本需要核對，相關額度操作已暫停",
           "cycleConflict": "帳號週期已變化，請重新開啟後再儲存",
           "quotaExhausted": "本週期額度已用盡",
           "unknown": "帳號週期暫不可用",
