@@ -2,7 +2,8 @@ import { ClaudeIcon, CodexIcon, GeminiIcon } from "@/components/BrandIcons";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { agentClientDisplayName } from "@/lib/agentClients";
 // Unmodified microsoft/FreeHand favicon (MIT), see docs/legal/third-party-notices.md.
-import FreeHandSvg from "../../../assets/third-party/readme-icons/freehand.svg?url";
+// Vite only serves files inside web-src, so the Web copy lives with the other marks.
+import FreeHandSvg from "@/icons/extracted/freehand.svg?url";
 
 export function AgentMark({ family }: { family: string }) {
   switch (family) {

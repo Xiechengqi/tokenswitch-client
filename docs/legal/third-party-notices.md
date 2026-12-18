@@ -43,8 +43,9 @@ The exact WorkBuddy package version is not established. WorkBuddy has an added
 viewBox; neither asset requires a runtime fetch from the reference repository.
 Brand names and logos remain trademarks of their respective owners.
 
-The FreeHand mark in `assets/third-party/readme-icons/freehand.svg`, used by the
-Web application and the README exporter, is an unmodified copy of
+The FreeHand mark in `assets/third-party/readme-icons/freehand.svg` (README
+exporter) and its identical Web copy `web-src/src/icons/extracted/freehand.svg`
+is an unmodified copy of
 `src/freehand/web/favicon.svg` from microsoft/FreeHand (commit `f0e2395f46d0`),
 Copyright (c) Microsoft Corporation, used under the MIT License. Its hash is in
 `SOURCE_PROVENANCE.json` (`freehand-product-icon`).

@@ -68,7 +68,7 @@
       "path": "src/freehand/web/favicon.svg",
       "license": "MIT",
       "copyright": "Copyright (c) Microsoft Corporation",
-      "scope": ["assets/third-party/readme-icons/freehand.svg"],
+      "scope": ["assets/third-party/readme-icons/freehand.svg", "web-src/src/icons/extracted/freehand.svg"],
       "technicalInput": false,
       "notice": "docs/legal/third-party-notices.md",
       "icons": {
