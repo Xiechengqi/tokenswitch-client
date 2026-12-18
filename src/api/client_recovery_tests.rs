@@ -1,7 +1,7 @@
 // Included in api::grok_catalog_provider_tests to reuse the isolated API fixture.
 
 #[tokio::test]
-async fn identity_recovery_keeps_local_login_available_and_bootstrap_closed() {
+async fn identity_recovery_keeps_local_api_token_login_and_bootstrap_closed() {
     let state = catalog_test_state("identity-recovery-login");
     let mut config = crate::domain::settings::config::ServerConfig::from_router_setup(
         crate::domain::settings::config::SetupInput {
@@ -14,6 +14,8 @@ async fn identity_recovery_keeps_local_login_available_and_bootstrap_closed() {
     )
     .unwrap();
     config.client.tunnel_status = Some("claim_conflict".into());
+    // Clients have no local password; the local API token is the local login.
+    config.set_api_token("existing-local-api-token").unwrap();
     state.replace_config(config).await.unwrap();
     let before = state.config_snapshot().await;
     let app = app_router(state.clone());
@@ -64,7 +66,7 @@ async fn identity_recovery_keeps_local_login_available_and_bootstrap_closed() {
                 .uri("/api/auth/login")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({"password":"existing-password-123"}).to_string(),
+                    json!({"method":"api_token","apiToken":"existing-local-api-token"}).to_string(),
                 ))
                 .unwrap(),
         )
@@ -72,7 +74,7 @@ async fn identity_recovery_keeps_local_login_available_and_bootstrap_closed() {
         .unwrap();
     assert_eq!(login.status(), StatusCode::OK);
     let after = state.config_snapshot().await;
-    assert_eq!(before.auth.password_hash, after.auth.password_hash);
+    assert_eq!(before.auth.api_token_hash, after.auth.api_token_hash);
     assert_eq!(before.owner.email, after.owner.email);
     assert_eq!(
         before.client.tunnel_subdomain,
