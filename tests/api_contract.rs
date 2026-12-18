@@ -12995,10 +12995,12 @@ fn test_state_with_external_web_dist() -> ServerState {
 const TEST_API_TOKEN: &str = "contract-local-api-token";
 
 async fn seed_local_api_token(state: &ServerState) {
-    let mut config = state.config_snapshot().await;
-    assert!(config.auth.password_hash.is_none());
-    config.set_api_token(TEST_API_TOKEN).unwrap();
-    state.replace_config(config).await.unwrap();
+    assert!(state.config_snapshot().await.auth.password_hash.is_none());
+    state.install_local_api_token(TEST_API_TOKEN).await.unwrap();
+    assert!(state
+        .config_snapshot()
+        .await
+        .verify_api_token(TEST_API_TOKEN));
 }
 async fn setup_and_login(app: &Router, state: &ServerState) -> String {
     let response = app

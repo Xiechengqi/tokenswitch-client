@@ -8127,6 +8127,21 @@ impl ServerStateInner {
         .await?
     }
 
+    /// Store a local API token outside the Web flow, for operator tooling and
+    /// integration tests. `replace_config` keeps the current credentials once
+    /// the Client is initialized, and the Web route needs an existing session.
+    #[doc(hidden)]
+    pub async fn install_local_api_token(&self, api_token: &str) -> anyhow::Result<()> {
+        let mut hashed = self.config.read().await.clone();
+        hashed.set_api_token(api_token)?;
+        let hash = hashed.auth.api_token_hash;
+        self.mutate_config_immediate(move |config| {
+            config.auth.api_token_hash = hash;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn replace_config(&self, mut config: ServerConfig) -> anyhow::Result<()> {
         let _commit = self.config_persistence.gate.lock().await;
         let current = self.config.read().await.clone();
