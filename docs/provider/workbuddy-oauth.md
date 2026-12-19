@@ -201,3 +201,5 @@ Responses 工具桥接支持 namespace 内混合 function/custom：custom 使用
 双产品×双站点×三 App 的生产准备/native-send 反例旧实现各发出 1 次旧生成，修复后均为零；最新默认值重新准备后可正常发送。6 项本轮回归及 260 项 Buddy 回归、2207 项后端审计和严格 all-target Clippy 通过；这组新反例不冒充完整 Router ingress 验证或厂商接受性。范围与摘要见 [R6 证据](../../assets/contract/r6-buddy.json) 和[增强总账 §24](../history/provider-enhancement-ledger.md#enhance-r6-implementation-20261127)。
 
 身份差分 BD-02 保留受审 CLI 2.142.0：Hub CLI 2.168.2 与 cli2api CLI 2.176.0 对 conversation-request/root 的关系有冲突，缺独立同版本/产品/站点的接受证据，未组合升级请求头。默认推理仍始终使用绑定目录的默认值，不从会话头推断历史存储、缓存或延迟收益；不扩展产品/站点/账号权限。
+
+2026-12-19 起，`X-Conversation-ID` 改为按会话固定，conversation-request、message 和 root 的关系仍保持 2.142.0 原样。依据是测试 Share 上实测的 1% 命中率与两个参考实现的会话语义，见 [前缀缓存](codebuddy-oauth.md#2026-12-19-前缀缓存中途指令与会话-id)。

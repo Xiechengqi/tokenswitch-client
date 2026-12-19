@@ -7,6 +7,7 @@ use crate::proxy::request_timing::TimingResult;
 use bytes::Bytes;
 use rand::RngCore;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::request_memory::{
     retained_json_bytes, RequestMemoryBudget, RequestMemoryComponent, RequestMemoryReservation,
@@ -22,6 +23,88 @@ const MAX_AGGREGATE_BYTES: usize = 64 * 1024 * 1024;
 pub fn random_codebuddy_request_id() -> String {
     let mut bytes = [0_u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
+    uuid_v4_string(bytes)
+}
+
+/// The Buddy gateway keys its prompt cache on `X-Conversation-ID`, and the
+/// official clients keep one ID for a whole session. A fresh ID per request
+/// starts a new upstream conversation every turn. Derive it from the caller's
+/// session (Codex/FreeHand `prompt_cache_key`, Claude Code session) or, when
+/// none is sent, from the conversation's opening system and user text. The
+/// bound account and the caller (Share and user) are part of the seed, so one
+/// session never shares an ID across accounts or Share tenants. With nothing
+/// to derive from, the ID stays random.
+pub fn buddy_conversation_id(
+    account_uid: &str,
+    tenant: Option<&str>,
+    session_id: Option<&str>,
+    payload: &Value,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"buddy-conversation\0");
+    hasher.update(account_uid.as_bytes());
+    hasher.update(b"\0tenant\0");
+    hasher.update(tenant.unwrap_or_default().as_bytes());
+    if let Some(session) = session_id
+        .map(str::trim)
+        .filter(|session| !session.is_empty())
+    {
+        hasher.update(b"\0session\0");
+        hasher.update(session.as_bytes());
+    } else if !hash_buddy_opening(&mut hasher, payload) {
+        return random_codebuddy_request_id();
+    }
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid_v4_string(bytes)
+}
+
+/// Hash the first system and the first user message text: stable for every
+/// turn of one conversation, since later turns only append. Returns false when
+/// there is no user text to identify the conversation by.
+fn hash_buddy_opening(hasher: &mut Sha256, payload: &Value) -> bool {
+    let Some(messages) = payload.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    let first = |role: &str| {
+        messages
+            .iter()
+            .find(|message| message.get("role").and_then(Value::as_str) == Some(role))
+            .and_then(|message| message.get("content"))
+    };
+    let user = buddy_content_texts(first("user"));
+    if user.iter().all(|text| text.trim().is_empty()) {
+        return false;
+    }
+    for (label, parts) in [
+        (
+            &b"\0opening-system"[..],
+            buddy_content_texts(first("system")),
+        ),
+        (&b"\0opening-user"[..], user),
+    ] {
+        hasher.update(label);
+        for part in parts {
+            hasher.update(b"\0");
+            hasher.update(part.as_bytes());
+        }
+    }
+    true
+}
+
+fn buddy_content_texts(content: Option<&Value>) -> Vec<&str> {
+    match content {
+        Some(Value::String(text)) => vec![text.as_str()],
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn uuid_v4_string(mut bytes: [u8; 16]) -> String {
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!(
@@ -1661,6 +1744,55 @@ mod tests {
 
     fn chunk(value: Value) -> Bytes {
         Bytes::from(format!("data: {value}\n\n"))
+    }
+
+    #[test]
+    fn buddy_conversation_id_is_stable_per_session_and_account() {
+        let first = json!({"messages":[
+            {"role":"system","content":"base"},
+            {"role":"user","content":[{"type":"text","text":"task"}]}
+        ]});
+        let mut later = first.clone();
+        later["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"step"}),
+            json!({"role":"user","content":"more"}),
+        ]);
+
+        let session = buddy_conversation_id("uid-a", None, Some("session-1"), &first);
+        assert_eq!(
+            session,
+            buddy_conversation_id("uid-a", None, Some("session-1"), &later)
+        );
+        assert_eq!(session.len(), 36);
+        assert_eq!(session.as_bytes()[14], b'4');
+        assert_ne!(
+            session,
+            buddy_conversation_id("uid-b", None, Some("session-1"), &first)
+        );
+        assert_ne!(
+            session,
+            buddy_conversation_id("uid-a", None, Some("session-2"), &first)
+        );
+        // Two Share tenants on one account never share a conversation.
+        assert_ne!(
+            buddy_conversation_id("uid-a", Some("share-1\0a@example.com"), None, &first),
+            buddy_conversation_id("uid-a", Some("share-1\0b@example.com"), None, &first)
+        );
+
+        // Without a session hint the opening system and user text identify it.
+        let opening = buddy_conversation_id("uid-a", None, Some("  "), &first);
+        assert_eq!(opening, buddy_conversation_id("uid-a", None, None, &later));
+        assert_ne!(opening, session);
+        let mut other = first.clone();
+        other["messages"][1]["content"] = json!("another task");
+        assert_ne!(opening, buddy_conversation_id("uid-a", None, None, &other));
+
+        // Nothing to derive from: a fresh ID each time.
+        let empty = json!({"messages":[{"role":"system","content":"base"}]});
+        assert_ne!(
+            buddy_conversation_id("uid-a", None, None, &empty),
+            buddy_conversation_id("uid-a", None, None, &empty)
+        );
     }
 
     #[test]

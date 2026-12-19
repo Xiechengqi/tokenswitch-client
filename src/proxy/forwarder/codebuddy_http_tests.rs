@@ -1272,8 +1272,11 @@ fn assert_generation_identity(observation: &CodeBuddyRequestObservation, site: C
         .get("authorization")
         .is_some_and(|value| value.starts_with("Bearer ")));
     let request_id = observation.headers.get("x-request-id").unwrap();
+    // One conversation keeps one ID across requests; see buddy_conversation_id.
+    let conversation_id = observation.headers.get("x-conversation-id").unwrap();
+    assert_eq!(conversation_id.len(), 36);
+    assert_eq!(conversation_id.as_bytes()[14], b'4');
     for header in [
-        "x-conversation-id",
         "x-conversation-request-id",
         "x-conversation-message-id",
         "x-root-request-id",

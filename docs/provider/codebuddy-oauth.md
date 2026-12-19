@@ -282,7 +282,7 @@ POST {endpoint}/v2/chat/completions
 | `User-Agent` | `CLI/{ver} CodeBuddy/{ver}` | 否 |
 | `X-Enterprise-Id` | 企业账号时携带 | 未测（个人账号） |
 
-会话类头（CLI 另发，非必需）：`X-Conversation-ID`、`X-Conversation-Request-ID`、`X-Conversation-Message-ID`、`X-Root-Request-ID`、`X-Agent-Intent: craft`、`X-Agent-Purpose: conversation`、`X-Agent-Type: main`、`X-IDE-Type/Name/Version`、`X-Private-Data: false`、`x-codebuddy-request: 1`，外加 stainless SDK 头（openai npm 6.25.0）与 B3 / traceparent 链路头。
+会话类头（CLI 另发，非必需；`X-Conversation-ID` 由 Server 按会话固定，见下文「前缀缓存」）：`X-Conversation-ID`、`X-Conversation-Request-ID`、`X-Conversation-Message-ID`、`X-Root-Request-ID`、`X-Agent-Intent: craft`、`X-Agent-Purpose: conversation`、`X-Agent-Type: main`、`X-IDE-Type/Name/Version`、`X-Private-Data: false`、`x-codebuddy-request: 1`，外加 stainless SDK 头（openai npm 6.25.0）与 B3 / traceparent 链路头。
 
 > **重要修正【D】**：国际版 CLI **完全不发送 `Referer` 或 `Origin`**。此前基于国内实现推测的 `origin_referer` 站点字段在国际侧没有依据，实现**不应**注入这两个头。**U9、U12 已关闭。**
 
@@ -1004,3 +1004,11 @@ deepseek harness 经 WorkBuddy OAuth Provider 的 OpenAI Chat 接口调用时，
 ## 2026-11-27 R6 prepared 目录围栏
 
 CodeBuddy 与 WorkBuddy 共用精确目录世代 lease：同 scope 的权威替换/撤权会阻止旧 prepared 请求继续发包，当前新鲜结果不依赖可选 payload 缓存留存。相同内容刷新、TTL、缓存淘汰/预算拒绝、ABA 与已观察 usage 的政策见 [WorkBuddy 合同](workbuddy-oauth.md#2026-11-27-r6-目录世代与发送围栏)。本轮保留受审 CLI 2.142.0 身份与目录默认 reasoning，未移植新版参考的冲突 turn/root 头关系或增加账号/产品/站点 fallback。离线证明与历史真实抓包属于不同证据，见 [R6 证据](../../assets/contract/r6-buddy.json)。
+
+## 2026-12-19 前缀缓存：中途指令与会话 ID
+
+Buddy 模型把所有 system 消息并入开头的系统提示。客户端每轮追加的 developer 提示（如 FreeHand 状态行、Codex 会话中的 developer 项、Claude 中途 system）因此会改写提示开头，上游前缀缓存只能命中指令部分。测试 Share 上一次会话的命中率只有 1%。
+
+- 构建 Buddy 请求时，开头连续的 system/developer 保持为系统提示，之后的指令原位改为 user，正文包在 `<system-reminder>` 中。改写在指纹清洗之后进行，只取决于此前的消息，只追加的对话在上游仍只追加。
+- `X-Conversation-ID` 按会话固定：由绑定账号 UID、调用方所属 Share 与用户和调用方会话推导（`x-tokenswitch-session-id`、`prompt_cache_key`、Claude Code 会话），缺少会话线索时取开头的 system 与首条 user 文本，两者都缺时才随机。`X-Request-ID`、`X-Conversation-Request-ID`、`X-Conversation-Message-ID` 和 `X-Root-Request-ID` 仍按请求随机生成。
+- 证据与核对记录见 [协议证据](protocol-evidence.md#2026-12-19--buddy-上游前缀缓存中途指令与会话-id)。

@@ -15,6 +15,7 @@ mod images;
 mod prompt_compat;
 mod reasoning;
 mod resident;
+mod system_turns;
 
 pub(crate) use claude::transform_buddy_claude_request;
 pub(crate) use codex::{normalize_buddy_codex_instructions, validate_buddy_response_history};
@@ -889,6 +890,15 @@ pub fn build_codebuddy_payload(
     }
     repair_codebuddy_tool_history(messages)?;
     messages.retain(codebuddy_message_is_semantic);
+    // Buddy models fold every system message into the leading prompt, so a
+    // later note would rewrite the cached prefix on every turn.
+    let demoted = system_turns::demote_interleaved_system_messages(messages);
+    if demoted > 0 {
+        tracing::debug!(
+            demoted,
+            "Buddy interleaved system messages sent as user turns to keep the prompt cache prefix"
+        );
+    }
     if messages
         .first()
         .and_then(|message| message.get("role"))
@@ -2123,6 +2133,34 @@ mod tests {
             .unwrap();
             assert_eq!(payload["tool_choice"], choice);
         }
+    }
+
+    #[test]
+    fn buddy_payload_sends_interleaved_developer_notes_as_user_turns() {
+        // FreeHand appends a developer status line after every turn. Buddy
+        // models fold system messages into the leading prompt, so a later one
+        // must reach the wire as a user turn at the same position.
+        let input = json!({
+            "messages": [
+                {"role":"system","content":"base"},
+                {"role":"user","content":"task"},
+                {"role":"assistant","content":null,
+                 "tool_calls":[{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call_a","content":"done"},
+                {"role":"developer","content":"[harness] turn 1"}
+            ],
+            "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
+        });
+        let payload = build_codebuddy_payload(&input, "default-model", &text_capability()).unwrap();
+        let messages = payload["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "base");
+        assert_eq!(messages[4]["role"], "user");
+        assert_eq!(
+            messages[4]["content"],
+            "<system-reminder>\n[harness] turn 1\n</system-reminder>"
+        );
     }
 
     #[test]

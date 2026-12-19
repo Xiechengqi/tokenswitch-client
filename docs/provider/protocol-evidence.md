@@ -1,5 +1,14 @@
 # Protocol evidence policy
 
+## 2026-12-19 · Buddy 上游前缀缓存：中途指令与会话 ID
+
+- 测试 Router 的 WorkBuddy Share 上，FreeHand（`openai-responses`，`deepseek-v4-pro`）87 次调用累计输入 2217 万 token，缓存命中仅 1%。FreeHand 本地 trace 显示请求只追加、前缀稳定，并发送 `prompt_cache_key`。
+- 每次的 `cached_tokens` 约等于 512 加上 55 乘以此前累计的 `[harness]` developer 条数，相关性覆盖 97 条。这说明 Buddy 模型把全部 system 消息并入开头的系统提示：每轮新增的一条插在已缓存的指令之后，其后的整段对话都按新输入计费。
+- 只读核对 `zen-gate@58fa1b7bd986` 的 `internal/lane/workbuddy.go`（`wbConversationID`：同一会话须保持同一 `X-Conversation-ID` 才能命中上游前缀缓存）和 `magpie@1fb7b5db4c68` 的 `internal/gateway/workbuddy_session_test.go`（官方客户端每个会话保持一个 `X-Conversation-ID`，请求和消息 ID 按轮变化）。修复前 Server 每个请求随机生成该 ID。
+- [中途指令改写](../../src/proxy/codebuddy_runtime/system_turns.rs)：开头连续的 system/developer 保持为系统提示。第一条非指令消息之后的指令在原位改为 user，正文包在 `<system-reminder>` 中。改写只取决于此前的消息，只追加的对话在上游仍只追加。指纹清洗先于改写执行。
+- [会话 ID](../../src/proxy/codebuddy.rs)：由绑定账号 UID、调用方所属 Share 与用户，加上调用方会话（`x-tokenswitch-session-id`、Codex/FreeHand 的 `prompt_cache_key`、Claude Code 会话）推导。无会话线索时改用开头的 system 与首条 user 文本，两者都缺时仍随机。其余请求、消息和根 ID 仍按请求随机。
+- 本地用例覆盖改写位置、图片块、只追加不变性和会话 ID 的稳定与隔离。真实上游命中率提升仍待部署后用同一 Share 复测，记为 `live_pending`。
+
 ## 2026-12-17 · 固定 OpenAI API Key 的 Responses、缓存和后台任务
 
 - 以 [OpenAI 模型卡片](https://developers.openai.com/api/docs/models/gpt-6.3-astra)、[函数调用](https://developers.openai.com/api/docs/guides/function-calling)、[Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)、[WebSocket](https://developers.openai.com/api/docs/guides/websocket-mode) 和 [Background mode](https://developers.openai.com/api/docs/guides/background) 描述公开接口。模型卡片给出协议能力，具体 Key 能否调用仍由项目授权、Share 权限和上游响应决定。5.5 Pro 的非流式限制见[模型卡片](https://developers.openai.com/api/docs/models/gpt-5.5-pro)。

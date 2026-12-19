@@ -22872,6 +22872,13 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
             .await
             .map_err(value_quota_proxy_error)?;
         let mut raw_usage = StreamUsageAccumulator::default();
+        // Scope the upstream conversation to the caller so Share tenants on
+        // one account never share an X-Conversation-ID.
+        let conversation_tenant = format!(
+            "{}\0{}",
+            request_context.share_id.as_deref().unwrap_or_default(),
+            request_context.user_email.as_deref().unwrap_or_default()
+        );
         let wire = match send_codebuddy_generation(
             &state,
             &execution,
@@ -22880,6 +22887,10 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
             request_memory.as_ref(),
             value_attempt_guard.as_ref(),
             &mut raw_usage,
+            (
+                Some(&conversation_tenant),
+                request_context.session_id.as_deref(),
+            ),
         )
         .await
         {
@@ -23214,6 +23225,7 @@ async fn send_codebuddy_generation(
     request_memory: Option<&RequestMemoryBudget>,
     value_attempt_guard: Option<&crate::state::ValueAttemptGuard>,
     raw_usage: &mut StreamUsageAccumulator,
+    conversation: (Option<&str>, Option<&str>),
 ) -> Result<PreparedCodeBuddyWireResponse, CodeBuddyForwardAttemptError> {
     if !runtime.catalog.admits_generation(
         &runtime.scope,
@@ -23260,11 +23272,15 @@ async fn send_codebuddy_generation(
     })?;
     debug_assert_eq!(body.len(), serialized_body_bytes);
     let request_id = super::codebuddy::random_codebuddy_request_id();
+    let (tenant, session_id) = conversation;
+    let conversation_id =
+        super::codebuddy::buddy_conversation_id(&profile.uid, tenant, session_id, payload);
     let target_headers = super::buddy_wire::generation_headers(
         execution.stored.provider_type,
         profile,
         &runtime.access_token,
         &request_id,
+        &conversation_id,
     )
     .map_err(|message| CodeBuddyForwardAttemptError::Proxy(ProxyError::bad_request(message)))?;
     let target_header_bytes = target_headers.iter().fold(

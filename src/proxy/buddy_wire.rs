@@ -13,6 +13,7 @@ pub(super) fn generation_headers(
     profile: &CodeBuddyAccountProfile,
     access_token: &str,
     request_id: &str,
+    conversation_id: &str,
 ) -> Result<Vec<(String, String)>, String> {
     let identity = buddy_product_policy(product, profile.site)?.client_identity;
     let mut headers = vec![
@@ -27,7 +28,7 @@ pub(super) fn generation_headers(
         ("x-product".to_string(), "SaaS".to_string()),
         ("x-requested-with".to_string(), "XMLHttpRequest".to_string()),
         ("x-request-id".to_string(), request_id.to_string()),
-        ("x-conversation-id".to_string(), request_id.to_string()),
+        ("x-conversation-id".to_string(), conversation_id.to_string()),
         (
             "x-conversation-request-id".to_string(),
             request_id.to_string(),

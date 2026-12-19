@@ -82,6 +82,7 @@ async fn buddy_r6_prepared_catalog_change_sends_no_generation(change: &str) {
                     None,
                     None,
                     &mut usage,
+                    (None, None),
                 )
                 .await;
                 assert_eq!(fixture.count(&fixture.generation_requests), 0,
@@ -108,6 +109,7 @@ async fn buddy_r6_prepared_catalog_change_sends_no_generation(change: &str) {
                         None,
                         None,
                         &mut usage,
+                        (None, None),
                     )
                     .await;
                     assert!(
