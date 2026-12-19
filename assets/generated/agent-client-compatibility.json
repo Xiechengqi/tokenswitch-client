@@ -583,6 +583,48 @@
       "familyId": "family.devin_oauth",
       "providerType": "devin_oauth",
       "app": "codex",
+      "protocol": "responses",
+      "client": "codex",
+      "clientVersion": "0.177.3",
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-19",
+      "capabilities": [
+        "basic_generation",
+        "tool_calling",
+        "tool_result",
+        "multi_turn"
+      ],
+      "publicLimitations": {
+        "en": "Signed fixtures only. Content-policy acceptance of the rewritten approval template is live pending.",
+        "zh": "仅签名 fixture 证据，改写后审批模板的真实上游接受性待验收。"
+      }
+    },
+    {
+      "familyId": "family.devin_oauth",
+      "providerType": "devin_oauth",
+      "app": "codex",
+      "protocol": "responses",
+      "client": "grok",
+      "clientVersion": "0.1.80",
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-19",
+      "capabilities": [
+        "model_catalog",
+        "basic_generation",
+        "streaming",
+        "reasoning"
+      ],
+      "publicLimitations": {
+        "en": "Signed fixtures only. Real Grok Shell discovery, tools and interruption behavior are live pending.",
+        "zh": "仅签名 fixture 证据，真实 Grok Shell 的发现、工具与中断行为待验收。"
+      }
+    },
+    {
+      "familyId": "family.devin_oauth",
+      "providerType": "devin_oauth",
+      "app": "codex",
       "protocol": "chat",
       "client": "codebuddy",
       "clientVersion": "2.191.1",
@@ -828,5 +870,5 @@
       }
     }
   ],
-  "catalogVersion": "ab54fa66358c6f81b112113b808fc7227c0c546b3071049ae85a0ce04d64ef76"
+  "catalogVersion": "c6e3088f94e04236f1805acf6a1867ac556dcbc24eb557c8137449186de68caa"
 }

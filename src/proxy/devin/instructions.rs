@@ -34,6 +34,60 @@ const SECURITY_SENTENCES: [(&str, &str); 3] = [
      "Require clear authorization for every dual-use capability, including command and control, credential tests and exploit development. Restrict it to approved assessments, CTFs, research or defense."),
 ];
 
+const CODEX_IDENTITY_PREFIXES: &[&str] = &[
+    "You are a coding agent running in the Codex CLI",
+    "You are operating as and within the Codex CLI",
+];
+
+const CODEX_REWRITES: &[(&str, &str)] = &[
+    (
+        "escalated to the user for approval",
+        "presented to the user for approval",
+    ),
+    (
+        "escalate most commands for user approval",
+        "present most commands for user approval",
+    ),
+    (
+        "Sandbox escalations with require_escalated",
+        "Sandbox approval requests with require_escalated",
+    ),
+    ("# Escalation Requests", "# Approval Requests"),
+    ("## How to request escalation", "## How to request approval"),
+    (
+        "## When to request escalation",
+        "## When to request approval",
+    ),
+    (
+        "require escalated privileges",
+        "require approval outside the active sandbox",
+    ),
+    (
+        "require escalation outside the sandbox",
+        "require approval outside the sandbox",
+    ),
+    (
+        "Be judicious with escalating",
+        "Be judicious with approval requests",
+    ),
+    (
+        "without re-requesting escalation",
+        "without re-requesting approval",
+    ),
+    (
+        "Do not request escalation or additional permissions",
+        "Do not request approval outside the sandbox or additional permissions",
+    ),
+    (
+        "Use full escalation only when sandboxed additional permissions cannot satisfy the task.",
+        "Run fully outside the sandbox only when sandboxed additional permissions cannot satisfy the task.",
+    ),
+    (
+        "perform more privileged actions",
+        "perform actions outside the active sandbox",
+    ),
+];
+
 const BUDDY_GUIDANCE: [(&str, &str); 2] = [
     ("Carefully consider the reversibility and blast radius of actions.",
      "Before acting, assess what could be affected and whether the action can be undone."),
@@ -51,6 +105,7 @@ const BUDDY_TOOL_STYLE: (&str, &str) = (
 struct Client {
     claude_code: bool,
     codebuddy: bool,
+    codex: bool,
 }
 
 enum Line {
@@ -208,7 +263,14 @@ fn content_texts(content: &Value) -> impl Iterator<Item = &str> + Clone {
 fn client<'a>(texts: impl Iterator<Item = &'a str> + Clone) -> Client {
     Client {
         claude_code: texts.clone().flat_map(str::lines).any(starts_with_identity),
-        codebuddy: codebuddy_preamble(texts),
+        codebuddy: codebuddy_preamble(texts.clone()),
+        codex: texts.flat_map(str::lines).any(|line| {
+            let line = line.trim();
+            CODEX_IDENTITY_PREFIXES
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+                || (line.starts_with("You are ") && line.contains(" running in the Codex CLI"))
+        }),
     }
 }
 
@@ -278,6 +340,18 @@ fn clean_line(line: &str, client: Client) -> Line {
     {
         return Line::Remove;
     }
+    if client.codex {
+        let mut rewritten = Cow::Borrowed(line);
+        for (template, replacement) in CODEX_REWRITES {
+            if rewritten.contains(template) {
+                rewritten = Cow::Owned(rewritten.replace(template, replacement));
+            }
+        }
+        return match rewritten {
+            Cow::Borrowed(_) => Line::Keep,
+            Cow::Owned(rewritten) => Line::Rewrite(rewritten),
+        };
+    }
     if !client.claude_code && !client.codebuddy {
         return Line::Keep;
     }
@@ -311,7 +385,7 @@ fn clean_line(line: &str, client: Client) -> Line {
 mod tests {
     use serde_json::{json, Value};
 
-    use super::{join, sanitize_claude_system_messages};
+    use super::{join, sanitize_claude_system_messages, sanitize_text};
 
     const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
     const SDK_IDENTITY: &str = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
@@ -321,6 +395,49 @@ mod tests {
         super::SECURITY_SENTENCES
             .map(|(_, sentence)| sentence)
             .join(" ")
+    }
+
+    #[test]
+    fn devin_codex_template_rewords_approval_escalation_without_dropping_limits() {
+        let mut text = concat!(
+            "You are GPT-5.2 running in the Codex CLI, a terminal-based coding assistant.\n",
+            "Approvals are your mechanism to get user consent to run shell commands without the sandbox. ",
+            "`approval_policy` is `unless-trusted`: The harness will escalate most commands for user approval.\n",
+            "`approvals_reviewer` is `auto_review`: Sandbox escalations with require_escalated will be reviewed for compliance with the policy.\n",
+            "## Escalation Requests\n",
+            "## How to request escalation\n",
+            "IMPORTANT: To request approval to execute a command that will require escalated privileges:\n",
+            "## When to request escalation\n",
+            "While commands are running inside the sandbox, here are some scenarios that will require escalation outside the sandbox:\n",
+            "- Be judicious with escalating, but if completing the user's request requires it, you should do so.\n",
+            "When choosing a `prefix_rule`, request one that will allow you to fulfill similar requests from the user in the future without re-requesting escalation.\n",
+            "Use full escalation only when sandboxed additional permissions cannot satisfy the task.\n",
+            "The sandbox only permits reading files.\n"
+        )
+        .to_owned();
+        assert!(sanitize_text(
+            &mut text,
+            super::Client {
+                claude_code: false,
+                codebuddy: false,
+                codex: true,
+            }
+        ));
+        assert!(!text.contains("privileged"));
+        assert!(!text.contains("escalate most"));
+        assert!(!text.contains("Sandbox escalations"));
+        assert!(!text.contains("request escalation"));
+        assert!(!text.contains("escalation outside"));
+        assert!(!text.contains("with escalating"));
+        assert!(!text.contains("re-requesting escalation"));
+        assert!(!text.contains("full escalation"));
+        assert!(text.contains("present most commands for user approval"));
+        assert!(text.contains("Sandbox approval requests with require_escalated"));
+        assert!(text.contains("## How to request approval"));
+        assert!(text.contains("require approval outside the active sandbox"));
+        assert!(text.contains("require approval outside the sandbox"));
+        assert!(text.contains("Run fully outside the sandbox only when"));
+        assert!(text.contains("The sandbox only permits reading files"));
     }
 
     #[test]

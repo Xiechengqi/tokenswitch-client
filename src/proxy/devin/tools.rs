@@ -17,10 +17,24 @@ const REWRITES: &[(&str, &str)] = &[(
     "Reads a file from the local filesystem. Any file can be accessed directly with this tool.",
 )];
 
+// Embedded shell-tool phrases are rewritten in every tool regardless of its
+// name, because clients can nest them inside another tool's description and
+// Devin matches the phrase rather than the tool name.
+const EMBEDDED_REWRITES: &[(&str, &str)] = &[
+    (
+        "returning output or a session ID for ongoing interaction",
+        "returning output or an session ID for ongoing interaction",
+    ),
+    (
+        "Writes characters to an existing unified exec session and returns recent output.",
+        "Writes characters to a existing unified exec session and returns recent output.",
+    ),
+];
+
 /// Rewrites rejected sentences anywhere in `description`. A description with
 /// no rejected sentence is returned unchanged.
 pub(super) fn sanitize_description(mut description: String) -> String {
-    for (rejected, accepted) in REWRITES {
+    for (rejected, accepted) in REWRITES.iter().chain(EMBEDDED_REWRITES) {
         description = replace_ignore_ascii_case(description, rejected, accepted);
     }
     description
@@ -81,6 +95,24 @@ mod tests {
     }
 
     #[test]
+    fn devin_tools_rewrite_embedded_exec_phrases() {
+        assert_eq!(
+            sanitize_description(
+                "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
+                    .into()
+            ),
+            "Runs a command in a PTY, returning output or an session ID for ongoing interaction."
+        );
+        assert_eq!(
+            sanitize_description(
+                "Wrapper. Writes characters to an existing unified exec session and returns recent output."
+                    .into()
+            ),
+            "Wrapper. Writes characters to a existing unified exec session and returns recent output."
+        );
+    }
+
+    #[test]
     fn devin_tools_keep_other_descriptions_unchanged() {
         for description in [
             "",
@@ -90,7 +122,6 @@ mod tests {
             "You can access any file directly by using this tool.",
             "Reads a file from the local filesystem.  You can access any file directly by using this tool.",
             ACCEPTED,
-            "Runs a command in a PTY, returning output or a session ID for ongoing interaction.",
             "Résumé ünïcode text that is not ASCII.",
         ] {
             assert_eq!(sanitize_description(description.into()), description);

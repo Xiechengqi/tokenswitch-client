@@ -62,6 +62,60 @@
     {
       "providerType": "devin_oauth",
       "surface": "codex",
+      "client": "codex",
+      "clientVersion": "0.177.3",
+      "familyId": "family.devin_oauth",
+      "protocol": "responses",
+      "capabilities": ["basic_generation", "tool_calling", "tool_result", "multi_turn"],
+      "publicLimitations": {"en": "Signed fixtures only. Content-policy acceptance of the rewritten approval template is live pending.", "zh": "仅签名 fixture 证据，改写后审批模板的真实上游接受性待验收。"},
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-19",
+      "tests": [
+        "devin_codex_177_compatibility_filters_tools_media_and_orphan_results",
+        "devin_codex_template_rewords_approval_escalation_without_dropping_limits",
+        "devin_filters_codex_app_automation_update_tool",
+        "devin_filters_namespace_automation_before_tool_identity_conversion",
+        "devin_tools_rewrite_embedded_exec_phrases",
+        "devin_orphaned_tool_result_degrades_to_user_context",
+        "devin_user_media_drops_unsendable_parts_only_when_text_remains"
+      ],
+      "evidence": [
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "### Codex 0.177+ 与 Grok Shell 的 Devin 客户端边缘（2026-12-19）" }
+      ],
+      "limitations": {
+        "en": "Local signed fixtures cover automation filtering, template rewriting, embedded descriptions, orphan results and media degradation. No real CLI run or live upstream acceptance yet.",
+        "zh": "本地签名 fixture 覆盖 automation 过滤、模板改写、嵌入式描述、孤立结果与媒体降级；真实 CLI 运行和上游接受性待验收。"
+      }
+    },
+    {
+      "providerType": "devin_oauth",
+      "surface": "codex",
+      "client": "grok",
+      "clientVersion": "0.1.80",
+      "familyId": "family.devin_oauth",
+      "protocol": "responses",
+      "capabilities": ["model_catalog", "basic_generation", "streaming", "reasoning"],
+      "publicLimitations": {"en": "Signed fixtures only. Real Grok Shell discovery, tools and interruption behavior are live pending.", "zh": "仅签名 fixture 证据，真实 Grok Shell 的发现、工具与中断行为待验收。"},
+      "status": "partial",
+      "verificationLevel": "fixture_verified",
+      "verifiedAt": "2026-12-19",
+      "tests": [
+        "devin_grok_shell_responses_stream_uses_the_codex_surface",
+        "devin_signed_shares_use_account_catalog_and_generate_on_each_surface",
+        "grok_shell_catalog_uses_responses_backend_shape"
+      ],
+      "evidence": [
+        { "doc": "docs/provider/protocol-evidence.md", "heading": "### Codex 0.177+ 与 Grok Shell 的 Devin 客户端边缘（2026-12-19）" }
+      ],
+      "limitations": {
+        "en": "Catalog projection and one streaming lifecycle are fixture-verified. Tools, multi-turn, interruption and silence behavior need real client evidence.",
+        "zh": "目录投影与单次流式生命周期已通过 fixture 验证；工具、多轮、中断与静默行为仍需真实客户端证据。"
+      }
+    },
+    {
+      "providerType": "devin_oauth",
+      "surface": "codex",
       "client": "workbuddy",
       "clientVersion": "5.11.3",
       "familyId": "family.devin_oauth",

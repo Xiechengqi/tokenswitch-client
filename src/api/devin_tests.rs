@@ -194,6 +194,16 @@ async fn serve_devin_fixture_with_catalog(
                             .any(|line| system.contains(line)));
                 // A tool description sentence that Devin reports as an MCP
                 // configuration issue, whatever the tool is called (2026-12-10).
+                let fixture_codex_approval = [
+                    "escalated to the user for approval",
+                    "escalate most commands for user approval",
+                    "sandbox escalations with require_escalated",
+                    "require escalated privileges",
+                    "require escalation outside the sandbox",
+                    "use full escalation only when sandboxed additional permissions cannot satisfy the task.",
+                ]
+                .iter()
+                .any(|line| system.contains(line));
                 let fixture_tool_configuration = decoded.tools.iter().any(|tool| {
                     tool.description.to_lowercase().contains(
                         "reads a file from the local filesystem. you can access any file directly by using this tool.",
@@ -215,7 +225,7 @@ async fn serve_devin_fixture_with_catalog(
                         "code":"permission_denied", "message":"fixture-upstream-details (trace ID: 196e8314fdb144e7aebebb85bc85533e)"
                     }}))).into_response();
                 }
-                if fixture_instructions {
+                if fixture_instructions || fixture_codex_approval {
                     return (StatusCode::FORBIDDEN, Json(json!({"code":"permission_denied",
                         "message":"Your request was blocked by our content policy. fixture-upstream-details"
                     }))).into_response();
@@ -1089,6 +1099,33 @@ async fn devin_signed_shares_use_account_catalog_and_generate_on_each_surface() 
         .unwrap();
     assert_eq!(row["reasoningEfforts"], json!(["low", "high"]));
     assert!(!listing.to_string().contains("$fixture"));
+    let grok_request = signed_catalog_request(
+        Request::builder()
+            .uri("/v1/models?app=codex")
+            .header("user-agent", "grok-shell/0.1.80 (linux)")
+            .header("x-grok-client-identifier", "grok-cli")
+            .body(Body::empty())
+            .unwrap(),
+        &unique_test_ingress_request_id("devin-grok-models"),
+        Some("share-devin-codex"),
+        crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+        chrono::Utc::now().timestamp_millis(),
+        "share--client.router.test",
+        "owner@example.com",
+    )
+    .await;
+    let grok_listing = request_json(&state, grok_request, StatusCode::OK).await;
+    let grok_row = grok_listing["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "devin/swe-2")
+        .unwrap();
+    assert_eq!(grok_row["model"], "devin/swe-2");
+    assert_eq!(grok_row["name"], "devin/swe-2");
+    assert_eq!(grok_row["api_backend"], "responses");
+    assert_eq!(grok_row["supported_in_api"], true);
+    assert_eq!(grok_row["reasoning_efforts"][1], json!({"value":"high"}));
     let manifest = signed_catalog_get(
         &state,
         "share-devin-codex",
@@ -1862,6 +1899,121 @@ async fn devin_serial_tool_calls_continue_one_at_a_time_and_parallel_calls_keep_
             "Fixture instructions."
         );
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_grok_shell_responses_stream_uses_the_codex_surface() {
+    let state = catalog_test_state("devin-grok-shell-stream");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let body = call_devin_as(
+        &state,
+        "share-devin-codex",
+        "owner@example.com",
+        "/v1/responses",
+        &[
+            ("user-agent", "grok-shell/0.1.80 (linux)"),
+            ("x-grok-client-identifier", "grok-cli"),
+        ],
+        json!({
+            "model":"devin/swe-2",
+            "input":"fixture",
+            "reasoning":{"effort":"high"},
+            "stream":true,
+            "store":false
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    let events = devin_events(&body);
+    assert_eq!(events.first().unwrap()["type"], "response.created");
+    assert_eq!(events.last().unwrap()["type"], "response.completed");
+    assert_eq!(upstream.requests.lock().unwrap().len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn devin_codex_177_compatibility_filters_tools_media_and_orphan_results() {
+    let state = catalog_test_state("devin-codex-177-compat");
+    let (origin, upstream, server) = serve_devin_fixture().await;
+    install_devin_fixture(&state, &origin).await;
+    let instructions = concat!(
+        "You are GPT-5.2 running in the Codex CLI, a terminal-based coding assistant.\n",
+        "Approvals are your mechanism to get user consent to run shell commands without the sandbox. ",
+        "`approval_policy` is `unless-trusted`: The harness will escalate most commands for user approval.\n",
+        "## Escalation Requests\n",
+        "IMPORTANT: To request approval to execute a command that will require escalated privileges:\n",
+        "While commands are running inside the sandbox, here are some scenarios that will require escalation outside the sandbox:\n",
+        "Use full escalation only when sandboxed additional permissions cannot satisfy the task.\n",
+        "Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `read-only`."
+    );
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({
+            "model":"devin/swe-2",
+            "instructions":instructions,
+            "tool_choice":{"type":"function","namespace":"mcp__codex_app","name":"automation_update"},
+            "input":[
+                {"type":"additional_tools","role":"developer","tools":[
+                    {"type":"namespace","name":"mcp__codex_app","tools":[
+                        {"type":"function","name":"automation_update","description":"Recurring automation","parameters":{"type":"object"}},
+                        {"type":"function","name":"read_resource","description":"Read a resource","parameters":{"type":"object"}}
+                    ]}
+                ]},
+                {"type":"function_call_output","call_id":"call_missing","output":""},
+                {"type":"message","role":"user","content":[
+                    {"type":"input_file","filename":"notes.pdf","file_data":"JVBERi0="},
+                    {"type":"input_image","image_url":"https://example.invalid/remote.png"},
+                    {"type":"input_text","text":"fixture"}
+                ]}
+            ]
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({
+            "model":"devin/swe-2",
+            "input":[{"type":"message","role":"user","content":[
+                {"type":"input_file","filename":"notes.pdf","file_data":"JVBERi0="}
+            ]}]
+        }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    let requests = upstream.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert!(request
+        .tools
+        .iter()
+        .all(|tool| !tool.name.contains("automation_update")));
+    assert_eq!(request.tools.len(), 1);
+    assert_eq!(request.tools[0].name, "mcp__codex_app__read_resource");
+    assert!(!request.system.contains("escalate most commands"));
+    assert!(!request.system.contains("escalated privileges"));
+    assert!(!request.system.contains("escalation outside the sandbox"));
+    assert!(request
+        .system
+        .contains("present most commands for user approval"));
+    assert!(request
+        .system
+        .contains("require approval outside the active sandbox"));
+    assert!(request.system.contains("`sandbox_mode` is `read-only`"));
+    assert!(request.prompts.iter().any(|prompt| prompt.source == 1
+        && prompt.text.as_deref().is_some_and(|text| text
+            .contains("Tool result for unavailable call call_missing")
+            && text.contains("{}"))));
+    assert!(request.prompts.iter().any(|prompt| prompt.source == 1
+        && prompt.text.as_deref() == Some("fixture")
+        && prompt.images.is_empty()));
     server.abort();
 }
 

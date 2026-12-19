@@ -6,7 +6,10 @@ import { matrix, readmeAssets, replaceBlock } from "../generate-readme-compatibi
 import { compareReviews } from "./audit-provider-client-compatibility.mjs";
 
 const read = (name) => readFileSync(new URL("../../" + name, import.meta.url));
-const sample = catalog.entries.find((e) => e.familyId === "family.devin_oauth" && e.client === "codex");
+// Synthetic scenarios need a supported, non-fixture template row. Newer partial
+// reviews can sort ahead of it in the published catalog, so pin the status.
+const sample = catalog.entries.find((e) => e.familyId === "family.devin_oauth" && e.client === "codex"
+  && e.status === "supported");
 const data = (...entries) => ({ ...catalog, entries: entries.sort(compareReviews) });
 const row = (patch = {}) => ({ ...sample, ...patch });
 

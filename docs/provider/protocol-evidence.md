@@ -4302,6 +4302,22 @@ CodeBuddy CLI 2.191.2 经 Chat Completions 调用 Devin `swe-2-1-max`。一次�
 
 本地签名回归 `devin_codebuddy_chat_preserves_tools_and_round_trips_results` 和 `devin_codebuddy_guidance_respects_client_and_tool_policy` 检查上游请求和工具往返。测试环境采用 CLI 追加系统说明模拟不同版本，未部署本次 Client 构建。命中 [调试候选](../architecture/request-debug.md) 后仍需人工确认。
 
+### Codex 0.177+ 与 Grok Shell 的 Devin 客户端边缘（2026-12-19）
+
+只读核对 CLIProxyAPI 提交 `4bcc50d0f164888104a1b64a79bb95dd3a459965`（2026-12-18）的 `internal/runtime/executor/devin_executor.go`、`internal/translator/common/devin_tools.go` 与 `internal/client/grokbuild/`，并对照本机 Codex 0.177+ 二进制的模板字符串。以下为本项目吸收后的实现边界，全部只有本地签名 fixture 证据，未经真实 CLI 与真实 Devin 账号验收。
+
+**Codex App automation 工具的窄范围过滤。** 参考实现注释说明 Devin 把 `mcp__codex_app` 命名空间下的 `automation_update` 当作不支持的 MCP/automation 配置而拒绝整个请求。[请求策略](../../src/proxy/devin/request.rs) 在工具身份转换之前过滤：命名空间内的 `automation_update` 子工具、已扁平化的 `mcp__codex_app__automation_update` 及引用它的 `tool_choice` 一并移除，命名空间其余子工具（如 `read_resource`）保留；过滤只在整条命名空间变空时才删除整个命名空间声明。WorkBuddy/CodeBuddy 的裸 `automation_update` 不受影响，与既有证据一致。
+
+**嵌入式 shell 工具描述的短语改写。** 参考实现明确注释：客户端可能把 `exec_command` / `write_stdin` 的描述嵌入另一个工具（例如 Codex code-mode 的 `exec`），Devin 按短语而非工具名拒绝。[工具改写](../../src/proxy/devin/tools.rs) 因此对每个工具描述应用同一对短语替换（`returning output or a session ID` 与 `Writes characters to an existing unified exec session` 两处定式），不依赖工具名；独立 `exec_command` / `write_stdin` 的整段重写仍先于短语替换执行。工具名、schema 与其余描述不变。
+
+**Codex 0.177+ 审批模板的语义保持改写。** 2026-12-12 的对照已确认 0.177.3 默认审批提示触发内容策略 403，且移除工具声明后仍可复现。本次按 0.177+ 二进制模板字符串做精确短语改写：`escalated to the user for approval` 改为 `presented to the user for approval`，`escalate most commands` 改为 `present most commands`，`# Escalation Requests` / `## How to request escalation` / `## When to request escalation` 标题与 `require escalated privileges`、`require escalation outside the sandbox`、`perform more privileged actions` 等相应改写为 approval/outside the active sandbox 表述。[系统模板](../../src/proxy/devin/instructions.rs) 只替换这些固定措辞，不删除授权边界、只读限制、禁止破坏性操作或用户审批要求；代理不改变客户端审批策略或沙箱配置。该改写是否被真实上游接受仍是 `live_pending`，不能因为本地 fixture 通过而推断内容策略放行。
+
+**工具历史与媒体的降级容错。** 参考实现在工具结果找不到匹配调用时不直接失败，而是降级为带标记的用户上下文；空结果以 `{}` 占位。[请求策略](../../src/proxy/devin/request.rs) 吸收该行为：孤立 `function_call_output` 转为 `Tool result for unavailable call <id>` 开头的用户轮次并保留原输出（空输出为 `{}`），重复、冲突或伪造 ID 仍严格拒绝。媒体方面，inline base64 图片保留；remote URL 图片、文件、音频、视频与文档部分在仍有可发送文本或有效图片时丢弃，只有整个用户轮次因此变空才在上游调用前返回 400。fixture `devin_codex_177_compatibility_filters_tools_media_and_orphan_results` 覆盖以上四类行为及负面路径。
+
+**Grok Shell 的模型目录与流式边缘。** 参考实现的 `grokbuild` 在检测 `grok-shell` UA 后返回 `model` / `name` / `api_backend: "responses"` / `supported_in_api: true` / 对象形式 `reasoning_efforts` 的专用条目。[模型分发](../../src/api/mod.rs) 对 Devin Share 的 `/v1/models` 做同一投影，绕开 Codex manifest 路径；`reasoning_efforts` 仅保留非空档位。Grok Shell 的 Responses 请求复用 Codex surface 与既有推理档位映射，签名回归 `devin_grok_shell_responses_stream_uses_the_codex_surface` 覆盖 `response.created` 到 `response.completed` 的完整流式生命周期。通用 [Responses 传输层](../../src/proxy/responses_transport.rs) 已把 `ping` / `keepalive` 分类为活性帧而非业务事件，Devin 路径的输出由 Connect 帧合成，不会把上游 keepalive 作为业务事件暴露。长生成静默期是否需要向 Grok 客户端周期发送 SSE 注释心跳：参考实现未对 Devin executor 做此转换，本项目亦无证据表明 Grok Shell 存在静默超时，暂按显式边界记录，命中实测后再评估。
+
+**未吸收的参考行为。** 工具调用增量发布维持本项目终态发布设计（避免半成品参数、保持串行客户端一次一工具）；原始推理签名直接回放维持现有 scoped encrypted replay；参考实现曾出现的宽泛过滤逻辑不引入，所有 Devin 改写严格限定在 Devin driver 内。
+
 ### Devin 上游会话与轮次（2026-12-09）
 
 CLIProxyAPI 优先取调用方的会话标识。已有 UUID 可直接用于 Devin，其他会话字符串确定性映射为 UUID，缺少标识时才生成随机值。`GetChatMessage` 的字段 15.1 和 16 分别携带会话 UUID 和 cascade UUID。字段 15.2 从零递增，字段 15.4 标记用户轮次边界。Codex CLI 0.175.0 会同时发送 `session-id` 和 `thread-id`。 [CLIProxyAPI 会话解析](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/devin_executor.go#L3348-L3386) [Devin 轮次与边界](https://github.com/router-for-me/CLIProxyAPI/blob/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2/internal/runtime/executor/helps/devin_wire.go#L477-L512) [Codex 请求头](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/codex-api/src/requests/headers.rs#L27-L35)

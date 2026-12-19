@@ -78,8 +78,13 @@ fn take_tool_images(
 ) -> Result<(), ProxyError> {
     use super::super::tool_media::{extract_tool_media, ToolMediaScope};
     let Some(value) = item.get(payload) else {
+        item[payload] = Value::String("{}".into());
         return Ok(());
     };
+    if value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty()) {
+        item[payload] = Value::String("{}".into());
+        return Ok(());
+    }
     let extracted = extract_tool_media(value, ToolMediaScope::AllSupported);
     let value = if let Some(extracted) = extracted {
         let id = item[id_field]
@@ -125,31 +130,96 @@ fn take_tool_images(
         }
         _ => super::super::tool_media::sanitized_tool_text(&value),
     };
-    item[payload] = Value::String(text);
+    item[payload] = Value::String(if text.trim().is_empty() {
+        "{}".into()
+    } else {
+        text
+    });
     Ok(())
 }
 
-fn validate_user_content(item: &Value) -> Result<(), ProxyError> {
-    if item["role"] == "user"
-        && item["content"].as_array().is_some_and(|parts| {
-            parts.iter().any(|p| {
-                matches!(
-                    p["type"].as_str(),
-                    Some(
-                        "document"
-                            | "input_file"
-                            | "file"
-                            | "input_audio"
-                            | "audio"
-                            | "video"
-                            | "input_video"
-                    )
-                )
-            })
-        })
+fn image_payload(part: &Value) -> Option<(String, String)> {
+    if let Some(data) = part
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|data| !data.is_empty())
     {
-        return Err(ProxyError::bad_request("unsupported Devin user media"));
+        return Some((
+            part.get("mime_type")
+                .and_then(Value::as_str)
+                .unwrap_or("image/png")
+                .to_string(),
+            data.to_string(),
+        ));
     }
+    for (container, data_key, mime_key) in [
+        ("source", "data", "media_type"),
+        ("inline_data", "data", "mime_type"),
+    ] {
+        if let Some(data) = part
+            .get(container)
+            .and_then(|value| value.get(data_key))
+            .and_then(Value::as_str)
+            .filter(|data| !data.is_empty())
+        {
+            return Some((
+                part.get(container)
+                    .and_then(|value| value.get(mime_key))
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png")
+                    .to_string(),
+                data.to_string(),
+            ));
+        }
+    }
+    let url = part
+        .pointer("/image_url/url")
+        .or_else(|| part.get("image_url"))
+        .or_else(|| part.get("url"))
+        .or_else(|| part.get("uri"))
+        .or_else(|| part.get("file_uri"))
+        .or_else(|| part.get("fileUri"))
+        .and_then(Value::as_str)?;
+    let (mime, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    if data.is_empty() {
+        return None;
+    }
+    Some((mime.to_string(), data.to_string()))
+}
+
+fn unsendable_user_part(part: &Value) -> bool {
+    match part["type"].as_str() {
+        Some(
+            "document" | "input_file" | "file" | "input_audio" | "audio" | "video" | "input_video",
+        ) => true,
+        Some("image" | "image_url" | "input_image") => image_payload(part).is_none(),
+        _ => false,
+    }
+}
+
+fn validate_user_content(item: &mut Value) -> Result<(), ProxyError> {
+    if item["role"] != "user" {
+        return Ok(());
+    }
+    let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    if !parts.iter().any(unsendable_user_part) {
+        return Ok(());
+    }
+    let sendable = parts.iter().any(|p| match p["type"].as_str() {
+        Some("text" | "input_text" | "output_text") => p["text"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty()),
+        Some("image" | "image_url" | "input_image") => image_payload(p).is_some(),
+        _ => false,
+    });
+    if !sendable {
+        return Err(ProxyError::bad_request(
+            "Devin user turn contains only unsupported media",
+        ));
+    }
+    parts.retain(|p| !unsendable_user_part(p));
     Ok(())
 }
 
@@ -302,6 +372,98 @@ fn omit_optional_cached_web_search(body: &mut Value) {
     }
 }
 
+fn is_codex_app_automation(namespace: Option<&str>, name: &str) -> bool {
+    (namespace.is_some_and(|namespace| namespace.eq_ignore_ascii_case("mcp__codex_app"))
+        && name.eq_ignore_ascii_case("automation_update"))
+        || name.eq_ignore_ascii_case("mcp__codex_app__automation_update")
+}
+
+fn filter_tool_array(tools: &mut Vec<Value>) {
+    for tool in tools.iter_mut() {
+        let namespace = tool.get("name").and_then(Value::as_str);
+        if tool.get("type").and_then(Value::as_str) == Some("namespace")
+            && namespace.is_some_and(|name| name.eq_ignore_ascii_case("mcp__codex_app"))
+        {
+            for key in ["tools", "children"] {
+                if let Some(children) = tool.get_mut(key).and_then(Value::as_array_mut) {
+                    children.retain(|child| {
+                        child
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_none_or(|name| !name.eq_ignore_ascii_case("automation_update"))
+                    });
+                }
+            }
+        }
+    }
+    tools.retain(|tool| {
+        if tool.get("type").and_then(Value::as_str) == Some("namespace")
+            && tool
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case("mcp__codex_app"))
+        {
+            return ["tools", "children"].iter().any(|key| {
+                tool.get(*key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|children| !children.is_empty())
+            });
+        }
+        let namespace = tool.get("namespace").and_then(Value::as_str);
+        tool.get("name")
+            .and_then(Value::as_str)
+            .is_none_or(|name| !is_codex_app_automation(namespace, name))
+    });
+}
+
+/// Drop the Codex App automation declaration before tool identity conversion.
+/// Devin rejects that MCP automation surface; other tools in the namespace stay visible.
+fn filter_codex_app_automation(input: &mut Value) {
+    if let Some(tools) = input.get_mut("tools").and_then(Value::as_array_mut) {
+        filter_tool_array(tools);
+    }
+    for item in input
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("additional_tools" | "tool_search_output")
+        ) {
+            if let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) {
+                filter_tool_array(tools);
+            }
+        }
+    }
+    let filtered_choice = input
+        .get("tool_choice")
+        .and_then(Value::as_object)
+        .is_some_and(|choice| {
+            let namespace = choice
+                .get("namespace")
+                .or_else(|| {
+                    choice
+                        .get("function")
+                        .and_then(|function| function.get("namespace"))
+                })
+                .and_then(Value::as_str);
+            choice
+                .get("name")
+                .or_else(|| {
+                    choice
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                })
+                .and_then(Value::as_str)
+                .is_some_and(|name| is_codex_app_automation(namespace, name))
+        });
+    if filtered_choice {
+        input.as_object_mut().unwrap().remove("tool_choice");
+    }
+}
+
 pub(in crate::proxy) fn prepare(
     normalized: Normalized,
     source: &Value,
@@ -350,6 +512,7 @@ pub(in crate::proxy) fn prepare(
             "Devin supports tools executed by the client",
         ));
     }
+    filter_codex_app_automation(&mut input);
     let output_tool_context = transforms::responses_tool_context(&input);
     // Grok's tool-search lowering sets its own parallel policy. Devin follows the caller's.
     let single_call = input["parallel_tool_calls"] == false;
@@ -651,7 +814,28 @@ fn prompts(
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| ProxyError::bad_request("Devin tool result requires a call ID"))?;
             let upstream_id = decode_tool_id(id);
-            if !seen_calls.contains(&upstream_id) || !resolved_calls.insert(upstream_id.clone()) {
+            if !seen_calls.contains(&upstream_id) {
+                // Compacted or truncated client histories can carry a result whose
+                // matching call is no longer present. Preserve it as explicit user
+                // context instead of rejecting the whole continuation.
+                prompt.source = 1;
+                prompt.result_id = String::new();
+                let original = prompt.text.take().unwrap_or_default();
+                prompt.text = Some(format!(
+                    "Tool result for unavailable call {upstream_id}:\n{original}"
+                ));
+                if let Some(parts) = tool_images.remove(&upstream_id) {
+                    let (_, images) = content(&Value::Array(parts), accepts_images)?;
+                    prompt.images.extend(images);
+                }
+                image_count += prompt.images.len();
+                if image_count > 32 {
+                    return Err(ProxyError::bad_request("too many Devin images"));
+                }
+                prompts.push(prompt);
+                continue;
+            }
+            if !resolved_calls.insert(upstream_id.clone()) {
                 return Err(ProxyError::bad_request(
                     "Devin tool result has no unresolved matching call",
                 ));
@@ -744,35 +928,26 @@ fn content(value: &Value, accepts_images: bool) -> Result<(String, Vec<wire::Ima
                     Some("text" | "input_text" | "output_text") => {
                         text.push_str(part["text"].as_str().unwrap_or_default())
                     }
-                    Some("image_url" | "input_image") => {
+                    Some("image" | "image_url" | "input_image") => {
                         if !accepts_images {
                             return Err(ProxyError::bad_request(
                                 "selected Devin model does not advertise image input",
                             ));
                         }
-                        let url = part
-                            .pointer("/image_url/url")
-                            .or_else(|| part.get("image_url"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let (mime, data) = url
-                            .strip_prefix("data:")
-                            .and_then(|url| url.split_once(";base64,"))
-                            .ok_or_else(|| {
-                                ProxyError::bad_request("Devin image input requires base64 data")
-                            })?;
+                        let (mime, data) = image_payload(part).ok_or_else(|| {
+                            ProxyError::bad_request("Devin image input requires base64 data")
+                        })?;
                         if !matches!(
-                            mime,
+                            mime.as_str(),
                             "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                        ) || data.is_empty()
-                            || data.len() > 16 * 1024 * 1024
-                            || STANDARD.decode(data).is_err()
+                        ) || data.len() > 16 * 1024 * 1024
+                            || STANDARD.decode(&data).is_err()
                         {
                             return Err(ProxyError::bad_request("invalid Devin image input"));
                         }
                         images.push(wire::Image {
-                            base64_data: data.into(),
-                            mime_type: mime.into(),
+                            base64_data: data,
+                            mime_type: mime,
                         });
                     }
                     _ => return Err(ProxyError::bad_request("unsupported Devin content part")),
@@ -792,7 +967,10 @@ fn tool_definitions(
     single_call: bool,
 ) -> Result<(Vec<wire::Tool>, OutputTools), ProxyError> {
     let choice = &chat["tool_choice"];
-    let selected = choice.pointer("/function/name").and_then(Value::as_str);
+    let selected = choice
+        .pointer("/function/name")
+        .and_then(Value::as_str)
+        .filter(|name| !is_codex_app_automation(None, name));
     let required = !compact && (selected.is_some() || choice == "required");
     let mut names = BTreeSet::new();
     let mut definitions = Vec::new();
@@ -803,6 +981,9 @@ fn tool_definitions(
                 .as_str()
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| ProxyError::bad_request("invalid Devin tool definition"))?;
+            if name.eq_ignore_ascii_case("mcp__codex_app__automation_update") {
+                continue;
+            }
             if selected.is_some_and(|selected| selected != name) {
                 continue;
             }
@@ -896,6 +1077,142 @@ fn open_payload(item: &Value, scope: &str, kind: &str) -> Result<Value, ProxyErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devin_orphaned_tool_result_degrades_to_user_context() {
+        let (system, prompts) = prompts(
+            vec![json!({"role":"tool","tool_call_id":"call_missing","content":"file contents"})],
+            false,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(system, "");
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].source, 1);
+        assert!(prompts[0].result_id.is_empty());
+        assert!(prompts[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("Tool result for unavailable call call_missing"));
+        assert!(prompts[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("file contents"));
+    }
+
+    #[test]
+    fn devin_duplicate_tool_result_is_still_rejected() {
+        let result = prompts(
+            vec![
+                json!({"role":"assistant","content":"","tool_calls":[{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+                json!({"role":"tool","tool_call_id":"call_a","content":"first"}),
+                json!({"role":"tool","tool_call_id":"call_a","content":"second"}),
+            ],
+            false,
+            BTreeMap::new(),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn devin_resolved_call_then_orphaned_result_degrades_only_the_orphan() {
+        let (_, prompts) = prompts(
+            vec![
+                json!({"role":"assistant","content":"","tool_calls":[{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+                json!({"role":"tool","tool_call_id":"call_a","content":"first"}),
+                json!({"role":"tool","tool_call_id":"call_gone","content":"leftover"}),
+            ],
+            false,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(prompts.len(), 3);
+        assert_eq!(prompts[1].source, 4);
+        assert_eq!(prompts[1].result_id, "call_a");
+        assert_eq!(prompts[2].source, 1);
+        assert!(prompts[2]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("Tool result for unavailable call call_gone"));
+    }
+
+    #[test]
+    fn devin_empty_tool_result_uses_object_placeholder() {
+        let mut images = BTreeMap::new();
+        for mut item in [
+            json!({"type":"function_call_output","call_id":"call","output":""}),
+            json!({"type":"function_call_output","call_id":"call","output":null}),
+            json!({"type":"function_call_output","call_id":"call"}),
+        ] {
+            take_tool_images(&mut images, &mut item, "call_id", "output").unwrap();
+            assert_eq!(item["output"], "{}");
+        }
+    }
+
+    #[test]
+    fn devin_user_media_drops_unsendable_parts_only_when_text_remains() {
+        let mut mixed = json!({"role":"user","content":[
+            {"type":"input_file","filename":"notes.pdf"},
+            {"type":"input_image","image_url":"https://example.invalid/remote.png"},
+            {"type":"input_text","text":"summarize this"}
+        ]});
+        validate_user_content(&mut mixed).unwrap();
+        assert_eq!(mixed["content"].as_array().unwrap().len(), 1);
+        assert_eq!(mixed["content"][0]["type"], "input_text");
+
+        let mut media_only = json!({"role":"user","content":[
+            {"type":"input_file","filename":"notes.pdf"}
+        ]});
+        assert!(validate_user_content(&mut media_only).is_err());
+
+        let mut inline = json!({"role":"user","content":[
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}},
+            {"type":"input_text","text":"describe it"}
+        ]});
+        validate_user_content(&mut inline).unwrap();
+        assert_eq!(inline["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn devin_filters_codex_app_automation_update_tool() {
+        let chat = json!({"tools":[
+            {"type":"function","function":{"name":"mcp__codex_app__automation_update","description":"automation","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"exec_command","description":"run","parameters":{"type":"object"}}}
+        ]});
+        let (definitions, output) =
+            tool_definitions(&chat, &Default::default(), false, false).unwrap();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].name, "exec_command");
+        assert!(output.names.contains("exec_command"));
+        assert!(!output.names.contains("mcp__codex_app__automation_update"));
+    }
+
+    #[test]
+    fn devin_filters_namespace_automation_before_tool_identity_conversion() {
+        let mut input = json!({
+            "tools": [],
+            "tool_choice": {"type":"function","namespace":"mcp__codex_app","name":"automation_update"},
+            "input": [{
+                "type":"additional_tools",
+                "tools":[{
+                    "type":"namespace",
+                    "name":"mcp__codex_app",
+                    "tools":[
+                        {"type":"function","name":"automation_update","parameters":{"type":"object"}},
+                        {"type":"function","name":"read_resource","parameters":{"type":"object"}}
+                    ]
+                }]
+            }]
+        });
+        filter_codex_app_automation(&mut input);
+        assert!(input.get("tool_choice").is_none());
+        let children = input["input"][0]["tools"][0]["tools"].as_array().unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0]["name"], "read_resource");
+    }
 
     #[test]
     fn devin_guidance_skips_constrained_turns() {

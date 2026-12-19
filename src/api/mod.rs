@@ -2554,7 +2554,12 @@ async fn proxy_models_or_manifest(
     headers: HeaderMap,
     Query(query): Query<ModelsDispatchQuery>,
 ) -> Result<Response, InferenceApiError> {
-    if query.app.is_none_or(|app| app == AppKind::Codex)
+    let grok_shell = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("grok-shell"));
+    if !grok_shell
+        && query.app.is_none_or(|app| app == AppKind::Codex)
         && query
             .client_version
             .as_deref()
@@ -2573,7 +2578,7 @@ async fn proxy_models_or_manifest(
         .await;
     }
 
-    Ok(proxy_models(
+    let catalog = proxy_models(
         State(state),
         headers,
         Query(ModelsQuery {
@@ -2582,8 +2587,77 @@ async fn proxy_models_or_manifest(
             expected_provider_id: query.expected_provider_id,
         }),
     )
-    .await?
-    .into_response())
+    .await?;
+    if grok_shell {
+        return Ok(Json(grok_shell_model_list(catalog.0)).into_response());
+    }
+    Ok(catalog.into_response())
+}
+
+fn grok_shell_model_list(catalog: OpenAiModelsResponse) -> Value {
+    let data = catalog
+        .data
+        .into_iter()
+        .map(|model| {
+            let mut row = json!({
+                "id": model.id,
+                "model": model.id,
+                "name": model.id,
+                "api_backend": "responses",
+                "supported_in_api": true,
+            });
+            if let Some(context) = model.context_window {
+                row["context_window"] = json!(context);
+            }
+            if let Some(efforts) = model.reasoning_efforts {
+                row["reasoning_efforts"] = json!(efforts
+                    .into_iter()
+                    .filter(|effort| !effort.trim().is_empty())
+                    .map(|effort| json!({"value": effort}))
+                    .collect::<Vec<_>>());
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    json!({"object":"list","data":data})
+}
+
+#[cfg(test)]
+mod grok_shell_model_list_tests {
+    use super::*;
+
+    #[test]
+    fn grok_shell_catalog_uses_responses_backend_shape() {
+        let catalog = OpenAiModelsResponse {
+            object: "list",
+            data: vec![OpenAiModel {
+                route_details: Default::default(),
+                gemini_methods: None,
+                id: "swe-2-1-max".into(),
+                object: "model",
+                owned_by: "devin".into(),
+                reasoning_efforts: Some(vec!["high".into(), "max".into()]),
+                input_modalities: None,
+                context_window: Some(272000),
+                supports_tools: None,
+                max_output_tokens: None,
+            }],
+            source: None,
+            stale: None,
+            fetched_at_ms: None,
+            claude_code: None,
+            codex_cli: None,
+            catalog_entries: None,
+        };
+        let projected = grok_shell_model_list(catalog);
+        let row = &projected["data"][0];
+        assert_eq!(row["model"], "swe-2-1-max");
+        assert_eq!(row["name"], "swe-2-1-max");
+        assert_eq!(row["api_backend"], "responses");
+        assert_eq!(row["supported_in_api"], true);
+        assert_eq!(row["context_window"], 272000);
+        assert_eq!(row["reasoning_efforts"][1], json!({"value":"max"}));
+    }
 }
 
 #[derive(Debug, Deserialize)]

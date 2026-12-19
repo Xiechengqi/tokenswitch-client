@@ -73,7 +73,7 @@ cargo run -- --host 0.0.0.0 --port 15721
 
 | 供应商 | <img src="docs/assets/compatibility/claude-code.svg" width="22" height="22" alt=""><br>Claude Code | <img src="docs/assets/compatibility/codex.svg" width="22" height="22" alt=""><br>Codex | <img src="docs/assets/compatibility/workbuddy.svg" width="22" height="22" alt=""><br>WorkBuddy | <img src="docs/assets/compatibility/codebuddy.svg" width="22" height="22" alt=""><br>CodeBuddy Code |
 | :--- | :---: | :---: | :---: | :---: |
-| <img src="docs/assets/compatibility/devin.svg" width="20" height="20" alt="">&nbsp;**Devin** | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> |
+| <img src="docs/assets/compatibility/devin.svg" width="20" height="20" alt="">&nbsp;**Devin** | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> |  | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> |
 | <img src="docs/assets/compatibility/workbuddy.svg" width="20" height="20" alt="">&nbsp;**WorkBuddy（中国站）** | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> |  |  |
 
 勾选表示已通过兼容性审核，依据包括请求重放、受控测试或真实环境测试。空白表示尚未确认完整支持。
