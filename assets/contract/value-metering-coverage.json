@@ -3,9 +3,9 @@
   "authority": "assets/contract/provider-registry.json",
   "counts": {
     "families": 44,
-    "profiles": 102,
+    "profiles": 103,
     "drivers": 33,
-    "pairs": 100
+    "pairs": 101
   },
   "pairs": [
     {
@@ -242,6 +242,16 @@
     },
     {
       "profileId": "claude.deepseek_account",
+      "driverId": "special.deepseek_account",
+      "strategy": "deepseek",
+      "transports": [
+        "http",
+        "sse"
+      ],
+      "acceptance": "live_pending"
+    },
+    {
+      "profileId": "codex.deepseek_account",
       "driverId": "special.deepseek_account",
       "strategy": "deepseek",
       "transports": [

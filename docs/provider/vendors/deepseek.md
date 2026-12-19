@@ -18,7 +18,7 @@ DeepSeek 有两条轨道：静态 API Key 走 Messages/Chat，Web Account 使用
 
 | Family | App | 成熟度 | 上游协议 | 认证 | 凭据持有 | 流/工具/图片 |
 | --- | --- | --- | --- | --- | --- | --- |
-| DeepSeek Official | Claude | experimental | special | oauth | managed_account | ✓/✓/✓ |
+| DeepSeek Official | Claude、Codex | experimental | special | oauth | managed_account | ✓/✓/✓ |
 | DeepSeek API | Claude、Codex | stable | anthropic_messages、open_ai_chat | api_key、bearer、custom_header | static_secret | ✓/✓/✓ |
 
 流/工具/图片使用 Registry driver capability。它表示驱动具备能力，不代表每个模型或账号都有真实 entitlement。
