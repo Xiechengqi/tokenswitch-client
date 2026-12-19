@@ -23217,6 +23217,7 @@ fn chat_model_from_canonical(body: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_codebuddy_generation(
     state: &ServerState,
     execution: &ProviderExecution,
