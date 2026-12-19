@@ -340,6 +340,12 @@
       "providerType": "deepseek_account"
     },
     {
+      "familyId": "family.deepseek_account",
+      "app": "codex",
+      "profileId": "codex.deepseek_account",
+      "providerType": "deepseek_account"
+    },
+    {
       "familyId": "family.aws_bedrock_aksk",
       "app": "claude",
       "profileId": "claude.aws_bedrock_aksk",
@@ -822,5 +828,5 @@
       }
     }
   ],
-  "catalogVersion": "1a86be2eb8035324dd6e4ed31e33b11c70fb51fa36876ee75e303e748616e16b"
+  "catalogVersion": "ab54fa66358c6f81b112113b808fc7227c0c546b3071049ae85a0ce04d64ef76"
 }

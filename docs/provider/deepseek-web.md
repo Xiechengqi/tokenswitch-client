@@ -4,7 +4,7 @@
 
 ## 凭据与固定身份
 
-- 每个 DeepSeek Web Provider 必须显式绑定一个 `deepseek_account` Account 及其 `authIdentityGeneration`。当前只有 Claude Messages Surface 是 Native；Codex 与 Gemini 保持 unsupported。
+- 每个 DeepSeek Web Provider 必须显式绑定一个 `deepseek_account` Account 及其 `authIdentityGeneration`。Claude Messages Surface 是 Native；Codex Responses/Chat 经 Anthropic Messages 桥接到同一 Native 链（compact 拒绝为 400）；Gemini 保持 unsupported。
 - 导入只接受一段原始 bearer access token，最大 16 KiB，不能包含空白、控制字符或完整的 `Bearer ` 前缀。`tokenType` 若存在只能是 `Bearer`。
 - 导入拒绝 refresh token、ID token、API key、scope、extra headers，以及 `profile`/`raw` 中递归出现的 access token、Cookie、密码、session token 或其他 credential 字段。密码登录、浏览器 Cookie、自动刷新与替代凭据恢复均不存在。
 - token 只进入加密的 Account 存储；Provider 不保存副本。`deepseek_api` 的 Provider-owned key 不能创建或填充 DeepSeek Web Account，Web bearer 也不能转成 API Key。
@@ -28,7 +28,7 @@
 - PoW 只接受 `DeepSeekHashV1`、固定 completion target、64 位十六进制 challenge、有界 salt/signature、1–1,000,000 difficulty、30 秒过期时钟容差和最多 15 分钟未来 horizon；求解在 blocking worker 中执行。
 - reviewed catalog 只发布 `deepseek-v4-flash`、`deepseek-v4-pro` 及其已审计的 thinking/search 变体。Claude Sonnet/Opus aliases 映射到该目录，未知模型 fail closed。
 - `/v1/models` discovery 必须先复核当前 Provider 的显式 Account、identity generation 和非空 bearer；结果标记 `reviewed_deepseek_web_catalog` 与 `live_pending`，只表达 text、tools、thinking/search capability，不与静态、API-key 或其他账号目录合并，也不宣称动态 entitlement。
-- 多轮 prompt 保留 system/user/assistant 文本、thinking、search citation、声明工具及 nonce-bound tool call/result 关系。图片保持 unsupported。
+- 多轮 prompt 保留 system/user/assistant 文本、thinking、search citation、声明工具及 nonce-bound tool call/result 关系；图片输入见下文 P3。
 - non-stream 与 stream 都解析 reviewed content、fragment、status 和 search-result 形态。一个响应必须有且只有一个合法 terminal；截断 EOF、坏 JSON、terminal 后数据、重复或矛盾 terminal 均失败关闭。工具请求在完整收集和校验后才向下游发布，提交后不允许透明重放。
 
 ## Provider test 与验收边界
@@ -68,3 +68,16 @@ R5 CORE-02：session/cache index 与最多64个活动 distinct session-flight �
 - **P3（多模态图片上传）**：PoW `target_path` 白名单扩展至 `/api/v0/chat/completion` 与 `/api/v0/file/upload_file`；复用 `remote_image.rs` 的 SSRF/DNS/大小校验，将 Claude `image` block（含 `tool_result` 嵌套）归一化为稳定 SHA-256 marker，通过 multipart `/api/v0/file/upload_file` + 重复 `file_ids` 参数轮询 `/api/v0/file/fetch_files` 至 `SUCCESS`，会话内按摘要去重。Codex/Gemini Surface 仍按现有合同保持未展开。
 
 以上变更全部由本地单元测试与回环 fixture 覆盖，无真实授权 bearer 实测前继续保持 `fixture_verified` / `live_pending`。
+
+## 2026-12-19 Codex 桥接、session 生命周期与增量稳定性
+
+基于 `deepseek-web2api-free` v4.3.0 的只读对照，不改变单账号 bearer-only、固定 origin 与父预算边界：
+
+- **Codex Surface**：`special.deepseek_account` 的上游格式固定为 Anthropic Messages；Codex Responses 与 Chat Completions 通过 `codex_to_deepseek_anthropic` 适配器转换请求，非流式经响应转换、流式经 `StreamEventTransformer` 投影；`/responses/compact` 及其他路由在上游调用前 400。reviewed catalog 声明 text 输出与 text/image 输入，使 Codex 模型筛选保留目录项。
+- **上游 session 清理**：没有客户端 session id 的请求视为一次性会话，完成或取消后最佳努力删除；被替换、过期、LRU 淘汰或失效的缓存 session 进入有界（1024）、去重、仅限已记录所属 Account 的退役队列，按 Account 每批最多 64 个调用 `/api/v0/chat_session/delete`。仍被在途请求租用（lease）的 session 不会删除。删除失败只记日志，不影响下游结果。
+- **增量 Prompt 稳定**：有客户端 session 的对话使用进程密钥 HMAC 派生的稳定工具 nonce，历史 `tool_use` 以同一 nonce 的 DSML 回放；“继续工具结果”提示语作为不参与前缀比较的 suffix 发送。缓存只保存已发送正文的长度与 SHA-256 指纹，不再保存原文或受 256 KiB 上限截断；压缩在发送时对增量尾部执行。
+- **空响应重试**：上游在任何正文、思考或工具输出前以合法终态结束且无内容时，在同一 Account 上新建 session（parent 置空、完整 prompt）重试一次；仍为空则 502。已向下游输出后不重放。
+- **并发默认值**：DeepSeek Web Account 默认每账号 2 个在途请求，Provider/Account 设置或 `TOKENSWITCH_ACCOUNT_MAX_CONCURRENT` 显式配置仍优先。
+- **模型类型**：completion 的 `model_type` 恒为 `"default"`；flash 与 pro 是同一上游模型的目录别名，差异仅在 thinking/search 开关。
+
+以上变更由本地单元测试与回环 fixture 覆盖，保持 `fixture_verified` / `live_pending`。

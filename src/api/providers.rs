@@ -2934,12 +2934,16 @@ async fn test_deepseek_provider_inner(
         "provider-test",
         &client_session_id,
         &deepseek_model,
-        &prepared.prompt,
+        crate::state::DeepSeekTurnPrompt {
+            body: &prepared.prompt,
+            suffix: &prepared.prompt_suffix,
+            force_new_session: false,
+        },
         prepared.thinking_enabled,
         prepared.search_enabled,
     );
-    let mut response = match tokio::time::timeout_at(deadline, upstream).await {
-        Ok(Ok(response)) => response,
+    let (mut response, _turn_guard) = match tokio::time::timeout_at(deadline, upstream).await {
+        Ok(Ok(started)) => started,
         Ok(Err(error)) => {
             let (outcome, status, message) = deepseek_provider_test_upstream_error(error);
             return Ok(deepseek_provider_test_response(
@@ -3939,11 +3943,13 @@ pub(in crate::api) async fn fetch_provider_catalog(
                         "id": model.id,
                         "source": "reviewed_deepseek_web_catalog",
                         "entitlement": "live_pending",
+                        "type": "chat",
                         "capabilities": {
                             "thinking": model.thinking,
                             "search": model.search,
                             "tools": true,
-                            "inputModalities": ["text"]
+                            "inputModalities": ["text", "image"],
+                            "outputModalities": ["text"]
                         }
                     }),
                 })
@@ -8146,7 +8152,8 @@ mod tests {
         assert!(fetched.models.iter().all(|model| {
             model.raw["entitlement"] == "live_pending"
                 && model.raw["capabilities"]["tools"] == true
-                && model.raw["capabilities"]["inputModalities"] == json!(["text"])
+                && model.raw["capabilities"]["inputModalities"] == json!(["text", "image"])
+                && model.raw["capabilities"]["outputModalities"] == json!(["text"])
         }));
 
         state

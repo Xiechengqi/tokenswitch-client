@@ -131,7 +131,8 @@
       "id": "deepseek_account",
       "label": "DeepSeek account",
       "apps": [
-        "claude"
+        "claude",
+        "codex"
       ],
       "required": true,
       "coverageClass": "core",

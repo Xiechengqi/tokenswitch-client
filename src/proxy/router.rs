@@ -62,6 +62,9 @@ pub(super) struct AccountConcurrencySelection {
 }
 
 const DEFAULT_ACCOUNT_MAX_CONCURRENT: u32 = 8;
+/// DeepSeek Web mutes accounts that run many parallel chats; coding agents fan
+/// out sub-agents, so the bound Web account defaults to two in-flight turns.
+const DEEPSEEK_WEB_ACCOUNT_MAX_CONCURRENT: u32 = 2;
 
 #[cfg(test)]
 pub(super) fn select_test_provider(
@@ -259,7 +262,10 @@ fn provider_account_concurrency_limit(
                 .ok()
                 .and_then(|value| value.trim().parse::<u32>().ok())
         })
-        .unwrap_or(DEFAULT_ACCOUNT_MAX_CONCURRENT);
+        .unwrap_or(match provider.provider_type {
+            ProviderType::DeepSeekAccount => DEEPSEEK_WEB_ACCOUNT_MAX_CONCURRENT,
+            _ => DEFAULT_ACCOUNT_MAX_CONCURRENT,
+        });
     (limit > 0).then_some(limit)
 }
 
@@ -937,6 +943,44 @@ mod tests {
             select_test_provider(&store, &accounts, AppKind::Codex, "p1", None).unwrap_err();
         assert_eq!(error.status, axum::http::StatusCode::UNAUTHORIZED);
         assert!(error.message.contains("requires login"));
+    }
+
+    #[test]
+    fn deepseek_web_account_defaults_to_two_in_flight_turns_unless_overridden() {
+        let mut stored = codex_oauth_provider("deepseek", "deepseek-acct");
+        stored.app = AppKind::Claude;
+        stored.provider_type = ProviderType::DeepSeekAccount;
+        stored.provider_type_id = "deepseek_account".to_string();
+        if let Some(binding) = stored
+            .provider
+            .meta
+            .as_mut()
+            .and_then(|meta| meta.auth_binding.as_mut())
+        {
+            binding.auth_provider = Some("deepseek_account".to_string());
+        }
+        let mut accounts = AccountStore::default();
+        accounts.upsert(
+            serde_json::from_value(json!({
+                "id": "deepseek-acct",
+                "providerType": "deepseek_account",
+                "accessToken": "token"
+            }))
+            .unwrap(),
+        );
+        let snapshot = AccountInFlightTracker::default().snapshot();
+        if std::env::var_os("TOKENSWITCH_ACCOUNT_MAX_CONCURRENT").is_none() {
+            let selection = account_concurrency_for_provider(&stored, &accounts, &snapshot)
+                .expect("bound DeepSeek account");
+            assert_eq!(
+                selection.max_concurrent,
+                DEEPSEEK_WEB_ACCOUNT_MAX_CONCURRENT
+            );
+        }
+        stored.provider.settings_config = json!({"ACCOUNT_MAX_CONCURRENT": 5});
+        let selection = account_concurrency_for_provider(&stored, &accounts, &snapshot)
+            .expect("bound DeepSeek account");
+        assert_eq!(selection.max_concurrent, 5);
     }
 
     #[test]

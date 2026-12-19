@@ -182,6 +182,7 @@ pub fn ui_provider_types(app: AppKind) -> &'static [ProviderType] {
         AppKind::Codex => &[
             ProviderType::Codex,
             ProviderType::CodexOAuth,
+            ProviderType::DeepSeekAccount,
             ProviderType::GitHubCopilot,
             ProviderType::OpenRouter,
             ProviderType::OllamaCloud,
@@ -740,7 +741,7 @@ fn provider_note(app: AppKind, provider_type: ProviderType, ui_visible: bool) ->
             "independent Amazon Q Developer CLI account and CodeWhisperer EventStream driver are fixture-verified; real Builder ID/IdC acceptance remains external"
         }
         (_, ProviderType::DeepSeekAccount) => {
-            "Claude forwarder protocol bridge is wired; real upstream validation remains pending"
+            "Claude and Codex forwarder protocol bridges are wired; real upstream validation remains pending"
         }
         (_, ProviderType::KimiCode) => {
             "Kimi Code device OAuth, same-account refresh, official CLI identity, native Claude Messages/count_tokens, and Codex/Gemini Chat bridging are server-native; real-account acceptance remains external"

@@ -1455,6 +1455,7 @@ pub(crate) fn runtime_test_model(
                 .and_then(|id| profile_by_id(id.as_str()))
                 .and_then(|profile| profile.default_test_model.clone())
         })
+        .or_else(|| deepseek_account_fixed_test_model(stored))
         .or_else(|| {
             if requires_explicit_probe_model(stored.provider_type) {
                 return None;
@@ -1489,6 +1490,27 @@ pub(crate) fn requires_explicit_probe_model(provider_type: ProviderType) -> bool
             | ProviderType::AmazonQOAuth
             | ProviderType::GitHubCopilot
     )
+}
+
+/// DeepSeek Web bearer follows the reviewed catalog. Its automatic probe must
+/// come from the single-mode upstream model instead of an OpenAI-wide Claude
+/// default, which the strict resolver would reject.
+pub fn deepseek_account_fixed_test_model(stored: &StoredProvider) -> Option<String> {
+    if stored.provider_type != ProviderType::DeepSeekAccount {
+        return None;
+    }
+    let profile = stored
+        .resource
+        .profile_id
+        .as_ref()
+        .and_then(|id| profile_by_id(id.as_str()));
+    match runtime_model_policy(stored, profile).ok()? {
+        RuntimeModelPolicy::Single { upstream_model } => {
+            let upstream_model = upstream_model.trim();
+            (!upstream_model.is_empty()).then(|| upstream_model.to_string())
+        }
+        RuntimeModelPolicy::Passthrough { .. } => None,
+    }
 }
 
 /// Zen has no static fallback model. A fixed policy is the probe authority;
@@ -2419,6 +2441,29 @@ mod tests {
                 Some(&json!(256))
             );
         }
+    }
+
+    #[test]
+    fn deepseek_probe_models_follow_the_reviewed_single_policy() {
+        let defaults = ProviderRuntimeDefaults::default();
+        let mut stored = provider("claude.deepseek_account", ProviderType::DeepSeekAccount);
+        stored.app = AppKind::Claude;
+        stored.provider.settings_config["modelMapping"] =
+            json!({"mode":"single","upstreamModel":"deepseek-v4-pro"});
+        assert_eq!(
+            runtime_test_model(&stored, true, &defaults).as_deref(),
+            Some("deepseek-v4-pro")
+        );
+        stored.provider.settings_config["testModel"] = json!("deepseek-v4-flash");
+        assert_eq!(
+            runtime_test_model(&stored, true, &defaults).as_deref(),
+            Some("deepseek-v4-flash")
+        );
+        stored.provider.settings_config["modelMapping"] = json!({"mode":"passthrough"});
+        assert_eq!(
+            runtime_test_model(&stored, true, &defaults).as_deref(),
+            Some("deepseek-v4-flash")
+        );
     }
 
     #[test]

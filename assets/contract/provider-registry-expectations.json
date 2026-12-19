@@ -3,13 +3,13 @@
   "schemaVersion": 1,
   "counts": {
     "families": 44,
-    "profiles": 102,
+    "profiles": 103,
     "legacyPresetMappings": 31,
     "drivers": 33
   },
   "firstClassProfiles": {
     "claude": 43,
-    "codex": 36,
+    "codex": 37,
     "gemini": 17
   },
   "requiredProfileIds": [
@@ -44,7 +44,8 @@
     "codex.muse_oauth",
     "gemini.muse_oauth",
     "claude.muse_web",
-    "codex.muse_web"
+    "codex.muse_web",
+    "codex.deepseek_account"
   ],
   "requiredDriverIds": [
     "special.amazon_q",

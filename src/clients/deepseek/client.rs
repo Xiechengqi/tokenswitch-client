@@ -531,11 +531,11 @@ pub(crate) fn sanitized_upstream_message(body: &[u8]) -> String {
     }
 }
 
-pub(crate) fn model_type(model: &str) -> &'static str {
-    match model {
-        "deepseek-v4-vision" | "deepseek-v4-vision-nothinking" => "vision",
-        _ => "default",
-    }
+/// The Web upstream exposes one switchable mode and rewrites every other
+/// `model_type` to `default` (2026-10 evidence). Reviewed catalog ids only
+/// select thinking/search; they never select a different upstream model.
+pub(crate) fn model_type(_model: &str) -> &'static str {
+    "default"
 }
 
 #[cfg(test)]

@@ -626,6 +626,9 @@ fn runtime_upstream_format(plan: &ProviderRuntimePlan) -> Option<UpstreamFormat>
             "special.muse_web" | "special.copilot" | "special.qoder_cosy" => {
                 Some(UpstreamFormat::OpenAiChat)
             }
+            // DeepSeek Web has no OpenAI-compatible upstream. Its dedicated runtime
+            // consumes Claude Messages, so every App bridges through that canonical body.
+            "special.deepseek_account" => Some(UpstreamFormat::AnthropicMessages),
             "oauth.kimi_code" => Some(match plan.provider_key.app {
                 AppKind::Claude => UpstreamFormat::AnthropicMessages,
                 AppKind::Codex | AppKind::Gemini => UpstreamFormat::OpenAiChat,
@@ -908,7 +911,9 @@ fn adapter_profile(app: AppKind, provider_type: ProviderType) -> AdapterProfile 
         (AppKind::Codex, ProviderType::GitHubCopilot) => {
             ("codex_to_copilot_chat", AdapterSupport::Native)
         }
-        (AppKind::Codex, ProviderType::DeepSeekAccount) => fallback("codex_deepseek_skeleton"),
+        (AppKind::Codex, ProviderType::DeepSeekAccount) => {
+            ("codex_to_deepseek_anthropic", AdapterSupport::Native)
+        }
         (AppKind::Codex, ProviderType::KiroOAuth) => {
             ("codex_to_kiro_anthropic", AdapterSupport::Native)
         }
@@ -1043,6 +1048,7 @@ fn requires_transform(app: AppKind, provider_type: ProviderType) -> bool {
                 | ProviderType::GitHubCopilot
                 | ProviderType::OllamaCloud
                 | ProviderType::Nvidia
+                | ProviderType::DeepSeekAccount
                 | ProviderType::DeepSeekApi
                 | ProviderType::MuseOAuth
                 | ProviderType::MuseWeb
@@ -1067,6 +1073,7 @@ fn requires_transform(app: AppKind, provider_type: ProviderType) -> bool {
                 | ProviderType::GitHubCopilot
                 | ProviderType::OllamaCloud
                 | ProviderType::Nvidia
+                | ProviderType::DeepSeekAccount
                 | ProviderType::DeepSeekApi
                 | ProviderType::MuseOAuth
                 | ProviderType::MuseWeb
@@ -1125,6 +1132,7 @@ fn supports_stream_usage(app: AppKind, provider_type: ProviderType) -> bool {
                 | ProviderType::OllamaCloud
                 | ProviderType::Nvidia
                 | ProviderType::DeepSeekApi
+                | ProviderType::DeepSeekAccount
                 | ProviderType::MuseOAuth
                 | ProviderType::MuseWeb
                 | ProviderType::GrokOAuth
@@ -1941,9 +1949,9 @@ fn upstream_format_for(stored: &StoredProvider, body: &[u8]) -> Option<UpstreamF
             | ProviderType::TraeSolo
             | ProviderType::TraeRaw
             | ProviderType::TraeIntl => Some(UpstreamFormat::OpenAiChat),
-            ProviderType::KiroOAuth | ProviderType::AmazonQOAuth => {
-                Some(UpstreamFormat::AnthropicMessages)
-            }
+            ProviderType::KiroOAuth
+            | ProviderType::AmazonQOAuth
+            | ProviderType::DeepSeekAccount => Some(UpstreamFormat::AnthropicMessages),
             ProviderType::Claude | ProviderType::ClaudeAuth | ProviderType::ClaudeOAuth => {
                 Some(UpstreamFormat::AnthropicMessages)
             }
@@ -5191,13 +5199,17 @@ mod tests {
     }
 
     #[test]
+    fn codex_deepseek_account_capability_bridges_through_anthropic_messages() {
+        let capability = capability_for(AppKind::Codex, ProviderType::DeepSeekAccount);
+        assert_eq!(capability.adapter, "codex_to_deepseek_anthropic");
+        assert_eq!(capability.support, AdapterSupport::Native);
+        assert!(capability.requires_transform);
+        assert!(capability.supports_stream_usage);
+    }
+
+    #[test]
     fn unverified_account_and_cross_protocol_skeletons_remain_fallbacks() {
         let cases = [
-            (
-                AppKind::Codex,
-                ProviderType::DeepSeekAccount,
-                "codex_deepseek_skeleton",
-            ),
             (
                 AppKind::Gemini,
                 ProviderType::DeepSeekAccount,

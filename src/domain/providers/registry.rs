@@ -1659,7 +1659,7 @@ fn validate_operation_contract(
     Ok(())
 }
 
-const REVIEWED_FIRST_CLASS_PROFILE_ADDITIONS: [&str; 65] = [
+const REVIEWED_FIRST_CLASS_PROFILE_ADDITIONS: [&str; 66] = [
     "claude.muse_oauth",
     "codex.muse_oauth",
     "gemini.muse_oauth",
@@ -1725,6 +1725,7 @@ const REVIEWED_FIRST_CLASS_PROFILE_ADDITIONS: [&str; 65] = [
     "codex.perplexity_web_session",
     "claude.opencode_zen",
     "codex.opencode_zen",
+    "codex.deepseek_account",
 ];
 
 #[cfg(test)]
@@ -1762,7 +1763,7 @@ mod tests {
         validate_registry(registry).unwrap();
 
         assert_eq!(registry.families.len(), 44);
-        assert_eq!(registry.profiles.len(), 102);
+        assert_eq!(registry.profiles.len(), 103);
         assert_eq!(registry.legacy_preset_mappings.len(), 31);
         assert_eq!(registry.custom_recipes.len(), 1);
         assert_eq!(
@@ -1918,7 +1919,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(required.len(), 48);
+        assert_eq!(required.len(), 49);
 
         for (provider_type, app) in required {
             let profiles = provider_registry()

@@ -15,7 +15,7 @@
     { "variant": "GeminiCli", "id": "gemini_cli", "label": "Retired Gemini CLI (legacy reader only)", "apps": [], "coverageClass": "legacy_reader" },
     { "variant": "OpenRouter", "id": "openrouter", "label": "OpenRouter", "apps": ["claude", "codex"], "coverageClass": "core" },
     { "variant": "GitHubCopilot", "id": "github_copilot", "label": "GitHub Copilot", "apps": ["claude", "codex"], "coverageClass": "core" },
-    { "variant": "DeepSeekAccount", "id": "deepseek_account", "label": "DeepSeek account", "apps": ["claude"], "coverageClass": "core" },
+    { "variant": "DeepSeekAccount", "id": "deepseek_account", "label": "DeepSeek account", "apps": ["claude", "codex"], "coverageClass": "core" },
     { "variant": "KiroOAuth", "id": "kiro_oauth", "label": "Kiro OAuth", "apps": ["claude", "codex"], "coverageClass": "core" },
     { "variant": "AmazonQOAuth", "id": "amazon_q_oauth", "label": "Amazon Q Developer", "apps": ["claude", "codex"], "coverageClass": "server_extension" },
     { "variant": "KimiCode", "id": "kimi_code", "label": "Kimi OAuth", "apps": ["claude", "codex"], "coverageClass": "server_extension" },

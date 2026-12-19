@@ -3094,11 +3094,14 @@ async fn forward_with_attempt_inner(
             })
             .await;
         }
-        if app == AppKind::Claude && execution.driver_is("special.deepseek_account") {
+        if matches!(app, AppKind::Claude | AppKind::Codex)
+            && execution.driver_is("special.deepseek_account")
+        {
             return Box::pin(forward_claude_deepseek(ClaudeDeepSeekForwardOptions {
                 state,
                 execution,
                 stored,
+                route,
                 body,
                 request_context,
                 account_in_flight_guard,
@@ -27523,6 +27526,9 @@ struct ClaudeDeepSeekForwardOptions {
     state: ServerState,
     execution: ProviderExecution,
     stored: StoredProvider,
+    /// Claude Messages is native. Codex routes are bridged through the same
+    /// canonical Claude body and converted back with the generic adapter.
+    route: ProxyRoute,
     body: Bytes,
     request_context: UsageLogContext,
     account_in_flight_guard: Option<AccountInFlightGuard>,
@@ -27547,6 +27553,7 @@ async fn forward_claude_deepseek_metered(
         state,
         execution,
         stored,
+        route,
         body,
         mut request_context,
         account_in_flight_guard,
@@ -27554,29 +27561,37 @@ async fn forward_claude_deepseek_metered(
         started,
         timing,
     } = options;
-    let (body, model_selection) =
-        adapters::apply_provider_model_routing(body, &stored, ProxyRoute::ClaudeMessages);
-    let mut runtime_request = adapters::AdapterRequest {
-        body,
-        upstream_endpoint: None,
-        upstream_headers: Vec::new(),
-        model: model_selection
-            .actual_model
-            .clone()
-            .or_else(|| model_selection.requested_model.clone()),
-        requested_model: model_selection.requested_model.clone(),
-        actual_model: model_selection.actual_model.clone(),
-        actual_model_source: model_selection.actual_model_source.clone(),
-        gemini_action: None,
-        stream_requested: false,
-        upstream_stream_requested: false,
-        downstream_include_usage: false,
-        custom_tool_names: Default::default(),
-        responses_tool_context: Default::default(),
-        claude_tool_name_map: Default::default(),
+    let bridge = deepseek_downstream_bridge(route, &stored)?;
+    let mut runtime_request = match bridge.as_ref() {
+        None => {
+            let (body, model_selection) =
+                adapters::apply_provider_model_routing(body, &stored, ProxyRoute::ClaudeMessages);
+            adapters::AdapterRequest {
+                body,
+                upstream_endpoint: None,
+                upstream_headers: Vec::new(),
+                model: model_selection
+                    .actual_model
+                    .clone()
+                    .or_else(|| model_selection.requested_model.clone()),
+                requested_model: model_selection.requested_model.clone(),
+                actual_model: model_selection.actual_model.clone(),
+                actual_model_source: model_selection.actual_model_source.clone(),
+                gemini_action: None,
+                stream_requested: false,
+                upstream_stream_requested: false,
+                downstream_include_usage: false,
+                custom_tool_names: Default::default(),
+                responses_tool_context: Default::default(),
+                claude_tool_name_map: Default::default(),
+            }
+        }
+        // The generic adapter converts Codex Responses/Chat into the canonical
+        // Claude Messages body and applies the Provider model routing on the way.
+        Some(adapter) => adapter.transform_request_for_route(body, &stored, route, None)?,
     };
     execution.enforce_model_policy(&mut runtime_request)?;
-    let body = runtime_request.body;
+    let body = runtime_request.body.clone();
     let request_body: Value = serde_json::from_slice(&body)
         .map_err(|error| ProxyError::bad_request(format!("invalid Claude JSON body: {error}")))?;
     let routed_model = request_body
@@ -27593,14 +27608,10 @@ async fn forward_claude_deepseek_metered(
     let stream_requested = request_body
         .get("stream")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || (bridge.is_some() && runtime_request.stream_requested);
     let input_tokens = deepseek::estimate_billable_user_input_tokens(&request_body);
     let deepseek_model = deepseek::resolve_model(&routed_model)?;
-    let prepared = Box::pin(deepseek::prepare_request_with_media(
-        &request_body,
-        &deepseek_model,
-    ))
-    .await?;
     let model_metadata = routed_model_metadata(
         &response_model,
         &deepseek_model,
@@ -27628,11 +27639,32 @@ async fn forward_claude_deepseek_metered(
         .user_email
         .clone()
         .unwrap_or_else(|| "share-owner".into());
+    let ephemeral_session = request_context.session_id.is_none();
     let client_session_id = request_context
         .session_id
         .clone()
         .or_else(|| request_context.request_id.clone())
         .unwrap_or_else(deepseek::request_scoped_session_id);
+    // A conversation keeps one tool nonce so its prompt prefix stays stable and
+    // later turns can send only the new tail on the cached chat.
+    let tool_nonce = (!ephemeral_session).then(|| {
+        deepseek::conversation_tool_nonce(&[
+            stored.app.as_str(),
+            &stored.provider.id,
+            account_id,
+            &expected_generation.to_string(),
+            &share_id,
+            &user_identity,
+            &client_session_id,
+            &deepseek_model,
+        ])
+    });
+    let prepared = Box::pin(deepseek::prepare_request_with_media(
+        &request_body,
+        &deepseek_model,
+        tool_nonce.as_deref(),
+    ))
+    .await?;
     let mut resource_plan = serde_json::from_slice::<Value>(&body).ok().map(|body| {
         let mut plan = crate::domain::usage::value_pricing::resource_request_plan(
             &body,
@@ -27683,61 +27715,27 @@ async fn forward_claude_deepseek_metered(
         resource_plan,
         number: 0,
     };
-    let send_timing = timing.clone();
-    // Session creation and PoW precede the completion send. Measure only the
-    // actual completion headers, including each existing same-session repair.
-    let headers_wait = Arc::new(std::sync::Mutex::new(None));
-    let send_wait = headers_wait.clone();
-    let received_wait = headers_wait.clone();
-    let received_timing = timing.clone();
-    let repair_wait = headers_wait.clone();
-    let repair_timing = timing.clone();
-    let started_completion = Box::pin(state.start_deepseek_chat_completion_metered(
-        stored.app,
-        &stored.provider.id,
-        stored.resource.revision,
-        &execution.plan.runtime_fingerprint,
-        account_id,
-        expected_generation,
-        &share_id,
-        &user_identity,
-        &client_session_id,
-        &deepseek_model,
-        &prepared.prompt,
-        &prepared.images,
-        stream_requested,
-        prepared.thinking_enabled,
-        prepared.search_enabled,
-        Some(&mut metering),
-        |bytes, context| {
-            if let Some(context) = context {
-                generation.sent(context);
-            }
-            drop(
-                send_wait
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .take(),
-            );
-            if let Some(timing) = send_timing.get() {
-                timing.mark(Milestone::SendStarted);
-                *send_wait.lock().unwrap_or_else(|error| error.into_inner()) =
-                    Some(timing.wait(WaitKind::Headers));
-            }
-            send_timing.retain_bytes(bytes)
-        },
-        move || {
-            drop(
-                received_wait
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .take(),
-            );
-            if let Some(timing) = received_timing.get() {
-                timing.mark(Milestone::Headers);
-            }
-        },
-        move || {
+    let mut force_new_session = false;
+    let (
+        turn_guard,
+        turn_scope,
+        turn_session_id,
+        turn_full_prompt,
+        turn_uploaded_files,
+        turn_diverged,
+        deltas,
+        ready_tracker,
+    ) = loop {
+        let send_timing = timing.clone();
+        // Session creation and PoW precede the completion send. Measure only the
+        // actual completion headers, including each existing same-session repair.
+        let headers_wait = Arc::new(std::sync::Mutex::new(None));
+        let send_wait = headers_wait.clone();
+        let received_wait = headers_wait.clone();
+        let received_timing = timing.clone();
+        let repair_wait = headers_wait.clone();
+        let repair_timing = timing.clone();
+        let begin_retry_timing = move || {
             if let Some(previous) = repair_timing.get() {
                 if let Some(next) = repair_timing.begin_for_provider(
                     ProviderType::DeepSeekAccount,
@@ -27751,63 +27749,163 @@ async fn forward_claude_deepseek_metered(
                         Some(next.wait(WaitKind::Retry));
                 }
             }
-        },
-    ))
-    .await;
-    let started_completion = match started_completion {
-        Ok(started) => started,
-        Err(error) => {
-            let error = deepseek_upstream_error_to_proxy_error(error);
+        };
+        let started_completion = Box::pin(state.start_deepseek_chat_completion_metered(
+            stored.app,
+            &stored.provider.id,
+            stored.resource.revision,
+            &execution.plan.runtime_fingerprint,
+            account_id,
+            expected_generation,
+            &share_id,
+            &user_identity,
+            &client_session_id,
+            &deepseek_model,
+            &crate::state::DeepSeekTurnPrompt {
+                body: &prepared.prompt,
+                suffix: &prepared.prompt_suffix,
+                force_new_session,
+            },
+            &prepared.images,
+            stream_requested,
+            prepared.thinking_enabled,
+            prepared.search_enabled,
+            Some(&mut metering),
+            |bytes, context| {
+                if let Some(context) = context {
+                    generation.sent(context);
+                }
+                drop(
+                    send_wait
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take(),
+                );
+                if let Some(timing) = send_timing.get() {
+                    timing.mark(Milestone::SendStarted);
+                    *send_wait.lock().unwrap_or_else(|error| error.into_inner()) =
+                        Some(timing.wait(WaitKind::Headers));
+                }
+                send_timing.retain_bytes(bytes)
+            },
+            move || {
+                drop(
+                    received_wait
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take(),
+                );
+                if let Some(timing) = received_timing.get() {
+                    timing.mark(Milestone::Headers);
+                }
+            },
+            &begin_retry_timing,
+        ))
+        .await;
+        let mut started_completion = match started_completion {
+            Ok(started) => started,
+            Err(error) => {
+                let error = deepseek_upstream_error_to_proxy_error(error);
+                generation.fail(&error).await;
+                return Err(error);
+            }
+        };
+        // Held until the response finishes; a request without a client
+        // conversation id never reuses its chat, so the guard retires it.
+        let turn_guard = started_completion.turn_guard(&state, ephemeral_session);
+        let crate::state::DeepSeekStartedCompletion {
+            response: upstream,
+            scope,
+            session_id,
+            full_prompt,
+            uploaded_files,
+            diverged,
+            ..
+        } = started_completion;
+        drop(headers_wait);
+        let status = upstream.status();
+        let status_code = status.as_u16();
+
+        if !status.is_success() {
+            let response_headers = upstream.headers().clone();
+            let body = upstream.text().await.unwrap_or_default();
+            maybe_mark_upstream_rate_limited(
+                &state,
+                &execution,
+                status,
+                &response_headers,
+                body.as_bytes(),
+                None,
+                None,
+            )
+            .await;
+            let error = ProxyError {
+                status: StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY),
+                message: format!("DeepSeek upstream returned HTTP {status_code}: {body}"),
+            };
             generation.fail(&error).await;
             return Err(error);
         }
-    };
-    let crate::state::DeepSeekStartedCompletion {
-        response: upstream,
-        scope: turn_scope,
-        session_id: turn_session_id,
-        full_prompt: turn_full_prompt,
-        uploaded_files: turn_uploaded_files,
-        diverged: turn_diverged,
-    } = started_completion;
-    drop(headers_wait);
-    let status = upstream.status();
-    let status_code = status.as_u16();
 
-    if !status.is_success() {
-        let response_headers = upstream.headers().clone();
-        let body = upstream.text().await.unwrap_or_default();
-        maybe_mark_upstream_rate_limited(
-            &state,
-            &execution,
-            status,
-            &response_headers,
-            body.as_bytes(),
-            None,
-            None,
-        )
-        .await;
-        let error = ProxyError {
-            status: StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY),
-            message: format!("DeepSeek upstream returned HTTP {status_code}: {body}"),
+        generation.accepted = true;
+        let ready_tracker = deepseek::DeepSeekReadyTracker::default();
+        let deltas = deepseek::deepseek_delta_stream(
+            upstream.bytes_stream(),
+            prepared.thinking_enabled,
+            generation.estimate.clone(),
+            ready_tracker.clone(),
+        );
+        // Nothing has been sent downstream yet, so an upstream that finished
+        // without any output can be replaced by one fresh chat transparently.
+        let first = {
+            let _read_wait = timing
+                .get()
+                .map(|timing| timing.wait(WaitKind::UpstreamRead));
+            deepseek::await_first_output(deltas).await
         };
-        generation.fail(&error).await;
-        return Err(error);
-    }
+        match first {
+            deepseek::DeepSeekFirstOutput::Output(deltas) => {
+                break (
+                    turn_guard,
+                    scope,
+                    session_id,
+                    full_prompt,
+                    uploaded_files,
+                    diverged,
+                    deltas,
+                    ready_tracker,
+                );
+            }
+            deepseek::DeepSeekFirstOutput::Empty if !force_new_session => {
+                tracing::warn!(
+                    provider_id = %stored.provider.id,
+                    "DeepSeek returned an empty completion; retrying once on a new chat"
+                );
+                drop(turn_guard);
+                force_new_session = true;
+                begin_retry_timing();
+            }
+            deepseek::DeepSeekFirstOutput::Empty => {
+                let error = ProxyError::bad_gateway(
+                    "DeepSeek returned an empty completion on two fresh attempts",
+                );
+                if let Some(timing) = timing.get() {
+                    timing.observe_terminal(TimingResult::Failed);
+                }
+                generation.fail(&error).await;
+                return Err(error);
+            }
+        }
+    };
 
-    generation.accepted = true;
     if !stream_requested {
         let collected = {
             let _read_wait = timing
                 .get()
                 .map(|timing| timing.wait(WaitKind::UpstreamRead));
-            deepseek::collect_deepseek_response(
-                upstream.bytes_stream(),
-                prepared.thinking_enabled,
-                generation.estimate.clone(),
-            )
-            .await
-            .and_then(|response| deepseek::finalize_collected_response(response, &prepared))
+            deepseek::collect_delta_stream(deltas, &generation.estimate, &ready_tracker)
+                .await
+                .and_then(|response| deepseek::finalize_collected_response(response, &prepared))
         };
         let collected = match collected {
             Ok(response) => response,
@@ -27826,33 +27924,75 @@ async fn forward_claude_deepseek_metered(
                 turn_diverged,
             )
             .await;
+        drop(turn_guard);
         let message = deepseek::claude_message_json(&collected, &response_model, input_tokens);
+        let downstream = match bridge.as_ref() {
+            None => None,
+            Some(adapter) => {
+                let canonical = serde_json::to_vec(&message)
+                    .map(Bytes::from)
+                    .map_err(|error| {
+                        ProxyError::bad_gateway(format!(
+                            "DeepSeek response encoding failed: {error}"
+                        ))
+                    });
+                match canonical.and_then(|bytes| {
+                    adapter.transform_response_for_request(bytes, &stored, route, &runtime_request)
+                }) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) => {
+                        if let Some(timing) = timing.get() {
+                            timing.observe_terminal(TimingResult::Failed);
+                        }
+                        generation.fail(&error).await;
+                        return Err(error);
+                    }
+                }
+            }
+        };
         if let Some(timing) = timing.get() {
             timing.observe_anthropic_value(&message);
             timing.observe_terminal(TimingResult::Complete);
         }
         generation.usage.observe_json(&message);
         generation.complete().await;
-        return Ok(axum::Json(message).into_response());
+        return Ok(match downstream {
+            None => axum::Json(message).into_response(),
+            Some(bytes) => {
+                let mut response = Response::new(Body::from(bytes));
+                response
+                    .headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                response
+            }
+        });
     }
 
-    let ready_tracker = deepseek::DeepSeekReadyTracker::default();
     let stream: BoxStream<'static, Result<Bytes, std::io::Error>> =
-        deepseek::deepseek_bytes_stream_to_claude_sse_with_tools(
-            upstream.bytes_stream(),
+        deepseek::deepseek_deltas_to_claude_sse(
+            deltas,
             response_model,
             input_tokens,
-            prepared.thinking_enabled,
             prepared.tool_contract,
             generation.estimate.clone(),
-            ready_tracker.clone(),
         )
         .boxed();
     let forward_timing = timing.get();
     let commit_state = state.clone();
+    // Codex downstreams receive the canonical Claude SSE through the same
+    // stateful bridge used by other Claude-bodied drivers.
+    let mut downstream_transform = bridge.as_ref().map(|_| {
+        super::stream_transforms::StreamEventTransformer::new_with_downstream_usage(
+            &stored,
+            route,
+            runtime_request.responses_tool_context.clone(),
+            runtime_request.downstream_include_usage,
+        )
+    });
     let stream = async_stream::stream! {
         let _account = account_in_flight_guard;
         let _share = share_invocation_guard;
+        let _turn = turn_guard;
         let mut detector = UpstreamTerminalDetector::new(UpstreamFormat::AnthropicMessages);
         detector.set_timing(forward_timing.clone());
         tokio::pin!(stream);
@@ -27880,7 +28020,21 @@ async fn forward_claude_deepseek_metered(
                         if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Complete); }
                         generation.complete().await;
                     }
-                    yield Ok::<_, std::io::Error>(chunk);
+                    let chunk = match downstream_transform.as_mut() {
+                        None => chunk,
+                        Some(transform) => match transform.push(chunk) {
+                            Ok(chunk) => chunk,
+                            Err(error) => {
+                                if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
+                                generation.fail(&error).await;
+                                yield Err(std::io::Error::other(error.to_string()));
+                                return;
+                            }
+                        },
+                    };
+                    if !chunk.is_empty() {
+                        yield Ok::<_, std::io::Error>(chunk);
+                    }
                 }
                 Some(Err(error)) => {
                     if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
@@ -27891,12 +28045,39 @@ async fn forward_claude_deepseek_metered(
                 None => break,
             }
         }
+        if let Some(transform) = downstream_transform.as_mut() {
+            match transform.finish() {
+                Ok(tail) if !tail.is_empty() => yield Ok::<_, std::io::Error>(tail),
+                Ok(_) => {}
+                Err(error) => {
+                    generation.fail(&error).await;
+                    yield Err(std::io::Error::other(error.to_string()));
+                }
+            }
+        }
     };
     let mut response = Response::new(Body::from_stream(stream));
     response
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
     Ok(response)
+}
+
+/// DeepSeek Web is Claude-native. Codex Responses/Chat routes are bridged through
+/// the generic adapter; remote compaction and every other route stay unsupported.
+fn deepseek_downstream_bridge(
+    route: ProxyRoute,
+    stored: &StoredProvider,
+) -> Result<Option<adapters::GenericForwardingAdapter>, ProxyError> {
+    match route {
+        ProxyRoute::ClaudeMessages => Ok(None),
+        ProxyRoute::CodexResponses | ProxyRoute::CodexChatCompletions => Ok(Some(
+            adapters::adapter_for(route.app(), stored.provider_type),
+        )),
+        _ => Err(ProxyError::bad_request(
+            "DeepSeek Web supports Claude Messages and Codex Responses/Chat only",
+        )),
+    }
 }
 
 struct DeepSeekGenerationLog {
@@ -35930,6 +36111,7 @@ mod tests {
     include!("forwarder/claude_timing_tests.rs");
     include!("forwarder/r5_timing_tests.rs");
     include!("forwarder/deepseek_settlement_tests.rs");
+    include!("forwarder/deepseek_codex_tests.rs");
     include!("forwarder/claude_r5_tests.rs");
     include!("forwarder/claude_effort_tests.rs");
     include!("forwarder/claude_thinking_history_tests.rs");
@@ -37577,6 +37759,16 @@ mod tests {
         fixture: &str,
         api_base: String,
     ) -> (String, String) {
+        install_deepseek_forwarder_test_provider_for_app(state, fixture, api_base, AppKind::Claude)
+            .await
+    }
+
+    async fn install_deepseek_forwarder_test_provider_for_app(
+        state: &ServerState,
+        fixture: &str,
+        api_base: String,
+        app: AppKind,
+    ) -> (String, String) {
         let bound_account_id = format!("{fixture}-bound-account");
         let distractor_account_id = format!("{fixture}-distractor-account");
         let bound_for_store = bound_account_id.clone();
@@ -37603,15 +37795,18 @@ mod tests {
 
         let provider_id = format!("{fixture}-provider");
         let mut stored = stored_provider(
-            AppKind::Claude,
+            app,
             ProviderType::DeepSeekAccount,
             json!({"models":["configured-model-must-not-route"]}),
             Some(&bound_account_id),
         );
         stored.provider.id = provider_id.clone();
         stored.resource.profile_id = Some(
-            crate::domain::providers::registry::ProfileId::parse("claude.deepseek_account")
-                .unwrap(),
+            crate::domain::providers::registry::ProfileId::parse(format!(
+                "{}.deepseek_account",
+                app.as_str()
+            ))
+            .unwrap(),
         );
         stored.resource.profile_schema_revision = Some(1);
         stored.resource.revision = 1;
@@ -48408,6 +48603,9 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
 
     #[derive(Clone, Copy)]
     enum DeepSeekSessionFixtureMode {
+        Plain,
+        EmptyOnce,
+        EmptyAlways,
         RebuildCachedSession,
         UnauthorizedCachedSession,
         Generation(DeepSeekFixtureEnd),
@@ -48421,6 +48619,8 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         completion_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         sessions: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         authorizations: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        completion_bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        deleted_sessions: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     async fn spawn_deepseek_session_fixture(
@@ -48437,7 +48637,10 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             completion_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             sessions: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             authorizations: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            completion_bodies: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            deleted_sessions: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         };
+        let delete_observations = observations.clone();
         let session_observations = observations.clone();
         let pow_observations = observations.clone();
         let completion_observations = observations.clone();
@@ -48521,6 +48724,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
                                 .unwrap_or_default()
                                 .to_string(),
                         );
+                        observations.completion_bodies.lock().unwrap().push(body.clone());
                         let request = observations
                             .completion_requests
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -48536,7 +48740,14 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
                             }
                             _ => StatusCode::OK,
                         };
-                        let body = if status == StatusCode::OK {
+                        let empty = match mode {
+                            DeepSeekSessionFixtureMode::EmptyOnce => request == 0,
+                            DeepSeekSessionFixtureMode::EmptyAlways => true,
+                            _ => false,
+                        };
+                        let body = if empty {
+                            "event: ready\ndata: {\"response_message_id\":2}\n\ndata: {\"p\":\"response/status\",\"v\":\"FINISHED\"}\n"
+                        } else if status == StatusCode::OK {
                             concat!(
                                 "data: {\"p\":\"response/fragments\",\"v\":[{\"type\":\"THINK\",\"content\":\"why\"}]}\n",
                                 "data: {\"p\":\"response/fragments\",\"v\":[{\"type\":\"RESPONSE\",\"content\":\"answer\"}]}\n",
@@ -48557,6 +48768,23 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
                             )
                             .body(Body::from(body))
                             .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/api/v0/chat_session/delete",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let observations = delete_observations.clone();
+                    async move {
+                        let ids = body
+                            .get("chat_session_ids")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string);
+                        observations.deleted_sessions.lock().unwrap().extend(ids);
+                        axum::Json(json!({"code":0,"data":{"biz_code":0,"biz_data":null}}))
                     }
                 }),
             );
@@ -48634,6 +48862,12 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
                 "deepseek-session-1",
                 "deepseek-session-2"
             ]
+        );
+        // The rejected chat is deleted once its turn releases it; the rebuilt one is kept.
+        wait_for_deleted_sessions(&observations, 1).await;
+        assert_eq!(
+            observations.deleted_sessions.lock().unwrap().as_slice(),
+            ["deepseek-session-1"]
         );
         assert!(observations
             .authorizations

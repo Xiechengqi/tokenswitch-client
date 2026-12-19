@@ -116,6 +116,33 @@ describe("Server Provider profile drafts", () => {
     expect(profileAllowsEndpointEditing(profile!)).toBe(false);
   });
 
+  it("materializes the Claude and Codex DeepSeek API surfaces", () => {
+    for (const profileId of ["claude.deepseek_api", "codex.deepseek_api"]) {
+      const profile = providerRegistry.profiles.find(
+        (item) => item.profileId === profileId,
+      );
+      expect(profile).toBeDefined();
+
+      const draft = createDraftForProfile(profile!);
+      expect(draft.name).toBe("DeepSeek(API Key)");
+      expect(readEndpoint(draft.settingsConfig, profile!.app)).toBe(
+        profile!.app === "claude"
+          ? "https://api.deepseek.com/anthropic"
+          : "https://api.deepseek.com",
+      );
+      expect(readUpstreamModel(draft.settingsConfig)).toBe(
+        "deepseek-v4-flash",
+      );
+      expect(draft.meta).toMatchObject({
+        providerType: "deepseek_api",
+        apiFormat:
+          profile!.app === "claude" ? "anthropic" : "openai_chat",
+      });
+      expect(serializedSecrets(draft.settingsConfig)).toEqual([]);
+      expect(profileAllowsEndpointEditing(profile!)).toBe(false);
+    }
+  });
+
   it("offers the supported Gemini profiles for creation", () => {
     expect(creatable.filter((profile) => profile.app === "gemini").map((profile) => profile.profileId).sort()).toEqual([
       "gemini.custom_http", "gemini.google_api_key", "gemini.muse_oauth",

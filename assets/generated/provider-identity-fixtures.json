@@ -1133,7 +1133,8 @@
   {
     "name": "family.deepseek_account",
     "bindings": {
-      "claude": "fixture-provider"
+      "claude": "fixture-provider",
+      "codex": "fixture-provider"
     },
     "appProviders": {
       "claude": [
@@ -1141,6 +1142,24 @@
           "id": "fixture-provider",
           "name": "DeepSeek Official",
           "app": "claude",
+          "bundleId": "fixture-private-bundle",
+          "providerIdentity": {
+            "schemaVersion": 1,
+            "familyId": "family.deepseek_account",
+            "category": "deepseek",
+            "displayName": "DeepSeek Official",
+            "icon": "deepseek",
+            "iconColor": "#00A67E",
+            "catalogVersion": "529a910a0d5a8f2bd8d9759f66a1915c2901d8ac4bff13103dbb4463f792b207",
+            "revision": 7
+          }
+        }
+      ],
+      "codex": [
+        {
+          "id": "fixture-provider",
+          "name": "DeepSeek Official",
+          "app": "codex",
           "bundleId": "fixture-private-bundle",
           "providerIdentity": {
             "schemaVersion": 1,

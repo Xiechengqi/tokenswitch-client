@@ -2354,6 +2354,16 @@ fn deepseek_client_runtime_error(
     }
 }
 
+/// The text of one DeepSeek turn. `body` is stable between turns and is the
+/// only part compared for incremental prompts; `suffix` is per-turn.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeepSeekTurnPrompt<'a> {
+    pub body: &'a str,
+    pub suffix: &'a str,
+    /// Retire any cached chat for this scope and start from a new one.
+    pub force_new_session: bool,
+}
+
 pub(crate) struct DeepSeekStartedCompletion {
     pub response: reqwest::Response,
     pub scope: crate::proxy::deepseek_runtime::DeepSeekRuntimeScope,
@@ -2361,7 +2371,67 @@ pub(crate) struct DeepSeekStartedCompletion {
     pub full_prompt: String,
     pub uploaded_files: std::collections::BTreeMap<[u8; 32], String>,
     pub diverged: bool,
+    lease: Option<crate::proxy::deepseek_runtime::DeepSeekSessionLease>,
 }
+
+impl DeepSeekStartedCompletion {
+    /// Binds the upstream chat lifetime to the forwarded response. A request
+    /// without a client conversation id is single-use: its chat is retired as
+    /// soon as the guard drops, whatever the outcome.
+    pub(crate) fn turn_guard(&mut self, state: &ServerState, ephemeral: bool) -> DeepSeekTurnGuard {
+        DeepSeekTurnGuard {
+            state: state.clone(),
+            scope: self.scope.clone(),
+            session_id: self.session_id.clone(),
+            ephemeral,
+            lease: self.lease.take(),
+        }
+    }
+}
+
+/// Releases a forwarded DeepSeek turn. Upstream deletion runs in the
+/// background and never changes the downstream result.
+pub(crate) struct DeepSeekTurnGuard {
+    state: ServerState,
+    scope: crate::proxy::deepseek_runtime::DeepSeekRuntimeScope,
+    session_id: String,
+    ephemeral: bool,
+    lease: Option<crate::proxy::deepseek_runtime::DeepSeekSessionLease>,
+}
+
+impl std::fmt::Debug for DeepSeekTurnGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeepSeekTurnGuard")
+            .field("ephemeral", &self.ephemeral)
+            .field("leased", &self.lease.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DeepSeekTurnGuard {
+    fn drop(&mut self) {
+        // Release the chat before the cleanup task can observe the lease table.
+        drop(self.lease.take());
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = self.state.clone();
+        let scope = self.scope.clone();
+        let session_id = std::mem::take(&mut self.session_id);
+        let ephemeral = self.ephemeral;
+        handle.spawn(async move {
+            if ephemeral {
+                state
+                    .deepseek_runtime
+                    .retire_session(&scope, &session_id)
+                    .await;
+            }
+            state.cleanup_deepseek_retired_sessions().await;
+        });
+    }
+}
+
+const DEEPSEEK_DELETE_BATCH: usize = 64;
 
 async fn upload_deepseek_session_images(
     client: &crate::clients::deepseek::DeepSeekWebClient,
@@ -20165,7 +20235,7 @@ impl ServerStateInner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn start_deepseek_chat_completion(
+    pub(crate) async fn start_deepseek_chat_completion(
         self: &Arc<Self>,
         app: AppKind,
         provider_id: &str,
@@ -20177,10 +20247,10 @@ impl ServerStateInner {
         user_identity: &str,
         client_session_id: &str,
         model: &str,
-        prompt: &str,
+        prompt: DeepSeekTurnPrompt<'_>,
         thinking_enabled: bool,
         search_enabled: bool,
-    ) -> Result<reqwest::Response, DeepSeekUpstreamError> {
+    ) -> Result<(reqwest::Response, DeepSeekTurnGuard), DeepSeekUpstreamError> {
         self.start_deepseek_chat_completion_metered(
             app,
             provider_id,
@@ -20192,7 +20262,7 @@ impl ServerStateInner {
             user_identity,
             client_session_id,
             model,
-            prompt,
+            &prompt,
             &[],
             true,
             thinking_enabled,
@@ -20203,7 +20273,76 @@ impl ServerStateInner {
             || {},
         )
         .await
-        .map(|started| started.response)
+        .map(|mut started| {
+            // Probe and direct callers never continue the chat.
+            let guard = started.turn_guard(self, true);
+            (started.response, guard)
+        })
+    }
+
+    fn spawn_deepseek_session_cleanup(self: &Arc<Self>) {
+        let state = self.clone();
+        tokio::spawn(async move { state.cleanup_deepseek_retired_sessions().await });
+    }
+
+    /// Best-effort deletion of upstream chats this process created and no longer
+    /// references. Each chat is deleted only with the bearer of its own Account.
+    pub(crate) async fn cleanup_deepseek_retired_sessions(&self) {
+        let now_ms = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
+        self.deepseek_runtime.sweep_expired(now_ms).await;
+        let retired = self.deepseek_runtime.drain_retired_ready();
+        if retired.is_empty() {
+            return;
+        }
+        let mut by_account: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for entry in retired {
+            by_account
+                .entry(entry.account_id.to_string())
+                .or_default()
+                .push(entry.session_id);
+        }
+        for (account_id, session_ids) in by_account {
+            let Some(account) = self
+                .find_account_for_provider(ProviderType::DeepSeekAccount, &account_id)
+                .await
+            else {
+                continue;
+            };
+            let Some(token) = account
+                .access_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            #[cfg(test)]
+            let api_base = account
+                .raw
+                .as_ref()
+                .and_then(|raw| raw.get("testDeepSeekApiBase"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            #[cfg(not(test))]
+            let api_base: Option<String> = None;
+            let client = match api_base {
+                Some(api_base) => {
+                    crate::clients::deepseek::DeepSeekWebClient::with_http_client_and_api_base(
+                        self.http_client().await,
+                        api_base,
+                    )
+                }
+                None => crate::clients::deepseek::DeepSeekWebClient::with_http_client(
+                    self.http_client().await,
+                ),
+            };
+            for batch in session_ids.chunks(DEEPSEEK_DELETE_BATCH) {
+                client.delete_sessions(&token, batch).await;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -20243,7 +20382,7 @@ impl ServerStateInner {
         user_identity: &str,
         client_session_id: &str,
         model: &str,
-        prompt: &str,
+        prompt: &DeepSeekTurnPrompt<'_>,
         images: &[crate::proxy::deepseek::DeepSeekPreparedImage],
         stream: bool,
         thinking_enabled: bool,
@@ -20255,7 +20394,22 @@ impl ServerStateInner {
         observe_session_repair: impl Fn() + Send + Sync,
     ) -> Result<DeepSeekStartedCompletion, DeepSeekUpstreamError> {
         use crate::clients::deepseek::client::DeepSeekCompletionRequest;
-        use crate::proxy::deepseek::prompt::{delta_prompt, DeltaPromptResult};
+        use crate::proxy::deepseek::prompt::{
+            compress_prompt, delta_prompt_from, DeltaPromptResult, DEFAULT_PROMPT_WEIGHT_LIMIT,
+        };
+        let DeepSeekTurnPrompt {
+            body: prompt,
+            suffix: prompt_suffix,
+            force_new_session,
+        } = *prompt;
+        // Compression applies to the text actually sent, after the incremental
+        // prompt was computed against the uncompressed body.
+        let sendable = |text: &str| {
+            let mut full = String::with_capacity(text.len() + prompt_suffix.len());
+            full.push_str(text);
+            full.push_str(prompt_suffix);
+            compress_prompt(&full, DEFAULT_PROMPT_WEIGHT_LIMIT)
+        };
         use crate::proxy::deepseek_runtime::{DeepSeekCachedSession, DeepSeekRuntimeScope};
 
         let accounts = self
@@ -20294,6 +20448,7 @@ impl ServerStateInner {
             operation: "runtime_scope",
             message,
         })?;
+        self.spawn_deepseek_session_cleanup();
         if !self
             .deepseek_runtime_generation_matches(
                 app,
@@ -20329,6 +20484,10 @@ impl ServerStateInner {
             crate::clients::deepseek::DeepSeekWebClient::with_http_client(self.http_client().await)
         };
 
+        if force_new_session {
+            // The previous chat answered with nothing; never continue it.
+            self.deepseek_runtime.invalidate_session(&scope).await;
+        }
         let now_ms = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
         let (mut session, mut reused) =
             if let Some(session) = self.deepseek_runtime.session(&scope, now_ms).await {
@@ -20361,13 +20520,12 @@ impl ServerStateInner {
                     {
                         return Err(DeepSeekUpstreamError::IdentityChanged);
                     }
-                    let session =
-                        DeepSeekCachedSession::new(session_id, now_ms).map_err(|message| {
-                            DeepSeekUpstreamError::Protocol {
-                                operation: "create_session",
-                                message,
-                            }
-                        })?;
+                    let session = DeepSeekCachedSession::new(session_id, now_ms)
+                        .map_err(|message| DeepSeekUpstreamError::Protocol {
+                            operation: "create_session",
+                            message,
+                        })?
+                        .with_owner(account_id);
                     let session = self
                         .deepseek_runtime
                         .insert_session(scope.clone(), session)
@@ -20376,6 +20534,9 @@ impl ServerStateInner {
                     (session, false)
                 }
             };
+        // Lease before any await so a concurrent eviction cannot delete the chat
+        // this turn is about to use.
+        let mut lease = self.deepseek_runtime.lease(&session.session_id);
 
         let (uploaded_files, new_file_ids, all_ref_file_ids) = if images.is_empty() {
             (session.uploaded_files.clone(), Vec::new(), Vec::new())
@@ -20392,8 +20553,8 @@ impl ServerStateInner {
         };
 
         let (mut active_prompt, mut diverged) = if reused {
-            match session.sent_prompt.as_deref() {
-                Some(prev) => match delta_prompt(prev, prompt) {
+            match session.sent_prompt.as_ref() {
+                Some(prev) => match delta_prompt_from(prev, prompt) {
                     DeltaPromptResult::Delta(tail) => (tail, false),
                     DeltaPromptResult::ExactRetry => (prompt.to_string(), false),
                     DeltaPromptResult::Diverged => (prompt.to_string(), true),
@@ -20454,7 +20615,7 @@ impl ServerStateInner {
                         session_id: &session.session_id,
                         parent_message_id: active_parent_id,
                         model,
-                        prompt: &active_prompt,
+                        prompt: &sendable(&active_prompt),
                         ref_file_ids: &active_ref_file_ids,
                         stream,
                         thinking_enabled,
@@ -20490,15 +20651,8 @@ impl ServerStateInner {
                 observe_session_repair();
                 rebuilt = true;
                 reused = false;
-                if let Some(stale_id) = self.deepseek_runtime.take_session(&scope).await {
-                    let delete_client = client.clone();
-                    let delete_token = token.clone();
-                    tokio::spawn(async move {
-                        delete_client
-                            .delete_sessions(&delete_token, &[stale_id])
-                            .await;
-                    });
-                }
+                // The rejected chat is retired and deleted once this turn releases it.
+                self.deepseek_runtime.invalidate_session(&scope).await;
                 let _session_guard = self
                     .deepseek_runtime
                     .session_lock(&scope)
@@ -20523,17 +20677,18 @@ impl ServerStateInner {
                     return Err(DeepSeekUpstreamError::IdentityChanged);
                 }
                 let now_ms = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
-                session = DeepSeekCachedSession::new(session_id, now_ms).map_err(|message| {
-                    DeepSeekUpstreamError::Protocol {
+                session = DeepSeekCachedSession::new(session_id, now_ms)
+                    .map_err(|message| DeepSeekUpstreamError::Protocol {
                         operation: "create_session",
                         message,
-                    }
-                })?;
+                    })?
+                    .with_owner(account_id);
                 session = self
                     .deepseek_runtime
                     .insert_session(scope.clone(), session)
                     .await
                     .map_err(|_| DeepSeekUpstreamError::RuntimeCapacity)?;
+                lease = self.deepseek_runtime.lease(&session.session_id);
                 active_parent_id = None;
                 active_prompt = prompt.to_string();
                 active_ref_file_ids = all_ref_file_ids.clone();
@@ -20550,6 +20705,7 @@ impl ServerStateInner {
                 full_prompt: prompt.to_string(),
                 uploaded_files,
                 diverged,
+                lease: Some(lease),
             });
         }
     }
@@ -34600,7 +34756,11 @@ mod tests {
                 "user@example.com",
                 "session-a",
                 "deepseek-v4-flash",
-                "hello",
+                DeepSeekTurnPrompt {
+                    body: "hello",
+                    suffix: "",
+                    force_new_session: false,
+                },
                 false,
                 false,
             )

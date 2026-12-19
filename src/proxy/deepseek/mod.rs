@@ -37,6 +37,10 @@ pub struct DeepSeekReviewedModel {
     pub search: bool,
 }
 
+/// Reviewed Web catalog. `thinking` and `search` describe what an id supports:
+/// `-nothinking` forces thinking off and `-search` forces web search on;
+/// otherwise thinking follows the request. Flash and Pro are names kept for
+/// client compatibility; the Web upstream serves both with the same model.
 const DEEPSEEK_REVIEWED_MODELS: &[DeepSeekReviewedModel] = &[
     DeepSeekReviewedModel {
         id: "deepseek-v4-flash",
@@ -76,7 +80,11 @@ pub fn reviewed_model_catalog() -> &'static [DeepSeekReviewedModel] {
 
 #[derive(Debug, Clone)]
 pub struct PreparedDeepSeekRequest {
+    /// Conversation text that is stable between turns. Incremental prompts are
+    /// computed against this body, never against the per-turn suffix.
     pub prompt: String,
+    /// Per-turn instruction appended after the body when the prompt is sent.
+    pub prompt_suffix: String,
     pub thinking_enabled: bool,
     pub search_enabled: bool,
     pub images: Vec<DeepSeekPreparedImage>,
@@ -173,6 +181,10 @@ pub fn map_model(model: &str) -> String {
     resolve_model(model).unwrap_or_else(|_| "deepseek-v4-flash".to_string())
 }
 
+pub(crate) fn conversation_tool_nonce(parts: &[&str]) -> String {
+    tools::conversation_nonce(parts)
+}
+
 pub fn request_scoped_session_id() -> String {
     format!("request:{}", random_nonce())
 }
@@ -181,12 +193,15 @@ pub fn prepare_request(
     body: &Value,
     resolved_model: &str,
 ) -> Result<PreparedDeepSeekRequest, ProxyError> {
-    prepare_request_inner(body, resolved_model, Vec::new(), BTreeMap::new())
+    prepare_request_inner(body, resolved_model, Vec::new(), BTreeMap::new(), None)
 }
 
+/// `tool_nonce` keeps the tool contract (and so the prompt prefix) stable for
+/// one conversation; `None` draws a fresh single-use nonce.
 pub async fn prepare_request_with_media(
     body: &Value,
     resolved_model: &str,
+    tool_nonce: Option<&str>,
 ) -> Result<PreparedDeepSeekRequest, ProxyError> {
     let messages = body
         .get("messages")
@@ -247,7 +262,7 @@ pub async fn prepare_request_with_media(
         }
     }
 
-    prepare_request_inner(body, resolved_model, images, markers)
+    prepare_request_inner(body, resolved_model, images, markers, tool_nonce)
 }
 
 fn prepare_request_inner(
@@ -255,6 +270,7 @@ fn prepare_request_inner(
     resolved_model: &str,
     images: Vec<DeepSeekPreparedImage>,
     image_markers: BTreeMap<(usize, usize, Option<usize>), String>,
+    tool_nonce: Option<&str>,
 ) -> Result<PreparedDeepSeekRequest, ProxyError> {
     let messages = body
         .get("messages")
@@ -266,7 +282,7 @@ fn prepare_request_inner(
         ));
     }
     let (tool_prompt, tool_contract, web_search_tool) =
-        prepare_tool_contract(body.get("tools"), body.get("tool_choice"))?;
+        prepare_tool_contract(body.get("tools"), body.get("tool_choice"), tool_nonce)?;
     let mut system_parts = Vec::new();
     if let Some(system) = body.get("system") {
         let text = text_from_content(system);
@@ -304,6 +320,7 @@ fn prepare_request_inner(
             }
             "assistant" => {
                 let mut parts = Vec::new();
+                let mut calls = Vec::new();
                 for item in content_items(content, msg_idx, &image_markers) {
                     match item {
                         ContentItem::Text(text) | ContentItem::Thinking(text)
@@ -313,15 +330,18 @@ fn prepare_request_inner(
                         }
                         ContentItem::ToolUse { id, name, input } => {
                             tool_names.insert(id, name.clone());
-                            parts.push(format!(
-                                "<tool>{{\"name\":{},\"arguments\":{}}}</tool>",
-                                serde_json::to_string(&name)
-                                    .unwrap_or_else(|_| "\"tool\"".to_string()),
-                                input
-                            ));
+                            calls.push((name, input));
                         }
                         _ => {}
                     }
+                }
+                if !calls.is_empty() {
+                    parts.push(tools::format_dsml_tool_calls(
+                        &calls,
+                        tool_contract
+                            .as_ref()
+                            .map(|contract| contract.nonce.as_str()),
+                    ));
                 }
                 if !parts.is_empty() {
                     transcript.push(format!("Assistant: {}", parts.join("\n")));
@@ -340,20 +360,21 @@ fn prepare_request_inner(
     if !transcript.is_empty() {
         prompt_parts.push(transcript.join("\n\n"));
     }
-    if transcript
-        .iter()
-        .any(|line| line.starts_with("Tool result"))
-    {
-        prompt_parts.push(
-            "Continue from the tool results above. Do not repeat a successful tool call."
-                .to_string(),
-        );
-    }
-    let raw_prompt = prompt_parts.join("\n\n");
-    if raw_prompt.trim().is_empty() {
+    let prompt = prompt_parts.join("\n\n");
+    if prompt.trim().is_empty() {
         return Err(ProxyError::bad_request("text prompt is empty"));
     }
-    let prompt = compress_prompt(&raw_prompt, DEFAULT_PROMPT_WEIGHT_LIMIT);
+    // The trailer depends on the latest turn only. Keeping it out of the body
+    // lets the next turn extend this body as an exact prefix.
+    let prompt_suffix = if transcript
+        .last()
+        .is_some_and(|line| line.starts_with("Tool result"))
+    {
+        "\n\nContinue from the tool results above. Do not repeat a successful tool call."
+            .to_string()
+    } else {
+        String::new()
+    };
     let explicit_thinking = body
         .get("thinking")
         .and_then(Value::as_object)
@@ -368,6 +389,7 @@ fn prepare_request_inner(
     let search_enabled = resolved_model.contains("search") || web_search_tool;
     Ok(PreparedDeepSeekRequest {
         prompt,
+        prompt_suffix,
         thinking_enabled,
         search_enabled,
         images,
@@ -376,7 +398,11 @@ fn prepare_request_inner(
 }
 
 pub fn build_prompt(body: &Value) -> Result<String, ProxyError> {
-    Ok(prepare_request(body, "deepseek-v4-flash")?.prompt)
+    let prepared = prepare_request(body, "deepseek-v4-flash")?;
+    Ok(compress_prompt(
+        &format!("{}{}", prepared.prompt, prepared.prompt_suffix),
+        DEFAULT_PROMPT_WEIGHT_LIMIT,
+    ))
 }
 
 pub fn estimate_billable_user_input_tokens(body: &Value) -> u32 {
@@ -507,12 +533,66 @@ where
 {
     let ready = DeepSeekReadyTracker::default();
     let deltas = response_deltas(upstream, thinking_expected, estimate.clone(), ready.clone());
+    collect_delta_stream(deltas, &estimate, &ready).await
+}
+
+/// Decoded DeepSeek output that can be inspected before it is projected.
+pub(crate) type DeepSeekDeltaStream =
+    futures_util::stream::BoxStream<'static, Result<DeepSeekDelta, DeepSeekStreamError>>;
+
+pub(crate) fn deepseek_delta_stream<S>(
+    upstream: S,
+    thinking_expected: bool,
+    estimate: DeepSeekOutputEstimate,
+    ready_tracker: DeepSeekReadyTracker,
+) -> DeepSeekDeltaStream
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+{
+    response_deltas(upstream, thinking_expected, estimate, ready_tracker).boxed()
+}
+
+pub(crate) enum DeepSeekFirstOutput {
+    /// The stream produced thinking, content or an error; nothing was consumed.
+    Output(DeepSeekDeltaStream),
+    /// A well-formed terminal arrived without any thinking or content.
+    Empty,
+}
+
+/// Waits for the first output-bearing delta. Only an upstream that completes
+/// cleanly with no output is reported as empty; truncation and protocol errors
+/// are replayed to the caller unchanged.
+pub(crate) async fn await_first_output(mut deltas: DeepSeekDeltaStream) -> DeepSeekFirstOutput {
+    let mut buffered = Vec::new();
+    loop {
+        match deltas.next().await {
+            None => return DeepSeekFirstOutput::Empty,
+            Some(Ok(delta @ DeepSeekDelta::Ready { .. })) => buffered.push(Ok(delta)),
+            Some(item) => {
+                buffered.push(item);
+                break;
+            }
+        }
+    }
+    DeepSeekFirstOutput::Output(futures_util::stream::iter(buffered).chain(deltas).boxed())
+}
+
+pub(crate) async fn collect_delta_stream<D>(
+    deltas: D,
+    estimate: &DeepSeekOutputEstimate,
+    ready: &DeepSeekReadyTracker,
+) -> Result<DeepSeekCollectedResponse, ProxyError>
+where
+    D: Stream<Item = Result<DeepSeekDelta, DeepSeekStreamError>>,
+{
     tokio::pin!(deltas);
     let mut output = DeepSeekCollectedResponse::default();
     while let Some(delta) = deltas.next().await {
         append_delta(&mut output, delta.map_err(stream_error_to_proxy_error)?);
     }
-    output.response_message_id = ready.get();
+    if output.response_message_id.is_none() {
+        output.response_message_id = ready.get();
+    }
     output.output_tokens = estimate.tokens();
     Ok(output)
 }
@@ -644,6 +724,24 @@ pub(crate) fn deepseek_bytes_stream_to_claude_sse_with_tools<S>(
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
 {
+    let deltas =
+        deepseek_delta_stream(upstream, thinking_expected, estimate.clone(), ready_tracker);
+    deepseek_deltas_to_claude_sse(
+        deltas,
+        response_model,
+        input_tokens,
+        tool_contract,
+        estimate,
+    )
+}
+
+pub(crate) fn deepseek_deltas_to_claude_sse(
+    deltas: DeepSeekDeltaStream,
+    response_model: String,
+    input_tokens: u32,
+    tool_contract: Option<DeepSeekToolContract>,
+    estimate: DeepSeekOutputEstimate,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     stream! {
         yield Ok(message_start(&response_model, input_tokens));
         let mut thinking_index = None;
@@ -653,9 +751,7 @@ where
         let mut next_index = 0usize;
         let mut saw_tool_calls = false;
         let mut sieve = tool_contract.map(StreamSieve::new);
-
-        let deltas = response_deltas(upstream, thinking_expected, estimate.clone(), ready_tracker);
-        tokio::pin!(deltas);
+        let mut deltas = deltas;
         while let Some(item) = deltas.next().await {
             let delta = match item {
                 Ok(delta) => delta,
@@ -1052,6 +1148,94 @@ mod tests {
             .prompt
             .contains("Tool result (read_file): contents"));
         assert!(prepared.prompt.contains("nonce=\""));
+    }
+
+    #[tokio::test]
+    async fn conversation_prompt_body_is_a_prefix_across_tool_turns() {
+        let tools = json!([{"name":"read_file","input_schema":{"type":"object"}}]);
+        let first = json!({
+            "tools": tools,
+            "system": "be brief",
+            "messages":[{"role":"user","content":"inspect"}]
+        });
+        let second = json!({
+            "tools": tools,
+            "system": "be brief",
+            "messages":[
+                {"role":"user","content":"inspect"},
+                {"role":"assistant","content":[
+                    {"type":"text","text":"checking"},
+                    {"type":"tool_use","id":"call-a","name":"read_file","input":{"path":"a"}}
+                ]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call-a","content":"contents"}]}
+            ]
+        });
+        let a = prepare_request_with_media(&first, "deepseek-v4-pro", Some("n1"))
+            .await
+            .unwrap();
+        let b = prepare_request_with_media(&second, "deepseek-v4-pro", Some("n1"))
+            .await
+            .unwrap();
+        assert!(a.prompt_suffix.is_empty());
+        assert!(
+            b.prompt.starts_with(&a.prompt),
+            "{}\n---\n{}",
+            a.prompt,
+            b.prompt
+        );
+        assert!(b.prompt.contains("<|DSML|tool_calls nonce=\"n1\">"));
+        assert!(!b.prompt.contains("<tool>"));
+        assert!(b.prompt_suffix.contains("Continue from the tool results"));
+        // Without a conversation nonce each request draws its own contract.
+        let c = prepare_request_with_media(&first, "deepseek-v4-pro", None)
+            .await
+            .unwrap();
+        let d = prepare_request_with_media(&first, "deepseek-v4-pro", None)
+            .await
+            .unwrap();
+        assert_ne!(c.prompt, d.prompt);
+    }
+
+    #[tokio::test]
+    async fn first_output_peek_reports_only_clean_empty_terminals() {
+        let peek = |fixture: &'static str| async move {
+            await_first_output(deepseek_delta_stream(
+                stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from_static(
+                    fixture.as_bytes(),
+                ))]),
+                false,
+                Default::default(),
+                Default::default(),
+            ))
+            .await
+        };
+        assert!(matches!(
+            peek("event: ready\ndata: {\"response_message_id\":2}\n\ndata: {\"p\":\"response/status\",\"v\":\"FINISHED\"}\n").await,
+            DeepSeekFirstOutput::Empty
+        ));
+        // Truncation is an error to replay, not an empty answer to retry.
+        let DeepSeekFirstOutput::Output(mut truncated) =
+            peek("event: ready\ndata: {\"response_message_id\":2}\n\n").await
+        else {
+            panic!("truncation must not be retried as empty");
+        };
+        assert!(matches!(
+            truncated.next().await,
+            Some(Ok(DeepSeekDelta::Ready { .. }))
+        ));
+        assert!(matches!(truncated.next().await, Some(Err(_))));
+        let DeepSeekFirstOutput::Output(answer) = peek(concat!(
+            "data: {\"p\":\"response/content\",\"v\":\"hi\"}\n",
+            "data: {\"p\":\"response/status\",\"v\":\"FINISHED\"}\n"
+        ))
+        .await
+        else {
+            panic!("content must be replayed");
+        };
+        let collected = collect_delta_stream(answer, &Default::default(), &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(collected.content, "hi");
     }
 
     #[tokio::test]

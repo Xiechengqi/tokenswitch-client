@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -8,11 +8,12 @@ use crate::infra::resident_flights::{node_bytes, ResidentFlightGuard, ResidentFl
 use crate::infra::resident_memory::{
     process_resident_memory, ResidentMemoryBudget, ResidentMemoryReservation,
 };
+use crate::proxy::deepseek::prompt::PromptFingerprint;
 
 const MAX_SESSION_SCOPES: usize = 256;
 const MAX_ACTIVE_SESSION_FLIGHTS: usize = 64;
-const MAX_SENT_PROMPT_BYTES: usize = 256 * 1024;
 const MAX_UPLOADED_FILES_PER_SESSION: usize = 64;
+const MAX_RETIRED_SESSIONS: usize = 1_024;
 pub const DEEPSEEK_SESSION_TTL_MS: i64 = 30 * 60 * 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -81,9 +82,12 @@ pub struct DeepSeekSessionData {
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
     pub parent_message_id: Option<i64>,
-    pub sent_prompt: Option<Arc<str>>,
+    pub sent_prompt: Option<PromptFingerprint>,
     pub uploaded_files: BTreeMap<[u8; 32], String>,
     pub diverged_turns: u32,
+    /// Account whose bearer created the upstream chat. Only owned sessions are
+    /// queued for upstream deletion once they leave the cache.
+    pub owner_account_id: Option<Arc<str>>,
     _memory: Option<ResidentMemoryReservation>,
 }
 
@@ -121,8 +125,21 @@ impl DeepSeekCachedSession {
             sent_prompt: None,
             uploaded_files: BTreeMap::new(),
             diverged_turns: 0,
+            owner_account_id: None,
             _memory: None,
         })))
+    }
+
+    /// Records the Account that created this upstream chat so it can be removed
+    /// from that Account once the proxy no longer references it.
+    pub fn with_owner(mut self, account_id: &str) -> Self {
+        let account_id = account_id.trim();
+        if !account_id.is_empty() {
+            if let Some(data) = Arc::get_mut(&mut self.0) {
+                data.owner_account_id = Some(Arc::from(account_id));
+            }
+        }
+        self
     }
 
     fn is_fresh(&self, now_ms: i64) -> bool {
@@ -133,7 +150,7 @@ impl DeepSeekCachedSession {
 fn session_entry_bytes(
     scope: &DeepSeekRuntimeScope,
     session_id: &str,
-    sent_prompt: Option<&Arc<str>>,
+    sent_prompt: Option<&PromptFingerprint>,
     uploaded_files: &BTreeMap<[u8; 32], String>,
 ) -> usize {
     let files_bytes: usize = uploaded_files
@@ -147,9 +164,48 @@ fn session_entry_bytes(
             .saturating_add(std::mem::size_of::<DeepSeekSessionData>())
             .saturating_add(std::mem::size_of::<usize>() * 2)
             .saturating_add(session_id.len())
-            .saturating_add(sent_prompt.map_or(0, |prompt| prompt.len()))
+            .saturating_add(64)
+            .saturating_add(sent_prompt.map_or(0, |_| std::mem::size_of::<PromptFingerprint>()))
             .saturating_add(files_bytes),
     )
+}
+
+/// An upstream chat the proxy created and no longer indexes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeepSeekRetiredSession {
+    pub account_id: Arc<str>,
+    pub session_id: String,
+}
+
+type ActiveSessionLeases = Arc<std::sync::Mutex<BTreeMap<String, usize>>>;
+
+/// Held for as long as a forwarded turn may still read from an upstream chat.
+/// Retired chats are never deleted upstream while a lease is alive.
+#[derive(Debug)]
+pub struct DeepSeekSessionLease {
+    active: ActiveSessionLeases,
+    session_id: String,
+}
+
+impl DeepSeekSessionLease {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
+
+impl Drop for DeepSeekSessionLease {
+    fn drop(&mut self) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = active.get_mut(&self.session_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.session_id);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -157,6 +213,34 @@ pub struct DeepSeekRuntimeCache {
     sessions: RwLock<BTreeMap<DeepSeekRuntimeScope, DeepSeekCachedSession>>,
     session_flights: ResidentFlights<DeepSeekRuntimeScope>,
     parent: ResidentMemoryBudget,
+    retired: std::sync::Mutex<VecDeque<DeepSeekRetiredSession>>,
+    active: ActiveSessionLeases,
+}
+
+fn retire_into(
+    retired: &std::sync::Mutex<VecDeque<DeepSeekRetiredSession>>,
+    session: &DeepSeekCachedSession,
+) {
+    let Some(account_id) = session.owner_account_id.clone() else {
+        return;
+    };
+    let mut retired = retired
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if retired
+        .iter()
+        .any(|entry| entry.session_id == session.session_id)
+    {
+        return;
+    }
+    if retired.len() >= MAX_RETIRED_SESSIONS {
+        retired.pop_front();
+        crate::metrics::record_resident_retention_refused("deepseek_retired_session");
+    }
+    retired.push_back(DeepSeekRetiredSession {
+        account_id,
+        session_id: session.session_id.clone(),
+    });
 }
 
 #[derive(Debug)]
@@ -174,7 +258,23 @@ impl DeepSeekRuntimeCache {
             sessions: RwLock::new(BTreeMap::new()),
             session_flights: ResidentFlights::new(parent.clone(), MAX_ACTIVE_SESSION_FLIGHTS),
             parent,
+            retired: std::sync::Mutex::new(VecDeque::new()),
+            active: Arc::default(),
         }
+    }
+
+    fn retain_fresh(
+        &self,
+        sessions: &mut BTreeMap<DeepSeekRuntimeScope, DeepSeekCachedSession>,
+        now_ms: i64,
+    ) {
+        sessions.retain(|_, session| {
+            let fresh = session.is_fresh(now_ms);
+            if !fresh {
+                retire_into(&self.retired, session);
+            }
+            fresh
+        });
     }
 
     pub async fn session(
@@ -183,8 +283,62 @@ impl DeepSeekRuntimeCache {
         now_ms: i64,
     ) -> Option<DeepSeekCachedSession> {
         let mut sessions = self.sessions.write().await;
-        sessions.retain(|_, session| session.is_fresh(now_ms));
+        self.retain_fresh(&mut sessions, now_ms);
         sessions.get(scope).cloned()
+    }
+
+    /// Retires every expired entry even when no request touches its scope.
+    pub async fn sweep_expired(&self, now_ms: i64) {
+        let mut sessions = self.sessions.write().await;
+        self.retain_fresh(&mut sessions, now_ms);
+    }
+
+    /// Marks an upstream chat as in use by the current turn.
+    pub fn lease(&self, session_id: &str) -> DeepSeekSessionLease {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active.entry(session_id.to_string()).or_default() += 1;
+        DeepSeekSessionLease {
+            active: self.active.clone(),
+            session_id: session_id.to_string(),
+        }
+    }
+
+    /// Removes retired chats that no turn still reads. Leased chats stay queued.
+    pub fn drain_retired_ready(&self) -> Vec<DeepSeekRetiredSession> {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut retired = self
+            .retired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut ready = Vec::new();
+        retired.retain(|entry| {
+            if active.contains_key(&entry.session_id) {
+                true
+            } else {
+                ready.push(entry.clone());
+                false
+            }
+        });
+        ready
+    }
+
+    /// Removes the scope only when it still indexes `session_id`, then queues it.
+    pub async fn retire_session(&self, scope: &DeepSeekRuntimeScope, session_id: &str) {
+        let mut sessions = self.sessions.write().await;
+        if sessions
+            .get(scope)
+            .is_some_and(|session| session.session_id == session_id)
+        {
+            if let Some(session) = sessions.remove(scope) {
+                retire_into(&self.retired, &session);
+            }
+        }
     }
 
     pub async fn insert_session(
@@ -195,15 +349,21 @@ impl DeepSeekRuntimeCache {
         let mut sessions = self.sessions.write().await;
         // Replacement revokes the old index even when admission is refused;
         // snapshots already held by callers keep their original charge.
-        sessions.remove(&scope);
-        sessions.retain(|_, previous| previous.is_fresh(session.created_at_ms));
+        if let Some(previous) = sessions.remove(&scope) {
+            if previous.session_id != session.session_id {
+                retire_into(&self.retired, &previous);
+            }
+        }
+        self.retain_fresh(&mut sessions, session.created_at_ms);
         if sessions.len() >= MAX_SESSION_SCOPES {
             if let Some(oldest) = sessions
                 .iter()
                 .min_by_key(|(_, session)| session.created_at_ms)
                 .map(|(scope, _)| scope.clone())
             {
-                sessions.remove(&oldest);
+                if let Some(evicted) = sessions.remove(&oldest) {
+                    retire_into(&self.retired, &evicted);
+                }
             }
         }
         let bytes = session_entry_bytes(
@@ -221,9 +381,10 @@ impl DeepSeekRuntimeCache {
             created_at_ms: session.created_at_ms,
             expires_at_ms: session.expires_at_ms,
             parent_message_id: session.parent_message_id,
-            sent_prompt: session.sent_prompt.clone(),
+            sent_prompt: session.sent_prompt,
             uploaded_files: session.uploaded_files.clone(),
             diverged_turns: session.diverged_turns,
+            owner_account_id: session.owner_account_id.clone(),
             _memory: Some(memory),
         }));
         sessions.insert(scope, session.clone());
@@ -257,9 +418,9 @@ impl DeepSeekRuntimeCache {
             }
             merged_files.insert(*digest, file_id.clone());
         }
-        let mut next_prompt: Option<Arc<str>> = sent_prompt
-            .filter(|prompt| !prompt.is_empty() && prompt.len() <= MAX_SENT_PROMPT_BYTES)
-            .map(Arc::from);
+        let mut next_prompt = sent_prompt
+            .filter(|prompt| !prompt.is_empty())
+            .map(PromptFingerprint::of);
         let next_parent = response_message_id.or(existing.parent_message_id);
         let next_diverged = if diverged {
             existing.diverged_turns.saturating_add(1)
@@ -296,21 +457,16 @@ impl DeepSeekRuntimeCache {
             sent_prompt: next_prompt,
             uploaded_files: merged_files,
             diverged_turns: next_diverged,
+            owner_account_id: existing.owner_account_id.clone(),
             _memory: Some(memory),
         }));
         sessions.insert(scope.clone(), updated);
     }
 
-    pub async fn take_session(&self, scope: &DeepSeekRuntimeScope) -> Option<String> {
-        self.sessions
-            .write()
-            .await
-            .remove(scope)
-            .map(|session| session.session_id.clone())
-    }
-
     pub async fn invalidate_session(&self, scope: &DeepSeekRuntimeScope) {
-        self.sessions.write().await.remove(scope);
+        if let Some(session) = self.sessions.write().await.remove(scope) {
+            retire_into(&self.retired, &session);
+        }
     }
 
     pub(crate) async fn session_lock(
@@ -378,6 +534,87 @@ mod tests {
             .session(&exact, 1_000 + DEEPSEEK_SESSION_TTL_MS)
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn retired_sessions_are_owned_deduplicated_and_wait_for_leases() {
+        let cache = DeepSeekRuntimeCache::default();
+        let owned = scope("account-a", 2, "share-a");
+        let foreign = scope("account-a", 2, "share-b");
+        cache
+            .insert_session(
+                owned.clone(),
+                DeepSeekCachedSession::new("owned".into(), 1_000)
+                    .unwrap()
+                    .with_owner("account-a"),
+            )
+            .await
+            .unwrap();
+        cache
+            .insert_session(
+                foreign.clone(),
+                DeepSeekCachedSession::new("unowned".into(), 1_000).unwrap(),
+            )
+            .await
+            .unwrap();
+        let lease = cache.lease("owned");
+        cache.invalidate_session(&owned).await;
+        cache.invalidate_session(&foreign).await;
+        // A live lease keeps the chat queued; unowned chats are never queued.
+        assert!(cache.drain_retired_ready().is_empty());
+        drop(lease);
+        assert_eq!(
+            cache.drain_retired_ready(),
+            vec![DeepSeekRetiredSession {
+                account_id: Arc::from("account-a"),
+                session_id: "owned".into(),
+            }]
+        );
+        assert!(cache.drain_retired_ready().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expiry_replacement_and_exact_retire_queue_owned_sessions() {
+        let cache = DeepSeekRuntimeCache::default();
+        let first = scope("account-a", 2, "share-a");
+        let second = scope("account-a", 2, "share-b");
+        for (key, id) in [(&first, "expiring"), (&second, "replaced")] {
+            cache
+                .insert_session(
+                    key.clone(),
+                    DeepSeekCachedSession::new(id.into(), 1_000)
+                        .unwrap()
+                        .with_owner("account-a"),
+                )
+                .await
+                .unwrap();
+        }
+        cache
+            .insert_session(
+                second.clone(),
+                DeepSeekCachedSession::new("replacement".into(), 1_001)
+                    .unwrap()
+                    .with_owner("account-a"),
+            )
+            .await
+            .unwrap();
+        // A stale guard must not retire the chat that replaced its own.
+        cache.retire_session(&second, "replaced").await;
+        assert!(cache.session(&second, 1_002).await.is_some());
+        cache.sweep_expired(1_000 + DEEPSEEK_SESSION_TTL_MS).await;
+        let mut drained = cache
+            .drain_retired_ready()
+            .into_iter()
+            .map(|entry| entry.session_id)
+            .collect::<Vec<_>>();
+        drained.sort();
+        assert_eq!(
+            drained,
+            vec!["expiring".to_string(), "replaced".to_string()]
+        );
+        cache.retire_session(&second, "replacement").await;
+        assert!(cache.session(&second, 1_002).await.is_none());
+        assert_eq!(cache.drain_retired_ready().len(), 1);
     }
 
     #[tokio::test]
@@ -584,7 +821,7 @@ mod tests {
         let updated = cache.session(&key, 2_500).await.unwrap();
         assert_eq!(updated.session_id, "sess-1");
         assert_eq!(updated.parent_message_id, Some(99));
-        assert_eq!(updated.sent_prompt.as_deref(), Some("User: hi"));
+        assert_eq!(updated.sent_prompt, Some(PromptFingerprint::of("User: hi")));
         assert_eq!(
             updated.uploaded_files.get(&[7u8; 32]).map(String::as_str),
             Some("file-a")

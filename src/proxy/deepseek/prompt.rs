@@ -23,6 +23,55 @@ pub(crate) fn delta_prompt(prev: &str, cur: &str) -> DeltaPromptResult {
     DeltaPromptResult::Diverged
 }
 
+/// Length and SHA-256 of the last prompt body sent on an upstream chat. It
+/// answers the same prefix question as the text without retaining the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptFingerprint {
+    len: usize,
+    digest: [u8; 32],
+}
+
+impl PromptFingerprint {
+    pub fn of(text: &str) -> Self {
+        Self {
+            len: text.len(),
+            digest: sha256(text.as_bytes()),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn is_prefix_of(&self, text: &str) -> bool {
+        text.len() >= self.len
+            && text.is_char_boundary(self.len)
+            && sha256(&text.as_bytes()[..self.len]) == self.digest
+    }
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
+/// `delta_prompt` against a fingerprint of the previous body.
+pub(crate) fn delta_prompt_from(prev: &PromptFingerprint, cur: &str) -> DeltaPromptResult {
+    if !prev.is_prefix_of(cur) {
+        return DeltaPromptResult::Diverged;
+    }
+    let trimmed = cur[prev.len..].trim_start_matches(['\n', ' ']);
+    if trimmed.is_empty() {
+        DeltaPromptResult::ExactRetry
+    } else {
+        DeltaPromptResult::Delta(trimmed.to_string())
+    }
+}
+
 pub(crate) fn weighted_len(text: &str) -> usize {
     text.chars().map(char_weight).sum()
 }
@@ -250,6 +299,34 @@ fn truncate_to_weight(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_delta_matches_text_delta_without_retaining_text() {
+        let prev = "User: 你好\n\nAssistant: ok";
+        let fp = PromptFingerprint::of(prev);
+        for cur in [
+            prev,
+            "User: 你好\n\nAssistant: ok\n\nUser: next",
+            "User: 你好\n\nAssistant: changed",
+            "User: 你",
+            "",
+        ] {
+            assert_eq!(
+                delta_prompt_from(&fp, cur),
+                delta_prompt(prev, cur),
+                "{cur:?}"
+            );
+        }
+        // A byte offset inside a multi-byte character is never a prefix match.
+        let fp = PromptFingerprint {
+            len: 7,
+            ..PromptFingerprint::of("User: 你好")
+        };
+        assert_eq!(
+            delta_prompt_from(&fp, "User: 你好"),
+            DeltaPromptResult::Diverged
+        );
+    }
 
     #[test]
     fn delta_prompt_handles_exact_retry_extension_and_divergence() {

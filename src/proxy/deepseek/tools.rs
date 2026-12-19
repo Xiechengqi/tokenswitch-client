@@ -34,9 +34,32 @@ pub(crate) fn random_nonce() -> String {
     hex::encode(bytes)
 }
 
+/// A tool nonce that stays fixed for one client conversation so the prompt
+/// prefix (and therefore the incremental upstream prompt) is stable between
+/// turns. It is keyed by a per-process secret, so prompt content cannot predict
+/// it, and it changes whenever any conversation identity component changes.
+pub(crate) fn conversation_nonce(parts: &[&str]) -> String {
+    use hmac::{Hmac, Mac};
+    static PROCESS_KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let key = PROCESS_KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key);
+        key
+    });
+    let mut mac =
+        <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts a 32-byte key");
+    mac.update(b"tokenswitch-client:deepseek-tool-nonce:v1\0");
+    for part in parts {
+        mac.update(&(part.len() as u64).to_be_bytes());
+        mac.update(part.as_bytes());
+    }
+    hex::encode(&mac.finalize().into_bytes()[..24])
+}
+
 pub(crate) fn prepare_tool_contract(
     tools: Option<&Value>,
     tool_choice: Option<&Value>,
+    nonce: Option<&str>,
 ) -> Result<(Option<String>, Option<DeepSeekToolContract>, bool), ProxyError> {
     let Some(tools) = tools.and_then(Value::as_array) else {
         return Ok((None, None, false));
@@ -63,7 +86,10 @@ pub(crate) fn prepare_tool_contract(
         None
     };
 
-    let nonce = random_nonce();
+    let nonce = nonce
+        .map(str::trim)
+        .filter(|nonce| !nonce.is_empty())
+        .map_or_else(random_nonce, str::to_string);
     let mut definitions = Vec::new();
     let mut names = BTreeSet::new();
     let mut web_search = false;
@@ -402,16 +428,72 @@ fn parse_dsml_parameters(body: &str) -> Result<(Map<String, Value>, Option<Strin
     Ok((args, param_nonce))
 }
 
+/// Accepts one CDATA section or adjacent sections produced by the standard
+/// `]]]]><![CDATA[>` escape for values that contain `]]>`.
 fn unwrap_cdata(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(inner) = trimmed
-        .strip_prefix("<![CDATA[")
-        .and_then(|rest| rest.strip_suffix("]]>"))
-    {
-        inner.to_string()
+    let mut rest = trimmed;
+    let mut joined = String::new();
+    let mut sections = 0usize;
+    while let Some(after_open) = rest.strip_prefix("<![CDATA[") {
+        let Some(close) = after_open.find("]]>") else {
+            return raw.to_string();
+        };
+        joined.push_str(&after_open[..close]);
+        rest = &after_open[close + "]]>".len()..];
+        sections += 1;
+    }
+    if sections > 0 && rest.is_empty() {
+        joined
     } else {
         raw.to_string()
     }
+}
+
+fn cdata(value: &str) -> String {
+    format!("<![CDATA[{}]]>", value.replace("]]>", "]]]]><![CDATA[>"))
+}
+
+fn escape_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Replays prior assistant tool calls in the same DSML contract the model is
+/// asked to produce, so history never teaches a second wire format.
+pub(crate) fn format_dsml_tool_calls(calls: &[(String, Value)], nonce: Option<&str>) -> String {
+    let mut out = match nonce {
+        Some(nonce) => format!("<|DSML|tool_calls nonce=\"{}\">\n", escape_attr(nonce)),
+        None => "<|DSML|tool_calls>\n".to_string(),
+    };
+    for (name, input) in calls {
+        out.push_str(&format!("<|DSML|invoke name=\"{}\">\n", escape_attr(name)));
+        let params: Vec<(String, &Value)> = match input {
+            Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), v)).collect(),
+            Value::Null => Vec::new(),
+            other => vec![("input".to_string(), other)],
+        };
+        for (key, value) in params {
+            match value {
+                Value::String(text) => out.push_str(&format!(
+                    "<|DSML|parameter name=\"{}\" string=\"true\">{}</|DSML|parameter>\n",
+                    escape_attr(&key),
+                    cdata(text)
+                )),
+                other => out.push_str(&format!(
+                    "<|DSML|parameter name=\"{}\" string=\"false\">{}</|DSML|parameter>\n",
+                    escape_attr(&key),
+                    cdata(&other.to_string())
+                )),
+            }
+        }
+        out.push_str("</|DSML|invoke>\n");
+    }
+    out.push_str("</|DSML|tool_calls>");
+    out
 }
 
 fn extract_attr(attrs: &str, key: &str) -> Option<String> {
@@ -463,10 +545,22 @@ fn extract_attr(attrs: &str, key: &str) -> Option<String> {
             &attrs[val_start..i]
         };
         if name == key {
-            return Some(value.to_string());
+            return Some(unescape_attr(value));
         }
     }
     None
+}
+
+fn unescape_attr(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_string();
+    }
+    value
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 fn count_leading_pipes(text: &str) -> usize {
@@ -725,6 +819,40 @@ fn could_be_tool_start(tail: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_nonce_is_stable_per_identity_and_distinct_across_identities() {
+        let a = conversation_nonce(&["share", "user", "session-a"]);
+        assert_eq!(a, conversation_nonce(&["share", "user", "session-a"]));
+        assert_ne!(a, conversation_nonce(&["share", "user", "session-b"]));
+        // Length prefixes keep component boundaries unambiguous.
+        assert_ne!(
+            conversation_nonce(&["ab", "c"]),
+            conversation_nonce(&["a", "bc"])
+        );
+        assert_eq!(a.len(), 48);
+    }
+
+    #[test]
+    fn history_dsml_round_trips_through_the_parser_including_cdata_terminators() {
+        let contract = DeepSeekToolContract {
+            nonce: "n-hist".to_string(),
+            allowed_names: BTreeSet::from(["write_file".to_string()]),
+        };
+        let input = json!({
+            "path": "a\"b.rs",
+            "content": "x ]]> y </|DSML|tool_calls> z",
+            "line": 7,
+            "flags": {"force": true}
+        });
+        let block =
+            format_dsml_tool_calls(&[("write_file".to_string(), input.clone())], Some("n-hist"));
+        let (text, calls) = parse_tool_calls(&format!("before {block} after"), &contract).unwrap();
+        assert_eq!(text, "before  after");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write_file");
+        assert_eq!(calls[0].arguments, input);
+    }
 
     #[test]
     fn dsml_parser_handles_fullwidth_repeated_pipes_cdata_and_types() {

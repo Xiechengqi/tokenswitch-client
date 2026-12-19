@@ -72,7 +72,6 @@ describe("familyCatalog", () => {
         ?.families.map((family) => family.familyId),
     ).toEqual([
       "family.anthropic_api_key",
-      "family.deepseek_account",
       "family.aws_bedrock_aksk",
       "family.aws_bedrock_api_key",
       "family.openrouter",
@@ -110,7 +109,7 @@ describe("familyCatalog", () => {
     expect(familyCategoryId("family.bailian_coding_plan_cn")).toBe(
       "subscription",
     );
-    expect(familyCategoryId("family.deepseek_account")).toBe("api_key");
+    expect(familyCategoryId("family.deepseek_account")).toBe("subscription");
     expect(familyIsExperimental(familyById("family.kiro_oauth")!)).toBe(true);
     for (const query of ["cursor", "antigravity", "agy"]) {
       expect(filterFamilies(providerRegistry.families, query)).toEqual([]);
