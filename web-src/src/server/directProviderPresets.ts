@@ -731,6 +731,25 @@ export const serverProviderPresets: Readonly<
     "category": "official",
     "icon": "kiro"
   },
+  "codex.deepseek_account": {
+    "name": "DeepSeek Official",
+    "websiteUrl": "https://chat.deepseek.com",
+    "notes": "",
+    "settingsConfig": {
+      "auth": {},
+      "config": "model_provider = \"deepseek\"\nmodel = \"deepseek-v4-flash\"\ndisable_response_storage = true\n\n[model_providers.deepseek]\nname = \"DeepSeek\"\nbase_url = \"https://chat.deepseek.com\"\nwire_api = \"responses\"\nrequires_openai_auth = true",
+      "modelMapping": {
+        "mode": "single",
+        "upstreamModel": "deepseek-v4-flash"
+      },
+      "env": {
+        "OPENAI_MODEL": "deepseek-v4-flash"
+      }
+    },
+    "category": "cn_official",
+    "icon": "deepseek",
+    "iconColor": "#1E88E5"
+  },
   "codex.amazon_q_oauth": {
     "name": "Amazon Q Developer",
     "websiteUrl": "https://aws.amazon.com/q/developer/",
