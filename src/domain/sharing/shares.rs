@@ -7597,27 +7597,30 @@ mod tests {
                 .is_some()
         );
 
-        // History collected only after the cycle began.
+        // History collected only after the cycle began still counts from
+        // its start; the earlier part of the cycle counts as zero.
         let mut late = UsageStore::default();
         late.quota_ledger.begin_collection(&source, 5_000);
         store
             .project_account_reset("quota-share", &source, &late, 9_000)
+            .unwrap();
+        assert_eq!(capability(&store).sync_status, "ready");
+        store
+            .project_account_reset("quota-share", &source, &late, 20_000)
+            .unwrap();
+        assert_eq!(capability(&store).sync_status, "stale");
+        assert_eq!(capability(&store).reason.as_deref(), Some("cycle_expired"));
+
+        // Without any collection for the account there is no usage window.
+        let none = UsageStore::default();
+        store
+            .project_account_reset("quota-share", &source, &none, 9_000)
             .unwrap();
         assert_eq!(capability(&store).sync_status, "initializing");
         assert_eq!(
             capability(&store).reason.as_deref(),
             Some("history_incomplete")
         );
-        store
-            .project_account_reset("quota-share", &source, &late, 20_000)
-            .unwrap();
-        // Out of date, but the reason still names the history that blocks it.
-        assert_eq!(capability(&store).sync_status, "stale");
-        assert_eq!(
-            capability(&store).reason.as_deref(),
-            Some("history_incomplete")
-        );
-        // Admission still lacks a verified usage window.
         assert!(
             store.get("quota-share").unwrap().user_grants["a@example.com"]
                 .usage_quota

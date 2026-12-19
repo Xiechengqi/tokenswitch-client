@@ -258,13 +258,15 @@ impl QuotaUsageLedger {
         true
     }
 
+    /// Whether the cycle's usage can be counted. Collection must have begun
+    /// for its account. Usage from before `coverage_from_ms` (a fresh install
+    /// or a restore part-way through a cycle) was never recorded and counts
+    /// as zero; the owner corrects it by setting the consumed amount. A
+    /// corrupt ledger or an unrecovered crash inside the cycle still blocks.
     pub fn complete_for(&self, cycle: &AccountQuotaCycle) -> bool {
         self.schema_version == 1
             && self.integrity_error.is_none()
-            && self
-                .coverage_from_ms
-                .get(&cycle.source_ref)
-                .is_some_and(|start| *start <= cycle.starts_at_ms)
+            && self.coverage_from_ms.contains_key(&cycle.source_ref)
             && !self.recovery_required.values().any(|attribution| {
                 attribution.source_ref == cycle.source_ref
                     && attribution.source_epoch == cycle.source_epoch
@@ -595,12 +597,17 @@ mod tests {
         assert_eq!(QuotaUsageLedger::effective_with_baseline(50, 10, 100), 0);
     }
     #[test]
-    fn missing_history_or_different_identity_never_becomes_free_quota() {
+    fn late_collection_counts_from_its_start_and_other_identity_stays_incomplete() {
         let mut ledger = QuotaUsageLedger::default();
-        ledger.begin_collection("opaque", 5_000);
         assert_eq!(
             ledger.query(&cycle(4_123), "share", "u@example.com", u64::MAX),
             Err("history_incomplete")
+        );
+        // Collection began after the cycle did: what came before counts as zero.
+        ledger.begin_collection("opaque", 5_000);
+        assert_eq!(
+            ledger.query(&cycle(4_123), "share", "u@example.com", u64::MAX),
+            Ok((0, 0))
         );
         let mut other = cycle(6_000);
         other.source_ref = "other".into();

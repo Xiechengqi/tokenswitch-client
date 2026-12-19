@@ -15,7 +15,7 @@
 
 - `accountReset` 必须使用已验证的同一订阅来源、共享主桶与 UTC 毫秒边界。凭据刷新不是周期重置，删除/重建同 accountId 的旧响应不得写回。
 - 请求及 supplemental usage 按原请求开始时刻和原来源归属。延迟发现边界后回算，不能在发现时清零；终点可以未知。
-- 精简使用账本与既有 usage 提交一起持久化，保留毫秒精度和人工基线所需修订，不随 32 天明细删除。历史无法证明则 `history_incomplete`，不按零计算。
+- 精简使用账本与既有 usage 提交一起持久化，保留毫秒精度和人工基线所需修订，不随 32 天明细删除。账号尚未开始记录（无 coverage）时为 `history_incomplete`。开始记录晚于周期起点（全新部署、Share 周期中途接入、备份恢复）时照常可用：起点之前未记录的用量按 0 计，由 owner 设置已消耗额度修正，界面提示记录起点。
 - 人工基线绑定来源和 cycleId，保存使用水位；同周期修正时间保留目标语义，新周期不继承旧基线。
 - JSON 和 SQLite 两条 authority 均需验收；不得为此功能强制全局迁移。周期事件和指针同属 ShareStore 持久化单元。
 - Router 必须显式协商 v8 能力；普通六种周期保留 v7 兼容。动态快照不增加管理员配置修订，不能用历史 max 恢复旧周期用量。
@@ -42,7 +42,7 @@ streamIncarnation 区分恢复后的同步流；cycleSequence/cycleId 标识新�
 
 保留策略显式为 retainAllExactRevisions：保留全部精简 revisions，含已结束周期，不随32天详情淘汰，不自动聚合/删除。250,000 revisions 告警；1,000,000 停止新的有限 accountReset 准入，在途仍结算。阈值是代码常量，不是运行配置；preview ledgerHealth/两端编辑器展示告警。归档/分区需另行实施。
 
-缺来源、只有秒级/分钟rollup的历史不按当前绑定倒填，不伪造毫秒。先建立 coverage，等可靠新边界后才完整。有限配额初始化/历史不足、持久化失败或容量受限返回503；真实耗尽沿用原超额码。已有完整 stale 周期继续按已确认边界计量，普通周期不受新容量阈值影响。
+缺来源、只有秒级/分钟rollup的历史不按当前绑定倒填，不伪造毫秒。建立 coverage 后即按记录起点计量。有限配额初始化/历史不足、持久化失败或容量受限返回503；真实耗尽沿用原超额码。已有完整 stale 周期继续按已确认边界计量，普通周期不受新容量阈值影响。
 
 ## 断连结算与账本恢复
 
@@ -133,9 +133,9 @@ Router reader v2..v14（账号周期最低v8），市场最低v5不变。Server�
 
 | 条件 | syncStatus | reason |
 | --- | --- | --- |
-| 当前周期终点已过（`endsAtMs <= now`）且尚未推进，历史不完整 | `stale` | `history_incomplete`（真正的阻断原因仍可见） |
-| 当前周期终点已过且尚未推进，历史完整 | `stale` | `cycle_expired` |
-| 历史不完整 | `initializing` | `history_incomplete` |
+| 当前周期终点已过（`endsAtMs <= now`）且尚未推进，账号尚未开始记录 | `stale` | `history_incomplete`（真正的阻断原因仍可见） |
+| 当前周期终点已过且尚未推进，已开始记录 | `stale` | `cycle_expired` |
+| 账号尚未开始记录，或账本损坏/周期内有未恢复的崩溃 | `initializing` | `history_incomplete` |
 | 历史完整，但观测早于周期开始、超过5分钟或终点未知 | `stale` | 空 |
 | 其余 | `ready` | 空 |
 
@@ -169,7 +169,7 @@ quota跨域gate为 `workspace → share_quota_mutations → usage_persistence.ga
 
 运维边界：
 
-1. 旧备份无法证明之后的真实消耗，有限quota保持history_incomplete直到可靠新边界，不恢复成0。
+1. 旧备份无法证明之后的真实消耗：coverage 抬到恢复时刻，此前未记录的用量按 0 计，owner 需按实际情况设置已消耗额度。
 2. restore后暂停所有新用券；当前没有解除redeemRecoveryRequired的接口。不得删fence/operation/改JSON绕过，应另行审计并实现安全reconcile工具。
 3. schema2/accountReset写入后不能直接换旧binary。首选能读新schema、关闭新入口的兼容版；回迁旧schema需另设计停服离线迁移，不删表/ledger或擅改sevenDays。
 4. 未新增独立公共采集/周期推进运行开关。紧急操作可暂停相关Share，不能关记账；灰度入口开关/归档/reconcile工具为后续运维增量。

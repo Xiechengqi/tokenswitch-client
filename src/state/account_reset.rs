@@ -1374,7 +1374,10 @@ mod tests {
             .cycle
             .as_ref()
             .unwrap();
-        assert!(!usage.quota_ledger.complete_for(cycle));
+        // Usage is counted from the restore on; the earlier part of the cycle
+        // counts as zero until the owner sets the consumed amount.
+        assert!(usage.quota_ledger.coverage_from_ms[&source] > cycle.starts_at_ms);
+        assert!(usage.quota_ledger.complete_for(cycle));
         assert!(!apply_restore_quota_fence(dir.path(), &mut shares, &mut usage).unwrap());
         let mut old_again = backup;
         assert!(apply_restore_quota_fence(dir.path(), &mut old_again, &mut usage).unwrap());
