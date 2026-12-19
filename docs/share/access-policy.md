@@ -115,3 +115,16 @@ Contract v2 是访问模型的收口边界，不承诺回滚到仍依赖 v1 sale
 - Router-managed grant 的保留、只读和 revoke 生命周期。
 
 缺少真实 Router、OAuth、Share Market grant 和 Client Market 输入时，只能记录本地、离线与 fixture 通过，不能标记真实 E2E 通过。
+
+### Share Market golden-path contract harness
+
+`scripts/smoke/share-market-golden-path.py` 是确定性合同验收 harness。它使用 sibling checkout 中的真实 Router binary 与本仓库真实 Client binary，启动两个独立进程，经真实 SSH reverse tunnel 完成：listing/seat、市场访问审批、quote/rent、Router-managed grant 下发与 ACK、买家 `share:invoke` 调用、request-log 回收、force revoke、prepaid monthly 退款/履约守恒、Provider earning lot、七天成熟时间 fixture 后的自动 conversion、metered usage posting batch、预算耗尽后的欠费暂停/fail-closed、充值恢复与再次撤销，以及钱包 journal 平衡校验。
+
+运行方式：
+
+```bash
+python3 scripts/smoke/share-market-golden-path.py \
+  --evidence /tmp/share-market-golden-path-evidence.json
+```
+
+证据边界必须按输出 JSON 的 `classification` 解读：Provider 是 loopback OpenAI-compatible fixture；买家充值是直接写入一次性数据库的 fixture；owner activation 和七天收益成熟时间是 fixture；真实支付、真实 OAuth、真实 Provider、生产域名/TLS 与真实部署不因此标记通过。Router 的 HTTPS egress 被指向关闭的 loopback 端口，避免 fake Resend key 触发真实外部请求。metered 预算耗尽通过“保持账本投影一致的未服务预算释放 + 买家余额 fixture 提取”压缩时间，不伪造履约、usage posting 或 Provider income。当前 harness 覆盖 grant upsert/revoke/billing suspend/resume、prepaid monthly termination settlement 与 metered posting batch；真实支付、真实 OAuth、真实 Provider、生产域名/TLS 和 Client Market golden path 仍是后续验收范围。
