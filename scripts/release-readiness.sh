@@ -9,6 +9,10 @@ export RUST_MIN_STACK="${RUST_MIN_STACK:-67108864}"
 RUN_TESTS="${RUN_TESTS:-1}"
 RUN_REAL="${RUN_REAL:-0}"
 RUN_DEPLOYMENT_TESTS="${RUN_DEPLOYMENT_TESTS:-0}"
+RUN_SHARE_MARKET_GOLDEN_PATH="${RUN_SHARE_MARKET_GOLDEN_PATH:-0}"
+SHARE_MARKET_GOLDEN_EVIDENCE="${SHARE_MARKET_GOLDEN_EVIDENCE:-/tmp/share-market-golden-path-evidence.json}"
+SHARE_MARKET_GOLDEN_ROUTER_BIN="${SHARE_MARKET_GOLDEN_ROUTER_BIN:-}"
+SHARE_MARKET_GOLDEN_CLIENT_BIN="${SHARE_MARKET_GOLDEN_CLIENT_BIN:-}"
 EVIDENCE_FILE="${EVIDENCE_FILE:-}"
 SERVER_REPOSITORY_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 ROUTER_AUDIT_ROOT="${TOKENSWITCH_ROUTER_AUDIT_ROOT:-$SERVER_REPOSITORY_ROOT/../tokenswitch-router}"
@@ -57,6 +61,30 @@ else
   warn "RUN_TESTS=0; local test suite skipped"
   internal_block "local-contracts-unverified"
 fi
+
+echo "== Share Market golden path =="
+case "$RUN_SHARE_MARKET_GOLDEN_PATH" in
+  1)
+    golden_args=(--evidence "$SHARE_MARKET_GOLDEN_EVIDENCE")
+    if [[ -n "$SHARE_MARKET_GOLDEN_ROUTER_BIN" ]]; then
+      golden_args+=(--router-bin "$SHARE_MARKET_GOLDEN_ROUTER_BIN")
+    fi
+    if [[ -n "$SHARE_MARKET_GOLDEN_CLIENT_BIN" ]]; then
+      golden_args+=(--client-bin "$SHARE_MARKET_GOLDEN_CLIENT_BIN")
+    fi
+    if python3 scripts/smoke/share-market-golden-path.py "${golden_args[@]}"; then
+      pass "Share Market golden-path contract evidence passed: $SHARE_MARKET_GOLDEN_EVIDENCE"
+    else
+      fail "Share Market golden-path contract evidence failed"
+    fi
+    ;;
+  0)
+    echo "[SKIP] Share Market golden path disabled; set RUN_SHARE_MARKET_GOLDEN_PATH=1 to run it"
+    ;;
+  *)
+    fail "RUN_SHARE_MARKET_GOLDEN_PATH must be 0 or 1"
+    ;;
+esac
 
 echo "== AB env gates =="
 need_var TOKENSWITCH_CLIENT_TOKEN

@@ -56,12 +56,39 @@ def sha256_b64(value):
     return base64.b64encode(hashlib.sha256(value.encode()).digest()).decode()
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def executable_evidence(path):
+    resolved = Path(path).resolve()
+    stat = resolved.stat()
+    return {
+        "path": str(resolved),
+        "sha256": file_sha256(resolved),
+        "sizeBytes": stat.st_size,
+        "mtimeUtc": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(stat.st_mtime)),
+    }
+
+
 def rfc3339_now():
     return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
 
 
 def rfc3339_future(seconds):
     return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + seconds))
+
+
+class HarnessTerminated(Exception):
+    pass
+
+
+def raise_harness_terminated(signum, _frame):
+    raise HarnessTerminated(f"received signal {signum}")
 
 
 class Evidence:
@@ -81,7 +108,7 @@ class Evidence:
         item = {"name": name, "status": status, "at": rfc3339_now()}
         item.update(details)
         self.steps.append(item)
-        print(f"[{status}] {name}")
+        print(f"[{status}] {name}", flush=True)
 
     def artifact(self, key, value):
         self.artifacts[key] = value
@@ -450,6 +477,8 @@ def main():
     parser.add_argument("--evidence", type=Path, default=Path("/tmp/share-market-golden-path-evidence.json"))
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, raise_harness_terminated)
+    signal.signal(signal.SIGINT, raise_harness_terminated)
     evidence = Evidence(args.evidence)
     procs = []
     upstream = MockUpstream()
@@ -457,6 +486,11 @@ def main():
     try:
         if not args.router_bin.exists() or not args.client_bin.exists():
             raise RuntimeError("router or client binary missing")
+        evidence.artifact("executables", {
+            "harness": executable_evidence(Path(__file__).resolve()),
+            "router": executable_evidence(args.router_bin),
+            "client": executable_evidence(args.client_bin),
+        })
         upstream.start()
         evidence.artifact("mockUpstreamPort", upstream.port)
         api_port = free_port()
