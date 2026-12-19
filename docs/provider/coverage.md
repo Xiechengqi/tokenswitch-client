@@ -473,7 +473,7 @@ Signed discovery intersects a complete bound-account catalog with the configured
 
 ### USD-equivalent metering
 
-All Registry-supported forwarding bindings share USD admission and settlement, independently of API key, OAuth, Coding Plan or Web Session credentials. The generated [metering inventory](../../assets/contract/value-metering-coverage.json) declares 44 families, 102 Profiles, 33 Drivers and 100 expanded Profile/Driver pairs. It verifies lifecycle ownership and hooks. Resolved legacy runtimes use their actual Driver.
+All Registry-supported forwarding bindings share USD admission and settlement, independently of API key, OAuth, Coding Plan or Web Session credentials. The generated [metering inventory](../../assets/contract/value-metering-coverage.json) declares 44 families, 103 Profiles, 33 Drivers and 101 expanded Profile/Driver pairs. It verifies lifecycle ownership and hooks. Resolved legacy runtimes use their actual Driver.
 
 Text uses the v10/v1 contract. Existing media, hosted tools and audio payloads require the explicit v11/v2 resource policy and a priced execution model/dimension. Missing model identities, resource prices or trustworthy usage are diagnosed separately from Provider eligibility. See [universal USD metering](../share/universal-value-metering.md) for evidence precision, retry/cancellation and rollout boundaries. All pairs remain live_pending.
 
