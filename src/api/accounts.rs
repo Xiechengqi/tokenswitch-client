@@ -353,6 +353,12 @@ pub(in crate::api) async fn start_account_login(
     Json(input): Json<StartAccountLoginRequest>,
 ) -> Result<Json<StartAccountLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
+    if input.provider_type.is_archived() {
+        return Err(ApiError::new(
+            StatusCode::GONE,
+            "DeepSeek Official is archived",
+        ));
+    }
     if input.provider_type.is_retired_antigravity() {
         return Err(ApiError::antigravity_retired());
     }
@@ -3440,6 +3446,12 @@ async fn verify_and_mark_managed_account_input(
     input: &mut UpsertAccountInput,
     replace_account_record_id: bool,
 ) -> Result<(), ApiError> {
+    if input.provider_type.is_archived() {
+        return Err(ApiError::new(
+            StatusCode::GONE,
+            "DeepSeek Official is archived",
+        ));
+    }
     if input.provider_type.is_retired_antigravity() {
         return Err(ApiError::antigravity_retired());
     }

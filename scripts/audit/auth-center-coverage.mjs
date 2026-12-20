@@ -1,6 +1,6 @@
 // Rust managed-account ownership is authoritative. Known omissions must be
 // documented explicitly; a newly added OAuth provider cannot silently disappear.
-export function auditAuthCenterCoverage({ accountManagers, variantToId, registry, knownEntryGaps }) {
+export function auditAuthCenterCoverage({ accountManagers, variantToId, registry, knownEntryGaps, archivedTypes }) {
   const ownership = accountManagers.match(
     /fn account_credential_ownership\([\s\S]*?match provider_type \{([\s\S]*?)=> AccountCredentialOwnership::ManagedAccount,/,
   );
@@ -10,6 +10,8 @@ export function auditAuthCenterCoverage({ accountManagers, variantToId, registry
     if (!id) throw new Error(`AuthCenter audit found unknown ProviderType ${match[1]}`);
     return id;
   }));
+  // Historical ownership does not grant an onboarding entry.
+  for (const id of archivedTypes) expected.delete(id);
   const entries = [...registry.matchAll(/\bproviderType:\s*"([^"]+)"/g)].map((match) => match[1]);
   const errors = [];
   const registered = new Set();

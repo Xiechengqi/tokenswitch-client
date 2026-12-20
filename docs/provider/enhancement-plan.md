@@ -1,5 +1,9 @@
 # tokenswitch-client 订阅账号反代对比与增强计划
 
+## 2026-12-20 · DeepSeek Official 归档
+
+网页账号反代存在封控风险，停止后续接入和实号验收。下文的 DeepSeek Web 增强及验证条目只保留为历史记录。DeepSeek API Key 继续独立支持。[归档决定](deepseek-web.md)
+
 ## 2026-12-07 · Antigravity OAuth 退役
 
 Antigravity OAuth 和 Agy OAuth 已退役。下文涉及 Antigravity 或 Agy 的协议、回归、增强计划及验收项均为历史记录。Gemini 客户端 API 可用 Google Gemini API Key 与 Custom HTTP。[当前说明](antigravity-oauth.md) · [此前的推理路由](https://github.com/Xiechengqi/tokenswitch-client/blob/9158eb42d7a75350e8e06563cd94fb1e13427a24/src/proxy/antigravity_oauth.rs)

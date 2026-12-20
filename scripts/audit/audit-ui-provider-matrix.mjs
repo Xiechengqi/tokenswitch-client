@@ -186,13 +186,14 @@ function audit() {
   const providerTypesByApp = matrixProviderTypesByApp;
 
   const requirements = JSON.parse(read(path.join(repoRoot, "assets/contract/server-provider-requirements.json")));
-  const retiredTypes = new Set(requirements.providerTypes.filter((row) => row.coverageClass === "legacy_reader").map((row) => row.id));
+  const readerOnlyTypes = new Set(requirements.providerTypes.filter((row) => ["legacy_reader", "archived"].includes(row.coverageClass)).map((row) => row.id));
   const serverTypeSet = new Set(matrixProviderTypes);
   const capabilityAppSet = new Set(capabilityApps);
   const uiTypes = new Set(Object.values(providerTypesByApp).flat());
   const registryProviderTypes = new Set();
   const errors = [];
   const authCenter = auditAuthCenterCoverage({
+    archivedTypes: requirements.providerTypes.filter((row) => row.coverageClass === "archived").map((row) => row.id),
     accountManagers,
     variantToId,
     registry: read(files.authCenterProviders),
@@ -279,7 +280,7 @@ function audit() {
     const readerOnly = family.surfaces.length > 0 && family.surfaces.every((surface) => {
       const profile = profileById.get(surface.profileId);
       return profile?.visibility === "hidden" && profile.creationPolicy === "existing_only"
-        && retiredTypes.has(profile.compatibilityProviderType);
+        && readerOnlyTypes.has(profile.compatibilityProviderType);
     });
     const surfaceProfileIds = new Set(
       family.surfaces.map((surface) => surface.profileId),

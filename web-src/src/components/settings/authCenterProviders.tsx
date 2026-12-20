@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { Github, Sparkles } from "lucide-react";
-import { ClaudeIcon, CodexIcon, DeepSeekIcon } from "@/components/BrandIcons";
+import { ClaudeIcon, CodexIcon } from "@/components/BrandIcons";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { resolveBundleIcon } from "@/server/providers/bundles/bundleIcon";
 import { AmazonQOAuthSection } from "@/components/providers/forms/AmazonQOAuthSection";
@@ -9,7 +9,6 @@ import { ClaudeOAuthSection } from "@/components/providers/forms/ClaudeOAuthSect
 import { CodeBuddyOAuthSection } from "@/components/providers/forms/CodeBuddyOAuthSection";
 import { CodexOAuthSection } from "@/components/providers/forms/CodexOAuthSection";
 import { CopilotAuthSection } from "@/components/providers/forms/CopilotAuthSection";
-import { DeepSeekAccountSection } from "@/components/providers/forms/DeepSeekAccountSection";
 import { GrokOAuthSection } from "@/components/providers/forms/GrokOAuthSection";
 import { KiroOAuthSection } from "@/components/providers/forms/KiroOAuthSection";
 import { MuseAccountSection } from "@/components/providers/forms/MuseAccountSection";
@@ -179,14 +178,6 @@ export function getAuthCenterProviders(
       icon: <Sparkles className="h-5 w-5" />, title: "Trae Intl raw_chat",
       description: t("settings.authCenter.trae_raw_chat_intl", { defaultValue: "国际站聊天账号，使用独立凭据并指定上游模型。" }),
       content: <TraeOAuthSection authProvider="trae_raw_chat_intl" showLoggedInAccounts />,
-    },
-    {
-      providerType: "deepseek_account",
-      value: "deepseek",
-      icon: <DeepSeekIcon size={20} />,
-      title: "DeepSeek(Account)",
-      description: t("settings.authCenter.deepseekAccountDescription"),
-      content: <DeepSeekAccountSection showLoggedInAccounts />,
     },
   ];
 }

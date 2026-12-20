@@ -59,7 +59,7 @@
 
 查阅位置包括工作区的 `Claude/`、`Codex/`、`Grok/`、`Kiro/`、`Qoder/`、`Devin/`、`CodeBuddy/` 和 `Trae/`。Kimi、GitHub Copilot、Amazon Q 在该工作区没有同名顶层目录，采用表中跨供应商仓的对应模块和 Server 已收录的协议证据。外仓链接固定到本次读取的提交，实施所需的测试样本应在 Server 独立维护。[协议证据](protocol-evidence.md) · [覆盖矩阵](coverage.md)
 
-**历史与非 OAuth 边界。** Google Gemini CLI（`gemini_cli`）、Antigravity IDE（`antigravity_oauth`）、Agy CLI（`agy_oauth`）、Cursor OAuth（`cursor_oauth`）均按历史记录处理。前者的 Code Assist 和 Antigravity 的 `fetchAvailableModels` 有历史依据，Cursor 迁移后需使用独立授权的 Grok。新选择器应继续遵守退役判定。Ollama Cloud、Kimi Coding Key 和其他 Coding Plan 使用 Key，OpenCode Zen 使用公开通道，DeepSeek Account 走手动导入的 Web bearer，Grok / Perplexity Web 走 Cookie。这些类型的目录与本次 OAuth 计数分别处理。[Gemini 退役回归](../../src/api/providers.rs#L8774) · [Antigravity / Agy](antigravity-oauth.md) · [Cursor 迁移](cursor.md) · [DeepSeek 凭据](deepseek-web.md) · [订阅分组与认证方式](../../web-src/src/server/providers/bundles/familyCatalog.ts#L148)
+**历史与非 OAuth 边界。** Google Gemini CLI（`gemini_cli`）、Antigravity IDE（`antigravity_oauth`）、Agy CLI（`agy_oauth`）、Cursor OAuth（`cursor_oauth`）均按历史记录处理。前者的 Code Assist 和 Antigravity 的 `fetchAvailableModels` 有历史依据，Cursor 迁移后需使用独立授权的 Grok。新选择器应继续遵守退役判定。Ollama Cloud、Kimi Coding Key 和其他 Coding Plan 使用 Key，OpenCode Zen 使用公开通道，DeepSeek Official 网页账号已归档，Grok / Perplexity Web 走 Cookie。这些类型的目录与本次 OAuth 计数分别处理。[Gemini 退役回归](../../src/api/providers.rs#L8774) · [Antigravity / Agy](antigravity-oauth.md) · [Cursor 迁移](cursor.md) · [DeepSeek Official 归档](deepseek-web.md) · [订阅分组与认证方式](../../web-src/src/server/providers/bundles/familyCatalog.ts#L148)
 
 ## 需要单独处理的上游协议
 

@@ -205,9 +205,6 @@ credential.
 | `TOKENSWITCH_COPILOT_CLAUDE_PROVIDER_ID` | 显式绑定待测 Copilot Account 的 Claude Provider ID | 只记录是否存在 |
 | `TOKENSWITCH_COPILOT_CODEX_PROVIDER_ID` | 显式绑定同一 Copilot Account 的 Codex Provider ID | 只记录是否存在 |
 | `TOKENSWITCH_COPILOT_MODEL` | 可选的两 Surface 共同 entitlement model；缺省时从两份动态目录交集选择 | 可完整记录 |
-| `DEEPSEEK_WEB_ACCESS_TOKEN_FIXTURE` | DeepSeek Web import-only bearer fixture；只可用于授权的真实验收环境 | 不记录明文、长度、prefix 或 digest |
-| `TOKENSWITCH_DEEPSEEK_PROVIDER_ID` | 显式绑定待测 `deepseek_account` Account 的 Claude Provider ID | 只记录是否存在 |
-| `TOKENSWITCH_DEEPSEEK_MODEL` | DeepSeek Web reviewed 低成本验收模型，默认 `deepseek-v4-flash` | 可完整记录 |
 | `TOKENSWITCH_CODING_PLAN_PROFILE_ID` | 本轮 region × Surface typed Coding Plan Profile id | 可完整记录 |
 | `TOKENSWITCH_CODING_PLAN_API_KEY_FIXTURE` | 当前 Profile 对应套餐发放的静态 Key | 不记录明文、prefix、长度或 digest |
 | `TOKENSWITCH_CODING_PLAN_MODEL` | 当前 Profile reviewed catalog 中的低成本模型 | 可完整记录 |
@@ -366,16 +363,7 @@ Amazon Q Developer 单账号双 Surface 专项补充：
 7. 轮换 refresh/access token、runtime region、profile ARN、Provider credential binding 或 Account identity generation，确认旧 catalog/session/cache/in-flight 结果无法提交；撤销或 relogin 后两个 Provider 都应明确失败，不能落入 `special.kiro`、generic HTTP、Bedrock 或静态模型。`us-east-1` 与 `eu-central-1` 分别验收；其他 region 必须在零上游请求下拒绝。
 8. receipt 只保存时间、两个 Provider ID 是否存在、脱敏 Account 稳定标识、region、model、catalog source/default、quota 摘要、各 Surface/终态/401/撤销状态与 decoy 请求计数；不保存 device code、client secret、access/refresh token、profile ARN、prompt、图片、raw EventStream 或上游错误 body。环境检查显示 `inputs-ready` 只代表可开始；上述真实链全部通过前继续保持 `fixture_verified` / `live_pending`。
 
-DeepSeek Web Account 单账号专项补充：
-
-1. 只通过管理员 import 接口提交 `DEEPSEEK_WEB_ACCESS_TOKEN_FIXTURE`；输入必须是 token-only bearer，不能带 `Bearer `、Cookie、refresh/ID token、API key、scope、extra header、password 或 session credential。控制面响应、日志、错误、evidence 与 `accounts.json` 检查不得出现 token 明文、prefix、长度或可关联 digest。
-2. `TOKENSWITCH_DEEPSEEK_PROVIDER_ID` 必须指向 Claude Surface 的 `claude.deepseek_account`，且显式绑定刚导入 Account 的当前 `authIdentityGeneration`。另建一个 DeepSeek Account 作为负向候选；provider test、models、non-stream、stream、session recovery 和错误路径中该候选请求数必须始终为零。
-3. 先执行 Provider dry-run，确认 `driverId=special.deepseek_account`、固定 `chat.deepseek.com` origin、reviewed model 和 `networkChecked=false`；再显式执行 network test，要求同一绑定依次完成 create-session、PoW、completion、严格 terminal，并且结构化 outcome 为 success。SKIP 或缺输入只能记录 `blocked_inputs`。
-4. models discovery 必须只返回 `reviewed_deepseek_web_catalog`，`stale=false`、`entitlement=live_pending`，并逐模型携带 text/tools/thinking/search capability；成功结果不能声称动态 subscription entitlement，也不能合并 `deepseek_api`、静态或其他 Account 模型。更改 Account generation 后旧 Provider discovery 必须冲突并要求重绑。
-5. 用 `TOKENSWITCH_DEEPSEEK_MODEL` 分别验收 Claude non-stream 与 stream；随后覆盖 thinking、search citation 和声明 tool call/result。每条流必须恰有一个合法终态，坏 JSON、截断 EOF、重复 terminal 和 terminal 后业务数据均失败关闭且不得在已提交后重放。
-6. 复用同一 Share/user/client session 发起两轮以确认 session cache；让已复用 session 分别返回 400、404、409，确认每种状态只用原 Account 新建一次并在提交前重放。401、403、429、5xx、新 session 失败、第二次失败和中途断流均不得重建或切换 credential rail。
-7. 分别注入过期、未来超过 15 分钟、错误 target/algorithm、超限 difficulty、坏 challenge/signature 的 PoW，确认 completion 请求数为零。轮换 bearer 或 Account identity generation 后，旧 session/PoW/replay state 必须不可命中。
-8. receipt 只保存时间、Provider/Account 的脱敏稳定标识、reviewed model、operation、HTTP/outcome、terminal/usage 摘要与负向账号请求计数；不保存 bearer、session id、PoW challenge/signature、prompt、raw SSE 或上游错误 body。上述真实链全部通过前保持 `fixture_verified` / `live_pending`。
+[DeepSeek Official 已归档](../provider/deepseek-web.md)。网页账号反代容易触发封控，已从真实验收范围移除。无需准备网页账号或凭据，历史验证记录仅供追溯。
 
 API Key Coding Plans / Ollama Cloud 专项补充：
 

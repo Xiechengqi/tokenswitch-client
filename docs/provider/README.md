@@ -33,7 +33,7 @@ Provider 文档分三层。先读单页了解能力和原理，再读实现合�
 - 主线：[Anthropic](vendors/anthropic.md) · [OpenAI / Codex](vendors/openai.md) · [Google Gemini](vendors/google.md) · [Custom](vendors/custom.md)
 - OAuth / 订阅：[xAI Grok](vendors/xai.md) · [Kimi](vendors/kimi.md) · [Qoder](vendors/qoder.md) · [Devin](vendors/devin.md) · [GitHub Copilot](vendors/copilot.md) · [Kiro](vendors/kiro.md) · [Amazon Q](vendors/amazon-q.md)
 - Buddy / IDE：[CodeBuddy](vendors/codebuddy.md) · [WorkBuddy](vendors/workbuddy.md) · [Trae](vendors/trae.md) · [OpenCode Zen](vendors/opencode-zen.md)
-- API Key / Coding Plan：[Ollama](vendors/ollama.md) · [DeepSeek](vendors/deepseek.md) · [AWS Bedrock](vendors/aws-bedrock.md) · [OpenRouter](vendors/openrouter.md) · [NVIDIA](vendors/nvidia.md) · [Zhipu](vendors/zhipu.md) · [Bailian](vendors/bailian.md) · [MiniMax](vendors/minimax.md) · [Volcengine](vendors/volcengine.md) · [Xiaomi MiMo](vendors/xiaomi-mimo.md)
+- API Key / Coding Plan：[Ollama](vendors/ollama.md) · [DeepSeek API](vendors/deepseek.md) · [AWS Bedrock](vendors/aws-bedrock.md) · [OpenRouter](vendors/openrouter.md) · [NVIDIA](vendors/nvidia.md) · [Zhipu](vendors/zhipu.md) · [Bailian](vendors/bailian.md) · [MiniMax](vendors/minimax.md) · [Volcengine](vendors/volcengine.md) · [Xiaomi MiMo](vendors/xiaomi-mimo.md)
 - 隐藏或退役：[Perplexity Web](vendors/perplexity.md) · [Cursor](vendors/cursor.md) · [Antigravity / Agy](vendors/antigravity.md)
 
 ## 深入实现合同
@@ -51,7 +51,7 @@ Provider 文档分三层。先读单页了解能力和原理，再读实现合�
 | Qoder | [qoder-cosy.md](qoder-cosy.md) |
 | CodeBuddy / WorkBuddy | [codebuddy-oauth.md](codebuddy-oauth.md) · [workbuddy-oauth.md](workbuddy-oauth.md) |
 | Trae | [trae-solo.md](trae-solo.md) |
-| DeepSeek Web | [deepseek-web.md](deepseek-web.md) |
+| DeepSeek Official（已归档） | [归档决定](deepseek-web.md) |
 | API Key Coding Plans / Ollama | [api-key-coding-plans.md](api-key-coding-plans.md) |
 | Web Session | [web-session.md](web-session.md) |
 | OpenCode Zen | [opencode-zen.md](opencode-zen.md) |

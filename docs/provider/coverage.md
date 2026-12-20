@@ -9,7 +9,7 @@ Server ProviderType source: `src/domain/providers/model.rs`
 Gemini client requests require Google Gemini API Key or an explicit Custom HTTP binding. All other Gemini client Profiles are retired. Model names and upstream wire formats do not grant an ingress. The Server-owned requirements and Rust Provider Registry are authoritative. Legacy preset fixtures exist only for S1 data and older Web clients during the published compatibility window.
 Native Gemini and generic HTTP model discovery share a 16-page, 8 MiB cumulative limit and one deadline. Gemini List/Get advertise the supported actions declared for each model. Fixed Custom native actions and embedded model resources use the compiled target.
 
-Account manager inventory (`accounts/managers.rs::account_provider_types`): 24 stored types include 21 active types: 16 native OAuth, DeepSeek import-only and four static-credential compatibility types. The three reader-only types are Gemini CLI, Cursor OAuth and Cursor SDK Key. Zen is MetadataOnly in the ownership helper but is outside this 24-type account inventory; its public/free Provider rail has no OAuth Account. Profile/Driver support and Provider-owned static credentials must be assessed separately from Account counts.
+Account manager inventory (`accounts/managers.rs::account_provider_types`): 24 stored types include 20 active types (16 native OAuth and four static-credential compatibility types) and the archived DeepSeek Web account. The three reader-only types are Gemini CLI, Cursor OAuth and Cursor SDK Key. Zen is MetadataOnly in the ownership helper but is outside this 24-type account inventory; its public/free Provider rail has no OAuth Account. Profile/Driver support and Provider-owned static credentials must be assessed separately from Account counts.
 
 ## Provider Types
 
@@ -24,7 +24,7 @@ Account manager inventory (`accounts/managers.rs::account_provider_types`): 24 s
 | `gemini_cli` |  | legacy_reader | yes |
 | `openrouter` | claude, codex | core | yes |
 | `github_copilot` | claude, codex | core | yes |
-| `deepseek_account` | claude, codex | core | yes |
+| `deepseek_account` | claude, codex | archived | yes |
 | `kiro_oauth` | claude, codex | core | yes |
 | `amazon_q_oauth` | claude, codex | server_extension | yes |
 | `kimi_code` | claude, codex | server_extension | yes |
@@ -248,14 +248,9 @@ Source: `assets/contract/provider-client-compatibility.json`. States and promoti
 - Copilot preflight preserves model, thinking and parallel tool history by default; body optimizations require their explicit individual opt-ins. Anthropic orphan/duplicate tool results are rejected rather than flattened into text. Claude spelling aliases may use an exact configured target but never select another family version or drop a 1m context window. Header classification remains independent of these semantic options.
 - Local Copilot contracts are fixture-verified, including github.com/GHES exchange and endpoint rules, model discovery, quota, capability evidence, token-only forwarding, and same-account replay. Real github.com/GHES device flow, models, quota, and inference remain `live_pending` until external credentials exercise the documented acceptance paths.
 
-### `deepseek_account` (DeepSeek import-only account)
+### `deepseek_account` (DeepSeek Official, archived)
 
-- DeepSeek password login remains excluded. Import normalizes one raw token, Authorization Bearer value or strict localStorage value wrapper (16 KiB input limit). It rejects whitespace in the token, control characters, refresh/ID tokens, API keys, scopes, extra headers, cookies, passwords, session credentials, and equivalent nested profile/raw rails. Add/list/remove/default operations use the real encrypted `AccountStore` rather than compatibility success stubs.
-- The capability is `managerKind=import_only`, `credentialOwnership=managed_account`, `refreshCapability=unavailable`, and `quotaCapability=cached_only`. Imported quota snapshots may be displayed, but there is no browser login, password exchange, native token refresh, Cookie fallback, or live quota refresh claim. `deepseek_account` is distinct from Provider-owned `deepseek_api`; neither rail can materialize or recover the other.
-- Claude Messages uses a native DeepSeek Web bridge with production origin fixed to `https://chat.deepseek.com`. Session creation, PoW challenge/solution, and completion requests use one explicit Provider/Account binding. The bounded 30-minute single-flight session cache includes App, Provider revision/runtime, Account id plus auth/token generations, Share, signed user, client session, and reviewed model. A reused session rejected with 400/404/409 may be rebuilt once. A clean empty completion before output permits one fresh-session retry on the same account; 401/403/429/5xx, a new-session failure, generation drift, or any post-commit failure is terminal.
-- The bridge preserves multi-turn text, thinking, search citations, and nonce-bound declared tool call/result continuity. PoW validation bounds algorithm, target, expiry, difficulty, challenge size, arithmetic, and work. Non-stream and SSE parsing recognize reviewed DeepSeek fragment/status/search shapes, require one strict terminal, reject data after terminal and malformed/truncated EOF, and never replay after downstream business output. Claude Messages and bridged Codex Chat/Responses support static PNG, JPEG and WebP inputs. Responses supports bounded caller-scoped snapshots, parent replay, retrieval and deletion. Gemini Web and remote compaction remain unsupported.
-- Claude and Codex probes share the inference adapter and model policy. Upstream 40003 is a credential failure. Provider test dry-run verifies the fixed origin, bearer-only materialization, reviewed model, explicit Account and generation without network traffic. Network mode executes the same native session -> PoW -> completion -> strict-terminal chain with an independent deadline and 4 MiB response cap. Model discovery requires the same bound Account/generation and returns only the reviewed text/tool/thinking/search catalog with explicit `live_pending` entitlement; it does not merge static, API-key, or other-account models.
-- Local account-import, session-scope/recovery, PoW, request/stream/tool/search/terminal, native provider-test, and reviewed-discovery contracts are `fixture_verified`. Real bearer token, non-stream/stream, thinking/search/tool, session expiry/rebuild, auth failure, model drift, and revocation receipts remain `live_pending`; no live DeepSeek Web success is claimed.
+- [DeepSeek Official archive policy](deepseek-web.md) covers Claude and Codex. Account suspension risk rules out new integrations. The Web account remains identifiable for existing records. New configuration, token imports and automatic probes are disabled. The independent `deepseek_api` API Key provider remains available.
 
 ### `aws_bedrock` (AWS Bedrock)
 

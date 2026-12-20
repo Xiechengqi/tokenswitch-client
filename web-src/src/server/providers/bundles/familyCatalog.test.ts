@@ -109,7 +109,6 @@ describe("familyCatalog", () => {
     expect(familyCategoryId("family.bailian_coding_plan_cn")).toBe(
       "subscription",
     );
-    expect(familyCategoryId("family.deepseek_account")).toBe("subscription");
     expect(familyIsExperimental(familyById("family.kiro_oauth")!)).toBe(true);
     for (const query of ["cursor", "antigravity", "agy"]) {
       expect(filterFamilies(providerRegistry.families, query)).toEqual([]);
@@ -118,6 +117,16 @@ describe("familyCatalog", () => {
       "codex",
       "claude",
     ]);
+  });
+
+  it("keeps DeepSeek API available and never offers archived Web accounts", () => {
+    const archived = familyById("family.deepseek_account")!;
+    const api = familyById("family.deepseek_api")!;
+    expect(recommendedFamilyId([archived, api])).toBe(api.familyId);
+    for (const app of ["all", "claude", "codex"] as const) {
+      expect(filterFamilies(providerRegistry.families, "deepseek", app)).toEqual([api]);
+      expect(filterFamilies(providerRegistry.families, "", app)).not.toContain(archived);
+    }
   });
 
   it("filters Families by search text and App", () => {

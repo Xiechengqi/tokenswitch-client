@@ -4,7 +4,7 @@
     "legacyCompatibility": "assets/contract/provider-legacy-compatibility.json",
     "serverProviderTypes": {
       "path": "src/domain/providers/model.rs",
-      "sha256": "bdcb85b51faec24be0b1895f194fd6ebcc5c8c26e383518757982a726ed9520f"
+      "sha256": "61126a38270213058396b5a2f8819076743f37abaed02b4c6cbcbc0a81240c7f"
     },
     "qoderOracle": "assets/contract/qoder-cli-oracle.json",
     "clientCompatibility": "assets/contract/provider-client-compatibility.json"
@@ -129,13 +129,13 @@
     {
       "variant": "DeepSeekAccount",
       "id": "deepseek_account",
-      "label": "DeepSeek account",
+      "label": "DeepSeek Official (archived)",
       "apps": [
         "claude",
         "codex"
       ],
-      "required": true,
-      "coverageClass": "core",
+      "required": false,
+      "coverageClass": "archived",
       "presentInSource": true,
       "presentInServer": true
     },

@@ -12,6 +12,8 @@ Claude、Codex、Gemini 三类 App 必须覆盖 `assets/contract/server-provider
 
 Antigravity OAuth 和 Agy OAuth 已退役。历史类型标识用于迁移、退役响应和历史用量读取。[Antigravity 退役](docs/provider/antigravity-oauth.md)
 
+[DeepSeek Official 归档决定](docs/provider/deepseek-web.md)适用于 `deepseek_account` 网页账号。因封控风险，此后不再接入、推荐、恢复入口或安排实号验证。历史记录只作兼容。独立的 `deepseek_api` API Key 不受影响。
+
 ## 禁止默认迁移
 
 除非明确证明服务于 Claude/Codex/Gemini 反代主线，否则不要迁移：

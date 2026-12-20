@@ -87,7 +87,6 @@ mod tests {
         "gemini",
         "openrouter",
         "github_copilot",
-        "deepseek_account",
         "kiro_oauth",
         "ollama_cloud",
     ];
@@ -120,6 +119,19 @@ mod tests {
                 "missing server compatibility provider type: {expected}"
             );
         }
+    }
+
+    #[test]
+    fn archived_deepseek_account_is_only_historical_coverage() {
+        let coverage = ProviderCoverage::load_embedded().unwrap();
+        let item = coverage
+            .provider_types
+            .iter()
+            .find(|item| item.id == "deepseek_account")
+            .unwrap();
+        assert!(!item.required);
+        assert!(item.present_in_source);
+        assert_eq!(item.apps, ["claude", "codex"]);
     }
 
     #[test]

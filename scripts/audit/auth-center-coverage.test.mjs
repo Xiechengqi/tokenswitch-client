@@ -10,10 +10,17 @@ const registry = read("web-src/src/components/settings/authCenterProviders.tsx")
 const variantToId = new Map([...model.matchAll(/Self::([A-Za-z0-9]+)\s*=>\s*"([^"]+)"/g)]
   .map((match) => [match[1], match[2]]));
 const knownEntryGaps = JSON.parse(read("assets/contract/web-runtime-contract.json")).authCenter.knownEntryGaps;
-const audit = (overrides = {}) => auditAuthCenterCoverage({ accountManagers, variantToId, registry, knownEntryGaps, ...overrides });
+const archivedTypes = JSON.parse(read("assets/contract/server-provider-requirements.json")).providerTypes
+  .filter((row) => row.coverageClass === "archived").map((row) => row.id);
+const audit = (overrides = {}) => auditAuthCenterCoverage({ archivedTypes, accountManagers, variantToId, registry, knownEntryGaps, ...overrides });
 
-test("AuthCenter covers all Rust managed accounts including the three Trae channels", () => {
-  assert.deepEqual(audit(), { errors: [], entryCount: 17, knownEntryGaps: [] });
+test("AuthCenter covers active Rust managed accounts including the three Trae channels", () => {
+  assert.deepEqual(audit(), { errors: [], entryCount: 16, knownEntryGaps: [] });
+});
+
+test("AuthCenter rejects reintroducing the archived DeepSeek Web account", () => {
+  assert.deepEqual(archivedTypes, ["deepseek_account"]);
+  assert.ok(audit({ registry: registry + '{providerType: "deepseek_account"}' }).errors.length > 0);
 });
 
 for (const product of ["codebuddy_oauth", "workbuddy_oauth", "trae_solo", "trae_raw_chat", "trae_raw_chat_intl", "muse_oauth", "muse_web"]) {

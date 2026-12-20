@@ -13,7 +13,6 @@ import { ClaudeOAuthSection } from "./ClaudeOAuthSection";
 import { CodexOAuthSection } from "./CodexOAuthSection";
 import { CodeBuddyOAuthSection } from "./CodeBuddyOAuthSection";
 import { CopilotAuthSection } from "./CopilotAuthSection";
-import { DeepSeekAccountSection } from "./DeepSeekAccountSection";
 import { GrokOAuthSection } from "./GrokOAuthSection";
 import { KiroOAuthSection } from "./KiroOAuthSection";
 import { MuseAccountSection } from "./MuseAccountSection";
@@ -41,7 +40,6 @@ export const MANAGED_ACCOUNT_SECTION_PROVIDER_TYPES = [
   "trae_solo",
   "trae_raw_chat",
   "trae_raw_chat_intl",
-  "deepseek_account",
 ] as const;
 
 export type ManagedAccountSectionProviderType =
@@ -184,8 +182,6 @@ export function ManagedAccountSection({
     case "trae_raw_chat":
     case "trae_raw_chat_intl":
       return <TraeOAuthSection {...common} authProvider={sectionProviderType} />;
-    case "deepseek_account":
-      return <DeepSeekAccountSection {...common} />;
   }
 
   const exhaustiveProviderType: never = sectionProviderType;

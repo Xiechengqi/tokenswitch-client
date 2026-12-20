@@ -75,7 +75,7 @@
 | [Amazon Q](provider/vendors/amazon-q.md) | 生成 | Amazon Q Developer OAuth 反代。 |
 | [Ollama Cloud](provider/vendors/ollama.md) | 生成 | Ollama 订阅设备授权、API key、Chat 桥接与余额。 |
 | [GitHub Copilot](provider/vendors/copilot.md) | 生成 | GitHub Copilot 席位与原生端点桥。 |
-| [DeepSeek](provider/vendors/deepseek.md) | 生成 | DeepSeek API Key 与 Web session/PoW。 |
+| [DeepSeek](provider/vendors/deepseek.md) | 生成 | DeepSeek API Key 与网页账号归档范围 |
 | [AWS Bedrock](provider/vendors/aws-bedrock.md) | 生成 | Bedrock Converse 双凭据反代。 |
 | [OpenRouter](provider/vendors/openrouter.md) | 生成 | OpenRouter Messages/Responses 双协议反代。 |
 | [NVIDIA](provider/vendors/nvidia.md) | 生成 | NVIDIA OpenAI-compatible Chat 反代。 |
@@ -119,7 +119,7 @@
 | [codebuddy-oauth.md](provider/codebuddy-oauth.md) | 权威 | CodeBuddy OAuth 单账号反代实现合同 |
 | [workbuddy-oauth.md](provider/workbuddy-oauth.md) | 权威 | WorkBuddy 独立产品、原生双站 OAuth 与真实验收边界 |
 | [trae-solo.md](provider/trae-solo.md) | 权威 | Trae SOLO / raw_chat 单账号反代合同 |
-| [deepseek-web.md](provider/deepseek-web.md) | 权威 | DeepSeek Web bearer、session/PoW、严格终态与单账号恢复边界 |
+| [deepseek-web.md](provider/deepseek-web.md) | 权威 | DeepSeek Official 归档决定与存量绑定边界 |
 | [api-key-coding-plans.md](provider/api-key-coding-plans.md) | 权威 | typed API Key Plan、外部证据漂移门禁与 Ollama Cloud |
 | [web-session.md](provider/web-session.md) | 权威 | Grok/Perplexity Web Session 隐藏 typed Provider 与 live-pending 门禁 |
 | [opencode-zen.md](provider/opencode-zen.md) | 权威 | OpenCode Zen 免 Key 免费车道 |
@@ -163,6 +163,7 @@
 
 | 文档 | 说明 |
 | --- | --- |
+| [deepseek-web.md](history/deepseek-web.md) | DeepSeek Official 网页账号原协议与验证记录 |
 | [architecture-refactor-plan.md](history/architecture-refactor-plan.md) | 架构重构计划 |
 | [code-audit-gap-plan.md](history/code-audit-gap-plan.md) | 代码审计缺口计划 |
 | [code-plan-enhancement-plan.md](history/code-plan-enhancement-plan.md) | 代码计划增强 |

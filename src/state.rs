@@ -5294,6 +5294,12 @@ fn validate_and_resolve_provider_binding(
     existing: Option<&StoredProvider>,
     accounts: &AccountStore,
 ) -> Result<(), ProviderCommandError> {
+    if candidate.provider_type.is_archived() {
+        return Err(ProviderCommandError::Invalid(format!(
+            "{} is archived and cannot be configured",
+            candidate.provider_type.as_str()
+        )));
+    }
     candidate
         .provider_type
         .ensure_active()

@@ -914,6 +914,17 @@ pub fn validate_registry(registry: &ProviderRegistry) -> anyhow::Result<()> {
     }
     for profile in &registry.profiles {
         validate_registry_id(profile.profile_id.as_str(), "profile")?;
+        if profile
+            .compatibility_provider_type
+            .is_some_and(ProviderType::is_archived)
+            && (profile.visibility != ProfileVisibility::Hidden
+                || profile.creation_policy != CreationPolicy::ExistingOnly)
+        {
+            bail!(
+                "archived Provider profile {} must be hidden and existing-only",
+                profile.profile_id
+            );
+        }
         if profile.app == AppKind::Gemini {
             let active =
                 super::gemini_ingress::GeminiIngress::allows_profile(profile.profile_id.as_str());
@@ -1057,7 +1068,7 @@ pub fn validate_registry(registry: &ProviderRegistry) -> anyhow::Result<()> {
                     && profile.creation_policy == CreationPolicy::ExistingOnly
                     && profile
                         .compatibility_provider_type
-                        .is_some_and(ProviderType::is_retired)
+                        .is_some_and(|kind| kind.is_retired() || kind.is_archived())
             })
         });
         validate_registry_id(&family.family_id, "family")?;
@@ -1912,14 +1923,30 @@ mod tests {
         let mut required = Vec::new();
         for item in requirements["providerTypes"].as_array().unwrap() {
             let provider_type: ProviderType = serde_json::from_value(item["id"].clone()).unwrap();
+            assert_eq!(
+                provider_type.is_archived(),
+                item["coverageClass"] == "archived"
+            );
             for app in item["apps"].as_array().unwrap() {
+                if provider_type.is_archived() {
+                    let profile = profile_by_id(&format!(
+                        "{}.{}",
+                        app.as_str().unwrap(),
+                        provider_type.as_str()
+                    ))
+                    .unwrap();
+                    assert_eq!(profile.compatibility_provider_type, Some(provider_type));
+                    assert_eq!(profile.visibility, ProfileVisibility::Hidden);
+                    assert_eq!(profile.creation_policy, CreationPolicy::ExistingOnly);
+                    continue;
+                }
                 required.push((
                     provider_type,
                     serde_json::from_value::<AppKind>(app.clone()).unwrap(),
                 ));
             }
         }
-        assert_eq!(required.len(), 49);
+        assert_eq!(required.len(), 47);
 
         for (provider_type, app) in required {
             let profiles = provider_registry()
@@ -2009,7 +2036,7 @@ mod tests {
             }
             if profile
                 .compatibility_provider_type
-                .is_some_and(ProviderType::is_retired)
+                .is_some_and(|kind| kind.is_retired() || kind.is_archived())
             {
                 assert_eq!(profile.visibility, ProfileVisibility::Hidden);
                 assert_eq!(profile.creation_policy, CreationPolicy::ExistingOnly);

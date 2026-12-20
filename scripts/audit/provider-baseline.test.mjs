@@ -88,7 +88,7 @@ test("first-class Server Profiles are committed additions, not candidates", () =
   const unmappedFirstClassProfiles = registry.profiles
     .filter(
       (profile) =>
-        (profile.visibility === "visible" || profile.compatibilityProviderType === "gemini_cli" ||
+        (profile.visibility === "visible" || ["gemini_cli", "deepseek_account"].includes(profile.compatibilityProviderType) ||
           (profile.app === "gemini" && profile.creationPolicy === "existing_only")) &&
         profile.formComposition !== "custom" &&
         profile.formComposition !== "legacy" &&
@@ -104,7 +104,7 @@ test("first-class Server Profiles are committed additions, not candidates", () =
 
 test("every required Provider type/app pair has a creatable Profile or recipe", () => {
   const registry = contract("provider-registry.json");
-  assert.equal(requiredProviderProfilePairs().length, 49);
+  assert.equal(requiredProviderProfilePairs().length, 47);
   assert.doesNotThrow(() => assertRequiredProviderCoverage(registry));
 
   const missing = structuredClone(registry);
@@ -124,6 +124,13 @@ test("every required Provider type/app pair has a creatable Profile or recipe", 
     () => assertRequiredProviderCoverage(missingRecipe),
     /Missing visible create_allowed Provider Profile or Custom HTTP recipe for claude:claude_auth/,
   );
+});
+
+test("DeepSeek Official cannot return to the creation catalog", () => {
+  const inputs = contracts();
+  const profile = inputs.registry.profiles.find((p) => p.profileId === "claude.deepseek_account");
+  profile.creationPolicy = "create_allowed";
+  assert.throws(() => validate(inputs), /Archived DeepSeek Official/);
 });
 
 test("requirements reject omitted and duplicate Provider types", () => {

@@ -1850,6 +1850,12 @@ async fn web_invoke_dispatch(
         "copilot_poll_for_account" => Ok(Value::Null),
         "deepseek_account_add" | "deepseek_account_verify" => {
             require_session(state, headers).await?;
+            if ProviderType::DeepSeekAccount.is_archived() {
+                return Err(ApiError::new(
+                    StatusCode::GONE,
+                    "DeepSeek Official is archived",
+                ));
+            }
             Box::pin(web_deepseek_credential(
                 state,
                 &args,
@@ -1953,7 +1959,10 @@ async fn web_invoke_dispatch(
             };
             let providers = state.providers.read().await.providers.clone();
             let mut results = Vec::new();
-            for stored in providers.into_iter().filter(|item| item.app == app) {
+            for stored in providers
+                .into_iter()
+                .filter(|item| item.app == app && !item.provider_type.is_archived())
+            {
                 if allowed_ids
                     .as_ref()
                     .is_some_and(|ids| !ids.contains(&stored.provider.id))
@@ -2047,7 +2056,10 @@ async fn web_invoke_dispatch(
             };
             let providers = state.providers.read().await.providers.clone();
             let mut results = Vec::new();
-            for stored in providers.into_iter().filter(|item| item.app == app) {
+            for stored in providers
+                .into_iter()
+                .filter(|item| item.app == app && !item.provider_type.is_archived())
+            {
                 if allowed_ids
                     .as_ref()
                     .is_some_and(|ids| !ids.contains(&stored.provider.id))

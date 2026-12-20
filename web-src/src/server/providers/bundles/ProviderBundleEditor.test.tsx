@@ -739,6 +739,35 @@ describe("Provider Bundle editor save stages", () => {
     }
   });
 
+  it("hides archived cards, filters and edit links while preserving the full order", async () => {
+    const archived = { ...fixture(), id: "archived", familyId: "family.deepseek_account", name: "Renamed web account" };
+    const saved = [archived, fixture()];
+    mocks.getBundles.mockResolvedValue(saved);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const previousUrl = window.location.href;
+    try {
+      window.history.replaceState(null, "", "?view=providers&editBundle=archived");
+      await act(async () => root.render(
+        <QueryClientProvider client={client}><ProviderBundlesPage /></QueryClientProvider>,
+      ));
+      await vi.waitFor(() => expect(container.textContent).toContain("Custom"));
+      expect(container.textContent).not.toContain(archived.name);
+      expect(container.querySelector('[aria-label^="DeepSeek Official"]')).toBeNull();
+      expect(container.querySelector("#bundle-field-name")).toBeNull();
+      expect(client.getQueryData(["provider-bundles"])).toEqual(saved);
+      await act(async () => { client.setQueryData(["provider-bundles"], [archived]); });
+      await vi.waitFor(() => expect(container.textContent).toContain(i18n.t("provider.noProviders")));
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+      window.history.replaceState(null, "", previousUrl);
+      container.remove();
+    }
+  });
+
   it("opens the linked Bundle and saves the selected passthrough filter with the typed model ID", async () => {
     const bundle = fixture();
     for (const resource of Object.values(bundle.surfaces)) {

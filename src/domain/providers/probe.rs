@@ -24,6 +24,12 @@ pub fn profile_supports_probe(
     profile: &ProfileSpec,
     custom_binding: Option<&CustomBindingInput>,
 ) -> bool {
+    if profile
+        .compatibility_provider_type
+        .is_some_and(super::model::ProviderType::is_archived)
+    {
+        return false;
+    }
     if profile.app == AppKind::Gemini
         && !super::gemini_ingress::GeminiIngress::allows_profile(profile.profile_id.as_str())
     {
@@ -47,7 +53,7 @@ pub fn profile_supports_probe(
 }
 
 pub fn provider_has_probe(store: &ProviderStore, provider: &StoredProvider) -> bool {
-    if !surface_enabled(&provider.provider) {
+    if provider.provider_type.is_archived() || !surface_enabled(&provider.provider) {
         return false;
     }
     // Real stores have a compiled index. The fallback also supports offline
@@ -89,6 +95,20 @@ pub fn profile_id_supports_probe(id: &str, binding: Option<&CustomBindingInput>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archived_deepseek_has_no_automatic_probe_but_api_keys_do() {
+        for app in ["claude", "codex"] {
+            assert!(!profile_id_supports_probe(
+                &format!("{app}.deepseek_account"),
+                None
+            ));
+            assert!(profile_id_supports_probe(
+                &format!("{app}.deepseek_api"),
+                None
+            ));
+        }
+    }
 
     #[test]
     fn automatic_priority_is_fixed_and_skips_only_ineligible_apps() {

@@ -3,7 +3,7 @@
   "authority": "tokenswitch-client-product-requirements",
   "providerTypeSource": {
     "path": "src/domain/providers/model.rs",
-    "sha256": "bdcb85b51faec24be0b1895f194fd6ebcc5c8c26e383518757982a726ed9520f"
+    "sha256": "61126a38270213058396b5a2f8819076743f37abaed02b4c6cbcbc0a81240c7f"
   },
   "providerTypes": [
     { "variant": "Claude", "id": "claude", "label": "Anthropic official / API key", "apps": ["claude"], "coverageClass": "core" },
@@ -15,7 +15,7 @@
     { "variant": "GeminiCli", "id": "gemini_cli", "label": "Retired Gemini CLI (legacy reader only)", "apps": [], "coverageClass": "legacy_reader" },
     { "variant": "OpenRouter", "id": "openrouter", "label": "OpenRouter", "apps": ["claude", "codex"], "coverageClass": "core" },
     { "variant": "GitHubCopilot", "id": "github_copilot", "label": "GitHub Copilot", "apps": ["claude", "codex"], "coverageClass": "core" },
-    { "variant": "DeepSeekAccount", "id": "deepseek_account", "label": "DeepSeek account", "apps": ["claude", "codex"], "coverageClass": "core" },
+    { "variant": "DeepSeekAccount", "id": "deepseek_account", "label": "DeepSeek Official (archived)", "apps": ["claude", "codex"], "coverageClass": "archived" },
     { "variant": "KiroOAuth", "id": "kiro_oauth", "label": "Kiro OAuth", "apps": ["claude", "codex"], "coverageClass": "core" },
     { "variant": "AmazonQOAuth", "id": "amazon_q_oauth", "label": "Amazon Q Developer", "apps": ["claude", "codex"], "coverageClass": "server_extension" },
     { "variant": "KimiCode", "id": "kimi_code", "label": "Kimi OAuth", "apps": ["claude", "codex"], "coverageClass": "server_extension" },

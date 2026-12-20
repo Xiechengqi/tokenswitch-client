@@ -25,7 +25,7 @@
     },
     {
       "path": "src/domain/providers/model.rs",
-      "sha256": "bdcb85b51faec24be0b1895f194fd6ebcc5c8c26e383518757982a726ed9520f"
+      "sha256": "61126a38270213058396b5a2f8819076743f37abaed02b4c6cbcbc0a81240c7f"
     },
     {
       "path": "src/domain/providers/model_routing.rs",

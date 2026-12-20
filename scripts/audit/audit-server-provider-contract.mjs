@@ -189,6 +189,20 @@ export function validateServerProviderContracts(
   assertUnique(providerTypes, "variant", "Server Provider requirements");
   assertUnique(providerTypes, "id", "Server Provider requirements");
   for (const entry of providerTypes) {
+    if (entry.id === "deepseek_account" || entry.coverageClass === "archived") {
+      if (entry.id !== "deepseek_account" || entry.coverageClass !== "archived" ||
+          JSON.stringify(entry.apps) !== JSON.stringify(["claude", "codex"])) {
+        throw new Error("DeepSeek Official must remain archived for Claude and Codex");
+      }
+      for (const app of entry.apps) {
+        const profile = registry.profiles.find((p) => p.profileId === `${app}.${entry.id}`);
+        if (profile?.app !== app || profile.compatibilityProviderType !== entry.id ||
+            profile.visibility !== "hidden" || profile.creationPolicy !== "existing_only") {
+          throw new Error(`Archived DeepSeek Official profile must remain hidden and existing-only for ${app}`);
+        }
+      }
+      continue;
+    }
     if (entry.coverageClass === "legacy_reader") {
       if (!["gemini_cli", "cursor_oauth", "cursor_apikey", "antigravity_oauth", "agy_oauth"].includes(entry.id) || !Array.isArray(entry.apps) || entry.apps.length !== 0) {
         throw new Error(`invalid retired Provider reader: ${entry.id}`);

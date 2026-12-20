@@ -370,6 +370,12 @@ impl ProviderBundleWriteDraft {
             let profile = profile_by_id(surface.profile_id.as_str())
                 .with_context(|| format!("unknown Provider profile {}", surface.profile_id))?;
             if let Some(provider_type) = profile.compatibility_provider_type {
+                if provider_type.is_archived() {
+                    bail!(
+                        "{} is archived and cannot be configured",
+                        provider_type.as_str()
+                    );
+                }
                 provider_type.ensure_active()?;
             }
             self.validate_surface_configuration(surface, profile)?;
@@ -1150,7 +1156,13 @@ impl ProviderBundleView {
             .iter()
             .map(|surface| surface.app)
             .collect::<BTreeSet<_>>();
-        if !retired && actual_apps != expected_apps {
+        // DeepSeek Official originally stored just Claude. Read those records
+        // without fabricating a Codex binding or affecting other bundle types.
+        let historical_claude_only = primary_type.is_archived()
+            && family_id == "family.deepseek_account"
+            && primary_app == AppKind::Claude
+            && surfaces.len() == 1;
+        if !retired && !historical_claude_only && actual_apps != expected_apps {
             bail!("Provider Bundle does not contain its complete Surface set");
         }
         let test_app = automatic_probe_app(|app| {
@@ -1173,6 +1185,8 @@ impl ProviderBundleView {
             .flatten();
         let supported_apps = if retired {
             Vec::new()
+        } else if historical_claude_only {
+            vec![AppKind::Claude]
         } else {
             family.surfaces.iter().map(|surface| surface.app).collect()
         };

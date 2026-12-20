@@ -196,6 +196,12 @@ impl ProviderType {
         matches!(self, Self::CursorOAuth | Self::CursorApiKey)
     }
 
+    /// Archived providers keep existing bindings and history, but cannot be
+    /// onboarded or scheduled for background probes.
+    pub const fn is_archived(self) -> bool {
+        matches!(self, Self::DeepSeekAccount)
+    }
+
     pub const fn is_retired(self) -> bool {
         self.retirement().is_some()
     }

@@ -334,18 +334,6 @@
       "providerType": "github_copilot"
     },
     {
-      "familyId": "family.deepseek_account",
-      "app": "claude",
-      "profileId": "claude.deepseek_account",
-      "providerType": "deepseek_account"
-    },
-    {
-      "familyId": "family.deepseek_account",
-      "app": "codex",
-      "profileId": "codex.deepseek_account",
-      "providerType": "deepseek_account"
-    },
-    {
       "familyId": "family.aws_bedrock_aksk",
       "app": "claude",
       "profileId": "claude.aws_bedrock_aksk",
@@ -870,5 +858,5 @@
       }
     }
   ],
-  "catalogVersion": "c6e3088f94e04236f1805acf6a1867ac556dcbc24eb557c8137449186de68caa"
+  "catalogVersion": "6da51967797fe9ebb0db5c5f1318d5929c3361e1ed4be902b2f76195f2545ac1"
 }

@@ -1,3 +1,4 @@
+import providerRequirements from "../../../assets/contract/server-provider-requirements.json";
 import registrySnapshot from "../../../assets/contract/provider-registry.json";
 
 export type CoreProviderApp = "claude" | "codex" | "gemini";
@@ -236,6 +237,20 @@ export function familyById(familyId: string): ProviderFamilySpec | undefined {
   return providerRegistry.families.find(
     (family) => family.familyId === familyId,
   );
+}
+
+// Hidden profiles still identify stored resources. Only archived families
+// disappear from the saved provider list, including links into its editor.
+const archivedTypes = new Set(
+  providerRequirements.providerTypes
+    .filter((item) => item.coverageClass === "archived")
+    .map((item) => item.id),
+);
+
+export function isArchivedFamily(familyId: string): boolean {
+  const family = familyById(familyId);
+  const type = family && profileById(family.credentialProfileId)?.compatibilityProviderType;
+  return !!type && archivedTypes.has(type);
 }
 
 export function familyForProfile(

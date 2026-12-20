@@ -1156,7 +1156,7 @@ pub fn all_capabilities() -> Vec<AccountManagerCapability> {
 pub fn account_import_templates() -> Vec<AccountImportTemplate> {
     account_provider_types()
         .into_iter()
-        .filter(|provider_type| !provider_type.is_retired())
+        .filter(|provider_type| !provider_type.is_retired() && !provider_type.is_archived())
         .map(account_import_template_for)
         .collect()
 }
@@ -1230,7 +1230,6 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
             | ProviderType::CodexOAuth
             | ProviderType::GeminiCli
             | ProviderType::GitHubCopilot
-            | ProviderType::DeepSeekAccount
             | ProviderType::KiroOAuth
             | ProviderType::KimiCode
             | ProviderType::QoderCosy
@@ -1255,7 +1254,9 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
         },
         manager_kind,
         support: AccountManagerSupport::ManualTokenStore,
-        status: if provider_type.is_retired() {
+        status: if provider_type.is_archived() {
+            "archived"
+        } else if provider_type.is_retired() {
             "retired"
         } else if deprecated_for_inference {
             "metadata_only"
@@ -1270,7 +1271,9 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
         } else {
             "manual_api_key_available"
         },
-        blocking_reason: if let Some((_, reason)) = provider_type.retirement() {
+        blocking_reason: if provider_type.is_archived() {
+            Some("DeepSeek Official is archived due to account suspension risk")
+        } else if let Some((_, reason)) = provider_type.retirement() {
             Some(reason)
         } else if deprecated_for_inference {
             Some(
@@ -1304,7 +1307,7 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
         } else {
             deprecated_for_inference.then_some("provider")
         },
-        supports_import: !provider_type.is_retired(),
+        supports_import: !provider_type.is_retired() && !provider_type.is_archived(),
         supports_delete: true,
         server_native_stage: oauth_spec.map(|spec| spec.stage),
         profile_strategy: oauth_spec.map(|spec| spec.profile_strategy),
@@ -1906,7 +1909,7 @@ mod tests {
             } else {
                 assert!(!capability.supports_refresh);
             }
-            assert!(capability.supports_import);
+            assert_eq!(capability.supports_import, !provider_type.is_archived());
             assert!(capability.supports_delete);
             assert!(capability.server_native_stage.is_some());
         }
@@ -2239,19 +2242,13 @@ mod tests {
         assert_eq!(ollama.credential_kind, "api_key");
         assert!(ollama.required_fields.contains(&"apiKey"));
 
-        let deepseek = templates
+        assert!(!templates
             .iter()
-            .find(|item| item.provider_type == ProviderType::DeepSeekAccount)
-            .unwrap();
-        assert_eq!(deepseek.credential_kind, "access_token");
+            .any(|item| item.provider_type == ProviderType::DeepSeekAccount));
         assert_eq!(
-            deepseek.required_fields.as_slice(),
-            &["providerType", "accessToken"]
+            capability_for(ProviderType::DeepSeekAccount).status,
+            "archived"
         );
-        assert!(deepseek.notes.contains("import-only"));
-        assert!(deepseek
-            .notes
-            .contains("does not store DeepSeek account passwords"));
 
         let bedrock = templates
             .iter()

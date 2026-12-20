@@ -12,6 +12,11 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const check = process.argv.includes("--check");
 const readJson = (name) => JSON.parse(readFileSync(path.join(root, name), "utf8"));
 const registry = readJson("assets/contract/provider-registry.json");
+const archivedTypes = new Set(
+  readJson("assets/contract/server-provider-requirements.json").providerTypes
+    .filter((entry) => entry.coverageClass === "archived")
+    .map((entry) => entry.id),
+);
 const presentation = readJson("assets/contract/provider-presentation.json");
 const metadata = readJson("assets/contract/provider-docs-metadata.json");
 
@@ -85,7 +90,9 @@ function familyFacts(vendor) {
       return `${yesNo(caps.stream)}/${yesNo(caps.tools)}/${yesNo(caps.images)}`;
     });
     return {
-      family: family.label,
+      family: archivedTypes.has(profiles.get(family.credentialProfileId)?.compatibilityProviderType)
+        ? `${family.label}（已归档）`
+        : family.label,
       familyId: family.familyId,
       apps: humanList(apps),
       maturity: humanList(maturities),

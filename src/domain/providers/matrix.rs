@@ -159,7 +159,6 @@ pub fn ui_provider_types(app: AppKind) -> &'static [ProviderType] {
             ProviderType::CodexOAuth,
             ProviderType::OpenRouter,
             ProviderType::GitHubCopilot,
-            ProviderType::DeepSeekAccount,
             ProviderType::KiroOAuth,
             ProviderType::AmazonQOAuth,
             ProviderType::KimiCode,
@@ -182,7 +181,6 @@ pub fn ui_provider_types(app: AppKind) -> &'static [ProviderType] {
         AppKind::Codex => &[
             ProviderType::Codex,
             ProviderType::CodexOAuth,
-            ProviderType::DeepSeekAccount,
             ProviderType::GitHubCopilot,
             ProviderType::OpenRouter,
             ProviderType::OllamaCloud,
@@ -692,10 +690,11 @@ fn account_supported(provider_type: ProviderType) -> bool {
 }
 
 fn direct_config_supported(provider_type: ProviderType) -> bool {
-    !matches!(
-        provider_type,
-        ProviderType::MuseOAuth | ProviderType::MuseWeb
-    )
+    !provider_type.is_archived()
+        && !matches!(
+            provider_type,
+            ProviderType::MuseOAuth | ProviderType::MuseWeb
+        )
 }
 
 fn managed_account_recommended(provider_type: ProviderType) -> bool {
@@ -705,7 +704,6 @@ fn managed_account_recommended(provider_type: ProviderType) -> bool {
             | ProviderType::CodexOAuth
             | ProviderType::GeminiCli
             | ProviderType::GitHubCopilot
-            | ProviderType::DeepSeekAccount
             | ProviderType::KiroOAuth
             | ProviderType::AmazonQOAuth
             | ProviderType::KimiCode
@@ -724,6 +722,9 @@ fn managed_account_recommended(provider_type: ProviderType) -> bool {
 }
 
 fn provider_note(app: AppKind, provider_type: ProviderType, ui_visible: bool) -> &'static str {
+    if provider_type.is_archived() {
+        return "Archived due to account suspension risk. Existing records are retained.";
+    }
     if !ui_visible {
         return "diagnostic capability only; not offered by the Web provider form";
     }
@@ -739,9 +740,6 @@ fn provider_note(app: AppKind, provider_type: ProviderType, ui_visible: bool) ->
         }
         (AppKind::Claude | AppKind::Codex, ProviderType::AmazonQOAuth) => {
             "independent Amazon Q Developer CLI account and CodeWhisperer EventStream driver are fixture-verified; real Builder ID/IdC acceptance remains external"
-        }
-        (_, ProviderType::DeepSeekAccount) => {
-            "Claude and Codex forwarder protocol bridges are wired; real upstream validation remains pending"
         }
         (_, ProviderType::KimiCode) => {
             "Kimi Code device OAuth, same-account refresh, official CLI identity, native Claude Messages/count_tokens, and Codex/Gemini Chat bridging are server-native; real-account acceptance remains external"

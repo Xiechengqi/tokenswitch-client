@@ -21,7 +21,7 @@ describe("ManagedAccountSection", () => {
     }
   });
 
-  it.each(["antigravity_oauth", "agy_oauth"])("has no login entry for retired %s accounts", (type) => {
+  it.each(["antigravity_oauth", "agy_oauth", "deepseek_account"])("has no login entry for inactive %s accounts", (type) => {
     expect(resolveManagedAccountSectionProviderType(type)).toBeNull();
   });
 

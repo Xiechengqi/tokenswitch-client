@@ -5,7 +5,7 @@ import { providersApi, type ProviderBundleView } from "@/lib/api/providers";
 import { embeddedParentOrigin, embeddedSessionToken, initializeEmbeddedAuth } from "@/lib/embeddedAuth";
 import { useManagedAccountsQuery } from "@/lib/query";
 import { useWorkspaceCommand } from "@/lib/workspaceScope";
-import { familyById, type CoreProviderApp, type ProviderFamilySpec } from "@/server/providerRegistry";
+import { familyById, isArchivedFamily, type CoreProviderApp, type ProviderFamilySpec } from "@/server/providerRegistry";
 import { normalizeLanguage } from "@/i18n";
 import { BundleModelPolicyFields, type ShareInterfaceState } from "./BundleModelPolicyFields";
 import { useBundleModelCatalogs } from "./useBundleModelCatalogs";
@@ -62,7 +62,7 @@ export function EmbeddedModelPolicy({ target, authorized }: { target: Target; au
     queryFn: async () => {
       const bundle = await providersApi.getBundle(target.bundleId);
       const family = familyById(bundle.familyId);
-      if (bundle.id !== target.bundleId || !family || isRetiredBundle(bundle) || !await isBound(target)) return null;
+      if (bundle.id !== target.bundleId || !family || isArchivedFamily(bundle.familyId) || isRetiredBundle(bundle) || !await isBound(target)) return null;
       return { bundle, family };
     },
     enabled, retry: false, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false,

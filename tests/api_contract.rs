@@ -1954,6 +1954,8 @@ async fn account_capabilities_expose_structured_login_flows_and_derived_legacy_f
         capability_for("deepseek_account")["manager"],
         "manual_token_store"
     );
+    assert_eq!(capability_for("deepseek_account")["status"], "archived");
+    assert_eq!(capability_for("deepseek_account")["supportsImport"], false);
     assert_eq!(
         capability_for("deepseek_account")["managerKind"],
         "import_only"
@@ -8021,10 +8023,17 @@ async fn provider_registry_and_resource_views_publish_stable_identity() {
             .map(Vec::len),
         Some(32)
     );
-    assert_eq!(
-        registry["registry"]["profiles"].as_array().unwrap().len(),
-        102
-    );
+    let profiles = registry["registry"]["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 103);
+    for app_id in ["claude", "codex"] {
+        let profile_id = format!("{app_id}.deepseek_account");
+        let archived = profiles
+            .iter()
+            .find(|profile| profile["profileId"] == profile_id)
+            .unwrap();
+        assert_eq!(archived["visibility"], "hidden");
+        assert_eq!(archived["creationPolicy"], "existing_only");
+    }
     assert!(registry["registry"]["families"]
         .as_array()
         .unwrap()
@@ -8052,7 +8061,6 @@ async fn provider_registry_and_resource_views_publish_stable_identity() {
             "iconColor": "#D4915D"
         }])
     );
-    let profiles = registry["registry"]["profiles"].as_array().unwrap();
     let official = profiles
         .iter()
         .find(|profile| profile["profileId"] == "codex.openai_api_key")
@@ -8098,6 +8106,12 @@ async fn provider_registry_and_resource_views_publish_stable_identity() {
     let presets = json_body(presets).await;
     let presets = presets["presets"].as_array().unwrap();
     assert_eq!(presets.len(), 33);
+    assert!(presets
+        .iter()
+        .any(|preset| preset["profileId"] == "codex.deepseek_api"));
+    assert!(presets
+        .iter()
+        .all(|preset| preset["profileId"] != "codex.deepseek_account"));
     assert!(presets
         .iter()
         .any(|preset| preset["profileId"] == "codex.ollama_device"));
@@ -13635,78 +13649,175 @@ async fn account_control_api_returns_public_views_without_credentials() {
 }
 
 #[tokio::test]
-async fn deepseek_account_write_paths_reject_missing_access_token_without_mutation() {
+async fn deepseek_bundle_creation_only_accepts_the_api_key_family() {
     let state = test_state();
     let app = app_router(state.clone());
     let token = setup_and_login(&app, &state).await;
+    for kind in ["deepseek_account", "deepseek_api"] {
+        let mut draft = json!({
+            "id": "deepseek-bundle",
+            "name": "Renamed provider",
+            "familyId": format!("family.{kind}"),
+            "modelPolicy": "single",
+            "upstreamModel": "deepseek-v4-flash",
+            "testApp": "codex",
+            "surfaces": [
+                {"app":"claude","enabled":true,"profileId":format!("claude.{kind}")},
+                {"app":"codex","enabled":true,"profileId":format!("codex.{kind}")}
+            ],
+            "clientRequestId": format!("create-{kind}")
+        });
+        if kind == "deepseek_account" {
+            draft["managedAccount"] = json!({"accountId":"old-account","authIdentityGeneration":1});
+        } else {
+            draft["credentialPatches"] = json!({
+                "/settingsConfig/apiKey": {"action":"replace","value":"offline-fixture"}
+            });
+        }
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                "/api/provider-bundles",
+                draft,
+                Some(&token),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = json_body(response).await;
+        if kind == "deepseek_account" {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(body["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("archived")));
+            assert!(state.provider_bundle_views().await.unwrap().is_empty());
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["bundle"]["familyId"], "family.deepseek_api");
+            for surface in ["claude", "codex"] {
+                assert_eq!(
+                    body["bundle"]["surfaces"][surface]["providerType"],
+                    "deepseek_api"
+                );
+            }
+        }
+    }
+}
 
-    let missing_create = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/api/accounts",
-            json!({
-                "id": "deepseek-missing-token",
-                "providerType": "deepseek_account",
-                "email": "missing@example.com"
-            }),
-            Some(&token),
-        ))
+#[tokio::test]
+async fn archived_deepseek_claude_only_bundle_does_not_break_the_provider_list() {
+    use tokenswitch_client::domain::providers::bundle::ProviderBundleWriteDraft;
+
+    let state = test_state();
+    state
+        .mutate_accounts_immediate(|accounts| {
+            let mut input = test_account_input("historical", ProviderType::DeepSeekAccount);
+            input.refresh_token = None;
+            accounts.upsert(input);
+        })
         .await
         .unwrap();
-    assert_eq!(missing_create.status(), StatusCode::BAD_REQUEST);
-    assert!(json_body(missing_create).await["error"]
-        .as_str()
-        .is_some_and(|message| message.contains("non-empty accessToken")));
-    assert!(state.accounts_snapshot().await.accounts.is_empty());
+    // Recreate the persisted shape from before the Codex surface existed.
+    let legacy: ProviderBundleWriteDraft = serde_json::from_value(json!({
+        "id": "legacy-web",
+        "familyId": "family.deepseek_account",
+        "name": "Renamed",
+        "modelPolicy": "single",
+        "upstreamModel": "deepseek-v4-flash",
+        "testApp": "claude",
+        "managedAccount": {"accountId": "historical", "authIdentityGeneration": 1},
+        "surfaces": [{"app": "claude", "enabled": true, "profileId": "claude.deepseek_account"}]
+    }))
+    .unwrap();
+    let provider = legacy.provider_for_surface(&legacy.surfaces[0]).unwrap();
+    state
+        .mutate_providers_immediate(move |store| {
+            store.upsert_with_resource(
+                AppKind::Claude,
+                provider,
+                ProviderResourceMetadata {
+                    profile_id: Some(ProfileId::parse("claude.deepseek_account").unwrap()),
+                    profile_schema_revision: Some(1),
+                    revision: 1,
+                    ..Default::default()
+                },
+            );
+        })
+        .await
+        .unwrap();
+    let config_dir = state.config_dir.clone();
+    drop(state);
+    let state = load_test_state(Ipv4Addr::LOCALHOST.into(), config_dir);
+    let bundles = state.provider_bundle_views().await.unwrap();
+    assert_eq!(bundles.len(), 1);
+    assert_eq!(bundles[0].id, "legacy-web");
+    assert_eq!(bundles[0].supported_apps, [AppKind::Claude]);
+    let store = state.providers_snapshot().await;
+    assert_eq!(store.providers.len(), 1);
+    assert!(
+        !tokenswitch_client::domain::providers::probe::provider_has_probe(
+            &store,
+            &store.providers[0]
+        )
+    );
+}
 
-    let created = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
+#[tokio::test]
+async fn archived_deepseek_rejects_onboarding_without_modifying_existing_accounts() {
+    let state = test_state();
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
+    state
+        .mutate_accounts_immediate(|accounts| {
+            let mut input = test_account_input("retained", ProviderType::DeepSeekAccount);
+            input.access_token = Some("historical".into());
+            accounts.upsert(input);
+        })
+        .await
+        .unwrap();
+    for (path, args) in [
+        (
+            "/api/accounts/login/start",
+            json!({"providerType": "deepseek_account"}),
+        ),
+        (
+            "/api/accounts",
+            json!({"providerType": "deepseek_account", "accessToken": "unused"}),
+        ),
+        (
+            "/api/accounts",
+            json!({"id":"retained", "providerType": "deepseek_account", "accessToken": "unused"}),
+        ),
+        (
             "/web-api/invoke/deepseek_account_add",
-            json!({
-                "accessToken": "deepseek-shim-token",
-                "email": "deepseek@example.com"
-            }),
-            Some(&token),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(created.status(), StatusCode::OK);
-    let account_id = json_body(created).await["id"]
-        .as_str()
-        .expect("deepseek shim account id")
-        .to_string();
-
-    let missing_update = app
-        .oneshot(json_request(
-            Method::POST,
-            "/api/accounts",
-            json!({
-                "id": account_id,
-                "providerType": "deepseek_account",
-                "email": "changed@example.com"
-            }),
-            Some(&token),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(missing_update.status(), StatusCode::BAD_REQUEST);
-    assert!(json_body(missing_update).await["error"]
-        .as_str()
-        .is_some_and(|message| message.contains("non-empty accessToken")));
-
+            json!({"accessToken":"unused","verify":true}),
+        ),
+        (
+            "/web-api/invoke/deepseek_account_add",
+            json!({"accountId":"retained","accessToken":"unused"}),
+        ),
+        (
+            "/web-api/invoke/deepseek_account_verify",
+            json!({"accountId":"retained"}),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(json_request(Method::POST, path, args, Some(&token)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GONE, "{path}");
+        assert!(json_body(response).await["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("archived")));
+    }
     let accounts = state.accounts_snapshot().await;
     assert_eq!(accounts.accounts.len(), 1);
-    assert_eq!(accounts.accounts[0].id, account_id);
+    assert_eq!(accounts.accounts[0].id, "retained");
     assert_eq!(
         accounts.accounts[0].access_token.as_deref(),
-        Some("deepseek-shim-token")
-    );
-    assert_eq!(
-        accounts.accounts[0].email.as_deref(),
-        Some("deepseek@example.com")
+        Some("historical")
     );
 }
 

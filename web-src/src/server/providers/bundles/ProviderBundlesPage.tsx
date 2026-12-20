@@ -34,7 +34,7 @@ import { toast } from "sonner";
 
 import { ClaudeIcon, CodexIcon, GeminiIcon } from "@/components/BrandIcons";
 import { ProviderIcon } from "@/components/ProviderIcon";
-import { familyById } from "@/server/providerRegistry";
+import { familyById, isArchivedFamily } from "@/server/providerRegistry";
 import { familyLabel } from "./familyCatalog";
 import { resolveBundleIcon } from "./bundleIcon";
 import { moveVisibleBundle } from "./bundleFilters";
@@ -110,7 +110,14 @@ export function ProviderBundlesPage({
   });
   const sharesQuery = useSharesQuery();
   const [dialog, setDialog] = useState<{ id: string; diagnose?: boolean }>();
-  const active = bundlesQuery.data?.find((item) => item.id === dialog?.id);
+  // Keep the complete collection for optimistic sorting and rollback. Archived
+  // bundles retain their positions even though their cards cannot be dragged.
+  const allBundles = bundlesQuery.data ?? [];
+  const bundles = useMemo(
+    () => (bundlesQuery.data ?? []).filter((bundle) => !isArchivedFamily(bundle.familyId)),
+    [bundlesQuery.data],
+  );
+  const active = bundles.find((item) => item.id === dialog?.id);
   const connection = active && shareForBundle(sharesQuery.data, active.id);
   const checks = active && (
     <SavedChecks key={active.id + ":" + active.revision} bundle={active} dirty={false} />
@@ -129,21 +136,20 @@ export function ProviderBundlesPage({
     const url = new URL(window.location.href);
     const id = url.searchParams.get("editBundle");
     if (!id) return;
-    const bundle = bundlesQuery.data.find((item) => item.id === id);
+    const bundle = bundles.find((item) => item.id === id);
     if (!bundle) return;
     setEditing({ mode: "edit", bundle, initialSection: "model" });
     url.searchParams.delete("editBundle");
     window.history.replaceState(window.history.state, "", url);
-  }, [bundlesQuery.data]);
+  }, [bundlesQuery.data, bundles]);
   const { role, leaseId, routerHome } = useWorkspaceScope();
   // The Router tracks the first usable Provider independently of Share setup.
   useEffect(() => {
     if (role === "tenant" && leaseId && bundlesQuery.isSuccess &&
-        bundlesQuery.data.some(bundle => !isRetiredBundle(bundle))) {
+        bundles.some(bundle => !isRetiredBundle(bundle))) {
       reportTenantProvider(leaseId);
     }
-  }, [role, leaseId, bundlesQuery.isSuccess, bundlesQuery.data]);
-  const bundles = bundlesQuery.data ?? [];
+  }, [role, leaseId, bundlesQuery.isSuccess, bundles]);
   const [selectedFamilies, setSelectedFamilies] = useState<string[]>([]);
   const filters = useMemo(() => {
     const counts = new Map<string, number>();
@@ -185,7 +191,7 @@ export function ProviderBundlesPage({
       const newIndex = visible.findIndex((bundle) => bundle.id === over.id);
       if (oldIndex < 0 || newIndex < 0) return;
 
-      const reordered = moveVisibleBundle(bundles, visible, oldIndex, newIndex);
+      const reordered = moveVisibleBundle(allBundles, visible, oldIndex, newIndex);
       queryClient.setQueryData<ProviderBundleView[]>(
         providerBundleKeys.all,
         reordered,
@@ -207,7 +213,7 @@ export function ProviderBundlesPage({
       } catch (error) {
         queryClient.setQueryData<ProviderBundleView[]>(
           providerBundleKeys.all,
-          bundles,
+          allBundles,
         );
         await queryClient.invalidateQueries({
           queryKey: providerBundleKeys.all,
@@ -223,7 +229,7 @@ export function ProviderBundlesPage({
         setSortPending(false);
       }
     },
-    [bundles, visible, queryClient, sortPending, t],
+    [allBundles, visible, queryClient, sortPending, t],
   );
 
   const handlePrepareAccess = async (bundle: ProviderBundleView) => {

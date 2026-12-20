@@ -1,5 +1,6 @@
 import {
   familyById,
+  isArchivedFamily,
   profileById,
   providerRegistry,
   type CoreProviderApp,
@@ -44,7 +45,6 @@ export const SUBSCRIPTION_FAMILY_IDS = [
   "family.grok_oauth",
   "family.ollama_cloud",
   "family.ollama_device",
-  "family.deepseek_account",
   "family.kiro_oauth",
   "family.amazon_q_oauth",
   "family.github_copilot",
@@ -79,12 +79,13 @@ const SUBSCRIPTION_FAMILY_ORDER = new Map<string, number>(
 export function recommendedFamilyId(
   families: readonly ProviderFamilySpec[] = providerRegistry.families,
 ): string {
+  const available = families.filter((family) => !isArchivedFamily(family.familyId));
   const exists = (familyId: string) =>
-    families.some((family) => family.familyId === familyId);
+    available.some((family) => family.familyId === familyId);
   return (
     CUSTOM_FAMILY_IDS.find(exists) ??
     SUBSCRIPTION_FAMILY_IDS.find(exists) ??
-    families[0]?.familyId ??
+    available[0]?.familyId ??
     "family.claude_oauth"
   );
 }

@@ -2561,6 +2561,22 @@ mod tests {
     }
 
     #[test]
+    fn archived_deepseek_is_not_probed_with_or_without_a_share() {
+        let mut archived = provider_with(AppKind::Codex, "old-web");
+        archived.provider_type = ProviderType::DeepSeekAccount;
+        archived.provider_type_id = archived.provider_type.as_str().into();
+        let providers = ProviderStore {
+            providers: vec![archived, provider()],
+            ..Default::default()
+        };
+        for shares in [vec![], vec![share("old", "old-web", true, "active")]] {
+            let targets = health_targets(&shares, &providers);
+            assert_eq!(targets.len(), 1);
+            assert!(targets.contains_key(&(AppKind::Codex, "p1".to_string())));
+        }
+    }
+
+    #[test]
     fn targets_deduplicate_provider_across_shares() {
         let providers = ProviderStore {
             providers: vec![provider()],

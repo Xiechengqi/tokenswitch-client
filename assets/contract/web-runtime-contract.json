@@ -959,7 +959,7 @@
       "implemented": true,
       "feature": "accounts",
       "endpoint": "POST /api/accounts",
-      "notes": "Imports a DeepSeek access token into the server Account store; passwords are never accepted or stored."
+      "notes": "Archived DeepSeek Official. Authenticated imports and updates return HTTP 410 before accessing the upstream."
     },
     {
       "name": "deepseek_account_verify",
@@ -968,7 +968,7 @@
       "implemented": true,
       "feature": "accounts",
       "endpoint": "POST /web-api/invoke/deepseek_account_verify",
-      "notes": "Checks a stored Web token with a temporary session without generating model output."
+      "notes": "Archived DeepSeek Official. Authenticated verification returns HTTP 410 without contacting the upstream."
     },
     {
       "name": "deepseek_account_list",
