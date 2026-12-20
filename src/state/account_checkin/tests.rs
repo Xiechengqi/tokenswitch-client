@@ -872,3 +872,64 @@ async fn checkin_relogin_resumes_schedule_without_resetting_daily_budget() {
     assert!(record.due(&store.accounts[0], resumed.next_scheduled_at.unwrap()));
     assert_eq!(record.attempts, 1);
 }
+
+#[tokio::test]
+async fn buddy_inference_refresh_uses_only_bound_current_package_credentials() {
+    use crate::domain::codebuddy::{
+        CODEBUDDY_RESOURCE_FREE_PACKAGES_PATH, CODEBUDDY_RESOURCE_PAID_PACKAGES_PATH,
+        CODEBUDDY_RESOURCE_PATH, CODEBUDDY_RESOURCE_SUMMARY_PATH,
+    };
+    use crate::state::buddy_activity::Target;
+    let (url, observed, task) = mock(vec![
+        (CODEBUDDY_RESOURCE_SUMMARY_PATH, 404, json!({})),
+        (CODEBUDDY_RESOURCE_PAID_PACKAGES_PATH, 404, json!({})),
+        (CODEBUDDY_RESOURCE_FREE_PACKAGES_PATH, 404, json!({})),
+        (CODEBUDDY_RESOURCE_PATH, 200, json!({"code":0,"data":{"Response":{"Data":{"TotalCount":1,"TotalDosage":3,
+            "Accounts":[{"PackageName":"Account credits","CapacitySize":100,"CapacityRemain":97,"CapacityUnit":"credits"}]}}}})),
+    ], false).await;
+    let mut a = account(&url);
+    a.raw.as_mut().unwrap()["testCodeBuddyBillingBaseUrl"] = json!(url);
+    let usage = json!({"status":"complete","collectedAt":17,"today":4});
+    a.quota = Some(crate::domain::accounts::store::AccountQuota {
+        extra_usage: Some(json!({"codeBuddyOfficialUsage":usage})),
+        ..Default::default()
+    });
+    let state = state_with(&a).await;
+    let incarnation = state
+        .accounts_snapshot()
+        .await
+        .account_incarnation(&a.id)
+        .unwrap();
+    let target = Target::from_account(&a, incarnation).unwrap();
+    state
+        .refresh_buddy_after_generation(target.clone())
+        .await
+        .unwrap();
+    bind(&state, AppKind::Codex).await;
+    // Saving a bound provider installs the default check-in policy. Only
+    // subsequent changes could be side effects of billing.
+    let policy = json!(state.accounts_snapshot().await.buddy_checkins);
+    state
+        .refresh_buddy_after_generation(Target::from_account(&a, incarnation + 1).unwrap())
+        .await
+        .unwrap();
+    assert!(observed.paths.lock().unwrap().is_empty());
+    state
+        .refresh_buddy_after_generation(target.clone())
+        .await
+        .unwrap();
+    let accounts = state.accounts_snapshot().await;
+    let quota = accounts.accounts[0].quota.as_ref().unwrap();
+    assert_eq!(quota.tiers[0].limit, Some(100.0));
+    assert_eq!(
+        quota.extra_usage.as_ref().unwrap()["codeBuddyOfficialUsage"],
+        usage
+    );
+    state.refresh_buddy_after_generation(target).await.unwrap();
+    assert_eq!(observed.paths.lock().unwrap().len(), 4);
+    assert_eq!(
+        json!(state.accounts_snapshot().await.buddy_checkins),
+        policy
+    );
+    task.abort();
+}

@@ -1111,6 +1111,12 @@
     "empty": "保存済みの設定から取得したモデルはありません。"
   },
   "buddyModels": {
+    "changes": "追加 {{added}} 件、削除 {{removed}} 件、機能または利用状況の変更 {{changed}} 件",
+    "accountCooldown": "アカウント制限中。{{time}} 以降に再試行",
+    "modelCooldown": "モデルは一時的に利用できません。{{time}} 以降に再試行",
+    "observedSuccess": "最終成功 {{time}}",
+    "observedRejection": "最終拒否 {{time}}",
+    "excluded": "除外数は無効 {{disabled}} 件、権限なし {{identity}} 件、未審査 {{unreviewed}} 件です",
     "auto": "自動選択",
     "choose": "上流モデルを選択",
     "search": "モデル名または ID を検索",

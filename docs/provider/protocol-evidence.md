@@ -4388,6 +4388,15 @@ Qoder、Kiro、Amazon Q 和 Copilot 的模型探测经原生转发器，要求�
 - `src/proxy/deepseek_runtime.rs`、`src/state.rs`、`src/proxy/forwarder.rs`：会话缓存纳入 `parent_message_id`、有界 `sent_prompt`、`uploaded_files` 与 `diverged_turns`（计入 `ResidentMemoryBudget`），成功完成后提交；同账号单次重建清零 `parent_message_id` 并切回完整 prompt；流式工具请求不再强制全量缓冲。详见 [DeepSeek Web Account 单账号反代](deepseek-web.md)。
 - 本地验证仅基于单元测试与回环 fixture，未提供真实授权 bearer 凭据，状态继续保持 `fixture_verified` / `live_pending`。
 
+## 2026-12-19 Buddy 单账号订阅对照与准入
+
+本次只读核对 `workbuddy2api-hub@3b7505eb8ddc` 的 `backend/wb_classic_limits.py`、`backend/wb_classic_catalog.py` 与 `gateway/cmd/wb-gateway/native_chat.go`，以及 `cli2api@7c19a0827156` 的 `internal/providers/workbuddy` 和 `workbuddy-switch@22b318c1f44b` 的 `official_usage.rs`。Hub 的累计积分和请求级错误分类支持补充 credit 与 11103、11152 的离线用例。两个错误码的具体文案、授权条件与实际扣费情况尚未通过真实账号确认。cli2api 的模型编码与能力比较作为候选审核依据。外部仓库不参与 Server 构建或验收。
+
+- [身份对比表](../../assets/contract/buddy-identity-review.json)分别登记 CodeBuddy、WorkBuddy 的国内与国际基线。Hub CLI 2.168.2、桌面国内 5.13.1 与国际 5.12.5、cli2api 内置 CLI 2.176.0 都未替代现有受审 CLI 2.142.0。核验工具只比较脱敏记录，拒绝混用站点或产品。
+- [转发回归](../../src/proxy/forwarder/codebuddy_http_tests.rs)按双产品、双站点、Messages、Chat Completions、Responses 及两种响应模式覆盖 24 条基础路径。工具与错误回归另查 [SSE](../../src/proxy/codebuddy.rs)、[积分](../../src/proxy/forwarder/workbuddy_value_tests.rs)、[发送前复核](../../src/proxy/forwarder/buddy_r6_tests.rs)和[公开模型](../../src/api/providers/buddy_share_tests.rs)。这些用例使用本地数据或回环上游。
+- 诊断包含产品、站点、生成身份修订、实际模型、请求与生效推理档位、上游积分、输入缓存读占比、错误阶段和冷却时间。沿用已有响应头、首次有效输出和终态计时。不得记录凭据、完整请求、工具参数或账单中的提示词。
+- 目录可见、获准调用、实际调用成功与官方计费分别取证。真实订阅验证和部署验收未执行。线上发布仍沿用各产品现有验收门槛。
+
 ## 2026-12-19 Grok OAuth 单账号续接与媒体结果核对
 
 本轮只读查看 grok2api 的 `4bc094a2` 和 sub2api 的 `ab99d56e9`，并核对 sub2api 本地远端跟踪分支 `fd2cd2e02` 中的 `aff181087`。重点是 Build 的入参兼容、推理项的 `summary`、缓存提示、工具调用、历史压缩和媒体结果。参考仓库不参与 Server 构建、测试和运行。Console、Web 和 OAuth 的权限分别判断，未迁入账号池或跨账号重试。

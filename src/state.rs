@@ -154,6 +154,7 @@ use crate::logging::{
 
 mod account_checkin;
 mod account_reset;
+mod buddy_activity;
 pub use account_checkin::spawn_account_checkin;
 pub(crate) use account_checkin::CheckinControlError;
 mod antigravity_retirement;
@@ -1116,6 +1117,7 @@ pub struct ServerStateInner {
     pub(crate) grok_reasoning_replays: crate::proxy::grok_replay::GrokReplayCache,
     pub(crate) qoder_runtime: crate::proxy::qoder_runtime::QoderRuntimeCache,
     pub(crate) codebuddy_runtime: crate::proxy::codebuddy_runtime::CodeBuddyRuntimeCache,
+    buddy_refresh_queue: buddy_activity::RefreshQueue,
     pub(crate) trae_runtime: crate::proxy::trae_runtime::TraeRuntimeCache,
     pub(crate) deepseek_runtime: crate::proxy::deepseek_runtime::DeepSeekRuntimeCache,
     web_session_runtime: RwLock<crate::proxy::web_session_runtime::WebSessionRuntime>,
@@ -7950,6 +7952,7 @@ impl ServerStateInner {
             grok_reasoning_replays: crate::proxy::grok_replay::GrokReplayCache::default(),
             qoder_runtime: crate::proxy::qoder_runtime::QoderRuntimeCache::default(),
             codebuddy_runtime: crate::proxy::codebuddy_runtime::CodeBuddyRuntimeCache::default(),
+            buddy_refresh_queue: Default::default(),
             trae_runtime: crate::proxy::trae_runtime::TraeRuntimeCache::default(),
             deepseek_runtime: crate::proxy::deepseek_runtime::DeepSeekRuntimeCache::default(),
             web_session_runtime: RwLock::new(
@@ -19416,7 +19419,14 @@ impl ServerStateInner {
         {
             return Err(CodeBuddyRuntimeError::IdentityChanged);
         }
-        Ok(catalog)
+        Ok(self.codebuddy_runtime.with_activity(
+            catalog,
+            provider_type,
+            &profile,
+            account_id,
+            expected_generation,
+            incarnation,
+        ))
     }
 
     async fn buddy_account_catalog_snapshot_matches(
@@ -19607,6 +19617,14 @@ impl ServerStateInner {
         {
             return Err(CodeBuddyRuntimeError::IdentityChanged);
         }
+        let catalog = self.codebuddy_runtime.with_activity(
+            catalog,
+            account.provider_type,
+            &profile,
+            &account.id,
+            account.auth_identity_generation,
+            account_incarnation,
+        );
         Ok(PreparedCodeBuddyRuntime {
             provider_type: account.provider_type,
             scope,
@@ -41007,7 +41025,7 @@ mod tests {
 
     #[tokio::test]
     async fn buddy_quota_changes_refresh_existing_share_without_changing_configuration() {
-        use crate::domain::accounts::buddy_quota::test_buddy_account;
+        use crate::domain::accounts::buddy_quota::current_buddy_account;
         use crate::domain::codebuddy::CodeBuddySite;
         async fn capture(
             AxumState(requests): AxumState<Arc<TokioMutex<Vec<Value>>>>,
@@ -41023,7 +41041,7 @@ mod tests {
         }
         for product in [ProviderType::WorkBuddyOAuth, ProviderType::CodeBuddyOAuth] {
             let state = test_state();
-            let before = test_buddy_account(product, CodeBuddySite::Cn);
+            let before = current_buddy_account(product, CodeBuddySite::Cn);
             state
                 .replace_account_store_for_test(AccountStore {
                     accounts: vec![before.clone()],

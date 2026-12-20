@@ -12,6 +12,9 @@ enum WorkBuddyValueReply {
     HttpErrorUsage,
     HttpErrorPartialUsage,
     HttpAuthOutput,
+    HttpAuthCredit,
+    HttpAuthSsePreamble,
+    ChoiceFailureWithUsage,
     DeclaredRateLimit,
     Truncated,
     EmptyTruncated,
@@ -20,6 +23,30 @@ enum WorkBuddyValueReply {
 }
 
 fn workbuddy_value_reply(reply: WorkBuddyValueReply) -> Response {
+    if reply == WorkBuddyValueReply::HttpAuthSsePreamble {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(": heartbeat\n\ndata: {\"credit\":0.25}\n\n"))
+            .unwrap();
+    }
+    if reply == WorkBuddyValueReply::HttpAuthCredit {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body(Body::from(r#"{"credit":0.25,"message":"rejected"}"#))
+            .unwrap();
+    }
+    if reply == WorkBuddyValueReply::ChoiceFailureWithUsage {
+        let body = async_stream::stream! {
+            yield Ok::<_,std::io::Error>(Bytes::from_static(b"data: {\"choices\":[{\"error\":{\"code\":11152},\"finish_reason\":\"stop\"}]}\n\n"));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            yield Ok(Bytes::from_static(b"data: {\"choices\":[],\"usage\":{\"credit\":0.75,\"total_tokens\":3}}\n\ndata: [DONE]\n\n"));
+        };
+        return Response::builder()
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(body))
+            .unwrap();
+    }
     if reply == WorkBuddyValueReply::HttpAuthOutput {
         return Response::builder()
             .status(StatusCode::UNAUTHORIZED)
@@ -50,6 +77,10 @@ fn workbuddy_value_reply(reply: WorkBuddyValueReply) -> Response {
         "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
         "usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13,
             "cache_read_tokens":3,"cache_write_tokens":2}});
+    if reply == WorkBuddyValueReply::Success {
+        first["credit"] = json!(0.25);
+        last["usage"]["credit"] = json!(0.75);
+    }
     if reply == WorkBuddyValueReply::MissingModel {
         first.as_object_mut().unwrap().remove("model");
         last.as_object_mut().unwrap().remove("model");
@@ -314,6 +345,16 @@ fn workbuddy_value_four_routes_meter_before_send_and_use_raw_evidence() {
                     );
                 }
                 collect(response).await;
+                assert_eq!(
+                    state
+                        .usage_snapshot()
+                        .await
+                        .logs
+                        .last()
+                        .unwrap()
+                        .credit_usage,
+                    Some(0.75)
+                );
                 let totals = workbuddy_value_totals(&state);
                 assert_eq!(
                     totals,

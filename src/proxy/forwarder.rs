@@ -2874,7 +2874,6 @@ async fn forward_with_attempt_inner(
             request_context.request_id = Some(attempt_context.quota_request_id.clone());
         }
         request_context.attempt_count = Some(attempt_context.attempt().saturating_add(1));
-        request_context.session_id = session_id_from_request(route, &headers, &body);
         if route == ProxyRoute::Gemini {
             if let Some(share_id) = request_context.share_id.as_deref() {
                 let providers = state.providers.read().await;
@@ -2956,6 +2955,15 @@ async fn forward_with_attempt_inner(
                 "The Muse profile does not support this operation",
             ));
         }
+        request_context.session_id = if execution.stored.provider_type.is_buddy_oauth()
+            && matches!(
+                route,
+                ProxyRoute::CodexChatCompletions | ProxyRoute::CodexResponses
+            ) {
+            buddy_session_id(&headers, &body)
+        } else {
+            session_id_from_request(route, &headers, &body)
+        };
         let muse_inputs = matches!(
             execution.stored.provider_type,
             ProviderType::MuseOAuth | ProviderType::MuseWeb
@@ -23432,7 +23440,7 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
             .await;
         }
     };
-    let canonical = codebuddy_provider::prepare_canonical_request(
+    let mut canonical = codebuddy_provider::prepare_canonical_request(
         &adapter_request,
         execution.plan.reasoning_policy,
     )?;
@@ -23619,21 +23627,25 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
         adapter_request.actual_model = Some(model_id.clone());
         adapter_request.actual_model_source = Some("codebuddy_live_catalog".to_string());
         let capability = &runtime.catalog.capabilities[&model_id];
+        request_context.effective_reasoning_effort = prepared
+            .payload
+            .get("reasoning_effort")
+            .or_else(|| prepared.payload.pointer("/reasoning/effort"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         tracing::debug!(
             provider_type = stored.provider_type.as_str(),
+            site = runtime.profile.site.as_str(),
+            generation_identity = crate::domain::codebuddy::buddy_product_policy(runtime.provider_type, runtime.profile.site).ok().map(|p|p.client_identity.revision()),
             model = %model_id,
             reasoning_policy = "buddy_upstream_default_v1",
             requested_effort = ?request_context.requested_reasoning_effort,
-            effective_effort = ?capability.default_reasoning_effort,
+            effective_effort = ?request_context.effective_reasoning_effort,
+            reasoning_wire = capability.reasoning_wire(),
             default_source = capability.reasoning_default_source.map(|source| source.as_str()).unwrap_or("no_reasoning"),
             catalog_stale = runtime.catalog.stale,
             "Buddy upstream reasoning default resolved"
         );
-        request_context.effective_reasoning_effort = prepared
-            .payload
-            .get("reasoning_effort")
-            .and_then(Value::as_str)
-            .map(str::to_string);
         if let Err(error) = ensure_share_model_available(
             &state,
             &execution,
@@ -23715,12 +23727,15 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
             Err(CodeBuddyForwardAttemptError::Upstream(error))
                 if error.is_authentication_failure()
                     && !recovery_attempt.auth_refresh_attempted()
-                    && !raw_usage.has_billable_evidence()
+                    && !raw_usage.buddy_replay_unsafe()
                     && (!value_metering
                         || value_attempt_guard
                             .as_ref()
                             .is_some_and(|g| g.proves_no_usage())) =>
             {
+                // An auth refresh may update the catalog. Never turn this
+                // attempt into a replay on a different auto candidate.
+                canonical.requested_model.clone_from(&model_id);
                 settle_value_attempt_before_retry(&mut value_attempt_guard).await;
                 if !advance_audited_attempt(
                     &state,
@@ -23772,7 +23787,11 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
                 continue;
             }
             Err(CodeBuddyForwardAttemptError::Upstream(error)) => {
+                runtime.observe_generation(&model_id, started, "before_commit", Some(&error));
                 let error = error.into_proxy_error_for_provider(stored.provider_type);
+                if raw_usage.buddy_consumption_observed() {
+                    state.schedule_buddy_resources(&runtime);
+                }
                 record_codebuddy_metered_failure(
                     &state,
                     &stored,
@@ -23787,6 +23806,9 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
                 return Err(error);
             }
             Err(CodeBuddyForwardAttemptError::Proxy(error)) => {
+                if raw_usage.buddy_consumption_observed() {
+                    state.schedule_buddy_resources(&runtime);
+                }
                 record_codebuddy_metered_failure(
                     &state,
                     &stored,
@@ -23840,10 +23862,13 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
         .await
         {
             Ok(aggregated) => {
+                runtime.observe_generation(&model_id, started, "aggregate", None);
+                state.schedule_buddy_resources(&runtime);
                 let observed = raw_usage.finish_with_status();
-                if value_metering {
-                    request_context.value_observed_usage = Some(observed.usage);
-                }
+                trace_buddy_usage(observed.usage, "aggregate", 200);
+                // The raw observation includes Buddy's top-level, cumulative credit,
+                // even for requests without a USD quota.
+                request_context.value_observed_usage = Some(observed.usage);
                 request_context.response_model = Some(observed.response_model);
                 request_context.value_streamed_text_bytes = Some(observed.streamed_text_bytes);
                 request_context.usage_estimated = observed.usage_estimated;
@@ -23889,11 +23914,14 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
             Err(CodeBuddyForwardAttemptError::Upstream(error))
                 if error.is_authentication_failure()
                     && !recovery_attempt.auth_refresh_attempted()
-                    && !raw_usage.has_billable_evidence() =>
+                    && !raw_usage.buddy_replay_unsafe() =>
             {
                 if let Some(guard) = &value_attempt_guard {
                     guard.mark_upstream_error();
                 }
+                // An auth refresh may update the catalog. Never turn this
+                // attempt into a replay on a different auto candidate.
+                canonical.requested_model.clone_from(&model_id);
                 settle_value_attempt_before_retry(&mut value_attempt_guard).await;
                 if !advance_audited_attempt(
                     &state,
@@ -23945,7 +23973,11 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
                 continue;
             }
             Err(CodeBuddyForwardAttemptError::Upstream(error)) => {
+                runtime.observe_generation(&model_id, started, "before_commit", Some(&error));
                 let error = error.into_proxy_error_for_provider(stored.provider_type);
+                if raw_usage.buddy_consumption_observed() {
+                    state.schedule_buddy_resources(&runtime);
+                }
                 record_codebuddy_metered_failure(
                     &state,
                     &stored,
@@ -23960,6 +23992,9 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
                 return Err(error);
             }
             Err(CodeBuddyForwardAttemptError::Proxy(error)) => {
+                if raw_usage.buddy_consumption_observed() {
+                    state.schedule_buddy_resources(&runtime);
+                }
                 record_codebuddy_metered_failure(
                     &state,
                     &stored,
@@ -23992,6 +24027,7 @@ async fn record_codebuddy_metered_failure(
 ) {
     let observed = raw_usage.finish_with_status();
     let usage = observed.usage;
+    trace_buddy_usage(usage, "before_commit", error.status.as_u16());
     let mut failure = context.clone();
     failure.value_resources = observed.resources;
     failure.response_model = Some(observed.response_model);
@@ -24091,8 +24127,12 @@ async fn send_codebuddy_generation(
     debug_assert_eq!(body.len(), serialized_body_bytes);
     let request_id = super::codebuddy::random_codebuddy_request_id();
     let (tenant, session_id) = conversation;
-    let conversation_id =
-        super::codebuddy::buddy_conversation_id(&profile.uid, tenant, session_id, payload);
+    let conversation_id = super::codebuddy::buddy_conversation_id(
+        &runtime.conversation_scope(),
+        tenant,
+        session_id,
+        payload,
+    );
     let target_headers = super::buddy_wire::generation_headers(
         execution.stored.provider_type,
         profile,
@@ -24148,6 +24188,12 @@ async fn send_codebuddy_generation(
         return Err(CodeBuddyForwardAttemptError::Proxy(ProxyError::conflict(
             "CodeBuddy catalog changed or expired before inference",
         )));
+    }
+    if let Some(model) = payload.get("model").and_then(Value::as_str) {
+        runtime
+            .catalog
+            .check_available(model)
+            .map_err(CodeBuddyForwardAttemptError::Proxy)?;
     }
     if let Some(guard) = value_attempt_guard {
         guard.mark_sent();
@@ -24206,17 +24252,23 @@ async fn send_codebuddy_generation(
         // HTTP errors can still report billable usage. Preserve that evidence
         // before converting their body to a client-safe error.
         let value = serde_json::from_slice::<Value>(&body).ok();
-        if let Some(value) = &value {
-            raw_usage.observe_json(value);
-        }
         let error = super::codebuddy::CodeBuddyUpstreamError::from_status_value(
             status.as_u16(),
             &body,
             value.as_ref(),
         )
         .with_retry_after(response.headers());
+        if let Some(value) = &value {
+            raw_usage.observe_buddy_json(value);
+        } else if error.uncertain_generation {
+            super::codebuddy::CodeBuddySseDecoder::observe_rejected_body(
+                &body,
+                raw_usage,
+                request_memory.cloned(),
+            );
+        }
         // Only a fully read rejection without generation evidence proves no usage.
-        if !raw_usage.has_billable_evidence() && !error.uncertain_generation {
+        if !raw_usage.buddy_replay_unsafe() && !error.uncertain_generation {
             if let Some(guard) = value_attempt_guard {
                 guard.mark_upstream_status(status.as_u16());
             }
@@ -24258,9 +24310,11 @@ async fn send_codebuddy_generation(
             });
         };
         received_chunk = true;
-        let canonical = decoder.push_classified(chunk).map_err(|error| {
-            codebuddy_observed_decode_error(error, &mut decoder, raw_usage, value_attempt_guard)
-        })?;
+        let canonical = decode_buddy_chunk(&mut decoder, &mut inner, chunk)
+            .await
+            .map_err(|error| {
+                codebuddy_observed_decode_error(error, &mut decoder, raw_usage, value_attempt_guard)
+            })?;
         raw_usage.push(&canonical);
         decoder.sync_value_usage(raw_usage);
         if !canonical.is_empty() || decoder.is_terminal() {
@@ -24278,6 +24332,41 @@ async fn send_codebuddy_generation(
     }
 }
 
+async fn decode_buddy_chunk(
+    decoder: &mut super::codebuddy::CodeBuddySseDecoder,
+    inner: &mut BoxStream<'static, Result<Bytes, reqwest::Error>>,
+    chunk: Bytes,
+) -> Result<Bytes, super::codebuddy::CodeBuddySseDecodeError> {
+    let result = decoder.push_classified(chunk);
+    if result.is_err() {
+        // No detached reader. Cancellation, a deadline, or a transport failure
+        // ends optional collection and cannot change the original rejection.
+        let tail = tokio::time::timeout(Duration::from_millis(120), async {
+            let mut remaining = 4;
+            if !decoder.failure_usage_tail(&[], &mut remaining)? {
+                return Ok(());
+            }
+            let mut bytes = 64 * 1024;
+            for _ in 0..16 {
+                let Some(chunk) = inner.try_next().await.map_err(|_| ())? else {
+                    return Ok(());
+                };
+                if chunk.len() > bytes {
+                    return Err(());
+                }
+                if !decoder.failure_usage_tail(&chunk, &mut remaining)? {
+                    return Ok(());
+                }
+                bytes -= chunk.len();
+            }
+            Err(())
+        })
+        .await;
+        decoder.finish_failure_usage_tail(!matches!(tail, Ok(Ok(()))));
+    }
+    result
+}
+
 fn codebuddy_observed_decode_error(
     error: super::codebuddy::CodeBuddySseDecodeError,
     decoder: &mut super::codebuddy::CodeBuddySseDecoder,
@@ -24289,7 +24378,7 @@ fn codebuddy_observed_decode_error(
     }
     match error {
         super::codebuddy::CodeBuddySseDecodeError::Upstream(error) => {
-            if error.is_authentication_failure() && !usage.has_billable_evidence() {
+            if error.is_authentication_failure() && !usage.buddy_replay_unsafe() {
                 if let Some(guard) = guard {
                     guard.mark_upstream_error();
                 }
@@ -24313,7 +24402,7 @@ async fn mark_codebuddy_declared_stream_rejection(
     let Some(value_guard) = value_guard else {
         return;
     };
-    if stream.usage.has_billable_evidence() {
+    if stream.usage.buddy_replay_unsafe() {
         return;
     }
     value_guard.mark_upstream_error();
@@ -24466,14 +24555,16 @@ async fn aggregate_codebuddy_nonstream(
             }
             Err(error) => return Err(error),
         };
-        let canonical = wire.decoder.push_classified(chunk).map_err(|error| {
-            codebuddy_observed_decode_error(
-                error,
-                &mut wire.decoder,
-                raw_usage,
-                value_attempt_guard,
-            )
-        })?;
+        let canonical = decode_buddy_chunk(&mut wire.decoder, &mut wire.inner, chunk)
+            .await
+            .map_err(|error| {
+                codebuddy_observed_decode_error(
+                    error,
+                    &mut wire.decoder,
+                    raw_usage,
+                    value_attempt_guard,
+                )
+            })?;
         raw_usage.push(&canonical);
         wire.decoder.sync_value_usage(raw_usage);
         if !codebuddy_provider::runtime_is_current(state, execution, runtime).await {
@@ -24515,6 +24606,50 @@ struct CodeBuddyStreamOptions {
     runtime_memory: Option<RequestMemoryReservation>,
 }
 
+fn trace_buddy_usage(usage: TokenUsage, stage: &'static str, status: u16) {
+    let cache_hit_ratio = usage
+        .raw_input_tokens
+        .zip(usage.cache_read_tokens)
+        .filter(|(raw, read)| *raw > 0 && read <= raw)
+        .map(|(raw, read)| read as f64 / raw as f64);
+    tracing::debug!(
+        stage,
+        status,
+        credit = usage.credit_usage,
+        cache_hit_ratio,
+        input_tokens = usage.raw_input_tokens,
+        cache_read_tokens = usage.cache_read_tokens,
+        "Buddy upstream metering"
+    );
+}
+
+fn observe_buddy_stream_failure(
+    guard: &mut ShareStreamInterruptGuard,
+    decoder: &mut super::codebuddy::CodeBuddySseDecoder,
+    runtime: &super::codebuddy_runtime::PreparedCodeBuddyRuntime,
+) {
+    if let Some(usage) = decoder.take_value_usage() {
+        if usage.buddy_consumption_observed() {
+            guard.state.schedule_buddy_resources(runtime);
+        }
+        guard.usage = usage;
+    }
+}
+
+async fn finish_buddy_stream(
+    guard: &mut ShareStreamInterruptGuard,
+    runtime: &super::codebuddy_runtime::PreparedCodeBuddyRuntime,
+    model: &str,
+    outcome: super::stream_transforms::ChatStreamOutcome,
+) {
+    if outcome.failure.is_none() {
+        runtime.observe_generation(model, guard.started, "stream", None);
+        guard.state.schedule_buddy_resources(runtime);
+        trace_buddy_usage(guard.usage.snapshot().usage, "stream", 200);
+    }
+    finish_translated_stream(guard, outcome).await;
+}
+
 async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Response, ProxyError> {
     let CodeBuddyStreamOptions {
         state,
@@ -24535,6 +24670,10 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
     let timing = request_memory
         .as_ref()
         .and_then(RequestMemoryBudget::timing);
+    let model_id = adapter_request
+        .actual_model
+        .clone()
+        .expect("Buddy generation resolved its model");
     let mut stream_transform =
         super::stream_transforms::StreamEventTransformer::new_with_downstream_usage(
             &stored,
@@ -24565,6 +24704,9 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
     let first_transformed = match first_transformed {
         Ok(transformed) => transformed,
         Err(error) => {
+            if initial_usage.buddy_consumption_observed() {
+                state.schedule_buddy_resources(&runtime);
+            }
             record_codebuddy_metered_failure(
                 &state,
                 &stored,
@@ -24579,6 +24721,10 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
             return Err(error);
         }
     };
+    let mut scheduled = initial_usage.buddy_consumption_observed();
+    if scheduled {
+        state.schedule_buddy_resources(&runtime);
+    }
     let initial_observed = value_attempt_guard
         .as_ref()
         .map(|_| initial_usage.snapshot());
@@ -24641,14 +24787,14 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
             // The first released Buddy chunk can already contain the validated
             // terminal. Commit before yielding: clients may drop immediately.
             if wire.decoder.is_terminal() {
-                finish_translated_stream(&mut interrupt_guard, stream_transform.chat_outcome()).await;
+                finish_buddy_stream(&mut interrupt_guard, &runtime, &model_id, stream_transform.chat_outcome()).await;
                 yield Ok::<Bytes, std::io::Error>(first_transformed);
                 return;
             }
             yield Ok::<Bytes, std::io::Error>(first_transformed);
         }
         if wire.decoder.is_terminal() {
-            finish_translated_stream(&mut interrupt_guard, stream_transform.chat_outcome()).await;
+            finish_buddy_stream(&mut interrupt_guard, &runtime, &model_id, stream_transform.chat_outcome()).await;
             return;
         }
         loop {
@@ -24662,7 +24808,10 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
                     let canonical = match wire.decoder.finish_classified() {
                         Ok(canonical) => canonical,
                         Err(error) => {
-                            if let Some(usage) = wire.decoder.take_value_usage() { interrupt_guard.usage = usage; }
+                            observe_buddy_stream_failure(&mut interrupt_guard, &mut wire.decoder, &runtime);
+                            if let super::codebuddy::CodeBuddySseDecodeError::Upstream(upstream) = &error {
+                                runtime.observe_generation(&model_id, started, "stream",Some(upstream));
+                            }
                             if matches!(&error, super::codebuddy::CodeBuddySseDecodeError::Upstream(upstream) if upstream.is_authentication_failure()) {
                                 mark_codebuddy_declared_stream_rejection(&interrupt_guard, value_body_guard.as_ref()).await;
                             }
@@ -24679,6 +24828,9 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
                         }
                     };
                     wire.decoder.sync_value_usage(&mut interrupt_guard.usage);
+                    if !scheduled && interrupt_guard.usage.buddy_consumption_observed() {
+                        state.schedule_buddy_resources(&runtime);
+                    }
                     if !codebuddy_provider::runtime_is_current(&state, &execution, &runtime).await {
                         let error = ProxyError::conflict(
                             "CodeBuddy Provider, bound account or catalog changed before response commit",
@@ -24731,11 +24883,11 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
                                 Some("streaming"),
                             ).await;
                         }
-                        finish_translated_stream(&mut interrupt_guard, stream_transform.chat_outcome()).await;
+                        finish_buddy_stream(&mut interrupt_guard, &runtime, &model_id, stream_transform.chat_outcome()).await;
                         yield Ok(transformed);
                         return;
                     }
-                    finish_translated_stream(&mut interrupt_guard, stream_transform.chat_outcome()).await;
+                    finish_buddy_stream(&mut interrupt_guard, &runtime, &model_id, stream_transform.chat_outcome()).await;
                     return;
                 }
                 Err(CodeBuddyForwardAttemptError::Proxy(error)) => {
@@ -24762,10 +24914,11 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
                     return;
                 }
             };
-            let canonical = match wire.decoder.push_classified(chunk) {
+            let canonical = match decode_buddy_chunk(&mut wire.decoder, &mut wire.inner, chunk).await {
                 Ok(canonical) => canonical,
                 Err(super::codebuddy::CodeBuddySseDecodeError::Upstream(error)) => {
-                    if let Some(usage) = wire.decoder.take_value_usage() { interrupt_guard.usage = usage; }
+                    observe_buddy_stream_failure(&mut interrupt_guard, &mut wire.decoder, &runtime);
+                    runtime.observe_generation(&model_id, started, "stream",Some(&error));
                     if error.is_authentication_failure() {
                         mark_codebuddy_declared_stream_rejection(&interrupt_guard, value_body_guard.as_ref()).await;
                     }
@@ -24781,7 +24934,7 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
                     return;
                 }
                 Err(super::codebuddy::CodeBuddySseDecodeError::Protocol(error)) => {
-                    if let Some(usage) = wire.decoder.take_value_usage() { interrupt_guard.usage = usage; }
+                    observe_buddy_stream_failure(&mut interrupt_guard, &mut wire.decoder, &runtime);
                     if let Some(frame) = finish_qoder_observed_stream_failure(
                         &mut interrupt_guard,
                         timing.as_ref(),
@@ -24794,6 +24947,10 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
                 }
             };
             wire.decoder.sync_value_usage(&mut interrupt_guard.usage);
+            if !scheduled && interrupt_guard.usage.buddy_consumption_observed() {
+                state.schedule_buddy_resources(&runtime);
+                scheduled = true;
+            }
             if !codebuddy_provider::runtime_is_current(&state, &execution, &runtime).await {
                 let error = ProxyError::conflict(
                     "CodeBuddy Provider, bound account or catalog changed during inference",
@@ -24849,7 +25006,7 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
                 yield Ok(transformed);
             }
             if wire.decoder.is_terminal() {
-                finish_translated_stream(&mut interrupt_guard, stream_transform.chat_outcome()).await;
+                finish_buddy_stream(&mut interrupt_guard, &runtime, &model_id, stream_transform.chat_outcome()).await;
                 return;
             }
         }
@@ -28078,6 +28235,13 @@ async fn finish_qoder_observed_stream_failure(
     route: ProxyRoute,
     error: &ProxyError,
 ) -> Option<Bytes> {
+    if guard.stored.provider_type.is_buddy_oauth() {
+        trace_buddy_usage(
+            guard.usage.snapshot().usage,
+            "after_commit",
+            error.status.as_u16(),
+        );
+    }
     if let Some(timing) = timing {
         timing.observe_terminal(TimingResult::Failed);
     }
@@ -33240,6 +33404,17 @@ fn codex_oauth_session_id_from_request(headers: &HeaderMap, body: &[u8]) -> Opti
 }
 
 fn codex_oauth_session_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    session_header(headers, true)
+}
+
+fn buddy_session_id(headers: &HeaderMap, body: &[u8]) -> Option<String> {
+    optional_header(headers, "x-tokenswitch-session-id")
+        .and_then(|id| validated_session_id(&id))
+        .or_else(|| codex_oauth_session_id_from_body(body))
+        .or_else(|| session_header(headers, false))
+}
+
+fn session_header(headers: &HeaderMap, accept_request_id: bool) -> Option<String> {
     [
         "session-id",
         "session_id",
@@ -33250,6 +33425,7 @@ fn codex_oauth_session_id_from_headers(headers: &HeaderMap) -> Option<String> {
         "x-client-request-id",
     ]
     .into_iter()
+    .filter(|key| accept_request_id || *key != "x-client-request-id")
     .find_map(|key| {
         let value = optional_header(headers, key)?;
         match key {

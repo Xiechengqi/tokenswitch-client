@@ -1111,6 +1111,12 @@
     "empty": "The saved binding returned an empty catalog."
   },
   "buddyModels": {
+    "changes": "Added {{added}}, removed {{removed}}, capabilities or availability changed for {{changed}}",
+    "accountCooldown": "Account limited until {{time}}",
+    "modelCooldown": "Model unavailable until {{time}}",
+    "observedSuccess": "Last successful request at {{time}}",
+    "observedRejection": "Last rejection at {{time}}",
+    "excluded": "Excluded {{disabled}} disabled, {{identity}} unauthorized for this identity and {{unreviewed}} pending review",
     "auto": "Automatic selection",
     "choose": "Choose upstream model",
     "search": "Search model name or ID",

@@ -10,6 +10,17 @@ import { useCodeBuddyOauthQuota } from "@/lib/query/subscription";
 import type { ProviderMeta } from "@/types";
 import type { SubscriptionQuota } from "@/types/subscription";
 
+const DAY_MS = 86_400_000;
+
+function siteTime(ms: number, timezone?: string) {
+  return ms + (timezone === "Asia/Shanghai" ? 8 * 3_600_000 : 0);
+}
+
+function siteDay(ms: number, timezone?: string) {
+  const date = new Date(siteTime(ms, timezone));
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : null;
+}
+
 export function hasCompleteBuddyUsage(usage: SubscriptionQuota["providerUsage"]): boolean {
   return usage?.status === "complete"
     && [usage.usageToday, usage.usage7Days, usage.usageThisMonth, usage.usageTotal]
@@ -18,7 +29,9 @@ export function hasCompleteBuddyUsage(usage: SubscriptionQuota["providerUsage"])
     && /^\d{4}-\d{2}-\d{2}$/.test(usage.rangeStart ?? "")
     && /^\d{4}-\d{2}-\d{2}$/.test(usage.rangeEnd ?? "")
     && typeof usage.collectedAt === "number" && usage.collectedAt > 0
-    && Number.isFinite(new Date(usage.collectedAt).getTime())
+    && usage.collectedAt <= Date.now()
+    && usage.rangeEnd === siteDay(usage.collectedAt, usage.timezone)
+    && usage.rangeEnd === siteDay(Date.now(), usage.timezone)
     && (usage.timezone === "UTC" || usage.timezone === "Asia/Shanghai");
 }
 
@@ -64,6 +77,16 @@ const CodeBuddyOauthQuotaFooter: React.FC<CodeBuddyOauthQuotaFooterProps> = ({
   );
   const usage = quota?.providerUsage;
   const complete = hasCompleteBuddyUsage(usage);
+  const [, updateDay] = React.useReducer((day: number) => day + 1, 0);
+  React.useEffect(() => {
+    if (!complete) return;
+    const delay = DAY_MS - (siteTime(Date.now(), usage?.timezone) % DAY_MS);
+    const timer = window.setTimeout(() => {
+      updateDay();
+      void refetch();
+    }, delay + 50);
+    return () => window.clearTimeout(timer);
+  }, [complete, usage?.timezone, usage?.rangeEnd, refetch]);
   const usageText =
     complete
       ? t("provider.codeBuddyUsageSummary", {

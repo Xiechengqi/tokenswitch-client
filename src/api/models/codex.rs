@@ -26,6 +26,7 @@ struct Entry {
     images: bool,
     tools: Option<bool>,
     context: Option<u64>,
+    output: Option<u64>,
     public: Option<openai_api::Features>,
 }
 
@@ -43,6 +44,7 @@ impl From<OpenAiModel> for Entry {
                 .is_some_and(|m| m.iter().any(|v| v.eq_ignore_ascii_case("image"))),
             tools: row.supports_tools,
             context: row.context_window,
+            output: row.max_output_tokens,
             public: None,
             name: None,
         }
@@ -50,6 +52,31 @@ impl From<OpenAiModel> for Entry {
 }
 
 impl Entry {
+    fn apply_buddy_auto<'a>(
+        &mut self,
+        candidates: impl Iterator<Item = &'a proxy::codebuddy_runtime::CodeBuddyModelCapability>,
+    ) {
+        let mut tools = false;
+        let mut images = false;
+        let mut combined = false;
+        let mut limits = None;
+        for cap in candidates {
+            tools |= cap.supports_tools;
+            images |= cap.supports_images;
+            combined |= cap.supports_images && cap.supports_tools;
+            let pair = (cap.context_window, cap.max_output_tokens);
+            limits = Some(match limits {
+                Some((context, output)) => (
+                    std::cmp::min(context, pair.0),
+                    std::cmp::min(output, pair.1),
+                ),
+                None => pair,
+            });
+        }
+        self.tools = Some(tools);
+        self.images = if tools { combined } else { images };
+        (self.context, self.output) = limits.unwrap_or_default();
+    }
     fn render(self, slug: String, devin: bool) -> Value {
         let efforts: Vec<_> = self
             .efforts
@@ -97,6 +124,9 @@ impl Entry {
             .filter(|v| *v > 0)
         {
             row["context_window"] = json!(context);
+        }
+        if let Some(output) = self.output {
+            row["max_output_tokens"] = json!(output);
         }
         if let Some(cap) = self.public {
             row["max_output_tokens"] = json!(cap.output);
@@ -185,7 +215,23 @@ pub(in crate::api) async fn codex_share_manifest(
                 .data
                 .into_iter()
                 .filter(|m| fixed.as_ref().is_none_or(|id| id == &m.id))
-                .map(|m| (m.id.clone(), Entry::from(m)))
+                .map(|m| {
+                    let id = m.id.clone();
+                    let mut entry = Entry::from(m);
+                    if fixed.as_deref() == Some("auto") {
+                        // The CLI registers its own tools from this menu. Prefer
+                        // a tool path and advertise images only if that same
+                        // request can carry them. Ordinary SDK auto stays dynamic.
+                        entry.apply_buddy_auto(
+                            runtime
+                                .catalog
+                                .capabilities
+                                .values()
+                                .filter(|c| runtime.catalog.selectable(&c.id)),
+                        );
+                    }
+                    (id, entry)
+                })
                 .collect();
             (entries, catalog.source)
         } else {
@@ -297,6 +343,7 @@ fn devin_entries(
                     default_effort: effort.or_else(|| model.default_effort()).map(str::to_owned),
                     images: model.images,
                     context: model.context_window,
+                    output: None,
                     tools: Some(true),
                     public: None,
                 },
@@ -577,6 +624,7 @@ fn descriptor_entry(
             .reduce(|a, b| a && b)
             == Some(true),
         tools,
+        output: None,
         context: public
             .map(|c| c.context)
             .or_else(|| sources.filter_map(descriptor_context).min()),
@@ -587,6 +635,22 @@ fn descriptor_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buddy_cli_auto_does_not_union_disjoint_image_and_tool_capabilities() {
+        let catalog=proxy::codebuddy_runtime::parse_codebuddy_model_catalog(&json!({"models":[
+            {"id":"hy3","supportsToolCall":true,"supportsReasoning":false,"maxOutputTokens":5000},
+            {"id":"glm-5.2","supportsImages":true,"supportsReasoning":false,"maxOutputTokens":3500}
+        ]}),crate::domain::codebuddy::CodeBuddySite::Cn).unwrap();
+        let mut row = Entry::default();
+        row.apply_buddy_auto(catalog.capabilities.values());
+        assert_eq!(
+            (row.tools, row.images, row.output),
+            (Some(true), false, Some(3500))
+        );
+        row.apply_buddy_auto(catalog.capabilities.values().filter(|m| m.supports_images));
+        assert_eq!((row.tools, row.images), (Some(false), true));
+    }
 
     #[test]
     fn codex_share_catalog_normalizes_amazon_q_modalities_within_channel_limits() {

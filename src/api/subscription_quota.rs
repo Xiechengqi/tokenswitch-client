@@ -672,7 +672,7 @@ mod tests {
 
     #[test]
     fn subscription_quota_exposes_codebuddy_official_usage_in_a_dedicated_field() {
-        let mut account = crate::domain::accounts::buddy_quota::test_buddy_account(
+        let mut account = crate::domain::accounts::buddy_quota::current_buddy_account(
             ProviderType::CodeBuddyOAuth,
             crate::domain::codebuddy::CodeBuddySite::Cn,
         );
@@ -700,7 +700,7 @@ mod tests {
     #[test]
     fn buddy_subscription_response_projects_only_the_current_quota_snapshot() {
         for product in [ProviderType::CodeBuddyOAuth, ProviderType::WorkBuddyOAuth] {
-            let account = crate::domain::accounts::buddy_quota::test_buddy_account(
+            let account = crate::domain::accounts::buddy_quota::current_buddy_account(
                 product,
                 crate::domain::codebuddy::CodeBuddySite::Cn,
             );
@@ -723,7 +723,10 @@ mod tests {
             unknown_time.quota_refreshed_at = None;
             let unknown = subscription_quota_from_account(&unknown_time, product.as_str());
             assert!(unknown["queriedAt"].is_null());
-            assert_eq!(unknown["providerUsage"]["collectedAt"], 1793704378549i64);
+            assert_eq!(
+                unknown["providerUsage"]["collectedAt"],
+                quota["providerUsage"]["collectedAt"]
+            );
             response
                 .quota
                 .as_mut()

@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "bindings": [
+    {
+      "product": "codebuddy",
+      "site": "cn",
+      "baseline": "codebuddy:cli:2.142.0:v1",
+      "status": "live_pending"
+    },
+    {
+      "product": "codebuddy",
+      "site": "intl",
+      "baseline": "codebuddy:cli:2.142.0:v1",
+      "status": "live_pending"
+    },
+    {
+      "product": "workbuddy",
+      "site": "cn",
+      "baseline": "workbuddy:cli:2.142.0:v1",
+      "status": "live_pending"
+    },
+    {
+      "product": "workbuddy",
+      "site": "intl",
+      "baseline": "workbuddy:cli:2.142.0:v1",
+      "status": "live_pending"
+    }
+  ],
+  "candidates": {
+    "cn": [
+      "deepseek-v4.1-flash",
+      "glm-5.3",
+      "glm-5.3-flash",
+      "hy4-preview-f",
+      "kimi-k2.8-preview"
+    ],
+    "intl": [
+      "deepseek-v4.1-flash",
+      "deepseek-v4.1-flash-sg",
+      "glm-5.3-flash",
+      "hy4-preview",
+      "kimi-k3.1-pro",
+      "kimi-k3.1-pro-highspeed",
+      "minimax-m3.1-flash",
+      "gemini-3.8-flash"
+    ]
+  },
+  "checks": [
+    "login",
+    "refresh",
+    "catalog",
+    "text",
+    "toolRoundTrip",
+    "imageInput",
+    "billing",
+    "conversation"
+  ]
+}

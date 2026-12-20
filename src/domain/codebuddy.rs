@@ -97,7 +97,9 @@ pub(crate) fn buddy_business_status(code: i64) -> http::StatusCode {
         12_005 | 11_212 | 11_216 | 12_153 => http::StatusCode::UNAUTHORIZED,
         11_102 | 11_133 | 11_140 => http::StatusCode::FORBIDDEN,
         14_001..=14_018 | 6_001..=6_008 | 10_105 | 15_001 => http::StatusCode::TOO_MANY_REQUESTS,
-        11_101 | 11_115 | 11_128 | 11_148 | 11_153 => http::StatusCode::BAD_REQUEST,
+        11_101 | 11_103 | 11_115 | 11_128 | 11_148 | 11_152 | 11_153 => {
+            http::StatusCode::BAD_REQUEST
+        }
         _ => http::StatusCode::BAD_GATEWAY,
     }
 }

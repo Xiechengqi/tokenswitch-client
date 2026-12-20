@@ -197,16 +197,14 @@ pub(super) fn buddy_share_models(
     execution: &ProviderExecution,
     runtime: &crate::proxy::codebuddy_runtime::PreparedCodeBuddyRuntime,
 ) -> OpenAiModelsResponse {
-    use crate::proxy::codebuddy_runtime::{
-        normalized_model_selector, resolve_codebuddy_model_id, CodeBuddyModelCapability,
-    };
+    use crate::proxy::codebuddy_runtime::{normalized_model_selector, CodeBuddyModelCapability};
     let catalog = &runtime.catalog;
     let mut visible = BTreeMap::<String, Option<&CodeBuddyModelCapability>>::new();
     let routable = |id: &str| {
         catalog
             .capabilities
             .get(id)
-            .filter(|cap| cap.upstream_default_reasoning_effort().is_ok())
+            .filter(|_| catalog.selectable(id))
     };
     match &execution.plan.model_policy {
         RuntimeModelPolicy::Passthrough { .. } => {
@@ -219,14 +217,15 @@ pub(super) fn buddy_share_models(
         RuntimeModelPolicy::Single { upstream_model } => {
             let selector = normalized_model_selector(upstream_model);
             let row = if selector == "auto" {
-                resolve_codebuddy_model_id(
-                    runtime.profile.site,
-                    "auto",
-                    catalog,
-                    &serde_json::json!({}),
-                )
-                .ok()
-                .map(|_| None)
+                catalog
+                    .resolve_current_model(
+                        runtime.profile.site,
+                        "auto",
+                        &serde_json::json!({}),
+                        false,
+                    )
+                    .ok()
+                    .map(|_| None)
             } else {
                 routable(&selector).map(Some)
             };
@@ -262,7 +261,7 @@ pub(super) fn buddy_share_models(
                 object: "model",
                 owned_by: owner.clone(),
                 gemini_methods: None,
-                reasoning_efforts: cap.map(|_| effort.into_iter().map(str::to_owned).collect()),
+                reasoning_efforts: cap.map(|cap| cap.callable_efforts()),
                 input_modalities: cap.map(|c| {
                     if c.supports_images {
                         vec!["text".into(), "image".into()]

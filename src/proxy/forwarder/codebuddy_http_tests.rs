@@ -3251,7 +3251,7 @@ fn codebuddy_core03_both_sites_four_surfaces_stream_and_nonstream() {
                         *input
                             .pointer_mut(schema_pointer)
                             .expect("fixture tool schema") = json!({
-                            "type":"object", "properties":{"deny":false, "kind":{"enum":["a","b"]}},
+                            "type":"object", "properties":{"q":{"type":"string"}, "deny":false, "kind":{"enum":["a","b"]}},
                             "additionalProperties":false
                         });
                         body = Bytes::from(serde_json::to_vec(&input).unwrap());

@@ -12,7 +12,7 @@ async fn signed_buddy_catalog_and_generation_follow_the_same_product_site_and_po
         ] {
             let config = json!({"code":0,"data":{"models":[
                 {"id":first,"supportsReasoning":false,"supportsImages":false,"supportsToolCall":false},
-                {"id":second,"supportsReasoning":false,"supportsImages":true,"supportsToolCall":true}],
+                {"id":second,"supportsReasoning":false,"supportsImages":true,"supportsToolCall":true,"maxOutputTokens":4000}],
                 "agents":[{"name":"cli","models":[first,second]}]}});
             let (origin, observed, upstream) =
                 serve_buddy_provider_api_fixture(Some(config), first, true).await;
@@ -80,6 +80,19 @@ async fn signed_buddy_catalog_and_generation_follow_the_same_product_site_and_po
                     .iter()
                     .map(|m| m["slug"].as_str().unwrap())
                     .collect::<std::collections::BTreeSet<_>>();
+                if policy == "auto" {
+                    assert_eq!(menu["models"][0]["shell_type"], "shell_command");
+                    assert_eq!(
+                        menu["models"][0]["input_modalities"],
+                        json!(["text", "image"])
+                    );
+                }
+                if policy == "passthrough" {
+                    let models = menu["models"].as_array().unwrap();
+                    let row = |id| models.iter().find(|row| row["slug"] == id).unwrap();
+                    assert_eq!(row(first)["shell_type"], "disabled");
+                    assert_eq!(row(second)["max_output_tokens"], 4000);
+                }
                 let expected = match policy {
                     "passthrough" => vec![first, second],
                     "revoked" => vec![],

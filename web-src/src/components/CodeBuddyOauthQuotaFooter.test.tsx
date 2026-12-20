@@ -25,7 +25,7 @@ beforeEach(async () => {
       expiresAt: "2026-11-24T12:00:00Z" }], extraUsage: null, error: null,
     queriedAt: 1793706177823,
     providerUsage: { status: "complete", scope: "account", source: "buddy_official_request_usage", timezone: "Asia/Shanghai",
-      collectedAt: 1793704378549, rangeStart: "2026-10-04", rangeEnd: "2026-11-03", requestCount: 132,
+      collectedAt: Date.now() - 1000, rangeStart: "2026-10-05", rangeEnd: "2026-11-04", requestCount: 132,
       usageToday: 0.45, usage7Days: 0.45, usageThisMonth: 0.45, usageTotal: 0.45 },
   };
 });
@@ -41,6 +41,18 @@ async function render(product: "workbuddy_oauth" | "codebuddy_oauth", inline = t
 }
 
 describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s quota", (product) => {
+  it("hides the previous day at Shanghai midnight and refreshes the cached view", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-04T15:59:59Z"));
+    const view = await render(product);
+    try {
+      expect(view.container.textContent).toContain("today 0.45");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+      expect(view.container.textContent).not.toContain("today 0.45");
+      expect(mocks.refetch).toHaveBeenCalledTimes(1);
+    } finally { await view.close(); }
+  });
+
   it.each([true, false])("shows one expiry and official usage in the same summary (inline=%s)", async (inline) => {
     const view = await render(product, inline);
     try {

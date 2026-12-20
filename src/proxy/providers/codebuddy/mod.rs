@@ -164,20 +164,25 @@ pub(crate) fn prepare_generation(
             message.replace("CodeBuddy", product),
         ))
     })?;
-    let model_id = runtime::select_buddy_model(
-        prepared_runtime.profile.site,
-        &canonical.requested_model,
-        &prepared_runtime.catalog,
-        &canonical.body,
-        has_tools,
-    )
-    .map_err(|error| {
-        let error = error.strip_prefix("Buddy ").map_or_else(
-            || error.replace("CodeBuddy", product),
-            |detail| format!("{product} {detail}"),
-        );
-        GenerationPreparationError::Direct(ProxyError::bad_request(error))
-    })?;
+    let model_id = prepared_runtime
+        .catalog
+        .resolve_current_model(
+            prepared_runtime.profile.site,
+            &canonical.requested_model,
+            &canonical.body,
+            has_tools,
+        )
+        .map_err(|error| {
+            if error.status == StatusCode::TOO_MANY_REQUESTS {
+                return GenerationPreparationError::RecordFailure(error);
+            }
+            let error = error.message;
+            let error = error.strip_prefix("Buddy ").map_or_else(
+                || error.replace("CodeBuddy", product),
+                |detail| format!("{product} {detail}"),
+            );
+            GenerationPreparationError::Direct(ProxyError::bad_request(error))
+        })?;
     if !prepared_runtime
         .catalog
         .enabled_models

@@ -9,6 +9,7 @@ use crate::domain::codebuddy::{buddy_product_policy, CodeBuddyAccountProfile, Co
 use crate::domain::providers::model::ProviderType;
 use crate::infra::resident_memory::ResidentMemoryBudget;
 
+mod activity;
 mod claude;
 mod codex;
 mod images;
@@ -17,6 +18,7 @@ mod reasoning;
 mod resident;
 mod system_turns;
 
+pub(crate) use activity::account_scope;
 pub(crate) use claude::transform_buddy_claude_request;
 pub(crate) use codex::{normalize_buddy_codex_instructions, validate_buddy_response_history};
 pub(crate) use images::{has_image_input, validate_buddy_source_images};
@@ -176,6 +178,7 @@ pub struct CodeBuddyModelCapability {
     pub id: String,
     pub display_name: Option<String>,
     pub reasoning_efforts: Vec<String>,
+    reasoning_policy: reasoning::ModelPolicy,
     pub default_reasoning_effort: Option<String>,
     pub reasoning_default_source: Option<BuddyReasoningDefaultSource>,
     pub reasoning_capability_known: bool,
@@ -193,6 +196,7 @@ pub struct CodeBuddyModelCapability {
 #[derive(Debug, Clone)]
 pub struct CodeBuddyModelCatalog {
     data: Arc<resident::ResidentCatalog>,
+    activity: Option<activity::AccountActivity>,
     pub fetched_at_ms: i64,
     pub stale: bool,
     expires_at_ms: i64,
@@ -379,6 +383,18 @@ pub struct PreparedCodeBuddyRuntime {
 }
 
 impl PreparedCodeBuddyRuntime {
+    /// Keep the conversation through regular token rotation. Reauthorization,
+    /// account replacement and changes to the generation identity start anew.
+    pub(crate) fn conversation_scope(&self) -> String {
+        activity::account_scope(
+            self.provider_type,
+            &self.profile,
+            &self.account_id,
+            self.auth_identity_generation,
+            self.account_incarnation,
+        )
+    }
+
     pub fn retained_bytes(&self) -> usize {
         self.scope
             .0
@@ -419,6 +435,7 @@ impl std::fmt::Debug for PreparedCodeBuddyRuntime {
 pub struct CodeBuddyRuntimeCache {
     catalogs: RwLock<BTreeMap<CodeBuddyRuntimeScope, CodeBuddyModelCatalog>>,
     catalog_flights: Mutex<resident::CatalogFlights>,
+    activity: activity::ModelActivity,
     parent: ResidentMemoryBudget,
 }
 
@@ -443,9 +460,8 @@ pub fn parse_buddy_model_catalog(
     provider_type: ProviderType,
     site: CodeBuddySite,
 ) -> Result<FetchedCodeBuddyModelCatalog, String> {
-    let catalog_agent = buddy_product_policy(provider_type, site)?
-        .client_identity
-        .catalog_agent();
+    let identity = buddy_product_policy(provider_type, site)?.client_identity;
+    let catalog_agent = identity.catalog_agent();
     if let Some(raw_code) = value.get("code") {
         let code = json_i64(Some(raw_code))
             .ok_or_else(|| "CodeBuddy model catalog has an invalid business code".to_string())?;
@@ -512,7 +528,6 @@ pub fn parse_buddy_model_catalog(
             Ok(ids)
         })
         .transpose()?;
-    let reviewed = reviewed_models(site);
     let mut seen = BTreeMap::<String, ()>::new();
     let mut enabled_models = Vec::new();
     let mut raw_configs = BTreeMap::new();
@@ -554,12 +569,15 @@ pub fn parse_buddy_model_catalog(
             exclusions.insert(id, BuddyModelExclusion::InactiveAgent);
             continue;
         }
-        if !reviewed.contains(&id.as_str()) {
+        let Some(policy) =
+            reasoning::reviewed_policy(provider_type, site, identity.revision(), &id)
+        else {
             unreviewed_enabled = unreviewed_enabled.saturating_add(1);
             exclusions.insert(id, BuddyModelExclusion::Unreviewed);
             continue;
-        }
-        let capability = codebuddy_model_capability(&id, object)?;
+        };
+        let mut capability = codebuddy_model_capability(&id, object)?;
+        capability.reasoning_policy = policy;
         let reviewed_config = json!({
             "id": capability.id,
             "name": capability.display_name,
@@ -756,6 +774,7 @@ fn codebuddy_model_capability(
             .filter(|value| !value.is_empty() && value.len() <= MAX_MODEL_ID_BYTES)
             .map(str::to_string),
         reasoning_efforts,
+        reasoning_policy: Default::default(),
         default_reasoning_effort,
         reasoning_default_source,
         reasoning_capability_known,
@@ -824,6 +843,17 @@ pub(crate) fn select_buddy_model(
     request: &Value,
     has_tools: bool,
 ) -> Result<String, String> {
+    select_available_model(site, requested, catalog, request, has_tools, |_| true)
+}
+
+pub(crate) fn select_available_model(
+    site: CodeBuddySite,
+    requested: &str,
+    catalog: &FetchedCodeBuddyModelCatalog,
+    request: &Value,
+    has_tools: bool,
+    mut available: impl FnMut(&str) -> bool,
+) -> Result<String, String> {
     requested_buddy_reasoning_effort(request)?;
     let requested = normalized_model_selector(requested);
     if requested.is_empty() {
@@ -843,6 +873,7 @@ pub(crate) fn select_buddy_model(
                         (!has_tools || capability.supports_tools)
                             && (!has_images || capability.supports_images)
                             && capability.upstream_default_reasoning_effort().is_ok()
+                            && available(id)
                     })
             })
             .map(str::to_string)
@@ -928,8 +959,8 @@ pub fn build_codebuddy_payload(
     request.insert("stream".to_string(), Value::Bool(true));
     request.insert("stream_options".to_string(), json!({"include_usage": true}));
     let mut payload = Value::Object(request);
-    clear_buddy_reasoning_controls(&mut payload)?;
-    reasoning::encode_default_reasoning(&mut payload, capability)?;
+    let requested = clear_buddy_reasoning_controls(&mut payload)?;
+    reasoning::encode_reasoning(&mut payload, capability, requested.as_deref())?;
     Ok(payload)
 }
 
@@ -1261,6 +1292,7 @@ mod tests {
         CodeBuddyModelCapability {
             id: "default-model".to_string(),
             display_name: Some("Default".to_string()),
+            reasoning_policy: Default::default(),
             reasoning_efforts: vec!["low".to_string(), "high".to_string()],
             default_reasoning_effort: Some("high".to_string()),
             reasoning_default_source: Some(BuddyReasoningDefaultSource::DeclaredDefault),

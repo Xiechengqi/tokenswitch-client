@@ -45,6 +45,30 @@ beforeEach(() => {
 });
 
 describe("Buddy model selection", () => {
+  it("shows model cooldown and safe changes only for the bound identity", async () => {
+    const until = Date.now() + 60_000;
+    const blocked = fixture("a");
+    blocked.catalogExclusions = { upstream_disabled: 1, not_enabled_for_generation_identity: 2, not_reviewed_by_server: 3 };
+    blocked.models[0].raw = {
+      capabilities: { selectable: false, unavailableReason: "cooldown" },
+      observation: { outcome: "rate_limited", observedAtMs: Date.now(), cooldownUntilMs: until },
+    };
+    mocks.fetch.mockResolvedValueOnce(blocked);
+    const view = await mount();
+    try {
+      await view.render({ initial: "hy3" });
+      expect(view.container.textContent).toContain(i18n.t("buddyModels.modelCooldown", { time: new Date(until).toLocaleString() }));
+      expect(view.container.textContent).toContain(i18n.t("buddyModels.excluded", { disabled: 1, identity: 2, unreviewed: 3 }));
+      const refresh = view.container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("buddyModels.refresh")}"]`)!;
+      await act(async () => { refresh.click(); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      const changes = i18n.t("buddyModels.changes", { added: 0, removed: 0, changed: 1 });
+      expect(view.container.textContent).toContain(changes);
+      await view.render({ account: "b", initial: "hy3" });
+      expect(view.container.textContent).not.toContain(changes);
+    } finally { await view.close(); }
+  });
+
   it.each(["codebuddy_oauth", "workbuddy_oauth"])("shows the server reasoning policy and exact catalog default for %s", async (product) => {
     mocks.fetch.mockResolvedValue({ ...fixture("a"), models: [
       { id: "hy3", upstreamModel: "hy3", raw: { capabilities: { reasoning: true, reasoningCapabilityKnown: true, reasoningDefault: "max", reasoningDefaultSource: "defaultEffort" } } },

@@ -23,16 +23,86 @@ impl BuddyReasoningDefaultSource {
     }
 }
 
-/// Encode the reviewed CLI wire independently of default selection. Alternative
-/// field layouts remain gated on product/site-specific acceptance evidence.
-pub(super) fn encode_default_reasoning(
+/// V1 always uses the account default. Neither upstream JSON nor callers can
+/// opt into an unreviewed wire layout or enable client effort selection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ModelPolicy {
+    nested: bool,
+    allow_requested: bool,
+}
+
+pub(super) fn reviewed_policy(
+    product: super::ProviderType,
+    site: super::CodeBuddySite,
+    revision: &str,
+    model: &str,
+) -> Option<ModelPolicy> {
+    use super::{
+        CodeBuddySite::{Cn, Intl},
+        ProviderType::{CodeBuddyOAuth, WorkBuddyOAuth},
+    };
+    // Review any identity revision separately, even for a shared model ID.
+    let ids = match (product, site, revision) {
+        (CodeBuddyOAuth, Cn, "codebuddy:cli:2.142.0:v1") => super::reviewed_models(Cn),
+        (CodeBuddyOAuth, Intl, "codebuddy:cli:2.142.0:v1") => super::reviewed_models(Intl),
+        (WorkBuddyOAuth, Cn, "workbuddy:cli:2.142.0:v1") => super::reviewed_models(Cn),
+        (WorkBuddyOAuth, Intl, "workbuddy:cli:2.142.0:v1") => super::reviewed_models(Intl),
+        _ => return None,
+    };
+    if !ids.contains(&model) {
+        return None;
+    }
+    // No candidate currently has an accepted product/site/model wire receipt.
+    Some(ModelPolicy::default())
+}
+
+pub(super) fn encode_reasoning(
     payload: &mut Value,
     capability: &CodeBuddyModelCapability,
+    requested: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(effort) = capability.upstream_default_reasoning_effort()? {
-        payload["reasoning_effort"] = Value::String(effort.to_string());
+    let default = capability.upstream_default_reasoning_effort()?;
+    let policy = capability.reasoning_policy;
+    let effort = match requested {
+        Some(value) if policy.allow_requested && !matches!(value, "auto" | "unspecified") => {
+            if !capability.supports_reasoning
+                || !capability.reasoning_efforts.iter().any(|v| v == value)
+                || (value == "none"
+                    && (capability.only_reasoning || !capability.can_disable_thinking))
+            {
+                return Err(
+                    "CodeBuddy requested reasoning effort is unavailable for this model".into(),
+                );
+            }
+            Some(value)
+        }
+        _ => default,
+    };
+    if let Some(effort) = effort {
+        if policy.nested {
+            payload["reasoning"] = serde_json::json!({"effort":effort});
+        } else {
+            payload["reasoning_effort"] = Value::String(effort.to_string());
+        }
     }
     Ok(())
+}
+
+impl CodeBuddyModelCapability {
+    pub(crate) fn reasoning_wire(&self) -> &'static str {
+        if self.reasoning_policy.nested {
+            "reasoning.effort"
+        } else {
+            "reasoning_effort"
+        }
+    }
+    pub(crate) fn callable_efforts(&self) -> Vec<String> {
+        if self.reasoning_policy.allow_requested {
+            self.reasoning_efforts.clone()
+        } else {
+            self.default_reasoning_effort.clone().into_iter().collect()
+        }
+    }
 }
 
 fn object<'a>(
@@ -256,6 +326,52 @@ mod tests {
         resolve_codebuddy_model_id,
     };
     use serde_json::json;
+
+    #[test]
+    fn buddy_reviewed_wire_is_bound_to_identity_and_checks_each_effort() {
+        use crate::domain::providers::model::ProviderType;
+        assert!(reviewed_policy(
+            ProviderType::CodeBuddyOAuth,
+            CodeBuddySite::Cn,
+            "workbuddy:cli:2.142.0:v1",
+            "hy3"
+        )
+        .is_none());
+        assert!(reviewed_policy(
+            ProviderType::WorkBuddyOAuth,
+            CodeBuddySite::Intl,
+            "workbuddy:cli:2.142.0:v1",
+            "default"
+        )
+        .is_none());
+        let mut cap = caps(json!({"supportsReasoning":true,"reasoning":{"supportedEfforts":["low","high"],"defaultEffort":"high"}})).unwrap();
+        for nested in [false, true] {
+            cap.reasoning_policy = ModelPolicy {
+                nested,
+                allow_requested: true,
+            };
+            let mut payload = json!({});
+            encode_reasoning(&mut payload, &cap, Some("low")).unwrap();
+            assert_eq!(
+                payload,
+                if nested {
+                    json!({"reasoning":{"effort":"low"}})
+                } else {
+                    json!({"reasoning_effort":"low"})
+                }
+            );
+            for invalid in ["none", "max", "unrecognized"] {
+                assert!(encode_reasoning(&mut payload, &cap, Some(invalid)).is_err());
+            }
+        }
+        cap.reasoning_efforts.push("none".into());
+        cap.can_disable_thinking = true;
+        let mut payload = json!({});
+        encode_reasoning(&mut payload, &cap, Some("none")).unwrap();
+        assert_eq!(payload["reasoning"]["effort"], "none");
+        cap.only_reasoning = true;
+        assert!(encode_reasoning(&mut payload, &cap, Some("none")).is_err());
+    }
 
     fn caps(extra: Value) -> Result<CodeBuddyModelCapability, String> {
         let mut model = json!({"id":"hy3"});

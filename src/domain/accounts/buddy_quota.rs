@@ -31,6 +31,41 @@ pub struct BuddyOfficialUsageSummary {
     pub request_count: Option<u64>,
 }
 
+fn billing_day(site: CodeBuddySite, ms: i64) -> Option<NaiveDate> {
+    let tz = match site {
+        CodeBuddySite::Cn => chrono_tz::Asia::Shanghai,
+        CodeBuddySite::Intl => chrono_tz::UTC,
+    };
+    Some(
+        chrono::DateTime::from_timestamp_millis(ms)?
+            .with_timezone(&tz)
+            .date_naive(),
+    )
+}
+
+/// The TTL alone cannot validate "today" across a site-local midnight.
+/// Failure snapshots may omit a range, successful scans must include it.
+pub(crate) fn usage_is_current(site: CodeBuddySite, usage: &Value, now_ms: i64) -> bool {
+    let Some(at) = usage
+        .get("collectedAt")
+        .and_then(Value::as_i64)
+        .filter(|&ms| ms > 0 && ms <= now_ms)
+    else {
+        return false;
+    };
+    let Some(day) = billing_day(site, now_ms) else {
+        return false;
+    };
+    if billing_day(site, at) != Some(day) {
+        return false;
+    }
+    match usage.get("rangeEnd") {
+        Some(Value::String(end)) => *end == day.to_string(),
+        None => usage.get("status").and_then(Value::as_str) == Some("unavailable"),
+        _ => false,
+    }
+}
+
 pub fn buddy_official_usage_summary(account: &Account) -> Option<BuddyOfficialUsageSummary> {
     buddy_official_usage_summary_from_quota(account, account.quota.as_ref())
 }
@@ -38,6 +73,14 @@ pub fn buddy_official_usage_summary(account: &Account) -> Option<BuddyOfficialUs
 pub fn buddy_official_usage_summary_from_quota(
     account: &Account,
     quota: Option<&AccountQuota>,
+) -> Option<BuddyOfficialUsageSummary> {
+    buddy_official_usage_summary_at(account, quota, crate::infra::time::now_ms() as i64)
+}
+
+pub(crate) fn buddy_official_usage_summary_at(
+    account: &Account,
+    quota: Option<&AccountQuota>,
+    now_ms: i64,
 ) -> Option<BuddyOfficialUsageSummary> {
     if !account.provider_type.is_buddy_oauth() {
         return None;
@@ -65,7 +108,9 @@ pub fn buddy_official_usage_summary_from_quota(
         usage_total: None,
         request_count: None,
     };
-    if usage.get("status").and_then(Value::as_str) != Some("complete") {
+    if usage.get("status").and_then(Value::as_str) != Some("complete")
+        || !usage_is_current(profile.site, usage, now_ms)
+    {
         return Some(summary);
     }
     let number = |key: &str| {
@@ -235,7 +280,48 @@ pub(crate) fn test_buddy_account(
 }
 
 #[cfg(test)]
+pub(crate) fn current_buddy_account(
+    product: crate::domain::providers::model::ProviderType,
+    site: CodeBuddySite,
+) -> Account {
+    let mut account = test_buddy_account(product, site);
+    let usage = &mut account
+        .quota
+        .as_mut()
+        .unwrap()
+        .extra_usage
+        .as_mut()
+        .unwrap()["codeBuddyOfficialUsage"];
+    let now = crate::infra::time::now_ms() as i64;
+    let today = billing_day(site, now).unwrap();
+    usage["collectedAt"] = json!(now);
+    usage["rangeStart"] = json!((today - chrono::Duration::days(30)).to_string());
+    usage["rangeEnd"] = json!(today.to_string());
+    account
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn buddy_official_usage_expires_at_local_midnight_even_in_ttl() {
+        for (site, boundary) in [
+            (CodeBuddySite::Cn, "2026-12-31T16:00:00Z"),
+            (CodeBuddySite::Intl, "2027-01-01T00:00:00Z"),
+        ] {
+            let now = chrono::DateTime::parse_from_rfc3339(boundary)
+                .unwrap()
+                .timestamp_millis();
+            let mut usage =
+                json!({"collectedAt":now-1,"rangeEnd":"2026-12-31","status":"complete"});
+            assert!(usage_is_current(site, &usage, now - 1));
+            assert!(!usage_is_current(site, &usage, now));
+            usage["collectedAt"] = json!(now);
+            assert!(!usage_is_current(site, &usage, now));
+            usage["rangeEnd"] = json!("2027-01-01");
+            assert!(usage_is_current(site, &usage, now));
+            assert!(!usage_is_current(site, &usage, now - 1));
+        }
+    }
     use super::*;
     use crate::domain::providers::model::ProviderType;
 
@@ -243,7 +329,7 @@ mod tests {
     fn buddy_usage_projection_is_product_site_scoped_and_never_copies_private_details() {
         for product in [ProviderType::WorkBuddyOAuth, ProviderType::CodeBuddyOAuth] {
             for site in [CodeBuddySite::Cn, CodeBuddySite::Intl] {
-                let mut account = test_buddy_account(product, site);
+                let mut account = current_buddy_account(product, site);
                 let usage = &mut account
                     .quota
                     .as_mut()

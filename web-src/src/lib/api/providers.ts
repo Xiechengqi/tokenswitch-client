@@ -114,11 +114,15 @@ export interface BuddyAccountModels {
   providerType: BuddyProviderType;
   accountId: string;
   authIdentityGeneration: number;
+  catalogExclusions?: { upstream_disabled: number; not_enabled_for_generation_identity: number; not_reviewed_by_server: number };
   models: Array<{ id: string; upstreamModel: string; displayName?: string;
-    raw?: { capabilities?: { images?: boolean; reasoning?: boolean;
+    raw?: { observation?: {
+      outcome: "succeeded" | "model_unavailable" | "permission_denied" | "account_limited" | "rate_limited";
+      observedAtMs: number; cooldownUntilMs?: number | null;
+    } | null; capabilities?: { images?: boolean; reasoning?: boolean;
       reasoningCapabilityKnown?: boolean; reasoningEfforts?: string[];
       selectable?: boolean;
-      unavailableReason?: "unknown_reasoning_capability" | "missing_reasoning_default" | null;
+      unavailableReason?: "cooldown" | "unknown_reasoning_capability" | "missing_reasoning_default" | null;
       reasoningDefault?: string | null; reasoningDefaultSource?: string | null;
       reasoningPolicy?: "buddy_upstream_default_v1" } } }>;
   source: string;

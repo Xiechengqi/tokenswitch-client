@@ -441,6 +441,14 @@ fn cached_codebuddy_official_usage(account: &Account, now_ms: i64) -> Option<Val
         .as_ref()?
         .get("codeBuddyOfficialUsage")?;
     let collected_at = usage.get("collectedAt")?.as_i64()?;
+    let profile = crate::domain::codebuddy::CodeBuddyAccountProfile::parse_for(
+        account.provider_type,
+        account.profile.as_ref(),
+    )
+    .ok()?;
+    if !crate::domain::accounts::buddy_quota::usage_is_current(profile.site, usage, now_ms) {
+        return None;
+    }
     let max_age = match usage.get("status").and_then(Value::as_str) {
         Some("complete") => CODEBUDDY_OFFICIAL_USAGE_CACHE_MS,
         Some("partial" | "stalled" | "unavailable") => CODEBUDDY_OFFICIAL_USAGE_FAILURE_CACHE_MS,
@@ -6883,11 +6891,14 @@ mod tests {
     #[test]
     fn codebuddy_official_usage_cache_has_separate_success_and_failure_ttls() {
         let now_ms = 1_700_000_000_000;
-        let mut account = imported_account(ProviderType::CodeBuddyOAuth, json!({}));
+        let mut account = crate::domain::accounts::buddy_quota::test_buddy_account(
+            ProviderType::CodeBuddyOAuth,
+            crate::domain::codebuddy::CodeBuddySite::Intl,
+        );
         account.quota = Some(AccountQuota {
             extra_usage: Some(json!({
                 "codeBuddyOfficialUsage": {
-                    "status":"complete",
+                    "status":"complete","rangeEnd":"2023-11-14",
                     "collectedAt":now_ms - CODEBUDDY_OFFICIAL_USAGE_CACHE_MS
                 }
             })),

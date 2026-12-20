@@ -4517,13 +4517,33 @@ async fn buddy_runtime_for_catalog(
     }
 }
 
+pub(in crate::api) fn buddy_catalog_exclusions(
+    catalog: &crate::proxy::codebuddy_runtime::CodeBuddyModelCatalog,
+) -> Value {
+    let count = |reason: &str| {
+        catalog
+            .exclusions
+            .values()
+            .filter(|r| r.as_str() == reason)
+            .count()
+    };
+    json!({
+        "upstream_disabled": count("upstream_disabled"),
+        "not_enabled_for_generation_identity": count("not_enabled_for_generation_identity"),
+        "not_reviewed_by_server": count("not_reviewed_by_server"),
+    })
+}
+
 pub(in crate::api) fn buddy_catalog_models(
     provider_type: ProviderType,
     catalog: &crate::proxy::codebuddy_runtime::CodeBuddyModelCatalog,
 ) -> Vec<FetchedProviderModel> {
+    let exclusions = buddy_catalog_exclusions(catalog);
     catalog.enabled_models
         .iter()
         .map(|id| {
+            let observed = catalog.observation(id);
+            let cooling = catalog.cooldown(id).is_some();
             let capability = catalog.capabilities.get(id);
             FetchedProviderModel {
                 id: id.clone(),
@@ -4535,11 +4555,12 @@ pub(in crate::api) fn buddy_catalog_models(
                             "id": capability.id,
                             "source": format!("{}_live_model_catalog", if provider_type == ProviderType::WorkBuddyOAuth { "workbuddy" } else { "codebuddy" }),
                             "stale": catalog.stale,
-                            "catalogExclusions": {
-                                "upstream_disabled": catalog.exclusions.values().filter(|reason| reason.as_str() == "upstream_disabled").count(),
-                                "not_enabled_for_generation_identity": catalog.exclusions.values().filter(|reason| reason.as_str() == "not_enabled_for_generation_identity").count(),
-                                "not_reviewed_by_server": catalog.exclusions.values().filter(|reason| reason.as_str() == "not_reviewed_by_server").count(),
-                            },
+                            "catalogExclusions": exclusions,
+                            "observation": observed.map(|r| json!({
+                                "outcome": r.outcome,
+                                "observedAtMs": r.observed_at_ms,
+                                "cooldownUntilMs": r.until_ms.filter(|_|cooling)
+                            })),
                             "capabilities": {
                                 "stream": true,
                                 "tools": capability.supports_tools,
@@ -4549,13 +4570,17 @@ pub(in crate::api) fn buddy_catalog_models(
                                 "reasoningDefault": capability.default_reasoning_effort,
                                 "reasoningDefaultSource": capability.reasoning_default_source.map(|source| source.as_str()),
                                 "reasoningCapabilityKnown": capability.reasoning_capability_known,
-                                "selectable": capability.upstream_default_reasoning_effort().is_ok(),
-                                "unavailableReason": if !capability.reasoning_capability_known {
+                                "selectable": !cooling && capability.upstream_default_reasoning_effort().is_ok(),
+                                "unavailableReason": if cooling {Some("cooldown")} else if !capability.reasoning_capability_known {
                                     Some("unknown_reasoning_capability")
                                 } else if capability.upstream_default_reasoning_effort().is_err() {
                                     Some("missing_reasoning_default")
                                 } else { None },
                                 "reasoningPolicy": "buddy_upstream_default_v1",
+                                "reasoningWire": capability.reasoning_wire(),
+                                "onlyReasoning": capability.only_reasoning,
+                                "canDisableThinking": capability.can_disable_thinking,
+                                "callableEfforts": capability.callable_efforts(),
                                 "contextWindow": capability.context_window,
                                 "maxInputTokens": capability.max_input_tokens,
                                 "contextWindowLengths": capability.context_window_lengths,

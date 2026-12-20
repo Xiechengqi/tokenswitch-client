@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { requiresProviderReauthorization } from "@/lib/providerErrors";
 import { useTranslation } from "react-i18next";
@@ -17,6 +17,7 @@ export function useBuddyModelCatalog(
   const ready = Boolean(accountId && authIdentityGeneration != null);
   const scope = JSON.stringify([providerType, accountId, authIdentityGeneration]);
   const client = useQueryClient();
+  const [changes, setChanges] = useState<{ scope: string; added: number; removed: number; changed: number }>();
   const forceRefresh = useRef<{ scope: string } | null>(null);
   const query = useQuery({
     // Account mutation invalidations already target this prefix, including
@@ -34,13 +35,21 @@ export function useBuddyModelCatalog(
     refetchOnWindowFocus: false,
   });
   useEffect(() => {
+    if (!enabled || !ready || query.error || !query.data) return;
+    const expiry = Math.min(...query.data.models.map((m) => m.raw?.observation?.cooldownUntilMs ?? Infinity));
+    if (!Number.isFinite(expiry)) return;
+    // Ask the server to re-evaluate authorization when a cooldown elapses.
+    const timer = window.setTimeout(() => void query.refetch(), Math.max(1000, expiry - Date.now() + 100));
+    return () => window.clearTimeout(timer);
+  }, [enabled, ready, query.data, query.error, query.refetch]);
+  useEffect(() => {
     if (!ready || !requiresProviderReauthorization(query.error)) return;
     // Invalidate only the account list. The catalog shares its prefix.
     void client.invalidateQueries({ queryKey: managedAccountKeys.all, exact: true });
     void client.invalidateQueries({ queryKey: ["account-checkin", accountId, authIdentityGeneration] });
   }, [client, ready, query.error, accountId, authIdentityGeneration]);
   return {
-    supported, ready,
+    supported, ready, changes: changes?.scope === scope && !query.error ? changes : undefined,
     // A failed refetch can retain old React Query data. Only the server can
     // authorize a stale snapshot for the current account and generation.
     data: !ready || query.error ? undefined : query.data,
@@ -49,7 +58,23 @@ export function useBuddyModelCatalog(
       if (!supported || !ready || query.isFetching) return;
       const pending = { scope };
       forceRefresh.current = pending;
-      try { await query.refetch(); } finally {
+      try {
+        const previous = query.data;
+        const { data, error } = await query.refetch();
+        if (forceRefresh.current !== pending) return;
+        if (!previous || !data || error || data.stale || previous.stale) {
+          setChanges(undefined);
+          return;
+        }
+        const before = new Map(previous.models.map((m) => [m.id, m.raw?.capabilities]));
+        let added = 0, changed = 0;
+        for (const model of data.models) {
+          if (!before.has(model.id)) added++;
+          else if (JSON.stringify(before.get(model.id)) !== JSON.stringify(model.raw?.capabilities)) changed++;
+          before.delete(model.id);
+        }
+        setChanges({ scope, added, changed, removed: before.size });
+      } finally {
         if (forceRefresh.current === pending) forceRefresh.current = null;
       }
     },
@@ -69,12 +94,22 @@ export function isSelectableBuddyModel(model: BuddyModel) {
 function BuddyReasoningDefault({ model, stale }: { model?: BuddyModel; stale?: boolean }) {
   const { t } = useTranslation();
   const caps = model?.raw?.capabilities;
+  const observation = model?.raw?.observation;
+  if (caps?.unavailableReason === "cooldown" && observation?.cooldownUntilMs) {
+    return <span className="block text-xs text-amber-700">
+      {t(observation.outcome === "account_limited" ? "buddyModels.accountCooldown" : "buddyModels.modelCooldown",
+        { time: new Date(observation.cooldownUntilMs).toLocaleString() })}
+    </span>;
+  }
   if (model && !isSelectableBuddyModel(model)) {
     return <span className="block text-xs text-amber-700">
       {t(caps?.unavailableReason === "missing_reasoning_default" ? "buddyModels.missingDefault" : "buddyModels.reasoningUnknown")}
     </span>;
   }
   return <span className="block text-xs text-muted-foreground">
+    {observation && <span className="block">{t(observation.outcome === "succeeded"
+      ? "buddyModels.observedSuccess" : "buddyModels.observedRejection",
+      { time: new Date(observation.observedAtMs).toLocaleString() })}</span>}
     {caps?.reasoningCapabilityKnown === true && caps.reasoning === false
       ? t("buddyModels.reasoningNone")
       : caps?.reasoningDefault ? t(stale ? "buddyModels.reasoningCachedDefault" : "buddyModels.reasoningDefault", { effort: caps.reasoningDefault })
@@ -97,6 +132,7 @@ export function BuddyUpstreamModelInput({ catalog, ...input }: ModelInputProps &
     return <Input {...field} onChange={(event) => onValueChange(event.target.value)} />;
   }
   const models = catalog.data?.models ?? [];
+  const excluded = catalog.data?.catalogExclusions;
   const canAutoSelect = models.some(isSelectableBuddyModel);
   const selected = input.value.trim();
   const options = [
@@ -130,6 +166,13 @@ export function BuddyUpstreamModelInput({ catalog, ...input }: ModelInputProps &
           {t(catalog.data.stale ? "buddyModels.stale" : "buddyModels.updated", {
             time: new Date(catalog.data.fetchedAtMs).toLocaleString(),
           })}
+          {catalog.changes && <span className="block">{t("buddyModels.changes", {
+            added: catalog.changes.added, removed: catalog.changes.removed, changed: catalog.changes.changed,
+          })}</span>}
+          {excluded && Object.values(excluded).some((n) => n > 0) && <span className="block">
+            {t("buddyModels.excluded", { disabled: excluded.upstream_disabled,
+              identity: excluded.not_enabled_for_generation_identity, unreviewed: excluded.not_reviewed_by_server })}
+          </span>}
           {!canAutoSelect ? <span className="block text-amber-700">{t(models.length ? "buddyModels.noEligible" : "buddyModels.empty")}</span> : null}
         </> : null}
     </div>

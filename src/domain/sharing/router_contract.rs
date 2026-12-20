@@ -6,7 +6,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::domain::accounts::buddy_quota::{
-    buddy_official_usage_summary, buddy_package_expires_at, buddy_package_label,
+    buddy_official_usage_summary_at, buddy_package_expires_at, buddy_package_label,
     BuddyOfficialUsageSummary,
 };
 use crate::domain::accounts::claude_quota::{
@@ -2052,8 +2052,16 @@ fn account_subscription_remaining_ms(account: &Account) -> Option<i64> {
 
 fn upstream_quota_from_account(account: &Account, share: &Share) -> Option<ShareUpstreamQuota> {
     let now_ms = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
+    upstream_quota_from_account_at(account, share, now_ms)
+}
+
+fn upstream_quota_from_account_at(
+    account: &Account,
+    share: &Share,
+    now_ms: i64,
+) -> Option<ShareUpstreamQuota> {
     let banked_reset = codex_banked_reset_share_summary(account, now_ms);
-    let provider_usage = buddy_official_usage_summary(account);
+    let provider_usage = buddy_official_usage_summary_at(account, account.quota.as_ref(), now_ms);
     let subscription_period_end = account_subscription_expires_at(account);
     let block = current_account_usage_block(account, share);
     let availability = block
@@ -3350,8 +3358,9 @@ mod tests {
         .unwrap();
         for product in [ProviderType::WorkBuddyOAuth, ProviderType::CodeBuddyOAuth] {
             let mut account = test_buddy_account(product, CodeBuddySite::Cn);
+            let fixture_time = fixture["queriedAt"].as_i64().unwrap();
             let share = test_share(product, None);
-            let quota = upstream_quota_from_account(&account, &share).unwrap();
+            let quota = upstream_quota_from_account_at(&account, &share, fixture_time).unwrap();
             assert_eq!(serde_json::to_value(&quota).unwrap(), fixture);
             // Same frozen wire digest is checked by the independent Router reader.
             assert_eq!(
@@ -3360,9 +3369,13 @@ mod tests {
             );
             assert_eq!(quota.tiers[1].used, Some(0.5));
             assert_eq!(quota.provider_usage.unwrap().usage_today, Some(0.45));
+            let next_day =
+                upstream_quota_from_account_at(&account, &share, fixture_time + 86_400_000)
+                    .unwrap();
+            assert!(next_day.provider_usage.unwrap().usage_today.is_none());
             account.quota.as_mut().unwrap().success = false;
             account.quota.as_mut().unwrap().tiers.clear();
-            let failed = upstream_quota_from_account(&account, &share).unwrap();
+            let failed = upstream_quota_from_account_at(&account, &share, fixture_time).unwrap();
             assert_eq!(failed.status, "failed");
             assert_eq!(failed.provider_usage.unwrap().usage_today, Some(0.45));
         }

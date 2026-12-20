@@ -10,6 +10,9 @@ fn buddy_plain_requests_never_replay_generation_evidence_on_401() {
                 for reply in [
                     CodeBuddyGenerationReply::Value(WorkBuddyValueReply::HttpAuthOutput),
                     CodeBuddyGenerationReply::HttpUnauthorizedWithUsage,
+                    CodeBuddyGenerationReply::Value(WorkBuddyValueReply::HttpAuthCredit),
+                    CodeBuddyGenerationReply::Value(WorkBuddyValueReply::HttpAuthSsePreamble),
+                    CodeBuddyGenerationReply::Value(WorkBuddyValueReply::ChoiceFailureWithUsage),
                 ] {
                     let (address, fixture, server) =
                         spawn_codebuddy_upstream(CodeBuddySite::Cn, vec![reply]).await;
@@ -47,13 +50,78 @@ fn buddy_plain_requests_never_replay_generation_evidence_on_401() {
                         )
                         .await
                         .unwrap_err();
-                        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+                        let failed_choice = matches!(
+                            reply,
+                            CodeBuddyGenerationReply::Value(
+                                WorkBuddyValueReply::ChoiceFailureWithUsage
+                            )
+                        );
+                        assert_eq!(
+                            error.status,
+                            if failed_choice {
+                                StatusCode::BAD_REQUEST
+                            } else {
+                                StatusCode::UNAUTHORIZED
+                            }
+                        );
+                        let usage = state.usage_snapshot().await;
+                        let log = usage.logs.last().unwrap();
+                        if failed_choice {
+                            assert_eq!(log.credit_usage, Some(0.75));
+                            assert_eq!(log.total_tokens, Some(3));
+                        } else if matches!(
+                            reply,
+                            CodeBuddyGenerationReply::Value(
+                                WorkBuddyValueReply::HttpAuthCredit
+                                    | WorkBuddyValueReply::HttpAuthSsePreamble
+                            )
+                        ) {
+                            assert_eq!(log.credit_usage, Some(0.25));
+                        }
                         assert_eq!(fixture.count(&fixture.generation_requests), index + 1);
                         assert_eq!(fixture.count(&fixture.refresh_requests), 0);
                     }
                     server.abort();
                 }
             }
+        }
+    });
+}
+
+#[test]
+fn buddy_bad_usage_tails_keep_the_original_rejection_and_observed_credit() {
+    run_codebuddy_async_test(async {
+        for (tail, malformed) in [
+            ("", false),
+            ("data: [DONE]\n\n", false),
+            ("data: {\"usage\":", true),
+            ("data: {\"usage\":\n\n", true),
+            ("data: [DONE]\n\ndata: {\"credit\":1}\n\n", true),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"discard\"}}]}\n\n",
+                true,
+            ),
+        ] {
+            let mut decoder = crate::proxy::codebuddy::CodeBuddySseDecoder::default();
+            decoder.enable_value_usage();
+            let mut chunks =
+                futures_util::stream::iter([Ok(Bytes::from_static(tail.as_bytes()))]).boxed();
+            let error = super::decode_buddy_chunk(
+                &mut decoder,
+                &mut chunks,
+                Bytes::from_static(b"data: {\"error\":{\"code\":11152},\"credit\":0.25}\n\n"),
+            )
+            .await
+            .unwrap_err();
+            let crate::proxy::codebuddy::CodeBuddySseDecodeError::Upstream(error) = error else {
+                panic!("lost original Buddy rejection");
+            };
+            assert_eq!(error.code, Some(11152));
+            assert!(!decoder.is_terminal());
+            let observation = decoder.take_value_usage().unwrap().finish_with_status();
+            assert_eq!(observation.parse_error, malformed);
+            assert_eq!(observation.usage.credit_usage, Some(0.25));
+            assert_eq!(observation.streamed_text_bytes, 0);
         }
     });
 }

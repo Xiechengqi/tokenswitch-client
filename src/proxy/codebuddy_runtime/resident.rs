@@ -10,6 +10,7 @@ use std::sync::{Mutex as StdMutex, Weak};
 #[derive(Debug)]
 pub(super) struct ResidentCatalog {
     pub(super) value: FetchedCodeBuddyModelCatalog,
+    pub(super) recheck: std::sync::atomic::AtomicBool,
     pub(super) _memory: Option<ResidentMemoryReservation>,
 }
 
@@ -61,6 +62,7 @@ impl CodeBuddyRuntimeCache {
         Self {
             catalogs: RwLock::new(BTreeMap::new()),
             catalog_flights: Mutex::new(BTreeMap::new()),
+            activity: Default::default(),
             parent,
         }
     }
@@ -74,7 +76,9 @@ impl CodeBuddyRuntimeCache {
         catalogs.retain(|_, catalog| catalog.is_usable_stale(now_ms));
         let catalog = catalogs
             .get(scope)
-            .filter(|catalog| catalog.is_fresh(now_ms))
+            .filter(|catalog| {
+                catalog.is_fresh(now_ms) && !catalog.data.recheck.load(Ordering::Acquire)
+            })
             .cloned();
         drop(catalogs);
         retain_active_flights(&mut *self.catalog_flights.lock().await);
@@ -103,7 +107,9 @@ impl CodeBuddyRuntimeCache {
         let flight = self.catalog_flight(&scope).await;
         let mut catalogs = self.catalogs.write().await;
         let mut catalog = CodeBuddyModelCatalog {
+            activity: None,
             data: Arc::new(ResidentCatalog {
+                recheck: Default::default(),
                 value: fetched,
                 _memory: None,
             }),

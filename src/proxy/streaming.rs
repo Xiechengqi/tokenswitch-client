@@ -555,14 +555,76 @@ impl StreamUsageAccumulator {
     /// An authentication rejection is retryable for USD only before any
     /// observable generation/usage. Model-only prelude frames are harmless.
     pub fn has_billable_evidence(&self) -> bool {
-        self.parse_error
-            || self.resources.has_positive_usage()
+        self.parse_error || self.has_observed_output_or_tokens()
+    }
+
+    fn has_observed_output_or_tokens(&self) -> bool {
+        self.resources.has_positive_usage()
             || self.streamed_text_bytes > 0
             || self.usage.raw_input_tokens.unwrap_or(0) > 0
             || self.usage.input_tokens.unwrap_or(0) > 0
             || self.usage.output_tokens.unwrap_or(0) > 0
             || self.usage.cache_read_tokens.unwrap_or(0) > 0
             || self.usage.cache_creation_tokens.unwrap_or(0) > 0
+    }
+
+    /// Buddy frames report cumulative credit, sometimes outside usage. Keep it
+    /// supplemental to tokens and USD, even for a failed or truncated request.
+    pub(super) fn observe_buddy_json(&mut self, value: &Value) {
+        let previous = self.usage.credit_usage;
+        self.observe_json(value);
+        self.usage.credit_usage = previous;
+        if value
+            .get("usage")
+            .is_some_and(|u| !u.is_null() && !u.is_object())
+        {
+            self.mark_parse_error();
+        }
+        for object in [value.get("usage"), Some(value)].into_iter().flatten() {
+            for credit in ["credit", "credit_usage", "creditUsage"]
+                .iter()
+                .filter_map(|k| object.get(k))
+                .filter(|v| !v.is_null())
+            {
+                if let Some(v) = credit
+                    .as_f64()
+                    .filter(|v| v.is_finite() && (0.0..=1_000_000_000.0).contains(v))
+                {
+                    self.usage.credit_usage =
+                        Some(self.usage.credit_usage.map_or(v, |prev| prev.max(v)));
+                } else {
+                    self.mark_parse_error();
+                }
+            }
+            for key in [
+                "total_tokens",
+                "prompt_tokens",
+                "completion_tokens",
+                "input_tokens",
+                "output_tokens",
+            ] {
+                if let Some(n) = object.get(key).filter(|v| !v.is_null()) {
+                    match n.as_u64() {
+                        None => self.mark_parse_error(),
+                        Some(n) if key == "total_tokens" => {
+                            self.usage.total_tokens =
+                                Some(n.max(self.usage.total_tokens.unwrap_or_default()))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn buddy_replay_unsafe(&self) -> bool {
+        self.parse_error || self.buddy_consumption_observed()
+    }
+
+    pub(super) fn buddy_consumption_observed(&self) -> bool {
+        self.has_observed_output_or_tokens()
+            || self.usage.total_tokens.is_some_and(|n| n > 0)
+            || self.usage.credit_usage.is_some_and(|v| v > 0.0)
     }
 
     pub fn observe_json(&mut self, value: &Value) {

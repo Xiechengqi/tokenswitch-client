@@ -1272,6 +1272,7 @@ pub fn spawn_share_edit_event_listener(state: ServerState) {
 }
 
 pub fn spawn_account_quota_refresh(state: ServerState) {
+    super::buddy_activity::spawn(&state);
     // A stalled response lookup must not delay billing synchronisation.
     let jobs = Arc::downgrade(&state);
     let mut stop_jobs = state.subscribe_shutdown();

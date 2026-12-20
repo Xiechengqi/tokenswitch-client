@@ -3,6 +3,8 @@
 #[derive(Debug, Default)]
 struct ToolContractGuard {
     enabled: bool,
+    single: bool,
+    required: bool,
     schemas: Value,
     request_id: String,
     calls: BTreeMap<usize, GuardedToolCall>,
@@ -132,6 +134,21 @@ impl ToolContractGuard {
         ProxyError::bad_gateway(format!("CodeBuddy tool contract violation: {kind}"))
     }
 
+    fn check_finish(&self, reason: &str) -> Result<(), ProxyError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        match reason {
+            "tool_calls" if self.calls.is_empty() => Err(Self::error("missing_tool_calls")),
+            "stop" if self.required && self.calls.is_empty() => {
+                Err(Self::error("required_tool_not_called"))
+            }
+            "content_filter" if !self.calls.is_empty() => Err(Self::error("filtered_tool_call")),
+            _ if self.single && self.calls.len() > 1 => Err(Self::error("parallel_calls_disabled")),
+            _ => Ok(()),
+        }
+    }
+
     fn validate(&self) -> Result<(), ProxyError> {
         for (index, call) in &self.calls {
             let parsed = serde_json::from_str::<Value>(&call.arguments);
@@ -165,9 +182,56 @@ impl ToolContractGuard {
 }
 
 // Deliberately bounded structural checks, not a full JSON Schema interpreter.
+// JSON Schema compares numbers by value, including integral floats.
+fn tool_literal_matches(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) if x.is_f64() != y.is_f64() => {
+            let (integer, float) = if x.is_f64() { (y, x) } else { (x, y) };
+            let Some(number) = float.as_f64().filter(|v| v.fract() == 0.0) else {
+                return false;
+            };
+            integer
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| integer.as_u64().map(i128::from))
+                == Some(number as i128)
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(v, w)| tool_literal_matches(v, w))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| tool_literal_matches(v, w)))
+        }
+        _ => a == b,
+    }
+}
 fn validate_tool_shape(value: &Value, schema: &Value, depth: usize) -> Result<(), &'static str> {
     if depth > 64 {
         return Err("tool_schema_depth");
+    }
+    // Boolean false is encoded as {"not":{}} by buddy_schema.
+    if schema == false
+        || schema
+            .get("not")
+            .and_then(Value::as_object)
+            .is_some_and(|v| v.is_empty())
+    {
+        return Err("disallowed_tool_argument");
+    }
+    if schema
+        .get("const")
+        .is_some_and(|expected| !tool_literal_matches(expected, value))
+    {
+        return Err("tool_argument_const_mismatch");
+    }
+    if schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|options| !options.iter().any(|item| tool_literal_matches(item, value)))
+    {
+        return Err("tool_argument_enum_mismatch");
     }
     let matches_type = |kind: &str| match kind {
         "object" => value.is_object(),
@@ -206,6 +270,10 @@ fn validate_tool_shape(value: &Value, schema: &Value, depth: usize) -> Result<()
         for (key, field) in object {
             if let Some(property) = schema.get("properties").and_then(|p| p.get(key)) {
                 validate_tool_shape(field, property, depth + 1)?;
+            } else if schema.get("patternProperties").is_none() {
+                if let Some(extra) = schema.get("additionalProperties") {
+                    validate_tool_shape(field, extra, depth + 1)?;
+                }
             }
         }
     }
@@ -235,6 +303,43 @@ mod tool_contract_tests {
 
     fn call(arguments: Value) -> Value {
         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"opaque_a","type":"function","function":{"name":"Bash","arguments":arguments}}]}}]})
+    }
+
+    #[test]
+    fn buddy_tool_schema_rejects_unknown_fields_and_preserves_numeric_equality() {
+        let schema = json!({"properties":{"mode":{"enum":["a","b"]},"count":{"const":1},"blocked":{"not":{}}},"additionalProperties":false});
+        assert!(validate_tool_shape(&json!({"mode":"b","count":1.0}), &schema, 0).is_ok());
+        for bad in [
+            json!({"q":"unknown"}),
+            json!({"mode":"c"}),
+            json!({"count":2}),
+            json!({"blocked":true}),
+        ] {
+            assert!(validate_tool_shape(&bad, &schema, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn buddy_tool_finish_checks_mandatory_parallel_filtered_and_split_calls() {
+        let mut guard = ToolContractGuard {
+            enabled: true,
+            single: true,
+            required: true,
+            schemas: json!([{"function":{"name":"Bash","parameters":{"required":["command"]}}}]),
+            ..Default::default()
+        };
+        assert!(guard.check_finish("stop").is_err());
+        assert!(guard.check_finish("tool_calls").is_err());
+        guard.observe(&mut json!({"choices":[{"delta":{"tool_calls":[{"id":"a","index":0,"function":{"name":"Ba","arguments":"{\"comm"}}]}}]})).unwrap();
+        guard.observe(&mut json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"sh","arguments":"and\":\"ls\"}"}}]}}]})).unwrap();
+        guard.validate().unwrap();
+        guard.check_finish("tool_calls").unwrap();
+        assert!(guard.check_finish("content_filter").is_err());
+        guard.observe(&mut json!({"choices":[{"delta":{"tool_calls":[{"id":"b","index":1,"function":{"name":"Bash","arguments":"{\"command\":\"pwd\"}"}}]}}]})).unwrap();
+        assert!(guard.check_finish("tool_calls").is_err());
+        guard.single = false;
+        guard.check_finish("tool_calls").unwrap();
+        guard.validate().unwrap();
     }
 
     #[test]

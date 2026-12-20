@@ -1111,6 +1111,12 @@
     "empty": "已保存的绑定返回了空目录。"
   },
   "buddyModels": {
+    "changes": "新增 {{added}} 个，移除 {{removed}} 个，能力或可用状态变化 {{changed}} 个",
+    "accountCooldown": "账号限流，{{time}} 后重试",
+    "modelCooldown": "模型暂不可用，{{time}} 后重试",
+    "observedSuccess": "最近调用成功于 {{time}}",
+    "observedRejection": "最近一次拒绝发生于 {{time}}",
+    "excluded": "已排除上游禁用 {{disabled}} 个、当前身份未授权 {{identity}} 个、待审核 {{unreviewed}} 个",
     "auto": "自动选择",
     "choose": "选择上游模型",
     "search": "搜索模型名称或 ID",

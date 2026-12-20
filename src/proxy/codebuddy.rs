@@ -126,6 +126,7 @@ pub struct CodeBuddyUpstreamError {
     pub message: String,
     pub retry_after_seconds: Option<u64>,
     pub(super) uncertain_generation: bool,
+    pub(super) limit_scope: Option<&'static str>,
 }
 
 fn buddy_http_generation_evidence(value: &Value, depth: u8) -> bool {
@@ -145,6 +146,14 @@ fn buddy_http_generation_evidence(value: &Value, depth: u8) -> bool {
                 "tool_calls",
                 "function_call",
                 "usage",
+                "credit",
+                "credit_usage",
+                "creditUsage",
+                "total_tokens",
+                "prompt_tokens",
+                "completion_tokens",
+                "input_tokens",
+                "output_tokens",
                 "reasoning",
                 "reasoning_content",
             ]
@@ -161,6 +170,46 @@ fn buddy_http_generation_evidence(value: &Value, depth: u8) -> bool {
     }
 }
 
+fn buddy_sse_generation_evidence(value: &Value) -> bool {
+    let generated = |v: &Value| {
+        [
+            "tool_calls",
+            "function_call",
+            "content",
+            "reasoning",
+            "reasoning_content",
+            "refusal",
+            "output",
+        ]
+        .iter()
+        .filter_map(|k| v.get(k))
+        .any(|v| !v.is_null() && v.as_str() != Some("") && !v.as_array().is_some_and(Vec::is_empty))
+    };
+    generated(value)
+        || value
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| {
+                choices.iter().any(|choice| {
+                    choice.get("finish_reason").is_some_and(|v| !v.is_null())
+                        || ["message", "delta"]
+                            .iter()
+                            .filter_map(|k| choice.get(k))
+                            .any(generated)
+                })
+            })
+}
+
+fn limit_scope(value: &Value) -> Option<&'static str> {
+    ["/scope", "/limitScope", "/error/scope", "/error/limitScope"]
+        .iter()
+        .find_map(|path| match value.pointer(path).and_then(Value::as_str) {
+            Some("account") => Some("account"),
+            Some("model") => Some("model"),
+            _ => None,
+        })
+}
+
 impl CodeBuddyUpstreamError {
     #[cfg(test)]
     pub fn from_status_body(status: u16, body: &[u8]) -> Self {
@@ -173,13 +222,19 @@ impl CodeBuddyUpstreamError {
         // Keep HTML login responses and empty HTTP 401s recoverable.
         let uncertain_generation = match parsed {
             Some(value) => !value.is_object() || buddy_http_generation_evidence(value, 7),
-            None => {
-                let trimmed = body.trim_ascii_start();
-                trimmed.starts_with(b"{")
-                    || trimmed.starts_with(b"[")
-                    || trimmed.starts_with(b"data:")
-                    || trimmed.starts_with(b"event:")
-            }
+            // An SSE comment, event id or UTF-8 BOM may precede a partial
+            // generation. Only inspecting the first bytes misses those 401s.
+            None => std::str::from_utf8(body).map_or(true, |text| {
+                text.split(['\r', '\n']).any(|line| {
+                    let line = line
+                        .trim_start()
+                        .trim_start_matches('\u{feff}')
+                        .trim_start();
+                    line.starts_with(['{', '['])
+                        || line.starts_with("data:")
+                        || line.starts_with("event:")
+                })
+            }),
         };
         let value = parsed.unwrap_or(&Value::Null);
         let code = buddy_business_code(value);
@@ -204,6 +259,7 @@ impl CodeBuddyUpstreamError {
             code,
             message,
             uncertain_generation,
+            limit_scope: limit_scope(value),
             retry_after_seconds: None,
         }
     }
@@ -229,14 +285,29 @@ impl CodeBuddyUpstreamError {
     }
 
     fn from_event(value: &Value, named_error: bool) -> Option<Self> {
-        let code = buddy_business_code(value).filter(|code| *code != 0);
+        // Only inspect vendor envelope slots. Never parse generated content,
+        // function arguments or the text of a choice as an error.
+        let substantive = super::response_semantics::error_value_is_substantive;
+        let choice_error = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| {
+                choices
+                    .iter()
+                    .find_map(|choice| choice.get("error").filter(|v| substantive(v)))
+            });
+        let code = buddy_business_code(value)
+            .filter(|code| *code != 0)
+            .or_else(|| {
+                choice_error
+                    .and_then(buddy_business_code)
+                    .filter(|code| *code != 0)
+            });
         let error = value.get("error");
         let explicit = named_error
             || value.get("type").and_then(Value::as_str) == Some("error")
-            || error.is_some_and(|v| {
-                v.as_object().is_some_and(|object| !object.is_empty())
-                    || v.as_str().is_some_and(|message| !message.trim().is_empty())
-            });
+            || error.is_some_and(substantive)
+            || choice_error.is_some();
         if code.is_none() && !explicit {
             return None;
         }
@@ -256,7 +327,16 @@ impl CodeBuddyUpstreamError {
             code,
             message,
             uncertain_generation: false,
-            retry_after_seconds: None,
+            limit_scope: limit_scope(value).or_else(|| choice_error.and_then(limit_scope)),
+            retry_after_seconds: [
+                "/retry_after",
+                "/retryAfter",
+                "/error/retry_after",
+                "/error/retryAfter",
+            ]
+            .iter()
+            .find_map(|p| value.pointer(p)?.as_u64())
+            .map(|n| n.min(86_400)),
         })
     }
 
@@ -295,13 +375,17 @@ impl CodeBuddyUpstreamError {
         ))
     }
 
-    fn into_proxy_error_for_product(self, product: &str) -> ProxyError {
-        let status = self.downstream_status();
-        let retry = self.retry_after_seconds.or_else(|| {
+    pub(super) fn retry_delay(&self) -> Option<u64> {
+        self.retry_after_seconds.or_else(|| {
             (self.code == Some(6_004))
                 .then(|| quota_reset_seconds(&self.message, chrono::Utc::now()))
                 .flatten()
-        });
+        })
+    }
+
+    fn into_proxy_error_for_product(self, product: &str) -> ProxyError {
+        let status = self.downstream_status();
+        let retry = self.retry_delay();
         let detail = if self
             .message
             .starts_with("CodeBuddy upstream returned HTTP ")
@@ -410,6 +494,8 @@ pub struct CodeBuddySseDecoder {
     tool_guard: ToolContractGuard,
     buffer: Vec<u8>,
     saw_done: bool,
+    inspect_failure_usage: bool,
+    saw_generation: bool,
     saw_finish_reason: bool,
     complete: bool,
     failed: bool,
@@ -440,6 +526,10 @@ impl CodeBuddySseDecoder {
                 .map_err(|error| error.into_proxy_error())?;
         }
         self.tool_guard.enabled = true;
+        self.tool_guard.single =
+            payload.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false);
+        self.tool_guard.required =
+            payload.get("tool_choice").and_then(Value::as_str) == Some("required");
         self.tool_guard.schemas = schemas.cloned().unwrap_or_else(|| json!([]));
         self.tool_guard.request_id = request_id.to_owned();
         Ok(())
@@ -712,9 +802,15 @@ impl CodeBuddySseDecoder {
             canonicalize_codebuddy_cache_usage(usage);
         }
         if let Some(usage) = &mut self.value_usage {
-            usage.observe_json(&value);
+            usage.observe_buddy_json(&value);
         }
-        if let Some(error) = CodeBuddyUpstreamError::from_event(&value, named_error) {
+        // A tool name/id alone, or non-text reasoning, can precede the
+        // first counted byte. Even in the same frame as an auth error this
+        // evidence rules out replay. Role-only preludes remain recoverable.
+        self.saw_generation |= buddy_sse_generation_evidence(&value);
+        if let Some(mut error) = CodeBuddyUpstreamError::from_event(&value, named_error) {
+            error.uncertain_generation |= self.saw_generation;
+            self.inspect_failure_usage = true;
             return Err(CodeBuddySseDecodeError::Upstream(error));
         }
         match value.get("usage") {
@@ -752,8 +848,15 @@ impl CodeBuddySseDecoder {
                 .into());
             }
             if let Some(choice) = choices.first() {
-                self.saw_finish_reason |=
-                    buddy_finish_reason(choice.get("finish_reason"))?.is_some();
+                self.inspect_failure_usage = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .and_then(super::transforms::chat_failure_reason)
+                    .is_some();
+                if let Some(reason) = buddy_finish_reason(choice.get("finish_reason"))? {
+                    self.tool_guard.check_finish(reason)?;
+                    self.saw_finish_reason = true;
+                }
             }
         }
         if let Some(timing) = self
@@ -804,6 +907,101 @@ impl CodeBuddySseDecoder {
         output.extend_from_slice(&canonical);
         output.extend_from_slice(b"\n\n");
         Ok(())
+    }
+
+    /// Some gateways preserve SSE framing on an HTTP rejection. Inspect it as
+    /// an already failed stream, with the same limits as the error tail.
+    pub(super) fn observe_rejected_body(
+        body: &[u8],
+        usage: &mut super::streaming::StreamUsageAccumulator,
+        memory: Option<RequestMemoryBudget>,
+    ) {
+        let Ok(mut decoder) = Self::with_request_memory(memory) else {
+            usage.mark_parse_error();
+            return;
+        };
+        decoder.inspect_failure_usage = true;
+        decoder.failed = true;
+        decoder.enable_value_usage();
+        let mut remaining = 4;
+        let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+        let incomplete = decoder.failure_usage_tail(body, &mut remaining).is_err();
+        decoder.finish_failure_usage_tail(incomplete);
+        decoder.sync_value_usage(usage);
+    }
+
+    /// After an explicit rejection the decoder stays failed. Accept only a
+    /// bounded usage-only tail, never additional output, tools or a new terminal.
+    pub(super) fn failure_usage_tail(
+        &mut self,
+        chunk: &[u8],
+        remaining: &mut usize,
+    ) -> Result<bool, ()> {
+        if !self.inspect_failure_usage || !self.failed || self.saw_done {
+            return Ok(false);
+        }
+        if self.buffer.len().saturating_add(chunk.len()) > 64 * 1024 {
+            return Err(());
+        }
+        self.reserve_buffer_append(chunk.len()).map_err(|_| ())?;
+        self.buffer.extend_from_slice(chunk);
+        while *remaining > 0 {
+            let Some((end, delimiter)) = next_event_boundary(&self.buffer) else {
+                return Ok(true);
+            };
+            *remaining -= 1;
+            let _memory = self.reserve_event_working_set(end).map_err(|_| ())?;
+            let event = std::str::from_utf8(&self.buffer[..end]).map_err(|_| ())?;
+            let data = event
+                .split(['\r', '\n'])
+                .filter_map(|line| line.strip_prefix("data:"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if data.trim() == "[DONE]" {
+                self.buffer.drain(..end + delimiter);
+                return Ok(false);
+            }
+            if !data.is_empty() {
+                let mut value = serde_json::from_str::<Value>(&data).map_err(|_| ())?;
+                let metered = ["usage", "credit", "creditUsage", "credit_usage"]
+                    .iter()
+                    .any(|k| value.get(k).is_some());
+                if value
+                    .get("choices")
+                    .is_some_and(|choices| !choices.as_array().is_some_and(Vec::is_empty))
+                    || (!metered && CodeBuddyUpstreamError::from_event(&value, false).is_none())
+                    || buddy_sse_generation_evidence(&value)
+                {
+                    return Err(());
+                }
+                // Error tails cannot override the selected model, service tier
+                // or response metadata. Retain metering fields only.
+                if let Some(fields) = value.as_object_mut() {
+                    fields.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "usage" | "credit" | "creditUsage" | "credit_usage"
+                        )
+                    });
+                }
+                if let Some(usage) = value.get_mut("usage").filter(|v| v.is_object()) {
+                    canonicalize_codebuddy_cache_usage(usage);
+                }
+                if let Some(observed) = self.value_usage.as_mut() {
+                    observed.observe_buddy_json(&value);
+                }
+            }
+            self.buffer.drain(..end + delimiter);
+        }
+        Err(())
+    }
+
+    pub(super) fn finish_failure_usage_tail(&mut self, incomplete: bool) {
+        if self.inspect_failure_usage && (incomplete || !self.buffer.trim_ascii().is_empty()) {
+            if let Some(observed) = &mut self.value_usage {
+                observed.mark_parse_error();
+            }
+        }
     }
 
     fn reserve_buffer_append(&self, additional: usize) -> Result<(), CodeBuddySseDecodeError> {
@@ -895,6 +1093,12 @@ fn sanitize_codebuddy_stream_chunk(
         }
         for choice in choices.iter() {
             validate_codebuddy_choice_index(choice)?;
+            if choice.get("message").is_some_and(|v| !semantic_empty(v)) {
+                return Err(ProxyError::bad_gateway(
+                    "Buddy SSE returned a full message instead of a delta",
+                )
+                .into());
+            }
             if choice.get("delta").is_some_and(|delta| !delta.is_object()) {
                 return Err(
                     ProxyError::bad_gateway("CodeBuddy Chat SSE delta must be an object").into(),
@@ -1747,6 +1951,49 @@ mod tests {
     }
 
     #[test]
+    fn buddy_metering_is_cumulative_bounded_and_prevents_ambiguous_replay() {
+        let mut usage = super::super::streaming::StreamUsageAccumulator::default();
+        usage.observe_buddy_json(&json!({"credit":0}));
+        assert_eq!(usage.snapshot().usage.credit_usage, Some(0.0));
+        assert!(!usage.buddy_replay_unsafe());
+        for frame in [
+            json!({"credit":0.3,"usage":{"credit":0.75}}),
+            json!({"creditUsage":0.75}),
+            json!({"usage":{"credit_usage":0.1}}),
+        ] {
+            usage.observe_buddy_json(&frame);
+            assert_eq!(usage.snapshot().usage.credit_usage, Some(0.75));
+            assert!(usage.buddy_replay_unsafe());
+        }
+        for frame in [
+            json!({"credit":-1}),
+            json!({"usage":{"creditUsage":"broken"}}),
+            json!({"credit_usage":1e21}),
+            json!({"total_tokens":2}),
+            json!({"usage":{"total_tokens":"?"}}),
+        ] {
+            let mut usage = super::super::streaming::StreamUsageAccumulator::default();
+            usage.observe_buddy_json(&frame);
+            assert!(usage.buddy_replay_unsafe());
+            assert_eq!(usage.snapshot().usage.credit_usage, None);
+        }
+        for code in [11103, 11152] {
+            let e = CodeBuddyUpstreamError::from_event(
+                &json!({"choices":[{"error":{"code":code}}]}),
+                false,
+            )
+            .unwrap();
+            assert_eq!(e.downstream_status(), axum::http::StatusCode::BAD_REQUEST);
+        }
+        for frame in [
+            json!({"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"f"}}]}}]}),
+            json!({"choices":[{"message":{"content":"partial"}}]}),
+        ] {
+            assert!(buddy_sse_generation_evidence(&frame));
+        }
+    }
+
+    #[test]
     fn buddy_conversation_id_is_stable_per_session_and_account() {
         let first = json!({"messages":[
             {"role":"system","content":"base"},
@@ -1904,6 +2151,9 @@ mod tests {
             r#"{"data":{"message":"{\"output\":1}"}}"#,
             r#"{"usage":"#,
             "data: [DONE]",
+            ": heartbeat\n\nid: 3\ndata: {\"credit\":0.25}\n\n",
+            "\u{feff}data: {\"usage\":",
+            "gateway response\r{\"choices\":[",
         ] {
             assert!(
                 !CodeBuddyUpstreamError::from_status_body(401, body.as_bytes())
