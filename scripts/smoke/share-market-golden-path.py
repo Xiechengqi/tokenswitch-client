@@ -33,10 +33,13 @@ API_TOKEN_SECRET = "isolatedfixture"
 API_TOKEN_HASH = "$argon2id$v=19$m=19456,t=2,p=1$bG9vcGJhY2stYmVuY2gwMQ$RYx+55fSBP4F7II15ahV1YRdjenn2JfkboCTgkTv/5I"
 MONEY_UNITS_PER_MINOR = 86_400
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ROUTER_BIN_CANDIDATES = [
-    REPO_ROOT.parent / "cc-switch-router" / "target" / "debug" / "tokenswitch-router",
-    REPO_ROOT.parent / "tokenswitch-router" / "target" / "debug" / "tokenswitch-router",
+# TOKENSWITCH_ROUTER_ROOT points at a Router checkout whose directory has
+# another name; otherwise look for a sibling tokenswitch-router checkout.
+ROUTER_ROOT_CANDIDATES = [
+    *([Path(os.environ["TOKENSWITCH_ROUTER_ROOT"])] if os.environ.get("TOKENSWITCH_ROUTER_ROOT") else []),
+    REPO_ROOT.parent / "tokenswitch-router",
 ]
+ROUTER_BIN_CANDIDATES = [root / "target" / "debug" / "tokenswitch-router" for root in ROUTER_ROOT_CANDIDATES]
 DEFAULT_ROUTER_BIN = next((path for path in ROUTER_BIN_CANDIDATES if path.exists()), ROUTER_BIN_CANDIDATES[0])
 DEFAULT_CLIENT_BIN = REPO_ROOT / "target" / "debug" / "tokenswitch-client"
 
