@@ -49,7 +49,12 @@ describe("agent clients", () => {
 
   it("keeps older evidence out of the count and honors the minimum build", () => {
     const input = { familyId: "family.devin_oauth", app: "codex" };
-    const review = clientCoverageFor(input).reviews.find((r) => r.client === "codex")!;
+    // Pin a live review so the known issue, not fixture-only evidence, decides the summary.
+    const review = {
+      ...clientCoverageFor(input).reviews.find((r) => r.client === "codex")!,
+      status: "supported" as const,
+      verificationLevel: "live_verified" as const,
+    };
     const problem = { ...review, status: "known_issue" as const, clientVersion: "1.0.0", minClientVersion: "1.10.0" };
     const scoped = clientCoverageFor({ ...input, clientBuild: "1.10.0" }, [problem, review]);
     expect(scoped.reviews[0].history).toHaveLength(1);
@@ -89,7 +94,9 @@ it("resolves every scoped record from the same release catalog as Router", () =>
   expect(devin.get("pi")).toBe("fixture");
   expect(devin.get("workbuddy")).toBe("supported");
   expect(devin.get("codebuddy")).toBe("supported");
-  expect(devin.size).toBe(5);
+  expect(devin.get("codex")).toBe("fixture");
+  expect(devin.get("grok")).toBe("fixture");
+  expect(devin.size).toBe(6);
 });
 
 it("combines identical Pi protocols and separates them when capabilities differ", () => {

@@ -48,7 +48,8 @@ it("renders only positively verified agent marks and no candidate list", async (
   const div = document.createElement("div");
   div.innerHTML = html;
   const logos = div.querySelector('[aria-label="' + i18n.t("providerBundle.cardClients") + '"]')!;
-  expect(logos.querySelectorAll("button")).toHaveLength(4);
+  // Claude Code, CodeBuddy and WorkBuddy. Codex 0.177.3 and Grok are fixture-only.
+  expect(logos.querySelectorAll("button")).toHaveLength(3);
   expect(logos.innerHTML).not.toContain("Pi Agent");
   expect(logos.textContent).toBe("");
 });
