@@ -5314,6 +5314,7 @@ fn kiro_provider_models_fetch_result(
                 "object": "model",
                 "description": descriptor.description,
                 "supported_input_types": descriptor.supported_input_types,
+                "capabilities":descriptor.capabilities,
                 "driver_input_types": ["text", "image"],
                 "token_limits": {
                     "max_input_tokens": descriptor.max_input_tokens,

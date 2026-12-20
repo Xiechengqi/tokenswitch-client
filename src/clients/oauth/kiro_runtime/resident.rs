@@ -105,6 +105,7 @@ fn catalog_bytes(key: &ModelCacheKey, descriptors: &[KiroModelDescriptor]) -> us
                 .saturating_mul(std::mem::size_of::<KiroModelDescriptor>()),
         );
     for value in descriptors {
+        bytes = bytes.saturating_add(value.capabilities.heap_bytes());
         if let Some(types) = &value.supported_input_types {
             bytes = bytes.saturating_add(
                 types
@@ -145,6 +146,7 @@ mod tests {
 
     fn models() -> Vec<KiroModelDescriptor> {
         vec![KiroModelDescriptor {
+            capabilities: Default::default(),
             model_id: "fixture-model".into(),
             display_name: Some("fixture".into()),
             description: Some("reviewed description".into()),

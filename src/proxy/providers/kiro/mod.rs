@@ -76,7 +76,7 @@ pub(crate) fn prepare_canonical_request(
     request_context: &mut UsageLogContext,
 ) -> Result<CanonicalRequest, ProxyError> {
     let product = product_boundary(stored)?;
-    let (body, structured_schema) = {
+    let (body, structured_schema, explicit_max) = {
         let mut original: Value = serde_json::from_slice(&body)
             .map_err(|error| ProxyError::bad_request(error.to_string()))?;
         let schema = driver::structured::schema_from_request(&original)?;
@@ -103,7 +103,25 @@ pub(crate) fn prepare_canonical_request(
         } else {
             body
         };
-        (body, schema)
+        let mut explicit_max = None;
+        if product.provider_type == ProviderType::KiroOAuth {
+            for key in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+                if let Some(value) = original.get(key) {
+                    let limit = value.as_u64().filter(|n| *n > 0).ok_or_else(|| {
+                        ProxyError::bad_request(format!("Kiro {key} must be a positive integer"))
+                    })?;
+                    if explicit_max
+                        .replace(limit)
+                        .is_some_and(|prior| prior != limit)
+                    {
+                        return Err(ProxyError::bad_request(
+                            "conflicting Kiro output token limits",
+                        ));
+                    }
+                }
+            }
+        }
+        (body, schema, explicit_max)
     };
     let adapter = adapters::adapter_for(route.app(), stored.provider_type);
     let metadata = adapters::CopilotRequestMetadata {
@@ -125,6 +143,14 @@ pub(crate) fn prepare_canonical_request(
                 product.label
             ))
         })?;
+    if product.provider_type == ProviderType::KiroOAuth {
+        // Adapters may have supplied a synthetic Claude default.
+        if let Some(limit) = explicit_max {
+            request_body["max_tokens"] = json!(limit);
+        } else if let Some(obj) = request_body.as_object_mut() {
+            obj.remove("max_tokens");
+        }
+    }
     driver::structured::prepare_request(
         &mut request_body,
         structured_schema,
@@ -202,15 +228,17 @@ pub(crate) struct BoundPreparedRequest {
 }
 
 pub(crate) struct PreparedAccountBinding {
+    pub(crate) incarnation: u64,
     owner: String,
     identity_generation: u64,
-    token_generation: u64,
+    pub(crate) token_generation: u64,
     request_identity: String,
 }
 
 impl PreparedAccountBinding {
     pub(crate) fn matches(&self, accounts: &AccountStore, product: ProviderType, id: &str) -> bool {
-        accounts.kiro_prompt_cache_owner_id(id) == Some(self.owner.as_str())
+        accounts.account_incarnation(id) == Some(self.incarnation)
+            && accounts.kiro_prompt_cache_owner_id(id) == Some(self.owner.as_str())
             && accounts
                 .find_for_provider(product, Some(id))
                 .is_some_and(|current| {
@@ -269,6 +297,15 @@ pub(crate) async fn prepare_bound_request(
             )))
         }
     };
+    if product.provider_type == ProviderType::KiroOAuth
+        && execution.quota_source_fence.as_ref().is_some_and(|f| {
+            accounts.account_incarnation(account_id) != Some(f.account_incarnation)
+        })
+    {
+        return Err(ProxyError::conflict(
+            "Kiro account changed before model discovery",
+        ));
+    }
     let mut account = accounts
         .find_for_provider(product.provider_type, Some(account_id))
         .cloned()
@@ -292,6 +329,7 @@ pub(crate) async fn prepare_bound_request(
     let models_endpoint_override: Option<&str> = None;
 
     let mut catalog_refreshed = false;
+    let mut capabilities = Default::default();
     let catalog_model = if cfg!(test) && models_endpoint_override.is_none() {
         Some((actual_model.to_string(), None))
     } else if product.provider_type == ProviderType::AmazonQOAuth {
@@ -327,14 +365,37 @@ pub(crate) async fn prepare_bound_request(
                 allow_refresh,
             )
             .await?;
+        if let Some(limit) = authorized.max_output_tokens {
+            if request_body
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > limit)
+            {
+                return Err(ProxyError::bad_request(format!(
+                    "Kiro model output limit is {limit} tokens"
+                )));
+            }
+        }
+        if authorized
+            .supported_input_types
+            .as_ref()
+            .is_some_and(|types| !types.iter().any(|t| t == "image"))
+            && driver::has_image_input(request_body)
+        {
+            return Err(ProxyError::bad_request(
+                "Kiro model does not accept image input",
+            ));
+        }
+        capabilities = authorized.capabilities;
         account = authorized.account;
         catalog_refreshed = authorized.refreshed;
         Some((authorized.model_id, authorized.max_input_tokens))
     };
-    let replay_allowed = account
-        .refresh_token
-        .as_deref()
-        .is_some_and(|token| !token.trim().is_empty());
+    let replay_allowed = !crate::domain::providers::kiro::is_api_key(&account)
+        && account
+            .refresh_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
     let (catalog_model_id, catalog_max_input_tokens) = catalog_model.ok_or_else(|| {
         ProxyError::bad_request(format!(
             "{} model is not available to the bound account: {actual_model}",
@@ -375,6 +436,7 @@ pub(crate) async fn prepare_bound_request(
     }
     .namespace();
     let call_context = driver::KiroCallContext {
+        capabilities,
         ide_version: ide_version.to_string(),
         claude_code_tools,
         cache_namespace,
@@ -383,6 +445,9 @@ pub(crate) async fn prepare_bound_request(
         session_id: Some(cache_session.to_string()),
     };
     let binding = PreparedAccountBinding {
+        incarnation: accounts
+            .account_incarnation(account_id)
+            .ok_or_else(|| ProxyError::conflict("account instance missing"))?,
         owner: cache_owner_id.to_owned(),
         identity_generation: account.auth_identity_generation,
         token_generation: account.token_refresh_generation,
@@ -562,6 +627,20 @@ pub(crate) async fn handle_subscription_throttle(
     );
     let until = super::super::grok::retry_after_until_ms(headers, now).unwrap_or(fallback);
     let until = bounded_upstream_rate_limit_until(now, until);
+    if provider_type == ProviderType::KiroOAuth {
+        if let Some(fence) = execution.quota_source_fence.as_ref() {
+            state
+                .mark_kiro_cooldown(
+                    account_id,
+                    fence,
+                    None,
+                    until,
+                    format!("Kiro subscription throttle classified as {class:?}"),
+                )
+                .await;
+        }
+        return true;
+    }
     state
         .mark_account_rate_limited_until_if_current(
             account_id,

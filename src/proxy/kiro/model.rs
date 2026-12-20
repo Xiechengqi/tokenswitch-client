@@ -34,6 +34,21 @@ pub(crate) struct KiroResolvedModel {
     pub context_window: u64,
     pub context_window_source: KiroCapabilitySource,
     pub reasoning_shape: KiroReasoningShape,
+    pub efforts: Option<Vec<String>>,
+}
+
+impl KiroResolvedModel {
+    pub(super) fn apply_capabilities(
+        &mut self,
+        caps: &crate::domain::providers::kiro::ModelCapabilities,
+    ) {
+        self.reasoning_shape = match caps.effort_field {
+            Some("reasoning") => KiroReasoningShape::ReasoningEffort,
+            Some("output_config") => KiroReasoningShape::ClaudeOutputConfig,
+            _ => return,
+        };
+        self.efforts = caps.reasoning_efforts.clone();
+    }
 }
 
 pub(crate) fn valid_model_id(model: &str) -> bool {
@@ -173,6 +188,7 @@ fn resolve_authorized_model(
         context_window,
         context_window_source,
         reasoning_shape,
+        efforts: None,
     }
 }
 
@@ -241,6 +257,14 @@ fn supports_claude_reasoning(model: &str) -> bool {
     )
 }
 
+pub(super) fn disabled(body: &Value) -> bool {
+    super::thinking_type(body) == Some("disabled")
+        || body
+            .pointer("/output_config/effort")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+}
+
 pub(crate) fn additional_request_fields(
     body: &Value,
     model: &KiroResolvedModel,
@@ -249,26 +273,48 @@ pub(crate) fn additional_request_fields(
     let explicit_effort = body
         .pointer("/output_config/effort")
         .and_then(Value::as_str);
-    let explicit_none = model.reasoning_shape == KiroReasoningShape::ReasoningEffort
-        && explicit_effort == Some("none");
-    if model.reasoning_shape == KiroReasoningShape::None
-        || (thinking_type == Some("disabled") && !explicit_none)
-    {
+    if disabled(body) {
+        let supports_none = model.efforts.as_ref().map_or_else(
+            || model.family == KiroModelFamily::Gpt,
+            |v| v.iter().any(|e| e == "none"),
+        );
+        if !supports_none || explicit_effort.is_none_or(|e| !e.trim().eq_ignore_ascii_case("none"))
+        {
+            return Ok(None);
+        }
+    }
+    if model.reasoning_shape == KiroReasoningShape::None {
         return Ok(None);
     }
     let normalized_model = model.upstream_model_id.to_ascii_lowercase();
-    if normalized_model == "claude-opus-4.6" && thinking_type != Some("adaptive") {
+    if model.efforts.is_none()
+        && normalized_model == "claude-opus-4.6"
+        && thinking_type != Some("adaptive")
+    {
         return Ok(None);
     }
     if !matches!(thinking_type, Some("adaptive" | "enabled")) && explicit_effort.is_none() {
         return Ok(None);
     }
-    let effort = normalize_effort(
-        explicit_effort
-            .or_else(|| effort_from_budget(body))
-            .unwrap_or("high"),
-        &normalized_model,
-    )?;
+    let raw = explicit_effort
+        .or_else(|| effort_from_budget(body))
+        .unwrap_or("high");
+    let effort = if let Some(allowed) = &model.efforts {
+        use crate::domain::providers::kiro::EFFORTS;
+        let requested = canonical_effort(raw)?;
+        let pos = EFFORTS
+            .iter()
+            .position(|e| *e == requested)
+            .ok_or("unsupported Kiro reasoning effort")?;
+        EFFORTS[..=pos]
+            .iter()
+            .rev()
+            .copied()
+            .find(|&e| (e != "none" || requested == "none") && allowed.iter().any(|s| s == e))
+            .ok_or("Kiro catalog does not support the requested reasoning effort")?
+    } else {
+        normalize_effort(raw, &normalized_model)?
+    };
     Ok(match model.reasoning_shape {
         KiroReasoningShape::ReasoningEffort => Some(serde_json::json!({
             "reasoning": { "effort": effort }
@@ -290,7 +336,7 @@ fn effort_from_budget(body: &Value) -> Option<&'static str> {
     })
 }
 
-fn normalize_effort(raw: &str, model: &str) -> Result<&'static str, &'static str> {
+pub(crate) fn canonical_effort(raw: &str) -> Result<&'static str, &'static str> {
     let effort = match raw.trim().to_ascii_lowercase().as_str() {
         "none" => "none",
         "low" => "low",
@@ -300,11 +346,13 @@ fn normalize_effort(raw: &str, model: &str) -> Result<&'static str, &'static str
         "max" => "max",
         _ => return Err("unsupported Kiro reasoning effort"),
     };
+    Ok(effort)
+}
+
+fn normalize_effort(raw: &str, model: &str) -> Result<&'static str, &'static str> {
+    let effort = canonical_effort(raw)?;
     if model == "grok-4.7" && matches!(effort, "max" | "xhigh") {
         return Ok("xhigh");
-    }
-    if effort == "none" && !model.starts_with("gpt-") {
-        return Ok("high");
     }
     let supports_xhigh = claude_55(model)
         || model.contains("opus-4.7")

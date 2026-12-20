@@ -15,6 +15,8 @@ use crate::domain::accounts::oauth::{
 use crate::domain::accounts::store::{Account, AccountRefreshUpdate, UpsertAccountInput};
 use crate::domain::providers::model::ProviderType;
 
+pub(crate) mod enterprise;
+
 const SOCIAL_AUTH_REGION: &str = "us-east-1";
 const SOCIAL_REFRESH_BASE: &str = "https://prod.us-east-1.auth.desktop.kiro.dev";
 const KIRO_SCOPES: &[&str] = &[
@@ -124,7 +126,11 @@ pub fn import_api_key(
             "kiro api key is required",
         ));
     }
-    if !key.starts_with("ksk_") {
+    if !key.starts_with("ksk_")
+        || key.len() <= 4
+        || key.len() > 8192
+        || key.bytes().any(|b| !b.is_ascii_graphic())
+    {
         return Err(AccountRefreshFailure::bad_request(
             "kiro api key must start with ksk_",
         ));
@@ -206,6 +212,77 @@ pub async fn import_validated_api_key(
     Ok(input)
 }
 
+/// Validate before publishing the replacement in AccountStore. API key import
+/// and refresh-only imports follow the same rules on all control-plane routes.
+pub(crate) async fn prepare_import(
+    http: &reqwest::Client,
+    input: &mut UpsertAccountInput,
+    now: i64,
+) -> Result<(), AccountRefreshFailure> {
+    if let Some(key) = input.api_key.as_deref().or_else(|| {
+        input
+            .access_token
+            .as_deref()
+            .filter(|v| v.trim().starts_with("ksk_"))
+    }) {
+        let region = input
+            .profile
+            .as_ref()
+            .and_then(|v| string_at(v, &["/runtimeRegion", "/apiRegion", "/region"]))
+            .or_else(|| {
+                input
+                    .raw
+                    .as_ref()
+                    .and_then(|v| string_at(v, &["/runtimeRegion", "/apiRegion", "/region"]))
+            });
+        let mut checked = import_validated_api_key(http, key, region.as_deref(), now).await?;
+        if input.id.is_some() {
+            checked.id = input.id.clone();
+        }
+        *input = checked;
+        return Ok(());
+    }
+    let account = crate::domain::accounts::store::AccountStore::default().upsert(input.clone());
+    if account_auth_kind(&account) == "api_key" {
+        return Err(AccountRefreshFailure::bad_request("invalid Kiro API key"));
+    }
+    if crate::domain::providers::kiro::resource_token(&account).is_some() {
+        return Ok(());
+    }
+    let update = refresh_kiro_account(http, &account, now, 0, &mut |_| Ok(())).await?;
+    if crate::domain::providers::kiro::is_enterprise_auth_method(account_auth_kind(&account)) {
+        let before = crate::domain::providers::kiro::runtime_identity_from_account(&account)
+            .map_err(|_| AccountRefreshFailure::bad_request("Invalid Kiro organization profile"))?;
+        let after = crate::domain::providers::kiro::operational_runtime_identity_from_values(
+            update.profile.as_ref(),
+            update.raw.as_ref(),
+        )
+        .map_err(|_| AccountRefreshFailure::bad_gateway("Missing Kiro organization profile"))?;
+        if after.profile_arn.is_none()
+            || (before.profile_arn.is_some() && before.profile_arn != after.profile_arn)
+        {
+            return Err(AccountRefreshFailure::bad_gateway(
+                "Kiro profile changed during import",
+            ));
+        }
+    }
+    input.access_token = update.access_token;
+    if update.refresh_token.is_some() {
+        input.refresh_token = update.refresh_token;
+    }
+    if update.id_token.is_some() {
+        input.id_token = update.id_token;
+    }
+    input.expires_at = update.expires_at;
+    input.profile = update.profile;
+    input.raw = update.raw;
+    input.email = update.email;
+    if let Some(scopes) = update.scopes {
+        input.scopes = scopes;
+    }
+    Ok(())
+}
+
 pub fn import_credentials_json(
     credentials: Value,
     now_ms: i64,
@@ -219,9 +296,19 @@ fn upsert_from_credentials_entry(
     entry: &Value,
     now_ms: i64,
 ) -> Result<UpsertAccountInput, AccountRefreshFailure> {
+    if string_at(
+        entry,
+        &["/kiroApiKey", "/kiro_api_key", "/apiKey", "/api_key"],
+    )
+    .is_some_and(|s| !s.starts_with("ksk_"))
+    {
+        return Err(AccountRefreshFailure::bad_request("invalid Kiro API key"));
+    }
     if let Some(api_key) = string_at(
         entry,
         &[
+            "/kiroApiKey",
+            "/kiro_api_key",
             "/apiKey",
             "/api_key",
             "/accessToken",
@@ -233,7 +320,7 @@ fn upsert_from_credentials_entry(
     {
         return import_api_key(
             &api_key,
-            string_at(entry, &["/apiRegion", "/region"]).as_deref(),
+            string_at(entry, &["/runtimeRegion", "/apiRegion", "/region"]).as_deref(),
             now_ms,
         );
     }
@@ -241,7 +328,7 @@ fn upsert_from_credentials_entry(
     let refresh_token = string_at(entry, &["/refreshToken", "/refresh_token"])
         .ok_or_else(|| AccountRefreshFailure::bad_request("Kiro credentials lack refreshToken"))?;
     let access_token = string_at(entry, &["/accessToken", "/access_token"])
-        .unwrap_or_else(|| refresh_token.clone());
+        .filter(|token| token != &refresh_token);
     let auth_region = normalize_region(
         string_at(entry, &["/authRegion", "/auth_region", "/region"])
             .as_deref()
@@ -263,13 +350,27 @@ fn upsert_from_credentials_entry(
         client_id.as_deref(),
         client_secret.as_deref(),
     );
+    if auth_method == "api_key" {
+        return Err(AccountRefreshFailure::bad_request(
+            "Kiro API key is missing or invalid",
+        ));
+    }
+    let issuer = string_at(entry, &["/issuerUrl", "/issuer_url"]);
+    let scopes = if auth_method == "external_idp" {
+        enterprise::scope_string(entry.get("scopes").or_else(|| entry.get("scope")))?
+    } else {
+        None
+    };
     if auth_method == "external_idp" {
+        if let Some(issuer) = &issuer {
+            validate_external_idp_endpoint(issuer)?;
+        }
         let endpoint = token_endpoint.as_deref().ok_or_else(|| {
             AccountRefreshFailure::bad_request(
                 "kiro external_idp credentials require tokenEndpoint",
             )
         })?;
-        validate_external_idp_endpoint(endpoint)?;
+        enterprise::validate_token_endpoint(issuer.as_deref(), endpoint)?;
         if client_id.as_deref().is_none_or(str::is_empty) {
             return Err(AccountRefreshFailure::bad_request(
                 "kiro external_idp credentials require clientId",
@@ -328,16 +429,18 @@ fn upsert_from_credentials_entry(
         id: Some(account_id.clone()),
         provider_type: ProviderType::KiroOAuth,
         email: email.clone(),
-        access_token: Some(access_token.clone()),
+        access_token,
         refresh_token: Some(refresh_token),
         id_token: string_at(entry, &["/idToken", "/id_token"]),
         token_type: Some("Bearer".to_string()),
         api_key: None,
         extra_headers: None,
-        scopes: KIRO_SCOPES
-            .iter()
-            .map(|scope| (*scope).to_string())
-            .collect(),
+        scopes: scopes.as_deref().map(split_scopes).unwrap_or_else(|| {
+            KIRO_SCOPES
+                .iter()
+                .map(|scope| (*scope).to_owned())
+                .collect()
+        }),
         profile: Some(json!({
             "accountId": account_id,
             "email": email,
@@ -349,6 +452,7 @@ fn upsert_from_credentials_entry(
             "profileProvenance": profile_provenance,
             "machineId": machine_id,
             "startUrl": start_url,
+            "issuerUrl": issuer,
             "authMethod": auth_method,
             "provider": provider,
         })),
@@ -359,6 +463,8 @@ fn upsert_from_credentials_entry(
             "clientSecret": client_secret,
             "clientSecretExpiresAt": client_secret_expires_at,
             "tokenEndpoint": token_endpoint,
+            "issuerUrl": issuer,
+            "scopes": scopes,
             "startUrl": start_url,
             "authRegion": auth_region,
             "runtimeRegion": runtime.runtime_region,
@@ -466,7 +572,8 @@ async fn refresh_with_method(
             .ok_or_else(|| {
                 AccountRefreshFailure::bad_request("kiro external_idp tokenEndpoint is required")
             })?;
-            validate_external_idp_endpoint(&token_endpoint)?;
+            let issuer = string_from_account(account, &["/issuerUrl", "/issuer_url"]);
+            enterprise::validate_token_endpoint(issuer.as_deref(), &token_endpoint)?;
             let client_id = string_from_account(account, &["/clientId", "/client_id"]);
             let client_secret = string_from_account(account, &["/clientSecret", "/client_secret"]);
             let mut form = vec![
@@ -476,20 +583,19 @@ async fn refresh_with_method(
             if let Some(client_id) = client_id {
                 form.push(("client_id", client_id));
             }
+            if let Some(scope) = string_from_account(account, &["/scopes", "/scope"]) {
+                form.push(("scope", scope));
+            }
             if let Some(client_secret) = client_secret {
                 form.push(("client_secret", client_secret));
             }
-            let response = http
+            let response = enterprise::client()?
                 .post(&token_endpoint)
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .form(&form)
                 .send()
                 .await
-                .map_err(|error| {
-                    AccountRefreshFailure::bad_gateway(format!(
-                        "kiro external_idp refresh failed: {error}"
-                    ))
-                })?;
+                .map_err(refresh_transport_failure)?;
             let raw = response_json(response, "kiro external_idp refresh").await?;
             let token = parse_token_response(raw.clone(), "kiro external_idp refresh")?;
             Ok(KiroRefreshResult {
@@ -532,11 +638,21 @@ where
     }
 
     let access_token = result.token.access_token.clone();
-    let refresh_token = result
+    let rotated = result
         .token
         .refresh_token
-        .clone()
-        .or_else(|| account.refresh_token.clone());
+        .filter(|token| !token.trim().is_empty());
+    let refresh_token = rotated.as_deref().or(account.refresh_token.as_deref());
+    if access_token.trim().is_empty()
+        || [account.refresh_token.as_deref(), refresh_token]
+            .into_iter()
+            .flatten()
+            .any(|s| s.trim() == access_token.trim())
+    {
+        return Err(AccountRefreshFailure::bad_gateway(
+            "Invalid Kiro access token response",
+        ));
+    }
     let auth_region_value = normalize_region(
         &string_from_account(account, &["/authRegion", "/auth_region", "/region"])
             .unwrap_or_else(|| DEFAULT_REGION.to_string()),
@@ -586,7 +702,7 @@ where
     .map_err(|error| AccountRefreshFailure::bad_request(error.to_string()))?;
     let mut runtime_region = runtime.runtime_region.clone();
     let machine_id = string_from_value(&raw, &["/machineId", "/machine_id"])
-        .or_else(|| refresh_token.as_deref().map(machine_id_from_refresh_token));
+        .or_else(|| refresh_token.map(machine_id_from_refresh_token));
     let token_email = result
         .token
         .extra
@@ -632,7 +748,7 @@ where
     let mut update = AccountRefreshUpdate {
         email,
         access_token: Some(access_token.clone()),
-        refresh_token: result.token.refresh_token.clone(),
+        refresh_token: rotated,
         id_token: result.token.id_token.clone(),
         token_type: Some(
             result
@@ -859,106 +975,95 @@ async fn post_json(
         .json(body)
         .send()
         .await
-        .map_err(|error| {
-            AccountRefreshFailure::bad_gateway(format!("kiro refresh failed: {error}"))
-        })?;
+        .map_err(refresh_transport_failure)?;
     response_json(response, "kiro refresh").await
 }
 
+fn refresh_transport_failure(error: reqwest::Error) -> AccountRefreshFailure {
+    let mut failure = AccountRefreshFailure::bad_gateway("Kiro refresh transport error");
+    if error.is_timeout() {
+        failure.status_code = 504;
+    }
+    failure
+}
+
 async fn response_json(
-    response: reqwest::Response,
+    mut response: reqwest::Response,
     context: &str,
 ) -> Result<Value, AccountRefreshFailure> {
     let status = response.status();
-    let body = response
-        .text()
-        .await
-        .unwrap_or_else(|_| format!("HTTP {status}"));
+    let retry_after_ms = super::refresh::parse_retry_after_ms(response.headers());
+    let bytes = crate::infra::http::read_response_body_limited(&mut response, 256 * 1024).await;
     if !status.is_success() {
+        let bytes = bytes.unwrap_or_default();
+        let body = String::from_utf8_lossy(&bytes);
         let kind = classify_kiro_refresh_error(status, &body);
         return Err(AccountRefreshFailure {
-            status_code: status.as_u16(),
+            status_code: if kind == OAuthErrorKind::InvalidGrant {
+                401
+            } else if status.is_redirection() {
+                502
+            } else {
+                status.as_u16()
+            },
             upstream_status: Some(status.as_u16()),
-            message: format!("{context} failed: {}", extract_error_message(&body)),
+            message: format!("{context} failed ({kind:?})"),
             kind,
             retryable: matches!(
                 kind,
                 OAuthErrorKind::Network
                     | OAuthErrorKind::RateLimited
                     | OAuthErrorKind::ExpiredToken
-            ) || status.is_server_error(),
-            retry_after_ms: None,
+            ),
+            retry_after_ms,
             immediate_relogin: kind == OAuthErrorKind::InvalidGrant
                 && invalid_grant_requires_immediate_relogin(&body),
             outcome_unknown: false,
             endpoint_fallback_safe: false,
         });
     }
-    serde_json::from_str(&body).map_err(|error| {
-        AccountRefreshFailure::parse(format!("{context} response is not valid JSON: {error}"))
-    })
+    let bytes = bytes.map_err(|_| {
+        AccountRefreshFailure::bad_gateway("Unreadable or oversized Kiro refresh response")
+    })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| AccountRefreshFailure::parse("Invalid Kiro refresh response"))
 }
 
 fn parse_token_response(
     raw: Value,
     context: &str,
 ) -> Result<OAuthTokenResponse, AccountRefreshFailure> {
-    serde_json::from_value(raw).map_err(|error| {
+    serde_json::from_value(raw).map_err(|_| {
         AccountRefreshFailure::parse(format!(
-            "{context} response is missing token fields: {error}"
+            "{context} response has missing or invalid token fields"
         ))
     })
 }
 
 fn classify_kiro_refresh_error(status: StatusCode, body: &str) -> OAuthErrorKind {
-    let lower = body.to_ascii_lowercase();
-    if lower.contains("invalid_grant") || lower.contains("invalid grant") {
-        OAuthErrorKind::InvalidGrant
-    } else if status == StatusCode::UNAUTHORIZED || lower.contains("expired") {
-        OAuthErrorKind::ExpiredToken
-    } else if status == StatusCode::TOO_MANY_REQUESTS {
-        OAuthErrorKind::RateLimited
-    } else {
-        OAuthErrorKind::Network
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return OAuthErrorKind::RateLimited;
     }
-}
-
-fn extract_error_message(body: &str) -> String {
-    let message = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("message")
-                .and_then(Value::as_str)
-                .or_else(|| value.get("error_description").and_then(Value::as_str))
-                .or_else(|| value.get("error").and_then(Value::as_str))
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| body.to_string());
-    crate::logging::mask_kiro_api_keys(&message)
+    if status.is_server_error() {
+        return OAuthErrorKind::Network;
+    }
+    let json = serde_json::from_str::<Value>(body).ok();
+    let code = json
+        .as_ref()
+        .and_then(|v| string_at(v, &["/error", "/code", "/error/code", "/__type"]))
+        .unwrap_or_else(|| body.trim().into());
+    match code.to_ascii_lowercase().as_str() {
+        "invalid_grant" | "invalid grant" | "invalidgrantexception" | "refresh_token_reused" => {
+            OAuthErrorKind::InvalidGrant
+        }
+        _ if status == StatusCode::UNAUTHORIZED => OAuthErrorKind::ExpiredToken,
+        _ if status == StatusCode::FORBIDDEN => OAuthErrorKind::AccessDenied,
+        _ => OAuthErrorKind::Network,
+    }
 }
 
 fn validate_external_idp_endpoint(url: &str) -> Result<(), AccountRefreshFailure> {
-    let parsed = reqwest::Url::parse(url).map_err(|error| {
-        AccountRefreshFailure::bad_request(format!(
-            "invalid kiro external_idp tokenEndpoint: {error}"
-        ))
-    })?;
-    let host = parsed.host_str().unwrap_or_default();
-    let allowed = parsed.scheme() == "https"
-        && (host == "login.microsoftonline.com"
-            || host == "login.microsoft.com"
-            || host == "login.windows.net"
-            || host.ends_with(".login.microsoftonline.com")
-            || host.ends_with(".login.microsoft.com")
-            || host.ends_with(".login.windows.net"));
-    if allowed {
-        Ok(())
-    } else {
-        Err(AccountRefreshFailure::bad_request(format!(
-            "kiro external_idp tokenEndpoint host is not allowed: {host}"
-        )))
-    }
+    enterprise::external_url(url).map(|_| ())
 }
 
 fn auth_region(account: &Account) -> Result<String, AccountRefreshFailure> {
@@ -1044,7 +1149,8 @@ fn normalize_auth_method(value: Option<&str>) -> String {
         }
         "iam_sso" | "iam-sso" | "idc" | "identity_center" => "idc".to_string(),
         "google" | "github" | "social" | "import" | "imported" => "social".to_string(),
-        "external-idp" | "externalidp" | "external_idp" | "entra" | "microsoft" => {
+        "external-idp" | "externalidp" | "external_idp" | "okta" | "entra" | "entra-id"
+        | "microsoft" | "azuread" | "azure" | "m365" | "office365" | "external" => {
             "external_idp".to_string()
         }
         "api-key" | "apikey" | "api_key" => KIRO_AUTH_METHOD_API_KEY.to_string(),
@@ -1138,7 +1244,12 @@ fn credential_entry_score(value: &Value) -> usize {
     if string_at(value, &["/accessToken", "/access_token"]).is_some() {
         score += 3;
     }
-    if string_at(value, &["/apiKey", "/api_key"]).is_some() {
+    if string_at(
+        value,
+        &["/kiroApiKey", "/kiro_api_key", "/apiKey", "/api_key"],
+    )
+    .is_some()
+    {
         score += 10;
     }
     if string_at(value, &["/clientId", "/client_id"]).is_some() {
@@ -1257,8 +1368,96 @@ fn _request_body_format_marker() -> OAuthRequestBodyFormat {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn refresh_only_import_never_authorizes_with_a_refresh_token() {
+        use axum::{routing::post, Json, Router};
+        let router = Router::new().route(
+            "/token",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["refreshToken"], "old-refresh");
+                Json(json!({"accessToken":"new-access","refreshToken":"rotated","expiresIn":3600}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut input = import_credentials_json(
+            json!({"refreshToken":"old-refresh","accessToken":"old-refresh"}),
+            123,
+        )
+        .unwrap();
+        assert!(input.access_token.is_none());
+        input.raw.as_mut().unwrap()["testOAuthTokenUrl"] = json!(endpoint);
+        let mut legacy =
+            crate::domain::accounts::store::AccountStore::default().upsert(input.clone());
+        legacy.access_token = legacy.refresh_token.clone();
+        assert!(crate::domain::providers::kiro::resource_token(&legacy).is_none());
+        assert!(crate::clients::oauth::refresh::account_needs_native_refresh(&legacy, 124));
+        prepare_import(&reqwest::Client::new(), &mut input, 125)
+            .await
+            .unwrap();
+        assert_eq!(input.access_token.as_deref(), Some("new-access"));
+        assert_eq!(input.refresh_token.as_deref(), Some("rotated"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn kiro_import_preserves_refresh_credentials_and_rejects_unresolved_profiles() {
+        use axum::{routing::post, Json, Router};
+        let router = Router::new().route(
+            "/token",
+            post(|| async {
+                Json(json!({"accessToken":"fresh","refreshToken":"  ","expiresIn":3600}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut input = import_credentials_json(json!({"refreshToken":"retained"}), 10).unwrap();
+        input.raw.as_mut().unwrap()["testOAuthTokenUrl"] = json!(endpoint);
+        let mut enterprise = input.clone();
+        enterprise.profile = Some(json!({"authMethod":"idc"}));
+        enterprise.raw = Some(json!({"authMethod":"idc","testOAuthTokenUrl":endpoint}));
+        let http = reqwest::Client::new();
+        prepare_import(&http, &mut input, 11).await.unwrap();
+        assert_eq!(input.refresh_token.as_deref(), Some("retained"));
+        assert!(prepare_import(&http, &mut enterprise, 11).await.is_err());
+        assert!(enterprise.access_token.is_none());
+        server.abort();
+        let err = parse_token_response(json!({"accessToken":"fresh","expiresIn":"secret"}), "Kiro")
+            .err()
+            .expect("malformed expiresIn");
+        assert!(!err.message.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn retry_after_survives_redacted_kiro_refresh_failure() {
+        let response = axum::http::Response::builder()
+            .status(429)
+            .header("retry-after", "7")
+            .body(reqwest::Body::from(
+                r#"{"error":"invalid_grant","message":"DO-NOT-EXPOSE"}"#,
+            ))
+            .unwrap();
+        let failure = response_json(reqwest::Response::from(response), "Kiro")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.status_code, 429);
+        assert_eq!(failure.retry_after_ms, Some(7000));
+        assert!(failure.retryable && !failure.immediate_relogin);
+        assert!(!failure.message.contains("DO-NOT-EXPOSE"));
+        assert!(
+            import_credentials_json(json!({"kiroApiKey":"bad","refreshToken":"other"}), 0).is_err()
+        );
+        for alias in ["kiroApiKey", "kiro_api_key"] {
+            let row = import_credentials_json(json!({(alias):"ksk_valid"}), 0).unwrap();
+            assert_eq!(row.api_key.as_deref(), Some("ksk_valid"));
+            assert!(row.refresh_token.is_none());
+        }
+    }
+
     #[test]
-    fn external_idp_endpoint_allows_only_microsoft_login_hosts() {
+    fn external_idp_endpoint_requires_a_trusted_host() {
         assert!(validate_external_idp_endpoint(
             "https://login.microsoftonline.com/common/oauth2/v2.0/token"
         )

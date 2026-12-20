@@ -3863,6 +3863,13 @@ pub(in crate::api) fn map_managed_auth_account(
             "kind": expiry_kind,
         }
     });
+    if account.provider_type == ProviderType::KiroOAuth {
+        summary["kiroOrganization"] =
+            json!(crate::domain::providers::kiro::is_enterprise_auth_method(
+                crate::clients::oauth::kiro::account_auth_kind(account)
+            ));
+        summary["requiresReauthorization"] = json!(account.needs_relogin);
+    }
     if account.provider_type == ProviderType::MuseOAuth {
         let now = crate::infra::time::now_ms() as i64;
         summary["museCredentials"] = json!({
@@ -4090,6 +4097,14 @@ pub(in crate::api) async fn web_managed_auth_start_login(
             ))
         }
         ProviderType::KiroOAuth => {
+            if args["kiroLoginProvider"] == "organization" {
+                return kiro_organization::start(
+                    &state,
+                    &headers,
+                    web_optional_string_any(args, &["accountId"]),
+                )
+                .await;
+            }
             let response = start_kiro_device_login(
                 State(state),
                 headers,

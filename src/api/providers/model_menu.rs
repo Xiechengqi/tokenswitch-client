@@ -733,7 +733,10 @@ async fn fetch_account_catalog(
             Ok(ModelMenuCatalog::observed(
                 models
                     .into_iter()
-                    .map(|m| ModelMenuItem::new(m.model_id, m.display_name))
+                    .map(|m| ModelMenuItem {
+                        kiro: Some(m.capabilities),
+                        ..ModelMenuItem::new(m.model_id, m.display_name)
+                    })
                     .collect(),
                 "kiro_list_available_models",
             ))

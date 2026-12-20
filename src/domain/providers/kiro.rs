@@ -2,9 +2,107 @@ use serde_json::Value;
 
 use crate::domain::accounts::store::Account;
 
+/// Only the bounded subset used by model discovery and generation is retained.
+#[derive(Default, Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_efforts: Option<Vec<String>>,
+    #[serde(skip)]
+    pub effort_field: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_multiplier: Option<serde_json::Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_unit: Option<String>,
+}
+
+pub(crate) const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+
+impl ModelCapabilities {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.rate_unit.as_ref().map_or(0, String::capacity)
+            + self.reasoning_efforts.as_ref().map_or(0, |v| {
+                v.capacity() * std::mem::size_of::<String>()
+                    + v.iter().map(String::capacity).sum::<usize>()
+            })
+    }
+}
+
+pub(crate) fn is_api_key(account: &Account) -> bool {
+    account.provider_type == super::model::ProviderType::KiroOAuth
+        && (account
+            .api_key
+            .as_deref()
+            .is_some_and(|k| k.trim().starts_with("ksk_"))
+            || [account.profile.as_ref(), account.raw.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|d| {
+                    ["/authMethod", "/auth_method", "/provider"]
+                        .iter()
+                        .any(|p| {
+                            d.pointer(p).and_then(Value::as_str).is_some_and(|s| {
+                                matches!(
+                                    s.trim().to_ascii_lowercase().as_str(),
+                                    "api_key" | "api-key" | "apikey"
+                                )
+                            })
+                        })
+                }))
+}
+
+/// Older JSON imports copied refreshToken into the missing accessToken slot.
+/// These values are never valid credentials for a resource endpoint.
+pub(crate) fn resource_token(account: &Account) -> Option<&str> {
+    if account.provider_type != super::model::ProviderType::KiroOAuth {
+        return account
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+    }
+    let secret = account.refresh_token.as_deref().map(str::trim);
+    account
+        .access_token
+        .as_deref()
+        .or(account.api_key.as_deref())
+        .map(str::trim)
+        .filter(|v| {
+            !v.is_empty() && (Some(*v) != secret || v.starts_with("ksk_") && is_api_key(account))
+        })
+}
+
 pub(crate) const DEFAULT_REGION: &str = "us-east-1";
 
 pub(crate) const DEFAULT_IDE_VERSION: &str = "2.3.0";
+
+/// Kiro also uses 403 for a rejected bearer. Permissions, profile selection
+/// and version retirement must never be interpreted as token expiration.
+pub(crate) fn rejected_bearer(body: &[u8]) -> bool {
+    const INVALID: &str = "The bearer token included in the request is invalid";
+    let exact = |s: &str| s.trim().trim_end_matches('.') == INVALID;
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        return [
+            "/reason",
+            "/code",
+            "/error/reason",
+            "/error/code",
+            "/__type",
+        ]
+        .iter()
+        .all(|p| {
+            v.pointer(p).is_none_or(|c| {
+                matches!(
+                    c.as_str(),
+                    Some("INVALID_BEARER_TOKEN" | "UnauthorizedException")
+                )
+            })
+        }) && ["/message", "/error/message"]
+            .iter()
+            .any(|p| v.pointer(p).and_then(Value::as_str).is_some_and(exact));
+    }
+    std::str::from_utf8(body).is_ok_and(exact)
+}
 
 pub(crate) fn retired_ide_version(status: u16, body: &[u8]) -> bool {
     if status != 403 {

@@ -27,6 +27,7 @@ pub(crate) use crate::domain::providers::kiro::{BUILDER_ID_PROFILE_ARN, SOCIAL_P
 
 #[derive(Debug, Clone, Default)]
 pub struct KiroDeviceFlowStore {
+    pub(crate) enterprise: BTreeMap<String, super::kiro::enterprise::Flow>,
     pending: BTreeMap<String, PendingKiroDeviceFlow>,
     pending_social: BTreeMap<String, PendingKiroSocialDeviceFlow>,
 }
@@ -44,6 +45,7 @@ impl KiroDeviceFlowStore {
 
     pub fn remove(&mut self, device_code: &str) {
         self.pending.remove(device_code);
+        self.enterprise.remove(device_code);
     }
 
     pub fn insert_social(

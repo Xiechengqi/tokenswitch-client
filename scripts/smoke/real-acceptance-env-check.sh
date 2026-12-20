@@ -347,7 +347,9 @@ if should_run "AB7"; then
   check_kiro_receipt_scope builder_id eu-central-1
   check_kiro_receipt_scope idc us-east-1
   check_kiro_receipt_scope idc eu-central-1
+  check_kiro_receipt_scope external_idp us-east-1
   check_kiro_receipt_scope social us-east-1
+  check_kiro_receipt_scope external_idp eu-central-1
   check_kiro_receipt_scope social eu-central-1
   check_kiro_receipt_scope api_key us-east-1
   check_kiro_receipt_scope api_key eu-central-1
@@ -396,7 +398,9 @@ if [[ -n "$EVIDENCE_FILE" ]]; then
   KIRO_BUILDER_ID_EU_CENTRAL_1_GATE_STATUS="$(kiro_gate_status builder_id eu-central-1)" \
   KIRO_IDC_US_EAST_1_GATE_STATUS="$(kiro_gate_status idc us-east-1)" \
   KIRO_IDC_EU_CENTRAL_1_GATE_STATUS="$(kiro_gate_status idc eu-central-1)" \
+  KIRO_EXTERNAL_IDP_US_EAST_1_GATE_STATUS="$(kiro_gate_status external_idp us-east-1)" \
   KIRO_SOCIAL_US_EAST_1_GATE_STATUS="$(kiro_gate_status social us-east-1)" \
+  KIRO_EXTERNAL_IDP_EU_CENTRAL_1_GATE_STATUS="$(kiro_gate_status external_idp eu-central-1)" \
   KIRO_SOCIAL_EU_CENTRAL_1_GATE_STATUS="$(kiro_gate_status social eu-central-1)" \
   KIRO_API_KEY_US_EAST_1_GATE_STATUS="$(kiro_gate_status api_key us-east-1)" \
   KIRO_API_KEY_EU_CENTRAL_1_GATE_STATUS="$(kiro_gate_status api_key eu-central-1)" \

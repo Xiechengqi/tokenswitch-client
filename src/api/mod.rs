@@ -13,6 +13,7 @@ pub(crate) mod edge;
 pub(crate) mod error;
 pub(in crate::api) mod events;
 pub(crate) mod invoke;
+mod kiro_organization;
 pub(in crate::api) mod logs;
 mod market_workspace;
 pub(in crate::api) mod models;
@@ -1883,12 +1884,16 @@ async fn unfiltered_models_in_store(
         let owned_by = model_owner(provider);
         for descriptor in &catalog.descriptors {
             data.push(OpenAiModel {
-                route_details: Default::default(),
+                route_details: ModelRouteDetails {
+                    rate_multiplier: descriptor.capabilities.rate_multiplier.clone(),
+                    rate_unit: descriptor.capabilities.rate_unit.clone(),
+                    ..Default::default()
+                },
                 gemini_methods: None,
                 id: descriptor.model_id.clone(),
                 object: "model",
                 owned_by: owned_by.clone(),
-                reasoning_efforts: None,
+                reasoning_efforts: descriptor.capabilities.reasoning_efforts.clone(),
                 input_modalities: descriptor.supported_input_types.as_ref().map(|types| {
                     types
                         .iter()

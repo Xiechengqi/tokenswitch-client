@@ -29,6 +29,7 @@ pub struct KiroModelCatalog {
     pub source: &'static str,
     pub stale: bool,
     pub fetched_at_ms: Option<i64>,
+    pub(crate) retry_after_ms: Option<i64>,
     pub(crate) failure_status: Option<reqwest::StatusCode>,
 }
 
@@ -140,6 +141,12 @@ struct AvailableModelsResponse {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AvailableModel {
+    #[serde(default)]
+    rate_multiplier: serde_json::Value,
+    #[serde(default)]
+    rate_unit: serde_json::Value,
+    #[serde(default)]
+    additional_model_request_fields_schema: serde_json::Value,
     model_id: String,
     #[serde(default, alias = "name")]
     model_name: Option<String>,
@@ -163,6 +170,8 @@ struct AvailableModelTokenLimits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KiroModelDescriptor {
+    #[serde(flatten)]
+    pub capabilities: crate::domain::providers::kiro::ModelCapabilities,
     pub model_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -199,6 +208,7 @@ pub(crate) struct ModelDiscoveryFailure {
     kind: ModelDiscoveryFailureKind,
     pub(crate) message: String,
     pub(crate) status: Option<reqwest::StatusCode>,
+    pub(crate) retry_after_ms: Option<i64>,
     pub(crate) later_page_failure: bool,
     retired_version: bool,
     profile_arn_compatibility_error: bool,
@@ -210,6 +220,7 @@ impl ModelDiscoveryFailure {
             kind: ModelDiscoveryFailureKind::Transient,
             message: message.into(),
             status: None,
+            retry_after_ms: None,
             later_page_failure: false,
             retired_version: false,
             profile_arn_compatibility_error: false,
@@ -221,6 +232,7 @@ impl ModelDiscoveryFailure {
             kind: ModelDiscoveryFailureKind::Unavailable,
             message: message.into(),
             status: None,
+            retry_after_ms: None,
             later_page_failure: false,
             retired_version: false,
             profile_arn_compatibility_error: false,
@@ -232,6 +244,7 @@ impl ModelDiscoveryFailure {
             kind: ModelDiscoveryFailureKind::Transient,
             message: message.into(),
             status: Some(status),
+            retry_after_ms: None,
             later_page_failure: false,
             retired_version: false,
             profile_arn_compatibility_error: false,
@@ -243,6 +256,7 @@ impl ModelDiscoveryFailure {
             kind: ModelDiscoveryFailureKind::Unavailable,
             message: message.into(),
             status: Some(status),
+            retry_after_ms: None,
             later_page_failure: false,
             retired_version: false,
             profile_arn_compatibility_error: false,
@@ -368,12 +382,7 @@ pub async fn model_catalog_scoped(
                 return unavailable_model_catalog("kiro_identity_unresolved");
             }
         };
-    let access_token = match account
-        .access_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-    {
+    let access_token = match crate::domain::providers::kiro::resource_token(account) {
         Some(access_token) => access_token,
         None => return unavailable_model_catalog("kiro_credential_unavailable"),
     };
@@ -441,6 +450,7 @@ pub async fn model_catalog_scoped(
                 stale: false,
                 fetched_at_ms: Some(now),
                 failure_status: None,
+                retry_after_ms: None,
             }
         }
         Err(error) if error.kind == ModelDiscoveryFailureKind::Unavailable => {
@@ -459,10 +469,12 @@ pub async fn model_catalog_scoped(
         Err(error) => {
             tracing::warn!(account_id = %account.id, error = %error, "Kiro model discovery failed transiently");
             cached_catalog(&cache_key, true).await.unwrap_or_else(|| {
-                unavailable_model_catalog_with_status(
+                let mut failed = unavailable_model_catalog_with_status(
                     "kiro_model_discovery_transient_without_cache",
                     error.status,
-                )
+                );
+                failed.retry_after_ms = error.retry_after_ms;
+                failed
             })
         }
     }
@@ -482,6 +494,7 @@ async fn cached_catalog(key: &ModelCacheKey, stale: bool) -> Option<KiroModelCat
         stale: now.saturating_sub(cached.fetched_at_ms) >= MODEL_CACHE_TTL_MS,
         fetched_at_ms: Some(cached.fetched_at_ms),
         failure_status: None,
+        retry_after_ms: None,
     })
 }
 
@@ -529,6 +542,7 @@ pub fn static_model_catalog(source: &'static str) -> KiroModelCatalog {
     let descriptors = crate::domain::providers::kiro::STATIC_MODEL_IDS
         .iter()
         .map(|model_id| KiroModelDescriptor {
+            capabilities: Default::default(),
             model_id: (*model_id).to_string(),
             display_name: None,
             description: None,
@@ -543,6 +557,7 @@ pub fn static_model_catalog(source: &'static str) -> KiroModelCatalog {
         stale: true,
         fetched_at_ms: None,
         failure_status: None,
+        retry_after_ms: None,
     }
 }
 
@@ -560,6 +575,7 @@ fn unavailable_model_catalog_with_status(
         stale: false,
         fetched_at_ms: None,
         failure_status,
+        retry_after_ms: None,
     }
 }
 
@@ -690,16 +706,12 @@ pub(crate) async fn fetch_account_models(
     };
     let identity = operational_runtime_identity_from_account(account)
         .map_err(|_| ModelDiscoveryFailure::unavailable("Kiro account identity is unavailable"))?;
-    let token = account
-        .access_token
-        .as_deref()
-        .filter(|token| !token.trim().is_empty())
-        .ok_or_else(|| {
-            ModelDiscoveryFailure::unavailable_with_status(
-                "Kiro access token is unavailable",
-                reqwest::StatusCode::UNAUTHORIZED,
-            )
-        })?;
+    let token = crate::domain::providers::kiro::resource_token(account).ok_or_else(|| {
+        ModelDiscoveryFailure::unavailable_with_status(
+            "Kiro access token is unavailable",
+            reqwest::StatusCode::UNAUTHORIZED,
+        )
+    })?;
     let domain = KiroApiDomain::configured()
         .map_err(|_| ModelDiscoveryFailure::unavailable("invalid Kiro API domain"))?;
     let endpoint = (domain == KiroApiDomain::Kiro).then(|| {
@@ -827,6 +839,14 @@ async fn read_models_pages(
                     )
                 });
             }
+            if status == reqwest::StatusCode::FORBIDDEN
+                && crate::domain::providers::kiro::rejected_bearer(&bytes)
+            {
+                return Err(ModelDiscoveryFailure::unavailable_with_status(
+                    "Kiro bearer rejected",
+                    reqwest::StatusCode::UNAUTHORIZED,
+                ));
+            }
             let message = format!("Kiro catalog page returned {status}");
             let failure = if status.is_server_error()
                 || matches!(
@@ -839,6 +859,7 @@ async fn read_models_pages(
             };
             return Err(ModelDiscoveryFailure {
                 later_page_failure: page > 0,
+                retry_after_ms: super::refresh::parse_retry_after_ms(response.headers()),
                 ..failure.with_profile_arn_compatibility_error(
                     page == 0 && profile_arn_compatibility_error(status, &bytes),
                 )
@@ -884,10 +905,51 @@ async fn read_models_pages(
     ))
 }
 
+fn model_capabilities(model: &AvailableModel) -> crate::domain::providers::kiro::ModelCapabilities {
+    use crate::domain::providers::kiro::{ModelCapabilities, EFFORTS};
+    let mut caps = ModelCapabilities {
+        rate_multiplier: model
+            .rate_multiplier
+            .as_number()
+            .filter(|n| n.as_f64().is_some_and(|n| (0.0..=1_000_000.0).contains(&n)))
+            .cloned(),
+        rate_unit: model
+            .rate_unit
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+            .map(str::to_owned),
+        ..Default::default()
+    };
+    let schema = &model.additional_model_request_fields_schema;
+    for field in ["output_config", "reasoning"] {
+        let Some(values) = schema
+            .get("properties")
+            .and_then(|v| v.get(field))
+            .and_then(|v| v.pointer("/properties/effort/enum"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        let supported: Vec<_> = EFFORTS
+            .iter()
+            .filter(|&&s| values.iter().any(|v| v.as_str() == Some(s)))
+            .map(|s| s.to_string())
+            .collect();
+        if !supported.is_empty() {
+            caps.effort_field = Some(field);
+            caps.reasoning_efforts = Some(supported);
+            break;
+        }
+    }
+    caps
+}
+
 fn model_descriptors(models: Vec<AvailableModel>) -> impl Iterator<Item = KiroModelDescriptor> {
     models.into_iter().filter_map(|model| {
         let model_id = model.model_id.trim().to_string();
         valid_model_id(&model_id).then(|| KiroModelDescriptor {
+            capabilities: model_capabilities(&model),
             model_id,
             display_name: clean_optional(model.model_name),
             supported_input_types: model.supported_input_types.map(|types| {
@@ -988,6 +1050,22 @@ fn valid_model_id(model: &str) -> bool {
 }
 
 fn merge_descriptor(target: &mut KiroModelDescriptor, source: &KiroModelDescriptor) {
+    let caps = &mut target.capabilities;
+    let other = &source.capabilities;
+    if let Some(allowed) = &other.reasoning_efforts {
+        if let Some(current) = &mut caps.reasoning_efforts {
+            current.retain(|e| caps.effort_field == other.effort_field && allowed.contains(e));
+        } else {
+            caps.reasoning_efforts = Some(allowed.clone());
+            caps.effort_field = other.effort_field;
+        }
+    }
+    if (caps.rate_multiplier.as_ref(), caps.rate_unit.as_ref())
+        != (other.rate_multiplier.as_ref(), other.rate_unit.as_ref())
+    {
+        caps.rate_multiplier = None;
+        caps.rate_unit = None;
+    }
     if source.model_id < target.model_id {
         target.model_id.clone_from(&source.model_id);
     }
@@ -1067,6 +1145,37 @@ mod tests {
 
     const WIRE_PROTOCOL_JSON: &str =
         include_str!("../../../assets/contract/kiro-wire-protocol.json");
+
+    #[test]
+    fn kiro_catalog_limits_dynamic_efforts_and_rates() {
+        let page:AvailableModelsResponse=serde_json::from_value(serde_json::json!({"models":[
+            {"modelId":"future","rateMultiplier":0.25,"rateUnit":"credit","additionalModelRequestFieldsSchema":{
+                "properties":{"output_config":{"properties":{"effort":{"enum":["high","unsafe","low","low",null]}}}}}},
+            {"modelId":"other","rateMultiplier":-1,"rateUnit":[],"additionalModelRequestFieldsSchema":{"properties":{"reasoning":{"properties":{"effort":{"enum":["medium","low"]}}}}}},
+            {"modelId":"unconfirmed","additionalModelRequestFieldsSchema":false}
+        ]})).unwrap();
+        let mut rows = model_descriptors(page.models);
+        let mut first = rows.next().unwrap();
+        let visible = serde_json::to_value(&first).unwrap();
+        assert_eq!(
+            visible["reasoningEfforts"],
+            serde_json::json!(["low", "high"])
+        );
+        assert_eq!(visible["rateMultiplier"], 0.25);
+        assert_eq!(visible["rateUnit"], "credit");
+        assert!(visible.get("additionalModelRequestFieldsSchema").is_none());
+        let second = rows.next().unwrap();
+        assert!(second.capabilities.rate_multiplier.is_none());
+        assert_eq!(second.capabilities.effort_field, Some("reasoning"));
+        merge_descriptor(&mut first, &second);
+        assert!(first.capabilities.reasoning_efforts.unwrap().is_empty());
+        assert!(rows
+            .next()
+            .unwrap()
+            .capabilities
+            .reasoning_efforts
+            .is_none());
+    }
 
     #[tokio::test]
     async fn kiro_model_menu_paginates_and_rejects_repeated_tokens_and_failed_pages() {
@@ -1174,6 +1283,7 @@ mod tests {
     #[test]
     fn duplicate_descriptors_merge_deterministically_and_conservatively() {
         let mut first = KiroModelDescriptor {
+            capabilities: Default::default(),
             model_id: "Model-A".to_string(),
             display_name: Some("A".to_string()),
             description: None,
@@ -1182,6 +1292,7 @@ mod tests {
             max_output_tokens: None,
         };
         let second = KiroModelDescriptor {
+            capabilities: Default::default(),
             model_id: "model-a".to_string(),
             display_name: Some("Model A".to_string()),
             description: Some("complete description".to_string()),
@@ -2187,6 +2298,7 @@ mod tests {
             runtime_region: identity.runtime_region,
         };
         let descriptor = KiroModelDescriptor {
+            capabilities: Default::default(),
             model_id: "expired-model".to_string(),
             display_name: None,
             description: None,

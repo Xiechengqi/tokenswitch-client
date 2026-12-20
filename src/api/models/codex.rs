@@ -389,9 +389,8 @@ fn catalog_entries(
     }
     let target = fixed.map(|name| match product {
         ProviderType::GrokOAuth => normalize_grok_model(name),
-        ProviderType::AmazonQOAuth | ProviderType::KiroOAuth => {
-            proxy::kiro::resolve_model(name).unwrap_or_default()
-        }
+        ProviderType::KiroOAuth => proxy::kiro::kiro_model_id(name).unwrap_or_default(),
+        ProviderType::AmazonQOAuth => proxy::kiro::resolve_model(name).unwrap_or_default(),
         _ => name.to_owned(),
     });
     let mut rows = Entries::new();

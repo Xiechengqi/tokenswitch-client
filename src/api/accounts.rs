@@ -298,23 +298,27 @@ pub(in crate::api) async fn import_kiro_api_key(
     Json(input): Json<ImportKiroApiKeyRequest>,
 ) -> Result<Json<ImportKiroCredentialsResponse>, ApiError> {
     require_session(&state, &headers).await?;
-    let http_client = state.http_client().await;
-    let upsert = crate::clients::oauth::kiro::import_validated_api_key(
-        &http_client,
+    let upsert = crate::clients::oauth::kiro::import_api_key(
         &input.api_key,
         input.region.as_deref(),
         now_ms() as i64,
     )
-    .await
     .map_err(account_refresh_api_error)?;
     import_kiro_upsert(state, upsert, Some("api_key".to_string())).await
 }
 
 async fn import_kiro_upsert(
     state: ServerState,
-    upsert: UpsertAccountInput,
+    mut upsert: UpsertAccountInput,
     source: Option<String>,
 ) -> Result<Json<ImportKiroCredentialsResponse>, ApiError> {
+    crate::clients::oauth::kiro::prepare_import(
+        &state.http_client().await,
+        &mut upsert,
+        now_ms() as i64,
+    )
+    .await
+    .map_err(account_refresh_api_error)?;
     let managed_auth_operation = state.lock_managed_auth_operations().await;
     let account = state
         .try_mutate_accounts_immediate(|store| {
@@ -3444,6 +3448,15 @@ async fn verify_and_mark_managed_account_input(
         .ensure_active()
         .map_err(ApiError::bad_request)?;
     match input.provider_type {
+        ProviderType::KiroOAuth => {
+            crate::clients::oauth::kiro::prepare_import(
+                &state.http_client().await,
+                input,
+                now_ms() as i64,
+            )
+            .await
+            .map_err(account_refresh_api_error)?;
+        }
         ProviderType::DevinOAuth => {
             return Err(ApiError::bad_request(
                 "Use the Devin authorization or session import flow",
@@ -4539,6 +4552,72 @@ mod tests {
             )),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn kiro_organization_managed_login_is_principal_bound_and_single_use() {
+        use tower::ServiceExt;
+        let state = account_api_test_state_with_port("kiro-organization", 9911);
+        for token in ["kiro-first", "kiro-second"] {
+            state
+                .push_session(crate::state::Session {
+                    token: token.into(),
+                })
+                .await;
+        }
+        let invoke = |token: &str, cmd: &str, args: Value| {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/web-api/invoke/{cmd}"))
+                .header("host", "127.0.0.1:9911")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::from(args.to_string()))
+                .unwrap();
+            crate::api::app_router(state.clone()).oneshot(request)
+        };
+        let start = invoke(
+            "kiro-first",
+            "auth_start_login",
+            json!({"authProvider":"kiro_oauth","kiroLoginProvider":"organization"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(start.status(), StatusCode::OK);
+        let value: Value = serde_json::from_slice(
+            &axum::body::to_bytes(start.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["stage"], "portal");
+        let args = json!({"authProvider":"kiro_oauth","deviceCode":value["device_code"],"callbackUrl":"http://localhost:3128/signin/callback?state=wrong&code=sample-secret"});
+        let submit = "auth_submit_oauth_code";
+        // Local sessions share one owner. A different Router principal must not
+        // consume that owner's flow, even if it knows the device code.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-tokenswitch-web-user-email",
+            "other@example.com".parse().unwrap(),
+        );
+        let other = crate::api::kiro_organization::advance(
+            &state,
+            &headers,
+            value["device_code"].as_str().unwrap(),
+            args["callbackUrl"].as_str().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(other.status, StatusCode::UNAUTHORIZED);
+        let bad = invoke("kiro-second", submit, args.clone()).await.unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(bad.into_body(), 16384).await.unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("sample-secret"));
+        assert_eq!(
+            invoke("kiro-first", submit, args).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(state.accounts_snapshot().await.accounts.is_empty());
     }
 
     #[test]

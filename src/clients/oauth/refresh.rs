@@ -198,6 +198,9 @@ pub fn provider_native_refresh_available(provider_type: ProviderType) -> bool {
 }
 
 pub fn account_has_refresh_token(account: &Account) -> bool {
+    if crate::domain::providers::kiro::is_api_key(account) {
+        return false;
+    }
     if account.provider_type == ProviderType::MuseOAuth {
         return super::muse::device_token(account).is_some();
     }
@@ -224,6 +227,8 @@ pub fn account_needs_native_refresh(account: &Account, now_ms: i64) -> bool {
             .access_token
             .as_deref()
             .is_none_or(|value| value.trim().is_empty())
+            || (account.provider_type == ProviderType::KiroOAuth
+                && crate::domain::providers::kiro::resource_token(account).is_none())
             || token_expires_soon(account, now_ms)
             || crate::domain::codebuddy::codebuddy_session_refresh_due(account, now_ms))
 }

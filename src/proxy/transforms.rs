@@ -1386,7 +1386,7 @@ fn openai_chat_to_anthropic_with_policy(
         &["max_completion_tokens", "max_tokens", "max_output_tokens"],
     );
     apply_openai_reasoning_to_anthropic(input, &mut output, thinking_history_is_valid, target)?;
-    apply_openai_tool_controls_to_anthropic(input, &mut output, None)?;
+    apply_openai_tool_controls_to_anthropic(input, &mut output, None, target)?;
     if let Some(format) = native_format {
         output.entry("output_config").or_insert_with(|| json!({}))["format"] = format;
     }
@@ -1586,7 +1586,7 @@ fn openai_responses_to_anthropic_with_policy(
     let thinking_history_is_valid = trailing_turn_supports_thinking(&messages, fable_tool_turn);
     output.insert("messages".to_string(), Value::Array(messages));
     apply_openai_reasoning_to_anthropic(input, &mut output, thinking_history_is_valid, target)?;
-    apply_openai_tool_controls_to_anthropic(input, &mut output, Some(&tool_context))?;
+    apply_openai_tool_controls_to_anthropic(input, &mut output, Some(&tool_context), target)?;
     if let Some(format) = native_format {
         output.entry("output_config").or_insert_with(|| json!({}))["format"] = format;
     }
@@ -7546,6 +7546,7 @@ fn apply_openai_tool_controls_to_anthropic(
     input: &Value,
     output: &mut Map<String, Value>,
     tool_context: Option<&ResponsesToolContext>,
+    target: AnthropicTarget,
 ) -> Result<(), TransformError> {
     let has_tools = output
         .get("tools")
@@ -7572,7 +7573,7 @@ fn apply_openai_tool_controls_to_anthropic(
                 .and_then(Value::as_str),
             Some("enabled" | "adaptive")
         );
-        if forced && thinking_enabled {
+        if forced && thinking_enabled && target != AnthropicTarget::Kiro {
             let model = output
                 .get("model")
                 .and_then(Value::as_str)

@@ -28,12 +28,16 @@ async fn kiro_catalog_recovery_rebinds_text_and_image_and_spends_one_refresh() {
                     )
                     .into_response(),
                     "/models" if token == "Bearer fresh" => axum::Json(
-                        json!({"models":[{"modelId":"claude-sonnet-4.8","maxInputTokens":123456}]}),
+                        json!({"models":[{"modelId":"claude-sonnet-4.8","tokenLimits":{"maxInputTokens":123456}}]}),
                     )
                     .into_response(),
                     "/models" => StatusCode::UNAUTHORIZED.into_response(),
                     _ if reject => StatusCode::UNAUTHORIZED.into_response(),
-                    _ => Response::new(Body::from(kiro_text_eventstream("done"))),
+                    _ => {
+                        let mut frames=kiro::fixture_event_frame("contextUsageEvent",&json!({"contextUsagePercentage":10.0}));
+                        frames.extend(kiro_text_eventstream("done"));
+                        Response::new(Body::from(frames))
+                    },
                 }
             }
         });
@@ -72,6 +76,11 @@ async fn kiro_catalog_recovery_rebinds_text_and_image_and_spends_one_refresh() {
                 StatusCode::OK
             }
         );
+        if !reject {
+            let message: Value =
+                serde_json::from_slice(&collect_response_body(result).await).unwrap();
+            assert_eq!(message["usage"]["input_tokens"], 12345);
+        }
         let seen = hits.lock().unwrap();
         assert_eq!(
             seen.iter().filter(|(path, _)| path == "/token").count(),
@@ -511,4 +520,194 @@ async fn kiro_feature_scope_rejects_recreated_account_before_any_later_round() {
         attempts.check_account(&accounts, id).unwrap_err().status,
         StatusCode::CONFLICT
     );
+}
+
+#[tokio::test]
+async fn kiro_invalid_bearer_is_recovered_once_and_old_rejections_are_coalesced() {
+    for (reason, recover) in [
+        ("UnauthorizedException", true),
+        ("AccessDeniedException", false),
+        ("FEATURE_NOT_SUPPORTED", false),
+    ] {
+        let tokens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = tokens.clone();
+        let app=axum::Router::new().fallback(move |uri:axum::http::Uri,headers:HeaderMap|{
+            let requests=requests.clone();
+            async move {
+                if uri.path()=="/token"{
+                    requests.fetch_add(1,Ordering::SeqCst);
+                    return axum::Json(json!({"accessToken":"fresh","refreshToken":"rotated","expiresIn":3600})).into_response();
+                }
+                if headers["authorization"]=="Bearer fresh" {
+                    return Response::new(Body::from(kiro_text_eventstream("done")));
+                }
+                (StatusCode::FORBIDDEN,axum::Json(json!({"code":reason,"message":"The bearer token included in the request is invalid."}))).into_response()
+            }
+        });
+        let (url, server) = kiro_loopback(app).await;
+        let name = format!("kiro-bearer-{reason}");
+        let state = forwarder_test_state(&name);
+        let provider =
+            install_kiro_test_provider(&state, &name, url.clone(), format!("{url}/token")).await;
+        let accounts = state.accounts_snapshot().await;
+        let id = format!("{name}-account");
+        let original = accounts
+            .find_for_provider(ProviderType::KiroOAuth, Some(&id))
+            .unwrap();
+        let route = ProxyRoute::ClaudeMessages;
+        let result = forward_for_test_surface(
+            state.clone(),
+            route,
+            provider,
+            None,
+            HeaderMap::new(),
+            kiro_core03_body(route, "claude-sonnet-4-8", false),
+        )
+        .await;
+        assert_eq!(
+            result.as_ref().is_ok_and(|r| r.status().is_success()),
+            recover
+        );
+        if recover {
+            state
+                .refresh_rejected_kiro_credential(
+                    &id,
+                    original.auth_identity_generation,
+                    accounts.account_incarnation(&id).unwrap(),
+                    original.token_refresh_generation,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(tokens.load(Ordering::SeqCst), usize::from(recover));
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn kiro_live_catalog_rejects_unsupported_input_and_limits_before_generation() {
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let outbound = sent.clone();
+    let app=axum::Router::new().fallback(move |uri:axum::http::Uri,body:Bytes|{
+        let outbound=outbound.clone();
+        async move {
+            if uri.path()=="/models" {
+                return axum::Json(json!({"models":[{"modelId":"claude-sonnet-5.5","supportedInputTypes":["TEXT"],"tokenLimits":{"maxOutputTokens":128},
+                    "additionalModelRequestFieldsSchema":{"properties":{"output_config":{"properties":{"effort":{"enum":["low","medium"]}}}}}}]})).into_response();
+            }
+            outbound.fetch_add(1,Ordering::SeqCst);
+            let value:Value=serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["additionalModelRequestFields"]["output_config"]["effort"],"medium");
+            Response::new(Body::from(kiro_text_eventstream("done")))
+        }
+    });
+    let (url, server) = kiro_loopback(app).await;
+    let name = "kiro-live-limits";
+    let state = forwarder_test_state(name);
+    let provider =
+        install_kiro_test_provider(&state, name, url.clone(), format!("{url}/token")).await;
+    let mut providers = state.providers_snapshot().await;
+    providers.providers[0].provider.settings_config["testKiroModelsUrl"] =
+        json!(format!("{url}/models"));
+    providers.providers[0].provider.settings_config["modelMapping"] =
+        json!({"mode":"single","upstreamModel":"claude-sonnet-5.5-thinking"});
+    providers
+        .rebuild_runtime_index(&state.accounts_snapshot().await)
+        .unwrap();
+    state.replace_provider_store_for_test(providers).await;
+    for (max, image, ok) in [
+        (0, false, false),
+        (129, false, false),
+        (50, true, false),
+        (128, false, true),
+    ] {
+        let mut body = json!({"model":"claude-sonnet-5.5-thinking","max_tokens":max,"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hello"}]});
+        if image {
+            body["messages"][0]["content"] = json!([{"type":"image","source":{"type":"base64","media_type":"image/png","data":"bad"}}]);
+        }
+        let res = forward_for_test_surface(
+            state.clone(),
+            ProxyRoute::ClaudeMessages,
+            provider.clone(),
+            None,
+            HeaderMap::new(),
+            Bytes::from(body.to_string()),
+        )
+        .await;
+        if ok {
+            assert_eq!(res.unwrap().status(), StatusCode::OK);
+        } else {
+            let err = res.unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            if image {
+                assert!(err.message.contains("image input"), "{}", err.message);
+            }
+        }
+    }
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    let usage = state.usage_snapshot().await;
+    assert!(usage.logs.iter().any(
+        |log| log.requested_reasoning_effort.as_deref() == Some("high")
+            && log.effective_reasoning_effort.as_deref() == Some("medium")
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn kiro_buffered_first_frame_and_idle_timeouts_retain_only_verified_usage() {
+    for (observed, hosted) in [(false, false), (true, false), (true, true)] {
+        let app=axum::Router::new().fallback(move ||async move{
+            let stream=async_stream::stream! {
+                let bytes=kiro::fixture_event_frame("metadataEvent",&json!({"tokenUsage":{"inputTokens":12,"outputTokens":3}}));
+                if observed {yield Ok::<_,std::convert::Infallible>(Bytes::from(bytes.clone()));}
+                for b in bytes {
+                    yield Ok(Bytes::from(vec![b]));
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            Response::new(Body::from_stream(stream))
+        });
+        let (url, server) = kiro_loopback(app).await;
+        let name = format!("kiro-buffered-idle-{observed}-{hosted}");
+        let state = forwarder_test_state(&name);
+        let provider =
+            install_kiro_test_provider(&state, &name, url, "http://127.0.0.1:9/token".into()).await;
+        set_kiro_test_stream_timeouts(
+            &state,
+            AppKind::Claude,
+            &provider,
+            if observed { 2000 } else { 250 },
+            250,
+        )
+        .await;
+        let mut body =
+            json!({"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"hello"}]});
+        if hosted {
+            body["tools"] = json!([{"type":"web_search_20250305","name":"web_search"}]);
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            forward_for_test_surface(
+                state.clone(),
+                ProxyRoute::ClaudeMessages,
+                provider,
+                None,
+                HeaderMap::new(),
+                Bytes::from(body.to_string()),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().status, StatusCode::GATEWAY_TIMEOUT);
+        let usage = state.usage_snapshot().await;
+        assert_eq!(
+            usage
+                .logs
+                .iter()
+                .filter(|row| row.total_tokens == Some(15))
+                .count(),
+            usize::from(observed)
+        );
+        server.abort();
+    }
 }

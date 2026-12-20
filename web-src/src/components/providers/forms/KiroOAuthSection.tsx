@@ -31,6 +31,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { KiroOrganizationLogin } from "./KiroOrganizationLogin";
 import { useKiroOauth } from "./hooks/useKiroOauth";
 import { copyText } from "@/lib/clipboard";
 import { authApi } from "@/lib/api";
@@ -86,6 +87,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
     migrationError,
     addAccount,
     addSocialAccount,
+    addIdcAccount,
     cancelAuth,
     logoutAsync,
     removeAccountAsync,
@@ -364,6 +366,18 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
         <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
           {migrationError}
         </div>
+      )}
+
+      {pollingState === "idle" && (
+        <KiroOrganizationLogin
+          disabled={isAddingAccount || isImporting}
+          selected={accounts.find((a) => a.kiroOrganization && a.id === (selectedAccountId || defaultAccountId))}
+          onDevice={addIdcAccount}
+          onComplete={async (id) => {
+            await invalidateAccountViews();
+            onAccountSelect?.(id);
+          }}
+        />
       )}
 
       {!hasAnyAccount && pollingState === "idle" && (

@@ -9,6 +9,7 @@ import type {
   QoderSite,
   CodeBuddySite,
 } from "@/lib/api";
+import type { KiroIdcSettings } from "@/lib/api/auth";
 import { oauthQuotaRootKey } from "@/lib/query/oauthQuotaKeys";
 
 type PollingState = "idle" | "polling" | "success" | "error";
@@ -17,6 +18,7 @@ interface ManagedAuthStartParams {
   operationGeneration: number;
   oauthFlowMode?: "web_paste" | "localhost" | "cli" | "cli_manual" | "device";
   kiroLoginProvider?: "google" | "github" | null;
+  kiroIdc?: KiroIdcSettings;
   qoderSite?: QoderSite | null;
   codeBuddySite?: CodeBuddySite | null;
   accountId?: string | null;
@@ -130,17 +132,15 @@ export function useManagedAuth(
   }, [stopPolling]);
 
   const startLoginMutation = useMutation({
-    mutationFn: (params: ManagedAuthStartParams) =>
-      authApi.authStartLogin(
-        authProvider,
-        githubDomain,
-        params.oauthFlowMode,
-        params.kiroLoginProvider,
-        params.qoderSite,
-        params.codeBuddySite,
-        params.accountId,
-        ...(params.authIdentityGeneration == null ? [] : [params.authIdentityGeneration]),
-      ),
+    mutationFn: (params: ManagedAuthStartParams) => {
+      const args: Parameters<typeof authApi.authStartLogin> = [
+        authProvider, githubDomain, params.oauthFlowMode, params.kiroLoginProvider,
+        params.qoderSite, params.codeBuddySite, params.accountId,
+      ];
+      if (params.authIdentityGeneration != null) args[7] = params.authIdentityGeneration;
+      if (params.kiroIdc) args[8] = params.kiroIdc;
+      return authApi.authStartLogin(...args);
+    },
     onSuccess: async (response, params) => {
       const generation = params.operationGeneration;
       if (!isCurrentOperation(generation)) {
@@ -387,6 +387,7 @@ export function useManagedAuth(
         "web_paste" | "localhost" | "cli" | "cli_manual" | "device",
       options?: {
         kiroLoginProvider?: "google" | "github" | null;
+        kiroIdc?: KiroIdcSettings;
         qoderSite?: QoderSite | null;
         codeBuddySite?: CodeBuddySite | null;
         accountId?: string | null;
@@ -406,6 +407,7 @@ export function useManagedAuth(
         operationGeneration,
         oauthFlowMode,
         kiroLoginProvider: options?.kiroLoginProvider,
+        kiroIdc: options?.kiroIdc,
         qoderSite: options?.qoderSite,
         codeBuddySite: options?.codeBuddySite,
         accountId: options?.accountId,

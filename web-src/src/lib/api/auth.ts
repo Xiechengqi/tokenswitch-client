@@ -71,6 +71,7 @@ export interface DeepSeekAccountStatus {
 }
 
 export interface ManagedAuthAccount {
+  kiroOrganization?: boolean;
   entitlementStatus?: string | null;
   museCredentials?: {
     canInfer: boolean;
@@ -346,6 +347,28 @@ export function localCallbackAuthBlockedMessage(): string {
   return "当前通过 Client URL 访问，无法添加需要 localhost 回调的 OAuth 账号。请通过 Server 的本地管理地址完成该账号登录，再回到 Client URL 使用。Codex、Copilot、Kiro 等非 localhost 回调登录不受影响。";
 }
 
+export interface KiroIdcSettings {
+  region: string;
+  startUrl: string;
+  issuerUrl: string;
+}
+
+export type KiroOrganizationStep =
+  | { stage: "portal" | "organization"; device_code: string; verification_uri: string; expires_in: number }
+  | { stage: "complete"; accountId: string };
+
+export function startKiroOrganization(accountId?: string) {
+  return invokeCommand<KiroOrganizationStep>("auth_start_login", {
+    authProvider: "kiro_oauth", kiroLoginProvider: "organization", accountId,
+  });
+}
+
+export function advanceKiroOrganization(deviceCode: string, callbackUrl: string) {
+  return invokeCommand<KiroOrganizationStep>("auth_submit_oauth_code", {
+    authProvider: "kiro_oauth", deviceCode, callbackUrl,
+  });
+}
+
 export async function authStartLogin(
   authProvider: ManagedAuthProvider,
   githubDomain?: string,
@@ -360,6 +383,7 @@ export async function authStartLogin(
   codeBuddySite?: CodeBuddySite | null,
   accountId?: string | null,
   authIdentityGeneration?: number,
+  kiroIdc?: KiroIdcSettings,
 ): Promise<ManagedAuthDeviceCodeResponse> {
   if (shouldBlockLocalCallbackAuthInClientWeb(authProvider)) {
     throw new Error(localCallbackAuthBlockedMessage());
@@ -369,6 +393,7 @@ export async function authStartLogin(
     githubDomain: githubDomain || null,
     oauthFlowMode: oauthFlowMode || null,
     kiroLoginProvider: kiroLoginProvider || null,
+    ...(authProvider === "kiro_oauth" ? kiroIdc : undefined),
     qoderSite: qoderSite || null,
     ...(codeBuddySite ? { codeBuddySite } : {}),
     ...(authIdentityGeneration != null ? { authIdentityGeneration } : {}),

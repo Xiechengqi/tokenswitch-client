@@ -334,6 +334,10 @@
     "receiptSchemaVersion": 2,
     "harnessRevision": 2,
     "base": "kiro-reference-delta.json#realAcceptance",
+    "additionalReceipts": [
+      { "authKind": "external_idp", "region": "us-east-1", "status": "live_pending", "receipt": null },
+      { "authKind": "external_idp", "region": "eu-central-1", "status": "live_pending", "receipt": null }
+    ],
     "additionalChecks": [
       "catalog_refresh_first_generation_identity",
       "model_capacity_no_account_cooldown",
@@ -349,6 +353,16 @@
   "singleAccountEnhancement": {
     "referenceContract": "kiro-reference-delta.json#singleAccountEnhancement",
     "activeSince": "2026-11-25",
+    "catalogAndRecovery": {
+      "referenceCommit": "01856e138bdee57bb0b724f571a565c3163407d9",
+      "refreshOnlyImport": "exchange_before_publish",
+      "refresh403": "exact_invalid_bearer_only",
+      "effortSelection": "highest_supported_at_or_below_requested",
+      "rateMultiplier": "display_only",
+      "serialToolRelease": "after_single_call_validation",
+      "bufferedDeadlines": "complete_frames_within_request_budget",
+      "organizationLogin": "principal_bound_manual_pkce"
+    },
     "rawToolInputRelease": "incremental_fragments_validated_before_stop",
     "builtinMappedInputRelease": "complete_validated_json",
     "stopReasonPrecedence": [

@@ -803,3 +803,139 @@ fn kiro_image_estimate_validates_the_tail_after_the_dimension_prefix() {
     block["source"]["data"] = json!(format!("{encoded}!!!!"));
     assert!(count_image_tokens(block.as_object().unwrap()).is_err());
 }
+
+#[test]
+fn kiro_catalog_effort_and_explicit_none_have_consistent_wire_behavior() {
+    let mut body = enhancement_body();
+    body["thinking"] = json!({"type":"adaptive"});
+    body["output_config"] = json!({"effort":"none"});
+    for id in ["grok-4.7", "claude-sonnet-5.5", "gpt-5.6-sol"] {
+        let resolved = model::resolve_catalog_authorized(id, None, CodeWhispererProduct::Kiro);
+        let fields = model::additional_request_fields(&body, &resolved).unwrap();
+        assert_eq!(
+            fields,
+            (id == "gpt-5.6-sol").then(|| json!({"reasoning":{"effort":"none"}}))
+        );
+        let request = anthropic_to_kiro_request_with_catalog(
+            &body,
+            &test_account(),
+            ToolCompatibilityMode::Raw,
+            Some(id),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!request.body.to_string().contains("<thinking_mode>"));
+        assert!(request.tool_name_registry.suppress_thinking);
+    }
+    assert_eq!(
+        kiro_model_id("claude-sonnet-5.5-thinking").as_deref(),
+        Some("claude-sonnet-5.5")
+    );
+    let mut model = model::resolve_catalog_authorized("future", None, CodeWhispererProduct::Kiro);
+    model.apply_capabilities(&crate::domain::providers::kiro::ModelCapabilities {
+        reasoning_efforts: Some(vec!["medium".into(), "high".into()]),
+        effort_field: Some("reasoning"),
+        ..Default::default()
+    });
+    body["output_config"]["effort"] = json!("xhigh");
+    assert_eq!(
+        model::additional_request_fields(&body, &model).unwrap(),
+        Some(json!({"reasoning":{"effort":"high"}}))
+    );
+    body["output_config"]["effort"] = json!("low");
+    assert!(model::additional_request_fields(&body, &model).is_err());
+}
+
+#[test]
+fn kiro_serial_tools_wait_for_a_single_validated_call() {
+    let mut body = enhancement_body();
+    body["stream"] = json!(true);
+    body["tools"] = json!([{"name":"write_file","input_schema":{"type":"object"}}]);
+    body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
+    let registry = enhancement_registry(&body, ToolCompatibilityMode::Raw);
+    let mut sse = SseBuilder::new_with_registry("model".into(), registry.clone(), 200000);
+    assert!(sse
+        .tool_delta("a", "write_file", "{}", true)
+        .unwrap()
+        .is_empty());
+    assert!(sse.tool_delta("b", "write_file", "{}", true).is_err());
+    let frames = event_stream_bytes(vec![
+        (
+            "toolUseEvent",
+            json!({"toolUseId":"a","name":"write_file","input":"{}","stop":true}),
+        ),
+        (
+            "toolUseEvent",
+            json!({"toolUseId":"b","name":"write_file","input":"{}","stop":true}),
+        ),
+    ]);
+    assert!(kiro_event_bytes_to_anthropic_json_with_context_window(
+        &frames,
+        "model",
+        &registry,
+        KiroPromptCacheUsage::default(),
+        200000
+    )
+    .is_err());
+    let mut sse = SseBuilder::new_with_registry("model".into(), registry, 200000);
+    assert!(sse
+        .tool_delta("a", "write_file", "{}", true)
+        .unwrap()
+        .is_empty());
+    assert!(sse
+        .finish_events()
+        .unwrap()
+        .iter()
+        .any(|b| String::from_utf8_lossy(b).contains("write_file")));
+}
+
+#[test]
+fn kiro_forced_search_respects_conflicts_and_serial_continuations() {
+    let mut request = json!({"tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search","disable_parallel_tool_use":true}});
+    let policy = client_features::SearchPolicy::from_request(&request).unwrap();
+    let mut body = request.clone();
+    client_features::prepare_canonical(&mut body, client_features::Operation::Search).unwrap();
+    policy.prepare_choice(&mut body, true).unwrap();
+    assert_eq!(body["tool_choice"]["name"], client_features::SEARCH_TOOL);
+    policy.prepare_choice(&mut body, false).unwrap();
+    assert_eq!(
+        body["tool_choice"],
+        json!({"type":"auto","disable_parallel_tool_use":true})
+    );
+    request["tools"][0]["max_uses"] = json!(0);
+    assert!(client_features::SearchPolicy::from_request(&request).is_err());
+    request["tools"][0]["max_uses"] = json!(1);
+    request["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"web_search","input_schema":{"type":"object"}}));
+    assert!(client_features::SearchPolicy::from_request(&request).is_err());
+}
+
+#[test]
+fn kiro_required_search_survives_adaptation_only_on_first_round() {
+    for choice in [json!("required"), json!({"type":"any"})] {
+        for uses in [0, 1] {
+            let request = json!({"tools":[{"type":"web_search","max_uses":uses}],"tool_choice":choice,"parallel_tool_calls":false});
+            let policy = client_features::SearchPolicy::from_request(&request).unwrap();
+            let mut body = json!({});
+            client_features::prepare_canonical(&mut body, client_features::Operation::Search)
+                .unwrap();
+            if uses == 0 {
+                assert!(policy.prepare_choice(&mut body, true).is_err());
+                body["tools"] = json!([{"name":"other"}]);
+            }
+            policy.prepare_choice(&mut body, true).unwrap();
+            assert_eq!(
+                body["tool_choice"],
+                json!({"type":"any","disable_parallel_tool_use":true})
+            );
+            policy.prepare_choice(&mut body, false).unwrap();
+            assert_eq!(
+                body["tool_choice"],
+                json!({"type":"auto","disable_parallel_tool_use":true})
+            );
+        }
+    }
+}

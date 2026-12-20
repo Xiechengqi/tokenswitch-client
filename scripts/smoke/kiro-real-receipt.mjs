@@ -51,7 +51,7 @@ const RECEIPT_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 const CATALOG_MAX_AGE_MS = 5 * 60 * 1_000;
 const CATALOG_CLOCK_SKEW_MS = 60_000;
 const MAX_CONTROL_RESPONSE_BYTES = 4 * 1024 * 1024;
-const authKinds = new Set(["builder_id", "idc", "social", "api_key"]);
+const authKinds = new Set([...historical.receipts, ...v2.additionalReceipts].map(({ authKind }) => authKind));
 const regions = new Set(["us-east-1", "eu-central-1"]);
 
 function env(name, fallback = "") {
@@ -137,7 +137,7 @@ if (!authKinds.has(authKind) || !regions.has(region)) {
       verificationState: "blocked_inputs",
       liveState: "live_pending",
       missingInputs: [
-        "--auth-kind builder_id|idc|social|api_key",
+        "--auth-kind builder_id|idc|external_idp|social|api_key",
         "--region us-east-1|eu-central-1",
       ],
     }),

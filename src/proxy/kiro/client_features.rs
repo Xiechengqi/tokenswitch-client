@@ -9,8 +9,12 @@ pub(crate) const MAX_SEARCH_ROUNDS: usize = 5;
 const COMPACTION_PREFIX: &str = "tokenswitch-kiro.compaction.v1:";
 const MAX_SUMMARY_BYTES: usize = 65_536;
 
+#[derive(Default)]
 pub(crate) struct SearchPolicy {
     pub max_uses: usize,
+    forced: bool,
+    required: bool,
+    serial: bool,
     allowed: Vec<String>,
     blocked: Vec<String>,
 }
@@ -33,6 +37,37 @@ impl SearchPolicy {
             })
             .transpose()?
             .unwrap_or(MAX_SEARCH_ROUNDS);
+        let choice = &request["tool_choice"];
+        let named = choice["name"]
+            .as_str()
+            .or_else(|| choice.pointer("/function/name")?.as_str());
+        let declared = tool
+            .and_then(|t| t["name"].as_str())
+            .unwrap_or("web_search");
+        let forced = hosted_search(choice) || named == Some(declared);
+        let required = choice == "required" || choice["type"] == "any";
+        if forced && (max_uses == 0 || tool.is_none()) {
+            return Err(ProxyError::bad_request(
+                "Kiro cannot force a disabled search",
+            ));
+        }
+        if super::super::transforms::response_tools_from_request(request)
+            .into_iter()
+            .any(|t| {
+                !hosted_search(t)
+                    && t["name"]
+                        .as_str()
+                        .or_else(|| t.pointer("/function/name")?.as_str())
+                        .is_some_and(|name| name == declared || name == SEARCH_TOOL)
+            })
+            || named == Some(SEARCH_TOOL)
+        {
+            return Err(ProxyError::bad_request(
+                "Kiro hosted search tool name conflicts with a function",
+            ));
+        }
+        let serial =
+            request["parallel_tool_calls"] == false || choice["disable_parallel_tool_use"] == true;
         let allowed = domain_list(tool.and_then(|tool| {
             tool.get("allowed_domains")
                 .or_else(|| tool.pointer("/filters/allowed_domains"))
@@ -40,9 +75,47 @@ impl SearchPolicy {
         let blocked = domain_list(tool.and_then(|tool| tool.get("blocked_domains")))?;
         Ok(Self {
             max_uses,
+            forced,
+            required,
+            serial,
             allowed,
             blocked,
         })
+    }
+
+    pub(crate) fn prepare_choice(
+        &self,
+        request: &mut Value,
+        first: bool,
+    ) -> Result<(), ProxyError> {
+        if self.max_uses == 0 {
+            if let Some(tools) = request["tools"].as_array_mut() {
+                tools.retain(|t| t["name"] != SEARCH_TOOL);
+            }
+        }
+        if !first {
+            request["tool_choice"] = json!({"type":"auto"});
+        } else if self.forced {
+            request["tool_choice"] = json!({"type":"tool","name":SEARCH_TOOL});
+        } else if self.required {
+            if request["tools"].as_array().is_none_or(Vec::is_empty) {
+                return Err(ProxyError::bad_request(
+                    "Kiro required tool choice has no enabled tools",
+                ));
+            }
+            // Responses can omit the choice when the adapter drops a hosted-only tool list.
+            request["tool_choice"] = json!({"type":"any"});
+        }
+        if self.serial {
+            if request["tool_choice"].is_null() {
+                request["tool_choice"] = json!({"type":"auto"});
+            }
+            if !request["tool_choice"].is_object() {
+                return Err(ProxyError::bad_request("invalid Kiro tool_choice"));
+            }
+            request["tool_choice"]["disable_parallel_tool_use"] = json!(true);
+        }
+        Ok(())
     }
 
     pub(crate) fn filter(&self, results: &mut Vec<Value>) {
@@ -164,7 +237,13 @@ pub(crate) fn operation(
     {
         return Ok(None);
     }
-    Ok(search_declaration(&body)?.map(|_| Operation::Search))
+    let search = search_declaration(&body)?;
+    if hosted_search(&body["tool_choice"]) && search.is_none() {
+        return Err(ProxyError::bad_request(
+            "Kiro hosted search choice requires a search declaration",
+        ));
+    }
+    Ok(search.map(|_| Operation::Search))
 }
 
 pub(crate) fn hosted_search(tool: &Value) -> bool {
@@ -748,15 +827,13 @@ impl BufferedUsage {
         &mut self,
         bytes: &[u8],
         usage: &mut crate::domain::usage::store::TokenUsage,
-    ) {
+    ) -> Result<bool, super::KiroToolJsonError> {
+        let start = self.cursor;
         while !self.stopped {
             let (frame, consumed) = match super::wire::first_frame(&bytes[self.cursor..]) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,
-                Err(_) => {
-                    self.stopped = true;
-                    break;
-                }
+                Err(error) => return Err(error.into()),
             };
             self.cursor += consumed;
             match super::wire::parse_event(frame) {
@@ -767,9 +844,16 @@ impl BufferedUsage {
                     self.accumulator.apply_event(&event_type, &payload);
                     *usage = self.accumulator.verified_usage();
                 }
-                Ok(super::wire::Event::End) | Err(_) => self.stopped = true,
+                Ok(super::wire::Event::End) => self.stopped = true,
+                Err(error) => return Err(error.into()),
                 _ => {}
             }
         }
+        if self.stopped && bytes.len() > self.cursor {
+            return Err(super::kiro_wire_contract_error(
+                "Kiro EventStream contained data after endEvent",
+            ));
+        }
+        Ok(self.cursor > start)
     }
 }

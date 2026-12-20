@@ -1023,7 +1023,32 @@ struct KiroCatalogAttempt {
     validated: Option<Account>,
 }
 
+fn kiro_catalog_refresh_error(
+    source: &'static str,
+    error: ManagedAccountRefreshError,
+) -> crate::clients::oauth::kiro_runtime::KiroModelCatalog {
+    let mut catalog = crate::clients::oauth::kiro_runtime::unavailable_model_catalog(source);
+    let code = match error {
+        ManagedAccountRefreshError::Refresh {
+            status_code,
+            retry_after_ms,
+            ..
+        } => {
+            catalog.retry_after_ms = retry_after_ms;
+            status_code
+        }
+        ManagedAccountRefreshError::CredentialPersistenceDegraded => 503,
+        _ => 409,
+    };
+    catalog.failure_status =
+        Some(reqwest::StatusCode::from_u16(code).unwrap_or(reqwest::StatusCode::BAD_GATEWAY));
+    catalog
+}
+
 pub(crate) struct KiroAuthorizedModel {
+    pub capabilities: crate::domain::providers::kiro::ModelCapabilities,
+    pub supported_input_types: Option<Vec<String>>,
+    pub max_output_tokens: Option<u64>,
     pub account: Account,
     pub model_id: String,
     pub max_input_tokens: Option<u64>,
@@ -9735,7 +9760,7 @@ impl ServerStateInner {
             .await
         {
             tracing::warn!(account_id, error = ?error, "Kiro model discovery token refresh failed");
-            return unavailable_model_catalog("kiro_token_refresh_failed");
+            return kiro_catalog_refresh_error("kiro_token_refresh_failed", error);
         }
         let Some((mut account, account_incarnation)) = self
             .find_account_for_provider_with_incarnation(ProviderType::KiroOAuth, account_id)
@@ -9785,10 +9810,7 @@ impl ServerStateInner {
         let http = self.http_client().await;
         let mut catalog =
             model_catalog_scoped(&http, &account, &scope, endpoint_override, timeout).await;
-        let can_refresh = account
-            .refresh_token
-            .as_deref()
-            .is_some_and(|token| !token.trim().is_empty());
+        let can_refresh = account_has_refresh_token(&account);
         if catalog.is_unauthorized()
             && can_refresh
             && attempt.as_ref().is_none_or(|a| a.allow_refresh)
@@ -9797,15 +9819,16 @@ impl ServerStateInner {
                 a.refreshed = true;
             }
             if let Err(error) = self
-                .refresh_managed_account_now_for_generation(
-                    ProviderType::KiroOAuth,
+                .refresh_rejected_kiro_credential(
                     account_id,
                     expected_auth_identity_generation,
+                    account_incarnation,
+                    account.token_refresh_generation,
                 )
                 .await
             {
                 tracing::warn!(account_id, error = ?error, "Kiro model discovery same-account refresh failed");
-                return unavailable_model_catalog("kiro_forced_refresh_failed");
+                return kiro_catalog_refresh_error("kiro_forced_refresh_failed", error);
             }
             if !self
                 .kiro_catalog_runtime_matches(
@@ -9918,13 +9941,24 @@ impl ServerStateInner {
             .await;
         // An authoritative empty list is different from a failed discovery.
         if catalog.fetched_at_ms.is_none() {
+            if catalog.failure_status == Some(StatusCode::TOO_MANY_REQUESTS) {
+                return Err(ProxyError::rate_limited(
+                    "Kiro catalog or authentication rate limited",
+                    (catalog.retry_after_ms.unwrap_or(60000).clamp(1, 86400000) as u64)
+                        .div_ceil(1000),
+                ));
+            }
             let (status, message) = match (catalog.source, catalog.failure_status) {
                 ("kiro_ide_version_unsupported", _) => (
                     StatusCode::BAD_GATEWAY,
                     "Kiro IDE version is no longer supported",
                 ),
-                ("kiro_token_refresh_failed" | "kiro_forced_refresh_failed", _)
-                | (_, Some(StatusCode::UNAUTHORIZED)) => (
+                ("kiro_token_refresh_failed" | "kiro_forced_refresh_failed", Some(status))
+                    if status.is_server_error() || status == StatusCode::CONFLICT =>
+                {
+                    (status, "Kiro credential refresh unavailable")
+                }
+                (_, Some(StatusCode::UNAUTHORIZED)) => (
                     StatusCode::UNAUTHORIZED,
                     "Kiro catalog authentication failed",
                 ),
@@ -9966,6 +10000,9 @@ impl ServerStateInner {
                 message: format!("Kiro model is not available to the bound account: {model_id}"),
             })?;
         Ok(KiroAuthorizedModel {
+            capabilities: model.capabilities,
+            supported_input_types: model.supported_input_types,
+            max_output_tokens: model.max_output_tokens,
             account,
             model_id: model.model_id,
             max_input_tokens: model.max_input_tokens,
@@ -15108,6 +15145,27 @@ impl ServerStateInner {
         .await
     }
 
+    pub(crate) async fn refresh_rejected_kiro_credential(
+        self: &Arc<Self>,
+        account_id: &str,
+        generation: u64,
+        incarnation: u64,
+        token_generation: u64,
+    ) -> Result<(), ManagedAccountRefreshError> {
+        self.refresh_managed_account_inner(
+            ProviderType::KiroOAuth,
+            account_id,
+            Some(generation),
+            true,
+            ManagedAccountRefreshAccess::RejectedCredential {
+                incarnation,
+                token_generation,
+                grok_bearer: None,
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn renew_rejected_muse_key(
         self: &Arc<Self>,
         account_id: &str,
@@ -16068,6 +16126,7 @@ impl ServerStateInner {
             message,
             None,
             None,
+            None,
         )
         .await
     }
@@ -16085,6 +16144,7 @@ impl ServerStateInner {
             rate_limited_until,
             message,
             Some((provider_type, auth_identity_generation, None)),
+            None,
             None,
         )
         .await
@@ -16105,6 +16165,7 @@ impl ServerStateInner {
             message,
             Some((provider_type, auth_identity_generation, None)),
             Some(rejected_access_token),
+            None,
         )
         .await
     }
@@ -16126,6 +16187,26 @@ impl ServerStateInner {
                 Some(credential),
             )),
             None,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn mark_kiro_cooldown(
+        self: &Arc<Self>,
+        account_id: &str,
+        fence: &crate::domain::sharing::quota_cycle::QuotaSourceFence,
+        rejected_token: Option<&str>,
+        until: i64,
+        message: String,
+    ) -> Option<Account> {
+        self.mark_account_rate_limited_until_matching(
+            account_id,
+            until,
+            Some(message),
+            Some((ProviderType::KiroOAuth, fence.identity_generation, None)),
+            rejected_token,
+            Some(fence.account_incarnation),
         )
         .await
     }
@@ -16137,6 +16218,7 @@ impl ServerStateInner {
         message: Option<String>,
         expected_identity: Option<(ProviderType, u64, Option<GrokWireCredential>)>,
         rejected_access_token: Option<&str>,
+        expected_incarnation: Option<u64>,
     ) -> Option<Account> {
         let (before, account) = self
             .mutate_accounts(|accounts| {
@@ -16161,9 +16243,13 @@ impl ServerStateInner {
                                 == Some(rejected_access_token.trim())
                         })
                     });
-                let account = (matches_expected_identity && matches_rejected_token)
-                    .then(|| accounts.mark_rate_limited_until(account_id, rate_limited_until))
-                    .flatten();
+                let account = (matches_expected_identity
+                    && matches_rejected_token
+                    && expected_incarnation.is_none_or(|expected| {
+                        accounts.account_incarnation(account_id) == Some(expected)
+                    }))
+                .then(|| accounts.mark_rate_limited_until(account_id, rate_limited_until))
+                .flatten();
                 (before, account)
             })
             .await;
@@ -17029,6 +17115,29 @@ impl ServerStateInner {
             })
             .await;
         device_codes.len().saturating_add(browser_logins)
+    }
+
+    pub(crate) async fn save_kiro_organization_flow(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        code: &str,
+        flow: crate::clients::oauth::kiro::enterprise::Flow,
+        now: i64,
+    ) {
+        let mut flows = self.kiro_device_flows.write().await;
+        flows.enterprise.retain(|_, f| f.expires > now);
+        flows.enterprise.insert(code.to_string(), flow);
+    }
+
+    pub(crate) async fn take_kiro_organization_flow(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        code: &str,
+        now: i64,
+    ) -> Option<crate::clients::oauth::kiro::enterprise::Flow> {
+        let mut flows = self.kiro_device_flows.write().await;
+        flows.enterprise.retain(|_, f| f.expires > now);
+        flows.enterprise.remove(code)
     }
 
     pub async fn insert_kiro_device_flow(

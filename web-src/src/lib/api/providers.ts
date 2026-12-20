@@ -73,6 +73,9 @@ export interface OAuthModelMenuScope {
 }
 
 export interface OAuthModelMenuItem {
+  reasoningEfforts?: string[];
+  rateMultiplier?: number;
+  rateUnit?: string;
   id: string;
   upstreamModel: string;
   displayName: string | null;

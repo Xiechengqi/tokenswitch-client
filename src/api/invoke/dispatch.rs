@@ -1605,6 +1605,15 @@ async fn web_invoke_dispatch(
         }
         "auth_submit_oauth_code" => {
             let provider_type = web_auth_provider_type(&args)?;
+            if provider_type == ProviderType::KiroOAuth {
+                return kiro_organization::advance(
+                    state,
+                    headers,
+                    &web_arg_string_any(&args, &["deviceCode"])?,
+                    &web_arg_string_any(&args, &["callbackUrl"])?,
+                )
+                .await;
+            }
             let provider_label = managed_auth_provider_label(provider_type);
             if provider_type == ProviderType::DevinOAuth {
                 let id = devin::complete_login(

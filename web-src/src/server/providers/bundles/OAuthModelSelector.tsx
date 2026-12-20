@@ -57,7 +57,11 @@ export function OAuthUpstreamModelInput({ catalog, ...input }: ModelInputProps &
   const suggestions = data?.suggestions.filter((row) => !accountValues.has(row.upstreamModel)) ?? [];
   const option = (row: OAuthModelMenuItem, detail?: string, disabled?: boolean): ModelOption => ({
     id: row.id, value: row.upstreamModel, name: row.displayName || row.id, disabled,
-    detail: detail || (row.id !== row.upstreamModel ? t("savedModels.route", { model: row.upstreamModel }) : undefined),
+    detail: [
+      detail || (row.id !== row.upstreamModel ? t("savedModels.route", { model: row.upstreamModel }) : undefined),
+      row.reasoningEfforts?.join(" / "),
+      row.rateMultiplier != null ? [`×${row.rateMultiplier}`, row.rateUnit].filter(Boolean).join(" ") : undefined,
+    ].filter(Boolean).join(" · ") || undefined,
     badge: row.upstreamDefault ? <span className="text-xs text-muted-foreground">{t("oauthModelMenu.upstreamDefault")}</span> : undefined,
   });
   const options = [

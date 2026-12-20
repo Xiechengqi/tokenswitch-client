@@ -7,6 +7,7 @@ pub(crate) mod history;
 mod image;
 use history::{history_reasoning_content, pair_orphaned_tool_uses, preserve_resent_tool_results};
 mod model;
+pub(crate) use model::canonical_effort;
 mod response;
 pub(crate) mod structured;
 mod tool_bridge;
@@ -149,6 +150,7 @@ pub(crate) struct KiroToolNameRegistry {
     require_tool: bool,
     allow_clean_eof: bool,
     incremental_tools: bool,
+    single_tool: bool,
     structured_schema: Option<Value>,
 }
 
@@ -235,8 +237,15 @@ impl KiroToolNameRegistry {
                 || choice.get("type").and_then(Value::as_str) == Some("none")
         });
         self.structured_schema = request.pointer("/output_config/format/schema").cloned();
-        self.suppress_thinking = thinking_type(request) == Some("disabled");
-        self.incremental_tools = request.get("stream").and_then(Value::as_bool) == Some(true);
+        self.suppress_thinking = model::disabled(request);
+        self.single_tool = self.enforce_declarations
+            && (request
+                .pointer("/tool_choice/disable_parallel_tool_use")
+                .and_then(Value::as_bool)
+                == Some(true)
+                || request.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false));
+        self.incremental_tools =
+            !self.single_tool && request.get("stream").and_then(Value::as_bool) == Some(true);
     }
 
     fn retained_bytes(&self) -> usize {
@@ -363,6 +372,7 @@ impl KiroPreparedRequest {
 
 #[derive(Debug, Clone)]
 pub(crate) struct KiroCallContext {
+    pub capabilities: crate::domain::providers::kiro::ModelCapabilities,
     pub ide_version: String,
     pub claude_code_tools: bool,
     pub cache_namespace: String,
@@ -396,6 +406,7 @@ impl KiroCallContext {
                 session: &session,
             }
             .namespace(),
+            capabilities: Default::default(),
             catalog_model_id: None,
             catalog_max_input_tokens: None,
             session_id: None,
@@ -441,12 +452,8 @@ impl KiroAccountData {
         } else {
             CodeWhispererProduct::Kiro
         };
-        let access_token = account
-            .access_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
+        let access_token =
+            crate::domain::providers::kiro::resource_token(account).ok_or_else(|| {
                 ProxyError::bad_request(format!("kiro account {} lacks access token", account.id))
             })?;
         let refresh_token = account
@@ -552,14 +559,9 @@ impl KiroAccountData {
     }
 
     fn access_token<'a>(&self, account: &'a Account) -> Result<&'a str, ProxyError> {
-        account
-            .access_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                ProxyError::bad_request(format!("kiro account {} lacks access token", account.id))
-            })
+        crate::domain::providers::kiro::resource_token(account).ok_or_else(|| {
+            ProxyError::bad_request(format!("kiro account {} lacks access token", account.id))
+        })
     }
 }
 
@@ -746,6 +748,7 @@ fn prepare_kiro_request_from_processed_images(
         tool_mode,
         context.catalog_model_id.as_deref(),
         context.catalog_max_input_tokens,
+        Some(&context.capabilities),
     )?;
     tracing::debug!(
         model_id = %request.resolved_model.upstream_model_id,
@@ -784,7 +787,7 @@ fn anthropic_to_kiro_request(
 ) -> Result<KiroRequestBuild, ProxyError> {
     let mut body = body.clone();
     history::prepare_messages(&mut body, account.product == CodeWhispererProduct::Kiro)?;
-    anthropic_to_kiro_request_with_catalog(&body, account, tool_mode, None, None)
+    anthropic_to_kiro_request_with_catalog(&body, account, tool_mode, None, None, None)
 }
 
 fn anthropic_to_kiro_request_with_catalog(
@@ -793,12 +796,13 @@ fn anthropic_to_kiro_request_with_catalog(
     tool_mode: ToolCompatibilityMode,
     catalog_model_id: Option<&str>,
     catalog_max_input_tokens: Option<u64>,
+    capabilities: Option<&crate::domain::providers::kiro::ModelCapabilities>,
 ) -> Result<KiroRequestBuild, ProxyError> {
     let model = body
         .get("model")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ProxyError::bad_request("missing model"))?;
-    let resolved_model = catalog_model_id
+    let mut resolved_model = catalog_model_id
         .map(|model_id| {
             model::resolve_catalog_authorized(model_id, catalog_max_input_tokens, account.product)
         })
@@ -806,6 +810,9 @@ fn anthropic_to_kiro_request_with_catalog(
         .ok_or_else(|| {
             ProxyError::bad_request(format!("Kiro model identifier is invalid: {model}"))
         })?;
+    if let Some(caps) = capabilities {
+        resolved_model.apply_capabilities(caps);
+    }
     let model_id = resolved_model.upstream_model_id.as_str();
     let messages = body
         .get("messages")
@@ -1006,24 +1013,25 @@ fn contains_colliding_builtin_tool_inputs(messages: &[Value], raw_read: bool) ->
     })
 }
 
+pub(crate) fn kiro_model_id(model: &str) -> Option<String> {
+    model::normalize_known_model(model)
+        .filter(|id| {
+            model::resolve_catalog_authorized(id, None, CodeWhispererProduct::Kiro).reasoning_shape
+                != model::KiroReasoningShape::None
+        })
+        .or_else(|| resolve_model(model))
+}
+
 pub(crate) fn resolve_kiro_alias(model: &str, body: &mut Value) -> Option<String> {
-    let normalized = model::normalize_known_model(model);
-    if let Some(id) = normalized.as_deref() {
-        let capabilities = model::resolve_catalog_authorized(id, None, CodeWhispererProduct::Kiro);
-        if capabilities.reasoning_shape != model::KiroReasoningShape::None {
-            if model.to_ascii_lowercase().ends_with("-thinking")
-                && body.get("thinking").is_none()
-                && body
-                    .pointer("/output_config/effort")
-                    .and_then(Value::as_str)
-                    != Some("none")
-            {
-                body["thinking"] = json!({"type":"adaptive"});
-            }
-            return normalized;
-        }
+    let id = kiro_model_id(model)?;
+    if model.trim().to_ascii_lowercase().ends_with("-thinking")
+        && !id.eq_ignore_ascii_case(model.trim())
+        && body.get("thinking").is_none()
+        && !model::disabled(body)
+    {
+        body["thinking"] = json!({"type":"adaptive"});
     }
-    resolve_model(model)
+    Some(id)
 }
 
 pub(crate) fn resolve_model(model: &str) -> Option<String> {
@@ -1520,10 +1528,11 @@ fn build_history(
 ) -> Result<Vec<Value>, ProxyError> {
     let mut history = Vec::new();
     let model_id = resolved_model.upstream_model_id.as_str();
-    let prefix = if model::additional_request_fields(body, resolved_model)
-        .ok()
-        .flatten()
-        .is_some()
+    let prefix = if model::disabled(body)
+        || model::additional_request_fields(body, resolved_model)
+            .ok()
+            .flatten()
+            .is_some()
     {
         None
     } else {
@@ -2405,6 +2414,7 @@ struct SseBuilder {
     tool_indices: HashMap<String, i32>,
     tool_names: HashMap<String, String>,
     tool_json: ToolJsonAccumulator,
+    deferred_tool: Option<(String, String, String, Value)>,
     tool_errors: Vec<KiroToolJsonError>,
     seen_tool_signatures: HashSet<String>,
     streamed_tools: HashSet<String>,
@@ -2709,7 +2719,11 @@ impl SseBuilder {
                 ));
             }
         }
-        if let Some((id, upstream_name, client_name, parsed)) = completed {
+        if self.tool_name_registry.single_tool {
+            if completed.is_some() {
+                self.deferred_tool = completed;
+            }
+        } else if let Some((id, upstream_name, client_name, parsed)) = completed {
             out.extend(self.completed_tool_events(id, upstream_name, client_name, parsed)?);
         }
         Ok(out)
@@ -2778,12 +2792,24 @@ impl SseBuilder {
     }
 
     fn finish_events(&mut self) -> Result<Vec<Bytes>, KiroToolJsonError> {
-        let recovered = self.tool_json.finish(&self.tool_name_registry)?;
+        let mut recovered = self.tool_json.finish(&self.tool_name_registry)?;
+        if let Some(call) = self
+            .deferred_tool
+            .take()
+            .filter(|_| !self.stop_reason.is_refusal())
+        {
+            recovered.push(call);
+        }
         let mut events = Vec::new();
         for (id, kiro_name, name, input) in recovered {
             events.extend(self.completed_tool_events(id, kiro_name, name, input)?);
         }
         events.extend(self.final_events());
+        if self.tool_name_registry.single_tool && self.tool_indices.len() > 1 {
+            return Err(kiro_wire_contract_error(
+                "Kiro returned parallel tools while parallel calls are disabled",
+            ));
+        }
         if self.tool_name_registry.require_tool
             && self.tool_indices.is_empty()
             && self.stop_reason.finish(false) == "end_turn"
@@ -2936,6 +2962,16 @@ impl SseBuilder {
                 ),
             )
             .saturating_add(self.tool_json.retained_bytes())
+            .saturating_add(
+                self.deferred_tool
+                    .as_ref()
+                    .map_or(0, |(id, wire, name, input)| {
+                        id.capacity()
+                            + wire.capacity()
+                            + name.capacity()
+                            + retained_json_bytes(input)
+                    }),
+            )
             .saturating_add(
                 self.tool_errors
                     .capacity()
@@ -3144,6 +3180,15 @@ impl ToolJsonAccumulator {
         stop: bool,
         tool_name_registry: &KiroToolNameRegistry,
     ) -> Result<Option<(String, String, String, Value)>, KiroToolJsonError> {
+        if tool_name_registry.single_tool
+            && (!self.completed.is_empty()
+                || self.pending.keys().any(|id| id != tool_use_id)
+                || self.rejected.iter().any(|id| id != tool_use_id))
+        {
+            return Err(kiro_wire_contract_error(
+                "Kiro returned parallel tools while parallel calls are disabled",
+            ));
+        }
         if self.completed.contains(tool_use_id) {
             return Err(kiro_wire_contract_error(
                 "Kiro toolUseEvent reused a completed toolUseId",
@@ -3750,7 +3795,7 @@ fn observed_event_stream(
             memory.release_decoded_frames(&decoder)?;
         }
         if !saw_end && !(builder.tool_name_registry.allow_clean_eof
-            && (builder.next_index > 0 || builder.output_tokens > 0 || !builder.tool_json.pending.is_empty())) {
+            && (builder.next_index > 0 || builder.output_tokens > 0 || builder.deferred_tool.is_some() || !builder.tool_json.pending.is_empty())) {
             Err(kiro_stream_io_error(kiro_wire_contract_error(
                 "Kiro EventStream ended before endEvent",
             )))?;
@@ -4090,6 +4135,13 @@ fn kiro_event_bytes_to_anthropic_json_with_context_window(
             "name": tool_name_registry.resolve(&leaked.name)?,
             "input": tool_name_registry.restore_input(&leaked.name, leaked.input)
         }));
+    }
+    if tool_name_registry.single_tool
+        && content.iter().filter(|b| b["type"] == "tool_use").count() > 1
+    {
+        return Err(kiro_wire_contract_error(
+            "Kiro returned parallel tools while parallel calls are disabled",
+        ));
     }
     if content.is_empty() && !tool_errors.is_empty() && !stop_reason.is_refusal() {
         return Err(tool_errors.remove(0));

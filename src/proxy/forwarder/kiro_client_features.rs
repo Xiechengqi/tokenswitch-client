@@ -1,5 +1,6 @@
 #[derive(Default)]
 struct KiroFeatureAttempts {
+    deadline: Option<tokio::time::Instant>,
     compact: bool,
     incarnation: std::sync::OnceLock<u64>,
     generations: std::sync::atomic::AtomicU32,
@@ -161,7 +162,15 @@ impl KiroFeatureReceipt {
 
 impl Drop for KiroFeatureReceipt {
     fn drop(&mut self) {
-        self.settle(499, true);
+        if self
+            .attempts
+            .deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            self.settle(504, false);
+        } else {
+            self.settle(499, true);
+        }
     }
 }
 
@@ -175,49 +184,99 @@ struct KiroSearchResult {
     _memory: Option<RequestMemoryReservation>,
 }
 
+fn kiro_timeout(phase: &str) -> ProxyError {
+    ProxyError {
+        status: StatusCode::GATEWAY_TIMEOUT,
+        message: format!("Kiro {phase} timeout"),
+    }
+}
+
+fn kiro_transport_error(error: StreamReadError) -> ProxyError {
+    match error {
+        StreamReadError::Normalization(error) => error,
+        StreamReadError::Upstream(error) if error.is_timeout() => kiro_timeout("generation"),
+        StreamReadError::Upstream(_) => ProxyError::bad_gateway("Kiro response read failed"),
+        StreamReadError::Timeout { .. } => kiro_timeout("first frame"),
+    }
+}
+
 async fn read_kiro_feature_generation(
-    response: &mut reqwest::Response,
+    response: reqwest::Response,
     budget: Option<&RequestMemoryBudget>,
     receipt: &mut KiroFeatureReceipt,
     context_window: u64,
-) -> Result<(Bytes, Option<RequestMemoryReservation>), RequestMemoryResponseReadError> {
-    use crate::infra::http::BoundedResponseBodyError;
-    let limit = PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES;
+    mut deadline: Option<tokio::time::Instant>,
+    timeouts: StreamTimeoutConfig,
+) -> Result<ResponseDecodeResult, ProxyError> {
+    let limit =
+        PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES.min(crate::infra::resources::limits().body_bytes);
     let too_large =
-        || RequestMemoryResponseReadError::Upstream(BoundedResponseBodyError::TooLarge { limit });
+        || ProxyError::bad_gateway("Kiro generation exceeds the buffered response limit");
     if response.content_length().is_some_and(|n| n > limit as u64) {
         return Err(too_large());
     }
+    let headers = response.headers().clone();
+    let mut stream =
+        prepare_claude_streaming_response(response, &headers, timeouts, deadline, limit, budget)
+            .await
+            .map_err(|e| match e {
+                StreamingResponsePreparationError::Transport(e) => kiro_transport_error(e),
+                StreamingResponsePreparationError::Memory(e)
+                | StreamingResponsePreparationError::Protocol(e) => e,
+            })?
+            .inner;
     let reservation = budget
         .map(|b| b.reserve(RequestMemoryComponent::TransportPending, 0))
         .transpose()
-        .map_err(|e| RequestMemoryResponseReadError::Memory(e.into_proxy_error()))?;
+        .map_err(|e| e.into_proxy_error())?;
     let mut observer = kiro::client_features::BufferedUsage::new(context_window);
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| RequestMemoryResponseReadError::Upstream(e.into()))?
-    {
+    let mut phase = "first frame";
+    loop {
+        let next = if let Some(at) = deadline {
+            if tokio::time::Instant::now() >= at {
+                return Err(kiro_timeout(phase));
+            }
+            tokio::time::timeout_at(at, stream.try_next())
+                .await
+                .map_err(|_| kiro_timeout(phase))?
+        } else {
+            stream.try_next().await
+        };
+        let Some(chunk) = next.map_err(kiro_transport_error)? else {
+            break;
+        };
         let size = body.len().saturating_add(chunk.len());
         if size > limit {
             return Err(too_large());
         }
-        // Allow for the retained transport plus the frame and JSON being examined.
         if let Some(mem) = &reservation {
             mem.resize(size.saturating_mul(4))
-                .map_err(|e| RequestMemoryResponseReadError::Memory(e.into_proxy_error()))?;
+                .map_err(|e| e.into_proxy_error())?;
         }
         body.extend_from_slice(&chunk);
-        if !response_decoding_required(response.headers(), &body[..body.len().min(4)]) {
-            observer.observe(&body, &mut receipt.usage);
+        // A partial or corrupt frame never renews the idle deadline.
+        if observer
+            .observe(&body, &mut receipt.usage)
+            .map_err(ProxyError::kiro_tool_json)?
+        {
+            phase = "idle";
+            deadline = timeouts.idle.map(|d| tokio::time::Instant::now() + d);
         }
         if let Some(mem) = &reservation {
             mem.resize(body.capacity())
-                .map_err(|e| RequestMemoryResponseReadError::Memory(e.into_proxy_error()))?;
+                .map_err(|e| e.into_proxy_error())?;
         }
     }
-    Ok((Bytes::from(body), reservation))
+    let body = Bytes::from(body);
+    Ok(ResponseDecodeResult {
+        body: if let Some(mem) = reservation {
+            mem.retain_bytes(body)
+        } else {
+            body
+        },
+        preserve_content_encoding: false,
+    })
 }
 
 fn own_kiro_feature_message(
@@ -255,13 +314,21 @@ async fn forward_kiro_client_features(
     operation: kiro::client_features::Operation,
 ) -> Result<Response, ProxyError> {
     let attempts = Arc::new(KiroFeatureAttempts {
+        deadline: Some(
+            tokio::time::Instant::from_std(options.started) + options.execution.request_timeout(),
+        ),
         compact: matches!(operation, kiro::client_features::Operation::Compact),
         ..Default::default()
     });
     options.feature_attempts = Some(attempts.clone());
     let mut source: Value = serde_json::from_slice(&options.body)
         .map_err(|error| ProxyError::bad_request(error.to_string()))?;
-    let search_policy = kiro::client_features::SearchPolicy::from_request(&source)?;
+    let search_policy = match operation {
+        kiro::client_features::Operation::Search => {
+            kiro::client_features::SearchPolicy::from_request(&source)?
+        }
+        kiro::client_features::Operation::Compact => Default::default(),
+    };
     let streaming = source.get("stream").and_then(Value::as_bool) == Some(true);
     kiro::client_features::prepare_source(&mut source, operation)?;
     let source = Bytes::from(serde_json::to_vec(&source).map_err(ProxyError::bad_gateway)?);
@@ -275,6 +342,9 @@ async fn forward_kiro_client_features(
         &mut options.request_context,
     )?;
     kiro::client_features::prepare_canonical(&mut canonical.request_body, operation)?;
+    if matches!(operation, kiro::client_features::Operation::Search) {
+        search_policy.prepare_choice(&mut canonical.request_body, true)?;
+    }
     canonical.stream_requested = false;
     canonical.runtime_request.stream_requested = false;
     let adapter = canonical.adapter;
@@ -407,6 +477,26 @@ async fn emit_kiro_search_blocks(
 
 async fn execute_kiro_client_features(
     options: &ClaudeKiroForwardOptions,
+    canonical: kiro_provider::CanonicalRequest,
+    operation: kiro::client_features::Operation,
+    search_policy: &kiro::client_features::SearchPolicy,
+    progress: Option<KiroProgressSender>,
+) -> Result<KiroFeatureMessage, ProxyError> {
+    let deadline = options
+        .feature_attempts
+        .as_ref()
+        .and_then(|a| a.deadline)
+        .expect("Kiro feature deadline");
+    tokio::time::timeout_at(
+        deadline,
+        execute_kiro_feature_rounds(options, canonical, operation, search_policy, progress),
+    )
+    .await
+    .map_err(|_| kiro_timeout("request"))?
+}
+
+async fn execute_kiro_feature_rounds(
+    options: &ClaudeKiroForwardOptions,
     mut canonical: kiro_provider::CanonicalRequest,
     operation: kiro::client_features::Operation,
     search_policy: &kiro::client_features::SearchPolicy,
@@ -440,7 +530,9 @@ async fn execute_kiro_client_features(
             if let Some(tools) = canonical.request_body["tools"].as_array_mut() {
                 tools.retain(|tool| tool["name"] != kiro::client_features::SEARCH_TOOL);
             }
-            canonical.request_body["tool_choice"] = json!({"type":"auto"});
+            if round > 0 {
+                search_policy.prepare_choice(&mut canonical.request_body, false)?;
+            }
         }
         let response = forward_claude_kiro_inner(ClaudeKiroForwardOptions {
             state: options.state.clone(),
@@ -623,7 +715,7 @@ async fn execute_kiro_client_features(
         messages.push(json!({"role":"assistant","content":message["content"]}));
         messages.push(json!({"role":"user","content":results}));
         round += 1;
-        canonical.request_body["tool_choice"] = json!({"type":"auto"});
+        search_policy.prepare_choice(&mut canonical.request_body, false)?;
         if let Some(memory) = &retained {
             memory
                 .resize(
@@ -686,24 +778,6 @@ async fn execute_kiro_hosted_search(
             false,
         )?;
         let mut response = request.send().await.map_err(ProxyError::bad_gateway)?;
-        if response.status() == StatusCode::UNAUTHORIZED
-            && attempt == 0
-            && account
-                .refresh_token
-                .as_deref()
-                .is_some_and(|token| !token.is_empty())
-            && attempts.recovery_available()
-        {
-            attempts.recovery_used.store(true, Ordering::SeqCst);
-            drop(response);
-            attempts.check_account(&options.state.accounts_snapshot().await, account_id)?;
-            options
-                .state
-                .refresh_managed_account_now_for_generation(provider_type, account_id, generation)
-                .await
-                .map_err(managed_account_refresh_error_to_proxy_error)?;
-            continue;
-        }
         let status = response.status();
         let response_headers = response.headers().clone();
         let (bytes, memory) = read_response_body_limited_with_memory(
@@ -720,6 +794,34 @@ async fn execute_kiro_hosted_search(
             512 * 1024,
             options.request_memory.as_ref(),
         )?;
+        if (status == StatusCode::UNAUTHORIZED
+            || (status == StatusCode::FORBIDDEN
+                && crate::domain::providers::kiro::rejected_bearer(&decoded.body)))
+            && attempt == 0
+            && !crate::domain::providers::kiro::is_api_key(account)
+            && account
+                .refresh_token
+                .as_deref()
+                .is_some_and(|token| !token.is_empty())
+            && attempts.recovery_available()
+        {
+            attempts.recovery_used.store(true, Ordering::SeqCst);
+            drop(response);
+            attempts.check_account(&options.state.accounts_snapshot().await, account_id)?;
+            options
+                .state
+                .refresh_rejected_kiro_credential(
+                    account_id,
+                    generation,
+                    accounts
+                        .account_incarnation(account_id)
+                        .ok_or_else(|| ProxyError::conflict("Kiro account instance missing"))?,
+                    account.token_refresh_generation,
+                )
+                .await
+                .map_err(managed_account_refresh_error_to_proxy_error)?;
+            continue;
+        }
         if !status.is_success() {
             maybe_mark_upstream_rate_limited(
                 &options.state,

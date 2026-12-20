@@ -186,6 +186,14 @@ The historical official Codex CLI 0.170.0 real HY4/DeepSeek receipts are recorde
 
 The Antigravity entries record research and implementation before retirement. See the [current Antigravity status](antigravity-oauth.md).
 
+## 2026-12-19 · Kiro 单账号反代
+
+本轮只读核对 `kiro.rs@01856e138bdee57bb0b724f571a565c3163407d9`。模型能力字段依据 `src/kiro/model/available_models.rs`。企业登录的两次浏览器跳转、OIDC 发现和授权码交换依据 `src/kiro/auth/social.rs`、`src/kiro/auth/idc.rs`、`src/admin/service.rs`。外部项目不参与本仓构建、测试或运行。
+
+Server 在管理页接收完整回调网址。第一次只接收组织发现参数，部分门户会省略 state，携带时必须与本次登录一致。第二次强制校验独立 state、回调地址和 PKCE。会话限时十分钟，每阶段只能提交一次。令牌端点须与授权租户匹配。组织账号须查到真实 profile 且能读取用量。原位重新授权还会校验签发方、组织、上游用户和账号代次。缺少可验证用户标识的旧记录必须另行登录。
+
+目录只保留已知推理档位、单位和倍率。有效的声明优先，费率只用于展示。显式关闭推理时不注入思考提示。模型拒绝图片或输出上限过小时，转发前返回 400。托管搜索沿用同一账号和恢复预算，单工具模式在本轮结束前暂存调用。缓冲和托管生成按完整 EventStream 帧计时，断流只结算校验通过的用量。外部 IdP 在两个区域单独留存验收范围，全部真实检查仍为 `live_pending`。跨请求图片缓存和无会话内容指纹继续暂缓。
+
 ## 2026-12-12 · Kiro forwarding reliability
 
 The same read-only `kiro.rs@63bec3c` tree supplies protocol evidence. The account and model capacity distinction comes from `src/kiro/endpoint/mod.rs`. The model fallback limits, historical placeholders and UTF-8 name limits come from `src/anthropic/converter.rs`. The request-scoped search declarations and empty continuations are described in `responses.rs` and `websearch_loop.rs`. The stream settlement and inert compaction evidence comes from `handlers.rs` and `responses_compaction.rs` in that directory.

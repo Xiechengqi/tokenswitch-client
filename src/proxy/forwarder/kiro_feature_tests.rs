@@ -152,6 +152,15 @@ async fn kiro_enhancement_hosted_search_completes_on_bound_account_for_all_surfa
                     json!({"model":"claude-sonnet-4-8","messages":[{"role":"user","content":"latest news"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]})
                 }
             };
+            if streaming {
+                body["tool_choice"] = match route {
+                    ProxyRoute::CodexResponses => json!({"type":"web_search"}),
+                    ProxyRoute::CodexChatCompletions => json!("auto"),
+                    _ => {
+                        json!({"type":"tool","name":"web_search","disable_parallel_tool_use":true})
+                    }
+                };
+            }
             body["stream"] = json!(streaming);
             let response = forward(
                 state.clone(),

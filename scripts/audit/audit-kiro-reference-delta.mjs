@@ -896,9 +896,11 @@ assert(
     ]),
   "Kiro real acceptance recovery decisions changed",
 );
-const receipts = acceptance.receipts ?? [];
-assert(receipts.length === 8, "Kiro acceptance must remain split by four auth kinds and two regions");
-const expectedAuthKinds = ["api_key", "builder_id", "idc", "social"];
+const wire = JSON.parse(fs.readFileSync(wirePath, "utf8"));
+assert(acceptance.receipts.length === 8, "Kiro legacy receipt scopes changed");
+const receipts = [...acceptance.receipts, ...wire.receiptV2.additionalReceipts];
+assert(receipts.length === 10, "Kiro acceptance must remain split by five auth kinds and two regions");
+const expectedAuthKinds = ["api_key", "builder_id", "external_idp", "idc", "social"];
 const expectedRegions = ["eu-central-1", "us-east-1"];
 assert(
   JSON.stringify([...new Set(receipts.map((receipt) => receipt.authKind))].sort()) ===
@@ -910,6 +912,7 @@ assert(
     JSON.stringify(expectedRegions),
   "Kiro region receipt split changed",
 );
+assert(new Set(receipts.map(({authKind,region}) => authKind + "/" + region)).size === expectedAuthKinds.length * expectedRegions.length, "Kiro receipt scope must be unique");
 for (const receipt of receipts) {
   assert(
     receipt.status === "live_pending" && receipt.receipt === null,
@@ -942,7 +945,6 @@ assert(
   "Kiro shared-cache forbidden inputs changed",
 );
 
-const wire = JSON.parse(fs.readFileSync(wirePath, "utf8"));
 assert(wire.schemaVersion === 3, "Kiro wire protocol schema version changed");
 const promptCache = wire.promptCache;
 assert(

@@ -20,7 +20,7 @@ function clearedKiroMatrixEnv() {
     TOKENSWITCH_KIRO_SIGNED_USER: "",
     TOKENSWITCH_KIRO_SESSION_ID: "",
   };
-  for (const authKind of ["builder_id", "idc", "social", "api_key"]) {
+  for (const authKind of ["builder_id", "idc", "external_idp", "social", "api_key"]) {
     for (const region of ["us-east-1", "eu-central-1"]) {
       const prefix = kiroPrefix(authKind, region);
       for (const name of [
@@ -333,6 +333,8 @@ test("Kiro auth-kind and region receipt gates remain independently scoped", () =
   );
   assert.equal(builderUsEast.checks.kiroIdcUsEast1GateStatus, "blocked-inputs");
   assert.equal(builderUsEast.checks.kiroSocialUsEast1GateStatus, "blocked-inputs");
+  assert.equal(builderUsEast.checks.kiroExternalIdpUsEast1GateStatus, "blocked-inputs");
+  assert.equal(builderUsEast.checks.kiroExternalIdpEuCentral1GateStatus, "blocked-inputs");
   assert.equal(builderUsEast.checks.kiroApiKeyUsEast1GateStatus, "blocked-inputs");
   assert.equal(
     builderUsEast.longTailInputsPresent.kiroBuilderIdUsEast1ReceiptFile,

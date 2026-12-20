@@ -21,7 +21,7 @@ const targetCommit = execFileSync("git", ["rev-parse", "HEAD"], {
 }).trim();
 const serverSecret = "kiro-server-secret-for-harness";
 const routerSecret = "kiro-router-secret-for-harness";
-const authKinds = ["builder_id", "idc", "social", "api_key"];
+const authKinds = ["builder_id", "idc", "external_idp", "social", "api_key"];
 const regions = ["us-east-1", "eu-central-1"];
 
 function canonical(value) {
@@ -667,7 +667,7 @@ test("all Kiro scopes require an explicit false Account relogin flag", async (t)
 });
 
 test("all eight Kiro auth-kind and region receipts remain independent", async (t) => {
-  for (const authKind of authKinds) {
+  for (const authKind of authKinds.filter((kind) => kind !== "external_idp")) {
     for (const region of regions) {
       await t.test(`${authKind}/${region}`, async () => {
         const value = fixture(authKind, region);

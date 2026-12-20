@@ -3857,13 +3857,8 @@ async fn refresh_kiro_quota(
     success_cooldown_ms: i64,
     request_timeout: Duration,
 ) -> Result<AccountRefreshUpdate, QuotaRefreshFailure> {
-    let access_token = account
-        .access_token
-        .as_deref()
-        .or(account.api_key.as_deref())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
+    let access_token =
+        crate::domain::providers::kiro::resource_token(account).ok_or_else(|| {
             QuotaRefreshFailure::bad_request("kiro_oauth access token or api key is required")
         })?;
     let raw = account.raw.as_ref();

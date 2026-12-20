@@ -22830,6 +22830,24 @@ async fn mark_managed_account_auth_cooldown(
     else {
         return;
     };
+    if provider_type == ProviderType::KiroOAuth {
+        if let (Some(fence), Some(token)) = (
+            execution.quota_source_fence.as_ref(),
+            rejected_access_token.filter(|s| !s.trim().is_empty()),
+        ) {
+            state
+                .mark_kiro_cooldown(
+                    requested_account_id,
+                    fence,
+                    Some(token),
+                    (crate::infra::time::now_ms() as i64)
+                        .saturating_add(DEFAULT_UPSTREAM_AUTH_FAILURE_COOLDOWN_MS),
+                    format!("Kiro authentication rejected ({source})"),
+                )
+                .await;
+        }
+        return;
+    }
     if provider_type == ProviderType::GrokOAuth {
         if let Some(wire) = execution.grok_wire {
             state
@@ -29521,6 +29539,36 @@ async fn forward_claude_kiro_inner_metered(
             mut prepared,
             prepared_memory,
         } = bound;
+        if expected_provider_type == ProviderType::KiroOAuth {
+            let requested = request_body
+                .pointer("/output_config/effort")
+                .and_then(Value::as_str)
+                .filter(|v| v.len() <= 16)
+                .and_then(|v| kiro::canonical_effort(v).ok())
+                .map(str::to_owned);
+            let fields = &prepared.body["additionalModelRequestFields"];
+            let effective = fields
+                .pointer("/output_config/effort")
+                .or_else(|| fields.pointer("/reasoning/effort"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if requested != effective {
+                tracing::debug!(
+                    ?requested,
+                    ?effective,
+                    reason = "kiro_model_capabilities",
+                    "Applied Kiro reasoning settings"
+                );
+            }
+            request_context.requested_reasoning_effort = requested;
+            request_context.effective_reasoning_effort = effective;
+            if let Some(child) = receipt.as_mut().and_then(|r| r.context.as_mut()) {
+                child.requested_reasoning_effort =
+                    request_context.requested_reasoning_effort.clone();
+                child.effective_reasoning_effort =
+                    request_context.effective_reasoning_effort.clone();
+            }
+        }
         prepared.tool_name_registry.summary_only =
             feature_attempts.as_ref().is_some_and(|a| a.compact);
         if catalog_refreshed {
@@ -29594,7 +29642,8 @@ async fn forward_claude_kiro_inner_metered(
                 ));
             }
         }
-        let first_frame_timeout = stream_requested
+        let first_frame_timeout = (stream_requested
+            || expected_provider_type == ProviderType::KiroOAuth)
             .then(|| execution.stream_first_byte_timeout())
             .flatten();
         let first_frame_deadline =
@@ -29608,7 +29657,7 @@ async fn forward_claude_kiro_inner_metered(
             .map(|timing| timing.wait(WaitKind::Headers));
         super::value_metering::mark_sent(value_attempt);
         observe_provider_test_model(&prepared.upstream_model_id);
-        let upstream_result = if stream_requested {
+        let upstream_result = if first_frame_timeout.is_some() {
             match (first_frame_timeout, first_frame_deadline) {
                 (Some(timeout), Some(deadline)) => {
                     match tokio::time::timeout_at(deadline, request.send()).await {
@@ -29648,15 +29697,17 @@ async fn forward_claude_kiro_inner_metered(
                 return Err(ProxyError::bad_gateway(error));
             }
         };
+        let mut recovery_status = upstream.status();
         if stored.provider_type == ProviderType::KiroOAuth
-            && upstream.status() == StatusCode::BAD_REQUEST
+            && (recovery_status == StatusCode::FORBIDDEN
+                || (recovery_status == StatusCode::BAD_REQUEST
+                    && kiro::history::has_reasoning_signature(&prepared.body)))
             && !signature_retried
             && !catalog_refreshed
             && !audit_attempt.auth_refresh_attempted()
             && feature_attempts
                 .as_ref()
                 .is_none_or(|a| a.recovery_available())
-            && kiro::history::has_reasoning_signature(&prepared.body)
         {
             let headers = upstream.headers().clone();
             let (bytes, memory) = read_response_body_limited_with_memory(
@@ -29673,10 +29724,16 @@ async fn forward_claude_kiro_inner_metered(
                 PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
                 request_memory.as_ref(),
             )?;
-            if (kiro::client_features::exact_error_code(
-                &decoded.body,
-                "THINKING_SIGNATURE_INVALID",
-            ) || decoded.body.trim_ascii() == b"THINKING_SIGNATURE_INVALID")
+            if recovery_status == StatusCode::FORBIDDEN
+                && crate::domain::providers::kiro::rejected_bearer(&decoded.body)
+            {
+                recovery_status = StatusCode::UNAUTHORIZED;
+            }
+            if upstream.status() == StatusCode::BAD_REQUEST
+                && (kiro::client_features::exact_error_code(
+                    &decoded.body,
+                    "THINKING_SIGNATURE_INVALID",
+                ) || decoded.body.trim_ascii() == b"THINKING_SIGNATURE_INVALID")
                 && feature_attempts
                     .as_ref()
                     .is_none_or(|a| a.recovery_available())
@@ -29712,7 +29769,7 @@ async fn forward_claude_kiro_inner_metered(
             predecoded_error = Some(decoded);
         }
         match retry_policy::unauthorized_recovery_decision(
-            upstream.status(),
+            recovery_status,
             stored.provider_type,
             audit_attempt.auth_refresh_attempted(),
             replay_allowed
@@ -29753,21 +29810,43 @@ async fn forward_claude_kiro_inner_metered(
                     .map(|timing| timing.wait(WaitKind::Retry));
                 super::value_metering::authentication_rejected(value_attempt).await;
                 drop(upstream);
-                if let Err(error) = state
-                    .refresh_managed_account_now_for_generation(
-                        provider_type,
-                        account_id,
-                        expected_generation,
-                    )
-                    .await
-                {
-                    mark_managed_account_auth_cooldown(
-                        &state,
-                        &execution,
-                        bearer_token_from_owned_headers(&target_headers),
-                        "kiro_forced_refresh_failed",
-                    )
-                    .await;
+                predecoded_error = None;
+                let refresh = if provider_type == ProviderType::KiroOAuth {
+                    state
+                        .refresh_rejected_kiro_credential(
+                            account_id,
+                            expected_generation,
+                            binding.incarnation,
+                            binding.token_generation,
+                        )
+                        .await
+                } else {
+                    state
+                        .refresh_managed_account_now_for_generation(
+                            provider_type,
+                            account_id,
+                            expected_generation,
+                        )
+                        .await
+                };
+                if let Err(error) = refresh {
+                    if provider_type != ProviderType::KiroOAuth
+                        || matches!(
+                            error,
+                            ManagedAccountRefreshError::Refresh {
+                                status_code: 401 | 403,
+                                ..
+                            }
+                        )
+                    {
+                        mark_managed_account_auth_cooldown(
+                            &state,
+                            &execution,
+                            bearer_token_from_owned_headers(&target_headers),
+                            "kiro_forced_refresh_failed",
+                        )
+                        .await;
+                    }
                     return Err(managed_account_refresh_error_to_proxy_error(error));
                 }
                 let refreshed_accounts = state.accounts_snapshot().await;
@@ -29857,26 +29936,38 @@ async fn forward_claude_kiro_inner_metered(
     }
     let decoded = if let Some(decoded) = predecoded_error {
         decoded
-    } else {
-        let transport = match receipt.as_mut() {
-            Some(receipt) if status.is_success() => {
-                read_kiro_feature_generation(
-                    &mut upstream,
-                    request_memory.as_ref(),
-                    receipt,
-                    prepared.context_window,
-                )
-                .await
-            }
-            _ => {
-                read_response_body_limited_with_memory(
-                    &mut upstream,
-                    PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
-                    request_memory.as_ref(),
-                )
-                .await
-            }
+    } else if let Some(current) = receipt.as_mut().filter(|_| status.is_success()) {
+        let timeouts = StreamTimeoutConfig {
+            first_byte: execution.stream_first_byte_timeout(),
+            idle: execution.stream_idle_timeout(),
         };
+        match read_kiro_feature_generation(
+            upstream,
+            request_memory.as_ref(),
+            current,
+            prepared.context_window,
+            first_frame_deadline,
+            timeouts,
+        )
+        .await
+        {
+            Ok(decoded) => decoded,
+            Err(mut error) => {
+                if !error.is_request_memory_exhausted() {
+                    apply_kiro_event_failure(&state, &execution, &mut error).await;
+                    record_provider_outcome(&state, &stored, kiro_failure_provider_outcome(&error))
+                        .await;
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        let transport = read_response_body_limited_with_memory(
+            &mut upstream,
+            PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
+            request_memory.as_ref(),
+        )
+        .await;
         let (bytes, response_transport_memory) = match transport {
             Ok(result) => result,
             Err(error) if error.is_memory_exhausted() => {

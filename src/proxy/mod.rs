@@ -472,7 +472,7 @@ impl ProxyError {
         }
     }
 
-    pub(super) fn rate_limited(message: impl Into<String>, retry_after_seconds: u64) -> Self {
+    pub(crate) fn rate_limited(message: impl Into<String>, retry_after_seconds: u64) -> Self {
         Self {
             status: axum::http::StatusCode::TOO_MANY_REQUESTS,
             message: format!(

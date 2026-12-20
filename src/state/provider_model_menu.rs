@@ -20,6 +20,8 @@ pub(crate) const MODEL_MENU_REFRESH_COALESCE: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ModelMenuItem {
+    #[serde(flatten)]
+    pub kiro: Option<crate::domain::providers::kiro::ModelCapabilities>,
     pub id: String,
     pub upstream_model: String,
     pub display_name: Option<String>,
@@ -41,6 +43,7 @@ impl ModelMenuItem {
             upstream_default: false,
             apps: None,
             codex: None,
+            kiro: None,
         }
     }
 }
@@ -156,6 +159,7 @@ impl ModelMenuCache {
                 + 256,
             |bytes, item| {
                 bytes
+                    + item.kiro.as_ref().map_or(0, |c| c.heap_bytes())
                     + item.id.capacity()
                     + item.upstream_model.capacity()
                     + item.display_name.as_ref().map_or(0, String::capacity)
