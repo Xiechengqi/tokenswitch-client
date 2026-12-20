@@ -147,8 +147,19 @@ pub struct AuditStreamError {
     pub code: &'static str,
 }
 
+/// Safe driver metadata for fields already present on the terminal audit event.
+/// This is not a new wire format. Never put raw upstream text here.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditRejection {
+    pub source: &'static str,
+    pub reason: &'static str,
+    pub wait_seconds: Option<u64>,
+    pub retryable: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AuditRequestDetails {
+    pub rejection: Option<AuditRejection>,
     pub provider_type: Option<String>,
     pub provider_ref: Option<String>,
     pub account_ref: Option<String>,
@@ -176,6 +187,7 @@ impl AuditRequestDetails {
             };
         }
         replace_some!(
+            rejection,
             provider_type,
             provider_ref,
             account_ref,
@@ -196,6 +208,12 @@ impl AuditRequestDetails {
     }
 
     pub fn apply_to(self, event: &mut AuditEvent) {
+        if let Some(rejection) = self.rejection {
+            event.constraint_source = Some(rejection.source.to_owned());
+            event.rejection_reason = Some(rejection.reason.to_owned());
+            event.backoff_ms = rejection.wait_seconds.map(|s| s.saturating_mul(1000));
+            event.retryable = Some(rejection.retryable);
+        }
         event.provider_type = self.provider_type;
         event.provider_ref = self.provider_ref;
         event.account_ref = self.account_ref;

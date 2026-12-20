@@ -48,7 +48,7 @@ export function ZenUpstreamModelInput({ catalog, ...input }: ModelInputProps & {
     return () => window.clearInterval(timer);
   }, [observations, capabilities?.imageExpiresAtMs]);
   const recent = observations?.history.filter((entry) => entry.expiresAtMs > now) ?? [];
-  const current = recent.filter((row, i) => recent.findIndex((r) => r.operation === row.operation) === i);
+  const current = recent.filter((row, i) => recent.findIndex((r) => r.operation === row.operation && r.source === row.source) === i);
   const images = !catalog.data?.stale && !catalog.error && capabilities?.images && (capabilities.imageExpiresAtMs ?? 0) > now;
   const missing = input.value.trim() && catalog.data && !catalog.error && !catalog.data.stale && !selected;
   const selectedEfforts = !catalog.data?.stale && !catalog.error
@@ -84,12 +84,16 @@ export function ZenUpstreamModelInput({ catalog, ...input }: ModelInputProps & {
       {observations?.cooldowns.filter((entry) => entry.untilMs > now).map((entry) =>
         <p key={entry.scope} className="text-amber-700">{t(`zenModels.${entry.scope}`, {
           time: new Date(entry.untilMs).toLocaleString(),
-        })}</p>
+        })} · {t(entry.cause === "free_lane_gate" ? "zenModels.cooldownGate"
+          : entry.cause === "upstream_rate_limit" ? "zenModels.cooldownRate"
+          : entry.cause === "upstream_access_rejected" ? "zenModels.cooldownAccess"
+          : "zenModels.cooldownUnknown")}</p>
       )}
       {observations ? <div>
         <p>{t("zenModels.observations")} · {observations.version}</p>
+        <p>{t("zenModels.observationScope")}</p>
         {current.length === 0 ? <p>{t("zenModels.unverified")}</p> : null}
-        {current.map((entry) => <p key={entry.operation}>
+        {current.map((entry) => <p key={[entry.operation, entry.source].join("-")}>
           {t(`zenModels.${entry.operation}`)} · {t(`zenModels.${entry.source}`)} · {new Date(entry.atMs).toLocaleString()}
           {entry.firstTokenMs != null ? ` · ${t("zenModels.firstToken", { ms: entry.firstTokenMs })}` : null}
         </p>)}

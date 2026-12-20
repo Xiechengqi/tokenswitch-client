@@ -423,7 +423,7 @@ impl RequestAuditLifecycle {
             event.error_fingerprint =
                 Some(error_fingerprint(&component, &failure_kind, &failure_kind));
             event.retry_decision = Some(
-                if self.retryable {
+                if event.retryable == Some(true) {
                     "client_retry"
                 } else {
                     "do_not_retry"

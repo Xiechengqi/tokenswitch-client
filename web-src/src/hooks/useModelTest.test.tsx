@@ -75,8 +75,30 @@ describe("model test quota and rate limit feedback", () => {
     mocks.warning.mockClear();
     mocks.testProvider.mockClear();
     await run({ ...failed, errorCategory: "zenLocalCooldown", retryAfterSeconds: 60 });
+    expect(mocks.warning.mock.calls[0][0]).toBe(i18n.t("streamCheck.zenLocalCooldown", { providerName: "OpenCode Zen/Codex" }));
     expect(mocks.warning.mock.calls[0][1].description).toContain(i18n.t("streamCheck.zenLocalCooldownHint"));
     expect(mocks.warning.mock.calls[0][1].description.split("\n")).toHaveLength(3);
+  });
+
+  it.each(["zh", "zh-TW", "en", "ja"])("does not suggest retrying a Zen access gate in %s", async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    const now = Date.UTC(2026, 11, 20, 12, 35, 42);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const message = "OpenCode Zen upstream request_gate: HTTP 429; category=free_lane_gate";
+    try {
+      await run({ ...failed, message, errorCategory: "zenRequestGate", retryAfterSeconds: 4145 });
+      const [, { description }] = mocks.warning.mock.calls[0];
+      const time = new Date(now + 4145_000).toLocaleString();
+      expect(description.split("\n")).toEqual([
+        i18n.t("streamCheck.zenRequestGateHint"),
+        i18n.t("streamCheck.zenWaitUntil", { time }),
+        message,
+      ]);
+      expect(description).not.toContain(i18n.t("streamCheck.retryAt", { time }));
+      expect(description).not.toContain("streamCheck.");
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it.each(["zh", "zh-TW", "en", "ja"])(

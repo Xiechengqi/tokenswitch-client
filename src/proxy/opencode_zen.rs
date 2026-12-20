@@ -13,6 +13,8 @@ use serde_json::{Map, Value};
 mod claude;
 mod codex;
 pub(crate) mod evidence;
+pub(crate) mod observations;
+pub(crate) use errors::diagnostic_category;
 pub(crate) mod media;
 pub(crate) mod runtime;
 mod tool_aliases;

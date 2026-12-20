@@ -1,5 +1,7 @@
 # OpenCode Zen 免 Key 反代
 
+**当前使用条件（2026-12-20）**　[OpenCode 官方文档](https://opencode.ai/docs/console/models/#endpoints)要求在 OpenCode 客户端中使用免费聊天模型。这个驱动只接入免费通道。模型目录可读、curl 探测成功或历史 CLI 验收通过，都无法保证当前 Codex CLI 或 Claude Code 获得访问权限。使用这些客户端时，应选择允许相应用途的上游。收到 `free_lane_gate` 后请停止自动测试。
+
 状态：单条公开免费车道；2026-11-18 已在 MY/HK/US 三节点的隔离 Server 上验证 HY4、DeepSeek 两种免费模型的 Claude/Codex 流式与非流式推理，以及 HY4 的三入口工具往返。Codex 客户端封装修复另在 US 隔离 Server 的签名 Share 路径上验证：完整 Codex 0.169 字段形状配合合成内容，两款模型流/非流 4/4 成功，HY4 工具往返 1/1 成功；这不是实际 CLI 会话或生产部署验收。验收仅覆盖这些操作；真实公网 Router 端到端链路、其他模型与可选能力仍为 `live_pending`。
 
 不使用 OpenCode Go、付费 Zen API Key、账号池或出口轮换；不注册第四个 App。Claude/Codex 的 Profile 使用 `special.opencode_zen`，无用户凭据，固定 `https://opencode.ai`，配置不可覆盖端点。Gemini Surface 不开放。
@@ -105,7 +107,9 @@ Chat 上游正常结束且只有推理内容，或已有回答因输出上限截
 
 ## 错误与模型目录
 
-Zen 明确要求此类免费请求在 OpenCode 中使用时，直接拒绝和相应的本地冷却均标记为 `retryable=false`。保留 HTTP 429 和 Retry-After。普通限流沿用可重试提示。Codex CLI 0.169.0 自行处理 HTTP 429，可能仍会等待重连。Router 的一次性验证命令单独关闭流重试，交互命令保留默认行为。
+Zen 明确要求此类免费请求在 OpenCode 中使用时，直接拒绝和相应的本地冷却均返回 HTTP 429、`x-should-retry: false` 和 `error.details.retryable=false`。直接拒绝的 `details.category` 为 `free_lane_gate`。命中本地冷却时为 `local_cooldown`，并用 `details.cause=free_lane_gate` 说明起因。若有等待时间，`details.retryAfterSeconds` 与响应头 `Retry-After` 一致。等待时间结束不保证获得访问权限。普通限流沿用可重试提示。
+
+Codex CLI 0.169.0 自行处理 HTTP 429，可能仍会等待重连。Router 的一次性验证命令及 Validator 的 Zen 内置 Codex 测试沙箱关闭流重试。交互命令保留默认行为。
 
 本地校验拒绝时，已有的下游模型和策略选中的模型分别记入用量日志，`actual_model_source=opencode_zen.selected` 仅表示选中了目标。只有收到实际生成响应才填写审计的 `upstreamStatus`。本地参数错误、目录刷新或命中冷却不能用来推断上游返回了同一状态。
 

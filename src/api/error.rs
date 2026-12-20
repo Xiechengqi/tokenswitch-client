@@ -36,7 +36,7 @@ pub(crate) struct InferenceApiError {
     limit: Option<u32>,
     request_id: Option<String>,
     param: Option<&'static str>,
-    price_details: Option<Value>,
+    extra_details: Option<Value>,
 }
 
 impl InferenceApiError {
@@ -67,7 +67,7 @@ impl InferenceApiError {
             limit: concurrency.map(|metadata| metadata.limit),
             request_id,
             param: error.error_param(),
-            price_details: error.error_details(),
+            extra_details: error.error_details(),
         }
     }
 
@@ -91,9 +91,9 @@ impl InferenceApiError {
             limit: None,
             request_id,
             param: None,
-            price_details: if matches!(
+            extra_details: if matches!(
                 error.code,
-                Some("price_unavailable" | "unsupported_feature")
+                Some("price_unavailable" | "unsupported_feature" | "tokenswitch_rate_limited")
             ) {
                 error.details.map(|details| *details)
             } else {
@@ -104,8 +104,8 @@ impl InferenceApiError {
 
     fn details(&self) -> Value {
         let mut details = Map::new();
-        if let Some(Value::Object(price)) = &self.price_details {
-            details.extend(price.clone());
+        if let Some(Value::Object(extra)) = &self.extra_details {
+            details.extend(extra.clone());
         }
         details.insert("retryable".to_string(), Value::Bool(self.retryable));
         if self.code == "value_quota_exhausted" {
@@ -176,8 +176,8 @@ impl InferenceApiError {
             }),
             InferenceSurface::Gemini => {
                 let mut metadata = Map::new();
-                if let Some(Value::Object(price)) = &self.price_details {
-                    for (key, value) in price {
+                if let Some(Value::Object(extra)) = &self.extra_details {
+                    for (key, value) in extra {
                         if !value.is_null() {
                             metadata.insert(
                                 key.clone(),
@@ -262,7 +262,13 @@ impl IntoResponse for InferenceApiError {
                 response.headers_mut().insert(RETRY_AFTER, value);
             }
         }
-        if self.surface == InferenceSurface::Anthropic {
+        // OpenAI clients and our request audit default to retrying a 429
+        // without this header, even when the JSON says retryable=false.
+        if self.surface == InferenceSurface::Anthropic
+            || (self.surface == InferenceSurface::OpenAi
+                && self.status == StatusCode::TOO_MANY_REQUESTS
+                && !self.retryable)
+        {
             response.headers_mut().insert(
                 "x-should-retry",
                 HeaderValue::from_static(if self.retryable { "true" } else { "false" }),
@@ -1230,6 +1236,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn opencode_zen_gate_retry_header_matches_json_and_preserves_wait() {
+        for (message, category) in [
+            ("OpenCode Zen upstream request_gate: HTTP 429; request_id=test; category=free_lane_gate; rejected", "free_lane_gate"),
+            ("OpenCode Zen public lane is cooling down; category=local_cooldown; scope=request_profile; cause=free_lane_gate; source_request_ref=test", "local_cooldown"),
+        ] {
+            let proxy = || proxy::ProxyError::rate_limited(message, 4145);
+            for surface in [InferenceSurface::OpenAi, InferenceSurface::Anthropic] {
+                for error in [
+                    InferenceApiError::proxy(surface, None, proxy()),
+                    InferenceApiError::api(surface, None, ApiError::proxy(proxy())),
+                ] {
+                    let response = error.into_response();
+                    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                    assert_eq!(response.headers()[RETRY_AFTER], "4145");
+                    assert_eq!(response.headers()["x-should-retry"], "false");
+                    let body = json_body(response).await;
+                    assert_eq!(body["error"]["code"], "tokenswitch_rate_limited");
+                    let details = &body["error"]["details"];
+                    assert_eq!(details["category"], category);
+                    assert_eq!(details["retryable"], false);
+                    assert_eq!(details["retryAfterSeconds"], 4145);
+                    assert_eq!(
+                        details["cause"].as_str(),
+                        (category == "local_cooldown").then_some("free_lane_gate")
+                    );
+                }
+            }
+        }
+
+        let response = InferenceApiError::proxy(
+            InferenceSurface::OpenAi,
+            None,
+            proxy::ProxyError::rate_limited(
+                "OpenCode Zen upstream rate_limit: HTTP 429; category=free_usage_limit",
+                4145,
+            ),
+        )
+        .into_response();
+        assert!(!response.headers().contains_key("x-should-retry"));
+        assert_eq!(response.headers()[RETRY_AFTER], "4145");
+        assert_eq!(
+            json_body(response).await["error"]["details"],
+            json!({"retryable":true})
+        );
     }
 
     #[test]

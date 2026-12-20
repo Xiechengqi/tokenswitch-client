@@ -306,3 +306,114 @@ async fn opencode_zen_signed_share_lists_only_the_bound_model_and_effort() {
     .await;
     zen::clear_catalog();
 }
+
+#[tokio::test]
+async fn zen_observations_require_signed_actor_and_live_binding() {
+    use base64::engine::general_purpose::STANDARD;
+    const SHARE: &str = "zen-private";
+    const PATH: &str = "/_share-router/zen-observations";
+    let state = catalog_test_state("zen-private");
+    configure_test_router(&state).await;
+    state
+        .upsert_provider_draft_command(crate::domain::providers::credentials::ProviderWriteDraft {
+            app: AppKind::Codex,
+            provider: serde_json::from_value(
+                json!({"id":"zen-bound","name":"Zen","settingsConfig":{}}),
+            )
+            .unwrap(),
+            profile_id: Some(ProfileId::parse("codex.opencode_zen").unwrap()),
+            custom_binding: None,
+            expected_revision: None,
+            client_request_id: None,
+            credential_patches: Default::default(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    configure_test_share_binding(
+        &state,
+        SHARE,
+        AppKind::Codex,
+        "zen-bound".into(),
+        ProviderType::OpenCodeZen,
+    )
+    .await;
+
+    async fn control(
+        state: &ServerState,
+        path: &str,
+        data: Option<Value>,
+        signed: bool,
+    ) -> Response {
+        let method = if data.is_some() { "POST" } else { "GET" };
+        let body = data.map(|x| x.to_string()).unwrap_or_default();
+        let mut request = Request::builder()
+            .uri(path)
+            .method(method)
+            .header("content-type", "application/json");
+        let nonce = unique_test_ingress_request_id("zen-private");
+        let stamp = chrono::Utc::now().timestamp_millis();
+        if signed {
+            let signature = control_signature_for_method(
+                method,
+                path,
+                TEST_CONTROL_SECRET,
+                body.as_bytes(),
+                stamp,
+                &nonce,
+            )
+            .unwrap();
+            request = request
+                .header("x-ctl-installation-id", TEST_INSTALLATION_ID)
+                .header("x-ctl-timestamp-ms", stamp.to_string())
+                .header("x-ctl-nonce", &nonce)
+                .header("x-ctl-signature", STANDARD.encode(signature));
+        }
+        let req =
+            router_ingress_request(request.body(Body::from(body)).unwrap(), &nonce, Some(SHARE))
+                .await;
+        app_router(state.clone()).oneshot(req).await.unwrap()
+    }
+    let runtime = control(
+        &state,
+        "/_share-router/share-runtime?shareId=zen-private",
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(runtime.status(), StatusCode::OK);
+    let scope = runtime.headers()["x-tokenswitch-catalog-scope"]
+        .to_str()
+        .unwrap();
+    let query = json!({"actor":"owner@example.com","app":"codex","shareId":SHARE,
+        "providerId":"zen-bound","model":"chat-free","scope":scope});
+    let ok = control(&state, PATH, Some(query.clone()), true).await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(ok.headers()["cache-control"], "private, no-store");
+    let raw = axum::body::to_bytes(ok.into_body(), 4096).await.unwrap();
+    let result: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(result["observations"], json!([]));
+    assert!(!result.to_string().contains("owner@"));
+    assert_ne!(
+        control(&state, PATH, Some(query.clone()), false)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for (field, value) in [
+        ("actor", "other@example.com"),
+        ("scope", "stale"),
+        ("shareId", "different"),
+        ("providerId", "new"),
+    ] {
+        let mut invalid = query.clone();
+        invalid[field] = json!(value);
+        let response = control(&state, PATH, Some(invalid), true).await;
+        assert!(response.status().is_client_error(), "{field}");
+    }
+    set_catalog_policy(&state, "zen-bound", Some("other-free")).await;
+    assert_eq!(
+        control(&state, PATH, Some(query), true).await.status(),
+        StatusCode::CONFLICT
+    );
+}

@@ -41,7 +41,21 @@ async fn forward_opencode_zen_at(
     let started = options.started;
     let mut logged = false;
     let mut selected = UsageModelMetadata::default();
-    let result = forward_opencode_zen_inner(options, origin, &mut logged, &mut selected).await;
+    let mut observation = super::opencode_zen::observations::Trace::default();
+    let result = forward_opencode_zen_inner(
+        options,
+        origin,
+        &mut logged,
+        &mut selected,
+        &mut observation,
+    )
+    .await;
+    if let Err(error) = &result {
+        observation.fail(error);
+        if let Some(id) = &context.request_id {
+            zen_audit_rejection(&state, id, error);
+        }
+    }
     if !logged {
         if let Err(error) = &result {
             context.usage_state = Some(UsageState::NotApplicable);
@@ -75,6 +89,7 @@ async fn forward_opencode_zen_inner(
     origin: &str,
     logged: &mut bool,
     selected: &mut UsageModelMetadata,
+    observation: &mut super::opencode_zen::observations::Trace,
 ) -> Result<Response, ProxyError> {
     use super::opencode_zen as zen;
     let OpencodeZenForwardOptions {
@@ -149,6 +164,8 @@ async fn forward_opencode_zen_inner(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ProxyError::bad_request("OpenCode Zen model is required; select a current free model or configure a fixed upstream model"))?
         .to_string();
+    *observation =
+        zen::observations::Trace::start(&state, &request_context, &execution, route, &model);
     *selected = routed_model_metadata(
         routed.requested_model.as_deref().unwrap_or(&model),
         zen::base_model_id(&model),
@@ -366,6 +383,7 @@ async fn forward_opencode_zen_inner(
             )
             .await?;
         series.lock().await.sent();
+        observation.sending();
         let mut response = zen_post(
             origin,
             &client,
@@ -377,6 +395,7 @@ async fn forward_opencode_zen_inner(
             timing.get().as_ref(),
         )
         .await?;
+        observation.response(response.status().as_u16());
         state.enrich_audit_request(
             &request_id,
             AuditRequestDetails {
@@ -477,6 +496,7 @@ async fn forward_opencode_zen_inner(
                                 )
                             })?;
                         series.lock().await.sent();
+                        observation.sending();
                         let continuation_started = Instant::now();
                         if let Some(t) = timing.begin_for_driver(
                             stored.provider_type,
@@ -504,6 +524,7 @@ async fn forward_opencode_zen_inner(
                             timing.get().as_ref(),
                         )
                         .await?;
+                        observation.response(response.status().as_u16());
                         state.enrich_audit_request(
                             &request_id,
                             AuditRequestDetails {
@@ -661,6 +682,7 @@ async fn forward_opencode_zen_inner(
     let (upstream, json, incomplete) = match result {
         Ok(value) => value,
         Err(error) => {
+            observation.progress(guard.first_token_ms);
             finish_qoder_stream_failure(&mut guard, route, &error).await;
             if let Some(t) = timing.get() {
                 t.observe_terminal(TimingResult::Failed);
@@ -669,6 +691,13 @@ async fn forward_opencode_zen_inner(
         }
     };
     if let Some(json) = json {
+        observation.complete(
+            &guard.usage.snapshot(),
+            &model,
+            output,
+            incomplete,
+            guard.first_token_ms,
+        );
         invocation
             .completed(
                 &state,
@@ -734,6 +763,7 @@ async fn forward_opencode_zen_inner(
     let mut upstream = upstream.bytes_stream();
     // The guard is captured before the generator's first poll: even an unread
     // response settles cancellation and releases in-flight ownership.
+    let mut observation = std::mem::take(observation);
     let stream = async_stream::stream! {
         let _owner = _owner;
         let _payload_memory = payload_memory;
@@ -787,12 +817,17 @@ async fn forward_opencode_zen_inner(
                 }),
                 Err(error) => Err(error),
             };
-            if decoder.semantic && guard.first_token_ms.is_none() { guard.first_token_ms = Some(started.elapsed().as_millis()); }
+            if decoder.semantic && guard.first_token_ms.is_none() {
+                guard.first_token_ms = Some(started.elapsed().as_millis());
+                observation.progress(guard.first_token_ms);
+            }
             // One transport chunk can contain both metered events and a later failure.
             let result = zen_observe_generation(&_series, &guard.usage.snapshot(), &model).await.and(result);
             match result {
                 Err(error) => {
                     if let Some(t) = timing.get() { t.observe_terminal(TimingResult::Failed); }
+                    observation.fail(&error);
+                    zen_audit_rejection(&state, &request_id, &error);
                     invocation.result.finish(Err(ProxyError{status:error.status,message:error.message.clone()}));
                     let error = match error.retry_after_seconds().filter(|_| emitted) {
                         Some(seconds) => ProxyError { status: error.status, message: format!("{}; Retry-After={seconds}", error.client_message()) },
@@ -814,8 +849,10 @@ async fn forward_opencode_zen_inner(
                         let outcome = decoder.chat_outcome();
                         let failure = outcome.failure;
                         if let Some(code) = failure {
+                            observation.stream_error();
                             zen_record_stream_error(&state, &request_id, StatusCode::BAD_GATEWAY, chat_failure_stream_status(code));
                         } else {
+                            observation.complete(&guard.usage.snapshot(),&model,decoder.output,decoder.incomplete,guard.first_token_ms);
                             invocation.completed(&state,&execution,&guard.usage.snapshot(),decoder.output,decoder.incomplete,guard.first_token_ms).await;
                         }
                         finish_translated_stream(&mut guard, outcome).await;
@@ -850,6 +887,18 @@ async fn forward_opencode_zen_inner(
 
 // A committed SSE failure has its own status. The upstream HTTP response
 // may have been successful and must remain available for diagnosis.
+fn zen_audit_rejection(state: &ServerState, id: &str, error: &ProxyError) {
+    if let Some(rejection) = super::opencode_zen::errors::audit_rejection(error) {
+        state.enrich_audit_request(
+            id,
+            AuditRequestDetails {
+                rejection: Some(rejection),
+                ..Default::default()
+            },
+        );
+    }
+}
+
 fn zen_record_stream_error(
     state: &ServerState,
     request_id: &str,

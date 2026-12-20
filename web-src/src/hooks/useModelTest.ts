@@ -30,11 +30,14 @@ export function useModelTest(appId: AppId) {
             ? await modelTestProvider(appId, providerId, zenDiagnostic)
             : await modelTestProvider(appId, providerId);
         if (signal?.aborted) return null;
+        const zenWait =
+          result.errorCategory === "zenRequestGate" ||
+          result.errorCategory === "zenLocalCooldown";
         const retryHint =
           typeof result.retryAfterSeconds === "number" &&
           Number.isFinite(result.retryAfterSeconds) &&
           result.retryAfterSeconds > 0
-            ? t("streamCheck.retryAt", {
+            ? t(zenWait ? "streamCheck.zenWaitUntil" : "streamCheck.retryAt", {
                 time: new Date(
                   Date.now() + Math.min(result.retryAfterSeconds, 86400) * 1000,
                 ).toLocaleString(),
@@ -78,13 +81,17 @@ export function useModelTest(appId: AppId) {
             },
           );
         } else if (
-          result.errorCategory === "zenRequestGate" ||
+          zenWait ||
           result.errorCategory === "zenLocalCapacity" ||
           result.errorCategory === "zenRegionRejected" ||
           result.errorCategory === "zenFrontProxyRefused"
         ) {
           toast.warning(t(`streamCheck.${result.errorCategory}`, { providerName }), {
-            description: [retryHint, result.message].filter(Boolean).join("\n"),
+            description: [
+              zenWait && t(`streamCheck.${result.errorCategory}Hint`),
+              retryHint,
+              result.message,
+            ].filter(Boolean).join("\n"),
             duration: 10000,
             closeButton: true,
           });
@@ -99,19 +106,10 @@ export function useModelTest(appId: AppId) {
             duration: 10000,
             closeButton: true,
           });
-        } else if (
-          result.errorCategory === "quotaExceeded" ||
-          result.errorCategory === "rateLimit" ||
-          result.errorCategory === "zenLocalCooldown"
-        ) {
-          const localCooldown = result.errorCategory === "zenLocalCooldown";
-          const rateLimited = result.errorCategory === "rateLimit" || localCooldown;
+        } else if (result.errorCategory === "quotaExceeded" || result.errorCategory === "rateLimit") {
+          const rateLimited = result.errorCategory === "rateLimit";
           const hint = t(
-            localCooldown
-              ? "streamCheck.zenLocalCooldownHint"
-              : rateLimited
-                ? "streamCheck.rateLimitHint"
-                : "streamCheck.quotaExceededHint",
+            rateLimited ? "streamCheck.rateLimitHint" : "streamCheck.quotaExceededHint",
             { defaultValue: "" },
           );
           toast.warning(

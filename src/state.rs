@@ -1082,6 +1082,7 @@ pub struct ServerStateInner {
     codex_workspace_rebind_transactions: Arc<AsyncMutex<()>>,
     reference_mutations: Arc<AsyncMutex<()>>,
     provider_import_preview_key: [u8; 32],
+    pub(crate) zen_observations: Arc<crate::proxy::opencode_zen::observations::Book>,
     #[cfg(test)]
     provider_commit_delay_ms: std::sync::atomic::AtomicU64,
     accounts_persistence: StorePersistenceCoordinator,
@@ -7944,6 +7945,7 @@ impl ServerStateInner {
             codex_workspace_rebind_transactions: Arc::new(AsyncMutex::new(())),
             reference_mutations: Arc::new(AsyncMutex::new(())),
             provider_import_preview_key,
+            zen_observations: Default::default(),
             #[cfg(test)]
             provider_commit_delay_ms: std::sync::atomic::AtomicU64::new(0),
             accounts_persistence: StorePersistenceCoordinator::default(),

@@ -244,18 +244,21 @@ fn provider_test_error_category(response: &TestProviderResponse) -> Option<Strin
             .network_error
             .as_deref()
             .unwrap_or(&response.message);
-        for (marker, category) in [
-            ("category=free_lane_gate", "zenRequestGate"),
-            ("category=region_rejected", "zenRegionRejected"),
-            ("category=front_proxy_refused", "zenFrontProxyRefused"),
-            ("category=local_capacity", "zenLocalCapacity"),
-            ("category=free_usage_limit", "zenFreeUsageLimit"),
-            ("category=free_tier_gate", "zenFreeTierGate"),
-            ("category=local_cooldown", "zenLocalCooldown"),
-        ] {
-            if detail.split("; ").any(|field| field == marker) {
-                return Some(category.into());
-            }
+        if let Some(label) =
+            crate::proxy::opencode_zen::diagnostic_category(detail).and_then(|category| {
+                match category {
+                    "free_lane_gate" => Some("zenRequestGate"),
+                    "region_rejected" => Some("zenRegionRejected"),
+                    "front_proxy_refused" => Some("zenFrontProxyRefused"),
+                    "local_capacity" => Some("zenLocalCapacity"),
+                    "free_usage_limit" => Some("zenFreeUsageLimit"),
+                    "free_tier_gate" => Some("zenFreeTierGate"),
+                    "local_cooldown" => Some("zenLocalCooldown"),
+                    _ => None,
+                }
+            })
+        {
+            return Some(label.into());
         }
         // This lane has no per-provider credentials to repair. Preserve
         // upstream access refusals as such in the Router health projection.

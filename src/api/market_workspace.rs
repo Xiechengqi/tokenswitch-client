@@ -651,6 +651,7 @@ pub(super) async fn authorize(
             route,
             "/_share-router/share-runtime"
                 | "/_share-router/model-catalog"
+                | "/_share-router/zen-observations"
                 | "/_share-router/model-health"
                 | "/_share-router/model-health/batch"
                 | "/_share-router/model-health/batch-v2"

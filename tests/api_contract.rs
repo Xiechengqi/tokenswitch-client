@@ -16745,12 +16745,13 @@ async fn client_lifecycle_local_api_keys_cannot_issue_commands_or_download_works
     let app = app_router(state.clone());
     let token = setup_and_login(&app, &state).await;
     let mut cfg = state.config_snapshot().await;
+    cfg.router.domain = Some("example".into());
     cfg.router.identity = Some(
         tokenswitch_client::domain::settings::config::RouterIdentity {
-            installation_id: "backup-id".into(),
+            installation_id: "inst-cli-oauth".into(),
             private_key: "private".into(),
             public_key: "public".into(),
-            control_secret: Some("test".into()),
+            control_secret: Some("cli-oauth-control-secret".into()),
         },
     );
     state.replace_config(cfg).await.unwrap();
@@ -16801,24 +16802,25 @@ async fn client_lifecycle_local_api_keys_cannot_issue_commands_or_download_works
                 ))
                 .await
                 .unwrap();
-            assert!(
-                matches!(
-                    response.status(),
-                    StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
-                ),
-                "{path} returned {}",
-                response.status()
-            );
+            if path == "/web-api/owner/backup" {
+                assert!(
+                    matches!(
+                        response.status(),
+                        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+                    ),
+                    "{path} returned {}",
+                    response.status()
+                );
+            } else {
+                // Local process commands were removed in favor of Router control.
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            }
         }
     }
+    // A local token login cannot establish the signed Router owner.
+    let request = json_request(Method::POST, "/web-api/owner/backup", json!({}), None);
     let response = app
-        .clone()
-        .oneshot(json_request(
-            Method::POST,
-            "/web-api/owner/backup",
-            json!({}),
-            Some(&token),
-        ))
+        .oneshot(client_router_ingress_request(request, "owner-backup").await)
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);

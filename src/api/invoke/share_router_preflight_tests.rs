@@ -996,7 +996,11 @@ async fn automatic_access_uses_tenant_identity_and_allocates_one_address() {
         .as_str()
         .unwrap()
         .ends_with("--tenant-host"));
-    assert_eq!(web["personalOnly"], true);
+    // Tenant Shares are listed like other managed Shares. Listing is
+    // independent of the grants used to invoke the Share or read diagnostics.
+    assert_eq!(web["personalOnly"], false);
+    assert!(!share.free_access);
+    assert!(!share.user_grants.contains_key("owner@example.test"));
     assert!(web_save_provider_bundle_share(&state, &command, None)
         .await
         .is_err());

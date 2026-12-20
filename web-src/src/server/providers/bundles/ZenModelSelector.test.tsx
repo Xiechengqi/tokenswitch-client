@@ -245,6 +245,7 @@ it("shows fresh operation evidence and scoped cooldowns without promoting expire
       version: "test-profile",
       history: [
         { operation: "tool_call", source: "traffic", atMs: now, expiresAtMs: now + 60000, firstTokenMs: 721 },
+        { operation: "tool_call", source: "probe", atMs: now - 100, expiresAtMs: now + 59900, firstTokenMs: 811 },
         { operation: "tool_roundtrip", source: "probe", atMs: 0, expiresAtMs: 1, firstTokenMs: 345 },
       ],
       cooldowns: [{ scope: "request_profile", cause: "free_lane_gate", startedAtMs: now, untilMs: now + 60000 }],
@@ -254,7 +255,10 @@ it("shows fresh operation evidence and scoped cooldowns without promoting expire
   const view = await mount({ initial: "big-pickle" });
   try {
     const text = view.container.textContent;
-    expect(text).toContain(i18n.t("zenModels.tool_call"));
+    for (const key of ["observationScope", "cooldownGate", "tool_call", "probe", "traffic"]) {
+      expect(text).toContain(i18n.t("zenModels." + key));
+    }
+    expect(text).toContain(i18n.t("zenModels.firstToken", { ms: 811 }));
     expect(text).toContain(i18n.t("zenModels.firstToken", { ms: 721 }));
     expect(text).not.toContain(i18n.t("zenModels.tool_roundtrip"));
     expect(text).toContain(i18n.t("zenModels.request_profile", { time: new Date(now + 60000).toLocaleString() }));

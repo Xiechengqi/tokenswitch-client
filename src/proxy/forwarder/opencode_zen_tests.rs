@@ -1235,7 +1235,7 @@ async fn opencode_zen_request_gate_does_not_poison_other_profiles_or_replay_gene
             let tool=body["tools"][0]["function"]["name"].as_str().unwrap();
             if matches!(tool,"gate_probe"|"quota_probe") {
                 let message=if tool=="gate_probe" {"Free models work in OpenCode (https://opencode.ai)"} else {"Rate limit exceeded. Please try again later."};
-                return Response::builder().status(429).header("retry-after","43200").header("cf-ray","upstream-ray")
+                return Response::builder().status(429).header("retry-after","3823").header("cf-ray","upstream-ray")
                     .body(Body::from(json!({"error":{"type":"FreeUsageLimitError","message":message}}).to_string())).unwrap();
             }
             zen_fixture_sse(json!({"id":"chat_ok","model":"chat-free","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}),zen::ZenWire::Chat)
@@ -1256,11 +1256,36 @@ async fn opencode_zen_request_gate_does_not_poison_other_profiles_or_replay_gene
         let mut options = zen_test_options(&state, body).await;
         options.request_context.request_id = Some(format!("gate-case-{index}"));
         options.request_context.user_email = Some(format!("user-{index}@example.test"));
+        let id = format!("gate-case-{index}");
+        state.register_audit_request(&id);
         let result = forward_opencode_zen_at(options, &origin).await;
+        let audit = state.take_audit_request_details(&id);
+        if index < 2 {
+            let reason = audit.rejection.unwrap();
+            assert!(!reason.retryable);
+            assert_eq!(reason.reason, "free_lane_gate");
+            assert_eq!(
+                reason.source,
+                if index == 0 {
+                    "upstream_http"
+                } else {
+                    "local_cooldown"
+                }
+            );
+            assert_eq!(audit.upstream_status, (index == 0).then_some(429));
+        }
         match result {
             Ok(response) => assert_eq!(response.status(), status),
             Err(error) => {
                 assert_eq!(error.status, status);
+                if index == 0 {
+                    assert_eq!(error.retry_after_seconds(), Some(3823));
+                    assert_eq!(
+                        zen::diagnostic_category(error.client_message()),
+                        Some("free_lane_gate")
+                    );
+                    assert!(!error.retryable());
+                }
                 if index == 1 {
                     assert!(!error.retryable());
                     assert_eq!(error.status, 429);
@@ -1519,4 +1544,92 @@ async fn zen_messages_context_length_and_pause_match_client_ledger_and_timing() 
             server.abort();
         }
     }
+}
+
+// Synthetic OpenCode 1.19.5 Chat requests. The tool belongs to the calling
+// client, so a familiar name must never imply a particular argument schema.
+#[tokio::test]
+async fn zen_opencode_1195_chat_preserves_client_read_contract_and_tool_history() {
+    use super::super::opencode_zen as zen;
+    let _lock = zen::CATALOG_TEST_LOCK.lock().await;
+    let state = forwarder_test_state("zen-opencode-read-contract");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    let router = axum::Router::new().fallback(axum::routing::post(move |body: Bytes| {
+        let count = count.clone();
+        async move {
+            let turn = count.fetch_add(1, Ordering::SeqCst);
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let field = if turn < 2 { "filePath" } else { "recordId" };
+            let args = json!({(field):"fixture"}).to_string();
+            assert_eq!(request["model"], "chat-free");
+            let tool = &request["tools"][0]["function"];
+            assert_eq!(tool["name"], "read_client");
+            assert_eq!(tool["parameters"]["required"], json!([field]));
+            assert_eq!(tool["parameters"]["properties"],json!({(field):{"type":"string"}}));
+            let frames = if turn.is_multiple_of(2) {
+                let (head, tail) = args.split_at(4);
+                [
+                    zen_r6_wire(json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_read","type":"function","function":{"name":"read_client","arguments":head}}]}),None),
+                    zen_r6_wire(json!({"tool_calls":[{"index":0,"function":{"arguments":tail}}]}),None),
+                    zen_r6_wire(json!({}),Some("tool_calls")),
+                ].concat()
+            } else {
+                let history = request["messages"].as_array().unwrap();
+                let call = &history[history.len()-2]["tool_calls"][0];
+                assert_eq!(call["id"], "call_read");
+                assert_eq!(call["function"]["name"], "read_client");
+                assert_eq!(call["function"]["arguments"], args);
+                assert_eq!(history.last().unwrap()["tool_call_id"],"call_read");
+                assert_eq!(history.last().unwrap()["content"],"fixture-result");
+                zen_r6_wire(json!({"role":"assistant","content":"roundtrip"}), Some("stop"))
+            };
+            Response::builder().header("content-type","text/event-stream")
+                .body(Body::from(frames + "data: [DONE]\n\n")).unwrap()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    for field in ["filePath", "recordId"] {
+        let mut body = json!({"model":"chat-free","stream":true,
+            "messages":[{"role":"system","content":"Synthetic client"},{"role":"user","content":"Read a fixture."}],
+            "tools":[{"type":"function","function":{"name":"read","description":"Read a test value",
+                "parameters":{"type":"object","properties":{(field):{"type":"string"}},"required":[field]}}},
+                {"type":"function","function":{"name":"glob","parameters":{"type":"object"}}}]});
+        for turn in 0..2 {
+            let mut options = zen_test_options(&state, body.clone()).await;
+            options.request_context.request_id = Some(format!("read-{field}-{turn}"));
+            let response = forward_opencode_zen_at(options, &origin).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let events = zen_r6_events(&bytes);
+            let deltas: Vec<_> = events
+                .iter()
+                .map(|event| &event["choices"][0]["delta"])
+                .collect();
+            if turn == 0 {
+                let parts: Vec<_> = deltas
+                    .iter()
+                    .filter_map(|delta| delta.pointer("/tool_calls/0"))
+                    .collect();
+                assert_eq!(parts[0]["id"], "call_read");
+                assert_eq!(parts[0]["function"]["name"], "read");
+                let args: String = parts
+                    .iter()
+                    .filter_map(|part| part["function"]["arguments"].as_str())
+                    .collect();
+                assert_eq!(args, json!({(field):"fixture"}).to_string());
+                body["messages"].as_array_mut().unwrap().extend([
+                    json!({"role":"assistant","content":null,"tool_calls":[{"id":"call_read","type":"function","function":{"name":"read","arguments":args}}]}),
+                    json!({"role":"tool","tool_call_id":"call_read","content":"fixture-result"}),
+                ]);
+            } else {
+                assert!(deltas.iter().any(|d| d["content"] == "roundtrip"));
+            }
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    server.abort();
 }

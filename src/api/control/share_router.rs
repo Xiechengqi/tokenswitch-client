@@ -89,8 +89,10 @@ pub(crate) async fn share_router_request_logs(
 }
 
 mod catalog;
+mod zen;
 pub(crate) use catalog::share_router_catalog;
 use catalog::{catalog_scope, CATALOG_SCOPE};
+pub(crate) use zen::share_router_zen_observations;
 
 pub(crate) async fn share_router_runtime(
     State(state): State<ServerState>,

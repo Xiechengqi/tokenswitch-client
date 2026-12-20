@@ -4,18 +4,34 @@ umask 077
 
 PORT="${PORT:-18082}"
 HOST="${HOST:-127.0.0.1}"
-CONFIG_DIR="${CONFIG_DIR:-$(mktemp -d /tmp/tokenswitch-client-smoke.XXXXXX)}"
+# Only use the local fixture in a fresh, private directory on loopback.
+if [[ "$HOST" != "127.0.0.1" && "$HOST" != "localhost" ]]; then
+  echo "smoke-local requires a loopback host" >&2
+  exit 1
+fi
+if [[ -n "${CONFIG_DIR:-}" ]]; then
+  mkdir -m 700 -- "$CONFIG_DIR"
+else
+  CONFIG_DIR="$(mktemp -d /tmp/tokenswitch-client-smoke.XXXXXX)"
+fi
+export NO_PROXY="localhost,127.0.0.1" no_proxy="localhost,127.0.0.1"
 SERVER_URL="http://${HOST}:${PORT}"
 LOG_DIR="${CONFIG_DIR}/log"
 LOG_FILE="${LOG_DIR}/server.log"
+PID=""
 
-cleanup() {
+stop_server() {
   if [[ -n "${PID:-}" ]]; then
     kill "$PID" 2>/dev/null || true
     wait "$PID" 2>/dev/null || true
+    unset PID
   fi
+}
+
+cleanup() {
+  stop_server
   if [[ "${KEEP_CONFIG_DIR:-0}" != "1" ]]; then
-    rm -rf "$CONFIG_DIR"
+    rm -rf -- "$CONFIG_DIR"
   else
     echo "kept config dir: $CONFIG_DIR"
   fi
@@ -25,15 +41,25 @@ trap cleanup EXIT
 mkdir -p "$LOG_DIR"
 # Keep compilation outside the service health deadline.
 cargo build --bin tokenswitch-client
-cargo run -- --host "$HOST" --port "$PORT" --config-dir "$CONFIG_DIR" >"$LOG_FILE" 2>&1 &
-PID=$!
-
-for _ in $(seq 1 30); do
-  if curl -fsS "$SERVER_URL/health" >/tmp/tokenswitch-client-smoke-health.json 2>/dev/null; then
-    break
-  fi
-  sleep 1
-done
+TARGET_DIR="$(cargo metadata --no-deps --format-version=1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+start_server() {
+  "$TARGET_DIR/debug/tokenswitch-client" --host "$HOST" --port "$PORT" --config-dir "$CONFIG_DIR" >>"$LOG_FILE" 2>&1 &
+  PID=$!
+  for _ in $(seq 1 30); do
+    kill -0 "$PID" 2>/dev/null || break
+    if curl -fsS "$SERVER_URL/health" 2>/dev/null | python3 -c '
+import json, os, sys
+data = sys.stdin.read()
+sys.exit(0 if data and os.path.samefile(json.loads(data)["configDir"], sys.argv[1]) else 1)
+' "$CONFIG_DIR"; then
+      return
+    fi
+    sleep 1
+  done
+  echo "temporary server failed to start" >&2
+  exit 1
+}
+start_server
 
 echo "== health =="
 curl -fsS "$SERVER_URL/health"
@@ -61,12 +87,37 @@ curl -fsS -X POST \
   "$SERVER_URL/api/setup"
 echo
 
-echo "== password login =="
-TOKEN="$(curl -fsS -X POST \
+echo "== retired password login =="
+STATUS="$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
   -H "Content-Type: application/json" \
   -d '{"method":"password","password":"password123"}' \
-  "$SERVER_URL/api/auth/login" | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>process.stdout.write(JSON.parse(s).token))')"
-echo "token length: ${#TOKEN}"
+  "$SERVER_URL/api/auth/login")"
+[[ "$STATUS" == "410" ]] || { echo "expected 410, got $STATUS" >&2; exit 1; }
+
+# Offline setup has no Router owner session. Seed the disposable Client with
+# the same loopback API token fixture as the Share Market integration smoke.
+stop_server
+API_TOKEN="$(python3 - "$CONFIG_DIR/server.json" "$(dirname "$0")/share-market-golden-path.py" <<'PYTHON'
+import json, runpy, sys
+from pathlib import Path
+fixture = runpy.run_path(sys.argv[2])
+config = Path(sys.argv[1])
+data = json.loads(config.read_text())
+data.setdefault("auth", {})["apiTokenHash"] = fixture["API_TOKEN_HASH"]
+config.write_text(json.dumps(data))
+print(fixture["API_TOKEN_SECRET"])
+PYTHON
+)"
+start_server
+
+login_with_api_token() {
+  printf '{"method":"api_token","apiToken":"%s"}' "$API_TOKEN" | curl -fsS -X POST \
+    -H "Content-Type: application/json" -d @- \
+    "$SERVER_URL/api/auth/login" | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])'
+}
+
+echo "== api token login =="
+TOKEN="$(login_with_api_token)"
 
 echo "== auth me =="
 curl -fsS -H "Authorization: Bearer $TOKEN" "$SERVER_URL/api/auth/me"
@@ -78,12 +129,8 @@ API_TOKEN="$(curl -fsS -X POST \
   "$SERVER_URL/api/auth/api-token" | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>process.stdout.write(JSON.parse(s).apiToken))')"
 echo "api token length: ${#API_TOKEN}"
 
-echo "== api token login =="
-curl -fsS -X POST \
-  -H "Content-Type: application/json" \
-  -d "{\"method\":\"api_token\",\"apiToken\":\"$API_TOKEN\"}" \
-  "$SERVER_URL/api/auth/login"
-echo
+echo "== rotated api token login =="
+TOKEN="$(login_with_api_token)"
 
 echo "== create provider =="
 PROVIDER_ID="$(curl -fsS -X POST \

@@ -4,14 +4,98 @@ use http::{HeaderMap, StatusCode};
 use serde_json::Value;
 
 pub(super) const GATE_GUIDANCE: &str =
-    "Zen requires OpenCode for this free-model request. Do not retry it automatically.";
+    "Zen free chat models require the OpenCode client. Waiting does not grant access. Do not retry automatically.";
 
 // The upstream refusal and its local cooldown carry the same instruction.
 // A normal 429, even with a long Retry-After, remains a transient limit.
-pub(in crate::proxy) fn is_free_lane_gate(message: &str) -> bool {
-    (message.starts_with("OpenCode Zen upstream request_gate: ")
-        && message.contains("; category=free_lane_gate;"))
-        || message.starts_with("OpenCode Zen public lane is cooling down; category=local_cooldown; scope=request_profile; cause=free_lane_gate;")
+pub(in crate::proxy) enum FreeLaneGate {
+    Upstream,
+    LocalCooldown,
+}
+
+pub(in crate::proxy) fn free_lane_gate(message: &str) -> Option<FreeLaneGate> {
+    if message.starts_with("OpenCode Zen upstream request_gate: ")
+        && message.contains("; category=free_lane_gate;")
+    {
+        Some(FreeLaneGate::Upstream)
+    } else if message.starts_with("OpenCode Zen public lane is cooling down; category=local_cooldown; scope=request_profile; cause=free_lane_gate;") {
+        Some(FreeLaneGate::LocalCooldown)
+    } else {
+        None
+    }
+}
+
+// Only the driver creates these envelopes. Never match a marker inside a user
+// message, a third-party error body, or an upstream request identifier.
+pub(crate) fn diagnostic_category(message: &str) -> Option<&'static str> {
+    if message.starts_with("OpenCode Zen public lane is cooling down; category=local_cooldown;") {
+        return Some("local_cooldown");
+    }
+    if message.starts_with("OpenCode Zen admission ")
+        && message.ends_with("; category=local_capacity")
+    {
+        return Some("local_capacity");
+    }
+    if !message.starts_with("OpenCode Zen upstream ") {
+        return None;
+    }
+    match message
+        .split("; ")
+        .find_map(|s| s.strip_prefix("category="))?
+    {
+        "free_lane_gate" if matches!(free_lane_gate(message), Some(FreeLaneGate::Upstream)) => {
+            Some("free_lane_gate")
+        }
+        "free_usage_limit" => Some("free_usage_limit"),
+        "free_tier_gate" => Some("free_tier_gate"),
+        "region_rejected" => Some("region_rejected"),
+        "front_proxy_refused" => Some("front_proxy_refused"),
+        _ => None,
+    }
+}
+
+pub(in crate::proxy) fn cooldown_cause(message: &str) -> Option<&'static str> {
+    if diagnostic_category(message) != Some("local_cooldown") {
+        return None;
+    }
+    message.split("; ").find_map(|field| match field {
+        "cause=free_lane_gate" if free_lane_gate(message).is_some() => Some("free_lane_gate"),
+        "cause=upstream_rate_limit" => Some("rate_limit"),
+        "cause=upstream_access_rejected" => Some("access"),
+        _ => None,
+    })
+}
+
+pub(in crate::proxy) fn audit_rejection(
+    error: &ProxyError,
+) -> Option<crate::logging::AuditRejection> {
+    let message = error.client_message();
+    let reason = diagnostic_category(message).or_else(|| {
+        if !message.starts_with("OpenCode Zen upstream ") {
+            return None;
+        }
+        match error.status.as_u16() {
+            401 | 403 => Some("access"),
+            429 => Some("rate_limit"),
+            _ => None,
+        }
+    })?;
+    let source = match reason {
+        "local_capacity" | "local_cooldown" => reason,
+        _ if message
+            .split_once(": ")
+            .is_some_and(|(_, text)| text.starts_with("SSE mapped to HTTP ")) =>
+        {
+            "upstream_sse"
+        }
+        _ => "upstream_http",
+    };
+    Some(crate::logging::AuditRejection {
+        source,
+        reason: cooldown_cause(message).unwrap_or(reason),
+        wait_seconds: error.retry_after_seconds(),
+        retryable: error.retryable(),
+    })
 }
 
 pub(in crate::proxy) struct UpstreamFailure {
@@ -41,21 +125,27 @@ impl From<&HeaderMap> for ResponseHints {
         let retry_after = headers
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| {
-                v.parse::<u64>().ok().or_else(|| {
-                    httpdate::parse_http_date(v).ok().map(|date| {
-                        date.duration_since(std::time::SystemTime::now())
-                            .unwrap_or_default()
-                            .as_secs()
-                    })
-                })
-            })
-            .map(|n| n.min(86400));
+            .and_then(|v| retry_delay(v, std::time::SystemTime::now()));
         Self {
             request_id,
             retry_after,
         }
     }
+}
+
+fn retry_delay(value: &str, now: std::time::SystemTime) -> Option<u64> {
+    let seconds = if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) {
+        value.parse::<u64>().unwrap_or(u64::MAX)
+    } else {
+        let delay = httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(now)
+            .unwrap_or_default();
+        delay
+            .as_secs()
+            .saturating_add(u64::from(delay.subsec_nanos() != 0))
+    };
+    Some(seconds.min(86_400))
 }
 
 fn parameter_category(code: &str) -> Option<&'static str> {
@@ -257,4 +347,58 @@ fn zen_error_categories_do_not_trust_unstructured_text_or_request_ids() {
     assert!(!error.error.message.contains("private"));
     let error = http_failure(StatusCode::FORBIDDEN, &headers, Some(b" <HTML>private"));
     assert!(error.error.message.contains("category=front_proxy_refused"));
+}
+
+#[test]
+fn zen_retry_after_preserves_long_waits_and_rounds_http_dates_up() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let now = UNIX_EPOCH + Duration::from_millis(1_800_000_000_999);
+    for seconds in [0, 3599, 3600, 3823, 86400, 86401] {
+        let expected = Some(seconds.min(86400));
+        let date = httpdate::fmt_http_date(now + Duration::from_secs(seconds));
+        assert_eq!(retry_delay(&date, now), expected);
+        assert_eq!(retry_delay(&seconds.to_string(), now), expected);
+    }
+    assert_eq!(retry_delay("999999999999999999999", now), Some(86_400));
+    assert_eq!(retry_delay("-1", now), None);
+    assert_eq!(retry_delay("+300", now), None);
+    assert_eq!(retry_delay("invalid", now), None);
+    assert_eq!(ResponseHints::default().retry_after, None);
+}
+
+#[test]
+fn zen_diagnostics_only_accept_driver_envelopes_and_same_typed_sse_rejections() {
+    let detail = serde_json::json!({"error":{"type":"FreeUsageLimitError",
+        "message":"Free models work in OpenCode (https://opencode.ai)"}});
+    let hints = ResponseHints {
+        request_id: None,
+        retry_after: Some(3823),
+    };
+    let rejected = hints.stream_failure(Some("error"), &detail).unwrap().error;
+    assert_eq!(
+        diagnostic_category(rejected.client_message()),
+        Some("free_lane_gate")
+    );
+    assert_eq!(rejected.status, 429);
+    assert_eq!(rejected.retry_after_seconds(), Some(3823));
+    assert!(!rejected.retryable());
+    assert_eq!(
+        diagnostic_category("private; category=free_lane_gate;"),
+        None
+    );
+    assert_eq!(
+        diagnostic_category(
+            "OpenCode Zen upstream rate_limit: HTTP 429; request_id=free_lane_gate"
+        ),
+        None
+    );
+    let denied = http_failure(
+        StatusCode::FORBIDDEN,
+        &HeaderMap::new(),
+        Some(detail.to_string().as_bytes()),
+    );
+    assert_ne!(
+        diagnostic_category(denied.error.client_message()),
+        Some("free_lane_gate")
+    );
 }

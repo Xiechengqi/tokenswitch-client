@@ -534,7 +534,27 @@ impl ProxyError {
             .unwrap_or(message)
     }
 
+    fn zen_free_lane_gate(&self) -> Option<opencode_zen::errors::FreeLaneGate> {
+        if self.status != axum::http::StatusCode::TOO_MANY_REQUESTS {
+            return None;
+        }
+        opencode_zen::errors::free_lane_gate(self.message_without_retry_metadata())
+    }
+
     pub fn error_details(&self) -> Option<serde_json::Value> {
+        if let Some(gate) = self.zen_free_lane_gate() {
+            use opencode_zen::errors::FreeLaneGate;
+            let mut details = match gate {
+                FreeLaneGate::Upstream => serde_json::json!({"category":"free_lane_gate"}),
+                FreeLaneGate::LocalCooldown => {
+                    serde_json::json!({"category":"local_cooldown","cause":"free_lane_gate"})
+                }
+            };
+            if let Some(seconds) = self.retry_after_seconds() {
+                details["retryAfterSeconds"] = seconds.into();
+            }
+            return Some(details);
+        }
         if let Some(fields) = self
             .message_without_retry_metadata()
             .strip_prefix(Self::CODEX_UNSUPPORTED_PREFIX)
@@ -861,12 +881,10 @@ impl ProxyError {
     }
 
     pub fn retryable(&self) -> bool {
-        let message = self.message_without_retry_metadata();
-        if self.status == axum::http::StatusCode::TOO_MANY_REQUESTS
-            && opencode_zen::errors::is_free_lane_gate(message)
-        {
+        if self.zen_free_lane_gate().is_some() {
             return false;
         }
+        let message = self.message_without_retry_metadata();
         if crate::domain::sharing::capabilities::CapabilityRejection::from_message(message)
             .is_some()
         {
