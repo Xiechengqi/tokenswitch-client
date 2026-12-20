@@ -45,9 +45,8 @@ export function useDeepSeekAccount() {
       setError(null);
       await invalidateDeepSeekAccountViews();
     },
-    onError: (e) => {
-      setError(e instanceof Error ? e.message : String(e));
-    },
+    // Release mutation variables containing the token as soon as the form detaches.
+    gcTime: 0,
   });
 
   const removeAccountMutation = useMutation({
@@ -76,7 +75,8 @@ export function useDeepSeekAccount() {
   });
 
   const addAccount = useCallback(
-    (input: AddAccountInput) => addAccountMutation.mutateAsync(input),
+    (input: AddAccountInput) =>
+      addAccountMutation.mutateAsync(input).finally(addAccountMutation.reset),
     [addAccountMutation],
   );
 

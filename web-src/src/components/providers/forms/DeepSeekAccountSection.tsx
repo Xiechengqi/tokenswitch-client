@@ -14,7 +14,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Loader2, Plus, User, X } from "lucide-react";
+import {
+  ClipboardPaste,
+  ExternalLink,
+  Loader2,
+  Plus,
+  User,
+  X,
+} from "lucide-react";
 import { removeAccountAndUpdateSelection } from "./accountSelectionActions";
 import { useDeepSeekAccount } from "./hooks/useDeepSeekAccount";
 
@@ -34,6 +41,12 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
   const { t } = useTranslation();
   const [identifier, setIdentifier] = React.useState("");
   const [accessToken, setAccessToken] = React.useState("");
+  const tokenInput = React.useRef<HTMLInputElement>(null);
+  const [importError, setImportError] = React.useState<string>();
+  const [pasting, setPasting] = React.useState(false);
+  const [pasteHint, setPasteHint] = React.useState<
+    "manualPaste" | "emptyClipboard" | "pasted"
+  >();
   const [updating, setUpdating] = React.useState<string>();
   const [checking, setChecking] = React.useState<string>();
   const [checks, setChecks] = React.useState<
@@ -70,6 +83,47 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
     setDefaultAccount,
   } = useDeepSeekAccount();
 
+  const busy = !!checking || isAddingAccount || pasting;
+
+  // A failed paste leaves the masked draft intact. Never submit that old value by mistake.
+  const canSubmit =
+    !busy &&
+    !!accessToken.trim() &&
+    importError !== "badFormat" &&
+    (!pasteHint || pasteHint === "pasted");
+
+  const resetToken = () => {
+    setImportError(undefined);
+    setAccessToken("");
+    setPasteHint(undefined);
+  };
+
+  // Reading the clipboard never submits a credential. Only the form can do that.
+  const pasteToken = async () => {
+    const input = tokenInput.current;
+    if (!input || busy) return;
+    setPasting(true);
+    setPasteHint(undefined);
+    try {
+      const text = (await navigator.clipboard.readText()).trim();
+      if (tokenInput.current !== input) return;
+      if (/[\r\n]/.test(text)) {
+        setImportError("badFormat");
+      } else if (text) {
+        setImportError(undefined);
+        setAccessToken(text);
+        setPasteHint("pasted");
+      } else {
+        setPasteHint("emptyClipboard");
+      }
+    } catch {
+      setPasteHint("manualPaste");
+    } finally {
+      setPasting(false);
+      input.focus();
+    }
+  };
+
   const handleAccountSelect = (value: string) => {
     onAccountSelect?.(value === "none" ? null : value);
   };
@@ -95,12 +149,11 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     event.stopPropagation();
-    if (isAddingAccount || checking) return;
+    if (!canSubmit) return;
     const nextIdentifier = identifier.trim();
     const nextAccessToken = accessToken.trim();
-    if (!nextAccessToken) {
-      return;
-    }
+    setImportError(undefined);
+    setPasteHint(undefined);
     try {
       const account = await addAccount({
         accountId: updating,
@@ -116,13 +169,26 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
           needsNormalization: false,
         },
       }));
+      toast.success(
+        t(updating ? "deepseekAccount.updated" : "deepseekAccount.saved"),
+      );
       setUpdating(undefined);
       onAccountSelect?.(account.id);
       setIdentifier("");
-      setAccessToken("");
+      resetToken();
       accountForm.show(false);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      const failure =
+        /DeepSeek verification failed \((invalid|blocked|network_error|unknown)\)/.exec(
+          message,
+        );
+      setImportError(
+        failure?.[1] ??
+          (message.includes("Expected a DeepSeek Web access token")
+            ? "badFormat"
+            : "saveFailed"),
+      );
     }
   };
 
@@ -172,7 +238,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={!!checking || isAddingAccount}
+                    disabled={busy}
                     onClick={() => void verify(account.id)}
                   >
                     {checking === account.id && (
@@ -184,11 +250,11 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={!!checking || isAddingAccount}
+                    disabled={busy}
                     onClick={() => {
                       setUpdating(account.id);
                       setIdentifier(account.login);
-                      setAccessToken("");
+                      resetToken();
                       accountForm.setOpen(true);
                     }}
                   >
@@ -213,10 +279,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
                     className="h-7 w-7 text-muted-foreground hover:text-red-500"
                     onClick={(e) => void handleRemoveAccount(account.id, e)}
                     disabled={
-                      isRemovingAccount ||
-                      !!checking ||
-                      isAddingAccount ||
-                      updating === account.id
+                      isRemovingAccount || busy || updating === account.id
                     }
                     title={t("deepseekAccount.removeAccount", "移除账号")}
                   >
@@ -286,6 +349,16 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
 
       {accountForm.open && (
         <form className="space-y-3" onSubmit={handleSubmit}>
+          <Button asChild size="sm" variant="outline">
+            <a
+              href="https://chat.deepseek.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {t("deepseekAccount.openChat")}
+              <ExternalLink className="h-4 w-4" aria-hidden="true" />
+            </a>
+          </Button>
           <div className="space-y-2">
             <Label htmlFor="deepseek-identifier">
               {t("deepseekAccount.identifier", "账号标识（可选）")}
@@ -293,7 +366,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
             <Input
               id="deepseek-identifier"
               type="text"
-              disabled={!!updating}
+              disabled={!!updating || isAddingAccount}
               value={identifier}
               onChange={(event) => setIdentifier(event.currentTarget.value)}
               autoComplete="off"
@@ -307,45 +380,102 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
             <Label htmlFor="deepseek-access-token">
               {t("deepseekAccount.accessToken", "Access Token")}
             </Label>
-            <p className="text-xs text-muted-foreground">
+            <p
+              id="deepseek-token-hint"
+              className="text-xs leading-relaxed text-muted-foreground"
+            >
               {t("deepseekAccount.tokenHint")}
             </p>
-            <Input
-              id="deepseek-access-token"
-              type="password"
-              disabled={isAddingAccount}
-              value={accessToken}
-              onChange={(event) => setAccessToken(event.currentTarget.value)}
-              autoComplete="off"
-              placeholder={t(
-                "deepseekAccount.accessTokenPlaceholder",
-                "粘贴 DeepSeek access token",
-              )}
-              required
-            />
-          </div>
-          <div className="flex gap-2">
-            <Button
-              type="submit"
-              variant="outline"
-              className="flex-1"
-              disabled={isAddingAccount || !!checking || !accessToken.trim()}
+            <details className="rounded-md border border-input bg-muted/30 text-sm">
+              <summary className="cursor-pointer rounded-md px-3 py-2 font-medium hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+                {t("deepseekAccount.tokenHelpTitle")}
+              </summary>
+              <ol className="list-decimal space-y-1.5 break-words pb-3 pl-8 pr-3 text-xs leading-relaxed">
+                <li>{t("deepseekAccount.tokenHelpLogin")}</li>
+                <li>{t("deepseekAccount.tokenHelpFormat")}</li>
+                <li>{t("deepseekAccount.tokenHelpSave")}</li>
+              </ol>
+            </details>
+            <div className="flex items-center gap-2">
+              <Input
+                ref={tokenInput}
+                id="deepseek-access-token"
+                aria-describedby="deepseek-token-hint deepseek-paste-hint"
+                className="min-w-0 flex-1"
+                type="password"
+                disabled={isAddingAccount}
+                readOnly={pasting}
+                onPaste={(event) => {
+                  // A password input would silently concatenate separate lines.
+                  if (
+                    /[\r\n]/.test(
+                      event.clipboardData.getData("text/plain").trim(),
+                    )
+                  ) {
+                    event.preventDefault();
+                    setPasteHint(undefined);
+                    setImportError("badFormat");
+                  }
+                }}
+                value={accessToken}
+                onChange={(event) => {
+                  setImportError(undefined);
+                  setPasteHint(undefined);
+                  setAccessToken(event.currentTarget.value);
+                }}
+                autoComplete="off"
+                placeholder={t(
+                  "deepseekAccount.accessTokenPlaceholder",
+                  "粘贴 DeepSeek access token",
+                )}
+                required
+              />
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy}
+                onClick={pasteToken}
+              >
+                {pasting ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <ClipboardPaste className="h-4 w-4" />
+                )}
+                {t("deepseekAccount.paste")}
+              </Button>
+            </div>
+            <p
+              id="deepseek-paste-hint"
+              role="status"
+              className="text-xs text-muted-foreground empty:hidden"
             >
+              {pasteHint && t(`deepseekAccount.${pasteHint}`)}
+            </p>
+          </div>
+          {importError && (
+            <p role="alert" className="text-sm text-destructive">
+              {t(`deepseekAccount.${importError}`)}
+            </p>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <Button type="submit" className="flex-1" disabled={!canSubmit}>
               {isAddingAccount ? (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              ) : (
-                <Plus className="mr-2 h-4 w-4" />
+              ) : null}
+              {t(
+                isAddingAccount
+                  ? "deepseekAccount.verifying"
+                  : "deepseekAccount.verifySave",
               )}
-              {t("deepseekAccount.verifySave")}
             </Button>
             <Button
               type="button"
               variant="ghost"
               aria-expanded={true}
-              disabled={isAddingAccount}
+              disabled={isAddingAccount || pasting}
               onClick={() => {
                 setUpdating(undefined);
-                setAccessToken("");
+                resetToken();
                 setIdentifier("");
                 accountForm.setOpen(false);
               }}
@@ -363,7 +493,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
           onClick={() => {
             setUpdating(undefined);
             setIdentifier("");
-            setAccessToken("");
+            resetToken();
             accountForm.setOpen(true);
           }}
           className="w-full"
