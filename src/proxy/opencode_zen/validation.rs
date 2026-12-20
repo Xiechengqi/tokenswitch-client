@@ -1,7 +1,7 @@
 use super::ZenWire;
 use crate::proxy::{anthropic_semantics, response_semantics, ProxyError};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid() -> ProxyError {
     ProxyError::bad_gateway("OpenCode Zen invalid JSON response or terminal")
@@ -227,6 +227,129 @@ pub(in crate::proxy) fn stream_usage(value: &Value) -> Result<(), ProxyError> {
     Ok(())
 }
 
+/// A tool emitted on one turn must be suitable for the next turn's history.
+/// Messages emits one start per call. Responses may repeat the identity on
+/// added, done, and the final document. Store no tool arguments.
+#[derive(Default)]
+pub(super) struct NativeCalls(BTreeMap<u64, NativeCall>);
+
+struct NativeCall {
+    id: String,
+    name: String,
+    complete: bool,
+}
+
+impl NativeCalls {
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.0
+            .values()
+            .map(|c| 96 + c.id.capacity() + c.name.capacity())
+            .sum()
+    }
+
+    fn register(
+        &mut self,
+        index: u64,
+        call: &Value,
+        complete: bool,
+        terminal: bool,
+    ) -> Result<(), ProxyError> {
+        let id_key = if call["type"] == "tool_use" {
+            "id"
+        } else {
+            "call_id"
+        };
+        let id = call[id_key]
+            .as_str()
+            .filter(|s| super::tool_history::valid_identity(s))
+            .ok_or_else(invalid)?;
+        let name = call["name"].as_str().ok_or_else(invalid)?;
+        if let Some(prior) = self.0.get_mut(&index) {
+            if prior.id != id || prior.name != name || (!terminal && (!complete || prior.complete))
+            {
+                return Err(invalid());
+            }
+            prior.complete |= complete;
+        } else {
+            if self.0.len() >= 128 || self.0.values().any(|p| p.id == id) {
+                return Err(invalid());
+            }
+            self.0.insert(
+                index,
+                NativeCall {
+                    id: id.into(),
+                    name: name.into(),
+                    complete,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        wire: ZenWire,
+        v: &Value,
+        event: Option<&str>,
+        terminal: bool,
+    ) -> Result<(), ProxyError> {
+        let kind = v["type"].as_str().or(event);
+        match wire {
+            ZenWire::Messages
+                if kind == Some("content_block_start")
+                    && v["content_block"]["type"] == "tool_use" =>
+            {
+                self.register(
+                    v["index"].as_u64().ok_or_else(invalid)?,
+                    &v["content_block"],
+                    true,
+                    false,
+                )?;
+            }
+            ZenWire::Responses
+                if matches!(
+                    kind,
+                    Some("response.output_item.added" | "response.output_item.done")
+                ) =>
+            {
+                let call = &v["item"];
+                if call["type"] == "function_call" {
+                    let done = kind == Some("response.output_item.done");
+                    if done && !function(call, false) {
+                        return Err(invalid());
+                    }
+                    self.register(
+                        v["output_index"].as_u64().ok_or_else(invalid)?,
+                        call,
+                        done,
+                        false,
+                    )?;
+                }
+            }
+            ZenWire::Responses if terminal => {
+                let doc = v.get("response").unwrap_or(v);
+                let mut count = 0;
+                for (index, item) in doc["output"].as_array().into_iter().flatten().enumerate() {
+                    if item["type"] == "function_call" {
+                        self.register(index as u64, item, true, true)?;
+                        count += 1;
+                    }
+                }
+                // Some endpoints omit the final output array after item.done.
+                // A populated output must agree with every published call.
+                if self.0.values().any(|c| !c.complete)
+                    || (doc["output"].as_array().is_some_and(|a| !a.is_empty())
+                        && count != self.0.len())
+                {
+                    return Err(invalid());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 /// Validate only protocol-owned call locations, never opaque input/arguments.
 pub(in crate::proxy) fn client_tools(
     value: &Value,
@@ -254,20 +377,14 @@ pub(in crate::proxy) fn client_tools(
             check(function.get("name").and_then(Value::as_str))?;
         }
     }
-    if value["type"] == "response.output_item.done"
-        && value["item"]["type"] == "function_call"
-        && !function(&value["item"], false)
-    {
-        return Err(invalid());
-    }
     let item = |item: &Value| {
-        if matches!(
-            item.get("type").and_then(Value::as_str),
-            Some("tool_use" | "function_call" | "custom_tool_call")
-        ) {
-            check(item.get("name").and_then(Value::as_str))
-        } else {
-            Ok(())
+        match item["type"].as_str() {
+            // Custom and namespaced tools are bridged to flat functions.
+            // No server-executed tools are enabled on the Zen lane.
+            Some("custom_tool_call" | "server_tool_use") => Err(invalid()),
+            Some("tool_use" | "function_call") if !item["namespace"].is_null() => Err(invalid()),
+            Some("tool_use" | "function_call") => check(item["name"].as_str()),
+            _ => Ok(()),
         }
     };
     for pointer in [
@@ -297,6 +414,73 @@ pub(in crate::proxy) fn client_tools(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn zen_native_calls_bind_unique_ids_to_the_same_index_and_name() {
+        let mut seen = NativeCalls::default();
+        let call =
+            json!({"type":"function_call","name":"lookup","call_id":"call1","arguments":"{}"});
+        let added = json!({"type":"response.output_item.added","output_index":0,"item":call});
+        seen.observe(ZenWire::Responses, &added, None, false)
+            .unwrap();
+        let done = json!({"type":"response.output_item.done","output_index":0,"item":call});
+        for (key, value) in [("call_id", "call2"), ("name", "other"), ("arguments", "[]")] {
+            let mut bad = done.clone();
+            bad["item"][key] = json!(value);
+            assert!(seen.observe(ZenWire::Responses, &bad, None, false).is_err());
+        }
+        let mut duplicate = added;
+        duplicate["output_index"] = json!(1);
+        assert!(seen
+            .observe(ZenWire::Responses, &duplicate, None, false)
+            .is_err());
+        let terminal = json!({"response":{"output":[call]}});
+        let empty = json!({"response":{"output":[]}});
+        assert!(seen
+            .observe(ZenWire::Responses, &empty, None, true)
+            .is_err());
+        seen.observe(ZenWire::Responses, &done, None, false)
+            .unwrap();
+        seen.observe(ZenWire::Responses, &terminal, None, true)
+            .unwrap();
+        assert!(seen
+            .observe(ZenWire::Responses, &done, None, false)
+            .is_err());
+        let mut seen = NativeCalls::default();
+        let mut block = json!({"index":0,"content_block":{"type":"tool_use","id":"call1","name":"lookup","input":{}}});
+        let event = Some("content_block_start");
+        seen.observe(ZenWire::Messages, &block, event, false)
+            .unwrap();
+        block["index"] = json!(1);
+        assert!(seen
+            .observe(ZenWire::Messages, &block, event, false)
+            .is_err());
+        for id in ["ab\nc".to_owned(), "x".repeat(513)] {
+            block["content_block"]["id"] = json!(id);
+            assert!(seen
+                .observe(ZenWire::Messages, &block, event, false)
+                .is_err());
+        }
+        block["content_block"]["id"] = json!("call2");
+        seen.observe(ZenWire::Messages, &block, event, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn zen_native_tool_authority_is_flat_and_does_not_extend_to_hosted_calls() {
+        let names = BTreeSet::from(["lookup".to_string()]);
+        for item in [
+            json!({"type":"server_tool_use","name":"lookup"}),
+            json!({"type":"custom_tool_call","name":"lookup"}),
+            json!({"type":"function_call","name":"lookup","namespace":"different"}),
+        ] {
+            assert!(client_tools(&json!({"item":item}), &names).is_err());
+        }
+        let valid = json!({"content_block":{"type":"tool_use","name":"lookup","input":{
+            "type":"server_tool_use","namespace":"opaque"}}});
+        client_tools(&valid, &names).unwrap();
+    }
+
     #[test]
     fn zen_json_validation_rejects_malformed_success_and_nested_failures() {
         for value in [

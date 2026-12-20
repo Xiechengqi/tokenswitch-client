@@ -2,16 +2,19 @@ import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, expect, it, vi } from "vitest";
-import type { ZenModelCatalog } from "@/lib/api/providers";
+import type { ProviderBundleView, ZenModelCatalog } from "@/lib/api/providers";
 import i18n from "@/i18n";
 import { familyById } from "@/server/providerRegistry";
 import { createProviderBundleDraft, changeModelPolicyScope, updateBundleModel, updateSurfaceModel,
   toProviderBundleWriteDraft, validateProviderBundleDraft, validateProviderBundleDraftIssue } from "./bundleDraft";
 import { UpstreamModelInput } from "./UpstreamModelInput";
 import { useZenModelCatalog } from "./ZenModelSelector";
+import { SavedChecks } from "./SavedChecks";
 
-const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
+const mocks = vi.hoisted(() => ({ fetch: vi.fn(), test: vi.fn(), network: vi.fn() }));
 vi.mock("@/lib/api/providers", () => ({ providersApi: { fetchZenModels: mocks.fetch } }));
+vi.mock("@/hooks/useModelTest", () => ({ useModelTest: () => ({ testProvider: mocks.test, isTesting: () => false }) }));
+vi.mock("@/hooks/useStreamCheck", () => ({ useStreamCheck: () => ({ checkProvider: mocks.network, isChecking: () => false }) }));
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 function fixture(): ZenModelCatalog {
@@ -23,14 +26,16 @@ function fixture(): ZenModelCatalog {
       pricing: "paid", selectable: false, unavailableReason: "paid_model" }] };
 }
 
-function Harness({ scope = "global", initial = "", enabled = true, familyId = "family.opencode_zen" }: {
+function Harness({ scope = "global", initial = "", enabled = true, familyId = "family.opencode_zen", saved }: {
   scope?: "global" | "per_app"; initial?: string; enabled?: boolean; familyId?: string;
+  saved?: ProviderBundleView;
 }) {
   const catalog = useZenModelCatalog(familyId, enabled);
   const [draft, setDraft] = useState(() => changeModelPolicyScope(updateBundleModel(
     createProviderBundleDraft(familyById("family.opencode_zen")!), "single", initial), scope));
   const props = { zenCatalog: catalog, catalog: undefined };
   return <>
+    {saved && <SavedChecks bundle={saved} dirty={false} />}
     {scope === "global" ? <UpstreamModelInput {...props} aria-label="global-model" value={draft.upstreamModel}
       onValueChange={(value) => setDraft((old) => updateBundleModel(old, "single", value))} />
       : draft.surfaces.map((surface) => <UpstreamModelInput {...props} key={surface.app} aria-label={`${surface.app}-model`}
@@ -57,7 +62,60 @@ async function open(container: HTMLElement, index = 0) {
   await act(async () => button.click());
 }
 
-beforeEach(() => { mocks.fetch.mockReset(); mocks.fetch.mockResolvedValue(fixture()); });
+beforeEach(() => {
+  mocks.fetch.mockReset().mockResolvedValue(fixture());
+  mocks.test.mockReset();
+  mocks.network.mockReset();
+});
+
+function savedBundle(type = "opencode_zen") {
+  return {
+    familyId: "family." + type, name: type, testApp: "codex", enabledApps: ["codex"],
+    surfaces: { codex: { app: "codex", profileId: "codex." + type, provider: { id: "saved" } } },
+  } as ProviderBundleView;
+}
+
+function checkButton(container: HTMLElement, label: string) {
+  return Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.startsWith(label + " · "))!;
+}
+
+it.each([
+  ["bundleActions.model", undefined, 200],
+  ["zenModels.imageProbe", "images", 200],
+  ["zenModels.toolProbe", "tools", 429],
+] as const)("reloads Zen observations without a forced upstream refresh after %s", async (label, kind, httpStatus) => {
+  const view = await mount({ initial: "big-pickle", saved: savedBundle() });
+  try {
+    mocks.test.mockResolvedValue({ success: httpStatus === 200, httpStatus });
+    await act(async () => checkButton(view.container, i18n.t(label)).click());
+    expect(mocks.test).toHaveBeenCalledTimes(1);
+    expect(mocks.test.mock.lastCall?.[2]).toBe(kind);
+    expect(mocks.fetch.mock.calls.map(([force]) => force)).toEqual([false, false]);
+    expect(view.container.querySelector<HTMLInputElement>("input")!.value).toBe("big-pickle");
+  } finally { await view.close(); }
+});
+
+it("does not refresh Zen for connectivity checks, empty results, other families or cancelled probes", async () => {
+  const view = await mount({ saved: savedBundle() });
+  try {
+    mocks.network.mockResolvedValue({ success: true });
+    await act(async () => checkButton(view.container, i18n.t("bundleActions.network")).click());
+    mocks.test.mockResolvedValueOnce(null).mockResolvedValue({ success: true });
+    await act(async () => checkButton(view.container, i18n.t("zenModels.toolProbe")).click());
+    await view.render({ saved: savedBundle("openai_api_key") });
+    await act(async () => checkButton(view.container, i18n.t("bundleActions.model")).click());
+    await view.render({ saved: savedBundle() });
+    let finish!: () => void;
+    mocks.test.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ success: true });
+    }));
+    await act(async () => checkButton(view.container, i18n.t("zenModels.imageProbe")).click());
+    await view.render({});
+    expect(mocks.test.mock.lastCall?.[3].aborted).toBe(true);
+    await act(async () => finish());
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  } finally { await view.close(); }
+});
 
 it.each(["global", "per_app"] as const)("loads once for an unsaved %s draft, marks Free, and saves only an explicit choice", async (scope) => {
   const view = await mount({ scope });

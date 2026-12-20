@@ -59,6 +59,22 @@ fn parameter_category(code: &str) -> Option<&'static str> {
     }
 }
 
+/// Look only at the response envelope. Never infer a failure from a tool
+/// argument, message text, or another user-controlled nested object.
+fn error_detail(value: &Value) -> Option<&Value> {
+    value
+        .pointer("/response/error")
+        .filter(|v| !v.is_null())
+        .or_else(|| value.get("error").filter(|v| !v.is_null()))
+}
+
+pub(super) fn failed_document(value: &Value) -> bool {
+    error_detail(value).is_some()
+        || matches!(value["type"].as_str(), Some("error" | "response.failed"))
+        || value["status"] == "failed"
+        || value["response"]["status"] == "failed"
+}
+
 impl ResponseHints {
     fn failure(
         &self,
@@ -136,18 +152,10 @@ impl ResponseHints {
         event: Option<&str>,
         value: &Value,
     ) -> Option<UpstreamFailure> {
-        let ty = value["type"].as_str();
-        if value.get("error").is_none_or(Value::is_null)
-            && !matches!(ty, Some("error" | "response.failed"))
-            && !matches!(event, Some("error" | "response.failed"))
-            && value["status"] != "failed"
-        {
+        if !failed_document(value) && !matches!(event, Some("error" | "response.failed")) {
             return None;
         }
-        let detail = value
-            .pointer("/response/error")
-            .or_else(|| value.get("error"))
-            .unwrap_or(value);
+        let detail = error_detail(value).unwrap_or(value);
         // Error text is private and cannot establish quota or access scope.
         let status = [detail["code"].as_str(), detail["type"].as_str()]
             .into_iter()
@@ -187,7 +195,7 @@ pub(in crate::proxy) fn http_failure(
     // quota, region or access restriction. Only decode typed fields.
     let detail = parsed
         .as_ref()
-        .map(|doc| doc.get("error").unwrap_or(doc))
+        .map(|doc| error_detail(doc).unwrap_or(doc))
         .unwrap_or(&Value::Null);
     let start = bytes.trim_ascii_start();
     let category = (start

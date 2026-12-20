@@ -11,9 +11,13 @@ pub(super) fn object_arguments(value: &Value) -> bool {
     })
 }
 
+pub(super) fn valid_identity(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
+}
+
 fn string<'a>(v: &'a Value, path: &str) -> Result<&'a str, ProxyError> {
     v.as_str()
-        .filter(|s| !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+        .filter(|s| valid_identity(s))
         .ok_or_else(|| parameter_error(path, "requires a nonempty tool identity"))
 }
 

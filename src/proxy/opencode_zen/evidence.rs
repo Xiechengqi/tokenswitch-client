@@ -1,6 +1,6 @@
 //! Only observed protocol fields enter this process-local, bounded admin view.
 //! Never retain prompts, answers, client identities or tool arguments.
-use super::{base_model_id, ZenWire, WIRE_PROFILE};
+use super::{base_model_id, CatalogEndpoint, ZenWire, WIRE_PROFILE};
 use crate::proxy::{provider_ops::ProviderExecution, streaming::StreamUsageResult, ProxyError};
 use crate::state::ServerState;
 use serde_json::{json, Value};
@@ -84,15 +84,19 @@ impl Output {
 pub(crate) struct ProbeOutput {
     pub text: bool,
     pub tool: bool,
-    pub wire: ZenWire,
     pub complete: bool,
     pub(super) public: bool,
-    pub(super) endpoint: super::CatalogEndpoint,
+    pub(super) endpoint: CatalogEndpoint,
+    pub(super) catalog_at_ms: i64,
 }
 impl ProbeOutput {
+    pub(crate) fn same_endpoint(self, other: Self) -> bool {
+        self.endpoint == other.endpoint && self.public == other.public
+    }
+
     pub(crate) fn record_roundtrip(self, model: &str) {
         if self.public && self.complete && self.text && !self.tool {
-            record(model, self.wire, "tool_roundtrip", "probe", None);
+            record(model, self.endpoint, "tool_roundtrip", "probe", None);
         }
     }
 }
@@ -119,7 +123,7 @@ impl ProbeReceipt {
 
 struct Sample {
     model: String,
-    wire: ZenWire,
+    endpoint: CatalogEndpoint,
     operation: &'static str,
     source: &'static str,
     at: i64,
@@ -132,7 +136,7 @@ static SAMPLES: Mutex<std::collections::VecDeque<Sample>> =
 
 fn record(
     model: &str,
-    wire: ZenWire,
+    endpoint: CatalogEndpoint,
     operation: &'static str,
     source: &'static str,
     first: Option<u128>,
@@ -141,7 +145,7 @@ fn record(
     // A busy text model must not evict its most recent tool verification.
     samples.retain(|s| {
         s.model != base_model_id(model)
-            || s.wire != wire
+            || s.endpoint != endpoint
             || s.operation != operation
             || s.source != source
     });
@@ -150,7 +154,7 @@ fn record(
     }
     samples.push_back(Sample {
         model: base_model_id(model).to_owned(),
-        wire,
+        endpoint,
         operation,
         source,
         at: chrono::Utc::now().timestamp_millis(),
@@ -158,20 +162,45 @@ fn record(
     });
 }
 
-pub(crate) fn view(model: &str, wire: ZenWire) -> Value {
+pub(super) fn view(model: &str, endpoint: CatalogEndpoint) -> Value {
     let now = chrono::Utc::now().timestamp_millis();
     let samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
     let mut history = Vec::new();
     for s in samples
         .iter()
         .rev()
-        .filter(|s| s.model == model && s.wire == wire && (0..TTL).contains(&(now - s.at)))
+        .filter(|s| s.model == model && s.endpoint == endpoint && (0..TTL).contains(&(now - s.at)))
         .take(8)
     {
         history.push(json!({"operation":s.operation,"source":s.source,"atMs":s.at,"expiresAtMs":s.at+TTL,"firstTokenMs":s.first}));
     }
     drop(samples);
     json!({"version":WIRE_PROFILE,"history":history,"cooldowns":super::lane::active_for(model)})
+}
+
+#[test]
+fn zen_diagnostic_evidence_does_not_cross_legacy_and_modern_routes() {
+    let model = "endpoint-history-free";
+    let proof = ProbeOutput {
+        text: true,
+        tool: false,
+        complete: true,
+        public: true,
+        endpoint: CatalogEndpoint::Chat,
+        catalog_at_ms: 0,
+    };
+    let legacy = ProbeOutput {
+        endpoint: CatalogEndpoint::LegacyChat,
+        ..proof
+    };
+    assert!(!proof.same_endpoint(legacy));
+    assert!(proof.same_endpoint(proof));
+    proof.record_roundtrip(model);
+    assert_eq!(
+        view(model, proof.endpoint)["history"][0]["operation"],
+        "tool_roundtrip"
+    );
+    assert_eq!(view(model, legacy.endpoint)["history"], json!([]));
 }
 
 pub(in crate::proxy) fn matches_model(receipt: &StreamUsageResult, model: &str) -> bool {
@@ -183,10 +212,10 @@ pub(in crate::proxy) fn matches_model(receipt: &StreamUsageResult, model: &str) 
 
 pub(in crate::proxy) struct Invocation {
     pub model: String,
-    pub wire: ZenWire,
+    pub catalog_at_ms: i64,
     pub probe: bool,
     pub public: bool,
-    pub endpoint: super::CatalogEndpoint,
+    pub endpoint: CatalogEndpoint,
     pub result: ProbeReceipt,
 }
 
@@ -204,7 +233,7 @@ impl Invocation {
         self.result.finish(Ok(ProbeOutput {
             text: verified && output.text && !output.refusal,
             tool: verified && output.tool && !output.refusal,
-            wire: self.wire,
+            catalog_at_ms: self.catalog_at_ms,
             complete: verified && !incomplete && !output.refusal,
             public: self.public,
             endpoint: self.endpoint,
@@ -215,7 +244,7 @@ impl Invocation {
         let now = chrono::Utc::now().timestamp_millis();
         record(
             &self.model,
-            self.wire,
+            self.endpoint,
             if output.tool { "tool_call" } else { "text" },
             if self.probe { "probe" } else { "traffic" },
             first,

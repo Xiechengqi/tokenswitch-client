@@ -185,7 +185,7 @@ async fn roundtrip(
     let (reply, final_proof) = turn(state, execution, &second, None).await?;
     check_current(state, execution).await?;
     let text = text_reply(app, &reply);
-    if proof.wire != final_proof.wire
+    if !proof.same_endpoint(final_proof)
         || !final_proof.text
         || final_proof.tool
         || text.trim() != answer

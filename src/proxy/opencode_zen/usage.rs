@@ -136,12 +136,24 @@ impl Counters {
         let hour = take(u, &["cache_creation.ephemeral_1h_input_tokens"])?;
         // Reject contradictions within a single report before applying the
         // high-water marks. Later SSE frames may repeat smaller snapshots.
-        if let Some((n, (a, b))) = writes.zip(five.zip(hour)) {
-            if a.checked_add(b) != Some(n) {
-                return Err(invalid());
-            }
+        let detail_floor = five
+            .unwrap_or(0)
+            .checked_add(hour.unwrap_or(0))
+            .ok_or_else(invalid)?;
+        if writes.is_some_and(|n| {
+            n < detail_floor || (five.is_some() && hour.is_some() && n != detail_floor)
+        }) || output.zip(reasoning).is_some_and(|(n, r)| r > n)
+        {
+            return Err(invalid());
         }
         if wire != ZenWire::Messages {
+            let reported_cache = read
+                .unwrap_or(0)
+                .checked_add(writes.unwrap_or(detail_floor))
+                .ok_or_else(invalid)?;
+            if input.is_some_and(|n| reported_cache > n) {
+                return Err(invalid());
+            }
             if let Some((n, (i, o))) = total.zip(input.zip(output)) {
                 if i.checked_add(o) != Some(n) {
                     return Err(invalid());
@@ -275,6 +287,27 @@ mod tests {
             12
         );
     }
+    #[test]
+    fn zen_prior_highs_cannot_hide_contradictions_within_one_report() {
+        let mut c = Counters::default();
+        c.normalize(ZenWire::Chat, &mut json!({"usage":{"prompt_tokens":100,"completion_tokens":80,"cache_write_tokens":16}})).unwrap();
+        for usage in [
+            json!({"completion_tokens":2,"reasoning_tokens":3}),
+            json!({"input_tokens":5,"cached_tokens":3,"cache_write_tokens":3}),
+            json!({"cache_write_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":3}}),
+            json!({"input_tokens":2,"cache_creation":{"ephemeral_1h_input_tokens":3}}),
+        ] {
+            assert!(c
+                .normalize(ZenWire::Chat, &mut json!({"usage":usage}))
+                .is_err());
+        }
+        let mut tail = json!({"usage":{"input_tokens":1,"output_tokens":1}});
+        c.normalize(ZenWire::Chat, &mut tail).unwrap();
+        assert_eq!(tail["usage"]["prompt_tokens"], 100);
+        assert_eq!(tail["usage"]["completion_tokens"], 80);
+        assert!(tail["usage"]["completion_tokens_details"].is_null());
+    }
+
     #[test]
     fn zen_counters_reject_conflicts_overflow_and_invalid_cache_values() {
         for usage in [

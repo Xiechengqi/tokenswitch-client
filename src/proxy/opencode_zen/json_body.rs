@@ -16,10 +16,7 @@ pub(super) fn events(mut doc: Value, wire: ZenWire) -> Result<Vec<u8>, ProxyErro
         }
         Ok(())
     };
-    if !doc["error"].is_null()
-        || doc["status"] == "failed"
-        || matches!(doc["type"].as_str(), Some("error" | "response.failed"))
-    {
+    if super::errors::failed_document(&doc) {
         push(doc)?;
         return Ok(data);
     }

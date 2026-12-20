@@ -906,6 +906,8 @@ impl ProxyError {
             ("unsupported parameter `candidateCount`", "candidateCount"),
             ("unsupported parameter `stream`", "stream"),
             ("unsupported parameter `tools`", "tools"),
+            ("unsupported parameter `tool_choice`", "tool_choice"),
+            ("unsupported parameter `tools.strict`", "tools.strict"),
             ("unsupported parameter `reasoning`", "reasoning"),
             (
                 "unsupported parameter `reasoning.context`",

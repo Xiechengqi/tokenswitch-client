@@ -5,11 +5,13 @@ import { providersApi } from "@/lib/api/providers";
 import { Badge } from "@/components/ui/badge";
 import { EditableModelInput, type ModelInputProps } from "./EditableModelInput";
 
+export const zenModelCatalogKey = ["provider-model-catalog", "opencode-zen"] as const;
+
 export function useZenModelCatalog(familyId: string, enabled: boolean) {
   const supported = familyId === "family.opencode_zen";
   const force = useRef(false);
   const query = useQuery({
-    queryKey: ["provider-model-catalog", "opencode-zen"],
+    queryKey: zenModelCatalogKey,
     enabled: supported && enabled,
     queryFn: ({ signal }) => providersApi.fetchZenModels(force.current, signal),
     staleTime: 8 * 60_000,

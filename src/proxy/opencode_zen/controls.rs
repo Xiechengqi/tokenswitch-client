@@ -753,7 +753,6 @@ pub(super) fn translate(
 
 pub(super) fn apply(
     converted: &mut Value,
-    source: &Value,
     controls: Map<String, Value>,
     wire: ZenWire,
 ) -> Result<(), ProxyError> {
@@ -775,40 +774,6 @@ pub(super) fn apply(
                 .as_object_mut()
                 .ok_or_else(|| unsupported("tool_choice"))?
                 .insert("disable_parallel_tool_use".into(), json!(!parallel));
-        }
-    }
-    // Shared general-purpose transforms intentionally do not all preserve
-    // strictness. This driver must keep the caller's explicit contract.
-    let mut normalized = source.clone();
-    // Reuse the shared namespace identity mapping for strict fields too.
-    if source.get("input").is_some() && wire != ZenWire::Responses {
-        let _ =
-            crate::proxy::transforms::normalize_grok_responses_tool_compatibility(&mut normalized);
-    }
-    let source_tools = normalized.get("tools").and_then(Value::as_array);
-    for tool in map
-        .get_mut("tools")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
-        let tool_name = super::tool_name(tool).map(str::to_string);
-        let explicit = source_tools
-            .into_iter()
-            .flatten()
-            .find(|t| super::tool_name(t).map(str::to_string) == tool_name)
-            .and_then(|t| t.get("strict").or_else(|| t.pointer("/function/strict")))
-            .cloned();
-        if let Some(strict) = explicit {
-            let target = if tool.get("function").is_some() {
-                &mut tool["function"]
-            } else {
-                tool
-            };
-            target
-                .as_object_mut()
-                .ok_or_else(|| unsupported("tools.strict"))?
-                .insert("strict".into(), strict);
         }
     }
     Ok(())
@@ -1541,6 +1506,56 @@ mod tests {
                 } else {
                     assert!(result.is_err());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn zen_active_namespace_choice_and_inline_strictness_share_one_mapping() {
+        let req = json!({"model":"test-free","input":[
+            {"type":"additional_tools","role":"developer","tools":[
+                {"type":"function","name":"other","parameters":{"type":"object"}},
+                {"type":"namespace","name":"suite","tools":[
+                    {"type":"function","name":"lookup","strict":true,"parameters":{"type":"object"}}]}
+            ]},
+            {"role":"user","content":"call lookup"}],
+            "tool_choice":{"type":"function","function":{"name":"lookup","namespace":"suite"}}
+        });
+        for endpoint in [CatalogEndpoint::Chat, CatalogEndpoint::Messages] {
+            let admitted = admission(endpoint);
+            let prepare = |v: &Value| prepare_for_model(v, ProxyRoute::CodexResponses, &admitted);
+            let prepared = prepare(&req).unwrap();
+            let sent: Value = serde_json::from_slice(&prepared.body).unwrap();
+            let name = super::super::tool_name(&sent["tool_choice"]).unwrap();
+            assert_eq!(name, "suite__lookup");
+            assert_eq!(prepared.client_tool_names, [name.to_string()].into());
+            let declared = sent["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| super::super::tool_name(t) == Some(name))
+                .unwrap();
+            assert_eq!(declared.get("function").unwrap_or(declared)["strict"], true);
+            for choice in [
+                json!({"type":"function","namespace":"other","function":{"name":"lookup","namespace":"suite"}}),
+                json!({"type":"custom","name":"lookup","namespace":"suite"}),
+                json!({"type":"function","name":"lookup","namespace":false}),
+            ] {
+                let mut bad = req.clone();
+                bad["tool_choice"] = choice;
+                assert_eq!(
+                    prepare(&bad).unwrap_err().error_param(),
+                    Some("tool_choice")
+                );
+            }
+            for reset in [json!([]), Value::Null] {
+                let mut bad = req.clone();
+                bad["tools"] = reset;
+                bad["tool_choice"] = json!("required");
+                assert_eq!(
+                    prepare(&bad).unwrap_err().error_param(),
+                    Some("tool_choice")
+                );
             }
         }
     }

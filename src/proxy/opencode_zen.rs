@@ -823,12 +823,16 @@ fn prepare_upstream_at(
         ),
         ZenWire::Chat => (chat_shaped(model, requested, true), FingerprintStyle::Chat),
     };
+    // A forced selector authorizes only that tool. Resolve this on the
+    // converted wire before adding transport-only declarations and aliases.
+    let selected = body.get("tool_choice").and_then(tool_name);
     let client_names: Vec<_> = body
         .get("tools")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(tool_name)
+        .filter(|name| selected.is_none_or(|expected| expected == *name))
         .map(str::to_string)
         .collect();
     let rename = apply_fingerprint_style(&mut body, style);
@@ -1065,10 +1069,10 @@ fn prepare_for_route_inner(
     // Client bookkeeping and active cache hints do not belong on the Zen wire.
     strip_client_transport_hints(&mut converted);
     if admitted.is_some() {
-        tool_validation::normalize(&mut converted, endpoint.wire())?;
+        tool_validation::normalize(bridge, &mut converted, endpoint.wire(), &response_tools)?;
     }
     let mut adaptations = if let Some((controls, adaptations)) = mapped_controls {
-        controls::apply(&mut converted, bridge, controls, endpoint.wire())?;
+        controls::apply(&mut converted, controls, endpoint.wire())?;
         adaptations
     } else {
         RequestAdaptations::default()

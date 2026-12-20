@@ -78,7 +78,7 @@ impl ChatCallIndices {
             .get("id")
             .map(|v| {
                 v.as_str()
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| super::tool_history::valid_identity(s))
                     .ok_or_else(invalid)
             })
             .transpose()?;
@@ -186,9 +186,9 @@ pub(in crate::proxy) struct ZenStream {
     transformer: StreamEventTransformer,
     responses: crate::proxy::response_semantics::ResponsesSseInspector,
     anthropic: crate::proxy::anthropic_semantics::AnthropicSseInspector,
-    tool_names: BTreeMap<u64, String>,
     call_indices: ChatCallIndices,
-    client_tools: Option<std::collections::BTreeSet<String>>,
+    native_calls: super::validation::NativeCalls,
+    client_tools: std::collections::BTreeSet<String>,
     chat_tool_calls: Option<super::codex::ChatToolCalls>,
     finish_reason: Option<String>,
     counters: super::usage::Counters,
@@ -233,9 +233,9 @@ impl ZenStream {
             responses: crate::proxy::response_semantics::ResponsesSseInspector::with_repeat_guard_and_visibility(
                 true, crate::proxy::response_semantics::ResponsesEventVisibility::StandardClient),
             anthropic: Default::default(),
-            tool_names: BTreeMap::new(),
             call_indices: Default::default(),
-            client_tools: None,
+            native_calls: Default::default(),
+            client_tools: Default::default(),
             chat_tool_calls: (wire == ZenWire::Chat)
                 .then(Default::default),
             finish_reason: None,
@@ -276,7 +276,7 @@ impl ZenStream {
         mut self,
         names: std::collections::BTreeSet<String>,
     ) -> Self {
-        self.client_tools = Some(names);
+        self.client_tools = names;
         self
     }
 
@@ -288,13 +288,10 @@ impl ZenStream {
     }
 
     pub(in crate::proxy) fn retained_bytes(&self) -> usize {
-        self.tool_names
-            .values()
-            .map(|name| name.capacity().saturating_add(64))
+        self.client_tools
+            .iter()
+            .map(|n| n.capacity().saturating_add(64))
             .sum::<usize>()
-            .saturating_add(self.client_tools.as_ref().map_or(0, |names| {
-                names.iter().map(|n| n.capacity().saturating_add(64)).sum()
-            }))
             .saturating_add(self.pending.capacity())
             .saturating_add(
                 self.deferred_error
@@ -302,6 +299,7 @@ impl ZenStream {
                     .map_or(0, |e| e.message.capacity()),
             )
             .saturating_add(self.call_indices.retained_bytes())
+            .saturating_add(self.native_calls.retained_bytes())
             .saturating_add(self.held.capacity())
             .saturating_add(
                 self.chat_tool_calls
@@ -761,80 +759,15 @@ impl ZenStream {
         if let Some(usage) = usage {
             usage.observe_json(&value);
         }
-        if let Some(names) = &self.client_tools {
-            // Responses and Messages publish tool identity on item/block creation.
-            // Assemble Chat names and arguments before creating either one.
-            if let Some(calls) = &mut self.chat_tool_calls {
-                calls.observe(&mut value, names, EVENT_LIMIT)?;
-            }
-            validate_client_tools(&value, names)?;
+        // ChatToolCalls publishes only complete, verified calls at finish_reason.
+        // Restore aliases once, by exact match. A declared name can itself be
+        // a prefix of a collision-resolved alias (read_client / read_client2).
+        if let Some(calls) = &mut self.chat_tool_calls {
+            calls.observe(&mut value, &self.client_tools, EVENT_LIMIT)?;
         }
-        // Chat servers may split a function name across deltas. Buffer only
-        // prefixes of injected aliases; never expose `read_client` to callers.
-        if self.wire == ZenWire::Chat {
-            if let Some(calls) = value
-                .pointer_mut("/choices/0/delta/tool_calls")
-                .and_then(Value::as_array_mut)
-            {
-                for call in calls {
-                    let index = call["index"].as_u64().expect("normalized Chat tool index");
-                    if let Some(function) = call.get_mut("function").and_then(Value::as_object_mut)
-                    {
-                        if let Some(fragment) = function
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                        {
-                            if self.tool_names.len() >= 128 && !self.tool_names.contains_key(&index)
-                            {
-                                return Err(ProxyError::bad_gateway(
-                                    "OpenCode Zen too many tool calls",
-                                ));
-                            }
-                            let name = self.tool_names.entry(index).or_default();
-                            if name.len().saturating_add(fragment.len()) > 256 {
-                                return Err(ProxyError::bad_gateway(
-                                    "OpenCode Zen tool name exceeds limit",
-                                ));
-                            }
-                            let was_held = !name.is_empty()
-                                && !self.rename.contains_key(name.as_str())
-                                && self
-                                    .rename
-                                    .keys()
-                                    .any(|alias| alias.starts_with(name.as_str()));
-                            if self.rename.contains_key(name.as_str()) && !fragment.is_empty() {
-                                return Err(ProxyError::bad_gateway(
-                                    "OpenCode Zen tool name continued after alias",
-                                ));
-                            }
-                            name.push_str(&fragment);
-                            if self.client_tools.as_ref().is_some_and(|names| {
-                                !names
-                                    .iter()
-                                    .any(|allowed| allowed.starts_with(name.as_str()))
-                            }) {
-                                return Err(ProxyError::bad_gateway(
-                                    "OpenCode Zen called a tool unavailable to the client",
-                                ));
-                            }
-                            if let Some(original) = self.rename.get(name.as_str()) {
-                                function
-                                    .insert("name".to_string(), Value::String(original.clone()));
-                            } else if self
-                                .rename
-                                .keys()
-                                .any(|alias| alias.starts_with(name.as_str()))
-                            {
-                                function.remove("name");
-                            } else if was_held {
-                                function.insert("name".to_string(), Value::String(name.clone()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        validate_client_tools(&value, &self.client_tools)?;
+        self.native_calls
+            .observe(self.wire, &value, event, self.terminal_candidate)?;
         self.output.observe(self.wire, &value);
         restore_tool_names(&mut value, &self.rename);
         if let Some(aggregation) = &mut self.aggregation {
@@ -879,31 +812,6 @@ impl ZenStream {
             return Err(ProxyError::bad_gateway(
                 "OpenCode Zen incomplete SSE event at EOF",
             ));
-        }
-        if self.finish_reason.as_deref() == Some("tool_calls")
-            && (self.call_indices.0.is_empty()
-                || self.call_indices.0.iter().any(|(index, c)| {
-                    c.id.is_none() || self.tool_names.get(index).is_none_or(String::is_empty)
-                }))
-        {
-            return Err(ProxyError::bad_gateway(
-                "OpenCode Zen missing completed tool call identity",
-            ));
-        }
-        if self
-            .client_tools
-            .as_ref()
-            .is_some_and(|names| self.tool_names.values().any(|name| !names.contains(name)))
-        {
-            return Err(ProxyError::bad_gateway(
-                "OpenCode Zen incomplete or unavailable client tool name",
-            ));
-        }
-        if self.tool_names.values().any(|name| {
-            !self.rename.contains_key(name)
-                && self.rename.keys().any(|alias| alias.starts_with(name))
-        }) {
-            return Err(ProxyError::bad_gateway("OpenCode Zen incomplete tool name"));
         }
         match self.wire {
             ZenWire::Chat if !self.done => {
@@ -1008,6 +916,55 @@ mod tests {
             .iter()
             .all(|call| call["item"]["name"] == "exec_command"));
         assert_eq!(calls[1]["item"]["arguments"], r#"{"cmd":"printf marker"}"#);
+    }
+
+    #[test]
+    fn zen_chat_alias_prefix_is_a_complete_tool_in_its_own_right() {
+        let mut req = json!({"tools":[
+            {"type":"function","function":{"name":"read","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"read_client","parameters":{"type":"object"}}}
+        ]});
+        let context = crate::proxy::transforms::responses_tool_context(&req);
+        let aliases = super::super::apply_fingerprint(&mut req);
+        assert_eq!(aliases["read_client2"], "read");
+        for route in [
+            ProxyRoute::CodexResponses,
+            ProxyRoute::CodexChatCompletions,
+            ProxyRoute::ClaudeMessages,
+        ] {
+            let mut d = ZenStream::new(
+                &stored(),
+                route,
+                ZenWire::Chat,
+                aliases.clone(),
+                context.clone(),
+                true,
+                None,
+            )
+            .with_client_tools(["read_client".to_string(), "read_client2".to_string()].into());
+            let mut output = Vec::new();
+            for name in ["read_", "client"] {
+                let delta = json!({"tool_calls":[{"index":0,"id":"c1","type":"function","function":{
+                    "name":name,"arguments":if name == "client" {"{}"} else {""}
+                }}]});
+                let chunk = frame(
+                    json!({"id":"chat_test","model":"test-free","choices":[{"index":0,"delta":delta}]}),
+                );
+                output.extend_from_slice(&d.push(chunk.as_bytes()).unwrap());
+            }
+            let last =
+                frame(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}));
+            output.extend_from_slice(&d.push(last.as_bytes()).unwrap());
+            output.extend_from_slice(&d.push(b"data: [DONE]\n\n").unwrap());
+            assert!(!String::from_utf8_lossy(&output).contains("read_client"));
+            output.extend_from_slice(&d.finish().unwrap());
+            let text = String::from_utf8(output).unwrap();
+            assert!(
+                text.contains("\"name\":\"read_client\""),
+                "{route:?} {text}"
+            );
+            assert!(!text.contains("read_client2"));
+        }
     }
 
     #[test]
@@ -1205,6 +1162,30 @@ mod tests {
         }
     }
     #[test]
+    fn zen_nested_failure_keeps_retry_and_usage_for_sse_and_json() {
+        let wire = ZenWire::Responses;
+        let doc = json!({"response":{"status":"failed","model":"test-free",
+            "error":{"code":"rate_limit_exceeded","message":"hidden upstream reason"},
+            "usage":{"input_tokens":12,"output_tokens":3}}});
+        for json in [true, false] {
+            let mut d = decoder(wire, ProxyRoute::CodexResponses);
+            d.hints.retry_after = Some(37);
+            let mut usage = StreamUsageAccumulator::new(wire.semantics());
+            let error = if json {
+                d.push(doc.to_string().as_bytes()).unwrap();
+                d.finish_json(&mut usage).unwrap_err()
+            } else {
+                d.push_observed(frame(doc.clone()).as_bytes(), Some(&mut usage))
+                    .unwrap_err()
+            };
+            assert_eq!(error.status.as_u16(), 429);
+            assert_eq!(error.retry_after_seconds(), Some(37));
+            assert!(!error.message.contains("hidden upstream reason"));
+            assert_eq!(usage.snapshot().usage.output_tokens, Some(3));
+        }
+    }
+
+    #[test]
     fn zen_single_json_rejects_trailing_data_oversize_and_preserves_errors() {
         let wire = ZenWire::Chat;
         let make = || decoder(wire, ProxyRoute::CodexChatCompletions);
@@ -1267,7 +1248,9 @@ mod tests {
 
     #[test]
     fn zen_nonstream_aggregation_preserves_split_tool_arguments_and_reasoning() {
-        let mut chat = decoder(ZenWire::Chat, ProxyRoute::CodexChatCompletions).with_aggregation();
+        let mut chat = decoder(ZenWire::Chat, ProxyRoute::CodexChatCompletions)
+            .with_client_tools(["read".to_string()].into())
+            .with_aggregation();
         for value in [
             json!({"id":"chat_test","model":"test-free","choices":[{"index":0,"delta":{"reasoning_content":"think","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"rea","arguments":"{\"path\":"}}]},"finish_reason":null}]}),
             json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"d","arguments":"\"a\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}),
@@ -1286,8 +1269,9 @@ mod tests {
             doc["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
             "{\"path\":\"a\"}"
         );
-        let mut messages =
-            decoder(ZenWire::Messages, ProxyRoute::ClaudeMessages).with_aggregation();
+        let mut messages = decoder(ZenWire::Messages, ProxyRoute::ClaudeMessages)
+            .with_client_tools(["read".to_string()].into())
+            .with_aggregation();
         for value in [
             json!({"type":"message_start","message":{"id":"msg_test","model":"test-free","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":2,"output_tokens":0}}}),
             json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"read","input":{}}}),

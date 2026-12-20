@@ -210,7 +210,7 @@ async fn forward_opencode_zen_inner(
     let wire = prepared.wire;
     let invocation = zen::evidence::Invocation {
         model: model.clone(),
-        wire,
+        catalog_at_ms: catalog.fetched_at_ms,
         endpoint: admitted.endpoint,
         probe: request_context.is_health_check,
         public: origin == zen::ORIGIN,

@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { useModelTest } from "@/hooks/useModelTest";
 import { useStreamCheck } from "@/hooks/useStreamCheck";
@@ -8,9 +9,11 @@ import { Button } from "@/components/ui/button";
 import { APP_LABELS } from "./bundleApps";
 import { providerBundleTestResource } from "./bundleCard";
 import { operationResource, supportsConnectivity, supportsModelTest } from "./bundleChecks";
+import { zenModelCatalogKey } from "./ZenModelSelector";
 
 export function SavedChecks({ bundle, dirty }: { bundle: ProviderBundleView; dirty: boolean }) {
   const { t } = useTranslation();
+  const client = useQueryClient();
   const link = operationResource(bundle, supportsConnectivity);
   const configured = providerBundleTestResource(bundle);
   const model = configured && supportsModelTest(configured) ? configured : undefined;
@@ -48,6 +51,10 @@ export function SavedChecks({ bundle, dirty }: { bundle: ProviderBundleView; dir
             const value = await run(controller.signal);
             request.current = null;
             if (controller.signal.aborted) return;
+            // Both successful probes and rate limits can change the catalog observations.
+            if (value && key !== "network" && bundle.familyId === "family.opencode_zen") {
+              void client.invalidateQueries({ queryKey: zenModelCatalogKey, exact: true });
+            }
             setResults((prev) => ({ ...prev, [key]: value }));
           }}
         >

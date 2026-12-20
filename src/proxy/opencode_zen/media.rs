@@ -156,6 +156,15 @@ impl Challenge {
         }
         if proof.public {
             let mut rows = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+            // A refresh may have invalidated the admitted model while the
+            // upstream was still answering. Never republish a late receipt.
+            if !super::catalog::current_png_target(
+                &self.permit.model,
+                proof.endpoint,
+                proof.catalog_at_ms,
+            ) {
+                return Err(super::catalog_unavailable());
+            }
             let now = super::now_ms();
             rows.retain(|r| (0..TTL).contains(&(now - r.at)) && r.model != self.permit.model);
             if rows.len() >= 128 {
@@ -351,7 +360,7 @@ impl Images {
 mod tests {
     use super::*;
     use crate::proxy::{
-        opencode_zen::{evidence::ProbeOutput, prepare_for_model, ZenWire},
+        opencode_zen::{evidence::ProbeOutput, prepare_for_model},
         ProxyRoute,
     };
     fn admission(endpoint: CatalogEndpoint) -> ZenAdmission {
@@ -418,8 +427,14 @@ mod tests {
     async fn zen_png_proof_requires_both_images_and_expires_on_endpoint_or_time_change() {
         let _lock = super::super::CATALOG_TEST_LOCK.lock().await;
         let model = "png-receipt-free";
+        let listing = json!([{
+            "id":model,"cost":{"input":0,"output":0},
+            "api":{"chat-completions":{"base_url":"https://opencode.ai/inference/openai/v1"}},
+            "modalities":{"input":["text","image/png"]}
+        }]);
+        super::super::catalog::store_catalog_payload(&listing);
         let proof = ProbeOutput {
-            wire: ZenWire::Chat,
+            catalog_at_ms: super::super::catalog::catalog_fetched_at_ms().unwrap(),
             endpoint: CatalogEndpoint::Chat,
             public: true,
             text: true,
@@ -453,6 +468,12 @@ mod tests {
             .at -= TTL;
         assert!(expires(model, proof.endpoint).is_none());
         invalidate();
+        let c = Challenge::new(model, false).unwrap();
+        let answer = c.answer.clone();
+        super::super::catalog::store_stale_catalog_payload(&listing);
+        assert!(c.verify(&answer, proof).is_err());
+        assert!(expires(model, proof.endpoint).is_none());
+        super::super::catalog::clear_catalog();
     }
     #[test]
     fn zen_chat_images_follow_the_entire_tool_group_with_call_ids() {

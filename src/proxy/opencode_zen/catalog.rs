@@ -401,8 +401,8 @@ impl ZenModelCatalogView {
     /// Include traffic history only in authenticated administration views.
     pub(crate) fn with_observations(mut self) -> Self {
         for m in &mut self.models {
-            if let Some(wire) = m.protocol.filter(|_| m.selectable) {
-                m.effective_capabilities["observations"] = super::evidence::view(&m.id, wire);
+            if let Some(endpoint) = m.endpoint.filter(|_| m.selectable) {
+                m.effective_capabilities["observations"] = super::evidence::view(&m.id, endpoint);
             }
         }
         self
@@ -525,6 +525,27 @@ static LAST_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn snapshot() -> Option<CatalogSnapshot> {
     CATALOG.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Called while publishing a PNG receipt. Do not build a view here as it
+/// would look up the same receipt. Catalog writers release CATALOG first.
+pub(super) fn current_png_target(
+    model: &str,
+    endpoint: CatalogEndpoint,
+    catalog_at_ms: i64,
+) -> bool {
+    let guard = CATALOG.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().is_some_and(|s| {
+        s.fetched_at_ms == catalog_at_ms
+            && !LAST_FAILED.load(Ordering::Relaxed)
+            && (0..FRESH_MS).contains(&now_ms().saturating_sub(catalog_at_ms))
+            && s.models.iter().any(|row| {
+                row.id == model
+                    && row.endpoint == Some(endpoint)
+                    && row.unavailable_reason().is_none()
+                    && row.capabilities.png_input
+            })
+    })
 }
 
 #[cfg(test)]
@@ -920,6 +941,7 @@ async fn refresh_model_catalog_at(
     match result {
         Ok(s) => {
             RETRY_AT.store(0, Ordering::Relaxed);
+            *CATALOG.lock().unwrap_or_else(|p| p.into_inner()) = Some(s.clone());
             LAST_FAILED.store(false, Ordering::Relaxed);
             super::media::retain_current(|model, endpoint| {
                 s.models.iter().any(|row| {
@@ -930,7 +952,6 @@ async fn refresh_model_catalog_at(
                 })
             });
             let view = s.view();
-            *CATALOG.lock().unwrap_or_else(|p| p.into_inner()) = Some(s.clone());
             GENERATION.fetch_add(1, Ordering::Relaxed);
             // Cache IO is best effort; the upstream success is already accepted.
             let _ = tokio::task::spawn_blocking(move || {
@@ -940,8 +961,8 @@ async fn refresh_model_catalog_at(
             Ok(view)
         }
         Err(e) => {
-            super::media::invalidate();
             LAST_FAILED.store(true, Ordering::Relaxed);
+            super::media::invalidate();
             let wait = e.retry_after.unwrap_or_default().min(86_400) as i64 * 1000;
             RETRY_AT.store(now_ms() + REFRESH_INTERVAL_MS.max(wait), Ordering::Relaxed);
             cached().ok_or(e.message)
