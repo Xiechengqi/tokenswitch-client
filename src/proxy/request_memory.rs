@@ -221,7 +221,15 @@ impl RequestMemoryBudget {
         &self,
         bytes: usize,
     ) -> Option<RequestMemoryReservation> {
-        let component = RequestMemoryComponent::StreamRetainedState;
+        self.try_reserve_optional(RequestMemoryComponent::StreamRetainedState, bytes)
+    }
+
+    /// A declined optimization must leave the normal forwarding budget usable.
+    pub(super) fn try_reserve_optional(
+        &self,
+        component: RequestMemoryComponent,
+        bytes: usize,
+    ) -> Option<RequestMemoryReservation> {
         self.resize_inner(component, 0, bytes, false).ok()?;
         Some(RequestMemoryReservation {
             inner: Arc::new(RequestMemoryReservationInner {

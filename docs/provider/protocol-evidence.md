@@ -97,6 +97,12 @@ Server 沿用签名用户、Share 和绑定账号，按实际出站凭据隔离�
 
 本地加密历史和摘要使用 Server 的进程密钥。压缩消耗一次普通 Responses 推理，原生远程压缩保持关闭。回环测试只验证协议、错误、状态边界与隔离。真实 CLI 身份、OAuth 权益、图片、视频、语音及原生远程压缩仍需分别验收。详见 [Grok OAuth 单账号反代](grok-oauth.md)。
 
+## 2026-12-19 · Claude OAuth 原生计数、工具与请求编码
+
+只读核对 `CLIProxyAPI@4bcc50d0f164` 的 `claude_executor_request.go`、`helps/claude_client_detection.go`、`helps/claude_request_gzip.go` 和 Responses 转换器。另核对官方 npm Linux x64 2.1.351 包的完整性和可执行文件静态标识，摘要保存在 `assets/contract/claude-oauth-wire-profile.json`。没有执行下载的二进制文件。静态标识无法证明订阅权益或线上请求会成功。
+
+Server 按最终模型校验 1M 请求，区分原生版本与管理员覆盖，恢复 Thread 工具名称的出站大小写。历史 beta 权限保持冻结。Sonnet 5 与 5.5 分开判断，4.6 的基础上下文与输出上限沿用原目录。请求 gzip 采用本地内存和重试预算，默认关闭。覆盖范围为离线合同、合成报文与本地回环。八项真实账号验收仍为 `live_pending`。
+
 ## 2026-12-12 · Claude OAuth 请求、Thread 与增量解码
 
 只读核对 CLIProxyAPI@60c4f9a7395c 中的 claude_executor_request.go、claude_executor_cloaking.go、claude_executor.go 和 Claude/OpenAI Responses 转换器。参考范围是缓存顺序、工具来源标识、搜索域名列表及工具选择语义。外部仓库不参与构建、审计或运行。

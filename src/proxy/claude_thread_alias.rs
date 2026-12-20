@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use serde_json::Value;
 
-use super::ProxyError;
+use super::{claude_oauth::MAX_TOOL_DECLARATIONS, ProxyError};
 use crate::infra::resident_memory::{
     process_resident_memory, ResidentMemoryBudget, ResidentMemoryReservation,
 };
@@ -205,7 +205,7 @@ impl ClaudeThreadAliasCache {
                     .saturating_add(std::mem::size_of::<(String, String)>())
             },
         );
-        if aliases.len() > 128 || bytes > MAX_ENTRY_BYTES {
+        if aliases.len() > MAX_TOOL_DECLARATIONS || bytes > MAX_ENTRY_BYTES {
             return false;
         }
         let resident = key
@@ -307,10 +307,10 @@ fn needs_prior_alias_state(value: &Value) -> Result<bool, ProxyError> {
     if tools.is_empty() {
         return Ok(true);
     }
-    if tools.len() > 128 {
-        return Err(ProxyError::bad_request(
-            "Claude custom tool alias map exceeds 128 declarations",
-        ));
+    if tools.len() > MAX_TOOL_DECLARATIONS {
+        return Err(ProxyError::bad_request(format!(
+            "Claude request exceeds {MAX_TOOL_DECLARATIONS} tool declarations"
+        )));
     }
     let declared = tools
         .iter()
@@ -421,7 +421,24 @@ pub(crate) fn merge_alias_maps(
         .iter()
         .map(|(wire, original)| (original.to_ascii_lowercase(), wire.clone()))
         .collect::<BTreeMap<_, _>>();
+    let mut wires: BTreeMap<_, _> = previous
+        .keys()
+        .map(|wire| (wire.to_ascii_lowercase(), wire.clone()))
+        .collect();
+    if names.len() != previous.len() || wires.len() != previous.len() {
+        return Err(super::claude_thread_profile::conflict(
+            "ambiguous tool aliases",
+        ));
+    }
     for (wire, original) in current {
+        if wires
+            .insert(wire.to_ascii_lowercase(), wire.clone())
+            .is_some_and(|old| old != wire)
+        {
+            return Err(super::claude_thread_profile::conflict(
+                "ambiguous wire name",
+            ));
+        }
         if previous
             .get(&wire)
             .is_some_and(|existing| existing != &original)
@@ -435,10 +452,10 @@ pub(crate) fn merge_alias_maps(
         }
         names.insert(original.to_ascii_lowercase(), wire.clone());
         previous.insert(wire, original);
-        if previous.len() > 128 {
-            return Err(ProxyError::bad_request(
-                "Claude thread tool aliases exceed 128 declarations",
-            ));
+        if previous.len() > MAX_TOOL_DECLARATIONS {
+            return Err(ProxyError::bad_request(format!(
+                "Claude thread exceeds {MAX_TOOL_DECLARATIONS} tool aliases"
+            )));
         }
     }
     Ok(previous)
@@ -574,10 +591,10 @@ mod tests {
     }
 
     #[test]
-    fn claude_r4_review_alias_parent_counts_spare_string_capacity_and_keeps_128_limit() {
+    fn claude_r4_review_alias_parent_counts_spare_string_capacity_and_keeps_declaration_limit() {
         let parent = ResidentMemoryBudget::new(None);
         let mut cache = ClaudeThreadAliasCache::with_parent(parent.clone());
-        let aliases = (0..128)
+        let aliases = (0..MAX_TOOL_DECLARATIONS)
             .map(|i| (format!("wire_{i}"), format!("original_{i}")))
             .collect::<BTreeMap<_, _>>();
         assert!(cache.save(scope("one"), "msg_1", aliases, 0));
@@ -812,7 +829,7 @@ mod tests {
                 needs_state: false,
             })
         );
-        body["tools"] = serde_json::json!((0..129)
+        body["tools"] = serde_json::json!((0..=MAX_TOOL_DECLARATIONS)
             .map(|index| serde_json::json!({"name":format!("tool_{index}")}))
             .collect::<Vec<_>>());
         assert_eq!(
@@ -877,6 +894,13 @@ mod tests {
     #[test]
     fn claude_thread_alias_merge_rejects_wire_and_original_collisions() {
         let previous = BTreeMap::from([("cc_tool_old".into(), "mcp__old/name".into())]);
+        let case_collision = BTreeMap::from([("CC_tool_old".into(), "new".into())]);
+        assert_eq!(
+            merge_alias_maps(previous.clone(), case_collision)
+                .unwrap_err()
+                .status,
+            axum::http::StatusCode::CONFLICT
+        );
         let wire_collision = BTreeMap::from([("cc_tool_old".into(), "mcp__new/name".into())]);
         assert_eq!(
             merge_alias_maps(previous.clone(), wire_collision)
@@ -898,13 +922,13 @@ mod tests {
         .unwrap();
         assert_eq!(merged.len(), 2);
 
-        let full = (0..128)
+        let full = (0..MAX_TOOL_DECLARATIONS)
             .map(|index| (format!("wire_{index}"), format!("original_{index}")))
             .collect();
         assert_eq!(
             merge_alias_maps(
                 full,
-                BTreeMap::from([("wire_129".into(), "original_129".into())]),
+                BTreeMap::from([("wire_overflow".into(), "original_overflow".into())]),
             )
             .unwrap_err()
             .status,

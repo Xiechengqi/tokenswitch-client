@@ -1087,7 +1087,7 @@ pub(crate) fn openai_chat_to_kiro(input: &Value) -> Result<Value, TransformError
 }
 
 pub(crate) fn openai_responses_to_kiro(input: &Value) -> Result<Value, TransformError> {
-    openai_responses_to_anthropic_with_policy(input, AnthropicTarget::Kiro)
+    openai_responses_to_anthropic_with_policy(input, AnthropicTarget::Kiro, BTreeMap::new())
 }
 
 pub fn openai_chat_to_anthropic(input: &Value) -> Result<Value, TransformError> {
@@ -1256,6 +1256,19 @@ fn claude_system_blocks(value: &Value) -> Result<Vec<Value>, TransformError> {
     }
 }
 
+fn claude_instruction_blocks(message: &Value) -> Result<Vec<Value>, TransformError> {
+    let mut blocks = claude_system_blocks(&message["content"])?;
+    if let (Some(cache), Some(last)) = (
+        message.get("cache_control").filter(|c| c.is_object()),
+        blocks.last_mut(),
+    ) {
+        if last.get("cache_control").is_none() {
+            last["cache_control"] = cache.clone();
+        }
+    }
+    Ok(blocks)
+}
+
 fn emit_pending_claude_system(messages: &mut Vec<Value>, pending: &mut Vec<Value>) {
     if messages
         .last()
@@ -1304,9 +1317,9 @@ fn openai_chat_to_anthropic_with_policy(
         if matches!(role, "system" | "developer") {
             if preserve_system {
                 if leading_system {
-                    system_blocks.extend(claude_system_blocks(&message["content"])?);
+                    system_blocks.extend(claude_instruction_blocks(message)?);
                 } else {
-                    pending_system.extend(claude_system_blocks(&message["content"])?);
+                    pending_system.extend(claude_instruction_blocks(message)?);
                     emit_pending_claude_system(&mut output_messages, &mut pending_system);
                 }
             } else if leading_system {
@@ -1382,7 +1395,7 @@ fn openai_chat_to_anthropic_with_policy(
 }
 
 pub fn openai_responses_to_anthropic(input: &Value) -> Result<Value, TransformError> {
-    openai_responses_to_anthropic_with_policy(input, AnthropicTarget::Generic)
+    openai_responses_to_anthropic_with_policy(input, AnthropicTarget::Generic, BTreeMap::new())
 }
 
 #[cfg(test)]
@@ -1393,6 +1406,7 @@ pub(crate) fn openai_responses_to_claude_oauth(input: &Value) -> Result<Value, T
 fn openai_responses_to_anthropic_with_policy(
     input: &Value,
     target: AnthropicTarget,
+    mut additions: BTreeMap<usize, Vec<Value>>,
 ) -> Result<Value, TransformError> {
     let preserve_system =
         target == AnthropicTarget::ClaudeOAuth && claude_oauth_system_policy(input);
@@ -1421,14 +1435,20 @@ fn openai_responses_to_anthropic_with_policy(
     }
     append_response_system_text(input.get("instructions"), &mut system_parts);
     if let Some(items) = input.get("input").and_then(Value::as_array) {
-        for item in items.iter().take_while(|item| {
-            matches!(
-                item.get("role").and_then(Value::as_str),
-                Some("system" | "developer")
-            )
-        }) {
+        for item in items
+            .iter()
+            .filter(|item| {
+                target != AnthropicTarget::ClaudeOAuth || item["type"] != "additional_tools"
+            })
+            .take_while(|item| {
+                matches!(
+                    item.get("role").and_then(Value::as_str),
+                    Some("system" | "developer")
+                )
+            })
+        {
             if preserve_system {
-                system_blocks.extend(claude_system_blocks(&item["content"])?);
+                system_blocks.extend(claude_instruction_blocks(item)?);
             } else {
                 append_response_system_text(item.get("content"), &mut system_parts);
             }
@@ -1474,14 +1494,27 @@ fn openai_responses_to_anthropic_with_policy(
         Some(Value::Array(items)) => {
             let mut leading_system = true;
             let mut pending_system = Vec::new();
-            for item in items {
+            for (index, item) in items.iter().enumerate() {
+                if target == AnthropicTarget::ClaudeOAuth && item["type"] == "additional_tools" {
+                    if let Some(blocks) = additions.remove(&index) {
+                        if !messages
+                            .last()
+                            .is_some_and(|m| matches!(m["role"].as_str(), Some("user" | "system")))
+                        {
+                            return Err(TransformError::new("Claude inline tool addition requires a preceding user turn or tool result"));
+                        }
+                        pending_system.extend(blocks);
+                        emit_pending_claude_system(&mut messages, &mut pending_system);
+                    }
+                    continue;
+                }
                 if matches!(
                     item.get("role").and_then(Value::as_str),
                     Some("system" | "developer")
                 ) {
                     if !leading_system {
                         if preserve_system {
-                            pending_system.extend(claude_system_blocks(&item["content"])?);
+                            pending_system.extend(claude_instruction_blocks(item)?);
                             emit_pending_claude_system(&mut messages, &mut pending_system);
                         } else if let Some(message) = demoted_system_message(item.get("content")) {
                             messages.push(message);

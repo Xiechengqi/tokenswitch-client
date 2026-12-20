@@ -2,15 +2,15 @@
 
 本文描述 tokenswitch-client 对 Claude OAuth 的生产边界、运行时约束和验收方式。目标是把一个明确绑定的 Claude OAuth 账号稳定暴露为 Anthropic Messages API，不提供账号池、负载均衡或跨账号故障转移。
 
-## Fable 5.2 / Claude Code 2.1.321
+## Fable 5.2 / Claude Code 2.1.351
 
-当前 wire profile 为 `claude-code-2.1.321-audited-2026-11-13`，公开 npm 原生包完整性、静态标识与只读参考捕获分别记录在 wire-profile / reference-delta 合同。能力表明确包含 `claude-fable-5-2`；模型目录不执行网络探测，也不授予账号上游 entitlement。
+当前 wire profile 为 `claude-code-2.1.351-audited-2026-12-19`，公开 npm 原生包完整性、静态标识与只读参考捕获分别记录在 wire-profile / reference-delta 合同。能力表明确包含 `claude-fable-5-2`；模型目录不执行网络探测，也不授予账号上游 entitlement。
 
 - 原生识别同时校验新版 JSON 编码 `metadata.user_id` 与旧 `_session_` 格式；UA 单独不能确认原生客户端。header/body 会话身份冲突拒绝。
 - 已审计 preserved-thinking 模型回放签名历史时，仅在合法 thinking 模式且调用者没有显式策略时补 `prefix_mismatch_behavior=drop_block`；不伪造签名，不清空全部历史。
 - Claude OAuth 的 OpenAI/Responses 适配按模型能力保留 `xhigh`、system 角色及文本/cache 分块；其他上游保留原规则。中途 system 必须能放在合法 user/assistant 边界，无法无损放置时明确拒绝。
 - Thread 的实际成功 beta、工具别名和政策摘要保存在 `claude-thread-profiles.sqlite3`。它是可丢弃的协议恢复缓存，不是消息数据库；不存 token、prompt、工具参数或 thinking。默认 24h，最多 1024 项/8 MiB payload、单项 64 KiB，SQLite 文件页上限 16 MiB，I/O 在 blocking worker 完成。缓存不参与账号选择，也不纳入配置备份。
-- Thread 绑定 Share、调用者、session、Provider revision/runtime、账号 durable owner/auth identity generation、上游 URL 和模型。受控同账号 token refresh 可保持命名空间；删除重建、身份/绑定变化不能继承。仅在语义成功终态后提交；未知/过期/政策冲突返回 409，需完整历史重新 `thread create`。旧版本仅内存的 Thread 不自动升级，回滚或 wire profile 变化也可能要求重建。
+- Thread 绑定 Share、调用者、session、Provider revision/runtime、账号 durable owner/auth identity generation、上游 URL 和模型。受控同账号 token refresh 可保持命名空间；删除重建、身份/绑定变化不能继承。仅在语义成功终态后提交；未知/过期/政策冲突返回 409，需完整历史重新 `thread create`。仅内存的旧 Thread 需要重建。配置与绑定不变时，读取 2.1.321 的持久快照会恢复原始大小写并沿用已获准的 beta，成功续接后才为新消息保存新版快照。后续 CLI 补丁版本与 Thread 兼容策略分别维护。
 - 本地流式错误以 `event:error` 终止，不再附加成功形态的 `message_stop`。快照提交失败不能发布成功响应，但已观察到的上游用量仍须记录。
 - 搜索历史兼容仅清理失效搜索引用，保留有效结果及其他 citation。非法 schema property 名默认本地拒绝；`TOKENSWITCH_CLAUDE_SCHEMA_DESCRIPTION_FALLBACK=true` 只对非 strict 工具显式启用描述式兼容，`strict=true` 永不静默放宽。
 
@@ -92,11 +92,11 @@ OAuth endpoint fallback 只用于明确的 connect-stage 网络失败（请求�
 
 ## Wire profile、控制面与模型目录
 
-Claude OAuth wire 身份固定在脱敏合同 `assets/contract/claude-oauth-wire-profile.json`，当前 profile 为 `claude-code-2.1.321-audited-2026-11-13`：Claude Code `2.1.321`、Stainless `0.128.0`、Node `v26.12.1` 和 Axios `1.15.2`。2026-11-13 核对官方 npm Linux x64 archive integrity、binary SHA-256 和公开静态标识；请求顺序语义另由冻结的只读参考捕获测试交叉印证，不宣称完成二进制协议反编译或新的真实捕获。审计没有使用真实凭据或访问 Anthropic；合同不保存真实账号标识或原始请求正文，真实订阅账号验证仍为 pending。usage 使用 `claude-code/2.1.321`，bootstrap/inference 使用 CLI identity，profile、roles 和 token endpoint 使用 Axios identity。默认身份可用 `TOKENSWITCH_CLI_UA_VERSION` 或完整 `TOKENSWITCH_CLI_UA` 紧急覆盖；候选版本必须不低于内建 profile，合法完整 UA 优先，旧值或无效值会被拒绝并 fail closed 到固定 profile。启动日志与 profile gauge 会显示最终版本、来源和是否拒绝了旧覆盖。
+Claude OAuth wire 身份固定在脱敏合同 `assets/contract/claude-oauth-wire-profile.json`，当前 profile 为 `claude-code-2.1.351-audited-2026-12-19`。它使用 Claude Code `2.1.351`、Stainless `0.128.0`、Node `v26.12.1` 和 Axios `1.15.2`。2026-12-19 核对官方 npm Linux x64 archive integrity、binary SHA-256 和公开静态标识；请求顺序语义另由冻结的只读参考捕获测试交叉印证，不宣称完成二进制协议反编译或新的真实捕获。审计没有使用真实凭据或访问 Anthropic；合同不保存真实账号标识或原始请求正文，真实订阅账号验证仍为 pending。usage 使用 `claude-code/2.1.351`，bootstrap/inference 使用 CLI identity，profile、roles 和 token endpoint 使用 Axios identity。默认身份可用 `TOKENSWITCH_CLI_UA_VERSION` 或完整 `TOKENSWITCH_CLI_UA` 紧急覆盖；候选版本必须不低于内建 profile，合法完整 UA 优先，旧值或无效值会被拒绝并 fail closed 到固定 profile。启动日志与 profile gauge 会显示最终版本、来源和是否拒绝了旧覆盖。
 
 `node scripts/audit/audit-claude-wire-profile.mjs` 默认离线校验合同、Rust 常量和 `.env.example` 的一致性；scheduled/人工升级审计可显式运行 `node scripts/audit/audit-claude-wire-profile.mjs --check-npm` 对比 npm `latest` dist-tag并记录 `stable`。Server 运行时不会访问 npm，也不会因审计网络不可用影响反代。`.env.example` 故意将两个 identity override 留空，避免旧部署配置永久压过更新后的内建 profile。
 
-Billing 的 `cc_version` 使用 `<公开版本>.<三位 prompt fingerprint>`。fingerprint 在任何 system→message 迁移前从原始请求第一条真实 user text 取样，按 JavaScript UTF-16 code unit 索引 4、7、20（缺位补 `0`），拼接 salt `59cf53e54c78` 和有效 CLI version 后计算 SHA-256，取前三位 hex；2.1.321 的 `ping` golden 是 `cf7`、`say ok` 是 `20d`，历史 2.1.280/2.1.258 的 `d7b`/`1e2` 继续保留。billing block 不带 `cache_control`，后续 identity/prompt block 继续承担缓存断点。CCH 按 `cch=00000` 占位生成，seed 为 `0x4D659218E32A3268`；签名在日期、工具别名恢复、thinking、cache-control 等 body rewrite 全部完成后计算，所有 `model` 字符串递归置空，并递归排除 `max_tokens`、`fallbacks`、`fallback_credit_token`。2.1.321 合成 golden CCH 为 `a7426`，历史 `daec4`/`8d393` 继续保留；这不是新真实捕获。紧急回滚可设置 `TOKENSWITCH_CLAUDE_CCH_POLICY=disabled`，此时 billing block 中的 CCH 成员会被移除，不会回退到旧 seed。
+Billing 的 `cc_version` 使用 `<公开版本>.<三位 prompt fingerprint>`。fingerprint 在任何 system→message 迁移前从原始请求第一条真实 user text 取样，按 JavaScript UTF-16 code unit 索引 4、7、20（缺位补 `0`），拼接 salt `59cf53e54c78` 和有效 CLI version 后计算 SHA-256，取前三位 hex；2.1.351 的 `ping` 值为 `996`、`say ok` 值为 `128`，2.1.321 对应值为 `cf7`、`20d`，历史 2.1.280/2.1.258 的 `d7b`/`1e2` 继续保留。billing block 不带 `cache_control`，后续 identity/prompt block 继续承担缓存断点。CCH 按 `cch=00000` 占位生成，seed 为 `0x4D659218E32A3268`；签名在日期、工具别名恢复、thinking、cache-control 等 body rewrite 全部完成后计算，所有 `model` 字符串递归置空，并递归排除 `max_tokens`、`fallbacks`、`fallback_credit_token`。2.1.321 合成 golden CCH 为 `a7426`，历史 `daec4`/`8d393` 继续保留；这不是新真实捕获。紧急回滚可设置 `TOKENSWITCH_CLAUDE_CCH_POLICY=disabled`，此时 billing block 中的 CCH 成员会被移除，不会回退到旧 seed。
 
 quota refresh 并行获取 usage、profile、bootstrap 和 `/api/oauth/claude_cli/roles`。四路 enrichment 都有超时和有界响应读取；roles/profile/bootstrap 失败只影响辅助证据，不覆盖已经成功的 token 或 usage quota，也不在日志、指标或公开 API 中暴露原始 OAuth body。
 
@@ -123,13 +123,17 @@ Share 响应同时公开 `source=claude_code_wire_profile`、`stale=false` 和 c
 
 客户端分类采用 fail-closed 多信号：精确 Claude CLI User-Agent、`x-app=cli|cli-bg`、metadata/session 关系和 beta/body profile 必须共同成立，才进入 Native CLI、SDK CLI、VSCode 或 helper 最小修改路径。UA 或 billing 单信号不能伪装成 native；不确定请求按第三方 Anthropic 客户端处理。确认的 native/helper 请求不会被补入 `tools: []`、默认 `max_tokens` 或 identity block；必要的 signed-history thinking binding、schema 校验、失效搜索引用清理、credential-scoped beta 与最终 CCH 仍生效。可用 `TOKENSWITCH_CLAUDE_NATIVE_PASSTHROUGH=disabled` 强制回到第三方规范化路径。
 
-原生推理请求通过多信号分类后，只有一个合法的 User-Agent、公开版本达到托管基线、与 billing 声明相符且无管理员版本覆盖时，才沿用客户端的 CLI 和 Stainless 软件版本。否则统一使用托管软件头。平台及重试字段沿用原有白名单。普通客户端、OAuth 刷新与账号资料请求不能改变这项决策。
+原生推理请求通过多信号分类后，只有一个合法的 User-Agent、公开版本达到已审计的原生兼容下限 `2.1.321`、与 billing 声明相符且无管理员版本覆盖时，才沿用客户端的 CLI 和 Stainless 软件版本。否则统一使用托管软件头。平台及重试字段沿用原有白名单。普通客户端、OAuth 刷新与账号资料请求不能改变这项决策。
+
+Haiku 5.5 的标题和网页搜索辅助请求可能省略 Claude Code beta。此时需要单条 user 消息、匹配的会话与入口、SDK 头、核心 beta 和匹配的标题 Schema 或单个网页搜索工具。仅发往官方 HTTPS 端点的常规 Messages 主请求补 `x-claude-code-request-class: main`，实际出站版本达到 2.1.345 时再补 `x-claude-1p-request-class: main`。辅助、探测、子代理和计数请求均排除。
+
+遇到结构化 `claude_code_version_too_old` 或已知的旧版提示时，HTTP 错误和业务输出前的 SSE 错误会给出本次出站版本和来源，保留错误详情与 request ID。先检查来源，`native` 对应原生客户端，`wire_profile` 对应内置版本，其余来源对应管理员覆盖。诊断不输出完整 UA。
 
 确认的 native 请求若在历史开头带 system/developer 文本 turn，会把可提升的文本块移到顶层 `system`，但同一原消息上的 `output_config` 等消息级字段及非文本内容块必须留在原位置；纯文本且无其他字段的原消息才可删除。混合消息拆分在最终 CCH 前完成，避免努力档位或未来扩展块因文本提升而静默丢失。该本地保真规则不表示 Anthropic 已验证接受所有未来块形状；未获支持的形状仍由上游判定。
 
 Claude OAuth 出站 Messages/count_tokens 会在最终 CCH 之前，仅对历史 `tool_use.id` 与 `tool_result.tool_use_id` 的非空、非 `[A-Za-z0-9_-]` 字符串建立请求内确定性别名；相同原 ID 的调用和结果共用别名，已有合法 ID 保持原字节且占用其名字空间，别名碰撞顺延到未使用值。其他 `id` 字段及空值不据此改写。该局部修复针对推荐参考的 Claude 工具 ID 约束，不把外部项目的 Devin 编码/还原协议迁入本 Server；真实 OAuth 接受性仍待 receipt。
 
-Messages beta 由确定顺序的 capability engine 生成，未知客户端 beta 不透传。2.1.280 新增的 per-turn control/timing、mid-conversation tool changes、inline tools、system clear-at、dangerous tool safeguards、thinking binding/resumption 和 prompt cache eviction 均按模型能力、正文形状或显式请求 gate；Opus 5.5 自动启用 per-turn control，timing 只在顶层/消息级 `output_config.timing` 或显式请求时启用。Opus 5.5 的 OpenAI ingress reasoning 转换也读取同一 capability registry：显式 disabled/none 会收敛为 adaptive/low，避免发送该模型拒绝的 `thinking.type=disabled`。`thinking-display-updates-2026-08-18` 只在 `thinking.display="updates"` 时加入并与 redact beta 互斥。普通工具数组不触发 advanced-tool-use；只有审计过的 regex/BM25 tool-search 类型或 `defer_loading=true`（含 `custom.defer_loading`）才加入。Advisor 只识别精确的 `tools[].type=advisor_20260301`。普通 OAuth Messages 不再无条件获得 fallback-credit；只有显式 beta、有效 `fallback_credit_token` 或已获准保留的 OAuth `fallbacks` 才加入。服务端不会主动开启 model fallback：数组和 `default` 分别要求客户端显式请求匹配的 server-side-fallback beta；错配和 `count_tokens` fallback 字段均在最终 CCH 前移除。`count_tokens` 使用独立小集合，不继承 generation-only beta。模型目录、发现 metadata、reasoning 转换和 beta engine 共用 versioned capability registry；未知模型不乐观注入 model-gated beta。可用 `TOKENSWITCH_CLAUDE_BETA_PROFILE=minimal` 回退到最小服务端 profile，不改变账号绑定。
+Messages beta 由确定顺序的 capability engine 生成，未知客户端 beta 不透传。2.1.280 新增的 per-turn control/timing、mid-conversation tool changes、inline tools、system clear-at、dangerous tool safeguards、thinking binding/resumption 和 prompt cache eviction 均按模型能力、正文形状或显式请求 gate；Opus 5.5 自动启用 per-turn control，timing 只在顶层/消息级 `output_config.timing` 或显式请求时启用。Opus 5.5 的 OpenAI ingress reasoning 转换也读取同一 capability registry：显式 disabled/none 会收敛为 adaptive/low，避免发送该模型拒绝的 `thinking.type=disabled`。`thinking-display-updates-2026-08-18` 只在 `thinking.display="updates"` 时加入并与 redact beta 互斥。普通工具数组不触发 advanced-tool-use；审计过的 regex/BM25 工具搜索、`defer_loading=true`、非空对象数组 `input_examples` 或非空字符串数组 `allowed_callers` 会触发该标识。检查范围限于顶层和内联工具定义及其 custom 字段。Advisor 只识别精确的 `tools[].type=advisor_20260301`。普通 OAuth Messages 不再无条件获得 fallback-credit；只有显式 beta、有效 `fallback_credit_token` 或已获准保留的 OAuth `fallbacks` 才加入。服务端不会主动开启 model fallback：数组和 `default` 分别要求客户端显式请求匹配的 server-side-fallback beta；错配和 `count_tokens` fallback 字段均在最终 CCH 前移除。`count_tokens` 使用独立小集合，不继承 generation-only beta。模型目录、发现 metadata、reasoning 转换和 beta engine 共用 versioned capability registry；未知模型不乐观注入 model-gated beta。可用 `TOKENSWITCH_CLAUDE_BETA_PROFILE=minimal` 回退到最小服务端 profile，不改变账号绑定。
 
 常规第三方 Messages 加入 `tool-provenance-2026-10-26`。原生客户端只在明确请求时携带，辅助请求、探测及 CountTokens 排除该标识。禁用思考、已知不支持 effort 的模型和辅助请求不附加 effort beta。第三方 Messages 未指定输出上限时使用当前模型目录的值，例如 Haiku 4.5 为 64,000。内置网页搜索工具会清理空域名列表，保留非空限制。顶层 system 非文本块或已知模型不支持的对话中途系统文本会在出站前返回带位置的 400。
 
@@ -139,9 +143,17 @@ Messages beta 由确定顺序的 capability engine 生成，未知客户端 beta
 
 顶层自动缓存和 tools、system、messages 中的显式标记共用 4 个缓存断点。Thread 请求预留一个位置。最后可缓存块已有标记时合并同一位置的设置，再按上游次序规范化 TTL。`TOKENSWITCH_CLAUDE_CACHE_REWRITE=disabled` 可关闭最终的缓存规范化。Provider 的可选缓存注入也使用这套预算。
 
-Sonnet 5.5 和 Haiku 5.5 的静态目录均提供 1M 上下文和 128K 最大输出。Sonnet 5.5 将关闭思考转换为 `between_tools`，与 Opus 5.5 一样，生成请求强制选择工具时返回 400。Haiku 5.5 支持 `disabled`，逐轮 timing 仅随显式 beta 发送。Chat 和 Responses 的 `json_schema` 在已核对型号上使用 `output_config.format`，未知型号的显式 `strict=true` 在转发前返回错误。
+Sonnet 5.5 和 Haiku 5.5 的静态目录均提供 1M 上下文和 128K 最大输出。Haiku 5.5 的托管生成请求将 Claude Code beta 放在 prompt-caching-scope 之后。Sonnet 5.5 将关闭思考转换为 `between_tools`，与 Opus 5.5 一样，生成请求强制选择工具时返回 400。Haiku 5.5 支持 `disabled`，逐轮 timing 仅随显式 beta 发送。Chat 和 Responses 的 `json_schema` 在已核对型号上使用 `output_config.format`，未知型号的显式 `strict=true` 在转发前返回错误。
 
-Claude OAuth 的 `count_tokens` 先校验会话，再从正文去掉 `metadata` 和生成专用字段。计数保留调用方的 system、工具、thinking、tool_choice 和 output_config。旧 `output_format` 合并到 `output_config.format`，两者显式冲突时返回 400。计数请求跳过可选的生成参数和缓存注入。
+Claude OAuth 的 `count_tokens` 先校验会话，再从正文去掉 `metadata` 和生成专用字段。计数保留调用方的 system、工具、thinking、tool_choice 和 output_config。旧 `output_format` 合并到 `output_config.format`，两者显式冲突时返回 400。计数请求跳过可选的生成参数和缓存注入。原生和第三方计数共用计数 beta 集，包含 `token-counting-2024-11-01`。默认配置下，Messages 与 CountTokens 均按最终模型及显式的 `[1m]`、`-1m` 或对应 beta 判断 1M 请求。Opus 4.6 与 Sonnet 4.6 保留扩展上下文兼容，基础目录值不变。
+
+支持对话中途更改工具的模型，会把 Responses 中途的 `additional_tools` 保留在对应 user 或工具结果后的 system 位置，避免把后来的定义挪到缓存前缀。显式清空工具和 `allowed_tools` 限制同时适用于内联定义。无法合法放置时拒绝转换。精确型号 Sonnet 5 不自动启用中途工具变更，Sonnet 5.5 保留支持。
+
+### 可选的请求压缩
+
+`TOKENSWITCH_CLAUDE_REQUEST_GZIP` 默认关闭。启用后，仅对发往 `https://api.anthropic.com` 的 Messages 和 CountTokens 最终正文尝试 gzip，包括流式请求。正文至少 4096 字节、没有已有编码且压缩后更小时才发送压缩结果。工作槽或内存不足时直接发送原文。HTTP 415 或明确拒绝请求编码的 400 可在原账号及共享重试预算内退回未压缩请求一次。普通错误、限流、超时及流内错误不会触发这项回退。
+
+用 `tokenswitch_claude_request_gzip_total` 观察压缩、跳过和回退次数，用 `tokenswitch_claude_request_gzip_bytes_total` 比较参与压缩的请求体字节数，用 `tokenswitch_claude_request_gzip_seconds` 查看压缩耗时。将开关设为 `false` 即可停用。
 
 第三方请求的默认 tool 缓存断点只落在最后一个非 deferred tool；`defer_loading=true` 与 `custom.defer_loading=true` 都不接收自动注入。若全部工具都 deferred，则不注入 tool 断点，仍可在最近 user message 注入滚动断点。客户端显式提供的 tool 缓存标记不会因本规则被改写或删除。当前 Responses `tool_search` 仍经兼容式 `tool_search` 函数桥，不等同于上游原生 tool-search；显式 `execution=server` 等非客户端执行的声明与历史调用/结果会在 Responses→Anthropic 转换前返回 400，不能伪装成客户端可执行函数。缺省 execution 的既有兼容形状和显式 `client` 保持。原生开关、模型/credential 能力与请求内固定决策须另行差分和真实接受性验证后才能开放。
 
@@ -164,11 +176,11 @@ Claude 凭据显式区分 `refreshable_oauth` 与 `access_only_setup_token`。OA
 日期指纹规范化仍是默认关闭的证据门控隐私增强；工具名 alias 则承担默认开启的协议兼容职责：
 
 - `TOKENSWITCH_CLAUDE_DATELINE_NORMALIZATION=enabled` 只规范 system text 和 `<system-reminder>` 内已验证的日期指纹，不修改普通用户正文、assistant 正文或 tool input/result。
-- `TOKENSWITCH_CLAUDE_CUSTOM_TOOL_ALIAS` 默认开启，但只 alias 不符合 `^[A-Za-z0-9_-]{1,64}$` 的普通 custom/MCP 名称；合法自定义名称逐字节保留，Claude Code 内建名称继续使用既有 canonical case，server tool 原样保留。映射仅存在于当前请求，declaration、forced choice、历史 `tool_use` / `tool_reference`（含 `tool_result.content[]` 与 `tool_search_tool_result.content.tool_references[]` 中的协议引用）及 JSON/SSE 响应共用同一可逆 map；普通文本和工具 `input` 不递归改写。最多 128 项，大小写或 wire alias 碰撞直接拒绝。事故回滚可设为 `disabled`，此时非法名称会保持原样且由上游决定是否接受。
+- `TOKENSWITCH_CLAUDE_CUSTOM_TOOL_ALIAS` 默认开启，但只 alias 不符合 `^[A-Za-z0-9_-]{1,64}$` 的普通 custom/MCP 名称；合法自定义名称逐字节保留，Claude Code 内建名称继续使用既有 canonical case，server tool 原样保留。普通请求的映射仅用于本次转发，显式 Thread 的映射按下述规则保存。declaration、forced choice、历史 `tool_use` / `tool_reference`（含 `tool_result.content[]` 与 `tool_search_tool_result.content.tool_references[]` 中的协议引用）及 JSON/SSE 响应共用同一可逆 map；普通文本和工具 `input` 不递归改写。顶层与内联声明合计最多 512 项。Thread 快照仍受单条 64 KiB 预算限制，发送前检查。别名键保留出站大小写，大小写冲突或 wire alias 碰撞直接拒绝。事故回滚可设为 `disabled`，此时非法名称会保持原样且由上游决定是否接受。
 
 显式 session 的 Claude Messages `thread` 续接使用本文开头说明的持久协议快照，并保留原有进程内别名缓存作为一致性校验。所有 continue 都须取得上一条成功响应的精确 beta/政策/别名快照，即使本轮带完整声明或全部名称合法也不能绕过；缺失、过期、身份变化、政策冲突或新能力不在旧 beta 集合中时，发网前返回 409 并要求完整历史重新 create，不尝试换账号或静默降级。受控同账号 token refresh 及进程重启可恢复；同 ID 删除重建账号或未经受控刷新直接更换凭据不能继承旧状态。
 
-顶层和 `tool_result`/`tool_search_tool_result` 中的协议 `tool_reference`、`tool_choice`、工具增删及非 server 内联定义共用别名恢复，普通文本与工具 `input` 保持不透明。别名最多 128 项；同一精确作用域的上游 message ID 若被不同 beta/政策/别名快照重复使用，会持久标记冲突直到原 TTL 到期，后续续接在发网前拒绝。快照写入失败不会向调用方发布成功终态。该恢复缓存不能代替真实 Anthropic 续线程、断网或 compact 验收。
+顶层和 `tool_result`/`tool_search_tool_result` 中的协议 `tool_reference`、`tool_choice`、工具增删及非 server 内联定义共用别名恢复，普通文本与工具 `input` 保持不透明。每条 Thread 快照最多保存 512 个别名，同时受 64 KiB 总大小限制。同一作用域的上游 message ID 若被不同的 beta、策略或别名快照重复使用，系统会保留冲突标记直到原 TTL 到期，在转发前拒绝后续续接。快照写入失败不会向调用方发布成功终态。该恢复缓存不能代替真实 Anthropic 续线程、断网或 compact 验收。
 
 没有上游拒绝证据，因此 TLS ClientHello/header-order 模拟仍不实现；当前继续使用 rustls transport。
 
@@ -199,6 +211,8 @@ Claude 429 不再默认升级为账号 cooldown：明确 unified 5h/7d `rejected
 | 建连失败 | 最多重放 1 次 | 有界重放 | 原 Provider、原账号 |
 | 401 且账号支持刷新 | 强制刷新后重放 1 次 | 强制刷新后重放 1 次 | 原 Provider、原账号 |
 | HTTP 400 或流开头的 `invalid_request_error` 明确指向历史 assistant `tool_use` 的异源签名字段，或明确拒绝额外的 `tool_use.model` 字段 | 只移除被拒绝的字段并重放 1 次 | 不适用 | 原 Provider、原账号 |
+| 已压缩请求收到 HTTP 415 或明确的 HTTP 400 编码拒绝 | 预算内退回原文一次 | 预算内退回原文一次 | 原 Provider、原账号 |
+| CLI 版本拒绝 | 返回实际出站版本与来源 | 返回实际出站版本与来源 | 不重放 |
 | header/首事件超时 | 不重放 | 有界重放 | 不跨账号 |
 | 响应 body 读取失败 | 不重放 | 有界重放 | 不跨账号 |
 | 429 / 529 | 不重放 | 不重放 | 原 Provider、原账号 |

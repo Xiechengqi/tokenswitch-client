@@ -181,7 +181,7 @@ pub const CLAUDE_MODEL_CAPABILITIES: &[ClaudeModelCapability] = &[
         dynamic_thinking: true,
         rejects_disabled_thinking: false,
         mid_conversation_system: true,
-        mid_conversation_tool_changes: true,
+        mid_conversation_tool_changes: false,
         per_turn_effort: false,
         per_turn_timing: false,
         web_search: true,

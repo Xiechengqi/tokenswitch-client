@@ -6,6 +6,7 @@ include!("api_contract/buddy_login_site.rs");
 include!("api_contract/workbuddy_checkin.rs");
 include!("api_contract/opencode_zen.rs");
 include!("api_contract/grok_media_policy.rs");
+include!("api_contract/claude_request_gzip.rs");
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -154,6 +155,7 @@ async fn spawn_fixed_endpoint_tls_mock(
                     Some("q.us-east-1.amazonaws.com:443")
                         | Some("prod.download.desktop.kiro.dev:443")
                         | Some("api.githubcopilot.com:443")
+                        | Some("api.anthropic.com:443")
                         | Some("oauth2.googleapis.com:443")
                         | Some("www.googleapis.com:443")
                 ) {

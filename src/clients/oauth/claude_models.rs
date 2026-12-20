@@ -6,7 +6,7 @@ pub use crate::domain::claude_models::{
     claude_model_capability, ClaudeModelCapability, CLAUDE_MODEL_CAPABILITIES, CLAUDE_MODEL_IDS,
 };
 
-pub const CLAUDE_MODEL_CATALOG_CAPTURED_AT_MS: i64 = 1_794_528_000_000;
+pub const CLAUDE_MODEL_CATALOG_CAPTURED_AT_MS: i64 = 1_797_638_400_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeModelCatalog {

@@ -104,6 +104,7 @@ pub(crate) struct ClaudeForwardContract {
     pub tool_name_map: BTreeMap<String, String>,
     pub thread_mode: Option<super::claude_thread_alias::ClaudeThreadMode>,
     pub thread_declared_betas: Vec<String>,
+    pub cli_source: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,6 +314,7 @@ fn apply_forward_contract_inner(
     let mut tool_name_map = BTreeMap::new();
     let mut thread_mode = None;
     let mut client_class = ClaudeClientClass::ThirdPartyAnthropic;
+    let mut main_request = false;
     if !body.is_empty() {
         let mut value: Value = serde_json::from_slice(body).map_err(|error| {
             ProxyError::bad_request(format!(
@@ -320,6 +322,11 @@ fn apply_forward_contract_inner(
             ))
         })?;
         client_class = detect_claude_client(client_headers, &value, is_count_tokens);
+        // Identity normalization can replace the billing block that labels a subagent.
+        main_request = !is_count_tokens
+            && client_class != ClaudeClientClass::NativeHelper
+            && normal_messages_request(&value)
+            && !is_claude_subagent_request(client_headers, &value);
         if !feature_enabled(CLAUDE_NATIVE_PASSTHROUGH_ENV, true) {
             client_class = ClaudeClientClass::ThirdPartyAnthropic;
         }
@@ -350,7 +357,7 @@ fn apply_forward_contract_inner(
         normalize_claude_oauth_tool_ids(&mut value);
         if tool_name_map
             .iter()
-            .any(|(wire, original)| wire != &original.to_ascii_lowercase())
+            .any(|(wire, original)| wire != original)
         {
             crate::metrics::record_claude_optional_rewrite("tool_alias");
         }
@@ -455,7 +462,7 @@ fn apply_forward_contract_inner(
         })?);
         body_shape = Some(value);
     }
-    let mut headers = claude_forward_headers(
+    let (mut headers, cli_source) = claude_forward_headers(
         client_class,
         client_headers,
         session_id.as_deref(),
@@ -463,6 +470,17 @@ fn apply_forward_contract_inner(
         body_shape.as_ref(),
         url,
     );
+    if main_request && is_first_party_anthropic_url(url) {
+        let version = headers
+            .iter()
+            .find(|(name, _)| *name == "user-agent")
+            .and_then(|(_, ua)| crate::domain::claude_cli::claude_cli_version_from_user_agent(ua))
+            .and_then(|v| crate::domain::claude_cli::public_cli_version_parts(&v));
+        headers.push(("x-claude-code-request-class", "main".into()));
+        if version.is_some_and(|v| v >= [2, 1, 345]) {
+            headers.push(("x-claude-1p-request-class", "main".into()));
+        }
+    }
     headers.push((
         "anthropic-beta",
         build_anthropic_beta_value_for_class(
@@ -483,6 +501,7 @@ fn apply_forward_contract_inner(
     crate::metrics::record_claude_client_class(client_class.as_str(), beta_operation.as_str());
     Ok(ClaudeForwardContract {
         headers,
+        cli_source,
         session_id,
         effective_reasoning_effort: body_shape
             .as_ref()
@@ -495,6 +514,7 @@ fn apply_forward_contract_inner(
             requested_anthropic_betas(client_headers, &internal_betas)
                 .into_iter()
                 .filter(|beta| native_beta_allowed(beta, beta_operation))
+                .chain(context_1m_requested.then(|| CONTEXT_1M_BETA.to_string()))
                 .collect()
         } else {
             Vec::new()
@@ -589,82 +609,102 @@ fn hoist_leading_text_system_messages(body: &mut Value) -> bool {
     true
 }
 
+pub(super) const MAX_TOOL_DECLARATIONS: usize = 512;
+
+// Only names used for lookup are folded. Thread snapshots must preserve the
+// actual wire spelling, including canonical builtins and mixed-case MCP names.
+fn canonical_tool_name(original: &str) -> &str {
+    CLAUDE_CODE_TOOL_NAMES
+        .iter()
+        .copied()
+        .find(|name| name.eq_ignore_ascii_case(original))
+        .unwrap_or(original)
+}
+
+pub(super) fn legacy_wire_name<'a>(folded: &'a str, original: &'a str) -> Option<&'a str> {
+    if folded.eq_ignore_ascii_case(original) {
+        return Some(canonical_tool_name(original));
+    }
+    folded
+        .strip_prefix("cc_tool_")
+        .filter(|suffix| suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|_| folded)
+}
+
+fn inline_definition(block: &Value) -> Option<&Value> {
+    if block["type"] != "tool_addition" || block["tool"]["type"] != "tool_definition" {
+        return None;
+    }
+    block["tool"]
+        .get("definition")
+        .filter(|def| def.is_object())
+}
+
 fn normalize_claude_oauth_tool_names(
     body: &mut Value,
     custom_alias_seed: Option<&str>,
 ) -> Result<BTreeMap<String, String>, ProxyError> {
     let mut aliases = BTreeMap::new();
     let mut request_names = BTreeMap::new();
-    let mut used_wire_names = std::collections::BTreeSet::new();
-    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
-        if tools.len() > 128 {
+    let mut used_wire_names = HashSet::new();
+    let mut declared_names = BTreeMap::new();
+    let top = body["tools"].as_array().into_iter().flatten();
+    let inline = system_blocks(body).filter_map(inline_definition);
+    // Process top-level declarations first so additions never rename earlier tools.
+    for (index, (tool, is_inline)) in top
+        .map(|t| (t, false))
+        .chain(inline.map(|t| (t, true)))
+        .enumerate()
+    {
+        if index >= MAX_TOOL_DECLARATIONS {
+            return Err(ProxyError::bad_request(format!(
+                "Claude request exceeds {MAX_TOOL_DECLARATIONS} tool declarations"
+            )));
+        }
+        let Some(original) = tool.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let lookup = original.to_ascii_lowercase();
+        let reserved = reserved_server_tool(tool)
+            || tool["type"].as_str().is_some_and(claude_server_tool_type);
+        if let Some(&(previous, was_reserved)) = declared_names.get(&lookup) {
+            if previous != original || was_reserved != reserved {
+                return Err(ProxyError::bad_request(
+                    "Claude tool names collide case-insensitively or change ownership",
+                ));
+            }
+            if is_inline {
+                continue;
+            }
             return Err(ProxyError::bad_request(
-                "Claude custom tool alias map exceeds 128 declarations",
+                "Claude tool names map to the same wire alias",
             ));
         }
-        let mut declarations = Vec::with_capacity(tools.len());
-        let mut declared_names = BTreeMap::new();
-        for (index, tool) in tools.iter().enumerate() {
-            let Some(original) = tool.get("name").and_then(Value::as_str).map(str::to_string)
-            else {
-                continue;
-            };
-            let lookup = original.to_ascii_lowercase();
-            if declared_names
-                .get(&lookup)
-                .is_some_and(|existing| existing != &original)
-            {
-                return Err(ProxyError::bad_request(
-                    "Claude tool names collide case-insensitively",
-                ));
-            }
-            declared_names.insert(lookup.clone(), original.clone());
-            let fixed_wire_name = if reserved_server_tool(tool) {
-                Some(original.clone())
-            } else if let Some(canonical) = CLAUDE_CODE_TOOL_NAMES
-                .iter()
-                .copied()
-                .find(|canonical| canonical.eq_ignore_ascii_case(&original))
-            {
-                Some(canonical.to_string())
-            } else if claude_tool_name_is_legal(&original) || custom_alias_seed.is_none() {
-                Some(original.clone())
-            } else {
-                None
-            };
-            if let Some(wire_name) = fixed_wire_name.as_deref() {
-                if !used_wire_names.insert(wire_name.to_ascii_lowercase()) {
-                    return Err(ProxyError::bad_request(
-                        "Claude tool names map to the same wire alias",
-                    ));
-                }
-            }
-            declarations.push((index, original, lookup, fixed_wire_name));
+        declared_names.insert(lookup.clone(), (original, reserved));
+        let wire = if reserved {
+            original.to_owned()
+        } else if let Some(seed) =
+            custom_alias_seed.filter(|_| !claude_tool_name_is_legal(original))
+        {
+            custom_tool_alias(seed, &lookup)
+        } else {
+            canonical_tool_name(original).to_owned()
+        };
+        if !used_wire_names.insert(wire.to_ascii_lowercase()) {
+            return Err(ProxyError::bad_request(
+                "Claude tool names map to the same wire alias",
+            ));
         }
-
-        for (index, original, lookup, fixed_wire_name) in declarations {
-            let alias_candidate = fixed_wire_name.is_none();
-            let wire_name = fixed_wire_name.unwrap_or_else(|| {
-                custom_tool_alias(
-                    custom_alias_seed.expect("alias candidates require an enabled seed"),
-                    &lookup,
-                )
-            });
-            let wire_lookup = wire_name.to_ascii_lowercase();
-            if alias_candidate && !used_wire_names.insert(wire_lookup.clone()) {
-                return Err(ProxyError::bad_request(
-                    "Claude tool names map to the same wire alias",
-                ));
-            }
-            if aliases.contains_key(&wire_lookup) {
-                return Err(ProxyError::bad_request(
-                    "Claude tool names map to the same wire alias",
-                ));
-            }
-            aliases.insert(wire_lookup, original.clone());
-            request_names.insert(lookup, wire_name.clone());
-            tools[index]["name"] = Value::String(wire_name);
-        }
+        aliases.insert(wire.clone(), original.to_owned());
+        request_names.insert(lookup, wire);
+    }
+    for tool in body
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        rewrite_claude_tool_name_field(tool, "name", &request_names);
     }
     if let Some(tool_choice) = body.get_mut("tool_choice") {
         rewrite_claude_tool_name_field(tool_choice, "name", &request_names);
@@ -783,7 +823,7 @@ pub(crate) fn claude_tool_name_needs_prior_alias(name: &str) -> bool {
             .is_some_and(|canonical| canonical != name)
 }
 
-fn feature_enabled(name: &str, default: bool) -> bool {
+pub(super) fn feature_enabled(name: &str, default: bool) -> bool {
     let Ok(value) = std::env::var(name) else {
         return default;
     };
@@ -999,10 +1039,18 @@ fn restore_claude_tool_name_field(
 }
 
 fn resolve_claude_tool_name(current: &str, aliases: &BTreeMap<String, String>) -> Option<String> {
-    let lookup = current.to_ascii_lowercase();
-    if let Some(original) = aliases.get(&lookup) {
+    let find = |name: &str| {
+        aliases.get(name).or_else(|| {
+            aliases
+                .iter()
+                .find(|(wire, _)| wire.eq_ignore_ascii_case(name))
+                .map(|(_, original)| original)
+        })
+    };
+    if let Some(original) = find(current) {
         return Some(original.clone());
     }
+    let lookup = current.to_ascii_lowercase();
     let parts = lookup.split("__").collect::<Vec<_>>();
     if parts.first().copied() != Some("mcp") || parts.len() < 3 {
         return None;
@@ -1028,7 +1076,7 @@ fn resolve_claude_tool_name(current: &str, aliases: &BTreeMap<String, String>) -
     // complete MCP name: mcp__virtual__real_server__tool.
     if parts.len() >= 4 {
         let reprefixed = format!("mcp__{}", parts[2..].join("__"));
-        if let Some(original) = aliases.get(&reprefixed) {
+        if let Some(original) = find(&reprefixed) {
             if original.to_ascii_lowercase() == reprefixed {
                 return Some(original.clone());
             }
@@ -1040,7 +1088,7 @@ fn resolve_claude_tool_name(current: &str, aliases: &BTreeMap<String, String>) -
     // client aliases above always win, and ambiguity remains fail closed.
     let mut matches = aliases.iter().filter_map(|(wire, original)| {
         let original_lookup = original.to_ascii_lowercase();
-        if wire != &original_lookup || !original_lookup.starts_with("mcp__") {
+        if !wire.eq_ignore_ascii_case(&original_lookup) || !original_lookup.starts_with("mcp__") {
             return None;
         }
         let (_, tool) = original_lookup.strip_prefix("mcp__")?.split_once("__")?;
@@ -1247,7 +1295,8 @@ fn claude_forward_headers(
     identity_seed: &str,
     body: Option<&Value>,
     upstream_url: &str,
-) -> Vec<(&'static str, String)> {
+) -> (Vec<(&'static str, String)>, &'static str) {
+    let managed_source = crate::domain::claude_cli::claude_cli_identity().source;
     let mut headers = claude_cli_headers(session_id, identity_seed, body);
     let incoming_request_id = client_headers
         .get("x-client-request-id")
@@ -1271,7 +1320,7 @@ fn claude_forward_headers(
         }
     }
     if !client_class.is_confirmed_native() {
-        return headers;
+        return (headers, managed_source);
     }
 
     let native_software = client_headers
@@ -1332,14 +1381,24 @@ fn claude_forward_headers(
             headers.push((name, value.to_string()));
         }
     }
-    headers
+    (
+        headers,
+        if native_software {
+            "native"
+        } else {
+            managed_source
+        },
+    )
 }
 
-fn is_first_party_anthropic_url(value: &str) -> bool {
-    url::Url::parse(value)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .is_some_and(|host| host.eq_ignore_ascii_case("api.anthropic.com"))
+pub(super) fn is_first_party_anthropic_url(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("api.anthropic.com")
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
 }
 
 fn random_uuid_v4() -> String {
@@ -1866,30 +1925,42 @@ fn build_anthropic_beta_value_for_class(
     operation: ClaudeBetaOperation,
     client_class: ClaudeClientClass,
 ) -> String {
-    if client_class.is_confirmed_native() {
+    // Native CountTokens has its own fixed contract, even when a client
+    // forwards the generation header set or omits token-counting.
+    let requested = requested_anthropic_betas(headers, internal_betas);
+    let context_1m_requested = (context_1m_requested
+        || requested.iter().any(|b| b == CONTEXT_1M_BETA))
+        && body.map_or(context_1m_requested, body_supports_context_1m);
+    if client_class.is_confirmed_native() && operation == ClaudeBetaOperation::Messages {
         return native_passthrough_betas(
             headers,
             body,
             internal_betas,
+            context_1m_requested,
             is_claude_oauth,
             operation,
             client_class,
         );
     }
 
-    let requested = requested_anthropic_betas(headers, internal_betas);
-    let requested_refs = requested.iter().map(String::as_str).collect::<Vec<_>>();
-    let mut betas = vec![CLAUDE_CODE_BETA.to_string()];
+    let current = is_claude_oauth && current_beta_profile_enabled();
+    let cli_after_scope = current
+        && operation == ClaudeBetaOperation::Messages
+        && body
+            .and_then(body_model_capability)
+            .is_some_and(|m| m.id == "claude-haiku-5-5");
+    let mut betas = Vec::new();
+    if !cli_after_scope {
+        push_beta(&mut betas, CLAUDE_CODE_BETA);
+    }
     if !is_claude_oauth {
-        for beta in requested_refs {
+        for beta in &requested {
             push_beta(&mut betas, beta);
         }
         return betas.join(",");
     }
-    if is_claude_oauth {
-        betas.push(CLAUDE_OAUTH_BETA.to_string());
-    }
-    if is_claude_oauth && !current_beta_profile_enabled() {
+    push_beta(&mut betas, CLAUDE_OAUTH_BETA);
+    if !current {
         if operation == ClaudeBetaOperation::CountTokens {
             push_beta(&mut betas, TOKEN_COUNTING_BETA);
         }
@@ -1907,6 +1978,9 @@ fn build_anthropic_beta_value_for_class(
             }
             push_beta(&mut betas, CONTEXT_MANAGEMENT_BETA);
             push_beta(&mut betas, PROMPT_CACHING_SCOPE_BETA);
+            if cli_after_scope {
+                push_beta(&mut betas, CLAUDE_CODE_BETA);
+            }
             if requested
                 .iter()
                 .any(|beta| beta == MID_CONVERSATION_SYSTEM_BETA)
@@ -1927,8 +2001,9 @@ fn build_anthropic_beta_value_for_class(
             if body.is_some_and(body_model_supports_mid_conversation_tool_changes) {
                 push_beta(&mut betas, MID_CONVERSATION_TOOL_CHANGES_BETA);
             }
-            if requested.iter().any(|beta| beta == INLINE_TOOLS_BETA)
-                || body.is_some_and(body_has_inline_tool_addition)
+            if body.is_some_and(body_model_supports_mid_conversation_tool_changes)
+                && (requested.iter().any(|beta| beta == INLINE_TOOLS_BETA)
+                    || body.is_some_and(body_has_inline_tool_addition))
             {
                 push_beta(&mut betas, INLINE_TOOLS_BETA);
             }
@@ -2000,9 +2075,7 @@ fn build_anthropic_beta_value_for_class(
             if requested.iter().any(|beta| beta == AFK_MODE_BETA) {
                 push_beta(&mut betas, AFK_MODE_BETA);
             }
-            if is_claude_oauth && current_beta_profile_enabled() {
-                push_beta(&mut betas, EXTENDED_CACHE_TTL_BETA);
-            }
+            push_beta(&mut betas, EXTENDED_CACHE_TTL_BETA);
             if requested
                 .iter()
                 .any(|beta| beta == PROMPT_CACHING_EVICT_BETA)
@@ -2086,10 +2159,22 @@ fn beta_profile_value_is_current(value: Option<&str>) -> bool {
     )
 }
 
+fn body_supports_context_1m(body: &Value) -> bool {
+    let Some(id) = body["model"].as_str() else {
+        return false;
+    };
+    let id = id.to_ascii_lowercase();
+    claude_model_capability(id.strip_suffix("-1m").unwrap_or(&id)).is_some_and(|model| {
+        model.context_window >= 1_000_000
+            || matches!(model.id, "claude-sonnet-4-6" | "claude-opus-4-6")
+    })
+}
+
 fn native_passthrough_betas(
     headers: &HeaderMap,
     body: Option<&Value>,
     internal_betas: &[String],
+    context_1m_requested: bool,
     is_claude_oauth: bool,
     operation: ClaudeBetaOperation,
     client_class: ClaudeClientClass,
@@ -2099,6 +2184,10 @@ fn native_passthrough_betas(
         native_extended_cache_ttl_allowed(headers, body, internal_betas, operation, client_class);
     for beta in requested_anthropic_betas(headers, internal_betas) {
         let shape_matches = match beta.as_str() {
+            CONTEXT_1M_BETA => context_1m_requested,
+            INLINE_TOOLS_BETA => {
+                body.is_some_and(body_model_supports_mid_conversation_tool_changes)
+            }
             SERVER_SIDE_FALLBACK_ARRAY_BETA | SERVER_SIDE_FALLBACK_DEFAULT_BETA => body
                 .and_then(body_server_side_fallback_beta)
                 .is_some_and(|required| required == beta),
@@ -2139,7 +2228,23 @@ fn native_passthrough_betas(
     {
         push_beta(&mut betas, EXTENDED_CACHE_TTL_BETA);
     }
+    if context_1m_requested {
+        push_beta(&mut betas, CONTEXT_1M_BETA);
+    }
     if operation == ClaudeBetaOperation::Messages {
+        if body.is_some_and(body_has_advanced_tool_use) {
+            push_beta(&mut betas, ADVANCED_TOOL_USE_BETA);
+        }
+        if let Some(value) =
+            body.filter(|value| body_model_supports_mid_conversation_tool_changes(value))
+        {
+            if has_system_tool_change(value) {
+                push_beta(&mut betas, MID_CONVERSATION_TOOL_CHANGES_BETA);
+            }
+            if body_has_inline_tool_addition(value) {
+                push_beta(&mut betas, INLINE_TOOLS_BETA);
+            }
+        }
         if body.is_some_and(|value| value.get("thread").is_some_and(Value::is_object)) {
             push_beta(&mut betas, MESSAGE_THREADS_BETA);
         }
@@ -2458,20 +2563,48 @@ fn body_has_thinking_display_updates(body: &Value) -> bool {
     body.pointer("/thinking/display").and_then(Value::as_str) == Some("updates")
 }
 
+fn system_blocks(body: &Value) -> impl Iterator<Item = &Value> {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|turn| turn["role"] == "system")
+        .flat_map(|turn| turn["content"].as_array().into_iter().flatten())
+}
+
+fn has_system_tool_change(body: &Value) -> bool {
+    system_blocks(body).any(|block| {
+        matches!(
+            block["type"].as_str(),
+            Some("tool_addition" | "tool_removal")
+        )
+    })
+}
+
 fn body_has_advanced_tool_use(body: &Value) -> bool {
-    body.get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| {
-            tools.iter().any(|tool| {
-                matches!(
-                    tool.get("type").and_then(Value::as_str),
-                    Some("tool_search_tool_regex_20251119" | "tool_search_tool_bm25_20251119")
-                ) || tool.get("defer_loading").and_then(Value::as_bool) == Some(true)
-                    || tool
-                        .pointer("/custom/defer_loading")
-                        .and_then(Value::as_bool)
-                        == Some(true)
+    fn advanced_fields(tool: &Value) -> bool {
+        tool["defer_loading"] == true
+            || tool["input_examples"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_object))
+            || tool["allowed_callers"].as_array().is_some_and(|items| {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
             })
+    }
+    body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(system_blocks(body).filter_map(inline_definition))
+        .any(|tool| {
+            matches!(
+                tool["type"].as_str(),
+                Some("tool_search_tool_regex_20251119" | "tool_search_tool_bm25_20251119")
+            ) || advanced_fields(tool)
+                || advanced_fields(&tool["custom"])
         })
 }
 
@@ -2531,24 +2664,9 @@ fn body_has_supported_per_turn_timing(body: &Value) -> bool {
 }
 
 fn body_has_inline_tool_addition(body: &Value) -> bool {
-    body.get("messages")
-        .and_then(Value::as_array)
-        .is_some_and(|messages| {
-            messages.iter().any(|message| {
-                message
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|blocks| {
-                        blocks.iter().any(|block| {
-                            block
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .is_some_and(|kind| kind.eq_ignore_ascii_case("tool_addition"))
-                                && block.pointer("/tool/definition").is_some()
-                        })
-                    })
-            })
-        })
+    system_blocks(body)
+        .filter_map(inline_definition)
+        .any(|def| def["name"].as_str().is_some_and(|name| !name.is_empty()))
 }
 
 fn body_has_supported_mid_conversation_clear_at(body: &Value) -> bool {
@@ -3870,7 +3988,7 @@ mod tests {
         let result = ensure_claude_oauth_billing_header_system(body);
         let billing = result["system"][0]["text"].as_str().unwrap();
 
-        assert!(billing.contains("cc_version=2.1.321.b8a;"));
+        assert!(billing.contains("cc_version=2.1.351.bab;"));
         assert_eq!(
             result["messages"][0]["content"],
             json!("This migrated system prompt must not become billing input.")
@@ -4160,7 +4278,7 @@ mod tests {
         assert_eq!(system.len(), 1);
         let text = system[0]["text"].as_str().unwrap_or("");
         assert!(text.starts_with(
-            "x-anthropic-billing-header: cc_version=2.1.321.cf7; cc_entrypoint=cli; cch="
+            "x-anthropic-billing-header: cc_version=2.1.351.996; cc_entrypoint=cli; cch="
         ));
         assert!(!text.contains("cch=abcde;"));
         assert!(system[0].get("cache_control").is_none());
@@ -4192,7 +4310,7 @@ mod tests {
             "messages": [{
                 "role": "system",
                 "clear_at": "next_turn",
-                "content": [{"type": "tool_addition", "tool": {"definition": {"name": "late"}}}]
+                "content": [{"type": "tool_addition", "tool": {"type":"tool_definition","definition": {"name": "late"}}}]
             }],
             "safeguards": {},
             "cache_control": {"evict_on_complete": true}
@@ -4335,7 +4453,7 @@ mod tests {
                 "output_config": {"timing": {"enabled": true}},
                 "content": [{
                     "type": "tool_addition",
-                    "tool": {"definition": {"name": "later"}}
+                    "tool": {"type":"tool_definition","definition": {"name": "later"}}
                 }]
             }],
             "fallbacks": "default",
@@ -4420,7 +4538,7 @@ mod tests {
             .any(|beta| beta == SERVER_SIDE_FALLBACK_ARRAY_BETA));
         let count_token_betas = build_anthropic_beta_value(
             &HeaderMap::new(),
-            Some(&json!({"tools": [{"type": "advisor_20260301"}]})),
+            Some(&json!({"model":"claude-opus-5-5","tools": [{"type": "advisor_20260301"}]})),
             &[],
             true,
             true,
@@ -5171,7 +5289,7 @@ mod tests {
         assert!(value["system"][0]["text"]
             .as_str()
             .unwrap_or_default()
-            .contains("cc_version=2.1.321.cf7;"));
+            .contains("cc_version=2.1.351.996;"));
         assert!(value["system"][0].get("cache_control").is_none());
         assert_eq!(value["tools"], json!([]));
     }
@@ -6324,6 +6442,223 @@ mod claude_wire_regression {
         c.headers
             .iter()
             .any(|(k, v)| *k == "anthropic-beta" && v.split(',').any(|b| b == name))
+    }
+
+    #[test]
+    fn haiku55_managed_messages_place_cli_beta_after_scope_only() {
+        let body = json!({"model":"claude-haiku-5-5","messages":[{"role":"user","content":"hi"}]});
+        let beta = build_anthropic_beta_value(
+            &HeaderMap::new(),
+            Some(&body),
+            &[],
+            true,
+            true,
+            ClaudeBetaOperation::Messages,
+        );
+        let prefix = [
+            CLAUDE_OAUTH_BETA,
+            CONTEXT_1M_BETA,
+            INTERLEAVED_THINKING_BETA,
+            REDACT_THINKING_BETA,
+            CONTEXT_MANAGEMENT_BETA,
+            PROMPT_CACHING_SCOPE_BETA,
+            CLAUDE_CODE_BETA,
+        ]
+        .join(",");
+        assert!(beta.starts_with(&prefix), "{beta}");
+        assert_eq!(
+            beta.split(',').filter(|b| *b == CLAUDE_CODE_BETA).count(),
+            1
+        );
+        let count = build_anthropic_beta_value(
+            &HeaderMap::new(),
+            Some(&body),
+            &[],
+            true,
+            true,
+            ClaudeBetaOperation::CountTokens,
+        );
+        assert!(count.starts_with(CLAUDE_CODE_BETA));
+    }
+
+    #[test]
+    fn native_count_and_messages_bind_context_to_final_model_and_explicit_request() {
+        for (model, eligible) in [
+            ("claude-sonnet-4-6", true),
+            ("claude-opus-4-6-1m", true),
+            ("claude-fable-5-2", true),
+            ("claude-haiku-4-5-20251001", false),
+            ("other", false),
+        ] {
+            for op in [
+                ClaudeBetaOperation::CountTokens,
+                ClaudeBetaOperation::Messages,
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert("anthropic-beta",format!("{CLAUDE_CODE_BETA},{EFFORT_BETA},{TOKEN_COUNTING_BETA},{TOKEN_COUNTING_BETA}").parse().unwrap());
+                let body = json!({"model":model,"messages":[{"role":"user","content":"hello"}]});
+                for explicit in [false, true] {
+                    let value = build_anthropic_beta_value_for_class(
+                        &headers,
+                        Some(&body),
+                        &[],
+                        explicit,
+                        true,
+                        op,
+                        ClaudeClientClass::NativeCli,
+                    );
+                    let fields = value.split(',').collect::<Vec<_>>();
+                    assert_eq!(
+                        fields.contains(&CONTEXT_1M_BETA),
+                        explicit && eligible,
+                        "{model} {value}"
+                    );
+                    assert_eq!(
+                        fields.iter().filter(|v| **v == TOKEN_COUNTING_BETA).count(),
+                        usize::from(op == ClaudeBetaOperation::CountTokens)
+                    );
+                    if op == ClaudeBetaOperation::CountTokens {
+                        for key in [
+                            CLAUDE_CODE_BETA,
+                            CLAUDE_OAUTH_BETA,
+                            INTERLEAVED_THINKING_BETA,
+                            CONTEXT_MANAGEMENT_BETA,
+                            TOKEN_COUNTING_BETA,
+                        ] {
+                            assert!(fields.contains(&key));
+                        }
+                        assert!(!fields.contains(&EFFORT_BETA));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn claude_wire_classes_follow_final_version_endpoint_and_surface() {
+        let input = json!({"model":"claude-opus-5-5","max_tokens":32,"metadata":{"user_id":"user_a_account__session_abc"},"messages":[{"role":"user","content":"q"}]});
+        for (version, new_class) in [("2.1.321", false), ("2.1.345", true), ("2.1.351", true)] {
+            let mut h = HeaderMap::new();
+            h.insert(
+                "user-agent",
+                format!("claude-cli/{version} (external, cli)")
+                    .parse()
+                    .unwrap(),
+            );
+            h.insert("x-app", "cli".parse().unwrap());
+            h.insert("anthropic-beta", CLAUDE_CODE_BETA.parse().unwrap());
+            h.insert("x-claude-1p-request-class", "spoof".parse().unwrap());
+            let has = |c: &ClaudeForwardContract, key: &str| {
+                c.headers.iter().any(|(k, v)| *k == key && v == "main")
+            };
+            let (_, contract) = forward(&input, &h, false).unwrap();
+            assert_eq!(contract.cli_source, "native");
+            assert_eq!(has(&contract, "x-claude-1p-request-class"), new_class);
+            assert!(has(&contract, "x-claude-code-request-class"));
+            let (_, count) = forward(&input, &h, true).unwrap();
+            assert!(!has(&count, "x-claude-code-request-class"));
+            let custom = apply_forward_contract(
+                &mut "https://gateway.invalid/v1/messages".into(),
+                &mut Bytes::from(input.to_string()),
+                &h,
+                "id",
+                false,
+                None,
+            )
+            .unwrap();
+            assert!(!has(&custom, "x-claude-code-request-class"));
+            h.insert("x-claude-code-agent-id", "agent".parse().unwrap());
+            assert!(!has(
+                &forward(&input, &h, false).unwrap().1,
+                "x-claude-1p-request-class"
+            ));
+        }
+    }
+
+    #[test]
+    fn claude_inline_tools_restore_original_names_without_touching_arguments() {
+        let mut body = json!({"model":"claude-haiku-5-5","tools":[{"name":"read"}],"messages":[
+            {"role":"user","content":"q"},
+            {"role":"system","content":[
+                {"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"mcp__My/Tool","input_examples":[{"name":"read"}]}}},
+                {"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"read"}}}]},
+            {"role":"assistant","content":[{"type":"tool_use","name":"mcp__My/Tool","input":{"name":"read","allowed_callers":["direct"]}}]},
+            {"role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"mcp__My/Tool"}}]}]});
+        let aliases = normalize_claude_oauth_tool_names(&mut body, Some("seed")).unwrap();
+        let wire = body
+            .pointer("/messages/1/content/0/tool/definition/name")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(wire.starts_with("cc_tool_"));
+        assert_eq!(aliases[wire], "mcp__My/Tool");
+        assert_eq!(body["messages"][2]["content"][0]["name"], wire);
+        assert_eq!(body["messages"][2]["content"][0]["input"]["name"], "read");
+        assert_eq!(body["messages"][3]["content"][0]["tool"]["name"], wire);
+        assert_eq!(
+            body["messages"][1]["content"][1]["tool"]["definition"]["name"],
+            "Read"
+        );
+        let data = json!({"type":"content_block_start","content_block":{"type":"tool_use","name":wire,"input":{"name":wire}}});
+        let frame = rewrite_claude_sse_event(format!("data: {data}").as_bytes(), &aliases);
+        let result: Value = serde_json::from_slice(
+            &super::super::sse_transport::raw::sse_data_payload(&frame).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["content_block"]["name"], "mcp__My/Tool");
+        assert_eq!(result["content_block"]["input"]["name"], wire);
+        for class in [
+            ClaudeClientClass::NativeCli,
+            ClaudeClientClass::ThirdPartyAnthropic,
+        ] {
+            let values = build_anthropic_beta_value_for_class(
+                &HeaderMap::new(),
+                Some(&body),
+                &[],
+                false,
+                true,
+                ClaudeBetaOperation::Messages,
+                class,
+            );
+            for key in [
+                INLINE_TOOLS_BETA,
+                MID_CONVERSATION_TOOL_CHANGES_BETA,
+                ADVANCED_TOOL_USE_BETA,
+            ] {
+                assert!(values.contains(key), "{values}");
+            }
+        }
+        for tool in [
+            json!({"input_examples":[]}),
+            json!({"allowed_callers":[""]}),
+            json!({"input_examples":[42]}),
+            json!({"input_schema":{"allowed_callers":["direct"]}}),
+        ] {
+            assert!(!body_has_advanced_tool_use(&json!({"tools":[tool]})));
+        }
+        assert!(body_has_advanced_tool_use(
+            &json!({"tools":[{"allowed_callers":["direct"]}]})
+        ));
+        assert!(!body_model_supports_mid_conversation_tool_changes(
+            &json!({"model":"claude-sonnet-5"})
+        ));
+        assert!(body_model_supports_mid_conversation_tool_changes(
+            &json!({"model":"claude-sonnet-5-5"})
+        ));
+    }
+
+    #[test]
+    fn claude_alias_limits_count_top_and_inline_together() {
+        for count in [128, 129, 158, 256, 512, 513] {
+            let tools = (0..count - 1)
+                .map(|idx| json!({"name":format!("Example{idx}")}))
+                .collect::<Vec<_>>();
+            let mut body = json!({"tools":tools,"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"NewTool"}}}]}]});
+            assert_eq!(
+                normalize_claude_oauth_tool_names(&mut body, None).is_ok(),
+                count <= 512
+            );
+        }
     }
 
     #[test]

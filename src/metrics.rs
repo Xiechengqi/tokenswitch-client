@@ -534,6 +534,18 @@ pub fn record_claude_semantic_failure(stage: &'static str, kind: &'static str) {
     .increment(1);
 }
 
+pub fn record_claude_request_gzip(result: &'static str) {
+    metrics::counter!("tokenswitch_claude_request_gzip_total","result"=>result).increment(1);
+}
+
+pub fn observe_claude_request_gzip(before: usize, after: usize, elapsed: std::time::Duration) {
+    metrics::histogram!("tokenswitch_claude_request_gzip_seconds").record(elapsed.as_secs_f64());
+    metrics::counter!("tokenswitch_claude_request_gzip_bytes_total","stage"=>"original")
+        .increment(before as u64);
+    metrics::counter!("tokenswitch_claude_request_gzip_bytes_total","stage"=>"sent")
+        .increment(after as u64);
+}
+
 pub fn record_claude_response_decoding(surface: &'static str, result: &'static str) {
     metrics::counter!(
         "tokenswitch_claude_response_decoding_total",

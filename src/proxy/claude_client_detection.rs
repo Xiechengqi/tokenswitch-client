@@ -45,6 +45,13 @@ pub(crate) fn detect_claude_client(
         return ClaudeClientClass::ThirdPartyAnthropic;
     }
 
+    if ["user-agent", "x-app"]
+        .iter()
+        .any(|name| headers.get_all(*name).iter().count() != 1)
+        || !declared_entrypoints_match(body, entrypoint)
+    {
+        return ClaudeClientClass::ThirdPartyAnthropic;
+    }
     let metadata = metadata_is_native(body, count_tokens);
     let beta = normalized_beta_header(headers);
     let standard = beta.split(',').any(|item| item == CLAUDE_CODE_BETA) && metadata;
@@ -57,7 +64,11 @@ pub(crate) fn detect_claude_client(
         };
     }
 
-    if entrypoint == "cli" && metadata && !count_tokens && helper_profile_matches(&beta, body) {
+    if metadata
+        && !count_tokens
+        && ((entrypoint == "cli" && helper_profile_matches(&beta, body))
+            || haiku55_helper(headers, body, &beta, user_agent, entrypoint))
+    {
         return ClaudeClientClass::NativeHelper;
     }
     ClaudeClientClass::ThirdPartyAnthropic
@@ -67,16 +78,182 @@ fn parse_native_user_agent(user_agent: &str) -> Option<&str> {
     let user_agent = user_agent.trim();
     let version = user_agent.strip_prefix("claude-cli/")?;
     let (version, details) = version.split_once(" (external, ")?;
-    if version.is_empty()
-        || !version
-            .split('.')
-            .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
-    {
-        return None;
-    }
+    crate::domain::claude_cli::public_cli_version_parts(version)?;
+    crate::domain::claude_cli::claude_cli_version_from_user_agent(user_agent)?;
     let details = details.strip_suffix(')')?;
     let entrypoint = details.split(',').next()?.trim();
     matches!(entrypoint, "cli" | "sdk-cli" | "sdk-ts" | "claude-vscode").then_some(entrypoint)
+}
+
+fn declared_entrypoints_match(body: &Value, entrypoint: &str) -> bool {
+    if let Some(raw) = body
+        .pointer("/metadata/user_id")
+        .and_then(Value::as_str)
+        .filter(|s| s.trim_start().starts_with('{'))
+    {
+        if raw.len() > 2048 {
+            return false;
+        }
+        let Ok(identity) = serde_json::from_str::<Value>(raw) else {
+            return false;
+        };
+        if identity
+            .get("cc_entrypoint")
+            .is_some_and(|entry| entry != entrypoint)
+        {
+            return false;
+        }
+    }
+    body.pointer("/system/0/text")
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix("x-anthropic-billing-header:"))
+        .is_none_or(|s| {
+            s.split(';')
+                .filter_map(|f| f.trim().strip_prefix("cc_entrypoint="))
+                .all(|v| v == entrypoint)
+        })
+}
+
+// Helpers omit the usual Claude Code beta. Match the bounded protocol shape,
+// never user text, before allowing a native helper to keep its identity.
+fn haiku55_helper(
+    headers: &HeaderMap,
+    body: &Value,
+    beta: &str,
+    ua: &str,
+    entrypoint: &str,
+) -> bool {
+    if body["model"] != "claude-haiku-5-5"
+        || !body["max_tokens"]
+            .as_u64()
+            .is_some_and(|n| (1..=8192).contains(&n))
+        || body["messages"]
+            .as_array()
+            .is_none_or(|m| m.len() != 1 || m[0]["role"] != "user")
+        || body["metadata"].as_object().is_none_or(|m| m.len() != 1)
+        || headers.contains_key("x-stainless-async")
+    {
+        return false;
+    }
+    for (key, value) in [
+        ("accept", "application/json"),
+        ("content-type", "application/json"),
+        ("x-stainless-lang", "js"),
+        ("x-stainless-runtime", "node"),
+        ("x-stainless-retry-count", "0"),
+        ("x-stainless-timeout", "600"),
+        ("anthropic-version", "2023-06-01"),
+        ("anthropic-dangerous-direct-browser-access", "true"),
+        ("accept-encoding", "gzip, deflate, br, zstd"),
+    ] {
+        if header(headers, key) != Some(value) || headers.get_all(key).iter().count() != 1 {
+            return false;
+        }
+    }
+    let Some(raw) = body["metadata"]["user_id"].as_str() else {
+        return false;
+    };
+    let Some(identity) = crate::domain::claude_identity::parse_metadata_identity(raw) else {
+        return false;
+    };
+    let Ok(metadata) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let Some(fields) = metadata.as_object() else {
+        return false;
+    };
+    if header(headers, "x-claude-code-session-id") != Some(&identity.session_id)
+        || fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "device_id" | "account_uuid" | "session_id" | "parent_session_id" | "cc_entrypoint"
+            )
+        })
+    {
+        return false;
+    }
+    if [
+        "x-stainless-os",
+        "x-stainless-arch",
+        "x-stainless-package-version",
+        "x-stainless-runtime-version",
+        "x-claude-code-session-id",
+    ]
+    .iter()
+    .any(|key| {
+        headers.get_all(*key).iter().count() != 1 || header(headers, key).is_none_or(str::is_empty)
+    }) || header(headers, "x-client-request-id")
+        .is_some_and(|v| uuid::Uuid::parse_str(v).is_err())
+        || header(headers, "x-stainless-package-version")
+            .and_then(crate::domain::claude_cli::public_cli_version_parts)
+            .is_none()
+        || header(headers, "x-stainless-runtime-version")
+            .and_then(|s| s.strip_prefix('v'))
+            .and_then(crate::domain::claude_cli::public_cli_version_parts)
+            .is_none()
+        || ![
+            "interleaved-thinking-2025-05-14",
+            "thinking-token-count-2026-05-13",
+            "context-management-2025-06-27",
+        ]
+        .iter()
+        .all(|tag| beta.split(',').any(|s| s == *tag))
+    {
+        return false;
+    }
+    let Some(billing) = body
+        .pointer("/system/0/text")
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix("x-anthropic-billing-header:"))
+    else {
+        return false;
+    };
+    let field = |key: &str| {
+        billing
+            .split(';')
+            .find_map(|part| part.trim().strip_prefix(key))
+    };
+    let Some(version) = crate::domain::claude_cli::claude_cli_version_from_user_agent(ua) else {
+        return false;
+    };
+    let version_matches = field("cc_version=").is_some_and(|v| {
+        v == version
+            || v.strip_prefix(&version)
+                .and_then(|suffix| suffix.strip_prefix('.'))
+                .is_some_and(|s| s.len() == 3 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+    });
+    let identity = body.pointer("/system/1/text").and_then(Value::as_str);
+    let known_identity = matches!(identity, Some(
+        crate::domain::claude_cli::CLAUDE_CODE_IDENTITY_TEXT
+        | "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
+        | "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+    ));
+    if field("cc_entrypoint=") != Some(entrypoint) || !version_matches || !known_identity {
+        return false;
+    }
+    match body["tools"].as_array().map(Vec::as_slice) {
+        Some([]) => {
+            let format = &body["output_config"]["format"];
+            let schema = &format["schema"];
+            format["type"] == "json_schema"
+                && schema["type"] == "object"
+                && schema["properties"]
+                    .as_object()
+                    .is_some_and(|p| p.len() == 1)
+                && schema["properties"]["title"]["type"] == "string"
+                && schema["required"] == serde_json::json!(["title"])
+                && schema["additionalProperties"] == false
+        }
+        Some([tool]) => {
+            tool["name"] == "web_search"
+                && tool["type"].as_str().is_some_and(|s| {
+                    s.starts_with("web_search_")
+                        && s.len() == 19
+                        && s[11..].bytes().all(|b| b.is_ascii_digit())
+                })
+        }
+        _ => false,
+    }
 }
 
 fn metadata_is_native(body: &Value, count_tokens: bool) -> bool {
@@ -232,6 +409,61 @@ mod tests {
             detect_claude_client(&headers, &json!({}), false),
             ClaudeClientClass::ThirdPartyAnthropic
         );
+    }
+
+    #[test]
+    fn claude_haiku55_helpers_require_agreeing_identity_headers_and_body() {
+        let session = "11111111-2222-4333-8444-555555555555";
+        for entry in ["cli", "sdk-ts"] {
+            let mut headers = native_headers(HELPER_CORE_WITHOUT_REDACTION, entry);
+            for (name, value) in [
+                ("accept", "application/json"),
+                ("content-type", "application/json"),
+                ("x-stainless-lang", "js"),
+                ("x-stainless-runtime", "node"),
+                ("x-stainless-retry-count", "0"),
+                ("x-stainless-timeout", "600"),
+                ("anthropic-version", "2023-06-01"),
+                ("anthropic-dangerous-direct-browser-access", "true"),
+                ("accept-encoding", "gzip, deflate, br, zstd"),
+                ("x-stainless-package-version", "0.128.0"),
+                ("x-stainless-runtime-version", "v26.12.1"),
+                ("x-stainless-os", "Linux"),
+                ("x-stainless-arch", "x64"),
+                ("x-claude-code-session-id", session),
+            ] {
+                headers.insert(name, value.parse().unwrap());
+            }
+            headers.insert(
+                "user-agent",
+                format!("claude-cli/2.1.345 (external, {entry})")
+                    .parse()
+                    .unwrap(),
+            );
+            let identity = json!({"device_id":"f".repeat(64),"account_uuid":"","session_id":session,"cc_entrypoint":entry});
+            let mut input = json!({"model":"claude-haiku-5-5","max_tokens":1024,"metadata":{"user_id":identity.to_string()},
+                "messages":[{"role":"user","content":"title"}],"tools":[],
+                "output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}}},
+                "system":[{"type":"text","text":format!("x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint={entry};")},{"type":"text","text":crate::domain::claude_cli::CLAUDE_CODE_IDENTITY_TEXT}]});
+            let class = |body: &Value| detect_claude_client(&headers, body, false);
+            assert_eq!(class(&input), ClaudeClientClass::NativeHelper);
+            input["output_config"] = Value::Null;
+            assert_eq!(class(&input), ClaudeClientClass::ThirdPartyAnthropic);
+            input["tools"] = json!([{"name":"web_search","type":"web_search_20250305"}]);
+            assert_eq!(class(&input), ClaudeClientClass::NativeHelper);
+            for field in ["cc_entrypoint", "session_id", "unexpected"] {
+                let mut bad = identity.clone();
+                bad[field] = json!("different");
+                input["metadata"]["user_id"] = json!(bad.to_string());
+                assert_eq!(class(&input), ClaudeClientClass::ThirdPartyAnthropic);
+            }
+            input["metadata"]["user_id"] = json!(identity.to_string());
+            headers.remove("x-stainless-lang");
+            assert_eq!(
+                detect_claude_client(&headers, &input, false),
+                ClaudeClientClass::ThirdPartyAnthropic
+            );
+        }
     }
 
     #[test]

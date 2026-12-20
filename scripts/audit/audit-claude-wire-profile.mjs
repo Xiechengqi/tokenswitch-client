@@ -31,8 +31,8 @@ function fail(message) {
 if (!/^\d+\.\d+\.\d+$/.test(version ?? "")) {
   fail("versions.claudeCode must be a three-part numeric version");
 }
-if (profile.schemaVersion !== 5) {
-  fail("schemaVersion must be 5 for the Fable 5.2 / 2.1.321 profile");
+if (profile.schemaVersion !== 6 || version !== "2.1.351") {
+  fail("expected Claude Code 2.1.351 profile with schemaVersion 6");
 }
 
 const captureDate = profile?.capturedAt?.slice(0, 10);
@@ -106,7 +106,8 @@ for (const vector of fingerprint?.goldenVectors ?? []) {
 for (const [goldenVersion, expectedFingerprint] of [
   ["2.1.258", "1e2"],
   ["2.1.280", "d7b"],
-  [version, "cf7"],
+  ["2.1.321", "cf7"],
+  [version, "996"],
 ]) {
   if (
     !fingerprint?.goldenVectors?.some(
@@ -213,10 +214,24 @@ for (const [id, timing, rejectsDisabled] of [
     fail(`${id} capability contract drifted`);
   }
 }
+const controls = profile?.runtimeControls;
+const gzip = controls?.requestGzip;
+if (
+  gzip?.environment !== "TOKENSWITCH_CLAUDE_REQUEST_GZIP" ||
+  gzip?.default !== false || gzip?.minBytes !== 4096 || gzip?.maxPlainRetries !== 1 ||
+  !/^TOKENSWITCH_CLAUDE_REQUEST_GZIP=false$/m.test(envExample) ||
+  controls?.nativePassthrough?.minimumSoftwareVersion !== "2.1.321" ||
+  controls?.nativePassthrough?.firstPartyRequestClassFrom !== "2.1.345" ||
+  controls?.threadProfiles?.maxEntryBytes !== 65536 ||
+  controls?.threadProfiles?.preserveWireCase !== true
+) {
+  fail("Claude request encoding, native versions or Thread limits drifted");
+}
 const customToolAlias = profile?.runtimeControls?.customToolAlias;
 if (
   customToolAlias?.environment !== "TOKENSWITCH_CLAUDE_CUSTOM_TOOL_ALIAS" ||
   customToolAlias?.default !== true ||
+  customToolAlias?.maxDeclarations !== 512 ||
   customToolAlias?.rollback !== false ||
   customToolAlias?.scope !== "invalid_custom_names_only" ||
   !oauthSource.includes("claude_tool_name_is_legal") ||
@@ -232,9 +247,18 @@ if (
 }
 if (
   profile?.provenance?.officialLinuxX64BinarySha256 !==
-  "426c33815ca6645a772f722fbff10dbf2cbdb124a8aeab733c1365dbf8bbf61f"
+  "cfd667c3c11e5d8678bc2230a69553bd3941332fb163b201dca7187584440850" ||
+  profile?.provenance?.officialNpmIntegrity !==
+    "sha512-/P3ZLAFSDDfeEs2Uo3HSZ/g1RPOdNJ4Jl5n+aGNiFbvDyazzBlUj7AP+CX876oRwCgfTugSvRz5AG74gL7JdYg=="
 ) {
-  fail("official Claude Code 2.1.321 Linux x64 binary digest drifted");
+  fail("official Claude Code 2.1.351 Linux x64 package digest drifted");
+}
+if (!profile.previousAudits?.some((audit) =>
+  audit.profileId === "claude-code-2.1.321-audited-2026-11-13" &&
+  audit.provenance.officialLinuxX64BinarySha256 ===
+    "426c33815ca6645a772f722fbff10dbf2cbdb124a8aeab733c1365dbf8bbf61f"
+)) {
+  fail("missing 2.1.321 provenance");
 }
 const fable52 = profile?.modelCatalog?.capabilitiesByModel?.["claude-fable-5-2"];
 if (

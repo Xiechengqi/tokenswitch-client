@@ -46,8 +46,13 @@ pub(super) fn conflict(reason: &'static str) -> ProxyError {
 }
 
 pub(crate) fn policy() -> String {
+    // Bump only on incompatible Thread semantics, not for each CLI patch.
+    policy_digest("claude-thread-exact-names-v2")
+}
+
+fn policy_digest(protocol: &str) -> String {
     let mut digest = Sha256::new();
-    digest.update(crate::domain::claude_cli::CLAUDE_WIRE_PROFILE.id.as_bytes());
+    digest.update(protocol.as_bytes());
     for name in [
         "TOKENSWITCH_CLAUDE_BETA_PROFILE",
         "TOKENSWITCH_CLAUDE_NATIVE_PASSTHROUGH",
@@ -76,12 +81,43 @@ fn key(scope: &str, message_id: &str) -> String {
 }
 
 fn valid_profile(profile: &ClaudeThreadProfile) -> bool {
-    profile.aliases.len() <= 128
+    profile.aliases.len() <= super::claude_oauth::MAX_TOOL_DECLARATIONS
         && !profile.betas.is_empty()
         && profile.betas.len() <= 8192
         && !profile.betas.chars().any(char::is_control)
         && profile.policy.len() == 64
         && profile.policy.bytes().all(|ch| ch.is_ascii_hexdigit())
+}
+
+impl ClaudeThreadProfile {
+    pub(super) fn preflight(&self) -> Result<(), ProxyError> {
+        if !valid_profile(self) || serialized_json_bytes(self, MAX_ENTRY).is_none() {
+            return Err(ProxyError::bad_request(
+                "Claude Thread metadata exceeds the snapshot budget",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_policy(&mut self, current: &str) -> Result<(), ProxyError> {
+        if self.policy == current {
+            return Ok(());
+        }
+        if self.policy != policy_digest("claude-code-2.1.321-audited-2026-11-13") {
+            return Err(conflict("policy changed"));
+        }
+        let mut upgraded = BTreeMap::new();
+        for (folded, original) in &self.aliases {
+            let wire = super::claude_oauth::legacy_wire_name(folded, original)
+                .ok_or_else(|| conflict("invalid legacy tool name"))?;
+            if upgraded.insert(wire.to_owned(), original.clone()).is_some() {
+                return Err(conflict("ambiguous legacy tool name"));
+            }
+        }
+        self.aliases = upgraded;
+        self.policy = current.to_string();
+        Ok(())
+    }
 }
 
 fn connect(dir: &Path) -> anyhow::Result<Connection> {
@@ -217,6 +253,28 @@ pub(crate) fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn claude_thread_profile_upgrades_only_known_policy_and_preserves_wire_spelling() {
+        let mut profile = ClaudeThreadProfile {
+            policy: policy_digest("claude-code-2.1.321-audited-2026-11-13"),
+            betas: "before".into(),
+            aliases: BTreeMap::from([
+                ("read".into(), "read".into()),
+                ("getfile".into(), "GetFile".into()),
+                ("cc_tool_0123456789abcdef".into(), "invalid/name".into()),
+            ]),
+        };
+        profile.restore_policy(&policy()).unwrap();
+        assert_eq!(profile.aliases["Read"], "read");
+        assert_eq!(profile.aliases["GetFile"], "GetFile");
+        assert_eq!(profile.betas, "before");
+        profile.preflight().unwrap();
+        profile.policy = policy_digest("foreign");
+        assert!(profile.restore_policy(&policy()).is_err());
+        profile.aliases.insert("long".into(), "x".repeat(MAX_ENTRY));
+        assert!(profile.preflight().is_err());
+    }
+
     #[tokio::test]
     async fn thread_profile_bounds_keep_newest_receipt_and_reject_oversized_rows_before_decode() {
         let path = std::env::temp_dir().join(format!(

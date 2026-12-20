@@ -122,7 +122,10 @@ fn restrict_choice(
 
 // Project strictness by the same flattened identity used for declarations.
 // Never pair entries by array position after filtering or deduplication.
-fn preserve_claude_tool_strictness(input: &Value, output: &mut Value) {
+fn preserve_claude_tool_strictness<'a>(
+    declarations: impl IntoIterator<Item = &'a Value>,
+    tools: &mut [Value],
+) {
     let mut strict = HashMap::new();
     let mut record = |tool: &Value, namespace: Option<&str>| {
         let function = tool.get("function").unwrap_or(tool);
@@ -142,7 +145,7 @@ fn preserve_claude_tool_strictness(input: &Value, output: &mut Value) {
                 .or_insert(value);
         }
     };
-    for tool in response_tools_from_request(input) {
+    for tool in declarations {
         if tool["type"] == "namespace" {
             for child in tool
                 .get("tools")
@@ -157,15 +160,114 @@ fn preserve_claude_tool_strictness(input: &Value, output: &mut Value) {
             record(tool, None);
         }
     }
-    for tool in output
-        .get_mut("tools")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
+    for tool in tools {
         if let Some(value) = tool["name"].as_str().and_then(|name| strict.get(name)) {
             tool["strict"] = json!(value);
         }
+    }
+}
+
+// Resolve names against the full history, but install declarations only where
+// they appeared. Reusing the merged tools list here would move a later schema
+// into the cached prefix and lose redefinitions of the same tool.
+#[derive(Default)]
+pub(super) struct Timeline<'a> {
+    initial: Vec<&'a Value>,
+    late_only: BTreeSet<String>,
+    pub(super) additions: BTreeMap<usize, Vec<Value>>,
+}
+
+impl<'a> Timeline<'a> {
+    fn prepare(
+        input: &'a Value,
+        context: &ResponsesToolContext,
+        allowed: Option<&BTreeSet<String>>,
+    ) -> Result<Self, TransformError> {
+        let supported = input["model"]
+            .as_str()
+            .and_then(crate::domain::claude_models::claude_model_capability)
+            .is_some_and(|m| m.mid_conversation_tool_changes && m.mid_conversation_system);
+        if !supported || response_tools_explicitly_reset(input) || input.get("messages").is_some() {
+            return Ok(Self {
+                initial: response_tools_from_request(input),
+                ..Self::default()
+            });
+        }
+        let mut plan = Self::default();
+        plan.initial
+            .extend(input["tools"].as_array().into_iter().flatten());
+        let mut history = false;
+        let mut count = 0;
+        for (index, item) in response_input_items(input).iter().enumerate() {
+            let additional = item["type"] == "additional_tools";
+            if additional && !item["tools"].is_array() {
+                return Err(TransformError::new(
+                    "Claude additional_tools.tools must be an array",
+                ));
+            }
+            if let Some(declarations) = item.as_object().and_then(history_declaration_tools) {
+                if !history || !additional {
+                    plan.initial.extend(declarations);
+                } else {
+                    let mut batch = Vec::new();
+                    let mut names = BTreeSet::new();
+                    for tool in declarations {
+                        let converted = openai_response_tool_to_chat_tools(tool, context);
+                        if converted.is_empty()
+                            || !matches!(
+                                tool["type"].as_str(),
+                                None | Some("function" | "custom" | "namespace")
+                            )
+                        {
+                            return Err(TransformError::new(
+                                "Claude inline tools require a function, custom tool or namespace",
+                            ));
+                        }
+                        for chat_tool in converted {
+                            let Some(definition) = openai_tool_to_anthropic(&chat_tool) else {
+                                return Err(TransformError::new("Unsupported Claude inline tool"));
+                            };
+                            let name = definition["name"].as_str().unwrap_or_default();
+                            if name.is_empty() || !names.insert(name.to_ascii_lowercase()) {
+                                return Err(TransformError::new("Ambiguous Claude inline tool"));
+                            }
+                            if allowed.is_some_and(|set| !set.contains(name)) {
+                                continue;
+                            }
+                            count += 1;
+                            if count > crate::proxy::claude_oauth::MAX_TOOL_DECLARATIONS {
+                                return Err(TransformError::new(
+                                    "Too many Claude inline tool declarations",
+                                ));
+                            }
+                            plan.late_only.insert(name.to_owned());
+                            batch.push(definition);
+                        }
+                    }
+                    if !batch.is_empty() {
+                        preserve_claude_tool_strictness(declarations, &mut batch);
+                        let blocks = batch.into_iter().map(|definition| {
+                            json!({"type":"tool_addition","tool":{"type":"tool_definition","definition":definition}})
+                        }).collect();
+                        plan.additions.insert(index, blocks);
+                    }
+                }
+            }
+            if !additional && !matches!(item["role"].as_str(), Some("developer" | "system")) {
+                history = true;
+            }
+        }
+        if !plan.late_only.is_empty() {
+            for tool in &plan.initial {
+                for converted in openai_response_tool_to_chat_tools(tool, context) {
+                    if let Some(name) = converted.pointer("/function/name").and_then(Value::as_str)
+                    {
+                        plan.late_only.remove(name);
+                    }
+                }
+            }
+        }
+        Ok(plan)
     }
 }
 
@@ -200,12 +302,16 @@ pub(crate) fn convert(
         Some(choice) => restrict_choice(choice, context, &children)?,
         None => None,
     };
+    let timeline = Timeline::prepare(input, context, allowed.as_ref())?;
     let mut output = if chat {
         openai_chat_to_anthropic_with_policy(input, AnthropicTarget::ClaudeOAuth)?
     } else {
-        openai_responses_to_anthropic_with_policy(input, AnthropicTarget::ClaudeOAuth)?
+        openai_responses_to_anthropic_with_policy(
+            input,
+            AnthropicTarget::ClaudeOAuth,
+            timeline.additions,
+        )?
     };
-    preserve_claude_tool_strictness(input, &mut output);
     if let Some(allowed) = allowed {
         let missing = || {
             TransformError::new(
@@ -233,6 +339,17 @@ pub(crate) fn convert(
             .retain(|_, alias| allowed.contains(alias));
         context.web_search_requested = false;
     }
+    if let Some(tools) = output.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|tool| {
+            !tool["name"]
+                .as_str()
+                .is_some_and(|name| timeline.late_only.contains(name))
+        });
+        preserve_claude_tool_strictness(timeline.initial, tools);
+        if tools.is_empty() {
+            output.as_object_mut().unwrap().remove("tools");
+        }
+    }
     // Add bare aliases only to the finished response context. They cannot
     // become declarations or grant a selector access to a historical call.
     for (bare, child) in children {
@@ -254,6 +371,79 @@ mod tests {
         let mut context = responses_tool_context(&input);
         let output = convert(&mut input, &mut context)?;
         Ok((output, context))
+    }
+
+    #[test]
+    fn claude_inline_timeline_keeps_cache_prefix_permissions_and_redefinitions() {
+        let thinking =
+            json!({"type":"thinking","thinking":"check","signature":"fixture-signature"});
+        let reasoning =
+            crate::proxy::reasoning_bridge::responses_reasoning_item_from_anthropic_block(
+                "rs_1", &thinking,
+            )
+            .unwrap();
+        let input = json!({"model":"claude-opus-5-5","tools":[{"type":"function","name":"Lookup","description":"before"}],
+            "input":[{"role":"user","content":"q"},
+                {"role":"developer","content":"same","cache_control":{"type":"ephemeral"}},
+                {"role":"developer","content":[{"type":"input_text","text":"same","cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+                {"type":"additional_tools","role":"developer","tools":[
+                    {"type":"function","name":"Lookup","description":"after","strict":true},
+                    {"type":"function","name":"excluded"},
+                    {"type":"namespace","name":"suite","tools":[{"type":"custom","name":"edit"}]}]},
+                reasoning,
+                {"type":"custom_tool_call","name":"edit","call_id":"c1","input":"data"},
+                {"type":"custom_tool_call_output","call_id":"c1","output":"ok"},
+                {"type":"additional_tools","tools":[{"type":"function","name":"Lookup","description":"last"}]}],
+            "tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"Lookup"},{"type":"custom","name":"edit"}]}});
+        let (out, ctx) = run(input.clone()).unwrap();
+        assert_eq!(out["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(out["tools"][0]["description"], "before");
+        assert!(out["tools"][0].get("strict").is_none());
+        let turns = &out["messages"];
+        let blocks = &turns[1]["content"];
+        assert_eq!(turns[1]["role"], "system");
+        assert_eq!(blocks[0]["text"], blocks[1]["text"]);
+        assert_eq!(blocks[0]["cache_control"], json!({"type":"ephemeral"}));
+        assert_eq!(blocks[1]["cache_control"]["ttl"], "1h");
+        assert_eq!(blocks[2]["tool"]["definition"]["description"], "after");
+        assert_eq!(blocks[2]["tool"]["definition"]["strict"], true);
+        assert_eq!(blocks[3]["tool"]["definition"]["name"], "suite__edit");
+        assert_eq!(turns[2]["content"][0], thinking);
+        assert_eq!(turns[3]["content"][0]["type"], "tool_result");
+        assert_eq!(
+            turns[4]["content"][0]["tool"]["definition"]["description"],
+            "last"
+        );
+        assert!(!out.to_string().contains("excluded"));
+        assert!(ctx.tool_kind("excluded").is_none());
+        assert!(ctx.tool_kind("suite__edit").is_some());
+        let mut reset = input;
+        reset["tools"] = json!([]);
+        assert!(run(reset).is_err());
+    }
+
+    #[test]
+    fn claude_additions_require_a_legal_turn_and_preserve_explicit_reset() {
+        let mut input = json!({"model":"claude-haiku-5-5","input":[
+            {"type":"additional_tools","tools":[{"type":"function","name":"first"}]},
+            {"role":"developer","content":"keep"},
+            {"role":"user","content":"q"},
+            {"type":"additional_tools","tools":[{"type":"function","name":"second"}]}]});
+        let out = run(input.clone()).unwrap().0;
+        assert_eq!(out["system"][0]["text"], "keep");
+        assert_eq!(out["tools"][0]["name"], "first");
+        assert_eq!(out["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            out["messages"][1]["content"][0]["tool"]["definition"]["name"],
+            "second"
+        );
+        input["tools"] = json!([]);
+        let reset = run(input.clone()).unwrap().0;
+        assert!(reset.get("tools").is_none());
+        assert!(!reset.to_string().contains("tool_addition"));
+        input.as_object_mut().unwrap().remove("tools");
+        input["input"][2]["role"] = json!("assistant");
+        assert!(run(input).is_err());
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod claude_compression;
+mod claude_request_gzip;
 mod codex_continuation;
 mod devin;
 pub(crate) mod grok_resources;
@@ -911,6 +912,7 @@ struct ForwardAttemptContext {
     commit_guard: CommitGuard,
     binding_snapshot: Option<BindingSnapshot>,
     body_retry_stage: Option<ClaudeBodyRetryStage>,
+    claude_request_gzip_rejected: bool,
     execution: Option<ProviderExecution>,
     codex_overflow_compact_attempted: bool,
     codex_body_override: Option<Bytes>,
@@ -948,6 +950,7 @@ impl Default for ForwardAttemptContext {
             commit_guard: CommitGuard::default(),
             binding_snapshot: None,
             body_retry_stage: None,
+            claude_request_gzip_rejected: false,
             execution: None,
             codex_overflow_compact_attempted: false,
             codex_body_override: None,
@@ -3633,6 +3636,7 @@ async fn forward_with_attempt_inner(
         let mut claude_thread_mode = None;
         let mut grok_catalog_hint = None;
         let mut claude_thread_declared_betas = Vec::new();
+        let mut claude_cli_source = None;
         let explicit_claude_session_id = request_context.session_id.clone();
         let mut kimi_replay_credential = None;
         let (mut adapter_request, url, mut target_headers) = if execution
@@ -3655,6 +3659,7 @@ async fn forward_with_attempt_inner(
             }
             claude_thread_mode = prepared.thread_mode;
             claude_thread_declared_betas = prepared.thread_declared_betas;
+            claude_cli_source = Some(prepared.cli_source);
             (
                 prepared.adapter_request,
                 prepared.endpoint,
@@ -3985,7 +3990,7 @@ async fn forward_with_attempt_inner(
                     ..
                 } = &mode
                 {
-                    let loaded = state
+                    let mut loaded = state
                         .claude_thread_profile_load(
                             durable_scope.clone(),
                             previous_message_id.clone(),
@@ -3997,9 +4002,7 @@ async fn forward_with_attempt_inner(
                                 "snapshot missing, expired or conflicting",
                             )
                         })?;
-                    if loaded.profile.policy != policy {
-                        return Err(super::claude_thread_profile::conflict("policy changed"));
-                    }
+                    loaded.profile.restore_policy(&policy)?;
                     let (cached, charge) = state.claude_thread_alias_lookup_with(
                         scope.as_ref().expect("validated scope"),
                         previous_message_id,
@@ -4081,12 +4084,16 @@ async fn forward_with_attempt_inner(
                             "required beta missing from outgoing headers",
                         ));
                     }
-                    claude_thread_alias_write = Some(ClaudeThreadAliasWrite {
-                        scope,
+                    let profile = super::claude_thread_profile::ClaudeThreadProfile {
                         aliases: adapter_request.claude_tool_name_map.clone(),
-                        durable_scope,
                         betas,
                         policy,
+                    };
+                    profile.preflight()?;
+                    claude_thread_alias_write = Some(ClaudeThreadAliasWrite {
+                        scope,
+                        durable_scope,
+                        profile,
                     });
                 }
             }
@@ -4264,12 +4271,32 @@ async fn forward_with_attempt_inner(
                 .await
                 .map_err(copilot_model_catalog_error_to_proxy_error)?;
         }
+        let claude_cli = claude_cli_source
+            .map(|source| ClaudeAdvertisedCli::from_headers(&target_headers, source));
+        let compressed = if claude_cli.is_some()
+            && !attempt_context.claude_request_gzip_rejected
+            && super::claude_oauth::feature_enabled("TOKENSWITCH_CLAUDE_REQUEST_GZIP", false)
+            && claude_request_gzip::eligible(&url, &target_headers, adapter_request.body.len())
+        {
+            claude_request_gzip::encode(
+                adapter_request.body.clone(),
+                attempt_context.request_memory(),
+            )
+            .await
+        } else {
+            None
+        };
+        let sent_gzip = compressed.is_some();
+        if sent_gzip {
+            target_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
+            target_headers.push(("content-encoding".into(), "gzip".into()));
+        }
         let request = build_upstream_post_request(
             &http_client,
             &url,
             attempt_context
                 .timing
-                .retain_bytes(adapter_request.body.clone()),
+                .retain_bytes(compressed.unwrap_or_else(|| adapter_request.body.clone())),
             &headers,
             &target_headers,
             execution.request_timeout(),
@@ -5821,7 +5848,16 @@ async fn forward_with_attempt_inner(
                                                 detected_anthropic_error = Some(error.clone());
                                             }
                                         }
-                                        anthropic_event_ready |= !observations.is_empty();
+                                        // A ping can arrive in a separate network chunk before
+                                        // a Claude OAuth rejection. Keep it in the bounded
+                                        // prelude until message_start or an error is observed.
+                                        let waiting_for_start = claude_cli.is_some()
+                                            && anthropic_semantics.as_ref().is_some_and(|stream| {
+                                                stream.message_id().is_none()
+                                                    && stream.terminal().is_none()
+                                            });
+                                        anthropic_event_ready |=
+                                            !waiting_for_start && !observations.is_empty();
                                         pending_chunk_saw_business_output |= observations
                                             .iter()
                                             .any(AnthropicObservation::counts_as_business_output);
@@ -5969,6 +6005,17 @@ async fn forward_with_attempt_inner(
                 };
                 match first_chunk {
                     Ok(Some(chunk)) => {
+                        let (chunk, version_gate) = if !pending_chunk_saw_business_output
+                            && semantic_protocol_error.is_none()
+                            && detected_anthropic_error.is_some()
+                            && anthropic_semantics
+                                .as_ref()
+                                .is_some_and(|s| s.message_id().is_none())
+                        {
+                            rewrite_claude_version_gate_prelude(chunk, &stored, claude_cli.as_ref())
+                        } else {
+                            (chunk, false)
+                        };
                         let sse_error = detected_anthropic_error
                             .map(|error| ClaudeSseError {
                                 error_type: error.error_type,
@@ -5980,7 +6027,17 @@ async fn forward_with_attempt_inner(
                             .and_then(|error| claude_sse_error_outcome(&error.error_type));
                         // Absence of output does not prove generation was free.
                         // Unknown protocol/transport outcomes retain the reservation.
-                        if let Some(outcome) = sse_error_outcome {
+                        if version_gate {
+                            // This is a deterministic rejection, even if the error type
+                            // is api_error and would otherwise allow transport recovery.
+                            sse_error_outcome_recorded = true;
+                            record_provider_outcome(
+                                &state,
+                                &stored,
+                                ProviderOutcome::Failure { status_code: 400 },
+                            )
+                            .await;
+                        } else if let Some(outcome) = sse_error_outcome {
                             record_provider_outcome(&state, &stored, outcome).await;
                             if let Some(next_attempt) = next_claude_transport_attempt(
                                 &state,
@@ -7487,8 +7544,31 @@ async fn forward_with_attempt_inner(
             );
         }
         let mut preserve_content_encoding = decoded.preserve_content_encoding;
-        let mut bytes = decoded.body;
-        let next_body_retry_stage = if route == ProxyRoute::ClaudeMessages
+        let (mut bytes, version_gate_rewritten) = maybe_rewrite_claude_cli_version_gate_body(
+            status,
+            &stored,
+            route,
+            decoded.body,
+            claude_cli.as_ref(),
+        );
+        if sent_gzip
+            && !version_gate_rewritten
+            && claude_request_gzip::explicit_rejection(status, &bytes)
+        {
+            if let Some(mut next) =
+                attempt_context.next(&execution, claude_body_retry_stage, "body", "request_gzip")
+            {
+                next.claude_request_gzip_rejected = true;
+                crate::metrics::record_claude_request_gzip("retry_plain");
+                settle_value_attempt_before_retry(&mut value_attempt_guard).await;
+                attempt_context = next;
+                drop(account_in_flight_guard);
+                drop(share_invocation_guard);
+                continue 'attempt;
+            }
+        }
+        let next_body_retry_stage = if !version_gate_rewritten
+            && route == ProxyRoute::ClaudeMessages
             && execution.driver_is("oauth.claude_messages")
         {
             claude_non_stream_retry_stage(
@@ -7517,9 +7597,6 @@ async fn forward_with_attempt_inner(
                 }
             }
         }
-        let (rewritten, version_gate_rewritten) =
-            maybe_rewrite_claude_cli_version_gate_body(status, &stored, route, bytes);
-        bytes = rewritten;
         let (rewritten, grok_version_gate_rewritten) =
             maybe_rewrite_grok_cli_version_gate_body(status, &stored, bytes);
         bytes = rewritten;
@@ -30042,31 +30119,115 @@ fn claude_non_stream_retry_stage(
     )
 }
 
+struct ClaudeAdvertisedCli {
+    version: String,
+    source: &'static str,
+}
+
+impl ClaudeAdvertisedCli {
+    fn from_headers(headers: &[(String, String)], source: &'static str) -> Self {
+        let version = headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .and_then(|(_, v)| crate::domain::claude_cli::claude_cli_version_from_user_agent(v))
+            .unwrap_or_else(|| "unknown".into());
+        Self { version, source }
+    }
+}
+
+fn rewrite_claude_version_gate_prelude(
+    chunk: Bytes,
+    stored: &StoredProvider,
+    cli: Option<&ClaudeAdvertisedCli>,
+) -> (Bytes, bool) {
+    let mut start = 0;
+    while start < chunk.len() {
+        let (length, separator) = anthropic_semantics::next_event_boundary(&chunk[start..])
+            .unwrap_or((chunk.len() - start, 0));
+        let end = start + length;
+        let frame = &chunk[start..end];
+        if let Some(data) = super::sse_transport::raw::sse_data_payload(frame) {
+            if let Ok(value) = serde_json::from_slice::<Value>(&data) {
+                if value["type"] == "error" {
+                    let (body, changed) = maybe_rewrite_claude_cli_version_gate_body(
+                        StatusCode::BAD_REQUEST,
+                        stored,
+                        ProxyRoute::ClaudeMessages,
+                        Bytes::copy_from_slice(&data),
+                        cli,
+                    );
+                    if changed {
+                        if let (Ok(event), Ok(payload)) =
+                            (std::str::from_utf8(frame), std::str::from_utf8(&body))
+                        {
+                            let event = super::sse_transport::replace_first_sse_data_payload(
+                                event, payload,
+                            );
+                            return (
+                                Bytes::from(
+                                    [&chunk[..start], event.as_bytes(), &chunk[end..]].concat(),
+                                ),
+                                true,
+                            );
+                        }
+                        return (chunk, true);
+                    }
+                } else if value["type"] != "ping" {
+                    break;
+                }
+            }
+        }
+        start = end + separator;
+    }
+    (chunk, false)
+}
+
 fn maybe_rewrite_claude_cli_version_gate_body(
     status: StatusCode,
     stored: &StoredProvider,
     route: ProxyRoute,
     body: Bytes,
+    cli: Option<&ClaudeAdvertisedCli>,
 ) -> (Bytes, bool) {
-    if route != ProxyRoute::ClaudeMessages
-        || stored.provider_type != ProviderType::ClaudeOAuth
+    if !matches!(
+        route,
+        ProxyRoute::ClaudeMessages | ProxyRoute::ClaudeCountTokens
+    ) || stored.provider_type != ProviderType::ClaudeOAuth
         || !(status.is_client_error() || status.is_server_error())
     {
         return (body, false);
     }
-    let upstream_message = upstream_error_message(&body);
-    if !is_claude_cli_version_gate_message(&upstream_message) {
+    let Some(cli) = cli else { return (body, false) };
+    let gate = match serde_json::from_slice::<Value>(&body) {
+        Ok(value) => {
+            let error = &value["error"];
+            let code = error
+                .pointer("/details/error_code")
+                .or_else(|| error.get("code"))
+                .and_then(Value::as_str);
+            code == Some("claude_code_version_too_old")
+                || error
+                    .get("message")
+                    .or_else(|| value.get("message"))
+                    .and_then(Value::as_str)
+                    .is_some_and(is_claude_cli_version_gate_message)
+        }
+        Err(_) => std::str::from_utf8(&body).is_ok_and(is_claude_cli_version_gate_message),
+    };
+    if !gate {
         return (body, false);
     }
-
     tracing::error!(
         provider_id = %stored.provider.id,
-        cli_version = %crate::domain::claude_cli::claude_cli_version(),
-        "Claude OAuth upstream rejected the advertised Claude Code CLI version; set TOKENSWITCH_CLI_UA_VERSION or TOKENSWITCH_CLI_UA to a currently accepted version"
+        cli_version = %cli.version,cli_source=cli.source,
+        "Claude OAuth upstream rejected the advertised Claude Code CLI version"
     );
     crate::metrics::record_claude_cli_version_gate();
-
-    let admin_message = claude_cli_version_gate_admin_message();
+    let admin_message = format!(
+        "Claude OAuth upstream rejected the advertised Claude Code CLI version (currently {}, source {}). Update Claude Code or ask the tokenswitch-client admin to update TOKENSWITCH_CLI_UA_VERSION or TOKENSWITCH_CLI_UA.",
+        cli.version,cli.source
+    );
     let bytes = rewrite_error_message_body(&body, &admin_message, "claude_code_version_gate")
         .unwrap_or_else(|| Bytes::from(admin_message));
     (bytes, true)
@@ -30161,18 +30322,11 @@ fn is_claude_cli_version_gate_message(message: &str) -> bool {
                 || message.contains("upgrade")))
 }
 
-fn claude_cli_version_gate_admin_message() -> String {
-    format!(
-        "Claude OAuth upstream rejected the advertised Claude Code CLI version (currently {}). tokenswitch-client admin: bump TOKENSWITCH_CLI_UA_VERSION or TOKENSWITCH_CLI_UA to a currently accepted Claude Code version.",
-        crate::domain::claude_cli::claude_cli_version()
-    )
-}
-
 fn rewrite_error_message_body(body: &[u8], message: &str, error_type: &str) -> Option<Bytes> {
     let mut value = serde_json::from_slice::<Value>(body).ok()?;
     let mut replaced = false;
-    if let Some(existing) = value.pointer_mut("/error/message") {
-        *existing = Value::String(message.to_string());
+    if let Some(existing) = value.get_mut("error").and_then(Value::as_object_mut) {
+        existing.insert("message".into(), Value::String(message.to_string()));
         replaced = true;
     }
     if let Some(existing) = value.get_mut("message") {
@@ -33650,10 +33804,8 @@ struct StreamForwardState {
 #[derive(Debug, Clone)]
 struct ClaudeThreadAliasWrite {
     scope: ClaudeThreadAliasScope,
-    aliases: BTreeMap<String, String>,
     durable_scope: String,
-    betas: String,
-    policy: String,
+    profile: super::claude_thread_profile::ClaudeThreadProfile,
 }
 
 impl ClaudeThreadAliasWrite {
@@ -33661,12 +33813,8 @@ impl ClaudeThreadAliasWrite {
         let _memory = crate::infra::resident_memory::process_resident_memory()
             .reserve(self.retained_bytes().saturating_mul(2))
             .ok_or_else(super::claude_thread_profile::unavailable)?;
-        let aliases = self.aliases.clone();
-        let profile = super::claude_thread_profile::ClaudeThreadProfile {
-            betas: self.betas,
-            policy: self.policy,
-            aliases: self.aliases,
-        };
+        let profile = self.profile;
+        let aliases = profile.aliases.clone();
         if state
             .claude_thread_profile_commit(self.durable_scope, message_id.to_string(), profile)
             .await
@@ -33687,19 +33835,22 @@ impl ClaudeThreadAliasWrite {
             &self.scope.runtime_fingerprint,
             &self.scope.account_id,
             &self.durable_scope,
-            &self.betas,
-            &self.policy,
+            &self.profile.betas,
+            &self.profile.policy,
         ]
         .iter()
         .fold(0usize, |bytes, value| {
             bytes.saturating_add(value.capacity())
         })
-        .saturating_add(self.aliases.iter().fold(0usize, |bytes, (wire, original)| {
-            bytes
-                .saturating_add(wire.capacity())
-                .saturating_add(original.capacity())
-                .saturating_add(std::mem::size_of::<String>() * 2)
-        }))
+        .saturating_add(self.profile.aliases.iter().fold(
+            0usize,
+            |bytes, (wire, original)| {
+                bytes
+                    .saturating_add(wire.capacity())
+                    .saturating_add(original.capacity())
+                    .saturating_add(std::mem::size_of::<String>() * 2)
+            },
+        ))
     }
 }
 
@@ -39760,6 +39911,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_version_rejection_before_stream_output_is_rewritten_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async {
+                    let stream = async_stream::stream! {
+                        yield Ok::<_, std::convert::Infallible>("event: ping\ndata: {\"type\":\"ping\"}\n\n");
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        yield Ok("event: error\ndata: {\"type\":\"error\",");
+                        yield Ok("\"request_id\":\"req_gate\",\"error\":{\"type\":\"api_error\",\"code\":\"claude_code_version_too_old\"}}\n\n");
+                    };
+                    Response::builder()
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = forwarder_test_state("claude-sse-version");
+        let provider_id = install_claude_oauth_forwarder_test_provider(
+            &state,
+            "claude-sse-version",
+            format!("http://{address}"),
+        )
+        .await;
+        let response = forward_for_test_surface(
+            state,
+            ProxyRoute::ClaudeMessages,
+            provider_id,
+            None,
+            HeaderMap::new(),
+            Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"test"}]}"#,
+            ),
+        )
+        .await
+        .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("event: ping")
+                && text.contains("req_gate")
+                && text.contains("TOKENSWITCH_CLI_UA_VERSION"),
+            "{text}"
+        );
+        assert!(!text.contains("message_stop"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn claude_oauth_forwarder_decodes_gzip_sse_without_retry_or_failover() {
         let requests = Arc::new(AtomicUsize::new(0));
         let requests_for_route = Arc::clone(&requests);
@@ -40526,7 +40738,7 @@ mod tests {
                 "thread":{"type":"create"},
                 "betas":["inline-tools-2026-09-15"],
                 "messages":[{"role":"user","content":"first"}],
-                "tools":[{"name":"mcp__old/name","input_schema":{"type":"object"}}]
+                "tools":[{"name":"mcp__old/name","input_schema":{"type":"object"}},{"name":"read","input_schema":{"type":"object"}},{"name":"GetFile","input_schema":{"type":"object"}}]
             }),
             json!({
                 "model":"claude-sonnet-4-6", "max_tokens":16,
@@ -40537,7 +40749,7 @@ mod tests {
             json!({
                 "model":"claude-sonnet-4-6", "max_tokens":16,
                 "thread":{"type":"continue","previous_message_id":"msg_2"},
-                "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"mcp__old/name","input":{}}]}]
+                "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"mcp__old/name","input":{}},{"type":"tool_use","id":"t2","name":"read","input":{}},{"type":"tool_use","id":"t3","name":"getfile","input":{}}]}]
             }),
             json!({
                 "model":"claude-sonnet-4-6", "max_tokens":16,
@@ -40577,6 +40789,8 @@ mod tests {
             .pointer("/tools/0/name")
             .and_then(Value::as_str)
             .unwrap();
+        assert_eq!(calls[2]["messages"][0]["content"][1]["name"], "Read");
+        assert_eq!(calls[2]["messages"][0]["content"][2]["name"], "GetFile");
         assert!(old_alias.starts_with("cc_tool_"));
         assert_eq!(
             calls[1]
@@ -49431,6 +49645,10 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             &stored,
             ProxyRoute::ClaudeMessages,
             body,
+            Some(&ClaudeAdvertisedCli {
+                version: "2.1.345".into(),
+                source: "native",
+            }),
         );
         let value: Value = serde_json::from_slice(&rewritten).unwrap();
         let message = value
@@ -49442,6 +49660,58 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         assert!(message.contains("tokenswitch-client admin"));
         assert!(message.contains("TOKENSWITCH_CLI_UA_VERSION"));
         assert!(!message.contains("npm update -g"));
+    }
+
+    #[test]
+    fn claude_structured_version_gate_preserves_details_count_and_sse_prelude() {
+        let stored = stored_provider(
+            AppKind::Claude,
+            ProviderType::ClaudeOAuth,
+            json!({}),
+            Some("acct-1"),
+        );
+        let cli = ClaudeAdvertisedCli::from_headers(
+            &[(
+                "User-Agent".into(),
+                "claude-cli/2.1.345 (external, cli, private)".into(),
+            )],
+            "native",
+        );
+        let body=Bytes::from_static(br#"{"type":"error","request_id":"req_x","error":{"type":"invalid_request_error","details":{"error_code":"claude_code_version_too_old"}}}"#);
+        let (output, changed) = maybe_rewrite_claude_cli_version_gate_body(
+            StatusCode::BAD_REQUEST,
+            &stored,
+            ProxyRoute::ClaudeCountTokens,
+            body.clone(),
+            Some(&cli),
+        );
+        assert!(changed);
+        let parsed: Value = serde_json::from_slice(&output).unwrap();
+        let message = parsed["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("2.1.345")
+                && message.contains("native")
+                && !message.contains("private")
+        );
+        assert_eq!(parsed["request_id"], "req_x");
+        assert_eq!(
+            parsed["error"]["details"]["error_code"],
+            "claude_code_version_too_old"
+        );
+        let prefix = "event: ping\r\ndata: {\"type\":\"ping\"}\r\n\r\nevent: error\r\ndata: ";
+        let chunk = Bytes::from(format!(
+            "{prefix}{}\r\n\r\n",
+            String::from_utf8_lossy(&body)
+        ));
+        let (rewritten, matched) = rewrite_claude_version_gate_prelude(chunk, &stored, Some(&cli));
+        assert!(matched);
+        let text = std::str::from_utf8(&rewritten).unwrap();
+        assert!(text.starts_with(prefix) && text.contains(message) && text.ends_with("\r\n\r\n"));
+        let after_start = Bytes::from(format!(
+            "data: {{\"type\":\"message_start\"}}\n\ndata: {}\n\n",
+            String::from_utf8_lossy(&body)
+        ));
+        assert!(!rewrite_claude_version_gate_prelude(after_start, &stored, Some(&cli)).1);
     }
 
     #[test]

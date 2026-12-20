@@ -14,8 +14,8 @@ pub struct ClaudeWireProfile {
 }
 
 pub const CLAUDE_WIRE_PROFILE: ClaudeWireProfile = ClaudeWireProfile {
-    id: "claude-code-2.1.321-audited-2026-11-13",
-    claude_code_version: "2.1.321",
+    id: "claude-code-2.1.351-audited-2026-12-19",
+    claude_code_version: "2.1.351",
     stainless_package_version: "0.128.0",
     node_version: "v26.12.1",
     axios_version: "1.15.2",
@@ -228,10 +228,10 @@ pub(crate) fn accepted_native_version(user_agent: &str) -> Option<String> {
         return None;
     }
     claude_cli_version_from_user_agent(user_agent)
-        .filter(|version| public_cli_version_at_least_profile(version))
+        .filter(|version| public_cli_version_parts(version).is_some_and(|v| v >= [2, 1, 321]))
 }
 
-fn claude_cli_version_from_user_agent(user_agent: &str) -> Option<String> {
+pub(crate) fn claude_cli_version_from_user_agent(user_agent: &str) -> Option<String> {
     if user_agent.len() > 512 || !user_agent.bytes().all(|byte| matches!(byte, 0x20..=0x7e)) {
         return None;
     }
@@ -261,7 +261,7 @@ fn public_cli_version_at_least_profile(value: &str) -> bool {
         .is_some_and(|(candidate, minimum)| candidate >= minimum)
 }
 
-fn public_cli_version_parts(value: &str) -> Option<[u32; 3]> {
+pub(crate) fn public_cli_version_parts(value: &str) -> Option<[u32; 3]> {
     let mut parts = value.split('.');
     let parse_part = |part: Option<&str>| {
         let part = part?;
@@ -388,16 +388,16 @@ mod tests {
     fn resolved_identity_keeps_all_version_surfaces_coherent() {
         let _lock = ENV_LOCK.lock().unwrap();
         let _ua = EnvGuard::unset("TOKENSWITCH_CLI_UA");
-        let _version = EnvGuard::set("TOKENSWITCH_CLI_UA_VERSION", "2.1.322");
+        let _version = EnvGuard::set("TOKENSWITCH_CLI_UA_VERSION", "2.1.352");
 
         let identity = claude_cli_identity();
-        assert_eq!(identity.version, "2.1.322");
-        assert_eq!(identity.user_agent, "claude-cli/2.1.322 (external, cli)");
+        assert_eq!(identity.version, "2.1.352");
+        assert_eq!(identity.user_agent, "claude-cli/2.1.352 (external, cli)");
         assert_eq!(identity.source, "version_override");
         assert!(!identity.override_conflict);
         assert!(!identity.stale_override_rejected);
-        assert_eq!(claude_code_user_agent(), "claude-code/2.1.322");
-        assert!(claude_billing_header_text().contains("cc_version=2.1.322."));
+        assert_eq!(claude_code_user_agent(), "claude-code/2.1.352");
+        assert!(claude_billing_header_text().contains("cc_version=2.1.352."));
     }
 
     #[test]
@@ -405,12 +405,12 @@ mod tests {
         let _lock = ENV_LOCK.lock().unwrap();
         let _ua = EnvGuard::set(
             "TOKENSWITCH_CLI_UA",
-            "claude-cli/2.1.323 (external, claude-vscode, agent-sdk/0.3.323)",
+            "claude-cli/2.1.353 (external, claude-vscode, agent-sdk/0.3.323)",
         );
-        let _version = EnvGuard::set("TOKENSWITCH_CLI_UA_VERSION", "2.1.322");
+        let _version = EnvGuard::set("TOKENSWITCH_CLI_UA_VERSION", "2.1.352");
 
         let identity = claude_cli_identity();
-        assert_eq!(identity.version, "2.1.323");
+        assert_eq!(identity.version, "2.1.353");
         assert_eq!(identity.source, "user_agent_override");
         assert!(identity.override_conflict);
         assert!(!identity.stale_override_rejected);
@@ -475,12 +475,20 @@ mod tests {
             claude_billing_prompt_fingerprint("say ok", "2.1.321"),
             "20d"
         );
-        assert!(claude_billing_header_text_for_prompt("ping").contains("cc_version=2.1.321.cf7;"));
+        assert!(claude_billing_header_text_for_prompt("ping").contains("cc_version=2.1.351.996;"));
     }
 
     #[test]
     fn public_version_comparison_is_numeric() {
-        assert!(public_cli_version_at_least_profile("2.1.321"));
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _ua = EnvGuard::unset("TOKENSWITCH_CLI_UA");
+        let _version = EnvGuard::unset("TOKENSWITCH_CLI_UA_VERSION");
+        assert!(public_cli_version_at_least_profile("2.1.351"));
+        assert!(!public_cli_version_at_least_profile("2.1.350"));
+        for version in ["2.1.321", "2.1.345", "2.1.351"] {
+            let ua = format!("claude-cli/{version} (external, cli)");
+            assert_eq!(accepted_native_version(&ua).as_deref(), Some(version));
+        }
         assert!(public_cli_version_at_least_profile("2.2.0"));
         assert!(public_cli_version_at_least_profile("3.0.0"));
         assert!(!public_cli_version_at_least_profile("2.1.320"));

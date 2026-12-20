@@ -67,6 +67,8 @@ pub(super) fn account_header_override_blocked(name: &str, provider_type: Provide
                 | "sec-fetch-mode"
                 | "anthropic-dangerous-direct-browser-access"
                 | "x-claude-code-session-id"
+                | "x-claude-code-request-class"
+                | "x-claude-1p-request-class"
         ) || normalized.starts_with("x-stainless-"))
     {
         return true;

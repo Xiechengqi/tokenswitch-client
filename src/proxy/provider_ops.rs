@@ -51,6 +51,7 @@ pub(crate) struct PreparedProviderRequest {
     pub effective_reasoning_effort: Option<&'static str>,
     pub thread_mode: Option<super::claude_thread_alias::ClaudeThreadMode>,
     pub thread_declared_betas: Vec<String>,
+    pub cli_source: &'static str,
 }
 
 impl std::fmt::Debug for ProviderExecution {
@@ -421,6 +422,10 @@ impl ProviderExecution {
         for (name, value) in &request.upstream_headers {
             replace_header(&mut headers, name, value);
         }
+        headers.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case("x-claude-code-request-class")
+                && !key.eq_ignore_ascii_case("x-claude-1p-request-class")
+        });
         let identity_seed = self.managed_account_id().unwrap_or(&stored.provider.id);
         let contract = if route == ProxyRoute::ClaudeCountTokens {
             request.stream_requested = false;
@@ -469,6 +474,7 @@ impl ProviderExecution {
             effective_reasoning_effort: contract.effective_reasoning_effort,
             thread_mode: contract.thread_mode,
             thread_declared_betas: contract.thread_declared_betas,
+            cli_source: contract.cli_source,
         })
     }
 
@@ -1408,13 +1414,20 @@ fn replace_request_model(body: &[u8], model: &str) -> Result<bytes::Bytes, Proxy
 fn normalize_native_claude_context_1m_model(
     request: &mut AdapterRequest,
 ) -> Result<bool, ProxyError> {
-    let requested = request
-        .requested_model
-        .clone()
-        .or_else(|| request_model(&request.body));
-    let context_1m_requested = requested
-        .as_deref()
-        .is_some_and(model_requests_claude_context_1m);
+    // A fixed-model mapping may explicitly select 1M even when the incoming
+    // model is an alias. The beta builder still validates the final model.
+    let context_1m_requested = [
+        request.requested_model.as_deref(),
+        request.actual_model.as_deref(),
+        request.model.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(model_requests_claude_context_1m)
+        || (request.requested_model.is_none()
+            && request_model(&request.body)
+                .as_deref()
+                .is_some_and(model_requests_claude_context_1m));
     if !context_1m_requested {
         return Ok(false);
     }
@@ -2980,6 +2993,23 @@ mod tests {
             Some("claude_context_1m_suffix")
         );
 
+        request.body =
+            bytes::Bytes::from_static(br#"{"model":"claude-opus-5-5[1m]","messages":[]}"#);
+        request.requested_model = Some("alias".into());
+        request.model = Some("claude-opus-5-5[1m]".into());
+        request.actual_model = request.model.clone();
+        request.actual_model_source = Some("runtime_plan_single_model".into());
+        assert!(normalize_native_claude_context_1m_model(&mut request).unwrap());
+        assert_eq!(
+            request_model(&request.body).as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(request.requested_model.as_deref(), Some("alias"));
+        assert_eq!(
+            request.actual_model_source.as_deref(),
+            Some("runtime_plan_single_model")
+        );
+
         let mut entity_model = AdapterRequest {
             body: bytes::Bytes::from_static(br#"{"model":"claude-sonnet-4-6-1m","messages":[]}"#),
             upstream_endpoint: None,
@@ -3085,7 +3115,7 @@ mod tests {
             prepared
                 .adapter_request
                 .claude_tool_name_map
-                .get("read")
+                .get("Read")
                 .map(String::as_str),
             Some("read")
         );
