@@ -334,6 +334,12 @@
       "unavailable": "利用不可",
       "unknown": "不明"
     },
+    "issuance_denied": "キーの発行が拒否されました。再確認できます",
+    "keyRejected": "推論キーが拒否されました",
+    "deviceRevoked": "デバイス認証が無効です",
+    "stale": "使用量不明（期限切れ）",
+    "duration": "{{count}} 分",
+    "resets": "リセット日時",
     "recheck": "サブスクリプションを再確認",
     "keyReady": "推論キーあり",
     "noKey": "有効な推論キーなし",

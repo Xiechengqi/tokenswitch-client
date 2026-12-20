@@ -17,6 +17,7 @@ type Submission<'a> = (
     &'a ProviderRuntimePlan,
     &'a str,
     Option<ValueAttemptGuard>,
+    Option<crate::domain::usage::value_pricing::ResourcePlan>,
 );
 type BrowserQueues = std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>;
 
@@ -167,10 +168,24 @@ impl ServerStateInner {
         model: &str,
         runtime: &ProviderRuntimePlan,
     ) -> anyhow::Result<()> {
-        let mut plan = crate::domain::usage::value_pricing::resource_request_plan(
-            &serde_json::json!({"model":model,"n":1}),
-            context.operation,
-        );
+        self.check_muse_access(share_id, context, model, runtime, None)
+            .await
+    }
+
+    async fn check_muse_access(
+        &self,
+        share_id: &str,
+        context: &UsageLogContext,
+        model: &str,
+        runtime: &ProviderRuntimePlan,
+        request: Option<crate::domain::usage::value_pricing::ResourcePlan>,
+    ) -> anyhow::Result<()> {
+        let mut plan = request.unwrap_or_else(|| {
+            crate::domain::usage::value_pricing::resource_request_plan(
+                &serde_json::json!({"model":model,"n":1}),
+                context.operation,
+            )
+        });
         plan.binding_fingerprint =
             Some(crate::domain::sharing::capability_intent::binding_fingerprint(runtime));
         let config = self.config.read().await;
@@ -180,7 +195,7 @@ impl ServerStateInner {
         shares
             .check_for_invocation(
                 share_id,
-                AppKind::Codex,
+                runtime.provider_key.app,
                 context.user_email.as_deref(),
                 crate::infra::time::now_ms() as i64,
             )
@@ -188,7 +203,7 @@ impl ServerStateInner {
         let share = shares.get(share_id).context("VALUE_QUOTA_SHARE_REVOKED")?;
         let key = &runtime.provider_key;
         anyhow::ensure!(
-            key.app == AppKind::Codex
+            context.quota_app.is_none_or(|app| app == key.app)
                 && share.bindings.iter().any(|b| b.app == key.app
                     && b.provider_id == key.provider_id
                     && b.provider_type == ProviderType::MuseWeb)
@@ -209,6 +224,29 @@ impl ServerStateInner {
             },
             &config,
         )
+    }
+
+    pub(crate) async fn record_muse_key_rejection(&self, expected: &Account) {
+        let _ = self
+            .try_mutate_accounts_immediate(|accounts| {
+                let live = accounts
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.id == expected.id && same_muse_credentials(a, expected))
+                    .ok_or(())?;
+                if crate::domain::muse::key_rejected(live) {
+                    return Err(());
+                }
+                let mut profile = live
+                    .profile
+                    .take()
+                    .filter(serde_json::Value::is_object)
+                    .unwrap_or_else(|| serde_json::json!({}));
+                profile["rejectedKeyGeneration"] = serde_json::json!(live.token_refresh_generation);
+                live.profile = Some(profile);
+                Ok(())
+            })
+            .await;
     }
 
     /// Generation and scope checks fence late receipts, including delete/recreate of the same ID.
@@ -292,19 +330,33 @@ impl ServerStateInner {
         &self,
         active: &Account,
         inc: u64,
-        id: &str,
+        id: Option<&str>,
         grant: Submission<'_>,
         baseline: serde_json::Value,
     ) -> Result<(), Failure> {
-        let (ctx, plan, model, attempt) = grant;
-        let jobs = Jobs(self.config_dir.clone());
-        let share = ctx
-            .share_id
-            .as_deref()
-            .ok_or_else(|| Failure::new(403, "Muse Share unavailable"))?;
-        self.check_muse_media_access(share, ctx, model, plan)
-            .await
-            .map_err(|_| Failure::new(403, "Muse permission changed before submission"))?;
+        let (ctx, plan, model, attempt, request) = grant;
+        if let Some(share) = ctx.share_id.as_deref() {
+            self.check_muse_access(share, ctx, model, plan, request)
+                .await
+                .map_err(|_| Failure::new(403, "Muse permission changed before submission"))?;
+        } else {
+            // A local administrator probe has no Share, but a changed provider
+            // or credential must invalidate the pending browser operation too.
+            let key = &plan.provider_key;
+            if id.is_some()
+                || !self
+                    .providers
+                    .read()
+                    .await
+                    .runtime_plan(key.app, &key.provider_id)
+                    .is_some_and(|p| {
+                        p.provider_revision == plan.provider_revision
+                            && p.runtime_fingerprint == plan.runtime_fingerprint
+                    })
+            {
+                return Err(Failure::new(409, "Muse binding changed before submission"));
+            }
+        }
         let current = self
             .find_account_for_provider_with_incarnation(ProviderType::MuseWeb, &active.id)
             .await;
@@ -319,6 +371,8 @@ impl ServerStateInner {
             ));
         }
 
+        let Some(id) = id else { return Ok(()) };
+        let jobs = Jobs(self.config_dir.clone());
         let _serial = MEDIA_RECEIPTS.lock().await;
         if !jobs
             .active(id.into())
@@ -326,6 +380,14 @@ impl ServerStateInner {
             .map_err(|_| Failure::new(503, "Muse task state unavailable"))?
         {
             return Err(Failure::new(409, "Muse task cancelled"));
+        }
+        if model == "muse-video"
+            && jobs
+                .video_waiting(id.into())
+                .await
+                .map_err(|_| Failure::new(503, "Muse task state unavailable"))?
+        {
+            return Err(Failure::new(429, "muse_media_quota_exhausted"));
         }
         // A billing failure cannot have clicked Send. Leave the reservation
         // releasable until the ledger has accepted the original attempt.
@@ -451,7 +513,18 @@ impl ServerStateInner {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Receipt>(1);
         let (cancel, requested) = tokio::sync::watch::channel(false);
         let mut control = tokio::time::interval(Duration::from_secs(1));
-        command["confirmSubmit"] = serde_json::json!(job.is_some() && command["thread"].is_null());
+        let submitting = command["thread"].is_null()
+            && matches!(
+                command["action"].as_str(),
+                Some("text" | "image" | "edit" | "video")
+            );
+        if submitting && submission.is_none() {
+            return Err(Failure::new(
+                409,
+                "Muse submission requires a current grant",
+            ));
+        }
+        command["confirmSubmit"] = serde_json::json!(submitting);
         let mut sequence = 0u64;
         let mut emitted = String::new();
         let (mut authenticated, mut workspace, mut ready) = (false, false, false);
@@ -479,12 +552,10 @@ impl ServerStateInner {
                         }
                     }
                     if receipt.submitting {
-                        if let Some(id)=job {
                             let grant=submission.take().ok_or_else(||Failure::new(409,"Muse recovery cannot submit"))?;
                             let baseline=receipt.baseline.ok_or_else(||Failure::new(502,"Missing Muse submission evidence"))?;
-                            self.authorize_muse_submission(&active,inc,id,grant,baseline).await?;
+                            self.authorize_muse_submission(&active,inc,job,grant,baseline).await?;
                             receipt.confirm.ok_or_else(||Failure::new(409,"Muse recovery cannot submit"))?.send(()).map_err(|_|Failure::new(502,"Muse worker stopped"))?;
-                        }
                     }
                     if let Some(thread)=receipt.thread {
                         if let Some(id)=job {

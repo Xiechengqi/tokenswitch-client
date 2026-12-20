@@ -2076,9 +2076,29 @@ impl AccountStore {
             return Some(account.clone());
         }
         account.last_refresh_error = Some(error);
-        if account.provider_type == ProviderType::MuseOAuth && kind == OAuthErrorKind::AccessDenied
-        {
-            account.entitlement_status = Some("subscription_required".into());
+        if account.provider_type == ProviderType::MuseOAuth {
+            match kind {
+                OAuthErrorKind::AccessDenied => {
+                    account.entitlement_status = Some("subscription_required".into())
+                }
+                OAuthErrorKind::ProviderRejected => {
+                    account.entitlement_status = Some("issuance_denied".into())
+                }
+                OAuthErrorKind::InvalidGrant => {
+                    let mut profile = account
+                        .profile
+                        .take()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    profile["deviceRevoked"] = Value::Bool(true);
+                    account.profile = Some(profile);
+                    // A failed manual reissue says nothing about the inference key.
+                    if crate::domain::muse::can_infer(account) {
+                        return Some(account.clone());
+                    }
+                }
+                _ => {}
+            }
         }
         if kind == OAuthErrorKind::InvalidGrant {
             account.refresh_consecutive_failures =

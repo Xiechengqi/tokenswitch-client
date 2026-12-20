@@ -14801,6 +14801,27 @@ impl ServerStateInner {
                 {
                     return;
                 }
+                // For Muse, the HTTP body can finish after the provider outcome has
+                // been settled. In particular a mapped 401 is not proof of a free
+                // authentication rejection. Keep delivery and execution separate.
+                if log.provider_type == ProviderType::MuseOAuth
+                    && log.completed_at_ms > 0
+                    && (interrupted
+                        || log.is_streaming
+                        || matches!(
+                            log.failure_kind.as_deref(),
+                            Some("muse_response_failed" | "upstream_outcome_unknown")
+                        ))
+                {
+                    if interrupted {
+                        log.delivery_failure = update_failure_kind;
+                    }
+                    log.end_to_end_duration_ms = log.end_to_end_duration_ms.max(duration_ms);
+                    log.attempt_count = log.attempt_count.max(attempt_count.max(1));
+                    log.usage_revision = log.usage_revision.saturating_add(1);
+                    log.reset_router_sync_state();
+                    return;
+                }
                 if interrupted && log.is_streaming {
                     // A dropped HTTP body has no authority to settle an open
                     // stream, or to undo evidence from its upstream terminal.
@@ -15167,11 +15188,19 @@ impl ServerStateInner {
                 access,
                 ManagedAccountRefreshAccess::RejectedCredential { .. }
             )
-            && account.entitlement_status.as_deref() == Some("subscription_required")
+            && matches!(
+                account.entitlement_status.as_deref(),
+                Some("subscription_required" | "issuance_denied")
+            )
         {
             return Err(ManagedAccountRefreshError::Refresh {
                 status_code: 403,
-                message: "Muse subscription required".into(),
+                message: if account.entitlement_status.as_deref() == Some("issuance_denied") {
+                    "Muse key issuance was denied"
+                } else {
+                    "Muse subscription required"
+                }
+                .into(),
                 retry_after_ms: None,
             });
         }

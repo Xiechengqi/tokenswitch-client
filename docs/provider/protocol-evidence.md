@@ -132,6 +132,14 @@ Server 使用本地模型能力表、现有 Thread 快照和 2.1.321 托管基�
 
 schema 4 / harness 5 将三种公开推理协议的六个请求摘要、路由和终态绑定至同站回执。既有四摘要 v3 作为历史合同。两产品的国内、国际真实验收分别维持 `live_pending`。[私有回执采集与复核](../acceptance/real-acceptance-runbook.md)
 
+## 2026-12-19 · Muse 失败回执、历史压缩与网页交付
+
+只读对照 `CLIProxyAPI@4bcc50d0f164`。Meta 外层 HTTP 状态和内层 Responses 终态分开判断。推理和 CLI 辅助请求只有在收到真实 HTTP 401、完整读取拒绝回执且未见用量或输出时，才允许在同一绑定换钥重试一次。回执中的可信 token 保留用于对账。内嵌失败缺少用量、已有输出但缺少用量或拒绝正文无法完整解析时，均按结果未知处理。周和短窗口分别记录观测时间。没有明确重置时间的读数使用有界新鲜期，不推算实际重置。型号替换不产生正向授权。保留五个参考型号，新增型号及 Contributor 资格待账号核验。[响应处理](../../src/proxy/muse.rs) · [模态检查](../../src/proxy/muse/inputs.rs)
+
+函数与命名空间工具仅在可保真时展开本地引用。普通 Responses 的单个末尾触发器对应一次摘要推理，完整摘要加密后绑定原作用域和型号，不超过 128 KiB 或 24 小时。独立 compact、下游 WebSocket 和模拟客户端证明未启用。[工具参数](../../src/proxy/muse/tools.rs) · [历史压缩](../../src/proxy/muse/compaction.rs)
+
+只读对照 `muse2api@3db24a118e61`。受控 Chromium 页面验证延迟挂载、同轮多气泡、中英文停止按钮、查看器视频和明确拒绝。网页聊天与媒体共用发送前授权复核。兼容别名统一到网页通道计价，视频仅使用观测时长。任务恢复只读原线程，有界退避和次数在 SQLite 持久化。视频额度等待仅限同一账号新增视频，网页会话失效需重新导入。长效 One-Tap 续期缺少本人授权及同一身份核验证据，保持关闭。以上仅为本地证据，官网结构、实际付费额度和线上 Router 尚待验证。[浏览器测试](../../tests/muse/browser_test.py) · [签名回环](../../src/api/muse_share_tests.rs) · [任务库](../../src/repository/muse_jobs.rs)
+
 ## 2026-12-12 · Muse Code 订阅观测和网页任务恢复
 
 只读核对 `CLIProxyAPI@60c4f9a7395c` 的设备授权轮询、Meta Responses 订阅事件与错误、搜索工具规则、模型目录和 CLI 配置条件请求。Server 只公开五个已有型号的参考能力，正向权限记录要求实际响应型号与出站型号一致。仅将可信的周窗口和短窗口数值写入账号，订阅事件不交付给 Share。设备授权和签发状态分开处理。配套 Router 限定两个路径前缀下的四组 CLI 方法与端点。[认证客户端](../../src/clients/oauth/muse.rs) · [模型及错误分类](../../src/domain/muse.rs) · [代理响应](../../src/proxy/muse.rs)

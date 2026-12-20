@@ -7,6 +7,9 @@ use std::{path::PathBuf, sync::LazyLock};
 use uuid::Uuid;
 
 static PROCESS: LazyLock<String> = LazyLock::new(|| Uuid::new_v4().to_string());
+const MAX_RECOVERIES: i64 = 3;
+const RECOVERY_BUDGET_MS: i64 = 30 * 60 * 1000;
+const VIDEO_WAIT_MS: i64 = 60_000;
 const RETENTION: i64 = 24 * 60 * 60 * 1000;
 #[derive(Clone)]
 pub(crate) struct Jobs(pub PathBuf);
@@ -19,6 +22,10 @@ pub(crate) struct Job {
     pub baseline: Option<Value>,
     pub legacy: bool,
     pub stopped: bool,
+    pub error: Option<String>,
+    pub retry_after: u64,
+    pub recoveries: i64,
+    pub duration_missing: bool,
 }
 impl Jobs {
     async fn with<T: Send + 'static>(
@@ -43,7 +50,13 @@ impl Jobs {
                    id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
                    phase TEXT NOT NULL, baseline TEXT, original TEXT, duration INTEGER,
                    settled INTEGER NOT NULL DEFAULT 0, stopped INTEGER NOT NULL DEFAULT 0
-                )"
+                );
+                CREATE TABLE IF NOT EXISTS recovery (
+                   id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+                   account TEXT, reason TEXT, next_ms INTEGER NOT NULL DEFAULT 0,
+                   attempts INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS video_wait ON recovery(account,reason,next_ms)"
             )?;
             // Never prune an unacknowledged terminal receipt. Legacy rows have no billing context.
             let cutoff = crate::infra::time::now_ms() as i64 - RETENTION;
@@ -62,7 +75,9 @@ impl Jobs {
         owner: String,
         key: String,
         digest: String,
+        omitted_model_digest: Option<String>,
         kind: String,
+        account: String,
     ) -> anyhow::Result<(Job, bool)> {
         self.with(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -70,13 +85,19 @@ impl Jobs {
                 "SELECT id,status,thread,kind,digest FROM jobs WHERE owner=? AND idem=?",
                 params![owner, key],
                 |row| Ok((
-                    Job { baseline:None,legacy:false,stopped:false,id: row.get(0)?, status: row.get(1)?, thread: row.get(2)?, kind: row.get(3)? },
+                    Job { error:None,retry_after:0,recoveries:0,duration_missing:false, baseline:None,legacy:false,stopped:false,id: row.get(0)?, status: row.get(1)?, thread: row.get(2)?, kind: row.get(3)? },
                     row.get::<_, String>(4)?
                 )),
             ).optional()?;
             if let Some((job, saved_digest)) = found {
-                ensure!(digest == saved_digest, "idempotency_conflict");
+                ensure!(digest == saved_digest || omitted_model_digest.as_ref()==Some(&saved_digest), "idempotency_conflict");
                 return Ok((job, false));
+            }
+            if kind=="video" {
+                let until:i64=tx.query_row("SELECT coalesce(max(next_ms),0) FROM recovery
+                    WHERE account=? AND reason='muse_media_quota_exhausted'",[&account],|r|r.get(0))?;
+                let delay=until.saturating_sub(crate::infra::time::now_ms() as i64);
+                ensure!(delay<=0,"video_wait:{}",(delay.min(VIDEO_WAIT_MS)+999)/1000);
             }
             let count: i64 = tx.query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))?;
             if count >= 512 {
@@ -88,12 +109,13 @@ impl Jobs {
                     ORDER BY j.created LIMIT 1)", [])?;
                 ensure!(removed == 1, "media_capacity");
             }
-            let job = Job {baseline:None,legacy:false,stopped:false, id: Uuid::new_v4().to_string(), status: "in_progress".into(), thread: None, kind };
+            let job = Job {error:None,retry_after:0,recoveries:0,duration_missing:false,baseline:None,legacy:false,stopped:false, id: Uuid::new_v4().to_string(), status: "in_progress".into(), thread: None, kind };
             tx.execute(
                 "INSERT INTO jobs (id,owner,idem,digest,kind,status,process,created) VALUES (?,?,?,?,?,?,?,?)",
                 params![job.id, owner, key, digest, job.kind, job.status, *PROCESS, crate::infra::time::now_ms() as i64],
             )?;
             tx.execute("INSERT INTO submission(id,phase) VALUES(?,'reserved')",[&job.id])?;
+            tx.execute("INSERT INTO recovery(id,account) VALUES(?,?)",params![job.id,if job.kind=="video"{Some(account)}else{None}])?;
             tx.commit()?;
             Ok((job, true))
         }).await
@@ -106,10 +128,12 @@ impl Jobs {
     ) -> anyhow::Result<Option<(Job, bool)>> {
         self.with(move |c| {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now=crate::infra::time::now_ms() as i64;
             let row = tx
                 .query_row(
-                    "SELECT status,thread,kind,process,s.baseline,s.original IS NULL,coalesce(s.stopped,0)
-                     FROM jobs j LEFT JOIN submission s ON s.id=j.id WHERE j.id=? AND owner=?",
+                    "SELECT status,thread,kind,process,s.baseline,s.original IS NULL,coalesce(s.stopped,0),
+                       r.reason,coalesce(r.next_ms,0),coalesce(r.attempts,0),j.created,s.duration IS NULL
+                     FROM jobs j LEFT JOIN submission s ON s.id=j.id LEFT JOIN recovery r ON r.id=j.id WHERE j.id=? AND owner=?",
                     params![id, owner],
                     |r| {
                         Ok((
@@ -120,27 +144,36 @@ impl Jobs {
                                 kind: r.get(2)?,
                                 baseline:r.get::<_,Option<String>>(4)?.and_then(|v|serde_json::from_str(&v).ok()),
                                 legacy:r.get(5)?,stopped:r.get(6)?,
+                                error:r.get(7)?,retry_after:(r.get::<_,i64>(8)?.saturating_sub(now).max(0) as u64).div_ceil(1000),
+                                recoveries:r.get(9)?,duration_missing:r.get(11)?,
                             },
-                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(3)?, r.get::<_,i64>(10)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((mut job, process)) = row else {
+            let Some((mut job, process, created)) = row else {
                 return Ok(None);
             };
-            let claimed = job.status == "in_progress"
-                && process != *PROCESS
-                && job.thread.is_some()
-                && resume;
+            if job.status=="interrupted" {
+                job.error=Some("muse_media_outcome_unknown".into());
+                job.retry_after=0;
+            }
+            let abandoned=job.status=="in_progress" && process != *PROCESS;
+            let expired=now.saturating_sub(created)>=RECOVERY_BUDGET_MS || job.recoveries>=MAX_RECOVERIES;
+            let claimed=abandoned && !expired && job.thread.is_some() && job.retry_after==0 && resume;
             if claimed {
-                tx.execute(
-                    "UPDATE jobs SET process=? WHERE id=?",
-                    params![*PROCESS, id],
-                )?;
-            } else if job.status == "in_progress" && process != *PROCESS && job.thread.is_none() {
-                job.status = "interrupted".into();
-                tx.execute("UPDATE jobs SET status='interrupted' WHERE id=?", [id])?;
+                tx.execute("UPDATE jobs SET process=? WHERE id=?",params![*PROCESS,id])?;
+                tx.execute("INSERT INTO recovery(id,attempts) VALUES(?,1) ON CONFLICT(id) DO UPDATE SET
+                    attempts=attempts+1,reason=NULL,next_ms=0",[&id])?;
+                job.recoveries+=1;
+                job.error=None;
+            } else if abandoned && (job.thread.is_none() || expired) {
+                job.status="interrupted".into();
+                job.error=Some("muse_media_outcome_unknown".into());
+                job.retry_after=0;
+                tx.execute("UPDATE jobs SET status='interrupted' WHERE id=?", [&id])?;
+                tx.execute("UPDATE recovery SET reason='muse_media_outcome_unknown',next_ms=0 WHERE id=?",[id])?;
             }
             tx.commit()?;
             Ok(Some((job, claimed)))
@@ -153,6 +186,13 @@ impl Jobs {
             let json=serde_json::to_string(&log)?;
             ensure!(c.execute("UPDATE submission SET original=? WHERE id=? AND phase='reserved' AND original IS NULL",params![json,id])?==1,"invalid Muse reservation");
             Ok(())
+        }).await
+    }
+    pub async fn video_waiting(&self, id: String) -> anyhow::Result<bool> {
+        self.with(move|c| {
+            Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM recovery prior JOIN recovery current
+                ON current.account=prior.account WHERE current.id=? AND prior.reason='muse_media_quota_exhausted'
+                AND prior.next_ms>?)",params![id,crate::infra::time::now_ms() as i64],|row|row.get(0))?)
         }).await
     }
     pub async fn begin(&self, id: String, baseline: Value) -> anyhow::Result<bool> {
@@ -172,10 +212,20 @@ impl Jobs {
         .await
     }
 
-    pub async fn release_resume(&self, id: String) -> anyhow::Result<()> {
+    /// Only an existing thread may be read again. The persisted claim count
+    /// also bounds recovery after crashes between claiming and opening a page.
+    pub async fn release_resume(&self, id: String, reason: &'static str) -> anyhow::Result<bool> {
         self.with(move |c| {
-            c.execute("UPDATE jobs SET process='' WHERE id=? AND status='in_progress' AND process=? AND thread IS NOT NULL", params![id,*PROCESS])?;
-            Ok(())
+            let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now=crate::infra::time::now_ms() as i64;
+            let changed=tx.execute("UPDATE jobs SET process='' WHERE id=? AND status='in_progress'
+                AND process=? AND thread IS NOT NULL AND created>? AND id IN (SELECT id FROM recovery WHERE attempts<?)",
+                params![id,*PROCESS,now-RECOVERY_BUDGET_MS,MAX_RECOVERIES])?;
+            if changed==1 {
+                tx.execute("UPDATE recovery SET reason=?,next_ms=?+(5000 << attempts) WHERE id=?",params![reason,now,id])?;
+            }
+            tx.commit()?;
+            Ok(changed==1)
         }).await
     }
     /// The durable submission barrier is the last point at which a retry is safe.
@@ -194,10 +244,12 @@ impl Jobs {
         id: String,
         result: Option<(String, Vec<u8>)>,
         duration: Option<u64>,
+        reason: Option<&'static str>,
     ) -> anyhow::Result<String> {
         self.with(move |connection| {
             let (status, mime, data) = match result {
                 Some((mime, data)) => ("completed", Some(mime), Some(data)),
+                None if matches!(reason,Some("muse_media_refused"|"muse_media_quota_exhausted")) => ("failed",None,None),
                 None => ("interrupted", None, None),
             };
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -206,6 +258,10 @@ impl Jobs {
                 params![status, mime, data, id, *PROCESS],
             )?;
             if changed==1{
+                let until=if reason==Some("muse_media_quota_exhausted") {
+                    crate::infra::time::now_ms() as i64+VIDEO_WAIT_MS
+                }else{0};
+                tx.execute("UPDATE recovery SET reason=?,next_ms=? WHERE id=?",params![reason,until,id])?;
                 tx.execute("UPDATE submission SET duration=?,phase='terminal' WHERE id=?",params![duration,id])?;
             }
             let recorded = tx.query_row("SELECT status FROM jobs WHERE id=?", [id], |row| row.get(0))?;
@@ -238,10 +294,15 @@ impl Jobs {
     }
     pub async fn pending(&self, task: Option<String>) -> anyhow::Result<Vec<UsageLog>> {
         self.with(move|c|{
+            // The background reconciler must close abandoned attempts even
+            // when no client returns to poll after the recovery deadline.
+            c.execute("UPDATE jobs SET status='interrupted' WHERE process<>? AND thread IS NOT NULL
+                AND status='in_progress' AND (created<=? OR id IN (SELECT id FROM recovery WHERE attempts>=?))",
+                params![*PROCESS,crate::infra::time::now_ms() as i64-RECOVERY_BUDGET_MS,MAX_RECOVERIES])?;
             // A lost worker without a thread cannot safely submit again.
             c.execute("UPDATE jobs SET status='interrupted' WHERE process<>? AND thread IS NULL AND status='in_progress' AND id IN(SELECT id FROM submission WHERE phase='submitting')",[&*PROCESS])?;
-            let mut query=c.prepare("SELECT j.id,j.status,s.original,s.duration,length(j.data),j.kind,s.phase
-                FROM submission s JOIN jobs j ON j.id=s.id WHERE s.settled=0 AND s.original IS NOT NULL
+            let mut query=c.prepare("SELECT j.id,j.status,s.original,s.duration,length(j.data),j.kind,s.phase,r.reason
+                FROM submission s JOIN jobs j ON j.id=s.id LEFT JOIN recovery r ON r.id=s.id WHERE s.settled=0 AND s.original IS NOT NULL
                 AND j.status IN ('completed','interrupted','cancelled','failed') AND (?1 IS NULL OR j.id=?1) LIMIT 512")?;
             let mut rows=query.query([task])?;
             let mut logs=Vec::new();
@@ -269,14 +330,26 @@ impl Jobs {
                         log.image_bytes=row.get(4)?;
                         Some(("image.output",1))
                     };
+                    if measurement.is_none() {
+                        log.usage_state=crate::domain::usage::store::UsageState::Missing;
+                        log.failure_kind=Some("muse_video_duration_unverified".into());
+                    }
                     log.value_resources=measurement.map(|(dimension,quantity)|crate::domain::usage::value_pricing::ResourceUsage{
                         codex_receipt:None,response_id:None,quantities:[(dimension.into(),quantity)].into(),
                         source:"muse_web_result".into(),estimated:false,version:crate::domain::usage::value_pricing::RESOURCE_ESTIMATE_VERSION.into()
                     });
                 }else{
-                    log.status_code=if status=="cancelled"{409}else{502};
-                    log.outcome=crate::domain::usage::store::UsageOutcome::Interrupted;
-                    log.failure_kind=Some(if row.get::<_,String>(6)?=="reserved"{"request_not_sent"}else{"upstream_outcome_unknown"}.into());
+                    use crate::domain::usage::store::UsageOutcome;
+                    let reason=row.get::<_,Option<String>>(7)?;
+                    let (code,outcome,failure)=match (status.as_str(),row.get::<_,String>(6)?.as_str(),reason.as_deref()){
+                        (_, "reserved",_) => (if status=="cancelled"{409}else{502},UsageOutcome::Interrupted,"request_not_sent"),
+                        ("failed",_,Some("muse_media_quota_exhausted")) => (429,UsageOutcome::RateLimited,"muse_media_quota_exhausted"),
+                        ("failed",_,Some("muse_media_refused")) => (422,UsageOutcome::ClientError,"muse_media_refused"),
+                        _ => (if status=="cancelled"{409}else{502},UsageOutcome::Interrupted,"upstream_outcome_unknown")
+                    };
+                    log.status_code=code;
+                    log.outcome=outcome;
+                    log.failure_kind=Some(failure.into());
                 }
                 logs.push(log);
             }
@@ -320,7 +393,9 @@ mod tests {
                 "owner".into(),
                 "key".into(),
                 "digest".into(),
+                None,
                 "video".into(),
+                "account".into(),
             )
         };
         let (first, _) = reserve().await.unwrap();
@@ -376,6 +451,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn muse_recovery_budget_survives_restart_and_excludes_unrelated_work() {
+        let path = std::env::temp_dir().join(format!("muse-recovery-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        let jobs = Jobs(path.clone());
+        let reserve = |who: &str, key: &str, account: &str, kind: &str| {
+            jobs.reserve(
+                who.into(),
+                key.into(),
+                "digest".into(),
+                None,
+                kind.into(),
+                account.into(),
+            )
+        };
+        let (job, _) = reserve("owner", "a", "first", "video").await.unwrap();
+        let db = Connection::open(path.join("muse-media.sqlite")).unwrap();
+        db.execute(
+            "UPDATE jobs SET thread='existing',process='prior' WHERE id=?",
+            [&job.id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE submission SET phase='submitting',baseline='{}' WHERE id=?",
+            [&job.id],
+        )
+        .unwrap();
+        // An older job has no recovery row. Each GET may claim at most once.
+        db.execute("DELETE FROM recovery WHERE id=?", [&job.id])
+            .unwrap();
+        for i in 1..=MAX_RECOVERIES {
+            let (task, claimed) = jobs
+                .get("owner".into(), job.id.clone(), true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(claimed);
+            assert_eq!(task.recoveries, i);
+            assert!(
+                !jobs
+                    .get("owner".into(), job.id.clone(), true)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .1
+            );
+            let released = jobs
+                .release_resume(job.id.clone(), "muse_media_busy")
+                .await
+                .unwrap();
+            assert_eq!(released, i < MAX_RECOVERIES);
+            if released {
+                let (waiting, claimed) = jobs
+                    .get("owner".into(), job.id.clone(), true)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!claimed && waiting.retry_after > 0);
+                db.execute("UPDATE recovery SET next_ms=0 WHERE id=?", [&job.id])
+                    .unwrap();
+            }
+        }
+        db.execute("UPDATE jobs SET process='prior' WHERE id=?", [&job.id])
+            .unwrap();
+        let (task, claimed) = jobs
+            .get("owner".into(), job.id, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!claimed);
+        assert_eq!(task.status, "interrupted");
+        let (a, _) = reserve("owner", "b", "first", "video").await.unwrap();
+        let (queued, _) = reserve("other", "a", "first", "video").await.unwrap();
+        jobs.finish(a.id, None, None, Some("muse_media_quota_exhausted"))
+            .await
+            .unwrap();
+        assert!(jobs.video_waiting(queued.id).await.unwrap());
+        assert!(!reserve("owner", "b", "first", "video").await.unwrap().1);
+        assert!(reserve("other", "c", "first", "video").await.is_err());
+        assert!(reserve("other", "c", "first", "image").await.unwrap().1);
+        assert!(reserve("other", "d", "second", "video").await.unwrap().1);
+        db.execute("UPDATE recovery SET next_ms=0", []).unwrap();
+        assert!(reserve("other", "e", "first", "video").await.unwrap().1);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn muse_submission_barrier_is_one_way_and_owner_scoped() {
         let path = std::env::temp_dir().join(format!("muse-outbox-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
@@ -385,7 +547,9 @@ mod tests {
                 "owner".into(),
                 "key".into(),
                 "digest".into(),
+                None,
                 "image".into(),
+                "account".into(),
             )
         };
         let (first, _) = reserve().await.unwrap();

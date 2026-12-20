@@ -6,7 +6,7 @@ pub(crate) struct CodeModel {
     pub id: &'static str,
     pub context: u32,
     pub output: u32,
-    inputs: &'static [&'static str],
+    pub(crate) inputs: &'static [&'static str],
     efforts: &'static [&'static str],
 }
 const VISION: &[&str] = &["text", "image"];
@@ -63,12 +63,74 @@ impl CodeModel {
 pub(crate) fn code_model(id: &str) -> Option<&'static CodeModel> {
     CODE_MODELS.iter().find(|m| m.id == id)
 }
+pub(crate) fn valid_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && !id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '*')
+}
+
+/// Publish only reference entries and exact IDs explicitly configured by the
+/// administrator. A passthrough caller can still try a new text model.
+pub(crate) fn code_catalog(policy: &super::providers::runtime::RuntimeModelPolicy) -> Vec<&str> {
+    use super::providers::{request_filter::FilterMode, runtime::RuntimeModelPolicy};
+    match policy {
+        RuntimeModelPolicy::Single { upstream_model } => vec![upstream_model.as_str()]
+            .into_iter()
+            .filter(|id| valid_model_id(id))
+            .collect(),
+        RuntimeModelPolicy::Passthrough { request_filter } => {
+            let mut ids: Vec<&str> = CODE_MODELS
+                .iter()
+                .map(|m| m.id)
+                .filter(|id| request_filter.as_ref().is_none_or(|f| f.allows(id)))
+                .collect();
+            if let Some(filter) = request_filter
+                .as_ref()
+                .filter(|f| f.mode == FilterMode::Allowlist)
+            {
+                ids.extend(
+                    filter
+                        .models
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|id| valid_model_id(id) && code_model(id).is_none()),
+                );
+            }
+            ids
+        }
+    }
+}
+pub(crate) fn code_metadata(id: &str) -> Value {
+    code_model(id)
+        .map(CodeModel::metadata)
+        .unwrap_or_else(|| json!({"source":"configured","verification":"unverified"}))
+}
+
 pub(crate) fn available(account: &Account, id: &str, now: i64) -> bool {
     model_observation(account, id, now)
         != Some(
             super::accounts::capability_evidence::AccountCapabilityObservationState::Unsupported,
         )
 }
+pub(crate) fn key_rejected(account: &Account) -> bool {
+    account
+        .profile
+        .as_ref()
+        .and_then(|p| p["rejectedKeyGeneration"].as_u64())
+        == Some(account.token_refresh_generation)
+}
+
+pub(crate) fn can_infer(account: &Account) -> bool {
+    !account.needs_relogin
+        && !key_rejected(account)
+        && account
+            .access_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && !s.starts_with("dca:"))
+}
+
 pub const WEB_MODELS: &[&str] = &["muse-chat"];
 pub(crate) fn model_observation(
     account: &super::accounts::store::Account,
@@ -144,6 +206,9 @@ impl MuseError {
                 | "model_not_available"
                 | "no_model_access"
                 | "subscription_required"
+                | "client_attestation_required"
+                | "invalid_client_attestation"
+                | "attestation_required"
                 | "access_denied" => 403,
                 "unauthorized" | "invalid_api_key" => 401,
                 "rate_limit_exceeded"
@@ -221,6 +286,21 @@ fn future_ms(value: &Value, now: i64) -> Option<i64> {
         .filter(|t| *t > now && *t <= now.saturating_add(31 * 86400000))
 }
 
+/// Without an authoritative reset the observation has a freshness limit,
+/// never a predicted billing reset. A new reading after expiry may be lower.
+pub(crate) fn window_stale(name: &str, reset: Option<i64>, extra: &Value, now: i64) -> bool {
+    if let Some(reset) = reset {
+        return reset <= now;
+    }
+    let minutes = extra[name]["windowDurationMins"]
+        .as_i64()
+        .unwrap_or(if name == "weekly" { 1440 } else { 60 })
+        .clamp(1, 1440);
+    extra[name]["observedAtMs"]
+        .as_i64()
+        .is_none_or(|t| now.saturating_sub(t) >= minutes * 60000)
+}
+
 /// Merge each window separately. A delayed event may still add a missing window.
 pub(crate) fn subscription_snapshot(
     existing: Option<&AccountQuota>,
@@ -242,6 +322,12 @@ pub(crate) fn subscription_snapshot(
         else {
             continue;
         };
+        if extra[name]["observedAtMs"]
+            .as_i64()
+            .is_some_and(|t| t > now)
+        {
+            continue;
+        }
         let reset = future_ms(&window["resets_at"], now);
         if !window["resets_at"].is_null() && reset.is_none() {
             continue;
@@ -260,15 +346,21 @@ pub(crate) fn subscription_snapshot(
             if prev.resets_at.is_some_and(|r| r > now) && reset.is_none() {
                 tier.resets_at = prev.resets_at;
             }
-            if tier
-                .resets_at
-                .zip(prev.resets_at)
-                .is_some_and(|(new, old)| new < old)
-                || (tier.resets_at == prev.resets_at && prev.utilization.is_some_and(|v| v > used))
+            let stale = window_stale(name, prev.resets_at, &extra, now);
+            if !stale
+                && (tier
+                    .resets_at
+                    .zip(prev.resets_at)
+                    .is_some_and(|(new, old)| new < old)
+                    || (tier.resets_at == prev.resets_at
+                        && prev.utilization.is_some_and(|v| v > used)))
             {
                 continue;
             }
-            if *prev == tier && duration.is_none_or(|d| extra[name]["windowDurationMins"] == d) {
+            if !stale
+                && *prev == tier
+                && duration.is_none_or(|d| extra[name]["windowDurationMins"] == d)
+            {
                 continue;
             }
             *prev = tier;
@@ -339,6 +431,43 @@ mod tests {
         assert_eq!(partial.tiers[1].utilization, Some(0.0));
         assert_eq!(partial.tiers[1].resets_at, None);
     }
+    #[test]
+    fn muse_catalog_only_lists_explicit_custom_models() {
+        use super::super::providers::{
+            request_filter::{FilterMode, RequestModelFilter},
+            runtime::RuntimeModelPolicy,
+        };
+        let all = RuntimeModelPolicy::Passthrough {
+            request_filter: None,
+        };
+        assert_eq!(code_catalog(&all).len(), 5);
+        let fixed = RuntimeModelPolicy::Single {
+            upstream_model: "custom".into(),
+        };
+        assert_eq!(code_catalog(&fixed), vec!["custom"]);
+        assert_eq!(code_metadata("custom")["verification"], "unverified");
+        let allow = RuntimeModelPolicy::Passthrough {
+            request_filter: Some(RequestModelFilter {
+                mode: FilterMode::Allowlist,
+                models: vec!["custom".into(), "muse-spark-1.3".into()],
+            }),
+        };
+        assert_eq!(code_catalog(&allow), vec!["muse-spark-1.3", "custom"]);
+    }
+
+    #[test]
+    fn muse_undated_windows_expire_independently() {
+        let q=subscription_snapshot(None,&json!({"weekly":{"used_percent":70},"window":{"used_percent":90,"window_duration_mins":5}}),10).unwrap();
+        let update = json!({"window":{"used_percent":5}});
+        assert!(subscription_snapshot(Some(&q), &update, 300009).is_none());
+        let next = subscription_snapshot(Some(&q), &update, 300010).unwrap();
+        let e = next.extra_usage.as_ref().unwrap();
+        assert_eq!(e["weekly"]["observedAtMs"], 10);
+        assert_eq!(next.tiers[1].utilization, Some(5.0));
+        assert!(window_stale("window", None, e, 600010));
+        assert!(!window_stale("weekly", None, e, 600010));
+    }
+
     #[test]
     fn muse_errors_separate_burst_model_and_account_limits() {
         let e = MuseError::parse(

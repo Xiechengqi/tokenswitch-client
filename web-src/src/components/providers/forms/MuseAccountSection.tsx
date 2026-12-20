@@ -22,13 +22,15 @@ function quotaSummary(account: ManagedAuthAccount, t: ReturnType<typeof useTrans
   return [
     ...((quota.tiers || []).map(tier => [
       t(tier.name === "weekly" ? "muse.weekly" : "muse.window"),
-      tier.utilization != null ? tier.utilization + "%" : "—",
-      tier.resetsAt && new Date(tier.resetsAt).toLocaleString(),
+      tier.stale ? t("muse.stale") : tier.utilization != null ? tier.utilization + "%" : "—",
+      tier.windowDurationMins && t("muse.duration", { count: tier.windowDurationMins }),
+      tier.observedAtMs && t("muse.observed") + " " + new Date(tier.observedAtMs).toLocaleString(),
+      tier.resetsAt && t("muse.resets") + " " + new Date(tier.resetsAt).toLocaleString(),
     ].filter(Boolean).join(" "))),
     extra?.resetText,
     extra?.extraUsedPercent != null && t("muse.extra") + " " + extra.extraUsedPercent + "%",
     extra?.balance && t("muse.balance") + " " + extra.balance,
-    quota.observedAtMs && t("muse.observed") + " " + new Date(quota.observedAtMs).toLocaleString(),
+    !quota.tiers?.some(tier => tier.observedAtMs) && quota.observedAtMs && t("muse.observed") + " " + new Date(quota.observedAtMs).toLocaleString(),
   ].filter(Boolean).join(" · ");
 }
 
@@ -37,7 +39,7 @@ function RecheckSubscription({ account }: { account: ManagedAuthAccount }) {
   const { refetchStatus } = useManagedAuth("muse_oauth");
   const [busy, setBusy] = useState(false);
   if (!account.museCredentials?.canReissue ||
-      (account.entitlementStatus !== "subscription_required" && account.museCredentials.canInfer)) return null;
+      (account.entitlementStatus !== "subscription_required" && account.entitlementStatus !== "issuance_denied" && account.museCredentials.canInfer)) return null;
   async function recheck() {
     setBusy(true);
     try {
@@ -71,7 +73,8 @@ export function MuseAccountSection({ provider, ...props }: Props) {
       renderAccountDetails={(account) => <RecheckSubscription account={account} />}
       renderAccountMetadata={(account) => [
         account.subscriptionLevel,
-        account.museCredentials && t(account.museCredentials.canInfer ? "muse.keyReady" : "muse.noKey"),
+        account.museCredentials && t(account.museCredentials.keyRejected ? "muse.keyRejected" : account.museCredentials.canInfer ? "muse.keyReady" : "muse.noKey"),
+        account.museCredentials?.deviceRevoked && t("muse.deviceRevoked"),
         account.museCredentials && t(account.museCredentials.canReissue ? "muse.renewable" : "muse.reauthorize"),
         account.museCredentials?.expiresAtMs && t("muse.expiry") + " " + new Date(account.museCredentials.expiresAtMs).toLocaleString(),
         account.museCredentials?.issuanceFailed && t("muse.mintFailed"),

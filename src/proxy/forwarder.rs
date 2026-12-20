@@ -2956,6 +2956,12 @@ async fn forward_with_attempt_inner(
                 "The Muse profile does not support this operation",
             ));
         }
+        let muse_inputs = matches!(
+            execution.stored.provider_type,
+            ProviderType::MuseOAuth | ProviderType::MuseWeb
+        )
+        .then(|| super::muse::inputs::Inputs::read(&body))
+        .transpose()?;
         // A local Grok compaction is a single normal inference on the bound account.
         let grok_inference_route = if execution.driver_is("oauth.grok_responses")
             && route == ProxyRoute::CodexResponsesCompact
@@ -4258,6 +4264,39 @@ async fn forward_with_attempt_inner(
         )
         .await?;
 
+        if let Some(inputs) = &muse_inputs {
+            inputs.check(
+                &adapter_request.body,
+                final_model.as_deref().unwrap_or(""),
+                execution.driver_is("special.muse_web"),
+            )?;
+        }
+        let muse_request = if execution.driver_is("oauth.muse_responses") {
+            let (scope, account) =
+                super::muse::MuseScope::capture(&execution, &accounts_for_lease, &request_context)?;
+            if final_model.as_deref().is_some_and(|id| {
+                !crate::domain::muse::available(&account, id, crate::infra::time::now_ms() as i64)
+            }) {
+                return Err(ProxyError {
+                    status: StatusCode::FORBIDDEN,
+                    message: "model_access_denied".into(),
+                });
+            }
+            if !crate::domain::muse::can_infer(&account) {
+                return Err(ProxyError::unauthorized(
+                    "Muse inference key unavailable. Recheck the grant or sign in again",
+                ));
+            }
+            let (upstream_body, compact) = scope.prepare(&adapter_request.body)?;
+            adapter_request.body = upstream_body;
+            let key = bearer_token_from_owned_headers(&target_headers)
+                .filter(|s| !s.starts_with("dca:"))
+                .ok_or_else(|| ProxyError::unauthorized("Muse inference key unavailable"))?
+                .to_owned();
+            Some((scope, account, key, compact))
+        } else {
+            None
+        };
         if let Some(reservation) = normalized_body_memory.take() {
             reservation
                 .resize(
@@ -4271,26 +4310,6 @@ async fn forward_with_attempt_inner(
             adapter_request.body = reservation.retain_bytes(adapter_request.body);
         }
 
-        let muse_request = if execution.driver_is("oauth.muse_responses") {
-            let (scope, account) =
-                super::muse::MuseScope::capture(&execution, &accounts_for_lease, &request_context)?;
-            if final_model.as_deref().is_some_and(|id| {
-                !crate::domain::muse::available(&account, id, crate::infra::time::now_ms() as i64)
-            }) {
-                return Err(ProxyError {
-                    status: StatusCode::FORBIDDEN,
-                    message: "model_access_denied".into(),
-                });
-            }
-            let upstream_body = scope.prepare(&adapter_request.body)?;
-            let key = bearer_token_from_owned_headers(&target_headers)
-                .filter(|s| !s.starts_with("dca:"))
-                .ok_or_else(|| ProxyError::unauthorized("Muse inference key unavailable"))?
-                .to_owned();
-            Some((scope, account, key, upstream_body))
-        } else {
-            None
-        };
         let http_client = if let Some((_, account, _, _)) = &muse_request {
             state
                 .muse_client(account, "inference")
@@ -4339,6 +4358,13 @@ async fn forward_with_attempt_inner(
                     } else {
                         value_pricing::resource_request_plan(&body, operation)
                     };
+                    if let Some((scope, _, _, _)) = &muse_request {
+                        // The outbound body contains the upstream ID. Capability
+                        // history is indexed by the signed ID seen by the Share.
+                        if let Some(id) = &mut plan.previous_response_id {
+                            *id = scope.response_id(id);
+                        }
+                    }
                     plan.binding_fingerprint = Some(crate::domain::sharing::capability_intent::binding_fingerprint(&execution.plan));
                     plan
                 }),
@@ -4468,14 +4494,14 @@ async fn forward_with_attempt_inner(
                 )
                 .await);
             }
-            if let Some((_, _, key, upstream_body)) = &muse_request {
+            if let Some((_, _, key, compact)) = &muse_request {
                 let endpoint = muse_responses_url(&execution);
                 return http_client
                     .post(endpoint)
                     .bearer_auth(key)
                     .header(
                         "accept",
-                        if adapter_request.upstream_stream_requested {
+                        if adapter_request.upstream_stream_requested && !compact {
                             "text/event-stream"
                         } else {
                             "application/json"
@@ -4483,7 +4509,7 @@ async fn forward_with_attempt_inner(
                     )
                     .header("content-type", "application/json")
                     .timeout(execution.request_timeout())
-                    .body(upstream_body.clone())
+                    .body(adapter_request.body.clone())
                     .send()
                     .await;
             }
@@ -4609,8 +4635,8 @@ async fn forward_with_attempt_inner(
             );
             return Ok(result);
         }
-        let muse_in_band = muse_request.is_some() && upstream.status().is_success();
-        if let Some((scope, account, _, _)) = muse_request {
+        let muse_transport_status = muse_request.as_ref().map(|_| upstream.status());
+        if let Some((scope, account, _, compact)) = muse_request {
             let observation = super::muse::ModelObservation {
                 state: state.clone(),
                 account,
@@ -4621,6 +4647,7 @@ async fn forward_with_attempt_inner(
                 scope,
                 adapter_request.upstream_stream_requested,
                 observation,
+                compact,
             )
             .await
             .unwrap_or_else(|error| {
@@ -4642,7 +4669,14 @@ async fn forward_with_attempt_inner(
         }
         let provider_status = upstream.status();
         let mut status = provider_status;
-        if let Some(guard) = &value_attempt_guard {
+        let muse_evidence = upstream.extensions().get::<super::muse::FailureEvidence>();
+        let muse_measured = muse_evidence == Some(&super::muse::FailureEvidence::Usage);
+        let muse_preserve_outcome =
+            muse_evidence.is_some() || muse_transport_status.is_some_and(|s| s.is_success());
+        if let Some(guard) = value_attempt_guard
+            .as_ref()
+            .filter(|_| !muse_preserve_outcome)
+        {
             guard.mark_upstream_status(status.as_u16());
         }
         let mut status_code = status.as_u16();
@@ -4671,7 +4705,7 @@ async fn forward_with_attempt_inner(
         ) {
             clear_rejected_kimi_thinking_replay(&state, kimi_thinking_replay.as_ref()).await;
         }
-        if status == StatusCode::UNAUTHORIZED && !muse_in_band {
+        if status == StatusCode::UNAUTHORIZED && !muse_preserve_outcome {
             let releases_account_lease = execution
                 .managed_account_identity_target()
                 .filter(|_| supports_forced_auth_refresh(route, &execution))
@@ -6627,6 +6661,10 @@ async fn forward_with_attempt_inner(
                 status_code,
                 share_id: request_context.share_id.clone(),
                 codex_hosted_image_scope,
+                muse_sent_model: execution
+                    .driver_is("oauth.muse_responses")
+                    .then(|| final_model.clone())
+                    .flatten(),
                 codex_rate_limit: (execution.driver_is("oauth.openai_codex")
                     && inspect_responses_semantics)
                     .then(|| CodexRateLimitContext {
@@ -8116,7 +8154,8 @@ async fn forward_with_attempt_inner(
                 timing.observe_gemini_document(&value, true);
             }
         }
-        let codex_reported_model = if execution.driver_is("oauth.openai_codex")
+        let codex_reported_model = if (execution.driver_is("oauth.openai_codex")
+            || execution.driver_is("oauth.muse_responses"))
             && semantic_upstream_format == UpstreamFormat::OpenAiResponses
         {
             let mut observer = ReportedResponseModelObserver::default();
@@ -8193,6 +8232,18 @@ async fn forward_with_attempt_inner(
                 }
             })
         };
+        if muse_preserve_outcome && !status.is_success() {
+            // The ledger otherwise treats a mapped 401 with no usage as an
+            // HTTP authentication rejection, even though execution is unknown.
+            request_context.failure_kind = Some(
+                if muse_measured {
+                    "muse_response_failed"
+                } else {
+                    "upstream_outcome_unknown"
+                }
+                .into(),
+            );
+        }
         if value_text_capable {
             request_context.response_model = Some(response_model_evidence);
         }
@@ -34423,6 +34474,7 @@ struct StreamForwardState {
     status_code: u16,
     share_id: Option<String>,
     codex_hosted_image_scope: Option<CodexImageScope>,
+    muse_sent_model: Option<String>,
     codex_rate_limit: Option<CodexRateLimitContext>,
     started: Instant,
     first_token_ms: Option<u128>,
@@ -36293,7 +36345,11 @@ impl StreamForwardState {
         };
         let mut usage = std::mem::take(&mut self.usage);
         let scope = self.codex_hosted_image_scope.take();
-        let sent = self.codex_rate_limit.as_ref().map(|c| c.model.clone());
+        let sent = self
+            .codex_rate_limit
+            .as_ref()
+            .map(|c| c.model.clone())
+            .or_else(|| self.muse_sent_model.take().map(Some));
         let guards = (
             self.account_in_flight_guard.take(),
             self.share_invocation_guard.take(),

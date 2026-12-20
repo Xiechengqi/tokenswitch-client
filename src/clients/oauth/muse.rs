@@ -219,7 +219,11 @@ pub(crate) fn device_token(account: &Account) -> Option<&str> {
 }
 
 pub(crate) fn can_mint(account: &Account, now: i64) -> bool {
-    device_token(account).is_some_and(|s| s.starts_with("dca:"))
+    !account
+        .profile
+        .as_ref()
+        .is_some_and(|p| p["deviceRevoked"] == true)
+        && device_token(account).is_some_and(|s| s.starts_with("dca:"))
         && device_expiry(account).is_none_or(|expiry| expiry > now)
 }
 pub(crate) fn device_expiry(account: &Account) -> Option<i64> {
@@ -240,6 +244,15 @@ async fn mint_at(
     .await?;
     if !status.is_success() {
         let mut failure = denied(status);
+        if status == StatusCode::FORBIDDEN
+            && body["is_subs_active"] != false
+            && body["require_payment"] != true
+            && crate::domain::muse::MuseError::parse(&body, Some(403), None, 0).code
+                != "subscription_required"
+        {
+            failure.kind = OAuthErrorKind::ProviderRejected;
+            failure.message = "Muse key issuance was denied".into();
+        }
         failure.retry_after_ms = retry_after_ms;
         return Err(failure);
     }
@@ -290,15 +303,10 @@ pub(crate) async fn refresh(
             return Err(failure);
         }
     }
-    let dca = device_token(account).ok_or_else(|| denied(StatusCode::UNAUTHORIZED))?;
-    if account
-        .raw
-        .as_ref()
-        .and_then(|r| r["museDeviceExpiresAtMs"].as_i64())
-        .is_some_and(|exp| exp <= now)
-    {
+    if !can_mint(account, now) {
         return Err(denied(StatusCode::UNAUTHORIZED));
     }
+    let dca = device_token(account).ok_or_else(|| denied(StatusCode::UNAUTHORIZED))?;
     let endpoint = KEY;
     #[cfg(test)]
     let endpoint = account
@@ -419,6 +427,9 @@ async fn poll_at(
         }
         Err(failure) if failure.kind == OAuthErrorKind::AccessDenied => {
             input.entitlement_status = Some("subscription_required".into());
+        }
+        Err(failure) if failure.kind == OAuthErrorKind::ProviderRejected => {
+            input.entitlement_status = Some("issuance_denied".into());
         }
         Err(error) => {
             let failed_at = now.saturating_add(started.elapsed().as_millis() as i64);
@@ -559,6 +570,57 @@ mod tests {
         assert_eq!(done.access_token.as_deref(), Some("ready"));
         task.abort();
     }
+    #[test]
+    fn muse_manual_reissue_failure_preserves_the_live_inference_key() {
+        let mut accounts = crate::domain::accounts::store::AccountStore::default();
+        let account = accounts.upsert(
+            serde_json::from_value(
+                json!({"id":"manual","providerType":"muse_oauth","accessToken":"valid",
+            "raw":{"museDeviceAccessToken":"dca:fixture","museScopePrivateKey":"scope"}}),
+            )
+            .unwrap(),
+        );
+        let revoked = accounts
+            .mark_native_refresh_failure_with_relogin_hint(
+                &account.id,
+                "device expired".into(),
+                OAuthErrorKind::InvalidGrant,
+                true,
+            )
+            .unwrap();
+        assert!(crate::domain::muse::can_infer(&revoked));
+        assert!(!can_mint(&revoked, 0));
+        assert!(!revoked.needs_relogin);
+    }
+
+    #[tokio::test]
+    async fn muse_key_denial_is_not_always_missing_subscription() {
+        let app = Router::new().route(
+            "/:code",
+            post(
+                |axum::extract::Path(code): axum::extract::Path<String>| async move {
+                    (StatusCode::FORBIDDEN, Json(json!({"error":{"code":code}})))
+                },
+            ),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let client = crate::infra::http::direct_client_builder().build().unwrap();
+        for (code, kind) in [
+            ("subscription_required", OAuthErrorKind::AccessDenied),
+            ("access_denied", OAuthErrorKind::ProviderRejected),
+        ] {
+            let failure = mint_at(&client, &format!("{origin}/{code}"), "dca:fixture")
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(failure.kind, kind);
+            assert!(!failure.immediate_relogin);
+        }
+        server.abort();
+    }
+
     #[tokio::test]
     async fn muse_denied_and_expired_device_grants_are_terminal() {
         let app = Router::new().route(

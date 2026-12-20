@@ -77,11 +77,20 @@ export interface ManagedAuthAccount {
     canReissue: boolean;
     expiresAtMs: number | null;
     issuanceFailed: boolean;
+    deviceRevoked?: boolean;
+    keyRejected?: boolean;
   };
   museHealth?: { authentication: string; workspace: string; page: string; observedAtMs?: number };
   museQuota?: {
     observedAtMs?: number;
-    tiers?: Array<{ name: string; utilization?: number; resetsAt?: number }>;
+    tiers?: Array<{
+      name: string;
+      utilization?: number | null;
+      resetsAt?: number | null;
+      observedAtMs?: number | null;
+      stale?: boolean;
+      windowDurationMins?: number | null;
+    }>;
     extra?: { resetText?: string; balance?: string; extraUsedPercent?: number };
   };
   id: string;

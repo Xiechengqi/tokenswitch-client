@@ -210,12 +210,12 @@ pub fn account_has_refresh_token(account: &Account) -> bool {
 pub fn account_needs_native_refresh(account: &Account, now_ms: i64) -> bool {
     if account.provider_type == ProviderType::MuseOAuth {
         return !account.needs_relogin
-            && account
-                .access_token
-                .as_deref()
-                .is_none_or(|key| key.trim().is_empty())
+            && !crate::domain::muse::can_infer(account)
             && super::muse::can_mint(account, now_ms)
-            && account.entitlement_status.as_deref() != Some("subscription_required");
+            && !matches!(
+                account.entitlement_status.as_deref(),
+                Some("subscription_required" | "issuance_denied")
+            );
     }
     !account.needs_relogin
         && provider_native_refresh_available(account.provider_type)

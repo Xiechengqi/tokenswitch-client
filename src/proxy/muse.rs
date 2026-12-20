@@ -11,6 +11,9 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::io;
+mod compaction;
+pub(super) mod inputs;
+mod tools;
 
 #[derive(Clone)]
 pub(super) struct MuseScope([u8; 32]);
@@ -58,6 +61,9 @@ impl MuseScope {
         mac.update(data.as_bytes());
         mac
     }
+    pub(super) fn response_id(&self, raw: &str) -> String {
+        self.seal("response", raw)
+    }
     fn seal(&self, kind: &str, data: &str) -> String {
         format!(
             "m1.{}.{}",
@@ -101,7 +107,7 @@ impl MuseScope {
         Ok(())
     }
 
-    pub(super) fn prepare(&self, body: &Bytes) -> Result<Bytes, ProxyError> {
+    pub(super) fn prepare(&self, body: &Bytes) -> Result<(Bytes, bool), ProxyError> {
         let mut doc: Value = serde_json::from_slice(body)
             .map_err(|_| ProxyError::bad_request("Invalid Muse Responses request"))?;
         if doc.get("conversation").is_some_and(|v| !v.is_null()) {
@@ -109,6 +115,7 @@ impl MuseScope {
                 "Use a Share-scoped previous_response_id for Muse conversations",
             ));
         }
+        let compact = self.prepare_history(&mut doc)?;
         self.field(&mut doc, "previous_response_id", "response", true)?;
         if let Some(items) = doc["input"].as_array_mut() {
             for item in items {
@@ -136,21 +143,8 @@ impl MuseScope {
                 )
             });
         }
-        fn clean_search(tools: &mut Value) {
-            for tool in tools.as_array_mut().into_iter().flatten() {
-                if tool["type"] == "namespace" {
-                    if let Some(children) = tool.get_mut("tools") {
-                        clean_search(children);
-                    }
-                } else if tool["type"] == "web_search" {
-                    if let Some(map) = tool.as_object_mut() {
-                        map.remove("search_content_types");
-                    }
-                }
-            }
-        }
         if let Some(tools) = doc.get_mut("tools") {
-            clean_search(tools);
+            tools::normalize(tools)?;
         }
         if let Some(map) = doc.as_object_mut() {
             if let Some(retention) = map
@@ -173,8 +167,9 @@ impl MuseScope {
                 map.remove(key);
             }
         }
-        Ok(Bytes::from(
-            serde_json::to_vec(&doc).expect("json document"),
+        Ok((
+            Bytes::from(serde_json::to_vec(&doc).expect("json document")),
+            compact,
         ))
     }
     fn protect_item(&self, item: &mut Value) -> Result<(), ProxyError> {
@@ -234,6 +229,9 @@ impl ModelObservation {
         retry: Option<&str>,
     ) -> MuseError {
         let failure = MuseError::parse(doc, status, retry, crate::infra::time::now_ms() as i64);
+        if status == Some(401) {
+            self.state.record_muse_key_rejection(&self.account).await;
+        }
         if failure.code == "model_access_denied" {
             self.state
                 .observe_muse_model(&self.account, &self.model, false)
@@ -247,10 +245,85 @@ impl ModelObservation {
         failure
     }
 }
+/// This marker never goes on the wire. Transport 401 is safe to retry only
+/// when the complete rejection contains no evidence of execution.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FailureEvidence {
+    Usage,
+    Unknown,
+}
+
+fn has_consumption(usage: &Value) -> bool {
+    ["input_tokens", "output_tokens", "total_tokens"]
+        .iter()
+        .any(|key| usage[*key].as_u64().unwrap_or(0) > 0)
+        || usage["input_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+        || usage["output_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+}
+
+impl ModelObservation {
+    pub(super) async fn http_failure(
+        &self,
+        response: &mut reqwest::Response,
+    ) -> (MuseError, Value, Option<FailureEvidence>) {
+        let status = response.status().as_u16();
+        let body = crate::infra::http::read_response_body_limited(response, 128 * 1024).await;
+        let parsed = match body {
+            Ok(bytes) if bytes.is_empty() => Some(json!({})),
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .filter(Value::is_object),
+            Err(_) => None,
+        };
+        let doc = parsed.as_ref().unwrap_or(&Value::Null);
+        let error = self
+            .error(
+                doc,
+                Some(status),
+                response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|h| h.to_str().ok()),
+            )
+            .await;
+        let usage = safe_usage(doc);
+        let evidence = if has_consumption(&usage) {
+            Some(FailureEvidence::Usage)
+        } else if parsed.is_none()
+            || [doc, &doc["response"]].into_iter().any(|value| {
+                ["output", "results"]
+                    .iter()
+                    .any(|key| value[*key].as_array().is_some_and(|a| !a.is_empty()))
+                    || ["output_text", "text"]
+                        .iter()
+                        .any(|key| value[*key].as_str().is_some_and(|s| !s.is_empty()))
+                    || matches!(
+                        value["status"].as_str(),
+                        Some("completed" | "incomplete" | "in_progress")
+                    )
+            })
+        {
+            Some(FailureEvidence::Unknown)
+        } else {
+            None
+        };
+        (error, usage, evidence)
+    }
+}
+
 fn rejected(error: &MuseError, usage: &Value) -> reqwest::Response {
     let mut res = http::Response::builder()
         .status(error.status)
         .header("content-type", "application/json");
+    if has_consumption(usage) {
+        res = res.extension(FailureEvidence::Usage);
+    }
     if let Some(delay) = error.retry {
         res = res.header("retry-after", delay.to_string());
     }
@@ -259,7 +332,10 @@ fn rejected(error: &MuseError, usage: &Value) -> reqwest::Response {
         .into()
 }
 fn safe_usage(doc: &Value) -> Value {
-    let usage = doc.pointer("/response/usage").unwrap_or(&doc["usage"]);
+    let usage = doc
+        .pointer("/response/usage")
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        .unwrap_or(&doc["usage"]);
     let mut safe = Value::Null;
     for name in ["input_tokens", "output_tokens", "total_tokens"] {
         if let Some(n) = usage[name].as_u64() {
@@ -340,26 +416,41 @@ impl TextPrefixes {
 }
 
 pub(super) async fn normalize_response(
+    response: reqwest::Response,
+    scope: MuseScope,
+    streaming: bool,
+    observation: ModelObservation,
+    compact: bool,
+) -> Result<reqwest::Response, ProxyError> {
+    if !compact {
+        return decode(response, scope, streaming, observation).await;
+    }
+    let model = observation.model.clone();
+    let reply = decode(response, scope.clone(), false, observation).await?;
+    scope.summary_response(reply, &model, streaming).await
+}
+
+fn failed(doc: &Value) -> bool {
+    matches!(doc["type"].as_str(), Some("response.failed" | "error"))
+        || doc["status"] == "failed"
+        || doc["response"]["status"] == "failed"
+        || doc["error"].is_object()
+        || doc["response"]["error"].is_object()
+}
+
+async fn decode(
     mut response: reqwest::Response,
     scope: MuseScope,
     streaming: bool,
     observation: ModelObservation,
 ) -> Result<reqwest::Response, ProxyError> {
     if !response.status().is_success() {
-        let status = response.status();
-        let retry = response.headers().get("retry-after").cloned();
-        let body = crate::infra::http::read_response_body_limited(&mut response, 128 * 1024)
-            .await
-            .unwrap_or_default();
-        let doc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let failure = observation
-            .error(
-                &doc,
-                Some(status.as_u16()),
-                retry.as_ref().and_then(|v| v.to_str().ok()),
-            )
-            .await;
-        return Ok(rejected(&failure, &safe_usage(&doc)));
+        let (error, usage, evidence) = observation.http_failure(&mut response).await;
+        let mut reply = rejected(&error, &usage);
+        if let Some(evidence) = evidence {
+            reply.extensions_mut().insert(evidence);
+        }
+        return Ok(reply);
     }
     let is_sse = response
         .headers()
@@ -369,11 +460,6 @@ pub(super) async fn normalize_response(
     let status = response.status();
     let mut normalized = http::Response::builder().status(status);
     if !is_sse {
-        if streaming {
-            return Err(ProxyError::bad_gateway(
-                "Muse returned JSON to a streaming request",
-            ));
-        }
         let bytes = crate::infra::http::read_response_body_limited(&mut response, DOCUMENT_LIMIT)
             .await
             .map_err(|_| {
@@ -383,12 +469,15 @@ pub(super) async fn normalize_response(
             })?;
         let mut doc: Value = serde_json::from_slice(&bytes)
             .map_err(|_| ProxyError::bad_gateway("Invalid Muse Responses document"))?;
-        if doc["status"] == "failed"
-            || matches!(doc["type"].as_str(), Some("response.failed" | "error"))
-        {
+        if failed(&doc) {
             return Ok(rejected(
                 &observation.error(&doc, None, None).await,
                 &safe_usage(&doc),
+            ));
+        }
+        if streaming {
+            return Err(ProxyError::bad_gateway(
+                "Muse returned JSON to a streaming request",
             ));
         }
         if matches!(
@@ -453,7 +542,7 @@ pub(super) async fn normalize_response(
                 let mut value=value.map_err(io::Error::other)?;
                 if let Some(fields)=value.as_object_mut(){fields.remove("subscription");fields.remove("subscription_usage");}
                 let mut kind = value["type"].as_str().or(event.event.as_deref()).unwrap_or("").to_owned();
-                if matches!(kind.as_str(),"error"|"response.failed") || value["response"]["status"]=="failed" {
+                if matches!(kind.as_str(),"error"|"response.failed") || failed(&value) {
                     let failure=observation.error(&value,None,None).await;
                     let usage=safe_usage(&value);
                     let doc=json!({"type":"response.failed","response":{"status":"failed","error":failure.public(),"usage":usage}});
@@ -527,6 +616,23 @@ pub(super) async fn normalize_response(
 mod tests {
     use super::*;
     #[test]
+    fn muse_consumption_evidence_prevents_authentication_replay() {
+        let e = MuseError {
+            status: 401,
+            code: "unauthorized",
+            reset: None,
+            retry: None,
+        };
+        let failed = rejected(&e, &json!({"input_tokens":17}));
+        assert!(failed.extensions().get::<FailureEvidence>().is_some());
+        assert_eq!(failed.status(), 401);
+        assert!(rejected(&e, &Value::Null)
+            .extensions()
+            .get::<FailureEvidence>()
+            .is_none());
+    }
+
+    #[test]
     fn muse_partial_delta_completes_only_the_missing_suffix() {
         let mut prefixes = TextPrefixes::default();
         let item = json!({"type":"message","id":"msg","content":[{"type":"output_text","text":"one two"}]});
@@ -551,7 +657,7 @@ mod tests {
         let request = json!({"input":"query","reasoning_effort":"high","prompt_cache_retention":" 24h ",
      "include":["reasoning.encrypted_content","output.encrypted_content","web_search_call.results"],
      "tools":[{"type":"web_search_preview","search_content_types":["text"]},{"type":"namespace","name":"custom","tools":[{"type":"web_search","search_content_types":["image"],"filters":{"allowed_domains":["example.com"]}}]}]});
-        let raw = scope.prepare(&Bytes::from(request.to_string())).unwrap();
+        let (raw, _) = scope.prepare(&Bytes::from(request.to_string())).unwrap();
         let doc: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(doc["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(doc["reasoning"]["effort"], "high");

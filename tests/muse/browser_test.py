@@ -16,11 +16,12 @@ spec = importlib.util.spec_from_file_location("muse_browser", SOURCE)
 browser = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(browser)
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/X1sAAAAASUVORK5CYII="
-PAGE = """<textarea></textarea><input type=file><button data-testid="hatch-composer-send-button">Send</button>
+PAGE = """<textarea></textarea><input type=file onchange="setTimeout(()=>{const e=document.createElement('div');e.dataset.testid='upload-preview';e.innerText='ok';document.body.append(e)},2400)"><button data-testid="hatch-composer-send-button">Send</button>
 <button data-testid="hatch-dock-more" onclick="document.querySelector('#settings').hidden=false">More</button>
 <button id="settings" hidden onclick="document.querySelector('[role=dialog]').hidden=false">Settings</button>
 <div role="dialog" hidden>Pro plan<br>Weekly limit resets on Sep 30<br>0% used<br>Additional tokens 91% used</div>
 <script>document.querySelector('button').onclick=async()=>{
+if(document.querySelector('input').files.length && !document.querySelector('[data-testid=upload-preview]')) throw Error('premature send');
 history.replaceState({},'', '/thread/fixture-123');
 const el=document.createElement('div');el.className='hatch-agent-bubble-bg';el.innerText='fixture answer';
 const img=document.createElement('img');
@@ -233,7 +234,7 @@ class BrowserFixture(unittest.TestCase):
                        <img id=bad src="/invalid">
                        <div data-media-type=video><img id=poster src="/full"></div>
                        <video id=movie src="/mock" preload="none"></video>
-                       <input type=file multiple>""")
+                       <input type=file multiple onchange="const e=document.createElement('div'); e.dataset.testid='upload-preview'; e.innerText='ok'; document.body.append(e)">""")
                 else:
                     route.fulfill(content_type="video/mp4" if path=="mock" else "image/png", body=raw if path=="full" else b"html")
             page.route("**/*",serve)
@@ -246,7 +247,102 @@ class BrowserFixture(unittest.TestCase):
             baseline["inputs"]=[browser.digest(raw)]
             self.assertIsNone(browser.read_asset(page.locator("#thumb"),False,baseline))
             file={"mime":"image/png", "data":PNG}
-            self.assertEqual(len(browser.references({"images":[file,file]},page)),2)
+            with patch.object(browser,"cancelled",return_value=False):
+                self.assertEqual(len(browser.references({"images":[file,file]},page)),2)
+            chrome.close()
+
+    def test_editor_rejects_unmounted_upload_and_stale_viewer(self):
+        from types import SimpleNamespace
+        with sync_playwright() as pw, patch.object(browser, "cancelled", return_value=False):
+            chrome = pw.chromium.launch(executable_path=shutil.which("google-chrome") or shutil.which("chromium"))
+            page = chrome.new_page()
+            def serve(route):
+                if not route.request.is_navigation_request():
+                    return route.fulfill(content_type="video/mp4", body=b"0000ftypstale")
+                route.fulfill(content_type="text/html", body="""<textarea></textarea><input type=file>
+                    <button data-testid="composer-send-button" onclick="window.sent++">Send</button>
+                    <div class="chat-user-bubble">request</div>
+                    <video hidden src="/old" preload="none"></video>
+                    <div class="hatch-agent-bubble-bg"><img width=42 height=24 data-media-type=video></div>
+                    <script>window.sent=0;document.querySelector('img').onclick=()=>{
+                    const d=document.createElement('dialog');const v=document.createElement('video');v.src='/old';
+                    v.preload='none';d.append(v);document.body.append(d);d.showModal()};</script>""")
+            page.route("**/*",serve)
+            page.goto(browser.ORIGIN+"/thread/fixture")
+            clock=SimpleNamespace(monotonic=lambda:time.monotonic()*100,sleep=time.sleep)
+            with patch.object(browser,'time',clock), self.assertRaises(browser.WebError) as failure:
+                browser.references({"images":[{"mime":"image/png","data":PNG}]},page)
+            self.assertEqual(failure.exception.status,422)
+            self.assertEqual(page.evaluate("window.sent"),0)
+            self.assertEqual(page.locator("input").evaluate("e=>e.files.length"),1)
+            baseline={"media":[],"inputs":[],"users":0,"prompt":browser.fingerprint("request")}
+            self.assertIsNone(browser.viewer_asset(page,page.locator("img"),baseline,"fixture"))
+            self.assertEqual(page.evaluate("window.sent"),0)
+            chrome.close()
+
+    def test_media_diagnostics_ignore_pending_and_recovered_messages(self):
+        self.assertIsNone(browser.media_diagnosis("Still generating. The video quota is exhausted."))
+        self.assertIsNone(browser.media_diagnosis("Video quota exhausted. Quota restored."))
+        self.assertEqual(browser.media_diagnosis("滚动 24 小时视频额度已耗尽")[0],429)
+        self.assertEqual(browser.media_diagnosis("无法生成视频")[0],422)
+
+    def test_turns_and_terminal_media_diagnostics(self):
+        from types import SimpleNamespace
+        first = """reply.textContent='checking'; const stop=document.createElement('button');
+            stop.setAttribute('aria-label','Stop'); document.body.append(stop);"""
+        viewer = """const poster=document.createElement('img');poster.dataset.mediaType='video';
+            poster.width=60;poster.height=40;poster.onclick=()=>{++opened;const d=document.createElement('dialog');
+            const video=document.createElement('video');video.preload='none';video.src='/clip.mp4';
+            d.append(video);document.body.append(d);d.showModal();}; reply.append(poster);"""
+        scenarios = [
+            ("text",first+"setTimeout(()=>{reply.textContent='checking finished';stop.remove()},1400)", "checking finished"),
+            ("text",first+"setTimeout(()=>{add('hatch-agent-bubble-bg','finished');stop.remove()},1400)", "checking\n\nfinished"),
+            ("text",first.replace("'Stop'","'停止'")+"setTimeout(()=>{reply.textContent='checking finished';stop.remove()},3600)", "checking finished"),
+            ("text",first+"setTimeout(()=>{reply.textContent='rewrite';stop.remove()},1400)", 502),
+            ("video",viewer,"video/mp4"),
+            ("video","reply.textContent='Sorry, your rolling 24h video quota is exhausted.'",429),
+            ("video","reply.textContent='Your video could not be generated.'",422),
+            ("video","reply.textContent='Service is busy'",503),
+        ]
+        with sync_playwright() as pw, patch.object(browser, "cancelled", return_value=False):
+            chrome=pw.chromium.launch(executable_path=shutil.which("google-chrome") or shutil.which("chromium"))
+            for action, script, expected in scenarios:
+                with self.subTest(expected=expected, action=action):
+                    context=chrome.new_context(service_workers="block")
+                    page=context.new_page()
+                    html="""<!DOCTYPE html><meta charset=utf-8><textarea></textarea><button data-testid="composer-send-button">Send</button>
+                    <script>window.sent=0; window.opened=0;
+                    document.querySelector('button').onclick=()=>{
+                     ++window.sent;history.replaceState({},'', '/thread/unit');
+                     function add(k,txt){const e=document.createElement('div');e.className=k;e.textContent=txt;document.body.append(e);return e}
+                     add('chat-user-bubble',document.querySelector('textarea').value);
+                     const reply=add('hatch-agent-bubble-bg','');
+                    """+script+"};</script>"
+                    def serve(route):
+                        if route.request.is_navigation_request():
+                            route.fulfill(content_type='text/html; charset=utf-8',body=html)
+                        elif route.request.url.endswith('/clip.mp4'):
+                            route.fulfill(content_type='video/mp4', body=b'0000ftyp-isolated-test')
+                        else:
+                            route.abort()
+                    page.route=lambda pattern,handler:context.route(pattern,serve)
+                    workspace=SimpleNamespace(request=Session(), cookies=lambda _:[],new_page=lambda:page)
+                    clock=SimpleNamespace(monotonic=lambda:time.monotonic()*(60 if action=="video" else 5),sleep=time.sleep)
+                    command={"action":action,"prompt":"probe","stream":True}
+                    with patch.object(browser,'time',clock),patch.object(browser,'emit') as events:
+                        if isinstance(expected,int):
+                            with self.assertRaises(browser.WebError) as failure:
+                                browser.run(workspace,command)
+                            self.assertEqual(failure.exception.status,expected)
+                        else:
+                            result=browser.run(workspace,command)
+                            self.assertEqual(result.get("text",result.get("mime")),expected)
+                            if action=="text":
+                                self.assertEqual("".join(e.kwargs.get("delta","") for e in events.call_args_list),expected)
+                            else:
+                                self.assertEqual(page.evaluate("opened"),1)
+                        self.assertEqual(page.evaluate("sent"),1)
+                    context.close()
             chrome.close()
 
     def test_second_identical_prompt_cannot_be_recovered_or_cancelled_as_first(self):

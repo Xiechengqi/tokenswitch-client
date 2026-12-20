@@ -15,14 +15,27 @@ fn failure(e: Failure) -> ProxyError {
     }
 }
 
-fn prompt_from_chat(body: &Value) -> Result<String, ProxyError> {
+fn inline_image(data: &str) -> Result<Value, ProxyError> {
+    let (mime, payload) = data
+        .strip_prefix("data:")
+        .and_then(|s| s.split_once(";base64,"))
+        .ok_or_else(|| ProxyError::bad_request("Muse requires inline reference images"))?;
+    let image = json!({"mime":mime,"data":payload});
+    media_data(&image, "image")
+        .map_err(|_| ProxyError::bad_request("Invalid Muse reference image"))?;
+    Ok(image)
+}
+
+fn prompt_from_chat(body: &Value) -> Result<(String, Vec<Value>), ProxyError> {
+    let mut images = Vec::new();
+    let mut image_bytes = 0usize;
     if body["tools"]
         .as_array()
         .is_some_and(|tools| !tools.is_empty())
         || body.get("tool_choice").is_some_and(|c| c != "none")
     {
         return Err(ProxyError::bad_request(
-            "Muse Web accepts text conversations only",
+            "Muse Web chat does not support tools",
         ));
     }
     let mut lines = Vec::new();
@@ -36,16 +49,62 @@ fn prompt_from_chat(body: &Value) -> Result<String, ProxyError> {
             .ok_or_else(|| ProxyError::bad_request("Unsupported Muse Web message role"))?;
         let content = match &row["content"] {
             Value::String(text) => text.clone(),
-            Value::Array(parts) => parts
-                .iter()
-                .map(|p| {
-                    p["text"]
-                        .as_str()
-                        .filter(|_| p["type"] == "text")
-                        .ok_or_else(|| ProxyError::bad_request("Muse Web messages require text"))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .join("\n"),
+            Value::Array(parts) => {
+                let mut fragments = Vec::new();
+                for part in parts {
+                    match part["type"].as_str() {
+                        Some("text" | "input_text" | "output_text") => fragments.push(
+                            part["text"]
+                                .as_str()
+                                .ok_or_else(|| ProxyError::bad_request("Invalid Muse text"))?
+                                .to_owned(),
+                        ),
+                        Some("image_url" | "input_image" | "image") if role == "user" => {
+                            let data =
+                                if part["type"] == "image" && part["source"]["type"] == "base64" {
+                                    format!(
+                                        "data:{};base64,{}",
+                                        part["source"]["media_type"].as_str().unwrap_or(""),
+                                        part["source"]["data"].as_str().unwrap_or("")
+                                    )
+                                } else {
+                                    part.pointer("/image_url/url")
+                                        .or_else(|| part.get("image_url"))
+                                        .and_then(Value::as_str)
+                                        .ok_or_else(|| {
+                                            ProxyError::bad_request(
+                                                "Muse requires inline reference images",
+                                            )
+                                        })?
+                                        .to_owned()
+                                };
+                            image_bytes = image_bytes.saturating_add(data.len());
+                            if image_bytes > 12 * 1024 * 1024 {
+                                return Err(ProxyError::bad_request("Muse images exceed 12 MiB"));
+                            }
+                            let image = inline_image(&data)?;
+                            let index = if let Some(i) = images.iter().position(|v| v == &image) {
+                                i + 1
+                            } else {
+                                if images.len() >= 4 {
+                                    return Err(ProxyError::bad_request(
+                                        "Muse accepts up to four reference images",
+                                    ));
+                                }
+                                images.push(image);
+                                images.len()
+                            };
+                            fragments.push(format!("[Image {index}]"));
+                        }
+                        _ => {
+                            return Err(ProxyError::bad_request(
+                                "Muse Web requires text or inline user images",
+                            ))
+                        }
+                    }
+                }
+                fragments.join("\n")
+            }
             _ => return Err(ProxyError::bad_request("Muse Web messages require text")),
         };
         lines.push(format!("{role}: {content}"));
@@ -59,7 +118,7 @@ fn prompt_from_chat(body: &Value) -> Result<String, ProxyError> {
             "Muse Web conversation exceeds 256 KiB",
         ));
     }
-    Ok(text)
+    Ok((text, images))
 }
 
 pub(super) async fn chat_transport(
@@ -73,22 +132,27 @@ pub(super) async fn chat_transport(
         let (_, account) = MuseScope::capture(execution, accounts, context)?;
         let doc: Value = serde_json::from_slice(body)
             .map_err(|_| ProxyError::bad_request("Invalid Muse Web request"))?;
-        let prompt = prompt_from_chat(&doc)?;
-        Ok::<_, ProxyError>((account, prompt, doc["stream"] == true))
+        let (prompt, images) = prompt_from_chat(&doc)?;
+        let resources =
+            crate::domain::usage::value_pricing::resource_request_plan(&doc, context.operation);
+        Ok::<_, ProxyError>((account, prompt, images, resources, doc["stream"] == true))
     })();
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let model = "muse-chat";
     let created = crate::infra::time::now_ms() / 1000;
     let result=async{
-        let (account,prompt,streaming)=request?;
-        let command=json!({"action":"text","prompt":prompt,"stream":streaming});
+        let (account,prompt,images,resources,streaming)=request?;
+        let mut command=json!({"action":"text","prompt":prompt,"stream":streaming});
+        if !images.is_empty(){command["images"]=Value::Array(images);}
+        let context=context.clone();
+        let plan=execution.plan.clone();
         if streaming {
             // Keep the browser future inside the response body. Dropping the stream drops
             // the child and its locks, and a slow reader cannot build an unbounded queue.
             let state=state.clone();
             let frames=async_stream::stream! {
                 let (tx,mut rx)=tokio::sync::mpsc::channel(4);
-                let run=state.run_muse_browser_stream(&account,command,None,None,Some(tx));
+                let run=state.run_muse_browser_stream(&account,command,None,Some((&context,&plan,model,None,Some(resources))),Some(tx));
                 tokio::pin!(run);
                 let mut first=true;
                 let mut finished=None;
@@ -115,7 +179,7 @@ pub(super) async fn chat_transport(
             };
             Ok::<_,ProxyError>(("text/event-stream",reqwest::Body::wrap_stream(frames)))
         }else{
-            let reply=state.run_muse_browser(&account,command,None,None).await.map_err(failure)?;
+            let reply=state.run_muse_browser(&account,command,None,Some((&context,&plan,model,None,Some(resources)))).await.map_err(failure)?;
             let text=reply["text"].as_str().ok_or_else(||ProxyError::bad_gateway("Muse Web returned no text"))?;
             Ok(("application/json",reqwest::Body::from(json!({"id":id,"object":"chat.completion","model":model,"created":created,"choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}]}).to_string())))
         }
@@ -144,7 +208,18 @@ fn public_job(job: &Job) -> Value {
     if job.status == "cancelled" {
         result["upstream_stop_confirmed"] = json!(job.stopped);
     }
-    if job.legacy {
+    if job.status != "cancelled" {
+        if let Some(code) = &job.error {
+            result["error"] = json!({"code":code});
+        }
+        if job.retry_after > 0 {
+            result["retry_after"] = json!(job.retry_after);
+        }
+    }
+    if job.recoveries > 0 {
+        result["recovery_attempts"] = json!(job.recoveries);
+    }
+    if job.legacy || (job.kind == "video" && job.status == "completed" && job.duration_missing) {
         result["metering"] = json!("verification_required");
     }
     result
@@ -157,6 +232,14 @@ fn job_error(error: anyhow::Error) -> ProxyError {
         "idempotency_conflict" => {
             ProxyError::conflict("Idempotency-Key was reused with a different request")
         }
+        message if message.starts_with("video_wait:") => ProxyError::rate_limited(
+            "Muse video quota is temporarily exhausted",
+            message
+                .trim_start_matches("video_wait:")
+                .parse::<u64>()
+                .unwrap_or(60)
+                .clamp(1, 60),
+        ),
         "media_capacity" => ProxyError::rate_limited("Muse media storage is at capacity", 60),
         _ => ProxyError::bad_gateway("Muse media store unavailable"),
     }
@@ -319,13 +402,7 @@ async fn media_input(headers: &HeaderMap, body: Bytes, kind: &str) -> Result<Val
                 .as_str()
                 .or_else(|| image["image_url"].as_str())
                 .ok_or_else(|| ProxyError::bad_request("Muse requires inline reference images"))?;
-            let (mime, payload) = data
-                .strip_prefix("data:")
-                .and_then(|s| s.split_once(";base64,"))
-                .ok_or_else(|| ProxyError::bad_request("Muse requires inline reference images"))?;
-            let image = json!({"mime":mime,"data":payload});
-            media_data(&image, "image")
-                .map_err(|_| ProxyError::bad_request("Invalid Muse reference image"))?;
+            let image = inline_image(data)?;
             images.push(image);
         }
     }
@@ -395,9 +472,14 @@ pub(super) async fn create(
     let (scope, account) = MuseScope::capture(&execution, &accounts, &ctx)?;
     let mut input = media_input(&headers, body, kind).await?;
     let asynchronous = kind == "video" || input["async"] == true;
-    let digest = hex::encode(Sha256::digest(
-        serde_json::to_vec(&input).expect("media request"),
-    ));
+    let requested_model = input["model"].as_str().map(str::to_owned);
+    if let Some(alias) = requested_model.as_deref() {
+        match alias {
+            "muse-image-2.0" => input["model"] = json!("muse-image"),
+            "muse-video-2.0" => input["model"] = json!("muse-video"),
+            _ => {}
+        }
+    }
     let model = if kind == "video" {
         "muse-video"
     } else {
@@ -409,6 +491,20 @@ pub(super) async fn create(
             "Muse Web requires the {model} media model"
         )));
     }
+    // The previous format hashed a null model when omitted. Keep that
+    // digest readable while canonicalizing every new reservation.
+    let hash = |doc: &Value| {
+        format!(
+            "{kind}:{}",
+            hex::encode(Sha256::digest(
+                serde_json::to_vec(doc).expect("media request"),
+            ))
+        )
+    };
+    input["model"] = Value::Null;
+    let omitted_model_digest = hash(&input);
+    input["model"] = json!(model);
+    let digest = hash(&input);
     ProxyError::check_requested_model(&execution.plan.model_policy, Some(&model))?;
     let key = optional_header(&headers, "idempotency-key")
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -428,8 +524,21 @@ pub(super) async fn create(
             .reserve(
                 owner.clone(),
                 key,
-                format!("{kind}:{digest}"),
+                digest,
+                Some(omitted_model_digest),
                 kind.to_string(),
+                hex::encode(Sha256::digest(
+                    serde_json::to_vec(&(
+                        "muse-video",
+                        &account.id,
+                        account.auth_identity_generation,
+                        account
+                            .raw
+                            .as_ref()
+                            .and_then(|v| v.get("museScopePrivateKey")),
+                    ))
+                    .expect("account scope"),
+                )),
             )
             .await
             .map_err(job_error)?;
@@ -485,7 +594,7 @@ pub(super) async fn create(
                 0,
                 UsageModelMetadata {
                     model: Some(model.clone()),
-                    actual_model: Some(model.clone()),
+                    requested_model,
                     ..Default::default()
                 },
                 TokenUsage::default(),
@@ -536,7 +645,7 @@ pub(super) async fn create(
                         &account,
                         command,
                         Some(&id),
-                        Some((&ctx, &execution.plan, &model, attempt)),
+                        Some((&ctx, &execution.plan, &model, attempt, None)),
                     )
                     .await
                     .map_err(failure),
@@ -633,20 +742,37 @@ async fn complete(
                 return Err(error);
             }
             if matches!(error.status.as_u16(), 429 | 502 | 503 | 504)
-                && db
-                    .get(owner.into(), id.into(), false)
+                && error.message != "muse_media_quota_exhausted"
+            {
+                let reason = match error.message.as_str() {
+                    "muse_media_busy" => "muse_media_busy",
+                    _ if error.status.as_u16() == 504 => "muse_media_pending",
+                    _ => "muse_media_outcome_unknown",
+                };
+                if db
+                    .release_resume(id.into(), reason)
                     .await
                     .map_err(job_error)?
-                    .is_some_and(|(j, _)| j.thread.is_some() && j.status == "in_progress")
-            {
-                db.release_resume(id.into()).await.map_err(job_error)?;
-                return Err(error);
+                {
+                    return Err(error);
+                }
             }
             (None, None, Some(error))
         }
     };
     let status = db
-        .finish(id.into(), data, duration)
+        .finish(
+            id.into(),
+            data,
+            duration,
+            error
+                .as_ref()
+                .map(|e| match (e.status.as_u16(), e.message.as_str()) {
+                    (429, "muse_media_quota_exhausted") => "muse_media_quota_exhausted",
+                    (422, "muse_media_refused") => "muse_media_refused",
+                    _ => "muse_media_outcome_unknown",
+                }),
+        )
         .await
         .map_err(job_error)?;
     state

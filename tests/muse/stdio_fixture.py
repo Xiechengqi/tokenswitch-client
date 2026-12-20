@@ -12,6 +12,15 @@ if action == "quota":
     emit(result={"plan": "Pro plan", "weeklyUsedPercent": 0, "extraUsedPercent": 7.25,
                  "resetText": "10月30日", "balance": "剩餘 20 億個憑證"})
 elif action == "text":
+    assert request["confirmSubmit"]
+    if "vision-test" in request["prompt"]:
+        assert len(request["images"]) == 1 and request["images"][0]["mime"] == "image/png"
+        assert "[Image 1]" in request["prompt"]
+    if "wait-to-submit" in request["prompt"]:
+        import time
+        time.sleep(0.5)
+    emit(submitting=True, baseline={"prompt":"fixture"})
+    assert sys.stdin.readline().strip()=="submit"
     if request.get("stream"):
         import time
         emit(sequence=1,delta="fixture ")
@@ -27,7 +36,11 @@ else:
         emit(submitting=True,baseline={"prompt":"fixture"})
         assert sys.stdin.readline().strip()=="submit"
         emit(thread="fixture-thread")
-    if "recoverable" in request.get("prompt", ""):
+    if "quota-test" in request.get("prompt", ""):
+        emit(error="muse_media_quota_exhausted",status=429)
+    elif "refusal-test" in request.get("prompt", ""):
+        emit(error="muse_media_refused",status=422)
+    elif "recoverable" in request.get("prompt", ""):
         emit(error="read timeout after submission", status=504)
     elif "hold" in request.get("prompt", ""):
         assert sys.stdin.readline().strip() == "cancel"

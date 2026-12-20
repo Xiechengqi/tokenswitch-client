@@ -334,6 +334,12 @@
       "unavailable": "Unavailable",
       "unknown": "Unknown"
     },
+    "issuance_denied": "Key issuance denied. Check again to retry.",
+    "keyRejected": "Inference key rejected",
+    "deviceRevoked": "Device grant revoked",
+    "stale": "Usage unknown (stale)",
+    "duration": "{{count}} min",
+    "resets": "Resets",
     "recheck": "Recheck subscription",
     "keyReady": "Inference key available",
     "noKey": "No usable inference key",

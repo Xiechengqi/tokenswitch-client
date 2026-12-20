@@ -334,6 +334,12 @@
       "unavailable": "無法使用",
       "unknown": "未知"
     },
+    "issuance_denied": "金鑰核發遭拒，可重新檢查",
+    "keyRejected": "目前的推理金鑰已遭拒",
+    "deviceRevoked": "裝置授權已失效",
+    "stale": "用量未知（資料已過期）",
+    "duration": "{{count}} 分鐘",
+    "resets": "重設於",
     "recheck": "重新檢查訂閱",
     "keyReady": "已有推理金鑰",
     "noKey": "暫無可用推理金鑰",

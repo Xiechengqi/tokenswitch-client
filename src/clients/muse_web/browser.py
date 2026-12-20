@@ -17,7 +17,7 @@ ORIGIN = "https://muse.ai"
 COOKIE_NAMES = {"hatch_sess", "hatch_gw", "hatch_vml"}
 MAX_MEDIA = 24 * 1024 * 1024
 BUBBLE = '[class*="hatch-agent-bubble-bg"]'
-STOP = '[data-testid="hatch-composer-stop-button"],button[aria-label="Stop"]'
+STOP = '[data-testid="hatch-composer-stop-button"],button[aria-label="Stop" i],button[aria-label^="Stop generating" i],button[aria-label^="停止"],button[data-testid="composer-stop-button"]'
 THREAD = re.compile(r"/thread/([a-zA-Z0-9_-]{1,160})")
 
 
@@ -141,33 +141,161 @@ def before_send(command, baseline):
             raise WebError(409, "Muse submission was not confirmed")
 
 
+def navigate(page, thread, timeout):
+    response = page.goto(ORIGIN + "/thread/" + (thread or "new"), wait_until="domcontentloaded", timeout=timeout)
+    if response and response.status in (401, 403, 429):
+        raise WebError(response.status, "Muse Web workspace navigation denied")
+    if urlsplit(page.url).path.rstrip("/") in ("/login", "/signin", "/sign-in"):
+        raise WebError(401, "Muse Web requires sign-in")
+
+
+def composer_ready(page):
+    # Check page readiness before selecting any files. Never navigate again
+    # after uploads start or when resuming a submitted job.
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+    for attempt in range(2):
+        if page.locator('input[type=password]:visible, [data-testid*="login-button"]:visible').count():
+            raise WebError(401, "Muse Web requires sign-in")
+        try:
+            page.wait_for_function(r"""() => {
+                const input=Array.from(document.querySelectorAll('textarea')).find(e=>e.getClientRects().length);
+                return input && !input.disabled && !input.readOnly &&
+                    !document.querySelector('[data-testid="hatch-connecting"]') &&
+                    !/(?:^|\n)(?:Connecting\.\.\.|Still sending|正在连接|正在連線)(?:\n|$)/i.test(document.body.innerText);
+            }""", timeout=15000)
+            return page.locator("textarea:visible").last
+        except BrowserTimeout:
+            if page.get_by_text(re.compile(r"^(?:Sign in|Log in|登录|登入)$", re.I)).count():
+                raise WebError(401, "Muse Web requires sign-in")
+            if attempt or thread_id(page) or page.locator(USER).count():
+                raise WebError(503, "Muse Web editor is unavailable")
+            if cancelled():
+                raise WebError(409, "Muse request cancelled")
+            navigate(page, None, 15000)
+
+
+def attachment_count(page):
+    return page.evaluate("""() => {
+        const box=Array.from(document.querySelectorAll('textarea')).filter(e=>e.getClientRects().length).at(-1);
+        const root=box?.closest('form,[data-testid="hatch-composer"]') || box?.parentElement?.parentElement || document.body;
+        const visible=sel=>Array.from(root.querySelectorAll(sel)).filter(e=>e.getClientRects().length);
+        if(visible('[data-upload-error],[data-upload-state=failed]').length) return -1;
+        if(visible('[aria-busy=true],[data-uploading=true],[role=progressbar],[data-upload-state=uploading]').length) return null;
+        return Math.max(visible('[data-testid*=upload-preview],[data-testid*=composer-attachment-preview]').length,
+            visible('button[aria-label*="Remove attachment" i],button[aria-label*="移除附件"],button[aria-label*="删除附件"]').length);
+    }""")
+
+
 def references(command, page):
     images = command.get("images") or ([command["image"]] if command.get("image") else [])
     files = [{"name": f"reference-{i}." + item["mime"].split("/")[1], "mimeType": item["mime"],
               "buffer": base64.b64decode(item["data"], validate=True)} for i, item in enumerate(images)]
-    if files:
-        upload = page.locator('input[type="file"]').first
-        if len(files) > 1 and not upload.evaluate("el => el.multiple"):
-            raise WebError(422, "Muse composer does not support multiple references")
-        upload.set_input_files(files)
-        page.wait_for_function("""count => {
-            const input=document.querySelector('input[type=file]');
-            const pending=document.querySelector('[aria-busy=true],[data-uploading=true],[role=progressbar]');
-            const previews=document.querySelectorAll('form img,[data-testid*=composer] img,[data-testid*=upload-preview]');
-            return !pending && (previews.length >= count || input?.files?.length===count);
-        }""", arg=len(files), timeout=30000)
-        page.wait_for_timeout(350)
-        page.locator('[data-uploading=true]:visible,[role=progressbar]:visible').first.wait_for(state="hidden", timeout=30000)
+    if not files:
+        return files
+    if attachment_count(page) != 0:
+        raise WebError(409, "Muse editor has unexpected prior attachments")
+    deadline = time.monotonic() + 45
+    for count, file in enumerate(files, 1):
+        page.locator('input[type="file"]').first.set_input_files([file], timeout=5000)
+        stable = 0
+        while time.monotonic() < deadline:
+            if cancelled():
+                raise WebError(409, "Muse upload cancelled")
+            mounted = attachment_count(page)
+            if mounted == -1:
+                raise WebError(422, "Muse reference upload failed")
+            stable = stable + 1 if mounted == count else 0
+            if stable >= 3:
+                break
+            page.wait_for_timeout(200)
+        else:
+            raise WebError(422, "Muse did not confirm all reference attachments")
     return files
+
+
+def media_diagnosis(text):
+    # Never send model-generated text in diagnostics. Explicit pending or
+    # recovered messages are insufficient evidence for a rejection.
+    text = " ".join(text.lower().split())[:2000]
+    if re.search(r"(?:still (?:generating|rendering)|generation in progress|正在(?:生成|渲染)|生成中)", text):
+        return None
+    if re.search(r"(?:额度|額度|quota|limit).{0,12}(?:已恢复|已恢復|restored|available again)", text):
+        return None
+    if re.search(r"(?:video|media|daily|rolling 24\s*h).{0,25}(?:quota|limit).{0,10}(?:exhausted|reached|exceeded|used up)|(?:视频|視頻|影片|媒体|媒體|滚动\s*24|滾動\s*24).{0,32}(?:额度|額度|配额|配額|限额|限額).{0,12}(?:用完|耗尽|耗盡|用盡|达到上限|達到上限|不足)", text):
+        return (429, "muse_media_quota_exhausted")
+    if re.search(r"service (?:is )?(?:busy|unavailable)|(?:服务|服務|系统|系統).{0,6}(?:繁忙|忙碌|暂不可用)", text):
+        return (503, "muse_media_busy")
+    if re.search(r"(?:could not|cannot|unable to|failed to|can't) (?:be )?(?:generate|create|provide|render)|(?:upload|generation|rendering) failed|(?:没有|无法|無法|不能|没|未能|不支持).{0,8}(?:生成|提供视频|提供影片)|(?:生成|上传|上傳|製作|渲染).{0,6}(?:失败|失敗|未成功)", text):
+        return (422, "muse_media_refused")
+    return None
+
+
+def viewer_asset(page, poster, baseline, thread):
+    # No existing modal or hidden earlier video may become the result.
+    dialog = page.locator('dialog[open]:visible,[role="dialog"]:visible,[aria-modal=true]:visible')
+    if dialog.count() or not poster.is_visible():
+        return None
+    source = poster.evaluate("""el => {
+        const wrapper=el.closest('[data-hatch-video-wrapper],[data-media-type=video],[data-testid*=presentation-video]');
+        if(!wrapper || el.closest('a,form,button[type=submit]'))return null;
+        return el.currentSrc||el.src||'';
+    }""")
+    if source is None or (source and fingerprint(source) in baseline["media"]):
+        return None
+    previous = page.locator("video").evaluate_all("els => els.map(e=>e.currentSrc||e.src).filter(Boolean)")
+    excluded = {**baseline, "media": baseline["media"] + [fingerprint(src) for src in previous]}
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+    try:
+        poster.click(timeout=1500)
+    except BrowserTimeout:
+        # The final video can replace or cover the poster between two polls.
+        # Never force the click through an overlay or re-submit the prompt.
+        return None
+    try:
+        for _ in range(12):
+            page.wait_for_timeout(250)
+            if thread_id(page) != thread or not owns_turn(page.locator(USER).all_inner_texts(),baseline):
+                return None
+            if cancelled():
+                raise WebError(409, "Muse media task cancelled")
+            video = dialog.locator("video")
+            if dialog.count() == 1 and video.count() == 1:
+                result = read_asset(video.first, True, excluded)
+                if result:
+                    return result
+        return None
+    finally:
+        if dialog.count():
+            page.keyboard.press("Escape")
+
+
+def turn_text(page, baseline):
+    # Keep every new assistant bubble following the last user message. Read
+    # them in a single snapshot so DOM re-rendering cannot mix two polls.
+    parts = page.locator(BUBBLE).evaluate_all("""(els,[sel,n])=>{
+        const user=Array.from(document.querySelectorAll(sel)).at(-1);
+        return els.slice(n).filter(el=>(!user||(user.compareDocumentPosition(el)&4))
+            && !el.closest('[role=status],[aria-hidden=true]') && el.getClientRects().length)
+            .map(el=>{
+                if (!el.querySelector('[role=status],[aria-hidden=true],[data-testid*=generation-status]'))
+                    return el.innerText.trim();
+                const copy=el.cloneNode(true);
+                copy.querySelectorAll('[role=status],[aria-hidden=true],[data-testid*=generation-status]').forEach(e=>e.remove());
+                return copy.textContent.trim();
+            }).filter(Boolean);
+    }""", [USER,baseline["messages"]])
+    return "\n\n".join(parts)
+
 
 
 def read_asset(media, is_video, baseline):
     candidate = media.evaluate("""el=>{
-        if (el.closest('video,[data-testid*=poster],[data-testid*=thumbnail-video],[data-media-type=video]') && el.tagName==='IMG') return null;
+        if (el.closest('video,[data-hatch-video-wrapper],[data-testid*=presentation-video],[data-testid*=poster],[data-testid*=thumbnail-video],[data-media-type=video]') && el.tagName==='IMG') return null;
         const original=el.dataset.originalSrc||el.dataset.originalUrl||el.closest('a[download]')?.href;
         const src=el.currentSrc||el.src;
         if (!original && (el.matches('[data-thumbnail=true]') || /[?&](?:thumbnail|thumb)=/.test(src))) return null;
-        return {src,url:original||src,durationMs:Number.isFinite(el.duration)&&el.duration>0?Math.round(el.duration*1000):null};
+        const measured=el.readyState>=1 && (!original || new URL(original,location.href).href===src);
+        return {src,url:original||src,durationMs:measured&&Number.isFinite(el.duration)&&el.duration>0?Math.round(el.duration*1000):null};
     }""")
     if not candidate or not candidate["url"] or any(fingerprint(candidate[k]) in baseline["media"] for k in ("src","url")):
         return None
@@ -218,7 +346,7 @@ def run(context, command):
     action, thread = command["action"], command.get("thread")
     if thread and (not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", thread) or thread == "new"):
         raise WebError(400, "Invalid Muse thread")
-    page.goto(ORIGIN + "/thread/" + (thread or "new"), wait_until="domcontentloaded", timeout=30000)
+    navigate(page, thread, 30000)
     if thread and thread_id(page) != thread:
         raise WebError(409, "Muse thread is no longer available")
     if action == "quota":
@@ -235,20 +363,26 @@ def run(context, command):
     if cancelled():
         raise WebError(409, "Muse media task cancelled")
     if not thread:
-        composer = page.locator("textarea:visible").last
-        composer.wait_for(timeout=30000)
+        composer = composer_ready(page)
         emit(ready=True)
         files = references(command, page)
         composer.fill(command["prompt"])
         send = page.locator('[data-testid="hatch-composer-send-button"]:visible,[data-testid="composer-send-button"]:visible')
-        if send.count():
+        use_button = send.count() > 0
+        if use_button:
             send.last.click(trial=True, timeout=15000)
+        elif files:
+            raise WebError(422, "Muse could not confirm attachment submission readiness")
         if cancelled():
             raise WebError(409, "Muse media task cancelled")
         baseline = checkpoint(page, command["prompt"], files)
+        if files and attachment_count(page) != len(files):
+            raise WebError(422, "Muse attachments changed before submission")
         before_send(command, baseline)
-        if send.count():
-            send.last.click(timeout=15000)
+        if cancelled() or (files and attachment_count(page) != len(files)):
+            raise WebError(409, "Muse submission interrupted")
+        if use_button:
+            send.last.click(timeout=2000)
         else:
             composer.press("Enter")
     else:
@@ -260,7 +394,7 @@ def run(context, command):
     first_byte = time.monotonic() + 60
     previous, stable, saved = "", 0, thread
     emitted, sequence = "", 0
-    candidate_since = None
+    candidate_since, next_viewer = None, 0
     while time.monotonic() < deadline:
         if cancelled():
             stop = page.locator(STOP).first
@@ -278,14 +412,20 @@ def run(context, command):
         # On reload, a second identical user prompt is a different turn.
         advanced = owns_turn(prompts, baseline)
         if not thread and saved and not prompts and baseline["users"] == 0:
+            # Some fresh pages do not echo the prompt. Never use this fallback
+            # for a recovered thread, refusal, quota or viewer interaction.
             advanced = True
-        busy = page.locator(STOP).first.is_visible()
+        busy = page.locator(f":is({STOP}):visible").count() > 0 or page.locator(
+            '[data-testid="hatch-generating"]:visible,[data-generation-state="pending"]:visible').count() > 0
+        if busy or not advanced:
+            stable = 0
+            candidate_since = None
         if advanced:
             replies = page.locator(BUBBLE)
             n = replies.count()
             fresh = n > baseline["messages"]
             if action == "text" and fresh:
-                text = replies.last.inner_text().strip()
+                text = turn_text(page, baseline)
                 if len(text.encode()) > 1024 * 1024:
                     raise WebError(502, "Muse reply exceeded the text limit")
                 if text and fingerprint(text) not in baseline["previous"]:
@@ -303,8 +443,11 @@ def run(context, command):
                 # Limit selection to the new assistant turn or its separate media presentation.
                 selector = "video" if action == "video" else "img"
                 targets = page.locator(MEDIA).all()
+                direct, posters = [], []
                 for target in reversed(targets):
-                    if not target.evaluate("(e,tag)=>e.tagName.toLowerCase()===tag", selector):
+                    matches = target.evaluate("(e,tag)=>e.tagName.toLowerCase()===tag", selector)
+                    if not matches and (action != "video" or not prompts or not target.evaluate(
+                            "e=>!!e.closest('[data-hatch-video-wrapper],[data-media-type=video],[data-testid*=presentation-video]')")):
                         continue
                     if not target.evaluate("""(e,[bubble,user,count])=>{
                         const owner=e.closest(bubble);
@@ -315,13 +458,29 @@ def run(context, command):
                         return !!lastUser && !e.closest('[class*="group/msg"]');
                     }""", [BUBBLE, USER, baseline["messages"]]):
                         continue
-                    if candidate_since is None:
-                        candidate_since = time.monotonic()
-                    if time.monotonic() - candidate_since < 0.75:
-                        break
-                    result = read_asset(target, action == "video", baseline)
-                    if result:
-                        return result
+                    (direct if matches else posters).append(target)
+                if direct or posters:
+                    candidate_since = candidate_since or time.monotonic()
+                    if time.monotonic() - candidate_since >= 0.75:
+                        for target in direct:
+                            result = read_asset(target, action == "video", baseline)
+                            if result:
+                                return result
+                        if posters and time.monotonic() >= next_viewer:
+                            for poster in posters[:4]:
+                                result = viewer_asset(page, poster, baseline, saved)
+                                if result:
+                                    return result
+                            next_viewer = time.monotonic() + 10
+                if prompts and fresh and not direct and not posters:
+                    message = turn_text(page, baseline)
+                    failure = media_diagnosis(message) if fingerprint(message) not in baseline["previous"] else None
+                    stable = stable + 1 if failure and message == previous else 0
+                    previous = message
+                    if failure and stable >= 5:
+                        raise WebError(*failure)
+                else:
+                    stable = 0
         if action == "text" and not previous and time.monotonic() > first_byte:
             raise WebError(504, "Muse Web did not begin a new reply")
         page.wait_for_timeout(300 if action == "text" else 500)

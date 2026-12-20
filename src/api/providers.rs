@@ -3726,10 +3726,7 @@ pub(in crate::api) async fn fetch_provider_catalog(
         let ids: Vec<_> = if web {
             crate::domain::muse::WEB_MODELS.to_vec()
         } else {
-            crate::domain::muse::CODE_MODELS
-                .iter()
-                .map(|m| m.id)
-                .collect()
+            crate::domain::muse::code_catalog(&execution.plan.model_policy)
         };
         let account =
             if let Some((kind, id, generation)) = execution.managed_account_identity_target() {
@@ -3746,11 +3743,19 @@ pub(in crate::api) async fn fetch_provider_catalog(
                 .as_ref()
                 .and_then(|a| crate::domain::muse::model_observation(a, id, now))
         };
-        let models = ids.iter().copied().filter(|id|fixed.is_none_or(|fixed| fixed==*id)
+        let models = ids.into_iter().filter(|id|fixed.is_none_or(|fixed| fixed==*id)
             && proxy::ProxyError::check_requested_model(&execution.plan.model_policy,Some(id)).is_ok()
-            && observed(id)!=Some(crate::domain::accounts::capability_evidence::AccountCapabilityObservationState::Unsupported))
-            .map(|id| FetchedProviderModel {id:id.into(),upstream_model:id.into(),display_name:None,
-                raw:json!({"id":id,"accountObservation":observed(id),"capabilities":{"tools":!web,"supportsImages":!web},"metadata":{"muse-code":crate::domain::muse::code_model(id).map(|m|m.metadata())}})}).collect();
+            && account.as_ref().is_none_or(|a|crate::domain::muse::available(a,id,now)))
+            .map(|id| {
+                let metadata=if web {
+                    json!({"muse-web":{"routing":"automatic","input":["text","image"],
+                        "imageModels":["muse-image","muse-image-2.0"],"videoModels":["muse-video","muse-video-2.0"]}})
+                }else{json!({"muse-code":crate::domain::muse::code_metadata(id)})};
+                let known=crate::domain::muse::code_model(id).is_some();
+                FetchedProviderModel {id:id.into(),upstream_model:id.into(),display_name:None,
+                    raw:json!({"id":id,"accountObservation":observed(id),"metadata":metadata,"capabilities":{
+                        "tools":known,"supportsImages":web||known,"imageGeneration":web,"videoGeneration":web}})}
+            }).collect();
         return Ok(ProviderModelsFetchResult {
             url: "local://muse/catalog".into(),
             source: Some("muse_reference_catalog".into()),

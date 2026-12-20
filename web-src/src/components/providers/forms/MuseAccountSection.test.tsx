@@ -51,6 +51,24 @@ describe("Muse account details", () => {
     }
   });
 
+  it("distinguishes a rejected key and stale weekly observation from a fresh short window", async () => {
+    mocks.account = {
+      id: "code", provider: "muse_oauth", authIdentityGeneration: 4,
+      entitlementStatus: "issuance_denied",
+      museCredentials: { canReissue: true, canInfer: false, keyRejected: true },
+      museQuota: { tiers: [
+        { name: "weekly", utilization: 93, observedAtMs: 1000, stale: true },
+        { name: "window", utilization: 0, observedAtMs: 5000, resetsAt: 9000, windowDurationMins: 15 },
+      ] },
+    };
+    await act(async () => root.render(<MuseAccountSection provider="muse_oauth" showLoggedInAccounts />));
+    for (const text of ["muse.recheck", "muse.keyRejected", "muse.weekly muse.stale", "muse.window 0%", "muse.duration", "muse.resets"]) {
+      expect(container.textContent).toContain(text);
+    }
+    expect(container.textContent).not.toContain("93%");
+    expect(container.textContent?.match(/muse.observed/g)).toHaveLength(2);
+  });
+
   it("rechecks the selected grant and never sends a device credential to the browser API", async () => {
     mocks.account = {
       id: "code",

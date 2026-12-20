@@ -334,6 +334,12 @@
       "unavailable": "不可用",
       "unknown": "未知"
     },
+    "issuance_denied": "密钥签发被拒绝，可重新检查",
+    "keyRejected": "当前推理密钥已被拒绝",
+    "deviceRevoked": "设备授权已失效",
+    "stale": "用量未知（数据已过期）",
+    "duration": "{{count}} 分钟",
+    "resets": "重置于",
     "recheck": "重新检查订阅",
     "keyReady": "已有推理密钥",
     "noKey": "暂无可用推理密钥",

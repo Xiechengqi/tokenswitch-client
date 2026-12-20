@@ -48,29 +48,24 @@ pub(crate) async fn forward(
         &state.account_in_flight.snapshot(),
     )?;
     let now = current_time_ms() as i64;
-    let visible = crate::domain::muse::CODE_MODELS
-        .iter()
-        .filter(|m| {
-            let allowed = match &execution.plan.model_policy {
-                crate::domain::providers::runtime::RuntimeModelPolicy::Single {
-                    upstream_model,
-                } => upstream_model == m.id,
-                policy => ProxyError::check_requested_model(policy, Some(m.id)).is_ok(),
-            };
-            allowed && crate::domain::muse::available(&account, m.id, now)
-        })
+    let visible = crate::domain::muse::code_catalog(&execution.plan.model_policy)
+        .into_iter()
+        .filter(|id| crate::domain::muse::available(&account, id, now))
         .collect::<Vec<_>>();
     if action == "models" {
-        let rows = visible.iter().map(|m|json!({"id":m.id,"object":"model","owned_by":"meta","metadata":{"muse-code":m.metadata()}})).collect::<Vec<_>>();
+        let rows = visible
+            .iter()
+            .map(|id| {
+                json!({"id":id,"object":"model","owned_by":"meta",
+            "metadata":{"muse-code":crate::domain::muse::code_metadata(id)}})
+            })
+            .collect::<Vec<_>>();
         return Ok(axum::Json(json!({"object":"list","data":rows})).into_response());
     }
-    let model = visible
-        .first()
-        .ok_or_else(|| ProxyError {
-            status: StatusCode::FORBIDDEN,
-            message: "No permitted Muse model".into(),
-        })?
-        .id;
+    let model = visible.first().copied().ok_or_else(|| ProxyError {
+        status: StatusCode::FORBIDDEN,
+        message: "No permitted Muse model".into(),
+    })?;
     if body.len() > 64 * 1024 {
         return Err(ProxyError::bad_request(
             "Muse utility request exceeds 64 KiB",
@@ -142,7 +137,7 @@ pub(crate) async fn forward(
         let token = account
             .access_token
             .as_deref()
-            .filter(|s| !s.starts_with("dca:"))
+            .filter(|_| crate::domain::muse::can_infer(&account))
             .ok_or_else(|| ProxyError::unauthorized("Muse inference key unavailable"))?;
         let mut attempt = if payload.is_some() {
             super::super::value_metering::admit(&state, &execution, &ctx, model, &charge).await?
@@ -162,7 +157,7 @@ pub(crate) async fn forward(
         };
         super::super::value_metering::mark_sent(&attempt);
         let started = Instant::now();
-        let response = request
+        let mut response = request
             .bearer_auth(token)
             .timeout(execution.request_timeout())
             .send()
@@ -170,10 +165,30 @@ pub(crate) async fn forward(
         let status = response
             .as_ref()
             .map_or(StatusCode::BAD_GATEWAY, |r| r.status());
-        if let Some(guard) = &attempt {
+        let mut failure = None;
+        let mut usage = TokenUsage::default();
+        if let Ok(reply) = &mut response {
+            if !status.is_success() && !(action == "config" && status == StatusCode::NOT_MODIFIED) {
+                use super::super::muse::{FailureEvidence, ModelObservation};
+                let (error, receipt, evidence) = ModelObservation {
+                    state: state.clone(),
+                    account: account.clone(),
+                    model: String::new(),
+                }
+                .http_failure(reply)
+                .await;
+                failure = Some(error);
+                usage = crate::domain::usage::store::usage_from_json(&receipt);
+                ctx.failure_kind = evidence.map(|e| match e {
+                    FailureEvidence::Usage => "muse_response_failed".into(),
+                    FailureEvidence::Unknown => "upstream_outcome_unknown".into(),
+                });
+            }
+        }
+        if let Some(guard) = attempt.as_ref().filter(|_| ctx.failure_kind.is_none()) {
             guard.mark_upstream_status(status.as_u16());
         }
-        if status == StatusCode::UNAUTHORIZED && retry == 0 {
+        if status == StatusCode::UNAUTHORIZED && retry == 0 && ctx.failure_kind.is_none() {
             super::super::value_metering::authentication_rejected(&mut attempt).await;
             renew_muse_key_after_unauthorized(&state, &execution, Some(share), Some(token)).await?;
             let live = revalidate_execution_before_account_lease(
@@ -232,26 +247,7 @@ pub(crate) async fn forward(
         let reply = async {
             let mut response = response
                 .map_err(|_| ProxyError::bad_gateway("Muse utility service is unreachable"))?;
-            if !status.is_success() {
-                let bytes =
-                    crate::infra::http::read_response_body_limited(&mut response, 128 * 1024)
-                        .await
-                        .unwrap_or_default();
-                let doc = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                let failure = super::super::muse::ModelObservation {
-                    state: state.clone(),
-                    account: account.clone(),
-                    model: String::new(),
-                }
-                .error(
-                    &doc,
-                    Some(status.as_u16()),
-                    response
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|h| h.to_str().ok()),
-                )
-                .await;
+            if let Some(failure) = failure {
                 if let Some(delay) = failure.retry {
                     output_headers.insert("retry-after", delay.into());
                 }
@@ -293,10 +289,11 @@ pub(crate) async fn forward(
                 started.elapsed().as_millis(),
                 UsageModelMetadata {
                     model: Some(model.into()),
-                    actual_model: Some(model.into()),
+                    // Utility endpoints do not report an inference model.
+                    actual_model: None,
                     ..Default::default()
                 },
-                TokenUsage::default(),
+                usage,
                 ctx.clone(),
             )
             .await;

@@ -3865,7 +3865,9 @@ pub(in crate::api) fn map_managed_auth_account(
     if account.provider_type == ProviderType::MuseOAuth {
         let now = crate::infra::time::now_ms() as i64;
         summary["museCredentials"] = json!({
-            "canInfer":!account.needs_relogin && account.access_token.as_deref().is_some_and(|s|!s.trim().is_empty() && !s.starts_with("dca:")),
+            "canInfer":crate::domain::muse::can_infer(account),
+            "keyRejected":crate::domain::muse::key_rejected(account),
+            "deviceRevoked":account.profile.as_ref().is_some_and(|p|p["deviceRevoked"]==true),
             "canReissue":!account.needs_relogin && crate::clients::oauth::muse::can_mint(account,now),
             "expiresAtMs":crate::clients::oauth::muse::device_expiry(account),
             "issuanceFailed":account.last_refresh_error.is_some()
@@ -3880,7 +3882,14 @@ pub(in crate::api) fn map_managed_auth_account(
             q.tiers
                 .iter()
                 .filter(|t| matches!(t.name.as_str(), "weekly" | "window"))
-                .map(|t| json!({"name":t.name,"utilization":t.utilization,"resetsAt":t.resets_at}))
+                .map(|t| {
+                    let info=q.extra_usage.as_ref().unwrap_or(&Value::Null);
+                    let code=account.provider_type==ProviderType::MuseOAuth;
+                    let observed=if code {info[&t.name]["observedAtMs"].as_i64()}else{account.quota_refreshed_at};
+                    let stale=code && crate::domain::muse::window_stale(&t.name,t.resets_at,info,crate::infra::time::now_ms() as i64);
+                    json!({"name":t.name,"utilization":if stale {None}else{t.utilization},"resetsAt":t.resets_at,
+                        "observedAtMs":observed,"stale":stale,"windowDurationMins":info[&t.name]["windowDurationMins"].as_u64()})
+                })
                 .collect::<Vec<_>>()
         });
         let extra=quota.as_ref().and_then(|q|q.extra_usage.as_ref()).map(|v|json!({
