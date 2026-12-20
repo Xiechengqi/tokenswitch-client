@@ -143,10 +143,15 @@ impl CooldownBook {
                 .as_secs()
                 .saturating_add(1)
                 .min(86400);
-            return Err(ProxyError::rate_limited(format!(
+            let mut message = format!(
                 "OpenCode Zen public lane is cooling down; category=local_cooldown; scope={}; cause={}; source_request_ref={}; upstream_request_ref={}",
                 entry.scope.label(), entry.cause, request_ref(&entry.request_id), request_ref(&entry.upstream_request_id),
-            ), seconds));
+            );
+            if entry.scope == CooldownScope::RequestProfile {
+                message.push_str("; ");
+                message.push_str(super::errors::GATE_GUIDANCE);
+            }
+            return Err(ProxyError::rate_limited(message, seconds));
         }
         Ok(())
     }

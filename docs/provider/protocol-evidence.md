@@ -1,5 +1,13 @@
 # Protocol evidence policy
 
+## 2026-12-20 · Zen 免费通道请求限制与 Chat 流校验
+
+- 测试 Share 的 Client 已上报 `bcf154f1`，两种协议均固定为 `deepseek-v4.1-flash-free`。同一时间窗内，精简 Responses 请求两次成功。Codex CLI 0.169.0 两次都已适配默认缓存搜索，实际收到 Zen 的 HTTP 429 和 `free_lane_gate`，Retry-After 分别为 4168 秒、4366 秒。未重放受限请求。
+- 三个请求体摘要一致的 Messages 请求都收到上游 HTTP 200。第一次完成，后两次在下发首段内容前因 Chat choice 或 delta 校验失败返回 502。日志没有原始帧，无法确定具体字段。该批请求的客户端族为 other，不能认定是 Claude Code 的复测结果。
+- 只读核对 `zen-gate@58fa1b7bd986` 的 `internal/lane/stream.go` 中 `decodeChat` 对 delta 和完整 message 的读取。用本地构造的 SSE 验证单条完整消息、可选字段为空和仅携带结束信息的分片。仍校验唯一响应、工具身份、终态和 EOF。未把合成样例当作线上原始响应，真实验收为 `live_pending`。
+- 隔离 Codex CLI 0.169.0 与模拟 429 端点的对照表明，CLI 在 `retryable=false` 和长 Retry-After 下仍会等待重连。在仅用于验证的提供商配置中设置 `stream_max_retries=0` 后，一次生成尝试即可得到包含状态和请求 ID 的失败终态。此项不影响上游准入。
+- 新版 Client、隔离 Router、Validator 与真实两款 CLI 通过受控 HTTPS 上游复核。基础和工具场景使用 SSE 完整消息，续聊使用空角色、null 索引和仅结束的空增量。原始和推荐配置在关闭和开启 HTTP 记录时合计 24 项通过。另测模拟 429，推荐验证只发送一次，保留终态 ID，后两项未启动。
+
 ## 2026-12-20 · OpenCode Zen 固定 Chat 模型的 CLI 默认参数
 
 - 只读核对 `zen-gate@58fa1b7bd986` 的 `internal/agents/codex.go`、`internal/gateway/openai.go`、`internal/gateway/anthropic.go`。参考模型目录发布、工具定义与推理档位处理。保留本仓绑定、免费模型准入、历史校验和单公开通道。参考仓库不参与构建、测试和运行。

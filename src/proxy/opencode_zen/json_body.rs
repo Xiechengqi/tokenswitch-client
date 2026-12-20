@@ -4,6 +4,34 @@ use super::{validate_json, ZenWire};
 use crate::proxy::ProxyError;
 use serde_json::{json, Value};
 
+// Also used for an SSE data frame carrying a complete Chat document. Only
+// the bare JSON transport may supply a synthetic [DONE] at verified EOF.
+pub(super) fn chat_chunk(mut doc: Value) -> Result<Value, ProxyError> {
+    validate_json(&doc, ZenWire::Chat)?;
+    let invalid = || ProxyError::bad_gateway("OpenCode Zen invalid JSON response");
+    let choice = &mut doc["choices"][0];
+    if !choice["index"].is_null() && choice["index"].as_u64() != Some(0) {
+        return Err(invalid());
+    }
+    let mut message = choice["message"].take();
+    if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        for (i, call) in calls.iter_mut().enumerate() {
+            if !call["index"].is_null() && call["index"].as_u64() != Some(i as u64) {
+                return Err(invalid());
+            }
+            call["index"] = i.into();
+        }
+    }
+    let mut chunk = json!({"id":doc["id"],"object":"chat.completion.chunk","model":doc["model"],
+        "choices":[{"index":0,"delta":message,"finish_reason":doc["choices"][0]["finish_reason"]}]});
+    for key in ["usage", "created", "service_tier", "system_fingerprint"] {
+        if let Some(v) = doc.get_mut(key) {
+            chunk[key] = v.take();
+        }
+    }
+    Ok(chunk)
+}
+
 pub(super) fn events(mut doc: Value, wire: ZenWire) -> Result<Vec<u8>, ProxyError> {
     let invalid = || ProxyError::bad_gateway("OpenCode Zen invalid JSON response");
     let mut data = Vec::new();
@@ -21,30 +49,13 @@ pub(super) fn events(mut doc: Value, wire: ZenWire) -> Result<Vec<u8>, ProxyErro
         return Ok(data);
     }
     super::usage::Counters::default().normalize(wire, &mut doc)?;
-    validate_json(&doc, wire)?;
     match wire {
         ZenWire::Chat => {
-            let choice = &mut doc["choices"][0];
-            if choice.get("index").is_some_and(|i| i != 0) {
-                return Err(invalid());
-            }
-            let mut message = choice["message"].take();
-            if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                for (i, call) in calls.iter_mut().enumerate() {
-                    call["index"] = i.into()
-                }
-            }
-            let mut chunk = json!({"id":doc["id"],"object":"chat.completion.chunk","model":doc["model"],
-                "choices":[{"index":0,"delta":message,"finish_reason":doc["choices"][0]["finish_reason"]}]});
-            for key in ["usage", "created", "service_tier", "system_fingerprint"] {
-                if let Some(v) = doc.get(key) {
-                    chunk[key] = v.clone()
-                }
-            }
-            push(chunk)?;
+            push(chat_chunk(doc)?)?;
             data.extend_from_slice(b"data: [DONE]\n\n");
         }
         ZenWire::Messages => {
+            validate_json(&doc, wire)?;
             let mut start = doc.clone();
             start["content"] = json!([]);
             start["stop_reason"] = Value::Null;
@@ -93,6 +104,7 @@ pub(super) fn events(mut doc: Value, wire: ZenWire) -> Result<Vec<u8>, ProxyErro
             push(json!({"type":"message_stop"}))?;
         }
         ZenWire::Responses => {
+            validate_json(&doc, wire)?;
             let mut start = doc.clone();
             start["output"] = json!([]);
             start["status"] = json!("in_progress");

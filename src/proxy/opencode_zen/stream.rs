@@ -177,6 +177,81 @@ fn map_plain_reasoning(delta: &mut Value, field: Option<super::catalog::PlainRea
     }
 }
 
+// Some Chat serializers send null placeholders, or put one complete
+// assistant message in an SSE event. Keep strict choice identity and let
+// the regular meter, tool checks and [DONE] + EOF handling see one delta.
+fn normalize_chat_choice(value: &mut Value, allow_message: bool) -> Result<(), ProxyError> {
+    let invalid = |reason: &'static str| {
+        ProxyError::bad_gateway(format!(
+            "OpenCode Zen invalid single Chat choice or delta; reason={reason}"
+        ))
+    };
+    let choices = value["choices"]
+        .as_array()
+        .ok_or_else(|| ProxyError::bad_gateway("OpenCode Zen missing Chat choices"))?;
+    let choice = match choices.as_slice() {
+        [] => return Ok(()),
+        [choice] if choice.is_object() => choice,
+        [_] => return Err(invalid("choice_type")),
+        _ => return Err(invalid("choice_count")),
+    };
+    if !choice["index"].is_null() && choice["index"].as_u64() != Some(0) {
+        return Err(invalid("choice_index"));
+    }
+    if !choice["message"].is_null() {
+        if !allow_message || !choice["delta"].is_null() {
+            return Err(invalid("message_conflict"));
+        }
+        *value =
+            super::json_body::chat_chunk(value.take()).map_err(|_| invalid("message_schema"))?;
+    }
+    let choice = &mut value["choices"][0];
+    if choice.get("index").is_some_and(Value::is_null) {
+        choice["index"] = Value::from(0);
+    }
+    if choice["delta"].is_null() {
+        // Never discard a payload that sits beside a missing delta.
+        if !choice["finish_reason"].is_string()
+            || !choice.as_object().is_some_and(|fields| {
+                fields.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "index" | "delta" | "message" | "logprobs" | "finish_reason"
+                    )
+                })
+            })
+        {
+            return Err(invalid("delta_missing"));
+        }
+        choice["delta"] = serde_json::json!({});
+    }
+    if choice["finish_reason"] == "function_call" {
+        return Err(invalid("legacy_function"));
+    }
+    let delta = choice["delta"]
+        .as_object_mut()
+        .ok_or_else(|| invalid("delta_type"))?;
+    if let Some(role) = delta.get("role") {
+        if role.is_null() || role == "" {
+            delta.remove("role");
+        } else if role != "assistant" {
+            return Err(invalid("delta_role"));
+        }
+    }
+    if delta.get("function_call").is_some_and(|v| !v.is_null()) {
+        return Err(invalid("legacy_function"));
+    }
+    for (key, reason) in [("content", "delta_content"), ("refusal", "delta_refusal")] {
+        if delta
+            .get(key)
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            return Err(invalid(reason));
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::proxy) struct ZenStream {
     wire: ZenWire,
     pending: Vec<u8>,
@@ -554,27 +629,7 @@ impl ZenStream {
         super::validation::stream_usage(&value)?;
         match self.wire {
             ZenWire::Chat => {
-                let choices = value["choices"]
-                    .as_array()
-                    .ok_or_else(|| ProxyError::bad_gateway("OpenCode Zen missing Chat choices"))?;
-                if choices.len() > 1
-                    || choices.first().is_some_and(|c| {
-                        c.get("index").is_some_and(|i| i.as_u64() != Some(0))
-                            || !c["delta"].is_object()
-                            || c["delta"].get("role").is_some_and(|v| v != "assistant")
-                            || !c["delta"]["function_call"].is_null()
-                            || c["finish_reason"] == "function_call"
-                            || ["content", "refusal"].iter().any(|k| {
-                                c["delta"]
-                                    .get(k)
-                                    .is_some_and(|v| !v.is_null() && !v.is_string())
-                            })
-                    })
-                {
-                    return Err(ProxyError::bad_gateway(
-                        "OpenCode Zen invalid single Chat choice or delta",
-                    ));
-                }
+                normalize_chat_choice(&mut value, !self.semantic && self.finish_reason.is_none())?;
                 if let Some(delta) = value.pointer_mut("/choices/0/delta") {
                     if let Some(calls) = delta.get_mut("tool_calls").filter(|v| !v.is_null()) {
                         for call in calls.as_array_mut().ok_or_else(|| {
@@ -610,14 +665,6 @@ impl ZenStream {
                         }
                         fields.insert("reasoning_content".into(), text);
                     }
-                }
-                if value
-                    .pointer("/choices/0/delta/function_call")
-                    .is_some_and(|v| !v.is_null())
-                {
-                    return Err(ProxyError::bad_gateway(
-                        "OpenCode Zen returned an unsupported legacy function delta",
-                    ));
                 }
                 if self.done {
                     return Err(ProxyError::bad_gateway("OpenCode Zen data after [DONE]"));
@@ -879,6 +926,101 @@ mod tests {
     }
     fn frame(value: Value) -> String {
         format!("data: {value}\n\n")
+    }
+
+    #[test]
+    fn zen_chat_compatible_frames_preserve_single_output_and_terminal() {
+        let full = json!({"id":"c","object":"chat.completion","model":"chat-free","choices":[
+            {"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}
+        ],"usage":{"prompt_tokens":2,"completion_tokens":1}});
+        let fragments = [
+            frame(json!({"id":"c","model":"chat-free","choices":[{"index":null,"delta":{"role":null,"content":"hel"}}]})),
+            frame(json!({"choices":[{"index":0,"delta":{"role":"","content":"lo"}}]})),
+            frame(json!({"choices":[{"index":0,"delta":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}})),
+        ].concat();
+        for body in [frame(full), fragments] {
+            for route in [
+                ProxyRoute::ClaudeMessages,
+                ProxyRoute::CodexResponses,
+                ProxyRoute::CodexChatCompletions,
+            ] {
+                let mut stream = decoder(ZenWire::Chat, route);
+                let mut aggregate = decoder(ZenWire::Chat, route).with_aggregation();
+                let mut bytes = Vec::new();
+                for byte in format!("{body}data: [DONE]\n\n").bytes() {
+                    bytes.extend_from_slice(&stream.push(&[byte]).unwrap());
+                    assert!(aggregate.push(&[byte]).unwrap().is_empty());
+                }
+                let terminal = match route {
+                    ProxyRoute::ClaudeMessages => "\"type\":\"message_stop\"",
+                    ProxyRoute::CodexResponses => "\"type\":\"response.completed\"",
+                    _ => "[DONE]",
+                };
+                assert!(!String::from_utf8_lossy(&bytes).contains(terminal));
+                bytes.extend_from_slice(&stream.finish().unwrap());
+                let text = String::from_utf8(bytes).unwrap();
+                assert_eq!(text.matches(terminal).count(), 1);
+                assert!(text.contains("hel") && text.contains("lo"));
+                let doc = aggregate.finish_document().unwrap();
+                validate_json(&doc, ZenWire::Chat).unwrap();
+                assert_eq!(doc["choices"][0]["message"]["content"], "hello");
+                assert_eq!(doc["usage"]["completion_tokens"], 1);
+            }
+        }
+    }
+
+    #[test]
+    fn zen_chat_compatible_frames_do_not_hide_ambiguous_or_missing_output() {
+        let make = || decoder(ZenWire::Chat, ProxyRoute::ClaudeMessages);
+        let complete = json!({"index":0,"message":{"role":"assistant","content":"private"},"finish_reason":"stop"});
+        let envelope =
+            |choices: Value| frame(json!({"id":"c","model":"chat-free","choices":choices}));
+        for (choices, reason) in [
+            (json!([complete, complete]), "choice_count"),
+            (
+                json!([{"index":1,"delta":{"content":"private"}}]),
+                "choice_index",
+            ),
+            (json!([{"delta":{"role":"private"}}]), "delta_role"),
+            (json!([{"delta":{"content":["private"]}}]), "delta_content"),
+            (json!([{"delta":{"refusal":true}}]), "delta_refusal"),
+            (json!([{"delta":null}]), "delta_missing"),
+            (
+                json!([{"delta":"private","finish_reason":"stop"}]),
+                "delta_type",
+            ),
+            (
+                json!([{"delta":null,"finish_reason":"stop","content":"private"}]),
+                "delta_missing",
+            ),
+            (
+                json!([{"delta":{},"message":{"role":"assistant","content":"private"},"finish_reason":"stop"}]),
+                "message_conflict",
+            ),
+            (
+                json!([{"message":{"role":"user","content":"private"},"finish_reason":"stop"}]),
+                "message_schema",
+            ),
+            (json!([{"delta":{"function_call":{}}}]), "legacy_function"),
+        ] {
+            let err = make().push(envelope(choices).as_bytes()).unwrap_err();
+            assert_eq!(err.status, 502);
+            assert!(err.message.ends_with(reason), "{err:?}");
+            assert!(!err.message.contains("private"));
+        }
+        let full = envelope(json!([complete]));
+        let mut d = make();
+        d.push(full.as_bytes()).unwrap();
+        assert!(d.finish().is_err());
+        let mut d = make();
+        d.push(envelope(json!([{"delta":{"content":"first"}}])).as_bytes())
+            .unwrap();
+        assert!(d.push(full.as_bytes()).is_err());
+        let mut d = make();
+        d.push(envelope(json!([{"delta":null,"finish_reason":"stop"}])).as_bytes())
+            .unwrap();
+        d.push(b"data: [DONE]\n\n").unwrap();
+        assert!(d.finish().is_err());
     }
 
     #[test]

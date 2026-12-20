@@ -1216,6 +1216,7 @@ async fn opencode_zen_explicit_request_gate_is_typed_and_generic_quota_stays_sha
         assert!(failure.error.client_message().contains("reviewed-ray"));
         assert!(!failure.error.message.contains("do-not-leak"));
         assert_eq!(failure.error.client_message().contains("category=free_lane_gate"),scope==CooldownScope::RequestProfile);
+        assert_eq!(failure.error.retryable(),scope!=CooldownScope::RequestProfile);
     }
 }
 
@@ -1261,11 +1262,15 @@ async fn opencode_zen_request_gate_does_not_poison_other_profiles_or_replay_gene
             Err(error) => {
                 assert_eq!(error.status, status);
                 if index == 1 {
+                    assert!(!error.retryable());
+                    assert_eq!(error.status, 429);
+                    assert!(error.retry_after_seconds().is_some());
                     assert!(error.client_message().contains("scope=request_profile"));
                     assert!(error.client_message().contains("source_request_ref="));
                     assert!(error.client_message().contains("upstream_request_ref="));
                 }
                 if index == 4 {
+                    assert!(error.retryable());
                     assert!(error.client_message().contains("scope=model"));
                 }
             }

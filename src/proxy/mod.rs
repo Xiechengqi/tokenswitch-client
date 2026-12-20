@@ -862,6 +862,11 @@ impl ProxyError {
 
     pub fn retryable(&self) -> bool {
         let message = self.message_without_retry_metadata();
+        if self.status == axum::http::StatusCode::TOO_MANY_REQUESTS
+            && opencode_zen::errors::is_free_lane_gate(message)
+        {
+            return false;
+        }
         if crate::domain::sharing::capabilities::CapabilityRejection::from_message(message)
             .is_some()
         {

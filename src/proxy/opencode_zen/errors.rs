@@ -3,6 +3,17 @@ use crate::proxy::ProxyError;
 use http::{HeaderMap, StatusCode};
 use serde_json::Value;
 
+pub(super) const GATE_GUIDANCE: &str =
+    "Zen requires OpenCode for this free-model request. Do not retry it automatically.";
+
+// The upstream refusal and its local cooldown carry the same instruction.
+// A normal 429, even with a long Retry-After, remains a transient limit.
+pub(in crate::proxy) fn is_free_lane_gate(message: &str) -> bool {
+    (message.starts_with("OpenCode Zen upstream request_gate: ")
+        && message.contains("; category=free_lane_gate;"))
+        || message.starts_with("OpenCode Zen public lane is cooling down; category=local_cooldown; scope=request_profile; cause=free_lane_gate;")
+}
+
 pub(in crate::proxy) struct UpstreamFailure {
     pub(in crate::proxy) error: ProxyError,
     pub(in crate::proxy) scope: CooldownScope,
@@ -129,6 +140,10 @@ impl ResponseHints {
         }
         if let Some(category) = category {
             message.push_str(&format!("; category={category}"));
+        }
+        if request_gate {
+            message.push_str("; ");
+            message.push_str(GATE_GUIDANCE);
         }
         if let Some(seconds) = self.retry_after {
             message = format!("{}{seconds}]{message}", ProxyError::RETRY_AFTER_PREFIX);
