@@ -161,13 +161,36 @@ pub(crate) async fn codex_image_models(
 
 // A provider diagnostic pins its saved account and model policy. No Share,
 // fake grant or health-check exemption participates in this invocation.
-pub(crate) async fn codex_image_probe(
+#[cfg(test)]
+async fn codex_image_probe(
     state: ServerState,
-    mut execution: ProviderExecution,
+    execution: ProviderExecution,
     mode: &str,
     chat_model: Option<&str>,
     run: bool,
 ) -> Result<Value, ProxyError> {
+    codex_image_probe_for_model(
+        state,
+        execution,
+        mode,
+        chat_model,
+        CODEX_IMAGES_DEFAULT_TOOL_MODEL,
+        run,
+    )
+    .await
+}
+
+pub(crate) async fn codex_image_probe_for_model(
+    state: ServerState,
+    mut execution: ProviderExecution,
+    mode: &str,
+    chat_model: Option<&str>,
+    image_model: &str,
+    run: bool,
+) -> Result<Value, ProxyError> {
+    if !crate::domain::usage::image::image_supported(image_model, false, true) {
+        return Err(ProxyError::bad_request("image_test_invalid_model"));
+    }
     let policy = crate::domain::usage::image::CodexImagePolicy::from_plan(&execution.plan)
         .ok_or_else(|| ProxyError::bad_request("Codex OAuth provider required"))?;
     let chat = mode == "chat";
@@ -189,7 +212,7 @@ pub(crate) async fn codex_image_probe(
         super::codex_hosted_images::now_ms() as u128,
     )?;
     let model = if direct {
-        "gpt-image-2"
+        image_model
     } else if chat {
         let id = codex_probe_chat_model(&execution, chat_model)?;
         let listed = super::codex_models::image_chat_models(&execution.runtime_stored_view())
@@ -217,7 +240,7 @@ pub(crate) async fn codex_image_probe(
     } else {
         CodexImageOperation::ResponsesGeneration
     };
-    let mut dims = vec![model.as_str(), "gpt-image-2"];
+    let mut dims = vec![model.as_str(), image_model];
     if chat {
         dims.push("generate");
     }
@@ -225,7 +248,7 @@ pub(crate) async fn codex_image_probe(
     let scope = CodexImageScope::new(&execution.plan, &accounts, operation, &dims);
     let mut result = json!({
         "model":model, "mode":mode, "active":chat||policy.api==mode,
-        "imageModel":"gpt-image-2", "requestedSize":"1024x1024", "quality":"medium"
+        "imageModel":image_model, "requestedSize":"1024x1024", "quality":"medium"
     });
     let add_evidence =
         |result: &mut Value, accounts: &crate::domain::accounts::store::AccountStore| {
@@ -265,7 +288,7 @@ pub(crate) async fn codex_image_probe(
             "model": model,
             "messages": [{"role":"user","content":prompt}],
             "tools": [{
-                "type":"image_generation", "model":"gpt-image-2", "action":"generate",
+                "type":"image_generation", "model":image_model, "action":"generate",
                 "size":"1024x1024", "quality":"medium", "output_format":"png"
             }],
             "tool_choice": {"type":"image_generation"},
@@ -288,10 +311,11 @@ pub(crate) async fn codex_image_probe(
             json!(if direct { "images" } else { "responses" }),
         );
         let payload = json!({
-            "model":"gpt-image-2","prompt":prompt,"quality":"medium",
+            "model":image_model,"prompt":prompt,"quality":"medium",
             "size":"1024x1024","stream":false
         });
-        let prepared = codex_images_generation_request(payload.to_string().as_bytes())?;
+        let mut prepared = codex_images_generation_request(payload.to_string().as_bytes())?;
+        prepared.diagnostic = true;
         let guard = acquire_account_in_flight(
             &state,
             &execution.stored,

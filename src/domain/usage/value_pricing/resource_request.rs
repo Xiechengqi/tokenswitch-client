@@ -124,12 +124,21 @@ pub(crate) fn public_response_plan(body: &Value, operation: InferenceOperation) 
             .is_some_and(|ts| ts.iter().any(|v| v["type"] == kind))
     };
     let video = tool("video_read")
+        || [
+            "input_video_reference",
+            "video_read_call_output",
+            "video_metadata_call_output",
+        ]
+        .into_iter()
+        .any(|kind| crate::domain::usage::openai_media::contains(body, kind))
         || body["input"].as_array().is_some_and(|items| {
-            items.iter().any(|v| {
-                v["type"] == "input_video_reference"
-                    || v["content"].as_array().is_some_and(|parts| {
-                        parts.iter().any(|p| p["type"] == "input_video_reference")
-                    })
+            items.iter().any(|it| {
+                matches!(
+                    it["type"].as_str(),
+                    Some("additional_tools" | "configuration_update")
+                ) && it["tools"]
+                    .as_array()
+                    .is_some_and(|ts| ts.iter().any(|t| t["type"] == "video_read"))
             })
         });
     if let Some(limit) = body.get("max_tool_calls").filter(|v| !v.is_null()) {
@@ -275,7 +284,16 @@ fn build_plan(body: &Value, operation: InferenceOperation, public: bool) -> Reso
         plan.quantities
             .insert("tool.web_search".into(), TOOL_CALL_BOUND);
     }
-    if audio_input(body) {
+    let audio = if public
+        || (body.get("input").is_some()
+            && !body["input"].is_null()
+            && matches!(operation, InferenceOperation::Responses))
+    {
+        crate::domain::usage::openai_media::contains(body, "input_audio")
+    } else {
+        audio_input(body)
+    };
+    if audio {
         plan.requires_v2 = true;
         plan.quantities
             .insert("audio.input_token".into(), AUDIO_TOKEN_BOUND);
@@ -806,6 +824,34 @@ impl ResourceUsageObserver {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn typed_tool_media_are_authorized_but_business_data_is_opaque() {
+        for ty in ["function_call_output", "custom_tool_call_output"] {
+            let body = json!({"input":[{"type":ty,"output":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}]}]});
+            let plan = public_response_plan(&body, InferenceOperation::Responses);
+            assert_eq!(plan.public_features, ["audio"]);
+            assert!(plan.requires_v2 && plan.quantities.contains_key("audio.input_token"));
+            for output in [
+                json!({"type":"input_audio"}),
+                json!([{"type":"input_text","text":{"input_audio":1}}]),
+                json!("input_audio"),
+            ] {
+                let plan = public_response_plan(
+                    &json!({"input":[{"type":ty,"output":output}]}),
+                    InferenceOperation::Responses,
+                );
+                assert!(plan.public_features.is_empty());
+            }
+        }
+        for ty in ["video_read_call_output", "video_metadata_call_output"] {
+            let plan = public_response_plan(
+                &json!({"input":[{"type":ty}]}),
+                InferenceOperation::Responses,
+            );
+            assert_eq!(plan.public_features, ["video"]);
+        }
+    }
+
     #[test]
     fn public_media_and_persistent_controls_stay_profile_scoped() {
         let body = json!({"input":[{"type":"message","content":[{"type":"input_video_reference","id":"v"}]}],

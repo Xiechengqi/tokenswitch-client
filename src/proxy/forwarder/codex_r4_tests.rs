@@ -21,6 +21,31 @@ fn codex_r4_previous_id_copy_is_admitted_without_trimming_or_truncation() {
 }
 
 #[test]
+fn codex_r4_wrapped_outer_parent_requires_history_before_websocket_dispatch() {
+    let state = forwarder_test_state("codex-ws-outer-history");
+    let scope = previous_response_test_scope();
+    let raw = json!({
+        "type":"response.create", "previous_response_id":"resp_missing",
+        "response":{"model":"gpt-6.3-astra", "input":"continue"}
+    })
+    .to_string();
+    for mut message in [
+        TungsteniteMessage::Text(raw.clone()),
+        TungsteniteMessage::Binary(raw.as_bytes().to_vec()),
+    ] {
+        let error = inject_previous_response_context_into_websocket_message(
+            &state,
+            &scope,
+            Some("resp_missing"),
+            &mut message,
+        )
+        .unwrap_err();
+        assert_eq!(error.error_code(), "previous_response_not_found");
+        assert_eq!(message.to_text().unwrap(), raw);
+    }
+}
+
+#[test]
 fn codex_r4_websocket_body_extraction_preserves_flat_and_nested_requests() {
     for nested in [false, true] {
         let body =
@@ -34,7 +59,11 @@ fn codex_r4_websocket_body_extraction_preserves_flat_and_nested_requests() {
         };
         let wire = frame.to_string();
         assert_eq!(
-            axum_responses_websocket_http_body(&AxumWsMessage::Text(wire.clone())).unwrap(),
+            axum_responses_websocket_http_body(
+                &AxumWsMessage::Text(wire.clone()),
+                ResponsesWebsocketMode::Codex
+            )
+            .unwrap(),
             Some(body.clone())
         );
         assert_eq!(
@@ -42,9 +71,10 @@ fn codex_r4_websocket_body_extraction_preserves_flat_and_nested_requests() {
             body
         );
     }
-    assert!(axum_responses_websocket_http_body(&AxumWsMessage::Text(
-        json!({"type":"response.create", "response":[]}).to_string()
-    ))
+    assert!(axum_responses_websocket_http_body(
+        &AxumWsMessage::Text(json!({"type":"response.create", "response":[]}).to_string()),
+        ResponsesWebsocketMode::Codex
+    )
     .is_err());
 }
 
@@ -528,7 +558,7 @@ fn codex_r4_websocket_classification_keeps_metadata_separate_from_create_commit(
             assert!(!responses_websocket_http_replay_allowed(
                 ResponsesWebsocketMode::Codex,
                 false,
-                true
+                Submission::Committed
             ));
         }
     }
@@ -938,7 +968,11 @@ async fn codex_r4_metadata_never_retimes_first_content_or_idle_deadline() {
                     if socket.send(AxumWsMessage::Text(metadata.clone())).await.is_err() { return; }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                // A reset-on-metadata regression would receive the answer only
+                // 25 ms after the last frame, comfortably before its 80 ms timer.
+                if !case.ends_with("deadline") {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
                 if case == "overload" {
                     let _ = socket.send(AxumWsMessage::Text(json!({"type":"response.failed","response":{"id":"r","status":"failed","error":{"code":"server_is_overloaded","message":"overloaded"}}}).to_string())).await;
                 } else {
@@ -974,9 +1008,7 @@ async fn codex_r4_metadata_never_retimes_first_content_or_idle_deadline() {
             Some(idle),
         )
         .await;
-        let started = Instant::now();
         let events = send_test_bridge_request(address, "metadata is not output").await;
-        let elapsed = started.elapsed();
         let usage = state.usage_snapshot().await;
         assert_eq!(usage.logs.len(), 1, "{case}");
         assert_eq!(
@@ -992,8 +1024,10 @@ async fn codex_r4_metadata_never_retimes_first_content_or_idle_deadline() {
             assert!(events.iter().any(|e| e["type"] == "response.failed"));
         } else {
             assert!(
-                elapsed < Duration::from_millis(280),
-                "{case}: telemetry extended deadline: {elapsed:?}"
+                !events.iter().any(
+                    |event| event["delta"] == "answer" || event["type"] == "response.completed"
+                ),
+                "{case}: telemetry kept the generation alive: {events:?}"
             );
             assert!(
                 events

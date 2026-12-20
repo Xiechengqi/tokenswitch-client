@@ -63,7 +63,8 @@ fn image_price_checks(
 ) -> Vec<ImageRoutePrice> {
     use crate::domain::providers::runtime::RuntimeModelPolicy;
     use crate::domain::usage::{
-        image::CodexImagePolicy, value_pricing::codex_tools::verification_key,
+        image::{CodexImagePolicy, SUBSCRIPTION_DEFAULT},
+        value_pricing::codex_tools::verification_key,
     };
     let Some(policy) = CodexImagePolicy::from_plan(runtime) else {
         return vec![];
@@ -79,7 +80,7 @@ fn image_price_checks(
         &["1024x1024/medium"]
     };
     for (surface, name, enabled) in [
-        ("images", "gpt-image-2", policy.api == "images"),
+        ("images", SUBSCRIPTION_DEFAULT, policy.api == "images"),
         (
             "images-bridge",
             policy.driver.as_str(),
@@ -103,7 +104,7 @@ fn image_price_checks(
             s.models
                 .get(s.exact_aliases.get(name).map_or(name, String::as_str))
         });
-        let prefix = format!("image.output/codex-v1/{surface}/gpt-image-2/");
+        let prefix = format!("image.output/codex-v1/{surface}/{SUBSCRIPTION_DEFAULT}/");
         for &variant in variants {
             let mut keys = vec![format!("{prefix}1024x1024/medium")];
             if op == ShareOperation::ImageEdit {

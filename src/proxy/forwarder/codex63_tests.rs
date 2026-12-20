@@ -91,6 +91,7 @@ async fn codex63_share_surfaces_use_the_exact_model_and_final_effort() {
             "{path}"
         );
     }
+    let audio = json!({"type":"input_audio","audio_url":"data:audio/wav;base64,YXVkaW8="});
     let wire = seen.lock().unwrap().clone();
     assert_eq!(wire.len(), 5);
     for body in &wire {

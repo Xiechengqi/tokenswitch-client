@@ -644,6 +644,7 @@ export const providersApi = {
   },
   testCodexImage(providerId: string, mode: CodexProbeMode, options: {
     expectedRevision?: number;
+    imageModel?: string;
     chatModel?: string;
     ticket?: string;
   } = {}): Promise<CodexImageTest> {

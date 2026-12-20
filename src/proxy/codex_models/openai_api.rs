@@ -1,6 +1,9 @@
 //! Public API capabilities for the fixed OpenAI API Key profile. These are
 //! constraints on an already selected upstream ID, never an entitlement list.
 //! See docs/provider/protocol-evidence.md for the reviewed model cards.
+use crate::domain::providers::store::StoredProvider;
+use serde_json::Value;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Model {
     Reasoning {
@@ -69,7 +72,7 @@ pub(crate) fn lookup(id: &str) -> Option<Model> {
 }
 
 /// Bump when the public Share projection changes. Used by Router cache scopes.
-pub(crate) const CATALOG_REVISION: u32 = 2;
+pub(crate) const CATALOG_REVISION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -128,6 +131,107 @@ pub(crate) fn features(id: &str) -> Option<Features> {
             || matches!(id, "gpt-6-luna" | "gpt-6-sol" | "gpt-6.1-terra"),
         ultrafast,
         persistent: astra,
+    })
+}
+
+pub(crate) fn descriptor_context(raw: &Value) -> Option<u64> {
+    [
+        "/capabilities/contextWindow",
+        "/contextWindow",
+        "/context_window",
+        "/capabilities/maxTokens",
+        "/context_length",
+        "/limits/maxContextWindowTokens",
+        "/token_limits/max_input_tokens",
+        "/upstreamDeclared/context_window",
+    ]
+    .into_iter()
+    .find_map(|path| raw.pointer(path)?.as_u64().filter(|v| *v > 0))
+}
+
+pub(crate) fn public_limits<'a>(
+    id: &str,
+    sources: impl Iterator<Item = &'a Value>,
+) -> Option<Features> {
+    let mut cap = features(id)?;
+    for row in sources {
+        if let Some(n) = descriptor_context(row) {
+            cap.context = cap.context.min(n);
+        }
+        for p in [
+            "/max_output_tokens",
+            "/maxOutputTokens",
+            "/capabilities/maxOutputTokens",
+        ] {
+            if let Some(n) = row.pointer(p).and_then(Value::as_u64).filter(|n| *n > 0) {
+                cap.output = cap.output.min(n);
+            }
+        }
+        cap.streaming &=
+            row["supportsStreaming"] != false && row["capabilities"]["streaming"] != false;
+        cap.structured &= row["supportsStructuredOutputs"] != false
+            && row["capabilities"]["structuredOutputs"] != false;
+        cap.persistent &= row["supportsPersistentReasoning"] != false
+            && row["capabilities"]["persistent"] != false;
+        cap.custom &= row["supportsCustomTools"] != false
+            && row["capabilities"]["customTools"] != false
+            && row["apply_patch_tool_type"] != "disabled";
+        for path in [
+            "/inputModalities",
+            "/input_modalities",
+            "/capabilities/inputModalities",
+            "/supported_input_types",
+            "/architecture/input_modalities",
+            "/modalities/input",
+            "/input",
+        ] {
+            if let Some(values) = row.pointer(path).and_then(Value::as_array) {
+                cap.audio &= values.iter().any(|v| v == "audio");
+            }
+        }
+        cap.audio &= row["supportsAudio"] != false && row["capabilities"]["audio"] != false;
+        if let Some(tiers) = row["service_tiers"]
+            .as_array()
+            .or_else(|| row["serviceTiers"].as_array())
+        {
+            let tier = |id: &str| tiers.iter().any(|v| v == id || v["id"] == id);
+            cap.fast &= tier("priority") || tier("fast");
+            cap.ultrafast &= tier("ultrafast");
+        }
+    }
+    Some(cap)
+}
+
+/// Apply only descriptors belonging to this provider and this upstream model.
+/// Never grant capabilities from an unverified deployment name.
+pub(crate) fn configured_rows(stored: &StoredProvider) -> impl Iterator<Item = (&str, &Value)> {
+    let settings = &stored.provider.settings_config;
+    let catalog = settings
+        .get("modelCatalog")
+        .or_else(|| settings.get("model_catalog"));
+    [
+        settings.get("models"),
+        catalog.and_then(|c| c.get("models")),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|src| {
+        src.as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(src))
+    })
+    .filter(|row| crate::proxy::adapters::responses_catalog_row_applies(stored, row))
+    .filter_map(|row| {
+        let id = row
+            .as_str()
+            .or_else(|| {
+                ["upstreamModel", "upstream_model", "id", "model", "name"]
+                    .into_iter()
+                    .filter_map(|k| row[k].as_str())
+                    .find(|s| !s.trim().is_empty())
+            })?
+            .trim();
+        (!id.is_empty()).then_some((id, row))
     })
 }
 

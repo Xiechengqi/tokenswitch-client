@@ -460,6 +460,7 @@ async fn grok_proxy_compaction_storage_and_context_error_roundtrip() {
             headers,
             local.clone(),
             if delete { Method::DELETE } else { Method::GET },
+            None,
         ))
     };
     let copy = get(headers.clone(), false).await.unwrap();
@@ -480,7 +481,7 @@ async fn grok_proxy_compaction_storage_and_context_error_roundtrip() {
         let expanded = grok_resources::expand_ws(&state, &execution, &turn, &next, None, binary)
             .await
             .unwrap();
-        let body = axum_responses_websocket_http_body(&expanded)
+        let body = axum_responses_websocket_http_body(&expanded, ResponsesWebsocketMode::Grok)
             .unwrap()
             .unwrap();
         assert!(body.get("previous_response_id").is_none());

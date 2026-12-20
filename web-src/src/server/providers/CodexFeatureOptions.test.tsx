@@ -345,3 +345,57 @@ it("keeps a successful preview while comparing modes and clears it on a draft ch
   await render({ id: "saved" });
   expect(container.querySelector("a[download]")).toBeNull();
 });
+
+it("does not suggest a Share handoff after a successful chat-only 2.6 diagnostic", async () => {
+  const imageModel = "gpt-image-2.6-sunburst";
+  const diagnostic = { ...guarded, imageModel };
+  fetchSpy
+    .mockResolvedValueOnce(response(menu))
+    .mockResolvedValueOnce(response({ ...diagnostic, ticket: "one" }))
+    .mockResolvedValueOnce(
+      response({
+        ...diagnostic,
+        ok: true,
+        status: 200,
+        evidence: "supported",
+        evidenceRemainingMs: 100000,
+        routerUrl: "https://router.test/",
+        preview: "data:image/png;base64,AA==",
+      }),
+    );
+  await render({ id: "saved" });
+  await choose("chat");
+  const field = Array.from(container.querySelectorAll<HTMLSelectElement>(".image-tests select"))
+    .find((select) => select.value === guarded.imageModel)!;
+  await act(async () => {
+    field.value = imageModel;
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await click("check");
+  await click("probeRun");
+  checkRequest(2, { mode: "chat", imageModel, chatModel: menu.preferred, ticket: "one" });
+  expect(container.querySelector("a[download]")).not.toBeNull();
+  expect(container.textContent).toContain(t("probeOnly"));
+  expect(container.textContent).not.toContain(t("sharePending"));
+  expect(container.textContent).not.toContain(t("noShare"));
+  expect(container.querySelector("a[target='_blank']")).toBeNull();
+});
+
+it("binds an explicit 2.6 diagnostic to the chosen image model and invalidates its ticket on change", async () => {
+  const imageModel = "gpt-image-2.6-flare";
+  fetchSpy.mockResolvedValueOnce(response({ ...guarded, mode: "images", model: imageModel, imageModel, ticket: "one" }));
+  await render({ id: "saved" });
+  await choose("images");
+  const field = container.querySelector<HTMLSelectElement>(".image-tests select")!;
+  const select = (id: string) => act(async () => {
+    field.value = id;
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await select(imageModel);
+  await click("check");
+  checkRequest(0, { mode: "images", imageModel });
+  expect(button("probeRun")).toBeDefined();
+  await select("gpt-image-2.6-sunburst");
+  expect(button("probeRun")).toBeUndefined();
+  expect(fetchSpy).toHaveBeenCalledTimes(1);
+});

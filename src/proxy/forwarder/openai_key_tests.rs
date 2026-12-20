@@ -53,12 +53,37 @@ async fn codex_key_fixture(endpoint: String) -> (ServerState, ProviderExecution)
 }
 
 #[tokio::test]
+async fn openai_wire_obeys_configured_model_restrictions() {
+    let (_, execution) = codex_key_fixture("http://127.0.0.1:1".into()).await;
+    let mut stored = execution.stored.clone();
+    stored.provider.settings_config["models"] = json!([{"upstreamModel":"gpt-6.3-astra","capabilities":{"maxOutputTokens":128,"inputModalities":["text"]}}]);
+    let mut request = json!({"model":"gpt-6.3-astra","max_output_tokens":129});
+    for ws in [false, true] {
+        assert!(openai_key::validate_target(&request, ws, &stored).is_err());
+    }
+    request["max_output_tokens"] = json!(128);
+    assert!(openai_key::validate_target(&request, false, &stored).is_ok());
+    request["input"] = json!([{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AQI="}]}]);
+    assert!(openai_key::validate_target(&request, true, &stored).is_err());
+}
+
+#[tokio::test]
 async fn codex_key_images_use_public_routes_and_server_credentials() {
-    for edit in [false, true] {
+    for (model, edit) in [
+        ("gpt-image-2", false),
+        ("gpt-image-2", true),
+        ("gpt-image-2.6-flare", false),
+        ("gpt-image-2.6-sunburst", true),
+        ("", false),
+        ("", true),
+    ] {
         let payload=json!({"data":[{"b64_json":CODEX_IMAGES_POLICY_PNG}],"usage":{"input_tokens":3,"output_tokens":5,"total_tokens":8}}).to_string();
         let upstream = codex_images_policy_upstream(StatusCode::OK, payload).await;
         let (state, execution) = codex_key_fixture(upstream.endpoint.clone()).await;
-        let input = json!({"model":"gpt-image-2","prompt":"a circle","image":format!("data:image/png;base64,{CODEX_IMAGES_POLICY_PNG}")});
+        let mut input = json!({"prompt":"a circle","image":format!("data:image/png;base64,{CODEX_IMAGES_POLICY_PNG}")});
+        if !model.is_empty() {
+            input["model"] = json!(model);
+        }
         let prepared = if edit {
             codex_images_edit_request_from_value(input).unwrap()
         } else {
@@ -89,7 +114,14 @@ async fn codex_key_images_use_public_routes_and_server_credentials() {
         );
         assert_eq!(sent[0].headers["authorization"], "Bearer fixture-only-key");
         assert!(!sent[0].headers.contains_key("chatgpt-account-id"));
-        assert_eq!(sent[0].body["model"], "gpt-image-2");
+        assert_eq!(
+            sent[0].body["model"],
+            if model.is_empty() {
+                "gpt-image-2.6-flare"
+            } else {
+                model
+            }
+        );
         assert!(sent[0].body.get("response_format").is_none());
         assert_eq!(sent[0].body["images"].is_array(), edit);
         upstream.task.abort();
@@ -221,7 +253,13 @@ async fn codex_key_effort_repair_on_http_and_chat_is_scoped_and_logged() {
 
 #[tokio::test]
 async fn codex_key_websocket_and_handshake_fallback_keep_the_native_contract() {
-    for (fallback, cli) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (fallback, cli, negotiated) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (state, _) =
             codex_key_fixture(format!("http://{}", upstream.local_addr().unwrap())).await;
@@ -233,10 +271,10 @@ async fn codex_key_websocket_and_handshake_fallback_keep_the_native_contract() {
             axum::routing::get(move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
                 assert_eq!(headers["authorization"], "Bearer fixture-only-key");
                 assert!(!headers.contains_key("chatgpt-account-id"));
-                if fallback {
+                if fallback && !negotiated {
                     return StatusCode::UPGRADE_REQUIRED.into_response();
                 }
-                ws.on_upgrade(move |mut socket| async move {
+                let mut handshake = ws.on_upgrade(move |mut socket| async move {
                     for id in ["r", "r2"] {
                         let Some(Ok(AxumWsMessage::Text(text))) = socket.next().await else {
                             return;
@@ -248,7 +286,14 @@ async fn codex_key_websocket_and_handshake_fallback_keep_the_native_contract() {
                             .await
                             .unwrap();
                     }
-                })
+                });
+                if negotiated {
+                    handshake.headers_mut().insert(
+                        "x-codex-websocket-max-message-bytes",
+                        HeaderValue::from_static("32"),
+                    );
+                }
+                handshake
             })
             .post(move |headers: HeaderMap, body: Bytes| async move {
                 assert_eq!(headers["authorization"], "Bearer fixture-only-key");
@@ -539,6 +584,7 @@ async fn codex_key_background_receipts_resume_without_second_generation() {
         response,
         None,
         "gpt-6.3-astra",
+        None,
     )
     .await
     .unwrap();
@@ -575,6 +621,203 @@ async fn codex_key_background_receipts_resume_without_second_generation() {
             .unwrap()
             .is_none()
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn openai_buffered_cancellation_finishes_only_the_existing_read() {
+    let (state, execution) = codex_key_fixture("http://127.0.0.1:1".into()).await;
+    let (send, wait) = tokio::sync::oneshot::channel();
+    let ctx = UsageLogContext {
+        request_id: Some("buffered-drop".into()),
+        operation: InferenceOperation::Responses,
+        ..Default::default()
+    };
+    let mut read = Box::pin(openai_drain::Buffered::run(
+        &state,
+        &execution.stored,
+        Instant::now(),
+        &ctx,
+        UsageModelMetadata::default(),
+        (None, None, None),
+        Box::pin(async move {
+            let document = wait.await.unwrap();
+            (http::Response::new(String::new()).into(), document)
+        }),
+        openai_drain::document_usage,
+    ));
+    assert!(futures_util::poll!(&mut read).is_pending());
+    drop(read);
+    send.send(json!({"id":"resp_buffered","model":"gpt-6.3-astra","usage":{"input_tokens":15,"output_tokens":6,"total_tokens":21}})).unwrap();
+    state.drain_usage_finalizers().await;
+    let usage = state.usage_snapshot().await;
+    assert_eq!(usage.logs.len(), 1);
+    assert_eq!(usage.logs[0].total_tokens, Some(21));
+    assert_eq!(
+        usage.logs[0].stream_status.as_deref(),
+        Some("client_cancelled")
+    );
+}
+
+#[tokio::test]
+async fn openai_background_stream_records_id_before_delivery_and_settles_once() {
+    let (state, execution) = codex_key_fixture("http://127.0.0.1:1".into()).await;
+    state
+        .configure_value_quota_router_for_test("stream-background")
+        .await;
+    crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+    let ctx = UsageLogContext {
+        is_streaming: true,
+        share_id: Some("key-share".into()),
+        user_email: Some("owner@example.com".into()),
+        request_id: Some("stream-background".into()),
+        operation: InferenceOperation::Responses,
+        ..Default::default()
+    };
+    let scope = openai_background::scope(&state, &execution, &ctx, false)
+        .await
+        .unwrap();
+    let created = json!({"type":"response.created","sequence_number":0,"response":{"id":"resp_stream","status":"in_progress"}});
+    let done = json!({"type":"response.completed","sequence_number":3,"response":{"id":"resp_stream","status":"completed","model":"gpt-6.3-astra","usage":{"input_tokens":12,"output_tokens":6,"total_tokens":18}}});
+    let response = http::Response::builder()
+        .header(CONTENT_TYPE, "text/event-stream")
+        .body(format!("data: {created}\n\ndata: {done}\n\n"))
+        .unwrap()
+        .into();
+    let accepted = openai_background::accepted(
+        &state,
+        &execution,
+        ctx,
+        &scope,
+        response,
+        None,
+        "gpt-6.3-astra",
+        None,
+    )
+    .await
+    .unwrap();
+    let pending = state.usage_snapshot().await.logs.pop().unwrap();
+    assert_eq!(pending.usage_state, UsageState::Pending);
+    assert!(pending.is_streaming);
+    assert_eq!(pending.media_task_id.as_deref(), Some("resp_stream"));
+    let data = axum::body::to_bytes(accepted.into_body(), 65536)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&data)
+        .unwrap()
+        .contains("response.completed"));
+    let usage = state.usage_snapshot().await;
+    assert_eq!(usage.logs.len(), 1);
+    assert_eq!(usage.logs[0].total_tokens, Some(18));
+    assert_eq!(usage.logs[0].usage_revision, pending.usage_revision + 1);
+}
+
+#[tokio::test]
+async fn openai_background_resume_uses_one_scoped_get_with_cursor() {
+    let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (state, mut exec) = codex_key_fixture(format!("http://{}", up.local_addr().unwrap())).await;
+    state
+        .configure_value_quota_router_for_test("resume-get")
+        .await;
+    let mut providers = state.providers_snapshot().await;
+    providers
+        .rebuild_runtime_index(&state.accounts_snapshot().await)
+        .unwrap();
+    let plan = providers
+        .runtime_plan(AppKind::Codex, "key-test-provider")
+        .unwrap()
+        .clone();
+    state.replace_provider_store_for_test(providers).await;
+    let cmd = |action: &str, policy: Value| {
+        serde_json::from_value(json!({
+            "providerId":"key-test-provider","providerRevision":plan.provider_revision,
+            "runtimeFingerprint":plan.runtime_fingerprint,"action":action,"policy":policy
+        }))
+        .unwrap()
+    };
+    let status = state
+        .openai_account_command(cmd("status", Value::Null))
+        .await
+        .unwrap();
+    state
+        .openai_account_command(cmd(
+            "policy",
+            json!({"revision":status["policy"]["revision"],
+        "scope":status["policy"]["rows"][0]["scope"],"allow":{"background":true}}),
+        ))
+        .await
+        .unwrap();
+    let endpoint = exec.plan.endpoint.clone();
+    exec.plan = plan;
+    Arc::make_mut(&mut exec.plan)
+        .driver_options
+        .insert("testOpenAiResponsesOrigin".into(), json!(endpoint));
+    assert!(openai_key::endpoint(&exec)
+        .unwrap()
+        .starts_with("http://127.0.0.1:"));
+    crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = reads.clone();
+    let app=axum::Router::new().route("/v1/responses/resp_resume",axum::routing::get(move |uri:http::Uri,headers:HeaderMap|async move {
+        assert_eq!(headers["authorization"],"Bearer fixture-only-key");
+        assert_eq!(uri.query(),Some("stream=true&starting_after=8"));
+        count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+        let done=json!({"type":"response.completed","sequence_number":9,"response":{"id":"resp_resume","status":"completed","model":"gpt-5.4","usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}});
+        ([(CONTENT_TYPE,"text/event-stream")],format!("data: {done}\n\n"))
+    }));
+    let server = tokio::spawn(async move { axum::serve(up, app).await.unwrap() });
+    let ctx = UsageLogContext {
+        is_streaming: true,
+        share_id: Some("key-share".into()),
+        user_email: Some("owner@example.com".into()),
+        request_id: Some("resume-get".into()),
+        operation: InferenceOperation::Responses,
+        ..Default::default()
+    };
+    let scope = openai_background::scope(&state, &exec, &ctx, true)
+        .await
+        .unwrap();
+    let created = json!({"type":"response.created","sequence_number":0,"response":{"id":"resp_resume","status":"in_progress"}});
+    let response = http::Response::builder()
+        .header(CONTENT_TYPE, "text/event-stream")
+        .body(format!("data: {created}\n\n"))
+        .unwrap()
+        .into();
+    drop(
+        openai_background::accepted(
+            &state,
+            &exec,
+            ctx.clone(),
+            &scope,
+            response,
+            None,
+            "gpt-5.4",
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let mut other = ctx.clone();
+    other.user_email = Some("foreign@example.com".into());
+    let query = Some("stream=true&starting_after=8");
+    assert!(
+        openai_background::lookup(&state, &exec, &other, "resp_resume", Method::GET, query)
+            .await
+            .is_err()
+    );
+    let resumed = openai_background::lookup(&state, &exec, &ctx, "resp_resume", Method::GET, query)
+        .await
+        .unwrap();
+    let data = axum::body::to_bytes(resumed.into_body(), 65536)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&data)
+        .unwrap()
+        .contains("response.completed"));
+    let usage = state.usage_snapshot().await;
+    assert_eq!(usage.logs.len(), 1);
+    assert_eq!(usage.logs[0].total_tokens, Some(7));
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     server.abort();
 }
 
@@ -657,4 +900,89 @@ async fn codex_key_feature_policy_is_scoped_revocable_and_fenced() {
         .await
         .unwrap();
     assert!(!allowed(&plan, user, "background"));
+}
+
+#[tokio::test]
+async fn openai_steering_separates_automatic_successor_usage_and_failed_ack() {
+    for accepted in [false, true] {
+        let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = up.local_addr().unwrap();
+        let (state, execution) =
+            codex_bridge_test_context("steering-successor", format!("http://{address}")).await;
+        let worker = tokio::spawn(async move {
+            let (tcp, _) = up.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _create = ws.next().await.unwrap().unwrap();
+            let created = |id: &str| {
+                TungsteniteMessage::Text(json!({"type":"response.created","response":{"id":id,"model":"gpt-6.3-astra","status":"in_progress"}}).to_string())
+            };
+            let completed = |id: &str, n: u64| {
+                TungsteniteMessage::Text(json!({"type":"response.completed","response":{"id":id,"model":"gpt-6.3-astra","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":n,"total_tokens":10+n}}}).to_string())
+            };
+            ws.send(created("resp_a")).await.unwrap();
+            let received = ws.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(received.to_text().unwrap()).unwrap()["type"],
+                "response.steer"
+            );
+            let ack = if accepted {
+                json!({"type":"response.steer.accepted","steer":{"previous_response_id":"resp_a","id":"s1"}})
+            } else {
+                json!({"type":"response.steer.failed","error":{"code":"invalid_request_error"}})
+            };
+            ws.send(TungsteniteMessage::Text(ack.to_string()))
+                .await
+                .unwrap();
+            ws.send(completed("resp_a", 2)).await.unwrap();
+            if accepted {
+                ws.send(created("resp_b")).await.unwrap();
+                ws.send(completed("resp_b", 5)).await.unwrap();
+            }
+            let _ = ws.close(None).await;
+        });
+        let (addr, bridge) = spawn_test_responses_bridge_with_timeouts(
+            state.clone(),
+            execution,
+            format!("ws://{address}"),
+            None,
+            "steering",
+            Some(Duration::from_secs(8)),
+            Some(Duration::from_secs(8)),
+        )
+        .await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/bridge"))
+            .await
+            .unwrap();
+        ws.send(TungsteniteMessage::Text(
+            json!({"type":"response.create","model":"gpt-6.3-astra","input":"hi"}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let mut completed = 0;
+        for _ in 0..if accepted { 5 } else { 3 } {
+            let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let event: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            if event["type"] == "response.created" && event["response"]["id"] == "resp_a" {
+                ws.send(TungsteniteMessage::Text(json!({"type":"response.steer","previous_response_id":"resp_a","input":"continue"}).to_string())).await.unwrap();
+            } else if event["type"] == "response.completed" {
+                completed += 1;
+            } else {
+                assert_ne!(event["type"], "error", "{event}");
+            }
+        }
+        assert_eq!(completed, if accepted { 2 } else { 1 });
+        worker.await.unwrap();
+        let logs = state.usage_snapshot().await.logs;
+        assert_eq!(logs.len(), 2);
+        assert_ne!(logs[0].request_id, logs[1].request_id);
+        assert_eq!(logs[0].output_tokens, Some(2));
+        if accepted {
+            assert_eq!(logs[1].output_tokens, Some(5));
+        }
+        bridge.abort();
+    }
 }

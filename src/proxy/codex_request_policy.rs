@@ -74,10 +74,38 @@ pub(crate) fn apply(
         ));
     }
 
+    if super::openai_client_video::requested(body) {
+        return Err(ProxyError::bad_request(
+            "Client video requires the opt-in native HTTP Responses bridge",
+        ));
+    }
     normalize_output_budget(body);
     validate_output_budget(body)?;
     let model = final_model.unwrap_or_default();
     let capability = codex_models::resolved_capability_for_model(provider, model);
+    super::openai_media_input::normalize(body)?;
+    if let Some(cap) = capability.as_ref() {
+        if let Some(limit) = cap.max_output_tokens.filter(|n| *n > 0) {
+            if body["max_output_tokens"]
+                .as_u64()
+                .is_some_and(|n| n > limit)
+            {
+                return Err(ProxyError::bad_request(
+                    "max_output_tokens exceeds the account model output limit",
+                ));
+            }
+        }
+    }
+    if crate::domain::usage::openai_media::contains(body, "input_audio")
+        && !capability
+            .as_ref()
+            .and_then(|cap| cap.input_modalities.as_ref())
+            .is_some_and(|m| m.iter().any(|s| s == "audio"))
+    {
+        return Err(ProxyError::bad_request(
+            "Selected Codex model does not advertise audio input",
+        ));
+    }
     let transformed_effort = reasoning_effort(body);
     let has_updates = body
         .get("input")

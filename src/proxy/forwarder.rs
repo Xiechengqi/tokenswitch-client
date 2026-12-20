@@ -7,7 +7,11 @@ pub(crate) mod grok_voice;
 pub(crate) mod muse_cli;
 pub(crate) mod muse_web;
 pub(crate) mod openai_background;
+mod openai_drain;
 mod openai_key;
+mod openai_ws;
+use openai_ws::Submission;
+mod openai_steering;
 mod openai_streams;
 use super::execution::transport::ResponsesClient;
 use super::sse_transport::replace_first_sse_data_payload;
@@ -173,7 +177,7 @@ use crate::domain::providers::share_operations::{codex_chat_images, codex_images
 use crate::domain::providers::share_operations::{CodexImageOperation, CodexImageScope};
 use crate::domain::usage::image::ImageSummary;
 include!("forwarder/codex_images_policy.rs");
-const CODEX_IMAGES_DEFAULT_TOOL_MODEL: &str = "gpt-image-2";
+const CODEX_IMAGES_DEFAULT_TOOL_MODEL: &str = crate::domain::usage::image::SUBSCRIPTION_DEFAULT;
 const CODEX_IMAGES_LIVE_PENDING_25_MODELS: &[&str] = &[
     "gpt-image-2.5",
     "gpt-image-2.5-flare",
@@ -390,6 +394,7 @@ struct ResponsesUpstreamWebSocket {
     _memory: crate::infra::resident_memory::ResidentMemoryReservation,
     pool_memory: Option<crate::infra::resident_memory::ResidentMemoryReservation>,
     // Accounted in size_of::<Self>() for active and idle ownership alike.
+    message_limit: Option<usize>,
     completed_response_ids: super::codex_negotiation::CompletedResponseIds,
 }
 
@@ -523,6 +528,7 @@ impl ResponsesUpstreamWebSocket {
             parent,
             _memory: socket_memory,
             pool_memory: None,
+            message_limit: None,
             completed_response_ids: Default::default(),
         })
     }
@@ -2882,7 +2888,7 @@ async fn forward_with_attempt_inner(
                 ));
             }
         }
-        let share_invocation_guard = if let Some(share_id) = request_context.share_id.clone() {
+        let mut share_invocation_guard = if let Some(share_id) = request_context.share_id.clone() {
             let (invocation, guard) = state
                 .validate_and_acquire_share_invocation_with_value_text(
                     &share_id,
@@ -3198,6 +3204,28 @@ async fn forward_with_attempt_inner(
             route,
             stored.provider_type,
         )?;
+        let mut client_video = None;
+        let mut video_memory = None;
+        let body = if execution.driver_is("oauth.openai_codex")
+            && route == ProxyRoute::CodexResponses
+            && body.windows(6).any(|s| s == b"video_")
+        {
+            let memory = attempt_context.request_memory();
+            let (mut value, _parsed) = parse_previous_response_working_value(&body, memory)?;
+            let enabled = std::env::var("TOKENSWITCH_CODEX_CLIENT_VIDEO")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true"));
+            client_video = super::openai_client_video::ClientVideo::prepare(&mut value, enabled)?;
+            if client_video.is_some() {
+                let (encoded, reservation) =
+                    encode_previous_response_working_value(&value, memory)?;
+                video_memory = reservation;
+                Bytes::from(encoded)
+            } else {
+                body
+            }
+        } else {
+            body
+        };
         let (body, trae_continuation) = if execution.stored.provider_type.trae_driver_id()
             == Some(execution.plan.driver_id.as_str())
             && route == ProxyRoute::CodexResponses
@@ -3267,8 +3295,10 @@ async fn forward_with_attempt_inner(
                     | ProxyRoute::CodexResponsesCompact
                     | ProxyRoute::CodexChatCompletions
             );
+        let mut chat_media_result = Ok(());
         let mut cli_controls = openai_key::CliControls::default();
         let mut background_scope = None;
+        let mut openai_mode = openai_key::ValidatedMode::default();
         let api_key_session = (route == ProxyRoute::CodexChatCompletions && public_responses)
             .then(|| openai_key::session(&headers, &body))
             .flatten();
@@ -3342,6 +3372,11 @@ async fn forward_with_attempt_inner(
                 gemini_path_for_request.as_deref(),
                 Some(&copilot_metadata),
                 |input| {
+                    if route == ProxyRoute::CodexChatCompletions
+                        && (public_responses || execution.driver_is("oauth.openai_codex"))
+                    {
+                        chat_media_result = super::openai_media_input::validate_chat(input);
+                    }
                     if route == ProxyRoute::ClaudeMessages
                         && execution.driver_is("oauth.claude_messages")
                     {
@@ -3361,6 +3396,7 @@ async fn forward_with_attempt_inner(
                 },
             )?
         };
+        chat_media_result?;
         let mut adapter_request = adapter_request;
         if let Some(seed) = api_key_session {
             openai_key::insert_cache_key(
@@ -3392,7 +3428,9 @@ async fn forward_with_attempt_inner(
                     .map_err(|error| error.into_proxy_error())
             })
             .transpose()?;
+        drop(video_memory);
         let codex_previous_scope = if execution.driver_is("oauth.openai_codex")
+            && client_video.is_none()
             && route == ProxyRoute::CodexResponses
         {
             codex_previous_response_cache_scope(&state, &execution, &request_context, None).await
@@ -3668,12 +3706,13 @@ async fn forward_with_attempt_inner(
         } else {
             execution.finalize_request(&mut adapter_request)?;
             if public_responses {
-                let background = cli_controls.finalize_effort(
+                openai_mode = cli_controls.finalize_effort(
                     &mut adapter_request,
                     &mut request_context,
                     attempt_context.request_memory(),
+                    &execution.stored,
                 )?;
-                if background {
+                if openai_mode.background {
                     if route != ProxyRoute::CodexResponses
                         || !value_metering
                         || request_context.is_health_check
@@ -3700,6 +3739,25 @@ async fn forward_with_attempt_inner(
                     codex_responses_lite,
                     &codex_request_intent,
                 )?;
+                if client_video.is_some() {
+                    let model = adapter_request
+                        .actual_model
+                        .as_deref()
+                        .or(adapter_request.model.as_deref());
+                    if model != Some("gpt-6.3-astra")
+                        || attempt_context.codex_body_override.is_some()
+                    {
+                        return Err(ProxyError::bad_request(
+                            "Client video requires an unmodified gpt-6.3-astra session",
+                        ));
+                    }
+                }
+                if adapter_request.body.windows(9).any(|w| w == b"image_gen") {
+                    super::codex_hosted_images::check_models(
+                        &serde_json::from_slice(&adapter_request.body)?,
+                        attempt_context.provider_test && request_context.share_id.is_none(),
+                    )?;
+                }
                 if let Some((raw, strict)) = codex_compatibility {
                     super::codex_compat::check_bytes(&raw, &adapter_request.body, strict)?;
                 }
@@ -4291,6 +4349,10 @@ async fn forward_with_attempt_inner(
             target_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
             target_headers.push(("content-encoding".into(), "gzip".into()));
         }
+        let openai_timeouts = openai_mode.stream(
+            execution.stream_first_byte_timeout(),
+            execution.stream_idle_timeout(),
+        );
         let request = build_upstream_post_request(
             &http_client,
             &url,
@@ -4299,7 +4361,7 @@ async fn forward_with_attempt_inner(
                 .retain_bytes(compressed.unwrap_or_else(|| adapter_request.body.clone())),
             &headers,
             &target_headers,
-            execution.request_timeout(),
+            openai_mode.request_timeout(execution.request_timeout()),
             adapter_request.upstream_stream_requested,
         )?;
 
@@ -4315,7 +4377,7 @@ async fn forward_with_attempt_inner(
         // upstream liveness frame must not restart this clock.
         let stream_first_event_deadline = adapter_request
             .upstream_stream_requested
-            .then(|| execution.stream_first_byte_timeout())
+            .then_some(openai_timeouts.first_byte)
             .flatten()
             .map(|timeout| tokio::time::Instant::now() + timeout);
 
@@ -4365,7 +4427,7 @@ async fn forward_with_attempt_inner(
             guard.mark_sent();
         }
         let upstream_result = if adapter_request.upstream_stream_requested {
-            match execution.stream_first_byte_timeout() {
+            match openai_timeouts.first_byte {
                 Some(timeout) => match tokio::time::timeout_at(
                     stream_first_event_deadline.expect("stream timeout has an absolute deadline"),
                     send,
@@ -4462,7 +4524,8 @@ async fn forward_with_attempt_inner(
             if let Some(guard) = &value_attempt_guard {
                 guard.mark_upstream_status(upstream.status().as_u16());
             }
-            return Box::pin(openai_background::accepted(
+            request_context.is_streaming = adapter_request.stream_requested;
+            let mut result = Box::pin(openai_background::accepted(
                 &state,
                 &execution,
                 request_context,
@@ -4470,8 +4533,15 @@ async fn forward_with_attempt_inner(
                 upstream,
                 value_attempt_guard.take(),
                 final_model.as_deref().unwrap_or(""),
+                Some((stream_first_event_deadline, openai_timeouts.idle)),
             ))
-            .await;
+            .await?;
+            openai_mode.annotate(&mut result);
+            openai_background::hold(
+                &mut result,
+                (account_in_flight_guard, share_invocation_guard),
+            );
+            return Ok(result);
         }
         let muse_in_band = muse_request.is_some() && upstream.status().is_success();
         if let Some((scope, account, _, _)) = muse_request {
@@ -5178,15 +5248,57 @@ async fn forward_with_attempt_inner(
             && status.is_success()
             && buffered_upstream_body.is_none()
         {
-            let aggregation = match aggregate_openai_responses_upstream(
-                &mut upstream,
-                execution.request_timeout(),
-                stream_first_event_deadline,
-                execution.stream_first_byte_timeout(),
-                attempt_context.request_memory(),
-            )
-            .await
-            {
+            let timeout = execution.request_timeout();
+            let first = execution.stream_first_byte_timeout();
+            let result = if !request_context.is_health_check && openai_drain::enabled() {
+                let memory = attempt_context.request_memory().cloned();
+                let (response, result, leases) = Box::pin(openai_drain::Buffered::run(
+                    &state,
+                    &stored,
+                    started,
+                    &request_context,
+                    model_metadata(&adapter_request),
+                    (
+                        value_attempt_guard.take(),
+                        account_in_flight_guard.take(),
+                        share_invocation_guard.take(),
+                    ),
+                    Box::pin(async move {
+                        let result = aggregate_openai_responses_upstream(
+                            &mut upstream,
+                            timeout,
+                            stream_first_event_deadline,
+                            first,
+                            memory.as_ref(),
+                        )
+                        .await;
+                        (upstream, result)
+                    }),
+                    |result, ctx| match result {
+                        Ok(aggregated) => openai_drain::document_usage(aggregated.response, ctx),
+                        // A failure after input was processed can carry authoritative usage.
+                        Err(failure) => failure.usage,
+                    },
+                ))
+                .await;
+                upstream = response;
+                (
+                    value_attempt_guard,
+                    account_in_flight_guard,
+                    share_invocation_guard,
+                ) = leases;
+                result
+            } else {
+                aggregate_openai_responses_upstream(
+                    &mut upstream,
+                    timeout,
+                    stream_first_event_deadline,
+                    first,
+                    attempt_context.request_memory(),
+                )
+                .await
+            };
+            let mut aggregation = match result {
                 Ok(aggregation) => aggregation,
                 Err(mut failure) => {
                     if let Some(error) = &failure.semantic_failure {
@@ -5295,6 +5407,17 @@ async fn forward_with_attempt_inner(
                     return Err(failure.error);
                 }
             };
+            if let Some(video) = client_video.as_mut() {
+                video.project_document(&mut aggregation.response);
+                if aggregation.response["error"]["code"] == "invalid_video_tool_call" {
+                    aggregation.stream_status = "provider_failed";
+                    status = StatusCode::BAD_GATEWAY;
+                    status_code = status.as_u16();
+                    request_context.failure_kind = Some("invalid_video_tool_call".into());
+                    request_context.error_message =
+                        Some("Invalid upstream client video call".into());
+                }
+            }
             request_context.stream_status = Some(aggregation.stream_status.to_string());
             if let Some(cache_write) = codex_previous_response_cache_write.as_ref() {
                 cache_write.store_completed(&aggregation.response, &[]);
@@ -5354,10 +5477,7 @@ async fn forward_with_attempt_inner(
             && status.is_success()
             && buffered_upstream_body.is_none()
         {
-            let timeouts = StreamTimeoutConfig {
-                first_byte: execution.stream_first_byte_timeout(),
-                idle: execution.stream_idle_timeout(),
-            };
+            let timeouts = openai_timeouts;
             let bedrock_response = super::bedrock::is_profile(&stored);
             let mut inner = if stored.provider_type == ProviderType::ClaudeOAuth
                 && route == ProxyRoute::ClaudeMessages
@@ -5489,9 +5609,10 @@ async fn forward_with_attempt_inner(
                     ProviderType::KimiCode | ProviderType::GrokOAuth
                 );
             let normalize_responses_transport = status.is_success()
-                && execution.driver_is("oauth.openai_codex")
+                && (public_responses || execution.driver_is("oauth.openai_codex"))
                 && upstream_format == UpstreamFormat::OpenAiResponses
-                && response_semantics::responses_sse_normalizer_enabled();
+                && (client_video.is_some()
+                    || response_semantics::responses_sse_normalizer_enabled());
             let inspect_responses_semantics = status.is_success()
                 && upstream_format == UpstreamFormat::OpenAiResponses
                 && (normalize_responses_transport
@@ -5516,7 +5637,7 @@ async fn forward_with_attempt_inner(
                 && (response_semantics::semantic_guard_enabled() || mandatory_semantic_contract)
                 && route == ProxyRoute::ClaudeMessages
                 && upstream_format == UpstreamFormat::AnthropicMessages;
-            let responses_event_visibility = if normalize_responses_transport {
+            let responses_event_visibility = if normalize_responses_transport && !public_responses {
                 if is_native_codex_responses_client(&headers) {
                     ResponsesEventVisibility::NativeCodexClient
                 } else {
@@ -5532,6 +5653,9 @@ async fn forward_with_attempt_inner(
                 )
             });
             if let Some(inspector) = &mut responses_semantics {
+                inspector.client_video = client_video.take();
+                inspector.check_empty =
+                    public_responses || execution.driver_is("oauth.openai_codex");
                 inspector.set_timing(attempt_context.timing.get());
             }
             let mut anthropic_semantics =
@@ -6420,6 +6544,16 @@ async fn forward_with_attempt_inner(
                 };
             let stream_state = Box::new(StreamForwardState {
                 inner,
+                openai_drain: inspect_responses_semantics
+                    && !responses_image_transport
+                    && (public_responses || execution.driver_is("oauth.openai_codex"))
+                    && !request_context.is_health_check
+                    && openai_drain::enabled(),
+                openai_attempt: if public_responses || execution.driver_is("oauth.openai_codex") {
+                    value_attempt_guard.take()
+                } else {
+                    None
+                },
                 stored: stream_stored,
                 state: state.clone(),
                 route,
@@ -7399,6 +7533,7 @@ async fn forward_with_attempt_inner(
                 }
             }
             copy_safe_upstream_response_headers(&response_headers, &mut response);
+            openai_mode.annotate(&mut response);
             if upstream_format == UpstreamFormat::OpenAiResponses
                 && matches!(
                     route,
@@ -7424,13 +7559,59 @@ async fn forward_with_attempt_inner(
         let decoded = if let Some(decoded) = buffered_upstream_body {
             decoded
         } else {
-            let (bytes, response_transport_memory) = match read_response_body_limited_with_memory(
-                &mut upstream,
-                PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
-                attempt_context.request_memory(),
-            )
-            .await
+            let result = if public_responses
+                && status.is_success()
+                && !request_context.is_health_check
+                && !adapter_request.stream_requested
+                && !response_headers.contains_key(CONTENT_ENCODING)
+                && openai_drain::enabled()
             {
+                let memory = attempt_context.request_memory().cloned();
+                let (response, result, leases) = Box::pin(openai_drain::Buffered::run(
+                    &state,
+                    &stored,
+                    started,
+                    &request_context,
+                    model_metadata(&adapter_request),
+                    (
+                        value_attempt_guard.take(),
+                        account_in_flight_guard.take(),
+                        share_invocation_guard.take(),
+                    ),
+                    Box::pin(async move {
+                        let result = read_response_body_limited_with_memory(
+                            &mut upstream,
+                            PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
+                            memory.as_ref(),
+                        )
+                        .await;
+                        (upstream, result)
+                    }),
+                    |result, ctx| {
+                        result
+                            .ok()
+                            .and_then(|(bytes, _)| serde_json::from_slice(&bytes).ok())
+                            .map(|document| openai_drain::document_usage(document, ctx))
+                            .unwrap_or_default()
+                    },
+                ))
+                .await;
+                drop(response);
+                (
+                    value_attempt_guard,
+                    account_in_flight_guard,
+                    share_invocation_guard,
+                ) = leases;
+                result
+            } else {
+                read_response_body_limited_with_memory(
+                    &mut upstream,
+                    PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
+                    attempt_context.request_memory(),
+                )
+                .await
+            };
+            let (bytes, response_transport_memory) = match result {
                 Ok(result) => result,
                 Err(error) => {
                     if status == StatusCode::FORBIDDEN {
@@ -7726,6 +7907,24 @@ async fn forward_with_attempt_inner(
             status = claude_semantic_error_status(&error.error_type);
             status_code = status.as_u16();
         }
+        let empty_openai = status.is_success()
+            && (public_responses || execution.driver_is("oauth.openai_codex"))
+            && semantic_upstream_format == UpstreamFormat::OpenAiResponses
+            && bytes.windows(10).any(|w| w == b"incomplete")
+            && serde_json::from_slice::<Value>(&bytes)
+                .is_ok_and(|v| response_semantics::empty_incomplete(&v, false));
+        if empty_openai {
+            status = StatusCode::BAD_GATEWAY;
+            status_code = status.as_u16();
+            state.observe_openai_terminal(&stored, Some("empty_incomplete_response"));
+            if let Some(timing) = attempt_context.timing.get() {
+                timing.observe_terminal(TimingResult::Failed);
+            }
+            request_context.failure_kind = Some("empty_incomplete_response".into());
+            request_context.error_message =
+                Some("empty_incomplete_response: upstream ended without output".into());
+            request_context.stream_status = Some("provider_failed".into());
+        }
         let semantic_observation = if status.is_success()
             && response_semantics::semantic_guard_enabled()
             && semantic_upstream_format == UpstreamFormat::OpenAiResponses
@@ -7956,7 +8155,15 @@ async fn forward_with_attempt_inner(
         } else {
             None
         };
-        let bytes = if status.is_success() {
+        let bytes = if empty_openai {
+            let mut v: Value = serde_json::from_slice(&bytes)?;
+            response_semantics::mark_empty_failure(&mut v);
+            if route == ProxyRoute::CodexResponses {
+                Bytes::from(v.to_string())
+            } else {
+                Bytes::from(json!({"error":v["error"]}).to_string())
+            }
+        } else if status.is_success() {
             match if super::bedrock::is_profile(&stored) {
                 Ok(bytes)
             } else {
@@ -8182,6 +8389,7 @@ async fn forward_with_attempt_inner(
             }
         }
         copy_safe_upstream_response_headers(&response_headers, &mut response);
+        openai_mode.annotate(&mut response);
         if let Some(trigger) = image_test_trigger {
             response
                 .headers_mut()
@@ -11031,6 +11239,24 @@ async fn forward_codex_images_request(
         ));
     }
     let image_turn_id = uuid::Uuid::new_v4().to_string();
+    let public_images = openai_key::enabled(&execution);
+    if public_images && prepared.implicit_model {
+        prepared.requested_model = crate::domain::usage::image::PUBLIC_DEFAULT.into();
+        let mut body: Value = serde_json::from_slice(&prepared.body)?;
+        body["tools"][0]["model"] = json!(prepared.requested_model);
+        prepared.body = Bytes::from(serde_json::to_vec(&body)?);
+    }
+    let exact = match prepared.requested_model.as_str() {
+        "gpt-image-2-2k" | "gpt-image-2-4k" => CODEX_IMAGES_DEFAULT_TOOL_MODEL,
+        other => other,
+    };
+    if !crate::domain::usage::image::image_supported(
+        exact,
+        public_images,
+        prepared.diagnostic && request_context.share_id.is_none(),
+    ) {
+        return Err(ProxyError::bad_request("Image model unavailable for this route. Subscription variants require exact live evidence"));
+    }
     ProxyError::check_requested_model(
         &execution.plan.model_policy,
         Some(&prepared.requested_model),
@@ -11170,7 +11396,7 @@ async fn forward_codex_images_request(
             openai_key::enabled(&execution),
         )?;
     }
-    if execution.driver_is("oauth.openai_codex") {
+    if public_images || execution.driver_is("oauth.openai_codex") {
         let body: Value =
             serde_json::from_slice(&adapter_request.body).map_err(ProxyError::bad_gateway)?;
         request_context.image_summary = ImageSummary::request(
@@ -11869,6 +12095,8 @@ async fn record_codex_images_prebody_failure(
 
 #[derive(Debug)]
 struct CodexImagesPreparedRequest {
+    diagnostic: bool,
+    implicit_model: bool,
     body: Bytes,
     intent: super::codex_request_policy::CodexRequestIntent,
     operation: CodexImagesOperation,
@@ -11966,6 +12194,8 @@ fn codex_images_generation_request(body: &[u8]) -> Result<CodexImagesPreparedReq
             message: format!("encode codex image generation request failed: {error}"),
         })?;
     Ok(CodexImagesPreparedRequest {
+        diagnostic: false,
+        implicit_model: optional_codex_image_string(&value, "model")?.is_none(),
         body,
         intent,
         operation: CodexImagesOperation::Generation,
@@ -12162,6 +12392,8 @@ fn codex_images_edit_request_from_value(
             message: format!("encode Codex image edit request failed: {error}"),
         })?;
     Ok(CodexImagesPreparedRequest {
+        diagnostic: false,
+        implicit_model: optional_codex_image_string(&value, "model")?.is_none(),
         body,
         intent,
         operation: CodexImagesOperation::Edit,
@@ -12190,9 +12422,9 @@ fn codex_images_common_options(
         .unwrap_or_else(|| CODEX_IMAGES_DEFAULT_TOOL_MODEL.to_string());
     let (tool_model, alias_size) = normalize_codex_image_model(&requested_model, prompt);
     ensure_codex_image_model_has_live_evidence(&tool_model)?;
-    if !tool_model.to_ascii_lowercase().starts_with("gpt-image-") {
+    if !crate::domain::usage::image::image_supported(&tool_model, true, false) {
         return Err(ProxyError::bad_request(format!(
-            "images endpoint requires a gpt-image-* model, got {requested_model:?}"
+            "images endpoint requires a supported gpt-image-* model, got {requested_model:?}"
         )));
     }
     let response_format = optional_codex_image_string(value, "response_format")?
@@ -12415,7 +12647,9 @@ fn validate_codex_image_size(model: &str, size: &str) -> Result<String, ProxyErr
         .ok()
         .filter(|value| *value > 0)
         .ok_or_else(|| ProxyError::bad_request("image size has an invalid height"))?;
-    if model.eq_ignore_ascii_case(CODEX_IMAGES_DEFAULT_TOOL_MODEL) {
+    if model.eq_ignore_ascii_case(CODEX_IMAGES_DEFAULT_TOOL_MODEL)
+        || crate::domain::usage::image::PUBLIC_26.contains(&model)
+    {
         if width % 16 != 0 || height % 16 != 0 {
             return Err(ProxyError::bad_request(
                 "gpt-image-2 width and height must be multiples of 16",
@@ -13857,10 +14091,10 @@ enum ResponsesWebsocketMode {
 fn responses_websocket_http_replay_allowed(
     mode: ResponsesWebsocketMode,
     emitted_business_event: bool,
-    response_create_committed: bool,
+    submission: Submission,
 ) -> bool {
     !emitted_business_event
-        && (!response_create_committed || matches!(mode, ResponsesWebsocketMode::Grok))
+        && (submission == Submission::NotSent || matches!(mode, ResponsesWebsocketMode::Grok))
 }
 
 #[derive(Clone)]
@@ -14646,7 +14880,9 @@ impl Drop for ResponsesWebsocketUsageTurn {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let attempt = self.value_attempt.take();
         runtime.spawn(self.state.track_usage_finalizer(async move {
+            let _attempt = attempt;
             update_websocket_stream_usage(
                 &state,
                 &stored,
@@ -14951,14 +15187,24 @@ async fn bridge_responses_websocket_inner(
         mut execution,
     } = options;
     let mut account_in_flight_guard = None;
-    let mut entry = None;
+    let base_first = first_byte_timeout;
+    let base_idle = stream_idle_timeout;
+    let mut first_byte_timeout = base_first;
+    let mut stream_idle_timeout = base_idle;
+    let mut entry: Option<CachedResponsesWebSocket> = None;
     let mut entry_was_cached = false;
     let mut downstream = downstream;
     let mut response_in_flight = false;
     let mut codex_interrupt = codex::control::InterruptState::default();
     let interrupt_ack_timeout = codex_interrupt_ack_timeout(&execution);
     let mut terminal_response_ids = CodexWebsocketTerminalIds::default();
-    let mut response_create_committed = false;
+    let mut steer: Option<openai_steering::Pending> = None;
+    let mut waiting_parent: Option<String> = None;
+    let mut created_seen = false;
+    let mut steered_connection = false;
+    let mut allow_steer = false;
+    let mut cooldown = openai_ws::Cooldown::default();
+    let mut submission = Submission::NotSent;
     let mut emitted_business_event = false;
     let mut pending_lifecycle_messages = Vec::new();
     let mut semantic_provider_outcome_recorded = false;
@@ -15105,6 +15351,43 @@ async fn bridge_responses_websocket_inner(
                         } else {
                             None
                         };
+                        if mode!=ResponsesWebsocketMode::Grok {
+                            if let Some(frame)=openai_steering::incoming(&message) {
+                                let legacy = mode==ResponsesWebsocketMode::Codex && request_context.share_id.is_none()
+                                    && response_in_flight && openai_steering::legacy(&frame);
+                                if !legacy {
+                                    let id = codex_interrupt.response_id();
+                                    let wire = (inbound_message_bytes <= 64 * 1024).then(|| frame.to_string());
+                                    let valid = created_seen && allow_steer && steer.is_none()
+                                        && waiting_parent.is_none() && !codex_interrupt.awaiting_ack()
+                                        && response_in_flight && active_usage_turn.is_some()
+                                        && active_response_body.as_ref().is_some_and(|body| openai_steering::validate(&frame, id, body));
+                                    let Some(wire) = wire.filter(|wire| valid && wire.len() <= 64 * 1024
+                                        && entry.as_ref().is_some_and(|e| e.socket.message_limit.is_none_or(|n| wire.len() <= n))) else {
+                                        downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&ProxyError::bad_request("Steering needs an active matching GPT-6 text response without tools or pending controls")))).await.map_err(|e|ProxyError::bad_gateway(e.to_string()))?;
+                                        continue;
+                                    };
+                                    match Box::pin(openai_steering::admit(
+                                        state, &execution, mode, &headers, active_usage_turn.as_ref().unwrap(),
+                                        active_response_body.as_ref().unwrap(), id.unwrap(), wire.len(),
+                                    )).await {
+                                        Ok(pending) => {
+                                            steered_connection = true;
+                                            steer = Some(pending);
+                                        },
+                                        Err(error)=>{
+                                            downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await.map_err(|e|ProxyError::bad_gateway(e.to_string()))?;
+                                            continue;
+                                        }
+                                    }
+                                    let socket=&entry.as_ref().unwrap().socket;
+                                    let _accounts=lock_responses_websocket_turn_accounts(state,&execution,mode).await?;
+                                    tokio::time::timeout(Duration::from_secs(10),socket.send(TungsteniteMessage::Text(wire))).await
+                                        .map_err(|_|ProxyError::bad_gateway("Steering write timed out"))?.map_err(|e|ProxyError::bad_gateway(e.to_string()))?;
+                                    continue;
+                                }
+                            }
+                        }
                         if matches!(mode, ResponsesWebsocketMode::Codex) {
                             let interrupt_id = match codex_websocket_interrupt_id(&message) {
                                 Ok(id) => id,
@@ -15148,12 +15431,18 @@ async fn bridge_responses_websocket_inner(
                                 }
                             }
                         }
-                        let original_response_body = axum_responses_websocket_http_body(&message)?
-                            .or_else(|| {
-                                matches!(mode, ResponsesWebsocketMode::Grok)
-                                    .then(|| axum_grok_bare_responses_websocket_body(&message))
-                                    .flatten()
-                            });
+                        let original_response_body = match axum_responses_websocket_http_body(&message, mode) {
+                            Ok(None) if mode == ResponsesWebsocketMode::Grok => {
+                                axum_grok_bare_responses_websocket_body(&message)
+                            }
+                            Ok(body) => body,
+                            Err(error) if mode != ResponsesWebsocketMode::Grok && error.status.is_client_error() => {
+                                downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error)))
+                                    .await.map_err(|e| ProxyError::bad_gateway(e.to_string()))?;
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
                         let raw_starts_response = original_response_body.is_some();
                         if matches!(mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
                             if let Err(error) = openai_key::validate_turn(original_response_body.as_ref(), entry.as_ref()) {
@@ -15543,6 +15832,16 @@ async fn bridge_responses_websocket_inner(
                                 None
                             };
                             let effective_response_body = responses_websocket_http_body(&message)?;
+                            if matches!(mode,ResponsesWebsocketMode::OpenAiKey{..}){
+                                if let Err(error)=openai_key::validate_target(&effective_response_body,true,&execution.stored){
+                                    if let Some(timing)=timing_slot.get(){timing.finish(TimingResult::Failed);}
+                                    downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await.map_err(|e|ProxyError::bad_gateway(e.to_string()))?;
+                                    continue;
+                                }
+                                let timeouts=openai_key::ValidatedMode::from_validated(&effective_response_body).stream(base_first,base_idle);
+                                first_byte_timeout=timeouts.first_byte;
+                                stream_idle_timeout=timeouts.idle;
+                            }
                             let accounts = state.accounts_snapshot().await;
                             let image_scope = matches!(mode, ResponsesWebsocketMode::Codex).then(|| {
                                 super::codex_hosted_images::scope(
@@ -15650,6 +15949,9 @@ async fn bridge_responses_websocket_inner(
         )
                                 .await?,
                             );
+                            created_seen=false;
+                            allow_steer=mode!=ResponsesWebsocketMode::Grok && openai_steering::supported(&effective_response_body)
+                                && capability_session_operations.is_empty() && !session_hosted_tools;
                             active_response_body = Some(effective_response_body);
                             if let Some(turn) = active_usage_turn.as_mut() {
                                 turn.codex_hosted_image_scope = image_scope;
@@ -15724,7 +16026,7 @@ async fn bridge_responses_websocket_inner(
                             )?;
                             response_in_flight = true;
                             codex_interrupt.begin_response();
-                            response_create_committed = false;
+                            submission = Submission::NotSent;
                             emitted_business_event = false;
                             if matches!(mode, ResponsesWebsocketMode::Grok) {
                                 response_repeat_tracker = Some(ResponsesRepeatTracker::default());
@@ -15754,8 +16056,19 @@ async fn bridge_responses_websocket_inner(
                                 }
                                 (entry, entry_was_cached) = acquire_cached_responses_websocket(&pool_key);
                             }
-                            if entry.is_none() {
-                                match connect_responses_websocket(
+                            {
+                                let body = active_response_body.as_ref().expect("create has body");
+                                let eligible = openai_ws::portable(body);
+                                let result = if let Some(socket) = entry.take() {
+                                    Ok(socket)
+                                } else if eligible && cooldown.active(&headers,&ws_url) {
+                                    Err(ResponsesWebsocketConnectFailure {
+                                        error: ProxyError::bad_gateway("WebSocket temporarily unavailable"),
+                                        fallback_source: Some("connect_cooldown"),
+                                    })
+                                } else {
+                                    entry_was_cached = false;
+                                    connect_responses_websocket(
                                     state,
                                     &mut execution,
                                     mode,
@@ -15768,17 +16081,18 @@ async fn bridge_responses_websocket_inner(
                                     &mut pool_key,
                                     &mut active_attempt,
                                     &mut active_usage_turn,
-                                )
-                                .await
-                                {
-                                    Ok(connected) => {
-                                        entry = Some(connected);
-                                        entry_was_cached = false;
-                                    }
+                                    &mut cooldown,
+                                ).await
+                                };
+                                match openai_ws::preflight(result, mode, body, websocket_message_payload_len(&message)) {
+                                    Ok(connected) => { entry = Some(connected); }
                                     Err(failure) => {
                                         let Some(source) = failure.fallback_source else {
                                             if response_in_flight {
-                                                let error_code = if failure.error.status
+                                                let error_code = if failure.error.status == StatusCode::PAYLOAD_TOO_LARGE
+                                                    || failure.error.error_code() == "previous_response_not_found" {
+                                                    failure.error.error_code()
+                                                } else if failure.error.status
                                                     == StatusCode::UNAUTHORIZED
                                                 {
                                                     "upstream_auth_error"
@@ -15843,7 +16157,7 @@ async fn bridge_responses_websocket_inner(
                                             return Ok(());
                                         }
                                         response_in_flight = false;
-                                        response_create_committed = false;
+                                        submission = Submission::NotSent;
                                         account_in_flight_guard.take();
                                         active_response_body = None;
                                         active_response_intent = None;
@@ -15867,6 +16181,18 @@ async fn bridge_responses_websocket_inner(
                             return Err(ProxyError::bad_request(
                                 "the first responses websocket request must be response.create",
                             ));
+                        }
+                        if !starts_response && mode != ResponsesWebsocketMode::Grok
+                            && entry.as_ref().and_then(|socket| socket.socket.message_limit)
+                                .is_some_and(|limit| websocket_message_payload_len(&message) > limit)
+                        {
+                            let error = ProxyError {
+                                status: StatusCode::PAYLOAD_TOO_LARGE,
+                                message: "WebSocket control exceeds the negotiated upstream limit".into(),
+                            };
+                            downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error)))
+                                .await.map_err(|e| ProxyError::bad_gateway(e.to_string()))?;
+                            continue;
                         }
                         if starts_response
                             && matches!(mode, ResponsesWebsocketMode::Grok)
@@ -15952,8 +16278,8 @@ async fn bridge_responses_websocket_inner(
                             }
                         }
                         // A failed socket write can still have reached the upstream.
-                        if starts_response && matches!(mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
-                            response_create_committed = true;
+                        if starts_response && !matches!(mode, ResponsesWebsocketMode::Grok) {
+                            submission = Submission::PossiblySent;
                         }
                         let send_result = {
                             let _account_read_guard = if starts_response {
@@ -15977,7 +16303,7 @@ async fn bridge_responses_websocket_inner(
                                 &mut downstream,
                                 message,
                                 active_attempt.request_memory(),
-                                matches!(mode, ResponsesWebsocketMode::Codex),
+                                matches!(mode, ResponsesWebsocketMode::Codex) && request_context.share_id.is_none(),
                                 matches!(mode, ResponsesWebsocketMode::Codex).then(|| {
                                     (
                                         &mut codex_interrupt,
@@ -16040,7 +16366,7 @@ async fn bridge_responses_websocket_inner(
                                 && responses_websocket_http_replay_allowed(
                                     mode,
                                     emitted_business_event,
-                                    response_create_committed,
+                                    submission,
                                 )
                             {
                                 let body = active_response_body.as_ref().ok_or_else(|| {
@@ -16078,7 +16404,7 @@ async fn bridge_responses_websocket_inner(
                                     return Ok(());
                                 }
                                 response_in_flight = false;
-                                response_create_committed = false;
+                                submission = Submission::NotSent;
                                 account_in_flight_guard.take();
                                 active_response_body = None;
                                 active_response_intent = None;
@@ -16119,7 +16445,7 @@ async fn bridge_responses_websocket_inner(
                             return Err(error);
                         }
                         if starts_response {
-                            response_create_committed = true;
+                            submission = Submission::Committed;
                             upstream_read_deadline = first_byte_timeout
                                 .map(|timeout| tokio::time::Instant::now() + timeout);
                         }
@@ -16141,7 +16467,7 @@ async fn bridge_responses_websocket_inner(
                                     && responses_websocket_http_replay_allowed(
                                         mode,
                                         emitted_business_event,
-                                        response_create_committed,
+                                        submission,
                                     )
                                 {
                                     let body = active_response_body.as_ref().ok_or_else(|| {
@@ -16174,7 +16500,7 @@ async fn bridge_responses_websocket_inner(
                                         return Ok(());
                                     }
                                     response_in_flight = false;
-                                    response_create_committed = false;
+                                    submission = Submission::NotSent;
                                     account_in_flight_guard.take();
                                     active_response_body = None;
                                     active_response_intent = None;
@@ -16226,7 +16552,7 @@ async fn bridge_responses_websocket_inner(
                                 && responses_websocket_http_replay_allowed(
                                     mode,
                                     emitted_business_event,
-                                    response_create_committed,
+                                    submission,
                                 )
                             {
                                 let body = active_response_body.as_ref().ok_or_else(|| {
@@ -16264,7 +16590,7 @@ async fn bridge_responses_websocket_inner(
                                     return Ok(());
                                 }
                                 response_in_flight = false;
-                                response_create_committed = false;
+                                submission = Submission::NotSent;
                                 account_in_flight_guard.take();
                                 active_response_body = None;
                                 active_response_intent = None;
@@ -16332,7 +16658,7 @@ async fn bridge_responses_websocket_inner(
                                     && responses_websocket_http_replay_allowed(
                                         mode,
                                         emitted_business_event,
-                                        response_create_committed,
+                                        submission,
                                     )
                                     && websocket_read_fallback_source(&error, entry_was_cached).is_some() =>
                             {
@@ -16369,7 +16695,7 @@ async fn bridge_responses_websocket_inner(
                                     return Ok(());
                                 }
                                 response_in_flight = false;
-                                response_create_committed = false;
+                                submission = Submission::NotSent;
                                 account_in_flight_guard.take();
                                 active_response_body = None;
                                 active_response_intent = None;
@@ -16463,7 +16789,7 @@ async fn bridge_responses_websocket_inner(
                                         && responses_websocket_http_replay_allowed(
                                             mode,
                                             emitted_business_event,
-                                            response_create_committed,
+                                            submission,
                                         )
                                 })
                             {
@@ -16497,7 +16823,7 @@ async fn bridge_responses_websocket_inner(
                                     return Ok(());
                                 }
                                 response_in_flight = false;
-                                response_create_committed = false;
+                                submission = Submission::NotSent;
                                 account_in_flight_guard.take();
                                 active_response_body = None;
                                 active_response_intent = None;
@@ -16530,6 +16856,51 @@ async fn bridge_responses_websocket_inner(
                             )
                             .await;
                         }
+                        let mut message = message;
+                        let mut deliver_created = false;
+                        if mode!=ResponsesWebsocketMode::Grok {
+                            if let Some(payload)=websocket_message_payload(&message){
+                                if let Ok(mut event)=serde_json::from_slice::<Value>(payload) {
+                                    if response_in_flight && response_semantics::empty_incomplete(&event,emitted_business_event){
+                                        response_semantics::mark_empty_failure(&mut event);
+                                        message=if matches!(message,TungsteniteMessage::Binary(_)){TungsteniteMessage::Binary(event.to_string().into_bytes())}else{TungsteniteMessage::Text(event.to_string())};
+                                    }
+                                    if let Some(accepted)=openai_steering::acknowledgement(&event){
+                                        if let Some(pending)=steer.as_mut(){
+                                            let parent=event["steer"]["previous_response_id"].as_str().or(event["previous_response_id"].as_str());
+                                            if pending.accepted || parent.is_some_and(|p|p!=pending.parent) || (accepted && parent.is_none()){continue;}
+                                            if accepted {pending.accepted=true;}else{steer.take().unwrap().reject().await;}
+                                        }else if request_context.share_id.is_some() || mode!=ResponsesWebsocketMode::Codex {continue;}
+                                        send_responses_websocket_message(&mut downstream,&mut output_patcher,mode,message,active_attempt.request_memory(),active_tool_argument_memory.as_ref()).await?;
+                                        continue;
+                                    }
+                                    if matches!(event["type"].as_str(), Some("response.steer.accepted" | "response.steer.failed")) {
+                                        // A malformed control is neither a generation event nor an acknowledgement.
+                                        continue;
+                                    }
+                                    if let Some(parent)=waiting_parent.as_deref(){
+                                        if event["type"]!="response.created" || event["response"]["id"].as_str().is_none_or(|id|id==parent || id.is_empty())
+                                            || event["response"]["previous_response_id"].as_str().is_some_and(|s|s!=parent) {
+                                            return Err(ProxyError::bad_gateway("Expected a distinct steering successor on the active connection"));
+                                        }
+                                        if event["response"]["model"].as_str().is_some_and(|id| {
+                                            active_response_body.as_ref().and_then(|body| body["model"].as_str()) != Some(id)
+                                        }) {
+                                            return Err(ProxyError::bad_gateway("Steering successor changed the active model"));
+                                        }
+                                        // The 30s handover limit only covers response.created.
+                                        // The successor gets the regular first-content deadline.
+                                        waiting_parent = None;
+                                        upstream_read_deadline = first_byte_timeout
+                                            .map(|timeout| tokio::time::Instant::now() + timeout);
+                                    }
+                                    if event["type"]=="response.created" && allow_steer && response_in_flight{
+                                        created_seen=true;
+                                        deliver_created=true;
+                                    }
+                                }
+                            }
+                        }
                         let semantic_observation = if response_in_flight {
                             match classify_responses_websocket_message_with_timing(
                                 &message,
@@ -16545,7 +16916,7 @@ async fn bridge_responses_websocket_inner(
                                     if responses_websocket_http_replay_allowed(
                                         mode,
                                         emitted_business_event,
-                                        response_create_committed,
+                                        submission,
                                     ) {
                                         let failed = execution.runtime_stored_view();
                                         record_provider_outcome(
@@ -16589,7 +16960,7 @@ async fn bridge_responses_websocket_inner(
                                                 return Ok(());
                                             }
                                             response_in_flight = false;
-                                            response_create_committed = false;
+                                            submission = Submission::NotSent;
                                             account_in_flight_guard.take();
                                             active_response_body = None;
                                             active_response_intent = None;
@@ -16645,7 +17016,6 @@ async fn bridge_responses_websocket_inner(
                         };
                         // A definitive per-turn quota or capacity rejection ends this generation on either wire envelope.
                         let mut semantic_observation = semantic_observation;
-                        let mut message = message;
                         let mut codex_limit_terminal = false;
                         if response_in_flight && matches!(mode, ResponsesWebsocketMode::Codex) {
                             if let Some(SemanticObservation::Failure(failure) | SemanticObservation::ErrorFrame(failure)) = &semantic_observation {
@@ -16891,7 +17261,7 @@ async fn bridge_responses_websocket_inner(
                                 )
                                 .await;
                             }
-                            response_create_committed = true;
+                            submission = Submission::Committed;
                             upstream_read_deadline = first_byte_timeout
                                 .map(|timeout| tokio::time::Instant::now() + timeout);
                             continue;
@@ -16921,7 +17291,7 @@ async fn bridge_responses_websocket_inner(
                         if matches!(
                             semantic_observation,
                             Some(SemanticObservation::Lifecycle | SemanticObservation::Metadata | SemanticObservation::ErrorFrame(_))
-                        ) && !emitted_business_event
+                        ) && !emitted_business_event && !deliver_created
                         {
                             let buffered_bytes = pending_lifecycle_messages
                                 .iter()
@@ -16989,7 +17359,7 @@ async fn bridge_responses_websocket_inner(
                                 && responses_websocket_http_replay_allowed(
                                     mode,
                                     emitted_business_event,
-                                    response_create_committed,
+                                    submission,
                                 )
                             {
                                 let failed = execution.runtime_stored_view();
@@ -17039,7 +17409,7 @@ async fn bridge_responses_websocket_inner(
                                         return Ok(());
                                     }
                                     response_in_flight = false;
-                                    response_create_committed = false;
+                                    submission = Submission::NotSent;
                                     account_in_flight_guard.take();
                                     active_response_body = None;
                                     active_response_intent = None;
@@ -17197,12 +17567,30 @@ async fn bridge_responses_websocket_inner(
                             active_grok_reasoning_retry_message = None;
                             active_grok_reasoning_retry_memory = None;
                             active_response_started_at = None;
-                            response_in_flight = false;
-                            response_create_committed = false;
-                            account_in_flight_guard.take();
-                            active_response_body = None;
-                            active_response_intent = None;
-                            upstream_read_deadline = None;
+                            if let Some(pending) = steer.take() {
+                                if !pending.accepted || !matches!(semantic_terminal, Some(SemanticTerminal::Success | SemanticTerminal::Incomplete)) {
+                                    // Deliver the parent's real terminal even when the successor
+                                    // cannot be confirmed. Drop settles its ambiguous attempt.
+                                    send_responses_websocket_message(&mut downstream, &mut output_patcher, mode,
+                                        message, active_attempt.request_memory(), active_tool_argument_memory.as_ref()).await?;
+                                    return Err(ProxyError::bad_gateway("Unconfirmed steering continuation"));
+                                }
+                                waiting_parent = Some(pending.parent);
+                                active_usage_turn = Some(*pending.turn);
+                                active_response_started_at = Some(Instant::now());
+                                codex_interrupt.begin_response();
+                                created_seen = false;
+                                emitted_business_event = false;
+                                semantic_provider_outcome_recorded = false;
+                                upstream_read_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(30));
+                            } else {
+                                response_in_flight = false;
+                                submission = Submission::NotSent;
+                                account_in_flight_guard.take();
+                                active_response_body = None;
+                                active_response_intent = None;
+                                upstream_read_deadline = None;
+                            }
                             match semantic_terminal {
                                 Some(SemanticTerminal::Failure(failure))
                                     if failure.origin == FailureOrigin::Provider =>
@@ -17286,7 +17674,10 @@ async fn bridge_responses_websocket_inner(
                             // setting business/TTFT/idle progress or allowing replay.
                             active_attempt.mark_downstream_committed();
                         }
-                        if terminal {
+                        if terminal && waiting_parent.is_some(){
+                            output_patcher.begin_response(None,None);
+                        }
+                        if terminal && !response_in_flight {
                             if let Some(timing) = active_attempt.request_memory().and_then(RequestMemoryBudget::timing) {
                                 timing.finish_delivery(true);
                             }
@@ -17308,7 +17699,11 @@ async fn bridge_responses_websocket_inner(
                 }
     }
 
-    if !response_in_flight && !codex_interrupt.awaiting_ack() && !session_hosted_tools {
+    if !response_in_flight
+        && !codex_interrupt.awaiting_ack()
+        && !session_hosted_tools
+        && !steered_connection
+    {
         if let (Some(pool_key), Some(entry)) = (pool_key, entry.take()) {
             responses_websocket_pool()
                 .lock()
@@ -17525,6 +17920,13 @@ async fn send_responses_upstream_while_serving_downstream(
                     }
                     AxumWsMessage::Pong(_) => {}
                     AxumWsMessage::Text(_) | AxumWsMessage::Binary(_) => {
+                        let size=match &message{AxumWsMessage::Text(t)=>t.len(),AxumWsMessage::Binary(b)=>b.len(),_=>0};
+                        if upstream.message_limit.is_some_and(|max|size>max){
+                            let error=ProxyError{status:StatusCode::PAYLOAD_TOO_LARGE,message:"WebSocket control exceeds the negotiated upstream limit".into()};
+                            downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await
+                                .map_err(|e|ResponsesWebsocketSendFailure::Downstream(ProxyError::bad_gateway(e.to_string())))?;
+                            continue;
+                        }
                         if let Some((interrupt, terminal_ids, connection_created_at)) = control.as_mut() {
                             match codex_websocket_interrupt_id(&message) {
                                 Ok(Some(id)) if terminal_ids.contains(*connection_created_at, &id) => {
@@ -17553,12 +17955,19 @@ async fn send_responses_upstream_while_serving_downstream(
                                 Ok(_) => {}
                             }
                         }
+                        if let Some(frame)=openai_steering::incoming(&message){
+                            if !allow_codex_steering || !openai_steering::legacy(&frame) {
+                                downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&ProxyError::bad_request("Wait for response.created before steering")))).await
+                                    .map_err(|e|ResponsesWebsocketSendFailure::Downstream(ProxyError::bad_gateway(e.to_string())))?;
+                                continue;
+                            }
+                        }
                         let steering = match codex_control_message_while_write_pending(
                             message,
-                            allow_codex_steering,
+                            control.is_some(),
                         ) {
                             Ok(steering) => steering,
-                            Err(error) if allow_codex_steering => {
+                            Err(error) if control.is_some() => {
                                 downstream
                                     .send(AxumWsMessage::Text(websocket_proxy_error_body(&error)))
                                     .await
@@ -17694,6 +18103,7 @@ async fn connect_responses_websocket(
     pool_key: &mut Option<String>,
     attempt_context: &mut ForwardAttemptContext,
     active_usage_turn: &mut Option<ResponsesWebsocketUsageTurn>,
+    cooldown: &mut openai_ws::Cooldown,
 ) -> Result<CachedResponsesWebSocket, ResponsesWebsocketConnectFailure> {
     let share_id = request_context.share_id.as_deref();
     let mut retrying_handshake = false;
@@ -17764,13 +18174,16 @@ async fn connect_responses_websocket(
         let connect_result = match tokio::time::timeout(connect_timeout, connect).await {
             Ok(result) => result,
             Err(_) => {
+                if mode != ResponsesWebsocketMode::Grok {
+                    cooldown.timeout(headers, ws_url);
+                }
                 return Err(ResponsesWebsocketConnectFailure {
                     error: ProxyError {
                         status: StatusCode::GATEWAY_TIMEOUT,
                         message: "responses websocket connect timeout".to_string(),
                     },
                     fallback_source: Some("connect_timeout"),
-                })
+                });
             }
         };
         drop(wait);
@@ -17785,7 +18198,7 @@ async fn connect_responses_websocket(
             }
         }
         match connect_result {
-            Ok((upstream, _)) => {
+            Ok((upstream, handshake)) => {
                 if matches!(mode, ResponsesWebsocketMode::Grok) {
                     record_grok_capability_evidence(
                         state,
@@ -17795,12 +18208,19 @@ async fn connect_responses_websocket(
                     .await;
                 }
                 return Ok(CachedResponsesWebSocket {
-                    socket: ResponsesUpstreamWebSocket::new(upstream).map_err(|error| {
-                        ResponsesWebsocketConnectFailure {
-                            error,
-                            fallback_source: None,
+                    socket: {
+                        let mut socket =
+                            ResponsesUpstreamWebSocket::new(upstream).map_err(|error| {
+                                ResponsesWebsocketConnectFailure {
+                                    error,
+                                    fallback_source: None,
+                                }
+                            })?;
+                        if !matches!(mode, ResponsesWebsocketMode::Grok) {
+                            socket.message_limit = openai_ws::advertised_limit(handshake.headers());
                         }
-                    })?,
+                        socket
+                    },
                     created_at: Instant::now(),
                     last_used_at: Instant::now(),
                 });
@@ -17901,6 +18321,9 @@ async fn connect_responses_websocket(
                 *pool_key = target.pool_key;
             }
             Err(error) => {
+                if !matches!(mode, ResponsesWebsocketMode::Grok) {
+                    cooldown.observe(headers, ws_url, &error);
+                }
                 let fallback_source = websocket_connect_fallback_source(mode, &error);
                 let error =
                     responses_websocket_connect_error(state, execution, error, share_id, model)
@@ -19538,6 +19961,7 @@ fn build_codex_http_fallback_request(
 
 fn axum_responses_websocket_http_body(
     message: &AxumWsMessage,
+    mode: ResponsesWebsocketMode,
 ) -> Result<Option<Value>, ProxyError> {
     let bytes = match message {
         AxumWsMessage::Text(text) => text.as_bytes(),
@@ -19549,6 +19973,11 @@ fn axum_responses_websocket_http_body(
     };
     if value.get("type").and_then(Value::as_str) != Some("response.create") {
         return Ok(None);
+    }
+    // Grok treats only the nested response as authoritative. Never import an
+    // untrusted outer parent into that provider's native continuation check.
+    if mode != ResponsesWebsocketMode::Grok {
+        openai_ws::wrapped_controls(&mut value)?;
     }
     if value.get("response").is_some() {
         return value
@@ -19843,6 +20272,9 @@ fn inject_previous_response_context_into_websocket_message_with_memory(
         _ => return Ok(None),
     };
     let (mut frame, _parsed_memory) = parse_previous_response_working_value(bytes, request_memory)?;
+    // Match admission and final serialization before deciding whether a cache
+    // miss is fatal, including a parent supplied on the outer envelope.
+    openai_ws::wrapped_controls(&mut frame)?;
     let target = if frame.get("response").is_some() {
         frame
             .get_mut("response")
@@ -19905,6 +20337,7 @@ async fn prepare_codex_responses_websocket_request(
     let mut frame = serde_json::from_slice::<Value>(bytes).map_err(|error| {
         ProxyError::bad_request(format!("invalid response.create JSON: {error}"))
     })?;
+    openai_ws::wrapped_controls(&mut frame)?;
     let target = if frame.get("response").is_some() {
         frame
             .get_mut("response")
@@ -19915,7 +20348,7 @@ async fn prepare_codex_responses_websocket_request(
     };
     insert_codex_prompt_cache_key(target, prompt_cache_key);
     let responses_lite_requested = codex_responses_lite_requested_value(target);
-    super::codex_tools::normalize(target)?;
+    super::codex_tools::normalize_transport(target, false)?;
     sanitize_codex_oauth_request_body(target);
     super::tool_schema::normalize_codex_tool_schemas(target);
     normalize_codex_oauth_include(target);
@@ -19974,6 +20407,7 @@ async fn prepare_codex_responses_websocket_request(
         }
     };
     let strip = codex_image_tool_strip_policy(stored) == CodexImageToolStripPolicy::Always;
+    super::codex_hosted_images::check_models(target, false)?;
     super::codex_hosted_images::validate(target, responses_lite, strip)?;
     if strip {
         strip_codex_image_generation_tools(target);
@@ -20418,12 +20852,18 @@ async fn relay_codex_http_fallback_payloads(
         }
     }
 
-    for payload in payloads {
-        let value = serde_json::from_str::<Value>(&payload).map_err(|error| {
+    for mut payload in payloads {
+        let mut value = serde_json::from_str::<Value>(&payload).map_err(|error| {
             CodexHttpRelayFailure::Upstream(ProxyError::bad_gateway(format!(
                 "invalid Responses event: {error}"
             )))
         })?;
+        if response_repeat_tracker.is_none()
+            && response_semantics::empty_incomplete(&value, *committed_business_event)
+        {
+            response_semantics::mark_empty_failure(&mut value);
+            payload = value.to_string();
+        }
         if observed_response_id.is_none()
             && value.get("type").and_then(Value::as_str) == Some("response.created")
         {
@@ -32189,6 +32629,7 @@ async fn aggregate_openai_responses_upstream(
     let overall_deadline = tokio::time::Instant::now() + timeout;
     let mut aggregator = ResponsesSseAggregator::new();
     let mut semantics = ResponsesSseInspector::default();
+    semantics.check_empty = true;
     semantics.set_timing(request_memory.and_then(RequestMemoryBudget::timing));
     let mut usage = StreamUsageAccumulator::new(InputTokenSemantics::Inclusive);
     let transport_memory = request_memory
@@ -32992,7 +33433,8 @@ fn sanitize_codex_oauth_request_body(body: &mut Value) {
     if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
         input.retain(|item| {
             !item.as_str().is_some_and(is_codex_oauth_server_item_id)
-                && item.get("type").and_then(Value::as_str) != Some("item_reference")
+                && (item.get("type").and_then(Value::as_str) != Some("item_reference")
+                    || item["id"].as_str().is_some_and(|id| id.starts_with("at_")))
         });
         for item in input {
             sanitize_codex_oauth_input_item_metadata(item);
@@ -33739,6 +34181,8 @@ fn record_openai_key_terminal(
 }
 
 struct StreamForwardState {
+    openai_drain: bool,
+    openai_attempt: Option<crate::state::ValueAttemptGuard>,
     inner: BoxStream<'static, Result<Bytes, StreamReadError>>,
     stored: StoredProvider,
     state: ServerState,
@@ -35609,17 +36053,30 @@ impl StreamForwardState {
         let id = self.request_id.clone();
         let duration = self.started.elapsed().as_millis();
         let first = self.first_token_ms;
-        let usage = std::mem::take(&mut self.usage).finish_with_status();
+        // Check retained parser and usage memory while both still belong to this stream.
+        let drain = if terminal == "client_cancelled" {
+            openai_drain::Receipt::take(self)
+        } else {
+            None
+        };
+        let mut usage = std::mem::take(&mut self.usage);
         let scope = self.codex_hosted_image_scope.take();
         let sent = self.codex_rate_limit.as_ref().map(|c| c.model.clone());
         let guards = (
             self.account_in_flight_guard.take(),
             self.share_invocation_guard.take(),
+            self.openai_attempt.take(),
         );
         Some(
             self.finalizer_runtime
                 .spawn(self.state.track_usage_finalizer(async move {
                     let _guards = guards;
+                    let model = if let Some(drain) = drain {
+                        drain.collect(&state, &mut usage).await.or(model)
+                    } else {
+                        model
+                    };
+                    let usage = usage.finish_with_status();
                     let image = terminal == "completed" && usage.codex_image_output_observed;
                     if !update_stream_usage_result(
                         &state,
@@ -51082,7 +51539,9 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         let frame = AxumWsMessage::Text(
             json!({"type":"response.create","response":{"input":"hello"}}).to_string(),
         );
-        let body = axum_responses_websocket_http_body(&frame).unwrap().unwrap();
+        let body = axum_responses_websocket_http_body(&frame, ResponsesWebsocketMode::Codex)
+            .unwrap()
+            .unwrap();
         let rejected = ProxyError::check_requested_model(
             &policy,
             body.get("model")
@@ -54466,12 +54925,12 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         assert!(responses_websocket_http_replay_allowed(
             ResponsesWebsocketMode::Codex,
             false,
-            false,
+            Submission::NotSent,
         ));
         assert!(!responses_websocket_http_replay_allowed(
             ResponsesWebsocketMode::Codex,
             false,
-            true,
+            Submission::Committed,
         ));
     }
 

@@ -524,6 +524,41 @@ fn reject_conflicting_completed_status(value: &Value) -> Result<(), SemanticProt
     Ok(())
 }
 
+/// Missing usage and legitimate stop reasons never prove an empty generation.
+/// The caller tracks actual content for the entire attempt (including prior chunks).
+pub(super) fn empty_incomplete(value: &Value, saw_output: bool) -> bool {
+    if saw_output {
+        return false;
+    }
+    let response = value.get("response").unwrap_or(value);
+    (value["type"] == "response.incomplete"
+        || (value.get("type").is_none() && response["status"] == "incomplete"))
+        && response["output"].as_array().is_some_and(Vec::is_empty)
+        && response["usage"]["output_tokens"].as_u64() == Some(0)
+        && response["incomplete_details"]["reason"]
+            .as_str()
+            .is_none_or(|r| r.is_empty() || r == "unknown")
+        && response["error"].is_null()
+        && value["error"].is_null()
+        && response["refusal"].is_null()
+        && response["output_text"].as_str().is_none_or(str::is_empty)
+        && response["usage"]["output_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .unwrap_or_default()
+            == 0
+}
+
+pub(super) fn mark_empty_failure(value: &mut Value) {
+    let response = if value.get("response").is_some() {
+        value["type"] = Value::from("response.failed");
+        &mut value["response"]
+    } else {
+        value
+    };
+    response["status"] = Value::from("failed");
+    response["error"] = serde_json::json!({"type":"server_error","code":"empty_incomplete_response","message":"Upstream ended the response without output or a stop reason"});
+}
+
 pub(super) fn classify_value(value: &Value) -> SemanticObservation {
     let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
     let response = value
@@ -993,6 +1028,8 @@ fn normalize_failure_token(value: &str) -> String {
 
 #[derive(Debug)]
 pub(super) struct ResponsesSseInspector {
+    pub(super) client_video: Option<super::openai_client_video::ClientVideo>,
+    pub(super) check_empty: bool,
     transport: ResponsesTransportDecoder,
     rejected: bool,
     saw_business: bool,
@@ -1037,6 +1074,8 @@ impl ResponsesInspectionBatch {
 impl Default for ResponsesSseInspector {
     fn default() -> Self {
         Self {
+            client_video: None,
+            check_empty: false,
             transport: ResponsesTransportDecoder::new(
                 MAX_SEMANTIC_PENDING_BYTES,
                 MAX_SEMANTIC_EVENT_BYTES,
@@ -1223,8 +1262,8 @@ impl ResponsesSseInspector {
                     }
                 }
                 ResponsesTransportItem::Json {
-                    declared_event,
-                    value,
+                    mut declared_event,
+                    mut value,
                 } => {
                     if self.terminal.is_some() {
                         if is_responses_terminal_event(declared_event.as_deref(), &value) {
@@ -1246,6 +1285,30 @@ impl ResponsesSseInspector {
                             "filtered_private_event",
                         );
                         continue;
+                    }
+                    if self.check_empty
+                        && self.pending_error.is_none()
+                        && empty_incomplete(&value, self.saw_business)
+                    {
+                        mark_empty_failure(&mut value);
+                        if declared_event.is_some() {
+                            declared_event = Some("response.failed".into());
+                        }
+                    }
+                    if let Some(video) = &mut self.client_video {
+                        if value.get("type").is_none() {
+                            if let Some(name) =
+                                declared_event.as_deref().filter(|_| value.is_object())
+                            {
+                                value["type"] = Value::from(name);
+                            }
+                        }
+                        if !video.project_event(&mut value) {
+                            continue;
+                        }
+                        if declared_event.is_some() && value["type"] == "response.failed" {
+                            declared_event = Some("response.failed".into());
+                        }
                     }
                     self.observe_repeat(&value)?;
                     let mut observation = classify_value(&value);
@@ -2697,5 +2760,46 @@ mod tests {
             fixture["expected"]["streamStatus"].as_str().unwrap()
         );
         assert_eq!(terminal, &SemanticTerminal::Incomplete);
+    }
+}
+
+#[cfg(test)]
+mod empty_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn empty_incomplete_keeps_receipt_and_honors_stream_history() {
+        let mut value = json!({"type":"response.incomplete","response":{"id":"resp_a","model":"gpt-6.2-sol","status":"incomplete","output":[],"usage":{"input_tokens":22,"output_tokens":0}}});
+        for seen in [false, true] {
+            let mut inspector = ResponsesSseInspector {
+                check_empty: true,
+                ..Default::default()
+            };
+            if seen {
+                inspector.push(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"visible\"}\n\n").unwrap();
+            }
+            let batch = inspector
+                .push_normalized(&encode_canonical_json_sse(None, &value))
+                .unwrap();
+            let wire = std::str::from_utf8(&batch.normalized).unwrap();
+            assert_eq!(wire.contains("empty_incomplete_response"), !seen);
+            assert!(wire.contains("resp_a") && wire.contains("22"));
+        }
+        for reason in [
+            "steered",
+            "interrupted",
+            "content_filter",
+            "max_messages",
+            "reasoning_deadline_exceeded",
+            "max_output_tokens",
+        ] {
+            value["response"]["incomplete_details"] = json!({"reason":reason});
+            assert!(!empty_incomplete(&value, false));
+        }
+        value["response"]["incomplete_details"] = Value::Null;
+        for n in [Value::Null, json!("0"), json!(0.0), json!(3)] {
+            value["response"]["usage"]["output_tokens"] = n;
+            assert!(!empty_incomplete(&value, false));
+        }
     }
 }

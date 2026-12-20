@@ -39,7 +39,7 @@ const NO_SERVICE_TIERS: &[&str] = &[];
 const ASTRA_63: CodexModelCapability = CodexModelCapability {
     id: "gpt-6.3-astra",
     reasoning_efforts: GPT_6_ASTRA_EFFORTS,
-    input_modalities: TEXT_IMAGE,
+    input_modalities: &["text", "image", "audio"],
     service_tiers: PRIORITY,
     use_responses_lite: true,
     context_window: Some(272_000),

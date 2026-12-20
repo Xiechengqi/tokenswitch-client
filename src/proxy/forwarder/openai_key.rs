@@ -129,7 +129,32 @@ fn normalize_cli_efforts(body: &mut Value) -> bool {
 
 /// Validate only protocol controls on the final wire model. Tool arguments,
 /// metadata and function outputs are untrusted user data, never configuration.
-pub(super) fn validate_wire(body: &Value, websocket: bool) -> Result<(), ProxyError> {
+fn validate_wire(body: &Value, websocket: bool) -> Result<(), ProxyError> {
+    validate_controls(
+        body,
+        websocket,
+        openai_api::features(body["model"].as_str().unwrap_or_default()),
+    )
+}
+
+pub(super) fn validate_target(
+    body: &Value,
+    websocket: bool,
+    stored: &StoredProvider,
+) -> Result<(), ProxyError> {
+    let id = body["model"].as_str().unwrap_or_default();
+    let caps = openai_api::public_limits(
+        id,
+        openai_api::configured_rows(stored).filter_map(|(model, row)| (model == id).then_some(row)),
+    );
+    validate_controls(body, websocket, caps)
+}
+
+fn validate_controls(
+    body: &Value,
+    websocket: bool,
+    features: Option<openai_api::Features>,
+) -> Result<(), ProxyError> {
     if body
         .get("background")
         .is_some_and(|v| !v.is_null() && !v.is_boolean())
@@ -145,11 +170,10 @@ pub(super) fn validate_wire(body: &Value, websocket: bool) -> Result<(), ProxyEr
         ));
     }
     if !body["background_options"].is_null()
-        || (body["background"] == true
-            && (websocket || body["stream"] == true || body["store"] == false))
+        || (body["background"] == true && (websocket || body["store"] == false))
     {
         return Err(ProxyError::bad_request(
-            "Background Responses require stored, non-streaming HTTP without background_options",
+            "Background Responses require stored HTTP without background_options",
         ));
     }
     if !body["conversation"].is_null()
@@ -167,7 +191,13 @@ pub(super) fn validate_wire(body: &Value, websocket: bool) -> Result<(), ProxyEr
             "Chat-only model does not support Responses",
         ));
     }
-    let features = openai_api::features(id);
+    if crate::domain::usage::openai_media::contains(body, "input_audio")
+        && !features.is_some_and(|f| f.audio)
+    {
+        return Err(ProxyError::bad_request(
+            "Selected model does not support audio input",
+        ));
+    }
     if features.is_some_and(|f| {
         body["max_output_tokens"]
             .as_u64()
@@ -273,7 +303,8 @@ impl CliControls {
         request: &mut adapters::AdapterRequest,
         context: &mut UsageLogContext,
         memory: Option<&RequestMemoryBudget>,
-    ) -> Result<bool, ProxyError> {
+        stored: &StoredProvider,
+    ) -> Result<ValidatedMode, ProxyError> {
         context.effective_reasoning_effort = context.requested_reasoning_effort.clone();
         let target = request.actual_model.as_deref().or(request.model.as_deref());
         let needs_repair = match target.and_then(openai_api::lookup) {
@@ -294,17 +325,62 @@ impl CliControls {
             })
             .transpose()?;
         let mut wire: Value = serde_json::from_slice(&request.body)?;
-        if needs_repair && normalize_cli_efforts(&mut wire) {
+        let converted = crate::proxy::openai_media_input::normalize(&mut wire)?;
+        if (needs_repair && normalize_cli_efforts(&mut wire)) || converted {
             request.body = Bytes::from(serde_json::to_vec(&wire)?);
         }
-        validate_wire(&wire, false)?;
+        validate_target(&wire, false, stored)?;
         context.effective_reasoning_effort = effort(&wire);
         context.effective_service_tier = tier(&wire);
         context.client_service_tier = context.effective_service_tier.clone();
-        Ok(wire["background"] == true)
+        Ok(ValidatedMode::from_validated(&wire))
     }
 }
 
+/// Derived exclusively from the final, validated Public API wire. No hints
+/// from arbitrary JSON, OAuth effort aliases or previous WS turns.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ValidatedMode {
+    pub background: bool,
+    persistent: bool,
+}
+impl ValidatedMode {
+    pub fn from_validated(body: &Value) -> Self {
+        Self {
+            background: body["background"] == true,
+            persistent: body["model"] == "gpt-6.3-astra"
+                && body["reasoning"]["experimental"]["persistent"]["deadline"] == "24h",
+        }
+    }
+    pub fn request_timeout(self, base: Duration) -> Duration {
+        if self.persistent {
+            base.max(Duration::from_secs(600))
+        } else {
+            base
+        }
+    }
+    pub fn stream(
+        self,
+        first_byte: Option<Duration>,
+        idle: Option<Duration>,
+    ) -> StreamTimeoutConfig {
+        if !self.persistent {
+            return StreamTimeoutConfig { first_byte, idle };
+        }
+        StreamTimeoutConfig {
+            first_byte: first_byte.map(|n| self.request_timeout(n)),
+            idle: idle.map(|n| n.max(Duration::from_secs(900))),
+        }
+    }
+    pub fn annotate(self, response: &mut Response) {
+        if self.persistent && response.status().is_success() {
+            response.headers_mut().insert(
+                "x-tokenswitch-openai-persistent",
+                HeaderValue::from_static("1"),
+            );
+        }
+    }
+}
 pub(super) fn session(headers: &HeaderMap, body: &[u8]) -> Option<String> {
     [
         "x-tokenswitch-session-id",
@@ -362,7 +438,17 @@ pub(super) fn endpoint(execution: &ProviderExecution) -> Result<String, ProxyErr
     if !enabled(execution) {
         return Err(ProxyError::bad_request("OpenAI API Key profile required"));
     }
-    let url = adapters::join_upstream_url(&execution.plan.endpoint, "/v1/responses");
+    let origin = execution.plan.endpoint.as_str();
+    // Keep the real policy fingerprint and origin in local authorization tests.
+    // Override only the socket destination in test builds, restricted below.
+    #[cfg(test)]
+    let origin = execution
+        .plan
+        .driver_options
+        .get("testOpenAiResponsesOrigin")
+        .and_then(Value::as_str)
+        .unwrap_or(origin);
+    let url = adapters::join_upstream_url(origin, "/v1/responses");
     #[cfg(test)]
     if let Ok(parsed) = url::Url::parse(&url) {
         if parsed.host_str() == Some("127.0.0.1") && parsed.scheme() == "http" {
@@ -438,22 +524,11 @@ pub(super) fn native_frame(
     if value["type"] != "response.create" {
         return Err(ProxyError::bad_request("expected response.create"));
     }
+    openai_ws::wrapped_controls(&mut value)?;
     if let Some(response) = value.get_mut("response") {
         let mut body = response.take();
         if !body.is_object() {
             return Err(ProxyError::bad_request("expected a response object"));
-        }
-        // Never drop a warm-up, parent binding or storage control when
-        // flattening a wrapped create. Conflicting controls are ambiguous.
-        for field in ["generate", "previous_response_id", "background", "store"] {
-            if let Some(outer) = value.get(field) {
-                if body.get(field).is_some_and(|inner| inner != outer) {
-                    return Err(ProxyError::bad_request(format!(
-                        "Conflicting {field} controls"
-                    )));
-                }
-                body[field] = outer.clone();
-            }
         }
         body["type"] = json!("response.create");
         value = body;
@@ -468,6 +543,7 @@ pub(super) fn native_frame(
     if let Some(object) = value.as_object_mut() {
         object.remove("stream");
     }
+    crate::proxy::openai_media_input::normalize(&mut value)?;
     validate_wire(&value, true)?;
     Ok(value.to_string())
 }
@@ -519,7 +595,7 @@ pub(super) async fn http_fallback(
     )?;
     execution.finalize_outbound_identity(&mut headers)?;
     let sent: Value = serde_json::from_slice(&request.body)?;
-    validate_wire(&sent, false)?;
+    validate_target(&sent, false, &execution.stored)?;
     let facts = WebsocketGenerationFacts {
         image_summary: None,
         model: codex_model_from_value(&sent),
@@ -659,6 +735,31 @@ mod tests {
         assert!(validate_wire(&json!({"model":"gpt-5.5-pro"}), false).is_ok());
     }
     #[test]
+    fn openai_persistent_timeouts_reset_for_next_turn() {
+        let body = json!({"model":"gpt-6.3-astra","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}]});
+        validate_wire(&body, true).unwrap();
+        let base = Some(Duration::from_secs(9));
+        let mode = ValidatedMode::from_validated(&body);
+        assert_eq!(
+            mode.stream(base, base).first_byte,
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(mode.stream(base, base).idle, Some(Duration::from_secs(900)));
+        assert_eq!(mode.stream(None, None).idle, None);
+        assert_eq!(
+            ValidatedMode::from_validated(&json!({"model":"gpt-6.3-astra"}))
+                .stream(base, base)
+                .first_byte,
+            base
+        );
+        let wrapped = json!({"type":"response.create","generate":false,"response":{"input":"hi","model":"gpt-6.3-astra"}});
+        let normalized: Value =
+            serde_json::from_str(&native_frame(&wrapped.to_string(), None, false).unwrap())
+                .unwrap();
+        assert!(!openai_ws::portable(&normalized));
+    }
+
+    #[test]
     fn public_persistent_reasoning_requires_one_complete_control_set() {
         let valid = json!({"model":"gpt-6.3-astra","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}]});
         assert!(validate_wire(&valid, false).is_ok());
@@ -742,7 +843,7 @@ mod tests {
         assert!(!responses_websocket_http_replay_allowed(
             ResponsesWebsocketMode::OpenAiKey { codex_cli: false },
             false,
-            true
+            Submission::Committed
         ));
     }
 }

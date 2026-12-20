@@ -642,6 +642,8 @@
     "bridgeNote": "由文本模型调用生图工具。此测试仅验证兼容生图。",
     "offNote": "聊天请求不使用生图工具。",
     "chatTestNote": "请选择实际聊天使用的模型。测试会明确要求生成图片，不修改默认模型。",
+    "probeImageModel": "本次图片模型",
+    "probeOnly": "2.6 仅用于本次订阅账号诊断。测试成功不会更改默认模型或开放 Share 权限。",
     "chatModel": "本次聊天模型",
     "changeModel": "返回选模",
     "chooseModel": "请选择聊天模型",

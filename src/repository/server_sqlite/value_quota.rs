@@ -1781,6 +1781,18 @@ fn admit_versioned_in_tx(
             "VALUE_QUOTA_RESOURCE_POLICY_REQUIRED"
         );
     }
+    // A public Images operation must be priced against its exact variant.
+    // A subscription or sibling alias must never silently cover 2.6.
+    if paid_public_resource
+        && crate::domain::usage::image::PUBLIC_26.contains(&a.effective_model)
+        && (!snapshot.models.contains_key(a.effective_model)
+            || snapshot
+                .exact_aliases
+                .get(a.effective_model)
+                .is_some_and(|id| id != a.effective_model))
+    {
+        unpriced("model_unpriced")?;
+    }
     let mut unpriced_reason: Option<&'static str> = None;
     let model = match snapshot.model(a.effective_model) {
         Ok(model) => Some(model),

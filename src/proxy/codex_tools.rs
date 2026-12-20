@@ -143,10 +143,51 @@ impl Declarations {
     }
 }
 
+// Only references to a preceding declaration in this exact request are
+// portable. Never pass an upstream history handle through store=false.
+fn local_references(items: &mut [Value], http: bool) -> Result<(), ProxyError> {
+    let invalid = || ProxyError::bad_request("Invalid or unbound additional_tools reference");
+    let mut ids = BTreeMap::new();
+    for item in items {
+        let Some(raw) = item["id"].as_str().filter(|v| v.starts_with("at_")) else {
+            continue;
+        };
+        if !matches!(kind(item), "additional_tools" | "item_reference") {
+            continue;
+        }
+        let suffix = &raw[3..];
+        if !matches!(suffix.len(), 32 | 36) {
+            return Err(invalid());
+        }
+        let id = uuid::Uuid::parse_str(suffix).map_err(|_| invalid())?;
+        let compact = format!("at_{}", id.simple());
+        if kind(item) == "additional_tools" {
+            if item["tools"].as_array().is_none_or(Vec::is_empty)
+                || ids.insert(id, raw.to_string()).is_some()
+            {
+                return Err(invalid());
+            }
+        } else if item.as_object().is_none_or(|o| o.len() != 2)
+            || ids.get(&id).map(String::as_str) != Some(raw)
+        {
+            return Err(invalid());
+        }
+        if http {
+            item["id"] = Value::String(compact);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn normalize(body: &mut Value) -> Result<(), ProxyError> {
+    normalize_transport(body, true)
+}
+
+pub(super) fn normalize_transport(body: &mut Value, http: bool) -> Result<(), ProxyError> {
     let mut declarations = Declarations::default();
     declarations.collect(body)?;
     if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+        local_references(items, http)?;
         for item in items
             .iter_mut()
             .filter(|item| kind(item) == "additional_tools")
@@ -200,6 +241,32 @@ mod tests {
         normalize(&mut history).unwrap();
         assert!(history.get("tools").is_none());
     }
+    #[test]
+    fn codex_local_tool_references_bind_only_preceding_declarations() {
+        let id = "at_01234567-89ab-cdef-0123-456789abcdef";
+        let declaration = json!({"type":"additional_tools","id":id,"tools":[{"type":"function","name":"lookup"}]});
+        let r = json!({"type":"item_reference","id":id});
+        let original = json!({"input":[declaration,r,{"type":"function_call_output","call_id":id,"output":r}]});
+        for http in [true, false] {
+            let mut data = original.clone();
+            normalize_transport(&mut data, http).unwrap();
+            assert_eq!(
+                data["input"][0]["id"],
+                if http { id.replace('-', "") } else { id.into() }
+            );
+            assert_eq!(data["input"][0]["id"], data["input"][1]["id"]);
+            assert_eq!(data["input"][2], original["input"][2]);
+        }
+        for items in [
+            json!([r]),
+            json!([r, declaration]),
+            json!([declaration, declaration]),
+            json!([declaration,{"type":"item_reference","id":id,"tools":[]}]),
+        ] {
+            assert!(normalize(&mut json!({"input":items})).is_err());
+        }
+    }
+
     #[test]
     fn codex_namespace_requires_unique_declarations() {
         let mut body = json!({"tools":[{"type":"namespace","name":"one","tools":[{"type":"function","name":"read"},{"type":"custom","name":"write"}]}],

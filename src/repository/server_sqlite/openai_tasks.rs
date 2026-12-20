@@ -4,6 +4,7 @@ use super::*;
 use rusqlite::OptionalExtension;
 
 pub(crate) const TTL_MS: u128 = 24 * 60 * 60 * 1000;
+pub(crate) const RECEIPT_GRACE_MS: u128 = 5 * 60 * 1000;
 fn key(id: &str) -> String {
     format!("openai:response:{}", sha256_hex(id.as_bytes()))
 }
@@ -32,7 +33,12 @@ pub(super) fn index(tx: &Transaction<'_>, log: &UsageLog) -> anyhow::Result<()> 
         "OpenAI response is already bound to another request"
     );
     if matches!(log.media_status.as_deref(), Some("pending" | "in_progress")) {
-        value_quota::attach_openai_task(tx, log, id, expires)?;
+        value_quota::attach_openai_task(
+            tx,
+            log,
+            id,
+            expires.saturating_add(RECEIPT_GRACE_MS as i64),
+        )?;
         tx.execute(
             "INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
             params![active(id), request],
@@ -59,7 +65,7 @@ pub(crate) fn pending(dir: &Path, now: i64) -> anyhow::Result<Vec<String>> {
         return Ok(vec![]);
     }
     let conn = open_database(&database_path(dir), false)?;
-    conn.execute("DELETE FROM meta WHERE key GLOB 'openai:response:*' AND json_extract(value,'$.expires')<=?1",[now])?;
+    conn.execute("DELETE FROM meta WHERE key GLOB 'openai:response:*' AND json_extract(value,'$.expires')<=?1",[now.saturating_sub(RECEIPT_GRACE_MS as i64)])?;
     conn.execute("DELETE FROM meta WHERE key GLOB 'openai:pending:*' AND NOT EXISTS (SELECT 1 FROM usage_records WHERE request_id=meta.value)",[])?;
     // A persistent cursor prevents a long-running first batch from starving
     // later responses, including after process restarts.

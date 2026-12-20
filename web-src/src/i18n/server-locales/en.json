@@ -642,6 +642,8 @@
     "bridgeNote": "The text model calls the image tool. This checks the API bridge only.",
     "offNote": "Chat image tools are disabled.",
     "chatTestNote": "Use the model you chat with. This explicitly requests an image without changing your defaults.",
+    "probeImageModel": "Image model for this test",
+    "probeOnly": "2.6 is available for subscription diagnostics only. A successful test does not change the default model or enable Share access.",
     "chatModel": "Test model",
     "changeModel": "Choose model",
     "chooseModel": "Select a chat model",

@@ -6,6 +6,15 @@ use crate::domain::providers::{
     share_operations::{codex_chat_images, codex_images_api},
 };
 use serde_json::Value;
+/// Public Images and subscription-hosted tools have independent entitlements.
+/// A successful diagnostic does not authorize an unverified Share route.
+pub(crate) const SUBSCRIPTION_DEFAULT: &str = "gpt-image-2";
+pub(crate) const PUBLIC_DEFAULT: &str = "gpt-image-2.6-flare";
+pub(crate) const PUBLIC_26: &[&str] = &[PUBLIC_DEFAULT, "gpt-image-2.6-sunburst"];
+pub(crate) fn image_supported(id: &str, public: bool, diagnostic: bool) -> bool {
+    id == SUBSCRIPTION_DEFAULT || ((public || diagnostic) && PUBLIC_26.contains(&id))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ImageSummary {
@@ -195,7 +204,10 @@ impl UsageLog {
             .clone()
             .or_else(|| image.map(|i| i.format.clone()));
         m.subscription_credits = receipt
-            .filter(|_| m.image_model.as_deref() == Some("gpt-image-2"))
+            .filter(|_| {
+                self.provider_type == crate::domain::providers::model::ProviderType::CodexOAuth
+                    && m.image_model.as_deref() == Some(SUBSCRIPTION_DEFAULT)
+            })
             .and_then(|r| r.image_credits.clone());
         m.spec_mismatch = matches!((m.width,m.height,m.requested_size.as_deref()),(Some(w),Some(h),Some(size)) if size!="auto"&&size!=format!("{w}x{h}"))
             || m.output_count.is_some_and(|n| n > 1)

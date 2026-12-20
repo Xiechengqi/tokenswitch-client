@@ -65,7 +65,7 @@ pub(crate) fn set_defaults(body: &mut Value) -> bool {
         if let Some(tools) = group.get_mut("tools").and_then(Value::as_array_mut) {
             for t in tools.iter_mut().filter(|t| t["type"] == "image_generation") {
                 for (key, value) in [
-                    ("model", "gpt-image-2"),
+                    ("model", crate::domain::usage::image::SUBSCRIPTION_DEFAULT),
                     ("size", "1024x1024"),
                     ("quality", "medium"),
                 ] {
@@ -126,12 +126,7 @@ fn dimensions(value: &Value) -> Result<(usize, usize), &'static str> {
     Ok((size.width, size.height))
 }
 pub(crate) fn image_model(model: &str) -> bool {
-    model.starts_with("gpt-image-")
-        && model.len() < 64
-        && model.len() > "gpt-image-".len()
-        && model
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    model == crate::domain::usage::image::SUBSCRIPTION_DEFAULT
 }
 
 /// OAuth accepts versioned selectors but only this tool name reaches the

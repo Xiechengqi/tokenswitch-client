@@ -682,6 +682,18 @@ async fn codex_image_tunnel_requires_admin_and_one_confirmation_per_generation()
     assert_eq!(menu["preferred"], "gpt-6.2-sol");
     assert_eq!(menu["models"].as_array().unwrap().len(), 2);
     let mut chat = json!({"providerId":PROVIDER,"mode":"chat","chatModel":"gpt-5.6-luna"});
+    let mut candidate =
+        json!({"providerId":PROVIDER,"mode":"images","imageModel":"gpt-image-2.6-flare"});
+    let checked = invoke(candidate.clone(), StatusCode::OK).await;
+    assert_eq!(checked["imageModel"], "gpt-image-2.6-flare");
+    candidate["ticket"] = checked["ticket"].clone();
+    candidate["imageModel"] = json!("gpt-image-2.6-sunburst");
+    invoke(candidate, StatusCode::CONFLICT).await;
+    invoke(
+        json!({"providerId":PROVIDER,"mode":"images","imageModel":"gpt-image-2.6-unknown"}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
     let info = invoke(chat.clone(), StatusCode::OK).await;
     assert_eq!(info["model"], "gpt-5.6-luna");
     assert_eq!(info["ticketTtlMs"], 120000);

@@ -68,6 +68,17 @@ pub(super) fn check(raw: &Value, wire: &Value, strict: bool) -> Result<(), Proxy
             fields.push(key);
         }
     }
+    let reference_count = |v: &Value| {
+        v["input"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| i["type"] == "item_reference")
+            .count()
+    };
+    if reference_count(raw) != reference_count(wire) {
+        fields.push("input.item_reference");
+    }
     if !raw["stream_options"].is_null() && raw["stream_options"] != wire["stream_options"] {
         fields.push("stream_options");
     }

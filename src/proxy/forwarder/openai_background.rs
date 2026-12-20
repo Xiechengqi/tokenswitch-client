@@ -6,6 +6,184 @@ use crate::domain::usage::value_pricing::ResourceUsageObserver;
 use crate::repository::server_sqlite::openai_tasks as tasks;
 use sha2::{Digest, Sha256};
 
+use crate::proxy::responses_transport::{
+    encode_canonical_json_sse, ResponsesTransportDecoder, ResponsesTransportItem,
+};
+
+// The Share lease spans delivery even if the handler returns after the first ID.
+pub(super) fn hold<T: Send + 'static>(response: &mut Response, lease: T) {
+    let mut data = std::mem::replace(response.body_mut(), Body::empty()).into_data_stream();
+    *response.body_mut() = Body::from_stream(async_stream::stream! {
+        let _lease=lease;
+        while let Some(chunk)=data.next().await{yield chunk;}
+    });
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ReadOptions {
+    stream: bool,
+    after: Option<u64>,
+}
+impl ReadOptions {
+    fn parse(method: &Method, raw: Option<&str>) -> Result<Self, ProxyError> {
+        let invalid = || {
+            ProxyError::bad_request(
+                "Expected GET stream=true with an optional nonnegative starting_after",
+            )
+        };
+        let mut stream = None;
+        let mut after = None;
+        for (k, v) in url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
+            if *method != Method::GET {
+                return Err(invalid());
+            }
+            match k.as_ref() {
+                "stream" if stream.is_none() => {
+                    stream = Some(v.parse::<bool>().map_err(|_| invalid())?)
+                }
+                "starting_after" if after.is_none() && v.bytes().all(|b| b.is_ascii_digit()) => {
+                    after = Some(v.parse::<u64>().map_err(|_| invalid())?)
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        if after.is_some() && stream != Some(true) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            stream: stream.unwrap_or(false),
+            after,
+        })
+    }
+}
+
+struct Events {
+    response: reqwest::Response,
+    decoder: ResponsesTransportDecoder,
+    queue: VecDeque<ResponsesTransportItem>,
+    last: Option<u64>,
+    eof: bool,
+    idle: Duration,
+}
+impl Events {
+    fn new(response: reqwest::Response, last: Option<u64>) -> Result<Self, ProxyError> {
+        if !response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("text/event-stream")
+            })
+        {
+            return Err(ProxyError::bad_gateway(
+                "Expected an OpenAI background event stream",
+            ));
+        }
+        Ok(Self {
+            response,
+            decoder: ResponsesTransportDecoder::default(),
+            queue: VecDeque::new(),
+            last,
+            eof: false,
+            idle: Duration::from_secs(300),
+        })
+    }
+    async fn next_event(&mut self) -> Result<Value, ProxyError> {
+        let bad = || ProxyError::bad_gateway("Invalid or incomplete OpenAI background stream");
+        loop {
+            match self.queue.pop_front() {
+                Some(ResponsesTransportItem::Liveness(_)) => continue,
+                Some(ResponsesTransportItem::Done) => return Err(bad()),
+                Some(ResponsesTransportItem::Json { value, .. }) => {
+                    let n = value["sequence_number"].as_u64().ok_or_else(bad)?;
+                    if self.last.is_some_and(|prior| prior >= n)
+                        || !value["type"]
+                            .as_str()
+                            .is_some_and(|t| t.starts_with("response."))
+                    {
+                        return Err(bad());
+                    }
+                    self.last = Some(n);
+                    return Ok(value);
+                }
+                None if self.eof => return Err(bad()),
+                None => {
+                    let items = match self.response.chunk().await.map_err(|_| bad())? {
+                        Some(chunk) => self.decoder.push(&chunk),
+                        None => {
+                            self.eof = true;
+                            self.decoder.finish()
+                        }
+                    }
+                    .map_err(|_| bad())?;
+                    self.queue.extend(items);
+                }
+            }
+        }
+    }
+    async fn read(&mut self) -> Result<Value, ProxyError> {
+        tokio::time::timeout(self.idle, self.next_event())
+            .await
+            .map_err(|_| ProxyError::bad_gateway("OpenAI background stream timed out"))?
+    }
+}
+
+fn stream_response(
+    state: ServerState,
+    log: UsageLog,
+    mut events: Events,
+    mut first: Option<Value>,
+) -> Response {
+    let stream: BoxStream<'static, Result<Bytes, ProxyError>> = Box::pin(
+        async_stream::try_stream! {
+            let id = log.media_task_id.as_deref().ok_or_else(unavailable)?;
+            // A cursor may skip already delivered content. Don't infer that a
+            // resumed generation produced nothing from the tail alone.
+            let mut saw_business = events.last.is_some() && first.is_none();
+            loop {
+                let mut event = match first.take() {
+                    Some(value) => value,
+                    None => events.read().await?,
+                };
+                if event.get("response_id").is_some_and(|value| value != id)
+                    || event.get("response").is_some_and(|value| value["id"] != id) {
+                    Err(unavailable())?;
+                }
+                if response_semantics::empty_incomplete(&event,saw_business) {
+                    response_semantics::mark_empty_failure(&mut event);
+                }
+                let terminal = match event["type"].as_str() {
+                    Some("response.completed") => Some("completed"),
+                    Some("response.cancelled" | "response.canceled") => Some("cancelled"),
+                    Some("response.incomplete") => Some("interrupted"),
+                    Some("response.failed") => Some("failed"),
+                    _ => None,
+                };
+                if let Some(expected) = terminal {
+                    let body = &event["response"];
+                    if status(body)? != expected { Err(storage())?; }
+                    complete(&state,&log,body,expected).await?;
+                }
+                saw_business |= response_semantics::classify_value(&event).counts_as_business_output();
+                yield encode_canonical_json_sse(event["type"].as_str(),&event);
+                if terminal.is_some() { break; }
+            }
+        },
+    );
+    (
+        [
+            (CACHE_CONTROL, "private, no-store"),
+            (CONTENT_TYPE, "text/event-stream"),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
 fn unavailable() -> ProxyError {
     ProxyError::response_context_unavailable()
 }
@@ -77,8 +255,12 @@ async fn document(mut response: reqwest::Response) -> Result<Value, ProxyError> 
         .map_err(|_| {
             ProxyError::bad_gateway("Incomplete or oversized OpenAI background response")
         })?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| ProxyError::bad_gateway("Invalid OpenAI background response"))
+    let mut body: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| ProxyError::bad_gateway("Invalid OpenAI background response"))?;
+    if response_semantics::empty_incomplete(&body, false) {
+        response_semantics::mark_empty_failure(&mut body);
+    }
+    Ok(body)
 }
 
 fn status(value: &Value) -> Result<&'static str, ProxyError> {
@@ -100,6 +282,12 @@ fn finish(log: &mut UsageLog, body: &Value, terminal: &str) {
     log.end_to_end_duration_ms = now.saturating_sub(log.started_at_ms);
     log.duration_ms = log.end_to_end_duration_ms;
     log.media_status = Some(terminal.into());
+    if log.is_streaming {
+        log.stream_status = Some(terminal.into());
+    }
+    if body["error"]["code"] == "empty_incomplete_response" {
+        log.failure_kind = Some("empty_incomplete_response".into());
+    }
     log.usage_state = if usage.has_observation() {
         UsageState::Observed
     } else {
@@ -130,6 +318,7 @@ fn finish(log: &mut UsageLog, body: &Value, terminal: &str) {
     log.reset_router_sync_state();
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn accepted(
     state: &ServerState,
     execution: &ProviderExecution,
@@ -138,13 +327,38 @@ pub(super) async fn accepted(
     response: reqwest::Response,
     guard: Option<crate::state::ValueAttemptGuard>,
     model: &str,
+    deadlines: Option<(Option<tokio::time::Instant>, Option<Duration>)>,
 ) -> Result<Response, ProxyError> {
-    let body = document(response).await?;
+    let mut streaming = None;
+    let mut document_value = Value::Null;
+    let body = if ctx.is_streaming {
+        let mut events = Events::new(response, None)?;
+        let (deadline, idle) = deadlines.unwrap_or_default();
+        if let Some(deadline) = deadline {
+            events.idle = deadline.saturating_duration_since(tokio::time::Instant::now());
+        }
+        let first = events.read().await?;
+        events.idle = idle.unwrap_or(Duration::from_secs(900));
+        if !matches!(
+            first["type"].as_str(),
+            Some("response.created" | "response.queued" | "response.in_progress")
+        ) || !matches!(status(&first["response"])?, "pending" | "in_progress")
+        {
+            return Err(ProxyError::bad_gateway(
+                "Missing initial background response identity",
+            ));
+        }
+        streaming = Some((events, first));
+        &streaming.as_ref().unwrap().1["response"]
+    } else {
+        document_value = document(response).await?;
+        &document_value
+    };
     let id = body["id"]
         .as_str()
         .filter(|s| valid(s))
         .ok_or_else(storage)?;
-    let phase = status(&body)?;
+    let phase = status(body)?;
     let mut log = crate::proxy::usage::prepare_usage_log(
         state,
         &execution.stored,
@@ -167,14 +381,24 @@ pub(super) async fn accepted(
         log.usage_state = UsageState::Pending;
         log.completed_at_ms = 0;
     } else {
-        finish(&mut log, &body, phase);
+        finish(&mut log, body, phase);
     }
-    state.push_usage_log(log).await.map_err(|_| storage())?;
+    state
+        .push_usage_log(log.clone())
+        .await
+        .map_err(|_| storage())?;
     if let Some(guard) = guard {
         guard.task_committed();
     }
     crate::state::notify_router_share_log_sync(state);
-    Ok(([(CACHE_CONTROL, "private, no-store")], axum::Json(body)).into_response())
+    if let Some((events, first)) = streaming {
+        return Ok(stream_response(state.clone(), log, events, Some(first)));
+    }
+    Ok((
+        [(CACHE_CONTROL, "private, no-store")],
+        axum::Json(document_value),
+    )
+        .into_response())
 }
 
 async fn read_log(state: &ServerState, request: String) -> Result<UsageLog, ProxyError> {
@@ -213,12 +437,13 @@ async fn complete(
     Ok(())
 }
 
-async fn fetch(
+async fn request_for(
     state: &ServerState,
     execution: &ProviderExecution,
     log: &UsageLog,
-    method: Method,
-) -> Result<Value, ProxyError> {
+    method: &Method,
+    options: ReadOptions,
+) -> Result<reqwest::Response, ProxyError> {
     let id = log
         .media_task_id
         .as_deref()
@@ -233,6 +458,12 @@ async fn fetch(
     if method == Method::POST {
         url.push_str("/cancel");
     }
+    if options.stream {
+        url.push_str("?stream=true");
+        if let Some(cursor) = options.after {
+            url.push_str(&format!("&starting_after={cursor}"));
+        }
+    }
     let accounts = accounts_snapshot_for_execution_auth(state, execution).await?;
     let mut headers = vec![];
     execution.apply_auth_for_method(
@@ -245,14 +476,16 @@ async fn fetch(
     let mut request = state
         .provider_http_client(execution.plan.driver_id.as_str())
         .await
-        .request(method.clone(), url)
-        .timeout(Duration::from_secs(20));
+        .request(method.clone(), url);
+    if !options.stream {
+        request = request.timeout(Duration::from_secs(20));
+    }
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    let response = request
-        .send()
+    let response = tokio::time::timeout(Duration::from_secs(20), request.send())
         .await
+        .map_err(|_| ProxyError::bad_gateway("OpenAI response lookup timed out"))?
         .map_err(|_| ProxyError::bad_gateway("OpenAI response lookup failed"))?;
     if !response.status().is_success() {
         if response.status() == StatusCode::NOT_FOUND {
@@ -263,6 +496,16 @@ async fn fetch(
             message: "OpenAI response operation failed".into(),
         });
     }
+    Ok(response)
+}
+async fn fetch(
+    state: &ServerState,
+    execution: &ProviderExecution,
+    log: &UsageLog,
+    method: Method,
+) -> Result<Value, ProxyError> {
+    let response = request_for(state, execution, log, &method, ReadOptions::default()).await?;
+    let id = log.media_task_id.as_deref().ok_or_else(unavailable)?;
     let body = document(response).await?;
     if body["id"] != id {
         return Err(unavailable());
@@ -279,7 +522,9 @@ pub(super) async fn lookup(
     ctx: &UsageLogContext,
     id: &str,
     method: Method,
+    query: Option<&str>,
 ) -> Result<Response, ProxyError> {
+    let options = ReadOptions::parse(&method, query)?;
     if !valid(id) {
         return Err(unavailable());
     }
@@ -305,6 +550,20 @@ pub(super) async fn lookup(
         log.actual_model.as_deref(),
     )
     .await?;
+    if options.stream {
+        if !log.is_streaming {
+            return Err(ProxyError::bad_request(
+                "Only background responses created with stream=true can resume streaming",
+            ));
+        }
+        let response = request_for(state, execution, &log, &method, options).await?;
+        let mut events = Events::new(response, options.after)?;
+        events.idle = execution
+            .stream_idle_timeout()
+            .unwrap_or(Duration::from_secs(900))
+            .max(Duration::from_secs(900));
+        return Ok(stream_response(state.clone(), log, events, None));
+    }
     let body = fetch(state, execution, &log, method).await?;
     Ok(([(CACHE_CONTROL, "private, no-store")], axum::Json(body)).into_response())
 }
@@ -314,7 +573,11 @@ async fn poll_one(state: &ServerState, request: String) -> Result<(), ProxyError
     if !pending(&log) || log.openai_background.is_none() {
         return Ok(());
     }
-    if current_time_ms() >= log.created_at_ms.saturating_add(tasks::TTL_MS) {
+    if current_time_ms()
+        >= log
+            .created_at_ms
+            .saturating_add(tasks::TTL_MS + tasks::RECEIPT_GRACE_MS)
+    {
         return complete(state, &log, &Value::Null, "interrupted").await;
     }
     let execution = {
@@ -361,6 +624,70 @@ pub(crate) async fn poll_pending(state: &ServerState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn background_stream_resume_rejects_stale_and_out_of_order_events() {
+        for (cursor, sequences) in [
+            (Some(3), vec![3]),
+            (Some(2), vec![4, 3]),
+            (None, vec![0, 0]),
+        ] {
+            let data = sequences
+                .iter()
+                .map(|n| {
+                    format!(
+                        "data: {}\n\n",
+                        json!({"type":"response.output_text.delta","sequence_number":n,"delta":"a"})
+                    )
+                })
+                .collect::<String>();
+            let response = http::Response::builder()
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(data)
+                .unwrap()
+                .into();
+            let mut events = Events::new(response, cursor).unwrap();
+            for _ in 1..sequences.len() {
+                events.read().await.unwrap();
+            }
+            assert!(events.read().await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_background_json_preserves_empty_usage_and_interruption_reasons() {
+        for reason in [Value::Null, json!("content_filter")] {
+            let raw = json!({"id":"resp_job","status":"incomplete","incomplete_details":{"reason":reason},"output":[],"usage":{"input_tokens":4,"output_tokens":0}});
+            let response = http::Response::builder()
+                .body(raw.to_string())
+                .unwrap()
+                .into();
+            let body = document(response).await.unwrap();
+            assert_eq!(body["id"], "resp_job");
+            assert_eq!(body["usage"], raw["usage"]);
+            assert_eq!(body["status"] == "failed", reason.is_null());
+        }
+    }
+
+    #[test]
+    fn background_cursor_requires_streaming_get() {
+        assert_eq!(
+            ReadOptions::parse(&Method::GET, Some("stream=true&starting_after=12"))
+                .unwrap()
+                .after,
+            Some(12)
+        );
+        for raw in [
+            "starting_after=1",
+            "stream=false&starting_after=9",
+            "stream=true&starting_after=-1",
+            "stream=yes",
+            "stream=true&stream=true",
+            "other=1",
+        ] {
+            assert!(ReadOptions::parse(&Method::GET, Some(raw)).is_err());
+        }
+        assert!(ReadOptions::parse(&Method::POST, Some("stream=true")).is_err());
+    }
     #[test]
     fn public_background_limits_identity_and_status() {
         assert!(valid("resp_alpha-42"));

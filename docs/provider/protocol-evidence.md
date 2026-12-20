@@ -9,6 +9,13 @@
 - [会话 ID](../../src/proxy/codebuddy.rs)：由绑定账号 UID、调用方所属 Share 与用户，加上调用方会话（`x-tokenswitch-session-id`、Codex/FreeHand 的 `prompt_cache_key`、Claude Code 会话）推导。无会话线索时改用开头的 system 与首条 user 文本，两者都缺时仍随机。其余请求、消息和根 ID 仍按请求随机。
 - 本地用例覆盖改写位置、图片块、只追加不变性和会话 ID 的稳定与隔离。真实上游命中率提升仍待部署后用同一 Share 复测，记为 `live_pending`。
 
+## 2026-12-19 · OpenAI 传输、工具引用、后台续流与多媒体
+
+- 只读核对 CLIProxyAPI 的 `4bcc50d0f`，包括 `internal/runtime/executor/helps/codex_input_audio.go`、`codex_websockets_duplex*.go`、`codex_openai_images.go`。本项目只在类型明确的音频块上转换数据，按最终执行模型复核能力。每个物理连接独立处理消息上限和写入状态。
+- 核对 codex2api 的 `7c476105`，包括 `proxy/background_response.go`、`codex_empty_incomplete.go`、`tool_reference_transport_test.go`、`responses_ws_steer.go`、`wsrelay/advertised_limit_test.go` 及 `codex_client_video.go`。采用同请求工具引用、严格空终态判定和客户端取帧。后台读取仍依赖本地原请求、凭据作用域和同一笔用量记录。两份参考仓库都不参与构建、测试或运行。
+- [公开后台模式](https://developers.openai.com/api/docs/guides/background)要求原代次启用流式才能按序号恢复。参见[后台任务](../../src/proxy/forwarder/openai_background.rs)、[回环测试](../../src/proxy/forwarder/openai_key_tests.rs)、[断线回执](../../src/proxy/forwarder/openai_drain.rs)和[客户端视频](../../src/proxy/openai_client_video.rs)。本地 24 小时查询窗口独立于上游保留时间。
+- [公开弃用计划](https://developers.openai.com/api/docs/deprecations)列出 `gpt-image-2` 在 2027-02-10 停用。[Flare](https://developers.openai.com/api/docs/models/gpt-image-2.6-flare) 和 [Sunburst](https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst) 两个型号的公开 Images 生成及编辑能力与 ChatGPT OAuth 分开评估。公开 Token 价格与管理员设定的按张价格是两个口径。没有真实订阅授权、计费或效果证据。OAuth 2.6 仅提供管理员诊断，实际账号接受性仍为 `live_pending`。
+
 ## 2026-12-17 · 固定 OpenAI API Key 的 Responses、缓存和后台任务
 
 - 以 [OpenAI 模型卡片](https://developers.openai.com/api/docs/models/gpt-6.3-astra)、[函数调用](https://developers.openai.com/api/docs/guides/function-calling)、[Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)、[WebSocket](https://developers.openai.com/api/docs/guides/websocket-mode) 和 [Background mode](https://developers.openai.com/api/docs/guides/background) 描述公开接口。模型卡片给出协议能力，具体 Key 能否调用仍由项目授权、Share 权限和上游响应决定。5.5 Pro 的非流式限制见[模型卡片](https://developers.openai.com/api/docs/models/gpt-5.5-pro)。

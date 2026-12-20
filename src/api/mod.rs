@@ -7481,12 +7481,13 @@ async fn proxy_grok_videos_generations(
 
 async fn proxy_response_resource(
     State(state): State<ServerState>,
+    RawQuery(query): RawQuery,
     method: Method,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, InferenceApiError> {
     let request = inference_request_id(&headers);
-    proxy::lookup_response(state, headers, id, method)
+    proxy::lookup_response(state, headers, id, method, query.as_deref())
         .await
         .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request, error))
 }

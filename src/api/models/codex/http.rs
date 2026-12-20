@@ -1,5 +1,5 @@
 use super::{descriptor_entry, Entries, FetchedProviderModel, ProviderExecution, Value};
-use crate::api::models::{model_id_from_value, settings_model_string, string_field};
+use crate::api::models::settings_model_string;
 use crate::api::providers::ProviderModelsFetchResult;
 use crate::domain::providers::{registry::UpstreamProtocol, runtime::RuntimeModelPolicy};
 use crate::proxy::{adapters, codex_models::openai_api};
@@ -10,33 +10,9 @@ type Configured = BTreeMap<String, Value>;
 pub(in crate::api::models) fn configured_descriptors(
     stored: &crate::domain::providers::store::StoredProvider,
 ) -> Configured {
-    let settings = &stored.provider.settings_config;
-    let mut targets = BTreeMap::new();
-    let catalog = settings
-        .get("modelCatalog")
-        .or_else(|| settings.get("model_catalog"));
-    for source in [
-        settings.get("models"),
-        catalog.and_then(|c| c.get("models")),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let rows = source
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(std::slice::from_ref(source));
-        for row in rows {
-            if adapters::responses_catalog_row_applies(stored, row) {
-                if let Some(id) = string_field(row, &["upstreamModel", "upstream_model"])
-                    .or_else(|| model_id_from_value(row))
-                {
-                    targets.insert(id, row.clone());
-                }
-            }
-        }
-    }
-    targets
+    openai_api::configured_rows(stored)
+        .map(|(id, row)| (id.to_owned(), row.clone()))
+        .collect()
 }
 
 fn configured(execution: &ProviderExecution) -> Configured {

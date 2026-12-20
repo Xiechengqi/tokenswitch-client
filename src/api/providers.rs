@@ -63,6 +63,7 @@ pub(in crate::api) struct ProviderInferenceTestResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(in crate::api) struct CodexImageTestInput {
     mode: String,
+    image_model: Option<String>,
     chat_model: Option<String>,
     expected_revision: Option<u64>,
     ticket: Option<String>,
@@ -152,6 +153,7 @@ pub(in crate::api) async fn run_codex_image_test(
         runtime: String,
         catalog: Option<crate::domain::providers::model::CodexCatalogIdentity>,
         mode: String,
+        image_model: String,
         chat_model: Option<String>,
     }
     type Tickets = std::collections::HashMap<String, (Instant, Target)>;
@@ -163,6 +165,9 @@ pub(in crate::api) async fn run_codex_image_test(
         runtime: execution.plan.runtime_fingerprint.clone(),
         catalog: execution.codex_catalog_identity().cloned(),
         mode: input.mode,
+        image_model: input
+            .image_model
+            .unwrap_or_else(|| crate::domain::usage::image::SUBSCRIPTION_DEFAULT.to_string()),
         chat_model: input.chat_model,
     };
     let tickets = TICKETS.get_or_init(Default::default);
@@ -177,11 +182,12 @@ pub(in crate::api) async fn run_codex_image_test(
             return Err(ApiError::conflict("image_test_confirmation_invalid"));
         }
     }
-    let mut result = Box::pin(proxy::codex_image_probe(
+    let mut result = Box::pin(proxy::codex_image_probe_for_model(
         state.clone(),
         execution,
         &target.mode,
         target.chat_model.as_deref(),
+        &target.image_model,
         run,
     ))
     .await

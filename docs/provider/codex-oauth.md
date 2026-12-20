@@ -8,7 +8,7 @@
 
 冷启动客户端版本为 `0.177.1`。管理员可用 `TOKENSWITCH_CODEX_CLIENT_VERSION` 固定到 `0.169.0` 及以上版本。配置优先于后台稳定版同步，目录 query、Version 和 User-Agent 使用服务端身份。文本和图片生成的默认文本驱动均为 `gpt-6.2-sol`。
 
-6.3 的兼容默认值包括 272000 上下文、文本和图片输入、`priority`、Responses Lite 和按序的 `configuration_update`。音频、最大上下文、默认推理档位、输出上限及高级档位以账号 manifest 实际字段为准。客户端显式 `ultra` 保留在 requested effort。出站优先用目录中受支持的 `multi_agent_reasoning_effort`，其次用 `max`，再取最后一个普通档。已知列表无普通档时尝试 `medium`，仍需通过模型校验。没有档位证据时沿用 `max`。`persistent` 仅供原生 Responses 使用，要求服务端身份至少为 0.177.0，且账号目录同时声明该档、非空指令和正数秒预算。出站值为 `disabled`，同样受能力校验。旧版客户端看不到 `persistent` 选项，投影后的目录使用独立 ETag。没有档位证据的续轮保留未知的 effective effort。完整历史则按最后一项推理更新计量，HTTP 回退使用该次出站请求的最终档位。
+6.3 的兼容默认值包括 272000 上下文、文本、图片和音频输入、`priority`、Responses Lite 和按序的 `configuration_update`。音频、最大上下文、默认推理档位、输出上限及高级档位以账号 manifest 实际字段为准。客户端显式 `ultra` 保留在 requested effort。出站优先用目录中受支持的 `multi_agent_reasoning_effort`，其次用 `max`，再取最后一个普通档。已知列表无普通档时尝试 `medium`，仍需通过模型校验。没有档位证据时沿用 `max`。`persistent` 仅供原生 Responses 使用，要求服务端身份至少为 0.177.0，且账号目录同时声明该档、非空指令和正数秒预算。出站值为 `disabled`，同样受能力校验。旧版客户端看不到 `persistent` 选项，投影后的目录使用独立 ETag。没有档位证据的续轮保留未知的 effective effort。完整历史则按最后一项推理更新计量，HTTP 回退使用该次出站请求的最终档位。
 
 HTTP 400 明确拒绝请求模型时，用量日志记录上游结构化原因、实发版本，以及同账号同版本的近期目录是否包含该 slug。可用 `expectedShareId` 和 `expectedProviderId` 在相同 Share 上重新获取目录进行核对。金额配额按执行模型查找 Router 提供的价格。Market 缺价时在生成前拒绝，自管 Share 遵循 `unpricedUsage`。本仓回环测试覆盖上述协议，真实账号授权和高级能力的接受性为 `live_pending`。
 
@@ -75,9 +75,11 @@ Codex CLI 0.177.3 将 `shell_command` 解析为 `unified_exec`。CLI 根据本�
 
 ### WebSocket 与图片接口
 
-固定 `codex.openai_api_key` 通过公开 Responses 端点处理 WebSocket。连接只服务当前下游，逐轮检查绑定、模型、权限与额度。父 ID 必须来自这条连接的近期成功轮次。仅在提交生成之前的握手失败且没有父 ID 时允许回退 HTTP，写入失败后不重放。Chat 已有的 `prompt_cache_key` 原样保留，缺失时只根据显式会话与已验证身份生成隔离摘要。单次请求 ID 不参与生成。
+固定 `codex.openai_api_key` 通过公开 Responses 端点处理 WebSocket。连接只服务当前下游，逐轮检查绑定、模型、权限与额度。父 ID 必须来自这条连接的近期成功轮次。握手暂时失败或超过握手声明的消息上限时，只允许尚未发送、可独立执行的创建请求回退 HTTP。写入结果不确定时不重放。Chat 已有的 `prompt_cache_key` 原样保留，缺失时只根据显式会话与已验证身份生成隔离摘要。单次请求 ID 不参与生成。
 
 图片生成和编辑走公开 Images 接口，使用绑定的 API Key。复用图片输入限制、每次一张、Share 授权、资源计量、JSON 与 SSE 结果处理。不会发出 ChatGPT 账号身份头。自定义兼容供应商保持原有协议。真实上游验收状态为 `live_pending`。
+
+公开 Images 省略型号时使用 `gpt-image-2.6-flare`。也可显式指定 `gpt-image-2.6-sunburst` 或旧版 `gpt-image-2`。固定型号和 Share 允许列表仍生效。两个 2.6 型号的美元限额要分别配置精确模型和正数资源单价。Router 提供 `image.output/1024x1024/medium` 模板，其他规格应单独核价。管理员按张定价需覆盖输入和输出成本。公开 API 记录不显示订阅积分。
 
 同一条下游 WebSocket 可使用默认流及最多 32 个命名流。每个 `stream_id` 允许 1 至 256 个英文字母、数字、下划线、点或连字符。Server 移除上游请求中的流标识，回传事件时补回。各流独立管理父响应、上游连接和用量，跨流父 ID 会被拒绝。`generate:false` 预热不会回退成 HTTP 生成。流关闭时丢弃未发送的排队请求。HTTP 续接要求可验证的本地授权上下文，旧 Share 没有该记录时应发送完整历史。
 
@@ -86,8 +88,11 @@ Codex CLI 0.177.3 将 `shell_command` 解析为 `unified_exec`。CLI 根据本�
 在固定 API Key 供应商编辑页按 Share 用户授权音频输入、视频理解、持续推理和后台响应。默认全部关闭。只有启用中的个人 Share 和有效的非市场用户可配置。授权摘要保存在配置目录的 `openai-access`，绑定安装身份、Share 配置及用户授权版本、供应商运行配置和密钥代次。上述身份变化后需要重新授权。旧 Share 没有工具权限时仍不能调用收费工具。美元限额请求需要有效的资源价目，缺价或零价的付费资源会在发送前被拒绝。
 
 - GPT-6.3 Astra 的音频输入和视频理解分开授权。视频可能含有音轨，用量按上游音频证据处理。仅声明 `video_read` 不产生独立的每次调用费用。持续推理须同时给出 `reasoning.experimental.persistent.deadline="24h"` 和 `clock` 工具，不能与显式推理档位、截断或多智能体同时使用。
-- 后台任务依赖已启用的 SQLite 权威存储。只接受 `POST /v1/responses` 的非流式 `background:true` 请求，要求允许上游存储。当前不接收 `background_options`。可通过 `GET /v1/responses/{id}` 查询，通过 `POST /v1/responses/{id}/cancel` 取消，终态后可通过 `DELETE /v1/responses/{id}` 删除上游资源。查询和取消均不会重新提交生成。正文和生成结果不写入任务索引。
-- 任务绑定到原安装、用户、Share、供应商、凭据和请求。撤销授权会阻止后续用户读取，仍需结算已发生的费用。Server 每轮扫描后等待一分钟，再分批核对未完成任务，重启后继续。终态只入账一次。24 小时后本地查询窗口关闭，仍无终态的记录按中断处理。上游可能更早停止提供结果，应及时读取。
+- 后台任务依赖已启用的 SQLite 权威存储。`POST /v1/responses` 可同时指定 `background:true` 和 `stream:true`，要求允许上游存储。当前不接收 `background_options`。可通过 `GET /v1/responses/{id}` 查询，通过 `POST /v1/responses/{id}/cancel` 取消，终态后可通过 `DELETE /v1/responses/{id}` 删除上游资源。查询和取消均不会重新提交生成。正文和生成结果不写入任务索引。
+- 任务绑定到原安装、用户、Share、供应商、凭据和请求。撤销授权会阻止后续用户读取，仍需结算已发生的费用。Server 每轮扫描后等待一分钟，再分批核对未完成任务，重启后继续。终态只入账一次。24 小时后关闭用户查询窗口，额外留出 5 分钟结算宽限期，仍无终态的记录按中断处理。上游可能更早停止提供结果，应及时读取。
+
+- 原任务是流式时，Server 在交付首帧前持久化 ID。断开后用 `GET /v1/responses/{id}?stream=true&starting_after=8` 读取序号大于 8 的后续事件。游标可省略，须为非负整数。响应 ID 不一致、序号重复或倒退均中断交付。查询、取消和轮询竞争时只允许一次终态写入。
+- 通过持续推理校验的请求把有限的首事件超时提高到至少 600 秒，流式空闲提高到至少 900 秒。WebSocket 每轮重新计算。Router 只为原生 Share 请求处理相应的内部确认头，仍执行总时限。模型的 `24h` 参数不保证连接能维持一天。
 
 ### 缓存与美元额度
 
@@ -255,6 +260,12 @@ Codex 429 继续按证据决定作用域：`usage_limit_reached` 或已耗尽的
 
 `x-codex-routing-hint` 是 Server 独占的可回滚 HTTP 行为。默认关闭；开启后只从最终 body 合成最终模型，已验证 `service_tier=priority` 时追加 `;tier=priority`。客户端值会被删除，Account extra header 同名值会被拒绝。WebSocket handshake 在首个 turn 最终模型未知且连接可复用，因此始终删除该 header，避免发送 stale hint。
 
+### 音频与可选的客户端视频
+
+Chat 的用户消息可携带 `input_audio.data` 和 `input_audio.format`（wav 或 mp3）。Responses 接受内联 `audio_url`，支持 WAV、MPEG、MP4、Ogg、WebM 和 PCM。PCM 还要给出 `format.type=audio/pcm` 和 8000 至 48000 的整数 `sample_rate`。单条数据地址最长 50 MiB，合计解码上限 64 MiB，同时受请求内存预算限制。远端 URL、无归属文件 ID、非法编码或模型明确禁用音频时在发网前拒绝。函数结果中有明确类型的内容块也参与校验。
+
+`TOKENSWITCH_CODEX_CLIENT_VIDEO=1` 可启用实验性的 OAuth 客户端视频理解，默认关闭。限原生 HTTP Responses、`gpt-6.3-astra`、`store:false` 和完整历史。只接受一个 `{"type":"video_read","execution":"client"}` 工具及用户消息内一个 `input_video_reference`，包含 `execution:"client"` 与本地句柄 `video_id`。首次向客户端请求元数据，第二轮请求取帧，第三轮将客户端回传的图片交给模型。每轮分别授权和计量。只接受带时间戳的内联 JPEG/PNG，最多 12 帧、解码共 16 MiB。Server 不打开本地路径、不下载视频、不处理音轨，也不通过父 ID 缓存帧。客户端须实现这套协议。公开 API 的视频理解保留原有权限与计量路径。
+
 ## Previous Response 续传
 
 OpenAI OAuth 上游最终会删除不支持的 `previous_response_id`。Share 显式开启续传缓存后，Server 会在最终 body 清洗前尝试展开本地上下文，并在成功 `response.completed` 后记录下一轮所需的工具项：
@@ -270,6 +281,8 @@ OpenAI OAuth 上游最终会删除不支持的 `previous_response_id`。Share �
 - TTL 为 10 分钟；单条最多 8 MiB、200 items，全进程最多 64 MiB、2000 条，并按最近最少使用淘汰。expired、按条目/字节淘汰和 oversized/item-limit 拒绝会留下最多 2 分钟、全进程最多 4000 个且带完整 scope 的 tombstone；Prometheus 同时发布 current/high-water entries/bytes、tombstone、hit/miss/expiry/eviction/rejection 和 required-context-unavailable 统计。
 
 该缓存只弥补 ChatGPT OAuth `store=false` 下的工具续传，不保存完整对话，也不能跨 Share、用户、runtime、账号 workspace 或重绑后的 Provider 使用。
+
+同一请求内可用 `item_reference.id` 指向在先且唯一的 `additional_tools.id`。ID 为 `at_` 加 UUID，HTTP 同步去除两处 UUID 的连字符，WebSocket 保留原值。重复、前向或无归属的工具引用会被拒绝。此能力限 OAuth。固定 API Key 仍要求完整历史。
 
 ## HTTP、SSE 与 Images
 
@@ -299,6 +312,12 @@ OpenAI OAuth 上游最终会删除不支持的 `previous_response_id`。Share �
 - models manifest 与 alpha search 只访问固定 ChatGPT Codex endpoint，并采用同账号一次 401 refresh 边界。
 
 下游流式请求先创建 `usageState=pending` 的日志；终止后更新为 `observed`、`missing`、`parse_error` 或 `interrupted`，并递增 `usageRevision`。下游非流但上游被强制为 SSE 的请求直接创建一条同语义的终态日志。显式观测到的全零 usage 仍是 `observed`，与未收到 usage 严格区分。Router 只接受同一 `requestId` 的相同或更高 revision，避免迟到的 pending 覆盖终态。
+
+### 空终态与断线用量
+
+在未交付正文、输出数组为空、输出 Token 是整数零、没有明确停止原因或其他错误的情况下，将异常 `incomplete` 记为 `empty_incomplete_response`。保留原 ID 和用量。普通 JSON 返回 502，流式通过失败终态报告。主动中断、内容过滤和达到 Token 上限仍按其原始停止原因处理。
+
+`TOKENSWITCH_OPENAI_DISCONNECT_RECEIPT=1` 可在 HTTP 客户端断开后继续读取已经开始的原响应，默认关闭。流式最多再读 5 秒或 2 MiB，非流式在已开始读取 2xx 响应体后最多再等 30 秒。两类共用 8 个并发槽并受原请求限制。保留 `client_cancelled` 和原账单，不向上游重发。进程关闭、容量不足或缺失可信回执时沿用原有中断与缺失证据策略。
 
 ### Responses 兼容与诊断边界
 
@@ -402,12 +421,13 @@ R6 的缓存身份由最终握手快照生成：完成账号覆盖、客户端�
 仅 managed Codex Responses 生成支持 `X-Codex-Exclude` 的受限集合 `tools`、`usage.attribution`：合并多值、去空白/重复并输出固定顺序；空白等同省略，总大小最多 1 KiB；未知项和 `usage` 等宽裁剪在发包前拒绝。HTTP、WS、同账号重建和 WS→HTTP 共用规范值，根 usage 的 token 与本地计量仍保留。账号 extra headers 不可覆盖此协商；models/search 与普通 OpenAI-compatible Provider 不接入该头。R6 当前回归与 review 状态见增强总账 §24.2，所有真实厂商接受性仍为 `live_pending`。
 
 - 同一下游连接中的每个 `response.create` 串行执行。
-- connect/timeout、握手 5xx、stale cached socket，以及成功发送 `response.create` 前的 send 错误可以回退到 HTTP/SSE。
+- 连接超时、网络故障、握手 5xx 和超过 `X-Codex-Websocket-Max-Message-Bytes` 上限时，只有确定还未写入、无远端父链依赖且可独立执行的生成请求才有资格回退 HTTP。按最终帧字节数判断。写入一旦开始，结果不明时也不重放。连接故障的冷却只作用于本桥接会话内的相同握手身份，通常 30 秒，5xx 可参考上游 Retry-After，最多 300 秒。
+- 已识别的 GPT-6 纯文本无工具请求支持同连接 `response.steer`，要求父 ID 精确匹配。只允许一个待确认的后继请求。它单独准入和计量，拒绝确认不会结束父请求。只有确认后收到父终态和新建事件才交接，Server 不补发创建请求。
 - `response.create` 一旦成功发送，上游 read/close/首事件超时（包括 close 1009）都只终止当前生命周期，不进行 transport fallback；握手 400/401/403/429 和 idle timeout 同样不回退。
 - fallback 复用原 `ProviderExecution`、账号、workspace、session、request body 和 in-flight lease，不重新进入 Router。
 - 首次握手/HTTP 401 只强刷原账号一次；不会借 fallback 获得额外的 refresh 或 Provider failover 次数。
 - `response.create` 一旦成功发送到上游，后续失败只终止当前 lifecycle，不重放整个请求。
-- 一个上游写入尚未完成时，writer actor 使用容量 8 的有界队列，只接受顶层 `type=response.steer`，或带非空且至多 512 bytes 的 `response_id`、精确 `mode=discard_partial_items` 的 `type=response.interrupt` Text/Binary 帧（中断还须匹配当前物理连接和活动 response），并保持原始 wire bytes；控制帧计入同一请求内存预算。队列满、第二个 `response.create`、嵌套伪装及 Grok/其他 Provider 数据帧仍按原有规则拒绝，不阻塞 WebSocket Ping/Pong 或下游取消。
+- 一个上游写入尚未完成时，writer actor 使用容量 8 的有界队列，仅在无 Share 的 OAuth 旧协议中接受受限的函数结果 `type=response.steer`。其余只接受带非空且至多 512 bytes 的 `response_id`、精确 `mode=discard_partial_items` 的 `type=response.interrupt` Text/Binary 帧（中断还须匹配当前物理连接和活动 response），并保持原始 wire bytes；控制帧计入同一请求内存预算。队列满、第二个 `response.create`、嵌套伪装及 Grok/其他 Provider 数据帧仍按原有规则拒绝，不阻塞 WebSocket Ping/Pong 或下游取消。
 - 原生中断只发送到同一物理连接、精确活动 response；重复请求不再次发网，同连接已结束 ID 的迟到请求幂等忽略，未知/错 ID 或非法 mode 只返回不回显请求 ID 的本地错误。已结束 ID 最多 32 条且不跨连接。
 - 原生 `response.interrupt.accepted/failed` 是控制结果，保留上游原始 ACK 内容；`failed.error` 不能改记为生成失败，ACK 也不计首 token、生成终态或 idle 进展。未请求、重复、错 ID/连接的 ACK 不交给其他轮次；真实生成错误仍独立终止生成。
 - 中断排队后最多等待真实 ACK 30 秒。生成终态先到仍等待 ACK，并拒绝下一轮 create；ACK 到齐前的连接不能回池。ACK 缺失返回本地 `response.interrupt.failed/error.code=interrupt_acknowledgement_missing`（`error.source=proxy`）并丢弃连接，不重连、不重放。已结束的生成不再制造第二个终态或 usage。
@@ -433,6 +453,10 @@ R6 的缓存身份由最终握手快照生成：完成账号覆盖、客户端�
 WebSocket 生命周期及其 HTTP fallback 不在自动压缩范围内：握手或传输错误仍按上一节的 transport fallback 规则处理，但上游接受 `response.create` 后的语义失败不会自动 compact 或重放。需要自动恢复时应使用 POST Responses/Chat 或 Responses SSE；也可由客户端显式调用 `/responses/compact`。
 
 内部摘要是一次真实模型调用，其 usage 单独记录为 `dataSource=codex_overflow_compact_summary`；最终重试继续记录原请求 usage。运维应把该额外 token 消耗纳入容量和审计评估。
+
+### GPT Image 2.6 订阅诊断
+
+OAuth 常规图片接口和对话工具继续使用 `gpt-image-2`，兼容生图默认文本驱动仍为 `gpt-6.2-sol`。管理员可在供应商生图测试选择 2.6 Flare 或 Sunburst 分别预检与实测。切换型号后需重新预检，真实执行可能消耗订阅额度。诊断票据和能力记录按图片型号隔离，诊断成功不自动开放 Share 或套用 2.0 的积分、计价与权限。
 
 ### GPT Image 2.5 quota/cache evidence gate
 

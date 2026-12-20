@@ -259,6 +259,7 @@ function Probe({
   const { t } = useTranslation();
   const chat = mode === "chat";
   const [menu, setMenu] = useState<CodexImageModels>();
+  const [selectedImage, setSelectedImage] = useState("gpt-image-2");
   const [selected, setSelected] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [catalogError, setCatalogError] = useState("");
@@ -277,7 +278,7 @@ function Probe({
   const expired = !!ticketEnd && now >= ticketEnd;
   const evidence = evidenceEnd && now >= evidenceEnd ? "unknown" : result?.evidence;
   const supported = result?.ok !== false && evidence === "supported" && evidenceEnd > now;
-  const auto = chat && values.codexChatImageMode === "auto";
+  const auto = chat && values.codexChatImageMode === "auto" && selectedImage === "gpt-image-2";
   const handoff =
     auto &&
     supported &&
@@ -336,10 +337,11 @@ function Probe({
     try {
       const data = await providersApi.testCodexImage(providerId, mode, {
         expectedRevision: revision,
+        imageModel: selectedImage === "gpt-image-2" ? undefined : selectedImage,
         chatModel: chat ? chatModel : undefined,
         ticket,
       });
-      if (data.mode !== mode || (chat && data.model !== chatModel)) {
+      if (data.mode !== mode || (chat && data.model !== chatModel) || data.imageModel !== selectedImage) {
         setFailure("codexOauth.changed");
         return;
       }
@@ -359,9 +361,9 @@ function Probe({
     (chat
       ? chatModel
       : mode === "images"
-        ? "gpt-image-2"
+        ? selectedImage
         : fixedModel || values.codexImageResponsesModel?.trim() || "gpt-6.2-sol");
-  const imageModel = result?.imageModel || "gpt-image-2";
+  const imageModel = result?.imageModel || selectedImage;
   const hasResult = result?.ok !== undefined;
   const ready = !hasResult && !!result?.ticket && !expired && evidence !== "unsupported";
   const issue =
@@ -438,6 +440,24 @@ function Probe({
             {t("codexOauth.refresh")}
           </Button>
         </div>
+      )}
+      <label className="image-field min-w-0">
+        <span>{t("codexOauth.probeImageModel")}</span>
+        <select
+          value={selectedImage}
+          disabled={busy}
+          onChange={(e) => {
+            clear();
+            setSelectedImage(e.target.value);
+          }}
+        >
+          {["gpt-image-2", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst"].map((id) => (
+            <option key={id} value={id}>{id}</option>
+          ))}
+        </select>
+      </label>
+      {selectedImage !== "gpt-image-2" && (
+        <p className="text-sm text-muted-foreground">{t("codexOauth.probeOnly")}</p>
       )}
       {!!model && (
         <div className="flex min-w-0 flex-wrap items-center gap-2 break-all font-mono text-[13px]">

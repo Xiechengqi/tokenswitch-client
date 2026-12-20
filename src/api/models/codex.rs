@@ -466,20 +466,7 @@ fn function_tool_support<'a>(
         .reduce(|a, b| a && b)
 }
 
-fn descriptor_context(raw: &Value) -> Option<u64> {
-    [
-        "/capabilities/contextWindow",
-        "/contextWindow",
-        "/context_window",
-        "/capabilities/maxTokens",
-        "/context_length",
-        "/limits/maxContextWindowTokens",
-        "/token_limits/max_input_tokens",
-        "/upstreamDeclared/context_window",
-    ]
-    .into_iter()
-    .find_map(|path| raw.pointer(path)?.as_u64().filter(|v| *v > 0))
-}
+use openai_api::{descriptor_context, public_limits};
 
 fn descriptor_efforts<'a>(
     sources: impl Iterator<Item = &'a Value> + Clone,
@@ -520,53 +507,6 @@ fn descriptor_efforts<'a>(
         .map(str::to_owned)
         .or_else(|| fallback.and_then(|_| allowed.first().cloned()));
     (allowed, default_effort)
-}
-
-fn public_limits<'a>(
-    id: &str,
-    sources: impl Iterator<Item = &'a Value> + Clone,
-) -> Option<openai_api::Features> {
-    let mut cap = openai_api::features(id)?;
-    for row in sources {
-        if let Some(n) = descriptor_context(row) {
-            cap.context = cap.context.min(n);
-        }
-        for p in [
-            "/max_output_tokens",
-            "/maxOutputTokens",
-            "/capabilities/maxOutputTokens",
-        ] {
-            if let Some(n) = row.pointer(p).and_then(Value::as_u64).filter(|n| *n > 0) {
-                cap.output = cap.output.min(n);
-            }
-        }
-        cap.custom &= row["supportsCustomTools"] != false
-            && row["capabilities"]["customTools"] != false
-            && row["apply_patch_tool_type"] != "disabled";
-        for path in [
-            "/inputModalities",
-            "/input_modalities",
-            "/capabilities/inputModalities",
-            "/supported_input_types",
-            "/architecture/input_modalities",
-            "/modalities/input",
-            "/input",
-        ] {
-            if let Some(values) = row.pointer(path).and_then(Value::as_array) {
-                cap.audio &= values.iter().any(|v| v == "audio");
-            }
-        }
-        cap.audio &= row["supportsAudio"] != false && row["capabilities"]["audio"] != false;
-        if let Some(tiers) = row["service_tiers"]
-            .as_array()
-            .or_else(|| row["serviceTiers"].as_array())
-        {
-            let tier = |id: &str| tiers.iter().any(|v| v == id || v["id"] == id);
-            cap.fast &= tier("priority") || tier("fast");
-            cap.ultrafast &= tier("ultrafast");
-        }
-    }
-    Some(cap)
 }
 
 /// The SDK catalog retains its configured IDs. Use the same public model

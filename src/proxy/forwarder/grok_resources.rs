@@ -128,6 +128,7 @@ pub(crate) async fn lookup(
     headers: HeaderMap,
     id: String,
     method: Method,
+    query: Option<&str>,
 ) -> Result<Response, ProxyError> {
     let ctx = request_context_from_headers(&headers);
     let share_id = ctx
@@ -151,7 +152,10 @@ pub(crate) async fn lookup(
         select_share_execution(&providers, &shares, &accounts, AppKind::Codex, share_id)?.0
     };
     if openai_key::enabled(&execution) {
-        return super::openai_background::lookup(&state, &execution, &ctx, &id, method).await;
+        let mut response =
+            super::openai_background::lookup(&state, &execution, &ctx, &id, method, query).await?;
+        super::openai_background::hold(&mut response, _lease);
+        return Ok(response);
     }
     if method == Method::POST {
         return Err(ProxyError::response_context_unavailable());

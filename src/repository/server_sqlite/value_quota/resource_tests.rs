@@ -1020,6 +1020,55 @@ fn overlapping_hosted_and_plain_attempts_allocate_the_same_window_once() {
 }
 
 #[test]
+fn openai_public_images_require_the_exact_variant_and_a_positive_tariff() {
+    let (mut conn, scope, window, quota, old) = resource_fixture();
+    let raw: String = conn
+        .query_row(
+            "SELECT payload_json FROM value_pricing_snapshots WHERE revision=?1",
+            [&old],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut snapshot: PricingSnapshot = serde_json::from_str(&raw).unwrap();
+    let flare = "gpt-image-2.6-flare";
+    let sibling = "gpt-image-2.6-sunburst";
+    let key = "image.output/1024x1024/medium";
+    let mut model = snapshot.models["model"].clone();
+    model.resources = BTreeMap::from([(key.to_string(), "1000000000".into())]);
+    snapshot.models.insert(flare.into(), model);
+    snapshot.exact_aliases.insert(sibling.into(), flare.into());
+    let revision = snapshot.revision().unwrap();
+    let tx = conn.transaction().unwrap();
+    install_in_tx(&tx, &scope, &revision, &snapshot, 2).unwrap();
+    let mut a = resource_admission(
+        &scope,
+        &window,
+        &quota,
+        &revision,
+        "openai-public-image",
+        (key, 1),
+        false,
+    );
+    a.resource_plan.as_mut().unwrap().openai_public = true;
+    a.effective_model = sibling;
+    let err = admit_in_tx(&tx, &a).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<PriceRejection>().unwrap().reason_code,
+        "model_unpriced"
+    );
+    a.effective_model = flare;
+    admit_in_tx(&tx, &a).unwrap();
+    a.request_id = "openai-unpriced-size";
+    a.resource_plan.as_mut().unwrap().quantities =
+        BTreeMap::from([("image.output/1024x1024/high".into(), 1)]);
+    let err = admit_in_tx(&tx, &a).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<PriceRejection>().unwrap().reason_code,
+        "resource_unpriced"
+    );
+}
+
+#[test]
 fn public_tool_price_must_exist_even_for_a_permissive_owner() {
     let (mut conn, scope, window, quota, revision) = resource_fixture();
     let tx = conn.transaction().unwrap();

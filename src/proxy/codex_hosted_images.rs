@@ -250,6 +250,19 @@ pub(super) fn forced(body: &Value) -> bool {
         && allowed_tools(choice).is_some_and(|tools| !tools.is_empty() && tools.iter().all(is_tool))
 }
 
+pub(super) fn check_models(body: &Value, diagnostic: bool) -> Result<(), ProxyError> {
+    for tool in declared_tools(body).filter(|t| is_tool(t)) {
+        if let Some(id) = tool.get("model") {
+            if !id.as_str().is_some_and(|id| {
+                crate::domain::usage::image::image_supported(id, false, diagnostic)
+            }) {
+                return Err(ProxyError::bad_request("Unverified subscription image model. Test the exact variant with the provider diagnostic"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate(body: &Value, lite: bool, strip: bool) -> Result<(), ProxyError> {
     if (lite || strip) && forced(body) {
         let reason = if lite {

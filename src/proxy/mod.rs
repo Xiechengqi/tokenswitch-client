@@ -58,7 +58,9 @@ mod kiro_prompt_cache;
 mod ollama;
 mod openai_capacity_shed;
 mod openai_chat_compat;
+mod openai_client_video;
 pub(crate) mod openai_estimate;
+mod openai_media_input;
 pub(crate) mod opencode_zen;
 mod outbound_identity;
 pub(crate) mod outbound_request;
@@ -109,7 +111,7 @@ pub(crate) use forwarder::forward_provider_test;
 pub(crate) use forwarder::refresh_codex_model_capabilities;
 pub(crate) use forwarder::ProviderTestActualModel;
 pub(crate) use forwarder::{bind_codex_models_manifest, forward_codex_models_manifest};
-pub(crate) use forwarder::{codex_image_models, codex_image_probe};
+pub(crate) use forwarder::{codex_image_models, codex_image_probe_for_model};
 
 pub(crate) fn grok_fixed_api_base_url() -> &'static str {
     grok::default_base_url()
@@ -632,6 +634,11 @@ impl ProxyError {
     }
 
     pub fn error_code(&self) -> &'static str {
+        if self.status == axum::http::StatusCode::PAYLOAD_TOO_LARGE
+            && self.message.contains("negotiated upstream limit")
+        {
+            return "websocket_message_too_big";
+        }
         if self
             .message_without_retry_metadata()
             .starts_with(Self::CODEX_UNSUPPORTED_PREFIX)

@@ -13,11 +13,11 @@
   "currentSourceEvidence": [
     {
       "path": "src/api/mod.rs",
-      "sha256": "bacee3513090c7b415f535539c24c5137803e60ff8694f4762e95bcdf527a5af"
+      "sha256": "6efafaff8494169fb875cc35e6667c09afb99c6243382d0af39ff0a27644879d"
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "6de1f6b60df0e9f8cb4cecc3dcb7af4d5d0d9c2653ba84e0728c2c006c0abf4e"
+      "sha256": "7efa7f9c93df8397a025dc8f1959e62ff8ae3739d3af550ff9dd56f8bcdbe015"
     },
     {
       "path": "src/domain/providers/credentials.rs",
