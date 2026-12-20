@@ -337,7 +337,7 @@ pub(in crate::proxy) fn observe_error(
 // Loopback listeners can reuse a port before the previous fixture's
 // Retry-After expires. Keep cooldowns shared throughout each fixture.
 #[cfg(test)]
-pub(in crate::proxy) fn guard_loopback_cooldowns(origin: &str, model: &str) -> impl Drop {
+pub(crate) fn guard_loopback_cooldowns(origin: &str, model: &str) -> impl Drop {
     let address: std::net::SocketAddr = origin.strip_prefix("http://").unwrap().parse().unwrap();
     assert!(address.ip().is_loopback());
 

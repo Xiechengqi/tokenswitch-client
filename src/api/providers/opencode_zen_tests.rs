@@ -105,6 +105,9 @@ async fn zen_formal_probe_regression() {
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
+    // This fixture leaves 429 cooldowns on loopback ports that another test
+    // may bind next; clear them before the ports are released.
+    let cooldowns = zen::guard_loopback_cooldowns(&origin, "chat-free");
     let retry_app = app.clone();
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -230,6 +233,7 @@ async fn zen_formal_probe_regression() {
     // including a nonzero global retry setting and a subsequent local cooldown.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let retry_origin = format!("http://{}", listener.local_addr().unwrap());
+    let retry_cooldowns = zen::guard_loopback_cooldowns(&retry_origin, "chat-free");
     let retry_server = tokio::spawn(async move {
         axum::serve(listener, retry_app).await.unwrap();
     });
@@ -283,6 +287,7 @@ async fn zen_formal_probe_regression() {
         assert!(!checked.result.message.contains("private-upstream-body"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before + 1);
     }
+    drop((cooldowns, retry_cooldowns));
     retry_server.abort();
     server.abort();
     zen::clear_catalog();
@@ -527,6 +532,7 @@ async fn opencode_zen_probe_preserves_late_sse_rejection() {
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
+    let cooldowns = zen::guard_loopback_cooldowns(&origin, "chat-free");
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let state = provider_api_test_state("zen-late-429");
     let app = AppKind::Codex;
@@ -550,6 +556,7 @@ async fn opencode_zen_probe_preserves_late_sse_rejection() {
     assert_eq!(result.retry_after_seconds, Some(17));
     assert!(result.message.contains("SSE mapped to HTTP 429"));
     assert!(!result.message.contains("private-marker"));
+    drop(cooldowns);
     server.abort();
     zen::clear_catalog();
 }
