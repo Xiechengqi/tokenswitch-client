@@ -910,10 +910,10 @@ async fn a_valid_public_restore_discards_backup_acks_and_publishes_above_the_rou
 }
 
 #[tokio::test]
-async fn bundle_personal_discovery_and_confirmed_cleanup() {
+async fn bundle_shares_stay_public_and_confirmed_cleanup() {
     let state = fixture_state("bundle-personal-access").await;
     let share = create_bundle_share(&state).await;
-    assert_eq!(share.personal_only, Some(true));
+    assert_eq!(share.personal_only, Some(false));
     assert!(share.enabled && share.auto_start);
     for command in ["disable_share", "stop_share_tunnel", "delete_share"] {
         let (status, _) = post_share_save(
@@ -936,7 +936,8 @@ async fn bundle_personal_discovery_and_confirmed_cleanup() {
         .await
         .is_err());
     patch["enabled"] = json!(true);
-    patch["personalOnly"] = json!(false);
+    // An older page may still ask for a private Share; it is ignored.
+    patch["personalOnly"] = json!(true);
     let updated = web_save_provider_bundle_share(&state, &patch, None)
         .await
         .unwrap()

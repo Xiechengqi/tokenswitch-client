@@ -469,9 +469,8 @@ describe("Provider Bundle sharing", () => {
     );
   });
 
-  it("automatically provisions new providers without changing legacy visibility", () => {
-    expect(createBundleShareDraft(undefined,true)).toMatchObject({enabled:true, personalOnly:true, freeAccess:false, userGrants:{}});
-    expect(createBundleShareDraft(share({claude:"bundle-1"}))).toMatchObject({personalOnly:false});
+  it("automatically provisions new providers as owner-only callable Shares", () => {
+    expect(createBundleShareDraft(undefined,true)).toMatchObject({enabled:true, freeAccess:false, userGrants:{}});
   });
 
   it("does not send a Share-total usage correction from the provider share form", async () => {

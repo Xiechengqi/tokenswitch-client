@@ -1657,7 +1657,8 @@ fn ensure_router_domain_matches(
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SaveProviderBundleShareCommand {
-    /// Absent on legacy Shares. Free access and active listings override discovery.
+    /// Deprecated and ignored: every Share is publicly listed. Accepted so an
+    /// older page that still sends it is not rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_only: Option<bool>,
     #[serde(default)]
@@ -1977,14 +1978,14 @@ fn stage_provider_bundle_share(
     if let Some(current) = current {
         // The Share keeps its own exposed Apps (a Router edit may have narrowed
         // them); the Bundle's Surface switches only limit what is callable.
-        if let Some(personal) = command.personal_only {
-            store
-                .shares
-                .iter_mut()
-                .find(|s| s.id == current.id)
-                .expect("existing bundle share")
-                .personal_only = Some(personal);
-        }
+        // Every Share is publicly listed. The field now only marks a
+        // Provider-managed Share; a legacy `true` is cleared on save.
+        store
+            .shares
+            .iter_mut()
+            .find(|s| s.id == current.id)
+            .expect("existing bundle share")
+            .personal_only = Some(false);
         let share_apps = provider_bundle_share_apps(&current, &bound_apps, enabled_apps);
         let share = store
             .replace_bundle_configuration_with_usage(
@@ -2089,7 +2090,7 @@ fn stage_provider_bundle_share(
         .iter_mut()
         .find(|s| s.id == share.id)
         .expect("created bundle share")
-        .personal_only = Some(command.personal_only.unwrap_or(true));
+        .personal_only = Some(false);
     if let Some(edits) = command.user_usage_edits.as_ref() {
         let original = store
             .get(&share.id)

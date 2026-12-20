@@ -285,7 +285,6 @@ export function ProviderBundleCard({
                     ? t("providerEdit.grants", { count: authorized.length })
                     : t("bundleActions.onlyMe")}
                 {seats > 0 && " · " + t("bundleActions.seats", { count: seats })}
-                {!share.freeAccess && !share.personalOnly && " · " + t("bundleActions.publicListing")}
               </p>
             )}
             <AgentLogos coverage={bundleClientCoverage(bundle, accounts)} onOpen={onClients} />

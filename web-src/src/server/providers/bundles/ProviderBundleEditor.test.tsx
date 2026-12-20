@@ -253,12 +253,7 @@ describe("Provider editor disclosures", () => {
       await act(async () => access.click());
       await openPanel(view.container, "#bundle-card-share");
       expect(view.container.querySelector("#bundle-share-enabled")).toBeNull();
-      const visibility = view.container.querySelector<HTMLButtonElement>("#bundle-public")!;
-      expect(visibility.getAttribute("aria-checked")).toBe("false");
-      await act(async () => visibility.click());
-      expect(visibility.getAttribute("aria-checked")).toBe("true");
-      await act(async () => control("bundleActions.restorePrivate").click());
-      expect(visibility.getAttribute("aria-checked")).toBe("false");
+      expect(view.container.querySelector("#bundle-public")).toBeNull();
       expect(mocks.shareSave).not.toHaveBeenCalled();
     } finally {
       await view.close();

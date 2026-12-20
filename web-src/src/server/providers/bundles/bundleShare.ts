@@ -42,7 +42,6 @@ export interface ProviderBundleShareDraft {
     tokenLimit: string;
     parallelLimit: string;
   };
-  personalOnly: boolean;
   enabled: boolean;
   subdomain: string;
   description: string;
@@ -221,8 +220,6 @@ export function createBundleShareDraft(
       tokenLimit,
       parallelLimit,
     } : undefined,
-    // Absence on a legacy Share means public discovery, never Free access.
-    personalOnly: share ? share.personalOnly ?? false : true,
     enabled: share ? share.status !== "paused" && share.status !== "deleted" : creatingProvider,
     subdomain: share?.shareSlug ?? "",
     description: share?.description ?? "",
@@ -533,7 +530,8 @@ export async function saveBundleShare(
     shareId: draft.baseline?.shareId,
     expectedConfigRevision: draft.baseline?.configRevision,
     enabled: draft.enabled,
-    personalOnly: draft.personalOnly,
+    // Every Share is publicly listed; the field only marks a Provider-managed Share.
+    personalOnly: false,
     subdomain: subdomain || existing?.shareSlug || "",
     description: draft.description.trim() || undefined,
     freeAccess: draft.freeAccess,

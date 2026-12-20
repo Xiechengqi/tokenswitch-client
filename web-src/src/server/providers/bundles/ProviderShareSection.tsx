@@ -337,44 +337,6 @@ export const ProviderShareSection = memo(function ProviderShareSection({
                 updateDraft({ freeAccess });
               }}
             />
-            <div className="flex items-center justify-between gap-3">
-              <Label htmlFor="bundle-public">{t("bundleActions.publicListing")}</Label>
-              <Switch id="bundle-public" checked={draft.freeAccess || !draft.personalOnly}
-                disabled={disabled || draft.freeAccess}
-                onCheckedChange={(visible) => updateDraft({ personalOnly: !visible })} />
-            </div>
-            <p className="text-xs text-muted-foreground">{t("bundleActions.visibilityHint")}</p>
-            {(draft.freeAccess || !draft.personalOnly || Object.values(draft.userGrants).some(
-              (grant) => grant.role === "shareto" && grant.active !== false,
-            )) && (
-              <Button
-                variant="outline"
-                type="button"
-                size="sm"
-                disabled={disabled || routerManagedEmails.size > 0}
-                onClick={() => {
-                  onAccessErrorDismiss?.();
-                  const retained = Object.entries(draft.userGrants).filter(
-                    ([email, grant]) => grant.role !== "shareto" ||
-                      grant.manager === "routerShareMarket" || email.toLowerCase() === normalizedOwnerEmail,
-                  );
-                  const keep = new Set(retained.map(([email]) => email));
-                  updateDraft({
-                    freeAccess: false,
-                    personalOnly: true,
-                    userGrants: Object.fromEntries(retained),
-                    userUsageEdits: Object.fromEntries(
-                      Object.entries(draft.userUsageEdits).filter(([email]) => keep.has(email)),
-                    ),
-                    userValueUsageInitializations: Object.fromEntries(
-                      Object.entries(draft.userValueUsageInitializations).filter(([email]) => keep.has(email)),
-                    ),
-                  });
-                }}
-              >
-                {t("bundleActions.restorePrivate")}
-              </Button>
-            )}
           </div>
           <div className="space-y-3 border-t border-border-default/70 pt-4 md:col-span-2">
             <ShareSubheading

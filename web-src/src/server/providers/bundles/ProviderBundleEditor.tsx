@@ -1103,7 +1103,7 @@ function ActiveProviderBundleEditor({
           )}
         </div>
         {!persisted && createStep !== "family" && (
-          <span className="text-xs text-muted-foreground">{t(shareDraft.freeAccess ? "providerEdit.impactPublic" : shareDraft.personalOnly && !Object.keys(shareDraft.userGrants).length ? "bundleActions.personalHint" : "providerBundle.stepShare")}</span>
+          <span className="text-xs text-muted-foreground">{t(shareDraft.freeAccess ? "providerEdit.impactPublic" : !Object.keys(shareDraft.userGrants).length ? "bundleActions.personalHint" : "providerBundle.stepShare")}</span>
         )}
         <Button type="button" variant="outline" onClick={closeGuard.requestClose} disabled={saving}>
           {t("common.cancel")}
