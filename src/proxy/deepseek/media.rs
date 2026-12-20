@@ -15,6 +15,8 @@ pub struct DeepSeekPreparedImage {
     pub mime_type: String,
     pub sha256: [u8; 32],
     pub marker: String,
+    pub(crate) pixels: u64,
+    pub(crate) replay_file: Option<String>,
 }
 
 pub(crate) async fn resolve_claude_image_block(
@@ -80,6 +82,7 @@ pub(crate) async fn resolve_claude_image_block(
         ));
     }
 
+    let pixels = validate_static_image(loaded.data.clone(), loaded.mime_type.clone()).await?;
     let mut hasher = Sha256::new();
     hasher.update(&loaded.data);
     let digest: [u8; 32] = hasher.finalize().into();
@@ -97,7 +100,59 @@ pub(crate) async fn resolve_claude_image_block(
         mime_type: loaded.mime_type,
         sha256: digest,
         marker,
+        pixels,
+        replay_file: None,
     })
+}
+
+// Keep both the compressed input and the CPU permit owned by the blocking job on cancellation.
+async fn validate_static_image(data: Bytes, mime: String) -> Result<u64, ProxyError> {
+    use image::ImageDecoder;
+    use std::io::Cursor;
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = SLOTS
+        .try_acquire()
+        .map_err(|_| ProxyError::upstream_capacity_shed(1))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let invalid = || ProxyError::bad_request("Invalid, animated or oversized DeepSeek image");
+        let reader = Cursor::new(data);
+        let mut decoder: Box<dyn ImageDecoder> = match mime.as_str() {
+            "image/png" => {
+                let decoder = image::codecs::png::PngDecoder::new(reader).map_err(|_| invalid())?;
+                if decoder.is_apng().map_err(|_| invalid())? {
+                    return Err(invalid());
+                }
+                Box::new(decoder)
+            }
+            "image/webp" => {
+                let decoder =
+                    image::codecs::webp::WebPDecoder::new(reader).map_err(|_| invalid())?;
+                if decoder.has_animation() {
+                    return Err(invalid());
+                }
+                Box::new(decoder)
+            }
+            "image/jpeg" => {
+                Box::new(image::codecs::jpeg::JpegDecoder::new(reader).map_err(|_| invalid())?)
+            }
+            _ => return Err(invalid()),
+        };
+        let (w, h) = decoder.dimensions();
+        let pixels = u64::from(w) * u64::from(h);
+        if !(1..=16_000_000).contains(&pixels) || decoder.total_bytes() > 64 * 1024 * 1024 {
+            return Err(invalid());
+        }
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        limits.max_image_width = Some(16384);
+        limits.max_image_height = Some(16384);
+        decoder.set_limits(limits).map_err(|_| invalid())?;
+        image::DynamicImage::from_decoder(decoder).map_err(|_| invalid())?;
+        Ok(pixels)
+    })
+    .await
+    .map_err(|_| ProxyError::bad_gateway("DeepSeek image validation failed"))?
 }
 
 #[cfg(test)]
@@ -107,12 +162,11 @@ mod tests {
 
     #[tokio::test]
     async fn resolves_base64_png_image_to_stable_marker_and_sha256() {
-        // Minimal valid PNG header + IHDR bytes (enough for detect_image_mime & validate_image_bytes)
-        let png: [u8; 16] = [
-            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
-            b'D', b'R',
-        ];
-        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png.get_ref());
         let item = json!({
             "type": "image",
             "source": {
@@ -127,6 +181,13 @@ mod tests {
             .unwrap();
         assert_eq!(prepared.mime_type, "image/png");
         assert!(prepared.marker.starts_with("[Attached image 1; sha256="));
-        assert_eq!(total, 16);
+        assert_eq!(total, png.get_ref().len());
+        assert_eq!(prepared.pixels, 4);
+        assert!(validate_static_image(
+            Bytes::copy_from_slice(&png.get_ref()[..20]),
+            "image/png".into()
+        )
+        .await
+        .is_err());
     }
 }

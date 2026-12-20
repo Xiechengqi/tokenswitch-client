@@ -16,6 +16,7 @@ pub(crate) struct StreamSieve {
     contract: DeepSeekToolContract,
     buffer: String,
     capturing: bool,
+    count: usize,
 }
 
 impl StreamSieve {
@@ -24,6 +25,7 @@ impl StreamSieve {
             contract,
             buffer: String::new(),
             capturing: false,
+            count: 0,
         }
     }
 
@@ -43,6 +45,7 @@ impl StreamSieve {
     pub(crate) fn flush(&mut self) -> Result<Vec<SieveEvent>, ProxyError> {
         let mut events = self.drain()?;
         if self.buffer.is_empty() {
+            self.contract.validate_end(self.count)?;
             return Ok(events);
         }
         let remaining = std::mem::take(&mut self.buffer);
@@ -52,8 +55,11 @@ impl StreamSieve {
             events.push(SieveEvent::Text(cleaned));
         }
         if !calls.is_empty() {
+            self.contract.validate_batch(&calls, self.count)?;
+            self.count += calls.len();
             events.push(SieveEvent::ToolCalls(calls));
         }
+        self.contract.validate_end(self.count)?;
         Ok(events)
     }
 
@@ -94,6 +100,8 @@ impl StreamSieve {
                 events.push(SieveEvent::Text(cleaned));
             }
             if !calls.is_empty() {
+                self.contract.validate_batch(&calls, self.count)?;
+                self.count += calls.len();
                 events.push(SieveEvent::ToolCalls(calls));
             }
         }
@@ -111,6 +119,7 @@ mod tests {
         let contract = DeepSeekToolContract {
             nonce: "n1".to_string(),
             allowed_names: BTreeSet::from(["read_file".to_string()]),
+            ..Default::default()
         };
         let mut sieve = StreamSieve::new(contract);
         let payload = concat!(
@@ -161,6 +170,7 @@ mod tests {
         let contract = DeepSeekToolContract {
             nonce: "n1".to_string(),
             allowed_names: BTreeSet::from(["read_file".to_string()]),
+            ..Default::default()
         };
         let mut sieve = StreamSieve::new(contract);
         sieve

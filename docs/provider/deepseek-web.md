@@ -21,7 +21,7 @@
 
 30 分钟 session cache 最多保存 256 个 scope，并以 single-flight 创建。scope 同时包含 App、Provider id/revision、runtime fingerprint、Account id、`authIdentityGeneration`、`tokenRefreshGeneration`、Share、签名用户、客户端 session/request id 与 reviewed model；任一维度漂移都不能命中旧 session。
 
-只有“已经复用的 session”在 completion 返回 400、404 或 409 时，才可在下游提交前删除该精确 scope、用同一个 Account 新建 session 并重放一次。401、403、429、5xx、网络/协议错误、新 session 首次失败、第二次失败和任何下游业务输出后的错误均为终态。恢复路径不会读取第二个 Account、Cookie、API Key 或另一个 Provider。
+对于 HTTP 错误，只有“已经复用的 session”在 completion 返回 400、404 或 409 时，才可在下游提交前删除该精确 scope、用同一个 Account 新建 session 并重放一次。401、403、429、5xx、网络/协议错误、新 session 首次失败、第二次失败和任何下游业务输出后的错误均为终态。恢复路径不会读取第二个 Account、Cookie、API Key 或另一个 Provider。
 
 ## PoW、模型与响应语义
 
@@ -81,3 +81,17 @@ R5 CORE-02：session/cache index 与最多64个活动 distinct session-flight �
 - **模型类型**：completion 的 `model_type` 恒为 `"default"`；flash 与 pro 是同一上游模型的目录别名，差异仅在 thinking/search 开关。
 
 以上变更由本地单元测试与回环 fixture 覆盖，保持 `fixture_verified` / `live_pending`。
+
+
+## 2026-12-19 Responses 续聊、工具约束及终态提交
+
+Codex Web 请求沿用原有签名 Share 和 Messages 桥接。当 Share 开启 `previousResponseCacheEnabled` 且请求带有已签名用户身份时，Responses 默认保存 30 分钟的进程内快照。否则不保存，显式请求保存会被拒绝。请求可设置 `store=false`，该轮仍可引用有效的父响应，但自己不产生可检索记录。服务重启后快照失效。客户端可在同一绑定下通过 `GET /v1/responses/{id}` 查询，或用 `DELETE` 删除。独立快照保留自己的完整历史，删除父响应不级联删除已有子响应。后台任务、远程压缩、独立 conversation 和 cancel 未开放。
+
+- 作用域包含 Share 与配置版本、签名用户、Provider 与版本、运行时指纹、账号实例及凭据代际。续聊另校验实际模型。无效父响应返回 409，资源不存在或不属于调用方返回 404。
+- 每轮使用独立上游会话重放历史输入和已完成的消息、工具调用。只使用本轮 instructions。图片替换为摘要标记，回放时使用所属账号的已上传文件引用。客户端元数据不写入快照。
+- 最多 512 条、每个作用域 128 条、总序列化容量 32 MiB、单条 4 MiB、128 层和 1024 项。驻留字节计入进程父预算。达到容量后旧记录可能提前失效。
+- Responses 默认每轮最多调用一个函数，显式并行最多 64 个。执行前核对结果 ID，输出前逐批验证 nonce、工具名、数量和显式 `strict=true` 的内联 JSON Schema。引用型 schema 暂不支持。流式失败产生 `response.failed`，不会写入成功快照。
+- 图片在独立阻塞任务中验证，最多同时两个解码任务。单图最多 1600 万像素，整次请求最多 3200 万新增像素，单边最多 16384 像素。拒绝损坏文件与动画。
+- 协议桥接完成后才提交可复用会话和成功状态。失败、取消仍按已产生的用量结算，未完成的上游会话退役。
+
+本地回归使用 `RUST_MIN_STACK=67108864 cargo test --locked --lib deepseek`。安装 OpenAI Python 和 JavaScript SDK、Codex CLI、Claude Code 后运行 `scripts/smoke/deepseek-compat.sh`。该脚本只连接本地测试服务，使用合成 Share 与模拟上游。真实 Router、Web bearer、模型及历史文件可用性单独验收。

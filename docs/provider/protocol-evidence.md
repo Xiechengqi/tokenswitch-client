@@ -4424,3 +4424,11 @@ Qoder、Kiro、Amazon Q 和 Copilot 的模型探测经原生转发器，要求�
 - HTTP 在本地展开受控父响应，WS 只接受当前物理连接同一模型成功产生的原生父 ID。显式缓存提示和前缀散列只改变缓存键。摘要触发器仅执行一次无工具生成。持久模式单独派生密钥，先提交密文再发布本地 ID 对应的响应。
 - 管理端按 Responses 语义和可见输出或工具调用检查成功，识别版本下限并隐藏原始诊断。媒体路径区分图片结果、进度、视频受理、完成和下载。显式图片工具桥接复用图片授权和计量。语音合成、静音转录和实时会话只提供独立管理端检查。
 - 本地回环和协议测试位于 `src/proxy/forwarder/grok_single_account_tests.rs`、`src/proxy/grok_resources/persistence.rs` 及 `scripts/audit/grok-oauth-probe.test.mjs`。真实订阅、CLI 与 Router 联调、媒体和原生远程压缩仍需各自验收。没有使用真实账户调用上游。
+
+## 2026-12-19 · DeepSeek Web Responses 分支与工具校验
+
+只读参考 deepseek-web2api-free v4.3.0（956dde9）的 Responses 历史恢复、函数批次、图片输入及 SDK 兼容场景。Server 自行实现受 Share、签名用户、Provider 和账号代际约束的内存快照，复用现有资源路由、模型策略、图片下载和用量结算。分支重放使用独立 Web 会话，生成完成后校验下游终态。外部项目不参与构建或测试。未接入账号池、密码登录、跨账号恢复。适用范围及限制见 [DeepSeek Web](deepseek-web.md)。本地模拟不能证明真实账号、跨会话文件有效期或 Router 端到端可用性，保持 live_pending。
+
+### DeepSeek Web 本地复核结果
+
+2026-12-19 的 DeepSeek 过滤回归通过 79 项。单独启动的回环用例 `deepseek_sdk_loopback` 通过 OpenAI Python 3.66.0 同步和异步、OpenAI JavaScript 7.79.0、Codex CLI 0.177.3、Claude Code 2.1.345 验证。另有签名 Share 入口用例覆盖父响应续聊与关闭缓存，工具用例覆盖 Messages、Chat、Responses 的流式和非流式输出。回环使用本仓模拟 DeepSeek 上游，不代表真实网络验收。

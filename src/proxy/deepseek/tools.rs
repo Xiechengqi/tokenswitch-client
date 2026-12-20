@@ -10,9 +10,13 @@ const MAX_TOOL_NAME_BYTES: usize = 128;
 
 static TOOL_CALL_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct DeepSeekToolContract {
     pub(crate) nonce: String,
+    pub(crate) required: bool,
+    pub(crate) single: bool,
+    pub(crate) validators:
+        std::collections::BTreeMap<String, std::sync::Arc<jsonschema::Validator>>,
     pub(crate) allowed_names: BTreeSet<String>,
 }
 
@@ -173,6 +177,9 @@ Tools:\n{}",
         Some(DeepSeekToolContract {
             nonce,
             allowed_names: names,
+            required: matches!(choice_type, "any" | "tool"),
+            single: tool_choice.is_some_and(|choice| choice["disable_parallel_tool_use"] == true),
+            validators: Default::default(),
         }),
         web_search,
     ))
@@ -293,6 +300,7 @@ pub(crate) fn parse_tool_calls(
             "DeepSeek returned a non-canonical tool wrapper",
         ));
     }
+    contract.validate_batch(&calls, 0)?;
     Ok((cleaned.trim().to_string(), calls))
 }
 
@@ -417,11 +425,17 @@ fn parse_dsml_parameters(body: &str) -> Result<(Map<String, Value>, Option<Strin
         } else {
             let value = if is_string {
                 Value::String(raw_content)
+            } else if extract_attr(attrs, "string").is_some_and(|s| s.eq_ignore_ascii_case("false"))
+            {
+                serde_json::from_str(raw_content.trim())
+                    .map_err(|_| ProxyError::bad_gateway("Invalid DeepSeek JSON tool parameter"))?
             } else {
                 serde_json::from_str::<Value>(raw_content.trim())
                     .unwrap_or(Value::String(raw_content))
             };
-            args.insert(param_name, value);
+            if args.insert(param_name, value).is_some() {
+                return Err(ProxyError::bad_gateway("Duplicate DeepSeek tool parameter"));
+            }
         }
         cursor = close_end;
     }
@@ -838,6 +852,7 @@ mod tests {
         let contract = DeepSeekToolContract {
             nonce: "n-hist".to_string(),
             allowed_names: BTreeSet::from(["write_file".to_string()]),
+            ..Default::default()
         };
         let input = json!({
             "path": "a\"b.rs",
@@ -859,6 +874,7 @@ mod tests {
         let contract = DeepSeekToolContract {
             nonce: "nonce-xyz".to_string(),
             allowed_names: BTreeSet::from(["write_file".to_string()]),
+            ..Default::default()
         };
         let text = concat!(
             "Intro text\n",
@@ -888,6 +904,7 @@ mod tests {
         let contract = DeepSeekToolContract {
             nonce: "good".to_string(),
             allowed_names: BTreeSet::from(["read_file".to_string()]),
+            ..Default::default()
         };
         let bad_nonce = "<|DSML|tool_calls nonce=\"bad\"><|DSML|invoke name=\"read_file\"></|DSML|invoke></|DSML|tool_calls>";
         assert!(parse_tool_calls(bad_nonce, &contract).is_err());

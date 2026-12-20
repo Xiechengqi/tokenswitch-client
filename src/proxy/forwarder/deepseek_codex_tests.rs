@@ -6,8 +6,19 @@ async fn deepseek_codex_fixture(
     DeepSeekSessionFixtureObservations,
     tokio::task::JoinHandle<()>,
 ) {
-    let (address, observed, server) =
-        spawn_deepseek_session_fixture(DeepSeekSessionFixtureMode::Plain).await;
+    deepseek_codex_fixture_with_mode(name, DeepSeekSessionFixtureMode::Plain).await
+}
+
+async fn deepseek_codex_fixture_with_mode(
+    name: &str,
+    mode: DeepSeekSessionFixtureMode,
+) -> (
+    ServerState,
+    String,
+    DeepSeekSessionFixtureObservations,
+    tokio::task::JoinHandle<()>,
+) {
+    let (address, observed, server) = spawn_deepseek_session_fixture(mode).await;
     let state = forwarder_test_state(name);
     let (provider_id, _) = install_deepseek_forwarder_test_provider_for_app(
         &state,
@@ -24,6 +35,14 @@ async fn deepseek_codex_fixture(
         &provider_id,
     )
     .await;
+    state
+        .mutate_shares_immediate(|shares| {
+            shares.shares[0].previous_response_cache_enabled = true;
+            shares.shares[0].tunnel_subdomain = Some(name.into());
+            shares.shares[0].auto_start = true;
+        })
+        .await
+        .unwrap();
     (state, provider_id, observed, server)
 }
 
@@ -409,5 +428,247 @@ async fn deepseek_tool_conversation_sends_only_the_new_tail_on_the_cached_chat()
         second.contains("Continue from the tool results"),
         "{second}"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn deepseek_responses_branches_replay_only_the_parent_and_support_delete() {
+    let name = "deepseek-codex-branches";
+    let (state, provider, observed, server) = deepseek_codex_fixture(name).await;
+    let send =
+        |body| deepseek_codex_forward(&state, &provider, name, ProxyRoute::CodexResponses, body);
+    let (_,_,first)=send(json!({"model":"deepseek-v4-pro","instructions":"old instructions","input":"original question","metadata":{"private":"opaque metadata"}})).await.unwrap();
+    let root: Value = serde_json::from_str(&first).unwrap();
+    let id = root["id"].as_str().unwrap();
+    assert!(id.starts_with("resp_ds_"));
+    for branch in ["branch A", "branch B"] {
+        let (_,_,stream)=send(json!({"model":"deepseek-v4-pro","previous_response_id":id,"input":branch,"stream":true,"instructions":"new instructions"})).await.unwrap();
+        let events: Vec<Value> = stream
+            .lines()
+            .filter_map(|line| serde_json::from_str(line.strip_prefix("data:")?.trim()).ok())
+            .collect();
+        assert_eq!(events.last().unwrap()["type"], "response.completed");
+        for (n, event) in events.iter().enumerate() {
+            assert_eq!(event["sequence_number"], n);
+            if let Some(response) = event.get("response") {
+                assert_eq!(response["id"], events[0]["response"]["id"]);
+                assert_eq!(response["previous_response_id"], id);
+            }
+        }
+    }
+    let bodies = observed.completion_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 3);
+    for body in &bodies[1..] {
+        let prompt = body["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains("original question")
+                && prompt.contains("answer")
+                && prompt.contains("new instructions"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("old instructions") && !prompt.contains("opaque metadata"));
+    }
+    assert!(!bodies[2]["prompt"].as_str().unwrap().contains("branch A"));
+    assert_ne!(bodies[1]["chat_session_id"], bodies[2]["chat_session_id"]);
+    for method in [http::Method::GET, http::Method::DELETE] {
+        let response = super::grok_resources::lookup(
+            state.clone(),
+            deepseek_forwarder_headers(name, "other-session"),
+            id.into(),
+            method,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let err = send(json!({"model":"deepseek-v4-pro","previous_response_id":id,"input":"lost"}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::CONFLICT);
+    assert_eq!(observed.completion_bodies.lock().unwrap().len(), 3);
+    server.abort();
+}
+
+// Optional SDK/CLI acceptance on loopback. No production credentials or external upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run scripts/smoke/deepseek-compat.sh against a local fixture"]
+async fn deepseek_sdk_loopback() {
+    let name = "deepseek-sdk-codex";
+    let (state, provider, _, upstream) = deepseek_codex_fixture(name).await;
+    let claude = "deepseek-sdk-claude";
+    let (claude_state, claude_provider, _, claude_upstream) =
+        deepseek_claude_fixture(claude, DeepSeekSessionFixtureMode::Plain).await;
+    let app=axum::Router::new().fallback(move |method:http::Method,uri:http::Uri,body:Bytes|{
+        let state=state.clone();
+        let provider=provider.clone();
+        let claude_state=claude_state.clone();
+        let claude_provider=claude_provider.clone();
+        async move {
+            let path=uri.path();
+            let result=if let Some(id)=path.strip_prefix("/v1/responses/"){
+                super::grok_resources::lookup(state,deepseek_forwarder_headers(name,"sdk"),id.into(),method,None).await
+            }else if path=="/v1/messages" {
+                forward_for_test_surface(claude_state,ProxyRoute::ClaudeMessages,claude_provider,None,deepseek_forwarder_headers(claude,"sdk"),body).await
+            }else if matches!(path,"/v1/responses"|"/v1/chat/completions") {
+                let route=if path=="/v1/responses"{ProxyRoute::CodexResponses}else{ProxyRoute::CodexChatCompletions};
+                forward_for_test_surface(state,route,provider,None,deepseek_forwarder_headers(name,"sdk"),body).await
+            }else{return StatusCode::NOT_FOUND.into_response();};
+            result.unwrap_or_else(|e|(e.status,axum::Json(json!({"error":{"message":e.client_message(),"type":"invalid_request_error"}}))).into_response())
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    println!(
+        "DEEPSEEK_LOCAL=http://{}/v1",
+        listener.local_addr().unwrap()
+    );
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        axum::serve(listener, app).await
+    })
+    .await;
+    upstream.abort();
+    claude_upstream.abort();
+}
+
+fn deepseek_tool_fixture_response(body: &Value) -> Response {
+    let prompt = body["prompt"].as_str().unwrap();
+    let nonce = prompt
+        .split_once("tool_calls nonce=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let value = if prompt.contains("wrong type") {
+        "\"ten\""
+    } else {
+        "10"
+    };
+    let dsml = format!(
+        r#"<||DSML||tool_calls nonce="{nonce}"><|DSML|invoke name="list_files"><|DSML|parameter name="limit" string="false">{value}</|DSML|parameter></|DSML|invoke></||DSML||tool_calls>"#
+    );
+    let first = json!({"p":"response/fragments","v":[{"type":"RESPONSE","content":&dsml[..4]}]});
+    let second = json!({"v":&dsml[4..]});
+    Response::builder().header(CONTENT_TYPE,"text/event-stream")
+        .body(Body::from(format!("data: {first}\ndata: {second}\ndata: {{\"p\":\"response/status\",\"v\":\"FINISHED\"}}\n"))).unwrap()
+}
+
+#[tokio::test]
+async fn deepseek_tool_batch_crosses_all_six_surfaces_without_leaking_markup() {
+    for route in [
+        ProxyRoute::ClaudeMessages,
+        ProxyRoute::CodexChatCompletions,
+        ProxyRoute::CodexResponses,
+    ] {
+        let name = format!("deepseek-tool-six-{route:?}").to_lowercase();
+        let (state, provider, _, server) = if route == ProxyRoute::ClaudeMessages {
+            deepseek_claude_fixture(&name, DeepSeekSessionFixtureMode::Tool).await
+        } else {
+            deepseek_codex_fixture_with_mode(&name, DeepSeekSessionFixtureMode::Tool).await
+        };
+        let schema = json!({"type":"object","properties":{"limit":{"type":"integer"}},"required":["limit"],"additionalProperties":false});
+        let function = json!({"name":"list_files","strict":true,"parameters":schema});
+        for stream in [false, true] {
+            let mut request = json!({"model":"deepseek-v4-pro","stream":stream,"messages":[{"role":"user","content":"list files"}]});
+            match route {
+                ProxyRoute::ClaudeMessages => {
+                    request["max_tokens"] = json!(256);
+                    request["tools"] =
+                        json!([{"name":"list_files","strict":true,"input_schema":schema}]);
+                }
+                ProxyRoute::CodexChatCompletions => {
+                    request["tools"] = json!([{"type":"function","function":function}])
+                }
+                _ => {
+                    request.as_object_mut().unwrap().remove("messages");
+                    request["input"] = json!("list files");
+                    request["tools"] = json!([function]);
+                    request["tools"][0]["type"] = json!("function");
+                }
+            }
+            let (_, _, output) =
+                deepseek_codex_forward(&state, &provider, &name, route, request.clone())
+                    .await
+                    .unwrap();
+            assert!(
+                !output.contains("DSML")
+                    && output.contains("list_files")
+                    && output.contains("limit"),
+                "{route:?}: {output}"
+            );
+            if route == ProxyRoute::CodexResponses {
+                request["input"] = json!("wrong type");
+                let failed = deepseek_codex_forward(&state, &provider, &name, route, request).await;
+                if stream {
+                    let output = failed.unwrap().2;
+                    assert!(
+                        output.contains("response.failed")
+                            && !output.contains("response.completed")
+                            && !output.contains("function_call_arguments")
+                    );
+                } else {
+                    assert_eq!(failed.unwrap_err().status, StatusCode::BAD_GATEWAY);
+                }
+            }
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn deepseek_signed_share_respects_response_cache_policy() {
+    let name = "deepseek-wire";
+    let (state, _, observed, server) = deepseek_codex_fixture(name).await;
+    let mut config = state.config_snapshot().await;
+    config.router.domain = Some("router.test".into());
+    config.router.url = Some("http://127.0.0.1:9".into());
+    config.router.identity = Some(crate::domain::settings::config::RouterIdentity {
+        installation_id: "wire-fixture".into(),
+        public_key: "fixture".into(),
+        private_key: "fixture".into(),
+        control_secret: Some("wire-control".into()),
+    });
+    state.replace_config(config).await.unwrap();
+    let post = |body| {
+        codex_wire_post_as(
+            &state,
+            name,
+            "owner@example.com",
+            "/v1/responses",
+            body,
+            &[],
+        )
+    };
+    let request = json!({"model":"deepseek-v4-pro","input":"signed root"});
+    let root = post(request.clone()).await;
+    let status = root.status();
+    let bytes = axum::body::to_bytes(root.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["store"], true);
+    let child =
+        json!({"model":"deepseek-v4-pro","previous_response_id":value["id"],"input":"follow up"});
+    assert_eq!(post(child.clone()).await.status(), StatusCode::OK);
+    state
+        .mutate_shares_immediate(|shares| shares.shares[0].previous_response_cache_enabled = false)
+        .await
+        .unwrap();
+    assert_eq!(post(child).await.status(), StatusCode::CONFLICT);
+    let unstored = post(request).await;
+    let bytes = axum::body::to_bytes(unstored.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["store"],
+        false
+    );
+    assert_eq!(observed.completion_bodies.lock().unwrap().len(), 3);
     server.abort();
 }

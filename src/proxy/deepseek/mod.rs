@@ -1,7 +1,9 @@
 pub(crate) mod media;
 pub(crate) mod prompt;
+pub(crate) mod responses;
 pub(crate) mod sieve;
 pub(crate) mod sse;
+pub(crate) mod tool_validation;
 pub(crate) mod tools;
 
 use crate::proxy::ProxyError;
@@ -203,6 +205,15 @@ pub async fn prepare_request_with_media(
     resolved_model: &str,
     tool_nonce: Option<&str>,
 ) -> Result<PreparedDeepSeekRequest, ProxyError> {
+    prepare_request_with_image_offset(body, resolved_model, tool_nonce, 0).await
+}
+
+pub(crate) async fn prepare_request_with_image_offset(
+    body: &Value,
+    resolved_model: &str,
+    tool_nonce: Option<&str>,
+    image_offset: usize,
+) -> Result<PreparedDeepSeekRequest, ProxyError> {
     let messages = body
         .get("messages")
         .and_then(Value::as_array)
@@ -215,7 +226,7 @@ pub async fn prepare_request_with_media(
     let mut images = Vec::new();
     let mut markers = BTreeMap::<(usize, usize, Option<usize>), String>::new();
     let mut total_image_bytes = 0usize;
-    let mut image_index = 0usize;
+    let mut image_index = image_offset;
 
     for (msg_idx, message) in messages.iter().enumerate() {
         if message.get("role").and_then(Value::as_str) != Some("user") {
@@ -262,6 +273,11 @@ pub async fn prepare_request_with_media(
         }
     }
 
+    if images.iter().map(|image| image.pixels).sum::<u64>() > 32_000_000 {
+        return Err(ProxyError::bad_request(
+            "DeepSeek image pixel budget exceeded",
+        ));
+    }
     prepare_request_inner(body, resolved_model, images, markers, tool_nonce)
 }
 
@@ -603,6 +619,7 @@ pub fn finalize_collected_response(
 ) -> Result<DeepSeekCollectedResponse, ProxyError> {
     if let Some(contract) = prepared.tool_contract.as_ref() {
         let (content, calls) = parse_tool_calls(&collected.content, contract)?;
+        contract.validate_end(calls.len())?;
         collected.content = content;
         collected.tool_calls = calls;
     }
@@ -1354,6 +1371,7 @@ mod tests {
         let contract = DeepSeekToolContract {
             nonce: "nonce-a".to_string(),
             allowed_names: BTreeSet::from(["read_file".to_string()]),
+            ..Default::default()
         };
         let (content, calls) = parse_tool_calls(
             "before<tool>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"},\"_nonce\":\"nonce-a\"}</tool>after",
@@ -1374,6 +1392,7 @@ mod tests {
         let contract = DeepSeekToolContract {
             nonce: "nonce-stream".to_string(),
             allowed_names: BTreeSet::from(["read_file".to_string()]),
+            ..Default::default()
         };
         let fixture = concat!(
             "event: ready\n",

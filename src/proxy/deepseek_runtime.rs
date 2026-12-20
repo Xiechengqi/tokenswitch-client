@@ -210,9 +210,10 @@ impl Drop for DeepSeekSessionLease {
 
 #[derive(Debug)]
 pub struct DeepSeekRuntimeCache {
+    pub(crate) responses: super::deepseek::responses::Store,
     sessions: RwLock<BTreeMap<DeepSeekRuntimeScope, DeepSeekCachedSession>>,
     session_flights: ResidentFlights<DeepSeekRuntimeScope>,
-    parent: ResidentMemoryBudget,
+    pub(crate) parent: ResidentMemoryBudget,
     retired: std::sync::Mutex<VecDeque<DeepSeekRetiredSession>>,
     active: ActiveSessionLeases,
 }
@@ -255,6 +256,7 @@ impl Default for DeepSeekRuntimeCache {
 impl DeepSeekRuntimeCache {
     pub(crate) fn with_parent(parent: ResidentMemoryBudget) -> Self {
         Self {
+            responses: Default::default(),
             sessions: RwLock::new(BTreeMap::new()),
             session_flights: ResidentFlights::new(parent.clone(), MAX_ACTIVE_SESSION_FLIGHTS),
             parent,
@@ -289,6 +291,7 @@ impl DeepSeekRuntimeCache {
 
     /// Retires every expired entry even when no request touches its scope.
     pub async fn sweep_expired(&self, now_ms: i64) {
+        self.responses.sweep();
         let mut sessions = self.sessions.write().await;
         self.retain_fresh(&mut sessions, now_ms);
     }

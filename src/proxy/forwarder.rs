@@ -28541,6 +28541,72 @@ async fn forward_claude_deepseek(
     result.map(|response| crate::proxy::value_metering::response(response, value_attempt))
 }
 
+async fn deepseek_response_scope(
+    state: &ServerState,
+    execution: &ProviderExecution,
+    ctx: &UsageLogContext,
+) -> Result<Option<deepseek::responses::Scope>, ProxyError> {
+    use sha2::{Digest, Sha256};
+    let missing = ProxyError::response_context_unavailable;
+    let share = ctx.share_id.as_deref().ok_or_else(missing)?;
+    let (ProviderType::DeepSeekAccount, account, identity) = execution
+        .managed_account_identity_target()
+        .ok_or_else(missing)?
+    else {
+        return Err(missing());
+    };
+    let (owner, refresh) = {
+        let accounts = state.accounts.read().await;
+        let current = accounts
+            .find_for_provider(ProviderType::DeepSeekAccount, Some(account))
+            .ok_or_else(missing)?;
+        if current.auth_identity_generation != identity || current.needs_relogin {
+            return Err(missing());
+        }
+        (
+            accounts
+                .account_incarnation(account)
+                .ok_or_else(missing)?
+                .to_string(),
+            current.token_refresh_generation,
+        )
+    };
+    let shares = state.shares.read().await;
+    ensure_execution_matches_share_binding(execution, &shares, AppKind::Codex, share)?;
+    let binding = shares.get(share).ok_or_else(missing)?;
+    let Some(principal) = ctx
+        .user_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|email| !email.is_empty() && email.len() <= 320)
+    else {
+        return Ok(None);
+    };
+    if !binding.previous_response_cache_enabled {
+        return Ok(None);
+    }
+    let revision = binding.config_revision;
+    Ok(Some(
+        Sha256::digest(
+            serde_json::to_vec(&(
+                "deepseek-responses-v1",
+                share,
+                revision,
+                principal.to_ascii_lowercase(),
+                &execution.stored.provider.id,
+                execution.plan.provider_revision,
+                &execution.plan.runtime_fingerprint,
+                account,
+                identity,
+                owner,
+                refresh,
+            ))
+            .map_err(|_| missing())?,
+        )
+        .into(),
+    ))
+}
+
 async fn forward_claude_deepseek_metered(
     options: ClaudeDeepSeekForwardOptions,
     value_attempt: &mut Option<crate::state::ValueAttemptGuard>,
@@ -28558,6 +28624,28 @@ async fn forward_claude_deepseek_metered(
         timing,
     } = options;
     let bridge = deepseek_downstream_bridge(route, &stored)?;
+    let mut original: Value = serde_json::from_slice(&body)
+        .map_err(|_| ProxyError::bad_request("Invalid DeepSeek request"))?;
+    let (mut response_turn, body) = if route == ProxyRoute::CodexResponses {
+        let scope = deepseek_response_scope(&state, &execution, &request_context).await?;
+        if scope.is_none() {
+            if !original["previous_response_id"].is_null() {
+                return Err(ProxyError::codex_parent_unavailable());
+            }
+            if !original.is_object() || original["store"] == true {
+                return Err(ProxyError::bad_request("DeepSeek response storage requires a signed user and an enabled Share response cache"));
+            }
+            original["store"] = Value::Bool(false);
+        }
+        let turn = deepseek::responses::Turn::begin(
+            scope.unwrap_or_default(),
+            &state.deepseek_runtime.responses,
+            &mut original,
+        )?;
+        (Some(turn), Bytes::from(original.to_string()))
+    } else {
+        (None, body)
+    };
     let mut runtime_request = match bridge.as_ref() {
         None => {
             let (body, model_selection) =
@@ -28635,12 +28723,16 @@ async fn forward_claude_deepseek_metered(
         .user_email
         .clone()
         .unwrap_or_else(|| "share-owner".into());
-    let ephemeral_session = request_context.session_id.is_none();
-    let client_session_id = request_context
-        .session_id
-        .clone()
-        .or_else(|| request_context.request_id.clone())
-        .unwrap_or_else(deepseek::request_scoped_session_id);
+    let ephemeral_session = response_turn.is_some() || request_context.session_id.is_none();
+    let client_session_id = if response_turn.is_some() {
+        deepseek::request_scoped_session_id()
+    } else {
+        request_context
+            .session_id
+            .clone()
+            .or_else(|| request_context.request_id.clone())
+            .unwrap_or_else(deepseek::request_scoped_session_id)
+    };
     // A conversation keeps one tool nonce so its prompt prefix stays stable and
     // later turns can send only the new tail on the cached chat.
     let tool_nonce = (!ephemeral_session).then(|| {
@@ -28655,12 +28747,36 @@ async fn forward_claude_deepseek_metered(
             &deepseek_model,
         ])
     });
-    let prepared = Box::pin(deepseek::prepare_request_with_media(
+    let image_offset = response_turn
+        .as_ref()
+        .map(|turn| turn.image_offset(&deepseek_model))
+        .transpose()?
+        .unwrap_or_default();
+    let mut prepared = Box::pin(deepseek::prepare_request_with_image_offset(
         &request_body,
         &deepseek_model,
         tool_nonce.as_deref(),
+        image_offset,
     ))
     .await?;
+    let choice = &original["tool_choice"];
+    if choice == "none" || choice["type"] == "none" {
+        prepared.tool_contract = Some(Default::default());
+    } else if prepared.tool_contract.is_none()
+        && (choice == "required"
+            || matches!(choice["type"].as_str(), Some("any" | "tool" | "function")))
+    {
+        return Err(ProxyError::bad_request(
+            "Tool choice requires a declared DeepSeek tool",
+        ));
+    }
+    if let Some(contract) = prepared.tool_contract.as_mut() {
+        contract.configure(&original, route)?;
+    }
+    if let Some(turn) = response_turn.as_mut() {
+        turn.bind(&deepseek_model, &mut prepared.images)?;
+    }
+    drop(original);
     let mut resource_plan = serde_json::from_slice::<Value>(&body).ok().map(|body| {
         let mut plan = crate::domain::usage::value_pricing::resource_request_plan(
             &body,
@@ -28713,7 +28829,7 @@ async fn forward_claude_deepseek_metered(
     };
     let mut force_new_session = false;
     let (
-        turn_guard,
+        mut turn_guard,
         turn_scope,
         turn_session_id,
         turn_full_prompt,
@@ -28910,18 +29026,8 @@ async fn forward_claude_deepseek_metered(
                 return Err(error);
             }
         };
-        state
-            .commit_deepseek_turn(
-                &turn_scope,
-                &turn_session_id,
-                collected.response_message_id,
-                &turn_full_prompt,
-                &turn_uploaded_files,
-                turn_diverged,
-            )
-            .await;
-        drop(turn_guard);
         let message = deepseek::claude_message_json(&collected, &response_model, input_tokens);
+        generation.usage.observe_json(&message);
         let downstream = match bridge.as_ref() {
             None => None,
             Some(adapter) => {
@@ -28935,7 +29041,26 @@ async fn forward_claude_deepseek_metered(
                 match canonical.and_then(|bytes| {
                     adapter.transform_response_for_request(bytes, &stored, route, &runtime_request)
                 }) {
-                    Ok(bytes) => Some(bytes),
+                    Ok(bytes) => match response_turn.as_mut() {
+                        Some(turn) => match turn.json(bytes).and_then(|bytes| {
+                            turn.finish(
+                                &state.deepseek_runtime.responses,
+                                &state.deepseek_runtime.parent,
+                                &turn_uploaded_files,
+                            )?;
+                            Ok(bytes)
+                        }) {
+                            Ok(bytes) => Some(bytes),
+                            Err(error) => {
+                                if let Some(timing) = timing.get() {
+                                    timing.observe_terminal(TimingResult::Failed);
+                                }
+                                generation.fail(&error).await;
+                                return Err(error);
+                            }
+                        },
+                        None => Some(bytes),
+                    },
                     Err(error) => {
                         if let Some(timing) = timing.get() {
                             timing.observe_terminal(TimingResult::Failed);
@@ -28946,11 +29071,24 @@ async fn forward_claude_deepseek_metered(
                 }
             }
         };
+        if !ephemeral_session {
+            state
+                .commit_deepseek_turn(
+                    &turn_scope,
+                    &turn_session_id,
+                    collected.response_message_id,
+                    &turn_full_prompt,
+                    &turn_uploaded_files,
+                    turn_diverged,
+                )
+                .await;
+        }
+        turn_guard.complete();
+        drop(turn_guard);
         if let Some(timing) = timing.get() {
             timing.observe_anthropic_value(&message);
             timing.observe_terminal(TimingResult::Complete);
         }
-        generation.usage.observe_json(&message);
         generation.complete().await;
         return Ok(match downstream {
             None => axum::Json(message).into_response(),
@@ -28988,7 +29126,7 @@ async fn forward_claude_deepseek_metered(
     let stream = async_stream::stream! {
         let _account = account_in_flight_guard;
         let _share = share_invocation_guard;
-        let _turn = turn_guard;
+        let mut guard = turn_guard;
         let mut detector = UpstreamTerminalDetector::new(UpstreamFormat::AnthropicMessages);
         detector.set_timing(forward_timing.clone());
         tokio::pin!(stream);
@@ -29001,56 +29139,64 @@ async fn forward_claude_deepseek_metered(
                     let _ = detector.push(&chunk);
                     generation.usage.push(&chunk);
                     if !chunk.is_empty() { generation.first_token_ms.get_or_insert_with(|| started.elapsed().as_millis()); }
-                    // Once the terminal frame is offered to the caller it might never poll for EOF.
-                    if detector.terminal() == Some(UpstreamTerminal::Completed) {
-                        commit_state
-                            .commit_deepseek_turn(
-                                &turn_scope,
-                                &turn_session_id,
-                                ready_tracker.get(),
-                                &turn_full_prompt,
-                                &turn_uploaded_files,
-                                turn_diverged,
-                            )
-                            .await;
-                        if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Complete); }
+                    // Finish the bridge before exposing its terminal. The caller
+                    // may stop polling immediately after receiving that frame.
+                    let done = detector.terminal() == Some(UpstreamTerminal::Completed);
+                    let converted = (|| -> Result<Bytes,ProxyError> {
+                        let mut out = match downstream_transform.as_mut(){
+                            Some(transform)=>transform.push(chunk)?,
+                            None=>chunk,
+                        };
+                        if done {
+                            if let Some(transform)=downstream_transform.as_mut(){
+                                let tail=transform.finish()?;
+                                if !tail.is_empty(){let mut joined=out.to_vec();joined.extend_from_slice(&tail);out=joined.into();}
+                            }
+                        }
+                        if let Some(turn)=response_turn.as_mut(){
+                            out=turn.frames(out)?;
+                            if done {turn.finish(&commit_state.deepseek_runtime.responses,&commit_state.deepseek_runtime.parent,&turn_uploaded_files)?;}
+                        }
+                        Ok(out)
+                    })();
+                    let chunk=match converted {
+                        Ok(out)=>out,
+                        Err(error)=>{
+                            if let Some(timing)=&forward_timing{timing.observe_terminal(TimingResult::Failed);}
+                            generation.fail(&error).await;
+                            if let Some(turn)=&response_turn {yield Ok(turn.failed());}
+                            else {yield Err(std::io::Error::other(error.to_string()));}
+                            return;
+                        }
+                    };
+                    if done {
+                        if !ephemeral_session {
+                            commit_state.commit_deepseek_turn(
+                                &turn_scope, &turn_session_id, ready_tracker.get(),
+                                &turn_full_prompt, &turn_uploaded_files, turn_diverged,
+                            ).await;
+                        }
+                        guard.complete();
+                        if let Some(timing)=&forward_timing{timing.observe_terminal(TimingResult::Complete);}
                         generation.complete().await;
                     }
-                    let chunk = match downstream_transform.as_mut() {
-                        None => chunk,
-                        Some(transform) => match transform.push(chunk) {
-                            Ok(chunk) => chunk,
-                            Err(error) => {
-                                if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
-                                generation.fail(&error).await;
-                                yield Err(std::io::Error::other(error.to_string()));
-                                return;
-                            }
-                        },
-                    };
                     if !chunk.is_empty() {
                         yield Ok::<_, std::io::Error>(chunk);
                     }
+                    if done {return;}
                 }
                 Some(Err(error)) => {
                     if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
                     generation.fail(&ProxyError::bad_gateway(&error)).await;
-                    yield Err(error);
+                    if let Some(turn)=&response_turn {yield Ok(turn.failed());} else {yield Err(error);}
                     return;
                 }
                 None => break,
             }
         }
-        if let Some(transform) = downstream_transform.as_mut() {
-            match transform.finish() {
-                Ok(tail) if !tail.is_empty() => yield Ok::<_, std::io::Error>(tail),
-                Ok(_) => {}
-                Err(error) => {
-                    generation.fail(&error).await;
-                    yield Err(std::io::Error::other(error.to_string()));
-                }
-            }
-        }
+        let error=ProxyError::bad_gateway("DeepSeek stream ended without a terminal");
+        generation.fail(&error).await;
+        if let Some(turn)=&response_turn {yield Ok(turn.failed());} else {yield Err(std::io::Error::other(error.to_string()));}
     };
     let mut response = Response::new(Body::from_stream(stream));
     response
@@ -49830,6 +49976,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
     #[derive(Clone, Copy)]
     enum DeepSeekSessionFixtureMode {
         Plain,
+        Tool,
         EmptyOnce,
         EmptyAlways,
         RebuildCachedSession,
@@ -49954,6 +50101,9 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
                         let request = observations
                             .completion_requests
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if let DeepSeekSessionFixtureMode::Tool = mode {
+                            return deepseek_tool_fixture_response(&body);
+                        }
                         if let DeepSeekSessionFixtureMode::Generation(end) = mode {
                             return deepseek_fixture_response(end, observations.body_waiting);
                         }

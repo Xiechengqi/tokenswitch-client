@@ -44,6 +44,7 @@ hkdf = "0.12"
 imagesize = "0.13"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jsonwebtoken = "9"
+jsonschema = { version = "0.37", default-features = false }
 libc = "0.2"
 metrics = "0.24"
 metrics-util = { version = "0.20", default-features = false, features = ["storage"] }

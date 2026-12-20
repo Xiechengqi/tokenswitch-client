@@ -2411,6 +2411,7 @@ impl DeepSeekStartedCompletion {
             scope: self.scope.clone(),
             session_id: self.session_id.clone(),
             ephemeral,
+            completed: false,
             lease: self.lease.take(),
         }
     }
@@ -2423,6 +2424,7 @@ pub(crate) struct DeepSeekTurnGuard {
     scope: crate::proxy::deepseek_runtime::DeepSeekRuntimeScope,
     session_id: String,
     ephemeral: bool,
+    completed: bool,
     lease: Option<crate::proxy::deepseek_runtime::DeepSeekSessionLease>,
 }
 
@@ -2432,6 +2434,12 @@ impl std::fmt::Debug for DeepSeekTurnGuard {
             .field("ephemeral", &self.ephemeral)
             .field("leased", &self.lease.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+impl DeepSeekTurnGuard {
+    pub(crate) fn complete(&mut self) {
+        self.completed = true;
     }
 }
 
@@ -2445,7 +2453,7 @@ impl Drop for DeepSeekTurnGuard {
         let state = self.state.clone();
         let scope = self.scope.clone();
         let session_id = std::mem::take(&mut self.session_id);
-        let ephemeral = self.ephemeral;
+        let ephemeral = self.ephemeral || !self.completed;
         handle.spawn(async move {
             if ephemeral {
                 state
@@ -2482,6 +2490,9 @@ async fn upload_deepseek_session_images(
     for image in images {
         let file_id = if let Some(existing_id) = uploaded_files.get(&image.sha256) {
             existing_id.clone()
+        } else if let Some(id) = &image.replay_file {
+            uploaded_files.insert(image.sha256, id.clone());
+            id.clone()
         } else {
             let id = client
                 .upload_file(

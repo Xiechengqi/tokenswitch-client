@@ -197,6 +197,21 @@ pub(crate) async fn lookup(
     }
     let delete = method == Method::DELETE;
     ensure_managed_credential_persistence_available(&state, &execution)?;
+    if execution.driver_is("special.deepseek_account") {
+        if !matches!(method, Method::GET | Method::DELETE) || query.is_some_and(|q| !q.is_empty()) {
+            return Err(ProxyError::bad_request(
+                "Unsupported DeepSeek response operation",
+            ));
+        }
+        let scope = super::deepseek_response_scope(&state, &execution, &ctx)
+            .await?
+            .ok_or_else(|| ProxyError::not_found("Response not found"))?;
+        let document = state
+            .deepseek_runtime
+            .responses
+            .resource(scope, &id, delete)?;
+        return Ok(([(CACHE_CONTROL, "private, no-store")], axum::Json(document)).into_response());
+    }
     let scope = resource_scope(&state, &execution, &headers).await?;
     let document = state
         .grok_resources
