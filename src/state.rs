@@ -7553,6 +7553,10 @@ impl ServerStateInner {
         let reasoning_root_key = crate::infra::credentials::load_or_create_root_key(&config_dir)
             .context("resolve proxy reasoning bridge root key")?;
         crate::proxy::reasoning_bridge::initialize(&reasoning_root_key.key)?;
+        let grok_resources = crate::proxy::grok_resources::Resources::configured(
+            &config_dir,
+            &reasoning_root_key.key,
+        )?;
         let mut usage = match authoritative.as_mut() {
             Some(stores) => std::mem::take(&mut stores.usage),
             None => UsageStore::load_or_default(&config_dir)?,
@@ -7942,7 +7946,7 @@ impl ServerStateInner {
             device_flow_principals: RwLock::new(DeviceFlowPrincipalStore::default()),
             kimi_model_catalogs: crate::proxy::kimi_runtime::KimiModelCatalogCache::default(),
             kimi_thinking_replays: crate::proxy::kimi_runtime::KimiThinkingReplayCache::default(),
-            grok_resources: Default::default(),
+            grok_resources: Arc::new(grok_resources),
             grok_reasoning_replays: crate::proxy::grok_replay::GrokReplayCache::default(),
             qoder_runtime: crate::proxy::qoder_runtime::QoderRuntimeCache::default(),
             codebuddy_runtime: crate::proxy::codebuddy_runtime::CodeBuddyRuntimeCache::default(),
@@ -9398,6 +9402,7 @@ impl ServerStateInner {
         self.ui_settings_persistence.mark_published();
         self.periodic_backup_wakeup.notify_one();
         crate::proxy::reasoning_bridge::rotate(&reasoning_root_key.key)?;
+        self.grok_resources.rotate(&reasoning_root_key.key)?;
         self.tunnels.reload_statuses().await?;
         finish_step("reload_tunnels");
         Ok(())

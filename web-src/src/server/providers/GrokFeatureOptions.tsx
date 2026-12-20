@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
@@ -15,6 +15,9 @@ export interface GrokFeatureOptionValues {
 }
 
 export type GrokFeatureOptionKey = keyof GrokFeatureOptionValues;
+
+type Operation = ProviderInferenceTestResponse["operation"];
+const VOICE_CHECKS = ["voice_probe", "realtime_probe", "tts_probe", "stt_probe"] as const;
 
 const OPTIONS = [
   [
@@ -55,24 +58,39 @@ export function GrokFeatureOptions({
 }) {
   const { t } = useTranslation();
   const prefix = useId();
-  const [testing, setTesting] = useState<
-    ProviderInferenceTestResponse["operation"] | null
-  >(null);
-  const [testResult, setTestResult] = useState("");
-  const runTest = async (
-    operation: ProviderInferenceTestResponse["operation"],
-  ) => {
-    if (!providerId || testing) return;
+  const [testing, setTesting] = useState<Operation | null>(null);
+  const pending = useRef(false);
+  const [testResult, setTestResult] = useState<{
+    providerId: string;
+    operation: Operation;
+    ok: boolean;
+    detail: string;
+  }>();
+  const runTest = async (operation: Operation) => {
+    if (!providerId || pending.current) return;
+    pending.current = true;
     setTesting(operation);
-    setTestResult("");
+    setTestResult(undefined);
     try {
       const result = await providersApi.testGrokMedia(providerId, operation);
-      setTestResult(`${result.statusCode} · ${result.latencyMs}ms`);
-    } catch (error) {
-      setTestResult(error instanceof Error ? error.message : String(error));
+      setTestResult({
+        providerId,
+        operation,
+        ok: result.operation === operation && result.ok === true,
+        detail: `HTTP ${result.statusCode} · ${result.latencyMs} ms`,
+      });
+    } catch {
+      setTestResult({ providerId, operation, ok: false, detail: "" });
     } finally {
+      pending.current = false;
       setTesting(null);
     }
+  };
+  const labelFor = (operation: Operation) => {
+    const option = OPTIONS.find(([, op]) => op === operation);
+    return option
+      ? t(`grokOauth.${option[0]}`, { defaultValue: option[2] })
+      : t(`grokOauth.${operation}`);
   };
   return (
     <FeatureToggleList>
@@ -104,9 +122,40 @@ export function GrokFeatureOptions({
           }
         />
       ))}
-      {testResult ? (
-        <div className="px-3 py-2 text-xs text-muted-foreground">
-          {testResult}
+      {providerId ? (
+        <details className="px-3 py-2 text-xs">
+          <summary className="cursor-pointer font-medium">{t("grokOauth.voiceChecks")}</summary>
+          <p className="my-2 leading-relaxed text-muted-foreground">
+            {t("grokOauth.voiceCheckScope")}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {VOICE_CHECKS.map((operation) => (
+              <Button
+                key={operation}
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                disabled={testing !== null}
+                onClick={() => void runTest(operation)}
+              >
+                {testing === operation ? t("endpointTest.testing") : labelFor(operation)}
+              </Button>
+            ))}
+          </div>
+        </details>
+      ) : null}
+      {testResult && testResult.providerId === providerId ? (
+        <div role="status" className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
+          <span>{labelFor(testResult.operation)}</span>
+          <span className={testResult.ok ? "font-medium" : "font-medium text-destructive"}>
+            {!testResult.ok
+              ? t("grokOauth.checkFailed")
+              : testResult.operation === "video_generation"
+                ? t("grokOauth.videoAccepted")
+                : t("grokOauth.checkPassed")}
+          </span>
+          <span className="text-muted-foreground">{testResult.detail}</span>
         </div>
       ) : null}
     </FeatureToggleList>

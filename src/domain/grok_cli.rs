@@ -202,3 +202,51 @@ mod tests {
         assert_eq!(grok_cli_user_agent(), DEFAULT_GROK_CLI_USER_AGENT);
     }
 }
+
+pub(crate) fn is_version_gate(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("x-grok-client-version")
+        || message.contains("grok-shell@latest")
+        || ((message.contains("grok") || message.contains("client version"))
+            && [
+                "out of date",
+                "outdated",
+                "too old",
+                "minimum version",
+                "unsupported version",
+                "please update",
+                "please upgrade",
+            ]
+            .iter()
+            .any(|marker| message.contains(marker)))
+}
+
+/// Never relay vendor diagnostics containing private account or prompt data.
+pub(crate) fn version_rejection(body: &[u8]) -> Option<String> {
+    if body.len() > 16384 {
+        return None;
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let text = std::str::from_utf8(body).ok().filter(|_| value.is_none());
+    let messages = ["/error/message", "/error", "/message", "/detail"]
+        .into_iter()
+        .filter_map(|p| value.as_ref()?.pointer(p)?.as_str())
+        .chain(text);
+    static MINIMUM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:update to version|upgrade to version|minimum version(?: is)?|requires version)[: ]+v?(\d{1,5}\.\d{1,5}\.\d{1,5})\b").unwrap()
+    });
+    for message in messages {
+        if !is_version_gate(message) {
+            continue;
+        }
+        let min = MINIMUM
+            .captures(message)
+            .map(|m| format!(", required >= {}", &m[1]))
+            .unwrap_or_default();
+        return Some(format!(
+            "Grok CLI version rejected (current {}{min}). Review the server CLI profile.",
+            inference_identity().0
+        ));
+    }
+    None
+}

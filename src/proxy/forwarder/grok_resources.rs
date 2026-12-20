@@ -12,9 +12,16 @@ async fn resource_scope(
 }
 
 pub(super) fn session(headers: &HeaderMap) -> Option<String> {
-    optional_header(headers, "x-grok-conv-id")
-        .or_else(|| optional_header(headers, "x-session-id"))
-        .or_else(|| session_id_from_request(ProxyRoute::CodexResponses, headers, b""))
+    [
+        "x-grok-conv-id",
+        "x-session-id",
+        "x-tokenswitch-session-id",
+        "session-id",
+        "session_id",
+        "x-codex-session-id",
+    ]
+    .into_iter()
+    .find_map(|name| optional_header(headers, name))
 }
 
 async fn scope_for_turn(
@@ -35,13 +42,29 @@ async fn scope_for_turn(
     else {
         return Err(missing());
     };
-    let (current, instance) = state
-        .find_account_for_provider_with_incarnation(ProviderType::GrokOAuth, account)
-        .await
-        .ok_or_else(missing)?;
-    if current.auth_identity_generation != identity || current.needs_relogin {
-        return Err(missing());
-    }
+    let owner = {
+        let accounts = state.accounts.read().await;
+        let current = accounts
+            .find_for_provider(ProviderType::GrokOAuth, Some(account))
+            .ok_or_else(missing)?;
+        if current.auth_identity_generation != identity || current.needs_relogin {
+            return Err(missing());
+        }
+        if state.grok_resources.is_durable() {
+            // Older stores have no owner. The scope also includes the account ID
+            // and identity generation. A recreated account gets a fresh owner.
+            accounts
+                .grok_response_owner_ids
+                .get(account)
+                .cloned()
+                .unwrap_or_else(|| "legacy".into())
+        } else {
+            accounts
+                .account_incarnation(account)
+                .ok_or_else(missing)?
+                .to_string()
+        }
+    };
     let shares = state.shares.read().await;
     ensure_execution_matches_share_binding(execution, &shares, AppKind::Codex, share)?;
     let revision = shares.get(share).ok_or_else(missing)?.config_revision;
@@ -55,7 +78,7 @@ async fn scope_for_turn(
         &execution.plan.provider_revision.to_string(),
         &execution.plan.runtime_fingerprint,
         account,
-        &instance.to_string(),
+        &owner,
         &identity.to_string(),
     ]))
 }
@@ -97,6 +120,7 @@ pub(super) async fn prepare(
     route: ProxyRoute,
     request: &mut adapters::AdapterRequest,
     budget: Option<&RequestMemoryBudget>,
+    root_session: &mut Option<String>,
 ) -> Result<Option<Box<resources::Write>>, ProxyError> {
     if !execution.driver_is("oauth.grok_responses")
         || !matches!(
@@ -112,7 +136,18 @@ pub(super) async fn prepare(
         return Ok(None);
     }
     let scope = resource_scope(state, execution, headers).await?;
-    let write = resources::prepare(&state.grok_resources, scope, &mut document, compact)?;
+    let write = resources::prepare_for_turn(
+        &state.grok_resources,
+        scope,
+        &mut document,
+        compact,
+        root_session,
+    )?;
+    let compact = write.as_ref().is_some_and(|w| w.is_compact());
+    if compact {
+        // An explicit empty inventory also suppresses optional cache tool injection.
+        document["tools"] = json!([]);
+    }
     let (encoded, _output) = encode_previous_response_working_value(&document, budget)?;
     request.body = Bytes::from(encoded);
     if compact {
@@ -163,6 +198,100 @@ pub(crate) async fn lookup(
     let delete = method == Method::DELETE;
     ensure_managed_credential_persistence_available(&state, &execution)?;
     let scope = resource_scope(&state, &execution, &headers).await?;
-    let document = state.grok_resources.lookup(scope, &id, delete)?;
+    let document = state
+        .grok_resources
+        .lookup_resource(scope, &id, delete)
+        .await?;
     Ok(([(CACHE_CONTROL, "private, no-store")], axum::Json(document)).into_response())
+}
+
+// A bridge belongs to one authorized downstream connection. Do not resume
+// native server state on another socket, transport or model.
+#[derive(Default)]
+pub(super) struct NativeParents {
+    socket: Option<Instant>,
+    ids: VecDeque<(String, String)>,
+}
+impl NativeParents {
+    pub(super) fn allows(
+        &self,
+        socket: Option<Instant>,
+        body: &Value,
+        fixed: Option<&str>,
+    ) -> bool {
+        if resources::has_trigger(body) {
+            return false;
+        }
+        if body["previous_response_id"].is_null() {
+            return true;
+        }
+        let Some(id) = body["previous_response_id"].as_str() else {
+            return false;
+        };
+        if resources::is_local_id(id) {
+            return true;
+        }
+        let model = super::super::grok::normalized_model(fixed.or_else(|| body["model"].as_str()));
+        socket.is_some()
+            && self.socket == socket
+            && self.ids.iter().any(|(owned, m)| owned == id && *m == model)
+    }
+    pub(super) fn remember(&mut self, socket: Instant, body: &Value, message: &TungsteniteMessage) {
+        let Some(bytes) = websocket_message_payload(message) else {
+            return;
+        };
+        let Ok(event) = serde_json::from_slice::<Value>(bytes) else {
+            return;
+        };
+        if event["type"] != "response.completed"
+            || !matches!(
+                super::super::response_semantics::classify_value(&event),
+                SemanticObservation::SuccessTerminal
+            )
+        {
+            return;
+        }
+        let Some(id) = event["response"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 512 && s.trim() == *s)
+        else {
+            return;
+        };
+        let model = super::super::grok::normalized_model(body["model"].as_str());
+        if model.len() > 256
+            || event["response"]["model"].as_str().is_some_and(|reported| {
+                super::super::grok::normalized_model(Some(reported)) != model
+            })
+        {
+            return;
+        }
+        if self.socket != Some(socket) {
+            self.socket = Some(socket);
+            self.ids.clear();
+        }
+        self.ids.retain(|(owned, _)| owned != id);
+        if self.ids.len() >= 32 {
+            self.ids.pop_front();
+        }
+        self.ids.push_back((id.into(), model));
+    }
+}
+
+#[test]
+fn grok_native_parents_only_allow_success_on_the_same_socket_and_model() {
+    let mut owners = NativeParents::default();
+    let t = Instant::now();
+    let turn = json!({"model":"grok-4.6","previous_response_id":"resp_x"});
+    assert!(!owners.allows(Some(t), &turn, None));
+    for status in ["failed", "completed"] {
+        let terminal = TungsteniteMessage::Text(
+            json!({"type":"response.completed","response":{"status":status,"id":"resp_x"}})
+                .to_string(),
+        );
+        owners.remember(t, &turn, &terminal);
+        assert_eq!(owners.allows(Some(t), &turn, None), status == "completed");
+    }
+    assert!(!owners.allows(Some(t + Duration::from_secs(1)), &turn, None));
+    assert!(!owners.allows(None, &turn, None));
+    assert!(!owners.allows(Some(t), &turn, Some("grok-4.7")));
 }

@@ -903,6 +903,15 @@
     "importSuccess": "Grok auth.json imported",
     "loginSuccess": "Grok account signed in",
     "loginWithGrok": "Sign in with Grok",
+    "voiceChecks": "Voice endpoint checks",
+    "voiceCheckScope": "Checks use the saved account. Speech synthesis and transcription of silence may incur charges. The realtime check sends no audio. Checks leave Share permissions unchanged.",
+    "voice_probe": "Voice list",
+    "realtime_probe": "Realtime session",
+    "tts_probe": "Synthesize a phrase",
+    "stt_probe": "Transcribe silence",
+    "checkPassed": "Check passed",
+    "checkFailed": "Check failed",
+    "videoAccepted": "Task accepted, generation pending",
     "shareMediaPolicy": "Share media permissions"
   },
   "health": {

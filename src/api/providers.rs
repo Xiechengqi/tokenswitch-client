@@ -232,18 +232,24 @@ pub(in crate::api) async fn test_provider_inference(
 ) -> Result<Json<ProviderInferenceTestResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let operation = input.operation.trim().to_ascii_lowercase();
-    if matches!(operation.as_str(), "voice_probe" | "realtime_probe") {
+    if matches!(
+        operation.as_str(),
+        "voice_probe" | "realtime_probe" | "tts_probe" | "stt_probe"
+    ) {
         let execution = resolve_provider_execution_by_key(&state, AppKind::Codex, &id).await?;
         ensure_stored_provider_outbound_allowed(&state, &execution.stored).await?;
         let started = std::time::Instant::now();
-        let realtime = operation == "realtime_probe";
-        let status_code = proxy::grok_voice_probe(&state, &execution, realtime)
+        let (status_code, ok) = proxy::grok_voice_probe(&state, &execution, &operation)
             .await
             .map_err(ApiError::proxy)?;
-        let ok = if realtime {
-            status_code == 101
-        } else {
-            (200..300).contains(&status_code)
+        let detail = match (ok, operation.as_str()) {
+            (false, _) => "Grok voice check failed or the expected result was missing.",
+            (_, "realtime_probe") => "Realtime session created. Audio exchange was not tested.",
+            (_, "tts_probe") => "Received audio for a fixed short utterance.",
+            (_, "stt_probe") => {
+                "Received a transcription response for silence. Accuracy was not tested."
+            }
+            _ => "Voice list endpoint reachable. Audio generation remains unverified.",
         };
         return Ok(Json(ProviderInferenceTestResponse {
             ok,
@@ -251,7 +257,7 @@ pub(in crate::api) async fn test_provider_inference(
             status_code,
             latency_ms: started.elapsed().as_millis() as u64,
             content_type: None,
-            body_text: "Endpoint check only. Audio generation and subscription entitlement remain unverified.".to_owned(),
+            body_text: detail.to_owned(),
             body_truncated: false,
         }));
     }
@@ -260,7 +266,7 @@ pub(in crate::api) async fn test_provider_inference(
         "image_generation" | "image_edit" | "video_generation"
     ) {
         return Err(ApiError::bad_request(
-            "operation must be image_generation, image_edit, video_generation, voice_probe or realtime_probe",
+            "operation must be image_generation, image_edit, video_generation, voice_probe, realtime_probe, tts_probe or stt_probe",
         ));
     }
     let execution = resolve_provider_execution_by_key(&state, AppKind::Codex, &id).await?;
@@ -351,7 +357,14 @@ pub(in crate::api) async fn test_provider_inference(
     .map_err(ApiError::internal)?;
     let preview_len = bytes.len().min(PROVIDER_TEST_RESPONSE_BODY_LIMIT_BYTES);
     Ok(Json(ProviderInferenceTestResponse {
-        ok: (200..300).contains(&status_code),
+        ok: (200..300).contains(&status_code)
+            && proxy::grok_media_probe_ok(
+                &operation,
+                content_type
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains("text/event-stream")),
+                &bytes,
+            ),
         operation,
         status_code,
         latency_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
@@ -1809,12 +1822,42 @@ pub(in crate::api) async fn test_provider_inner(
                             };
                             grok_model_rejected = class.message().is_none()
                                 && grok_probe_model_rejected(status, body.as_ref());
-                            network_error =
-                                Some(class.message().map(str::to_owned).unwrap_or_else(|| {
-                                    redact_provider_test_error(&String::from_utf8_lossy(&body))
-                                }));
+                            network_error = Some(if execution.driver_is("oauth.grok_responses") {
+                                if grok_model_rejected {
+                                    "Grok inference model unavailable".to_owned()
+                                } else {
+                                    proxy::grok_probe_error(
+                                        response.status(),
+                                        response.headers(),
+                                        &body,
+                                    )
+                                }
+                            } else {
+                                redact_provider_test_error(&String::from_utf8_lossy(&body))
+                            });
                         }
                         Err(error) => network_error = Some(error),
+                    }
+                } else if execution.driver_is("oauth.grok_responses") {
+                    let result = read_provider_control_response_body(
+                        &mut response,
+                        PROVIDER_TEST_RESPONSE_BODY_LIMIT_BYTES,
+                    )
+                    .await
+                    .and_then(|body| {
+                        proxy::verify_grok_probe(&body, stream).map_err(str::to_owned)
+                    });
+                    network_stream_completed = stream.then_some(result.is_ok());
+                    if let Err(error) = result {
+                        network_error = Some(error);
+                    } else if stream {
+                        state.observe_openai_api(
+                            &execution.plan,
+                            None,
+                            response.headers(),
+                            status,
+                            &[],
+                        );
                     }
                 } else if stream {
                     match read_provider_control_response_body(
@@ -8621,7 +8664,7 @@ mod tests {
                             "id": "resp-reconciliation",
                             "object": "response",
                             "status": "completed",
-                            "output": []
+                            "output": [{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]
                         }))
                     }
                 }),
@@ -8644,7 +8687,7 @@ mod tests {
                                 "id": "resp-reconciliation",
                                 "object": "response",
                                 "status": "completed",
-                                "output": []
+                                "output": [{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]
                             }))
                         }
                     }

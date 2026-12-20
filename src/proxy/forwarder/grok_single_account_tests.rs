@@ -376,6 +376,16 @@ async fn grok_delayed_credential_cannot_refresh_or_publish_after_rotation() {
     );
     maybe_update_grok_entitlement(&state, &execution, &headers).await;
     maybe_mark_grok_cooldown(&state, &execution, StatusCode::UNAUTHORIZED, &headers, &[]).await;
+    maybe_mark_upstream_rate_limited(
+        &state,
+        &execution,
+        StatusCode::TOO_MANY_REQUESTS,
+        &headers,
+        &[],
+        None,
+        None,
+    )
+    .await;
     record_grok_capability_evidence(&state, &execution, GrokAccountCapability::Search).await;
     let account = state.find_account_by_id(id).await.unwrap();
     assert_eq!(account.access_token.as_deref(), Some("new"));
@@ -387,6 +397,136 @@ async fn grok_delayed_credential_cannot_refresh_or_publish_after_rotation() {
             GrokAccountCapability::Search
         )
     );
+}
+
+#[tokio::test]
+async fn grok_native_ws_rejects_unowned_parent_and_keeps_the_socket_usable() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        for i in 1..=2 {
+            let bytes = socket.next().await.unwrap().unwrap().into_data();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(value.get("client_metadata").is_none());
+            assert!(value.get("previous_response_id").is_none());
+            let req = &value["response"];
+            if i == 1 {
+                assert!(req.get("previous_response_id").is_none());
+            } else {
+                assert_eq!(req["previous_response_id"], "resp_right_1");
+            }
+            let terminal = json!({"type":"response.completed","response":{"id":format!("resp_right_{i}"),"status":"completed","model":"grok-4.6","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1}}});
+            socket
+                .send(TungsteniteMessage::Text(terminal.to_string()))
+                .await
+                .unwrap();
+        }
+    });
+    let state = forwarder_test_state("grok-ws-parents");
+    let execution = install_grok_test_execution(
+        &state,
+        "grok-ws-parents",
+        format!("http://{addr}/v1"),
+        Some(format!("ws://{addr}/ws")),
+        "synthetic",
+        None,
+        &[GrokAccountCapability::Websocket],
+    )
+    .await;
+    let (bridge, server) =
+        spawn_test_grok_responses_bridge(state, execution, "grok-parents", Some(1)).await;
+    let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{bridge}/bridge"))
+        .await
+        .unwrap();
+    for (previous, expected) in [
+        (None, "response.completed"),
+        (Some("resp_unknown"), "error"),
+        (Some("resp_right_1"), "response.completed"),
+    ] {
+        let mut turn = json!({"type":"response.create","client_metadata":{"hidden":true},"previous_response_id":"outer","response":{"input":"hello","model":"grok-4.6"}});
+        if let Some(parent) = previous {
+            turn["response"]["previous_response_id"] = json!(parent);
+        }
+        client
+            .send(TungsteniteMessage::Text(turn.to_string()))
+            .await
+            .unwrap();
+        let bytes = tokio::time::timeout(Duration::from_secs(4), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        let event: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(event["type"], expected, "{event}");
+    }
+    upstream.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn grok_inline_images_submit_one_media_request_and_project_json_or_sse() {
+    let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+    let upstream = spawn_test_grok_image_upstream(
+        "application/json",
+        vec![(
+            Duration::ZERO,
+            Bytes::from(json!({"data":[{"b64_json":image}]}).to_string()),
+        )],
+    )
+    .await;
+    let state = forwarder_test_state("grok-inline-images");
+    let mut execution =
+        grok_image_test_execution(&state, "grok-inline-images", upstream.address).await;
+    Arc::make_mut(&mut execution.plan)
+        .driver_options
+        .insert("testGrokInlineImages".into(), json!(true));
+    for chat in [false, true] {
+        for stream in [false, true] {
+            let mut body = json!({"model":"grok-4.6","tools":[{"type":"image_generation"}],"tool_choice":{"type":"image_generation"},"stream":stream});
+            let route = if chat {
+                body["messages"] = json!([{"role":"user","content":"draw"}]);
+                ProxyRoute::CodexChatCompletions
+            } else {
+                body["input"] = json!("draw");
+                ProxyRoute::CodexResponses
+            };
+            let response = Box::pin(forward_provider_test(
+                state.clone(),
+                route,
+                execution.clone(),
+                None,
+                HeaderMap::new(),
+                Bytes::from(body.to_string()),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/event-stream"),
+                stream
+            );
+            let wire = String::from_utf8(collect_response_body(response).await.to_vec()).unwrap();
+            assert!(wire.contains(image), "{wire}");
+            if chat {
+                assert!(wire.contains("data:image/png;base64,"));
+                assert_eq!(wire.contains("data: [DONE]"), stream);
+            } else {
+                assert!(wire.contains("image_generation_call"));
+                assert_eq!(wire.contains("event: response.completed"), stream);
+            }
+            if !stream {
+                assert!(serde_json::from_str::<Value>(&wire).is_ok());
+            }
+        }
+    }
+    assert_eq!(upstream.accept_encodings.lock().unwrap().len(), 4);
+    upstream.server.abort();
 }
 
 #[tokio::test]
@@ -430,6 +570,22 @@ async fn grok_proxy_compaction_storage_and_context_error_roundtrip() {
             Bytes::from(body.to_string()),
         ))
     };
+    for store in [true, false] {
+        assert!(send(ProxyRoute::CodexResponses,json!({"model":"grok-4.6","input":"continue","previous_response_id":"unknown","store":store})).await.is_err());
+    }
+    for input in [
+        json!([{"type":"compaction_trigger"},{"role":"user","content":"after"}]),
+        json!([{"type":"compaction_trigger","data":1}]),
+        json!([{"type":"compaction_trigger"},{"type":"compaction_trigger"}]),
+    ] {
+        assert!(send(
+            ProxyRoute::CodexResponses,
+            json!({"model":"grok-4.6","input":input})
+        )
+        .await
+        .is_err());
+    }
+    assert!(calls.lock().unwrap().is_empty());
     let compact = send(
         ProxyRoute::CodexResponsesCompact,
         json!({"model":"grok-4.6","input":[{"role":"user","content":"remember me"}]}),
@@ -513,8 +669,28 @@ async fn grok_proxy_compaction_storage_and_context_error_roundtrip() {
     assert_eq!(context.headers()["x-grok-context-window"], "8192");
     let context: Value = serde_json::from_slice(&collect_response_body(context).await).unwrap();
     assert_eq!(context["error"]["code"], "context_length_exceeded");
+    let triggered=send(ProxyRoute::CodexResponses,json!({
+        "model":"grok-4.6","stream":true,"tools":[{"type":"web_search"}],
+        "input":[{"type":"reasoning","encrypted_content":"secret-proof"},
+            {"role":"user","content":[{"type":"input_text","text":"keep this"},{"type":"input_image","image_url":"private-image"}]},
+            {"type":"compaction_trigger"}]
+    })).await.unwrap();
+    assert_eq!(triggered.headers()[CONTENT_TYPE], "text/event-stream");
+    let stream = String::from_utf8(collect_response_body(triggered).await.to_vec()).unwrap();
+    assert_eq!(stream.matches("event: response.completed").count(), 1);
+    assert!(stream.contains("tsgc.v1.") && !stream.contains("summary result"));
     let history = calls.lock().unwrap();
-    assert_eq!(history.len(), 4);
+    assert_eq!(history.len(), 5);
+    assert_eq!(
+        history[1]["prompt_cache_key"],
+        history[2]["prompt_cache_key"]
+    );
+    assert_eq!(history[4]["stream"], false);
+    assert!(history[4]["tools"].as_array().is_none_or(Vec::is_empty));
+    assert!(history[4].to_string().contains("keep this"));
+    for secret in ["secret-proof", "private-image", "compaction_trigger"] {
+        assert!(!history[4].to_string().contains(secret));
+    }
     assert_eq!(history[0]["store"], false);
     assert_eq!(history[1]["store"], false);
     assert!(history[1]["input"].to_string().contains("summary result"));

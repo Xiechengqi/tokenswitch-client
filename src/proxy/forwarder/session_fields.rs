@@ -87,10 +87,18 @@ impl<'a> Fields<'a> {
 }
 
 pub(super) fn codex(body: &[u8]) -> Option<String> {
+    responses(body, true)
+}
+
+pub(super) fn grok(body: &[u8]) -> Option<String> {
+    responses(body, false)
+}
+
+fn responses(body: &[u8], cache_is_session: bool) -> Option<String> {
     let root: Fields = serde_json::from_slice(body).ok()?;
     let meta = root.metadata();
     [
-        root.prompt_cache_key,
+        root.prompt_cache_key.filter(|_| cache_is_session),
         meta.session_id,
         meta.camel_session_id,
         root.session_id,
@@ -111,6 +119,15 @@ pub(super) fn claude(body: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grok_cache_affinity_does_not_authorize_reasoning_replay() {
+        assert_eq!(grok(br#"{"prompt_cache_key":"shared"}"#), None);
+        assert_eq!(
+            grok(br#"{"prompt_cache_key":"shared","metadata":{"session_id":"chat"}}"#).as_deref(),
+            Some("chat")
+        );
+    }
+
     #[test]
     fn borrowed_fields_preserve_precedence_and_ignore_non_strings() {
         for text in [

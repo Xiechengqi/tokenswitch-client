@@ -54,6 +54,15 @@ pub(super) struct StreamEventTransformer {
 }
 
 impl StreamEventTransformer {
+    pub(super) async fn checkpoint_grok_response(&self) -> Result<(), ProxyError> {
+        if let Some(StreamBridgeState::GrokResponsesTools(state)) = &self.bridge {
+            if let Some(write) = &state.write {
+                write.checkpoint().await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn store_grok_response(&mut self, write: Box<super::grok_resources::Write>) {
         let mut state = GrokResponsesToolsState::new(self.responses_tool_context.clone());
         state.write = Some(write);

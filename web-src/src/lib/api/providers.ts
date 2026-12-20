@@ -128,7 +128,14 @@ export interface BuddyAccountModels {
 
 export interface ProviderInferenceTestResponse {
   ok: boolean;
-  operation: "image_generation" | "image_edit" | "video_generation";
+  operation:
+    | "image_generation"
+    | "image_edit"
+    | "video_generation"
+    | "voice_probe"
+    | "tts_probe"
+    | "stt_probe"
+    | "realtime_probe";
   statusCode: number;
   latencyMs: number;
   contentType?: string;

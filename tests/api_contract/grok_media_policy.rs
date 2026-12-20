@@ -79,6 +79,10 @@ async fn bundle_grok_media_writes_round_trip_only_for_shares_that_enforce_them()
         .await
         .unwrap();
     command["params"]["shareId"] = json!(id);
+    // The earlier rejection cases deliberately requested a pause. A media-only
+    // update must preserve the active Share's access state.
+    assert_eq!(created["enabled"], true);
+    command["params"]["enabled"] = created["enabled"].clone();
     for policy in [
         bits(true, false, false),
         bits(false, true, false),
@@ -105,6 +109,7 @@ async fn bundle_grok_media_writes_round_trip_only_for_shares_that_enforce_them()
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["grokMediaPolicy"], bits(true, false, true));
     let dir = state.config_dir.clone();
+    tokenswitch_client::state::stop_share_tunnel(&state, id).await;
     tokenswitch_client::state::stop_client_tunnel(&state).await;
     let stopped = Arc::downgrade(&state);
     drop(app);

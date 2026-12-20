@@ -502,7 +502,10 @@ pub(crate) fn apply(body: &[u8], proof: &GrokReplayProof) -> ApplyResult {
                 .and_then(|value: &Value| value.get("type"))
                 .and_then(Value::as_str)
                 == Some("reasoning");
-            if !already_preceded && last_injected.as_ref() != Some(&cached.reasoning) {
+            if already_preceded {
+                // A client-provided reasoning item covers the whole parallel call group.
+                last_injected = Some(cached.reasoning.clone());
+            } else if last_injected.as_ref() != Some(&cached.reasoning) {
                 rebuilt.push(cached.reasoning.clone());
                 last_injected = Some(cached.reasoning.clone());
                 applied = true;
@@ -588,6 +591,13 @@ fn sanitize_reasoning(item: &Value) -> Option<Value> {
         if let Some(value) = item.get(key).filter(|value| !value.is_null()) {
             output.insert(key.to_string(), value.clone());
         }
+    }
+    if !output
+        .entry("summary")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .is_array()
+    {
+        return None;
     }
     let value = Value::Object(output);
     (serde_json::to_vec(&value).ok()?.len() <= MAX_ITEM_BYTES).then_some(value)
@@ -871,6 +881,30 @@ mod tests {
             assert_ne!(model_family(id), model_family(other));
         }
         assert!(model_family("cursor-composer-fast").is_none());
+    }
+
+    #[test]
+    fn parallel_client_reasoning_is_preserved_and_missing_captured_summary_is_normalized() {
+        let reasoning =
+            json!({"type":"reasoning","encrypted_content":"opaque-reasoning-proof-1234567890"});
+        let first = json!({"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"x\":1}"});
+        let second = json!({"type":"function_call","call_id":"call_2","name":"lookup","arguments":"{\"x\":2}"});
+        let body = json!({"input":[reasoning,first,second]}).to_string();
+        let result = apply(body.as_bytes(), &proof());
+        assert!(!result.applied);
+        assert_eq!(result.body.as_ref(), body.as_bytes());
+        let captured = capture_document(
+            json!({"status":"completed","output":[reasoning,first]})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let replay = apply(json!({"input":[first]}).to_string().as_bytes(), &captured);
+        assert!(replay.applied);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&replay.body).unwrap()["input"][0]["summary"],
+            json!([])
+        );
     }
 
     #[test]

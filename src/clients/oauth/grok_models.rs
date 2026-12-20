@@ -697,10 +697,18 @@ async fn fetch_catalog_attempt(
                 format!("Grok model catalog returned HTTP {status_code}"),
             );
         }
+        let mut response = response;
+        let detail = crate::infra::http::read_response_body_limited(&mut response, 16384)
+            .await
+            .ok()
+            .and_then(|body| crate::domain::grok_cli::version_rejection(&body));
+        let message = format!("Grok model catalog returned HTTP {status_code}");
         return Err(GrokModelCatalogFailure::new(
             status_code,
             false,
-            format!("Grok model catalog returned HTTP {status_code}"),
+            detail
+                .map(|detail| format!("{message}. {detail}"))
+                .unwrap_or(message),
         ));
     }
 

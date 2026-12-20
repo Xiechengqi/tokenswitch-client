@@ -71,6 +71,8 @@ Provider 不存在、绑定缺失、账号不可用、并发饱和或处于 cool
 
 ## HTTP 与 SSE
 
+管理端推理检查按上游 Responses 协议判断。JSON 和 SSE 都要求成功终态与可见输出或工具调用，SSE 持续读取至 EOF。版本拒绝只展示可识别的当前版本和最低版本。模型列表、推理与媒体权限分别判断。
+
 HTTP 和 SSE 共用同一份 Grok request contract：
 
 - OpenAI Chat Completions 先无损规范化为 Responses，请求上游固定使用 Grok CLI `/v1/responses`；非流式和 SSE 再恢复为 Chat contract。Grok 数据面不再向上游发送 `/v1/chat/completions`。
@@ -80,7 +82,8 @@ HTTP 和 SSE 共用同一份 Grok request contract：
 - Responses body 会清理不受支持的字段，并校验 reasoning、tool 和 `encrypted_content` 形状。有精确 fresh catalog capability 时，HTTP、WebSocket 与 WS→HTTP fallback 的 effort 只接受该模型有序菜单中的 `none|minimal|low|medium|high|xhigh|max`；显式 `supports_reasoning_effort=false` 会删除 effort，但保留独立的 summary 控制。没有 fresh capability 时沿用既有保守静态判断，stale catalog 不能扩大权限。Codex Responses Lite 的 `additional_tools` 接受可选的规范 `role=developer`，随后把工具提升到 xAI 顶层 tools；完全相同的声明会去重，同名不同定义、其他 role、未知字段或无法无损映射的工具仍在本地 `422` fail closed。
 - 最终 Grok 工具清理会将缺失、`null` 或空数组的 `tools` 与孤立的 `tool_choice` 一起省略；对象型强制选择必须匹配清理后保留的工具类型，函数选择还必须精确匹配已声明函数名，否则省略无效选择。普通 `auto|none|required`、合法函数和 hosted 工具选择保持原有行为。HTTP Responses、Chat 转换、WebSocket `response.create` 及其 HTTP fallback 使用同一请求准备规则；不凭空注入工具。
 - Claude Messages 的客户端 function tools 会转换为 xAI Responses 的扁平声明（顶层 `name` / `description` / `parameters`），Anthropic hosted web search 会转换为 xAI `web_search`，不会把 Chat Completions 专用的嵌套 `function` 对象发给 xAI。
-- 普通 Responses HTTP/WS body 的 `prompt_cache_key` 由 Server 绑定到隔离后的 conversation id。HTTP 压缩和本地历史续接遵循下文的作用域。WebSocket 压缩仍返回 422。
+- HTTP 会话按租户和实际模型隔离。显式 `prompt_cache_key` 只用来派生缓存键。没有会话或缓存提示时，可从至少 128 字节的首条用户文本和指令各取最多 4096 字节派生缓存键。相同前缀不授予推理重放或历史读取权限。Composer 仍按请求隔离。
+- HTTP 和 WS 接受单个对象形式的 `input`。推理项缺失或空值的 `summary` 补为数组，已有密文保持原样。对象型工具参数和结果转成 JSON 字符串。并行函数调用前已有客户端推理项时不会再补入同一组证明。清理仅作用于协议字段，包括请求和 WS 外层的 `client_metadata`。
 - `agent_message` 只接受可见文本，按用户上下文提交。工具输出可包含文本和图片。声明、强制选择和历史记录中的 `view_image` 使用同一出站别名，返回时恢复原名。别名碰撞会在本地拒绝。
 - 上游明确返回 HTTP 400 且错误包含 `[input_too_large]` 时，返回 `context_length_exceeded`。窗口大小取自唯一的有效正整数头或可核对的 token 数值，缺失时省略 `x-grok-context-window`。该错误不会触发请求重放。
 - 首次 401 允许对原账号强制 refresh 一次，再用新 Authorization 重放原请求；第二次 401 直接返回并只冷却原账号。
@@ -101,6 +104,7 @@ Grok Responses 以 `web_search_call`、`x_search_call` 和 custom 调用的 `xs_
 - 事件缺失 `output_index` 时按 item id 关联 added/done/input 事件，避免把并行搜索结果附着到错误 content block。
 - `url_citation` annotation 转为 `citations_delta` 或非流式 citation content，保留 URL、标题和可用的文本位置。
 - `web_search` 及其预览别名保留 `allowed_domains` 或 `excluded_domains`，支持顶层及 `filters` 两种位置，每次最多 5 个域名。混用两种限制、声明冲突或未知过滤条件会在本地拒绝。Chat Completions 的 `web_search_options` 和 Claude Messages 的托管搜索经过同一校验。Claude 的 `blocked_domains` 映射为 `excluded_domains`，客户端声明的普通同名函数仍由客户端执行。
+- `x_search` 的起止日期须符合 `YYYY-MM-DD`，并通过日历和起止顺序校验。
 - 优先读取终态 `usage.server_side_tool_usage_details`，显式零也生效。Anthropic `web_search_requests` 合计 Web 与 X，`x_search_requests` 单列 X，文档搜索单列。缺少上游计数时以完成的搜索项为准。
 - Hosted search 已由上游完成，不把 Anthropic `stop_reason` 改成 `tool_use`；只有需要下游执行的普通 function call 才使用该终态。
 - 搜索能力证据和质量指标的 SSE 旁路观察遵守主 Responses transport 的声明事件/JSON `type` 一致性：冲突声明、伪 liveness 和未知 SSE 字段不产生证据。`response.done` 不是本 Server 的成功终态，`response.completed` 若携带失败状态也不能提升为成功；已见失败/完成终态后，迟到帧不会改写旁路观察。合法 `response.output_item.done` 的已完成 hosted search 先只作为候选；只有整条上游流到达 EOF、主 Responses 检查器确认成功终态且本地转换/容量检查通过，才持久化搜索能力证据。失败或中断流不会因早期工具完成事件获得能力证据；响应成功记账仍由主语义门禁判定。
@@ -115,7 +119,7 @@ Grok Responses 以 `web_search_call`、`x_search_call` 和 custom 调用的 `xs_
 - 只接受不超过 20 位、可解析为十进制 `u64` 的 header 值。
 - 缺失、负数、带符号、空白、溢出或含非数字字符时完全省略上游 header，不返回客户端参数错误。
 - Server 不生成、不缓存、不自增，也不从请求次数推断 turn。
-- 同账号 401 重放和 WebSocket 到 HTTP fallback 复用请求开始时解析出的同一个 optional turn。
+- 同账号 401 重放和 WebSocket 到 HTTP 回退复用本轮已有的轮次。握手携带的 `x-grok-turn-idx` 只供首次创建使用，后续创建不推算轮次。
 
 普通模型使用客户端 `x-grok-conv-id`、`x-session-id` 或请求 session metadata；缺失时生成随机 conversation id。租户/Share 场景会进行命名空间隔离。每个新的下游 HTTP `grok-composer-*` 请求都会忽略客户端 session 并生成新的 conversation id，避免错误复用 composer 会话；该请求内部的同账号 401 重放必须原样复用已经生成的 id。WebSocket 的 conversation id 在握手时确定，并在该下游连接上的所有串行 `response.create` lifecycle 以及每次可能发生的 HTTP fallback 中保持不变；需要新的 composer conversation 时必须建立新的下游 WebSocket。
 
@@ -126,7 +130,7 @@ Grok Responses WebSocket 使用固定 `wss://api.x.ai/v1/responses`，并复用 
 - 握手首次 401 时只强刷绑定账号一次，重新物化 Authorization 后重连。
 - connect/timeout、握手 5xx、stale socket、首业务事件前 send/read 错误和 close 1009 可回退到同账号 HTTP/SSE。
 - 握手 400/401/403/429、已提交业务事件后的错误以及 idle timeout 不进行传输 fallback。
-- fallback 请求保持原 Provider、账号、conversation id、turn 和 single-model policy。
+- 每次发送前再次核对实际凭据。原生父响应只能来自同一上游连接、相同模型的成功轮次，每条连接保留最近 32 个 ID。未知、跨模型和跨连接的父响应在上游提交前拒绝。原生父 ID 无法回退 HTTP。回退使用同一 Provider、账号、会话和模型策略，重新核对历史，不转发仅为 WS 补入的推理证明。
 - 裸 Responses body、nested `response.create.response` 和 flat `response.create` 使用同一清洗合同：删除 WS 不适用的 stream/background 字段、强制 `store=true`，并在带 `previous_response_id` 时删除重复 instructions。
 - `websocket` capability 未验证时在连接上游前返回 `503`。
 - 握手、HTTP 和媒体沿用绑定账号的 entitlement 响应头。明确的内容审核 403 只结束当前请求。账号级、冲突或未知 403 仍触发原账号冷却；内容拒绝不会覆盖已验证的媒体能力。Router 的 `user_model_route_client_banned` 在选取 Share 前返回，可由 `x-tokenswitch-error-scope: router` 和 `Retry-After` 定位。
@@ -166,13 +170,30 @@ GR-N1 在 Grok Responses 的 HTTP JSON、SSE 和原生 WebSocket rail 上记录�
 
 显式 `store: true` 的 HTTP Responses 请求会在本地保存输入与完成的响应，上游收到 `store: false`。JSON 响应和正常结束的 SSE 使用 `resp_tsgr_` 前缀的本地 ID。使用 `GET /v1/responses/{id}` 读取，`DELETE /v1/responses/{id}` 删除，或将 ID 作为后续请求的 `previous_response_id`。WebSocket 可以消费本地历史，原生连接的存储语义保持独立。
 
-历史和摘要使用 XChaCha20-Poly1305 加密，绑定签名用户、Share 配置版本、Provider 及运行时、账号实例和身份代次。显式会话标识须保持一致，续接时还要核对实际模型。凭据正常刷新可延续会话。有效期为 30 分钟，重启后失效，多副本需要固定实例。响应缓存最多 256 项、合计 32 MiB、单项 2 MiB，达到上限时先淘汰最旧记录。超限、过期、篡改或作用域不符时不会切换到其他账号重试。
+普通 `POST /v1/responses` 支持在非空历史数组末尾加一个纯 `{"type":"compaction_trigger"}` 标记。Server 只提交一次非流式、无工具的摘要请求，过滤协议中的推理密文和多媒体块。下游得到带 `compaction` 项的 Responses JSON 或合成 SSE。标记不得重复、带参数或与 `/compact` 并用。WS 不支持该标记。
+
+历史和摘要使用 XChaCha20-Poly1305 加密，绑定签名用户、Share 配置版本、Provider 及运行时、账号实例和身份代次。显式会话头须保持一致，续接时还要核对实际模型。正常刷新令牌可延续会话。有效期为 30 分钟。响应缓存最多 256 项、合计 32 MiB、单项 2 MiB，达到上限时先淘汰最旧记录。超限、过期、篡改或作用域不符时不会切换到其他账号重试。
+
+默认密钥仅在进程内存中，重启后历史和摘要失效。开启 `TOKENSWITCH_GROK_PERSIST_RESPONSES=1` 后，Server 从本地根密钥独立派生密钥，在配置目录的 `grok-responses.sqlite3` 中保存作用域摘要、本地 ID、时间和响应密文。恢复和写入时清理过期记录。TTL 限制读取，磁盘清理为惰性执行。响应在事务提交后可读，删除成功后重启不会恢复。账号删除重建和根密钥变更使原历史不可用。只支持单进程使用该文件，多副本需要固定实例。
 
 ## 媒体能力
 
 `GET /v1/videos/{id}/content` 先复核与创建任务相同的用户、Share、Provider 和账号绑定，再查询任务。未完成时返回 409。仅从 `https://vidgen.x.ai` 的标准端口下载 MP4，检查所有解析地址并固定公网地址，禁用重定向，下载请求不携带账号凭据。响应上限 256 MiB，不在本地归档。
 
-管理员可调用 `POST /api/providers/{id}/inference-test`，将 `operation` 设为 `voice_probe` 或 `realtime_probe`。前者只读取自定义声音列表端点的状态，后者只尝试实时语音 WebSocket 握手。成功不能证明语音生成权益。探测不会开放 Share 音频入口、读取声音列表内容或自动写入能力授权。
+管理员可显式调用 `POST /api/providers/{id}/inference-test`。以下操作只验证绑定账号的对应端点，不会开放 Share 音频入口，也不写入自动授权。
+
+| operation | 判断依据 |
+| --- | --- |
+| `voice_probe` | 仅读取声音列表端点状态，不读取列表 |
+| `realtime_probe` | 握手后收到带会话 ID 的 `session.created`，不收发语音 |
+| `tts_probe` | 使用固定短句，最多读取 1 MiB，核对音频类型与文件头 |
+| `stt_probe` | 提交 0.25 秒合成静音 WAV，最多读取 64 KiB，检查 JSON 文本字段，允许静音返回空文本 |
+
+TTS 和 STT 探测可能计费。探测不返回音频、转录内容或会话标识。语音订阅、识别质量和实时音频结算仍需独立验收。
+
+开启 `TOKENSWITCH_GROK_INLINE_IMAGES=1` 后，HTTP Responses 和 Chat 允许单条用户文本、唯一的 `image_generation` 工具及显式 `tool_choice: {"type":"image_generation"}` 或 `required`。只支持生成一张，拒绝历史、编辑、其他生成参数和 `store: true`。自动选择不会发起图片生成。请求由同一绑定的图片入口检查授权、并发和计量，使用 `grok-imagine`。Responses 返回 `image_generation_call`，Chat 返回 data URI。两者的 SSE 都在收到完整图片后合成。
+
+图片流需有有效结果及结束信号。仅有进度、心跳或带内错误不能记成功。视频提交取得任务 ID 仅表示受理，确认生成能力还需完成状态和合法结果地址。单个任务的 404 不改变账号生成能力。
 
 图片生成、图片编辑和视频生成分别对应 `image_generation`、`image_edit`、`video_generation`。每个入口都须满足以下条件。
 
@@ -246,6 +267,8 @@ Provider 检查的 Grok 报告附带 `endpoints` 和 `catalog`。目录状态区
 | `TOKENSWITCH_GROK_CLI_VERSION` | CLI SemVer，最低及默认均为 `1.0.13`。低版本与无效值回落至默认 |
 | `TOKENSWITCH_GROK_CLI_USER_AGENT` | 完整 CLI User-Agent 覆盖。以 `grok-shell/` 开头时，版本须和出站版本一致 |
 | `TOKENSWITCH_GROK_MODELS_TTL_SECONDS` | 模型目录缓存 TTL，默认 300 秒，范围 1-86400 秒 |
+| `TOKENSWITCH_GROK_PERSIST_RESPONSES` | 设为 1 开启本地加密持久化，默认关闭 |
+| `TOKENSWITCH_GROK_INLINE_IMAGES` | 设为 1 开启显式图片工具桥接，默认关闭，可能计费 |
 | `TOKENSWITCH_GROK_OAUTH_CAPABILITIES` | 逗号分隔的 capability bootstrap，或 `all` |
 
 版本策略随 Server 构建发布。宿主机的 `grok update` 仅更新本地 CLI。运维可用 Debug 日志中的 `operation`、`host` 和 `cli_version` 核对 Server 的出站身份。
@@ -276,6 +299,7 @@ node scripts/smoke/grok-oauth-real.mjs
 可选变量：
 
 - `TOKENSWITCH_GROK_MODEL`：覆盖默认 `grok-4.6`。
+- `TOKENSWITCH_GROK_CLI_SMOKE=1` 额外验证 Grok Shell 目录与两轮函数调用，生成请求可能计费。
 - `TOKENSWITCH_GROK_MEDIA_SMOKE=1`：额外执行一次短图片生成；运行前必须已显式 bootstrap 或持久化 `image_generation` evidence。
 - `TOKENSWITCH_REAL_TIMEOUT_MS`：单请求超时，范围 1 秒到 5 分钟。
 - `EVIDENCE_FILE=/tmp/...json`：写入脱敏结果摘要。

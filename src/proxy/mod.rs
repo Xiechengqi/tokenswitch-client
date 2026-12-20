@@ -44,8 +44,11 @@ mod muse;
 pub(crate) mod responses_estimate;
 pub(crate) use gemini_semantics::gemini_rpc_status;
 mod grok;
-pub(crate) use grok::errors::{classify_grok_error, GrokError};
+pub(crate) use grok::errors::{
+    classify_grok_error, grok_probe_error, verify_grok_probe, GrokError,
+};
 pub(crate) mod grok_replay;
+pub(crate) use grok::results::grok_media_probe_ok;
 pub(crate) mod grok_resources;
 pub(crate) use forwarder::grok_resources::lookup as lookup_response;
 pub(crate) use forwarder::grok_voice::probe as grok_voice_probe;

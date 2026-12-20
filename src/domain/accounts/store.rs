@@ -57,6 +57,8 @@ pub struct AccountStore {
     // Durable protocol namespace; rotation preserves it, delete/recreate does not.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) claude_thread_owner_ids: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) grok_response_owner_ids: BTreeMap<String, String>,
     // Pre-upgrade accounts keep their existing ledger key until an identity change.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) codex_quota_owner_ids: BTreeMap<String, String>,
@@ -1041,6 +1043,12 @@ impl AccountStore {
                     account.id == *id && uses_kiro_prompt_cache_owner(account.provider_type)
                 })
         });
+        store.grok_response_owner_ids.retain(|id, owner| {
+            valid_protocol_owner_id(owner)
+                && store.accounts.iter().any(|account| {
+                    account.id == *id && account.provider_type == ProviderType::GrokOAuth
+                })
+        });
         store.claude_thread_owner_ids.retain(|id, owner| {
             valid_claude_thread_owner_record(owner)
                 && store.accounts.iter().any(|account| {
@@ -1139,6 +1147,12 @@ impl AccountStore {
                 .entry(account.id.clone())
                 .or_insert_with(next_account_incarnation);
             let previous = existing.clone();
+            if account.provider_type != ProviderType::GrokOAuth {
+                self.grok_response_owner_ids.remove(&account.id);
+            } else if previous.provider_type != ProviderType::GrokOAuth {
+                self.grok_response_owner_ids
+                    .insert(account.id.clone(), new_protocol_owner_id());
+            }
             if account.provider_type == ProviderType::ClaudeOAuth {
                 if previous.provider_type == ProviderType::ClaudeOAuth
                     && claude_thread_credential_fingerprint(&previous)
@@ -1216,6 +1230,10 @@ impl AccountStore {
             }
             self.account_incarnations
                 .insert(account.id.clone(), next_account_incarnation());
+            if account.provider_type == ProviderType::GrokOAuth {
+                self.grok_response_owner_ids
+                    .insert(account.id.clone(), new_protocol_owner_id());
+            }
             if account.provider_type == ProviderType::ClaudeOAuth {
                 self.claude_thread_owner_ids
                     .insert(account.id.clone(), new_claude_thread_owner_record(&account));
@@ -1495,6 +1513,7 @@ impl AccountStore {
             self.codex_quota_owner_ids.remove(account_id);
             self.codex_reset_policies.remove(account_id);
             self.claude_thread_owner_ids.remove(account_id);
+            self.grok_response_owner_ids.remove(account_id);
             self.kiro_prompt_cache_owner_ids.remove(account_id);
             self.buddy_checkins.remove(account_id);
         }
@@ -3361,6 +3380,25 @@ mod tests {
             rate_limited_until: None,
             last_refresh_error: None,
         }
+    }
+
+    #[test]
+    fn grok_response_owner_survives_restart_but_not_account_recreation() {
+        let dir = account_store_test_dir("grok-response-owner");
+        let mut store = AccountStore::default();
+        let mut input = fixture_input(ProviderType::GrokOAuth);
+        input.id = Some("grok-recreated".into());
+        let id = store.upsert(input.clone()).id;
+        let owner = store.grok_response_owner_ids[&id].clone();
+        store.upsert(input.clone());
+        store.save(&dir).unwrap();
+        let mut store = AccountStore::load_or_default(&dir).unwrap();
+        assert_eq!(store.grok_response_owner_ids[&id], owner);
+        assert!(store.delete(&id));
+        assert!(!store.grok_response_owner_ids.contains_key(&id));
+        store.upsert(input);
+        assert_ne!(store.grok_response_owner_ids[&id], owner);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

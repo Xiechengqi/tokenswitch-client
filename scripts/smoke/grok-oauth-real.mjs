@@ -10,6 +10,7 @@ const routerToken = (process.env.ROUTER_API_TOKEN || "").trim();
 const routerTokenHeader = (process.env.ROUTER_API_TOKEN_HEADER || "Authorization").trim();
 const model = (process.env.TOKENSWITCH_GROK_MODEL || "grok-4.6").trim();
 const mediaSmoke = (process.env.TOKENSWITCH_GROK_MEDIA_SMOKE || "0").trim() === "1";
+const cliSmoke = process.env.TOKENSWITCH_GROK_CLI_SMOKE === "1";
 const evidenceFile = (process.env.EVIDENCE_FILE || "").trim();
 const configuredTimeoutMs = Number(process.env.TOKENSWITCH_REAL_TIMEOUT_MS || 120_000);
 const timeoutMs = Number.isFinite(configuredTimeoutMs)
@@ -147,6 +148,7 @@ async function request(path, init = {}, options = {}) {
     const response = await fetch(`${shareUrl}${path}`, {
       ...init,
       headers,
+      redirect: "error",
       signal: controller.signal,
     });
     return { response, stopTimeout: () => clearTimeout(timer) };
@@ -210,14 +212,20 @@ function validateModels(catalog) {
   }
 }
 
-function validateJsonResponse(response) {
+function visibleMessage(item) {
+  return item?.type === "message" && Array.isArray(item.content) &&
+    item.content.some((part) => part?.type === "output_text" && typeof part.text === "string" && part.text.trim());
+}
+
+function validateJsonResponse(response, expectCall = false) {
   if (
     response?.object !== "response" ||
     typeof response.id !== "string" ||
     response.id.trim() === "" ||
     response.status !== "completed" ||
+    response.error != null ||
     !Array.isArray(response.output) ||
-    response.output.length === 0
+    !response.output.some((item) => expectCall ? item?.type === "function_call" : visibleMessage(item))
   ) {
     fail("non-stream Responses result does not satisfy the completed response contract");
   }
@@ -231,6 +239,7 @@ function validateJsonResponse(response) {
 function validateChatJsonResponse(response) {
   if (
     response?.object !== "chat.completion" ||
+    response.error != null ||
     typeof response.id !== "string" ||
     response.id.trim() === "" ||
     typeof response.model !== "string" ||
@@ -248,6 +257,8 @@ function validateChatJsonResponse(response) {
       choice.index < 0 ||
       !choice.message ||
       typeof choice.message !== "object" ||
+      typeof choice.message.content !== "string" ||
+      !choice.message.content.trim() ||
       typeof choice.finish_reason !== "string" ||
       choice.finish_reason.length === 0
     ) {
@@ -325,25 +336,34 @@ async function validateStream() {
     if (!response.body) fail("streaming Responses returned no body");
 
     const reader = response.body.getReader();
-    const decoder = new TextDecoder();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     let buffer = "";
     let totalBytes = 0;
     let sawEvent = false;
     let sawBusiness = false;
     let sawCompleted = false;
 
-    while (!sawCompleted) {
+    let sawDone = false;
+    while (true) {
       const { done, value } = await reader.read();
       totalBytes += value?.byteLength || 0;
       if (totalBytes > 8 * 1024 * 1024) fail("stream exceeded the 8 MiB smoke bound");
       buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      if (done && buffer) buffer += "\n\n";
       while (true) {
         const boundary = nextSseBoundary(buffer);
         if (!boundary) break;
         const frame = buffer.slice(0, boundary.index);
         buffer = buffer.slice(boundary.index + boundary.length);
         const payload = parseSseFrame(frame);
-        if (!payload || payload.type === "[DONE]") continue;
+        if (!payload) continue;
+        if (sawDone) fail("stream emitted data after DONE");
+        if (payload.type === "[DONE]") {
+          if (!sawCompleted) fail("stream emitted DONE before response.completed");
+          sawDone = true;
+          continue;
+        }
+        if (sawCompleted) fail("stream emitted data after response.completed");
         sawEvent = true;
         if (payload.type === "error" || payload.type === "response.failed") {
           const detail = payload.error?.message || payload.response?.error?.message || payload.type;
@@ -352,22 +372,23 @@ async function validateStream() {
         if (payload.type === "response.incomplete") {
           fail("stream ended with response.incomplete");
         }
-        if (
-          payload.type.startsWith("response.output_") ||
-          payload.type.startsWith("response.content_part.")
-        ) {
-          sawBusiness = true;
+        if (payload.error != null || payload.response?.error != null) {
+          fail("stream emitted an in-band error");
         }
+        sawBusiness ||= (payload.type === "response.output_text.delta" &&
+          typeof payload.delta === "string" && Boolean(payload.delta.trim())) ||
+          (payload.type === "response.output_text.done" && typeof payload.text === "string" && Boolean(payload.text.trim())) ||
+          (payload.type === "response.output_item.done" && visibleMessage(payload.item));
         if (payload.type === "response.completed") {
-          if (payload.response?.status && payload.response.status !== "completed") {
-            fail(`response.completed carried status ${payload.response.status}`);
+          if (payload.response?.status !== "completed" || payload.response.error != null) {
+            fail("response.completed did not carry a successful response");
           }
+          sawBusiness ||= Array.isArray(payload.response.output) && payload.response.output.some(visibleMessage);
           sawCompleted = true;
         }
       }
       if (done) break;
     }
-    if (sawCompleted) await reader.cancel();
     if (!sawEvent) fail("stream ended without SSE events");
     if (!sawBusiness) fail("stream ended without business output");
     if (!sawCompleted) fail("stream ended before response.completed");
@@ -401,13 +422,59 @@ async function validateChatStream() {
   return summary;
 }
 
+async function validateCli() {
+  const version = (process.env.TOKENSWITCH_GROK_CLI_VERSION || "1.0.13").trim();
+  const headers = {
+    "user-agent": "grok-shell/" + version + " (linux; x86_64)",
+    "x-grok-client-identifier": "grok-shell",
+    "x-grok-client-version": version,
+  };
+  const models = await requireJson("/v1/models?client_version=" + encodeURIComponent(version),
+    { method: "GET", headers }, "Grok Shell catalog");
+  const selected = models?.data?.find((row) => row.id === model);
+  if (models?.object !== "list" || selected?.model !== model || selected.name !== model ||
+      selected.api_backend !== "responses" || selected.supported_in_api !== true) {
+    fail("Grok Shell catalog entry is missing or incompatible");
+  }
+  const conversation = "grok-smoke-" + crypto.randomUUID();
+  const tools = [{ type: "function", name: "probe_value", parameters: {
+    type: "object", properties: {}, additionalProperties: false,
+  } }];
+  async function turn(input, toolChoice, index) {
+    const result = await requireJson("/v1/responses", {
+      method: "POST",
+      headers: { ...headers, "x-grok-conv-id": conversation, "x-grok-turn-idx": String(index) },
+      body: JSON.stringify({ model, input, tools, tool_choice: toolChoice, stream: false, store: false, max_output_tokens: 128 }),
+    }, "Grok Shell tool turn");
+    validateJsonResponse(result, toolChoice?.type === "function");
+    return result.output;
+  }
+  const user = { role: "user", content: "Call probe_value once, then reply with only its result." };
+  const first = await turn([user], { type: "function", name: "probe_value" }, 1);
+  const calls = first.filter((item) => item.type === "function_call");
+  const [call] = calls;
+  if (calls.length !== 1 || call.name !== "probe_value" ||
+      typeof call.call_id !== "string" || !call.call_id.trim() ||
+      typeof call.arguments !== "string" || !/^\s*\{\s*\}\s*$/.test(call.arguments)) {
+    fail("Grok Shell probe expected exactly one no-argument function call");
+  }
+  // No external tool is executed, and neither reasoning nor tool arguments are logged.
+  const marker = "ok-" + crypto.randomUUID().slice(0, 8);
+  const second = await turn([user, ...first, {
+    type: "function_call_output", call_id: call.call_id, output: marker,
+  }], "none", 2);
+  if (!second.some((item) => item.type === "message" && item.content?.some(
+    (part) => part.type === "output_text" && part.text?.trim() === marker,
+  ))) fail("Grok Shell tool result was not recovered on the next turn");
+}
+
 async function validateMedia() {
   const image = await requireJson(
     "/v1/images/generations",
     {
       method: "POST",
       body: JSON.stringify({
-        model,
+        model: "grok-imagine",
         prompt: "A small black square centered on a plain white background.",
         n: 1,
       }),
@@ -416,6 +483,7 @@ async function validateMedia() {
     { inference: true },
   );
   if (
+    image?.error != null ||
     !Array.isArray(image?.data) ||
     image.data.length === 0 ||
     !image.data.some(
@@ -488,6 +556,10 @@ async function main() {
     `[PASS] Chat SSE created/finish/usage/DONE contract (chunks=${chatSummary.chatChunks})`,
   );
 
+  if (cliSmoke) {
+    await validateCli();
+    console.log("[PASS] Grok Shell catalog and two-turn function call");
+  }
   if (mediaSmoke) {
     await validateMedia();
     checks.media = "pass";
@@ -498,7 +570,9 @@ async function main() {
 
   writeEvidence(
     "probe_only",
-    "real xAI Responses and OpenAI Chat normal-path probe completed; operation receipts remain live_pending",
+    cliSmoke
+      ? "Responses, Chat, Grok Shell catalog and two-turn tool probes completed. Operation receipts remain live_pending."
+      : "Responses and Chat probes completed. Operation receipts remain live_pending.",
   );
   console.log(
     `[PASS] Grok OAuth normal-path probe complete (model=${model}, verificationState=probe_only, liveState=live_pending)`,

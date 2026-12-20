@@ -70,11 +70,7 @@ pub(super) fn normalize_search(tool: &mut Map<String, Value>) -> Result<(), Prox
         || tool.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "type"
-                    | "search_context_size"
-                    | "user_location"
-                    | "external_web_access"
-                    | "enable_image_understanding"
+                "type" | "external_web_access" | "enable_image_understanding"
             )
         })
     {
@@ -82,6 +78,33 @@ pub(super) fn normalize_search(tool: &mut Map<String, Value>) -> Result<(), Prox
     }
     if !normalized.is_empty() {
         tool.insert("filters".into(), Value::Object(normalized));
+    }
+    Ok(())
+}
+
+pub(super) fn normalize_x_search(tool: &mut Map<String, Value>) -> Result<(), ProxyError> {
+    let mut previous = None;
+    for key in ["from_date", "to_date"] {
+        let Some(value) = tool.get(key) else { continue };
+        if value.is_null() {
+            tool.remove(key);
+            continue;
+        }
+        let date = value
+            .as_str()
+            .and_then(|s| {
+                let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
+                (s.len() == 10 && !s.starts_with("0000") && date.to_string() == s).then_some(date)
+            })
+            .ok_or_else(|| {
+                ProxyError::bad_request(format!("Grok x_search.{key} must be YYYY-MM-DD"))
+            })?;
+        if previous.is_some_and(|from| from > date) {
+            return Err(ProxyError::bad_request(
+                "Grok x_search.from_date exceeds to_date",
+            ));
+        }
+        previous = Some(date);
     }
     Ok(())
 }
@@ -136,7 +159,7 @@ pub(in crate::proxy) fn chat_request(input: &Value) -> Result<Value, transforms:
         fields.insert("type".into(), json!("web_search"));
         tools.push(Value::Object(fields));
     }
-    if !tools.is_empty() {
+    if !tools.is_empty() || input.get("tools").is_some() {
         out["tools"] = Value::Array(tools);
     }
     if let Some(control) = input.get("external_web_access") {
@@ -226,6 +249,66 @@ fn agent_text(content: &Value) -> Option<String> {
 }
 
 // Only inspect protocol item slots. Never walk into user JSON, schemas or opaque reasoning.
+pub(super) fn normalize_model_input(request: &mut Value) -> Result<bool, ProxyError> {
+    let Some(input) = request.get_mut("input") else {
+        return Ok(false);
+    };
+    let mut changed = input.is_object();
+    if changed {
+        *input = Value::Array(vec![input.take()]);
+    }
+    for item in input.as_array_mut().into_iter().flatten() {
+        match item["type"].as_str() {
+            Some("reasoning") => {
+                let fields = item.as_object_mut().expect("typed reasoning");
+                changed |= fields.remove("status").is_some();
+                if fields.get("content").is_some_and(Value::is_null) {
+                    fields.remove("content");
+                    changed = true;
+                }
+                match fields.get("summary") {
+                    None | Some(Value::Null) => {
+                        fields.insert("summary".into(), json!([]));
+                        changed = true;
+                    }
+                    Some(Value::Array(_)) => (),
+                    _ => {
+                        return Err(ProxyError::bad_request(
+                            "Grok reasoning summary must be an array",
+                        ))
+                    }
+                }
+            }
+            Some("function_call") if item["arguments"].is_object() => {
+                item["arguments"] = Value::String(item["arguments"].to_string());
+                changed = true;
+            }
+            Some("function_call_output") if item["output"].is_object() => {
+                item["output"] = Value::String(item["output"].to_string());
+                changed = true;
+            }
+            Some("message") | None
+                if item["role"] == "assistant" && item["status"] != "completed" =>
+            {
+                if let Some(blocks) = item["content"].as_array().filter(|v| {
+                    !v.is_empty()
+                        && v.iter().all(|b| {
+                            b["type"] == "output_text"
+                                && b["text"].is_string()
+                                && b.as_object().is_some_and(|fields| fields.len() == 2)
+                        })
+                }) {
+                    item["content"] =
+                        Value::String(blocks.iter().filter_map(|b| b["text"].as_str()).collect());
+                    changed = true;
+                }
+            }
+            _ => (),
+        }
+    }
+    Ok(changed)
+}
+
 pub(super) fn prepare_history(request: &mut Value) -> Result<bool, ProxyError> {
     let Some(items) = request.get("input").and_then(Value::as_array) else {
         return Ok(false);
@@ -456,6 +539,72 @@ mod tests {
         let mut bytes = bytes::Bytes::from(v.to_string());
         patch_grok_request_body(&mut bytes, ProxyRoute::CodexResponses)?;
         Ok(serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[test]
+    fn grok_http_and_ws_normalize_only_protocol_items() {
+        let input = json!({"type":"reasoning","summary":null,"status":"completed","content":null,"encrypted_content":"opaque+proof/=="});
+        let req = json!({"input":input,"client_metadata":{"private":"secret"}});
+        let expected =
+            json!([{"type":"reasoning","summary":[],"encrypted_content":"opaque+proof/=="}]);
+        let http = wire(req.clone()).unwrap();
+        assert_eq!(http["input"], expected);
+        assert_eq!(http["store"], false);
+        assert!(http.get("client_metadata").is_none());
+        let mut flat = req.clone();
+        flat["type"] = json!("response.create");
+        for event in [
+            req.clone(),
+            flat,
+            json!({"type":"response.create","response":req,"previous_response_id":"unowned","input":"untrusted","client_metadata":{"private":true}}),
+        ] {
+            let ws = super::super::ws_message_body(event, None).unwrap();
+            let inner = ws.get("response").unwrap_or(&ws);
+            assert_eq!(inner["input"], expected);
+            assert!(inner.get("client_metadata").is_none());
+            assert!(ws.get("client_metadata").is_none());
+            assert!(ws.get("previous_response_id").is_none());
+        }
+        let business =
+            json!({"type":"reasoning","summary":null,"client_metadata":{"private":"data"}});
+        let mapped = wire(json!({"input":[
+            {"type":"function_call","name":"lookup","call_id":"c","arguments":business},
+            {"type":"function_call_output","call_id":"c","output":business}
+        ]}))
+        .unwrap();
+        for (index, key) in [(0, "arguments"), (1, "output")] {
+            assert_eq!(
+                serde_json::from_str::<Value>(mapped["input"][index][key].as_str().unwrap())
+                    .unwrap(),
+                business
+            );
+        }
+        for bad in [
+            json!({"input":{"type":"reasoning","summary":"bad"}}),
+            json!({"input":{"type":"compaction","encrypted_content":"tsgc.v1.invalid"}}),
+            json!({"input":"x","previous_response_id":"unowned"}),
+        ] {
+            assert!(wire(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn grok_search_dates_must_be_valid_ordered_calendar_dates() {
+        let check = |from: &str, to: &str| {
+            wire(
+                json!({"input":"test","tools":[{"type":"x_search","from_date":from,"to_date":to}]}),
+            )
+        };
+        assert!(check("2024-02-29", "2024-02-29").is_ok());
+        for bad in [
+            "2023-02-29",
+            "2024-02-30",
+            "2024-2-01",
+            "0000-01-01",
+            "2024-04-01",
+        ] {
+            assert!(check(bad, "2024-03-31").is_err(), "{bad}");
+        }
     }
 
     #[test]

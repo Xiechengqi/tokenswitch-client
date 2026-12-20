@@ -903,6 +903,15 @@
     "importSuccess": "Grok auth.json をインポートしました",
     "loginSuccess": "Grok アカウントにログインしました",
     "loginWithGrok": "Grok でログイン",
+    "voiceChecks": "音声エンドポイントの確認",
+    "voiceCheckScope": "保存済みアカウントを使用します。短文の音声合成と無音の文字起こしには料金がかかる場合があります。リアルタイム接続で音声は送信しません。Share の権限は変更されません。",
+    "voice_probe": "音声一覧",
+    "realtime_probe": "リアルタイム接続",
+    "tts_probe": "短文の音声合成",
+    "stt_probe": "無音の文字起こし",
+    "checkPassed": "確認成功",
+    "checkFailed": "確認失敗",
+    "videoAccepted": "タスク受付済み、生成待ち",
     "shareMediaPolicy": "Share メディア権限"
   },
   "health": {

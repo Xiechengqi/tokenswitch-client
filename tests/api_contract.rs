@@ -10841,14 +10841,14 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
         .unwrap();
     assert_eq!(bundle_update.status(), StatusCode::OK);
 
-    let reconcile_payload = json!({
+    let mut reconcile_payload = json!({
         "params": {
             "bundleId": "bundle-share-grok",
             "shareId": share_id,
             "expectedConfigRevision": 1,
             "enabled": false,
             "subdomain": "bundle-share-grok-url",
-            "description": "Saved while paused",
+            "description": "Saved during a request",
             "freeAccess": false,
             "tokenLimit": 250,
             "parallelLimit": 3,
@@ -10867,6 +10867,19 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
             }
         }
     });
+    // A Grok Bundle edit may change grant limits but cannot pause access.
+    // The rejected edit must leave the revision usable for the next save.
+    let (status, error) = custom_share_api(
+        &app,
+        &token,
+        Method::POST,
+        "/web-api/invoke/save_provider_bundle_share",
+        reconcile_payload.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "tokenswitch_provider_bundle_share_conflict");
+    reconcile_payload["params"]["enabled"] = json!(true);
     let in_flight = state
         .share_in_flight
         .try_acquire(&share_id, None)
@@ -10888,12 +10901,13 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
     let reconciled = json_body(reconciled).await;
     assert_eq!(status, StatusCode::OK, "response body: {reconciled}");
     assert_eq!(reconciled["configRevision"], 2);
-    assert_eq!(reconciled["status"], "paused");
+    assert_eq!(reconciled["status"], "active");
+    assert_eq!(reconciled["enabled"], true);
     assert_eq!(reconciled["bindings"].as_array().map(Vec::len), Some(2));
     assert_eq!(reconciled["bindings"][0]["app"], "claude");
     assert_eq!(reconciled["bindings"][1]["app"], "codex");
     assert!(reconciled["enabledApps"].is_null());
-    assert_eq!(reconciled["description"], "Saved while paused");
+    assert_eq!(reconciled["description"], "Saved during a request");
     assert_eq!(reconciled["freeAccess"], false);
     assert_eq!(reconciled["tokenLimit"], 250);
     assert!(reconciled.get("acl").is_none());
@@ -10934,7 +10948,7 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
                     "bundleId": "bundle-share-grok",
                     "shareId": share_id,
                     "expectedConfigRevision": 2,
-                    "enabled": false,
+                    "enabled": true,
                     "subdomain": "INVALID SUBDOMAIN",
                     "description": "must not persist",
                     "tokenLimit": 1,
@@ -10953,7 +10967,10 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
         .unwrap();
     assert_eq!(unchanged.config_revision, 2);
     assert_eq!(unchanged.bindings.len(), 2);
-    assert_eq!(unchanged.description.as_deref(), Some("Saved while paused"));
+    assert_eq!(
+        unchanged.description.as_deref(),
+        Some("Saved during a request")
+    );
 
     let stale = app
         .oneshot(json_request(
@@ -10964,7 +10981,7 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
                     "bundleId": "bundle-share-grok",
                     "shareId": share_id,
                     "expectedConfigRevision": 1,
-                    "enabled": false,
+                    "enabled": true,
                     "subdomain": "bundle-share-grok-url",
                     "description": "stale",
                     "tokenLimit": -1,

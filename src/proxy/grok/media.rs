@@ -54,9 +54,9 @@ pub(super) fn normalize_edit_images(object: &mut Map<String, Value>) -> Result<(
     Ok(())
 }
 
-fn content_url(status: &Value, id: &str) -> Result<url::Url, ProxyError> {
+pub(in crate::proxy) fn content_url(status: &Value, id: &str) -> Result<url::Url, ProxyError> {
     let invalid = || ProxyError::bad_gateway("Grok video result is invalid");
-    if status.get("request_id").is_some_and(|v| v != id) {
+    if super::results::failed(status) || status.get("request_id").is_some_and(|v| v != id) {
         return Err(invalid());
     }
     if !matches!(

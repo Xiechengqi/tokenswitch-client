@@ -4379,3 +4379,11 @@ Qoder、Kiro、Amazon Q 和 Copilot 的模型探测经原生转发器，要求�
 - `src/proxy/deepseek/`：拆分为 `mod.rs`、`sse.rs`、`prompt.rs`、`tools.rs`、`sieve.rs`、`media.rs`，补齐 `event: ready` / 纯 `{"v":str}` / `fragments/-1/content` lane 分流 / 静音与 hint/toast 错误分类、88k 代码围栏感知压缩与 `delta_prompt`、DSML + CDATA + Nonce 解析与 1 MiB 有界 `StreamSieve` 实时流式筛分，以及 Claude 图片归一化与 SHA-256 去重。
 - `src/proxy/deepseek_runtime.rs`、`src/state.rs`、`src/proxy/forwarder.rs`：会话缓存纳入 `parent_message_id`、有界 `sent_prompt`、`uploaded_files` 与 `diverged_turns`（计入 `ResidentMemoryBudget`），成功完成后提交；同账号单次重建清零 `parent_message_id` 并切回完整 prompt；流式工具请求不再强制全量缓冲。详见 [DeepSeek Web Account 单账号反代](deepseek-web.md)。
 - 本地验证仅基于单元测试与回环 fixture，未提供真实授权 bearer 凭据，状态继续保持 `fixture_verified` / `live_pending`。
+
+## 2026-12-19 Grok OAuth 单账号续接与媒体结果核对
+
+本轮只读查看 grok2api 的 `4bc094a2` 和 sub2api 的 `ab99d56e9`，并核对 sub2api 本地远端跟踪分支 `fd2cd2e02` 中的 `aff181087`。重点是 Build 的入参兼容、推理项的 `summary`、缓存提示、工具调用、历史压缩和媒体结果。参考仓库不参与 Server 构建、测试和运行。Console、Web 和 OAuth 的权限分别判断，未迁入账号池或跨账号重试。
+
+- HTTP 在本地展开受控父响应，WS 只接受当前物理连接同一模型成功产生的原生父 ID。显式缓存提示和前缀散列只改变缓存键。摘要触发器仅执行一次无工具生成。持久模式单独派生密钥，先提交密文再发布本地 ID 对应的响应。
+- 管理端按 Responses 语义和可见输出或工具调用检查成功，识别版本下限并隐藏原始诊断。媒体路径区分图片结果、进度、视频受理、完成和下载。显式图片工具桥接复用图片授权和计量。语音合成、静音转录和实时会话只提供独立管理端检查。
+- 本地回环和协议测试位于 `src/proxy/forwarder/grok_single_account_tests.rs`、`src/proxy/grok_resources/persistence.rs` 及 `scripts/audit/grok-oauth-probe.test.mjs`。真实订阅、CLI 与 Router 联调、媒体和原生远程压缩仍需各自验收。没有使用真实账户调用上游。

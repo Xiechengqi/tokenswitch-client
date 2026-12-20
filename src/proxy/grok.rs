@@ -3,6 +3,7 @@
 pub(super) mod compat;
 pub(super) mod errors;
 pub(super) mod media;
+pub(super) mod results;
 use std::collections::BTreeSet;
 
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -1048,6 +1049,13 @@ pub(super) fn apply_forward_contract_with_reasoning_capability(
     reasoning_capability: Option<&GrokReasoningCapability>,
 ) -> Result<GrokForwardContract, ProxyError> {
     ensure_route_supported(route)?;
+    let allow_free_cache = cli_profile
+        && grok_free_cache_enabled()
+        && serde_json::from_slice::<Value>(body).is_ok_and(|value| {
+            value
+                .as_object()
+                .is_some_and(|obj| !request_has_client_tool_contract(obj))
+        });
     let protocol_transform =
         patch_grok_request_body_with_reasoning_capability(body, route, reasoning_capability)?;
     record_protocol_transform(&protocol_transform, "http");
@@ -1059,6 +1067,13 @@ pub(super) fn apply_forward_contract_with_reasoning_capability(
         .and_then(Value::as_str)
         .unwrap_or(DEFAULT_GROK_MODEL)
         .to_string();
+    let affinity = cache_affinity(
+        &wire,
+        &model,
+        tenant_scope,
+        downstream_headers,
+        downstream_session_id,
+    );
     drop(wire);
     let session_id = grok_session_id(
         downstream_headers,
@@ -1067,10 +1082,10 @@ pub(super) fn apply_forward_contract_with_reasoning_capability(
         &model,
         tenant_scope,
     );
-    if let Some(session_id) = session_id.as_deref() {
-        inject_prompt_cache_key(body, session_id)?;
+    if let Some(key) = affinity.as_deref().or(session_id.as_deref()) {
+        inject_prompt_cache_key(body, key)?;
     }
-    let free_cache_identity = if cli_profile {
+    let free_cache_identity = if allow_free_cache {
         maybe_apply_free_cache(body, session_id.as_deref())?
     } else {
         None
@@ -1184,7 +1199,11 @@ pub(super) fn validate_media_request(method: &Method, path: &str) -> Result<(), 
 }
 
 pub(super) fn validate_video_generation_body(body: &Bytes) -> Result<(), ProxyError> {
-    let value: Value = serde_json::from_slice(body)
+    video_generation_body(body).map(drop)
+}
+
+pub(super) fn video_generation_body(body: &Bytes) -> Result<Bytes, ProxyError> {
+    let mut value: Value = serde_json::from_slice(body)
         .map_err(|_| ProxyError::bad_request("Grok video request must be one JSON document"))?;
     let object = value
         .as_object()
@@ -1251,7 +1270,7 @@ pub(super) fn validate_video_generation_body(body: &Bytes) -> Result<(), ProxyEr
         .get("resolution")
         .and_then(Value::as_str)
         .map(str::trim);
-    if resolution.is_some_and(|value| !matches!(value, "720p" | "1080p")) {
+    if object.contains_key("resolution") && !matches!(resolution, Some("720p" | "1080p")) {
         return Err(ProxyError::bad_request(
             "Grok video resolution is not supported",
         ));
@@ -1317,12 +1336,73 @@ pub(super) fn validate_video_generation_body(body: &Bytes) -> Result<(), ProxyEr
         .get("prompt")
         .and_then(Value::as_str)
         .is_some_and(|value| !value.trim().is_empty());
-    if (!has_image || has_references) && !has_prompt {
+    if object.get("prompt").is_some_and(|p| !p.is_string())
+        || ((!has_image || has_references) && !has_prompt)
+    {
         return Err(ProxyError::bad_request(
             "Grok text and reference video requests require prompt",
         ));
     }
-    Ok(())
+    for key in ["model", "resolution", "aspect_ratio"] {
+        if let Some(s) = value[key].as_str() {
+            value[key] = json!(s.trim());
+        }
+    }
+    if let Some(duration) = value["duration"].as_str() {
+        value["duration"] = json!(duration.trim().parse::<u64>().expect("validated duration"));
+    }
+    fn normalize_reference(reference: &mut Value) -> Result<(), ProxyError> {
+        if let Some(fields) = reference.as_object() {
+            if fields.contains_key("url") && fields.contains_key("image_url")
+                || fields
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "url" | "image_url" | "type"))
+                || fields
+                    .get("type")
+                    .is_some_and(|v| v != "image_url" && v != "input_image")
+            {
+                return Err(ProxyError::bad_request("Ambiguous video image reference"));
+            }
+        }
+        let url = reference
+            .as_str()
+            .or_else(|| reference["url"].as_str())
+            .or_else(|| reference["image_url"].as_str())
+            .ok_or_else(|| ProxyError::bad_request("Invalid Grok video image reference"))?;
+        *reference = json!({"url":url.trim()});
+        Ok(())
+    }
+    if has_image {
+        normalize_reference(&mut value["image"])?;
+    } else if let Some(fields) = value.as_object_mut() {
+        fields.remove("image");
+    }
+    for image in value
+        .get_mut("reference_images")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        normalize_reference(image)?;
+    }
+    for audio in value
+        .get_mut("reference_audios")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if audio.as_object().is_some_and(|fields| fields.len() != 1) {
+            return Err(ProxyError::bad_request(
+                "Ambiguous Grok video audio reference",
+            ));
+        }
+        let voice = audio
+            .as_str()
+            .or_else(|| audio["voice_id"].as_str())
+            .ok_or_else(|| ProxyError::bad_request("Invalid voice_id"))?;
+        *audio = json!({"voice_id":voice.trim()});
+    }
+    Ok(Bytes::from(value.to_string()))
 }
 
 fn validate_video_image_reference(value: &Value) -> Result<(), ProxyError> {
@@ -1377,6 +1457,15 @@ pub(super) fn patch_grok_request_body_with_reasoning_capability(
     let mut value = serde_json::from_slice::<Value>(body).map_err(|error| {
         ProxyError::bad_request(format!("Grok request body must be valid JSON: {error}"))
     })?;
+    // HTTP continuations must already have been resolved by the local resource store.
+    // This also fences native WS IDs on an HTTP fallback.
+    if !value["previous_response_id"].is_null() {
+        return Err(ProxyError::response_context_unavailable());
+    }
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("previous_response_id");
+        fields.insert("store".into(), Value::Bool(false));
+    }
     let protocol_transform = patch_grok_request_value(&mut value, route, reasoning_capability)?;
     *body = serde_json::to_vec(&value)
         .map(Bytes::from)
@@ -1408,12 +1497,13 @@ fn patch_grok_request_value(
     _route: ProxyRoute,
     reasoning_capability: Option<&GrokReasoningCapability>,
 ) -> Result<super::protocol_compat::TransformPlan, ProxyError> {
-    if super::grok_resources::has_local_input(value) {
+    if super::grok_resources::has_local_input(value) || super::grok_resources::has_trigger(value) {
         return Err(ProxyError::protocol_incompatible(
             "Unresolved local Grok continuation",
         ));
     }
-    let history_changed = compat::prepare_history(value)?;
+    let shape_changed = compat::normalize_model_input(value)?;
+    let history_changed = compat::prepare_history(value)? || shape_changed;
     let tool_compatibility = super::transforms::normalize_grok_responses_tool_compatibility(value)
         .map_err(|error| ProxyError::protocol_incompatible(error.to_string()))?;
     let (normalized, mut protocol_transform) =
@@ -1447,6 +1537,7 @@ fn patch_grok_request_value(
         object.remove("stream_options");
         object.remove("background");
         object.remove("metadata");
+        object.remove("client_metadata");
         remove_keys(
             object,
             &[
@@ -1529,11 +1620,15 @@ fn maybe_apply_free_cache(
 }
 
 fn request_has_client_tool_contract(object: &Map<String, Value>) -> bool {
-    object
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| !tools.is_empty())
-        || object.get("tool_choice").is_some()
+    [
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "functions",
+        "function_call",
+    ]
+    .iter()
+    .any(|k| object.contains_key(*k))
 }
 
 fn grok_free_cache_enabled() -> bool {
@@ -1997,6 +2092,9 @@ pub(super) fn video_task_id_from_request(path: &str, body: &[u8]) -> Option<Stri
 
 pub(super) fn video_task_id_from_response(body: &[u8]) -> Option<String> {
     let value = serde_json::from_slice::<Value>(body).ok()?;
+    if results::failed(&value) || results::failed(&value["data"]) {
+        return None;
+    }
     [
         "/request_id",
         "/requestId",
@@ -2116,6 +2214,16 @@ pub(super) fn ws_message_body_with_reasoning_capability(
     if value.get("type").is_none() {
         return ws_request_body_with_reasoning_capability(value, session_id, reasoning_capability);
     }
+    if let Some(envelope) = value.as_object_mut() {
+        envelope.remove("client_metadata");
+        envelope.remove("metadata");
+        if envelope.get("type").is_some_and(|t| t == "response.create")
+            && envelope.contains_key("response")
+        {
+            // Only the inner request was admitted and checked for parent ownership.
+            envelope.retain(|key, _| matches!(key.as_str(), "type" | "event_id" | "response"));
+        }
+    }
     if value
         .get("type")
         .and_then(Value::as_str)
@@ -2179,7 +2287,65 @@ fn grok_session_id(
             .or_else(|| downstream_session_id.map(str::to_string))
             .or_else(|| Some(random_session_id()))?
     };
-    Some(namespace_session_id(tenant_scope, &raw))
+    Some(model_session_id(tenant_scope, &raw, Some(model)))
+}
+
+pub(super) fn model_session_id(tenant: Option<&str>, raw: &str, model: Option<&str>) -> String {
+    let scoped = tenant.map(|tenant| format!("{tenant}|model={}", model.unwrap_or("passthrough")));
+    namespace_session_id(scoped.as_deref(), raw)
+}
+
+// A weak prefix may affect only the cache, never replay or resource authority.
+fn cache_affinity(
+    wire: &Value,
+    model: &str,
+    tenant: Option<&str>,
+    headers: &HeaderMap,
+    session: Option<&str>,
+) -> Option<String> {
+    let tenant = tenant?;
+    if model.starts_with("grok-composer-") {
+        return None;
+    }
+    if let Some(key) = wire["prompt_cache_key"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.trim() == *s && s.len() <= 256)
+    {
+        return Some(model_session_id(
+            Some(tenant),
+            &format!("cache:{key}"),
+            Some(model),
+        ));
+    }
+    if session.is_some()
+        || headers.contains_key("x-grok-conv-id")
+        || headers.contains_key("x-session-id")
+    {
+        return None;
+    }
+    let content = wire["input"].as_str().or_else(|| {
+        let first = wire["input"]
+            .as_array()?
+            .iter()
+            .find(|m| m["role"] == "user")?;
+        first["content"]
+            .as_str()
+            .or_else(|| first["content"][0]["text"].as_str())
+    })?;
+    if content.trim().len() < 128 {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    for text in [wire["instructions"].as_str().unwrap_or(""), content] {
+        let part = &text.as_bytes()[..text.len().min(4096)];
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    Some(model_session_id(
+        Some(tenant),
+        &format!("prefix-{}", hex::encode(hash.finalize())),
+        Some(model),
+    ))
 }
 
 fn random_session_id() -> String {
@@ -2700,7 +2866,19 @@ fn sanitize_external_web_access(object: &mut Map<String, Value>) -> Result<(), P
     remove_enabled_control(object, "request")?;
     if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
         let mut has_search = false;
+        let mut has_x_search = false;
         for (index, tool) in tools.iter_mut().enumerate() {
+            if tool["type"] == "x_search" {
+                if has_x_search {
+                    return Err(ProxyError::protocol_incompatible(
+                        "Declare Grok X search only once",
+                    ));
+                }
+                has_x_search = true;
+                let fields = tool.as_object_mut().expect("typed X search");
+                remove_enabled_control(fields, &format!("tools[{index}]"))?;
+                compat::normalize_x_search(fields)?;
+            }
             if tool.get("type").and_then(Value::as_str) == Some("web_search") {
                 if has_search {
                     return Err(ProxyError::protocol_incompatible(
@@ -3176,6 +3354,42 @@ mod tests {
     }
 
     #[test]
+    fn grok_cache_is_stable_on_retry_and_distinct_from_conversation_authority() {
+        let apply = |tenant: &str, model: &str, key: Value, preserved: Option<&str>| {
+            let mut body = json_body(
+                json!({"model":model,"input":"shared prefix ".repeat(32),"prompt_cache_key":key}),
+            );
+            let contract = apply_forward_contract(
+                &mut body,
+                &HeaderMap::new(),
+                ProxyRoute::CodexResponses,
+                None,
+                preserved,
+                Some(tenant),
+                false,
+            )
+            .unwrap();
+            (
+                contract.session_id.unwrap(),
+                serde_json::from_slice::<Value>(&body).unwrap()["prompt_cache_key"].clone(),
+            )
+        };
+        for key in [json!("shared"), Value::Null] {
+            let first = apply("tenant", "grok-4.6", key.clone(), None);
+            let second = apply("tenant", "grok-4.6", key.clone(), None);
+            assert_ne!(first.0, second.0);
+            assert_eq!(first.1, second.1);
+            assert_ne!(first.1, first.0);
+            assert_eq!(
+                first,
+                apply("tenant", "grok-4.6", key.clone(), Some(&first.0))
+            );
+            assert_ne!(first.1, apply("tenant", "grok-4.7", key.clone(), None).1);
+            assert_ne!(first.1, apply("other", "grok-4.6", key, None).1);
+        }
+    }
+
+    #[test]
     fn prompt_cache_key_is_always_bound_to_the_server_session() {
         let mut body = json_body(json!({"model": "grok"}));
         inject_prompt_cache_key(&mut body, "session-1").unwrap();
@@ -3468,7 +3682,7 @@ mod tests {
         assert!(request_has_client_tool_contract(
             json!({"tool_choice": "none"}).as_object().unwrap()
         ));
-        assert!(!request_has_client_tool_contract(
+        assert!(request_has_client_tool_contract(
             json!({"tools": []}).as_object().unwrap()
         ));
     }
@@ -3986,10 +4200,22 @@ mod tests {
             "resolution": "720p"
         }));
         validate_video_generation_body(&valid).unwrap();
+        let media = json_body(
+            json!({"model":" grok-imagine-video ","prompt":"animate","duration":" 6 ","reference_images":[{"type":"image_url","image_url":"https://example.org/image.jpg"}],"reference_audios":[" voice1 "]}),
+        );
+        let normalized: Value =
+            serde_json::from_slice(&video_generation_body(&media).unwrap()).unwrap();
+        assert_eq!(
+            normalized,
+            json!({"model":"grok-imagine-video","prompt":"animate","duration":6,"reference_images":[{"url":"https://example.org/image.jpg"}],"reference_audios":[{"voice_id":"voice1"}]})
+        );
 
         for value in [
             json!({"model":"grok-imagine-video","prompt":"","duration":6}),
             json!({"model":"grok-imagine-video","prompt":"animate","duration":0}),
+            json!({"model":"grok-imagine-video","prompt":"animate","resolution":720}),
+            json!({"model":"grok-imagine-video","prompt":"animate","reference_audios":[{"voice_id":"v","unsupported":true}]}),
+            json!({"model":"grok-imagine-video","prompt":"animate","image":{"image_url":"https://example.org/a","url":"https://example.org/b"}}),
             json!({"model":"grok-imagine-video","prompt":"animate","aspect_ratio":"2:1"}),
             json!({"model":"grok-imagine-video","prompt":"animate","output":{"upload_url":"https://secret.invalid"}}),
             json!({"model":"grok-imagine-video","prompt":"animate","image":"data:image/png;base64,x","reference_images":[{"url":"https://example.test/a.png"}]}),

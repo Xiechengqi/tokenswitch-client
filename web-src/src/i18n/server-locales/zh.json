@@ -903,6 +903,15 @@
     "importSuccess": "Grok auth.json 已导入",
     "loginSuccess": "Grok 账号已登录",
     "loginWithGrok": "使用 Grok 登录",
+    "voiceChecks": "语音端点检查",
+    "voiceCheckScope": "仅检查已保存的账号。合成短句和转录静音可能计费。建立实时会话不会发送音频。检查不会开启 Share 语音权限。",
+    "voice_probe": "声音列表",
+    "realtime_probe": "实时会话",
+    "tts_probe": "合成短句",
+    "stt_probe": "转录静音",
+    "checkPassed": "检查通过",
+    "checkFailed": "检查失败",
+    "videoAccepted": "任务已受理，等待生成",
     "shareMediaPolicy": "Share 媒体权限"
   },
   "health": {

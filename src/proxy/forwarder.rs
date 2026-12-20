@@ -2,6 +2,7 @@ mod claude_compression;
 mod claude_request_gzip;
 mod codex_continuation;
 mod devin;
+mod grok_inline;
 pub(crate) mod grok_resources;
 pub(crate) mod grok_voice;
 pub(crate) mod muse_cli;
@@ -2972,6 +2973,66 @@ async fn forward_with_attempt_inner(
             gemini_path.as_deref(),
             &body,
         )?;
+        if execution.driver_is("oauth.grok_responses")
+            && matches!(
+                route,
+                ProxyRoute::CodexResponses
+                    | ProxyRoute::CodexChatCompletions
+                    | ProxyRoute::CodexResponsesCompact
+            )
+        {
+            request_context.session_id =
+                grok_resources::session(&headers).or_else(|| session_fields::grok(&body));
+        }
+        if grok_inline::enabled(&execution) {
+            if let Some((image, projection)) =
+                grok_inline::prepare(route, &body, attempt_context.request_memory())?
+            {
+                ensure_grok_request_body_limit(
+                    "image",
+                    state.request_body_limits.image_bytes,
+                    raw_body_for_retry.len(),
+                    body.len().max(image.len()),
+                )?;
+                let account_guard = acquire_account_in_flight(
+                    &state,
+                    &execution.stored,
+                    &accounts_for_selection,
+                    &state.account_in_flight.snapshot(),
+                )?;
+                let memory = GrokMediaRequestMemory {
+                    inline: Some(projection),
+                    timing: attempt_context.timing.clone(),
+                    budget: attempt_context
+                        .request_memory
+                        .take()
+                        .expect("admitted request"),
+                    _raw: attempt_context
+                        .raw_body_memory
+                        .take()
+                        .expect("admitted request"),
+                    decoded: _decoded_body_memory,
+                    normalized: None,
+                };
+                request_context.is_streaming = projection.stream;
+                let mut headers = headers;
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                return Box::pin(forward_grok_media_with_execution(
+                    state,
+                    execution,
+                    Method::POST,
+                    "/images/generations".into(),
+                    headers,
+                    image,
+                    None,
+                    request_context,
+                    account_guard,
+                    share_invocation_guard,
+                    memory,
+                ))
+                .await;
+            }
+        }
         if route == ProxyRoute::ClaudeCountTokens && execution.driver_is("oauth.openai_codex") {
             return super::openai_estimate::response(body, &execution.plan.model_policy, true)
                 .await;
@@ -3596,6 +3657,7 @@ async fn forward_with_attempt_inner(
             adapter_request.body =
                 super::remote_image::inline_codex_remote_images(&adapter_request.body).await?;
         }
+        let mut grok_root_session = None;
         let mut grok_resource = grok_resources::prepare(
             &state,
             &execution,
@@ -3603,6 +3665,7 @@ async fn forward_with_attempt_inner(
             route,
             &mut adapter_request,
             attempt_context.request_memory(),
+            &mut grok_root_session,
         )
         .await?;
         let _grok_resource_memory = grok_resource
@@ -3620,11 +3683,11 @@ async fn forward_with_attempt_inner(
         let grok_contract = if execution.driver_is("oauth.grok_responses") {
             refresh_execution_managed_account_if_needed(&state, &execution).await?;
             let cli_profile = grok_cli_profile(&execution);
-            let preserved_session_id = attempt_context.grok_session_id.as_deref();
-            let tenant_scope = preserved_session_id
-                .is_none()
-                .then(|| grok_tenant_scope(&request_context, &stored))
-                .flatten();
+            let preserved_session_id = attempt_context
+                .grok_session_id
+                .as_deref()
+                .or(grok_root_session.as_deref());
+            let tenant_scope = grok_tenant_scope(&request_context, &stored);
             let normalized_model = super::grok::normalized_request_model(&adapter_request.body);
             let reasoning_capability =
                 fresh_grok_reasoning_capability(&state, &execution, &normalized_model).await;
@@ -3656,6 +3719,9 @@ async fn forward_with_attempt_inner(
             request_context.effective_reasoning_effort =
                 contract.effective_reasoning_effort.clone();
             attempt_context.grok_session_id = contract.session_id.clone();
+            if let Some(write) = grok_resource.as_mut() {
+                write.root_session = contract.session_id.clone();
+            }
             request_context.session_id = contract.session_id.clone();
             if adapter_request.actual_model.as_deref() != Some(contract.actual_model.as_str()) {
                 adapter_request.actual_model_source = Some("grok_model_normalization".to_string());
@@ -7473,6 +7539,13 @@ async fn forward_with_attempt_inner(
                                     return stream_state.terminate_transform_error(error).await;
                                 }
                             }
+                            if let Err(error) = stream_state
+                                .stream_transform
+                                .checkpoint_grok_response()
+                                .await
+                            {
+                                return stream_state.terminate_transform_error(error).await;
+                            }
                             stream_state.commit_grok_search_observation().await;
                             stream_state.commit_grok_quality_observation();
                             if !custom_tail.is_empty() {
@@ -8367,9 +8440,18 @@ async fn forward_with_attempt_inner(
         }
         let bytes = if let Some(write) = grok_resource.filter(|_| status.is_success()) {
             preserve_content_encoding = false;
-            content_type = Some("application/json".into());
+            content_type = Some(
+                if write.stream_trigger {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                }
+                .into(),
+            );
+            let encoded = write.json(&bytes)?;
+            write.checkpoint().await?;
             retain_request_bytes(
-                write.json(&bytes)?,
+                encoded,
                 attempt_context.request_memory(),
                 RequestMemoryComponent::NormalizedEvent,
             )?
@@ -8499,7 +8581,9 @@ pub(crate) async fn forward_admitted_responses_ws(
     refresh_execution_managed_account_if_needed(&state, &execution).await?;
     state.ensure_codex_model_capabilities(&execution).await;
     let mut session_id = if execution.driver_is("oauth.grok_responses") {
-        codex_oauth_session_id_from_request(&headers, b"")
+        request_context
+            .session_id
+            .clone()
             .or_else(|| Some(super::grok::new_session_id()))
     } else {
         codex_scoped_cache_key(
@@ -8511,9 +8595,16 @@ pub(crate) async fn forward_admitted_responses_ws(
     if execution.driver_is("oauth.grok_responses") {
         if let Some(raw) = session_id.as_deref() {
             let tenant_scope = grok_tenant_scope(&request_context, &stored);
-            session_id = Some(super::grok::namespace_session_id(
+            let model = match &execution.plan.model_policy {
+                RuntimeModelPolicy::Single { upstream_model } => {
+                    Some(super::grok::normalized_model(Some(upstream_model)))
+                }
+                _ => None,
+            };
+            session_id = Some(super::grok::model_session_id(
                 tenant_scope.as_deref(),
                 raw,
+                model.as_deref(),
             ));
         }
     }
@@ -9754,6 +9845,7 @@ fn ensure_grok_request_body_limit(
 
 #[derive(Debug)]
 struct GrokMediaRequestMemory {
+    inline: Option<grok_inline::Projection>,
     timing: TimingSlot,
     budget: RequestMemoryBudget,
     _raw: RequestMemoryReservation,
@@ -9768,6 +9860,7 @@ impl GrokMediaRequestMemory {
             .reserve(RequestMemoryComponent::InboundRaw, raw_body_bytes)
             .map_err(|error| error.into_proxy_error())?;
         Ok(Self {
+            inline: None,
             timing: TimingSlot::default(),
             budget,
             _raw: raw,
@@ -9897,6 +9990,9 @@ async fn forward_grok_media_with_execution_inner(
     }
     let normalized_preflight_bytes = if upstream_path.contains("/images/edits") {
         body.len().saturating_mul(2).saturating_add(64 * 1024)
+    } else if upstream_path == "/videos/generations" {
+        super::request_memory::json_parse_working_bytes(&body)
+            .saturating_add(body.len().saturating_mul(2))
     } else {
         body.len()
     };
@@ -9918,6 +10014,11 @@ async fn forward_grok_media_with_execution_inner(
         (
             super::grok::image_edit_body(&headers, body)?,
             "application/json".to_string(),
+        )
+    } else if upstream_path == "/videos/generations" {
+        (
+            super::grok::video_generation_body(&body)?,
+            "application/json".into(),
         )
     } else {
         (
@@ -9949,9 +10050,6 @@ async fn forward_grok_media_with_execution_inner(
     }
     if share_invocation_guard.is_some() {
         begin_share_quota_usage(&state, AppKind::Codex, &mut request_context).await?;
-    }
-    if method == Method::POST && upstream_path == "/videos/generations" {
-        super::grok::validate_video_generation_body(&body)?;
     }
     ensure_managed_credential_persistence_available(&state, &execution)?;
     let capability = grok_media_capability(&method, &upstream_path);
@@ -10204,6 +10302,25 @@ async fn forward_grok_media_with_execution_inner(
     let content_encoding = content_encoding_value(&response_headers);
     let is_image_request = upstream_path.contains("/images/");
     if is_image_request && status.is_success() {
+        if request_memory.inline.is_some()
+            && content_type
+                .as_deref()
+                .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+        {
+            record_grok_media_terminal(
+                &state,
+                &stored,
+                share_id.as_deref(),
+                user_email.as_deref(),
+                request_context.is_health_check,
+                request_context.started_at_ms,
+                ProviderOutcome::Failure { status_code: 502 },
+            )
+            .await;
+            return Err(ProxyError::bad_gateway(
+                "Inline Grok image requires a JSON upstream result",
+            ));
+        }
         if content_encoding.as_ref().is_some_and(|value| {
             value
                 .to_str()
@@ -10344,8 +10461,9 @@ async fn forward_grok_media_with_execution_inner(
         }
     };
     maybe_mark_grok_cooldown(&state, &execution, status, &response_headers, &decoded.body).await;
-    if !(status == StatusCode::FORBIDDEN
-        && super::grok::is_content_refusal(&response_headers, &decoded.body))
+    if method != Method::GET
+        && !(status == StatusCode::FORBIDDEN
+            && super::grok::is_content_refusal(&response_headers, &decoded.body))
     {
         record_grok_media_capability_observation(
             &state,
@@ -10524,19 +10642,20 @@ async fn forward_grok_media_with_execution_inner(
             timing.observe_media_eof();
         }
     }
-    if status.is_success() {
-        record_grok_capability_evidence(&state, &execution, capability).await;
-    }
-    record_grok_media_terminal(
-        &state,
-        &stored,
-        share_id.as_deref(),
-        user_email.as_deref(),
-        request_context.is_health_check,
-        request_context.started_at_ms,
-        provider_outcome_from_status(status_code),
-    )
-    .await;
+    let task = (status.is_success()
+        && request_context.operation == InferenceOperation::VideoStatus)
+        .then(|| serde_json::from_slice::<Value>(&response_body).unwrap_or_default());
+    let completed = task.as_ref().is_some_and(|v| {
+        super::grok::media::content_url(v, upstream_path.trim_start_matches("/videos/")).is_ok()
+    });
+    let task_failed = task.as_ref().is_some_and(|v| {
+        !completed
+            && (super::grok::results::failed(v)
+                || !matches!(
+                    request_context.media_status.as_deref(),
+                    Some("pending" | "processing" | "queued" | "in_progress" | "running")
+                ))
+    });
     // The status request can succeed while the result is pending or its URL is invalid.
     // Preserve the upstream task state and report the actual download outcome to the caller.
     let content = if download && status.is_success() {
@@ -10552,14 +10671,35 @@ async fn forward_grok_media_with_execution_inner(
         None
     };
     let download_error = content.as_ref().and_then(|r| r.as_ref().err());
+    if completed && download_error.is_none() {
+        record_grok_capability_evidence(&state, &execution, capability).await;
+    }
+    let outcome_status = download_error.map_or(if task_failed { 502 } else { status_code }, |e| {
+        e.status.as_u16()
+    });
+    record_grok_media_terminal(
+        &state,
+        &stored,
+        share_id.as_deref(),
+        user_email.as_deref(),
+        request_context.is_health_check,
+        request_context.started_at_ms,
+        provider_outcome_from_status(outcome_status),
+    )
+    .await;
     request_context.stream_status = request_context.media_status.clone();
     request_context.error_message = download_error.map(|e| e.message.clone()).or_else(|| {
-        (!status.is_success()).then(|| format!("Grok media upstream returned HTTP {status_code}"))
+        if task_failed {
+            Some("Grok video task failed or has no usable result".into())
+        } else {
+            (!status.is_success())
+                .then(|| format!("Grok media upstream returned HTTP {status_code}"))
+        }
     });
     log_usage(
         &state,
         &stored,
-        download_error.map_or(status_code, |e| e.status.as_u16()),
+        outcome_status,
         started.elapsed().as_millis(),
         media_model,
         TokenUsage::default(),
@@ -10639,7 +10779,8 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
     let upstream_is_sse = content_type
         .as_deref()
         .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
-    let mode = if upstream_is_sse { "sse" } else { "json" };
+    let downstream_sse = request_memory.inline.map_or(upstream_is_sse, |p| p.stream);
+    let mode = if downstream_sse { "sse" } else { "json" };
     let mut lifecycle = GrokImageLifecycleGuard {
         armed: true,
         state: state.clone(),
@@ -10657,7 +10798,8 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
     };
     let stream = async_stream::stream! {
         let mut transport = ImageTransportMetrics::new("grok_images", mode, started);
-        let initial = if upstream_is_sse {
+        let mut results = super::grok::results::ImageStream::default();
+        let initial = if downstream_sse {
             Bytes::from_static(b": connected\n\n")
         } else {
             Bytes::from_static(b"\n")
@@ -10689,7 +10831,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
             drop(wait);
             match step {
                 GrokImageReadStep::Keepalive => {
-                    let heartbeat = if upstream_is_sse {
+                    let heartbeat = if downstream_sse {
                         Bytes::from_static(b": keepalive\n\n")
                     } else {
                         Bytes::from_static(b" \n")
@@ -10704,7 +10846,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                     lifecycle
                         .finish_failure(ProviderOutcome::NetworkFailure)
                         .await;
-                    let body = grok_image_transport_error(upstream_is_sse, &message);
+                    let body = grok_image_transport_error(downstream_sse, &message);
                     transport.emit(false);
                     yield Ok(body);
                     return;
@@ -10719,7 +10861,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                         Err(error) => {
                             let error = error.into_proxy_error();
                             lifecycle.finish_memory_exhausted(&error).await;
-                            let body = grok_image_memory_error(upstream_is_sse, &error);
+                            let body = grok_image_memory_error(downstream_sse, &error);
                             transport.emit(false);
                             yield Ok(body);
                             return;
@@ -10734,7 +10876,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                         lifecycle
                             .finish_failure(ProviderOutcome::Failure { status_code: 502 })
                             .await;
-                        let body = grok_image_transport_error(upstream_is_sse, &message);
+                        let body = grok_image_transport_error(downstream_sse, &message);
                         transport.emit(false);
                         yield Ok(body);
                         return;
@@ -10748,7 +10890,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                     if let Err(error) = buffer_memory.resize(anticipated_capacity) {
                         let error = error.into_proxy_error();
                         lifecycle.finish_memory_exhausted(&error).await;
-                        let body = grok_image_memory_error(upstream_is_sse, &error);
+                        let body = grok_image_memory_error(downstream_sse, &error);
                         transport.emit(false);
                         yield Ok(body);
                         return;
@@ -10757,7 +10899,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                     if let Err(error) = buffer_memory.resize(buffer.capacity()) {
                         let error = error.into_proxy_error();
                         lifecycle.finish_memory_exhausted(&error).await;
-                        let body = grok_image_memory_error(upstream_is_sse, &error);
+                        let body = grok_image_memory_error(downstream_sse, &error);
                         transport.emit(false);
                         yield Ok(body);
                         return;
@@ -10777,7 +10919,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                                 Err(error) => {
                                     let error = error.into_proxy_error();
                                     lifecycle.finish_memory_exhausted(&error).await;
-                                    let body = grok_image_memory_error(upstream_is_sse, &error);
+                                    let body = grok_image_memory_error(downstream_sse, &error);
                                     transport.emit(false);
                                     yield Ok(body);
                                     return;
@@ -10786,7 +10928,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                             if let Err(error) = buffer_memory.resize(buffer.capacity()) {
                                 let error = error.into_proxy_error();
                                 lifecycle.finish_memory_exhausted(&error).await;
-                                let body = grok_image_memory_error(upstream_is_sse, &error);
+                                let body = grok_image_memory_error(downstream_sse, &error);
                                 transport.emit(false);
                                 yield Ok(body);
                                 return;
@@ -10794,13 +10936,27 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                             if let Some(timing) = &timing {
                                 super::grok_timing::observe_sse(timing, &frame, lifecycle.request_memory.budget());
                             }
+                            let valid = match lifecycle.request_memory.budget().reserve(RequestMemoryComponent::NormalizedEvent,frame.len().saturating_mul(2)) {
+                                Ok(_charge) => results.frame(&frame),
+                                Err(error) => {
+                                    let error = error.into_proxy_error();
+                                    lifecycle.finish_memory_exhausted(&error).await;
+                                    yield Ok(grok_image_memory_error(true,&error));
+                                    return;
+                                }
+                            };
+                            if !valid {
+                                lifecycle.finish_failure(ProviderOutcome::Failure {status_code:502}).await;
+                                yield Ok(grok_image_transport_error(true,"Grok image event failed"));
+                                return;
+                            }
                             transport.emit(false);
                             yield Ok(frame);
                         }
                     }
                 }
                 GrokImageReadStep::Upstream(Ok(None)) => {
-                    let json_parse_memory = if upstream_is_sse {
+                    let json_parse_memory = if upstream_is_sse && buffer.is_empty() {
                         None
                     } else {
                         match lifecycle.request_memory.budget().reserve(
@@ -10811,7 +10967,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                             Err(error) => {
                                 let error = error.into_proxy_error();
                                 lifecycle.finish_memory_exhausted(&error).await;
-                                let body = grok_image_memory_error(false, &error);
+                                let body = grok_image_memory_error(downstream_sse, &error);
                                 transport.emit(false);
                                 yield Ok(body);
                                 return;
@@ -10828,7 +10984,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                                 lifecycle
                                     .finish_failure(ProviderOutcome::Failure { status_code: 502 })
                                     .await;
-                                let body = grok_image_transport_error(false, message);
+                                let body = grok_image_transport_error(downstream_sse, message);
                                 transport.emit(false);
                                 yield Ok(body);
                                 return;
@@ -10838,7 +10994,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                             if let Err(error) = reservation.resize(retained_json_bytes(&value)) {
                                 let error = error.into_proxy_error();
                                 lifecycle.finish_memory_exhausted(&error).await;
-                                let body = grok_image_memory_error(false, &error);
+                                let body = grok_image_memory_error(downstream_sse, &error);
                                 transport.emit(false);
                                 yield Ok(body);
                                 return;
@@ -10848,6 +11004,42 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                     };
                     if let (Some(timing), Some(value)) = (&timing, &parsed_json) {
                         super::grok_timing::observe_value(timing, value);
+                    }
+                    let success = if upstream_is_sse {
+                        (buffer.is_empty() || results.frame(&buffer)) && results.success()
+                    } else {
+                        parsed_json.as_ref().is_some_and(super::grok::results::image_success)
+                    };
+                    if !success {
+                        lifecycle.finish_failure(ProviderOutcome::Failure {status_code:502}).await;
+                        yield Ok(grok_image_transport_error(downstream_sse,"Grok image response failed or omitted the result"));
+                        return;
+                    }
+                    if let Some(projection) = lifecycle.request_memory.inline {
+                        let scratch = buffer.len().saturating_mul(6).saturating_add(8192);
+                        let _projection_memory = match lifecycle.request_memory.budget().reserve(
+                            RequestMemoryComponent::NormalizedEvent, scratch,
+                        ) {
+                            Ok(memory) => memory,
+                            Err(error) => {
+                                let error = error.into_proxy_error();
+                                lifecycle.finish_memory_exhausted(&error).await;
+                                yield Ok(grok_image_memory_error(downstream_sse, &error));
+                                return;
+                            }
+                        };
+                        let Some(wire) = parsed_json.as_ref().and_then(|value| projection.render(value)) else {
+                            lifecycle.finish_failure(ProviderOutcome::Failure {status_code:502}).await;
+                            yield Ok(grok_image_transport_error(downstream_sse, "Grok returned no supported inline image"));
+                            return;
+                        };
+                        buffer = wire;
+                        if let Err(error) = buffer_memory.resize(buffer.capacity()) {
+                            let error = error.into_proxy_error();
+                            lifecycle.finish_memory_exhausted(&error).await;
+                            yield Ok(grok_image_memory_error(downstream_sse, &error));
+                            return;
+                        }
                     }
                     drop(parsed_json);
                     drop(json_parse_memory);
@@ -10871,7 +11063,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                             Err(error) => {
                                 let error = error.into_proxy_error();
                                 lifecycle.finish_memory_exhausted(&error).await;
-                                let body = grok_image_memory_error(upstream_is_sse, &error);
+                                let body = grok_image_memory_error(downstream_sse, &error);
                                 transport.emit(false);
                                 yield Ok(body);
                                 return;
@@ -10905,7 +11097,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
     *response.status_mut() = status;
     response.headers_mut().insert(
         CONTENT_TYPE,
-        HeaderValue::from_static(if upstream_is_sse {
+        HeaderValue::from_static(if downstream_sse {
             "text/event-stream; charset=utf-8"
         } else {
             "application/json"
@@ -15180,7 +15372,7 @@ async fn bridge_responses_websocket_inner(
         mut pool_key,
         mode,
         grok_session_id,
-        grok_turn_index,
+        mut grok_turn_index,
         single_upstream_model,
         request_context,
         state,
@@ -15193,6 +15385,8 @@ async fn bridge_responses_websocket_inner(
     let mut stream_idle_timeout = base_idle;
     let mut entry: Option<CachedResponsesWebSocket> = None;
     let mut entry_was_cached = false;
+    let mut grok_parents = grok_resources::NativeParents::default();
+    let mut grok_handshake_turn_used = false;
     let mut downstream = downstream;
     let mut response_in_flight = false;
     let mut codex_interrupt = codex::control::InterruptState::default();
@@ -15444,6 +15638,16 @@ async fn bridge_responses_websocket_inner(
                             Err(error) => return Err(error),
                         };
                         let raw_starts_response = original_response_body.is_some();
+                        if matches!(mode,ResponsesWebsocketMode::Grok) {
+                            if let Some(body) = original_response_body.as_ref() {
+                                if !grok_parents.allows(entry.as_ref().map(|s|s.created_at),body,single_upstream_model.as_deref()){
+                                    let error = ProxyError::response_context_unavailable();
+                                    downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await
+                                        .map_err(|e|ProxyError::bad_gateway(e.to_string()))?;
+                                    continue;
+                                }
+                            }
+                        }
                         if matches!(mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
                             if let Err(error) = openai_key::validate_turn(original_response_body.as_ref(), entry.as_ref()) {
                                 downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await
@@ -15793,6 +15997,12 @@ async fn bridge_responses_websocket_inner(
                             let grok_reasoning_retry_message =
                                 matches!(mode, ResponsesWebsocketMode::Grok).then(|| message.clone());
                             let grok_reasoning_replay = if matches!(mode, ResponsesWebsocketMode::Grok) {
+                                // The handshake turn belongs only to the first creation.
+                                if grok_handshake_turn_used {
+                                    grok_turn_index = None;
+                                    headers.retain(|(name,_)|!name.eq_ignore_ascii_case("x-grok-turn-idx"));
+                                }
+                                grok_handshake_turn_used = true;
                                 match prepare_grok_reasoning_replay_websocket(
                                     state,
                                     &execution,
@@ -15952,7 +16162,10 @@ async fn bridge_responses_websocket_inner(
                             created_seen=false;
                             allow_steer=mode!=ResponsesWebsocketMode::Grok && openai_steering::supported(&effective_response_body)
                                 && capability_session_operations.is_empty() && !session_hosted_tools;
-                            active_response_body = Some(effective_response_body);
+                            // Keep injected WS proofs off the HTTP fallback origin.
+                            active_response_body = Some(if active_grok_reasoning_replay.as_ref().is_some_and(|r|r.replay_applied()) {
+                                responses_websocket_http_body(active_grok_reasoning_retry_message.as_ref().expect("replay keeps original frame"))?
+                            } else {effective_response_body});
                             if let Some(turn) = active_usage_turn.as_mut() {
                                 turn.codex_hosted_image_scope = image_scope;
                             }
@@ -16255,7 +16468,7 @@ async fn bridge_responses_websocket_inner(
                                     "Grok Provider or Account changed before the request was sent",
                                 ));
                             }
-                            active_response_body = Some(responses_websocket_http_body(&message)?);
+                            active_response_body = Some(responses_websocket_http_body(&original)?);
                             active_grok_reasoning_replay =
                                 Some(grok_provider::ReplayStreamWrite::new(refreshed)?);
                             active_grok_reasoning_retry_message = Some(original);
@@ -16283,10 +16496,12 @@ async fn bridge_responses_websocket_inner(
                         }
                         let send_result = {
                             let _account_read_guard = if starts_response {
-                                Some(
-                                    lock_responses_websocket_turn_accounts(state, &execution, mode)
-                                        .await?,
-                                )
+                                let accounts = lock_responses_websocket_turn_accounts(state, &execution, mode).await?;
+                                if matches!(mode, ResponsesWebsocketMode::Grok)
+                                    && (execution.grok_wire.is_none() || wire_grok_credential(&execution, &accounts, &headers) != execution.grok_wire) {
+                                    return Err(ProxyError::conflict("Grok WebSocket credential changed, reconnect"));
+                                }
+                                Some(accounts)
                             } else {
                                 None
                             };
@@ -17523,6 +17738,11 @@ async fn bridge_responses_websocket_inner(
                                     || (semantic_observation.is_none()
                                         && grok_websocket_completed_success(&message));
                             if completed_success {
+                                if matches!(mode,ResponsesWebsocketMode::Grok) && response_in_flight {
+                                    if let (Some(socket), Some(body)) = (entry.as_ref(),active_response_body.as_ref()){
+                                        grok_parents.remember(socket.created_at,body,&message);
+                                    }
+                                }
                                 if let Some(observation) = active_grok_quality_observer
                                     .as_mut()
                                     .and_then(|observer| observer.finish())
@@ -18485,6 +18705,23 @@ fn run_codex_websocket_http_fallback<'a>(
     Box<dyn std::future::Future<Output = Result<CodexHttpFallbackOutcome, ProxyError>> + Send + 'a>,
 > {
     Box::pin(async move {
+        if execution.driver_is("oauth.grok_responses")
+            && !response_body["previous_response_id"].is_null()
+        {
+            return terminate_codex_http_fallback_with_error(
+                downstream,
+                state,
+                execution,
+                output_patcher,
+                source,
+                Vec::new(),
+                ProxyError::response_context_unavailable(),
+                "previous_response_not_found",
+                Some("continuation"),
+                active_usage_turn,
+            )
+            .await;
+        }
         let Some(next_attempt) = attempt_context.next_for(
             execution,
             attempt_context.body_retry_stage,
@@ -22406,6 +22643,15 @@ async fn maybe_mark_upstream_rate_limited(
         execution.managed_account_identity_target()?;
     let until = upstream_rate_limit_until(provider_type, status, headers, body, now)?;
     let message = format!("upstream returned 429; account is rate limited until {until}");
+    if provider_type == ProviderType::GrokOAuth {
+        // Only the credential that sent the request may update the account.
+        if let Some(wire) = execution.grok_wire {
+            state
+                .mark_grok_cooldown(account_id, wire, until, message)
+                .await;
+        }
+        return None;
+    }
     state
         .mark_account_rate_limited_until_if_current(
             account_id,
@@ -30704,21 +30950,7 @@ fn rewrite_grok_cli_version_gate_for_transport(
 }
 
 pub(super) fn is_grok_cli_version_gate_message(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("x-grok-client-version")
-        || message.contains("grok-shell@latest")
-        || ((message.contains("grok") || message.contains("client version"))
-            && [
-                "out of date",
-                "outdated",
-                "too old",
-                "minimum version",
-                "unsupported version",
-                "please update",
-                "please upgrade",
-            ]
-            .iter()
-            .any(|marker| message.contains(marker)))
+    crate::domain::grok_cli::is_version_gate(message)
 }
 
 fn grok_version_for_transport(transport: &str) -> String {
