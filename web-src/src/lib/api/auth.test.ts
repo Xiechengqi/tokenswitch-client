@@ -14,6 +14,7 @@ import {
   authSubmitOauthCallback,
   authSubmitOauthCode,
   deepseekAccountAdd,
+  deepseekAccountVerify,
   importQoderPat,
   isOpenAiCliOAuthOriginAllowed,
 } from "./auth";
@@ -69,6 +70,18 @@ describe("isOpenAiCliOAuthOriginAllowed", () => {
         "http://client.example.com",
       ),
     ).toBe(false);
+  });
+
+  it("verifies by id and replaces only the selected DeepSeek account", async () => {
+    await deepseekAccountVerify("bound");
+    expect(runtimeMocks.invokeCommand).toHaveBeenCalledWith(
+      "deepseek_account_verify", { accountId: "bound" },
+    );
+    await deepseekAccountAdd({ accountId: "bound", accessToken: "fresh", verify: true });
+    expect(runtimeMocks.invokeCommand).toHaveBeenLastCalledWith(
+      "deepseek_account_add",
+      { accountId: "bound", accessToken: "fresh", identifier: null, verify: true },
+    );
   });
 
   it("imports DeepSeek accounts with an access token and no password", async () => {

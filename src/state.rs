@@ -2307,6 +2307,9 @@ impl From<CopilotUpstreamAuthError> for CopilotModelCatalogError {
 
 #[derive(Debug)]
 pub enum DeepSeekUpstreamError {
+    CredentialInvalid {
+        operation: &'static str,
+    },
     RuntimeCapacity,
     PowCapacity,
     ValueQuota(anyhow::Error),
@@ -2344,6 +2347,9 @@ fn deepseek_client_runtime_error(
 ) -> DeepSeekUpstreamError {
     use crate::clients::deepseek::client::DeepSeekClientError;
     match error {
+        DeepSeekClientError::CredentialInvalid { operation } => {
+            DeepSeekUpstreamError::CredentialInvalid { operation }
+        }
         DeepSeekClientError::PowCapacity => DeepSeekUpstreamError::PowCapacity,
         DeepSeekClientError::UserMuted {
             operation,

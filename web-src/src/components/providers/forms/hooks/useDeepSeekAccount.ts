@@ -4,6 +4,8 @@ import { authApi } from "@/lib/api";
 import type { DeepSeekAccountStatus } from "@/lib/api";
 
 type AddAccountInput = {
+  accountId?: string;
+  verify?: boolean;
   identifier?: string | null;
   accessToken: string;
 };

@@ -14,6 +14,8 @@ const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum DeepSeekClientError {
+    #[error("DeepSeek {operation} rejected the Web credential (40003)")]
+    CredentialInvalid { operation: &'static str },
     #[error("DeepSeek local proof-of-work capacity is exhausted")]
     PowCapacity,
     #[error("DeepSeek {operation} account is muted: {message}")]
@@ -53,23 +55,28 @@ impl DeepSeekClientError {
                 Some(*status_code)
             }
             Self::UserMuted { .. } => Some(429),
-            Self::PowCapacity | Self::Network { .. } | Self::Protocol { .. } => None,
+            Self::CredentialInvalid { .. }
+            | Self::PowCapacity
+            | Self::Network { .. }
+            | Self::Protocol { .. } => None,
         }
     }
 
     pub fn is_authentication_failure(&self) -> bool {
         matches!(
             self,
-            Self::Upstream {
-                status_code: 401 | 403,
-                ..
-            }
+            Self::CredentialInvalid { .. }
+                | Self::Upstream {
+                    status_code: 401,
+                    ..
+                }
         )
     }
 
     pub fn operation(&self) -> &'static str {
         match self {
             Self::PowCapacity => "create_pow",
+            Self::CredentialInvalid { operation } => operation,
             Self::UserMuted { operation, .. }
             | Self::WafChallenge { operation, .. }
             | Self::Network { operation, .. }
@@ -93,6 +100,8 @@ pub struct DeepSeekCompletionRequest<'a> {
 
 #[derive(Clone)]
 pub struct DeepSeekWebClient {
+    #[cfg(test)]
+    session_profile: u8,
     http: Client,
     api_base: String,
 }
@@ -130,7 +139,32 @@ impl DeepSeekWebClient {
             let _ = requested;
             DEEPSEEK_WEB_ORIGIN.to_string()
         };
-        Self { http, api_base }
+        Self {
+            http,
+            api_base,
+            #[cfg(test)]
+            session_profile: b'A',
+        }
+    }
+
+    fn session_headers(&self) -> HeaderMap {
+        #[cfg(test)]
+        if self.session_profile != b'A' {
+            let mut headers = deepseek_base_headers();
+            for (key, value) in [
+                ("user-agent", "Mozilla/5.0"),
+                ("origin", DEEPSEEK_WEB_ORIGIN),
+                ("referer", "https://chat.deepseek.com/"),
+                ("x-client-platform", "web"),
+                ("x-client-version", "2.3.0"),
+                ("x-client-timezone-offset", "28800"),
+                ("x-client-bundle-id", "com.deepseek.chat"),
+            ] {
+                headers.insert(key, reqwest::header::HeaderValue::from_static(value));
+            }
+            return headers;
+        }
+        deepseek_base_headers()
     }
 
     pub(crate) fn http_client(&self) -> &Client {
@@ -166,6 +200,13 @@ impl DeepSeekWebClient {
         .await
     }
 
+    /// A temporary session validates authentication without sending a prompt.
+    pub(crate) async fn verify_token(&self, token: &str) -> Result<(), DeepSeekClientError> {
+        let id = self.create_session(token).await?;
+        self.delete_sessions(token, &[id]).await;
+        Ok(())
+    }
+
     pub(crate) async fn delete_sessions(&self, token: &str, session_ids: &[String]) {
         if session_ids.is_empty() {
             return;
@@ -173,7 +214,7 @@ impl DeepSeekWebClient {
         let _ = self
             .http
             .post(format!("{}/api/v0/chat_session/delete", self.api_base))
-            .headers(deepseek_base_headers())
+            .headers(self.session_headers())
             .bearer_auth(token)
             .json(&serde_json::json!({"chat_session_ids": session_ids}))
             .timeout(DELETE_SESSION_TIMEOUT)
@@ -182,11 +223,28 @@ impl DeepSeekWebClient {
     }
 
     pub(crate) async fn create_session(&self, token: &str) -> Result<String, DeepSeekClientError> {
+        let payload = serde_json::json!({"agent":"chat"});
+        let headers = self.session_headers();
+        #[cfg(test)]
+        let (payload, headers) = {
+            let mut headers = headers;
+            if self.session_profile == b'D' {
+                let pow = self.create_pow_header(token).await?;
+                headers.insert("x-ds-pow-response", pow.parse().expect("valid PoW header"));
+            }
+            let payload = if matches!(self.session_profile, b'C' | b'D') {
+                serde_json::json!({"target_path":COMPLETION_TARGET_PATH})
+            } else {
+                payload
+            };
+            (payload, headers)
+        };
         let value = self
             .post_json(
                 &format!("{}/api/v0/chat_session/create", self.api_base),
                 token,
-                &serde_json::json!({"agent":"chat"}),
+                &payload,
+                headers,
             )
             .await?;
         ensure_ok(&value, "create_session")?;
@@ -214,6 +272,7 @@ impl DeepSeekWebClient {
                 &format!("{}/api/v0/chat/create_pow_challenge", self.api_base),
                 token,
                 &serde_json::json!({"target_path": target_path}),
+                self.session_headers(),
             )
             .await?;
         ensure_ok(&value, "create_pow")?;
@@ -306,11 +365,12 @@ impl DeepSeekWebClient {
         url: &str,
         token: &str,
         payload: &Value,
+        headers: HeaderMap,
     ) -> Result<Value, DeepSeekClientError> {
         let resp = self
             .http
             .post(url)
-            .headers(deepseek_base_headers())
+            .headers(headers)
             .bearer_auth(token)
             .json(payload)
             .timeout(REQUEST_TIMEOUT)
@@ -435,6 +495,9 @@ pub(crate) fn ensure_ok(value: &Value, op: &str) -> Result<(), DeepSeekClientErr
         "fetch_files" => "fetch_files",
         _ => "control",
     };
+    if code == 40003 || biz_code == 40003 {
+        return Err(DeepSeekClientError::CredentialInvalid { operation });
+    }
     if biz_code == 5 || msg.to_ascii_lowercase().contains("mute") {
         let mute_until = value
             .pointer("/data/biz_data/mute_until")
@@ -443,12 +506,12 @@ pub(crate) fn ensure_ok(value: &Value, op: &str) -> Result<(), DeepSeekClientErr
         return Err(DeepSeekClientError::UserMuted {
             operation,
             mute_until,
-            message: msg.to_string(),
+            message: "user is muted".into(),
         });
     }
     Err(DeepSeekClientError::Protocol {
         operation,
-        message: format!("code={code} biz_code={biz_code} msg={msg}"),
+        message: format!("code={code} biz_code={biz_code}"),
     })
 }
 
@@ -522,13 +585,8 @@ pub(crate) async fn read_bounded_body(
 }
 
 pub(crate) fn sanitized_upstream_message(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body);
-    let text = text.trim();
-    if text.is_empty() {
-        "empty error response".to_string()
-    } else {
-        text.chars().take(1_024).collect()
-    }
+    // Upstream bodies can echo authorization headers or the prompt.
+    format!("upstream rejected request ({} bytes)", body.len())
 }
 
 /// The Web upstream exposes one switchable mode and rewrites every other
@@ -540,6 +598,19 @@ pub(crate) fn model_type(_model: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn deepseek_business_auth_error_never_echoes_the_body() {
+        for value in [
+            serde_json::json!({"code":40003,"msg":"secret"}),
+            serde_json::json!({"code":0,"data":{"biz_code":40003,"biz_msg":"secret"}}),
+        ] {
+            let error = super::ensure_ok(&value, "create_session").unwrap_err();
+            assert!(error.is_authentication_failure());
+            assert_eq!(error.operation(), "create_session");
+            assert!(!error.to_string().contains("secret"));
+        }
+    }
 
     #[test]
     fn pow_capacity_error_is_local_and_never_authentication_or_upstream_status() {
@@ -573,6 +644,48 @@ mod tests {
             signature: "test-signature".to_string(),
             target_path: COMPLETION_TARGET_PATH.to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn deepseek_verify_only_creates_and_retires_a_temporary_session() {
+        let deleted = Arc::new(AtomicUsize::new(0));
+        let seen = deleted.clone();
+        let router=Router::new().route("/api/v0/chat_session/create",post(|headers: HeaderMap|async move {
+            if headers["authorization"]=="Bearer test-valid"{
+                Json(json!({"code":0,"data":{"biz_data":{"chat_session":{"id":"temporary"}}}}))
+            }else{Json(json!({"code":40003,"msg":"echo"}))}
+        })).route("/api/v0/chat_session/delete",post(move |Json(value):Json<Value>|async move{
+            assert_eq!(value["chat_session_ids"],json!(["temporary"]));
+            seen.fetch_add(1,Ordering::SeqCst);
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            DeepSeekWebClient::with_api_base(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        assert!(client
+            .verify_token("invalid")
+            .await
+            .unwrap_err()
+            .is_authentication_failure());
+        client.verify_token("test-valid").await.unwrap();
+        assert_eq!(deleted.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    // One explicit profile per invocation. This experiment never runs on user traffic.
+    #[tokio::test]
+    #[ignore = "requires an authorized Web token and an explicit session profile"]
+    async fn deepseek_live_session_profile() {
+        let profile = std::env::var("DEEPSEEK_SESSION_PROFILE").expect("choose A, B, C or D");
+        assert!(matches!(profile.as_str(), "A" | "B" | "C" | "D"));
+        let raw = std::env::var("DEEPSEEK_WEB_TOKEN").expect("missing Web token");
+        let token = crate::domain::accounts::managers::normalize_deepseek_token(&raw).unwrap();
+        let mut client = DeepSeekWebClient::new();
+        client.session_profile = profile.as_bytes()[0];
+        client
+            .verify_token(&token)
+            .await
+            .expect("session verification failed");
     }
 
     #[tokio::test]

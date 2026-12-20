@@ -602,13 +602,25 @@ export async function importQoderPat(
   });
 }
 
+export async function deepseekAccountVerify(accountId: string) {
+  return invokeCommand<{
+    status: "valid" | "invalid" | "blocked" | "network_error" | "unknown";
+    checkedAt: number;
+    needsNormalization: boolean;
+  }>("deepseek_account_verify", { accountId });
+}
+
 export async function deepseekAccountAdd(params: {
+  accountId?: string;
+  verify?: boolean;
   identifier?: string | null;
   accessToken: string;
 }): Promise<DeepSeekAccount> {
   return invokeCommand<DeepSeekAccount>("deepseek_account_add", {
     identifier: params.identifier || null,
     accessToken: params.accessToken,
+    ...(params.accountId ? { accountId: params.accountId } : {}),
+    ...(params.verify ? { verify: true } : {}),
   });
 }
 
@@ -662,6 +674,7 @@ export const authApi = {
   importKiroLocalCredentials,
   importKiroApiKey,
   deepseekAccountAdd,
+  deepseekAccountVerify,
   deepseekAccountList,
   deepseekAccountStatus,
   deepseekAccountRemove,

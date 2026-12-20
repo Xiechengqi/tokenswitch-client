@@ -962,6 +962,15 @@
       "notes": "Imports a DeepSeek access token into the server Account store; passwords are never accepted or stored."
     },
     {
+      "name": "deepseek_account_verify",
+      "workspaceAccess": "tenant",
+      "support": "shim",
+      "implemented": true,
+      "feature": "accounts",
+      "endpoint": "POST /web-api/invoke/deepseek_account_verify",
+      "notes": "Checks a stored Web token with a temporary session without generating model output."
+    },
+    {
       "name": "deepseek_account_list",
       "workspaceAccess": "tenant",
       "support": "shim",

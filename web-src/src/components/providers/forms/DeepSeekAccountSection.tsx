@@ -1,5 +1,6 @@
 import { useProviderPanel } from "@/components/providers/providerDisclosures";
 import React from "react";
+import { authApi } from "@/lib/api";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -33,6 +34,27 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
   const { t } = useTranslation();
   const [identifier, setIdentifier] = React.useState("");
   const [accessToken, setAccessToken] = React.useState("");
+  const [updating, setUpdating] = React.useState<string>();
+  const [checking, setChecking] = React.useState<string>();
+  const [checks, setChecks] = React.useState<
+    Record<string, Awaited<ReturnType<typeof authApi.deepseekAccountVerify>>>
+  >({});
+  const verify = async (id: string) => {
+    setChecking(id);
+    setChecks((old) => {
+      const next = { ...old };
+      delete next[id];
+      return next;
+    });
+    try {
+      const result = await authApi.deepseekAccountVerify(id);
+      setChecks((old) => ({ ...old, [id]: result }));
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setChecking(undefined);
+    }
+  };
   const accountForm = useProviderPanel("deepseek.accountForm");
 
   const {
@@ -72,6 +94,8 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
+    event.stopPropagation();
+    if (isAddingAccount || checking) return;
     const nextIdentifier = identifier.trim();
     const nextAccessToken = accessToken.trim();
     if (!nextAccessToken) {
@@ -79,9 +103,20 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
     }
     try {
       const account = await addAccount({
+        accountId: updating,
+        verify: true,
         identifier: nextIdentifier || null,
         accessToken: nextAccessToken,
       });
+      setChecks((old) => ({
+        ...old,
+        [account.id]: {
+          status: "valid",
+          checkedAt: Date.now(),
+          needsNormalization: false,
+        },
+      }));
+      setUpdating(undefined);
       onAccountSelect?.(account.id);
       setIdentifier("");
       setAccessToken("");
@@ -95,10 +130,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
     <div className={`space-y-4 ${className || ""}`}>
       <div className="flex items-center justify-between">
         <Label>{t("deepseekAccount.authStatus", "DeepSeek 账号")}</Label>
-        <Badge
-          variant={hasAnyAccount ? "default" : "secondary"}
-          className={hasAnyAccount ? "bg-green-500 hover:bg-green-600" : ""}
-        >
+        <Badge variant="secondary">
           {hasAnyAccount
             ? t("deepseekAccount.accountCount", {
                 count: accounts.length,
@@ -117,7 +149,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
             {accounts.map((account) => (
               <div
                 key={account.id}
-                className="flex items-center justify-between rounded-md border bg-muted/30 p-2"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 p-2"
               >
                 <div className="flex min-w-0 items-center gap-2">
                   <User className="h-5 w-5 shrink-0 text-muted-foreground" />
@@ -135,7 +167,33 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
                     </Badge>
                   )}
                 </div>
-                <div className="flex shrink-0 items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={!!checking || isAddingAccount}
+                    onClick={() => void verify(account.id)}
+                  >
+                    {checking === account.id && (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    )}
+                    {t("deepseekAccount.verify")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={!!checking || isAddingAccount}
+                    onClick={() => {
+                      setUpdating(account.id);
+                      setIdentifier(account.login);
+                      setAccessToken("");
+                      accountForm.setOpen(true);
+                    }}
+                  >
+                    {t("deepseekAccount.update")}
+                  </Button>
                   {defaultAccountId !== account.id && (
                     <Button
                       type="button"
@@ -154,12 +212,30 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
                     size="icon"
                     className="h-7 w-7 text-muted-foreground hover:text-red-500"
                     onClick={(e) => void handleRemoveAccount(account.id, e)}
-                    disabled={isRemovingAccount}
+                    disabled={
+                      isRemovingAccount ||
+                      !!checking ||
+                      isAddingAccount ||
+                      updating === account.id
+                    }
                     title={t("deepseekAccount.removeAccount", "移除账号")}
                   >
                     <X className="h-4 w-4" />
                   </Button>
                 </div>
+                <p
+                  className="w-full text-xs text-muted-foreground"
+                  role="status"
+                >
+                  {t(
+                    `deepseekAccount.${checks[account.id]?.status ?? "unverified"}`,
+                  )}
+                  {checks[account.id] &&
+                    " · " +
+                      new Date(checks[account.id].checkedAt).toLocaleString()}
+                  {checks[account.id]?.needsNormalization &&
+                    " · " + t("deepseekAccount.normalize")}
+                </p>
               </div>
             ))}
           </div>
@@ -217,6 +293,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
             <Input
               id="deepseek-identifier"
               type="text"
+              disabled={!!updating}
               value={identifier}
               onChange={(event) => setIdentifier(event.currentTarget.value)}
               autoComplete="off"
@@ -230,9 +307,13 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
             <Label htmlFor="deepseek-access-token">
               {t("deepseekAccount.accessToken", "Access Token")}
             </Label>
+            <p className="text-xs text-muted-foreground">
+              {t("deepseekAccount.tokenHint")}
+            </p>
             <Input
               id="deepseek-access-token"
               type="password"
+              disabled={isAddingAccount}
               value={accessToken}
               onChange={(event) => setAccessToken(event.currentTarget.value)}
               autoComplete="off"
@@ -248,20 +329,26 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
               type="submit"
               variant="outline"
               className="flex-1"
-              disabled={isAddingAccount || !accessToken.trim()}
+              disabled={isAddingAccount || !!checking || !accessToken.trim()}
             >
               {isAddingAccount ? (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               ) : (
                 <Plus className="mr-2 h-4 w-4" />
               )}
-              {t("deepseekAccount.importAccount", "导入账号")}
+              {t("deepseekAccount.verifySave")}
             </Button>
             <Button
               type="button"
               variant="ghost"
               aria-expanded={true}
-              onClick={() => accountForm.setOpen(false)}
+              disabled={isAddingAccount}
+              onClick={() => {
+                setUpdating(undefined);
+                setAccessToken("");
+                setIdentifier("");
+                accountForm.setOpen(false);
+              }}
             >
               {t("common.cancel", "取消")}
             </Button>
@@ -273,7 +360,12 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
         <Button
           type="button"
           aria-expanded={false}
-          onClick={() => accountForm.setOpen(true)}
+          onClick={() => {
+            setUpdating(undefined);
+            setIdentifier("");
+            setAccessToken("");
+            accountForm.setOpen(true);
+          }}
           className="w-full"
           variant="outline"
         >

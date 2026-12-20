@@ -877,6 +877,17 @@
     "waitingForBrowser": "请打开下方授权链接并完成登录..."
   },
   "deepseekAccount": {
+    "verify": "验证凭据",
+    "update": "更新凭据",
+    "verifySave": "验证并保存",
+    "unverified": "本页尚未验证",
+    "valid": "凭据有效",
+    "invalid": "凭据无效，请更新 Web Token",
+    "blocked": "上游访问受限",
+    "network_error": "网络验证失败",
+    "unknown": "无法确认凭据状态",
+    "normalize": "旧凭据含包装格式，请更新为原始 Token",
+    "tokenHint": "登录 chat.deepseek.com，复制聊天请求的 Authorization 值或 localStorage Token JSON。不要使用 API Key 或 Cookie。更新后会重新测试绑定的供应商。",
     "accessToken": "Access Token",
     "accessTokenPlaceholder": "粘贴 DeepSeek access token",
     "authStatus": "DeepSeek 账号",

@@ -454,6 +454,11 @@ impl AccountProviderDriver {
         mut input: UpsertAccountInput,
     ) -> Result<Account, AccountManagerError> {
         self.ensure_provider_type(input.provider_type)?;
+        if input.provider_type == ProviderType::DeepSeekAccount {
+            input.access_token = Some(normalize_deepseek_token(
+                input.access_token.as_deref().unwrap_or_default(),
+            )?);
+        }
         validate_required_account_credential(&input)?;
         if matches!(
             input.provider_type,
@@ -829,6 +834,55 @@ fn validate_required_account_credential(
         validate_trae_account_input(input)?;
     }
     Ok(())
+}
+
+/// Accept browser exports only at the import boundary. Never store a wrapper or headers.
+pub(crate) fn normalize_deepseek_token(input: &str) -> Result<String, AccountManagerError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BrowserToken {
+        value: String,
+        #[serde(rename = "__version", default)]
+        _version: Option<String>,
+    }
+    let invalid = || {
+        AccountManagerError::CredentialUnavailable(
+            "Expected a DeepSeek Web access token, not a cookie, API key or credential bundle"
+                .into(),
+        )
+    };
+    if input.len() > 16 * 1024 || input.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(AccountManagerError::CredentialUnavailable(
+            "deepseek_account requires a non-empty accessToken".into(),
+        ));
+    }
+    let value = if input.starts_with('{') {
+        serde_json::from_str::<BrowserToken>(input)
+            .map_err(|_| invalid())?
+            .value
+    } else if input
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("Bearer "))
+    {
+        input[7..].trim_start().to_owned()
+    } else {
+        input.to_owned()
+    };
+    let raw = value.trim_end_matches('=');
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("bearer")
+        || raw.starts_with("sk-")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+    {
+        return Err(invalid());
+    }
+    Ok(value)
 }
 
 fn validate_deepseek_account_input(input: &UpsertAccountInput) -> Result<(), AccountManagerError> {
@@ -1698,6 +1752,29 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_normalizes_single_credentials_only() {
+        for input in [
+            " abc== ",
+            "Bearer abc==",
+            r#"{"value":"abc==","__version":"0"}"#,
+        ] {
+            assert_eq!(normalize_deepseek_token(input).unwrap(), "abc==");
+        }
+        for input in [
+            "sk-test",
+            "a=b",
+            "token;cookie",
+            "Bearer ",
+            "Bearer a\nb",
+            r#"{"value":"a","password":"b"}"#,
+            r#"{"value":"a","value":"b"}"#,
+            r#"{"value":"Bearer abc"}"#,
+        ] {
+            assert!(normalize_deepseek_token(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
     fn deepseek_account_manager_accepts_only_the_imported_bearer_rail() {
         fn valid_input(id: &str) -> UpsertAccountInput {
             let mut input = codex_account_input(id, "unused-refresh");
@@ -1718,7 +1795,7 @@ mod tests {
         let mut cases = Vec::new();
 
         let mut value = valid_input("deepseek-whitespace");
-        value.access_token = Some("Bearer token".to_string());
+        value.access_token = Some("Bearer token extra".to_string());
         cases.push(value);
 
         let mut value = valid_input("deepseek-oversized");

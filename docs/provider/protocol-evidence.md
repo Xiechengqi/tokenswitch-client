@@ -4432,3 +4432,8 @@ Qoder、Kiro、Amazon Q 和 Copilot 的模型探测经原生转发器，要求�
 ### DeepSeek Web 本地复核结果
 
 2026-12-19 的 DeepSeek 过滤回归通过 79 项。单独启动的回环用例 `deepseek_sdk_loopback` 通过 OpenAI Python 3.66.0 同步和异步、OpenAI JavaScript 7.79.0、Codex CLI 0.177.3、Claude Code 2.1.345 验证。另有签名 Share 入口用例覆盖父响应续聊与关闭缓存，工具用例覆盖 Messages、Chat、Responses 的流式和非流式输出。回环使用本仓模拟 DeepSeek 上游，不代表真实网络验收。
+
+
+## 2026-12-20 DeepSeek Web 认证与 Codex 健康检查
+
+测试 Router 记录的 Claude Messages 和 Codex Responses 均在 create_session 收到 40003。同期 Codex 探针在本地被 Claude 专用的 App 条件拒绝。两类失败分别验证。参考 deepseek-web2api-free v4.3.0 的单凭据提取及会话请求差异，新增 [账号验证及会话对照验收](deepseek-web.md)。现有证据无法区分令牌撤销、导入格式和客户端特征差异。真实可用凭据、Web 请求头及会话 PoW 对照、修复后 Router 连接测试继续标记为 `live_pending`。

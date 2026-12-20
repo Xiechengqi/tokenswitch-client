@@ -1848,47 +1848,14 @@ async fn web_invoke_dispatch(
         "copilot_logout" | "copilot_remove_account" => Ok(json!(true)),
         "copilot_set_default_account" => Ok(json!(true)),
         "copilot_poll_for_account" => Ok(Value::Null),
-        "deepseek_account_add" => {
-            let access_token =
-                web_arg_string_any(&args, &["accessToken", "access_token", "token"])?;
-            let email = web_optional_string_any(&args, &["email", "mobile", "identifier"]);
-            let input = UpsertAccountInput {
-                id: None,
-                provider_type: ProviderType::DeepSeekAccount,
-                email,
-                access_token: Some(access_token),
-                refresh_token: None,
-                id_token: None,
-                token_type: Some("Bearer".to_string()),
-                api_key: None,
-                extra_headers: None,
-                scopes: Vec::new(),
-                profile: Some(json!({ "source": "deepseek_access_token_import" })),
-                raw: Some(json!({
-                    "source": "deepseek_access_token_import",
-                    "importedAtMs": now_ms(),
-                })),
-                subscription_level: None,
-                entitlement_status: None,
-                quota_percent: None,
-                quota: None,
-                quota_refreshed_at: None,
-                quota_next_refresh_at: None,
-                expires_at: None,
-                rate_limited_until: None,
-                last_refresh_error: None,
-            };
-            let response = upsert_account(State(state.clone()), headers.clone(), Json(input))
-                .await?
-                .0;
-            let account_id = response.account.id;
-            let accounts = state.accounts.read().await;
-            let default_account_id =
-                managed_auth_default_account_id(&accounts, ProviderType::DeepSeekAccount);
-            let account = accounts
-                .find_for_provider(ProviderType::DeepSeekAccount, Some(&account_id))
-                .ok_or_else(|| ApiError::not_found("account not found after import"))?;
-            Ok(deepseek_account_json(account, default_account_id))
+        "deepseek_account_add" | "deepseek_account_verify" => {
+            require_session(state, headers).await?;
+            Box::pin(web_deepseek_credential(
+                state,
+                &args,
+                command == "deepseek_account_verify",
+            ))
+            .await
         }
         "deepseek_account_list" => {
             let accounts = state.accounts.read().await;

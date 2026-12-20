@@ -877,6 +877,17 @@
     "waitingForBrowser": "下の認証リンクを開いてログインを完了してください..."
   },
   "deepseekAccount": {
+    "verify": "認証を確認",
+    "update": "トークン更新",
+    "verifySave": "確認して保存",
+    "unverified": "この画面で未確認",
+    "valid": "認証成功",
+    "invalid": "無効な Web トークンです。更新してください",
+    "blocked": "アクセス制限",
+    "network_error": "通信失敗",
+    "unknown": "確認できません",
+    "normalize": "元のトークンで更新してください",
+    "tokenHint": "chat.deepseek.com にログインし、チャットの Authorization 値か localStorage のトークン JSON をコピーします。API キーや Cookie は使用できません。更新後に連携先を再テストします。",
     "accessToken": "Access token",
     "accessTokenPlaceholder": "DeepSeek access token を貼り付け",
     "authStatus": "DeepSeek アカウント",

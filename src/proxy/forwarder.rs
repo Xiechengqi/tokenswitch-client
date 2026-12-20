@@ -28646,35 +28646,7 @@ async fn forward_claude_deepseek_metered(
     } else {
         (None, body)
     };
-    let mut runtime_request = match bridge.as_ref() {
-        None => {
-            let (body, model_selection) =
-                adapters::apply_provider_model_routing(body, &stored, ProxyRoute::ClaudeMessages);
-            adapters::AdapterRequest {
-                body,
-                upstream_endpoint: None,
-                upstream_headers: Vec::new(),
-                model: model_selection
-                    .actual_model
-                    .clone()
-                    .or_else(|| model_selection.requested_model.clone()),
-                requested_model: model_selection.requested_model.clone(),
-                actual_model: model_selection.actual_model.clone(),
-                actual_model_source: model_selection.actual_model_source.clone(),
-                gemini_action: None,
-                stream_requested: false,
-                upstream_stream_requested: false,
-                downstream_include_usage: false,
-                custom_tool_names: Default::default(),
-                responses_tool_context: Default::default(),
-                claude_tool_name_map: Default::default(),
-            }
-        }
-        // The generic adapter converts Codex Responses/Chat into the canonical
-        // Claude Messages body and applies the Provider model routing on the way.
-        Some(adapter) => adapter.transform_request_for_route(body, &stored, route, None)?,
-    };
-    execution.enforce_model_policy(&mut runtime_request)?;
+    let runtime_request = canonical_deepseek_request(&execution, &stored, route, body)?;
     let body = runtime_request.body.clone();
     let request_body: Value = serde_json::from_slice(&body)
         .map_err(|error| ProxyError::bad_request(format!("invalid Claude JSON body: {error}")))?;
@@ -28918,6 +28890,29 @@ async fn forward_claude_deepseek_metered(
             Ok(started) => started,
             Err(error) => {
                 let error = deepseek_upstream_error_to_proxy_error(error);
+                if generation.pending.is_none()
+                    && matches!(
+                        error.error_code(),
+                        "deepseek_credential_invalid" | "deepseek_access_denied"
+                    )
+                {
+                    // Authentication failed before a generation was sent. Keep the route without billing it.
+                    let mut context = generation.context.clone();
+                    context.error_message = Some(error.client_message().to_owned());
+                    context.failure_kind = Some(error.error_code().to_string());
+                    context.project_share_usage = false;
+                    context.is_streaming = stream_requested;
+                    log_usage(
+                        &state,
+                        &stored,
+                        error.status.as_u16(),
+                        started.elapsed().as_millis(),
+                        generation.model.clone(),
+                        TokenUsage::default(),
+                        context,
+                    )
+                    .await;
+                }
                 generation.fail(&error).await;
                 return Err(error);
             }
@@ -28940,21 +28935,28 @@ async fn forward_claude_deepseek_metered(
 
         if !status.is_success() {
             let response_headers = upstream.headers().clone();
-            let body = upstream.text().await.unwrap_or_default();
-            maybe_mark_upstream_rate_limited(
-                &state,
-                &execution,
-                status,
-                &response_headers,
-                body.as_bytes(),
-                None,
-                None,
-            )
-            .await;
-            let error = ProxyError {
-                status: StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY),
-                message: format!("DeepSeek upstream returned HTTP {status_code}: {body}"),
-            };
+            if status_code == 429 {
+                let mut upstream = upstream;
+                let body =
+                    crate::infra::http::read_response_body_limited(&mut upstream, 1024 * 1024)
+                        .await
+                        .unwrap_or_default();
+                maybe_mark_upstream_rate_limited(
+                    &state,
+                    &execution,
+                    status,
+                    &response_headers,
+                    &body,
+                    None,
+                    None,
+                )
+                .await;
+            }
+            let error = deepseek_upstream_error_to_proxy_error(DeepSeekUpstreamError::Upstream {
+                operation: "completion",
+                status_code,
+                message: "request rejected".into(),
+            });
             generation.fail(&error).await;
             return Err(error);
         }
@@ -29207,6 +29209,45 @@ async fn forward_claude_deepseek_metered(
 
 /// DeepSeek Web is Claude-native. Codex Responses/Chat routes are bridged through
 /// the generic adapter; remote compaction and every other route stay unsupported.
+pub(crate) fn canonical_deepseek_request(
+    execution: &ProviderExecution,
+    stored: &StoredProvider,
+    route: ProxyRoute,
+    body: Bytes,
+) -> Result<adapters::AdapterRequest, ProxyError> {
+    let bridge = deepseek_downstream_bridge(route, stored)?;
+    let mut runtime_request = match bridge.as_ref() {
+        None => {
+            let (body, model_selection) =
+                adapters::apply_provider_model_routing(body, stored, ProxyRoute::ClaudeMessages);
+            adapters::AdapterRequest {
+                body,
+                upstream_endpoint: None,
+                upstream_headers: Vec::new(),
+                model: model_selection
+                    .actual_model
+                    .clone()
+                    .or_else(|| model_selection.requested_model.clone()),
+                requested_model: model_selection.requested_model.clone(),
+                actual_model: model_selection.actual_model.clone(),
+                actual_model_source: model_selection.actual_model_source.clone(),
+                gemini_action: None,
+                stream_requested: false,
+                upstream_stream_requested: false,
+                downstream_include_usage: false,
+                custom_tool_names: Default::default(),
+                responses_tool_context: Default::default(),
+                claude_tool_name_map: Default::default(),
+            }
+        }
+        // The generic adapter converts Codex Responses/Chat into the canonical
+        // Claude Messages body and applies the Provider model routing on the way.
+        Some(adapter) => adapter.transform_request_for_route(body, stored, route, None)?,
+    };
+    execution.enforce_model_policy(&mut runtime_request)?;
+    Ok(runtime_request)
+}
+
 fn deepseek_downstream_bridge(
     route: ProxyRoute,
     stored: &StoredProvider,
@@ -29353,6 +29394,24 @@ impl Drop for DeepSeekGenerationLog {
 
 fn deepseek_upstream_error_to_proxy_error(error: DeepSeekUpstreamError) -> ProxyError {
     match error {
+        DeepSeekUpstreamError::CredentialInvalid { operation } => {
+            ProxyError::deepseek_credential_invalid(operation, "40003")
+        }
+        DeepSeekUpstreamError::Upstream {
+            operation,
+            status_code: 401,
+            ..
+        } => ProxyError::deepseek_credential_invalid(operation, "HTTP 401"),
+        DeepSeekUpstreamError::Upstream {
+            operation,
+            status_code: 403,
+            ..
+        } => ProxyError {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!(
+                "deepseek_access_denied: DeepSeek {operation} denied access (HTTP 403)"
+            ),
+        },
         DeepSeekUpstreamError::RuntimeCapacity => ProxyError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message:
@@ -49938,6 +49997,19 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
 
     #[test]
     fn deepseek_upstream_errors_map_to_proxy_status_codes() {
+        for (status_code, code) in [
+            (401, "deepseek_credential_invalid"),
+            (403, "deepseek_access_denied"),
+        ] {
+            let error = deepseek_upstream_error_to_proxy_error(DeepSeekUpstreamError::Upstream {
+                operation: "create_session",
+                status_code,
+                message: "sensitive".into(),
+            });
+            assert_eq!(error.error_code(), code);
+            assert!(!error.retryable());
+            assert!(!error.client_message().contains("sensitive"));
+        }
         assert_eq!(
             deepseek_upstream_error_to_proxy_error(DeepSeekUpstreamError::PowCapacity).status,
             StatusCode::SERVICE_UNAVAILABLE
@@ -49969,7 +50041,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
                 message: "expired".to_string(),
             })
             .status,
-            StatusCode::UNAUTHORIZED
+            StatusCode::BAD_GATEWAY
         );
     }
 
@@ -49981,6 +50053,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         EmptyAlways,
         RebuildCachedSession,
         UnauthorizedCachedSession,
+        InvalidCredential,
         Generation(DeepSeekFixtureEnd),
     }
 
@@ -50034,6 +50107,9 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
                             .session_requests
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                             + 1;
+                        if matches!(mode,DeepSeekSessionFixtureMode::InvalidCredential) {
+                            return axum::Json(json!({"code":40003,"msg":"secret-echo","data":{"biz_code":0}}));
+                        }
                         axum::Json(json!({
                             "code":0,
                             "data":{"biz_code":0,"biz_data":{"id":format!("deepseek-session-{index}")}}
@@ -50299,7 +50375,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         )
         .await
         .unwrap_err();
-        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
         assert_eq!(
             observations
                 .session_requests

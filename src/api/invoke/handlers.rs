@@ -3581,6 +3581,191 @@ pub(in crate::api) fn account_authenticated_at(account: &Account) -> i64 {
     account.quota_refreshed_at.unwrap_or(0)
 }
 
+pub(in crate::api) async fn web_deepseek_credential(
+    state: &ServerState,
+    args: &Value,
+    verify_only: bool,
+) -> Result<Value, ApiError> {
+    let client =
+        crate::clients::deepseek::DeepSeekWebClient::with_http_client(state.http_client().await);
+    check_and_save_deepseek_credential(state, args, verify_only, &client).await
+}
+
+pub(in crate::api) async fn check_and_save_deepseek_credential(
+    state: &ServerState,
+    args: &Value,
+    verify_only: bool,
+    client: &crate::clients::deepseek::DeepSeekWebClient,
+) -> Result<Value, ApiError> {
+    use crate::clients::deepseek::client::DeepSeekClientError;
+    use crate::domain::accounts::managers::{
+        manager_for, normalize_deepseek_token, AccountManager,
+    };
+    if state.credential_persistence_degraded() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Account storage unavailable",
+        ));
+    }
+    let kind = ProviderType::DeepSeekAccount;
+    let id = web_optional_string_any(args, &["accountId"]);
+    let previous = if let Some(id) = id.as_deref() {
+        let store = state.accounts.read().await;
+        let account = store
+            .find_for_provider(kind, Some(id))
+            .ok_or_else(|| ApiError::not_found("DeepSeek account not found"))?;
+        Some((account.clone(), store.account_incarnation(id)))
+    } else {
+        None
+    };
+    let check_current = |store: &AccountStore| -> Result<(), ApiError> {
+        if let Some((old, incarnation)) = &previous {
+            if store.account_incarnation(&old.id) != *incarnation
+                || !store
+                    .find_for_provider(kind, Some(&old.id))
+                    .is_some_and(|a| {
+                        a.auth_identity_generation == old.auth_identity_generation
+                            && a.token_refresh_generation == old.token_refresh_generation
+                    })
+            {
+                return Err(ApiError::bad_request(
+                    "DeepSeek account changed during verification",
+                ));
+            }
+        }
+        Ok(())
+    };
+    let raw = if verify_only {
+        previous
+            .as_ref()
+            .and_then(|(account, _)| account.access_token.clone())
+            .ok_or_else(|| ApiError::bad_request("DeepSeek token missing"))?
+    } else {
+        ["accessToken", "access_token", "token"]
+            .iter()
+            .find_map(|key| args[*key].as_str())
+            .ok_or_else(|| ApiError::bad_request("DeepSeek token missing"))?
+            .to_owned()
+    };
+    let token = normalize_deepseek_token(&raw).map_err(ApiError::bad_request)?;
+    let wrapped = token != raw;
+    let verify =
+        verify_only || previous.is_some() || web_optional_bool(args, &["verify"]).unwrap_or(false);
+    if verify {
+        let status = match client.verify_token(&token).await {
+            Ok(()) => "valid",
+            Err(error) if error.is_authentication_failure() => "invalid",
+            Err(
+                DeepSeekClientError::WafChallenge { .. }
+                | DeepSeekClientError::Upstream {
+                    status_code: 403, ..
+                },
+            ) => "blocked",
+            Err(DeepSeekClientError::Network { .. }) => "network_error",
+            Err(_) => "unknown",
+        };
+        if verify_only {
+            let store = state.accounts.read().await;
+            check_current(&store)?;
+            return Ok(json!({"status":status,"checkedAt":now_ms(),"needsNormalization":wrapped}));
+        }
+        if status != "valid" {
+            return Err(ApiError::bad_request(format!(
+                "DeepSeek verification failed ({status}). Credentials unchanged."
+            )));
+        }
+    }
+    let email = match &previous {
+        Some((old, _)) => old.email.clone(),
+        None => web_optional_string_any(args, &["email", "mobile", "identifier"]),
+    };
+    let input = UpsertAccountInput {
+        id,
+        provider_type: kind,
+        email,
+        access_token: Some(token),
+        refresh_token: None,
+        id_token: None,
+        token_type: Some("Bearer".to_string()),
+        api_key: None,
+        extra_headers: None,
+        scopes: Vec::new(),
+        profile: Some(json!({ "source": "deepseek_access_token_import" })),
+        raw: Some(json!({
+            "source": "deepseek_access_token_import",
+            "importedAtMs": now_ms(),
+        })),
+        subscription_level: None,
+        entitlement_status: None,
+        quota_percent: None,
+        quota: None,
+        quota_refreshed_at: None,
+        quota_next_refresh_at: None,
+        expires_at: None,
+        rate_limited_until: None,
+        last_refresh_error: None,
+    };
+
+    let guard = state.lock_managed_auth_operations().await;
+    let account = state
+        .try_mutate_accounts_immediate(|store| {
+            check_current(store)?;
+            manager_for(kind)
+                .finish_login(store, input)
+                .map_err(ApiError::bad_request)
+        })
+        .await
+        .map_err(map_account_write_error)??;
+    drop(guard);
+    if previous.is_some() {
+        let state = state.clone();
+        let id = account.id.clone();
+        tokio::spawn(async move {
+            use crate::api::provider_health_scheduler::{
+                probe_provider_and_record, project_recorded_probe_to_active_shares,
+                ProviderProbeTarget,
+            };
+            let providers: Vec<_> = state
+                .providers
+                .read()
+                .await
+                .providers
+                .iter()
+                .filter(|p| {
+                    crate::domain::providers::runtime::managed_account_binding_with_generation(p)
+                        == Some((kind, id.as_str(), account.auth_identity_generation))
+                })
+                .cloned()
+                .collect();
+            let config = web_provider_health_check_config(&state).await;
+            for provider in providers {
+                if let Ok(probe) = probe_provider_and_record(
+                    &state,
+                    &provider,
+                    &config,
+                    "tokenswitch-manual",
+                    ProviderProbeTarget::TestModel,
+                )
+                .await
+                {
+                    let _ = project_recorded_probe_to_active_shares(
+                        &state,
+                        &provider,
+                        &probe,
+                        "tokenswitch-manual",
+                    )
+                    .await;
+                }
+            }
+        });
+    }
+    let accounts = state.accounts.read().await;
+    Ok(deepseek_account_json(
+        &account,
+        managed_auth_default_account_id(&accounts, kind),
+    ))
+}
+
 pub(in crate::api) fn deepseek_account_status_json(accounts: &AccountStore) -> Value {
     let matching = accounts
         .accounts

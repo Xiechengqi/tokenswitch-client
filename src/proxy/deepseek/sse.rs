@@ -18,6 +18,7 @@ pub(crate) enum DeepSeekDelta {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeepSeekStreamError {
+    CredentialInvalid,
     UserMuted {
         mute_until: Option<i64>,
         message: String,
@@ -33,6 +34,9 @@ pub(crate) enum DeepSeekStreamError {
 impl std::fmt::Display for DeepSeekStreamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::CredentialInvalid => {
+                write!(f, "DeepSeek completion rejected the Web credential (40003)")
+            }
             Self::UserMuted {
                 mute_until: Some(until),
                 message,
@@ -486,6 +490,9 @@ fn detect_json_mute_or_error(value: &Value) -> Option<DeepSeekStreamError> {
         .or_else(|| value.get("msg"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    if value["code"].as_i64() == Some(40003) || biz_code == Some(40003) {
+        return Some(DeepSeekStreamError::CredentialInvalid);
+    }
     if biz_code == Some(5) || biz_msg.to_ascii_lowercase().contains("mute") {
         let mute_until = value
             .pointer("/data/biz_data/mute_until")
@@ -645,6 +652,19 @@ mod tests {
             .consume_line(r#"data: {"p":"response/status","v":"FINISHED"}"#)
             .unwrap();
         assert!(decoder.finish().is_ok());
+    }
+
+    #[test]
+    fn deepseek_detects_credential_rejection_in_json_and_sse() {
+        for line in [
+            r#"{"code":40003}"#,
+            r#"data: {"code":0,"data":{"biz_code":40003}}"#,
+        ] {
+            assert!(matches!(
+                DeepSeekSseDecoder::new(false).consume_line(line),
+                Err(DeepSeekStreamError::CredentialInvalid)
+            ));
+        }
     }
 
     #[test]

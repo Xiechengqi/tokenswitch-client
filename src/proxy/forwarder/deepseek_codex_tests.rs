@@ -80,6 +80,36 @@ async fn deepseek_codex_forward(
 }
 
 #[tokio::test]
+async fn deepseek_rejected_token_records_bound_route_and_never_generates() {
+    use std::sync::atomic::Ordering;
+    let name = "deepseek-rejected-token";
+    let (state, id, observed, server) =
+        deepseek_codex_fixture_with_mode(name, DeepSeekSessionFixtureMode::InvalidCredential).await;
+    let error = deepseek_codex_forward(
+        &state,
+        &id,
+        name,
+        ProxyRoute::CodexResponses,
+        json!({"model":"deepseek-v4-pro","input":"hello"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(error.error_code(), "deepseek_credential_invalid");
+    assert!(!error.retryable());
+    assert!(!error.client_message().contains("secret-echo"));
+    assert_eq!(observed.session_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.pow_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(observed.completion_requests.load(Ordering::SeqCst), 0);
+    let usage = state.usage.read().await;
+    assert_eq!(usage.logs.len(), 1);
+    assert_eq!(usage.logs[0].provider_id, id);
+    assert!(usage.logs[0].model.is_some());
+    assert_eq!(usage.logs[0].status_code, 502);
+    server.abort();
+}
+
+#[tokio::test]
 async fn deepseek_codex_responses_bridge_non_stream_and_stream() {
     let name = "deepseek-codex-responses";
     let (state, provider_id, observed, server) = deepseek_codex_fixture(name).await;

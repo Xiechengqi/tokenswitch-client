@@ -877,6 +877,17 @@
     "waitingForBrowser": "請開啟下方授權連結並完成登入..."
   },
   "deepseekAccount": {
+    "verify": "驗證憑據",
+    "update": "更新憑據",
+    "verifySave": "驗證並儲存",
+    "unverified": "本頁尚未驗證",
+    "valid": "憑據有效",
+    "invalid": "憑據無效，請更新 Web Token",
+    "blocked": "上游存取受限",
+    "network_error": "網路驗證失敗",
+    "unknown": "無法確認憑據狀態",
+    "normalize": "請更新為原始 Token",
+    "tokenHint": "登入 chat.deepseek.com，複製聊天請求的 Authorization 值或 localStorage Token JSON。請勿使用 API Key 或 Cookie。更新後會重新測試綁定的供應商。",
     "accessToken": "Access Token",
     "accessTokenPlaceholder": "貼上 DeepSeek access token",
     "authStatus": "DeepSeek 帳號",

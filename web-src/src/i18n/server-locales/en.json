@@ -877,6 +877,17 @@
     "waitingForBrowser": "Open the authorization link below and complete sign-in..."
   },
   "deepseekAccount": {
+    "verify": "Verify",
+    "update": "Update token",
+    "verifySave": "Verify and save",
+    "unverified": "Not checked on this page",
+    "valid": "Valid credential",
+    "invalid": "Invalid credential. Update Web token.",
+    "blocked": "Access blocked",
+    "network_error": "Network check failed",
+    "unknown": "Unknown verification status",
+    "normalize": "Replace the wrapped credential with the raw token",
+    "tokenHint": "Sign in to chat.deepseek.com and copy the chat request Authorization value or localStorage token JSON. Avoid API keys and cookies. Updates retest linked providers.",
     "accessToken": "Access token",
     "accessTokenPlaceholder": "Paste the DeepSeek access token",
     "authStatus": "DeepSeek account",

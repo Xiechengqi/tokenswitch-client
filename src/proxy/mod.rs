@@ -103,6 +103,7 @@ pub(crate) mod web_session_runtime;
 
 use serde_json::Value;
 
+pub(crate) use forwarder::canonical_deepseek_request;
 pub(crate) use forwarder::fetch_codex_model_menu_manifest;
 pub use forwarder::forward;
 pub(crate) use forwarder::forward_admitted_responses_ws;
@@ -636,7 +637,23 @@ impl ProxyError {
             .unwrap_or(&self.message)
     }
 
+    pub(crate) fn deepseek_credential_invalid(operation: &str, reason: &str) -> Self {
+        Self {
+            status: axum::http::StatusCode::BAD_GATEWAY,
+            message: format!("deepseek_credential_invalid: DeepSeek {operation} ({reason}). Ask the provider administrator to update the DeepSeek Web access token."),
+        }
+    }
+
     pub fn error_code(&self) -> &'static str {
+        for code in ["deepseek_credential_invalid", "deepseek_access_denied"] {
+            if self
+                .message_without_retry_metadata()
+                .strip_prefix(code)
+                .is_some_and(|rest| rest.starts_with(": "))
+            {
+                return code;
+            }
+        }
         if self.status == axum::http::StatusCode::PAYLOAD_TOO_LARGE
             && self.message.contains("negotiated upstream limit")
         {
@@ -852,6 +869,7 @@ impl ProxyError {
             return false;
         }
         match self.error_code() {
+            "deepseek_credential_invalid" | "deepseek_access_denied" => return false,
             "value_quota_busy" => return true,
             // Only transient storage contention (with Retry-After) retries.
             "quota_unavailable" => return self.retry_after_seconds().is_some(),

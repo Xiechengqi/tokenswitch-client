@@ -2819,10 +2819,17 @@ async fn test_deepseek_provider_inner(
     requested_stream: bool,
 ) -> Result<TestProviderResponse, ApiError> {
     let stored = execution.runtime_stored_view();
+    let route = match stored.app {
+        AppKind::Claude => proxy::ProxyRoute::ClaudeMessages,
+        AppKind::Codex => proxy::ProxyRoute::CodexResponses,
+        AppKind::Gemini => {
+            return Err(ApiError::bad_request(
+                "DeepSeek Web does not support Gemini",
+            ))
+        }
+    };
     let (account_id, expected_generation) = match execution.managed_account_identity_target() {
-        Some((ProviderType::DeepSeekAccount, account_id, expected_generation))
-            if stored.app == AppKind::Claude =>
-        {
+        Some((ProviderType::DeepSeekAccount, account_id, expected_generation)) => {
             (account_id.to_string(), expected_generation)
         }
         _ => {
@@ -2847,18 +2854,24 @@ async fn test_deepseek_provider_inner(
     let account = accounts.accounts.iter().find(|account| {
         account.id == account_id && account.provider_type == ProviderType::DeepSeekAccount
     });
-    let account_ready = account.is_some_and(|account| {
-        account.auth_identity_generation == expected_generation
-            && account
-                .access_token
+    let problem = match account {
+        None => Some("DeepSeek managed Account not found"),
+        Some(a) if a.auth_identity_generation != expected_generation => {
+            Some("DeepSeek Account identity changed; rebind the Provider")
+        }
+        Some(a)
+            if a.access_token
                 .as_deref()
-                .map(str::trim)
-                .is_some_and(|token| !token.is_empty())
-    });
-    if !account_ready {
-        let message =
-            "DeepSeek managed Account binding changed or its imported bearer token is unavailable"
-                .to_string();
+                .unwrap_or_default()
+                .trim()
+                .is_empty() =>
+        {
+            Some("DeepSeek Account access token is missing")
+        }
+        _ => None,
+    };
+    if let Some(problem) = problem {
+        let message = problem.to_string();
         return Ok(deepseek_provider_test_response(
             &execution,
             &model,
@@ -2888,24 +2901,6 @@ async fn test_deepseek_provider_inner(
         ));
     }
 
-    let deepseek_model = match crate::proxy::deepseek::resolve_model(&model) {
-        Ok(model) => model,
-        Err(error) => {
-            let message = redact_provider_test_error(&error.message);
-            return Ok(deepseek_provider_test_response(
-                &execution,
-                &model,
-                requested_stream,
-                false,
-                None,
-                None,
-                None,
-                Some(message.clone()),
-                ProviderOperationOutcome::InvalidConfig,
-                message,
-            ));
-        }
-    };
     let body = provider_test_body(
         stored.app,
         &stored,
@@ -2913,9 +2908,17 @@ async fn test_deepseek_provider_inner(
         query.test_prompt.as_deref().unwrap_or("ping"),
         requested_stream,
     );
-    let request_body: Value = serde_json::from_str(&body).map_err(ApiError::internal)?;
-    let prepared = match crate::proxy::deepseek::prepare_request(&request_body, &deepseek_model) {
-        Ok(prepared) => prepared,
+    let prepare = || {
+        let request = proxy::canonical_deepseek_request(&execution, &stored, route, body.into())?;
+        let canonical: Value = serde_json::from_slice(&request.body)
+            .map_err(|_| proxy::ProxyError::bad_request("Invalid DeepSeek probe body"))?;
+        let resolved =
+            proxy::deepseek::resolve_model(canonical["model"].as_str().unwrap_or_default())?;
+        let prepared = proxy::deepseek::prepare_request(&canonical, &resolved)?;
+        Ok::<_, proxy::ProxyError>((resolved, prepared))
+    };
+    let (deepseek_model, prepared) = match prepare() {
+        Ok(result) => result,
         Err(error) => {
             let message = redact_provider_test_error(&error.message);
             return Ok(deepseek_provider_test_response(
@@ -3066,13 +3069,12 @@ async fn test_deepseek_provider_inner(
     };
 
     if !(200..=299).contains(&status) {
-        let detail = redact_provider_test_error(&String::from_utf8_lossy(&response_body));
-        let message = if detail.trim().is_empty() {
-            format!("DeepSeek provider returned HTTP {status}")
-        } else {
-            detail
-        };
-        let outcome = provider_test_outcome(true, Some(status), Some(&message));
+        let (outcome, _, message) =
+            deepseek_provider_test_upstream_error(crate::state::DeepSeekUpstreamError::Upstream {
+                operation: "completion",
+                status_code: status,
+                message: "request rejected".into(),
+            });
         return Ok(deepseek_provider_test_response(
             &execution,
             &model,
@@ -3099,11 +3101,18 @@ async fn test_deepseek_provider_inner(
         })
         .err()
         .map(|error| redact_provider_test_error(&error.message));
-    let outcome = provider_test_outcome(true, Some(status), network_error.as_deref());
+    let outcome = if network_error
+        .as_deref()
+        .is_some_and(|msg| msg.starts_with("deepseek_credential_invalid"))
+    {
+        ProviderOperationOutcome::Auth
+    } else {
+        provider_test_outcome(true, Some(status), network_error.as_deref())
+    };
     let message = network_error.clone().unwrap_or_else(|| {
         "configuration check passed; DeepSeek native session, PoW, terminal stream, and bound Account network/model call executed".to_string()
     });
-    Ok(deepseek_provider_test_response(
+    let mut result = deepseek_provider_test_response(
         &execution,
         &model,
         requested_stream,
@@ -3114,7 +3123,11 @@ async fn test_deepseek_provider_inner(
         network_error,
         outcome,
         message,
-    ))
+    );
+    if result.ok {
+        result.actual_model = Some(deepseek_model);
+    }
+    Ok(result)
 }
 
 fn deepseek_provider_test_upstream_error(
@@ -3122,6 +3135,21 @@ fn deepseek_provider_test_upstream_error(
 ) -> (ProviderOperationOutcome, Option<u16>, String) {
     use crate::state::DeepSeekUpstreamError;
     let (outcome, status, message) = match error {
+        DeepSeekUpstreamError::CredentialInvalid { operation } => (
+            ProviderOperationOutcome::Auth,
+            None,
+            format!("deepseek_credential_invalid: {operation} (40003). Update the DeepSeek Web access token."),
+        ),
+        DeepSeekUpstreamError::Upstream { operation, status_code: 401, .. } => (
+            ProviderOperationOutcome::Auth,
+            Some(401),
+            format!("deepseek_credential_invalid: {operation} (HTTP 401). Update the DeepSeek Web access token."),
+        ),
+        DeepSeekUpstreamError::Upstream { operation, status_code: 403, .. } => (
+            ProviderOperationOutcome::Auth,
+            Some(403),
+            format!("deepseek_access_denied: {operation} (HTTP 403). Check upstream access."),
+        ),
         DeepSeekUpstreamError::RuntimeCapacity => (
             ProviderOperationOutcome::Upstream,
             Some(503),
@@ -7984,6 +8012,13 @@ mod tests {
         state: &ServerState,
         test_api_base: Option<String>,
     ) -> proxy::provider_ops::ProviderExecution {
+        install_deepseek_probe(state, AppKind::Claude, test_api_base).await
+    }
+    async fn install_deepseek_probe(
+        state: &ServerState,
+        app: AppKind,
+        test_api_base: Option<String>,
+    ) -> proxy::provider_ops::ProviderExecution {
         state
             .mutate_accounts_immediate(move |accounts| {
                 accounts.upsert(
@@ -8010,7 +8045,7 @@ mod tests {
             .await
             .unwrap();
         let stored = StoredProvider {
-            app: AppKind::Claude,
+            app,
             provider: Provider {
                 id: "deepseek-provider-test".to_string(),
                 name: "DeepSeek Provider test".to_string(),
@@ -8037,8 +8072,11 @@ mod tests {
             provider_type_id: "deepseek_account".to_string(),
             resource: crate::domain::providers::store::ProviderResourceMetadata {
                 profile_id: Some(
-                    crate::domain::providers::registry::ProfileId::parse("claude.deepseek_account")
-                        .unwrap(),
+                    crate::domain::providers::registry::ProfileId::parse(&format!(
+                        "{}.deepseek_account",
+                        app.as_str()
+                    ))
+                    .unwrap(),
                 ),
                 profile_schema_revision: Some(1),
                 revision: 3,
@@ -8256,7 +8294,151 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deepseek_verified_update_preserves_binding_and_rejected_update_preserves_token() {
+        let state = provider_api_test_state("deepseek-credential-update");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = crate::clients::deepseek::DeepSeekWebClient::with_api_base(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ));
+        let server = tokio::spawn(async move {
+            let router = axum::Router::new().route(
+                "/api/v0/chat_session/create",
+                axum::routing::post(|headers: axum::http::HeaderMap| async move {
+                    if headers["authorization"] == "Bearer rejected" {
+                        axum::Json(json!({"code":40003,"msg":"INVALID_TOKEN"}))
+                    } else {
+                        axum::Json(json!({"code":0,"data":{"biz_data":{"id":"temporary"}}}))
+                    }
+                }),
+            );
+            axum::serve(listener, router).await.unwrap();
+        });
+        let add = check_and_save_deepseek_credential(
+            &state,
+            &json!({"identifier":"test","accessToken":"Bearer original","verify":true}),
+            false,
+            &client,
+        )
+        .await
+        .unwrap();
+        let id = add["id"].as_str().unwrap();
+        assert!(!add.to_string().contains("original"));
+        let before = state
+            .accounts_snapshot()
+            .await
+            .find_for_provider(ProviderType::DeepSeekAccount, Some(id))
+            .unwrap()
+            .clone();
+        assert_eq!(before.access_token.as_deref(), Some("original"));
+        assert!(check_and_save_deepseek_credential(
+            &state,
+            &json!({"accountId":id,"accessToken":"rejected"}),
+            false,
+            &client
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            state
+                .accounts_snapshot()
+                .await
+                .find_for_provider(ProviderType::DeepSeekAccount, Some(id))
+                .unwrap()
+                .access_token,
+            before.access_token
+        );
+        let updated = check_and_save_deepseek_credential(
+            &state,
+            &json!({"accountId":id,"accessToken":r#"{"value":"replacement","__version":"0"}"#}),
+            false,
+            &client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["id"], id);
+        let store = state.accounts_snapshot().await;
+        let after = store
+            .find_for_provider(ProviderType::DeepSeekAccount, Some(id))
+            .unwrap();
+        assert_eq!(
+            after.auth_identity_generation,
+            before.auth_identity_generation
+        );
+        assert!(after.token_refresh_generation > before.token_refresh_generation);
+        assert_eq!(after.access_token.as_deref(), Some("replacement"));
+        let status =
+            check_and_save_deepseek_credential(&state, &json!({"accountId":id}), true, &client)
+                .await
+                .unwrap();
+        assert_eq!(status["status"], "valid");
+        assert!(!status.to_string().contains("replacement"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deepseek_codex_probe_reports_auth_after_dry_run_and_rejects_invalid_token() {
+        use crate::api::provider_health_scheduler::{
+            probe_provider_and_record, ProviderProbeTarget,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let router = axum::Router::new().route(
+                "/api/v0/chat_session/create",
+                axum::routing::post(|| async {
+                    axum::Json(json!({"code":40003,"msg":"credential-echo"}))
+                }),
+            );
+            axum::serve(listener, router).await.unwrap();
+        });
+        let state = provider_api_test_state("deepseek-codex-invalid");
+        let execution = install_deepseek_probe(&state, AppKind::Codex, Some(base)).await;
+        let stored = execution.runtime_stored_view();
+        let dry = test_provider_inner(
+            &state,
+            execution,
+            &TestProviderQuery {
+                app: AppKind::Codex,
+                network: Some(false),
+                timeout_ms: None,
+                model: Some("deepseek-v4-flash".into()),
+                test_prompt: None,
+                stream: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(dry.ok, "{}", dry.message);
+        assert!(!dry.network_checked);
+        let probe = probe_provider_and_record(
+            &state,
+            &stored,
+            &Default::default(),
+            "tokenswitch-manual",
+            ProviderProbeTarget::TestModel,
+        )
+        .await
+        .unwrap();
+        assert!(!probe.result.success);
+        assert_eq!(
+            probe.result.error_category.as_deref(),
+            Some("auth"),
+            "{}",
+            probe.result.message
+        );
+        assert!(probe.result.message.contains("40003"));
+        assert!(!probe.result.message.contains("credential-echo"));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn deepseek_provider_network_test_executes_native_chain_on_bound_account() {
+        probe_deepseek_network(AppKind::Claude).await;
+        probe_deepseek_network(AppKind::Codex).await;
+    }
+
+    async fn probe_deepseek_network(kind: AppKind) {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -8380,14 +8562,13 @@ mod tests {
         let state = provider_api_test_state("deepseek-native-network-test");
         let config_dir = state.config_dir.clone();
         let execution =
-            install_deepseek_provider_test_execution(&state, Some(format!("http://{address}")))
-                .await;
+            install_deepseek_probe(&state, kind, Some(format!("http://{address}"))).await;
 
         let response = test_provider_inner(
             &state,
             execution,
             &TestProviderQuery {
-                app: AppKind::Claude,
+                app: kind,
                 network: Some(true),
                 timeout_ms: Some(5_000),
                 model: Some("deepseek-v4-flash".to_string()),

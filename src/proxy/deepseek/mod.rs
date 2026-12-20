@@ -449,6 +449,9 @@ pub fn estimate_tokens(text: &str) -> u32 {
 
 fn stream_error_to_proxy_error(error: DeepSeekStreamError) -> ProxyError {
     match error {
+        DeepSeekStreamError::CredentialInvalid => {
+            ProxyError::deepseek_credential_invalid("completion", "40003")
+        }
         DeepSeekStreamError::UserMuted {
             mute_until,
             message,

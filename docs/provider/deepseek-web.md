@@ -5,7 +5,7 @@
 ## 凭据与固定身份
 
 - 每个 DeepSeek Web Provider 必须显式绑定一个 `deepseek_account` Account 及其 `authIdentityGeneration`。Claude Messages Surface 是 Native；Codex Responses/Chat 经 Anthropic Messages 桥接到同一 Native 链（compact 拒绝为 400）；Gemini 保持 unsupported。
-- 导入只接受一段原始 bearer access token，最大 16 KiB，不能包含空白、控制字符或完整的 `Bearer ` 前缀。`tokenType` 若存在只能是 `Bearer`。
+- 导入接受原始 Web Token、带一个 `Bearer ` 前缀的值，或仅含字符串 `value` 和可选 `__version` 的 localStorage JSON。输入上限 16 KiB，拒绝控制字符、重复字段、Cookie 和 `sk-` API Key。持久化前提取单个无空白的 Token。`tokenType` 若存在只能是 `Bearer`。
 - 导入拒绝 refresh token、ID token、API key、scope、extra headers，以及 `profile`/`raw` 中递归出现的 access token、Cookie、密码、session token 或其他 credential 字段。密码登录、浏览器 Cookie、自动刷新与替代凭据恢复均不存在。
 - token 只进入加密的 Account 存储；Provider 不保存副本。`deepseek_api` 的 Provider-owned key 不能创建或填充 DeepSeek Web Account，Web bearer 也不能转成 API Key。
 - Account identity 或 token generation 变化后，旧 Provider/runtime/session scope 立即失效；请求必须由管理员显式重绑或继续使用相同 Account 的新代际。
@@ -31,6 +31,21 @@
 - 多轮 prompt 保留 system/user/assistant 文本、thinking、search citation、声明工具及 nonce-bound tool call/result 关系；图片输入见下文 P3。
 - non-stream 与 stream 都解析 reviewed content、fragment、status 和 search-result 形态。一个响应必须有且只有一个合法 terminal；截断 EOF、坏 JSON、terminal 后数据、重复或矛盾 terminal 均失败关闭。工具请求在完整收集和校验后才向下游发布，提交后不允许透明重放。
 
+## 凭据验证与故障处理
+
+在账号中心登录对应的 DeepSeek Web 账号后，从 chat.deepseek.com 的聊天请求复制 Authorization 值。选择现有账号的“更新凭据”保留绑定。界面提交前用新凭据创建临时会话并尝试删除，不发送聊天内容。验证失败保留原值。验证期间检查账号实例、身份和 Token 代际，拒绝过期结果。更新成功后对绑定的 Provider 发起后台测试模型请求，可能消耗上游额度。验证结果和时间显示在当前页面，刷新后重新验证。
+
+旧版本保存的 JSON 包装值可先用“验证凭据”检查内部 Token。该操作不重写存储。出现包装提示时，用“更新凭据”重新提交。兼容导入命令允许新的离线导入，无在线验证的导入不证明上游接受凭据。
+
+| 现象 | 处理 |
+|---|---|
+| `deepseek_credential_invalid`，40003 或上游 HTTP 401 | 更新对应账号的 Web Token。无需替换 Router Share Key |
+| `deepseek_access_denied`，上游 HTTP 403 | 核对账号访问权限及网络出口。带 WAF 标志的响应单独处理 |
+| 绑定或身份代际错误 | 核对 Provider 绑定并显式重绑 |
+| 暂时无法连接 | 检查网络，保留原凭据 |
+
+Claude 与 Codex 探针共用真实请求的模型策略及 Messages 转换。账号检测只证明可以创建会话。测试模型还要求完整的模型响应。Router 连接测试另行验证签名 Share、隧道和下游协议。
+
 ## Provider test 与验收边界
 
 Provider test dry-run 只做本地检查：固定 origin、reviewed model、bearer-only materialization、Provider/Account binding 和 credential generation；不会联网。显式 network test 使用同一 Native session → PoW → completion → terminal 链，另设总 deadline 和 4 MiB 读取上限，结果以结构化 outcome 返回且错误脱敏。
@@ -49,7 +64,7 @@ Provider test dry-run 只做本地检查：固定 origin、reviewed model、bear
 
 ## R5 DS-01 PoW 取消与 CPU 工作准入（2026-11-10）
 
-`assets/contract/r5-deepseek.json` 冻结 OmniRoute 的 committed Web/session/PoW/stream 形状及十组本仓合同。本仓只支持 Claude 的固定 chat.deepseek.com、显式导入 Web bearer；过期需重导入，不自动借密码、Cookie、API key 或其他账号。工具仍是 nonce-bound 文本模拟，不标成 native。
+`assets/contract/r5-deepseek.json` 冻结 OmniRoute 的 committed Web/session/PoW/stream 形状及十组本仓合同。本仓通过 Claude 原生链及 Codex 桥接访问固定 chat.deepseek.com、显式导入 Web bearer；过期需重导入，不自动借密码、Cookie、API key 或其他账号。工具仍是 nonce-bound 文本模拟，不标成 native。
 
 资源复核发现原 blocking PoW 在调用方取消后继续搜索，且没有独立并发准入。两个反例先以原搜索循环分别证明取消/已过期本地 deadline 仍返回42。现每进程最多两个 worker，最多等待100ms准入，本地工作deadline至多10秒且受challenge既有expiry/skew窗口约束；取消在worker开始、每64次hash及生成header前检查。真实blocking closure一直持permit到退出，取消await不会早释许可或排入更多CPU任务。它是协作检查，不是OS抢占或硬实时上限。
 
@@ -95,3 +110,8 @@ Codex Web 请求沿用原有签名 Share 和 Messages 桥接。当 Share 开启 
 - 协议桥接完成后才提交可复用会话和成功状态。失败、取消仍按已产生的用量结算，未完成的上游会话退役。
 
 本地回归使用 `RUST_MIN_STACK=67108864 cargo test --locked --lib deepseek`。安装 OpenAI Python 和 JavaScript SDK、Codex CLI、Claude Code 后运行 `scripts/smoke/deepseek-compat.sh`。该脚本只连接本地测试服务，使用合成 Share 与模拟上游。真实 Router、Web bearer、模型及历史文件可用性单独验收。
+
+
+## 创建会话对照验收
+
+仅在具备授权测试账号时，从安全的进程环境读取 `DEEPSEEK_WEB_TOKEN`。单次执行 `DEEPSEEK_SESSION_PROFILE=A cargo test --locked --lib deepseek_live_session_profile -- --ignored`。A 使用当前 Android 请求，B 只切换为 Web 请求头，C 再切换为 target_path 请求体，D 额外携带独立 PoW。每次仅测试一个配置并尝试清理临时会话。先确认凭据有效，遇到认证拒绝停止并更新凭据。记录配置、时间和脱敏结果，不记录密钥、会话 ID 或 PoW。B、C、D 仅编入测试，未在真实环境证明需要切换时保留 A。
