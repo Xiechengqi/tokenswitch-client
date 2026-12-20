@@ -8072,7 +8072,7 @@ mod tests {
             provider_type_id: "deepseek_account".to_string(),
             resource: crate::domain::providers::store::ProviderResourceMetadata {
                 profile_id: Some(
-                    crate::domain::providers::registry::ProfileId::parse(&format!(
+                    crate::domain::providers::registry::ProfileId::parse(format!(
                         "{}.deepseek_account",
                         app.as_str()
                     ))
