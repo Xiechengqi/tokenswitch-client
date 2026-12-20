@@ -772,10 +772,13 @@ pub(super) struct RequestAdaptations {
     pub(super) effective_effort: Option<String>,
     pub(super) defaulted_verbosity: bool,
     pub(super) omitted_plain_reasoning: usize,
+    pub(super) omitted_cached_search: bool,
+    pub(super) adaptive: bool,
+    pub(super) omitted_updates: bool,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct FixedCodexModel<'a> {
+pub(super) struct FixedModel<'a> {
     pub(super) requested_model: Option<&'a str>,
 }
 
@@ -931,14 +934,14 @@ pub(super) fn prepare_for_model(
     requested: &Value,
     route: super::ProxyRoute,
     admitted: &catalog::ZenAdmission,
-    fixed_codex: Option<FixedCodexModel<'_>>,
+    fixed_model: Option<FixedModel<'_>>,
 ) -> Result<PreparedUpstream, super::ProxyError> {
     prepare_for_route_inner(
         requested,
         route,
         admitted.endpoint,
         Some(admitted),
-        fixed_codex,
+        fixed_model,
         validate_source_request(requested)?,
     )
 }
@@ -947,7 +950,7 @@ pub(super) fn prepare_validated(
     requested: &Value,
     route: super::ProxyRoute,
     admitted: &catalog::ZenAdmission,
-    fixed_codex: Option<FixedCodexModel<'_>>,
+    fixed_model: Option<FixedModel<'_>>,
     images: media::Images,
 ) -> Result<PreparedUpstream, super::ProxyError> {
     prepare_for_route_inner(
@@ -955,7 +958,7 @@ pub(super) fn prepare_validated(
         route,
         admitted.endpoint,
         Some(admitted),
-        fixed_codex,
+        fixed_model,
         images,
     )
 }
@@ -965,7 +968,7 @@ fn prepare_for_route_inner(
     route: super::ProxyRoute,
     endpoint: CatalogEndpoint,
     admitted: Option<&catalog::ZenAdmission>,
-    fixed_codex: Option<FixedCodexModel<'_>>,
+    fixed_model: Option<FixedModel<'_>>,
     images: media::Images,
 ) -> Result<PreparedUpstream, super::ProxyError> {
     images.authorize(requested["model"].as_str().unwrap_or_default(), admitted)?;
@@ -982,15 +985,15 @@ fn prepare_for_route_inner(
     // Controls are handled by this driver. In particular, a generic bridge
     // must not turn structured output into an extra prompt instruction.
     let mut bridge_request = requested.clone();
-    let (codex_exec, omitted_plain_reasoning) = match (route, admitted) {
+    let (codex_exec, omitted_plain_reasoning, omitted_cached_search) = match (route, admitted) {
         (super::ProxyRoute::ClaudeMessages, Some(admitted)) => {
             claude::prepare_bridge(&mut bridge_request, admitted)?;
-            (false, 0)
+            (false, 0, false)
         }
         (super::ProxyRoute::CodexResponses, Some(admitted)) => {
-            codex::prepare_bridge(&mut bridge_request, admitted, fixed_codex.is_some())?
+            codex::prepare_bridge(&mut bridge_request, admitted, fixed_model.is_some())?
         }
-        _ => (false, 0),
+        _ => (false, 0, false),
     };
     let control_source = if route == super::ProxyRoute::CodexResponses {
         &bridge_request
@@ -998,7 +1001,7 @@ fn prepare_for_route_inner(
         requested
     };
     let mapped_controls = admitted
-        .map(|admitted| controls::translate(control_source, route, admitted, fixed_codex))
+        .map(|admitted| controls::translate(control_source, route, admitted, fixed_model))
         .transpose()?;
     tool_history::validate(&bridge_request, route)?;
     if route == super::ProxyRoute::ClaudeMessages {
@@ -1043,7 +1046,7 @@ fn prepare_for_route_inner(
     if target == F::OpenAiChat
         && source == F::OpenAiResponses
         && admitted.is_some()
-        && (fixed_codex.is_some()
+        && (fixed_model.is_some()
             || requested
                 .pointer("/reasoning/context")
                 .is_some_and(|value| !value.is_null()))
@@ -1078,6 +1081,7 @@ fn prepare_for_route_inner(
         RequestAdaptations::default()
     };
     adaptations.omitted_plain_reasoning = omitted_plain_reasoning;
+    adaptations.omitted_cached_search = omitted_cached_search;
     let exec = if codex_exec {
         let name = response_tools
             .chat_name_for_response_function(codex::EXEC_NAME, Some(codex::EXEC_NAMESPACE));
@@ -1113,6 +1117,27 @@ fn prepare_for_route_inner(
         prepared.continuation = Some(converted);
     }
     Ok(prepared)
+}
+
+// Claude's updates are native progress messages, never raw Chat reasoning.
+// Strip at the presentation boundary, after validation, usage and timing.
+pub(super) fn omit_chat_reasoning(value: &mut Value, key: &str) {
+    for choice in value
+        .get_mut("choices")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(fields) = choice.get_mut(key).and_then(Value::as_object_mut) {
+            for name in crate::proxy::chat_reasoning::ALIASES
+                .iter()
+                .copied()
+                .chain(["thinking", "reasoning_details"])
+            {
+                fields.remove(name);
+            }
+        }
+    }
 }
 
 fn strip_client_transport_hints(value: &mut Value) {
@@ -1846,7 +1871,6 @@ mod validation;
 pub(super) use catalog::CatalogEndpoint;
 #[cfg(test)]
 pub(super) use catalog::ZenAdmission;
-pub(crate) use catalog::ZenCliConnections;
 #[cfg(test)]
 use catalog::{catalog_endpoint, catalog_free_status};
 #[cfg(test)]
@@ -1854,6 +1878,7 @@ pub(crate) use catalog::{
     clear_catalog, current_catalog, generation_allowed, lock_catalog_refresh_for_test,
     store_catalog, store_catalog_payload, store_stale_catalog_payload,
 };
+pub(crate) use catalog::{cli_effort, ZenCliConnections};
 pub use catalog::{refresh_model_catalog, CATALOG_PATH};
 #[cfg(test)]
 pub(crate) use lane::guard_loopback_cooldowns;

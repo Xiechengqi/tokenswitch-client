@@ -25,7 +25,12 @@ pub(super) fn prepare_bridge(
     request: &mut Value,
     admitted: &ZenAdmission,
 ) -> Result<(), ProxyError> {
-    if retain_thinking(request)? {
+    let retain = retain_thinking(request)?;
+    let adaptive_chat = admitted.endpoint.wire() == ZenWire::Chat
+        && request
+            .pointer("/thinking/type")
+            .is_some_and(|v| v == "adaptive");
+    if retain || adaptive_chat {
         let wire = admitted.endpoint.wire();
         let keep_chat_thinking = replay_chat_thinking(admitted);
         for (role, block) in message_blocks(request) {
@@ -35,8 +40,14 @@ pub(super) fn prepare_bridge(
                 Some("thinking")
                     if keep_chat_thinking
                         && role == "assistant"
-                        && plain_anthropic_thinking(block).is_some() => {}
-                Some("thinking" | "redacted_thinking") => {
+                        && plain_anthropic_thinking(block).is_some()
+                        && (!adaptive_chat
+                            || block.as_object().is_some_and(|obj| {
+                                obj.keys().all(|k| {
+                                    matches!(k.as_str(), "type" | "thinking" | "signature")
+                                })
+                            })) => {}
+                Some("thinking" | "redacted_thinking" | "encrypted_thinking") => {
                     return Err(ProxyError::bad_request(
                         "OpenCode Zen cannot retain this thinking history on the selected model/protocol; start a new Claude Code session with CLAUDE_CODE_DISABLE_THINKING=1",
                     ));

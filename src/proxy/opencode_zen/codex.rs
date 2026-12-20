@@ -25,13 +25,80 @@ pub(super) fn prepare_bridge(
     request: &mut Value,
     admitted: &ZenAdmission,
     fixed_model: bool,
-) -> Result<(bool, usize), ProxyError> {
+) -> Result<(bool, usize, bool), ProxyError> {
+    let search = fixed_model && omit_optional_cached_search(request, admitted)?;
     let omitted = scope_reasoning(request, admitted, fixed_model)?;
     let exec = normalize_exec_declaration(request, admitted)?;
     if exec {
         validate_exec_history(request)?;
     }
-    Ok((exec, omitted))
+    Ok((exec, omitted, search))
+}
+
+fn search_reference(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some(
+            "web_search"
+                | "web_search_preview"
+                | "web_search_call"
+                | "web_search_result"
+                | "web_search_call_output"
+                | "web_search_tool_result"
+                | "item_reference"
+                | "url_citation"
+        )
+    ) || item.get("annotations").is_some_and(|annotations| {
+        !annotations.is_null() && !annotations.as_array().is_some_and(Vec::is_empty)
+    })
+}
+
+// Codex 0.169 advertises cached search even on custom Responses providers.
+// Never emulate hosted search or discard a requirement, reference or history.
+fn omit_optional_cached_search(
+    request: &mut Value,
+    admitted: &ZenAdmission,
+) -> Result<bool, ProxyError> {
+    if admitted.endpoint.wire() != ZenWire::Chat
+        || request.get("tool_choice").is_some_and(|v| v != "auto")
+    {
+        return Ok(false);
+    }
+    let Some(tools) = request.get("tools").and_then(Value::as_array) else {
+        return Ok(false);
+    };
+    let cached = json!({"type":"web_search", "external_web_access":false});
+    let mut matches = tools
+        .iter()
+        .enumerate()
+        .filter(|(_, tool)| **tool == cached);
+    let Some((index, _)) = matches.next() else {
+        return Ok(false);
+    };
+    if matches.next().is_some()
+        || !tools.iter().any(|t| {
+            matches!(t["type"].as_str(), Some("function" | "custom"))
+                && super::tool_name(t).is_some_and(|n| !n.is_empty())
+        })
+        || response_input_items(request).iter().any(|item| {
+            search_reference(item)
+                || item["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(search_reference))
+        })
+    {
+        return Ok(false);
+    }
+    if admitted.stale {
+        return Err(catalog_unavailable());
+    }
+    if admitted.capabilities.tools != Some(true) {
+        return Ok(false);
+    }
+    request["tools"].as_array_mut().unwrap().remove(index);
+    // All remaining declarations, including namespaces and history, still
+    // pass the normal controls, identity and schema validation.
+    Ok(true)
 }
 
 fn reasoning_error(message: &str) -> ProxyError {

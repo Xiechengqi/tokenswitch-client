@@ -429,6 +429,16 @@ fn catalog_entries(
             continue;
         }
         let mut row = descriptor_entry(m, None, None);
+        if product == ProviderType::OpenCodeZen {
+            row.default_effort =
+                proxy::opencode_zen::cli_effort(&row.efforts, false).map(str::to_owned);
+            row.context = raw
+                .pointer("/upstreamDeclared/context_window")
+                .and_then(Value::as_u64);
+            row.output = raw
+                .pointer("/upstreamDeclared/max_output_tokens")
+                .and_then(Value::as_u64);
+        }
         if matches!(product, ProviderType::TraeRaw | ProviderType::TraeIntl) {
             row.tools = Some(
                 execution

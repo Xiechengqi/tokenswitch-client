@@ -923,6 +923,15 @@ impl ProxyError {
             ("unsupported parameter `background`", "background"),
             ("unsupported parameter `candidateCount`", "candidateCount"),
             ("unsupported parameter `stream`", "stream"),
+            ("unsupported parameter `thinking.type`", "thinking.type"),
+            (
+                "unsupported parameter `thinking.display`",
+                "thinking.display",
+            ),
+            (
+                "unsupported parameter `output_config.effort`",
+                "output_config.effort",
+            ),
             ("unsupported parameter `tools`", "tools"),
             ("unsupported parameter `tool_choice`", "tool_choice"),
             ("unsupported parameter `tools.strict`", "tools.strict"),

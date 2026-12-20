@@ -87,6 +87,11 @@ async fn opencode_zen_claude_cli_deferred_tools_cross_all_wires_and_both_modes()
                     assert_eq!(sent["stream"], true);
                     assert!(sent.get("metadata").is_none());
                     assert!(sent.get("context_management").is_none());
+                    if wire == zen::ZenWire::Chat {
+                        assert_eq!(sent["reasoning_effort"], "high");
+                        assert_eq!(sent["max_completion_tokens"], 32000);
+                        assert!(sent.get("thinking").is_none());
+                    }
                     let tools = sent["tools"].as_array().unwrap();
                     assert!(tools.iter().all(|tool| tool.get("defer_loading").is_none()));
                     let has_name = |tool: &Value, name: &str| tool["name"] == name || tool["function"]["name"] == name;
@@ -109,7 +114,7 @@ async fn opencode_zen_claude_cli_deferred_tools_cross_all_wires_and_both_modes()
                         }
                     }
                     let payload = match wire {
-                        zen::ZenWire::Chat => json!({"id":"chat_claude","model":"chat-free","choices":[{"index":0,"message":{"role":"assistant","content":"ZEN_CLAUDE_OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}),
+                        zen::ZenWire::Chat => json!({"id":"chat_claude","model":"chat-free","choices":[{"index":0,"message":{"role":"assistant","content":"ZEN_CLAUDE_OK","reasoning_content":"private-reasoning"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}),
                         zen::ZenWire::Responses => json!({"id":"resp_claude","object":"response","model":"chat-free","status":"completed","output":[{"id":"msg_claude","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ZEN_CLAUDE_OK","annotations":[]}]}],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}),
                         zen::ZenWire::Messages => json!({"id":"msg_claude","type":"message","model":"chat-free","role":"assistant","content":[{"type":"text","text":"ZEN_CLAUDE_OK"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}),
                     };
@@ -121,10 +126,16 @@ async fn opencode_zen_claude_cli_deferred_tools_cross_all_wires_and_both_modes()
             let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
             let mut request = fixture["request"].clone();
             request["stream"] = json!(stream);
+            if wire == zen::ZenWire::Chat {
+                request["thinking"] = json!({"type":"adaptive","display":"updates"});
+                request["max_tokens"] = json!(32000);
+                request["output_config"] = json!({"effort":"high"});
+            }
             request["context_management"] =
                 fixture["defaultControls"]["context_management"].clone();
             for follow_up in [false, true] {
                 let state = forwarder_test_state("zen-claude-cli");
+                state.audit_log().set_enabled(true);
                 if follow_up {
                     request["messages"].as_array_mut().unwrap().extend([
                         fixture["searchTurn"].clone(),
@@ -142,6 +153,7 @@ async fn opencode_zen_claude_cli_deferred_tools_cross_all_wires_and_both_modes()
                         upstream_model: "chat-free".into(),
                     };
                 let receipt = format!("zen-claude-{follow_up}");
+                state.register_audit_request(&receipt);
                 options.request_context.request_id = Some(receipt.clone());
                 zen::store_catalog_payload(&json!({"data":[{"id":"chat-free","type":"chat",
                     "limit":{"output":32000},"cost":{"text":{"input":{"price":0},"output":{"price":0}}},
@@ -156,6 +168,16 @@ async fn opencode_zen_claude_cli_deferred_tools_cross_all_wires_and_both_modes()
                 assert!(
                     text.contains("ZEN_CLAUDE_OK"),
                     "{protocol} {stream}: {text}"
+                );
+                assert!(!text.contains("private-reasoning") && !text.contains("signature"));
+                assert_eq!(
+                    state.take_audit_request_details(&receipt).upstream_status,
+                    Some(200)
+                );
+                assert_zen_control_audit(
+                    &state,
+                    &receipt,
+                    (wire == zen::ZenWire::Chat).then_some("native_updates_unavailable"),
                 );
                 if stream {
                     assert!(text.contains("message_stop"));
@@ -175,6 +197,20 @@ async fn opencode_zen_claude_cli_deferred_tools_cross_all_wires_and_both_modes()
             server.abort();
         }
     }
+}
+
+fn assert_zen_control_audit(state: &ServerState, id: &str, expected: Option<&str>) {
+    let events = state.audit_log().read_batch(None, 256).unwrap().events;
+    let reasons: Vec<_> = events
+        .iter()
+        .filter(|e| e.event == "inference.controls.adapted" && e.request_id.as_deref() == Some(id))
+        .map(|e| {
+            assert_eq!(e.provider_type.as_deref(), Some("opencode_zen"));
+            assert!(e.upstream_status.is_none());
+            e.outcome.as_deref().unwrap()
+        })
+        .collect();
+    assert_eq!(reasons, expected.as_slice());
 }
 
 fn zen_fixture_sse(payload: Value, wire: super::super::opencode_zen::ZenWire) -> Response {
@@ -653,6 +689,8 @@ async fn zen_check_continuation_usage(cut_second: bool) {
 async fn opencode_zen_loopback_rate_limit_is_not_replayed_or_leaked() {
     let _lock = super::super::opencode_zen::CATALOG_TEST_LOCK.lock().await;
     let state = forwarder_test_state("zen-quota");
+    state.register_audit_request("zen-receipt");
+    state.register_audit_request("zen-second-receipt");
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = calls.clone();
     let router = axum::Router::new().fallback(axum::routing::post(move || {
@@ -687,6 +725,12 @@ async fn opencode_zen_loopback_rate_limit_is_not_replayed_or_leaked() {
     assert!(error.message.contains("safe-123"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(error.retry_after_seconds(), Some(3));
+    assert_eq!(
+        state
+            .take_audit_request_details("zen-receipt")
+            .upstream_status,
+        Some(429)
+    );
     let mut second_request =
         zen_test_options(&state, json!({"model":"chat-free","messages":[]})).await;
     second_request.request_context.request_id = Some("zen-second-receipt".into());
@@ -699,6 +743,12 @@ async fn opencode_zen_loopback_rate_limit_is_not_replayed_or_leaked() {
         429
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        state
+            .take_audit_request_details("zen-second-receipt")
+            .upstream_status,
+        None
+    );
     assert_ne!(
         state
             .usage_snapshot()
@@ -765,6 +815,7 @@ fn opencode_zen_continuation_uses_remaining_budget_and_rejects_tools() {
 async fn opencode_zen_role_only_stream_cannot_extend_first_semantic_deadline() {
     let _lock = super::super::opencode_zen::CATALOG_TEST_LOCK.lock().await;
     let state = forwarder_test_state("zen-semantic-deadline");
+    state.register_audit_request("zen-receipt");
     let router = axum::Router::new().fallback(axum::routing::post(|| async {
         Response::builder().header(CONTENT_TYPE,"text/event-stream").body(Body::from_stream(async_stream::stream! {
             for _ in 0..30 {
@@ -796,6 +847,11 @@ async fn opencode_zen_role_only_stream_cannot_extend_first_semantic_deadline() {
     .unwrap()
     .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("deadline"));
+    let audit = state.take_audit_request_details("zen-receipt");
+    assert_eq!(audit.upstream_status, Some(200));
+    let failure = audit.stream_error.expect("error after committed HTTP 200");
+    assert_eq!(failure.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(failure.code, "timeout");
     // Chat's shared failure encoder terminates its explicit error with [DONE].
     // That delimiter alone is not a successful completion.
     let text = String::from_utf8_lossy(&body);
@@ -820,6 +876,8 @@ async fn opencode_zen_codex_cli_envelope_uses_formal_forwarder_on_all_wires_and_
     for model in ["chat-free", "muse-spark-free", "union-alpha"] {
         for stream in [false, true] {
             let state = forwarder_test_state("zen-codex-cli-envelope");
+            state.audit_log().set_enabled(true);
+            state.register_audit_request("zen-receipt");
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let count = calls.clone();
             let router = axum::Router::new().fallback(axum::routing::post(move |body: Bytes| {
@@ -833,6 +891,8 @@ async fn opencode_zen_codex_cli_envelope_uses_formal_forwarder_on_all_wires_and_
                     assert!(sent.get("prompt_cache_key").is_none());
                     assert!(sent.get("reasoning").is_none());
                     assert!(!sent.to_string().contains("synthetic-client-"));
+                    assert!(!sent.to_string().contains("web_search"));
+                    assert!(sent.to_string().contains("echo_probe"));
                     let payload = match zen::wire_for(model) {
                         zen::ZenWire::Chat => json!({"id":"chat_codex","model":model,"choices":[{"index":0,"message":{"role":"assistant","content":"ZEN_CODEX_OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}),
                         zen::ZenWire::Responses => json!({"id":"resp_codex","object":"response","model":model,"status":"completed","output":[{"id":"msg_codex","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ZEN_CODEX_OK","annotations":[]}]}],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}),
@@ -848,13 +908,24 @@ async fn opencode_zen_codex_cli_envelope_uses_formal_forwarder_on_all_wires_and_
             });
             let mut request: Value = serde_json::from_str(zen::CODEX_CLI_FIXTURE).unwrap();
             request["stream"] = json!(stream);
+            if model == "chat-free" {
+                request["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"web_search","external_web_access":false}));
+            }
             let mut options = zen_test_options(&state, request).await;
             options.route = ProxyRoute::CodexResponses;
             Arc::make_mut(&mut options.execution.plan).model_policy =
                 crate::domain::providers::runtime::RuntimeModelPolicy::Single {
                     upstream_model: model.into(),
                 };
-            zen::store_catalog(vec![model.into()], current_time_ms() as i64);
+            if model == "chat-free" {
+                zen::store_catalog_payload(&json!({"data":[{"id":model,"type":"chat",
+                    "cost":{"input":0,"output":0},"capabilities":{"tools":{"supported":true}}}]}));
+            } else {
+                zen::store_catalog(vec![model.into()], current_time_ms() as i64);
+            }
             let response = forward_opencode_zen_at(options, &origin).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
@@ -862,6 +933,11 @@ async fn opencode_zen_codex_cli_envelope_uses_formal_forwarder_on_all_wires_and_
                 .unwrap();
             let text = String::from_utf8(bytes.to_vec()).unwrap();
             assert!(text.contains("ZEN_CODEX_OK"), "{model} {stream}: {text}");
+            assert_zen_control_audit(
+                &state,
+                "zen-receipt",
+                (model == "chat-free").then_some("cached_search_unavailable"),
+            );
             if stream {
                 assert!(text.contains("response.completed"));
             } else {
@@ -982,6 +1058,7 @@ async fn opencode_zen_fixed_codex_stale_catalog_returns_retryable_preflight() {
             upstream_model: "hy4-flash-free".into(),
         };
     zen::store_stale_catalog_payload(&zen_hy4_catalog());
+    state.register_audit_request("zen-receipt");
     let error = forward_opencode_zen_at(options, "http://127.0.0.1:9")
         .await
         .unwrap_err();
@@ -989,10 +1066,19 @@ async fn opencode_zen_fixed_codex_stale_catalog_returns_retryable_preflight() {
     assert_eq!(error.status, 503);
     assert!(error.message.contains("catalog is temporarily unavailable"));
     assert!(error.retryable());
+    let audit = state.take_audit_request_details("zen-receipt");
+    assert_eq!(audit.upstream_status, None);
+    assert_eq!(audit.requested_model.as_deref(), Some("gpt-6.2-sol"));
     let usage = state.usage_snapshot().await;
     let log = usage.request_detail("zen-receipt").unwrap();
     assert_eq!(log.usage_state, UsageState::NotApplicable);
     assert_eq!(log.failure_kind.as_deref(), Some("zen_preflight_rejected"));
+    assert_eq!(log.requested_model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(log.actual_model.as_deref(), Some("hy4-flash-free"));
+    assert_eq!(
+        log.actual_model_source.as_deref(),
+        Some("opencode_zen.selected")
+    );
 }
 
 #[tokio::test]

@@ -33,7 +33,9 @@ PNG 成功记录按基础模型、上游端点及当前协议版本在本机内�
 
 Codex CLI 的 Responses 客户端封装与生成控制分别处理。`client_metadata` 只接受字符串值对象或 null，作为会话和窗口记账信息在出站前移除。`reasoning.summary=auto` 与 `text.verbosity=medium` 兼容上游默认行为。`include=["reasoning.encrypted_content"]` 是可选输出投影，仅在原生 Responses 保留。原生 Responses 在新鲜推理声明下保留 summary。显式推理摘要、JSON Schema 与 strict 工具按实际协议和模型能力校验。
 
-本通道没有托管 Web 搜索；Codex CLI 若启用 `web_search` 工具，会明确提示关闭该项，可为该供应商使用 `codex -c 'web_search="disabled"'`。普通客户端 function 工具及既有 namespace/custom 映射不受影响。卡片的精简 curl 检测不代表已覆盖 CLI 全部字段；本仓另用完整 Codex 0.169 请求形状覆盖三上游协议和流/非流路径，CI 显式运行 Zen 模块回归。
+本通道不提供托管 Web 搜索。Codex CLI 0.169.0 会默认附带顶层 `{"type":"web_search","external_web_access":false}`。仅当固定模型走 Chat、新鲜目录明确支持工具、选择方式为缺省或 `auto`、另有有效客户端工具、无搜索依赖时，Server 才会省略唯一一条这样的声明并记录 `cached_search_unavailable`。同名普通函数、命名空间、工具调用 ID 和结果保留。单独搜索、强制选择、实时搜索、额外选项、嵌套声明和搜索历史仍拒绝。
+
+卡片的 curl 检测仅检查模型连通性。推荐的 Codex 连接使用顶层 `web_search="disabled"`。自定义 Provider 的 `model_catalog_url` 指向同一个 Share 的 `/v1/models`，Codex 追加 `client_version` 后读取原生清单。默认正档位与该 Share 的 `codexCli.models` 一致，上下文和输出上限按当前模型的目录声明发布。元数据回退预警可以和后续请求成功或失败同时出现。
 
 ## Codex CLI 连接与 Responses Lite
 
@@ -55,7 +57,9 @@ Chat 向 Messages 或 Responses 转换时，跨增量的工具名和参数先完
 
 在 Router Share 的「连接」弹窗展开 Claude Code 配置。Router 读取签名绑定上的 Zen 目录，固定模式显示绑定模型，透传模式可以选择当前可用模型。用 Share API Key 设置 `TOKENSWITCH_API_KEY`，再复制启动或 `claude -p` 验证命令。命令根据新鲜目录的模型声明选择可用推理档位，输出上限取声明值与 32,000 中较小的一个。已有 curl 继续用于测试模型连通性。
 
-连接命令设置 `CLAUDE_CODE_DISABLE_THINKING=1` 并显式选择 Zen 的推理档位。Claude 的自适应思考与原生签名显示要求按实际协议校验。显式上限和档位保持严格校验，例如 Sonnet 默认的 128,000 对输出上限较小的固定模型会得到含实际模型和可用上限的错误。只识别 `clear_thinking_20251015` 的 `keep:"all"`，并检查历史在目标协议上能否保留。Chat 在新鲜目录明确声明 `reasoning_content` 时保留客户端返回的无签名文本思考历史，原生 Messages 保留实际的原生块。
+推荐连接命令设置 `CLAUDE_CODE_DISABLE_THINKING=1` 并显式选择 Zen 推理档位。使用原始 CLI 配置时，固定模型走 Chat 且新鲜目录明确支持推理，可将无预算的 `thinking.type=adaptive` 转为 `reasoning_effort`。保留合法显式档位，要求与模型后缀一致。未指定时使用绑定后缀或目录推荐档位。输出上限、预算和冲突仍严格校验。
+
+Claude Code 2.1.329 默认使用 `display=updates`。该模式下，Server 记录 `native_updates_unavailable`，在 JSON 和 SSE 转换前移除 Chat 明文推理，不生成进度、签名或推理正文。Chat 拒绝 `display=omitted`、带签名、加密或涂黑的思考历史。上下文编辑只支持 `clear_thinking_20251015` 的 `keep:"all"`。只有新鲜目录声明 `reasoning_content` 时才能在 Chat 回放历史无签名文本思考。原生 Messages 的思考块沿用原有约束。
 
 连接命令默认立即加载普通工具。需要 Claude 本地 `ToolSearch` 时可移除 `ENABLE_TOOL_SEARCH=false`。Server 验证搜索调用、`tool_reference` 与当前工具声明的配对，再转发已选工具及结果。搜索和工具执行由客户端完成。托管搜索与原生签名显示仍按各自的能力校验返回明确错误。
 
@@ -99,6 +103,8 @@ Chat 上游正常结束且只有推理内容，或已有回答因输出上限截
 
 ## 错误与模型目录
 
+本地校验拒绝时，已有的下游模型和策略选中的模型分别记入用量日志，`actual_model_source=opencode_zen.selected` 仅表示选中了目标。只有收到实际生成响应才填写审计的 `upstreamStatus`。本地参数错误、目录刷新或命中冷却不能用来推断上游返回了同一状态。
+
 `FreeUsageLimitError`、`FreeTierError` 与地区拒绝保留受限类别，不把所有 429 解释为付费套餐额度耗尽。已审计的结构化 `FreeUsageLimitError` 若明确提示免费模型须在 OpenCode 中使用，归为 `free_lane_gate`，其 Retry-After 只冷却实际发出的模型和请求 profile。profile 根据出站协议、工具、控制和 system/developer 指令计算摘要，不包含用户对话正文或 Share/用户身份。相同 profile 的后续请求遵守冷却，其他 profile 可继续准入。普通或未知 429 保留模型级限流，401/403 保留公开车道级保护；不会因为改名或重铸会话忽略这些限制。缓存最多 512 条；请求 profile 缓存饱和不会将其拒绝提升为全模型或全车道冷却。
 
 调试日志记录受限的原始触发请求 ID、上游请求 ID、profile 摘要及到期时间。本地冷却错误保留作用域、固定原因与不含业务词的关联摘要，避免诊断 ID 中的 `quota` 等词干扰健康分类。冷却只存于当前进程内存；修复发布后的正常进程替换会丢弃旧版本的宽作用域冷却，没有新增远程清除接口。模型测试将合法 Retry-After 单独传给 Web；本地冷却使用独立类别，明确本次未发送上游请求。429、403、401 不自动重放，分别保留对应 HTTP 状态；其他供应商错误映射为网关错误。客户端和日志不拼接上游原始正文/HTML，只保留固定类别、原状态、受限请求 ID 及合法数字或 HTTP-date Retry-After 提示，并通过公共错误元数据向客户端透传。已识别的参数/上下文错误映射为 400；不能识别的错误仍按网关错误处理。重铸 session 不会创造新额度。
@@ -108,6 +114,8 @@ Chat 上游正常结束且只有推理内容，或已有回答因输出上限截
 成功目录原子写入数据目录 `opencode-zen-catalog.json`；重启时仅恢复有效时间窗内、大小受限的版本化完整模型快照，兼容旧版免费 ID 快照，未来时间或过期数据无效。缓存保存失败不撤销上游成功结果。目录规范化 name/type、旧式 cost.input/output 与现代 cost.text.*、limit.context/output 及旧式容量声明。显式零价、收费、未知分开；正价（含阶梯、缓存和模式）优先于 free 名称，缺价不补零。Legacy ID 来源单独标注。成功空名单撤销旧候选，失败不清空；管理发现与生成只从同一快照派生可用子集。目录保留合法 context_window/max_output_tokens 声明；公开接口可投影这些声明，管理端明确列为 upstreamDeclared，不冒称实测能力。降级返回旧目录时管理发现标记 stale。
 
 ## 证据与验证
+
+2026-12-20 使用 Codex 0.169.0 与 Claude Code 2.1.329，经隔离 Router、Client 和受控 Zen HTTPS 端点测试固定模型 `deepseek-v4.1-flash-free`。原始模板和推荐连接分别完成两款 CLI 的基础对话、沙箱文件工具往返和同会话续聊。见[协议证据](protocol-evidence.md)。该轮真实免费通道仍为 `live_pending`。
 
 参考身份和逐文件 SHA-256 见`docs/provider/protocol-evidence.md`，只读参考 `zen-gate` HEAD `58fa1b7`。外部仓库不参与构建、测试、发布或运行。
 

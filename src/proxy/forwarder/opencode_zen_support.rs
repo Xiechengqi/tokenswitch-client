@@ -40,7 +40,8 @@ async fn forward_opencode_zen_at(
     let mut context = options.request_context.clone();
     let started = options.started;
     let mut logged = false;
-    let result = forward_opencode_zen_inner(options, origin, &mut logged).await;
+    let mut selected = UsageModelMetadata::default();
+    let result = forward_opencode_zen_inner(options, origin, &mut logged, &mut selected).await;
     if !logged {
         if let Err(error) = &result {
             context.usage_state = Some(UsageState::NotApplicable);
@@ -59,7 +60,7 @@ async fn forward_opencode_zen_at(
                 &stored,
                 error.status.as_u16(),
                 started.elapsed().as_millis(),
-                UsageModelMetadata::default(),
+                selected,
                 TokenUsage::default(),
                 context,
             )
@@ -73,6 +74,7 @@ async fn forward_opencode_zen_inner(
     options: OpencodeZenForwardOptions,
     origin: &str,
     logged: &mut bool,
+    selected: &mut UsageModelMetadata,
 ) -> Result<Response, ProxyError> {
     use super::opencode_zen as zen;
     let OpencodeZenForwardOptions {
@@ -122,12 +124,14 @@ async fn forward_opencode_zen_inner(
         ..Default::default()
     };
     execution.enforce_model_policy(&mut routed)?;
-    let fixed_codex = (route == ProxyRoute::CodexResponses
-        && matches!(
-            execution.plan.model_policy,
-            crate::domain::providers::runtime::RuntimeModelPolicy::Single { .. }
-        ))
-    .then_some(zen::FixedCodexModel {
+    let fixed_model = (matches!(
+        route,
+        ProxyRoute::CodexResponses | ProxyRoute::ClaudeMessages
+    ) && matches!(
+        execution.plan.model_policy,
+        crate::domain::providers::runtime::RuntimeModelPolicy::Single { .. }
+    ))
+    .then_some(zen::FixedModel {
         requested_model: routed.requested_model.as_deref(),
     });
     let mut requested: Value = serde_json::from_slice(&routed.body)
@@ -145,6 +149,12 @@ async fn forward_opencode_zen_inner(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ProxyError::bad_request("OpenCode Zen model is required; select a current free model or configure a fixed upstream model"))?
         .to_string();
+    *selected = routed_model_metadata(
+        routed.requested_model.as_deref().unwrap_or(&model),
+        zen::base_model_id(&model),
+        None,
+        "opencode_zen.selected",
+    );
     // Reject unsupported Responses resource semantics rather than silently
     // dropping history or promising persistence that this driver cannot provide.
     if requested
@@ -183,7 +193,7 @@ async fn forward_opencode_zen_inner(
             ProxyError::bad_request(error)
         }
     })?;
-    let mut prepared = zen::prepare_validated(&requested, route, &admitted, fixed_codex, images)?;
+    let mut prepared = zen::prepare_validated(&requested, route, &admitted, fixed_model, images)?;
     let include_usage = requested
         .pointer("/stream_options/include_usage")
         .and_then(Value::as_bool)
@@ -253,14 +263,34 @@ async fn forward_opencode_zen_inner(
     )
     .await;
     *logged = true;
-    if prepared.adaptations.defaulted_verbosity || prepared.adaptations.omitted_plain_reasoning != 0
+    let adaptation = if prepared.adaptations.omitted_cached_search {
+        Some("cached_search_unavailable")
+    } else if prepared.adaptations.omitted_updates {
+        Some("native_updates_unavailable")
+    } else if prepared.adaptations.adaptive {
+        Some("adaptive_effort")
+    } else {
+        None
+    };
+    if let Some(reason) = adaptation {
+        let mut event = AuditEvent::new("inference.controls.adapted");
+        event.request_id = Some(request_id.clone());
+        event.app = Some(stored.app.as_str().to_owned());
+        event.provider_type = Some(stored.provider_type.as_str().to_owned());
+        event.outcome = Some(reason.to_owned());
+        state.emit_audit_event_best_effort(event);
+    }
+    if prepared.adaptations.defaulted_verbosity
+        || prepared.adaptations.omitted_plain_reasoning != 0
+        || adaptation.is_some()
     {
         tracing::debug!(
             %request_id,
             verbosity = ?prepared.adaptations.defaulted_verbosity.then_some("upstream_default"),
             history = ?(prepared.adaptations.omitted_plain_reasoning != 0).then_some("chat_reasoning_replay_unavailable"),
             omitted_reasoning_items = prepared.adaptations.omitted_plain_reasoning,
-            "adapted OpenCode Zen fixed-model Codex controls"
+            adaptation,
+            "adapted OpenCode Zen fixed-model controls"
         );
     }
     // Preserve one request identity. Each attempt owns its own evidence; the
@@ -347,6 +377,13 @@ async fn forward_opencode_zen_inner(
             timing.get().as_ref(),
         )
         .await?;
+        state.enrich_audit_request(
+            &request_id,
+            AuditRequestDetails {
+                upstream_status: Some(response.status().as_u16()),
+                ..Default::default()
+            },
+        );
         if !response.status().is_success() {
             if response.status() == StatusCode::UNAUTHORIZED {
                 series.lock().await.auth_rejected().await;
@@ -467,6 +504,13 @@ async fn forward_opencode_zen_inner(
                             timing.get().as_ref(),
                         )
                         .await?;
+                        state.enrich_audit_request(
+                            &request_id,
+                            AuditRequestDetails {
+                                upstream_status: Some(response.status().as_u16()),
+                                ..Default::default()
+                            },
+                        );
                         if !response.status().is_success() {
                             if response.status() == StatusCode::UNAUTHORIZED {
                                 series.lock().await.auth_rejected().await;
@@ -598,6 +642,9 @@ async fn forward_opencode_zen_inner(
                 "OpenCode Zen finished without a visible answer or tool call",
             ));
         }
+        if prepared.adaptations.omitted_updates {
+            zen::omit_chat_reasoning(&mut payload, "message");
+        }
         zen::restore_tool_names(&mut payload, &prepared.rename);
         let converted = zen::convert_response(&payload, wire, route, &tool_context)?;
         let encoded = serde_json::to_vec(&converted)
@@ -670,6 +717,7 @@ async fn forward_opencode_zen_inner(
         timing.get(),
     )
     .with_response(upstream.headers(), generation(prepared.lane_profile))
+    .without_native_updates(prepared.adaptations.omitted_updates)
     .with_client_tools(prepared.client_tool_names)
     .with_codex_exec(prepared.codex_exec_tool);
     let retained = match budget.reserve(
@@ -750,6 +798,12 @@ async fn forward_opencode_zen_inner(
                         Some(seconds) => ProxyError { status: error.status, message: format!("{}; Retry-After={seconds}", error.client_message()) },
                         None => error,
                     };
+                    if emitted {
+                        let code = if error.is_request_memory_exhausted() { "memory_capacity" }
+                            else if error.status == StatusCode::GATEWAY_TIMEOUT { "timeout" }
+                            else { "upstream_error" };
+                        zen_record_stream_error(&state, &request_id, error.status, code);
+                    }
                     let frame = finish_qoder_stream_failure(&mut guard, route, &error).await;
                     if !emitted { yield Err(error); }
                     else if let Some(frame) = frame { yield Ok(frame); }
@@ -759,7 +813,9 @@ async fn forward_opencode_zen_inner(
                     if done {
                         let outcome = decoder.chat_outcome();
                         let failure = outcome.failure;
-                        if failure.is_none() {
+                        if let Some(code) = failure {
+                            zen_record_stream_error(&state, &request_id, StatusCode::BAD_GATEWAY, chat_failure_stream_status(code));
+                        } else {
                             invocation.completed(&state,&execution,&guard.usage.snapshot(),decoder.output,decoder.incomplete,guard.first_token_ms).await;
                         }
                         finish_translated_stream(&mut guard, outcome).await;
@@ -790,6 +846,23 @@ async fn forward_opencode_zen_inner(
         .header(CACHE_CONTROL, "no-cache, no-transform")
         .body(Body::from_stream(stream))
         .map_err(|e| ProxyError::bad_gateway(e.to_string()))
+}
+
+// A committed SSE failure has its own status. The upstream HTTP response
+// may have been successful and must remain available for diagnosis.
+fn zen_record_stream_error(
+    state: &ServerState,
+    request_id: &str,
+    status: StatusCode,
+    code: &'static str,
+) {
+    state.enrich_audit_request(
+        request_id,
+        AuditRequestDetails {
+            stream_error: Some(crate::logging::AuditStreamError { status, code }),
+            ..Default::default()
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

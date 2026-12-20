@@ -118,7 +118,11 @@ pub(super) async fn log_usage(
         account_ref,
         requested_model: log.requested_model.clone(),
         actual_model: log.actual_model.clone().or_else(|| log.model.clone()),
-        upstream_status: Some(status_code),
+        // Zen records the actual response in the driver. Pending, local
+        // validation and settlement statuses are not upstream responses.
+        upstream_status: (stored.provider_type
+            != crate::domain::providers::model::ProviderType::OpenCodeZen)
+            .then_some(status_code),
         usage_outcome_unknown: Some(
             log.failure_kind.as_deref() == Some("upstream_outcome_unknown"),
         ),
@@ -241,6 +245,7 @@ async fn update_stream_usage_with_parse_status(
     let app = stored.app;
     let id = request_id.to_owned();
     let terminal = stream_status.map(str::to_owned);
+    let zen = stored.provider_type == crate::domain::providers::model::ProviderType::OpenCodeZen;
     let task = state.track_usage_finalizer(async move {
         let state = &owner;
         let request_id = id.as_str();
@@ -292,7 +297,7 @@ async fn update_stream_usage_with_parse_status(
         state.enrich_audit_request(
             request_id,
             AuditRequestDetails {
-                upstream_status: Some(status_code),
+                upstream_status: (!zen).then_some(status_code),
                 first_token_ms: first_token_ms.map(|value| u64::try_from(value).unwrap_or(u64::MAX)),
                 streaming,
                 stream_status: stream_status.map(str::to_string),

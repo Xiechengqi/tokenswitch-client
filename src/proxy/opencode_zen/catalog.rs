@@ -385,6 +385,14 @@ pub(in crate::proxy) struct ZenAdmission {
     pub max_output_tokens: Option<u64>,
 }
 
+pub(crate) fn cli_effort(menu: &[String], claude: bool) -> Option<&'static str> {
+    ["high", "medium", "low", "xhigh", "max", "minimal"]
+        .into_iter()
+        .find(|effort| {
+            (!claude || *effort != "minimal") && menu.iter().any(|value| value == *effort)
+        })
+}
+
 impl ZenAdmission {
     pub(in crate::proxy) fn extra_plain_reasoning(&self) -> Option<PlainReasoningField> {
         if self.stale
@@ -429,16 +437,7 @@ impl ZenModelCatalogView {
                 } else {
                     None
                 };
-                let efforts: &[&str] = if app == AppKind::Claude {
-                    &["high", "medium", "low", "xhigh", "max"]
-                } else {
-                    // The published Router command schema accepts positive levels only.
-                    &["high", "medium", "low", "xhigh", "max", "minimal"]
-                };
-                let effort = efforts
-                    .iter()
-                    .copied()
-                    .find(|effort| menu.iter().any(|value| value == *effort))?;
+                let effort = cli_effort(&menu, app == AppKind::Claude)?;
                 Some(ZenCliModel {
                     id: model.id.clone(),
                     display_name: model.display_name.clone(),

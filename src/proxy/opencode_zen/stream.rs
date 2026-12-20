@@ -192,6 +192,7 @@ pub(in crate::proxy) struct ZenStream {
     chat_tool_calls: Option<super::codex::ChatToolCalls>,
     finish_reason: Option<String>,
     counters: super::usage::Counters,
+    omit_updates: bool,
     chat_usage_tail: bool,
     done: bool,
     terminal_candidate: bool,
@@ -240,6 +241,7 @@ impl ZenStream {
                 .then(Default::default),
             finish_reason: None,
             counters: Default::default(),
+            omit_updates: false,
             chat_usage_tail: false,
             done: false,
             terminal_candidate: false,
@@ -254,6 +256,11 @@ impl ZenStream {
             hints: Default::default(),
             generation: None,
         }
+    }
+
+    pub(in crate::proxy) fn without_native_updates(mut self, enabled: bool) -> Self {
+        self.omit_updates = enabled;
+        self
     }
 
     pub(in crate::proxy) fn with_response(
@@ -685,6 +692,9 @@ impl ZenStream {
                 }
                 if let Some(timing) = &self.timing {
                     timing.observe_chat_value(&value);
+                }
+                if self.omit_updates {
+                    super::omit_chat_reasoning(&mut value, "delta");
                 }
             }
             ZenWire::Responses => {

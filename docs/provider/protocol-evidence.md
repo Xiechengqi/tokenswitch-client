@@ -1,5 +1,14 @@
 # Protocol evidence policy
 
+## 2026-12-20 · OpenCode Zen 固定 Chat 模型的 CLI 默认参数
+
+- 只读核对 `zen-gate@58fa1b7bd986` 的 `internal/agents/codex.go`、`internal/gateway/openai.go`、`internal/gateway/anthropic.go`。参考模型目录发布、工具定义与推理档位处理。保留本仓绑定、免费模型准入、历史校验和单公开通道。参考仓库不参与构建、测试和运行。
+- 测试环境原有 4 次 Codex 与 24 次 Claude 请求均在 Client 本地校验阶段返回 400。Codex 的模型元数据预警在终态拒绝前出现。隔离复核 Codex 0.169.0 的四种组合，配置目录可消除预警，顶层 `web_search="disabled"` 可停止默认缓存搜索声明，旧的 `tools.web_search=false` 不生效。
+- [Codex 适配](../../src/proxy/opencode_zen/codex.rs)仅处理精确的顶层两字段默认缓存搜索声明，并校验本地工具、自动选择与搜索依赖。[Claude 控制映射](../../src/proxy/opencode_zen/controls.rs)覆盖 2.1.329 的无预算 adaptive、可选 updates、high、32,000 输出上限及保留历史。两种适配仅限固定模型转 Chat。受控 JSON 与 SSE 用例确认 updates 下不返回原始推理与伪造签名。
+- 使用实际 CLI、Validator 编排、隔离 Router 与 Client、受控 HTTPS 上游，固定 `deepseek-v4.1-flash-free`，原始和推荐配置各通过 6 项。每轮启动 16 次 CLI，20 次合成生成。工具场景在沙箱读取随机文件并回传，多轮使用原会话。推荐 Codex 读取带绑定的原生目录，未出现元数据回退。关闭和开启 Validator HTTP 记录各验证一轮。
+- 在隔离实例使用测试 Client 出口核对真实目录后，原始 Codex 基础请求通过本地校验，向公开免费通道发出 1 次生成。上游返回 HTTP 429 `free_lane_gate`，Retry-After 为 3705 秒。此类别来自上游明确的免费模型使用条件。停止其余真实测试，未重放或切换出口。两款 CLI 真实验收均为 `live_pending`。
+- 审计事件 `inference.controls.adapted` 仅保留请求关联信息和固定的适配原因。回环回归区分上游 429 与本地冷却。已提交响应头后发生的 SSE 失败单独记录，保留真正的上游 HTTP 状态。
+
 ## 2026-12-19 · Buddy 上游前缀缓存：中途指令与会话 ID
 
 - 测试 Router 的 WorkBuddy Share 上，FreeHand（`openai-responses`，`deepseek-v4-pro`）87 次调用累计输入 2217 万 token，缓存命中仅 1%。FreeHand 本地 trace 显示请求只追加、前缀稳定，并发送 `prompt_cache_key`。

@@ -1,7 +1,7 @@
 //! Model/protocol-aware controls. Unrepresentable semantics fail before send;
 //! neither the generic bridges nor fingerprint shaping may silently weaken them.
 use super::{
-    catalog::ZenAdmission, catalog_unavailable, effort_suffix, FixedCodexModel, RequestAdaptations,
+    catalog::ZenAdmission, catalog_unavailable, effort_suffix, FixedModel, RequestAdaptations,
     ZenWire,
 };
 use crate::proxy::{transforms::response_input_items, ProxyError, ProxyRoute};
@@ -64,6 +64,11 @@ fn source_effort<'a>(
                             "reasoning.effort",
                             "requires matching reasoning effort strings",
                         )
+                    } else if route == ProxyRoute::ClaudeMessages {
+                        parameter_error(
+                            "output_config.effort",
+                            "requires matching reasoning effort strings",
+                        )
                     } else {
                         ProxyError::bad_request(
                             "OpenCode Zen reasoning effort values must be matching strings",
@@ -82,6 +87,11 @@ fn source_effort<'a>(
                 "reasoning.effort",
                 "conflicts with the request model's effort suffix",
             )
+        } else if route == ProxyRoute::ClaudeMessages {
+            parameter_error(
+                "output_config.effort",
+                "conflicts with the request model's effort suffix",
+            )
         } else {
             ProxyError::bad_request("OpenCode Zen model suffix and reasoning effort conflict")
         });
@@ -98,25 +108,46 @@ fn select_effort<'a>(
     request: &'a Value,
     route: ProxyRoute,
     admitted: &'a ZenAdmission,
-    fixed_codex: Option<FixedCodexModel<'a>>,
+    fixed_model: Option<FixedModel<'a>>,
 ) -> Result<EffortSelection<'a>, ProxyError> {
     let model = request.get("model").and_then(Value::as_str);
     let requested = source_effort(
         request,
-        fixed_codex.map_or(model, |fixed| fixed.requested_model),
+        fixed_model.map_or(model, |fixed| fixed.requested_model),
         route,
     )?;
-    let pinned = fixed_codex.and_then(|_| model.and_then(effort_suffix));
+    let pinned = fixed_model.and_then(|_| model.and_then(effort_suffix));
+    // The Claude fixed policy is supplied only for adaptive Chat. Never
+    // apply Codex nearest-rung fallback to Claude's explicit effort.
+    let adaptive = fixed_model.is_some() && route == ProxyRoute::ClaudeMessages;
+    let fixed_codex = fixed_model.is_some() && route == ProxyRoute::CodexResponses;
+    if adaptive
+        && pinned
+            .zip(requested)
+            .is_some_and(|(pin, value)| pin != value)
+    {
+        return Err(parameter_error(
+            "output_config.effort",
+            "conflicts with the fixed model suffix",
+        ));
+    }
     let mut selection = EffortSelection {
         requested,
         effective: pinned.or(requested),
     };
+    if adaptive && selection.effective.is_none() {
+        selection.effective = Some(
+            super::catalog::cli_effort(&admitted.capabilities.reasoning_efforts, true).ok_or_else(
+                || parameter_error("thinking.type", "has no admitted adaptive reasoning effort"),
+            )?,
+        );
+    }
     let Some(effort) = selection.effective else {
         return Ok(selection);
     };
 
     let caps = &admitted.capabilities;
-    if fixed_codex.is_some() {
+    if fixed_codex {
         if requested.is_some_and(|value| value != "none" && effort_rank(value).is_none()) {
             return Err(parameter_error(
                 "reasoning.effort",
@@ -163,7 +194,7 @@ fn select_effort<'a>(
     if caps.reasoning_efforts.iter().any(|rung| rung == effort) {
         return Ok(selection);
     }
-    if let Some(rank) = effort_rank(effort).filter(|_| fixed_codex.is_some() && pinned.is_none()) {
+    if let Some(rank) = effort_rank(effort).filter(|_| fixed_codex && pinned.is_none()) {
         let nearest = caps
             .reasoning_efforts
             .iter()
@@ -189,9 +220,10 @@ fn select_effort<'a>(
         ));
     }
     if route == ProxyRoute::ClaudeMessages && !menu.is_empty() {
-        return Err(ProxyError::bad_request(format!(
-            "OpenCode Zen reasoning effort is not in the model menu for {model}; available: {menu}"
-        )));
+        return Err(parameter_error(
+            "output_config.effort",
+            &format!("reasoning effort is not in the model menu for {model}; available: {menu}"),
+        ));
     }
     Err(unsupported("reasoning effort is not in the model menu"))
 }
@@ -225,8 +257,9 @@ fn tools(request: &Value, route: ProxyRoute, admitted: &ZenAdmission) -> Result<
             && matches!(kind, Some("custom" | "namespace" | "tool_search"));
         if !regular && !emulated {
             if matches!(kind, Some("web_search" | "web_search_preview")) {
-                return Err(unsupported(
-                    "hosted web_search; disable Codex CLI web_search for this provider",
+                return Err(parameter_error(
+                    "tools",
+                    "cannot provide hosted web_search on this protocol",
                 ));
             }
             return Err(unsupported("hosted or native advanced tools"));
@@ -242,7 +275,10 @@ fn tools(request: &Value, route: ProxyRoute, admitted: &ZenAdmission) -> Result<
                     Some("function" | "custom")
                 )
             }) {
-                return Err(unsupported("nested namespace or hosted tool"));
+                return Err(parameter_error(
+                    "tools",
+                    "does not support a nested namespace or hosted tool",
+                ));
             }
             tools(&json!({"tools":children}), route, admitted)?;
         }
@@ -367,7 +403,7 @@ pub(super) fn translate(
     request: &Value,
     route: ProxyRoute,
     admitted: &ZenAdmission,
-    fixed_codex: Option<FixedCodexModel<'_>>,
+    fixed_model: Option<FixedModel<'_>>,
 ) -> Result<(Map<String, Value>, RequestAdaptations), ProxyError> {
     let object = request
         .as_object()
@@ -524,7 +560,31 @@ pub(super) fn translate(
             value,
         );
     }
-    let selection = select_effort(request, route, admitted, fixed_codex)?;
+    let fixed_codex = fixed_model.filter(|_| route == ProxyRoute::CodexResponses);
+    let adaptive = route == ProxyRoute::ClaudeMessages
+        && fixed_model.is_some()
+        && wire == ZenWire::Chat
+        && request
+            .pointer("/thinking/type")
+            .is_some_and(|v| v == "adaptive");
+    if adaptive {
+        let thinking = &request["thinking"];
+        if thinking.get("budget_tokens").is_some() || thinking.get("effort").is_some() {
+            return Err(parameter_error(
+                "thinking.type",
+                "requires adaptive thinking without a budget or embedded effort",
+            ));
+        }
+        if thinking.get("display").is_some_and(|v| v != "updates") {
+            return Err(parameter_error(
+                "thinking.display",
+                "cannot supply native signed thinking or this display mode",
+            ));
+        }
+        require(caps.reasoning, admitted.stale, "adaptive thinking")?;
+    }
+    let policy = if adaptive { fixed_model } else { fixed_codex };
+    let selection = select_effort(request, route, admitted, policy)?;
     let effort = selection.effective;
     if let Some(effort) = effort {
         match (wire, effort) {
@@ -576,20 +636,20 @@ pub(super) fn translate(
             }
         }
     }
-    if let Some(thinking) = request.get("thinking") {
+    if let Some(thinking) = request.get("thinking").filter(|_| !adaptive) {
         if route == ProxyRoute::ClaudeMessages
             && thinking
                 .get("display")
                 .is_some_and(|value| !value.is_null())
         {
-            return Err(unsupported(
+            return Err(parameter_error("thinking.display",
                 "Claude thinking.display requires native signed thinking; set CLAUDE_CODE_DISABLE_THINKING=1 and use a supported effort",
             ));
         }
         let has_native = thinking.get("type").is_some() || thinking.get("budget_tokens").is_some();
         if wire != ZenWire::Messages && has_native {
             if route == ProxyRoute::ClaudeMessages && thinking["type"] == "adaptive" {
-                return Err(unsupported(
+                return Err(parameter_error("thinking.type",
                     "Claude adaptive thinking; set CLAUDE_CODE_DISABLE_THINKING=1 and use a supported effort",
                 ));
             }
@@ -746,6 +806,8 @@ pub(super) fn translate(
             requested_effort: selection.requested.map(str::to_owned),
             effective_effort: effort.map(str::to_owned),
             defaulted_verbosity,
+            adaptive,
+            omitted_updates: adaptive && request.pointer("/thinking/display").is_some(),
             ..Default::default()
         },
     ))
@@ -803,7 +865,7 @@ mod tests {
             request,
             ProxyRoute::CodexResponses,
             admitted,
-            Some(FixedCodexModel {
+            Some(FixedModel {
                 requested_model: Some(requested_model),
             }),
         )
@@ -859,6 +921,169 @@ mod tests {
         request["top_p"] = json!(0.9);
         request["parallel_tool_calls"] = json!(false);
         request
+    }
+
+    #[test]
+    fn zen_fixed_codex_0169_cached_search_is_only_optional_on_chat() {
+        let cached = json!({"type":"web_search","external_web_access":false});
+        let function =
+            json!({"type":"function","name":"web_search","parameters":{"type":"object"}});
+        let base = json!({"model":"deepseek-v4.1-flash-free","input":"hello","tool_choice":"auto",
+            "reasoning":{"summary":"auto"},"tools":[function,cached]});
+        let model = admission(CatalogEndpoint::Chat);
+        for choice in [true, false] {
+            let mut req = base.clone();
+            if !choice {
+                req.as_object_mut().unwrap().remove("tool_choice");
+            }
+            let prepared = prepare_fixed(&req, &model, "alias").unwrap();
+            assert!(prepared.adaptations.omitted_cached_search);
+            let wire: Value = serde_json::from_slice(&prepared.body).unwrap();
+            assert!(wire["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == "web_search"));
+            assert!(wire["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["type"] != "web_search"));
+        }
+        for change in [
+            json!({"tools":[cached]}),
+            json!({"tools":[cached,cached,function]}),
+            json!({"tools":[function,{"type":"web_search","external_web_access":true}]}),
+            json!({"tools":[function,{"type":"web_search_preview"}]}),
+            json!({"tools":[function,{"type":"web_search","external_web_access":false,"filters":{}}]}),
+            json!({"tools":[function,{"type":"web_search","external_web_access":false,"user_location":{}}]}),
+            json!({"tools":[function,{"type":"namespace","name":"server","tools":[cached]}]}),
+            json!({"tool_choice":"required"}),
+            json!({"tool_choice":{"type":"web_search"}}),
+            json!({"input":[{"type":"web_search_call","id":"ws_1"}]}),
+            json!({"input":[{"type":"web_search_call_output","call_id":"ws_1"}]}),
+            json!({"input":[{"type":"web_search_result","url":"https://example.test"}]}),
+            json!({"input":[{"type":"output_text","text":"x","annotations":[{"type":"url_citation"}]}]}),
+            json!({"include":["web_search_call.action.sources"]}),
+            json!({"input":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"x","annotations":[{"type":"url_citation"}]}]}]}),
+            json!({"input":[{"type":"additional_tools","tools":[cached]}]}),
+        ] {
+            let mut req = base.clone();
+            req.as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            assert!(prepare_fixed(&req, &model, "alias").is_err(), "{change}");
+        }
+        let error = prepare_for_model(&base, ProxyRoute::CodexResponses, &model).unwrap_err();
+        assert_eq!(error.error_param(), Some("tools"));
+        for endpoint in [CatalogEndpoint::Messages, CatalogEndpoint::Responses] {
+            assert!(prepare_fixed(&base, &admission(endpoint), "alias").is_err());
+        }
+        let mut stale = model;
+        stale.stale = true;
+        assert_eq!(
+            prepare_fixed(&base, &stale, "alias").unwrap_err().status,
+            503
+        );
+    }
+
+    #[test]
+    fn zen_fixed_claude_21329_adaptive_uses_only_fresh_admitted_efforts() {
+        let mut model = admission(CatalogEndpoint::Chat);
+        model.max_output_tokens = Some(32000);
+        let base = json!({"model":"deepseek-v4.1-flash-free","max_tokens":32000,
+          "messages":[{"role":"user","content":"hello"}],
+          "thinking":{"type":"adaptive","display":"updates"},
+          "context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}});
+        let prepare = |req: &Value, m: &ZenAdmission| {
+            super::super::prepare_for_model(
+                req,
+                ProxyRoute::ClaudeMessages,
+                m,
+                Some(FixedModel {
+                    requested_model: Some("alias"),
+                }),
+            )
+        };
+        for (name, thinking, expected) in [
+            (
+                "deepseek-v4.1-flash-free",
+                json!({"type":"adaptive","display":"updates"}),
+                "high",
+            ),
+            (
+                "deepseek-v4.1-flash-free(low)",
+                json!({"type":"adaptive"}),
+                "low",
+            ),
+        ] {
+            let mut req = base.clone();
+            req["model"] = json!(name);
+            req["thinking"] = thinking.clone();
+            let prepared = prepare(&req, &model).unwrap();
+            let wire: Value = serde_json::from_slice(&prepared.body).unwrap();
+            assert_eq!(wire["max_completion_tokens"], 32000);
+            assert_eq!(wire["reasoning_effort"], expected);
+            assert!(wire.get("thinking").is_none() && wire.get("output_config").is_none());
+            assert!(prepared.adaptations.adaptive);
+            assert_eq!(
+                prepared.adaptations.omitted_updates,
+                thinking.get("display").is_some()
+            );
+        }
+        for change in [
+            json!({"thinking":{"type":"adaptive","display":"omitted"}}),
+            json!({"thinking":{"type":"adaptive","budget_tokens":2048}}),
+            json!({"thinking":{"type":"enabled","budget_tokens":2048}}),
+            json!({"thinking":{"type":"adaptive","block_binding":true}}),
+            json!({"output_config":{"effort":"unsupported"}}),
+            json!({"model":"deepseek-v4.1-flash-free(low)","output_config":{"effort":"high"}}),
+            json!({"max_tokens":32001}),
+            json!({"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"signed"}]}]}),
+            json!({"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"opaque"}]}]}),
+        ] {
+            let mut req = base.clone();
+            req.as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            assert!(prepare(&req, &model).is_err(), "{change}");
+        }
+        assert_eq!(
+            prepare_for_model(&base, ProxyRoute::ClaudeMessages, &model)
+                .unwrap_err()
+                .error_param(),
+            Some("thinking.display")
+        );
+        let alias = |request: &Value, alias: &str| {
+            super::super::prepare_for_model(
+                request,
+                ProxyRoute::ClaudeMessages,
+                &model,
+                Some(FixedModel {
+                    requested_model: Some(alias),
+                }),
+            )
+        };
+        let low = alias(&base, "alias(low)").unwrap();
+        assert_eq!(low.adaptations.requested_effort.as_deref(), Some("low"));
+        assert_eq!(low.adaptations.effective_effort.as_deref(), Some("low"));
+        for invalid in ["alias(medium)", "alias(none)", "alias(bogus)"] {
+            assert_eq!(
+                alias(&base, invalid).unwrap_err().error_param(),
+                Some("output_config.effort")
+            );
+        }
+        let mut pinned = base.clone();
+        pinned["model"] = json!("deepseek-v4.1-flash-free(high)");
+        assert_eq!(
+            alias(&pinned, "alias(low)").unwrap_err().error_param(),
+            Some("output_config.effort")
+        );
+        model.stale = true;
+        assert_eq!(prepare(&base, &model).unwrap_err().status, 503);
+        model.stale = false;
+        model.capabilities.reasoning = None;
+        assert!(prepare(&base, &model).is_err());
     }
 
     #[test]

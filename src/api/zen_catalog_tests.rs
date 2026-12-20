@@ -182,7 +182,7 @@ async fn opencode_zen_signed_share_lists_only_the_bound_model_and_effort() {
         .await;
     }
     let catalog = json!({"data":(["chat-free","union-alpha"].map(|id| json!({
-        "id":id,"type":"chat","cost":{"input":0,"output":0},"capabilities":{"tools":{"supported":true},
+        "id":id,"type":"chat","limit":{"context":200000,"output":32000},"cost":{"input":0,"output":0},"capabilities":{"tools":{"supported":true},
         "reasoning":{"supported":true,"toggle":true,"effort":["low","high"]}}
     })))});
     zen::store_catalog_payload(&catalog);
@@ -210,6 +210,18 @@ async fn opencode_zen_signed_share_lists_only_the_bound_model_and_effort() {
         let manifest =
             signed_catalog_get(&state, "zen-choice-share", SHARE_MENU_PATH, StatusCode::OK).await;
         assert_eq!(menu_slugs(&manifest), ids, "{model:?}");
+        for entry in manifest["models"].as_array().unwrap() {
+            assert_eq!(entry["context_window"], 200000);
+            assert_eq!(entry["max_output_tokens"], 32000);
+            if let Some(row) = list["codexCli"]["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == entry["slug"])
+            {
+                assert_eq!(entry["default_reasoning_level"], row["effort"]);
+            }
+        }
         let commands = if model == Some("union-alpha(none)") {
             &[][..]
         } else {
