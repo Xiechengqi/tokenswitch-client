@@ -349,7 +349,7 @@ impl Turn {
                 match event["type"].as_str() {
                     Some("response.completed") => self.completed = Some(event["response"].clone()),
                     Some("response.failed" | "response.incomplete" | "error") => {
-                        return Err(malformed())
+                        return Err(malformed());
                     }
                     _ => {}
                 }
@@ -466,8 +466,8 @@ mod tests {
         let call = json!({"type":"function_call","call_id":"a"});
         let output = json!({"type":"function_call_output","call_id":"a","output":"done"});
         assert!(validate_results(&[call.clone(), output.clone()]).is_ok());
-        assert!(validate_results(&[call.clone()]).is_err());
-        assert!(validate_results(&[output.clone()]).is_err());
+        assert!(validate_results(std::slice::from_ref(&call)).is_err());
+        assert!(validate_results(std::slice::from_ref(&output)).is_err());
         assert!(validate_results(&[call, output.clone(), output]).is_err());
     }
     #[test]

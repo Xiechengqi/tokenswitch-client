@@ -56,7 +56,7 @@ struct Authorization {
 }
 
 pub(crate) enum Step {
-    Authorize(String, Flow),
+    Authorize(String, Box<Flow>),
     Complete(Box<UpsertAccountInput>),
 }
 
@@ -396,7 +396,7 @@ pub(crate) async fn advance(mut flow: Flow, raw: &str, now: i64) -> Result<Step,
     let http = client()?;
     let Some(auth) = flow.authorization.take() else {
         let url = authorize(&http, &mut flow, &fields).await?;
-        return Ok(Step::Authorize(url, flow));
+        return Ok(Step::Authorize(url, Box::new(flow)));
     };
     let code = &fields["code"];
     let request = http.post(&auth.token_url);

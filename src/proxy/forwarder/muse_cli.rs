@@ -168,7 +168,8 @@ pub(crate) async fn forward(
         let mut failure = None;
         let mut usage = TokenUsage::default();
         if let Ok(reply) = &mut response {
-            if !status.is_success() && !(action == "config" && status == StatusCode::NOT_MODIFIED) {
+            if !(status.is_success() || (action == "config" && status == StatusCode::NOT_MODIFIED))
+            {
                 use super::super::muse::{FailureEvidence, ModelObservation};
                 let (error, receipt, evidence) = ModelObservation {
                     state: state.clone(),

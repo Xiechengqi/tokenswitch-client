@@ -1425,8 +1425,7 @@ mod tests {
         assert!(enterprise.access_token.is_none());
         server.abort();
         let err = parse_token_response(json!({"accessToken":"fresh","expiresIn":"secret"}), "Kiro")
-            .err()
-            .expect("malformed expiresIn");
+            .expect_err("malformed expiresIn");
         assert!(!err.message.contains("secret"));
     }
 

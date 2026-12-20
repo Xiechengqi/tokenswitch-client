@@ -166,7 +166,7 @@ pub(super) async fn advance(
         Ok(Step::Authorize(url, next)) => {
             let ttl = next.expires.saturating_sub(now) / 1000;
             state
-                .save_kiro_organization_flow(&guard, code, next, now)
+                .save_kiro_organization_flow(&guard, code, *next, now)
                 .await;
             return Ok(
                 json!({"device_code":code,"verification_uri":url,"expires_in":ttl,"stage":"organization"}),
