@@ -4,8 +4,7 @@ import { draftModelSummary, providerChangeWarnings } from "./modelPolicySummary"
 import { ProviderDiagnosticsSection } from "./ProviderDiagnosticsSection";
 import { ProviderFeaturesSection } from "./ProviderFeaturesSection";
 import { ProviderConnectionSection } from "./ProviderConnectionSection";
-import { BuddyReauthorization, WorkBuddyAccountOps } from "./BuddyAccountSettings";
-import { CodeBuddyCheckinGuide } from "./CodeBuddyCheckinGuide";
+import { BuddyReauthorization, CodeBuddyAccountOps, WorkBuddyAccountOps } from "./BuddyAccountSettings";
 import { OpenAiApiAccount } from "./OpenAiApiAccount";
 import { ProviderAccountOpsCard } from "./ProviderAccountOpsCard";
 import { protocolLabel, authSchemeLabel } from "./bundleFields";
@@ -956,13 +955,11 @@ function ActiveProviderBundleEditor({
               />
             ) : boundBuddy?.provider === "codebuddy_oauth" && boundBuddy.buddy?.site === "intl"
               && boundBuddy.buddy.checkinGuide === true ? (
-              <ProviderAccountOpsCard summary={t("intlCheckin.title")} wrapSummary>
-                <CodeBuddyCheckinGuide
-                  key={JSON.stringify([boundBuddy.id, boundBuddy.authIdentityGeneration])}
-                  account={boundBuddy}
-                  catalogError={modelCatalogs.buddyCatalog.error}
-                />
-              </ProviderAccountOpsCard>
+              <CodeBuddyAccountOps
+                key={JSON.stringify([boundBuddy.id, boundBuddy.authIdentityGeneration])}
+                bound={boundBuddy}
+                catalogError={modelCatalogs.buddyCatalog.error}
+              />
             ) : codexControlTarget ? (
               <ProviderAccountOpsCard
                 summary={t("providerBundle.cardAccountOpsSummary")}

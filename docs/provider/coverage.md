@@ -400,6 +400,7 @@ Server-owned capability independently implemented from official Qoder CLI oracle
 ### `workbuddy_oauth` (WorkBuddy OAuth)
 
 - [Account maintenance](workbuddy-oauth.md) uses active personal bindings and a separate administrator control plane. CN daily check-in defaults to 09:00 Asia/Shanghai on first binding. International schedules require an explicit policy and observed site timezone. CN growth, trips, activity calendar, card use, redemption and both draw sources have independent defaults of off. These extensions remain live_pending.
+- CN first adoption requires a completed first_buddy task, prior official consent, explicit eligibility and an absent buddy. Optional autoAdopt defaults off. A pending request blocks repeat adoption and trips until buddy/info confirms adoption. Confirmation disables autoAdopt and preserves trip settings. Live eligibility and rewards remain live_pending.
 
 - Both Buddy products bind Messages, Chat Completions and Responses separately in the v4 private receipt, covering six requests per site. The reviewed CLI 2.142.0 transport and catalog-default reasoning retain fixture coverage. CN and Intl each require their own live receipt.
 
@@ -422,7 +423,7 @@ Independent WorkBuddy Family, Claude and Codex Profiles and special.workbuddy_oa
 - Buddy health probes retain their deliberate one-token output cap. A Responses max_output_tokens terminal counts as probe completion only when the sent request has a positive cap and structured terminal type/status/reason plus usage prove it was reached. Other incomplete/error/truncated streams fail; inference retains response.incomplete without extra budget or retries.
 
 ### `codebuddy_oauth` (CodeBuddy OAuth)
-- [Daily Check-in guidance](codebuddy-oauth.md) is shown on a saved international personal binding with a matching identity generation and buddy.checkinGuide. The panel reads cached account credits and supports an explicit quota refresh. Check-in commands stay scoped to WorkBuddy.
+- [Daily Check-in](codebuddy-oauth.md) for international personal CodeBuddy accounts is opt-in and live_pending. A saved active binding, matching generation, explicit unchecked status and a verified activity timezone on the authenticated billing host are required. Older servers advertising only buddy.checkinGuide retain desktop guidance and cached credits.
 - [Billing and catalog projection](codebuddy-oauth.md) is shared with WorkBuddy. Ambiguous grants use the summary, period amounts stay together, and administrator pricing and usage charts do not change model authorization. CodeBuddy accounts have no WorkBuddy activity permissions.
 - Buddy tool arguments are validated against request-local object/required/basic-type contracts before release at strict DONE+EOF. Tool events are buffered within the request memory budget; ambiguous missing-index association fails closed. This is structural validation, not full JSON Schema validation or live CLI acceptance. See docs/provider/codebuddy-oauth.md §5.12.
 

@@ -1,4 +1,4 @@
-//! WorkBuddy maintenance belongs to one account, independent of inference and usage.
+//! Buddy check-in belongs to one account, independent of inference and usage.
 use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +16,7 @@ pub fn international(a: &Account) -> bool {
 }
 
 pub fn unsupported_reason(account: &Account) -> Option<&'static str> {
-    if account.provider_type != ProviderType::WorkBuddyOAuth {
+    if !account.provider_type.is_buddy_oauth() {
         return Some("unsupported_provider");
     }
     let Ok(profile) =
@@ -24,6 +24,10 @@ pub fn unsupported_reason(account: &Account) -> Option<&'static str> {
     else {
         return Some("invalid_account");
     };
+    if account.provider_type == ProviderType::CodeBuddyOAuth && profile.site != CodeBuddySite::Intl
+    {
+        return Some("unsupported_provider");
+    }
     if !profile.enterprise_id.is_empty() {
         return Some("unsupported_account");
     }
@@ -34,13 +38,19 @@ pub fn principal(account: &Account) -> Option<String> {
     unsupported_reason(account).is_none().then_some(())?;
     let profile =
         CodeBuddyAccountProfile::parse_for(account.provider_type, account.profile.as_ref()).ok()?;
-    buddy_account_id(
+    let id = buddy_account_id(
         account.provider_type,
         profile.site,
         &profile.uid,
         &profile.enterprise_id,
     )
-    .ok()
+    .ok()?;
+    if account.provider_type == ProviderType::CodeBuddyOAuth {
+        // A change of billing host must not inherit a verified timezone.
+        let origin = profile.site.billing_endpoint_for_domain(&profile.domain)?;
+        return Some(format!("{id}@{origin}"));
+    }
+    Some(id)
 }
 
 pub fn valid_time(value: &str) -> bool {
@@ -384,7 +394,7 @@ impl CheckinView {
                 .map(|z| z.name().to_string())
                 .unwrap_or_default(),
             history: record.history.iter().rev().take(20).cloned().collect(),
-            automatic_supported: record.zone().is_some(),
+            automatic_supported: reason.is_none() && record.zone().is_some(),
             bound,
             international: record.international,
             revision: record.revision,
@@ -412,7 +422,15 @@ mod tests {
         let mut a = account();
         assert_eq!(unsupported_reason(&a), None);
         a.provider_type = ProviderType::CodeBuddyOAuth;
+        assert_eq!(unsupported_reason(&a), Some("invalid_account"));
+        a.profile.as_mut().unwrap()["productPlatform"] = json!("CLI");
         assert_eq!(unsupported_reason(&a), Some("unsupported_provider"));
+        assert!(!CheckinView::new(&a, None, true, 0).automatic_supported);
+        a.profile.as_mut().unwrap()["site"] = json!("intl");
+        a.profile.as_mut().unwrap()["domain"] = json!("www.codebuddy.ai");
+        assert_eq!(unsupported_reason(&a), None);
+        a.profile.as_mut().unwrap()["enterpriseId"] = json!("enterprise");
+        assert_eq!(unsupported_reason(&a), Some("unsupported_account"));
         a = account();
         a.profile.as_mut().unwrap()["site"] = json!("intl");
         a.profile.as_mut().unwrap()["domain"] = json!("www.workbuddy.ai");

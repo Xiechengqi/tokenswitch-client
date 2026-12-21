@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { WorkBuddyActivities } from "./WorkBuddyActivities";
 import { useTranslation } from "react-i18next";
 import { authCheckin, authGetCheckin, authSetCheckinPolicy, type ManagedAuthAccount } from "@/lib/api/auth";
-import { oauthQuotaRootKey } from "@/lib/query/oauthQuotaKeys";
+import { oauthQuotaAccountKey, oauthQuotaRootKey } from "@/lib/query/oauthQuotaKeys";
 import { managedAuthAccountLabel } from "@/lib/authBinding";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -14,7 +14,7 @@ import { cn } from "@/lib/utils";
 import { OpsHelp } from "./WorkBuddyOpsUi";
 import { ProviderAccountOpsCard } from "@/server/providers/bundles/ProviderAccountOpsCard";
 
-export function WorkBuddyCheckinNotice({
+export function BuddyCheckinNotice({
   message, reload,
 }: {
   message: string;
@@ -31,15 +31,23 @@ export function WorkBuddyCheckinNotice({
   );
 }
 
-export function WorkBuddyCheckinControl({ account, editable = false }: { account: ManagedAuthAccount; editable?: boolean }) {
+export function BuddyCheckinControl({ account, editable = false, reauthorize, children }: {
+  account: ManagedAuthAccount;
+  editable?: boolean;
+  reauthorize?: boolean;
+  children?: React.ReactNode;
+}) {
   const { t, i18n } = useTranslation();
   const client = useQueryClient();
   const id = React.useId();
-  const key = ["account-checkin", account.id, account.authIdentityGeneration];
+  const codeBuddy = account.provider === "codebuddy_oauth" && account.buddy?.site === "intl"
+    && account.buddy.checkinSupported === true;
+  const eligible = account.provider === "workbuddy_oauth" || codeBuddy;
+  const key = ["account-checkin", account.id, account.authIdentityGeneration, account.provider];
   const query = useQuery({
     queryKey: key,
     queryFn: ({ signal }) => authGetCheckin(account.id, account.authIdentityGeneration, signal),
-    enabled: account.provider === "workbuddy_oauth",
+    enabled: eligible,
     staleTime: 30_000,
     refetchInterval: editable ? 30_000 : false,
     retry: false,
@@ -79,6 +87,12 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
     onSuccess: async (result) => {
       await cancelRead();
       client.setQueryData(key, result);
+      if (codeBuddy) {
+        if (result.lastResult?.status === "success" || result.lastResult?.status === "already") {
+          await client.invalidateQueries({ queryKey: oauthQuotaAccountKey(account.provider, account.id, account.authIdentityGeneration) });
+        }
+        return;
+      }
       await Promise.all([
         client.invalidateQueries({ queryKey: ["managed-auth-status", account.provider] }),
         client.invalidateQueries({ queryKey: ["managed-auth-accounts"], exact: true }),
@@ -90,22 +104,22 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
     },
     onError: () => { void client.invalidateQueries({ queryKey: key }); },
   });
-  if (account.provider !== "workbuddy_oauth") return null;
-  if (!view || query.isError || !view.supported) {
+  if (!eligible) return null;
+  if (!view || query.isError || !view.supported || (codeBuddy && !view.international)) {
     if (!editable && !query.isError && view && !view.supported) return null;
     const message = t(query.isError ? "workBuddyCheckin.loadError"
       : !view ? "workBuddyCheckin.loading" : "workBuddyCheckin.unsupported");
     const notice = (
-      <WorkBuddyCheckinNotice
+      <BuddyCheckinNotice
         message={message}
         reload={query.isError ? () => void query.refetch() : undefined}
       />
     );
-    return editable ? <ProviderAccountOpsCard summary={message} wrapSummary>{notice}</ProviderAccountOpsCard> : notice;
+    return editable ? <ProviderAccountOpsCard summary={message} wrapSummary>{notice}{children}</ProviderAccountOpsCard> : notice;
   }
   const busy = policy.isPending || run.isPending;
   const waiting = view.nextRetryAt != null && view.nextRetryAt > Date.now();
-  const needsLogin = account.requiresReauthorization || revoked;
+  const needsLogin = account.requiresReauthorization || reauthorize || revoked;
   const exhausted = (view.attemptsToday ?? 0) >= 6 && !view.todayCheckedIn;
   // A timestamp can be displayed locally without assigning it to a campaign day.
   let timeZone = view.timezone || (view.international ? undefined : "Asia/Shanghai");
@@ -126,7 +140,8 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
     : view.pauseReason === "unbound" ? "pausedBinding" : "scheduled";
   const scheduleLabel = view.international && schedule === "scheduled"
     ? [view.time, view.timezone].join(" ") : t(`workBuddyCheckin.${schedule}`, { time: view.time });
-  const statusLabel = t(`workBuddyCheckin.status.${shownStatus}`);
+  const statusLabel = codeBuddy && shownStatus === "unconfirmed" && statusToday && view.lastResult?.message === "not_checked_in"
+    ? t("intlCheckin.unchecked") : t(`workBuddyCheckin.status.${shownStatus}`);
   if (!editable) return (
     <div className="text-xs" data-account-checkin={account.id}>
       <p role="status" className="text-muted-foreground">
@@ -142,6 +157,13 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
   const hint = t(view.international ? "buddyOps.intl" : "workBuddyCheckin.hint");
   const cannotRun = busy || waiting || exhausted || view.todayCheckedIn || needsLogin || view.pauseReason === "unbound"
     || (view.international && !view.bound);
+  const verified = !!timeZone && (codeBuddy ? view.automaticSupported === true : view.automaticSupported !== false);
+  const blocked = codeBuddy && (!view.bound || needsLogin || !verified);
+  const guidance = !view.bound ? "workBuddyCheckin.pausedBinding"
+    : needsLogin ? "buddyAuth.required"
+    : view.lastErrorCode === "verification_required" || view.lastErrorCode === "access_denied" ? "buddyOps.restricted"
+    : view.lastErrorCode === "status_unavailable" ? "intlCheckin.unavailable"
+    : view.lastResult && !verified ? "intlCheckin.noZone" : "intlCheckin.probe";
   const receipt = statusToday && view.international ? view.lastResult?.receipt : null;
   return (
     <ProviderAccountOpsCard summary={summary} wrapSummary>
@@ -166,25 +188,27 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
                   : "bg-muted text-muted-foreground")}>{statusLabel}</span>
             </div>
             <Switch id={`${id}-auto`} aria-describedby={`${id}-hint`} checked={view.enabled}
-              disabled={busy || !validTime || ((!timeZone || view.automaticSupported === false) && !view.enabled)}
+              disabled={busy || !validTime || ((!verified || blocked) && !view.enabled)}
               onCheckedChange={(enabled) => policy.mutate(enabled)} />
           </div>
+          {codeBuddy && blocked && <p className="text-muted-foreground" role="status">{t(guidance)}</p>}
+          {codeBuddy && <p className="text-amber-800 dark:text-amber-300">{t("intlCheckin.risk")}</p>}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <Label htmlFor={`${id}-time`} className="text-xs font-normal leading-5">{t("workBuddyCheckin.time")}</Label>
               <Input id={`${id}-time`} type="time" value={time} onChange={(event) => setDraft({
                 time: event.target.value, revision: draft?.revision ?? view.revision,
-              })} disabled={busy} className="h-8 min-h-8 w-28 px-2 text-sm" />
+              })} disabled={busy || blocked} className="h-8 min-h-8 w-28 px-2 text-sm" />
               <span className="text-muted-foreground">
                 {view.international ? timeZone || t("buddyOps.unknown") : t("workBuddyCheckin.timezone")}
               </span>
-              {time !== view.time && <Button type="button" size="sm" disabled={busy || !validTime}
+              {time !== view.time && <Button type="button" size="sm" disabled={busy || blocked || !validTime}
                 onClick={() => policy.mutate(view.enabled)}>{t("workBuddyCheckin.save")}</Button>}
             </div>
             <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
               {view.international && <Button type="button" size="sm" variant="outline" disabled={cannotRun}
                 onClick={() => run.mutate(true)}>{t("buddyOps.checkStatus")}</Button>}
-              <Button type="button" size="sm" variant="outline" disabled={cannotRun || undated || (view.international && view.pending)}
+              <Button type="button" size="sm" variant="outline" disabled={cannotRun || blocked || undated || (view.international && view.pending)}
                 onClick={() => run.mutate(false)}>{t("workBuddyCheckin.now")}</Button>
             </div>
           </div>
@@ -201,14 +225,16 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
             {!view.todayCheckedIn && !undated && view.lastAttemptAt != null && <span>{t("workBuddyCheckin.lastAttempt", {
               time: format(view.lastAttemptAt), count: view.attemptsToday ?? 0,
             })}</span>}
-            {receipt && <span>{t(`buddyOps.${receipt.source}`)} · {receipt.credit ?? "—"} credits · {t("buddyOps.checkinStreak")} {receipt.streakDays ?? "—"}</span>}
+            {receipt && (!codeBuddy || receipt.credit != null) && <span>{t(`buddyOps.${receipt.source}`)} · {receipt.credit ?? "—"} credits
+              {!codeBuddy && <> · {t("buddyOps.checkinStreak")} {receipt.streakDays ?? "—"}</>}</span>}
             {view.quotaPending && <span>{t("workBuddyCheckin.quotaPending")}</span>}
             {view.lastErrorCode && <span>{t("workBuddyCheckin.lastError", { code: view.lastErrorCode })}</span>}
           </div>
           {exhausted && <p className="text-amber-800 dark:text-amber-300">{t("workBuddyCheckin.exhausted")}</p>}
           {(policy.isError || run.isError) && <p role="alert" className="text-destructive">{t("workBuddyCheckin.actionError")}</p>}
         </section>
-        {account.buddy?.site === "cn" && view.bound && !view.international && <WorkBuddyActivities account={account} />}
+        {children}
+        {account.provider === "workbuddy_oauth" && account.buddy?.site === "cn" && view.bound && !view.international && <WorkBuddyActivities account={account} />}
       </div>
     </ProviderAccountOpsCard>
   );

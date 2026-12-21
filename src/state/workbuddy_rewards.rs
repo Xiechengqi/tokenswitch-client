@@ -60,7 +60,11 @@ fn view(r: &Activities, bound: bool) -> Value {
     );
     let scheduled = bound && (r.refresh_due || r.policy.active())
         || history.iter().any(|o| o.outcome == Outcome::Pending);
-    json!({"revision":r.revision,"version":r.version,"bound":bound,"snapshot":r.snapshot,"policy":r.policy,
+    // The UI uses presence of the boolean to distinguish older servers.
+    let mut policy = json!(r.policy);
+    policy["autoAdopt"] = json!(r.policy.auto_adopt);
+    json!({"revision":r.revision,"version":r.version,"bound":bound,"snapshot":r.snapshot,"policy":policy,
+        "adoptionStatus": r.adoption_status(now),
         "history":history,"choices":if bound{r.choices(now)}else{vec![]},"nextAt":if scheduled {r.next_at.max(r.retry_at)}else{0},"refreshDue":r.refresh_due,
         "retryAt":r.retry_at,"quotaPending":r.quota_pending,"lastError":r.last_error})
 }
@@ -149,6 +153,10 @@ impl ServerStateInner {
                 .try_mutate_accounts_immediate_under_reference_guard(|store| {
                     let r = current(store, &fence)?;
                     anyhow::ensure!(revision == r.revision, CheckinControlError::Conflict);
+                    anyhow::ensure!(
+                        !policy.auto_adopt || !r.adopted(),
+                        CheckinControlError::Conflict
+                    );
                     if r.policy.destination != policy.destination {
                         r.departed = false;
                     }
@@ -231,6 +239,7 @@ impl ServerStateInner {
         let p = &before.policy;
         let mut read = match &command {
             ActivityCommand::Refresh(event) => ReadSet {
+                adoption: false,
                 tasks: true,
                 streak: true,
                 draw: true,
@@ -238,6 +247,7 @@ impl ServerStateInner {
                 event: *event,
             },
             ActivityCommand::Tick if bound => ReadSet {
+                adoption: p.auto_adopt,
                 tasks: !p.accept.is_empty() || !p.claim.is_empty(),
                 streak: p.daily || p.makeup || !p.tiers.is_empty(),
                 draw: p.draws > 0,
@@ -396,6 +406,12 @@ impl ServerStateInner {
                     .find(|v| v.id == op.id)
                     .ok_or(CheckinControlError::Conflict)?;
                 match result {
+                    // Even a successful POST is not proof that the account has a
+                    // buddy. Keep the reservation until buddy/info confirms it.
+                    Ok(award) if op.action == Action::Adopt => {
+                        entry.reason = "pending".into();
+                        entry.award = Some(award);
+                    }
                     Ok(award) => {
                         let prior = if op.action == Action::Draw {
                             r.snapshot.chances

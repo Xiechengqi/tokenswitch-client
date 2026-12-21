@@ -38,10 +38,18 @@ CodeBuddy / WorkBuddy 的供应商 Bundle 可选 `buddyLoginSite` 只保存新�
 
 [官方签到规则](https://www.codebuddy.ai/docs/zh/ide/Account/check-in-credits)和[用量说明](https://www.codebuddy.ai/docs/zh/ide/Account/usage)说明，用户可以用同一国际个人账号登录 WorkBuddy 桌面端，从头像菜单参与签到。签到积分也可用于 WorkBuddy Code。官网个人中心的“套餐与积分 → 积分总览 → 平台奖励积分”显示各笔奖励的余额和到期时间。
 
-- 仅当有效 CodeBuddy 资料的站点为国际站且企业 ID 为空时，托管账号视图才附带 `buddy.checkinGuide=true`。这个标记用于展示参与说明。当天能否领取以官方客户端为准。编辑页还要求账号 ID 和身份版本与已保存的供应商绑定一致。新登录偏好、草稿改绑、无效资料和旧服务端缺失标记均不能开启此入口。
+- 有效的 CodeBuddy 国际站个人账号返回 `buddy.checkinGuide=true` 和 `buddy.checkinSupported=true`。前者用于展示规则，后者表示 Client 支持核查和调度，实际资格由上游决定。旧服务端只有前者时保留说明和积分查询。编辑页要求账号 ID 和身份版本与已保存的供应商绑定一致。新登录偏好和草稿改绑均不改变授权。
 - “账号运维 → 签到领积分”列出 Free、Pro、Pro+、Ultra 每日 25、50、100、200 积分。每自然月累计 3、7、14 天时额外自动发放，Free 分别增加 50、50、100，其余每档增加 100。断签保留进度，次月 1 日清零。只有计费快照明确提供可识别的套餐名且资料完整时才突出显示相应行。
-- 展开卡片只调用 `get_cached_oauth_quota`。用户点击“刷新积分”时按当前产品、账号 ID 和身份版本复用 `refresh_oauth_quota`。账号积分沿用厂商包名和用量口径。平台奖励还可能来自注册、邀请等活动，不能用金额、包数、到期时间或连续签到天数推算今日状态或月累计进度。
-- 无 CodeBuddy 签到查询、提交、自动策略或成长活动命令。没有新增账号管理、跨产品令牌复用、奖励合并、推理或 Share 动作。官方规则列明使用脚本或接口刷取签到奖励可能导致取消资格或追回奖励。
+- 打开页面只读取本地策略及积分缓存。点击“刷新积分”时按当前产品、账号 ID 和身份版本复用 `refresh_oauth_quota`。账号积分沿用厂商包名和用量口径。注册、邀请等活动也可能产生平台奖励，不能从金额、包数、到期时间或连续签到天数推算今日状态或月累计进度。
+
+#### 自动签到（默认关闭，实号待核验）
+
+1. 保存并启用国际个人账号绑定，在供应商编辑页展开“账号运维”。点击“只查签到状态”核对本账号的活动状态和时区。此操作计入每日 6 次访问预算，包含已签到回执时可触发资源包刷新。
+2. 上游明确返回今日签到状态及有效 IANA 时区后，可以设置时间并开启自动签到，默认时间为活动当地 09:00。开关独立保存，同一账号多个供应商共用一份策略。到点后由运行中的 Client 调度，若今日已到设置时间会在下一轮检查。确认今日已签后本日跳过。
+3. 定时签到和“立即签到”都重新查状态。仅在布尔值明确为未签、无资格或验证限制、时区与已核实时区一致且绑定仍有效时才提交。缺少时区或时区变更时停止提交，重新核对后需再次开启。活动状态接口不可用时请在 WorkBuddy 桌面端参与。
+4. 提交回执不明确时只复核状态，确认成功或已签到后独立刷新真实资源包。没有新增成长活动、推理、分享或 Router 动作。官方规则提醒使用脚本或接口刷取奖励可能导致取消资格或追回积分。
+
+管理员使用 `auth_get_checkin`、`auth_checkin`（仅核对时传 `statusOnly: true`）和 `auth_set_checkin_policy`，共用 [账号级签到的鉴权和恢复机制](workbuddy-oauth.md#签到请求与恢复)。CodeBuddy 使用该账号自己的 CLI 登录和计费域映射，固定在 `https://www.codebuddy.ai` 或 `https://www.workbuddy.ai` 中与当前登录域匹配的一处。状态探测和提交候选分别为 `POST /v2/billing/meter/checkin-activity-status` 和 `POST /v2/billing/meter/daily-checkin`，请求体均为 `{}`。禁止失败换域、切换账号及借用另一产品令牌。官方说明只确认桌面入口，尚无独立 CLI 账号的真实状态、活动时区、提交和到账证据，当前为 `live_pending`。
 
 ## 0. 证据来源与置信度标注
 
@@ -824,7 +832,7 @@ requestId, credit, model, client, requestTime, inputTrunc, input, agentPurpose
 - 只保存最近 31 个自然日的聚合、按模型计数/credit 和最多 100 条安全明细；`input` / `inputTrunc` / prompt 永不复制。套餐成功但明细失败时保留套餐结果，并将 `providerUsage.status` 标为 `unavailable`。
 - 401 时走一次 refresh 重试再判终态，与 §4 同一策略。
 - 敏感字段：`Accounts[].Uin` / `AppId` / `AccountId` / `DealName` / `ResourceId`、`AccountAttributes[].payerUin` 是真实腾讯云账号标识，**一律脱敏**。
-- 此处仅登记历史签到接口形态。`codebuddy_oauth` 不调用 `checkin-*` 或 `daily-checkin`。国际个人账号的权益说明和普通额度查询见[签到权益](#国际个人账号的签到权益)。
+- 此处记录的旧 `checkin-status` 路径不用于国际站。当前国际个人账号的条件式查询与提交见[签到权益](#国际个人账号的签到权益)。
 
 ---
 
@@ -857,7 +865,7 @@ requestId, credit, model, client, requestTime, inputTrunc, input, agentPurpose
 | `needs_relogin` + 原因 | 把"刷新失败需重登"与"token 到期可自愈"分开落库 |
 | 用量字段白名单裁剪 | `official_usage.rs` 显式声明 prompt / `input` 等字段永不复制；§10.3 采纳 |
 
-**不可借鉴**：杀进程 + 改文件 + 重启的桌面式切换（`process.rs`）、自动签到与多账号积分轮换（运营行为，且诱导账号滥用）、`apiKeyHelper` / `settings.json.env.CODEBUDDY_AUTH_TOKEN` 注入路径（本 Provider 自己就是上游端点，不需要改 CLI 配置）。
+不移植该桌面项目的进程切换（`process.rs`）、多账号签到和积分轮换、`apiKeyHelper` 或 `settings.json.env.CODEBUDDY_AUTH_TOKEN` 注入。Client 的[国际个人账号签到](#国际个人账号的签到权益)使用本服务的身份校验、计费域和账号调度。
 
 **它帮不上的**：全部数据面结论（端点、强制流式、`11128` 首条 system、`reasoning_content` 非对称、dense delta、usage 字段、模型目录）——它一行都没有。
 
@@ -966,7 +974,7 @@ Router 私有账号卡片第二行复用既有 `accountLabel`，与 Server 的 O
 
 ## WorkBuddy 签到范围说明
 
-`codebuddy_oauth` 仅提供国际个人账号参与说明和积分查询。2026-11-04 的 WorkBuddy 扩展及 CB-R2 继续保留原审计记录。现行 [WorkBuddy 国内个人账号](workbuddy-oauth.md#中国站个人账号每日签到)首次有效绑定默认开启，[WorkBuddy 国际个人账号](workbuddy-oauth.md#2026-12-21-国际站个人账号每日签到)默认关闭。两种产品的凭据和控制权限保持隔离。
+`codebuddy_oauth` 国际个人账号按独立扩展 `codeBuddyInternationalCheckinExtension` 提供默认关闭的条件式签到。2026-11-04 的 WorkBuddy 扩展及 CB-R2 保留原审计记录。现行 [WorkBuddy 国内个人账号](workbuddy-oauth.md#中国站个人账号每日签到)首次有效绑定默认开启，[WorkBuddy 国际个人账号](workbuddy-oauth.md#2026-12-21-国际站个人账号每日签到)默认关闭。两种产品的凭据和控制权限保持隔离。
 
 
 ## 2026-11-06 单账号反代兼容增量

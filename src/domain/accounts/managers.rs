@@ -1296,7 +1296,7 @@ fn manual_capability(provider_type: ProviderType) -> AccountManagerCapability {
         supports_refresh_plan,
         supports_cached_quota,
         supports_live_quota_refresh,
-        supports_checkin: provider_type == ProviderType::WorkBuddyOAuth,
+        supports_checkin: provider_type.is_buddy_oauth(),
         refresh_capability,
         quota_capability,
         inference_binding_supported,

@@ -15853,7 +15853,7 @@ impl ServerStateInner {
                 );
             }
             let resources_refreshed =
-                expected.provider_type == ProviderType::WorkBuddyOAuth && update.quota.is_some();
+                expected.provider_type.is_buddy_oauth() && update.quota.is_some();
             let updated = accounts
                 .mark_refresh_success(&expected.id, update)
                 .ok_or(AccountQuotaCommitSkip::NotFound)?;

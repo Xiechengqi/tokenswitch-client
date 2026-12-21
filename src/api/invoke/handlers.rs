@@ -4025,13 +4025,13 @@ pub(in crate::api) fn map_managed_auth_account(
         .flatten()
         .map(|profile| {
             let mut buddy = json!({ "site": profile.site });
-            // Only a guide to the desktop benefit. Never grant check-in commands
-            // or expose upstream identity fields through the managed account list.
+            // Older clients use the desktop guide alone. The server rechecks
+            // binding, identity and upstream status separately for every write.
             if account.provider_type == ProviderType::CodeBuddyOAuth
-                && profile.site == crate::domain::codebuddy::CodeBuddySite::Intl
-                && profile.enterprise_id.is_empty()
+                && crate::domain::accounts::checkin::unsupported_reason(account).is_none()
             {
                 buddy["checkinGuide"] = json!(true);
+                buddy["checkinSupported"] = json!(true);
             }
             buddy
         });

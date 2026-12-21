@@ -20,9 +20,10 @@ const rewards = [
 ] as const;
 const product = "codebuddy_oauth";
 
-export function CodeBuddyCheckinGuide({ account, catalogError }: {
+export function CodeBuddyCheckinGuide({ account, catalogError, embedded = false }: {
   account: ManagedAuthAccount;
   catalogError?: unknown;
+  embedded?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const client = useQueryClient();
@@ -91,10 +92,10 @@ export function CodeBuddyCheckinGuide({ account, catalogError }: {
 
   return (
     <div className="space-y-3 text-xs leading-5 [overflow-wrap:anywhere]">
-      <p className="flex items-center gap-1.5 text-muted-foreground">
+      {!embedded && <p className="flex items-center gap-1.5 text-muted-foreground">
         <UserRound className="size-3.5 shrink-0" aria-hidden />
         {t("buddyOps.accountTarget", { account: managedAuthAccountLabel(account) })}
-      </p>
+      </p>}
       <section className="space-y-3 rounded-lg border border-border bg-card p-3">
         <div className="flex flex-wrap items-center gap-2">
           <span className="grid size-8 shrink-0 place-items-center rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">

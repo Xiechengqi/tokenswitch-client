@@ -169,8 +169,47 @@ async fn buddy_login_site_round_trip_preserves_account_identity_runtime_and_lega
             let mut expected = json!({"site":account_site});
             if product == ProviderType::CodeBuddyOAuth && account_site == CodeBuddySite::Intl {
                 expected["checkinGuide"] = json!(true);
+                expected["checkinSupported"] = json!(true);
             }
             assert_eq!(projected[0]["buddy"], expected);
+            if product == ProviderType::CodeBuddyOAuth {
+                let identity =
+                    json!({"accountId":"buddy-site-account", "authIdentityGeneration":1});
+                let response = app
+                    .clone()
+                    .oneshot(json_request(
+                        Method::POST,
+                        "/web-api/invoke/auth_get_checkin",
+                        identity.clone(),
+                        Some(&token),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let view = json_body(response).await;
+                assert_eq!(view["supported"], account_site == CodeBuddySite::Intl);
+                assert_eq!(view["enabled"], false);
+                assert_eq!(view["automaticSupported"], false);
+                if account_site == CodeBuddySite::Intl {
+                    assert_eq!(view["bound"], true);
+                    assert_eq!(view["timezone"], "");
+                }
+                let mut policy = identity;
+                policy["enabled"] = json!(true);
+                policy["time"] = json!("09:00");
+                policy["revision"] = json!(0);
+                let rejected = app
+                    .clone()
+                    .oneshot(json_request(
+                        Method::POST,
+                        "/web-api/invoke/auth_set_checkin_policy",
+                        policy,
+                        Some(&token),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+            }
             for secret in [
                 "buddy-site-private-access",
                 "buddy-site-private-refresh",

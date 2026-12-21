@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { CodeBuddySite, ManagedAuthAccount, WorkBuddyCheckinView } from "@/lib/api/auth";
+import type { CodeBuddySite, ManagedAuthAccount, BuddyCheckinView } from "@/lib/api/auth";
 import type { BuddyProviderType, ProviderBundleView } from "@/lib/api/providers";
 import { familyById } from "@/server/providerRegistry";
 import { HttpResponseError } from "@/lib/runtime";
@@ -134,7 +134,7 @@ async function choose(select: HTMLSelectElement, value: CodeBuddySite) {
   await act(async () => { select.value = value; select.dispatchEvent(new Event("change", { bubbles: true })); });
 }
 
-const initialCheckin: WorkBuddyCheckinView = {
+const initialCheckin: BuddyCheckinView = {
   supported: true, reason: null, enabled: true, effectiveEnabled: true, time: "09:00", timezone: "Asia/Shanghai", revision: 0,
   todayCheckedIn: false, pending: false, lastResult: null, nextRetryAt: null, quotaPending: false,
 };
@@ -243,7 +243,71 @@ describe("Buddy provider check-in entry", () => {
     } finally { await view.close(); }
   });
 
-  it("shows the desktop guide only for a saved international personal binding and refreshes just its credits", async () => {
+  it("checks CodeBuddy status before enabling the schedule and keeps account credits in the same card", async () => {
+    const eligible = { ...account("codebuddy_oauth", "intl"), buddy: {
+      site: "intl" as const, checkinGuide: true, checkinSupported: true,
+    } };
+    mocks.accounts = [eligible, { ...eligible, id: "other" }];
+    const unverified = { ...initialCheckin, international: true, bound: true, automaticSupported: false,
+      timezone: "", enabled: false, effectiveEnabled: false };
+    const verified = { ...unverified, automaticSupported: true, timezone: "Asia/Tokyo",
+      lastResult: { status: "unconfirmed", atMs: Date.now(), message: "not_checked_in" } };
+    const enabled = { ...verified, enabled: true, effectiveEnabled: true, revision: 1, time: "10:25" };
+    mocks.cachedQuota.mockResolvedValue(null);
+    mocks.getCheckin.mockResolvedValue(unverified);
+    mocks.runCheckin.mockResolvedValueOnce(verified).mockResolvedValueOnce({
+      ...enabled, todayCheckedIn: true,
+      lastResult: { status: "success", atMs: Date.now(), message: "checked_in", receipt: { source: "submit", credit: 25 } },
+    });
+    mocks.setCheckinPolicy.mockResolvedValue(enabled);
+    const view = await mount(fixture("codebuddy_oauth", "cn"));
+    try {
+      expect(mocks.getCheckin).toHaveBeenCalledExactlyOnceWith("buddy-account", 1, expect.any(AbortSignal));
+      const ops = view.container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
+      await act(async () => ops.click());
+      const content = document.getElementById(ops.getAttribute("aria-controls")!)!;
+      const button = (key: string) => Array.from(content.querySelectorAll("button")).find(b => b.textContent === i18n.t(key))!;
+      const toggle = content.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      expect(toggle.disabled).toBe(true);
+      expect(button("workBuddyCheckin.now").disabled).toBe(true);
+      expect(content.textContent).toContain(i18n.t("intlCheckin.probe"));
+      expect(content.textContent).toContain(i18n.t("intlCheckin.risk"));
+      expect(content.textContent).toContain(i18n.t("intlCheckin.desktop"));
+      expect(content.textContent).not.toContain(i18n.t("buddyOps.title"));
+      expect(content.querySelectorAll("table")).toHaveLength(1);
+      expect(mocks.runCheckin).not.toHaveBeenCalled();
+      await act(async () => button("buddyOps.checkStatus").click());
+      await vi.waitFor(() => expect(toggle.disabled).toBe(false));
+      expect(mocks.runCheckin).toHaveBeenCalledExactlyOnceWith("buddy-account", 1, true);
+      expect(mocks.setCheckinPolicy).not.toHaveBeenCalled();
+      expect(content.textContent).toContain("Asia/Tokyo");
+      expect(content.textContent).toContain(i18n.t("intlCheckin.unchecked"));
+      const time = content.querySelector<HTMLInputElement>('input[type="time"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(time, "10:25");
+        time.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => toggle.click());
+      await vi.waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+      expect(mocks.setCheckinPolicy).toHaveBeenCalledExactlyOnceWith("buddy-account", 1, 0, true, "10:25");
+      expect(mocks.runCheckin).toHaveBeenCalledTimes(1);
+      await act(async () => button("workBuddyCheckin.now").click());
+      await vi.waitFor(() => expect(content.textContent).toContain("25 credits"));
+      expect(mocks.runCheckin).toHaveBeenLastCalledWith("buddy-account", 1);
+      expect(button("workBuddyCheckin.now").disabled).toBe(true);
+      expect(mocks.refreshQuota).not.toHaveBeenCalled();
+      expect(mocks.upsert).not.toHaveBeenCalled();
+      const select = Array.from(view.container.querySelectorAll("select")).find(s => s.value === "buddy-account")!;
+      await act(async () => {
+        select.value = "other";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(view.container.querySelector("#bundle-card-account-ops")).toBeNull();
+      expect(mocks.getCheckin).toHaveBeenCalledTimes(1);
+    } finally { await view.close(); }
+  });
+
+  it("retains the read-only guide for a saved binding on a server without check-in support", async () => {
     const eligible = { ...account("codebuddy_oauth", "intl"), buddy: { site: "intl" as const, checkinGuide: true } };
     mocks.accounts = [eligible, { ...eligible, id: "unsaved" }];
     mocks.cachedQuota.mockResolvedValue(null);

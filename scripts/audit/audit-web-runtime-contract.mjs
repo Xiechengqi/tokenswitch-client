@@ -25,6 +25,25 @@ if (contract.uiAutomationAllowed !== false) {
   fail("uiAutomationAllowed must be false");
 }
 
+const cliCheckin = contract.authCenter?.codeBuddyIntlCheckin;
+if (cliCheckin?.scope !== "codebuddy_oauth_intl_personal" ||
+    cliCheckin.capabilityFlag !== "buddy.checkinSupported" || cliCheckin.defaultEnabled !== false ||
+    cliCheckin.requiresActiveProviderBinding !== true || cliCheckin.requiresMatchingIdentityGeneration !== true ||
+    cliCheckin.submitRequiresVerifiedTimezone !== true || cliCheckin.openMode !== "cache_only" ||
+    cliCheckin.routerActions !== false || contract.authCenter.codeBuddyCheckinGuide?.checkinCommands !== false) {
+  fail("CodeBuddy check-in requires explicit capability, binding and a verified timezone");
+}
+
+const activities = contract.authCenter?.workBuddyActivities;
+const adoption = activities?.firstAdoption;
+if (activities?.scope !== "workbuddy_oauth_cn_personal" || activities.requiresActiveProviderBinding !== true ||
+    activities.adminOnly !== true || activities.readMode !== "cache_only" || activities.routerActions !== false ||
+    activities.unknownRecovery !== "status_only" || adoption?.policy !== "autoAdopt" ||
+    adoption.defaultEnabled !== false || adoption.status !== "adoptionStatus" ||
+    adoption.priorOfficialConsentRequired !== true || adoption.disableOnAdoption !== true) {
+  fail("WorkBuddy first adoption requires explicit one-time authorization and prior official consent");
+}
+
 const transport = contract.clientWebTransport || {};
 if (transport.privatePrefix !== "/web-api/") {
   fail("clientWebTransport.privatePrefix must be /web-api/");

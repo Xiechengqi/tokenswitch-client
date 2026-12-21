@@ -17,6 +17,20 @@
       "checkinCommands": false,
       "routerActions": false
     },
+    "codeBuddyIntlCheckin": {
+      "scope": "codebuddy_oauth_intl_personal",
+      "location": "saved_provider_account_ops",
+      "capabilityFlag": "buddy.checkinSupported",
+      "requiresActiveProviderBinding": true,
+      "requiresMatchingIdentityGeneration": true,
+      "defaultEnabled": false,
+      "defaultTime": "09:00",
+      "submitRequiresVerifiedTimezone": true,
+      "openMode": "cache_only",
+      "commands": ["auth_get_checkin", "auth_set_checkin_policy", "auth_checkin"],
+      "legacyFallback": "codeBuddyCheckinGuide",
+      "routerActions": false
+    },
     "workBuddyCheckin": {
       "scope": "account",
       "supported": "workbuddy_oauth_personal",
@@ -33,6 +47,13 @@
     },
     "workBuddyActivities": {
       "scope": "workbuddy_oauth_cn_personal",
+      "firstAdoption": {
+        "policy": "autoAdopt",
+        "defaultEnabled": false,
+        "status": "adoptionStatus",
+        "priorOfficialConsentRequired": true,
+        "disableOnAdoption": true
+      },
       "defaultEnabled": false,
       "adminOnly": true,
       "requiresActiveProviderBinding": true,

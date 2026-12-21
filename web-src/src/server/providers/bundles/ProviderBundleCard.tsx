@@ -42,7 +42,7 @@ import {
   providerBundleTestResource,
   savedBuddyAccount,
 } from "./bundleCard";
-import { WorkBuddyCheckinControl } from "@/components/providers/forms/WorkBuddyCheckinControl";
+import { BuddyCheckinControl } from "@/components/providers/forms/BuddyCheckinControl";
 
 function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
   if (!resource) return null;
@@ -270,7 +270,7 @@ export function ProviderBundleCard({
               </button>
             )}
             {buddy?.provider === "workbuddy_oauth" && buddy.buddy?.site === "cn" && (
-              <WorkBuddyCheckinControl account={buddy} />
+              <BuddyCheckinControl account={buddy} />
             )}
             {compactModelSummary ? (
               <p className="break-all text-xs text-muted-foreground md:truncate" title={compactModelSummary}>

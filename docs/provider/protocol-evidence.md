@@ -4520,3 +4520,19 @@ Qoder、Kiro、Amazon Q 和 Copilot 的模型探测经原生转发器，要求�
 只读比对 `wbkit@3cc1488120232d58ead8f108c9343e5aec97dcbb` 的 `lib/providers.mjs`、`lib/schedule.mjs` 及 `workbuddy2api-hub@3b7505eb8ddc5ba8b3a36e3e3ab8575a167aa560` 的 `backend/wb_accounts.py`、`tests/_test_checkin_state.py`。两者的国际签到路径使用 WorkBuddy 国际站。Hub 的详细签到状态在国内计费分支。保留本产品独立登录和绑定校验，CodeBuddy 只展示规则与当前绑定的计费数据，不移植请求、令牌或调度。
 
 本仓用合成回执覆盖 HTTP 200 业务码为零但表示失败、处理中的回执、重复签到和缺失时区。确认日必须有对应的站点时区。国际真实回执、计费来源和活动日切仍为 `live_pending`。
+
+## 2026-12-21 CodeBuddy 国际个人账号条件式签到
+
+用户追加要求核对 wbkit 并在可行时实现自动签到。复核上述版本的 `lib/checkin.mjs`、`lib/api.mjs` 和 `lib/schedule.mjs`，发现 wbkit 只接受 `workbuddy` 和 `workbuddy-ai` 个人身份，国际提交指向 `www.workbuddy.ai`，调度按北京时间。Hub 的状态路径可用于设计模拟测试。两个参考均无法证明独立 CodeBuddy CLI 登录可提交，或证明国际活动采用北京时间。
+
+独立扩展 `codeBuddyInternationalCheckinExtension` 复用 Client 自有的账号调度、原生刷新和计费域白名单。只对已启用绑定的国际个人账号核查本登录域的候选状态路径。活动时区须由状态返回，首次核实后需管理员显式开启。提交前再确认资格、布尔未签、同一时区与当前绑定，缺少明确提交回执时只复核。不接入国内成长、活跃上报、跨产品身份或换域回退。旧版只读说明标记不产生写权限。
+
+`src/state/account_checkin/tests.rs` 及 `web-src/src/server/providers/bundles/BuddyLoginSite.test.tsx` 使用本地模拟数据验证调度和交互。独立账号在真实计费域的接口可用性、时区、授权范围、签到与到账保持 `live_pending`。真实核验时应先查状态，若不支持则保留桌面参与路径。
+
+## 2026-12-21 WorkBuddy 国内个人账号首次领养
+
+只读核对 `wbkit@3cc1488120232d58ead8f108c9343e5aec97dcbb` 的 `lib/growth.mjs` 和 `lib/engine/travel.mjs`。前者查询 `GET /activity/growth/buddy/info`，无猫时会尝试 `POST /activity/growth/buddy/first`，按账号和北京日期限制尝试。后者会回查 `first_buddy` 的领取状态。参考代码没有证明官方一定返回 `agreement_accepted` 或 `can_adopt`。这两个布尔值沿用 Client 手动领养的资格要求。真实账号若缺失这些证据，自动领养会保持等待。
+
+Client 复用独立的账号策略与操作记录。仅在任务已达成、前置满足、明确无猫、已同意且允许领养时提交空对象。保留手动确认，自动模式需单独授权。无代同意、聊天上报、代做任务或通用领取回退。成功响应或结果未知时都由后续的宠物信息确认，期间禁止再次领养及派出。已确认有猫后自动关闭单次授权。
+
+`src/clients/oauth/codebuddy/activities.rs`、`src/state/account_checkin/tests.rs` 和 `WorkBuddyActivities.test.tsx` 的本地用例覆盖资格、撤销、延迟确认及后续旅行。线上资格字段、写入、奖励与到账均为 `live_pending`。

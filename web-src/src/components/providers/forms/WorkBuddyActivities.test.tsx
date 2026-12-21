@@ -74,11 +74,85 @@ it("shows five independent cards with zero, missing and inactive states before a
   await click(card("travel"));
   expect(card("tasks").getAttribute("aria-expanded")).toBe("true");
   expect(container.textContent).toContain(tr("adopt"));
+  expect(container.textContent).not.toContain(tr("autoAdopt"));
   expect(container.textContent).not.toContain(tr("dailyAuto"));
   expect(container.querySelector("input[type=checkbox]")).toBeNull();
   expect(invoke).toHaveBeenCalledTimes(1);
   await click(button(tr("refresh"))!);
   expect(invoke).toHaveBeenLastCalledWith("auth_refresh_activities", { ...scope, event: true });
+});
+
+const adoptionChoice = { action: "adopt", target: "first_buddy" };
+const adoptionFixture = {
+  ...data, adoptionStatus: "ready", choices: [adoptionChoice],
+  policy: { ...data.policy, autoAdopt: false },
+  snapshot: { ...data.snapshot, canAdopt: true, locations: [[8, "Park"]],
+    tasks: [{ ...data.snapshot.tasks[0], code: "first_buddy", title: "Buddy", state: "completed" }] },
+};
+const adoptionSwitch = () => container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+
+it("saves one-time adoption separately from trips, keeps the destination and can clear it", async () => {
+  const policy = { ...adoptionFixture.policy, destination: 8, collect: true, repeat: true };
+  await mount({ ...adoptionFixture, policy });
+  await click(card("travel"));
+  expect(card("travel").textContent).toContain(tr("adoptionReady"));
+  expect(container.textContent).toContain(tr("autoAdoptHint"));
+  expect(adoptionSwitch().getAttribute("aria-checked")).toBe("false");
+  await click(adoptionSwitch());
+  expect(adoptionSwitch().getAttribute("aria-checked")).toBe("true");
+  expect(button(tr("adoptNow"))?.disabled).toBe(true);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  const updated = { ...policy, autoAdopt: true };
+  invoke.mockResolvedValue({ ...adoptionFixture, revision: 4, policy: updated });
+  await click(button(tr("save"))!);
+  expect(invoke).toHaveBeenLastCalledWith("auth_set_activity_policy", { ...scope, revision: 3, policy: updated });
+  expect(card("travel").textContent).toContain(tr("adoptionScheduled"));
+  await click(button(tr("disable"))!);
+  expect(adoptionSwitch().getAttribute("aria-checked")).toBe("false");
+  await click(button(tr("save"))!);
+  expect(invoke).toHaveBeenLastCalledWith("auth_set_activity_policy", { ...scope, revision: 4, policy: adoptionFixture.policy });
+});
+
+it("shows the reason for waiting and removes the one-time option after adoption", async () => {
+  const enabled = { ...adoptionFixture.policy, autoAdopt: true };
+  const fixture = { ...adoptionFixture, policy: enabled, choices: [] };
+  await mount(fixture);
+  await click(card("travel"));
+  expect(card("travel").textContent).toContain(tr("auto"));
+  const update = async (fields: object) => {
+    await act(async () => { client.setQueryData(["workbuddy-activities", scope], { ...fixture, ...fields }); });
+    await settle();
+  };
+  for (const [adoptionStatus, summary] of [
+    ["taskRequired", "adoptionTask"], ["agreementRequired", "adoptionAgreement"],
+    ["eligibilityRequired", "adoptionEligibility"], ["unknown", "adoptionUnknown"],
+    ["rejected", "adoptionRejected"], ["pending", "adoptionPending"],
+  ]) {
+    await update({ adoptionStatus });
+    expect(card("travel").textContent).toContain(tr(summary));
+    expect(button(tr("adoptNow"))).toBeUndefined();
+  }
+  expect(container.textContent).toContain(tr("adoptionPendingHint"));
+  await update({ adoptionStatus: "adopted", policy: adoptionFixture.policy, revision: 4,
+    snapshot: { ...fixture.snapshot, buddy: true, travel: "traveling" } });
+  expect(card("travel").textContent).toContain(tr("adopted") + " · " + tr("traveling"));
+  expect(container.textContent).not.toContain(tr("autoAdopt"));
+  expect(container.textContent).toContain(tr("departAuto"));
+  expect(button(tr("disable"))).toBeUndefined();
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+it("retains manual adoption with explicit confirmation and no generic first task action", async () => {
+  await mount(adoptionFixture);
+  await click(card("tasks"));
+  expect(container.querySelector('[role="checkbox"]')).toBeNull();
+  expect(button(tr("adoptNow"))).toBeUndefined();
+  await click(card("travel"));
+  await click(button(tr("adoptNow"))!);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  await click(button(tr("confirm"))!);
+  expect(invoke).toHaveBeenLastCalledWith("auth_run_activity",
+    expect.objectContaining({ ...scope, choice: adoptionChoice, revision: 3, version: 7 }));
 });
 
 it("keeps one revision and saves one complete policy across collapsed cards", async () => {

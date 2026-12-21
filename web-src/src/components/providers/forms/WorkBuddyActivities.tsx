@@ -12,9 +12,10 @@ import { ActivityCard, ActivitySwitch, OpsHelp } from "./WorkBuddyOpsUi";
 
 type Action = "adopt" | "accept" | "claim" | "makeup" | "depart" | "collect" | "redeem" | "draw" | "eventClaim" | "eventDraw";
 type Choice = { action: Action; target: string };
+type AdoptionStatus = "unknown" | "taskRequired" | "agreementRequired" | "eligibilityRequired" | "ready" | "pending" | "rejected" | "adopted";
 type Policy = {
   daily: boolean; accept: string[]; claim: string[]; eventTasks: string[];
-  destination: number | null; collect: boolean; repeat: boolean;
+  autoAdopt?: boolean; destination: number | null; collect: boolean; repeat: boolean;
   makeup: boolean; keepCards: number; tiers: string[];
   draws: number; keepChances: number; event: string | null; eventDraws: number; keepEventChances: number;
 };
@@ -22,10 +23,11 @@ type Task = { code: string; title: string; state: string; current: number | null
 type View = {
   bound: boolean; refreshDue: boolean; revision: number; version: number; nextAt: number; retryAt: number; quotaPending: boolean;
   policy: Policy; lastError: string | null; choices: Choice[];
+  adoptionStatus?: AdoptionStatus;
   snapshot: {
     at: number; missing: string[]; tasks: Task[]; eventTasks: Task[]; event: string | null;
     energy: number | null; streak: number | null; cards: number | null; cycle: string | null;
-    tiers: [string, string][]; independentTiers: string[]; days: [string, number][]; canAdopt: boolean; buddy: boolean | null;
+    tiers: [string, string][]; independentTiers: string[]; days: [string, number][]; canAdopt?: boolean; buddy: boolean | null;
     travel: string | null; limited: boolean | null; arrival: number | null; locations: [number, string][];
     chances: number | null; eventChances: number | null;
   };
@@ -43,7 +45,7 @@ const activityFor: Record<Action, Activity> = {
 function automation(policy: Policy): Record<Activity, boolean> {
   return {
     tasks: policy.accept.length + policy.claim.length > 0,
-    travel: policy.destination != null || policy.collect || policy.repeat,
+    travel: !!policy.autoAdopt || policy.destination != null || policy.collect,
     streak: policy.daily || policy.makeup || policy.tiers.length > 0,
     draw: policy.draws > 0,
     event: !!policy.event && (policy.eventTasks.length > 0 || policy.eventDraws > 0),
@@ -101,7 +103,8 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
   const s = view.snapshot;
   const policy = draft?.policy ?? view.policy;
   const automatic = automation(policy);
-  const canClear = Object.values(automatic).some(Boolean) || !!policy.event;
+  const canClear = Object.values(automatic).some(Boolean) || !!policy.event || policy.repeat;
+  const adoptionSupported = typeof view.policy.autoAdopt === "boolean";
   // Activity dates use Beijing time (UTC+8), including yesterday’s makeup eligibility.
   const yesterday = new Date(s.at + (8 - 24) * 3_600_000).toISOString().slice(0, 10);
   const dateTime = new Intl.DateTimeFormat(i18n.language, {
@@ -159,7 +162,9 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
             </p>
           </div>
           <div className="flex flex-wrap gap-x-4">
-            {!task.reviewed || task.code === "first_buddy"
+            {task.code === "first_buddy" && adoptionSupported
+              ? <span className="text-muted-foreground">{tr("travel")}</span>
+              : !task.reviewed || task.code === "first_buddy"
               ? <span className="text-muted-foreground">{tr("readOnly")}</span>
               : (!event || (s.event && s.event === policy.event)) && <>
                 {!event && select("accept", task.code, tr("acceptAuto"), task.title || task.code)}
@@ -226,7 +231,22 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
   // task list must not be reported as a confirmed count of zero.
   const hasTasks = s.at > 0 && !s.missing.includes("tasks") && (s.tasks.length > 0 || s.energy != null);
   const noEvent = !s.at || s.missing.includes("event") || s.missing.includes("eventTasks") ? unknown : tr("noEvent");
-  const trip = !s.at ? unknown : s.buddy === false ? tr(s.canAdopt ? "adoptNow" : "notAdopted") : s.travel ? tr(s.travel) : unknown;
+  const adoption = view.adoptionStatus;
+  const tripSummary = () => {
+    if (!adoptionSupported) {
+      return !s.at ? unknown : s.buddy === false ? tr(s.canAdopt ? "adoptNow" : "notAdopted") : s.travel ? tr(s.travel) : unknown;
+    }
+    switch (adoption) {
+      case "adopted": return s.at && s.buddy && s.travel ? <>{tr("adopted")} · {tr(s.travel)}</> : tr("adopted");
+      case "pending": return tr("adoptionPending");
+      case "rejected": return tr("adoptionRejected");
+      case "taskRequired": return tr("adoptionTask");
+      case "agreementRequired": return tr("adoptionAgreement");
+      case "eligibilityRequired": return tr("adoptionEligibility");
+      case "ready": return tr(view.policy.autoAdopt ? "adoptionScheduled" : "adoptionReady");
+      default: return s.buddy === false ? tr("adoptionUnknown") : unknown;
+    }
+  };
   const drawSummary = (chances: number | null) => s.at && chances != null ? t("buddyOps.remaining", { amount: chances }) : unknown;
 
   return (
@@ -263,8 +283,16 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
       </ActivityCard>
 
       <ActivityCard {...card("travel")} title={tr("travel")} icon={Cat} iconClass="bg-amber-500/10 text-amber-700 dark:text-amber-400"
-        summary={trip}>
-        {s.buddy === false && !s.canAdopt && <p className="text-muted-foreground">{tr("adopt")}</p>}
+        summary={tripSummary()}>
+        {adoptionSupported && adoption !== "adopted" && (
+          <div className="space-y-1 border-b border-border pb-3">
+            <ActivitySwitch label={tr("autoAdopt")} checked={!!policy.autoAdopt}
+              disabled={locked || (adoption === "pending" && !view.policy.autoAdopt)}
+              onChange={(autoAdopt) => change({ autoAdopt })} />
+            <p className="text-muted-foreground">{tr(adoption === "pending" ? "adoptionPendingHint" : "autoAdoptHint")}</p>
+          </div>
+        )}
+        {!adoptionSupported && s.buddy === false && !s.canAdopt && <p className="text-muted-foreground">{tr("adopt")}</p>}
         {s.limited && <p className="text-muted-foreground">{tr("limited")}</p>}
         {s.arrival != null && <p>{tr("arrival")} {when(s.arrival)}</p>}
         <label className="flex flex-wrap items-center justify-between gap-2">
@@ -336,6 +364,7 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
         {draft && (staleDraft || policy.makeup || policy.draws > 0 || policy.eventDraws > 0) &&
           <p className="mr-auto text-amber-800 dark:text-amber-300">{tr(staleDraft ? "changed" : "grantWarning")}</p>}
         {canClear && <Button type="button" size="sm" variant="ghost" disabled={locked} onClick={() => change({
+          ...(adoptionSupported && { autoAdopt: false }),
           daily: false, makeup: false, accept: [], claim: [], collect: false, repeat: false, destination: null,
           eventTasks: [], tiers: [], draws: 0, eventDraws: 0, event: null,
         })}>{tr("disable")}</Button>}

@@ -119,6 +119,7 @@ async fn workbuddy_activities_are_local_admin_scoped_and_require_a_bound_generat
         (Method::POST,"/web-api/invoke/auth_get_activities",json!({"accountId":"reward-test","authIdentityGeneration":1}),Some(token.as_str()),StatusCode::OK),
         (Method::POST,"/web-api/invoke/auth_refresh_activities",json!({"accountId":"reward-test","authIdentityGeneration":1}),Some(token.as_str()),StatusCode::BAD_REQUEST),
         (Method::POST,"/web-api/invoke/auth_set_activity_policy",json!({"accountId":"reward-test","authIdentityGeneration":1,"revision":0,"policy":{"draws":1}}),Some(token.as_str()),StatusCode::BAD_REQUEST),
+        (Method::POST,"/web-api/invoke/auth_set_activity_policy",json!({"accountId":"reward-test","authIdentityGeneration":1,"revision":0,"policy":{"autoAdopt":true}}),Some(token.as_str()),StatusCode::BAD_REQUEST),
         (Method::POST,"/web-api/invoke/auth_run_activity",json!({"accountId":"reward-test","authIdentityGeneration":1,"revision":0,"version":1,"operationId":"1234","choice":{"action":"draw","target":"growth","url":"https://untrusted.invalid"}}),Some(token.as_str()),StatusCode::BAD_REQUEST),
         (Method::GET,"/api/accounts/reward-test/workbuddy-activities/operations/missing?authIdentityGeneration=1",json!(null),Some(token.as_str()),StatusCode::NOT_FOUND),
     ] {
@@ -129,6 +130,8 @@ async fn workbuddy_activities_are_local_admin_scoped_and_require_a_bound_generat
             assert_eq!(data["bound"],false);
             assert_eq!(data["choices"],json!([]));
             assert_eq!(data["policy"]["draws"],0);
+            assert_eq!(data["policy"]["autoAdopt"],false);
+            assert_eq!(data["adoptionStatus"],"unknown");
             assert!(!data.to_string().contains("must-not-escape"));
         }
     }

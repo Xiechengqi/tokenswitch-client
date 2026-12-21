@@ -7,15 +7,34 @@ use crate::domain::accounts::checkin::{
 
 /// Only saved, enabled surfaces with the current identity generation can
 /// authorize a scheduled submission. Never infer it from login preferences.
-pub(super) fn bindings(providers: &ProviderStore) -> BTreeSet<(&str, u64)> {
+fn enabled_bindings(providers: &ProviderStore) -> impl Iterator<Item = (ProviderType, &str, u64)> {
     providers
         .providers
         .iter()
         .filter(|p| {
-            p.provider_type == ProviderType::WorkBuddyOAuth
+            p.provider_type.is_buddy_oauth()
                 && crate::domain::providers::bundle::surface_enabled(&p.provider)
         })
-        .filter_map(crate::domain::providers::runtime::managed_account_binding_with_generation)
+        .filter_map(|p| {
+            crate::domain::providers::runtime::managed_account_binding_with_generation(p)
+                .filter(|(product, _, _)| *product == p.provider_type)
+        })
+}
+
+fn is_bound(providers: &ProviderStore, account: &Account) -> bool {
+    enabled_bindings(providers).any(|binding| {
+        binding
+            == (
+                account.provider_type,
+                account.id.as_str(),
+                account.auth_identity_generation,
+            )
+    })
+}
+
+/// Domestic defaults and growth activities remain exclusive to WorkBuddy.
+pub(super) fn bindings(providers: &ProviderStore) -> BTreeSet<(&str, u64)> {
+    enabled_bindings(providers)
         .filter_map(|(product, id, generation)| {
             (product == ProviderType::WorkBuddyOAuth).then_some((id, generation))
         })
@@ -49,7 +68,7 @@ pub(crate) enum CheckinControlError {
     NotFound,
     #[error("account or check-in policy changed; reload and retry")]
     Conflict,
-    #[error("unsupported WorkBuddy check-in or unverified schedule")]
+    #[error("unsupported account check-in or unverified schedule")]
     Unsupported,
     #[error("account check-in is busy or waiting for recovery")]
     Busy,
@@ -128,7 +147,6 @@ impl ServerStateInner {
         generation: u64,
     ) -> anyhow::Result<CheckinView> {
         let providers = self.providers.read().await;
-        let bound = bindings(&providers).contains(&(id, generation));
         let accounts = self.accounts.read().await;
         let account = accounts
             .accounts
@@ -142,7 +160,7 @@ impl ServerStateInner {
         Ok(CheckinView::new(
             account,
             accounts.buddy_checkins.get(id),
-            bound,
+            is_bound(&providers, account),
             now_ms_i64(),
         ))
     }
@@ -157,7 +175,9 @@ impl ServerStateInner {
     ) -> anyhow::Result<CheckinView> {
         anyhow::ensure!(checkin::valid_time(time), "check-in time must be HH:mm");
         let _references = self.reference_mutations.lock().await;
-        let bound = bindings(&*self.providers.read().await).contains(&(id, generation));
+        let bound_products: Vec<_> = enabled_bindings(&*self.providers.read().await)
+            .filter_map(|(p, aid, g)| (aid == id && g == generation).then_some(p))
+            .collect();
         let now = now_ms_i64();
         self.try_mutate_accounts_immediate_under_reference_guard(|store| {
             let account = store
@@ -171,6 +191,7 @@ impl ServerStateInner {
                 CheckinControlError::Conflict
             );
             let principal = checkin::principal(&account).ok_or(CheckinControlError::Unsupported)?;
+            let bound = bound_products.contains(&account.provider_type);
             let intl = checkin::international(&account);
             anyhow::ensure!(
                 !intl
@@ -287,17 +308,22 @@ impl ServerStateInner {
             !self.is_shutting_down() && !self.credential_persistence_degraded(),
             CheckinControlError::Unavailable
         );
+        let fence = self.checkin_fence(id, generation).await?;
+        let product = fence.account.provider_type;
         let _operation_lock = self
             .buddy_checkin_locks
-            .try_lock(ProviderType::WorkBuddyOAuth, id)
+            .try_lock(product, id)
             .ok_or(CheckinControlError::Busy)?;
         let _file_lock = self.checkin_file_lock(id).await?;
-        let fence = self.checkin_fence(id, generation).await?;
         if fence.account.needs_relogin {
             return self.account_checkin_view(id, generation).await;
         }
         let references = self.reference_mutations.lock().await;
-        let bound = bindings(&*self.providers.read().await).contains(&(id, generation));
+        let bound = is_bound(&*self.providers.read().await, &fence.account);
+        anyhow::ensure!(
+            product != ProviderType::CodeBuddyOAuth || bound,
+            CheckinControlError::Unsupported
+        );
         let now = now_ms_i64();
         let (proceed, recovering, revision) = self
             .try_mutate_accounts_immediate_under_reference_guard(|store| {
@@ -342,7 +368,8 @@ impl ServerStateInner {
         drop(references);
         if proceed {
             let account_ref = opaque_ref("account", id);
-            tracing::info!(event = "workbuddy.checkin.started", %account_ref, automatic, recovering);
+            let event = checkin_event(product, "started");
+            tracing::info!(event, %account_ref, automatic, recovering);
             // Distinguish an unsuccessful status query from a valid observation
             // that no longer specifies a timezone, even if the POST later fails.
             let mut status_zone = None;
@@ -359,7 +386,10 @@ impl ServerStateInner {
             let mut receipt = None;
             if recovering {
                 if let Err(error) = &mut result {
-                    if error.status == CheckinStatus::RetryableError {
+                    if error.status == CheckinStatus::RetryableError
+                        || product == ProviderType::CodeBuddyOAuth
+                    {
+                        // Losing status access never resolves an uncertain submission.
                         error.status = CheckinStatus::Unknown;
                     }
                 }
@@ -432,18 +462,21 @@ impl ServerStateInner {
                     Ok::<_, anyhow::Error>(record.next_retry_at)
                 })
                 .await??;
-            let event = if status.confirmed() {
-                "workbuddy.checkin.confirmed"
-            } else if next_retry.is_some() {
-                "workbuddy.checkin.retry"
-            } else {
-                "workbuddy.checkin.failed"
-            };
+            let event = checkin_event(
+                product,
+                if status.confirmed() {
+                    "confirmed"
+                } else if next_retry.is_some() {
+                    "retry"
+                } else {
+                    "failed"
+                },
+            );
             tracing::info!(event, %account_ref, ?status, reason = message, ?next_retry);
         }
         // Quota failures do not turn a confirmed check-in into a failed sign-in.
         if let Err(error) = self.refresh_checkin_resources(&fence).await {
-            tracing::debug!(account_ref = %opaque_ref("account", id), error = %error, "WorkBuddy check-in resource refresh deferred");
+            tracing::debug!(account_ref = %opaque_ref("account", id), error = %error, "Buddy check-in resource refresh deferred");
         }
         self.account_checkin_view(id, generation).await
     }
@@ -464,7 +497,7 @@ impl ServerStateInner {
             )
         };
         self.refresh_managed_account_if_needed_for_generation(
-            ProviderType::WorkBuddyOAuth,
+            fence.account.provider_type,
             &fence.account.id,
             fence.account.auth_identity_generation,
         )
@@ -473,7 +506,7 @@ impl ServerStateInner {
         for attempt in 0..2 {
             let guard = self
                 .account_refresh_locks
-                .lock(ProviderType::WorkBuddyOAuth, &fence.account.id)
+                .lock(fence.account.provider_type, &fence.account.id)
                 .await;
             let account = {
                 let accounts = self.accounts.read().await;
@@ -526,27 +559,22 @@ impl ServerStateInner {
                             "credentials_changed",
                         ));
                     }
+                    let bound = is_bound(&providers, current);
+                    let record = accounts.buddy_checkins.get(&account.id);
+                    let verified_zone =
+                        zone.is_some() && record.is_some_and(|r| r.observed_zone == zone);
+                    if account.provider_type == ProviderType::CodeBuddyOAuth && !verified_zone {
+                        // A first request or changed campaign clock can only observe.
+                        return Ok((CheckinStatus::Unconfirmed, data));
+                    }
                     let allowed = !self.is_shutting_down()
                         && !self.credential_persistence_degraded()
                         && !current.needs_relogin
                         && (!checkin::international(&account)
-                            || (bindings(&providers).contains(&(
-                                account.id.as_str(),
-                                account.auth_identity_generation,
-                            )) && (!automatic
-                                || (zone.is_some()
-                                    && accounts
-                                        .buddy_checkins
-                                        .get(&account.id)
-                                        .is_some_and(|r| r.observed_zone == zone)))))
+                            || (bound && (!automatic || verified_zone)))
                         && (!automatic
-                            || (bindings(&providers).contains(&(
-                                account.id.as_str(),
-                                account.auth_identity_generation,
-                            )) && accounts
-                                .buddy_checkins
-                                .get(&account.id)
-                                .is_some_and(|r| r.enabled && r.revision == revision)));
+                            || (bound
+                                && record.is_some_and(|r| r.enabled && r.revision == revision)));
                     drop(accounts);
                     drop(providers);
                     if !allowed {
@@ -559,7 +587,22 @@ impl ServerStateInner {
                         .await
                         .map(|receipt| (CheckinStatus::Success, receipt))
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    if !recovering
+                        && account.provider_type == ProviderType::CodeBuddyOAuth
+                        && (matches!(e.status, CheckinStatus::Inactive | CheckinStatus::Error)
+                            || matches!(
+                                e.message,
+                                "invalid_timezone"
+                                    | "invalid_today_status"
+                                    | "missing_today_status"
+                            ))
+                    {
+                        // A lost capability needs a fresh observation and opt-in.
+                        *status_zone = Some(None);
+                    }
+                    Err(e)
+                }
             };
             if result
                 .as_ref()
@@ -568,7 +611,7 @@ impl ServerStateInner {
             {
                 guard.release();
                 self.refresh_managed_account_now_for_generation(
-                    ProviderType::WorkBuddyOAuth,
+                    account.provider_type,
                     &account.id,
                     account.auth_identity_generation,
                 )
@@ -586,6 +629,11 @@ impl ServerStateInner {
         self: &Arc<Self>,
         fence: &CheckinFence,
     ) -> anyhow::Result<()> {
+        if fence.account.provider_type == ProviderType::CodeBuddyOAuth
+            && !is_bound(&*self.providers.read().await, &fence.account)
+        {
+            return Ok(());
+        }
         let now = now_ms_i64();
         let needed = {
             let accounts = self.accounts.read().await;
@@ -619,15 +667,15 @@ impl ServerStateInner {
         })
         .await??;
         self.refresh_managed_account_if_needed_for_generation(
-            ProviderType::WorkBuddyOAuth,
+            fence.account.provider_type,
             &fence.account.id,
             fence.account.auth_identity_generation,
         )
         .await
-        .map_err(|_| anyhow::anyhow!("WorkBuddy resource refresh authentication unavailable"))?;
+        .map_err(|_| anyhow::anyhow!("Buddy resource refresh authentication unavailable"))?;
         let _guard = self
             .account_refresh_locks
-            .lock(ProviderType::WorkBuddyOAuth, &fence.account.id)
+            .lock(fence.account.provider_type, &fence.account.id)
             .await;
         let account = {
             let accounts = self.accounts.read().await;
@@ -687,6 +735,15 @@ impl ServerStateInner {
     }
 }
 
+fn checkin_event(product: ProviderType, action: &str) -> String {
+    let prefix = if product == ProviderType::CodeBuddyOAuth {
+        "codebuddy"
+    } else {
+        "workbuddy"
+    };
+    format!("{prefix}.checkin.{action}")
+}
+
 fn checkin_refresh_failure(error: ManagedAccountRefreshError) -> CheckinFailure {
     match error {
         ManagedAccountRefreshError::Refresh {
@@ -729,7 +786,9 @@ pub fn spawn_account_checkin(state: ServerState) {
             let now = now_ms_i64();
             let (due, quotas) = {
                 let providers = state.providers.read().await;
-                let bound = bindings(&providers);
+                let bound: BTreeSet<_> = enabled_bindings(&providers)
+                    .map(|(p, id, g)| (p.as_str(), id, g))
+                    .collect();
                 let store = state.accounts.read().await;
                 let mut due = Vec::new();
                 let mut quotas = Vec::new();
@@ -739,24 +798,33 @@ pub fn spawn_account_checkin(state: ServerState) {
                         continue;
                     };
                     let key = (a.id.clone(), a.auth_identity_generation);
-                    let active = bound.contains(&(a.id.as_str(), a.auth_identity_generation));
+                    let active = bound.contains(&(
+                        a.provider_type.as_str(),
+                        a.id.as_str(),
+                        a.auth_identity_generation,
+                    ));
                     let view = CheckinView::new(a, Some(r), active, now);
                     let schedule = (view.pause_reason, view.next_scheduled_at);
                     if observed.get(&key) != Some(&schedule) {
-                        let event = if view.pause_reason.is_some() {
-                            "workbuddy.checkin.paused"
-                        } else if observed.get(&key).is_some_and(|(pause, _)| pause.is_some()) {
-                            "workbuddy.checkin.resumed"
-                        } else {
-                            "workbuddy.checkin.scheduled"
-                        };
+                        let event = checkin_event(
+                            a.provider_type,
+                            if view.pause_reason.is_some() {
+                                "paused"
+                            } else if observed.get(&key).is_some_and(|(pause, _)| pause.is_some()) {
+                                "resumed"
+                            } else {
+                                "scheduled"
+                            },
+                        );
                         tracing::info!(event, account_ref = %opaque_ref("account", &a.id),
                             reason = ?view.pause_reason, next_at = ?view.next_scheduled_at);
                     }
-                    if due.len() < 16 && (active || r.pending) && r.due(a, now) {
+                    let can_query = active || a.provider_type == ProviderType::WorkBuddyOAuth;
+                    if due.len() < 16 && can_query && (active || r.pending) && r.due(a, now) {
                         due.push(key.clone());
                     }
                     if quotas.len() < 16
+                        && can_query
                         && !a.needs_relogin
                         && r.quota_pending
                         && r.quota_attempts < 6
@@ -774,18 +842,18 @@ pub fn spawn_account_checkin(state: ServerState) {
                     return;
                 }
                 if let Err(error) = state.execute_account_checkin(&id, generation, true).await {
-                    tracing::debug!(account_ref = %opaque_ref("account", &id), error = %error, "WorkBuddy automatic check-in deferred");
+                    tracing::debug!(account_ref = %opaque_ref("account", &id), error = %error, "Buddy automatic check-in deferred");
                 }
             }
             for (id, generation) in quotas {
                 if state.is_shutting_down() {
                     return;
                 }
-                if let Some(_guard) = state
-                    .buddy_checkin_locks
-                    .try_lock(ProviderType::WorkBuddyOAuth, &id)
-                {
-                    if let Ok(fence) = state.checkin_fence(&id, generation).await {
+                if let Ok(fence) = state.checkin_fence(&id, generation).await {
+                    if let Some(_guard) = state
+                        .buddy_checkin_locks
+                        .try_lock(fence.account.provider_type, &id)
+                    {
                         let _ = state.refresh_checkin_resources(&fence).await;
                     }
                 }

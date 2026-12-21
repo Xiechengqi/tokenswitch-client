@@ -1,10 +1,31 @@
 import { useTranslation } from "react-i18next";
 import { DeviceCodeManagedAccountSection } from "@/components/providers/forms/KimiOAuthSection";
-import { WorkBuddyCheckinControl, WorkBuddyCheckinNotice } from "@/components/providers/forms/WorkBuddyCheckinControl";
+import { BuddyCheckinControl, BuddyCheckinNotice } from "@/components/providers/forms/BuddyCheckinControl";
 import type { ManagedAuthAccount } from "@/lib/api/auth";
 import { managedAuthAccountLabel } from "@/lib/authBinding";
 import { requiresProviderReauthorization } from "@/lib/providerErrors";
 import { ProviderAccountOpsCard } from "./ProviderAccountOpsCard";
+import { CodeBuddyCheckinGuide } from "./CodeBuddyCheckinGuide";
+
+export function CodeBuddyAccountOps({ bound, catalogError }: {
+  bound: ManagedAuthAccount;
+  catalogError?: unknown;
+}) {
+  const { t } = useTranslation();
+  // Older servers only advertise the desktop guide and cached credits.
+  if (!bound.buddy?.checkinSupported) {
+    return (
+      <ProviderAccountOpsCard summary={t("intlCheckin.title")} wrapSummary>
+        <CodeBuddyCheckinGuide account={bound} catalogError={catalogError} />
+      </ProviderAccountOpsCard>
+    );
+  }
+  return (
+    <BuddyCheckinControl account={bound} editable reauthorize={requiresProviderReauthorization(catalogError)}>
+      <CodeBuddyCheckinGuide account={bound} catalogError={catalogError} embedded />
+    </BuddyCheckinControl>
+  );
+}
 
 export function WorkBuddyAccountOps({
   bound, loading, bindingUnavailable, reload,
@@ -21,12 +42,12 @@ export function WorkBuddyAccountOps({
     const message = t(`workBuddyCheckin.${notice}`);
     return (
       <ProviderAccountOpsCard summary={message} wrapSummary>
-        <WorkBuddyCheckinNotice message={message} reload={reload} />
+        <BuddyCheckinNotice message={message} reload={reload} />
       </ProviderAccountOpsCard>
     );
   }
   return (
-    <WorkBuddyCheckinControl
+    <BuddyCheckinControl
       key={JSON.stringify([bound.id, bound.authIdentityGeneration])}
       account={bound}
       editable

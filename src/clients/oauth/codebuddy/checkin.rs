@@ -1,4 +1,4 @@
-//! Reviewed WorkBuddy account-maintenance protocol. Never used by inference.
+//! Buddy account-maintenance protocol. Never used by inference.
 use super::*;
 use crate::domain::accounts::checkin::{international, CheckinReceipt};
 use crate::domain::accounts::checkin::{unsupported_reason, CheckinStatus};
@@ -116,7 +116,14 @@ fn classify(http: StatusCode, body: &[u8], submit: bool) -> Result<Value, Checki
             .iter()
             .any(|m| terms.iter().any(|term| m.contains(term)))
     };
-    if contains(&["captcha", "验证码"]) {
+    if contains(&[
+        "captcha",
+        "验证码",
+        "not eligible",
+        "ineligible",
+        "无签到资格",
+        "不符合参与条件",
+    ]) {
         return Err(CheckinFailure::new(
             CheckinStatus::Error,
             "verification_required",
@@ -233,7 +240,14 @@ async fn request(
             "authentication_required",
         )
     })?;
-    let site_origin = if profile.site == CodeBuddySite::Intl {
+    let site_origin = if account.provider_type == ProviderType::CodeBuddyOAuth {
+        // Probe only this login's approved billing host. A missing route is
+        // never permission to forward a CLI credential to the other brand.
+        profile
+            .site
+            .billing_endpoint_for_domain(&profile.domain)
+            .ok_or_else(|| CheckinFailure::new(CheckinStatus::Error, "invalid_account"))?
+    } else if profile.site == CodeBuddySite::Intl {
         "https://www.workbuddy.ai"
     } else {
         "https://www.codebuddy.cn"
@@ -310,11 +324,22 @@ pub(crate) async fn query_checkin_status(
     if !international(account) && response.0 == StatusCode::NOT_FOUND {
         response = request(http, account, OLD_STATUS_PATH, false).await?;
     }
+    if international(account)
+        && matches!(
+            response.0,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        )
+    {
+        return Err(CheckinFailure::new(
+            CheckinStatus::Error,
+            "status_unavailable",
+        ));
+    }
     let data = classify(response.0, &response.1, false).map_err(|mut e| {
         e.retry_after_ms = response.2;
         e
     })?;
-    if ["active", "in_period", "is_active"]
+    if ["active", "in_period", "inPeriod", "is_active", "isActive"]
         .iter()
         .any(|k| data.get(k).is_some_and(|v| v != true))
     {
@@ -323,10 +348,17 @@ pub(crate) async fn query_checkin_status(
             "activity_inactive",
         ));
     }
-    if ["requires_captcha", "require_verify"]
-        .iter()
-        .any(|k| data.get(k).is_some_and(|v| v != false))
-        || data.get("eligible").is_some_and(|v| v != true)
+    if [
+        "requires_captcha",
+        "requiresCaptcha",
+        "require_verify",
+        "requireVerify",
+    ]
+    .iter()
+    .any(|k| data.get(k).is_some_and(|v| v != false))
+        || ["eligible", "is_eligible", "isEligible"]
+            .iter()
+            .any(|k| data.get(k).is_some_and(|v| v != true))
     {
         return Err(CheckinFailure::new(
             CheckinStatus::Error,
@@ -352,6 +384,16 @@ pub(crate) async fn query_checkin_status(
         .or(b)
         .and_then(Value::as_bool)
         .ok_or_else(|| uncertain(false, "missing_today_status"))?;
+    if !checked
+        && ["can_checkin", "can_check_in", "canCheckin", "canCheckIn"]
+            .iter()
+            .any(|k| data.get(k).is_some_and(|v| v != true))
+    {
+        return Err(CheckinFailure::new(
+            CheckinStatus::Error,
+            "verification_required",
+        ));
+    }
     let zone = data
         .get("timezone")
         .or_else(|| data.get("timeZone"))
@@ -394,7 +436,20 @@ pub(crate) async fn submit_checkin(
 ) -> Result<CheckinReceipt, CheckinFailure> {
     let (status, body, delay) = request(http, account, SUBMIT_PATH, true).await?;
     classify(status, &body, true)
-        .map(|data| receipt(&data, true))
+        .and_then(|data| {
+            let result = receipt(&data, true);
+            // A generic OK envelope from an unverified international route
+            // does not establish that the account actually checked in.
+            if account.provider_type == ProviderType::CodeBuddyOAuth
+                && result.credit.is_none()
+                && !["today_checked_in", "todayCheckedIn", "success"]
+                    .iter()
+                    .any(|k| data.get(k).is_some_and(|v| v == true))
+            {
+                return Err(uncertain(true, "awaiting_confirmation"));
+            }
+            Ok(result)
+        })
         .map_err(|mut e| {
             e.retry_after_ms = delay;
             e

@@ -3,15 +3,15 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
-import type { ManagedAuthAccount, WorkBuddyCheckinView } from "@/lib/api/auth";
-import { WorkBuddyCheckinControl } from "./WorkBuddyCheckinControl";
+import type { ManagedAuthAccount, BuddyCheckinView } from "@/lib/api/auth";
+import { BuddyCheckinControl } from "./BuddyCheckinControl";
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), set: vi.fn(), run: vi.fn(), activities: vi.fn() }));
 vi.mock("@/lib/runtime", () => ({ invokeCommand: mocks.activities }));
 vi.mock("@/lib/api/auth", () => ({ authGetCheckin: mocks.get, authSetCheckinPolicy: mocks.set, authCheckin: mocks.run }));
 
 const a = { id: "account-cn", provider: "workbuddy_oauth", authIdentityGeneration: 3, buddy: { site: "cn" } } as ManagedAuthAccount;
-const initial: WorkBuddyCheckinView = { supported: true, reason: null, enabled: false, time: "09:00", timezone: "Asia/Shanghai", revision: 0,
+const initial: BuddyCheckinView = { supported: true, reason: null, enabled: false, time: "09:00", timezone: "Asia/Shanghai", revision: 0,
   todayCheckedIn: false, pending: false, lastResult: null, nextRetryAt: null, quotaPending: false };
 let container: HTMLDivElement;
 let root: Root;
@@ -19,8 +19,8 @@ let client: QueryClient;
 async function settle() { await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); }
 async function mount(editable = true, account = a, expand = true) {
   await act(async () => root.render(<QueryClientProvider client={client}>
-    <WorkBuddyCheckinControl key={`${account.id}:${account.authIdentityGeneration}`} account={account} editable={editable} />
-    {editable ? <WorkBuddyCheckinControl account={account} /> : null}
+    <BuddyCheckinControl key={`${account.id}:${account.authIdentityGeneration}`} account={account} editable={editable} />
+    {editable ? <BuddyCheckinControl account={account} /> : null}
   </QueryClientProvider>));
   await settle(); await settle();
   const ops = container.querySelector<HTMLButtonElement>("#bundle-card-account-ops");
@@ -98,8 +98,8 @@ describe("WorkBuddy account check-in", () => {
     expect(mocks.run).not.toHaveBeenCalled();
   });
   it("keeps the unsaved time and pending policy locked when the account operations card is reopened", async () => {
-    let complete!: (value: WorkBuddyCheckinView) => void;
-    mocks.set.mockReturnValueOnce(new Promise<WorkBuddyCheckinView>((resolve) => { complete = resolve; }));
+    let complete!: (value: BuddyCheckinView) => void;
+    mocks.set.mockReturnValueOnce(new Promise<BuddyCheckinView>((resolve) => { complete = resolve; }));
     await mount();
     const panel = container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
     const toggle = () => container.querySelector<HTMLButtonElement>('[role="switch"]')!;
@@ -140,7 +140,7 @@ describe("WorkBuddy account check-in", () => {
     await mount();
     const invalidated = vi.spyOn(client, "invalidateQueries");
     await act(async () => {
-      client.setQueryData(["account-checkin", a.id, 3], {
+      client.setQueryData(["account-checkin", a.id, 3, a.provider], {
         ...initial, enabled: true, effectiveEnabled: false, reason: "needs_relogin",
       });
     });
@@ -157,7 +157,7 @@ describe("WorkBuddy account check-in", () => {
       time.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => {
-      client.setQueryData(["account-checkin", a.id, 3], { ...initial, revision: 1, time: "11:30" });
+      client.setQueryData(["account-checkin", a.id, 3, a.provider], { ...initial, revision: 1, time: "11:30" });
     });
     await settle();
     mocks.set.mockRejectedValueOnce(new Error("revision conflict"));
@@ -192,6 +192,23 @@ describe("WorkBuddy account check-in", () => {
     const button = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === i18n.t("workBuddyCheckin.now"))!;
     expect(button.disabled).toBe(true); expect(mocks.run).not.toHaveBeenCalled();
   });
+});
+
+it.each([
+  { bound: false, reason: null, hint: "workBuddyCheckin.pausedBinding" },
+  { bound: true, reason: "status_unavailable", hint: "intlCheckin.unavailable" },
+  { bound: true, reason: "verification_required", hint: "buddyOps.restricted" },
+] as const)("blocks CodeBuddy writes and explains the next step ($hint)", async ({ bound, reason, hint }) => {
+  mocks.get.mockResolvedValue({ ...initial, international: true, bound, timezone: "", automaticSupported: false, lastErrorCode: reason });
+  await mount(true, { ...a, provider: "codebuddy_oauth", buddy: { site: "intl", checkinSupported: true } });
+  expect(container.textContent).toContain(i18n.t(hint));
+  expect(container.querySelector<HTMLButtonElement>('[role="switch"]')?.disabled).toBe(true);
+  const buttons = Array.from(container.querySelectorAll("button"));
+  expect(buttons.find(b => b.textContent === i18n.t("workBuddyCheckin.now"))!.disabled).toBe(true);
+  expect(buttons.find(b => b.textContent === i18n.t("buddyOps.checkStatus"))!.disabled).toBe(!bound);
+  expect(mocks.set).not.toHaveBeenCalled();
+  expect(mocks.run).not.toHaveBeenCalled();
+  expect(mocks.activities).not.toHaveBeenCalled();
 });
 
 it("allows an international status query without scheduling or showing domestic tasks", async () => {

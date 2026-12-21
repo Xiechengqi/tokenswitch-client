@@ -2393,6 +2393,34 @@
     "evidenceState": "fixture_verified",
     "liveState": "live_pending"
   },
+  "codeBuddyInternationalCheckinExtension": {
+    "id": "CODEBUDDY-INTL-CHECKIN-01",
+    "authorization": "explicit_user_requested_implementation_2026-12-21",
+    "providerType": "codebuddy_oauth",
+    "site": "intl",
+    "account": "personal",
+    "adminOnly": true,
+    "defaultEnabled": false,
+    "requiresActiveProviderBinding": true,
+    "origin": "authenticated_account_billing_origin",
+    "method": "POST",
+    "statusCandidate": "/v2/billing/meter/checkin-activity-status",
+    "submitCandidate": "/v2/billing/meter/daily-checkin",
+    "fallback": false,
+    "requiresExplicitUnchecked": true,
+    "requiresMatchingVerifiedTimezone": true,
+    "unknownRecovery": "status_only",
+    "routerActions": false,
+    "inferencePath": false,
+    "growthActivities": false,
+    "references": [
+      "https://www.codebuddy.ai/docs/zh/ide/Account/check-in-credits",
+      "wbkit@3cc1488120232d58ead8f108c9343e5aec97dcbb/lib/checkin.mjs",
+      "workbuddy2api-hub@3b7505eb8ddc5ba8b3a36e3e3ab8575a167aa560/backend/wb_accounts.py"
+    ],
+    "evidenceState": "fixture_verified",
+    "liveState": "live_pending"
+  },
   "realAcceptanceV3": {
     "receiptSchemaVersion": 3,
     "harnessRevision": 4,

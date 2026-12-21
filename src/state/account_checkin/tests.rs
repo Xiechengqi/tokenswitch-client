@@ -8,6 +8,9 @@ use std::collections::VecDeque;
 const STATUS: &str = "/v2/billing/meter/checkin-activity-status";
 const OLD_STATUS: &str = "/v2/billing/meter/checkin-status";
 const SUBMIT: &str = "/v2/billing/meter/daily-checkin";
+const FIRST_BUDDY: &str = "/activity/growth/buddy/first";
+const BUDDY_INFO: &str = "/activity/growth/buddy/info";
+const GROWTH_TASKS: &str = "/v2/activity/growth/tasks";
 
 #[tokio::test]
 async fn checkin_native_auth_recovery_refreshes_once_and_queries_again() {
@@ -98,20 +101,20 @@ async fn mock_handler(
         "Bearer fixture-checkin" | "Bearer fixture-rotated"
     ));
     let path = uri.path().to_string();
-    if [STATUS, OLD_STATUS, SUBMIT].contains(&path.as_str()) {
+    if [STATUS, OLD_STATUS, SUBMIT, FIRST_BUDDY].contains(&path.as_str()) {
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({}));
-        let origin = if headers
-            .get("x-domain")
-            .is_some_and(|v| v == "www.workbuddy.ai")
-        {
-            "https://www.workbuddy.ai"
-        } else {
-            "https://www.codebuddy.cn"
+        let origin = match headers["x-domain"].to_str().unwrap() {
+            "www.workbuddy.ai" => "https://www.workbuddy.ai",
+            "www.codebuddy.ai" => "https://www.codebuddy.ai",
+            "www.codebuddy.cn" => "https://www.codebuddy.cn",
+            other => panic!("unexpected domain {other}"),
         };
         assert_eq!(headers.get("origin").unwrap(), origin);
+        assert_eq!(headers["referer"], format!("{origin}/"));
+        assert_eq!(headers["x-no-enterprise-id"], "true");
     }
     mock.paths.lock().unwrap().push(path.clone());
-    if path == STATUS {
+    if path == STATUS || path == BUDDY_INFO {
         if let Some(pause) = &mock.pause {
             pause.0.notify_one();
             pause.1.notified().await;
@@ -200,6 +203,10 @@ async fn state_with(account: &Account) -> ServerState {
 }
 
 async fn bind(state: &ServerState, app: AppKind) {
+    bind_product(state, app, "workbuddy_oauth").await
+}
+
+async fn bind_product(state: &ServerState, app: AppKind, product: &'static str) {
     state
         .mutate_providers_immediate(move |providers| {
             providers.upsert_with_resource(
@@ -210,10 +217,10 @@ async fn bind(state: &ServerState, app: AppKind) {
                     settings_config: json!({"modelMapping":{"mode":"passthrough"}}),
                     category: None,
                     meta: Some(ProviderMeta {
-                        provider_type: Some("workbuddy_oauth".into()),
+                        provider_type: Some(product.into()),
                         auth_binding: Some(AuthBinding {
                             source: Some("account_store".into()),
-                            auth_provider: Some("workbuddy_oauth".into()),
+                            auth_provider: Some(product.into()),
                             account_id: Some("checkin-cn".into()),
                             auth_identity_generation: Some(1),
                         }),
@@ -223,7 +230,7 @@ async fn bind(state: &ServerState, app: AppKind) {
                 },
                 ProviderResourceMetadata {
                     profile_id: Some(
-                        ProfileId::parse(format!("{}.workbuddy_oauth", app.as_str())).unwrap(),
+                        ProfileId::parse(format!("{}.{product}", app.as_str())).unwrap(),
                     ),
                     profile_schema_revision: Some(1),
                     ..Default::default()
@@ -956,20 +963,24 @@ fn international_account(url: &str) -> Account {
     a
 }
 
-#[tokio::test]
-async fn checkin_codebuddy_international_guide_never_authorizes_operations() {
-    let (url, observed, task) = mock(vec![], false).await;
-    let mut a = international_account(&url);
+fn codebuddy_account(url: &str) -> Account {
+    let mut a = international_account(url);
     a.provider_type = ProviderType::CodeBuddyOAuth;
     let profile = a.profile.as_mut().unwrap();
     profile["domain"] = json!("www.codebuddy.ai");
     profile["productPlatform"] = json!("CLI");
-    assert!(checkin::international(&a));
+    a
+}
+
+#[tokio::test]
+async fn checkin_codebuddy_international_requires_own_saved_binding() {
+    let (url, observed, task) = mock(vec![], false).await;
+    let a = codebuddy_account(&url);
     let state = state_with(&a).await;
-    assert_eq!(
-        state.account_checkin_view(&a.id, 1).await.unwrap().reason,
-        Some("unsupported_provider")
-    );
+    assert!(!state.account_checkin_view(&a.id, 1).await.unwrap().bound);
+    bind(&state, AppKind::Claude).await;
+    let view = state.account_checkin_view(&a.id, 1).await.unwrap();
+    assert!(view.supported && !view.bound && !view.enabled);
     assert!(state
         .check_account_checkin_status(a.id.clone(), 1)
         .await
@@ -981,6 +992,236 @@ async fn checkin_codebuddy_international_guide_never_authorizes_operations() {
         .is_err());
     assert!(state.accounts_snapshot().await.buddy_checkins.is_empty());
     assert!(observed.paths.lock().unwrap().is_empty());
+    task.abort();
+}
+
+#[tokio::test]
+async fn checkin_codebuddy_international_opt_in_submits_once_and_refreshes_real_quota() {
+    use crate::domain::codebuddy::{
+        CODEBUDDY_RESOURCE_FREE_PACKAGES_PATH, CODEBUDDY_RESOURCE_PAID_PACKAGES_PATH,
+        CODEBUDDY_RESOURCE_PATH, CODEBUDDY_RESOURCE_SUMMARY_PATH,
+    };
+    // Keep the fixture away from midnight and its one-minute schedule jitter.
+    let now = now_ms_i64();
+    let zone = if checkin::local_day(now + 3_600_000) == checkin::local_day(now - 3_600_000) {
+        "Asia/Shanghai"
+    } else {
+        "UTC"
+    };
+    let status = json!({"code":0,"data":{"todayCheckedIn":false,"timeZone":zone}});
+    let (url, observed, task) = mock(vec![
+        (STATUS, 200, status.clone()), (STATUS, 200, status),
+        (SUBMIT, 200, json!({"code":0,"data":{"credit":25}})),
+        (CODEBUDDY_RESOURCE_SUMMARY_PATH, 404, json!({})),
+        (CODEBUDDY_RESOURCE_PAID_PACKAGES_PATH, 404, json!({})),
+        (CODEBUDDY_RESOURCE_FREE_PACKAGES_PATH, 404, json!({})),
+        (CODEBUDDY_RESOURCE_PATH, 200, json!({"code":0,"data":{"Response":{"Data":{"TotalCount":1,"TotalDosage":3,
+            "Accounts":[{"PackageName":"Account credits","CapacitySize":100,"CapacityRemain":97,"CapacityUnit":"credits"}]}}}})),
+    ], false).await;
+    let mut a = codebuddy_account(&url);
+    a.raw.as_mut().unwrap()["testCodeBuddyBillingBaseUrl"] = json!(url);
+    let state = state_with(&a).await;
+    bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
+    bind_product(&state, AppKind::Codex, "codebuddy_oauth").await;
+    let before = state.account_checkin_view(&a.id, 1).await.unwrap();
+    assert!(before.bound && before.international && !before.enabled && !before.automatic_supported);
+    assert!(state
+        .set_account_checkin_policy(&a.id, 1, 0, true, "00:00")
+        .await
+        .is_err());
+    assert!(state
+        .workbuddy_activity(
+            a.id.clone(),
+            1,
+            crate::state::ActivityCommand::Refresh(false)
+        )
+        .await
+        .is_err());
+    assert!(observed.paths.lock().unwrap().is_empty());
+    let verified = state
+        .check_account_checkin_status(a.id.clone(), 1)
+        .await
+        .unwrap();
+    assert!(verified.automatic_supported && !verified.enabled);
+    assert_eq!(verified.timezone, zone);
+    let enabled = state
+        .set_account_checkin_policy(&a.id, 1, 0, true, "00:00")
+        .await
+        .unwrap();
+    assert!(enabled.effective_enabled && enabled.next_scheduled_at.unwrap() <= now_ms_i64());
+    spawn_account_checkin(state.clone());
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let view = state.account_checkin_view(&a.id, 1).await.unwrap();
+            if view.today_checked_in && !view.quota_pending {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(done.today_checked_in && !done.quota_pending);
+    assert_eq!(
+        done.last_result.unwrap().receipt.unwrap().credit,
+        Some(25.0)
+    );
+    let store = state.accounts_snapshot().await;
+    assert_eq!(
+        store.accounts[0].quota.as_ref().unwrap().tiers[0].limit,
+        Some(100.0)
+    );
+    assert_eq!(store.buddy_checkins.len(), 1);
+    state.begin_shutdown();
+    let saved = AccountStore::load_or_default(&state.config_dir).unwrap();
+    assert!(saved.buddy_checkins[&a.id].confirmed_today(now_ms_i64()));
+    assert!(!saved.buddy_checkins[&a.id].due(&a, now_ms_i64()));
+    let paths = observed.paths.lock().unwrap();
+    assert_eq!(&paths[..3], [STATUS, STATUS, SUBMIT]);
+    // The three resource queries run concurrently before the legacy fallback.
+    assert_eq!(paths.len(), 7);
+    for path in [
+        CODEBUDDY_RESOURCE_SUMMARY_PATH,
+        CODEBUDDY_RESOURCE_FREE_PACKAGES_PATH,
+        CODEBUDDY_RESOURCE_PAID_PACKAGES_PATH,
+    ] {
+        assert!(paths[3..6].iter().any(|p| p == path));
+    }
+    assert_eq!(paths[6], CODEBUDDY_RESOURCE_PATH);
+    task.abort();
+}
+
+#[tokio::test]
+async fn checkin_codebuddy_rejects_unverified_status_and_never_falls_back() {
+    for (http, status) in [
+        (404, json!({})),
+        (
+            200,
+            json!({"code":0,"msg":"not eligible","data":{"today_checked_in":false,"timezone":"UTC"}}),
+        ),
+        (
+            200,
+            json!({"code":0,"data":{"today_checked_in":false,"timezone":"UTC","canCheckIn":false}}),
+        ),
+        (200, json!({"code":0,"data":{"today_checked_in":false}})),
+        (
+            200,
+            json!({"code":0,"data":{"today_checked_in":false,"timezone":"invalid"}}),
+        ),
+        (
+            200,
+            json!({"code":0,"data":{"todayCheckedIn":false,"timezone":"UTC","requiresCaptcha":true}}),
+        ),
+        (
+            200,
+            json!({"code":0,"data":{"todayCheckedIn":true,"today_checked_in":false,"timezone":"UTC"}}),
+        ),
+    ] {
+        let (url, observed, task) = mock(vec![(STATUS, http, status)], false).await;
+        let a = codebuddy_account(&url);
+        let state = state_with(&a).await;
+        bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
+        let view = state.run_account_checkin(a.id.clone(), 1).await.unwrap();
+        assert!(!view.today_checked_in && !view.automatic_supported && !view.enabled);
+        assert!(state
+            .set_account_checkin_policy(&a.id, 1, 0, true, "09:00")
+            .await
+            .is_err());
+        assert_eq!(*observed.paths.lock().unwrap(), [STATUS]);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn checkin_codebuddy_stops_before_post_when_the_binding_is_removed() {
+    let (url, observed, task) = mock(
+        vec![(
+            STATUS,
+            200,
+            json!({"code":0,"data":{"today_checked_in":false,"timezone":"UTC"}}),
+        )],
+        true,
+    )
+    .await;
+    let a = codebuddy_account(&url);
+    let state = state_with(&a).await;
+    bind_product(&state, AppKind::Codex, "codebuddy_oauth").await;
+    state
+        .mutate_accounts_immediate(|store| {
+            store.buddy_checkins.insert(
+                a.id.clone(),
+                AccountCheckin {
+                    principal: checkin::principal(&a).unwrap(),
+                    international: true,
+                    observed_zone: Some("UTC".into()),
+                    enabled: true,
+                    revision: 1,
+                    attempt_day: chrono::Utc::now().format("%Y-%m-%d").to_string(),
+                    next_retry_at: Some(1),
+                    ..Default::default()
+                },
+            );
+        })
+        .await
+        .unwrap();
+    let running = tokio::spawn({
+        let state = state.clone();
+        let id = a.id.clone();
+        async move { state.execute_account_checkin(&id, 1, true).await }
+    });
+    let pause = observed.pause.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), pause.0.notified())
+        .await
+        .unwrap();
+    state
+        .mutate_providers_immediate(|providers| providers.providers.clear())
+        .await
+        .unwrap();
+    pause.1.notify_one();
+    let cancelled = running.await.unwrap().unwrap();
+    assert_eq!(cancelled.pause_reason, Some("unbound"));
+    assert!(!cancelled.today_checked_in && !cancelled.effective_enabled);
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn checkin_codebuddy_changed_timezone_turns_off_policy_and_rechecks_uncertain_submit() {
+    let status = json!({"code":0,"data":{"todayCheckedIn":false,"timeZone":"UTC"}});
+    let other = json!({"code":0,"data":{"todayCheckedIn":false,"timeZone":"Asia/Tokyo"}});
+    let (url, observed, task) = mock(
+        vec![
+            (STATUS, 200, status),
+            (STATUS, 200, other.clone()),
+            (STATUS, 200, other.clone()),
+            (SUBMIT, 200, json!({"code":0})),
+            (STATUS, 200, other),
+        ],
+        false,
+    )
+    .await;
+    let a = codebuddy_account(&url);
+    let state = state_with(&a).await;
+    bind_product(&state, AppKind::Codex, "codebuddy_oauth").await;
+    state
+        .check_account_checkin_status(a.id.clone(), 1)
+        .await
+        .unwrap();
+    state
+        .set_account_checkin_policy(&a.id, 1, 0, true, "09:00")
+        .await
+        .unwrap();
+    let changed = state.run_account_checkin(a.id.clone(), 1).await.unwrap();
+    assert!(!changed.enabled && changed.revision == 2);
+    assert_eq!(changed.timezone, "Asia/Tokyo");
+    let pending = state.run_account_checkin(a.id.clone(), 1).await.unwrap();
+    assert!(pending.pending && !pending.today_checked_in);
+    release_retry(&state, &a.id).await;
+    assert!(state.run_account_checkin(a.id, 1).await.unwrap().pending);
+    assert_eq!(
+        *observed.paths.lock().unwrap(),
+        [STATUS, STATUS, STATUS, SUBMIT, STATUS]
+    );
     task.abort();
 }
 
@@ -1290,5 +1531,263 @@ async fn activity_tick_does_not_turn_uncertain_draws_into_new_draws_or_read_trav
     assert!(!paused.policy.active());
     assert!(paused.choices(now_ms_i64()).is_empty());
     assert_eq!(paused.regular_budget.as_ref().unwrap().1, 0);
+    task.abort();
+}
+
+async fn activity_due(state: &ServerState, id: &str) {
+    state
+        .mutate_accounts_immediate(|store| {
+            let r = store.workbuddy_activities.get_mut(id).unwrap();
+            r.next_at = 0;
+            r.retry_at = 0;
+        })
+        .await
+        .unwrap();
+}
+
+fn first_task(status: &str) -> Value {
+    json!({"code":0,"data":{"tasks":[{"task_code":"first_buddy","accept_status":status}]}})
+}
+
+fn no_buddy(agreed: bool, eligible: bool) -> Value {
+    json!({"code":0,"data":{"buddy":null,"agreement_accepted":agreed,"can_adopt":eligible}})
+}
+
+#[tokio::test]
+async fn auto_adopt_waits_for_qualification_and_observation_before_departure() {
+    use crate::domain::accounts::workbuddy_rewards::Policy;
+    use crate::state::ActivityCommand::{Policy as SetPolicy, Read, Tick};
+    let travel = "/activity/growth/buddy/travel/status";
+    let config = "/activity/growth/buddy/travel/config";
+    let depart = "/activity/growth/buddy/travel/depart";
+    let collect = "/activity/growth/buddy/travel/claim";
+    let buddy = json!({"code":0,"data":{"buddy":{"id":1}}});
+    let locations = json!({"code":0,"data":{"locations":[{"id":8,"name":"Park"}]}});
+    let idle = json!({"code":0,"data":{"state":"idle","daily_limit_reached":false}});
+    let (url, observed, task) = mock(
+        vec![
+            (GROWTH_TASKS, 200, first_task("accepted")),
+            (BUDDY_INFO, 200, no_buddy(false, false)),
+            (GROWTH_TASKS, 200, first_task("completed")),
+            (BUDDY_INFO, 200, no_buddy(false, true)),
+            (GROWTH_TASKS, 200, first_task("completed")),
+            (BUDDY_INFO, 200, no_buddy(true, false)),
+            (GROWTH_TASKS, 200, first_task("completed")),
+            (BUDDY_INFO, 200, no_buddy(true, true)),
+            (
+                FIRST_BUDDY,
+                200,
+                json!({"code":0,"data":{"buddy":{"id":1},"credit":2}}),
+            ),
+            (GROWTH_TASKS, 200, first_task("completed")),
+            (BUDDY_INFO, 200, no_buddy(true, true)),
+            (GROWTH_TASKS, 200, first_task("claimed")),
+            (BUDDY_INFO, 200, buddy.clone()),
+            (travel, 200, idle.clone()),
+            (config, 200, locations.clone()),
+            (depart, 200, json!({"code":0,"data":{"record_id":123}})),
+            (BUDDY_INFO, 200, buddy.clone()),
+            (
+                travel,
+                200,
+                json!({"code":0,"data":{"state":"arrived","record_id":123}}),
+            ),
+            (config, 200, locations.clone()),
+            (
+                collect,
+                200,
+                json!({"code":0,"data":{"record_id":123,"reward_credit":3}}),
+            ),
+            (BUDDY_INFO, 200, buddy),
+            (travel, 200, idle),
+            (config, 200, locations),
+            (depart, 200, json!({"code":0,"data":{"record_id":124}})),
+        ],
+        false,
+    )
+    .await;
+    let mut a = account(&url);
+    a.raw.as_mut().unwrap()["testActivityOrigin"] = json!(url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    let run = |command| state.workbuddy_activity(a.id.clone(), 1, command);
+    let policy = Policy {
+        auto_adopt: true,
+        destination: Some(8),
+        repeat: true,
+        collect: true,
+        ..Default::default()
+    };
+    run(SetPolicy(0, policy.clone())).await.unwrap();
+    assert_eq!(run(Read(None)).await.unwrap()["policy"]["autoAdopt"], true);
+    assert!(observed.paths.lock().unwrap().is_empty());
+    for expected in [
+        "taskRequired",
+        "agreementRequired",
+        "eligibilityRequired",
+        "pending",
+        "pending",
+    ] {
+        activity_due(&state, &a.id).await;
+        let view = run(Tick).await.unwrap();
+        assert_eq!(view["adoptionStatus"], expected, "{view}");
+        assert_eq!(view["policy"]["autoAdopt"], true);
+        assert_eq!(view["quotaPending"], false);
+        if expected == "pending" {
+            assert_eq!(view["history"][0]["automatic"], true);
+            assert_eq!(view["history"][0]["outcome"], "pending");
+            assert_eq!(view["history"][0]["award"]["credit"], json!(2.0));
+        } else {
+            assert_eq!(view["history"], json!([]));
+        }
+        assert!(!observed.paths.lock().unwrap().contains(&travel.to_string()));
+    }
+    activity_due(&state, &a.id).await;
+    let view = run(Tick).await.unwrap();
+    assert_eq!(view["adoptionStatus"], "adopted");
+    assert_eq!(view["policy"]["autoAdopt"], false);
+    assert_eq!(view["policy"]["collect"], true);
+    assert_eq!(view["policy"]["repeat"], true);
+    assert_eq!(view["quotaPending"], true);
+    assert_eq!(view["history"][1]["outcome"], "reconciled");
+    assert_eq!(view["history"][0]["action"], "depart");
+    assert_eq!(view["history"][0]["target"], "8");
+    assert_eq!(view["revision"], 2);
+    assert!(run(SetPolicy(2, policy)).await.is_err());
+    for (action, target) in [("collect", "123"), ("depart", "8")] {
+        // Advance past departure deduplication without contacting quota services.
+        state
+            .mutate_accounts_immediate(|store| {
+                let r = store.workbuddy_activities.get_mut(&a.id).unwrap();
+                r.next_at = 0;
+                r.quota_at = i64::MAX;
+                r.history.last_mut().unwrap().at -= 600_000;
+            })
+            .await
+            .unwrap();
+        let next = run(Tick).await.unwrap();
+        assert_eq!(next["history"][0]["action"], action);
+        assert_eq!(next["history"][0]["target"], target);
+        assert_eq!(next["history"][0]["outcome"], "confirmed");
+        assert_eq!(next["policy"]["autoAdopt"], false);
+    }
+    let paths = observed.paths.lock().unwrap();
+    assert_eq!(
+        paths.iter().filter(|s| s.as_str() == FIRST_BUDDY).count(),
+        1
+    );
+    assert_eq!(paths.iter().filter(|s| s.as_str() == collect).count(), 1);
+    assert_eq!(paths.iter().filter(|s| s.as_str() == depart).count(), 2);
+    assert!(paths.ends_with(&[travel.into(), config.into(), depart.into()]));
+    task.abort();
+}
+
+#[tokio::test]
+async fn auto_adopt_alone_recovers_unknown_result_read_only_after_disabling() {
+    use crate::domain::accounts::workbuddy_rewards::Policy;
+    use crate::state::ActivityCommand;
+    let (url, observed, task) = mock(
+        vec![
+            (GROWTH_TASKS, 200, first_task("completed")),
+            (BUDDY_INFO, 200, no_buddy(true, true)),
+            (FIRST_BUDDY, 502, json!({"code":502})),
+            (GROWTH_TASKS, 200, first_task("completed")),
+            (BUDDY_INFO, 200, no_buddy(true, true)),
+            (GROWTH_TASKS, 200, first_task("claimed")),
+            (BUDDY_INFO, 200, json!({"code":0,"data":{"buddy":{"id":1}}})),
+        ],
+        false,
+    )
+    .await;
+    let mut a = account(&url);
+    a.raw.as_mut().unwrap()["testActivityOrigin"] = json!(url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    let run = |command| state.workbuddy_activity(a.id.clone(), 1, command);
+    run(ActivityCommand::Policy(
+        0,
+        Policy {
+            auto_adopt: true,
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let view = run(ActivityCommand::Tick).await.unwrap();
+    assert_eq!(view["adoptionStatus"], "pending");
+    let mut restored = state.accounts_snapshot().await;
+    crate::state::workbuddy_rewards::pause_restored(&mut restored, now_ms_i64());
+    let paused = &restored.workbuddy_activities[&a.id];
+    assert!(!paused.policy.active());
+    assert_eq!(json!(paused.adoption_status(now_ms_i64())), "pending");
+    activity_due(&state, &a.id).await;
+    assert_eq!(
+        run(ActivityCommand::Tick).await.unwrap()["adoptionStatus"],
+        "pending"
+    );
+    run(ActivityCommand::Policy(1, Policy::default()))
+        .await
+        .unwrap();
+    let view = run(ActivityCommand::Tick).await.unwrap();
+    assert_eq!(view["adoptionStatus"], "adopted");
+    assert_eq!(view["nextAt"], 0);
+    assert_eq!(view["history"][0]["outcome"], "reconciled");
+    assert_eq!(
+        *observed.paths.lock().unwrap(),
+        [
+            GROWTH_TASKS,
+            BUDDY_INFO,
+            FIRST_BUDDY,
+            GROWTH_TASKS,
+            BUDDY_INFO,
+            GROWTH_TASKS,
+            BUDDY_INFO
+        ]
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn auto_adopt_revoked_during_read_prevents_dispatch() {
+    use crate::domain::accounts::workbuddy_rewards::Policy;
+    use crate::state::ActivityCommand;
+    let (url, observed, task) = mock(
+        vec![
+            (GROWTH_TASKS, 200, first_task("completed")),
+            (BUDDY_INFO, 200, no_buddy(true, true)),
+        ],
+        true,
+    )
+    .await;
+    let mut a = account(&url);
+    a.raw.as_mut().unwrap()["testActivityOrigin"] = json!(url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    let run = |command| state.workbuddy_activity(a.id.clone(), 1, command);
+    run(ActivityCommand::Policy(
+        0,
+        Policy {
+            auto_adopt: true,
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let pause = observed.pause.as_ref().unwrap();
+    let (read, _) = tokio::join!(run(ActivityCommand::Tick), async {
+        tokio::time::timeout(Duration::from_secs(5), pause.0.notified())
+            .await
+            .unwrap();
+        run(ActivityCommand::Policy(1, Policy::default()))
+            .await
+            .unwrap();
+        pause.1.notify_one();
+    });
+    assert!(read.is_err());
+    assert_eq!(*observed.paths.lock().unwrap(), [GROWTH_TASKS, BUDDY_INFO]);
+    assert_eq!(
+        run(ActivityCommand::Read(None)).await.unwrap()["history"],
+        json!([])
+    );
     task.abort();
 }

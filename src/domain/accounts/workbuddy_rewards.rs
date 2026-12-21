@@ -30,6 +30,10 @@ pub(crate) struct Policy {
     pub daily: bool,
     pub accept: Vec<String>,
     pub claim: Vec<String>,
+    // Older account stores reject unknown policy fields. Clearing the option
+    // must allow a rollback even if this account has saved travel settings.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_adopt: bool,
     pub destination: Option<u32>,
     pub collect: bool,
     pub repeat: bool,
@@ -120,6 +124,7 @@ impl Policy {
         self.daily
             || !self.accept.is_empty()
             || !self.claim.is_empty()
+            || self.auto_adopt
             || self.destination.is_some()
             || self.collect
             || self.makeup
@@ -160,7 +165,9 @@ pub(crate) struct Snapshot {
     pub independent_tiers: Vec<String>,
     pub days: Vec<(String, u32)>,
     pub makeup_dates: Vec<String>,
-    pub can_adopt: bool,
+    pub agreement_accepted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_adopt: Option<bool>,
     pub buddy: Option<bool>,
     pub travel: Option<String>,
     pub limited: Option<bool>,
@@ -220,6 +227,21 @@ pub(crate) struct Activities {
     pub regular_budget: Option<(String, u32)>,
     pub event_budget: Option<(String, u32)>,
     pub departed: bool,
+    // First adoption is permanent for this principal, even after history compaction.
+    pub adopted: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AdoptionStatus {
+    Unknown,
+    TaskRequired,
+    AgreementRequired,
+    EligibilityRequired,
+    Ready,
+    Pending,
+    Rejected,
+    Adopted,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -230,6 +252,41 @@ pub(crate) struct Choice {
 }
 
 impl Snapshot {
+    fn available(&self, task: &Task) -> bool {
+        !task.locked
+            && task.reviewed
+            && reviewed_task(&task.code, false)
+            && task.prerequisites.iter().all(|code| {
+                self.tasks
+                    .iter()
+                    .any(|p| &p.code == code && p.state == "claimed")
+            })
+    }
+
+    fn adoption_status(&self) -> AdoptionStatus {
+        use AdoptionStatus::*;
+        match self.buddy {
+            Some(true) => return Adopted,
+            None => return Unknown,
+            Some(false) => {}
+        }
+        let Some(task) = self.tasks.iter().find(|t| t.code == "first_buddy") else {
+            return Unknown;
+        };
+        match task.state.as_str() {
+            "not_accepted" | "accepted" => return TaskRequired,
+            "completed" => {}
+            _ => return Unknown,
+        }
+        match self.agreement_accepted {
+            Some(false) => AgreementRequired,
+            None => Unknown,
+            Some(true) if self.can_adopt.is_none() => Unknown,
+            Some(true) if self.can_adopt == Some(true) && self.available(task) => Ready,
+            Some(true) => EligibilityRequired,
+        }
+    }
+
     fn yesterday(&self) -> String {
         local_day(self.at.saturating_sub(86_400_000))
     }
@@ -242,28 +299,15 @@ impl Snapshot {
                 target: target.to_owned(),
             })
         };
+        if self.adoption_status() == AdoptionStatus::Ready {
+            add(Adopt, "first_buddy");
+        }
+        let waiting_for_buddy = self
+            .tasks
+            .iter()
+            .any(|p| p.code == "first_buddy" && p.state != "claimed");
         for t in &self.tasks {
-            if t.locked
-                || !t.reviewed
-                || !reviewed_task(&t.code, false)
-                || t.prerequisites.iter().any(|code| {
-                    !self
-                        .tasks
-                        .iter()
-                        .any(|p| &p.code == code && p.state == "claimed")
-                })
-                || (t.code != "first_buddy"
-                    && self
-                        .tasks
-                        .iter()
-                        .any(|p| p.code == "first_buddy" && p.state != "claimed"))
-            {
-                continue;
-            }
-            if t.code == "first_buddy" {
-                if self.can_adopt && self.buddy == Some(false) && t.state == "completed" {
-                    add(Adopt, &t.code);
-                }
+            if waiting_for_buddy || t.code == "first_buddy" || !self.available(t) {
                 continue;
             }
             if t.state == "not_accepted" {
@@ -333,6 +377,35 @@ impl Snapshot {
 }
 
 impl Activities {
+    pub fn adopted(&self) -> bool {
+        self.adopted
+            || self.snapshot.buddy == Some(true)
+            || self.history.iter().any(|op| {
+                op.action == Action::Adopt
+                    && matches!(op.outcome, Outcome::Confirmed | Outcome::Reconciled)
+            })
+    }
+
+    pub fn adoption_status(&self, now: i64) -> AdoptionStatus {
+        if self.adopted() {
+            return AdoptionStatus::Adopted;
+        }
+        if let Some(op) = self
+            .history
+            .iter()
+            .rev()
+            .find(|op| op.action == Action::Adopt)
+        {
+            if op.outcome == Outcome::Pending {
+                return AdoptionStatus::Pending;
+            }
+            if op.outcome == Outcome::Rejected && local_day(op.at) == local_day(now) {
+                return AdoptionStatus::Rejected;
+            }
+        }
+        self.snapshot.adoption_status()
+    }
+
     fn spent(&self, action: Action) -> u32 {
         self.history
             .iter()
@@ -355,6 +428,9 @@ impl Activities {
         s.choices()
             .into_iter()
             .filter(|c| {
+                if c.action == Action::Adopt && self.adopted() {
+                    return false;
+                }
                 let scope = s.scope(c);
                 !self.history.iter().any(|op| {
                     if op.outcome == Outcome::Pending {
@@ -400,7 +476,7 @@ impl Activities {
         let p = &self.policy;
         let s = &self.snapshot;
         self.choices(now).into_iter().find(|c| match c.action {
-            Action::Adopt => false,
+            Action::Adopt => p.auto_adopt,
             Action::Accept => p.accept.contains(&c.target),
             Action::Claim => p.claim.contains(&c.target),
             Action::Depart => {
@@ -456,6 +532,11 @@ impl Activities {
     }
 
     pub fn observe(&mut self, s: Snapshot) {
+        self.adopted = s.buddy == Some(true) || self.adopted();
+        if self.adopted && self.policy.auto_adopt {
+            self.policy.auto_adopt = false;
+            self.revision = self.revision.saturating_add(1);
+        }
         let day = local_day(s.at);
         for (budget, n, reserve) in [
             (
