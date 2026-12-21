@@ -16,7 +16,10 @@ export function SavedChecks({ bundle, dirty }: { bundle: ProviderBundleView; dir
   const client = useQueryClient();
   const link = operationResource(bundle, supportsConnectivity);
   const configured = providerBundleTestResource(bundle);
-  const model = configured && supportsModelTest(configured) ? configured : undefined;
+  // Provider diagnostics use the saved probe, independent of a one-shot Share test.
+  const needsZenModel = bundle.familyId === "family.opencode_zen"
+    && configured?.runtime?.modelPolicy.mode === "passthrough" && !configured.runtime.testModel;
+  const model = configured && !needsZenModel && supportsModelTest(configured) ? configured : undefined;
   const { checkProvider, isChecking } = useStreamCheck(link?.app ?? bundle.testApp);
   const modelTest = useModelTest(bundle.testApp);
   const request = useRef<AbortController | null>(null);
@@ -111,7 +114,12 @@ export function SavedChecks({ bundle, dirty }: { bundle: ProviderBundleView; dir
             (signal) => modelTest.testProvider(model.provider.id, bundle.name, kind, signal),
           ),
         )}
-      {!model && !link && t("health.unsupported")}
+      {needsZenModel && (
+        <p className="text-xs text-muted-foreground">
+          {t("connection.zenSavedProbe", { app: APP_LABELS[bundle.testApp] })}
+        </p>
+      )}
+      {!needsZenModel && !model && !link && t("health.unsupported")}
     </div>
   );
 }

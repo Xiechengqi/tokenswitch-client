@@ -6,6 +6,7 @@ import i18n from "@/i18n";
 import { WorkspaceScope } from "@/lib/workspaceScope";
 import { shareApi, type ShareRecord, type ConnectInfo } from "@/lib/api/share";
 import { canConnect, configuration, shareLink } from "@/lib/shareConnection";
+import type { ProviderBundleView } from "@/lib/api/providers";
 import { ShareConnectionDialog } from "./ShareConnectionDialog";
 vi.mock("@/lib/api/auth", () => ({ isRemoteWebMode: () => true }));
 const auth = vi.hoisted(() => ({
@@ -76,12 +77,12 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   Reflect.deleteProperty(navigator, "clipboard");
 });
-async function render(tenant = false) {
+async function render(tenant = false, bundle?: ProviderBundleView) {
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
         <WorkspaceScope.Provider value={{ role: tenant ? "tenant" : "owner", commands: null }}>
-          <ShareConnectionDialog share={share} close={close} />
+          <ShareConnectionDialog share={share} close={close} bundle={bundle} />
         </WorkspaceScope.Provider>
       </QueryClientProvider>,
     ),
@@ -195,4 +196,63 @@ it("allows closing the dialog without a keyboard", async () => {
   await render();
   await act(async () => button(i18n.t("common.close")).click());
   expect(close).toHaveBeenCalledOnce();
+});
+
+function zenBundle(testModel?: string) {
+  return {
+    familyId: "family.opencode_zen", name: "Zen", revision: 4,
+    surfaces: { codex: {
+      provider: { id: "zen" }, runtime: { modelPolicy: { mode: "passthrough" }, testModel },
+    } },
+  } as unknown as ProviderBundleView;
+}
+
+it("loads Zen choices without generating and submits only an explicitly chosen ID", async () => {
+  await render(false, zenBundle());
+  expect(auth.send).not.toHaveBeenCalled();
+  const id = "b".repeat(64);
+  auth.send.mockResolvedValueOnce(Response.json({
+    providerId: "zen", choices: [{ id, probe: { requestedModel: "one-free" } }],
+  }));
+  await act(async () => button(i18n.t("connection.test")).click());
+  expect(auth.send).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(auth.send.mock.calls[0][1].body).action).toBe("zenTestProbes");
+  const start = button(i18n.t("connection.start"));
+  expect(start.disabled).toBe(true);
+  const menu = document.querySelector("select")!;
+  expect(menu.textContent).toContain("one-free");
+  await act(async () => {
+    menu.value = id;
+    menu.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(start.disabled).toBe(false);
+  auth.send.mockResolvedValueOnce(Response.json({ success: true, status: 200, durationMs: 18 }));
+  await act(async () => start.click());
+  expect(JSON.parse(auth.send.mock.calls[1][1].body)).toEqual({
+    action: "test", zenProbeId: id, app: "codex", shareId: info.shareId, subdomain: host,
+  });
+  expect(document.body.textContent).toContain("HTTP 200");
+  auth.send.mockResolvedValueOnce(Response.json({ success: false, status: 429, durationMs: 18 }));
+  await act(async () => start.click());
+  expect(document.body.textContent).toContain("HTTP 429");
+  expect(menu.value).toBe(id);
+  auth.send.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+  await act(async () => start.click());
+  expect(document.body.textContent).toContain("HTTP 503");
+  expect(menu.value).toBe(id);
+  auth.send.mockResolvedValueOnce(Response.json({}, { status: 409 }));
+  await act(async () => start.click());
+  expect(document.body.textContent).toContain(i18n.t("connection.zenUnavailable"));
+  expect(document.body.textContent).not.toContain("HTTP 200");
+  expect(start.disabled).toBe(true);
+});
+
+it("does not replace a configured Zen test model", async () => {
+  await render(false, zenBundle("saved-free"));
+  auth.send.mockResolvedValueOnce(Response.json({ success: true, status: 200, durationMs: 12 }));
+  await act(async () => button(i18n.t("connection.test")).click());
+  expect(auth.send).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(auth.send.mock.calls[0][1].body)).toEqual({
+    action: "test", app: "codex", shareId: info.shareId, subdomain: host,
+  });
 });

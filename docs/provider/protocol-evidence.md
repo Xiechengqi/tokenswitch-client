@@ -1,5 +1,12 @@
 # Protocol evidence policy
 
+## 2026-12-20 · Zen 透传模式的手动连接测试
+
+- 在同一 Share 上，Claude 和 Codex 都启用了透传，均未指定测试模型。两个应用的模型目录可读取，Client 控制台与 Router 的手动测试各返回 HTTP 409。拒绝发生在 Router 准备请求时，尚未向上游发送推理。Share 合约 v14 允许缺省 `modelProbe`。
+- 只有签名的 `GET /_share-router/model-catalog` 请求可以带 `zenTestProbes=true` 获取本次测试候选。Client 校验 Share、应用、绑定、目录代次和策略，从有效的 Zen 目录中过滤允许的模型。每个候选由现有探测器生成流式文本模板，Claude 使用 Messages，Codex 使用 Responses，输出上限均为 256。固定上游模型或已指定测试模型时沿用原有探测器。
+- 选择只用于本次手动测试。读取候选不会调用模型，手动选择不写入配置、不启用周期检查。需要周期检查时，在供应商的健康检查里为对应应用指定测试模型。目录或绑定失效需重新获取候选。旧版搭配可沿用已配置的测试模型。
+- 在隔离网络内使用真实 Client 和 Router、临时配置与模拟 HTTPS 上游验证。两个入口各自的两种协议均完成一次文本测试。未选择、选项失效或无访问权时未向模拟上游发送请求。模拟免费通道返回 429 时保留失败结果且未重试。该验证不证明外部客户端具备访问 Zen 免费模型的权限。
+
 ## 2026-12-20 · Zen Share 的个人请求记录
 
 [免费模型使用范围](https://opencode.ai/docs/console/harnesses/)和 [Zen 驱动文档](opencode-zen.md)说明了公开通道的使用条件。现场的测试 Share 固定为 `deepseek-v4.1-flash-free`。OpenCode 1.19.5 的单条主请求收到上游 429，等待 3823 秒，首个有效输出缺失，代理重试次数为 0。内置提供商的结果、精简 HTTP 请求与管理检测分别计证。真实 Share 可用性仍需上游允许并单独验收。

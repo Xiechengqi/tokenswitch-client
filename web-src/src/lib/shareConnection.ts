@@ -2,9 +2,11 @@ import { readRouterAccessToken, routerAuthFetch } from "./routerAuth";
 import type { ConnectInfo, ShareRecord } from "./api/share";
 
 export type App = "codex" | "claude" | "gemini";
-export type Action = "key" | "models" | "refresh" | "test";
+export type Action = "key" | "models" | "refresh" | "test" | "zenTestProbes";
 export type Snippet = ConnectInfo["snippets"][number];
 export type ConnectionResult = {
+  providerId?: string;
+  choices?: { id: string; probe: { requestedModel: string } }[];
   shareScoped?: boolean;
   apiToken?: string;
   apps?: { app: App; state: string; models: { id: string }[] }[];
@@ -65,12 +67,19 @@ export function configuration(
   return { base, shell, toml, curl };
 }
 
+export class ConnectionActionError extends Error {
+  constructor(readonly status: number) {
+    super(String(status));
+  }
+}
+
 // Keep plaintext out of query caches. A late response must never reach a new session.
 export async function connectionAction(
   info: ConnectInfo,
   app: App,
   action: Action,
   signal: AbortSignal,
+  zenProbeId?: string,
 ) {
   const actor = readRouterAccessToken();
   const response = await routerAuthFetch("/web-api/router/share-connection", {
@@ -84,9 +93,10 @@ export async function connectionAction(
       subdomain: info.subdomain,
       app,
       action,
+      zenProbeId,
     }),
   });
-  if (!response.ok) throw new Error(String(response.status));
+  if (!response.ok) throw new ConnectionActionError(response.status);
   const result: ConnectionResult = await response.json();
   if (signal.aborted || actor !== readRouterAccessToken())
     throw new DOMException("Session changed", "AbortError");

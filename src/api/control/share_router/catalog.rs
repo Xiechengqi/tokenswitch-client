@@ -65,6 +65,8 @@ pub(crate) struct CatalogQuery {
     provider_id: String,
     version: Option<String>,
     scope: String,
+    #[serde(default)]
+    zen_test_probes: bool,
 }
 
 // The catalog is Share-scoped. Never inherit the control caller's request
@@ -89,6 +91,9 @@ pub(crate) async fn share_router_catalog(
         || catalog_scope(&state, &q.share_id).await? != q.scope
     {
         return Err(ApiError::conflict("catalog binding changed"));
+    }
+    if q.zen_test_probes {
+        return zen_test_probes(&state, &q).await;
     }
     let mut h = HeaderMap::new();
     let owner = share
@@ -132,4 +137,69 @@ pub(crate) async fn share_router_catalog(
             .map_err(|_| ApiError::bad_request("invalid scope"))?,
     );
     Ok(response)
+}
+
+// Only the signed catalog supports this view. A manual choice does not
+// become a persisted test model, a scheduled probe or a routing default.
+async fn zen_test_probes(state: &ServerState, q: &CatalogQuery) -> Result<Response, ApiError> {
+    use crate::domain::providers::{
+        model::{AppKind, ProviderType},
+        runtime::{build_provider_model_probe, RuntimeModelPolicy, PROVIDER_MODEL_PROBE_PROMPT},
+    };
+    let unavailable = || ApiError::conflict("Zen manual probes unavailable for this binding");
+    let plan = {
+        let providers = state.providers.read().await;
+        let plan = providers
+            .runtime_plan(q.app, &q.provider_id)
+            .ok_or_else(unavailable)?;
+        if q.version.is_some()
+            || !matches!(q.app, AppKind::Claude | AppKind::Codex)
+            || providers.surface_is_disabled(q.app, &q.provider_id)
+            || plan.driver_id.as_str() != "special.opencode_zen"
+            || !matches!(plan.model_policy, RuntimeModelPolicy::Passthrough { .. })
+            || plan.health_probe_model().is_some()
+        {
+            return Err(unavailable());
+        }
+        plan
+    };
+    let client = state.http_client().await;
+    let catalog =
+        crate::proxy::opencode_zen::refresh_model_catalog(&client, &state.config_dir, false)
+            .await
+            .map_err(|_| unavailable())?;
+    if catalog.stale || catalog_scope(state, &q.share_id).await? != q.scope {
+        return Err(unavailable());
+    }
+    let fingerprint = plan.health_fingerprint();
+    let probes: Vec<_> = catalog
+        .models
+        .iter()
+        .filter(|m| m.share_efforts(q.app, &plan.model_policy, false).is_some())
+        .filter(|m| {
+            (1..=256).contains(&m.id.len())
+                && m.id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+        })
+        .take(512)
+        .map(|m| {
+            build_provider_model_probe(
+                q.app,
+                ProviderType::OpenCodeZen,
+                &m.id,
+                PROVIDER_MODEL_PROBE_PROMPT,
+                true,
+                &fingerprint,
+            )
+        })
+        .collect();
+    Ok((
+        [
+            (CATALOG_SCOPE, q.scope.as_str()),
+            ("cache-control", "private, no-store"),
+        ],
+        Json(serde_json::json!({"zenTestProbes":probes})),
+    )
+        .into_response())
 }

@@ -385,6 +385,48 @@ async fn zen_observations_require_signed_actor_and_live_binding() {
     let scope = runtime.headers()["x-tokenswitch-catalog-scope"]
         .to_str()
         .unwrap();
+    {
+        use crate::proxy::opencode_zen as zen;
+        let _lock = zen::CATALOG_TEST_LOCK.lock().await;
+        zen::store_catalog_payload(&json!({"data":[
+            {"id":"chat-free","type":"chat","cost":{"input":0,"output":0}},
+            {"id":"paid","type":"chat","cost":{"input":2,"output":4}}
+        ]}));
+        let path = format!("/_share-router/model-catalog?shareId={SHARE}&app=codex&providerId=zen-bound&scope={scope}&zenTestProbes=true");
+        assert_ne!(
+            control(&state, &path, None, false).await.status(),
+            StatusCode::OK
+        );
+        for invalid in [
+            path.replace("zen-bound", "wrong-provider"),
+            path.replace("app=codex", "app=claude"),
+            format!("{path}&version=0.1.0"),
+        ] {
+            assert_eq!(
+                control(&state, &invalid, None, true).await.status(),
+                StatusCode::CONFLICT
+            );
+        }
+        let preview = control(&state, &path, None, true).await;
+        assert_eq!(preview.status(), StatusCode::OK);
+        assert_eq!(preview.headers()["cache-control"], "private, no-store");
+        let raw = axum::body::to_bytes(preview.into_body(), 8192)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&raw).unwrap();
+        let probes = payload["zenTestProbes"].as_array().unwrap();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0]["body"]["model"], "chat-free");
+        assert_eq!(probes[0]["body"]["max_output_tokens"], 256);
+        assert_eq!(probes[0]["path"], "/v1/responses");
+        assert_eq!(
+            control(&state, &path.replace(scope, "old"), None, true)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        zen::clear_catalog();
+    }
     let query = json!({"actor":"owner@example.com","app":"codex","shareId":SHARE,
         "providerId":"zen-bound","model":"chat-free","scope":scope});
     let ok = control(&state, PATH, Some(query.clone()), true).await;
@@ -412,6 +454,21 @@ async fn zen_observations_require_signed_actor_and_live_binding() {
         assert!(response.status().is_client_error(), "{field}");
     }
     set_catalog_policy(&state, "zen-bound", Some("other-free")).await;
+    let fixed_runtime = control(
+        &state,
+        "/_share-router/share-runtime?shareId=zen-private",
+        None,
+        true,
+    )
+    .await;
+    let fixed_scope = fixed_runtime.headers()["x-tokenswitch-catalog-scope"]
+        .to_str()
+        .unwrap();
+    let fixed_path = format!("/_share-router/model-catalog?shareId={SHARE}&app=codex&providerId=zen-bound&scope={fixed_scope}&zenTestProbes=true");
+    assert_eq!(
+        control(&state, &fixed_path, None, true).await.status(),
+        StatusCode::CONFLICT
+    );
     assert_eq!(
         control(&state, PATH, Some(query), true).await.status(),
         StatusCode::CONFLICT

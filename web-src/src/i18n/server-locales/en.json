@@ -73,6 +73,10 @@
     "seats": "{{count}} rented seats"
   },
   "connection": {
+    "zenSavedProbe": "To test the upstream model, images or tools, save a test model for {{app}} in the provider’s health checks. These diagnostics use the saved model. A one-time Share selection applies only to the Share test.",
+    "zenChoose": "Choose a model for this test",
+    "zenTestHint": "The selection applies to this test only. Starting it sends a real request and may use quota. Zen may restrict external access to free models.",
+    "zenUnavailable": "No test models are available or the binding changed. Refresh the list or set a test model for this app in the provider’s health checks.",
     "tenant": "Open this Share in Router and select Connect to use your own API key. The rented host never receives it.",
     "connect": "Connect",
     "public": "Signed-in users with access can use their own key.",

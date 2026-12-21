@@ -79,6 +79,24 @@ function checkButton(container: HTMLElement, label: string) {
   return Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.startsWith(label + " · "))!;
 }
 
+it("keeps the network check and explains missing saved probes separately from Share tests", async () => {
+  const saved = savedBundle();
+  const codex = saved.surfaces.codex!;
+  codex.runtime = { modelPolicy: { mode: "passthrough" } } as typeof codex.runtime;
+  const view = await mount({ saved });
+  try {
+    expect(view.container.textContent).toContain(i18n.t("connection.zenSavedProbe", { app: "Codex" }));
+    expect(checkButton(view.container, i18n.t("bundleActions.model"))).toBeUndefined();
+    expect(checkButton(view.container, i18n.t("zenModels.toolProbe"))).toBeUndefined();
+    expect(checkButton(view.container, i18n.t("zenModels.imageProbe"))).toBeUndefined();
+    expect(checkButton(view.container, i18n.t("bundleActions.network"))).toBeDefined();
+    expect(mocks.test).not.toHaveBeenCalled();
+    codex.runtime!.testModel = "big-pickle";
+    await view.render({ saved });
+    expect(checkButton(view.container, i18n.t("bundleActions.model"))).toBeDefined();
+  } finally { await view.close(); }
+});
+
 it.each([
   ["bundleActions.model", undefined, 200],
   ["zenModels.imageProbe", "images", 200],

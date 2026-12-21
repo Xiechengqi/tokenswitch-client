@@ -23,6 +23,7 @@ import {
   canConnect,
   configuration,
   connectionAction,
+  ConnectionActionError,
   shareLink,
   type ConnectionResult,
   type Snippet,
@@ -104,7 +105,7 @@ export function ShareConnectionDialog({
                 </div>
               )}
               <ConnectionPanel
-                key={JSON.stringify([share.id, share.configRevision, info.subdomain, snippet.app])}
+                key={JSON.stringify([share.id, share.configRevision, info.subdomain, snippet.app, bundle?.revision])}
                 bundle={bundle}
                 diagnostics={diagnostics}
                 diagnose={diagnose}
@@ -146,7 +147,16 @@ function ConnectionPanel({
   const [search, setSearch] = useState("");
   const filter = search.trim().toLowerCase();
   const models = catalog?.models.filter((m) => m.id.toLowerCase().includes(filter));
-  const policy = bundle?.surfaces[snippet.app]?.runtime?.modelPolicy;
+  const resource = bundle?.surfaces[snippet.app];
+  const policy = resource?.runtime?.modelPolicy;
+  const manualZen = bundle?.familyId === "family.opencode_zen" && policy?.mode === "passthrough"
+    && !resource?.runtime?.testModel && (snippet.app === "claude" || snippet.app === "codex");
+  const [choices, setChoices] = useState<ConnectionResult["choices"]>();
+  const [listError, setListError] = useState<number>();
+  const [choiceId, setChoiceId] = useState("");
+  const [reload, setReload] = useState(0);
+  const choice = choices?.find((item) => item.id === choiceId);
+  const charge = t(manualZen ? "connection.zenTestHint" : "connection.charge");
   const [format, setFormat] = useState<"shell" | "curl" | "toml">("shell");
   const request = useRef<AbortController | null>(null);
   // A rented host must never receive either party's personal key.
@@ -165,6 +175,30 @@ function ConnectionPanel({
     };
   }, [close]);
   useEffect(() => () => request.current?.abort(), []);
+  useEffect(() => {
+    if (!remote || !manualZen || tab !== "test") return;
+    const controller = new AbortController();
+    setError("");
+    setListError(undefined);
+    setChoices(undefined);
+    setChoiceId("");
+    setTest(undefined);
+    connectionAction(info, snippet.app, "zenTestProbes", controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        const valid = data.providerId === resource?.provider.id && Array.isArray(data.choices)
+          && data.choices.length <= 512 && data.choices.every((item) =>
+            /^[a-f0-9]{64}$/.test(item.id) && typeof item.probe?.requestedModel === "string"
+            && /^[a-zA-Z0-9_.:/-]{1,256}$/.test(item.probe.requestedModel));
+        setChoices(valid ? data.choices : []);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof ConnectionActionError) setListError(error.status);
+        setChoices([]);
+      });
+    return () => controller.abort();
+  }, [remote, manualZen, tab, info, snippet.app, resource?.provider.id, reload]);
   useEffect(() => {
     if (!key) return;
     const hide = () => setKey("");
@@ -192,7 +226,7 @@ function ConnectionPanel({
   }
 
   async function run(next: Task) {
-    if (busy) return;
+    if (busy || (next === "test" && manualZen && !choice)) return;
     setBusy(true);
     setError("");
     if (next === "test") setTest(undefined);
@@ -200,7 +234,8 @@ function ConnectionPanel({
     request.current = controller;
     try {
       const action = next === "models" || next === "refresh" || next === "test" ? next : "key";
-      const data = await connectionAction(info, snippet.app, action, controller.signal);
+      const data = await connectionAction(info, snippet.app, action, controller.signal,
+        action === "test" && manualZen ? choice?.id : undefined);
       if (action === "key") setShareScoped(data.shareScoped === true);
       if (action === "test") setTest(data);
       else if (action !== "key")
@@ -216,8 +251,16 @@ function ConnectionPanel({
       else if (next === "shell" || next === "curl")
         await copy(configuration(info, snippet, data.apiToken)[next]);
       else await copy(data.apiToken);
-    } catch {
-      if (!controller.signal.aborted) setError(t("connection.unavailable"));
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const status = error instanceof ConnectionActionError ? error.status : undefined;
+      if (next === "test" && manualZen && (status === 403 || status === 409)) {
+        setChoiceId("");
+        setListError(status);
+        setChoices([]);
+      } else {
+        setError(t("connection.unavailable") + (status ? " · HTTP " + status : ""));
+      }
     } finally {
       if (!controller.signal.aborted) setBusy(false);
     }
@@ -345,23 +388,48 @@ function ConnectionPanel({
               <Button
                 variant="outline"
                 disabled={busy}
-                title={t("connection.charge")}
+                title={charge}
                 onClick={() => {
                   selectTab("test");
-                  void run("test");
+                  if (!manualZen) void run("test");
                 }}
               >
                 {t("connection.test")}
               </Button>
-              <p className="text-xs text-muted-foreground">{t("connection.charge")}</p>
+              <p className="text-xs text-muted-foreground">{charge}</p>
             </>
           )}
           {tab === "test" && (
             <div className="space-y-2">
               <strong>Share · {t("connection.test")}</strong>
               <p>Router → Client → {bundle?.name ?? info.subdomain}</p>
-              <p>{t("connection.charge")}</p>
-              <Button variant="outline" disabled={busy} onClick={() => void run("test")}>
+              <p>{charge}</p>
+              {manualZen && (
+                <div className="grid min-w-0 gap-2">
+                  {choices === undefined ? <p role="status">{t("common.loading")}</p> : choices.length ? (
+                    <label className="grid gap-1">
+                      {t("providerBundle.testModel")}
+                      <select
+                        className="h-9 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm"
+                        value={choiceId}
+                        disabled={busy}
+                        onChange={(event) => { setChoiceId(event.target.value); setError(""); setTest(undefined); }}
+                      >
+                        <option value="" disabled>{t("connection.zenChoose")}</option>
+                        {choices.map(({ id, probe }) => <option key={id} value={id}>{probe.requestedModel}</option>)}
+                      </select>
+                    </label>
+                  ) : (
+                    <p role="alert">
+                      {t(listError && listError !== 409 ? "connection.unavailable" : "connection.zenUnavailable")}
+                      {listError && " · HTTP " + listError}
+                    </p>
+                  )}
+                  <Button variant="outline" size="sm" disabled={busy || !choices}
+                    onClick={() => setReload((n) => n + 1)}>{t("connection.refresh")}</Button>
+                </div>
+              )}
+              <Button variant="outline" disabled={busy || (manualZen && !choice)} onClick={() => void run("test")}>
                 {busy ? t("common.loading") : t("connection.start")}
               </Button>
               {test && (

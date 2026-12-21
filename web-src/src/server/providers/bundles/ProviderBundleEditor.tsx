@@ -1032,7 +1032,7 @@ function ActiveProviderBundleEditor({
               </div>
             ) : null}
             <fieldset disabled={saving || shareUnavailable} className="min-w-0">
-              {connecting && existingShare && <ShareConnectionDialog share={existingShare} close={() => setConnecting(false)} />}
+              {connecting && existingShare && <ShareConnectionDialog share={existingShare} bundle={savedBundle} close={() => setConnecting(false)} />}
               <ProviderShareSection
                 onConnect={!shareDirty && canConnect(existingShare) ? () => setConnecting(true) : undefined}
                 syncStatus={

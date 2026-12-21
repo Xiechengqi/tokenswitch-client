@@ -120,6 +120,7 @@ export function ProviderDiagnosticsSection({
             id="provider-bundle-test-model"
             catalog={probeModel.fixedModel ? undefined : buddyCatalog}
             devinCatalog={devinCatalog}
+            zenCatalog={probeModel.fixedModel ? undefined : zenCatalog}
             oauthCatalog={
               automaticProbeApp && !probeModel.fixedModel
                 ? oauthCatalog([automaticProbeApp], "test")
@@ -181,6 +182,7 @@ export function ProviderDiagnosticsSection({
                     id={`provider-bundle-${app}-test-model`}
                     catalog={bundleProbeModel(draft, app).fixedModel ? undefined : buddyCatalog}
                     devinCatalog={devinCatalog}
+                    zenCatalog={bundleProbeModel(draft, app).fixedModel ? undefined : zenCatalog}
                     oauthCatalog={
                       bundleProbeModel(draft, app).fixedModel ? undefined : oauthCatalog([app], "test")
                     }
