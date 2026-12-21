@@ -6259,6 +6259,7 @@ pub(in crate::api) fn map_managed_account_refresh_error(
 #[cfg(test)]
 mod tests {
     include!("providers/opencode_zen_tests.rs");
+    include!("providers/stream_check_tests.rs");
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

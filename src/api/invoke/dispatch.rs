@@ -1997,13 +1997,14 @@ async fn web_invoke_dispatch(
             ensure_stored_provider_outbound_allowed(state, &stored).await?;
             let config = web_provider_health_check_config(state).await;
             let model = provider_test_model(stored.app, &stored, None, Some(&config));
+            let execution = stream_check_execution(state, &stored).await;
             let http_client = state.http_client().await;
             let result = crate::domain::stream_check::check_provider_reachability(
                 &http_client,
                 &stored,
                 &model,
                 &config,
-                resolve_stream_check_probe_url,
+                |stored, model| resolve_stream_check_probe_url(execution.as_ref(), stored, model),
             )
             .await;
             Ok(json!(result))
@@ -2040,12 +2041,15 @@ async fn web_invoke_dispatch(
                 {
                     continue;
                 }
+                let execution = stream_check_execution(state, &stored).await;
                 let result = crate::domain::stream_check::check_provider_reachability(
                     &http_client,
                     &stored,
                     &provider_test_model(stored.app, &stored, None, Some(&config)),
                     &config,
-                    resolve_stream_check_probe_url,
+                    |stored, model| {
+                        resolve_stream_check_probe_url(execution.as_ref(), stored, model)
+                    },
                 )
                 .await;
                 results.push((stored.provider.id.clone(), result));
@@ -2980,16 +2984,60 @@ fn grok_oauth_default_models() -> Vec<Value> {
     .collect()
 }
 
+async fn stream_check_execution(
+    state: &ServerState,
+    stored: &crate::domain::providers::store::StoredProvider,
+) -> Option<proxy::provider_ops::ProviderExecution> {
+    super::super::providers::resolve_provider_execution_by_key(
+        state,
+        stored.app,
+        &stored.provider.id,
+    )
+    .await
+    .ok()
+}
+
+/// Reachability probes the origin that forwarding would actually contact.
+/// Registry runtime plans own the endpoint for fixed, template and coding-plan
+/// profiles, which never write a base URL into the legacy settings.
 fn resolve_stream_check_probe_url(
+    execution: Option<&proxy::provider_ops::ProviderExecution>,
+    stored: &crate::domain::providers::store::StoredProvider,
+    model: &str,
+) -> Result<String, String> {
+    if let Some(execution) = execution.filter(|execution| !execution.is_legacy()) {
+        if execution.plan.coding_plan.is_some() {
+            let endpoint = execution
+                .resolve_endpoint(
+                    stream_check_route(stored.app),
+                    None,
+                    &proxy::adapters::AdapterRequest::default(),
+                )
+                .map_err(|error| error.to_string())?;
+            return Ok(crate::domain::stream_check::reachability_origin(&endpoint));
+        }
+        let endpoint = execution.plan.endpoint.trim();
+        if !endpoint.is_empty() {
+            return Ok(crate::domain::stream_check::reachability_origin(endpoint));
+        }
+    }
+    resolve_legacy_stream_check_probe_url(stored, model)
+}
+
+fn stream_check_route(app: AppKind) -> ProxyRoute {
+    match app {
+        AppKind::Claude => ProxyRoute::ClaudeMessages,
+        AppKind::Codex => ProxyRoute::CodexResponses,
+        AppKind::Gemini => ProxyRoute::Gemini,
+    }
+}
+
+fn resolve_legacy_stream_check_probe_url(
     stored: &crate::domain::providers::store::StoredProvider,
     model: &str,
 ) -> Result<String, String> {
     let adapter = proxy::adapters::adapter_for(stored.app, stored.provider_type);
-    let route = match stored.app {
-        AppKind::Claude => ProxyRoute::ClaudeMessages,
-        AppKind::Codex => ProxyRoute::CodexResponses,
-        AppKind::Gemini => ProxyRoute::Gemini,
-    };
+    let route = stream_check_route(stored.app);
     let gemini_path = if stored.app == AppKind::Gemini {
         format!("/v1beta/models/{model}:generateContent")
     } else {

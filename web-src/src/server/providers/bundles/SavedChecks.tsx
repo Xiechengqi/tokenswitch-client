@@ -252,6 +252,9 @@ function CheckResult({ kind, result }: { kind: CheckKind; result: StreamCheckRes
         {result?.responseTimeMs != null && <span>{result.responseTimeMs} ms</span>}
         {!ok && result?.errorCategory && !reason && <span className="break-all">{result.errorCategory}</span>}
       </span>
+      {!ok && !reason && result?.message && (
+        <span className="basis-full break-all font-mono text-muted-foreground">{result.message}</span>
+      )}
     </div>
   );
 }

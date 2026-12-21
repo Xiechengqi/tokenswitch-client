@@ -110,3 +110,11 @@ it("lets standalone diagnostics pick an App and defaults to the automatic probe 
   ]);
   expect(container.textContent).not.toContain("gpt-test");
 });
+
+it("shows why a reachability check failed when there is no translated reason", async () => {
+  mocks.network.mockResolvedValue({ success: false, message: "Connection failed: dns error" });
+  await render("codex");
+  await act(async () => runButtons()[0].click());
+  expect(container.textContent).toContain(i18n.t("connection.failed"));
+  expect(container.textContent).toContain("Connection failed: dns error");
+});
