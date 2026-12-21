@@ -54,6 +54,21 @@ impl UsageFinalizers {
 }
 
 impl ServerStateInner {
+    #[cfg(test)]
+    pub(crate) fn pause_next_usage_publication_for_test(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, committed) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut barrier = self.usage_finalizers.before_publish.lock().unwrap();
+        assert!(barrier.is_none());
+        *barrier = Some((arrived, wait));
+        (committed, release)
+    }
+
     pub(crate) async fn drain_usage_finalizers(&self) {
         self.usage_finalizers.drain().await;
     }
@@ -86,9 +101,7 @@ mod tests {
         let state = test_state();
         crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
         state.reload_persistent_stores().await.unwrap();
-        let (arrived, committed) = tokio::sync::oneshot::channel();
-        let (release, wait) = tokio::sync::oneshot::channel();
-        *state.usage_finalizers.before_publish.lock().unwrap() = Some((arrived, wait));
+        let (committed, release) = state.pause_next_usage_publication_for_test();
         let writer = state.clone();
         let waiter = tokio::spawn(async move {
             writer

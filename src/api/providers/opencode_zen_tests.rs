@@ -153,31 +153,41 @@ async fn zen_formal_probe_regression() {
         }
         mode.store(2, std::sync::atomic::Ordering::SeqCst);
         query.stream = Some(true);
-        query.timeout_ms = Some(80);
+        // The probe deadline also covers setup and the pending usage write.
+        // Keep the normal loopback budget so the stalled SSE body is exercised.
+        let mut events = state.subscribe_events();
         let result = test_provider_inner(&state, execution, &query)
             .await
             .unwrap();
         assert!(!result.ok);
         assert_eq!(result.outcome, ProviderOperationOutcome::Timeout);
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let request_id = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut created = None;
             loop {
-                let usage = state.usage_snapshot().await;
-                if usage
-                    .logs
-                    .iter()
-                    .all(|log| log.stream_status.as_deref() != Some("pending"))
-                {
-                    assert!(usage
-                        .logs
-                        .iter()
-                        .any(|log| { log.stream_status.as_deref() == Some("client_cancelled") }));
-                    break;
+                let event = events.recv().await.unwrap();
+                if event.app != Some(app) {
+                    continue;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                if event.event_type == "usage.created" {
+                    created = event.id;
+                } else if event.event_type == "usage.updated" && event.id == created {
+                    break event.id.expect("probe usage must have a request ID");
+                }
             }
         })
         .await
         .expect("probe timeout must abort body draining and settle cancellation");
+        let usage = state.usage_snapshot().await;
+        let log = usage.find_request(&request_id).unwrap().unwrap();
+        assert_eq!(log.stream_status.as_deref(), Some("client_cancelled"));
+        assert!(
+            log.first_token_ms.is_some(),
+            "{app:?} never received SSE content"
+        );
+        assert!(usage
+            .logs
+            .iter()
+            .all(|log| log.stream_status.as_deref() != Some("pending")));
         mode.store(0, std::sync::atomic::Ordering::SeqCst);
     }
     // A plain upstream 429 and the shared local cooldown must both reach the

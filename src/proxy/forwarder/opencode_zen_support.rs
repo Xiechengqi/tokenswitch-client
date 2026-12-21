@@ -269,6 +269,21 @@ async fn forward_opencode_zen_inner(
                 .saturating_add(128 * 1024),
         )
         .map_err(|error| error.into_proxy_error())?;
+    // The pending write can finish after a cancelled probe drops log_usage.
+    // Arm cancellation first. Both writes use the same ID and persistence gate.
+    let mut guard = ShareStreamInterruptGuard {
+        armed: true,
+        state: state.clone(),
+        stored: stored.clone(),
+        request_id: request_context
+            .request_id
+            .get_or_insert_with(crate::domain::sharing::quota_cycle::opaque_id)
+            .clone(),
+        status_code: 200,
+        started,
+        first_token_ms: None,
+        usage: StreamUsageAccumulator::new(wire.semantics()),
+    };
     let request_id = log_usage(
         &state,
         &stored,
@@ -310,21 +325,9 @@ async fn forward_opencode_zen_inner(
     }
     // Preserve one request identity. Each attempt owns its own evidence; the
     // public aggregate log carries a separate current-generation observation.
-    let mut evidence_context = request_context.clone();
-    evidence_context.request_id = Some(request_id.clone());
     let series = Arc::new(tokio::sync::Mutex::new(
         super::value_metering::ValueAttemptSeries::default(),
     ));
-    let mut guard = ShareStreamInterruptGuard {
-        armed: true,
-        state: state.clone(),
-        stored: stored.clone(),
-        request_id: request_id.clone(),
-        status_code: 200,
-        started,
-        first_token_ms: None,
-        usage: StreamUsageAccumulator::new(wire.semantics()),
-    };
     let _owner = timing.owner_guard();
 
     if let Some(t) = timing.get() {
@@ -374,7 +377,7 @@ async fn forward_opencode_zen_inner(
             .await
             .begin(
                 &state,
-                &evidence_context,
+                &request_context,
                 zen::base_model_id(&model),
                 &prepared.body,
                 &execution.plan.runtime_fingerprint,
@@ -470,7 +473,7 @@ async fn forward_opencode_zen_inner(
                             .await
                             .begin(
                                 &state,
-                                &evidence_context,
+                                &request_context,
                                 zen::base_model_id(&model),
                                 &continuation.body,
                                 &execution.plan.runtime_fingerprint,

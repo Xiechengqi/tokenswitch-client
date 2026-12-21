@@ -369,6 +369,36 @@ async fn opencode_zen_codex_lite_exec_completes_the_formal_driver_roundtrip() {
 }
 
 #[tokio::test]
+async fn opencode_zen_cancel_during_pending_commit_settles_the_probe() {
+    let _lock = super::super::opencode_zen::CATALOG_TEST_LOCK.lock().await;
+    let state = forwarder_test_state("zen-cancel-pending-commit");
+    crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+    state.reload_persistent_stores().await.unwrap();
+    let mut options = zen_test_options(
+        &state,
+        json!({"model":"chat-free","stream":true,"messages":[{"role":"user","content":"hi"}]}),
+    )
+    .await;
+    options.request_context.is_health_check = true;
+    let (committed, release) = state.pause_next_usage_publication_for_test();
+    let probe = tokio::spawn(forward_opencode_zen_at(options, "http://127.0.0.1:9"));
+    tokio::time::timeout(Duration::from_secs(5), committed)
+        .await
+        .expect("Zen probe must commit pending usage before contacting the upstream")
+        .unwrap();
+    probe.abort();
+    assert!(probe.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), state.drain_usage_finalizers())
+        .await
+        .unwrap();
+    let usage = state.usage_snapshot().await;
+    let log = usage.find_request("zen-receipt").unwrap().unwrap();
+    assert_eq!(log.stream_status.as_deref(), Some("client_cancelled"));
+    assert!(log.first_token_ms.is_none());
+}
+
+#[tokio::test]
 async fn opencode_zen_loopback_is_incremental_and_unread_bodies_settle_cancellation() {
     let _lock = super::super::opencode_zen::CATALOG_TEST_LOCK.lock().await;
     for unread in [false, true] {
