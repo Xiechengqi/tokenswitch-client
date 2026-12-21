@@ -131,6 +131,7 @@ impl CodeBuddyRuntimeCache {
                 catalog
                     .raw_configs
                     .len()
+                    .saturating_add(catalog.pricing.len())
                     .saturating_mul(node_bytes::<String, Value>(0)),
             )
             .saturating_add(
@@ -155,9 +156,16 @@ impl CodeBuddyRuntimeCache {
                 .latest
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let unchanged = latest
-                .upgrade()
-                .is_some_and(|previous| previous.value == catalog.data.value);
+            let unchanged = latest.upgrade().is_some_and(|previous| {
+                let a = &previous.value;
+                let b = &catalog.data.value;
+                // Display-only pricing does not revoke an already prepared request.
+                a.enabled_models == b.enabled_models
+                    && a.preferred_models == b.preferred_models
+                    && a.raw_configs == b.raw_configs
+                    && a.capabilities == b.capabilities
+                    && a.exclusions == b.exclusions
+            });
             let generation = if unchanged {
                 flight.generation.load(Ordering::Acquire)
             } else {
@@ -272,6 +280,25 @@ impl CodeBuddyRuntimeCache {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rates_are_optional_bounded_and_only_describe_the_named_model() {
+        let v = json!({"modelTiers":[{"modelIds":["m"],"badge":{"label":"Pro"}}],
+            "modelPromotions":[{"kind":"discount","modelIds":["m"],"discount":{"factor":0.5},"schedule":{"timezone":"UTC","daily":[{"start":"22:00","end":"02:00"},{"start":"oops","end":"00:00"}]}}]});
+        let p = model_price(&v, "m", Some(&json!("1.5 credits"))).unwrap();
+        assert_eq!(p["tier"], "Pro");
+        assert_eq!(p["offers"][0]["rate"], 0.75);
+        assert_eq!(p["offers"][0]["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            model_price(&v, "other", Some(&json!(0))).unwrap()["rate"],
+            json!(0.0)
+        );
+        assert_eq!(
+            model_price(&v, "other", Some(&json!(""))).unwrap()["floating"],
+            true
+        );
+        assert!(model_price(&v, "other", Some(&json!(-1))).is_none());
+    }
+
     fn scope(index: usize) -> CodeBuddyRuntimeScope {
         CodeBuddyRuntimeScope(format!("fixture-scope-{index}"))
     }
@@ -281,6 +308,7 @@ mod tests {
             enabled_models: vec![model.to_string()],
             preferred_models: vec![model.to_string()],
             exclusions: BTreeMap::new(),
+            pricing: BTreeMap::new(),
             raw_configs: BTreeMap::from([(model.into(), json!({"id":model}))]),
             capabilities: BTreeMap::new(),
         }
@@ -333,6 +361,7 @@ mod tests {
                     enabled_models: Vec::new(),
                     preferred_models: Vec::new(),
                     exclusions: BTreeMap::new(),
+                    pricing: BTreeMap::new(),
                     raw_configs: BTreeMap::new(),
                     capabilities: BTreeMap::new(),
                 },
@@ -464,7 +493,9 @@ mod tests {
     async fn buddy_r6_equal_refresh_preserves_epoch_but_not_the_old_admission_ttl() {
         let cache = CodeBuddyRuntimeCache::with_parent(ResidentMemoryBudget::new(None));
         let old = cache.insert_catalog(scope(0), fetched("same"), 1).await;
-        let new = cache.insert_catalog(scope(0), fetched("same"), 10).await;
+        let mut priced = fetched("same");
+        priced.pricing.insert("same".into(), json!({"rate":0}));
+        let new = cache.insert_catalog(scope(0), priced, 10).await;
         assert!(old.epoch_is_current(&scope(0)));
         assert!(new.epoch_is_current(&scope(0)));
         assert!(!old.admits_generation(&scope(0), CODEBUDDY_MODEL_CATALOG_TTL_MS + 2));

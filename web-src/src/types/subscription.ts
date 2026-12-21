@@ -114,7 +114,11 @@ export interface SubscriptionQuota {
   tiers: QuotaTier[];
   unobservedTiers?: QuotaTierHint[];
   extraUsage: ExtraUsage | null;
+  buddyPlan?: { name?: string | null; paid?: boolean | null; partial?: boolean } | null;
   providerUsage?: {
+    days?: Array<{ date: string; credit: number; requestCount: number }>;
+    models?: Array<{ model: string; credit: number; requestCount: number; usage7Days?: number; usage30Days?: number }>;
+    requests?: Array<{ model: string; requestTime: string; client: string; credit: number }>;
     status?: "complete" | "partial" | "stalled" | "unavailable";
     usageToday?: number;
     usage7Days?: number;

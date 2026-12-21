@@ -269,3 +269,25 @@ it("keeps estimates explicit and prioritizes an earlier bonus deadline", async (
     expect(mixed.container.textContent).not.toContain("Estimated reset");
   } finally { await mixed.close(); }
 });
+
+it("shows site-day totals and switches the model ranking without refetching", async () => {
+  const quota = mocks.quota!;
+  quota.buddyPlan = { name: "Plan A", paid: true, partial: false };
+  Object.assign(quota.providerUsage!, {
+    days: [{ date: "2026-11-04", credit: 0.45, requestCount: 1 }, { date: "2026-10-19", credit: 7, requestCount: 2 }],
+    models: [{ model: "recent", usage7Days: 0.45, usage30Days: 0.45 }, { model: "older", usage7Days: 0, usage30Days: 7 }],
+  });
+  const view = await render("codebuddy_oauth");
+  try {
+    const details = view.container.querySelector("details")!;
+    expect(details.textContent).toContain("Plan A");
+    expect(details.querySelectorAll("progress")).toHaveLength(7);
+    expect(details.textContent).toContain("recent");
+    expect(details.textContent).not.toContain("older");
+    await act(async () => details.querySelectorAll("button")[1].click());
+    expect(details.querySelectorAll("progress")).toHaveLength(30);
+    expect(details.textContent).toContain("7.45 credits");
+    expect(details.textContent!.indexOf("older")).toBeLessThan(details.textContent!.indexOf("recent"));
+    expect(mocks.refresh).not.toHaveBeenCalled();
+  } finally { await view.close(); }
+});

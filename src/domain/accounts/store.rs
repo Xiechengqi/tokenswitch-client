@@ -48,6 +48,8 @@ pub struct AccountStore {
     pub(crate) codex_reset_policies: BTreeMap<String, super::banked_reset::ResetPolicy>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) buddy_checkins: BTreeMap<String, super::checkin::AccountCheckin>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) workbuddy_activities: BTreeMap<String, super::workbuddy_rewards::Activities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_codex_oauth_account_id: Option<String>,
     // Stable across restarts for the SQLite-backed Kiro/Amazon Q local prompt
@@ -1030,6 +1032,20 @@ impl AccountStore {
                 .iter()
                 .any(|a| a.id == *id && a.provider_type == ProviderType::CodexOAuth)
         });
+        store.workbuddy_activities.retain(|id, record| {
+            store.accounts.iter().any(|a| {
+                a.id == *id
+                    && !super::checkin::international(a)
+                    && super::checkin::principal(a).as_deref() == Some(&record.principal)
+            })
+        });
+        // An obsolete policy must never erase unresolved operations during migration.
+        for r in store.workbuddy_activities.values_mut() {
+            if !r.policy.valid() {
+                r.policy = Default::default();
+                r.revision = r.revision.saturating_add(1);
+            }
+        }
         store.buddy_checkins.retain(|id, record| {
             super::checkin::valid_time(&record.time)
                 && store
@@ -1251,6 +1267,13 @@ impl AccountStore {
             .is_some_and(|r| !r.matches(&account))
         {
             self.buddy_checkins.remove(&account.id);
+        }
+        if self
+            .workbuddy_activities
+            .get(&account.id)
+            .is_some_and(|v| super::checkin::principal(&account).as_ref() != Some(&v.principal))
+        {
+            self.workbuddy_activities.remove(&account.id);
         }
         if let Some(record) = self.buddy_checkins.get_mut(&account.id) {
             record.authentication_recovered();
@@ -1516,6 +1539,7 @@ impl AccountStore {
             self.grok_response_owner_ids.remove(account_id);
             self.kiro_prompt_cache_owner_ids.remove(account_id);
             self.buddy_checkins.remove(account_id);
+            self.workbuddy_activities.remove(account_id);
         }
         if deleted && self.active_codex_oauth_account_id.as_deref() == Some(account_id) {
             self.active_codex_oauth_account_id = None;
@@ -1706,6 +1730,13 @@ impl AccountStore {
             .is_some_and(|r| !r.matches(&account))
         {
             self.buddy_checkins.remove(account_id);
+        }
+        if self
+            .workbuddy_activities
+            .get(account_id)
+            .is_some_and(|v| super::checkin::principal(&account).as_ref() != Some(&v.principal))
+        {
+            self.workbuddy_activities.remove(account_id);
         }
         Some(account)
     }

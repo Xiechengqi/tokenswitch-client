@@ -651,6 +651,11 @@ pub fn app_router(state: ServerState) -> Router {
         .route("/api/accounts/:id/refresh", post(refresh_account))
         .route("/api/accounts/:id/refresh-plan", get(account_refresh_plan))
         .route("/api/accounts/:id/quota", get(account_quota))
+        .route("/api/accounts/:id/workbuddy-activities", get(activity_view))
+        .route("/api/accounts/:id/workbuddy-activities/refresh", post(activity_refresh))
+        .route("/api/accounts/:id/workbuddy-activities/policy", put(activity_policy))
+        .route("/api/accounts/:id/workbuddy-activities/operations", post(activity_run))
+        .route("/api/accounts/:id/workbuddy-activities/operations/:operation", get(activity_operation))
         .route(
             "/api/accounts/:id/checkin",
             get(account_checkin)

@@ -268,16 +268,16 @@ impl CodeBuddyModelCatalog {
                 .saturating_mul(std::mem::size_of::<String>()),
             |bytes, model| bytes.saturating_add(model.capacity()),
         );
-        let raw_configs = self
-            .raw_configs
-            .iter()
-            .fold(0_usize, |bytes, (key, value)| {
+        let raw_configs = self.raw_configs.iter().chain(self.pricing.iter()).fold(
+            0_usize,
+            |bytes, (key, value)| {
                 bytes
                     .saturating_add(std::mem::size_of::<(String, Value)>())
                     .saturating_add(std::mem::size_of::<usize>() * 3)
                     .saturating_add(key.capacity())
                     .saturating_add(super::request_memory::retained_json_bytes(value))
-            });
+            },
+        );
         let capabilities = self
             .capabilities
             .iter()
@@ -336,6 +336,7 @@ pub struct FetchedCodeBuddyModelCatalog {
     /// Reviewed, enabled models in the active agent's upstream order. The
     /// public list remains sorted independently of automatic model selection.
     pub preferred_models: Vec<String>,
+    pub pricing: BTreeMap<String, Value>,
     pub raw_configs: BTreeMap<String, Value>,
     pub capabilities: BTreeMap<String, CodeBuddyModelCapability>,
     /// Bounded reason codes only. Never retain unreviewed model payloads.
@@ -531,6 +532,7 @@ pub fn parse_buddy_model_catalog(
     let mut seen = BTreeMap::<String, ()>::new();
     let mut enabled_models = Vec::new();
     let mut raw_configs = BTreeMap::new();
+    let mut pricing = BTreeMap::new();
     let mut capabilities = BTreeMap::new();
     let mut unreviewed_enabled = 0_usize;
     let mut exclusions = BTreeMap::new();
@@ -592,6 +594,13 @@ pub fn parse_buddy_model_catalog(
             "contextWindow": {"defaultLength": capability.context_window, "supportedLengths": capability.context_window_lengths},
         });
         enabled_models.push(id.clone());
+        if let Some(price) = model_price(
+            value.get("data").unwrap_or(value),
+            &id,
+            object.get("credits"),
+        ) {
+            pricing.insert(id.clone(), price);
+        }
         raw_configs.insert(id.clone(), reviewed_config);
         capabilities.insert(id, capability);
     }
@@ -619,10 +628,67 @@ pub fn parse_buddy_model_catalog(
     Ok(FetchedCodeBuddyModelCatalog {
         enabled_models,
         preferred_models,
+        pricing,
         raw_configs,
         capabilities,
         exclusions,
     })
+}
+
+// Management-only hints. They never authorize a model or determine actual charges.
+fn model_price(config: &Value, id: &str, credits: Option<&Value>) -> Option<Value> {
+    fn rate(v: &Value) -> Option<f64> {
+        v.as_f64()
+            .or_else(|| {
+                v.as_str()?
+                    .trim()
+                    .to_ascii_lowercase()
+                    .trim_end_matches("credits")
+                    .trim_end_matches("credit")
+                    .trim()
+                    .trim_matches('x')
+                    .parse()
+                    .ok()
+            })
+            .filter(|x| x.is_finite() && *x >= 0. && *x <= 1e6)
+    }
+    fn text(v: &Value) -> Option<&str> {
+        v.as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= 96 && !v.chars().any(char::is_control))
+    }
+    let relevant = |v: &&Value| {
+        v["enabled"] != false
+            && v["modelIds"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().take(512).any(|i| i == id))
+    };
+    let tier = config["modelTiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(128)
+        .find(relevant)
+        .and_then(|v| text(&v["badge"]["label"]).or_else(|| text(&v["badge"]["labelEn"])));
+    let base = credits.and_then(rate);
+    let floating = credits
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().is_empty());
+    let offers=config["modelPromotions"].as_array().into_iter().flatten().take(128).filter(relevant)
+        .filter(|v|v["kind"]=="discount").take(4).map(|v|{
+            let sched=&v["schedule"];
+            let windows=sched["daily"].as_array().into_iter().flatten().take(8).filter_map(|w|{
+                let start=text(&w["start"])?;
+                let end=text(&w["end"])?;
+                chrono::NaiveTime::parse_from_str(start,"%H:%M").ok()?;
+                chrono::NaiveTime::parse_from_str(end,"%H:%M").ok()?;
+                Some(format!("{start}–{end}"))
+            }).collect::<Vec<_>>();
+            let price=rate(&v["discount"]["discountedCredits"]).or_else(||rate(&v["discount"]["factor"]).filter(|n|*n<=1.).zip(base).map(|(n,b)|n*b));
+            json!({"label":text(&v["badge"]["label"]).or_else(||text(&v["badge"]["labelEn"])),"rate":price,"windows":windows,"timezone":text(&sched["timezone"]),"from":text(&sched["validFrom"]),"until":text(&sched["validUntil"])})
+        }).collect::<Vec<_>>();
+    (base.is_some() || floating || tier.is_some() || !offers.is_empty())
+        .then(|| json!({"rate":base,"floating":floating,"tier":tier,"offers":offers}))
 }
 
 fn reviewed_models(site: CodeBuddySite) -> &'static [&'static str] {
@@ -1585,6 +1651,7 @@ mod tests {
                     enabled_models: vec!["default-model".to_string()],
                     preferred_models: Vec::new(),
                     exclusions: BTreeMap::new(),
+                    pricing: BTreeMap::new(),
                     raw_configs: BTreeMap::new(),
                     capabilities: BTreeMap::new(),
                 },
@@ -1654,6 +1721,7 @@ mod tests {
                     enabled_models: vec!["default-model".to_string()],
                     preferred_models: Vec::new(),
                     exclusions: BTreeMap::new(),
+                    pricing: BTreeMap::new(),
                     raw_configs: BTreeMap::new(),
                     capabilities: BTreeMap::new(),
                 },

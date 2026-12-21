@@ -7,7 +7,7 @@ use crate::domain::accounts::checkin::{
 
 /// Only saved, enabled surfaces with the current identity generation can
 /// authorize a scheduled submission. Never infer it from login preferences.
-fn bindings(providers: &ProviderStore) -> BTreeSet<(&str, u64)> {
+pub(super) fn bindings(providers: &ProviderStore) -> BTreeSet<(&str, u64)> {
     providers
         .providers
         .iter()
@@ -31,6 +31,9 @@ fn missing_defaults(providers: &ProviderStore, store: &AccountStore) -> Vec<(Str
             if !bound.contains(&(a.id.as_str(), a.auth_identity_generation)) {
                 return None;
             }
+            if checkin::international(a) {
+                return None;
+            }
             let principal = checkin::principal(a)?;
             match store.buddy_checkins.get(&a.id) {
                 Some(r) if r.principal == principal && (r.enabled || r.revision > 0) => None,
@@ -46,7 +49,7 @@ pub(crate) enum CheckinControlError {
     NotFound,
     #[error("account or check-in policy changed; reload and retry")]
     Conflict,
-    #[error("daily check-in supports only China-region personal WorkBuddy accounts")]
+    #[error("unsupported WorkBuddy check-in or unverified schedule")]
     Unsupported,
     #[error("account check-in is busy or waiting for recovery")]
     Busy,
@@ -55,13 +58,13 @@ pub(crate) enum CheckinControlError {
 }
 
 #[derive(Clone)]
-struct CheckinFence {
-    account: Account,
+pub(super) struct CheckinFence {
+    pub(super) account: Account,
     incarnation: u64,
 }
 
 impl CheckinFence {
-    fn current<'a>(&self, store: &'a AccountStore) -> anyhow::Result<&'a Account> {
+    pub(super) fn current<'a>(&self, store: &'a AccountStore) -> anyhow::Result<&'a Account> {
         let a = store
             .accounts
             .iter()
@@ -152,10 +155,7 @@ impl ServerStateInner {
         enabled: bool,
         time: &str,
     ) -> anyhow::Result<CheckinView> {
-        anyhow::ensure!(
-            checkin::valid_time(time),
-            "check-in time must be HH:mm (Asia/Shanghai)"
-        );
+        anyhow::ensure!(checkin::valid_time(time), "check-in time must be HH:mm");
         let _references = self.reference_mutations.lock().await;
         let bound = bindings(&*self.providers.read().await).contains(&(id, generation));
         let now = now_ms_i64();
@@ -171,9 +171,21 @@ impl ServerStateInner {
                 CheckinControlError::Conflict
             );
             let principal = checkin::principal(&account).ok_or(CheckinControlError::Unsupported)?;
+            let intl = checkin::international(&account);
+            anyhow::ensure!(
+                !intl
+                    || !enabled
+                    || (bound
+                        && store
+                            .buddy_checkins
+                            .get(id)
+                            .is_some_and(|r| r.matches(&account) && r.zone().is_some())),
+                CheckinControlError::Unsupported
+            );
             let record = store.buddy_checkins.entry(id.into()).or_default();
             if !record.matches(&account) {
                 *record = AccountCheckin {
+                    international: intl,
                     principal,
                     ..Default::default()
                 };
@@ -198,7 +210,11 @@ impl ServerStateInner {
             .await?
     }
 
-    async fn checkin_fence(&self, id: &str, generation: u64) -> anyhow::Result<CheckinFence> {
+    pub(super) async fn checkin_fence(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> anyhow::Result<CheckinFence> {
         let accounts = self.accounts.read().await;
         let account = accounts
             .accounts
@@ -222,7 +238,7 @@ impl ServerStateInner {
         })
     }
 
-    async fn checkin_file_lock(&self, id: &str) -> anyhow::Result<std::fs::File> {
+    pub(super) async fn checkin_file_lock(&self, id: &str) -> anyhow::Result<std::fs::File> {
         let directory = self.config_dir.join(".workbuddy-checkin-locks");
         let path = directory.join(format!(
             "{}.lock",
@@ -247,6 +263,25 @@ impl ServerStateInner {
         id: &str,
         generation: u64,
         automatic: bool,
+    ) -> anyhow::Result<CheckinView> {
+        self.checkin_step(id, generation, automatic, false).await
+    }
+
+    pub(crate) async fn check_account_checkin_status(
+        self: &Arc<Self>,
+        id: String,
+        generation: u64,
+    ) -> anyhow::Result<CheckinView> {
+        let state = self.clone();
+        tokio::spawn(async move { state.checkin_step(&id, generation, false, true).await }).await?
+    }
+
+    async fn checkin_step(
+        self: &Arc<Self>,
+        id: &str,
+        generation: u64,
+        automatic: bool,
+        status_only: bool,
     ) -> anyhow::Result<CheckinView> {
         anyhow::ensure!(
             !self.is_shutting_down() && !self.credential_persistence_degraded(),
@@ -273,10 +308,15 @@ impl ServerStateInner {
                         .entry(id.into())
                         .or_insert_with(|| AccountCheckin {
                             principal: checkin::principal(&account).unwrap_or_default(),
+                            international: checkin::international(&account),
                             ..Default::default()
                         });
                 anyhow::ensure!(record.matches(&account), CheckinControlError::Conflict);
-                if bound && record.revision == 0 {
+                anyhow::ensure!(
+                    !record.international || bound || (automatic && record.pending),
+                    CheckinControlError::Unsupported
+                );
+                if bound && !record.international && record.revision == 0 {
                     record.enabled = true;
                 }
                 if account.needs_relogin || record.confirmed_today(now) {
@@ -289,11 +329,12 @@ impl ServerStateInner {
                 // including Retry-After, even for repeated manual clicks.
                 anyhow::ensure!(
                     record.next_retry_at.is_none_or(|at| at <= now)
-                        && (record.attempt_day != checkin::local_day(now)
+                        && (record.attempt_day != record.day(now)
                             || record.attempts < checkin::CHECKIN_DAILY_ATTEMPTS),
                     CheckinControlError::Busy
                 );
-                let recovering = record.pending;
+                let recovering = record.pending
+                    && (record.zone().is_none() || record.attempt_day == record.day(now));
                 record.begin(now);
                 Ok((true, recovering, record.revision))
             })
@@ -302,7 +343,18 @@ impl ServerStateInner {
         if proceed {
             let account_ref = opaque_ref("account", id);
             tracing::info!(event = "workbuddy.checkin.started", %account_ref, automatic, recovering);
-            let mut result = self.checkin_network(&fence, automatic, revision).await;
+            let mut observed_zone = None;
+            let mut result = self
+                .checkin_network(
+                    &fence,
+                    automatic,
+                    revision,
+                    recovering,
+                    status_only,
+                    &mut observed_zone,
+                )
+                .await;
+            let mut receipt = None;
             if recovering {
                 if let Err(error) = &mut result {
                     if error.status == CheckinStatus::RetryableError {
@@ -312,20 +364,38 @@ impl ServerStateInner {
             }
             let finished = now_ms_i64();
             // The protocol has no date-bound receipt. Never confirm another day
-            // if the request crossed China midnight.
-            if checkin::local_day(now) != checkin::local_day(finished) {
+            // if the request crossed the verified site midnight.
+            let zone = observed_zone
+                .as_deref()
+                .and_then(|v| v.parse::<chrono_tz::Tz>().ok());
+            let crossed = if checkin::international(&fence.account) {
+                zone.is_some_and(|z| {
+                    chrono::DateTime::from_timestamp_millis(now)
+                        .map(|t| t.with_timezone(&z).date_naive())
+                        != chrono::DateTime::from_timestamp_millis(finished)
+                            .map(|t| t.with_timezone(&z).date_naive())
+                })
+            } else {
+                checkin::local_day(now) != checkin::local_day(finished)
+            };
+            if crossed {
                 result = Err(CheckinFailure::new(CheckinStatus::Unknown, "day_changed"));
             }
             let (status, message, delay) = match result {
-                Ok(status) => (
-                    status,
-                    if status == CheckinStatus::Already {
-                        "already_checked_in"
-                    } else {
-                        "checked_in"
-                    },
-                    None,
-                ),
+                Ok((status, data)) => {
+                    receipt = Some(data);
+                    (
+                        status,
+                        if status == CheckinStatus::Unconfirmed {
+                            "not_checked_in"
+                        } else if status == CheckinStatus::Already {
+                            "already_checked_in"
+                        } else {
+                            "checked_in"
+                        },
+                        None,
+                    )
+                }
                 Err(e) => (e.status, e.message, e.retry_after_ms),
             };
             let next_retry = self
@@ -335,8 +405,21 @@ impl ServerStateInner {
                         .buddy_checkins
                         .get_mut(id)
                         .ok_or(CheckinControlError::Conflict)?;
+                    if record.international
+                        && (observed_zone.is_some()
+                            || receipt.is_some()
+                            || message == "operation_cancelled")
+                    {
+                        if record.enabled && record.observed_zone != observed_zone {
+                            record.enabled = false;
+                            record.revision = record.revision.saturating_add(1);
+                        }
+                        record.observed_zone = observed_zone;
+                        record.attempt_day = record.day(now);
+                    }
                     record.finish(
                         CheckinOutcome {
+                            receipt,
                             status,
                             at_ms: finished,
                             message: message.into(),
@@ -367,7 +450,10 @@ impl ServerStateInner {
         fence: &CheckinFence,
         automatic: bool,
         revision: u64,
-    ) -> Result<CheckinStatus, CheckinFailure> {
+        recovering: bool,
+        status_only: bool,
+        observed_zone: &mut Option<String>,
+    ) -> Result<(CheckinStatus, checkin::CheckinReceipt), CheckinFailure> {
         let auth_error = || {
             CheckinFailure::new(
                 CheckinStatus::AuthenticationRequired,
@@ -398,8 +484,22 @@ impl ServerStateInner {
             }
             let http = self.http_client().await;
             let result = match query_checkin_status(&http, &account).await {
-                Ok(true) => Ok(CheckinStatus::Already),
-                Ok(false) => {
+                Ok((true, zone, data)) => {
+                    *observed_zone = zone;
+                    Ok((CheckinStatus::Already, data))
+                }
+                Ok((false, zone, data)) => {
+                    *observed_zone = zone;
+                    if recovering {
+                        // A negative response alone does not prove an earlier POST was lost.
+                        return Err(CheckinFailure::new(
+                            CheckinStatus::Unknown,
+                            "awaiting_confirmation",
+                        ));
+                    }
+                    if status_only {
+                        return Ok((CheckinStatus::Unconfirmed, data));
+                    }
                     let providers = self.providers.read().await;
                     let accounts = self.accounts.read().await;
                     let current = fence.current(&accounts).map_err(|_| {
@@ -414,6 +514,16 @@ impl ServerStateInner {
                     let allowed = !self.is_shutting_down()
                         && !self.credential_persistence_degraded()
                         && !current.needs_relogin
+                        && (!checkin::international(&account)
+                            || (bindings(&providers).contains(&(
+                                account.id.as_str(),
+                                account.auth_identity_generation,
+                            )) && (!automatic
+                                || (observed_zone.is_some()
+                                    && accounts
+                                        .buddy_checkins
+                                        .get(&account.id)
+                                        .is_some_and(|r| r.observed_zone == *observed_zone)))))
                         && (!automatic
                             || (bindings(&providers).contains(&(
                                 account.id.as_str(),
@@ -430,7 +540,9 @@ impl ServerStateInner {
                             "operation_cancelled",
                         ));
                     }
-                    submit_checkin(&http, &account).await
+                    submit_checkin(&http, &account)
+                        .await
+                        .map(|receipt| (CheckinStatus::Success, receipt))
                 }
                 Err(e) => Err(e),
             };

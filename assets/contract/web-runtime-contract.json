@@ -9,11 +9,24 @@
     "knownEntryGaps": [],
     "workBuddyCheckin": {
       "scope": "account",
-      "supported": "workbuddy_oauth_cn_personal",
-      "defaultEnabled": false,
+      "supported": "workbuddy_oauth_personal",
+      "defaultEnabled": true,
+      "defaultRequiresActiveCnBinding": true,
+      "preserveExplicitPolicy": true,
+      "intlDefaultEnabled": false,
+      "intlAutomaticRequiresVerifiedTimezone": true,
       "timezone": "Asia/Shanghai",
       "defaultTime": "09:00",
       "providerView": "shared_account_controls",
+      "routerActions": false
+    },
+    "workBuddyActivities": {
+      "scope": "workbuddy_oauth_cn_personal",
+      "defaultEnabled": false,
+      "adminOnly": true,
+      "requiresActiveProviderBinding": true,
+      "readMode": "cache_only",
+      "unknownRecovery": "status_only",
       "routerActions": false
     }
   },
@@ -550,7 +563,7 @@
       "implemented": true,
       "feature": "accounts",
       "endpoint": "PUT /api/accounts/:id/checkin",
-      "notes": "Admin-only, account identity generation and policy revision required; opt-in China personal WorkBuddy only."
+      "notes": "Admin-only, account identity generation and policy revision required; CN default on with a saved binding. Intl opt-in after status and timezone verification."
     },
     {
       "name": "auth_checkin",
@@ -559,7 +572,52 @@
       "implemented": true,
       "feature": "accounts",
       "endpoint": "POST /api/accounts/:id/checkin",
-      "notes": "Admin-only, identity-fenced, owned account task; status first and durable uncertain recovery; refresh resource packages only."
+      "notes": "Admin-only with an account identity generation. statusOnly queries the current site without signing in. Submission requires a verified negative status. Pending submissions reconcile by status."
+    },
+    {
+      "name": "auth_get_activities",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "accounts",
+      "endpoint": "GET /api/accounts/:id/workbuddy-activities",
+      "notes": "Administrator only. WorkBuddy CN individual activity control."
+    },
+    {
+      "name": "auth_refresh_activities",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "accounts",
+      "endpoint": "POST /api/accounts/:id/workbuddy-activities/refresh",
+      "notes": "Administrator only. WorkBuddy CN individual activity control."
+    },
+    {
+      "name": "auth_set_activity_policy",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "accounts",
+      "endpoint": "PUT /api/accounts/:id/workbuddy-activities/policy",
+      "notes": "Administrator only. WorkBuddy CN individual activity control."
+    },
+    {
+      "name": "auth_run_activity",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "accounts",
+      "endpoint": "POST /api/accounts/:id/workbuddy-activities/operations",
+      "notes": "Administrator only. WorkBuddy CN individual activity control."
+    },
+    {
+      "name": "auth_get_activity_operation",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "accounts",
+      "endpoint": "GET /api/accounts/:id/workbuddy-activities/operations/:operation",
+      "notes": "Administrator only. WorkBuddy CN individual activity control."
     },
     {
       "name": "auth_import_buddy",

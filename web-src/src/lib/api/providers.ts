@@ -114,6 +114,10 @@ export interface DevinAccountModels {
 }
 
 export interface BuddyAccountModels {
+  pricing?: Record<string, {
+    rate: number | null; floating: boolean; tier: string | null;
+    offers: { label: string | null; rate: number | null; windows: string[]; timezone: string | null; from: string | null; until: string | null }[];
+  }>;
   providerType: BuddyProviderType;
   accountId: string;
   authIdentityGeneration: number;

@@ -1,5 +1,6 @@
-//! Reviewed WorkBuddy CN account-maintenance protocol. Never used by inference.
+//! Reviewed WorkBuddy account-maintenance protocol. Never used by inference.
 use super::*;
+use crate::domain::accounts::checkin::{international, CheckinReceipt};
 use crate::domain::accounts::checkin::{unsupported_reason, CheckinStatus};
 
 const STATUS_PATH: &str = "/v2/billing/meter/checkin-activity-status";
@@ -35,7 +36,7 @@ fn uncertain(submit: bool, message: &'static str) -> CheckinFailure {
     )
 }
 
-fn retry_after(value: Option<&str>, now: i64) -> Option<i64> {
+pub(super) fn retry_after(value: Option<&str>, now: i64) -> Option<i64> {
     let value = value?.trim();
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(seconds.min(i64::MAX as u64 / 1_000) as i64 * 1_000);
@@ -92,6 +93,12 @@ fn classify(http: StatusCode, body: &[u8], submit: bool) -> Result<Value, Checki
     let message = string_at(&value, &["/message", "/msg"])
         .unwrap_or_default()
         .to_lowercase();
+    if message.contains("captcha") || message.contains("验证码") {
+        return Err(CheckinFailure::new(
+            CheckinStatus::Error,
+            "verification_required",
+        ));
+    }
     if code == 403 {
         return Err(CheckinFailure::new(CheckinStatus::Error, "access_denied"));
     }
@@ -157,9 +164,14 @@ async fn request(
             "authentication_required",
         )
     })?;
+    let site_origin = if profile.site == CodeBuddySite::Intl {
+        "https://www.workbuddy.ai"
+    } else {
+        "https://www.codebuddy.cn"
+    };
     // Check-in has its own reviewed origin; never use an account-supplied URL.
     #[allow(unused_mut)]
-    let mut origin = Url::parse("https://www.codebuddy.cn").expect("constant origin");
+    let mut origin = Url::parse(site_origin).expect("constant origin");
     #[cfg(test)]
     if let Some(url) = account
         .raw
@@ -186,8 +198,8 @@ async fn request(
         .client_identity;
     let builder = http
         .post(origin.join(path).expect("constant path"))
-        .header("Origin", "https://www.codebuddy.cn")
-        .header("Referer", "https://www.codebuddy.cn/")
+        .header("Origin", site_origin)
+        .header("Referer", format!("{site_origin}/"))
         .json(&json!({}));
     let mut response = authenticated_request(
         identity,
@@ -223,16 +235,42 @@ async fn request(
 pub(crate) async fn query_checkin_status(
     http: &reqwest::Client,
     account: &Account,
-) -> Result<bool, CheckinFailure> {
+) -> Result<(bool, Option<String>, CheckinReceipt), CheckinFailure> {
     let mut response = request(http, account, STATUS_PATH, false).await?;
     // Only an HTTP route miss justifies falling back to the older route.
-    if response.0 == StatusCode::NOT_FOUND {
+    if !international(account) && response.0 == StatusCode::NOT_FOUND {
         response = request(http, account, OLD_STATUS_PATH, false).await?;
     }
     let data = classify(response.0, &response.1, false).map_err(|mut e| {
         e.retry_after_ms = response.2;
         e
     })?;
+    if ["active", "in_period", "is_active"]
+        .iter()
+        .any(|k| data.get(k).is_some_and(|v| v != true))
+    {
+        return Err(CheckinFailure::new(
+            CheckinStatus::Inactive,
+            "activity_inactive",
+        ));
+    }
+    if ["requires_captcha", "require_verify"]
+        .iter()
+        .any(|k| data.get(k).is_some_and(|v| v != false))
+        || data.get("eligible").is_some_and(|v| v != true)
+    {
+        return Err(CheckinFailure::new(
+            CheckinStatus::Error,
+            "verification_required",
+        ));
+    }
+    if data
+        .get("timezone")
+        .zip(data.get("timeZone"))
+        .is_some_and(|(a, b)| a != b)
+    {
+        return Err(uncertain(false, "invalid_timezone"));
+    }
     let a = data.get("today_checked_in");
     let b = data.get("todayCheckedIn");
     if a.is_some_and(|v| !v.is_boolean())
@@ -241,18 +279,53 @@ pub(crate) async fn query_checkin_status(
     {
         return Err(uncertain(false, "invalid_today_status"));
     }
-    a.or(b)
+    let checked = a
+        .or(b)
         .and_then(Value::as_bool)
-        .ok_or_else(|| uncertain(false, "missing_today_status"))
+        .ok_or_else(|| uncertain(false, "missing_today_status"))?;
+    let zone = data
+        .get("timezone")
+        .or_else(|| data.get("timeZone"))
+        .and_then(Value::as_str)
+        .and_then(|v| v.parse::<chrono_tz::Tz>().ok())
+        .map(|z| z.name().to_owned());
+    Ok((checked, zone, receipt(&data, false)))
+}
+
+fn receipt(data: &Value, submitted: bool) -> CheckinReceipt {
+    let consistent = |keys: &[&str]| -> Option<f64> {
+        let mut result = None;
+        for value in keys.iter().filter_map(|k| data.get(*k)) {
+            let n = value
+                .as_f64()
+                .or_else(|| value.as_str()?.parse::<f64>().ok())?;
+            if !n.is_finite() || n < 0. || result.is_some_and(|prev| prev != n) {
+                return None;
+            }
+            result = Some(n);
+        }
+        result
+    };
+    CheckinReceipt {
+        credit: if submitted {
+            consistent(&["credit", "points", "creditAmount"])
+        } else {
+            None
+        },
+        streak_days: consistent(&["streakDays", "streak_days", "streak", "continuityDays"])
+            .filter(|n| n.fract() == 0. && *n <= u32::MAX as f64)
+            .map(|n| n as u32),
+        source: if submitted { "submit" } else { "status" }.into(),
+    }
 }
 
 pub(crate) async fn submit_checkin(
     http: &reqwest::Client,
     account: &Account,
-) -> Result<CheckinStatus, CheckinFailure> {
+) -> Result<CheckinReceipt, CheckinFailure> {
     let (status, body, delay) = request(http, account, SUBMIT_PATH, true).await?;
     classify(status, &body, true)
-        .map(|_| CheckinStatus::Success)
+        .map(|data| receipt(&data, true))
         .map_err(|mut e| {
             e.retry_after_ms = delay;
             e

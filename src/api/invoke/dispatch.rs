@@ -1404,6 +1404,71 @@ async fn web_invoke_dispatch(
             };
             Ok(json!(response))
         }
+        "auth_get_activities"
+        | "auth_refresh_activities"
+        | "auth_set_activity_policy"
+        | "auth_run_activity"
+        | "auth_get_activity_operation" => {
+            let id = web_arg_string(&args, "accountId")?;
+            let mut input = args.clone();
+            if let Some(o) = input.as_object_mut() {
+                o.remove("accountId");
+            }
+            let state = State(state.clone());
+            let h = headers.clone();
+            let result = match command {
+                "auth_get_activities" => {
+                    activity_view(
+                        state,
+                        h,
+                        Path(id),
+                        Query(serde_json::from_value(input).map_err(ApiError::bad_request)?),
+                    )
+                    .await?
+                }
+                "auth_refresh_activities" => {
+                    activity_refresh(
+                        state,
+                        h,
+                        Path(id),
+                        Json(serde_json::from_value(input).map_err(ApiError::bad_request)?),
+                    )
+                    .await?
+                }
+                "auth_set_activity_policy" => {
+                    activity_policy(
+                        state,
+                        h,
+                        Path(id),
+                        Json(serde_json::from_value(input).map_err(ApiError::bad_request)?),
+                    )
+                    .await?
+                }
+                "auth_get_activity_operation" => {
+                    let op = web_arg_string(&input, "operationId")?;
+                    if let Some(o) = input.as_object_mut() {
+                        o.remove("operationId");
+                    }
+                    activity_operation(
+                        state,
+                        h,
+                        Path((id, op)),
+                        Query(serde_json::from_value(input).map_err(ApiError::bad_request)?),
+                    )
+                    .await?
+                }
+                _ => {
+                    activity_run(
+                        state,
+                        h,
+                        Path(id),
+                        Json(serde_json::from_value(input).map_err(ApiError::bad_request)?),
+                    )
+                    .await?
+                }
+            };
+            Ok(result.0)
+        }
         "auth_import_buddy" => {
             let input = serde_json::from_value(args.clone()).map_err(ApiError::bad_request)?;
             let response =

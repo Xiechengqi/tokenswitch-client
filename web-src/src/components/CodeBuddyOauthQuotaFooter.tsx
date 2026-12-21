@@ -113,8 +113,58 @@ const CodeBuddyOauthQuotaFooter: React.FC<CodeBuddyOauthQuotaFooterProps> = ({
         buddyUsageSummary={usageSummary}
       />
       {!quota?.success ? usageSummary : null}
+      {quota?.success && <BuddyUsageDetails quota={quota} />}
     </div>
   );
 };
 
 export default CodeBuddyOauthQuotaFooter;
+
+function BuddyUsageDetails({ quota }: { quota: SubscriptionQuota }) {
+  const { t } = useTranslation();
+  const [windowSize, setWindowSize] = React.useState<7 | 30>(7);
+  const usage = quota.providerUsage;
+  const plan = quota.buddyPlan;
+  const valid = hasCompleteBuddyUsage(usage);
+  const end = valid ? usage!.rangeEnd! : "";
+  const days = valid && usage?.days && end ? Array.from({ length: windowSize }, (_, i) => {
+    const date = new Date(Date.parse(end + "T00:00:00Z") - i * DAY_MS).toISOString().slice(0, 10);
+    return usage.days!.find((d) => d.date === date) ?? { date, credit: 0, requestCount: 0 };
+  }) : [];
+  const key = windowSize === 7 ? "usage7Days" : "usage30Days";
+  const ranking = valid ? (usage?.models ?? []).filter((m) => (m[key] ?? 0) > 0)
+    .sort((a, b) => b[key]! - a[key]!).slice(0, 10) : [];
+  const tiers = (quota.tiers ?? []).filter((tier) => /^credits?$/i.test(tier.unit ?? ""));
+  if (!plan && !days.length && !ranking.length && !(valid && usage?.requests?.length)) return null;
+  const max = Math.max(1, ...days.map((d) => d.credit));
+  return <details className="text-xs text-muted-foreground">
+    <summary className="cursor-pointer">
+      {[t("buddyOps.details"), plan?.name, typeof plan?.paid === "boolean" && t(plan.paid ? "buddyOps.paid" : "buddyOps.free"),
+        plan?.partial && t("buddyOps.partial")].filter(Boolean).join(" · ")}
+    </summary>
+    <div className="max-h-80 space-y-2 overflow-auto py-2 [overflow-wrap:anywhere]">
+      {tiers.map((tier, i) => <p key={i}>{tier.label || tier.name} · {tier.used != null && tier.limit != null
+        ? (tier.limit - tier.used).toFixed(2) + " / " + tier.limit : "—"} credits
+        {tier.resetsAt && <> · {t("buddyOps.renewal")} {new Date(tier.resetsAt).toLocaleString()}</>}
+        {tier.expiresAt && <> · {t("buddyOps.expiry")} {new Date(tier.expiresAt).toLocaleString()}</>}</p>)}
+      {valid && usage && <>
+        <p>{usage.timezone} · {new Date(usage.collectedAt!).toLocaleString()}</p>
+        {!!days.length && <>
+          <div className="flex gap-2">
+            {([7, 30] as const).map((n) => <button type="button" className="rounded border px-2 aria-pressed:text-primary"
+              key={n} aria-pressed={windowSize === n} onClick={() => setWindowSize(n)}>{n}d</button>)}
+            <span>{days.reduce((sum, row) => sum + row.credit, 0).toFixed(2)} credits</span>
+          </div>
+          {ranking.map((m) => <p key={m.model}>{m.model} · {m[key]!.toFixed(2)}</p>)}
+          {days.map((day) => <div key={day.date} className="flex items-center gap-2 tabular-nums">
+            {day.date}<progress className="h-1 min-w-8 flex-1" value={day.credit} max={max} />
+            {day.credit.toFixed(2)} · {day.requestCount}
+          </div>)}
+        </>}
+        {usage.requests?.length ? <details><summary className="cursor-pointer">{t("buddyOps.requests")} · {usage.requests.length}</summary>
+          {usage.requests.map((row, i) => <div key={i}>{new Date(Number(row.requestTime)).toLocaleString(undefined, { timeZone: usage.timezone })} · {row.model} · {row.client} · {row.credit}</div>)}
+        </details> : null}
+      </>}
+    </div>
+  </details>;
+}

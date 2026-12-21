@@ -457,6 +457,7 @@ pub(in crate::api) async fn web_fetch_buddy_account_models(
         "authIdentityGeneration": input.auth_identity_generation,
         "models": providers::buddy_catalog_models(input.provider_type, &catalog),
         "catalogExclusions": providers::buddy_catalog_exclusions(&catalog),
+        "pricing": &catalog.pricing,
         "source": if input.provider_type == ProviderType::WorkBuddyOAuth { "workbuddy_live_model_catalog" } else { "codebuddy_live_model_catalog" },
         "stale": catalog.stale,
         "fetchedAtMs": catalog.fetched_at_ms,

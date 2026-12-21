@@ -1,5 +1,5 @@
 //! WorkBuddy maintenance belongs to one account, independent of inference and usage.
-use chrono::{TimeZone, Timelike};
+use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 
 use super::store::Account;
@@ -10,6 +10,11 @@ pub const CHECKIN_TIMEZONE: &str = "Asia/Shanghai";
 pub const DEFAULT_CHECKIN_TIME: &str = "09:00";
 pub const CHECKIN_DAILY_ATTEMPTS: u32 = 6;
 
+pub fn international(a: &Account) -> bool {
+    CodeBuddyAccountProfile::parse_for(a.provider_type, a.profile.as_ref())
+        .is_ok_and(|p| p.site == CodeBuddySite::Intl)
+}
+
 pub fn unsupported_reason(account: &Account) -> Option<&'static str> {
     if account.provider_type != ProviderType::WorkBuddyOAuth {
         return Some("unsupported_provider");
@@ -19,9 +24,6 @@ pub fn unsupported_reason(account: &Account) -> Option<&'static str> {
     else {
         return Some("invalid_account");
     };
-    if profile.site != CodeBuddySite::Cn {
-        return Some("unsupported_site");
-    }
     if !profile.enterprise_id.is_empty() {
         return Some("unsupported_account");
     }
@@ -53,29 +55,37 @@ pub fn valid_time(value: &str) -> bool {
 }
 
 pub fn local_day(now_ms: i64) -> String {
-    chrono_tz::Asia::Shanghai
-        .timestamp_millis_opt(now_ms)
+    date_in(chrono_tz::Asia::Shanghai, now_ms)
+}
+fn date_in(zone: chrono_tz::Tz, now_ms: i64) -> String {
+    zone.timestamp_millis_opt(now_ms)
         .single()
         .map(|date| date.format("%Y-%m-%d").to_string())
         .unwrap_or_default()
 }
 
 pub fn scheduled_at(now_ms: i64, time: &str, account_id: &str) -> Option<i64> {
+    schedule_in(chrono_tz::Asia::Shanghai, now_ms, time, account_id)
+}
+fn schedule_in(zone: chrono_tz::Tz, now_ms: i64, time: &str, account_id: &str) -> Option<i64> {
     if !valid_time(time) {
         return None;
     }
-    let now = chrono_tz::Asia::Shanghai
-        .timestamp_millis_opt(now_ms)
-        .single()?;
+    let now = zone.timestamp_millis_opt(now_ms).single()?;
     // Explicit stable FNV, independent of process seeds and Rust DefaultHasher.
     let jitter = account_id.bytes().fold(2_166_136_261_u32, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(16_777_619)
     }) % 60;
-    now.with_hour(time[..2].parse().ok()?)?
-        .with_minute(time[3..].parse().ok()?)?
-        .with_second(jitter)?
-        .with_nanosecond(0)
-        .map(|date| date.timestamp_millis())
+    let at =
+        now.date_naive()
+            .and_hms_opt(time[..2].parse().ok()?, time[3..].parse().ok()?, jitter)?;
+    // Pick the first occurrence on fall-back, the first existing minute on spring-forward.
+    (0..=180).find_map(|minutes| {
+        let shifted = at.checked_add_signed(chrono::Duration::minutes(minutes))?;
+        zone.from_local_datetime(&shifted)
+            .earliest()
+            .map(|d| d.timestamp_millis())
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +93,7 @@ pub fn scheduled_at(now_ms: i64, time: &str, account_id: &str) -> Option<i64> {
 pub enum CheckinStatus {
     Success,
     Already,
+    Unconfirmed,
     Inactive,
     AuthenticationRequired,
     RetryableError,
@@ -101,7 +112,16 @@ impl CheckinStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CheckinReceipt {
+    pub credit: Option<f64>,
+    pub streak_days: Option<u32>,
+    pub source: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CheckinOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<CheckinReceipt>,
     pub status: CheckinStatus,
     pub at_ms: i64,
     pub message: String,
@@ -110,6 +130,8 @@ pub struct CheckinOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AccountCheckin {
+    pub international: bool,
+    pub observed_zone: Option<String>,
     pub principal: String,
     pub enabled: bool,
     pub time: String,
@@ -132,6 +154,8 @@ impl Default for AccountCheckin {
     fn default() -> Self {
         Self {
             principal: String::new(),
+            international: false,
+            observed_zone: None,
             enabled: false,
             time: DEFAULT_CHECKIN_TIME.into(),
             revision: 0,
@@ -152,6 +176,18 @@ impl Default for AccountCheckin {
 }
 
 impl AccountCheckin {
+    pub fn zone(&self) -> Option<chrono_tz::Tz> {
+        if self.international {
+            self.observed_zone.as_deref()?.parse().ok()
+        } else {
+            Some(chrono_tz::Asia::Shanghai)
+        }
+    }
+    // The UTC fallback partitions the local retry budget only. It never authorizes a schedule.
+    pub fn day(&self, now: i64) -> String {
+        date_in(self.zone().unwrap_or(chrono_tz::UTC), now)
+    }
+
     pub(super) fn authentication_recovered(&mut self) {
         if !self.pending
             && self
@@ -167,30 +203,29 @@ impl AccountCheckin {
 
     pub fn matches(&self, account: &Account) -> bool {
         principal(account).as_deref() == Some(&self.principal)
+            && international(account) == self.international
     }
 
     pub fn confirmed_today(&self, now: i64) -> bool {
-        self.confirmed_day.as_deref() == Some(local_day(now).as_str())
+        self.zone().is_some() && self.confirmed_day.as_deref() == Some(self.day(now).as_str())
     }
 
     /// Only policy writes increment revision. Legacy manual receipts have
     /// revision zero and must keep their confirmation and retry budget.
     pub fn policy_enabled(&self, bound: bool) -> bool {
-        self.enabled || (bound && self.revision == 0)
+        self.enabled || (!self.international && bound && self.revision == 0)
     }
 
     // The API and worker use the same clock, attempt budget and recovery lease.
     fn next_at(&self, account: &Account, now: i64) -> Option<i64> {
-        let today = self.attempt_day == local_day(now);
+        let today = self.attempt_day == self.day(now);
         let retry = self.next_retry_at;
         let done = self.confirmed_today(now)
             || (today
                 && (self.attempts >= CHECKIN_DAILY_ATTEMPTS
-                    || (self
-                        .last_result
-                        .as_ref()
-                        .is_some_and(|r| r.message != "operation_cancelled")
-                        && retry.is_none())));
+                    || (self.last_result.as_ref().is_some_and(|r| {
+                        r.message != "operation_cancelled" && r.status != CheckinStatus::Unconfirmed
+                    }) && retry.is_none())));
         if today && !done {
             if let Some(at) = retry {
                 // Zero signals recovered credentials. Wait until today's
@@ -200,12 +235,21 @@ impl AccountCheckin {
                 }
             }
         }
+        let zone = self.zone()?;
         let date = if done {
-            now.saturating_add(86_400_000)
+            // A civil day may contain 23 or 25 hours.
+            let next = zone
+                .timestamp_millis_opt(now)
+                .single()?
+                .date_naive()
+                .succ_opt()?;
+            zone.from_local_datetime(&next.and_hms_opt(12, 0, 0)?)
+                .earliest()?
+                .timestamp_millis()
         } else {
             now
         };
-        scheduled_at(date, &self.time, &account.id).map(|at| at.max(retry.unwrap_or_default()))
+        schedule_in(zone, date, &self.time, &account.id).map(|at| at.max(retry.unwrap_or_default()))
     }
 
     pub fn due(&self, account: &Account, now: i64) -> bool {
@@ -216,7 +260,7 @@ impl AccountCheckin {
     }
 
     pub fn begin(&mut self, now: i64) {
-        let day = local_day(now);
+        let day = self.day(now);
         if self.attempt_day != day {
             self.attempt_day = day;
             self.attempts = 0;
@@ -245,7 +289,7 @@ impl AccountCheckin {
             None
         };
         if result.status.confirmed() {
-            self.confirmed_day = Some(local_day(result.at_ms));
+            self.confirmed_day = Some(self.day(result.at_ms));
             self.last_confirmed_at = Some(result.at_ms);
             self.quota_pending = true;
             self.quota_retry_at = Some(result.at_ms);
@@ -264,11 +308,15 @@ impl AccountCheckin {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckinView {
+    pub history: Vec<CheckinOutcome>,
+    pub automatic_supported: bool,
+    pub bound: bool,
+    pub international: bool,
     pub supported: bool,
     pub reason: Option<&'static str>,
     pub enabled: bool,
     pub time: String,
-    pub timezone: &'static str,
+    pub timezone: String,
     pub effective_enabled: bool,
     pub pause_reason: Option<&'static str>,
     pub next_scheduled_at: Option<i64>,
@@ -286,15 +334,19 @@ pub struct CheckinView {
 
 impl CheckinView {
     pub fn new(account: &Account, record: Option<&AccountCheckin>, bound: bool, now: i64) -> Self {
-        let default = AccountCheckin::default();
+        let default = AccountCheckin {
+            international: international(account),
+            ..Default::default()
+        };
         let record = record.filter(|r| r.matches(account)).unwrap_or(&default);
         let reason = unsupported_reason(account);
         let enabled = reason.is_none() && record.policy_enabled(bound);
         let pause_reason = reason
+            .or((enabled && record.zone().is_none()).then_some("unknown_timezone"))
             .or((!enabled).then_some("disabled"))
             .or((!bound).then_some("unbound"))
             .or(account.needs_relogin.then_some("needs_relogin"));
-        let today = record.attempt_day == local_day(now);
+        let today = record.attempt_day == record.day(now);
         let next_scheduled_at = if pause_reason.is_some() {
             None
         } else {
@@ -321,11 +373,18 @@ impl CheckinView {
             last_error_code: record
                 .last_result
                 .as_ref()
-                .filter(|r| !r.status.confirmed())
+                .filter(|r| !r.status.confirmed() && r.status != CheckinStatus::Unconfirmed)
                 .map(|r| r.message.clone()),
             attempts_today: if today { record.attempts } else { 0 },
             time: record.time.clone(),
-            timezone: CHECKIN_TIMEZONE,
+            timezone: record
+                .zone()
+                .map(|z| z.name().to_string())
+                .unwrap_or_default(),
+            history: record.history.iter().rev().take(20).cloned().collect(),
+            automatic_supported: record.zone().is_some(),
+            bound,
+            international: record.international,
             revision: record.revision,
             today_checked_in: record.confirmed_today(now),
             pending: record.pending,
@@ -356,7 +415,9 @@ mod tests {
         a.profile.as_mut().unwrap()["site"] = json!("intl");
         a.profile.as_mut().unwrap()["domain"] = json!("www.workbuddy.ai");
         a.profile.as_mut().unwrap()["productPlatform"] = json!("workbuddy-ai");
-        assert_eq!(unsupported_reason(&a), Some("unsupported_site"));
+        assert_eq!(unsupported_reason(&a), None);
+        assert!(international(&a));
+        assert!(!CheckinView::new(&a, None, true, 0).enabled);
     }
 
     #[test]
@@ -380,6 +441,7 @@ mod tests {
         assert!(restored.due(&a, now + 5 * 60_000));
         r.finish(
             CheckinOutcome {
+                receipt: None,
                 status: CheckinStatus::Already,
                 at_ms: now,
                 message: "already".into(),
@@ -407,6 +469,7 @@ mod tests {
         record.begin(now);
         record.finish(
             CheckinOutcome {
+                receipt: None,
                 status: CheckinStatus::AuthenticationRequired,
                 at_ms: now,
                 message: "authentication_required".into(),
@@ -421,6 +484,7 @@ mod tests {
         record.begin(scheduled);
         record.finish(
             CheckinOutcome {
+                receipt: None,
                 status: CheckinStatus::RetryableError,
                 at_ms: scheduled,
                 message: "rate_limited".into(),
@@ -449,6 +513,7 @@ mod tests {
             r.begin(now);
             r.finish(
                 CheckinOutcome {
+                    receipt: None,
                     status: CheckinStatus::Unknown,
                     at_ms: now,
                     message: "unknown".into(),
@@ -469,6 +534,7 @@ mod tests {
             r.attempts = 1;
             r.finish(
                 CheckinOutcome {
+                    receipt: None,
                     status,
                     at_ms: now,
                     message: "terminal".into(),

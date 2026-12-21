@@ -1,5 +1,14 @@
 # Protocol evidence policy
 
+## 2026-12-21 WorkBuddy 账号活动与 Buddy 计费
+
+本次用户授权覆盖国际每日签到和国内成长活动。2026-11-06 的范围决定已被替代，保留原始观察及 CB-R2。外部只读依据为 wbkit 0.5.14 的提交 `3cc1488120232d58ead8f108c9343e5aec97dcbb`。未将该项目接入构建、运行、发布或持续测试。
+
+- `lib/checkin.mjs` 及 `lib/api.mjs` 提供国际提交站点和字段线索。远端状态路径、活动日和重复提交语义仍需实号验证。Server 使用本站点状态探测，缺少布尔状态不提交，未确认日切不自动调度。
+- `lib/growth.mjs` 及 `lib/engine/{tasks,travel,constants}.mjs` 提供国内任务、行程、档位和抽奖字段线索。两个旅行实现对记录号要求不同，本实现要求关联号。历史上一次成功对话未推动成长进度，故仅以官方任务、日历和档位状态作为依据。新活动独立授权，没有客户端事件模拟。
+- `test/quota-new.test.mjs`、`lib/models.mjs`、`lib/usage.mjs` 提供匿名明细、价格和日期字段反例。Server 按现有产品与站点归属自行实现。跨产品凭据、活动、授权目录互不通用。
+- 本地证据包括 `src/state/account_checkin/tests.rs`、`src/clients/oauth/codebuddy/activities.rs`、`tests/api_contract/workbuddy_checkin.rs`、`src/clients/oauth/quota.rs` 和管理端组件测试。记录口径见 [WorkBuddy](workbuddy-oauth.md) 与 [CodeBuddy](codebuddy-oauth.md)。协议清单在 `assets/contract/workbuddy-protocol.json`。离线模拟仅证明本地约束，厂商读写、发奖、到账均未实测。
+
 ## 2026-12-21 · Zen 的工具执行方和历史回放
 
 - Codex CLI 0.177.4 在同一自定义供应商的交互请求里带有 7 个函数、4 个命名空间和 1 个托管搜索声明，没有默认声明图片生成、文件搜索或代码解释器。Codex `8aedba0c` 的 `tools/src/tool_spec.rs` 和 `core/src/tools/handlers/tool_search_spec.rs` 显示，客户端工具发现声明使用 `execution="client"`。`protocol/src/models.rs` 在调用和结果中也要求执行方字段。图片扩展 `image_gen.imagegen` 有独立启用条件。

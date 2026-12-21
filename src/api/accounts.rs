@@ -56,9 +56,7 @@ pub(in crate::api) async fn set_account_checkin_policy(
 ) -> Result<Json<crate::domain::accounts::checkin::CheckinView>, ApiError> {
     require_web_admin_session(&state, &headers).await?;
     if !crate::domain::accounts::checkin::valid_time(&input.time) {
-        return Err(ApiError::bad_request(
-            "check-in time must be HH:mm (Asia/Shanghai)",
-        ));
+        return Err(ApiError::bad_request("check-in time must be HH:mm"));
     }
     state
         .set_account_checkin_policy(
@@ -73,18 +71,32 @@ pub(in crate::api) async fn set_account_checkin_policy(
         .map_err(checkin_control_error)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in crate::api) struct CheckinRunRequest {
+    auth_identity_generation: u64,
+    #[serde(default)]
+    status_only: bool,
+}
+
 pub(in crate::api) async fn run_account_checkin(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(input): Json<CheckinAccountRequest>,
+    Json(input): Json<CheckinRunRequest>,
 ) -> Result<Json<crate::domain::accounts::checkin::CheckinView>, ApiError> {
     require_web_admin_session(&state, &headers).await?;
-    state
-        .run_account_checkin(id, input.auth_identity_generation)
-        .await
-        .map(Json)
-        .map_err(checkin_control_error)
+    if input.status_only {
+        state
+            .check_account_checkin_status(id, input.auth_identity_generation)
+            .await
+    } else {
+        state
+            .run_account_checkin(id, input.auth_identity_generation)
+            .await
+    }
+    .map(Json)
+    .map_err(checkin_control_error)
 }
 
 pub(in crate::api) async fn list_accounts(
@@ -6300,4 +6312,129 @@ mod tests {
 
         assert_eq!(login.id.as_deref(), Some("legacy-domain-bearing-id"));
     }
+}
+
+use crate::domain::accounts::workbuddy_rewards::{
+    Choice as ActivityChoice, Policy as ActivityPolicy,
+};
+use crate::state::ActivityCommand;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in crate::api) struct ActivityRefreshRequest {
+    auth_identity_generation: u64,
+    #[serde(default)]
+    event: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in crate::api) struct ActivityPolicyRequest {
+    auth_identity_generation: u64,
+    revision: u64,
+    policy: ActivityPolicy,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in crate::api) struct ActivityRunRequest {
+    auth_identity_generation: u64,
+    operation_id: String,
+    revision: u64,
+    version: u64,
+    choice: ActivityChoice,
+}
+
+async fn activity_control(
+    state: ServerState,
+    headers: HeaderMap,
+    id: String,
+    generation: u64,
+    command: ActivityCommand,
+) -> Result<Json<Value>, ApiError> {
+    require_web_admin_session(&state, &headers).await?;
+    state
+        .workbuddy_activity(id, generation, command)
+        .await
+        .map(Json)
+        .map_err(checkin_control_error)
+}
+
+pub(in crate::api) async fn activity_view(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(input): Query<CheckinAccountRequest>,
+) -> Result<Json<Value>, ApiError> {
+    activity_control(
+        state,
+        headers,
+        id,
+        input.auth_identity_generation,
+        ActivityCommand::Read(None),
+    )
+    .await
+}
+pub(in crate::api) async fn activity_operation(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, op)): Path<(String, String)>,
+    Query(input): Query<CheckinAccountRequest>,
+) -> Result<Json<Value>, ApiError> {
+    activity_control(
+        state,
+        headers,
+        id,
+        input.auth_identity_generation,
+        ActivityCommand::Read(Some(op)),
+    )
+    .await
+}
+pub(in crate::api) async fn activity_refresh(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ActivityRefreshRequest>,
+) -> Result<Json<Value>, ApiError> {
+    activity_control(
+        state,
+        headers,
+        id,
+        input.auth_identity_generation,
+        ActivityCommand::Refresh(input.event),
+    )
+    .await
+}
+pub(in crate::api) async fn activity_policy(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ActivityPolicyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    activity_control(
+        state,
+        headers,
+        id,
+        input.auth_identity_generation,
+        ActivityCommand::Policy(input.revision, input.policy),
+    )
+    .await
+}
+pub(in crate::api) async fn activity_run(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ActivityRunRequest>,
+) -> Result<Json<Value>, ApiError> {
+    activity_control(
+        state,
+        headers,
+        id,
+        input.auth_identity_generation,
+        ActivityCommand::Perform {
+            id: input.operation_id,
+            revision: input.revision,
+            version: input.version,
+            choice: input.choice,
+        },
+    )
+    .await
 }

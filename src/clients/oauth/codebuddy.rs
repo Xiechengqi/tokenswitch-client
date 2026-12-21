@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use url::Url;
 
+pub(crate) mod activities;
 mod checkin;
 pub(crate) use checkin::{query_checkin_status, submit_checkin, CheckinFailure};
 
@@ -1416,6 +1417,8 @@ async fn fetch_official_usage_inner(
     let mut reported_total = 0_usize;
     let mut seen = BTreeSet::new();
     let mut credit_total = 0_f64;
+    let mut daily = BTreeMap::<String, (usize, f64)>::new();
+    let mut window_models = BTreeMap::<String, (f64, f64)>::new();
     let mut credit_today = 0_f64;
     let mut credit_seven_days = 0_f64;
     let mut credit_month = 0_f64;
@@ -1514,6 +1517,18 @@ async fn fetch_official_usage_inner(
                 credit_month += credit;
             }
             let model = projected["model"].as_str().unwrap_or("unknown").to_string();
+            if let Some(day) = date {
+                let bucket = daily.entry(day.to_string()).or_default();
+                bucket.0 += 1;
+                bucket.1 += credit;
+                let intervals = window_models.entry(model.clone()).or_default();
+                if day >= week_start {
+                    intervals.0 += credit
+                }
+                if day > range_start {
+                    intervals.1 += credit
+                }
+            }
             let model_entry = models.entry(model).or_default();
             model_entry.0 = model_entry.0.saturating_add(1);
             model_entry.1 += credit;
@@ -1559,7 +1574,8 @@ async fn fetch_official_usage_inner(
     let models = models
         .into_iter()
         .map(|(model, (request_count, credit))| {
-            json!({"model": model, "requestCount": request_count, "credit": credit})
+            let (week,month) = window_models.get(&model).copied().unwrap_or_default();
+            json!({"model": model, "requestCount": request_count, "credit": credit,"usage7Days":week,"usage30Days":month})
         })
         .collect::<Vec<_>>();
     Ok(json!({
@@ -1575,6 +1591,7 @@ async fn fetch_official_usage_inner(
         "usageThisMonth": credit_month,
         "usageTotal": credit_total,
         "models": models,
+        "days": daily.into_iter().map(|(date,(count,credit))|json!({"date":date,"requestCount":count,"credit":credit})).collect::<Vec<_>>(),
         "requests": details,
         "collectedAt": chrono::Utc::now().timestamp_millis(),
     }))
@@ -3332,6 +3349,10 @@ mod tests {
             .unwrap();
         assert_eq!(usage["requestCount"], 1);
         assert_eq!(usage["usageToday"], 1.25);
+        assert_eq!(usage["models"][0]["usage7Days"], 1.25);
+        assert_eq!(usage["models"][0]["usage30Days"], 1.25);
+        assert_eq!(usage["days"].as_array().unwrap().len(), 1);
+        assert_eq!(usage["days"][0]["requestCount"], 1);
         assert_eq!(usage["requests"].as_array().unwrap().len(), 1);
         let serialized = usage.to_string();
         for forbidden in [

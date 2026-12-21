@@ -101,3 +101,38 @@ async fn checkin_rest_and_web_share_admin_auth_identity_and_policy_revision() {
         Value::Null
     );
 }
+
+#[tokio::test]
+async fn workbuddy_activities_are_local_admin_scoped_and_require_a_bound_generation() {
+    let state = test_state();
+    state.mutate_accounts_immediate(|s|s.upsert(serde_json::from_value(json!({
+        "id":"reward-test","providerType":"workbuddy_oauth","accessToken":"must-not-escape",
+        "profile":{"site":"cn","uid":"test-uid","domain":"www.codebuddy.cn","productPlatform":"workbuddy"}
+    })).unwrap())).await.unwrap();
+    let app = app_router(state.clone());
+    let token = setup_and_login(&app, &state).await;
+    let get = "/api/accounts/reward-test/workbuddy-activities?authIdentityGeneration=1";
+    for (method,path,body,auth,expected) in [
+        (Method::GET,get,json!(null),None,StatusCode::UNAUTHORIZED),
+        (Method::GET,get,json!(null),Some(token.as_str()),StatusCode::OK),
+        (Method::GET,"/api/accounts/reward-test/workbuddy-activities?authIdentityGeneration=2",json!(null),Some(token.as_str()),StatusCode::CONFLICT),
+        (Method::POST,"/web-api/invoke/auth_get_activities",json!({"accountId":"reward-test","authIdentityGeneration":1}),Some(token.as_str()),StatusCode::OK),
+        (Method::POST,"/web-api/invoke/auth_refresh_activities",json!({"accountId":"reward-test","authIdentityGeneration":1}),Some(token.as_str()),StatusCode::BAD_REQUEST),
+        (Method::POST,"/web-api/invoke/auth_set_activity_policy",json!({"accountId":"reward-test","authIdentityGeneration":1,"revision":0,"policy":{"draws":1}}),Some(token.as_str()),StatusCode::BAD_REQUEST),
+        (Method::POST,"/web-api/invoke/auth_run_activity",json!({"accountId":"reward-test","authIdentityGeneration":1,"revision":0,"version":1,"operationId":"1234","choice":{"action":"draw","target":"growth","url":"https://untrusted.invalid"}}),Some(token.as_str()),StatusCode::BAD_REQUEST),
+        (Method::GET,"/api/accounts/reward-test/workbuddy-activities/operations/missing?authIdentityGeneration=1",json!(null),Some(token.as_str()),StatusCode::NOT_FOUND),
+    ] {
+        let response=app.clone().oneshot(json_request(method,path,body,auth)).await.unwrap();
+        assert_eq!(response.status(),expected,"{path}");
+        if expected == StatusCode::OK {
+            let data=json_body(response).await;
+            assert_eq!(data["bound"],false);
+            assert_eq!(data["choices"],json!([]));
+            assert_eq!(data["policy"]["draws"],0);
+            assert!(!data.to_string().contains("must-not-escape"));
+        }
+    }
+    assert!(json!(state.accounts_snapshot().await)
+        .get("workbuddyActivities")
+        .is_none());
+}

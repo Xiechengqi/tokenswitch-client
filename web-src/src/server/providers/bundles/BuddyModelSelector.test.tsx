@@ -229,3 +229,18 @@ describe("Buddy model selection", () => {
     } finally { await view.close(); }
   });
 });
+
+it("renders a real zero rate and active promotion rules without reviving expired offers", async () => {
+  const result = fixture("a");
+  const offer = { label: "Current", rate: 0, windows: ["23:00–08:00"], timezone: "UTC", from: null, until: null };
+  result.pricing = { hy3: { rate: 0, floating: false, tier: "Pro", offers: [offer,
+    { ...offer, label: "Expired offer", until: "2000-01-01T00:00:00Z" }] } };
+  mocks.fetch.mockResolvedValueOnce(result);
+  const view = await mount();
+  try {
+    await view.render({ initial: "hy3" });
+    expect(view.container.textContent).toContain("0× · Pro");
+    expect(view.container.textContent).toContain("23:00–08:00");
+    expect(view.container.textContent).not.toContain("Expired offer");
+  } finally { await view.close(); }
+});

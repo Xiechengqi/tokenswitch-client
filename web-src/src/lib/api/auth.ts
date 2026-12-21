@@ -24,8 +24,18 @@ export type ManagedAuthProvider =
 export type QoderSite = "global" | "cn";
 export type CodeBuddySite = "intl" | "cn";
 
-export type WorkBuddyCheckinStatus = "success" | "already" | "inactive" | "authentication_required" | "retryable_error" | "error" | "unknown";
+export type WorkBuddyCheckinStatus = "unconfirmed" | "success" | "already" | "inactive" | "authentication_required" | "retryable_error" | "error" | "unknown";
+export interface WorkBuddyOutcome {
+  status: WorkBuddyCheckinStatus;
+  atMs: number;
+  message: string;
+  receipt?: { credit?: number | null; streakDays?: number | null; source: string };
+}
 export interface WorkBuddyCheckinView {
+  history?: WorkBuddyOutcome[];
+  international?: boolean;
+  bound?: boolean;
+  automaticSupported?: boolean;
   supported: boolean;
   reason: string | null;
   enabled: boolean;
@@ -41,7 +51,7 @@ export interface WorkBuddyCheckinView {
   attemptsToday?: number;
   todayCheckedIn: boolean;
   pending: boolean;
-  lastResult: { status: WorkBuddyCheckinStatus; atMs: number; message: string } | null;
+  lastResult: WorkBuddyOutcome | null;
   nextRetryAt: number | null;
   quotaPending: boolean;
 }
@@ -51,8 +61,8 @@ export function authGetCheckin(accountId: string, authIdentityGeneration: number
 export function authSetCheckinPolicy(accountId: string, authIdentityGeneration: number, revision: number, enabled: boolean, time: string) {
   return invokeCommand<WorkBuddyCheckinView>("auth_set_checkin_policy", { accountId, authIdentityGeneration, revision, enabled, time });
 }
-export function authCheckin(accountId: string, authIdentityGeneration: number) {
-  return invokeCommand<WorkBuddyCheckinView>("auth_checkin", { accountId, authIdentityGeneration });
+export function authCheckin(accountId: string, authIdentityGeneration: number, statusOnly = false) {
+  return invokeCommand<WorkBuddyCheckinView>("auth_checkin", { accountId, authIdentityGeneration, statusOnly });
 }
 export type QoderCredentialRail = "global_oauth" | "cn_oauth" | "pat_job_token";
 

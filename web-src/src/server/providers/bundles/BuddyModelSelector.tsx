@@ -151,11 +151,13 @@ export function BuddyUpstreamModelInput({ catalog, ...input }: ModelInputProps &
           {t(model.raw?.capabilities?.images === true ? "buddyModels.imageInput"
             : model.raw?.capabilities?.images === false ? "buddyModels.textInput" : "buddyModels.unknownImageInput")}
         </span>
+        <BuddyPrice price={catalog.data?.stale ? undefined : catalog.data?.pricing?.[model.id]} />
         <BuddyReasoningDefault model={model} stale={catalog.data?.stale} />
       </> : null,
     }))}>
     <p className="text-xs text-muted-foreground">{t("buddyModels.autoHint")}</p>
     <BuddyReasoningNotice catalog={catalog} />
+    <BuddyPrice price={catalog.data?.stale ? undefined : catalog.data?.pricing?.[selected]} />
     {selected === "auto" ? <p className="text-xs text-muted-foreground">{t("buddyModels.reasoningAuto")}</p>
       : <BuddyReasoningDefault model={models.find((model) => model.id === selected)} stale={catalog.data?.stale} />}
     <div role="status" className="text-xs text-muted-foreground">
@@ -178,4 +180,22 @@ export function BuddyUpstreamModelInput({ catalog, ...input }: ModelInputProps &
     </div>
     {missing ? <p className="text-xs text-amber-700">{t("buddyModels.missing")}</p> : null}
   </EditableModelInput>;
+}
+
+function BuddyPrice({ price }: { price?: NonNullable<BuddyAccountModels["pricing"]>[string] }) {
+  const { t } = useTranslation();
+  if (!price) return null;
+  const number = (n: number) => Number(n.toFixed(4));
+  // Show the schedule as a rule. A window alone cannot prove the price charged now.
+  const now = Date.now();
+  const offers = price.offers.filter((offer) =>
+    (offer.from == null || Date.parse(offer.from) <= now)
+    && (offer.until == null || Date.parse(offer.until) > now));
+  return <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">
+    {[price.rate != null ? number(price.rate) + "×" : price.floating ? t("buddyOps.floating") : null, price.tier].filter(Boolean).join(" · ")}
+    {offers.map((item, i) => <span className="block" key={i}>
+      {[t("buddyOps.offer"), item.label, item.rate != null && number(item.rate) + "×",
+        item.windows.join(", "), item.timezone, item.from, item.until].filter(Boolean).join(" · ")}
+    </span>)}
+  </span>;
 }

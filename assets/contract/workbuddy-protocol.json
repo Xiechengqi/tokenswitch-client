@@ -125,6 +125,118 @@
     "preserveExplicitPolicy": true,
     "liveState": "live_pending"
   },
+  "internationalCheckinExtension": {
+    "providerType": "workbuddy_oauth",
+    "site": "intl",
+    "account": "personal",
+    "defaultEnabled": false,
+    "requiresActiveProviderBinding": true,
+    "origin": "https://www.workbuddy.ai",
+    "statusCandidate": "/v2/billing/meter/checkin-activity-status",
+    "fallback": false,
+    "submit": "/v2/billing/meter/daily-checkin",
+    "requiresExplicitUnchecked": true,
+    "automaticRequires": "verified_site_timezone_and_explicit_policy",
+    "unknownRecovery": "status_only",
+    "evidenceState": "fixture_verified",
+    "liveState": "live_pending"
+  },
+  "growthActivitiesExtension": {
+    "providerType": "workbuddy_oauth",
+    "site": "cn",
+    "account": "personal",
+    "defaultEnabled": false,
+    "requiresActiveProviderBinding": true,
+    "origins": [
+      "https://copilot.tencent.com",
+      "https://www.codebuddy.cn"
+    ],
+    "timezone": "Asia/Shanghai",
+    "adminOnly": true,
+    "routerActions": false,
+    "inferencePath": false,
+    "syntheticEvents": false,
+    "implicitConsent": false,
+    "unknownRecovery": "status_only",
+    "dailyDrawLimitPerSource": 20,
+    "source": "wbkit@3cc1488120232d58ead8f108c9343e5aec97dcbb",
+    "actions": [
+      {
+        "action": "adopt",
+        "defaultEnabled": false,
+        "priorOfficialConsentRequired": true,
+        "manualOnly": true,
+        "liveRead": "live_pending",
+        "liveWrite": "live_pending",
+        "awardReconciliation": "live_pending"
+      },
+      {
+        "action": "accept",
+        "defaultEnabled": false,
+        "liveRead": "live_pending",
+        "liveWrite": "live_pending",
+        "awardReconciliation": "not_applicable"
+      },
+      {
+        "action": "claim",
+        "defaultEnabled": false,
+        "liveRead": "live_pending",
+        "liveWrite": "live_pending",
+        "awardReconciliation": "live_pending"
+      },
+      {
+        "action": "depart",
+        "defaultEnabled": false,
+        "liveRead": "live_pending",
+        "liveWrite": "live_pending",
+        "awardReconciliation": "not_applicable"
+      },
+      {
+        "action": "collect",
+        "defaultEnabled": false,
+        "liveRead": "live_pending",
+        "liveWrite": "live_pending",
+        "awardReconciliation": "live_pending"
+      },
+      {
+        "action": "makeup",
+        "defaultEnabled": false,
+        "liveRead": "live_pending",
+        "liveWrite": "live_pending",
+        "awardReconciliation": "not_applicable"
+      },
+      {
+        "action": "redeem",
+        "defaultEnabled": false,
+        "liveRead": "live_pending",
+        "liveWrite": "live_pending",
+        "awardReconciliation": "live_pending"
+      },
+      {
+        "action": "draw",
+        "defaultEnabled": false,
+        "liveRead": "live_pending",
+        "liveWrite": "live_pending",
+        "awardReconciliation": "live_pending"
+      },
+      {
+        "action": "eventClaim",
+        "defaultEnabled": false,
+        "liveRead": "live_pending",
+        "liveWrite": "live_pending",
+        "awardReconciliation": "live_pending"
+      },
+      {
+        "action": "eventDraw",
+        "defaultEnabled": false,
+        "liveRead": "live_pending",
+        "liveWrite": "live_pending",
+        "awardReconciliation": "live_pending"
+      }
+    ],
+    "evidenceState": "fixture_verified",
+    "liveState": "live_pending"
+  },
   "realAcceptanceV3": {
     "receiptSchemaVersion": 3,
     "harnessRevision": 4,

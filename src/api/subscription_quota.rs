@@ -210,6 +210,7 @@ fn subscription_quota_from_parts(
             .collect::<Vec<_>>(),
         "extraUsage": extra_usage_for_ui(quota.and_then(|quota| quota.extra_usage.as_ref())),
         "providerUsage": buddy_official_usage_for_ui(account, quota),
+        "buddyPlan":quota.and_then(|q|q.extra_usage.as_ref()).and_then(|v|v.get("codeBuddyBilling")).map(|v|json!({"name":v["planName"],"paid":v["isPaidUser"],"partial":v["detailsPartial"]})),
         "bankedReset": banked_reset_for_ui(quota.and_then(|quota| quota.extra_usage.as_ref())),
         "error": error,
         "queriedAt": queried_at,
@@ -236,6 +237,7 @@ fn buddy_official_usage_for_ui(account: &Account, quota: Option<&AccountQuota>) 
         }
         for key in [
             "requests",
+            "days",
             "models",
             "detailTruncated",
             "reportedTotal",

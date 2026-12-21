@@ -14,3 +14,4 @@ pub mod managers;
 pub mod oauth;
 pub mod store;
 pub mod subscription_expiry;
+pub(crate) mod workbuddy_rewards;

@@ -1201,7 +1201,27 @@ for (const evidence of checkin.localEvidence) {
   assert(evidence.anchors?.length > 0 && evidence.anchors.every((anchor) => local.includes(anchor)),
     `WorkBuddy check-in local evidence missing in ${evidence.path}`);
 }
-const checkinPolicy = JSON.parse(fs.readFileSync(path.join(repoRoot, "assets/contract/workbuddy-protocol.json"), "utf8")).dailyCheckinExtension;
+const { dailyCheckinExtension: checkinPolicy, internationalCheckinExtension: intl, growthActivitiesExtension: activities } =
+  JSON.parse(fs.readFileSync(path.join(repoRoot, "assets/contract/workbuddy-protocol.json"), "utf8"));
+for (const extension of [intl, activities]) {
+  assert(extension?.providerType === "workbuddy_oauth" && extension.account === "personal" &&
+    extension.requiresActiveProviderBinding === true && extension.defaultEnabled === false &&
+    extension.evidenceState === "fixture_verified" && extension.liveState === "live_pending" &&
+    extension.unknownRecovery === "status_only", "WorkBuddy maintenance eligibility or evidence changed");
+}
+assert(intl.site === "intl" && intl.origin === "https://www.workbuddy.ai" && intl.fallback === false &&
+  intl.statusCandidate === "/v2/billing/meter/checkin-activity-status" &&
+  intl.submit === "/v2/billing/meter/daily-checkin" && intl.requiresExplicitUnchecked === true &&
+  intl.automaticRequires === "verified_site_timezone_and_explicit_policy", "WorkBuddy Intl site policy changed");
+assert(activities.site === "cn" && activities.timezone === "Asia/Shanghai" &&
+  activities.origins.join(",") === "https://copilot.tencent.com,https://www.codebuddy.cn" &&
+  activities.adminOnly && !activities.routerActions && !activities.inferencePath &&
+  !activities.syntheticEvents && !activities.implicitConsent && activities.dailyDrawLimitPerSource === 20 &&
+  activities.actions.map(({ action }) => action).join(",") === "adopt,accept,claim,depart,collect,makeup,redeem,draw,eventClaim,eventDraw" &&
+  activities.actions[0].manualOnly === true && activities.actions[0].priorOfficialConsentRequired === true &&
+  activities.actions.every((a) => a.defaultEnabled === false && a.liveRead === "live_pending" && a.liveWrite === "live_pending" &&
+    a.awardReconciliation === (["accept", "depart", "makeup"].includes(a.action) ? "not_applicable" : "live_pending")),
+  "WorkBuddy activity boundaries changed");
 assert(checkinPolicy?.referenceContract === "assets/contract/codebuddy-reference-delta.json#workBuddyCheckinExtension" &&
   checkinPolicy.scope === "cn_personal_account_active_provider_binding" && checkinPolicy.defaultEnabled === true &&
   checkinPolicy.preserveExplicitPolicy === true && checkinPolicy.liveState === "live_pending",

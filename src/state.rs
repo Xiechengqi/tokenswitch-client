@@ -153,6 +153,9 @@ use crate::logging::{
 };
 
 mod account_checkin;
+mod workbuddy_rewards;
+pub use workbuddy_rewards::spawn_workbuddy_activities;
+pub(crate) use workbuddy_rewards::ActivityCommand;
 mod account_reset;
 mod buddy_activity;
 pub use account_checkin::spawn_account_checkin;
@@ -7658,6 +7661,9 @@ impl ServerStateInner {
         let quota_restored =
             account_reset::apply_restore_quota_fence(&config_dir, &mut shares, &mut usage)?;
         if quota_restored {
+            if workbuddy_rewards::pause_restored(&mut accounts, now_ms_i64()) {
+                accounts.save_snapshot(&config_dir)?;
+            }
             usage.save_snapshot(&config_dir)?;
         }
         let integrity_outcomes =
@@ -9378,6 +9384,9 @@ impl ServerStateInner {
         if account_reset::apply_restore_quota_fence(&self.config_dir, &mut shares, &mut usage)?
             || restored_backup
         {
+            if workbuddy_rewards::pause_restored(&mut accounts, now_ms_i64()) {
+                persist_state_snapshot(&self.config_dir, accounts.clone()).await?;
+            }
             // A backup cannot prove completeness after its captured instant.
             // Keep all exact history, but require a new reliable boundary (or
             // explicit journal reconciliation), not a fabricated zero total.

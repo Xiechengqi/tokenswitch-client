@@ -162,3 +162,19 @@ describe("WorkBuddy account check-in", () => {
     expect(button.disabled).toBe(true); expect(mocks.run).not.toHaveBeenCalled();
   });
 });
+
+it("allows an international status query without scheduling or showing domestic tasks", async () => {
+  const intl = { ...initial, international: true, bound: true, automaticSupported: false, timezone: "" };
+  mocks.get.mockResolvedValue(intl);
+  mocks.run.mockResolvedValue({ ...intl, automaticSupported: true, timezone: "UTC" });
+  await mount(true, { ...a, buddy: { ...a.buddy!, site: "intl" } });
+  const button = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === i18n.t("buddyOps.checkStatus"))!;
+  expect(container.querySelector<HTMLButtonElement>('[role="switch"]')!.disabled).toBe(true);
+  expect(container.textContent).not.toContain(i18n.t("buddyOps.title"));
+  await act(async () => button.click());
+  await settle();
+  expect(mocks.run).toHaveBeenCalledWith(a.id, 3, true);
+  expect(mocks.set).not.toHaveBeenCalled();
+  expect(container.querySelector<HTMLButtonElement>('[role="switch"]')!.disabled).toBe(false);
+  expect(container.textContent).toContain("UTC");
+});

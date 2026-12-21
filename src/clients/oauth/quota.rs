@@ -604,23 +604,9 @@ fn parse_codebuddy_quota_update(
             },
             _ => package_name,
         };
-        let capacity_size =
-            codebuddy_required_nonnegative_number(package.get("CapacitySize"), "CapacitySize")
-                .map_err(|message| {
-                    QuotaRefreshFailure::parse(account.provider_type, message, now_ms)
-                })?;
-        let capacity_remain =
-            codebuddy_required_nonnegative_number(package.get("CapacityRemain"), "CapacityRemain")
-                .map_err(|message| {
-                    QuotaRefreshFailure::parse(account.provider_type, message, now_ms)
-                })?;
-        if capacity_remain > capacity_size {
-            return Err(QuotaRefreshFailure::parse(
-                account.provider_type,
-                format!("billing resource package {index} CapacityRemain exceeds CapacitySize"),
-                now_ms,
-            ));
-        }
+        let (capacity_size, capacity_remain) = buddy_capacity(package).map_err(|message| {
+            QuotaRefreshFailure::parse(account.provider_type, message, now_ms)
+        })?;
         let capacity_unit =
             codebuddy_optional_bounded_string(package.get("CapacityUnit"), "CapacityUnit")
                 .map_err(|message| {
@@ -740,20 +726,36 @@ fn parse_codebuddy_quota_update(
             "expiresAt": package.expires_at_ms,
         }));
     }
-    let availability = if packages.iter().any(|package| package.capacity_remain > 0.0) {
+    let availability = if packages.iter().any(|package| {
+        package.capacity_remain > 0.0 && package.expires_at_ms.is_none_or(|end| end > now_ms)
+    }) {
         "available"
     } else {
         "exhausted"
     };
-    let subscription_level = packages
-        .first()
-        .and_then(|package| {
-            package
-                .package_name
-                .clone()
-                .or_else(|| package.sub_product_code.clone())
-        })
+    let plan = object
+        .get("SubscriptionPackageName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= 128 && !v.chars().any(char::is_control))
+        .map(String::from);
+    let paid = object.get("IsPaidUser").and_then(Value::as_bool);
+    let subscription_level = plan
+        .clone()
         .or_else(|| account.subscription_level.clone())
+        .or_else(|| {
+            // Expiry sorting also includes promotional grants. Never infer a plan
+            // from whichever grant expires first.
+            let mut subscriptions = packages
+                .iter()
+                .filter_map(|p| p.package_name.as_deref())
+                .filter(|name| {
+                    name.to_ascii_lowercase().ends_with(" subscription")
+                        || name.ends_with("订阅套餐")
+                });
+            let first = subscriptions.next()?;
+            subscriptions.all(|s| s == first).then(|| first.to_owned())
+        })
         .or_else(|| Some("CodeBuddy".to_string()));
     let quota = AccountQuota {
         success: true,
@@ -763,6 +765,8 @@ fn parse_codebuddy_quota_update(
             "source": source,
             "codeBuddyBilling": {
                 "availability": availability,
+                "planName": plan, "isPaidUser":paid,
+                "detailsPartial": object.get("DetailsPartial").and_then(Value::as_bool).unwrap_or(false),
                 "totalCount": total_count,
                 "totalDosage": total_dosage,
                 "packages": projections,
@@ -877,6 +881,36 @@ fn codebuddy_modern_billing_envelope(
             "Buddy billing details are incomplete and have no authoritative summary".to_string(),
         );
     }
+    // Anonymous grants cannot prove that an unmatched summary is additional credit.
+    let ambiguous = !packages.is_empty()
+        && !summary_packages.is_empty()
+        && (summary_packages
+            .iter()
+            .any(|p| p["SubProductCode"].is_null())
+            || [paid, free]
+                .into_iter()
+                .flatten()
+                .filter_map(|v| codebuddy_billing_array(v, "Accounts"))
+                .flatten()
+                .any(|row| {
+                    ![
+                        "PackageCode",
+                        "packageCode",
+                        "SubProductCode",
+                        "subProductCode",
+                        "SubscriptionPackageCode",
+                    ]
+                    .iter()
+                    .any(|key| {
+                        row.get(*key)
+                            .and_then(Value::as_str)
+                            .is_some_and(|v| !v.trim().is_empty())
+                    })
+                }));
+    if ambiguous {
+        packages.clear();
+        detail_codes.clear();
+    }
     for normalized in summary_packages {
         let duplicated = normalized
             .get("SubProductCode")
@@ -903,9 +937,23 @@ fn codebuddy_modern_billing_envelope(
     if !total_dosage.is_finite() {
         return Err("Buddy billing aggregate capacity overflow".to_string());
     }
+    let metadata = summary.and_then(|v| {
+        [
+            "/data",
+            "/data/data",
+            "/data/Response/Data",
+            "/data/data/Response/Data",
+        ]
+        .iter()
+        .filter_map(|k| v.pointer(k))
+        .find(|v| v["Packages"].is_array())
+    });
     Ok(json!({
         "data": {"Response": {"Data": {
             "TotalCount": packages.len(),
+            "DetailsPartial": ambiguous || !details_complete,
+            "SubscriptionPackageName": metadata.and_then(|v|v.get("SubscriptionPackageName")),
+            "IsPaidUser":metadata.and_then(|v|v.get("IsPaidUser")),
             "TotalDosage": total_dosage,
             "Accounts": packages,
         }}}
@@ -923,78 +971,92 @@ fn codebuddy_billing_array<'a>(value: &'a Value, field: &str) -> Option<&'a Vec<
     .find_map(|path| value.pointer(path).and_then(Value::as_array))
 }
 
+// Select a coherent period before choosing precision. Zero is a real balance.
+fn buddy_capacity(row: &serde_json::Map<String, Value>) -> Result<(f64, f64), String> {
+    let slice = ["SlicePeriodUsageDetails", "slicePeriodUsageDetails"]
+        .iter()
+        .find_map(|k| row.get(*k))
+        .and_then(Value::as_array)
+        .filter(|v| v.len() == 1)
+        .and_then(|v| v[0].as_object());
+    let cycle: [&[&str]; 3] = [
+        &[
+            "CycleCapacitySizePrecise",
+            "CycleCapacitySize",
+            "CycleTotalCapacity",
+        ],
+        &[
+            "CycleCapacityRemainPrecise",
+            "CycleCapacityRemain",
+            "CycleRemainCapacity",
+        ],
+        &[
+            "CycleCapacityUsedPrecise",
+            "CycleCapacityUsed",
+            "CycleUsedCapacity",
+        ],
+    ];
+    let base: [&[&str]; 3] = [
+        &["CapacitySizePrecise", "CapacitySize"],
+        &["CapacityRemainPrecise", "CapacityRemain"],
+        &["CapacityUsedPrecise", "CapacityUsed"],
+    ];
+    let period: [&[&str]; 3] = [
+        &["SlicePeriodCapacitySizePrecise", "SlicePeriodCapacitySize"],
+        &[
+            "SlicePeriodCapacityRemainPrecise",
+            "SlicePeriodCapacityRemain",
+        ],
+        &["SlicePeriodCapacityUsedPrecise", "SlicePeriodCapacityUsed"],
+    ];
+    for (obj, keys) in [
+        (Some(row), cycle),
+        (slice, cycle),
+        (slice, period),
+        (Some(row), period),
+        (slice, base),
+        (Some(row), base),
+    ] {
+        let Some(obj) = obj else { continue };
+        let read = |names: &[&str]| -> Result<Option<f64>, String> {
+            names
+                .iter()
+                .filter_map(|k| obj.get(*k))
+                .find(|v| !v.is_null() && v.as_str() != Some(""))
+                .map(|v| {
+                    codebuddy_optional_number(v)
+                        .filter(|n| *n >= 0.)
+                        .ok_or_else(|| "Buddy billing invalid capacity".to_string())
+                })
+                .transpose()
+        };
+        let (size, left, used) = (read(keys[0])?, read(keys[1])?, read(keys[2])?);
+        if size.is_none() && left.is_none() && used.is_none() {
+            continue;
+        }
+        let total = size
+            .or_else(|| left.zip(used).map(|(l, u)| l + u))
+            .ok_or("Buddy billing missing capacity evidence")?;
+        let remain = left
+            .or_else(|| used.map(|u| total - u))
+            .ok_or("Buddy billing missing remaining capacity")?;
+        if !total.is_finite()
+            || remain < 0.
+            || remain > total
+            || used.is_some_and(|u| (total - remain - u).abs() > 1e-8 * total.max(1.))
+        {
+            return Err("Buddy billing package capacity is inconsistent".into());
+        }
+        return Ok((total, remain));
+    }
+    Err("Buddy billing package has no capacity evidence".into())
+}
+
 fn codebuddy_normalize_modern_package(value: &Value, now_ms: i64) -> Result<Value, String> {
     let object = value
         .as_object()
         .ok_or_else(|| "CodeBuddy modern billing package must be an object".to_string())?;
-    let slice = ["SlicePeriodUsageDetails", "slicePeriodUsageDetails"]
-        .iter()
-        .find_map(|key| object.get(*key))
-        .and_then(Value::as_array)
-        .filter(|values| values.len() == 1)
-        .and_then(|values| values.first())
-        .and_then(Value::as_object);
-    let number = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|key| object.get(*key).and_then(codebuddy_optional_number))
-            .or_else(|| {
-                slice.and_then(|slice| {
-                    keys.iter()
-                        .find_map(|key| slice.get(*key).and_then(codebuddy_optional_number))
-                })
-            })
-    };
-    let total_keys = [
-        "CycleCapacitySizePrecise",
-        "CycleCapacitySize",
-        "CycleTotalCapacity",
-        "CapacitySizePrecise",
-        "CapacitySize",
-        "SlicePeriodCapacitySizePrecise",
-        "SlicePeriodCapacitySize",
-    ];
-    let remaining_keys = [
-        "CycleCapacityRemainPrecise",
-        "CycleCapacityRemain",
-        "CycleRemainCapacity",
-        "CapacityRemainPrecise",
-        "CapacityRemain",
-        "SlicePeriodCapacityRemainPrecise",
-        "SlicePeriodCapacityRemain",
-    ];
-    let used_keys = [
-        "CycleCapacityUsedPrecise",
-        "CycleCapacityUsed",
-        "CycleUsedCapacity",
-        "CapacityUsedPrecise",
-        "CapacityUsed",
-        "SlicePeriodCapacityUsedPrecise",
-        "SlicePeriodCapacityUsed",
-    ];
-    let raw_total = number(&total_keys);
-    let raw_remaining = number(&remaining_keys);
-    let raw_used = number(&used_keys);
-    let total = raw_total
-        .or_else(|| {
-            raw_remaining
-                .zip(raw_used)
-                .map(|(remaining, used)| remaining + used)
-        })
-        .ok_or_else(|| "CodeBuddy modern billing package has no capacity evidence".to_string())?;
-    let remaining = raw_remaining
-        .or_else(|| raw_used.map(|used| total - used))
-        .ok_or_else(|| {
-            "CodeBuddy modern billing package has no remaining or used capacity evidence"
-                .to_string()
-        })?;
-    if !total.is_finite()
-        || !remaining.is_finite()
-        || total < 0.0
-        || remaining < 0.0
-        || remaining > total
-    {
-        return Err("CodeBuddy modern billing package capacity is inconsistent".to_string());
-    }
+    let (total, remaining) = buddy_capacity(object)?;
     let package_name = codebuddy_first_bounded_string(object, &["PackageName", "packageName"])?;
     let package_code = codebuddy_first_bounded_string(
         object,
@@ -10051,5 +10113,52 @@ mod tests {
             quota_window_observations: Default::default(),
             codex_passive_quota: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod buddy_reconciliation {
+    use super::*;
+    #[test]
+    fn buddy_anonymous_grants_never_duplicate_the_summary() {
+        let rows = [250, 100, 25];
+        let summary = json!({"data":{"Packages":rows.map(|n|json!({"PackageCode":format!("item-{n}"),"CycleTotalCapacity":n,"CycleRemainCapacity":n}))}});
+        let free = json!({"data":{"Accounts":rows.map(|n|json!({"PackageName":format!("gift-{n}"),"CapacitySize":n,"CapacityRemain":n}))}});
+        let paid = json!({"data":{"Accounts":[]}});
+        let out =
+            codebuddy_modern_billing_envelope(Some(&summary), Some(&paid), Some(&free), true, 0)
+                .unwrap();
+        let accounts = out
+            .pointer("/data/Response/Data/Accounts")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(accounts.len(), 3);
+        assert_eq!(
+            accounts
+                .iter()
+                .map(|v| v["CapacityRemain"].as_f64().unwrap())
+                .sum::<f64>(),
+            375.
+        );
+        assert_eq!(
+            out.pointer("/data/Response/Data/DetailsPartial"),
+            Some(&Value::Bool(true))
+        );
+    }
+    #[test]
+    fn buddy_amounts_use_one_period_and_preserve_real_zero() {
+        let row = json!({"CapacitySize":100,"CapacityRemain":100,"CycleCapacitySize":100,"CycleCapacityUsedPrecise":"7.23"});
+        assert_eq!(
+            buddy_capacity(row.as_object().unwrap()).unwrap(),
+            (100., 92.77)
+        );
+        let zero = json!({"CapacitySize":100,"CapacityRemain":0});
+        assert_eq!(
+            buddy_capacity(zero.as_object().unwrap()).unwrap(),
+            (100., 0.)
+        );
+        let conflict = json!({"CapacitySize":100,"CapacityRemain":0,"CapacityUsed":90});
+        assert!(buddy_capacity(conflict.as_object().unwrap()).is_err());
     }
 }

@@ -100,7 +100,15 @@ async fn mock_handler(
     let path = uri.path().to_string();
     if [STATUS, OLD_STATUS, SUBMIT].contains(&path.as_str()) {
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({}));
-        assert_eq!(headers.get("origin").unwrap(), "https://www.codebuddy.cn");
+        let origin = if headers
+            .get("x-domain")
+            .is_some_and(|v| v == "www.workbuddy.ai")
+        {
+            "https://www.workbuddy.ai"
+        } else {
+            "https://www.codebuddy.cn"
+        };
+        assert_eq!(headers.get("origin").unwrap(), origin);
     }
     mock.paths.lock().unwrap().push(path.clone());
     if path == STATUS {
@@ -391,12 +399,15 @@ async fn checkin_status_is_strict_and_fallback_is_404_only() {
         false,
     )
     .await;
-    assert!(query_checkin_status(
-        &crate::infra::http::direct_client().unwrap(),
-        &account(&url)
-    )
-    .await
-    .unwrap());
+    assert!(
+        query_checkin_status(
+            &crate::infra::http::direct_client().unwrap(),
+            &account(&url)
+        )
+        .await
+        .unwrap()
+        .0
+    );
     assert_eq!(*observed.paths.lock().unwrap(), [STATUS, OLD_STATUS]);
     task.abort();
 }
@@ -790,6 +801,7 @@ async fn checkin_regular_quota_refresh_resolves_pending_resource_marker() {
             record.begin(now_ms_i64());
             record.finish(
                 CheckinOutcome {
+                    receipt: None,
                     status: CheckinStatus::Already,
                     at_ms: now_ms_i64(),
                     message: "already_checked_in".into(),
@@ -837,6 +849,7 @@ async fn checkin_relogin_resumes_schedule_without_resetting_daily_budget() {
             record.begin(now_ms_i64());
             record.finish(
                 CheckinOutcome {
+                    receipt: None,
                     status: CheckinStatus::AuthenticationRequired,
                     at_ms: now_ms_i64(),
                     message: "authentication_required".into(),
@@ -931,5 +944,172 @@ async fn buddy_inference_refresh_uses_only_bound_current_package_credentials() {
         json!(state.accounts_snapshot().await.buddy_checkins),
         policy
     );
+    task.abort();
+}
+
+#[tokio::test]
+async fn checkin_international_requires_status_and_never_inherits_cn_defaults() {
+    let (url, observed, task) = mock(
+        vec![
+            (
+                STATUS,
+                200,
+                json!({"code":0,"data":{"today_checked_in":false,"timezone":"UTC"}}),
+            ),
+            (
+                STATUS,
+                200,
+                json!({"code":0,"data":{"today_checked_in":false,"timezone":"UTC"}}),
+            ),
+            (
+                SUBMIT,
+                200,
+                json!({"code":0,"data":{"credit":3,"streak_days":2}}),
+            ),
+        ],
+        false,
+    )
+    .await;
+    let mut a = account(&url);
+    let profile = a.profile.as_mut().unwrap();
+    profile["site"] = json!("intl");
+    profile["domain"] = json!("www.workbuddy.ai");
+    profile["productPlatform"] = json!("workbuddy-ai");
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    let before = state.account_checkin_view(&a.id, 1).await.unwrap();
+    assert!(!before.enabled && !before.automatic_supported);
+    assert!(state
+        .set_account_checkin_policy(&a.id, 1, 0, true, "09:00")
+        .await
+        .is_err());
+    let view = state
+        .check_account_checkin_status(a.id.clone(), 1)
+        .await
+        .unwrap();
+    assert!(!view.enabled && view.automatic_supported && !view.today_checked_in);
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS]);
+    let v = state.run_account_checkin(a.id.clone(), 1).await.unwrap();
+    assert!(!v.enabled && v.today_checked_in && v.automatic_supported);
+    let receipt = v.last_result.unwrap().receipt.unwrap();
+    assert_eq!(receipt.credit, Some(3.));
+    assert_eq!(receipt.streak_days, Some(2));
+    assert!(
+        state
+            .set_account_checkin_policy(&a.id, 1, 0, true, "10:30")
+            .await
+            .unwrap()
+            .enabled
+    );
+    state.run_account_checkin(a.id, 1).await.unwrap();
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS, STATUS, SUBMIT]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn workbuddy_activity_rechecks_and_deduplicates() {
+    use crate::domain::accounts::workbuddy_rewards::*;
+    use crate::state::ActivityCommand;
+    let mut pages = vec![];
+    for _ in 0..2 {
+        pages.push((
+            "/v2/activity/growth/tasks",
+            200,
+            json!({"code":0,"data":{"tasks":[{"task_code":"chat_5","accept_status":"completed"}]}}),
+        ));
+    }
+    pages.push((
+        "/activity/growth/tasks/chat_5/claim",
+        200,
+        json!({"code":0,"data":{"credit":5}}),
+    ));
+    let (url, observed, task) = mock(pages, false).await;
+    let mut a = account(&url);
+    a.raw.as_mut().unwrap()["testActivityOrigin"] = json!(url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    let refresh = state
+        .workbuddy_activity(a.id.clone(), 1, ActivityCommand::Refresh(false))
+        .await
+        .unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    for _ in 0..2 {
+        let view = state
+            .workbuddy_activity(
+                a.id.clone(),
+                1,
+                ActivityCommand::Perform {
+                    id: id.clone(),
+                    version: refresh["version"].as_u64().unwrap(),
+                    revision: 0,
+                    choice: Choice {
+                        action: Action::Claim,
+                        target: "chat_5".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(view["history"][0]["award"]["credit"], json!(5.0));
+        assert_eq!(view["quotaPending"], true);
+    }
+    let paths = observed.paths.lock().unwrap();
+    assert_eq!(paths.iter().filter(|s| s.ends_with("/claim")).count(), 1);
+    assert!(!paths.iter().any(|s| s.ends_with("/depart")));
+    task.abort();
+}
+
+#[tokio::test]
+async fn activity_tick_does_not_turn_uncertain_draws_into_new_draws_or_read_travel() {
+    use crate::domain::accounts::workbuddy_rewards::*;
+    use crate::state::ActivityCommand;
+    let summary = "/activity/growth/lottery/summary";
+    let draw = "/activity/growth/lottery/draw";
+    let (url, observed, task) = mock(
+        vec![
+            (summary, 200, json!({"code":0,"data":{"chances":3}})),
+            (draw, 502, json!({"code":0})),
+            (summary, 200, json!({"code":0,"data":{"chances":2}})),
+        ],
+        false,
+    )
+    .await;
+    let mut a = account(&url);
+    a.raw.as_mut().unwrap()["testActivityOrigin"] = json!(url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    let run = |command| state.workbuddy_activity(a.id.clone(), 1, command);
+    run(ActivityCommand::Policy(
+        0,
+        Policy {
+            draws: 3,
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let view = run(ActivityCommand::Tick).await.unwrap();
+    assert_eq!(view["history"][0]["outcome"], "pending");
+    state
+        .mutate_accounts_immediate(|store| {
+            let r = store.workbuddy_activities.get_mut(&a.id).unwrap();
+            r.next_at = 0;
+            r.retry_at = 0;
+        })
+        .await
+        .unwrap();
+    let after = run(ActivityCommand::Tick).await.unwrap();
+    assert_eq!(after["history"], view["history"]);
+    assert_eq!(*observed.paths.lock().unwrap(), [summary, draw, summary]);
+    let mut restored = state.accounts_snapshot().await;
+    assert!(crate::state::workbuddy_rewards::pause_restored(
+        &mut restored,
+        now_ms_i64()
+    ));
+    let paused = &restored.workbuddy_activities[&a.id];
+    assert_eq!(paused.history[0].outcome, Outcome::Pending);
+    assert!(!paused.policy.active());
+    assert!(paused.choices(now_ms_i64()).is_empty());
+    assert_eq!(paused.regular_budget.as_ref().unwrap().1, 0);
     task.abort();
 }

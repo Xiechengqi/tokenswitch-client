@@ -1,5 +1,6 @@
 import React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { WorkBuddyActivities } from "./WorkBuddyActivities";
 import { useTranslation } from "react-i18next";
 import { authCheckin, authGetCheckin, authSetCheckinPolicy, type ManagedAuthAccount } from "@/lib/api/auth";
 import { oauthQuotaRootKey } from "@/lib/query/oauthQuotaKeys";
@@ -69,7 +70,9 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
   });
   const run = useMutation({
     onMutate: cancelRead,
-    mutationFn: () => authCheckin(account.id, account.authIdentityGeneration),
+    mutationFn: (statusOnly?: boolean) => statusOnly
+      ? authCheckin(account.id, account.authIdentityGeneration, true)
+      : authCheckin(account.id, account.authIdentityGeneration),
     onSuccess: async (result) => {
       await cancelRead();
       client.setQueryData(key, result);
@@ -103,17 +106,20 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
   const exhausted = (view.attemptsToday ?? 0) >= 6 && !view.todayCheckedIn;
   const status = view.todayCheckedIn ? "checked" : needsLogin ? "authentication_required"
     : view.pending ? "pending" : view.lastResult?.status ?? "unconfirmed";
-  const statusToday = view.lastResult && new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(view.lastResult.atMs)
-    === new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(Date.now());
+  let timeZone = view.timezone || (view.international ? "UTC" : "Asia/Shanghai");
+  try { new Intl.DateTimeFormat(i18n.language, { timeZone }); } catch { timeZone = "UTC"; }
+  const day = new Intl.DateTimeFormat("en-CA", { timeZone });
+  const statusToday = view.lastResult && day.format(view.lastResult.atMs) === day.format(Date.now());
   const recovered = view.lastResult?.status === "authentication_required" && view.nextRetryAt === 0;
   const shownStatus = !view.todayCheckedIn && !view.pending && !needsLogin && view.lastResult &&
     (!statusToday || recovered) ? "unconfirmed" : status;
   const format = (at: number) => new Intl.DateTimeFormat(i18n.language, {
-    timeZone: "Asia/Shanghai", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+    timeZone, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
   }).format(at);
   const schedule = !view.enabled ? "disabled" : needsLogin ? "pausedAuth"
     : view.pauseReason === "unbound" ? "pausedBinding" : "scheduled";
-  const scheduleLabel = t(`workBuddyCheckin.${schedule}`, { time: view.time });
+  const scheduleLabel = view.international && schedule === "scheduled"
+    ? [view.time, view.timezone].join(" ") : t(`workBuddyCheckin.${schedule}`, { time: view.time });
   const statusLine = (
     <p role="status" className="text-muted-foreground">
       {!editable && `${t("workBuddyCheckin.title")} · `}
@@ -133,15 +139,15 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
           <FeatureToggleRow
             id={`${id}-auto`}
             label={t("workBuddyCheckin.auto")}
-            description={t("workBuddyCheckin.hint")}
+            description={t(view.international ? "buddyOps.intl" : "workBuddyCheckin.hint")}
             checked={view.enabled}
-            disabled={busy || !validTime}
+            disabled={busy || !validTime || (view.automaticSupported === false && !view.enabled)}
             onCheckedChange={(enabled) => policy.mutate(enabled)}
           />
           <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
             <Label htmlFor={`${id}-time`} className="flex items-baseline gap-2 font-normal">
               {t("workBuddyCheckin.time")}
-              <span className="text-xs text-muted-foreground">{t("workBuddyCheckin.timezone")}</span>
+              <span className="text-xs text-muted-foreground">{view.international ? view.timezone || t("buddyOps.unknown") : t("workBuddyCheckin.timezone")}</span>
             </Label>
             <div className="flex flex-wrap items-center gap-2">
               <Input id={`${id}-time`} type="time" value={time} onChange={(event) => setDraft({
@@ -166,11 +172,22 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
                 {view.lastErrorCode && <span>{t("workBuddyCheckin.lastError", { code: view.lastErrorCode })}</span>}
               </div>
             </div>
+            {view.international && <Button type="button" size="sm" variant="outline"
+              disabled={busy || !view.bound || waiting || exhausted || view.todayCheckedIn || needsLogin}
+              onClick={() => run.mutate(true)}>{t("buddyOps.checkStatus")}</Button>}
             <Button type="button" size="sm" variant="outline"
-              disabled={busy || waiting || exhausted || view.todayCheckedIn || needsLogin || view.pauseReason === "unbound"}
-              onClick={() => run.mutate()}>{t("workBuddyCheckin.now")}</Button>
+              disabled={busy || (view.international && !view.bound) || waiting || exhausted || view.todayCheckedIn || needsLogin || view.pauseReason === "unbound"}
+              onClick={() => run.mutate(false)}>{t("workBuddyCheckin.now")}</Button>
           </div>
         </FeatureToggleList>
+        {view.history && view.history.length > 0 && <details className="rounded-md border p-2">
+          <summary className="cursor-pointer">{t("buddyOps.history")} · {view.history.length}</summary>
+          {view.history.map((row, index) => <div key={index} className="mt-2 flex flex-wrap gap-x-3">
+            <span>{format(row.atMs)} · {t(`workBuddyCheckin.status.${row.status}`)}</span>
+            {row.receipt && <span>{t(`buddyOps.${row.receipt.source}`)} · {row.receipt.credit ?? "—"} credits · {t("buddyOps.checkinStreak")} {row.receipt.streakDays ?? "—"}</span>}
+          </div>)}
+        </details>}
+        {account.buddy?.site === "cn" && view.bound && !view.international && <WorkBuddyActivities account={account} />}
         {exhausted && <p className="text-amber-700">{t("workBuddyCheckin.exhausted")}</p>}
         {policy.isError || run.isError ? <p role="alert" className="text-destructive">{t("workBuddyCheckin.actionError")}</p> : null}
       </div>
