@@ -52,6 +52,22 @@ pub(super) fn retry_after(value: Option<&str>, now: i64) -> Option<i64> {
     )
 }
 
+fn explicit_duplicate(message: &str) -> bool {
+    matches!(
+        message.trim_end_matches(['。', '.', '!', '！']),
+        "已签到"
+            | "今天已签到"
+            | "今日已签到"
+            | "今天已签到，请明天再来"
+            | "今日已签到，请明天再来"
+            | "already checked in"
+            | "already checked in today"
+            | "already signed in"
+            | "already signed in today"
+            | "you have already checked in today"
+    )
+}
+
 fn classify(http: StatusCode, body: &[u8], submit: bool) -> Result<Value, CheckinFailure> {
     // An entitlement rejection or a rate limit may be wrapped in HTTP 401.
     // Neither condition can be resolved by rotating the account credential.
@@ -90,49 +106,102 @@ fn classify(http: StatusCode, body: &[u8], submit: bool) -> Result<Value, Checki
         .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
         .ok_or_else(|| uncertain(submit, "missing_business_code"))?;
     // Explicit authentication signals only; activity expiry is not token expiry.
-    let message = string_at(&value, &["/message", "/msg"])
-        .unwrap_or_default()
-        .to_lowercase();
-    if message.contains("captcha") || message.contains("验证码") {
+    let messages: Vec<_> = ["/message", "/msg", "/data/message", "/data/msg"]
+        .into_iter()
+        .filter_map(|path| value.pointer(path)?.as_str())
+        .map(|message| message.trim().to_lowercase())
+        .collect();
+    let contains = |terms: &[&str]| {
+        messages
+            .iter()
+            .any(|m| terms.iter().any(|term| m.contains(term)))
+    };
+    if contains(&["captcha", "验证码"]) {
         return Err(CheckinFailure::new(
             CheckinStatus::Error,
             "verification_required",
         ));
     }
-    if code == 403 {
+    if code == 429 {
+        return Err(CheckinFailure::new(
+            CheckinStatus::RetryableError,
+            "rate_limited",
+        ));
+    }
+    if code == 403 || business == Some(12_153) {
         return Err(CheckinFailure::new(CheckinStatus::Error, "access_denied"));
     }
-    if code == 401
-        || message.contains("token expired")
-        || message.contains("token已过期")
-        || message.contains("token失效")
-        || message.contains("请重新登录")
+    if code == 401 || contains(&["token expired", "token已过期", "token失效", "请重新登录"])
     {
         return Err(CheckinFailure::new(
             CheckinStatus::AuthenticationRequired,
             "authentication_required",
         ));
     }
-    if (http.is_success() || http == StatusCode::BAD_REQUEST)
-        && (message.contains("已签到")
-            || message.contains("already checked in")
-            || message.contains("already signed in"))
+    if contains(&[
+        "签到活动未开启",
+        "签到活动已过期",
+        "签到活动未开放",
+        "check-in activity is inactive",
+        "checkin activity is inactive",
+    ]) {
+        return Err(CheckinFailure::new(
+            CheckinStatus::Inactive,
+            "activity_inactive",
+        ));
+    }
+    // The business code alone can be zero even on rejection. A pending POST
+    // must use the persisted status-only recovery path, never a fresh submit.
+    if contains(&["处理中", "请勿重复操作", "in progress"])
+        || messages.iter().any(|m| {
+            m.split(|c: char| !c.is_ascii_alphabetic())
+                .any(|word| matches!(word, "processing" | "pending"))
+        })
     {
+        return Err(uncertain(submit, "awaiting_confirmation"));
+    }
+    if contains(&[
+        "失败",
+        "不足",
+        "未成功",
+        "failed",
+        "failure",
+        "unsuccessful",
+    ]) || ["/success", "/data/success"]
+        .iter()
+        .any(|path| value.pointer(path) == Some(&Value::Bool(false)))
+    {
+        return Err(CheckinFailure::new(
+            CheckinStatus::Error,
+            "upstream_rejected",
+        ));
+    }
+    let duplicate = messages.iter().any(|m| explicit_duplicate(m));
+    let receipt_http = http.is_success() || http == StatusCode::BAD_REQUEST;
+    if receipt_http
+        && (submit || duplicate)
+        && contains(&["未签到", "not checked in", "not signed in"])
+    {
+        return Err(uncertain(submit, "conflicting_receipt"));
+    }
+    if receipt_http
+        && (submit || duplicate)
+        && ["/data/today_checked_in", "/data/todayCheckedIn"]
+            .iter()
+            .any(|path| value.pointer(path).is_some_and(|v| v != true))
+    {
+        return Err(uncertain(submit, "conflicting_receipt"));
+    }
+    // Status reads still require a typed boolean and a verified business code.
+    if submit && duplicate && receipt_http {
         return Err(CheckinFailure::new(
             CheckinStatus::Already,
             "already_checked_in",
         ));
     }
-    if message.contains("签到活动未开启")
-        || message.contains("签到活动已过期")
-        || message.contains("签到活动未开放")
-        || message.contains("check-in activity is inactive")
-        || message.contains("checkin activity is inactive")
+    if submit && receipt_http && contains(&["已签到", "already checked in", "already signed in"])
     {
-        return Err(CheckinFailure::new(
-            CheckinStatus::Inactive,
-            "activity_inactive",
-        ));
+        return Err(uncertain(true, "ambiguous_receipt"));
     }
     if !http.is_success() || !matches!(code, 0 | 200) {
         return Err(CheckinFailure::new(
@@ -393,6 +462,81 @@ mod tests {
             .unwrap_err()
             .status,
             CheckinStatus::Error
+        );
+    }
+
+    #[test]
+    fn checkin_rejections_and_processing_override_success_and_duplicate_text() {
+        assert!(classify(
+            StatusCode::OK,
+            br#"{"code":0,"msg":"spending credits updated"}"#,
+            true
+        )
+        .is_ok());
+        for (body, expected) in [
+            (
+                json!({"code":0,"message":"未签到","msg":"今天已签到"}),
+                CheckinStatus::Unknown,
+            ),
+            (
+                json!({"code":429,"msg":"今天已签到"}),
+                CheckinStatus::RetryableError,
+            ),
+            (
+                json!({"code":12153,"msg":"今天已签到"}),
+                CheckinStatus::Error,
+            ),
+            (
+                json!({"code":0,"msg":"签到失败，已签到天数不足 7 天"}),
+                CheckinStatus::Error,
+            ),
+            (
+                json!({"code":0,"message":"ok","msg":"签到失败"}),
+                CheckinStatus::Error,
+            ),
+            (
+                json!({"code":0,"data":{"success":false}}),
+                CheckinStatus::Error,
+            ),
+            (
+                json!({"code":0,"msg":"今天已签到，请明天再来"}),
+                CheckinStatus::Already,
+            ),
+            (
+                json!({"code":10001,"msg":"今天已签到"}),
+                CheckinStatus::Already,
+            ),
+            (
+                json!({"code":0,"msg":"Already checked in today."}),
+                CheckinStatus::Already,
+            ),
+            (
+                json!({"code":0,"message":"已签到天数 7 天"}),
+                CheckinStatus::Unknown,
+            ),
+            (json!({"code":0,"msg":"尚未签到"}), CheckinStatus::Unknown),
+            (
+                json!({"code":0,"message":"已签到","data":{"todayCheckedIn":false}}),
+                CheckinStatus::Unknown,
+            ),
+            (
+                json!({"code":10001,"msg":"请求处理中，请勿重复操作"}),
+                CheckinStatus::Unknown,
+            ),
+            (
+                json!({"code":0,"message":"Already checked in","msg":"Processing"}),
+                CheckinStatus::Unknown,
+            ),
+        ] {
+            let error = classify(StatusCode::OK, body.to_string().as_bytes(), true).unwrap_err();
+            assert_eq!(error.status, expected, "{body}");
+        }
+        let body = json!({"code":0,"msg":"今天已签到","data":{"today_checked_in":false}});
+        assert_eq!(
+            classify(StatusCode::OK, body.to_string().as_bytes(), false)
+                .unwrap_err()
+                .status,
+            CheckinStatus::RetryableError
         );
     }
 

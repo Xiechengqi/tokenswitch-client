@@ -127,9 +127,10 @@ export function buildBuddyQuotaSummary(
   t: Translate,
   now: number,
   partial = false,
+  site?: "cn" | "intl",
 ): { text: string; details: string } {
   const groups: { label: string; used: number | null; limit: number | null; unit: string; fallback: string }[] = [];
-  const details = [t("subscription.buddyAmountHelp")];
+  const details = [t(site === "intl" ? "intlCheckin.credits" : "subscription.buddyAmountHelp")];
   let first: Deadline | undefined;
   let waitingForCycle = false;
   let unknownExpiry = partial;
@@ -140,7 +141,7 @@ export function buildBuddyQuotaSummary(
   for (const tier of tiers) {
     const original = tier.label?.trim() || tier.name;
     // Exact reviewed CN names only. Unknown products/plans retain vendor labels.
-    const alias = isBuddyPackage(tier) ? ALIASES.get(original.replace(/\s+/g, "")) : undefined;
+    const alias = site !== "intl" && isBuddyPackage(tier) ? ALIASES.get(original.replace(/\s+/g, "")) : undefined;
     const label = alias ? t(`subscription.${alias}`) : original;
     const valid = amount(tier);
     const unit = tier.unit?.trim() || "";

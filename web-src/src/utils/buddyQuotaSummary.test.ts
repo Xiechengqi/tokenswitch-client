@@ -65,6 +65,17 @@ describe("WorkBuddy account credits", () => {
 });
 
 describe("CodeBuddy display-only quota summary", () => {
+  it("keeps international package labels and balances separate even when a domestic alias matches", () => {
+    const result = buildBuddyQuotaSummary([
+      tier(checkin, 25, 75), tier(checkin, 0, 75), tier("Expired", 0, 25, deadline(0)),
+    ], t, now, true, "intl");
+    expect(result.text).toContain(checkin + " 25/75 credits");
+    expect(result.text).toContain(checkin + " 0/75 credits");
+    expect(result.text).not.toMatch(/签到|150 credits|Expired/);
+    expect(result.details).toContain("剩余 50 credits");
+    expect(result.details).not.toContain("签到汇总");
+  });
+
   it("summarizes the reported account and excludes the exhausted earliest batch", () => {
     const tiers = [tier("CodeBuddy个人版拉新权益包", 291.97, 1500, deadline(28, 4)),
       tier(checkin, 0, 100, deadline(28, 23)), tier(checkin, 0, 100, deadline(29, 23)),

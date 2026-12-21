@@ -34,6 +34,15 @@ CodeBuddy / WorkBuddy 的供应商 Bundle 可选 `buddyLoginSite` 只保存新�
 - 按现有官方 31 个自然日查询窗口去重，国内按上海日、国际按 UTC 日。管理员展开积分与用量可查看资源包、最近 7 或 30 个自然日的日分布、前十模型和有限条请求。仅完整且当日有效的查询展示统计，部分和停滞结果继续标记缺失。Share 维持既有摘要，原始提示词不入库。
 - 国内成长、旅行、补签、奖励及抽奖只在符合条件的 [WorkBuddy 账号](workbuddy-oauth.md) 上实现。CodeBuddy 反代、OAuth、目录及原有账号管理与其隔离。
 
+### 国际个人账号的签到权益
+
+[官方签到规则](https://www.codebuddy.ai/docs/zh/ide/Account/check-in-credits)和[用量说明](https://www.codebuddy.ai/docs/zh/ide/Account/usage)说明，用户可以用同一国际个人账号登录 WorkBuddy 桌面端，从头像菜单参与签到。签到积分也可用于 WorkBuddy Code。官网个人中心的“套餐与积分 → 积分总览 → 平台奖励积分”显示各笔奖励的余额和到期时间。
+
+- 仅当有效 CodeBuddy 资料的站点为国际站且企业 ID 为空时，托管账号视图才附带 `buddy.checkinGuide=true`。这个标记用于展示参与说明。当天能否领取以官方客户端为准。编辑页还要求账号 ID 和身份版本与已保存的供应商绑定一致。新登录偏好、草稿改绑、无效资料和旧服务端缺失标记均不能开启此入口。
+- “账号运维 → 签到领积分”列出 Free、Pro、Pro+、Ultra 每日 25、50、100、200 积分。每自然月累计 3、7、14 天时额外自动发放，Free 分别增加 50、50、100，其余每档增加 100。断签保留进度，次月 1 日清零。只有计费快照明确提供可识别的套餐名且资料完整时才突出显示相应行。
+- 展开卡片只调用 `get_cached_oauth_quota`。用户点击“刷新积分”时按当前产品、账号 ID 和身份版本复用 `refresh_oauth_quota`。账号积分沿用厂商包名和用量口径。平台奖励还可能来自注册、邀请等活动，不能用金额、包数、到期时间或连续签到天数推算今日状态或月累计进度。
+- 无 CodeBuddy 签到查询、提交、自动策略或成长活动命令。没有新增账号管理、跨产品令牌复用、奖励合并、推理或 Share 动作。官方规则列明使用脚本或接口刷取签到奖励可能导致取消资格或追回奖励。
+
 ## 0. 证据来源与置信度标注
 
 | 代号 | 来源 | 采集方式 | 时间 |
@@ -815,7 +824,7 @@ requestId, credit, model, client, requestTime, inputTrunc, input, agentPurpose
 - 只保存最近 31 个自然日的聚合、按模型计数/credit 和最多 100 条安全明细；`input` / `inputTrunc` / prompt 永不复制。套餐成功但明细失败时保留套餐结果，并将 `providerUsage.status` 标为 `unavailable`。
 - 401 时走一次 refresh 重试再判终态，与 §4 同一策略。
 - 敏感字段：`Accounts[].Uin` / `AppId` / `AccountId` / `DealName` / `ResourceId`、`AccountAttributes[].payerUin` 是真实腾讯云账号标识，**一律脱敏**。
-- 签到（`checkin-*` / `daily-checkin`）属运营行为，且天然诱导多账号轮换，**本 Provider 不实现**，仅在此登记接口形态。
+- 此处仅登记历史签到接口形态。`codebuddy_oauth` 不调用 `checkin-*` 或 `daily-checkin`。国际个人账号的权益说明和普通额度查询见[签到权益](#国际个人账号的签到权益)。
 
 ---
 
@@ -957,7 +966,7 @@ Router 私有账号卡片第二行复用既有 `accountLabel`，与 Server 的 O
 
 ## WorkBuddy 签到范围说明
 
-本文件中“不实现签到”的历史决策继续适用于 `codebuddy_oauth`。2026-11-04 用户明确授权的每日签到仅是中国站个人 `workbuddy_oauth` Account 的可选控制面维护，默认关闭，独立于推理；详见 [WorkBuddy 每日签到合同](workbuddy-oauth.md#中国站个人账号每日签到)。旧 CB-R2 和冻结审计记录不改写，不扩展到 CodeBuddy、国际站、企业账号、账号池或积分轮换。
+`codebuddy_oauth` 仅提供国际个人账号参与说明和积分查询。2026-11-04 的 WorkBuddy 扩展及 CB-R2 继续保留原审计记录。现行 [WorkBuddy 国内个人账号](workbuddy-oauth.md#中国站个人账号每日签到)首次有效绑定默认开启，[WorkBuddy 国际个人账号](workbuddy-oauth.md#2026-12-21-国际站个人账号每日签到)默认关闭。两种产品的凭据和控制权限保持隔离。
 
 
 ## 2026-11-06 单账号反代兼容增量

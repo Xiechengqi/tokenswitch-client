@@ -947,6 +947,189 @@ async fn buddy_inference_refresh_uses_only_bound_current_package_credentials() {
     task.abort();
 }
 
+fn international_account(url: &str) -> Account {
+    let mut a = account(url);
+    let profile = a.profile.as_mut().unwrap();
+    profile["site"] = json!("intl");
+    profile["domain"] = json!("www.workbuddy.ai");
+    profile["productPlatform"] = json!("workbuddy-ai");
+    a
+}
+
+#[tokio::test]
+async fn checkin_codebuddy_international_guide_never_authorizes_operations() {
+    let (url, observed, task) = mock(vec![], false).await;
+    let mut a = international_account(&url);
+    a.provider_type = ProviderType::CodeBuddyOAuth;
+    let profile = a.profile.as_mut().unwrap();
+    profile["domain"] = json!("www.codebuddy.ai");
+    profile["productPlatform"] = json!("CLI");
+    assert!(checkin::international(&a));
+    let state = state_with(&a).await;
+    assert_eq!(
+        state.account_checkin_view(&a.id, 1).await.unwrap().reason,
+        Some("unsupported_provider")
+    );
+    assert!(state
+        .check_account_checkin_status(a.id.clone(), 1)
+        .await
+        .is_err());
+    assert!(state.run_account_checkin(a.id.clone(), 1).await.is_err());
+    assert!(state
+        .set_account_checkin_policy(&a.id, 1, 0, true, "09:00")
+        .await
+        .is_err());
+    assert!(state.accounts_snapshot().await.buddy_checkins.is_empty());
+    assert!(observed.paths.lock().unwrap().is_empty());
+    task.abort();
+}
+
+#[tokio::test]
+async fn checkin_international_processing_reconciles_without_another_submission() {
+    let unchecked = json!({"code":0,"data":{"today_checked_in":false,"timezone":"UTC"}});
+    let (url, observed, task) = mock(
+        vec![
+            (STATUS, 200, unchecked.clone()),
+            (
+                SUBMIT,
+                200,
+                json!({"code":10001,"msg":"请求处理中，请勿重复操作"}),
+            ),
+            (STATUS, 200, unchecked),
+            (
+                STATUS,
+                200,
+                json!({"code":0,"data":{"today_checked_in":true,"timezone":"UTC"}}),
+            ),
+        ],
+        false,
+    )
+    .await;
+    let a = international_account(&url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    let view = state.run_account_checkin(a.id.clone(), 1).await.unwrap();
+    assert!(view.pending && !view.today_checked_in && view.next_retry_at.is_some());
+    release_retry(&state, &a.id).await;
+    let view = state.run_account_checkin(a.id.clone(), 1).await.unwrap();
+    assert!(view.pending && !view.today_checked_in);
+    release_retry(&state, &a.id).await;
+    let view = state.execute_account_checkin(&a.id, 1, true).await.unwrap();
+    assert!(!view.pending && view.today_checked_in);
+    assert_eq!(
+        *observed.paths.lock().unwrap(),
+        [STATUS, SUBMIT, STATUS, STATUS]
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn checkin_international_unknown_zone_does_not_confirm_a_later_business_day() {
+    let (url, observed, task) = mock(
+        vec![
+            (
+                STATUS,
+                200,
+                json!({"code":0,"data":{"today_checked_in":true}}),
+            ),
+            (
+                STATUS,
+                200,
+                json!({"code":0,"data":{"today_checked_in":false,"timezone":"UTC"}}),
+            ),
+            (
+                STATUS,
+                200,
+                json!({"code":0,"data":{"today_checked_in":false,"timezone":"UTC"}}),
+            ),
+            (
+                SUBMIT,
+                200,
+                json!({"code":0,"msg":"签到失败，已签到天数不足 7 天"}),
+            ),
+        ],
+        false,
+    )
+    .await;
+    let a = international_account(&url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    let view = state
+        .check_account_checkin_status(a.id.clone(), 1)
+        .await
+        .unwrap();
+    assert_eq!(view.last_result.unwrap().status, CheckinStatus::Already);
+    assert!(!view.automatic_supported && !view.today_checked_in);
+    assert!(state.accounts_snapshot().await.buddy_checkins[&a.id]
+        .confirmed_day
+        .is_none());
+    // Simulate an older UI still offering a submit after the undated result.
+    let view = state.run_account_checkin(a.id.clone(), 1).await.unwrap();
+    assert!(view.automatic_supported && !view.today_checked_in);
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS, STATUS]);
+    let view = state.run_account_checkin(a.id.clone(), 1).await.unwrap();
+    assert_eq!(view.last_result.unwrap().status, CheckinStatus::Error);
+    assert!(!view.today_checked_in && !view.pending);
+    assert_eq!(
+        *observed.paths.lock().unwrap(),
+        [STATUS, STATUS, STATUS, SUBMIT]
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn checkin_international_duplicate_cannot_reuse_a_missing_zone() {
+    let (url, observed, task) = mock(
+        vec![
+            (
+                STATUS,
+                200,
+                json!({"code":0,"data":{"todayCheckedIn":false,"timeZone":"UTC"}}),
+            ),
+            (STATUS, 503, json!({"code":503})),
+            (
+                STATUS,
+                200,
+                json!({"code":0,"data":{"todayCheckedIn":false}}),
+            ),
+            (
+                SUBMIT,
+                400,
+                json!({"code":400,"message":"今天已签到，请明天再来"}),
+            ),
+        ],
+        false,
+    )
+    .await;
+    let a = international_account(&url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    let view = state
+        .check_account_checkin_status(a.id.clone(), 1)
+        .await
+        .unwrap();
+    assert!(view.automatic_supported);
+    state
+        .set_account_checkin_policy(&a.id, 1, 0, true, "09:00")
+        .await
+        .unwrap();
+    let view = state
+        .check_account_checkin_status(a.id.clone(), 1)
+        .await
+        .unwrap();
+    assert!(view.enabled && view.automatic_supported);
+    release_retry(&state, &a.id).await;
+    let view = state.run_account_checkin(a.id.clone(), 1).await.unwrap();
+    assert_eq!(view.last_result.unwrap().status, CheckinStatus::Already);
+    assert!(!view.today_checked_in && !view.automatic_supported && !view.enabled);
+    assert_eq!(view.timezone, "");
+    assert_eq!(
+        *observed.paths.lock().unwrap(),
+        [STATUS, STATUS, STATUS, SUBMIT]
+    );
+    task.abort();
+}
+
 #[tokio::test]
 async fn checkin_international_requires_status_and_never_inherits_cn_defaults() {
     let (url, observed, task) = mock(
@@ -970,11 +1153,7 @@ async fn checkin_international_requires_status_and_never_inherits_cn_defaults() 
         false,
     )
     .await;
-    let mut a = account(&url);
-    let profile = a.profile.as_mut().unwrap();
-    profile["site"] = json!("intl");
-    profile["domain"] = json!("www.workbuddy.ai");
-    profile["productPlatform"] = json!("workbuddy-ai");
+    let a = international_account(&url);
     let state = state_with(&a).await;
     bind(&state, AppKind::Claude).await;
     let before = state.account_checkin_view(&a.id, 1).await.unwrap();

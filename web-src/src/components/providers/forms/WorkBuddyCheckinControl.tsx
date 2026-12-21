@@ -8,7 +8,10 @@ import { managedAuthAccountLabel } from "@/lib/authBinding";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { FeatureToggleList, FeatureToggleRow } from "@/server/providers/FeatureToggleRow";
+import { CalendarCheck, Clock3, UserRound } from "lucide-react";
+import { Switch } from "@/components/ui/switch";
+import { cn } from "@/lib/utils";
+import { OpsHelp } from "./WorkBuddyOpsUi";
 import { ProviderAccountOpsCard } from "@/server/providers/bundles/ProviderAccountOpsCard";
 
 export function WorkBuddyCheckinNotice({
@@ -104,15 +107,18 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
   const waiting = view.nextRetryAt != null && view.nextRetryAt > Date.now();
   const needsLogin = account.requiresReauthorization || revoked;
   const exhausted = (view.attemptsToday ?? 0) >= 6 && !view.todayCheckedIn;
-  const status = view.todayCheckedIn ? "checked" : needsLogin ? "authentication_required"
-    : view.pending ? "pending" : view.lastResult?.status ?? "unconfirmed";
-  let timeZone = view.timezone || (view.international ? "UTC" : "Asia/Shanghai");
-  try { new Intl.DateTimeFormat(i18n.language, { timeZone }); } catch { timeZone = "UTC"; }
+  // A timestamp can be displayed locally without assigning it to a campaign day.
+  let timeZone = view.timezone || (view.international ? undefined : "Asia/Shanghai");
+  try { new Intl.DateTimeFormat(i18n.language, { timeZone }); } catch { timeZone = undefined; }
   const day = new Intl.DateTimeFormat("en-CA", { timeZone });
-  const statusToday = view.lastResult && day.format(view.lastResult.atMs) === day.format(Date.now());
+  const statusToday = !!timeZone && view.lastResult && day.format(view.lastResult.atMs) === day.format(Date.now());
+  const confirmed = view.lastResult?.status === "already" || view.lastResult?.status === "success";
+  const undated = view.international && !timeZone && confirmed;
   const recovered = view.lastResult?.status === "authentication_required" && view.nextRetryAt === 0;
-  const shownStatus = !view.todayCheckedIn && !view.pending && !needsLogin && view.lastResult &&
-    (!statusToday || recovered) ? "unconfirmed" : status;
+  const shownStatus = view.todayCheckedIn ? "checked" : needsLogin ? "authentication_required"
+    : view.pending ? "pending" : undated ? "undated"
+    : confirmed || (timeZone && !statusToday) || recovered ? "unconfirmed"
+    : view.lastResult?.status ?? "unconfirmed";
   const format = (at: number) => new Intl.DateTimeFormat(i18n.language, {
     timeZone, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
   }).format(at);
@@ -120,76 +126,89 @@ export function WorkBuddyCheckinControl({ account, editable = false }: { account
     : view.pauseReason === "unbound" ? "pausedBinding" : "scheduled";
   const scheduleLabel = view.international && schedule === "scheduled"
     ? [view.time, view.timezone].join(" ") : t(`workBuddyCheckin.${schedule}`, { time: view.time });
-  const statusLine = (
-    <p role="status" className="text-muted-foreground">
-      {!editable && `${t("workBuddyCheckin.title")} · `}
-      {t(`workBuddyCheckin.status.${shownStatus}`)}
-      {view.quotaPending ? ` · ${t("workBuddyCheckin.quotaPending")}` : ""}
-      {" · "}{scheduleLabel}
-    </p>
+  const statusLabel = t(`workBuddyCheckin.status.${shownStatus}`);
+  if (!editable) return (
+    <div className="text-xs" data-account-checkin={account.id}>
+      <p role="status" className="text-muted-foreground">
+        {t("workBuddyCheckin.title")} · {statusLabel}
+        {view.quotaPending ? ` · ${t("workBuddyCheckin.quotaPending")}` : ""}
+        {" · "}{scheduleLabel}
+      </p>
+    </div>
   );
-  if (!editable) return <div className="text-xs" data-account-checkin={account.id}>{statusLine}</div>;
 
   // Keep the draft and in-flight mutations above the collapsible content.
   const summary = schedule === "scheduled" ? `${t("workBuddyCheckin.auto")} · ${scheduleLabel}` : scheduleLabel;
+  const hint = t(view.international ? "buddyOps.intl" : "workBuddyCheckin.hint");
+  const cannotRun = busy || waiting || exhausted || view.todayCheckedIn || needsLogin || view.pauseReason === "unbound"
+    || (view.international && !view.bound);
+  const receipt = statusToday && view.international ? view.lastResult?.receipt : null;
   return (
-    <ProviderAccountOpsCard summary={summary} accountLabel={managedAuthAccountLabel(account)} wrapSummary>
-      <div className="space-y-2 text-xs" data-account-checkin={account.id}>
-        <FeatureToggleList>
-          <FeatureToggleRow
-            id={`${id}-auto`}
-            label={t("workBuddyCheckin.auto")}
-            description={t(view.international ? "buddyOps.intl" : "workBuddyCheckin.hint")}
-            checked={view.enabled}
-            disabled={busy || !validTime || (view.automaticSupported === false && !view.enabled)}
-            onCheckedChange={(enabled) => policy.mutate(enabled)}
-          />
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-            <Label htmlFor={`${id}-time`} className="flex items-baseline gap-2 font-normal">
-              {t("workBuddyCheckin.time")}
-              <span className="text-xs text-muted-foreground">{view.international ? view.timezone || t("buddyOps.unknown") : t("workBuddyCheckin.timezone")}</span>
-            </Label>
+    <ProviderAccountOpsCard summary={summary} wrapSummary>
+      <div className="space-y-3 text-xs [overflow-wrap:anywhere]" data-account-checkin={account.id}>
+        <p className="flex items-center gap-1.5 text-muted-foreground">
+          <UserRound className="size-3.5 shrink-0" aria-hidden />
+          {t("buddyOps.accountTarget", { account: managedAuthAccountLabel(account) })}
+        </p>
+        <section className="space-y-3 rounded-lg border border-border bg-card p-3">
+          <div className="flex items-center gap-3">
+            <span className="grid size-8 shrink-0 place-items-center rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">
+              <CalendarCheck className="size-[17px]" aria-hidden />
+            </span>
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+              <div className="flex items-center gap-1.5">
+                <Label htmlFor={`${id}-auto`} className="leading-5">{t("workBuddyCheckin.auto")}</Label>
+                <OpsHelp description={hint} id={`${id}-hint`} />
+              </div>
+              <span role="status" className={cn("rounded-full px-2 py-0.5",
+                view.todayCheckedIn ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                  : needsLogin || view.lastErrorCode ? "bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                  : "bg-muted text-muted-foreground")}>{statusLabel}</span>
+            </div>
+            <Switch id={`${id}-auto`} aria-describedby={`${id}-hint`} checked={view.enabled}
+              disabled={busy || !validTime || ((!timeZone || view.automaticSupported === false) && !view.enabled)}
+              onCheckedChange={(enabled) => policy.mutate(enabled)} />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
+              <Label htmlFor={`${id}-time`} className="text-xs font-normal leading-5">{t("workBuddyCheckin.time")}</Label>
               <Input id={`${id}-time`} type="time" value={time} onChange={(event) => setDraft({
                 time: event.target.value, revision: draft?.revision ?? view.revision,
-              })} disabled={busy} className="h-8 w-28" />
-              <Button type="button" size="sm" variant="outline" disabled={busy || !validTime || time === view.time}
-                onClick={() => policy.mutate(view.enabled)}>{t("workBuddyCheckin.save")}</Button>
+              })} disabled={busy} className="h-8 min-h-8 w-28 px-2 text-sm" />
+              <span className="text-muted-foreground">
+                {view.international ? timeZone || t("buddyOps.unknown") : t("workBuddyCheckin.timezone")}
+              </span>
+              {time !== view.time && <Button type="button" size="sm" disabled={busy || !validTime}
+                onClick={() => policy.mutate(view.enabled)}>{t("workBuddyCheckin.save")}</Button>}
+            </div>
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+              {view.international && <Button type="button" size="sm" variant="outline" disabled={cannotRun}
+                onClick={() => run.mutate(true)}>{t("buddyOps.checkStatus")}</Button>}
+              <Button type="button" size="sm" variant="outline" disabled={cannotRun || undated || (view.international && view.pending)}
+                onClick={() => run.mutate(false)}>{t("workBuddyCheckin.now")}</Button>
             </div>
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-            <div className="min-w-0 flex-1 space-y-1 [overflow-wrap:anywhere]">
-              {statusLine}
-              <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground empty:hidden">
-                {view.lastAttemptAt != null && <span>{t("workBuddyCheckin.lastAttempt", {
-                  time: format(view.lastAttemptAt), count: view.attemptsToday ?? 0,
-                })}</span>}
-                {view.lastConfirmedAt != null && <span>{t("workBuddyCheckin.lastConfirmed", { time: format(view.lastConfirmedAt) })}</span>}
-                {view.effectiveEnabled && view.nextScheduledAt != null && !needsLogin && <span>
-                  {view.nextScheduledAt <= Date.now() ? t("workBuddyCheckin.due")
-                    : t("workBuddyCheckin.next", { time: format(view.nextScheduledAt) })}
-                </span>}
-                {view.lastErrorCode && <span>{t("workBuddyCheckin.lastError", { code: view.lastErrorCode })}</span>}
-              </div>
-            </div>
-            {view.international && <Button type="button" size="sm" variant="outline"
-              disabled={busy || !view.bound || waiting || exhausted || view.todayCheckedIn || needsLogin}
-              onClick={() => run.mutate(true)}>{t("buddyOps.checkStatus")}</Button>}
-            <Button type="button" size="sm" variant="outline"
-              disabled={busy || (view.international && !view.bound) || waiting || exhausted || view.todayCheckedIn || needsLogin || view.pauseReason === "unbound"}
-              onClick={() => run.mutate(false)}>{t("workBuddyCheckin.now")}</Button>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border pt-2 tabular-nums text-muted-foreground empty:hidden">
+            {schedule !== "scheduled" && <span>{scheduleLabel}</span>}
+            {view.effectiveEnabled && view.nextScheduledAt != null && !needsLogin && (
+              <span className="inline-flex items-center gap-1.5">
+                <Clock3 className="size-3.5 shrink-0" aria-hidden />
+                {view.nextScheduledAt <= Date.now() ? t("workBuddyCheckin.due")
+                  : t("workBuddyCheckin.next", { time: format(view.nextScheduledAt) })}
+              </span>
+            )}
+            {view.lastConfirmedAt != null && <span>{t("workBuddyCheckin.lastConfirmed", { time: format(view.lastConfirmedAt) })}</span>}
+            {!view.todayCheckedIn && !undated && view.lastAttemptAt != null && <span>{t("workBuddyCheckin.lastAttempt", {
+              time: format(view.lastAttemptAt), count: view.attemptsToday ?? 0,
+            })}</span>}
+            {receipt && <span>{t(`buddyOps.${receipt.source}`)} · {receipt.credit ?? "—"} credits · {t("buddyOps.checkinStreak")} {receipt.streakDays ?? "—"}</span>}
+            {view.quotaPending && <span>{t("workBuddyCheckin.quotaPending")}</span>}
+            {view.lastErrorCode && <span>{t("workBuddyCheckin.lastError", { code: view.lastErrorCode })}</span>}
           </div>
-        </FeatureToggleList>
-        {view.history && view.history.length > 0 && <details className="rounded-md border p-2">
-          <summary className="cursor-pointer">{t("buddyOps.history")} · {view.history.length}</summary>
-          {view.history.map((row, index) => <div key={index} className="mt-2 flex flex-wrap gap-x-3">
-            <span>{format(row.atMs)} · {t(`workBuddyCheckin.status.${row.status}`)}</span>
-            {row.receipt && <span>{t(`buddyOps.${row.receipt.source}`)} · {row.receipt.credit ?? "—"} credits · {t("buddyOps.checkinStreak")} {row.receipt.streakDays ?? "—"}</span>}
-          </div>)}
-        </details>}
+          {exhausted && <p className="text-amber-800 dark:text-amber-300">{t("workBuddyCheckin.exhausted")}</p>}
+          {(policy.isError || run.isError) && <p role="alert" className="text-destructive">{t("workBuddyCheckin.actionError")}</p>}
+        </section>
         {account.buddy?.site === "cn" && view.bound && !view.international && <WorkBuddyActivities account={account} />}
-        {exhausted && <p className="text-amber-700">{t("workBuddyCheckin.exhausted")}</p>}
-        {policy.isError || run.isError ? <p role="alert" className="text-destructive">{t("workBuddyCheckin.actionError")}</p> : null}
       </div>
     </ProviderAccountOpsCard>
   );

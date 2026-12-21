@@ -4512,3 +4512,11 @@ Qoder、Kiro、Amazon Q 和 Copilot 的模型探测经原生转发器，要求�
 
 `tests/fixtures/buddy-credit-boundary-v1.json` 记录按上述快照构造的预期投影。
 月初兜底仅限已匹配的国际基础包，依据本次产品规则。没有引入厂商新接口或活动上报。
+
+## 2026-12-21 CodeBuddy 国际个人账号签到说明与 WorkBuddy 回执
+
+[官方中文参与说明](https://www.codebuddy.ai/docs/zh/ide/Account/check-in-credits)、[英文参与说明](https://www.codebuddy.ai/docs/ide/Account/check-in-credits)、[用量说明](https://www.codebuddy.ai/docs/zh/ide/Account/usage)及 [WorkBuddy 规则](https://www.codebuddy.ai/docs/zh/workbuddy/check-in-credits)均指向桌面端签到。国际个人账号的签到积分可在 WorkBuddy Code 使用，官网可查余额及到期时间。国际站按自然月累计 3、7、14 天，断签保留进度。活动条款提醒使用脚本或接口刷取奖励可能失去资格。未取得第三方代签许可、CLI 独立签到能力、活动日切或国际奖励包代码的证据。
+
+只读比对 `wbkit@3cc1488120232d58ead8f108c9343e5aec97dcbb` 的 `lib/providers.mjs`、`lib/schedule.mjs` 及 `workbuddy2api-hub@3b7505eb8ddc5ba8b3a36e3e3ab8575a167aa560` 的 `backend/wb_accounts.py`、`tests/_test_checkin_state.py`。两者的国际签到路径使用 WorkBuddy 国际站。Hub 的详细签到状态在国内计费分支。保留本产品独立登录和绑定校验，CodeBuddy 只展示规则与当前绑定的计费数据，不移植请求、令牌或调度。
+
+本仓用合成回执覆盖 HTTP 200 业务码为零但表示失败、处理中的回执、重复签到和缺失时区。确认日必须有对应的站点时区。国际真实回执、计费来源和活动日切仍为 `live_pending`。

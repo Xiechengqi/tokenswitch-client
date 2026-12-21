@@ -5,6 +5,7 @@ import { ProviderDiagnosticsSection } from "./ProviderDiagnosticsSection";
 import { ProviderFeaturesSection } from "./ProviderFeaturesSection";
 import { ProviderConnectionSection } from "./ProviderConnectionSection";
 import { BuddyReauthorization, WorkBuddyAccountOps } from "./BuddyAccountSettings";
+import { CodeBuddyCheckinGuide } from "./CodeBuddyCheckinGuide";
 import { OpenAiApiAccount } from "./OpenAiApiAccount";
 import { ProviderAccountOpsCard } from "./ProviderAccountOpsCard";
 import { protocolLabel, authSchemeLabel } from "./bundleFields";
@@ -953,6 +954,15 @@ function ActiveProviderBundleEditor({
                 bindingUnavailable={!!draft.accountId && !selectedAccount}
                 reload={accountsQuery.isError ? () => void accountsQuery.refetch() : undefined}
               />
+            ) : boundBuddy?.provider === "codebuddy_oauth" && boundBuddy.buddy?.site === "intl"
+              && boundBuddy.buddy.checkinGuide === true ? (
+              <ProviderAccountOpsCard summary={t("intlCheckin.title")} wrapSummary>
+                <CodeBuddyCheckinGuide
+                  key={JSON.stringify([boundBuddy.id, boundBuddy.authIdentityGeneration])}
+                  account={boundBuddy}
+                  catalogError={modelCatalogs.buddyCatalog.error}
+                />
+              </ProviderAccountOpsCard>
             ) : codexControlTarget ? (
               <ProviderAccountOpsCard
                 summary={t("providerBundle.cardAccountOpsSummary")}

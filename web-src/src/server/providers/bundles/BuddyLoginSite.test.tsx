@@ -16,9 +16,13 @@ const mocks = vi.hoisted(() => ({
   upsert: vi.fn(), get: vi.fn(), saved: vi.fn(), error: vi.fn(), start: vi.fn(),
   cancel: vi.fn(), importCredentials: vi.fn(), models: vi.fn(), poll: vi.fn(),
   getCheckin: vi.fn(), setCheckinPolicy: vi.fn(), runCheckin: vi.fn(),
+  cachedQuota: vi.fn(), refreshQuota: vi.fn(),
   accounts: [] as ManagedAuthAccount[],
 }));
 vi.mock("sonner", () => ({ toast: { error: mocks.error, success: vi.fn() } }));
+vi.mock("@/lib/api/subscription", () => ({ subscriptionApi: {
+  getCachedOauthQuota: mocks.cachedQuota, refreshOauthQuota: mocks.refreshQuota,
+} }));
 vi.mock("@/lib/api/providers", () => ({ providersApi: {
   upsertBundle: mocks.upsert, getBundle: mocks.get,
   fetchBuddyAccountModels: mocks.models,
@@ -207,7 +211,7 @@ describe("Buddy provider check-in entry", () => {
       expect(view.container.querySelector("#bundle-card-features, #bundle-card-workbuddy-checkin, [data-account-checkin]")).toBeNull();
       await act(async () => ops.click());
       const content = document.getElementById(ops.getAttribute("aria-controls")!)!;
-      expect(content.textContent).toContain(i18n.t("providerEdit.opsTarget", { account: "Fixture Account" }));
+      expect(content.textContent).toContain(i18n.t("buddyOps.accountTarget", { account: "Fixture Account" }));
       const toggle = content.querySelector<HTMLButtonElement>('[role="switch"]')!;
       expect(content.querySelector("label")?.htmlFor).toBe(toggle.id);
       expect(content.querySelector("label")?.textContent).toBe(i18n.t("workBuddyCheckin.auto"));
@@ -239,7 +243,139 @@ describe("Buddy provider check-in entry", () => {
     } finally { await view.close(); }
   });
 
-  it("hides check-in for CodeBuddy without querying or signing in", async () => {
+  it("shows the desktop guide only for a saved international personal binding and refreshes just its credits", async () => {
+    const eligible = { ...account("codebuddy_oauth", "intl"), buddy: { site: "intl" as const, checkinGuide: true } };
+    mocks.accounts = [eligible, { ...eligible, id: "unsaved" }];
+    mocks.cachedQuota.mockResolvedValue(null);
+    mocks.refreshQuota.mockResolvedValue({
+      authProvider: "codebuddy_oauth", accountId: "buddy-account", authIdentityGeneration: 1,
+      nextRefreshAt: Date.now() + 60_000,
+      quota: { success: true, buddyPlan: { name: "Pro+ Plan Subscription" }, queriedAt: Date.now(), tiers: [
+        { name: "codebuddy_package_1", label: "International Bonus", used: 1, limit: 75, unit: "credits" },
+        { name: "codebuddy_package_2", label: "International Bonus", used: 0, limit: 75, unit: "credits" },
+      ] },
+    });
+    const view = await mount(fixture("codebuddy_oauth", "cn"));
+    try {
+      const ops = view.container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
+      expect(ops.textContent).toContain(i18n.t("intlCheckin.title"));
+      expect(mocks.cachedQuota).not.toHaveBeenCalled();
+      await act(async () => ops.click());
+      const content = document.getElementById(ops.getAttribute("aria-controls")!)!;
+      await vi.waitFor(() => expect(content.textContent).toContain(i18n.t("subscription.workBuddyCreditsUnavailable")));
+      expect(mocks.cachedQuota).toHaveBeenCalledWith("codebuddy_oauth", "buddy-account", undefined, undefined, 1);
+      expect(mocks.refreshQuota).not.toHaveBeenCalled();
+      expect(content.querySelector("a")?.href).toMatch(/^https:\/\/www\.codebuddy\.ai\/docs\/(zh\/)?ide\/Account\/check-in-credits$/);
+      expect(content.querySelector('[role="switch"], input, [data-account-checkin]')).toBeNull();
+      expect(Array.from(content.querySelectorAll("tbody tr")).map(row =>
+        Array.from(row.children).map(cell => cell.textContent))).toEqual([
+        ["Free", "25", "+50", "+50", "+100"], ["Pro", "50", "+100", "+100", "+100"],
+        ["Pro+", "100", "+100", "+100", "+100"], ["Ultra", "200", "+100", "+100", "+100"],
+      ]);
+      const button = content.querySelector<HTMLButtonElement>("button")!;
+      expect(button.textContent).toContain(i18n.t("intlCheckin.refresh"));
+      await act(async () => button.click());
+      await vi.waitFor(() => expect(content.textContent).toContain("International Bonus 1/75 credits"));
+      expect(content.textContent).toContain("International Bonus 0/75 credits");
+      expect(button.disabled).toBe(false);
+      expect(content.querySelector('tr[aria-current="true"] th')?.textContent).toBe("Pro+");
+      expect(mocks.refreshQuota).toHaveBeenCalledExactlyOnceWith("codebuddy_oauth", "buddy-account", "codebuddy_oauth",
+        undefined, undefined, true, 1);
+      expect(mocks.runCheckin).not.toHaveBeenCalled();
+      expect(mocks.getCheckin).not.toHaveBeenCalled();
+      expect(mocks.setCheckinPolicy).not.toHaveBeenCalled();
+      expect(view.save().disabled).toBe(true);
+      const select = Array.from(view.container.querySelectorAll("select")).find(s => s.value === "buddy-account")!;
+      await act(async () => {
+        select.value = "unsaved";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(view.container.querySelector("#bundle-card-account-ops")).toBeNull();
+      expect(mocks.cachedQuota).toHaveBeenCalledTimes(1);
+    } finally { await view.close(); }
+  });
+
+  it.each([
+    { site: "intl", checkinGuide: undefined, generation: 1 },
+    { site: "intl", checkinGuide: true, generation: 2 },
+    { site: "cn", checkinGuide: true, generation: 1 },
+  ] as const)("requires the exact site, eligibility and saved identity for CodeBuddy %o", async ({ site, checkinGuide, generation }) => {
+    mocks.accounts = [{ ...account("codebuddy_oauth", site), authIdentityGeneration: generation, buddy: { site, checkinGuide } }];
+    const view = await mount(fixture("codebuddy_oauth", "intl"));
+    try {
+      expect(view.container.querySelector("#bundle-card-account-ops")).toBeNull();
+      expect(mocks.cachedQuota).not.toHaveBeenCalled();
+      expect(mocks.refreshQuota).not.toHaveBeenCalled();
+    } finally { await view.close(); }
+  });
+
+  it("rejects credits from a mismatched identity without surfacing private diagnostics", async () => {
+    mocks.accounts = [{ ...account("codebuddy_oauth", "intl"), buddy: { site: "intl", checkinGuide: true } }];
+    const foreign = { authProvider: "codebuddy_oauth", accountId: "buddy-account", authIdentityGeneration: 22,
+      quota: { success: true, tiers: [{ name: "codebuddy_package_1", label: "private-credits" }] } };
+    mocks.cachedQuota.mockResolvedValue(foreign);
+    mocks.refreshQuota.mockResolvedValue({ ...foreign, authProvider: "workbuddy_oauth", authIdentityGeneration: 1 });
+    const view = await mount(fixture("codebuddy_oauth"));
+    try {
+      const ops = view.container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
+      await act(async () => ops.click());
+      const content = document.getElementById(ops.getAttribute("aria-controls")!)!;
+      await vi.waitFor(() => expect(content.textContent).toContain(i18n.t("intlCheckin.error")));
+      await act(async () => content.querySelector<HTMLButtonElement>("button")!.click());
+      await vi.waitFor(() => expect(mocks.refreshQuota).toHaveBeenCalledTimes(1));
+      expect(content.textContent).not.toContain("private-credits");
+      expect(content.textContent).not.toContain("Unexpected quota provider");
+    } finally { await view.close(); }
+  });
+
+  it.each(["reauthorize", "backoff"] as const)("keeps the guide while refresh is unavailable (%s)", async reason => {
+    mocks.accounts = [{ ...account("codebuddy_oauth", "intl"), requiresReauthorization: reason === "reauthorize",
+      buddy: { site: "intl", checkinGuide: true } }];
+    mocks.cachedQuota.mockResolvedValue({
+      authProvider: "codebuddy_oauth", accountId: "buddy-account", authIdentityGeneration: 1,
+      nextRefreshAt: reason === "backoff" ? Date.now() + 60_000 : null,
+      quota: { success: false, tiers: [] },
+    });
+    const view = await mount(fixture("codebuddy_oauth"));
+    try {
+      const ops = view.container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
+      await act(async () => ops.click());
+      const content = document.getElementById(ops.getAttribute("aria-controls")!)!;
+      await vi.waitFor(() => expect(content.textContent).toContain(i18n.t("subscription.workBuddyCreditsUnavailable")));
+      expect(content.querySelector<HTMLButtonElement>("button")?.disabled).toBe(true);
+      expect(content.textContent).toContain(i18n.t("intlCheckin.desktop"));
+      expect(mocks.refreshQuota).not.toHaveBeenCalled();
+      expect(mocks.getCheckin).not.toHaveBeenCalled();
+    } finally { await view.close(); }
+  });
+
+  it("does not republish a late credit refresh into the editor after identity replacement", async () => {
+    const eligible = { ...account("codebuddy_oauth", "intl"), buddy: { site: "intl" as const, checkinGuide: true } };
+    mocks.accounts = [eligible];
+    mocks.cachedQuota.mockResolvedValue(null);
+    let finish!: (value: unknown) => void;
+    mocks.refreshQuota.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const view = await mount(fixture("codebuddy_oauth"));
+    try {
+      const ops = view.container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
+      await act(async () => ops.click());
+      const content = document.getElementById(ops.getAttribute("aria-controls")!)!;
+      const button = content.querySelector<HTMLButtonElement>("button")!;
+      await vi.waitFor(() => expect(button.disabled).toBe(false));
+      await act(async () => button.click());
+      await vi.waitFor(() => expect(button.disabled).toBe(true));
+      mocks.accounts = [{ ...eligible, authIdentityGeneration: 2 }];
+      await view.render();
+      expect(ops.isConnected).toBe(false);
+      await act(async () => finish({ authProvider: "codebuddy_oauth", accountId: eligible.id, authIdentityGeneration: 1,
+        quota: { success: true, tiers: [{ name: "codebuddy_package_1", label: "previous snapshot" }] } }));
+      expect(view.container.textContent).not.toContain("previous snapshot");
+      expect(view.container.querySelector("#bundle-card-account-ops")).toBeNull();
+      expect(mocks.refreshQuota).toHaveBeenCalledTimes(1);
+    } finally { await view.close(); }
+  });
+
+  it("hides check-in for domestic CodeBuddy without querying or signing in", async () => {
     mocks.accounts = [account("codebuddy_oauth", "cn")];
     const view = await mount(fixture("codebuddy_oauth"));
     try {
@@ -249,7 +385,7 @@ describe("Buddy provider check-in entry", () => {
     } finally { await view.close(); }
   });
 
-  it("keeps international accounts unsupported even when the new-login preference is China", async () => {
+  it("respects an unsupported WorkBuddy response even when the new-login preference is China", async () => {
     mocks.accounts = [account("workbuddy_oauth", "intl")];
     mocks.getCheckin.mockResolvedValue({ ...initialCheckin, supported: false, reason: "unsupported_site" });
     const view = await mount(fixture("workbuddy_oauth", "cn"));

@@ -422,6 +422,7 @@ Independent WorkBuddy Family, Claude and Codex Profiles and special.workbuddy_oa
 - Buddy health probes retain their deliberate one-token output cap. A Responses max_output_tokens terminal counts as probe completion only when the sent request has a positive cap and structured terminal type/status/reason plus usage prove it was reached. Other incomplete/error/truncated streams fail; inference retains response.incomplete without extra budget or retries.
 
 ### `codebuddy_oauth` (CodeBuddy OAuth)
+- [Daily Check-in guidance](codebuddy-oauth.md) is shown on a saved international personal binding with a matching identity generation and buddy.checkinGuide. The panel reads cached account credits and supports an explicit quota refresh. Check-in commands stay scoped to WorkBuddy.
 - [Billing and catalog projection](codebuddy-oauth.md) is shared with WorkBuddy. Ambiguous grants use the summary, period amounts stay together, and administrator pricing and usage charts do not change model authorization. CodeBuddy accounts have no WorkBuddy activity permissions.
 - Buddy tool arguments are validated against request-local object/required/basic-type contracts before release at strict DONE+EOF. Tool events are buffered within the request memory budget; ambiguous missing-index association fails closed. This is structural validation, not full JSON Schema validation or live CLI acceptance. See docs/provider/codebuddy-oauth.md §5.12.
 

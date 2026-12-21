@@ -343,7 +343,9 @@ impl ServerStateInner {
         if proceed {
             let account_ref = opaque_ref("account", id);
             tracing::info!(event = "workbuddy.checkin.started", %account_ref, automatic, recovering);
-            let mut observed_zone = None;
+            // Distinguish an unsuccessful status query from a valid observation
+            // that no longer specifies a timezone, even if the POST later fails.
+            let mut status_zone = None;
             let mut result = self
                 .checkin_network(
                     &fence,
@@ -351,7 +353,7 @@ impl ServerStateInner {
                     revision,
                     recovering,
                     status_only,
-                    &mut observed_zone,
+                    &mut status_zone,
                 )
                 .await;
             let mut receipt = None;
@@ -365,8 +367,9 @@ impl ServerStateInner {
             let finished = now_ms_i64();
             // The protocol has no date-bound receipt. Never confirm another day
             // if the request crossed the verified site midnight.
-            let zone = observed_zone
-                .as_deref()
+            let zone = status_zone
+                .as_ref()
+                .and_then(Option::as_deref)
                 .and_then(|v| v.parse::<chrono_tz::Tz>().ok());
             let crossed = if checkin::international(&fence.account) {
                 zone.is_some_and(|z| {
@@ -405,14 +408,14 @@ impl ServerStateInner {
                         .buddy_checkins
                         .get_mut(id)
                         .ok_or(CheckinControlError::Conflict)?;
-                    if record.international
-                        && (observed_zone.is_some()
-                            || receipt.is_some()
-                            || message == "operation_cancelled")
-                    {
-                        if record.enabled && record.observed_zone != observed_zone {
-                            record.enabled = false;
-                            record.revision = record.revision.saturating_add(1);
+                    if let Some(observed_zone) = status_zone.filter(|_| record.international) {
+                        if record.observed_zone != observed_zone {
+                            // Includes legacy confirmations stored against a UTC fallback.
+                            record.confirmed_day = None;
+                            if record.enabled {
+                                record.enabled = false;
+                                record.revision = record.revision.saturating_add(1);
+                            }
                         }
                         record.observed_zone = observed_zone;
                         record.attempt_day = record.day(now);
@@ -452,7 +455,7 @@ impl ServerStateInner {
         revision: u64,
         recovering: bool,
         status_only: bool,
-        observed_zone: &mut Option<String>,
+        status_zone: &mut Option<Option<String>>,
     ) -> Result<(CheckinStatus, checkin::CheckinReceipt), CheckinFailure> {
         let auth_error = || {
             CheckinFailure::new(
@@ -485,11 +488,11 @@ impl ServerStateInner {
             let http = self.http_client().await;
             let result = match query_checkin_status(&http, &account).await {
                 Ok((true, zone, data)) => {
-                    *observed_zone = zone;
+                    *status_zone = Some(zone);
                     Ok((CheckinStatus::Already, data))
                 }
                 Ok((false, zone, data)) => {
-                    *observed_zone = zone;
+                    *status_zone = Some(zone.clone());
                     if recovering {
                         // A negative response alone does not prove an earlier POST was lost.
                         return Err(CheckinFailure::new(
@@ -505,6 +508,18 @@ impl ServerStateInner {
                     let current = fence.current(&accounts).map_err(|_| {
                         CheckinFailure::new(CheckinStatus::Error, "account_changed")
                     })?;
+                    // A repeated click from an older client after an undated
+                    // confirmation can only recheck status. A separate action
+                    // is required once the negative observation is persisted.
+                    if accounts.buddy_checkins.get(&account.id).is_some_and(|r| {
+                        r.international
+                            && r.zone().is_none()
+                            && r.last_result
+                                .as_ref()
+                                .is_some_and(|last| last.status.confirmed())
+                    }) {
+                        return Ok((CheckinStatus::Unconfirmed, data));
+                    }
                     if !native_refresh_snapshot_matches(current, &account) {
                         return Err(CheckinFailure::new(
                             CheckinStatus::RetryableError,
@@ -519,11 +534,11 @@ impl ServerStateInner {
                                 account.id.as_str(),
                                 account.auth_identity_generation,
                             )) && (!automatic
-                                || (observed_zone.is_some()
+                                || (zone.is_some()
                                     && accounts
                                         .buddy_checkins
                                         .get(&account.id)
-                                        .is_some_and(|r| r.observed_zone == *observed_zone)))))
+                                        .is_some_and(|r| r.observed_zone == zone)))))
                         && (!automatic
                             || (bindings(&providers).contains(&(
                                 account.id.as_str(),

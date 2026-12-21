@@ -289,7 +289,9 @@ impl AccountCheckin {
             None
         };
         if result.status.confirmed() {
-            self.confirmed_day = Some(self.day(result.at_ms));
+            // UTC partitions the retry budget only. A later timezone discovery
+            // must not turn an undated receipt into today's confirmation.
+            self.confirmed_day = self.zone().map(|zone| date_in(zone, result.at_ms));
             self.last_confirmed_at = Some(result.at_ms);
             self.quota_pending = true;
             self.quota_retry_at = Some(result.at_ms);

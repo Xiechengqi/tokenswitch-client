@@ -124,7 +124,7 @@ export interface ManagedAuthAccount {
     site: QoderSite;
     credentialRail: QoderCredentialRail;
   } | null;
-  buddy?: { site: CodeBuddySite } | null;
+  buddy?: { site: CodeBuddySite; checkinGuide?: boolean } | null;
   subscriptionExpiry: ManagedAuthSubscriptionExpiry;
 }
 

@@ -4023,7 +4023,18 @@ pub(in crate::api) fn map_managed_auth_account(
             .ok()
         })
         .flatten()
-        .map(|profile| json!({ "site": profile.site }));
+        .map(|profile| {
+            let mut buddy = json!({ "site": profile.site });
+            // Only a guide to the desktop benefit. Never grant check-in commands
+            // or expose upstream identity fields through the managed account list.
+            if account.provider_type == ProviderType::CodeBuddyOAuth
+                && profile.site == crate::domain::codebuddy::CodeBuddySite::Intl
+                && profile.enterprise_id.is_empty()
+            {
+                buddy["checkinGuide"] = json!(true);
+            }
+            buddy
+        });
     let mut summary = json!({
         "entitlementStatus":account.entitlement_status,
         "id": account.id,

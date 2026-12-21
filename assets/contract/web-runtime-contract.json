@@ -7,6 +7,16 @@
     "buddyLoginSiteScope": "page",
     "buddyAccountSiteField": "buddy.site",
     "knownEntryGaps": [],
+    "codeBuddyCheckinGuide": {
+      "scope": "codebuddy_oauth_intl_personal",
+      "displayFlag": "buddy.checkinGuide",
+      "location": "saved_provider_account_ops",
+      "requiresMatchingIdentityGeneration": true,
+      "readMode": "get_cached_oauth_quota",
+      "explicitRefresh": "refresh_oauth_quota",
+      "checkinCommands": false,
+      "routerActions": false
+    },
     "workBuddyCheckin": {
       "scope": "account",
       "supported": "workbuddy_oauth_personal",
@@ -15,6 +25,7 @@
       "preserveExplicitPolicy": true,
       "intlDefaultEnabled": false,
       "intlAutomaticRequiresVerifiedTimezone": true,
+      "undatedConfirmation": "status_only",
       "timezone": "Asia/Shanghai",
       "defaultTime": "09:00",
       "providerView": "shared_account_controls",
@@ -554,7 +565,7 @@
       "implemented": true,
       "feature": "accounts",
       "endpoint": "GET /api/accounts/:id/checkin",
-      "notes": "Cached state only; no upstream requests."
+      "notes": "Cached WorkBuddy state only. CodeBuddy international benefit guidance uses the managed account display flag and quota snapshot."
     },
     {
       "name": "auth_set_checkin_policy",

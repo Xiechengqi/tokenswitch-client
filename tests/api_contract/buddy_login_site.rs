@@ -166,7 +166,11 @@ async fn buddy_login_site_round_trip_preserves_account_identity_runtime_and_lega
                 .unwrap();
             assert_eq!(projected.status(), StatusCode::OK);
             let projected = json_body(projected).await;
-            assert_eq!(projected[0]["buddy"], json!({"site":account_site}));
+            let mut expected = json!({"site":account_site});
+            if product == ProviderType::CodeBuddyOAuth && account_site == CodeBuddySite::Intl {
+                expected["checkinGuide"] = json!(true);
+            }
+            assert_eq!(projected[0]["buddy"], expected);
             for secret in [
                 "buddy-site-private-access",
                 "buddy-site-private-refresh",
@@ -226,6 +230,12 @@ async fn buddy_login_site_projection_does_not_guess_from_invalid_or_unrelated_pr
                     Some(json!({"site":"cn", "domain":"unrelated.invalid", "uid":"private-uid"}));
                 accounts.upsert(input);
             }
+            let mut enterprise = test_account_input("intl-org", ProviderType::CodeBuddyOAuth);
+            enterprise.profile = Some(json!({
+                "site":"intl", "domain":"www.codebuddy.ai", "uid":"private-uid",
+                "enterpriseId":"private-enterprise", "productPlatform":"CLI"
+            }));
+            accounts.upsert(enterprise);
         })
         .await
         .unwrap();
@@ -242,12 +252,16 @@ async fn buddy_login_site_projection_does_not_guess_from_invalid_or_unrelated_pr
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let projected = json_body(response).await;
-    assert_eq!(projected.as_array().unwrap().len(), 3);
-    assert!(projected
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|account| account["buddy"].is_null()));
+    let accounts = projected.as_array().unwrap();
+    assert_eq!(accounts.len(), 4);
+    for account in accounts {
+        if account["id"] == "intl-org" {
+            assert_eq!(account["buddy"], json!({"site":"intl"}));
+        } else {
+            assert!(account["buddy"].is_null());
+        }
+    }
+    assert!(!projected.to_string().contains("private-enterprise"));
     assert!(!projected.to_string().contains("private-uid"));
     assert!(!projected.to_string().contains("unrelated.invalid"));
 }
