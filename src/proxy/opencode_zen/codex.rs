@@ -1,4 +1,6 @@
-use super::{catalog::ZenAdmission, catalog_unavailable, controls::parameter_error, ZenWire};
+use super::{
+    catalog::ZenAdmission, catalog_unavailable, controls::parameter_error, OmittedSearch, ZenWire,
+};
 use crate::proxy::{
     transforms::{response_input_items, response_tools_from_request},
     ProxyError,
@@ -25,8 +27,12 @@ pub(super) fn prepare_bridge(
     request: &mut Value,
     admitted: &ZenAdmission,
     fixed_model: bool,
-) -> Result<(bool, usize, bool), ProxyError> {
-    let search = fixed_model && omit_optional_cached_search(request, admitted)?;
+) -> Result<(bool, usize, Option<OmittedSearch>), ProxyError> {
+    let search = if fixed_model {
+        omit_optional_search(request, admitted)?
+    } else {
+        None
+    };
     let omitted = scope_reasoning(request, admitted, fixed_model)?;
     let exec = normalize_exec_declaration(request, admitted)?;
     if exec {
@@ -53,52 +59,94 @@ fn search_reference(item: &Value) -> bool {
     })
 }
 
-// Codex 0.169 advertises cached search even on custom Responses providers.
-// Never emulate hosted search or discard a requirement, reference or history.
-fn omit_optional_cached_search(
+// Codex 0.177.4 promotes its default search declaration to live when the
+// sandbox is disabled. The mode describes permission to search, not a call.
+// Bind the nested turn to this request without inspecting workspace contents.
+// This is a wire compatibility check only, never an authorization signal.
+fn full_access_turn(request: &Value) -> bool {
+    #[derive(Deserialize)]
+    struct Turn<'a> {
+        request_kind: &'a str,
+        sandbox_mode: &'a str,
+        session_id: &'a str,
+        thread_id: &'a str,
+        turn_id: &'a str,
+    }
+
+    if request["tool_choice"] != "auto" || request["stream"] != true || request["store"] != false {
+        return false;
+    }
+    let meta = &request["client_metadata"];
+    let Some(raw) = meta["x-codex-turn-metadata"]
+        .as_str()
+        .filter(|s| s.len() <= 64 * 1024)
+    else {
+        return false;
+    };
+    let Ok(turn) = serde_json::from_str::<Turn<'_>>(raw) else {
+        return false;
+    };
+    turn.request_kind == "turn"
+        && turn.sandbox_mode == "danger-full-access"
+        && [
+            ("session_id", turn.session_id),
+            ("thread_id", turn.thread_id),
+            ("turn_id", turn.turn_id),
+        ]
+        .into_iter()
+        .all(|(key, id)| !id.trim().is_empty() && meta[key] == id)
+}
+
+// Never emulate hosted search or discard a selector, reference or history.
+// Codex 0.169's cached declaration also allows an implicit auto selector.
+fn omit_optional_search(
     request: &mut Value,
     admitted: &ZenAdmission,
-) -> Result<bool, ProxyError> {
+) -> Result<Option<OmittedSearch>, ProxyError> {
     if admitted.endpoint.wire() != ZenWire::Chat
         || request.get("tool_choice").is_some_and(|v| v != "auto")
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(tools) = request.get("tools").and_then(Value::as_array) else {
-        return Ok(false);
+        return Ok(None);
     };
-    let cached = json!({"type":"web_search", "external_web_access":false});
-    let mut matches = tools
+    let mut declarations = tools
         .iter()
         .enumerate()
-        .filter(|(_, tool)| **tool == cached);
-    let Some((index, _)) = matches.next() else {
-        return Ok(false);
+        .filter(|(_, t)| t["type"] == "web_search");
+    let Some((index, tool)) = declarations.next() else {
+        return Ok(None);
     };
-    if matches.next().is_some()
-        || !tools.iter().any(|t| {
-            matches!(t["type"].as_str(), Some("function" | "custom"))
-                && super::tool_name(t).is_some_and(|n| !n.is_empty())
-        })
-        || response_input_items(request).iter().any(|item| {
-            search_reference(item)
-                || item["content"]
-                    .as_array()
-                    .is_some_and(|parts| parts.iter().any(search_reference))
-        })
-    {
-        return Ok(false);
+    if declarations.next().is_some() || tool.as_object().is_none_or(|fields| fields.len() != 2) {
+        return Ok(None);
+    }
+    let omitted = match tool["external_web_access"].as_bool() {
+        Some(false) => OmittedSearch::Cached,
+        Some(true) if full_access_turn(request) => OmittedSearch::FullAccess,
+        _ => return Ok(None),
+    };
+    if !tools.iter().any(|t| {
+        matches!(t["type"].as_str(), Some("function" | "custom"))
+            && super::tool_name(t).is_some_and(|n| !n.is_empty())
+    }) || response_input_items(request).iter().any(|item| {
+        search_reference(item)
+            || item["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(search_reference))
+    }) {
+        return Ok(None);
     }
     if admitted.stale {
         return Err(catalog_unavailable());
     }
     if admitted.capabilities.tools != Some(true) {
-        return Ok(false);
+        return Ok(None);
     }
     request["tools"].as_array_mut().unwrap().remove(index);
     // All remaining declarations, including namespaces and history, still
     // pass the normal controls, identity and schema validation.
-    Ok(true)
+    Ok(Some(omitted))
 }
 
 fn reasoning_error(message: &str) -> ProxyError {

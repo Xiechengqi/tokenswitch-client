@@ -6,6 +6,58 @@ use crate::proxy::{
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Only inspect protocol discriminators. Function names, descriptions and
+// schemas can contain the same words and belong to the caller.
+pub(super) fn hosted_tool(kind: &str) -> Option<&'static str> {
+    match kind {
+        "web_search"
+        | "web_search_preview"
+        | "web_search_preview_2025_03_11"
+        | "web_search_2025_08_26" => Some("web_search"),
+        "web_fetch" => Some("web_fetch"),
+        "image_generation" => Some("image_generation"),
+        "file_search" => Some("file_search"),
+        "code_interpreter" => Some("code_interpreter"),
+        "code_execution" => Some("code_execution"),
+        "computer" => Some("computer"),
+        "computer_use_preview" => Some("computer_use_preview"),
+        "mcp" => Some("mcp"),
+        _ => None,
+    }
+}
+
+pub(super) fn unsupported_type(parameter: &str, kind: &str) -> ProxyError {
+    if let Some(name) = hosted_tool(kind) {
+        return parameter_error(
+            parameter,
+            &format!("cannot provide hosted {name} on this protocol"),
+        );
+    }
+    // Do not reflect arbitrary request strings in errors or audit logs.
+    let reason = match kind {
+        "tool_search" => "cannot map tool_search in this position on this protocol",
+        "namespace" => "cannot map a tool namespace in this position on this protocol",
+        "custom" => "cannot map a custom tool on this protocol",
+        "local_shell" => "cannot map native local_shell on this protocol",
+        "shell" => "cannot map native shell on this protocol",
+        "apply_patch" => "cannot map native apply_patch on this protocol",
+        _ => "does not support this tool type on this protocol",
+    };
+    parameter_error(parameter, reason)
+}
+
+// The shared bridge always returns execution=client. Require that contract
+// both when exposing discovery and when replaying calls or loading results.
+pub(super) fn require_client_search(item: &Value, parameter: &str) -> Result<(), ProxyError> {
+    if item["execution"] != "client" {
+        return Err(parameter_error(
+            parameter,
+            "requires explicit execution=\"client\" for tool_search and its history",
+        ));
+    }
+    Ok(())
+}
+
 fn entries(tool: &Value) -> &[Value] {
     if tool["type"] == "namespace" {
         tool.get("tools")

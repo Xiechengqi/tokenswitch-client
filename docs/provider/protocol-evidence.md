@@ -1,5 +1,19 @@
 # Protocol evidence policy
 
+## 2026-12-21 · Zen 的工具执行方和历史回放
+
+- Codex CLI 0.177.4 在同一自定义供应商的交互请求里带有 7 个函数、4 个命名空间和 1 个托管搜索声明，没有默认声明图片生成、文件搜索或代码解释器。Codex `8aedba0c` 的 `tools/src/tool_spec.rs` 和 `core/src/tools/handlers/tool_search_spec.rs` 显示，客户端工具发现声明使用 `execution="client"`。`protocol/src/models.rs` 在调用和结果中也要求执行方字段。图片扩展 `image_gen.imagegen` 有独立启用条件。
+- 在隔离网络用 Router、Client 和模拟 Zen 回放合成请求。修复前，Chat 转换将 `tool_search.execution="server"` 产生的调用标为客户端执行。没有当前工具声明的 `web_search_call`、`file_search_call`、`code_interpreter_call` 和 `image_generation_call` 虽返回 200，但其内容在出站请求中丢失。参考 `zen-gate` 的具名函数转换方式，Zen 在转换前校验协议类型和历史，并保留[已有的客户端工具和可选搜索适配](opencode-zen.md)。
+- 修复后分别经统一模型入口和直连 Share 验证同样的 40 组请求。每条路径的 8 组有效请求均完成，32 组不支持的声明、选择器和历史均返回 400，模拟上游生成次数为零。客户端搜索的执行方、可用函数与已完成的搜索结果保留。同名函数的参数和结果中含有工具类型字符串仍能往返。
+- 使用真实 Codex CLI 0.177.4、Router、Client 和 Bun 1.4.4 复核两条路径，均通过交互续聊、本地命令执行、结果回传以及全访问默认搜索、缓存搜索、禁用搜索三种设置的对照。模拟的上游 429 未被代理重试。上述验证使用模拟 Zen，没有实号推理或部署验收。
+
+## 2026-12-21 · Codex 全访问模式的默认搜索声明
+
+- 测试环境中的一次 Codex 0.177.4 会话通过 Router 模型入口请求 `deepseek-v4-pro`，Share 固定映射到 `deepseek-v4.1-flash-free`。请求在 Zen 的 Responses → Chat 工具校验阶段收到 HTTP 400。错误快照记录了返回值，未包含请求正文。
+- 用同版本同校验值的 CLI 和隔离回环服务复核。相同的普通文本任务在 `workspace-write` 下附带缓存搜索，在 `danger-full-access` 下默认声明实时搜索。禁用搜索时无此声明。全访问模式下显式开启实时搜索也产生相同声明，不能据此区分命令行选项。对应上游逻辑见 Codex `8aedba0c` 的 `core/src/config/mod.rs` 中的 `resolve_web_search_mode_for_turn` 和 `core/src/tools/hosted_spec.rs`。
+- 对照 `zen-gate`（`58fa1b7`）的 `internal/gateway/openai.go` 中的 `convertOpenAITools`，未命名的托管搜索声明没有对应的客户端函数。这里保留更严格的[适配条件](opencode-zen.md)。仅显式自动选择的全访问普通回合允许省略可选声明。工具强制选择、搜索历史、来源投影、额外限制与不匹配的回合信息均需明确拒绝。此适配不提供搜索结果，不改变身份、路由、配额或上游拒绝处理。
+- 用真实 Codex CLI 0.177.4、Router、Client 和 Bun 1.4.4 在隔离网络内连接模拟 Zen。旧版 Client 拒绝全访问主回合，独立的标题请求仍成功。修复后，统一模型入口与直连 Share 均通过交互式两轮续聊、`codex exec`、实际本地工具执行与结果回传。强制搜索、去掉回合元数据、在 `workspace-write` 显式要求实时搜索均返回 400，未发送生成请求。模拟上游限制返回 429，代理未重试。本次没有向真实 Zen 发起推理。
+
 ## 2026-12-20 · Zen 透传模式的手动连接测试
 
 - 在同一 Share 上，Claude 和 Codex 都启用了透传，均未指定测试模型。两个应用的模型目录可读取，Client 控制台与 Router 的手动测试各返回 HTTP 409。拒绝发生在 Router 准备请求时，尚未向上游发送推理。Share 合约 v14 允许缺省 `modelProbe`。

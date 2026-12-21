@@ -1,8 +1,8 @@
 //! Model/protocol-aware controls. Unrepresentable semantics fail before send;
 //! neither the generic bridges nor fingerprint shaping may silently weaken them.
 use super::{
-    catalog::ZenAdmission, catalog_unavailable, effort_suffix, FixedModel, RequestAdaptations,
-    ZenWire,
+    catalog::ZenAdmission, catalog_unavailable, effort_suffix, tool_validation, FixedModel,
+    RequestAdaptations, ZenWire,
 };
 use crate::proxy::{transforms::response_input_items, ProxyError, ProxyRoute};
 use serde_json::{json, Map, Value};
@@ -256,28 +256,28 @@ fn tools(request: &Value, route: ProxyRoute, admitted: &ZenAdmission) -> Result<
             && admitted.endpoint.wire() != ZenWire::Responses
             && matches!(kind, Some("custom" | "namespace" | "tool_search"));
         if !regular && !emulated {
-            if matches!(kind, Some("web_search" | "web_search_preview")) {
-                return Err(parameter_error(
-                    "tools",
-                    "cannot provide hosted web_search on this protocol",
-                ));
-            }
-            return Err(unsupported("hosted or native advanced tools"));
+            return Err(tool_validation::unsupported_type(
+                "tools",
+                kind.unwrap_or_default(),
+            ));
+        }
+        if kind == Some("tool_search") {
+            tool_validation::require_client_search(tool, "tools")?;
         }
         if tool["type"] == "namespace" {
             let children = tool.get("tools").or_else(|| tool.get("children"));
             let children = children
-                .filter(|v| v.is_array())
+                .and_then(Value::as_array)
                 .ok_or_else(|| unsupported("namespace tools"))?;
-            if children.as_array().unwrap().iter().any(|child| {
+            if let Some(child) = children.iter().find(|child| {
                 !matches!(
                     child.get("type").and_then(Value::as_str),
                     Some("function" | "custom")
                 )
             }) {
-                return Err(parameter_error(
+                return Err(tool_validation::unsupported_type(
                     "tools",
-                    "does not support a nested namespace or hosted tool",
+                    child["type"].as_str().unwrap_or_default(),
                 ));
             }
             tools(&json!({"tools":children}), route, admitted)?;
@@ -749,7 +749,7 @@ pub(super) fn translate(
             "none" => "none",
             "required" | "any" => "required",
             "function" | "tool" | "custom" => "tool",
-            _ => return Err(unsupported("tool_choice type")),
+            _ => return Err(tool_validation::unsupported_type("tool_choice", kind)),
         };
         if !caps.tool_choices.is_empty()
             && !caps
@@ -937,7 +937,10 @@ mod tests {
                 req.as_object_mut().unwrap().remove("tool_choice");
             }
             let prepared = prepare_fixed(&req, &model, "alias").unwrap();
-            assert!(prepared.adaptations.omitted_cached_search);
+            assert_eq!(
+                prepared.adaptations.omitted_search,
+                Some(super::super::OmittedSearch::Cached)
+            );
             let wire: Value = serde_json::from_slice(&prepared.body).unwrap();
             assert!(wire["tools"]
                 .as_array()
@@ -984,6 +987,295 @@ mod tests {
         assert_eq!(
             prepare_fixed(&base, &stale, "alias").unwrap_err().status,
             503
+        );
+    }
+
+    #[test]
+    fn zen_codex_01774_full_access_auto_search_requires_a_matching_turn() {
+        let model = admission(CatalogEndpoint::Chat);
+        let base = super::super::codex_full_access_request();
+        let prepared = prepare_fixed(&base, &model, "alias").unwrap();
+        assert_eq!(
+            prepared.adaptations.omitted_search,
+            Some(super::super::OmittedSearch::FullAccess)
+        );
+        let mut ordinary = base.clone();
+        ordinary["tools"].as_array_mut().unwrap().pop();
+        let expected = prepare_fixed(&ordinary, &model, "alias").unwrap();
+        assert_eq!(prepared.body, expected.body);
+        assert_eq!(prepared.client_tool_names, expected.client_tool_names);
+        let meta_key = "x-codex-turn-metadata";
+        let reject = |req: &Value| {
+            assert!(prepare_fixed(req, &model, "alias").is_err());
+        };
+        for key in ["session_id", "thread_id", "turn_id", meta_key] {
+            let mut req = base.clone();
+            req["client_metadata"][key] = json!("mismatch");
+            reject(&req);
+        }
+        let turn: Value =
+            serde_json::from_str(base["client_metadata"][meta_key].as_str().unwrap()).unwrap();
+        for (key, value) in [
+            ("request_kind", "compact"),
+            ("sandbox_mode", "workspace-write"),
+            ("sandbox_mode", "read-only"),
+            ("session_id", ""),
+        ] {
+            let mut req = base.clone();
+            let mut changed = turn.clone();
+            changed[key] = json!(value);
+            if key == "session_id" {
+                req["client_metadata"][key] = json!(value);
+            }
+            req["client_metadata"][meta_key] = json!(changed.to_string());
+            reject(&req);
+        }
+        let mut oversized = base.clone();
+        oversized["client_metadata"][meta_key] = json!(format!("{turn}{}", " ".repeat(64 * 1024)));
+        reject(&oversized);
+        let live = &base["tools"][1];
+        let local = &base["tools"][0];
+        for patch in [
+            json!({"client_metadata":null}),
+            json!({"stream":false}),
+            json!({"store":true}),
+            json!({"tools":[live]}),
+            json!({"tools":[live,local,live]}),
+            json!({"tools":[local,live,{"type":"web_search","external_web_access":false}]}),
+            json!({"tools":[local,{"type":"web_search","external_web_access":true,"filters":{}}]}),
+            json!({"tools":[local,{"type":"web_search","external_web_access":true,"indexed_web_access":true}]}),
+            json!({"tools":[local,{"type":"web_search","external_web_access":"true"}]}),
+            json!({"tool_choice":"required"}),
+            json!({"tool_choice":{"type":"web_search"}}),
+            json!({"input":[{"type":"web_search_call","id":"ws_1"}]}),
+            json!({"input":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"x","annotations":[{"type":"url_citation"}]}]}]}),
+            json!({"include":["web_search_call.action.sources"]}),
+        ] {
+            let mut req = base.clone();
+            req.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            reject(&req);
+        }
+        let mut implicit = base.clone();
+        implicit.as_object_mut().unwrap().remove("tool_choice");
+        reject(&implicit);
+        assert!(prepare_for_model(&base, ProxyRoute::CodexResponses, &model).is_err());
+        for endpoint in [CatalogEndpoint::Messages, CatalogEndpoint::Responses] {
+            assert!(prepare_fixed(&base, &admission(endpoint), "alias").is_err());
+        }
+        let mut unsupported = admission(CatalogEndpoint::Chat);
+        unsupported.capabilities.tools = None;
+        assert!(prepare_fixed(&base, &unsupported, "alias").is_err());
+        let mut stale = model;
+        stale.stale = true;
+        assert_eq!(
+            prepare_fixed(&base, &stale, "alias").unwrap_err().status,
+            503
+        );
+    }
+
+    #[test]
+    fn zen_hosted_controls_reject_declarations_and_selectors_without_echoing_payloads() {
+        let model = admission(CatalogEndpoint::Chat);
+        for kind in [
+            "web_search",
+            "image_generation",
+            "file_search",
+            "code_interpreter",
+            "computer_use_preview",
+            "mcp",
+        ] {
+            let hosted = json!({"type":kind,"name":"private-marker","extra":"private-marker"});
+            for (parameter, patch) in [
+                ("tools", json!({"tools":[hosted]})),
+                ("tool_choice", json!({"tool_choice":hosted})),
+                (
+                    "tools",
+                    json!({"tools":[{"type":"namespace","name":"box","tools":[hosted]}]}),
+                ),
+                (
+                    "tools",
+                    json!({"input":[{"type":"additional_tools","role":"developer","tools":[hosted]}]}),
+                ),
+                (
+                    "tools",
+                    json!({"input":[{"type":"tool_search_output","execution":"client","tools":[hosted]}]}),
+                ),
+            ] {
+                let mut request = json!({"model":"test-free","input":"hello"});
+                request
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(patch.as_object().unwrap().clone());
+                let error = prepare_fixed(&request, &model, "alias").unwrap_err();
+                assert_eq!(error.status, 400);
+                assert_eq!(error.error_param(), Some(parameter));
+                assert!(error.message.contains(kind), "{error}");
+                assert!(!error.message.contains("private-marker"));
+            }
+        }
+        let mut req = super::super::codex_full_access_request();
+        req["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"image_generation","action":"edit"}));
+        assert!(prepare_fixed(&req, &model, "alias")
+            .unwrap_err()
+            .message
+            .contains("image_generation"));
+        req["tools"] = json!([{"type":"private-marker"}]);
+        let error = prepare_fixed(&req, &model, "alias").unwrap_err();
+        assert_eq!(error.error_param(), Some("tools"));
+        assert!(!error.message.contains("private-marker"));
+    }
+
+    #[test]
+    fn zen_tool_search_requires_client_execution_in_declarations_calls_and_results() {
+        let request = json!({
+            "model":"test-free","tools":[{"type":"tool_search","execution":"client"}],
+            "input":[
+                {"type":"tool_search_call","execution":"client","call_id":"s1","arguments":{"query":"lookup"}},
+                {"type":"tool_search_output","execution":"client","call_id":"s1","status":"completed",
+                 "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]},
+                {"type":"message","role":"user","content":"continue"}
+            ]
+        });
+        for endpoint in [CatalogEndpoint::Chat, CatalogEndpoint::Messages] {
+            let model = admission(endpoint);
+            let prepared = prepare_fixed(&request, &model, "alias").unwrap();
+            assert!(prepared.client_tool_names.contains("lookup"));
+            assert!(prepared.client_tool_names.contains("tool_search"));
+            if endpoint == CatalogEndpoint::Chat {
+                let payload = json!({"id":"msg","choices":[{"finish_reason":"tool_calls",
+                    "message":{"role":"assistant","tool_calls":[{"id":"next","type":"function",
+                        "function":{"name":"tool_search","arguments":"{}"}}]}}]});
+                let response = super::super::convert_response(
+                    &payload,
+                    prepared.wire,
+                    ProxyRoute::CodexResponses,
+                    &prepared.response_tools,
+                )
+                .unwrap();
+                let call = response["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["type"] == "tool_search_call")
+                    .unwrap();
+                assert_eq!(call["call_id"], "next");
+                assert_eq!(call["execution"], "client");
+            }
+            for (path, parameter) in [
+                ("/tools/0", "tools"),
+                ("/input/0", "input"),
+                ("/input/1", "input"),
+            ] {
+                for execution in [
+                    None,
+                    Some(json!("server")),
+                    Some(json!(null)),
+                    Some(json!(true)),
+                    Some(json!("client ")),
+                ] {
+                    let mut bad = request.clone();
+                    let item = bad.pointer_mut(path).unwrap().as_object_mut().unwrap();
+                    item.remove("execution");
+                    if let Some(v) = execution {
+                        item.insert("execution".into(), v);
+                    }
+                    let error =
+                        prepare_for_model(&bad, ProxyRoute::CodexResponses, &model).unwrap_err();
+                    assert_eq!(error.error_param(), Some(parameter), "{path}: {error}");
+                    assert!(error.message.contains("tool_search"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zen_cannot_drop_hosted_history_with_or_without_active_tools() {
+        for endpoint in [
+            CatalogEndpoint::Chat,
+            CatalogEndpoint::Messages,
+            CatalogEndpoint::Responses,
+        ] {
+            let model = admission(endpoint);
+            for kind in [
+                "web_search_call",
+                "file_search_call",
+                "image_generation_call",
+                "code_interpreter_call",
+                "computer_call_output",
+                "mcp_call",
+                "mcp_list_tools",
+                "mcp_approval_response",
+                "unknown_private_call",
+            ] {
+                let item = json!({"type":kind,"id":"private-marker","result":"private-marker"});
+                for input in [json!([item,{"role":"user","content":"continue"}]), item] {
+                    let req = json!({"model":"test-free","input":input});
+                    let error =
+                        prepare_for_model(&req, ProxyRoute::CodexResponses, &model).unwrap_err();
+                    assert_eq!(error.error_param(), Some("input"), "{kind}: {error}");
+                    assert!(!error.message.contains("private"));
+                    let mut with_tools = super::super::codex_full_access_request();
+                    with_tools["input"] = input;
+                    assert!(prepare_fixed(&with_tools, &model, "alias").is_err());
+                }
+            }
+        }
+        for part in [
+            json!({"type":"file_search_call"}),
+            json!({"type":"output_text","text":"x",
+            "annotations":[{"type":"url_citation"}]}),
+        ] {
+            let req = json!({"model":"test-free","input":[{"type":"message","role":"assistant","content":[part]}]});
+            assert_eq!(
+                prepare_fixed(&req, &admission(CatalogEndpoint::Chat), "alias")
+                    .unwrap_err()
+                    .error_param(),
+                Some("input")
+            );
+        }
+    }
+
+    #[test]
+    fn zen_keeps_same_named_functions_and_opaque_tool_payloads() {
+        let mut req = super::super::codex_full_access_request();
+        let kinds = [
+            "file_search",
+            "image_generation",
+            "code_interpreter",
+            "web_search",
+            "exec_command",
+            "view_image",
+        ];
+        for kind in kinds {
+            req["tools"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"function","name":kind,
+                "parameters":{"type":"object","properties":{"execution":{"type":"string"}}}}));
+        }
+        let opaque =
+            json!({"type":"image_generation_call","execution":"server","value":"retained-marker"})
+                .to_string();
+        req["input"] = json!([
+            {"type":"function_call","call_id":"c1","name":"file_search","arguments":opaque},
+            {"type":"function_call_output","call_id":"c1","output":opaque},
+            {"type":"message","role":"user","content":"continue"}
+        ]);
+        let prepared = prepare_fixed(&req, &admission(CatalogEndpoint::Chat), "alias").unwrap();
+        for kind in kinds {
+            assert!(prepared.client_tool_names.contains(kind));
+        }
+        assert_eq!(
+            String::from_utf8(prepared.body)
+                .unwrap()
+                .matches("retained-marker")
+                .count(),
+            2
         );
     }
 

@@ -280,14 +280,12 @@ async fn forward_opencode_zen_inner(
     )
     .await;
     *logged = true;
-    let adaptation = if prepared.adaptations.omitted_cached_search {
-        Some("cached_search_unavailable")
-    } else if prepared.adaptations.omitted_updates {
-        Some("native_updates_unavailable")
-    } else if prepared.adaptations.adaptive {
-        Some("adaptive_effort")
-    } else {
-        None
+    let adaptation = match prepared.adaptations.omitted_search {
+        Some(zen::OmittedSearch::Cached) => Some("cached_search_unavailable"),
+        Some(zen::OmittedSearch::FullAccess) => Some("live_search_unavailable"),
+        None if prepared.adaptations.omitted_updates => Some("native_updates_unavailable"),
+        None if prepared.adaptations.adaptive => Some("adaptive_effort"),
+        None => None,
     };
     if let Some(reason) = adaptation {
         let mut event = AuditEvent::new("inference.controls.adapted");

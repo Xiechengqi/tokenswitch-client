@@ -874,7 +874,10 @@ async fn opencode_zen_codex_cli_envelope_uses_formal_forwarder_on_all_wires_and_
     use super::super::opencode_zen as zen;
     let _lock = zen::CATALOG_TEST_LOCK.lock().await;
     for model in ["chat-free", "muse-spark-free", "union-alpha"] {
-        for stream in [false, true] {
+        for (stream, full_access) in [(false, false), (true, false), (true, true)] {
+            if full_access && model != "chat-free" {
+                continue;
+            }
             let state = forwarder_test_state("zen-codex-cli-envelope");
             state.audit_log().set_enabled(true);
             state.register_audit_request("zen-receipt");
@@ -906,9 +909,13 @@ async fn opencode_zen_codex_cli_envelope_uses_formal_forwarder_on_all_wires_and_
             let server = tokio::spawn(async move {
                 axum::serve(listener, router).await.unwrap();
             });
-            let mut request: Value = serde_json::from_str(zen::CODEX_CLI_FIXTURE).unwrap();
+            let mut request: Value = if full_access {
+                zen::codex_full_access_request()
+            } else {
+                serde_json::from_str(zen::CODEX_CLI_FIXTURE).unwrap()
+            };
             request["stream"] = json!(stream);
-            if model == "chat-free" {
+            if model == "chat-free" && !full_access {
                 request["tools"]
                     .as_array_mut()
                     .unwrap()
@@ -936,7 +943,11 @@ async fn opencode_zen_codex_cli_envelope_uses_formal_forwarder_on_all_wires_and_
             assert_zen_control_audit(
                 &state,
                 "zen-receipt",
-                (model == "chat-free").then_some("cached_search_unavailable"),
+                if full_access {
+                    Some("live_search_unavailable")
+                } else {
+                    (model == "chat-free").then_some("cached_search_unavailable")
+                },
             );
             if stream {
                 assert!(text.contains("response.completed"));
@@ -1038,6 +1049,49 @@ async fn opencode_zen_fixed_models_choose_upstream_wire_before_conversion() {
             server.abort();
         }
     }
+}
+
+#[tokio::test]
+async fn opencode_zen_rejects_hosted_tools_and_history_before_generation() {
+    use super::super::opencode_zen as zen;
+    let _lock = zen::CATALOG_TEST_LOCK.lock().await;
+    for (param, body) in [
+        (
+            "tools",
+            json!({"model":"chat-free","input":"hello","tools":[{"type":"tool_search","execution":"server"}]}),
+        ),
+        (
+            "input",
+            json!({"model":"chat-free","input":[{"type":"code_interpreter_call","code":"private-marker"},{"role":"user","content":"continue"}]}),
+        ),
+        (
+            "tool_choice",
+            json!({"model":"chat-free","input":"hello","tool_choice":{"type":"image_generation"}}),
+        ),
+    ] {
+        let state = forwarder_test_state("zen-hosted-preflight");
+        state.register_audit_request("zen-receipt");
+        let mut options = zen_test_options(&state, body).await;
+        options.route = ProxyRoute::CodexResponses;
+        let error = forward_opencode_zen_at(options, "http://127.0.0.1:9")
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(!error.retryable());
+        assert_eq!(error.error_param(), Some(param), "{error}");
+        assert!(!error.client_message().contains("private-marker"));
+        assert_eq!(
+            state
+                .take_audit_request_details("zen-receipt")
+                .upstream_status,
+            None
+        );
+        let usage = state.usage_snapshot().await;
+        let log = usage.request_detail("zen-receipt").unwrap();
+        assert_eq!(log.usage_state, UsageState::NotApplicable);
+        assert_eq!(log.failure_kind.as_deref(), Some("zen_preflight_rejected"));
+    }
+    zen::clear_catalog();
 }
 
 #[tokio::test]

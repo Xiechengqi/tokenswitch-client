@@ -956,6 +956,7 @@ impl ProxyError {
                 "output_config.effort",
             ),
             ("unsupported parameter `tools`", "tools"),
+            ("unsupported parameter `input`: OpenCode Zen ", "input"),
             ("unsupported parameter `tool_choice`", "tool_choice"),
             ("unsupported parameter `tools.strict`", "tools.strict"),
             ("unsupported parameter `reasoning`", "reasoning"),

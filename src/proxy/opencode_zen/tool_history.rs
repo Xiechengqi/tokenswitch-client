@@ -1,5 +1,5 @@
 //! Validate only protocol-owned tool positions. Never interpret tool payloads as messages.
-use super::controls::parameter_error;
+use super::{controls::parameter_error, tool_validation};
 use crate::proxy::{transforms::response_input_items, ProxyError, ProxyRoute};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,6 +101,49 @@ pub(super) fn order_claude_results(request: &mut Value) {
     }
 }
 
+// Generic Responses bridges can turn unrecognized items into empty messages
+// or omit them. Only inspect actual history positions, never tool payloads.
+fn check_history_part(item: &Value, path: &str) -> Result<(), ProxyError> {
+    let kind = item["type"].as_str().unwrap_or_default();
+    let base = ["_call_output", "_call", "_tool_result", "_result"]
+        .into_iter()
+        .find_map(|suffix| kind.strip_suffix(suffix))
+        .unwrap_or(kind);
+    let hosted = match base {
+        "mcp_list_tools" | "mcp_approval_request" | "mcp_approval_response" => Some("mcp"),
+        _ => tool_validation::hosted_tool(base),
+    };
+    if let Some(name) = hosted {
+        return Err(parameter_error(
+            "input",
+            &format!("cannot replay hosted {name} history at {path}"),
+        ));
+    }
+    if kind.ends_with("_call") || kind.ends_with("_call_output") {
+        return Err(parameter_error(
+            "input",
+            &format!("cannot replay this tool call or result at {path}"),
+        ));
+    }
+    let citation = |part: &Value| {
+        matches!(
+            part["type"].as_str(),
+            Some("url_citation" | "file_citation" | "container_file_citation" | "file_path")
+        )
+    };
+    if citation(item)
+        || item["annotations"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(citation))
+    {
+        return Err(parameter_error(
+            "input",
+            &format!("cannot preserve hosted tool citations at {path}"),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate(request: &Value, route: ProxyRoute) -> Result<(), ProxyError> {
     let mut pairs = Pairs::default();
     if route == ProxyRoute::CodexResponses {
@@ -128,8 +171,14 @@ pub(super) fn validate(request: &Value, route: ProxyRoute) -> Result<(), ProxyEr
                     };
                     pairs.call(&item["call_id"], kind, path)?;
                 }
-                Some("tool_search_call") => pairs.call(&item["call_id"], "search", path)?,
-                Some("tool_search_output") => pairs.result(&item["call_id"], "search", &path)?,
+                Some("tool_search_call") => {
+                    tool_validation::require_client_search(item, "input")?;
+                    pairs.call(&item["call_id"], "search", path)?;
+                }
+                Some("tool_search_output") => {
+                    tool_validation::require_client_search(item, "input")?;
+                    pairs.result(&item["call_id"], "search", &path)?;
+                }
                 Some("function_call_output" | "custom_tool_call_output") => {
                     if item["output"].is_null() {
                         return Err(parameter_error(&path, "requires a tool result"));
@@ -144,8 +193,17 @@ pub(super) fn validate(request: &Value, route: ProxyRoute) -> Result<(), ProxyEr
                         &path,
                     )?;
                 }
-                _ if item["role"] == "user" => pairs.finish()?,
-                _ => {}
+                _ => {
+                    check_history_part(item, &path)?;
+                    if item.get("type").is_none() || item["type"] == "message" {
+                        for part in item["content"].as_array().into_iter().flatten() {
+                            check_history_part(part, &path)?;
+                        }
+                    }
+                    if item["role"] == "user" {
+                        pairs.finish()?;
+                    }
+                }
             }
         }
     } else {

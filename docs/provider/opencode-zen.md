@@ -35,7 +35,13 @@ PNG 成功记录按基础模型、上游端点及当前协议版本在本机内�
 
 Codex CLI 的 Responses 客户端封装与生成控制分别处理。`client_metadata` 只接受字符串值对象或 null，作为会话和窗口记账信息在出站前移除。`reasoning.summary=auto` 与 `text.verbosity=medium` 兼容上游默认行为。`include=["reasoning.encrypted_content"]` 是可选输出投影，仅在原生 Responses 保留。原生 Responses 在新鲜推理声明下保留 summary。显式推理摘要、JSON Schema 与 strict 工具按实际协议和模型能力校验。
 
-本通道不提供托管 Web 搜索。Codex CLI 0.169.0 会默认附带顶层 `{"type":"web_search","external_web_access":false}`。仅当固定模型走 Chat、新鲜目录明确支持工具、选择方式为缺省或 `auto`、另有有效客户端工具、无搜索依赖时，Server 才会省略唯一一条这样的声明并记录 `cached_search_unavailable`。同名普通函数、命名空间、工具调用 ID 和结果保留。单独搜索、强制选择、实时搜索、额外选项、嵌套声明和搜索历史仍拒绝。
+本通道不提供托管 Web 搜索。Codex CLI 0.169.0 会默认附带顶层 `{"type":"web_search","external_web_access":false}`。仅当固定模型走 Chat、新鲜目录明确支持工具、选择方式为缺省或 `auto`、另有有效客户端工具、无搜索依赖时，Server 才会省略唯一一条这样的声明并记录 `cached_search_unavailable`。同名普通函数、命名空间、工具调用 ID 和结果保留。单独搜索、强制选择、额外选项、嵌套声明和搜索历史仍拒绝。
+
+Codex CLI 0.177.4 在 `danger-full-access` 下可能默认发送 `{"type":"web_search","external_web_access":true}`。除上述固定 Chat 模型、工具和历史条件外，仅在流式 Responses 请求显式使用 `tool_choice="auto"` 和 `store=false`，且 Codex 普通回合元数据注明该权限模式、会话与线程及回合标识均匹配时，才省略这条可选声明并记录 `live_search_unavailable`。其他实时搜索仍拒绝。元数据仅用于识别请求格式，不能授予权限。相同权限模式下，显式开启实时搜索和默认设置可能生成完全相同的声明。此时模型仍无法使用托管搜索，需要搜索结果的任务应选择支持该能力的供应商。
+
+Codex 的 `tool_search` 用于发现延迟加载的客户端工具。Zen 转换到 Chat 或 Messages 时，声明、`tool_search_call` 和 `tool_search_output` 都必须明确指定 `execution="client"`。服务端执行、缺失或无效的执行方在发送推理请求前返回 400。已完成的客户端搜索结果仍可加载函数，调用和结果按 ID 配对。
+
+Zen 不提供 `image_generation`、`file_search`、`code_interpreter`、托管计算机操作或远程 MCP。声明或强制选择这些工具、携带无法回放的托管调用历史或引用时，Client 返回 400 并标明出错的参数。工具判断只读取协议字段。与托管工具同名的本地函数、函数参数、工具结果和普通文本保留。图片输入仍按模型的视觉能力独立校验。
 
 卡片的 curl 检测仅检查模型连通性。推荐的 Codex 连接使用顶层 `web_search="disabled"`。自定义 Provider 的 `model_catalog_url` 指向同一个 Share 的 `/v1/models`，Codex 追加 `client_version` 后读取原生清单。默认正档位与该 Share 的 `codexCli.models` 一致，上下文和输出上限按当前模型的目录声明发布。元数据回退预警可以和后续请求成功或失败同时出现。
 

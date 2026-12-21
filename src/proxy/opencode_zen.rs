@@ -29,6 +29,25 @@ const CLI_SYSTEM: &str = include_str!("opencode_zen/system-1.19.5.txt");
 pub(in crate::proxy) const CODEX_CLI_FIXTURE: &str =
     include_str!("opencode_zen/codex-0.169-request.json");
 
+// Reduced Codex 0.177.4 turn. Keep all identifiers and function schemas synthetic.
+#[cfg(test)]
+pub(in crate::proxy) fn codex_full_access_request() -> Value {
+    let mut body: Value = serde_json::from_str(CODEX_CLI_FIXTURE).unwrap();
+    let meta = &mut body["client_metadata"];
+    meta["x-codex-turn-metadata"] = Value::String(serde_json::json!({
+        "request_kind":"turn", "sandbox_mode":"danger-full-access",
+        "session_id":meta["session_id"], "turn_id":meta["turn_id"], "thread_id":meta["thread_id"],
+        "workspaces":[{"path":"/synthetic/private-workspace"}]
+    }).to_string());
+    body["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "type":"web_search", "external_web_access":true
+        }));
+    body
+}
+
 #[cfg(test)]
 pub(in crate::proxy) const CODEX_LITE_FIXTURE: &str =
     include_str!("opencode_zen/codex-0.170-request.json");
@@ -768,13 +787,19 @@ pub struct PreparedUpstream {
     continuation: Option<Value>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OmittedSearch {
+    Cached,
+    FullAccess,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct RequestAdaptations {
     pub(super) requested_effort: Option<String>,
     pub(super) effective_effort: Option<String>,
     pub(super) defaulted_verbosity: bool,
     pub(super) omitted_plain_reasoning: usize,
-    pub(super) omitted_cached_search: bool,
+    pub(super) omitted_search: Option<OmittedSearch>,
     pub(super) adaptive: bool,
     pub(super) omitted_updates: bool,
 }
@@ -987,15 +1012,15 @@ fn prepare_for_route_inner(
     // Controls are handled by this driver. In particular, a generic bridge
     // must not turn structured output into an extra prompt instruction.
     let mut bridge_request = requested.clone();
-    let (codex_exec, omitted_plain_reasoning, omitted_cached_search) = match (route, admitted) {
+    let (codex_exec, omitted_plain_reasoning, omitted_search) = match (route, admitted) {
         (super::ProxyRoute::ClaudeMessages, Some(admitted)) => {
             claude::prepare_bridge(&mut bridge_request, admitted)?;
-            (false, 0, false)
+            (false, 0, None)
         }
         (super::ProxyRoute::CodexResponses, Some(admitted)) => {
             codex::prepare_bridge(&mut bridge_request, admitted, fixed_model.is_some())?
         }
-        _ => (false, 0, false),
+        _ => (false, 0, None),
     };
     let control_source = if route == super::ProxyRoute::CodexResponses {
         &bridge_request
@@ -1083,7 +1108,7 @@ fn prepare_for_route_inner(
         RequestAdaptations::default()
     };
     adaptations.omitted_plain_reasoning = omitted_plain_reasoning;
-    adaptations.omitted_cached_search = omitted_cached_search;
+    adaptations.omitted_search = omitted_search;
     let exec = if codex_exec {
         let name = response_tools
             .chat_name_for_response_function(codex::EXEC_NAME, Some(codex::EXEC_NAMESPACE));
