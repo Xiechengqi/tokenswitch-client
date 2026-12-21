@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use crate::domain::accounts::buddy_quota::codebuddy_billing_timestamp_ms;
+use chrono::{DateTime, TimeZone, Utc};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1144,32 +1145,6 @@ fn codebuddy_optional_bounded_string(
         ));
     }
     Ok(Some(value.to_string()))
-}
-
-fn codebuddy_billing_timestamp_ms(value: &str) -> Option<i64> {
-    let value = value.trim();
-    if let Ok(number) = value.parse::<i64>() {
-        if number < 0 {
-            return None;
-        }
-        return Some(if number < 10_000_000_000 {
-            number.saturating_mul(1_000)
-        } else {
-            number
-        });
-    }
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|value| value.timestamp_millis())
-        .or_else(|| {
-            NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
-                .ok()
-                .and_then(|value| {
-                    chrono::TimeZone::from_local_datetime(&chrono_tz::Asia::Shanghai, &value)
-                        .single()
-                })
-                .map(|value| value.timestamp_millis())
-        })
 }
 
 async fn refresh_trae_quota(
@@ -6623,7 +6598,10 @@ mod tests {
         use crate::clients::oauth::codebuddy::CodeBuddyBillingResources;
 
         for product in [ProviderType::CodeBuddyOAuth, ProviderType::WorkBuddyOAuth] {
-            let account = imported_account(product, json!({}));
+            let account = crate::domain::accounts::buddy_quota::test_buddy_account(
+                product,
+                crate::domain::codebuddy::CodeBuddySite::Intl,
+            );
             let quota = parse_codebuddy_quota_update(
                 &account,
                 &CodeBuddyBillingResources::Modern {
@@ -6664,6 +6642,14 @@ mod tests {
                 assert_eq!(tier.used, Some(0.0));
                 assert_eq!(tier.unit.as_deref(), Some("credits"));
                 assert_eq!(tier.resets_at, codebuddy_billing_timestamp_ms(end));
+                let boundary = crate::domain::accounts::buddy_quota::buddy_credit_boundary(
+                    &account, &quota, tier, None,
+                );
+                if product == ProviderType::CodeBuddyOAuth && label == "Free Plan Subscription" {
+                    assert_eq!(boundary.unwrap().at, "2026-11-30T16:00:00Z");
+                } else {
+                    assert!(boundary.is_none());
+                }
             }
             let projection = quota.extra_usage.unwrap();
             let packages = projection["codeBuddyBilling"]["packages"]

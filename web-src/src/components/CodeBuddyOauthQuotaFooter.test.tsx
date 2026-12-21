@@ -222,3 +222,50 @@ it("keeps official usage and refresh when WorkBuddy has only spent credits", asy
     expect(view.container.querySelector("button")?.disabled).toBe(false);
   } finally { await view.close(); }
 });
+
+it("shows the Beijing monthly boundary without treating the grant as expired or refreshing it", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-31T15:59:59Z"));
+  await i18n.changeLanguage("zh");
+  mocks.quota!.providerUsage = undefined;
+  const tier = mocks.quota!.tiers[0];
+  Object.assign(tier, {
+    label: "Free Plan Subscription", used: 1.44, limit: 100,
+    expiresAt: "2035-02-04T09:36:55Z", resetsAt: "2026-12-31T15:59:59Z",
+    buddyCreditBoundary: { kind: "reset", at: "2026-12-31T16:00:00Z" },
+  });
+  const view = await render("codebuddy_oauth");
+  try {
+    expect(view.container.textContent).toContain("下次重置 1m");
+    expect(view.container.querySelector("span[title]")!.getAttribute("title")).toMatch(
+      /本期截至 2026-12-31 23:59:59.*下次重置 2027-01-01 00:00:00.*权益到期 2035-02-04 17:36:55.*北京时间/);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(view.container.textContent).toContain("本期已结束，等待额度刷新");
+    expect(view.container.textContent).not.toContain("最近到期");
+    const previous = view.container.querySelector("span[title]")!.getAttribute("title");
+    expect(previous).toMatch(/上次采集.*原定重置 2027-01-01 00:00:00/);
+    expect(previous).not.toContain("下次重置");
+    expect(tier.used).toBe(1.44);
+    expect(mocks.refetch).not.toHaveBeenCalled();
+  } finally { await view.close(); }
+});
+
+it("keeps estimates explicit and prioritizes an earlier bonus deadline", async () => {
+  vi.mocked(Date.now).mockReturnValue(Date.parse("2026-12-21T02:32:43Z"));
+  const tier = mocks.quota!.tiers[0];
+  tier.label = "Free Plan Subscription";
+  tier.resetsAt = null;
+  tier.expiresAt = "2035-02-04T09:36:55Z";
+  tier.buddyCreditBoundary = { kind: "estimated_reset", at: "2026-12-31T16:00:00Z" };
+  const view = await render("codebuddy_oauth");
+  try {
+    expect(view.container.textContent).toContain("Estimated reset 10d13h");
+  } finally { await view.close(); }
+  mocks.quota!.tiers.push({ name: "codebuddy_package_1", label: "Bonus Pack", limit: 250, used: 0, utilization: 0,
+    unit: "credits", resetsAt: null, expiresAt: "2026-12-22T02:32:43Z" });
+  const mixed = await render("codebuddy_oauth");
+  try {
+    expect(mixed.container.textContent).toContain("Next expiry 1d0h");
+    expect(mixed.container.textContent).not.toContain("Estimated reset");
+  } finally { await mixed.close(); }
+});

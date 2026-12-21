@@ -6,8 +6,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::domain::accounts::buddy_quota::{
-    buddy_official_usage_summary_at, buddy_package_expires_at, buddy_package_label,
-    BuddyOfficialUsageSummary,
+    buddy_credit_boundary, buddy_official_usage_summary_at, buddy_package_expires_at,
+    buddy_package_label, BuddyCreditBoundary, BuddyOfficialUsageSummary,
 };
 use crate::domain::accounts::claude_quota::{
     project_account_quota_presentation, projected_quota_queried_at, AccountQuotaTierHint,
@@ -759,6 +759,8 @@ pub struct ShareUpstreamQuotaTier {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buddy_credit_boundary: Option<BuddyCreditBoundary>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2128,6 +2130,7 @@ fn upstream_quota_from_account_at(
                 account.subscription_level.as_deref(),
             )
         });
+    let queried_at = projected_quota_queried_at(&quota, account.quota_refreshed_at);
     Some(ShareUpstreamQuota {
         status: if quota.success {
             "ok".to_string()
@@ -2136,7 +2139,7 @@ fn upstream_quota_from_account_at(
         },
         plan,
         activity_cost: None,
-        queried_at: projected_quota_queried_at(&quota, account.quota_refreshed_at),
+        queried_at,
         subscription_period_end,
         plan_period_end_at: crate::domain::devin::plan_period_end_at(account).map(str::to_owned),
         availability: Some(availability),
@@ -2156,6 +2159,8 @@ fn upstream_quota_from_account_at(
                 if let Some(label) = buddy_package_label(account, tier) {
                     projected.label = label;
                 }
+                projected.buddy_credit_boundary =
+                    buddy_credit_boundary(account, &quota, tier, queried_at);
                 projected.expires_at =
                     buddy_package_expires_at(account, tier).and_then(unix_ms_to_rfc3339);
                 projected
@@ -2196,6 +2201,7 @@ fn share_upstream_quota_tier_from_account(tier: &AccountQuotaTier) -> ShareUpstr
         relative_weekly_capacity: tier.relative_weekly_capacity,
         source: tier.source.clone(),
         expires_at: None,
+        buddy_credit_boundary: None,
     }
 }
 
@@ -3346,6 +3352,22 @@ mod tests {
 
         assert_eq!(quota.tiers[0].label, "5h");
         assert_eq!(quota.tiers[0].utilization, 1.0);
+    }
+
+    #[test]
+    fn buddy_credit_boundary_golden_projection_is_independent_of_publish_time() {
+        let a = crate::domain::accounts::buddy_quota::intl_monthly_account();
+        let share = test_share(ProviderType::CodeBuddyOAuth, None);
+        let expected: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/buddy-credit-boundary-v1.json"
+        ))
+        .unwrap();
+        for now in [1797820186598, 1798732800000] {
+            let q = upstream_quota_from_account_at(&a, &share, now).unwrap();
+            // Compare both documents as a wire reader sees them, including fractional credits.
+            let received: Value = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+            assert_eq!(received, expected);
+        }
     }
 
     #[test]

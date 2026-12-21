@@ -197,6 +197,9 @@ fn subscription_quota_from_parts(
                 if let Some(at) = crate::domain::accounts::buddy_quota::buddy_package_expires_at_from_quota(account, quota, tier) {
                     projected["expiresAt"] = resets_at_for_ui(Some(at));
                 }
+                if let Some(boundary) = quota.and_then(|q| crate::domain::accounts::buddy_quota::buddy_credit_boundary(account, q, tier, queried_at)) {
+                    projected["buddyCreditBoundary"] = json!(boundary);
+                }
                 projected
             })
             .collect::<Vec<_>>(),
@@ -695,6 +698,20 @@ mod tests {
             "safe-id"
         );
         assert_eq!(quota["extraUsage"], Value::Null);
+    }
+
+    #[test]
+    fn buddy_subscription_boundary_keeps_original_dates_and_hides_product_code() {
+        let a = crate::domain::accounts::buddy_quota::intl_monthly_account();
+        let quota = subscription_quota_from_account(&a, "codebuddy_oauth");
+        let tier = &quota["tiers"][0];
+        assert_eq!(
+            tier["buddyCreditBoundary"],
+            json!({"kind":"reset","at":"2026-12-31T16:00:00Z"})
+        );
+        assert_eq!(tier["resetsAt"], "2026-12-31T15:59:59+00:00");
+        assert_eq!(tier["expiresAt"], "2035-02-04T09:36:55+00:00");
+        assert!(!quota.to_string().contains("TCACA"));
     }
 
     #[test]

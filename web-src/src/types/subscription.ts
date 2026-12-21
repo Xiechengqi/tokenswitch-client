@@ -6,6 +6,10 @@ export interface QuotaTier {
   label?: string | null;
   utilization: number; // 0-100
   resetsAt: string | null;
+  buddyCreditBoundary?: {
+    kind: "reset" | "cycle_end" | "estimated_reset";
+    at: string;
+  };
   expiresAt?: string | null;
   used?: number | null;
   limit?: number | null;

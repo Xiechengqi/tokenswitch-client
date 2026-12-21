@@ -136,9 +136,16 @@ descriptor 或市场最低版本。Server 在 Buddy quota 输出独立的 `provi
 汇总仅含状态、来源、账号口径、时区、采集时间、至多 31 日的日期范围、今日/7日/本月/范围总
 credits 和范围请求数。缺失或畸形数据降为 unavailable，不填零；请求/模型明细、prompt、
 账号标识和原始错误留在 Server 管理边界。默认卡片显示各资源包已用/总额及简短倒计时，
-随后同一段文字显示今日/本月官方 credits，不固定换行。倒计时优先取 `resetsAt`，缺失才取
-`expiresAt`，无有效未来时间则省略。采集时间、完整期限、7 日用量和请求范围保留在线格式中，
-不在卡片展开。
+随后同一段文字显示今日/本月官方 credits，不固定换行。真实失效来自 `expiresAt`，周期原始值保留在
+`resetsAt`。采集时间、完整期限、7 日用量和请求范围保留在线格式中。
+
+当 reader ≥ 7 且同时协商 `buddyQuotaPresentationV1`、`buddyCreditBoundaryV1` 时，
+国际 CodeBuddy 月度基础包可在 `tiers[].buddyCreditBoundary` 发送 `kind` 和 RFC 3339
+`at`。类型为 `reset`（月初重置）、`cycle_end`（本期截止）或 `estimated_reset`（以
+资源包 `queriedAt` 所在北京时间自然月计算的下月初）。该字段不传账号、站点或商品码。
+其余读端在签名前省略该对象。提示和真实失效分别计算，摘要只显示仍有余额的最早事件。
+该字段仅供展示。升级时先部署 Router，回退时先停止 Server 写出并完成快照回填，再降级严格读端。
+
 保留官方明细既有 30 分钟成功缓存及手动强刷。两套账号账本与 Share 的 Token/USD 配额分开，
 不要求金额相等，不参与调度、限流或容量评分。详见 [Buddy 展示合同](../provider/codebuddy-oauth.md#2026-11-03-资源包与官方请求用量展示)。
 

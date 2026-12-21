@@ -4492,3 +4492,14 @@ Qoder、Kiro、Amazon Q 和 Copilot 的模型探测经原生转发器，要求�
 ## 2026-12-20 DeepSeek Web 认证与 Codex 健康检查
 
 测试 Router 记录的 Claude Messages 和 Codex Responses 均在 create_session 收到 40003。同期 Codex 探针在本地被 Claude 专用的 App 条件拒绝。两类失败分别验证。参考 deepseek-web2api-free v4.3.0 的单凭据提取及会话请求差异，新增 [账号验证及会话对照验收](deepseek-web.md)。现有证据无法区分令牌撤销、导入格式和客户端特征差异。真实可用凭据、Web 请求头及会话 PoW 对照、修复后 Router 连接测试继续标记为 `live_pending`。
+
+## 2026-12-21 CodeBuddy 国际月度基础包的时间展示
+
+测试 Router 只读快照中的 Free Plan Subscription 有 100 credits。原始周期末为
+`2026-12-31T15:59:59Z`，长期权益到期为 `2035-02-04T09:36:55Z`。在
+`2026-12-21T02:32:43Z` 复算对应 10d13h 与 2967d7h。站点与商品码由 Server 校验。
+035 的对应关系取自 11 月的双包证据，目标 Share 的脱敏快照未携带该码。两台指定测试机
+的 Client 存储中未匹配到该绑定，不能将测试样本认定为目标账号的原始厂商响应。
+
+`tests/fixtures/buddy-credit-boundary-v1.json` 记录按上述快照构造的预期投影。
+月初兜底仅限已匹配的国际基础包，依据本次产品规则。没有引入厂商新接口或活动上报。

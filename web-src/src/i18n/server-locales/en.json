@@ -2515,6 +2515,8 @@
     "buddyGrantUnknown": "Grant expiry unknown",
     "buddyBeijing": "Beijing time (UTC+8)",
     "buddyEstimatedDetail": "Estimated reset {{time}} (first day of the month)",
+    "buddyPastReset": "Scheduled reset time {{time}}",
+    "buddyPastEstimate": "Previous reset estimate {{time}} (first day of the month)",
     "buddyLastObserved": "{{amount}} (last observed)",
     "buddyCyclePending": "Period ended, awaiting quota refresh",
     "buddyPartialTime": "{{time}} (partial data)",

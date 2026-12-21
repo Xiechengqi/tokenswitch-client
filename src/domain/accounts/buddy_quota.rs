@@ -1,10 +1,11 @@
 //! Display-only Buddy billing evidence. Never use request credits as quota capacity.
-use chrono::NaiveDate;
+use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::store::{Account, AccountQuota, AccountQuotaTier};
 use crate::domain::codebuddy::{CodeBuddyAccountProfile, CodeBuddySite};
+use crate::domain::providers::model::ProviderType;
 
 /// Whitelisted account-wide aggregates; request/model details stay on the Server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -163,6 +164,17 @@ pub fn buddy_package_expires_at_from_quota(
     quota: Option<&AccountQuota>,
     tier: &AccountQuotaTier,
 ) -> Option<i64> {
+    let package = matched_package(account, quota?, tier)?;
+    let at = package.get("expiresAt")?.as_i64().filter(|at| *at > 0)?;
+    DateTime::from_timestamp_millis(at)?;
+    Some(at)
+}
+
+fn matched_package<'a>(
+    account: &Account,
+    quota: &'a AccountQuota,
+    tier: &AccountQuotaTier,
+) -> Option<&'a Value> {
     if !account.provider_type.is_buddy_oauth() {
         return None;
     }
@@ -172,7 +184,7 @@ pub fn buddy_package_expires_at_from_quota(
         .parse::<usize>()
         .ok()?
         .checked_sub(1)?;
-    let package = quota?
+    let package = quota
         .extra_usage
         .as_ref()?
         .pointer("/codeBuddyBilling/packages")?
@@ -193,9 +205,128 @@ pub fn buddy_package_expires_at_from_quota(
     {
         return None;
     }
-    let at = package.get("expiresAt")?.as_i64().filter(|at| *at > 0)?;
-    chrono::DateTime::from_timestamp_millis(at)?;
-    Some(at)
+    Some(package)
+}
+
+/// Presentation only. The underlying reset and grant expiry stay unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuddyCreditBoundary {
+    pub kind: BuddyCreditBoundaryKind,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuddyCreditBoundaryKind {
+    Reset,
+    CycleEnd,
+    EstimatedReset,
+}
+
+pub(crate) fn codebuddy_billing_timestamp_ms(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if let Ok(number) = value.parse::<i64>() {
+        if number < 0 {
+            return None;
+        }
+        return Some(if number < 10_000_000_000 {
+            number.saturating_mul(1_000)
+        } else {
+            number
+        });
+    }
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|value| value.timestamp_millis())
+        .or_else(|| {
+            NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
+                .ok()
+                .and_then(|value| {
+                    chrono::TimeZone::from_local_datetime(&chrono_tz::Asia::Shanghai, &value)
+                        .single()
+                })
+                .map(|value| value.timestamp_millis())
+        })
+}
+
+fn is_month_start(at: DateTime<Utc>) -> bool {
+    let local = at.with_timezone(&chrono_tz::Asia::Shanghai);
+    local.day() == 1 && local.time() == chrono::NaiveTime::MIN
+}
+
+pub(crate) fn buddy_credit_boundary(
+    account: &Account,
+    quota: &AccountQuota,
+    tier: &AccountQuotaTier,
+    queried_at: Option<i64>,
+) -> Option<BuddyCreditBoundary> {
+    use BuddyCreditBoundaryKind::*;
+    if account.provider_type != ProviderType::CodeBuddyOAuth
+        || !quota.success
+        || tier.source.as_deref() != Some("codebuddy_billing_resource_v2")
+        || tier
+            .scope
+            .as_deref()
+            .is_some_and(|scope| scope != "account")
+        || tier.unit.as_deref() != Some("credits")
+    {
+        return None;
+    }
+
+    let package = matched_package(account, quota, tier)?;
+    let remaining = package.get("capacityRemain")?.as_f64()?;
+    let limit = tier.limit?;
+    let used = tier.used?;
+    if package.get("subProductCode")?.as_str()? != "TCACA_code_035_ArVxJcGDsm"
+        || package.get("capacityUnit")?.as_str()? != "credits"
+        || !(0.0..=limit).contains(&remaining)
+        || !(0.0..=limit).contains(&used)
+        || (limit - remaining - used).abs() > f64::EPSILON * limit.max(1.0)
+        || CodeBuddyAccountProfile::parse_for(account.provider_type, account.profile.as_ref())
+            .ok()?
+            .site
+            != CodeBuddySite::Intl
+    {
+        return None;
+    }
+    let (kind, at) = match (tier.resets_at, package.get("cycleEndTime")) {
+        (Some(ms), Some(Value::String(raw)))
+            if ms > 0 && codebuddy_billing_timestamp_ms(raw) == Some(ms) =>
+        {
+            let end = DateTime::from_timestamp_millis(ms)?;
+            let next = end.checked_add_signed(chrono::Duration::seconds(1))?;
+            // This monthly grant reports either the last included second or the new month.
+            if is_month_start(end) {
+                (Reset, end)
+            } else if is_month_start(next) {
+                (Reset, next)
+            } else {
+                (CycleEnd, end)
+            }
+        }
+        (None, None | Some(Value::Null)) => {
+            // Anchor the estimate to this bill. Republishing an old snapshot must
+            // never roll its balance forward at midnight.
+            let collected = DateTime::from_timestamp_millis(queried_at.filter(|at| *at > 0)?)?;
+            let tz = chrono_tz::Asia::Shanghai;
+            let start = collected
+                .with_timezone(&tz)
+                .date_naive()
+                .with_day(1)?
+                .checked_add_months(Months::new(1))?
+                .and_hms_opt(0, 0, 0)?;
+            (
+                EstimatedReset,
+                tz.from_local_datetime(&start).single()?.with_timezone(&Utc),
+            )
+        }
+        _ => return None,
+    };
+    Some(BuddyCreditBoundary {
+        kind,
+        at: at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+    })
 }
 
 pub fn buddy_package_label(account: &Account, tier: &AccountQuotaTier) -> Option<String> {
@@ -229,12 +360,15 @@ pub fn buddy_quota_visual(account: &Account) -> Option<Value> {
         return None;
     }
     let quota = account.quota.as_ref()?;
+    let queried_at =
+        super::claude_quota::projected_quota_queried_at(quota, account.quota_refreshed_at);
     Some(json!({
         "success": quota.success,
         "plan": quota.credential_message,
-        "queriedAt": account.quota_refreshed_at,
+        "queriedAt": queried_at,
         "tiers": quota.tiers.iter().map(|tier| json!({
-            "tier": tier, "expiresAt": buddy_package_expires_at(account, tier)
+            "tier": tier, "expiresAt": buddy_package_expires_at(account, tier),
+            "buddyCreditBoundary": buddy_credit_boundary(account, quota, tier, queried_at)
         })).collect::<Vec<_>>(),
         "providerUsage": buddy_official_usage_summary(account),
     }))
@@ -301,6 +435,33 @@ pub(crate) fn current_buddy_account(
 }
 
 #[cfg(test)]
+pub(crate) fn intl_monthly_account() -> Account {
+    let mut account = test_buddy_account(ProviderType::CodeBuddyOAuth, CodeBuddySite::Intl);
+    account.quota_refreshed_at = Some(1797820186598);
+    let quota = account.quota.as_mut().unwrap();
+    quota.credential_message = Some("Free Plan Subscription".into());
+    quota.tiers = vec![AccountQuotaTier {
+        name: "codebuddy_package_1".into(),
+        label: quota.credential_message.clone(),
+        source: Some("codebuddy_billing_resource_v2".into()),
+        limit: Some(100.0),
+        used: Some(100.0 - 98.56),
+        utilization: Some((100.0 - 98.56) / 100.0),
+        unit: Some("credits".into()),
+        resets_at: Some(1798732799000),
+        ..Default::default()
+    }];
+    quota.extra_usage = Some(
+        json!({"source":"codebuddy_billing_resource_v2","codeBuddyBilling":{"packages":[{
+            "packageName":"Free Plan Subscription","subProductCode":"TCACA_code_035_ArVxJcGDsm",
+            "capacitySize":100,"capacityRemain":98.56,"capacityUnit":"credits",
+            "expiresAt":2054194615000i64,"cycleEndTime":"2026-12-31 23:59:59"
+        }]}}),
+    );
+    account
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn buddy_official_usage_expires_at_local_midnight_even_in_ttl() {
@@ -324,6 +485,83 @@ mod tests {
     }
     use super::*;
     use crate::domain::providers::model::ProviderType;
+
+    #[test]
+    fn buddy_monthly_uses_observed_cycles_before_estimation_and_never_rolls_a_stale_bill() {
+        let a = intl_monthly_account();
+        let check = |cycle: Option<&str>, observed: Option<&str>| {
+            let mut q = a.quota.clone().unwrap();
+            q.tiers[0].resets_at = cycle.and_then(codebuddy_billing_timestamp_ms);
+            q.extra_usage.as_mut().unwrap()["codeBuddyBilling"]["packages"][0]["cycleEndTime"] =
+                json!(cycle);
+            buddy_credit_boundary(
+                &a,
+                &q,
+                &q.tiers[0],
+                observed.and_then(codebuddy_billing_timestamp_ms),
+            )
+            .map(|b| (b.kind, b.at))
+        };
+        use BuddyCreditBoundaryKind::*;
+        for actual in [
+            "2026-12-31 23:59:59",
+            "2027-01-01T00:00:00+08:00",
+            "1798732800",
+        ] {
+            assert_eq!(
+                check(Some(actual), None),
+                Some((Reset, "2026-12-31T16:00:00Z".into()))
+            );
+        }
+        assert_eq!(
+            check(Some("2026-12-28T12:00:00Z"), None),
+            Some((CycleEnd, "2026-12-28T12:00:00Z".into()))
+        );
+        for (bill, expected) in [
+            ("2028-02-29 23:59:59", "2028-02-29T16:00:00Z"),
+            ("2026-12-01 00:00:00", "2026-12-31T16:00:00Z"),
+            ("2026-12-31T16:00:00Z", "2027-01-31T16:00:00Z"),
+        ] {
+            assert_eq!(
+                check(None, Some(bill)),
+                Some((EstimatedReset, expected.into()))
+            );
+        }
+        assert!(check(None, None).is_none());
+        assert!(check(Some("invalid"), Some("2026-12-01 00:00:00")).is_none());
+    }
+
+    #[test]
+    fn buddy_monthly_requires_intl_codebuddy_and_matching_package_evidence() {
+        let a = intl_monthly_account();
+        let q = a.quota.as_ref().unwrap();
+        let eligible = |account: &Account, q: &AccountQuota| {
+            buddy_credit_boundary(account, q, &q.tiers[0], account.quota_refreshed_at).is_some()
+        };
+        assert!(eligible(&a, q));
+        assert!(!eligible(
+            &test_buddy_account(ProviderType::CodeBuddyOAuth, CodeBuddySite::Cn),
+            q
+        ));
+        assert!(!eligible(
+            &test_buddy_account(ProviderType::WorkBuddyOAuth, CodeBuddySite::Intl),
+            q
+        ));
+        for (key, value) in [
+            ("subProductCode", json!("TCACA_code_006_DbXS0lrypC")),
+            ("capacityRemain", json!(0)),
+            ("cycleEndTime", Value::Null),
+            ("packageName", json!("Other")),
+            ("capacitySize", json!(250)),
+        ] {
+            let mut mismatch = q.clone();
+            mismatch.extra_usage.as_mut().unwrap()["codeBuddyBilling"]["packages"][0][key] = value;
+            assert!(!eligible(&a, &mismatch), "{key}");
+        }
+        let mut legacy = q.clone();
+        legacy.tiers[0].source = Some("codebuddy_billing_resource".into());
+        assert!(!eligible(&a, &legacy));
+    }
 
     #[test]
     fn buddy_usage_projection_is_product_site_scoped_and_never_copies_private_details() {

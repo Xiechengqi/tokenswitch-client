@@ -567,13 +567,39 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
       !displayQueriedAt &&
       !quota?.subscription?.expiresAt &&
       !quota?.subscription?.periodEndAt &&
-      !quota?.tiers?.some((tier) => tier.resetsAt || tier.expiresAt) &&
+      !quota?.tiers?.some((tier) => tier.resetsAt || tier.expiresAt || tier.buddyCreditBoundary) &&
       !quota?.nextRefreshAt
     ) {
       return;
     }
-    const interval = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(interval);
+    const tiers = quota?.tiers;
+    const monthly = tiers?.some((tier) => tier.buddyCreditBoundary);
+    let boundaryTimer: number | undefined;
+    const tick = () => {
+      const current = Date.now();
+      setNow(current);
+      if (!monthly) return;
+      window.clearTimeout(boundaryTimer);
+      let delay = Infinity;
+      for (const tier of tiers ?? []) {
+        for (const value of [tier.buddyCreditBoundary?.at, tier.expiresAt]) {
+          const left = value ? Date.parse(value) - current : NaN;
+          if (left > 0 && left < delay) delay = left;
+        }
+      }
+      if (delay < 30_000) boundaryTimer = window.setTimeout(tick, delay);
+    };
+    const visible = () => { if (document.visibilityState === "visible") tick(); };
+    if (monthly) {
+      tick();
+      document.addEventListener("visibilitychange", visible);
+    }
+    const interval = setInterval(tick, 30000);
+    return () => {
+      clearInterval(interval);
+      window.clearTimeout(boundaryTimer);
+      if (monthly) document.removeEventListener("visibilitychange", visible);
+    };
   }, [
     displayQueriedAt,
     quota?.nextRefreshAt,

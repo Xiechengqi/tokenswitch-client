@@ -974,6 +974,13 @@ impl DeviceFlowPrincipalStore {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct QuotaPresentationCapabilities {
+    buddy: bool,
+    buddy_credit_boundary: bool,
+    devin: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NegotiatedShareCapabilities {
     account_reset: bool,
@@ -989,8 +996,7 @@ struct NegotiatedShareCapabilities {
     model_filter: bool,
     free_access_intent: bool,
     subdomain_intent: bool,
-    buddy_quota_presentation: bool,
-    devin_plan_period: bool,
+    quota_presentation: QuotaPresentationCapabilities,
     resource_value_quotas: bool,
     codex_hosted_tools: bool,
     quota_unit_conversion: bool,
@@ -21323,8 +21329,11 @@ impl ServerStateInner {
                             .capabilities
                             .iter()
                             .any(|c| c == "shareSubdomainIntentV1"),
-                        buddy_quota_presentation: capability.buddy_quota_presentation(),
-                        devin_plan_period: capability.devin_plan_period(),
+                        quota_presentation: QuotaPresentationCapabilities {
+                            buddy: capability.buddy_quota_presentation(),
+                            buddy_credit_boundary: capability.buddy_credit_boundary(),
+                            devin: capability.devin_plan_period(),
+                        },
                         resource_value_quotas: capability.resource_value_quotas(),
                         codex_hosted_tools: capability.resource_value_quotas()
                             && capability
@@ -21354,7 +21363,8 @@ impl ServerStateInner {
             let changed = previous.as_ref().map(|(base, id, _, c)| (base, id, *c))
                 != value.as_ref().map(|(base, id, _, c)| (base, id, *c))
                 || previous.as_ref().is_some_and(|(_, _, at, c)| {
-                    (c.buddy_quota_presentation || c.devin_plan_period || c.gemini_ingress)
+                    (c.quota_presentation != QuotaPresentationCapabilities::default()
+                        || c.gemini_ingress)
                         && at.elapsed() >= Duration::from_secs(300)
                 });
             *previous = value;
@@ -21474,11 +21484,13 @@ impl ServerStateInner {
             descriptor,
             self.router_supports_provider_identity().await,
         );
-        let (buddy, devin) = self.router_quota_presentation_capabilities().await;
-        project_share_quota_capabilities(descriptor, buddy, devin);
+        project_share_quota_capabilities(
+            descriptor,
+            self.router_quota_presentation_capabilities().await,
+        );
     }
 
-    async fn router_quota_presentation_capabilities(&self) -> (bool, bool) {
+    async fn router_quota_presentation_capabilities(&self) -> QuotaPresentationCapabilities {
         let config = self.config_snapshot().await;
         self.router_quota_capability
             .read()
@@ -21491,7 +21503,7 @@ impl ServerStateInner {
                         .registered_router_identity()
                         .is_some_and(|identity| identity.installation_id == *id)
             })
-            .map(|(_, _, _, c)| (c.buddy_quota_presentation, c.devin_plan_period))
+            .map(|(_, _, _, c)| c.quota_presentation)
             .unwrap_or_default()
     }
 
@@ -23888,21 +23900,25 @@ fn project_provider_identity_capability(descriptor: &mut ShareDescriptor, suppor
 
 fn project_share_quota_capabilities(
     descriptor: &mut ShareDescriptor,
-    buddy_supported: bool,
-    devin_supported: bool,
+    supported: QuotaPresentationCapabilities,
 ) {
-    if buddy_supported && devin_supported {
+    if supported.buddy && supported.buddy_credit_boundary && supported.devin {
         return;
     }
     let strip = |quota: &mut Option<ShareUpstreamQuota>| {
         if let Some(quota) = quota {
-            if !buddy_supported {
+            if !supported.buddy {
                 quota.provider_usage = None;
-                for tier in &mut quota.tiers {
+            }
+            for tier in &mut quota.tiers {
+                if !supported.buddy {
                     tier.expires_at = None;
                 }
+                if !supported.buddy || !supported.buddy_credit_boundary {
+                    tier.buddy_credit_boundary = None;
+                }
             }
-            if !devin_supported {
+            if !supported.devin {
                 quota.plan_period_end_at = None;
             }
         }
@@ -25492,8 +25508,7 @@ fn build_router_share_upsert_ops_with_policy<'a>(
         let gemini_ingress_supported = state.router_supports_gemini_ingress().await;
         let configured_support_supported = state.router_supports_configured_support().await;
         let filter_supported = state.router_supports_model_filter().await;
-        let (buddy_quota_supported, devin_plan_period_supported) =
-            state.router_quota_presentation_capabilities().await;
+        let quota_presentation = state.router_quota_presentation_capabilities().await;
         let termination_archive_since_ms = if state.router_supports_share_termination().await {
             crate::repository::server_sqlite::market_termination::archive_since(&state.config_dir)?
         } else {
@@ -25619,11 +25634,7 @@ fn build_router_share_upsert_ops_with_policy<'a>(
                         project_images(&mut descriptor, images_supported);
                         project_gemini_ingress(&mut descriptor, gemini_ingress_supported);
                         project_configured_support(&mut descriptor, configured_support_supported);
-                        project_share_quota_capabilities(
-                            &mut descriptor,
-                            buddy_quota_supported,
-                            devin_plan_period_supported,
-                        );
+                        project_share_quota_capabilities(&mut descriptor, quota_presentation);
                         let fingerprint = static_descriptor_fingerprint(&descriptor, &providers)?;
                         // v8 read-only capabilities also describe ordinary users, so
                         // a ready source can offer an explicit migration. These
@@ -26529,6 +26540,18 @@ mod tests {
         fs::remove_dir_all(config_dir).unwrap();
     }
 
+    fn quota_caps(
+        buddy: bool,
+        buddy_credit_boundary: bool,
+        devin: bool,
+    ) -> QuotaPresentationCapabilities {
+        QuotaPresentationCapabilities {
+            buddy,
+            buddy_credit_boundary,
+            devin,
+        }
+    }
+
     #[tokio::test]
     async fn buddy_and_devin_quota_capabilities_are_scoped_expire_and_request_backfill() {
         let state = test_state();
@@ -26536,20 +26559,41 @@ mod tests {
         let config = state.config_snapshot().await;
         assert_eq!(
             state.router_quota_presentation_capabilities().await,
-            (false, false)
+            QuotaPresentationCapabilities::default()
         );
         for (version, capabilities, supported) in [
-            (10, vec![], (false, false)),
+            (10, vec![], QuotaPresentationCapabilities::default()),
             (
                 6,
                 vec![
                     "buddyQuotaPresentationV1".into(),
                     "devinPlanPeriodV1".into(),
                 ],
-                (false, false),
+                QuotaPresentationCapabilities::default(),
             ),
-            (7, vec!["buddyQuotaPresentationV1".into()], (true, false)),
-            (7, vec!["devinPlanPeriodV1".into()], (false, true)),
+            (
+                7,
+                vec!["buddyQuotaPresentationV1".into()],
+                quota_caps(true, false, false),
+            ),
+            (
+                7,
+                vec!["buddyCreditBoundaryV1".into()],
+                QuotaPresentationCapabilities::default(),
+            ),
+            (
+                7,
+                vec![
+                    "buddyQuotaPresentationV1".into(),
+                    "buddyCreditBoundaryV1".into(),
+                ],
+                quota_caps(true, true, false),
+            ),
+            (
+                7,
+                vec!["devinPlanPeriodV1".into()],
+                quota_caps(false, false, true),
+            ),
         ] {
             state
                 .record_router_quota_capability(
@@ -26577,7 +26621,7 @@ mod tests {
             .2 -= Duration::from_secs(301);
         assert_eq!(
             state.router_quota_presentation_capabilities().await,
-            (false, false)
+            QuotaPresentationCapabilities::default()
         );
         state
             .record_router_quota_capability(
@@ -26613,7 +26657,7 @@ mod tests {
         configure_registered_test_router(&state, "http://127.0.0.1:8", "other-install").await;
         assert_eq!(
             state.router_quota_presentation_capabilities().await,
-            (false, false)
+            QuotaPresentationCapabilities::default()
         );
     }
 
@@ -26716,6 +26760,11 @@ mod tests {
             "../tests/fixtures/buddy-quota-presentation-v1.json"
         ))
         .unwrap();
+        let intl: ShareUpstreamQuota = serde_json::from_str(include_str!(
+            "../tests/fixtures/buddy-credit-boundary-v1.json"
+        ))
+        .unwrap();
+        quota.tiers.extend(intl.tiers);
         quota.plan_period_end_at = Some("2035-03-01T00:00:00Z".into());
         let runtime = ShareUpstreamProvider {
             quota: Some(quota.clone()),
@@ -26742,20 +26791,27 @@ mod tests {
         let original = serde_json::to_value(&descriptor).unwrap();
         let static_before =
             static_descriptor_fingerprint(&descriptor, &ProviderStore::default()).unwrap();
-        project_share_quota_capabilities(&mut descriptor, true, true);
+        project_share_quota_capabilities(&mut descriptor, quota_caps(true, true, true));
         assert_eq!(serde_json::to_value(&descriptor).unwrap(), original);
         let mut buddy_only = descriptor.clone();
-        project_share_quota_capabilities(&mut buddy_only, true, false);
+        project_share_quota_capabilities(&mut buddy_only, quota_caps(true, false, false));
         let buddy_wire = serde_json::to_string(&buddy_only).unwrap();
+        assert_eq!(
+            original.to_string().matches("buddyCreditBoundary").count(),
+            7
+        );
+        assert!(!buddy_wire.contains("buddyCreditBoundary"));
+        assert!(buddy_wire.contains("2035-02-04"));
         assert!(buddy_wire.contains("providerUsage"));
         assert!(!buddy_wire.contains("planPeriodEndAt"));
 
-        project_share_quota_capabilities(&mut descriptor, false, true);
+        project_share_quota_capabilities(&mut descriptor, quota_caps(false, false, true));
         let devin_wire = serde_json::to_string(&descriptor).unwrap();
         assert!(!devin_wire.contains("providerUsage"));
+        assert!(!devin_wire.contains("buddyCreditBoundary"));
         assert_eq!(devin_wire.matches("planPeriodEndAt").count(), 7);
 
-        project_share_quota_capabilities(&mut descriptor, false, false);
+        project_share_quota_capabilities(&mut descriptor, QuotaPresentationCapabilities::default());
         let wire = serde_json::to_string(&descriptor).unwrap();
         assert!(!wire.contains("planPeriodEndAt"));
         assert!(!wire.contains("providerUsage"));

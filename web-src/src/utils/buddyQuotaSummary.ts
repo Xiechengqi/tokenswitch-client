@@ -100,6 +100,27 @@ export function buildWorkBuddyQuotaSummary(
   };
 }
 
+type Deadline = { at: number; kind: "expiry" | NonNullable<QuotaTier["buddyCreditBoundary"]>["kind"] };
+const rank = { expiry: 0, cycle_end: 1, reset: 1, estimated_reset: 2 };
+const creditDate = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai", hourCycle: "h23", year: "numeric", month: "2-digit",
+  day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+});
+
+function creditDeadlineText(event: Deadline, now: number, partial: boolean, t: Translate): string {
+  const time = countdown(event.at, now);
+  if (event.kind === "expiry") {
+    return t(partial ? "subscription.buddyNextKnownExpiry" : "subscription.buddyNextExpiry", { time });
+  }
+  const keys = {
+    cycle_end: "subscription.buddyCycleEnd",
+    reset: "subscription.buddyNextReset",
+    estimated_reset: "subscription.buddyEstimatedReset",
+  };
+  const text = t(keys[event.kind], { time });
+  return partial ? t("subscription.buddyPartialTime", { time: text }) : text;
+}
+
 /** CodeBuddy retains its package breakdown and separate check-in details. */
 export function buildBuddyQuotaSummary(
   tiers: QuotaTier[],
@@ -109,7 +130,8 @@ export function buildBuddyQuotaSummary(
 ): { text: string; details: string } {
   const groups: { label: string; used: number | null; limit: number | null; unit: string; fallback: string }[] = [];
   const details = [t("subscription.buddyAmountHelp")];
-  const candidates: number[] = [];
+  let first: Deadline | undefined;
+  let waitingForCycle = false;
   let unknownExpiry = partial;
   let pending = false;
   let hasBalance = false;
@@ -126,23 +148,51 @@ export function buildBuddyQuotaSummary(
     const reset = time(tier.resetsAt);
     const expired = expiry !== null && expiry <= now;
     const amountText = valid ? `${number(tier.used!)}/${number(tier.limit!)}${unit ? ` ${unit}` : ""}` : t("subscription.numericQuotaNotExposed");
+    const boundary = tier.buddyCreditBoundary;
+    const at = time(boundary?.at);
+    const stale = !expired && !!boundary && (at === null || at <= now);
+    const periods: string[] = [];
+    if (boundary && at !== null) {
+      if (reset !== null && (reset !== at || boundary.kind === "cycle_end")) {
+        periods.push(t("subscription.buddyCycleDetail", { time: creditDate.format(reset) }));
+      }
+      if (boundary.kind !== "cycle_end") {
+        const key = boundary.kind === "reset"
+          ? (at <= now ? "subscription.buddyPastReset" : "subscription.buddyNextReset")
+          : (at <= now ? "subscription.buddyPastEstimate" : "subscription.buddyEstimatedDetail");
+        periods.push(t(key, { time: creditDate.format(at) }));
+      }
+      periods.push(expiry === null ? t("subscription.buddyGrantUnknown")
+        : t("subscription.buddyGrantDetail", { time: creditDate.format(expiry) }));
+      periods.push(t("subscription.buddyBeijing"));
+    } else {
+      periods.push(expiry === null ? t("subscription.buddyExpiryUnknown")
+        : t("subscription.buddyExpiryDetail", { time: new Date(expiry).toLocaleString() }));
+      if (reset !== null) periods.push(t("subscription.buddyResetDetail", { time: new Date(reset).toLocaleString() }));
+    }
+    if (stale) periods.push(t("subscription.buddyCyclePending"));
+    const displayLabel = stale ? t("subscription.buddyLastObserved", { amount: label }) : label;
     details.push([
-      `${original} ${amountText}`,
+      stale ? t("subscription.buddyLastObserved", { amount: `${original} ${amountText}` }) : `${original} ${amountText}`,
       valid ? t("subscription.buddyRemaining", { amount: number(tier.limit! - tier.used!), unit }) : null,
-      expiry !== null ? t("subscription.buddyExpiryDetail", { time: new Date(expiry).toLocaleString() }) : t("subscription.buddyExpiryUnknown"),
-      reset !== null ? t("subscription.buddyResetDetail", { time: new Date(reset).toLocaleString() }) : null,
+      ...periods,
     ].filter(Boolean).join(" · "));
 
     if (expired) {
       pending = true;
       continue;
     }
-    if (valid && tier.limit! > tier.used!) {
-      hasBalance = true;
-      if (expiry === null) unknownExpiry = true;
-      else candidates.push(expiry);
+    if (stale) {
+      waitingForCycle = true;
     } else if (!valid) {
       unknownExpiry = true;
+    } else if (tier.limit > tier.used) {
+      hasBalance = true;
+      const candidate: Deadline | null = boundary && at !== null && (expiry === null || at < expiry)
+        ? { at, kind: boundary.kind } : expiry !== null ? { at: expiry, kind: "expiry" } : null;
+      if (!candidate) unknownExpiry = true;
+      else if (!first || candidate.at < first.at ||
+        (candidate.at === first.at && rank[candidate.kind] < rank[first.kind])) first = candidate;
     }
 
     const canMerge = alias === "buddyCheckinCredits" && valid && unit.toLowerCase() === "credits";
@@ -153,7 +203,7 @@ export function buildBuddyQuotaSummary(
       checkinGroup.limit! += tier.limit!;
     } else {
       const group = {
-        label, used: valid ? tier.used! : null, limit: valid ? tier.limit! : null,
+        label: displayLabel, used: valid ? tier.used! : null, limit: valid ? tier.limit! : null,
         unit: canMerge ? "credits" : unit,
         fallback: Number.isFinite(tier.utilization) && tier.utilization >= 0 && tier.utilization <= 100
           ? `${tier.utilization > 0 && tier.utilization < 0.1 ? "<0.1" : number(tier.utilization)}%`
@@ -166,12 +216,12 @@ export function buildBuddyQuotaSummary(
 
   const parts = groups.map((group) => `${group.label} ${group.used !== null && group.limit !== null
     ? `${number(group.used)}/${number(group.limit)}${group.unit ? ` ${group.unit}` : ""}` : group.fallback}`);
-  if (candidates.length) {
-    const earliest = Math.min(...candidates);
-    parts.push(t(unknownExpiry ? "subscription.buddyNextKnownExpiry" : "subscription.buddyNextExpiry", { time: countdown(earliest, now) }));
+  if (first) {
+    parts.push(creditDeadlineText(first, now, unknownExpiry, t));
   } else if (hasBalance || unknownExpiry) {
     parts.push(t("subscription.buddyExpiryUnknown"));
   }
   if (pending) parts.push(t("subscription.buddyExpiryPending"));
+  if (waitingForCycle) parts.push(t("subscription.buddyCyclePending"));
   return { text: parts.join(" · "), details: details.join("\n") };
 }
