@@ -200,7 +200,7 @@ impl ServerStateInner {
                         && store
                             .buddy_checkins
                             .get(id)
-                            .is_some_and(|r| r.matches(&account) && r.zone().is_some())),
+                            .is_some_and(|r| r.matches(&account) && r.schedule_zone().is_some())),
                 CheckinControlError::Unsupported
             );
             let record = store.buddy_checkins.entry(id.into()).or_default();
@@ -360,8 +360,15 @@ impl ServerStateInner {
                     CheckinControlError::Busy
                 );
                 let recovering = record.pending
-                    && (record.zone().is_none() || record.attempt_day == record.day(now));
+                    && (product == ProviderType::CodeBuddyOAuth
+                        || record.zone().is_none()
+                        || record.attempt_day == record.day(now));
                 record.begin(now);
+                // A status-only request cannot leave a new POST to reconcile
+                // if the process exits during the read.
+                if product == ProviderType::CodeBuddyOAuth && status_only && !recovering {
+                    record.pending = false;
+                }
                 Ok((true, recovering, record.revision))
             })
             .await??;
@@ -396,11 +403,8 @@ impl ServerStateInner {
             }
             let finished = now_ms_i64();
             // The protocol has no date-bound receipt. Never confirm another day
-            // if the request crossed the verified site midnight.
-            let zone = status_zone
-                .as_ref()
-                .and_then(Option::as_deref)
-                .and_then(|v| v.parse::<chrono_tz::Tz>().ok());
+            // if the request crossed the scheduling clock's midnight.
+            let zone = status_zone.as_ref().and_then(CheckinClock::schedule_zone);
             let crossed = if checkin::international(&fence.account) {
                 zone.is_some_and(|z| {
                     chrono::DateTime::from_timestamp_millis(now)
@@ -411,8 +415,25 @@ impl ServerStateInner {
             } else {
                 checkin::local_day(now) != checkin::local_day(finished)
             };
-            if crossed {
-                result = Err(CheckinFailure::new(CheckinStatus::Unknown, "day_changed"));
+            if crossed
+                && (product != ProviderType::CodeBuddyOAuth
+                    || result.is_ok()
+                    || result.as_ref().is_err_and(|e| e.status.confirmed()))
+            {
+                // A read spanning midnight must be repeated, but it must not
+                // create a permanent pending submission on an unchecked account.
+                let read_only = product == ProviderType::CodeBuddyOAuth
+                    && !recovering
+                    && matches!(
+                        result,
+                        Ok((CheckinStatus::Already | CheckinStatus::Unconfirmed, _))
+                    );
+                let status = if read_only {
+                    CheckinStatus::RetryableError
+                } else {
+                    CheckinStatus::Unknown
+                };
+                result = Err(CheckinFailure::new(status, "day_changed"));
             }
             let (status, message, delay) = match result {
                 Ok((status, data)) => {
@@ -438,8 +459,8 @@ impl ServerStateInner {
                         .buddy_checkins
                         .get_mut(id)
                         .ok_or(CheckinControlError::Conflict)?;
-                    if let Some(observed_zone) = status_zone.filter(|_| record.international) {
-                        if record.observed_zone != observed_zone {
+                    if let Some(clock) = status_zone.filter(|_| record.international) {
+                        if !clock.matches(record) {
                             // Includes legacy confirmations stored against a UTC fallback.
                             record.confirmed_day = None;
                             if record.enabled {
@@ -447,7 +468,8 @@ impl ServerStateInner {
                                 record.revision = record.revision.saturating_add(1);
                             }
                         }
-                        record.observed_zone = observed_zone;
+                        record.observed_zone = clock.site;
+                        record.beijing_schedule = clock.beijing;
                         record.attempt_day = record.day(now);
                     }
                     record.finish(
@@ -488,7 +510,7 @@ impl ServerStateInner {
         revision: u64,
         recovering: bool,
         status_only: bool,
-        status_zone: &mut Option<Option<String>>,
+        status_zone: &mut Option<CheckinClock>,
     ) -> Result<(CheckinStatus, checkin::CheckinReceipt), CheckinFailure> {
         let auth_error = || {
             CheckinFailure::new(
@@ -521,11 +543,11 @@ impl ServerStateInner {
             let http = self.http_client().await;
             let result = match query_checkin_status(&http, &account).await {
                 Ok((true, zone, data)) => {
-                    *status_zone = Some(zone);
+                    *status_zone = Some(CheckinClock::observed(&account, zone));
                     Ok((CheckinStatus::Already, data))
                 }
                 Ok((false, zone, data)) => {
-                    *status_zone = Some(zone.clone());
+                    let clock = status_zone.insert(CheckinClock::observed(&account, zone));
                     if recovering {
                         // A negative response alone does not prove an earlier POST was lost.
                         return Err(CheckinFailure::new(
@@ -546,7 +568,7 @@ impl ServerStateInner {
                     // is required once the negative observation is persisted.
                     if accounts.buddy_checkins.get(&account.id).is_some_and(|r| {
                         r.international
-                            && r.zone().is_none()
+                            && r.schedule_zone().is_none()
                             && r.last_result
                                 .as_ref()
                                 .is_some_and(|last| last.status.confirmed())
@@ -561,17 +583,20 @@ impl ServerStateInner {
                     }
                     let bound = is_bound(&providers, current);
                     let record = accounts.buddy_checkins.get(&account.id);
-                    let verified_zone =
-                        zone.is_some() && record.is_some_and(|r| r.observed_zone == zone);
-                    if account.provider_type == ProviderType::CodeBuddyOAuth && !verified_zone {
-                        // A first request or changed campaign clock can only observe.
+                    let same_clock =
+                        clock.schedule_zone().is_some() && record.is_some_and(|r| clock.matches(r));
+                    if account.provider_type == ProviderType::CodeBuddyOAuth
+                        && (!same_clock
+                            || record.is_some_and(|r| r.attempt_day != r.day(now_ms_i64())))
+                    {
+                        // A first read, changed clock or new day can only observe.
                         return Ok((CheckinStatus::Unconfirmed, data));
                     }
                     let allowed = !self.is_shutting_down()
                         && !self.credential_persistence_degraded()
                         && !current.needs_relogin
                         && (!checkin::international(&account)
-                            || (bound && (!automatic || verified_zone)))
+                            || (bound && (!automatic || same_clock)))
                         && (!automatic
                             || (bound
                                 && record.is_some_and(|r| r.enabled && r.revision == revision)));
@@ -587,23 +612,21 @@ impl ServerStateInner {
                         .await
                         .map(|receipt| (CheckinStatus::Success, receipt))
                 }
-                Err(e) => {
-                    if !recovering
-                        && account.provider_type == ProviderType::CodeBuddyOAuth
-                        && (matches!(e.status, CheckinStatus::Inactive | CheckinStatus::Error)
-                            || matches!(
-                                e.message,
-                                "invalid_timezone"
-                                    | "invalid_today_status"
-                                    | "missing_today_status"
-                            ))
-                    {
-                        // A lost capability needs a fresh observation and opt-in.
-                        *status_zone = Some(None);
-                    }
-                    Err(e)
-                }
+                Err(e) => Err(e),
             };
+            if !recovering
+                && account.provider_type == ProviderType::CodeBuddyOAuth
+                && result.as_ref().is_err_and(|e| {
+                    matches!(e.status, CheckinStatus::Inactive | CheckinStatus::Error)
+                        || matches!(
+                            e.message,
+                            "invalid_timezone" | "invalid_today_status" | "missing_today_status"
+                        )
+                })
+            {
+                // Explicit restrictions on either endpoint revoke the schedule.
+                *status_zone = Some(CheckinClock::default());
+            }
             if result
                 .as_ref()
                 .is_err_and(|e| e.status == CheckinStatus::AuthenticationRequired)
@@ -732,6 +755,33 @@ impl ServerStateInner {
             emit_oauth_quota_updated(self, &updated, true);
         }
         Ok(())
+    }
+}
+
+// None in checkin_network means no observation. An empty clock means the
+// previous capability was lost. A local clock never becomes a site observation.
+#[derive(Default)]
+struct CheckinClock {
+    site: Option<String>,
+    beijing: bool,
+}
+
+impl CheckinClock {
+    fn observed(account: &Account, site: Option<String>) -> Self {
+        Self {
+            beijing: account.provider_type == ProviderType::CodeBuddyOAuth && site.is_none(),
+            site,
+        }
+    }
+    fn matches(&self, record: &AccountCheckin) -> bool {
+        self.site == record.observed_zone && self.beijing == record.beijing_schedule
+    }
+    fn schedule_zone(&self) -> Option<chrono_tz::Tz> {
+        if self.beijing {
+            Some(chrono_tz::Asia::Shanghai)
+        } else {
+            self.site.as_deref()?.parse().ok()
+        }
     }
 }
 

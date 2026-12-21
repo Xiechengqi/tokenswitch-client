@@ -36,6 +36,7 @@ export interface BuddyCheckinView {
   international?: boolean;
   bound?: boolean;
   automaticSupported?: boolean;
+  scheduleTimezone?: string | null;
   supported: boolean;
   reason: string | null;
   enabled: boolean;

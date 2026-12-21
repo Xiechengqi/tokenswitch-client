@@ -394,12 +394,17 @@ pub(crate) async fn query_checkin_status(
             "verification_required",
         ));
     }
-    let zone = data
-        .get("timezone")
-        .or_else(|| data.get("timeZone"))
+    let reported_zone = data.get("timezone").or_else(|| data.get("timeZone"));
+    let zone = reported_zone
         .and_then(Value::as_str)
         .and_then(|v| v.parse::<chrono_tz::Tz>().ok())
         .map(|z| z.name().to_owned());
+    if account.provider_type == ProviderType::CodeBuddyOAuth
+        && zone.is_none()
+        && reported_zone.is_some_and(|v| !v.is_null() && v != "")
+    {
+        return Err(uncertain(false, "invalid_timezone"));
+    }
     Ok((checked, zone, receipt(&data, false)))
 }
 

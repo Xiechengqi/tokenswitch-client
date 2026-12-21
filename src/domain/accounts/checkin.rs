@@ -142,6 +142,9 @@ pub struct CheckinOutcome {
 pub struct AccountCheckin {
     pub international: bool,
     pub observed_zone: Option<String>,
+    /// Only set by a successful CodeBuddy status read with no campaign clock.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub beijing_schedule: bool,
     pub principal: String,
     pub enabled: bool,
     pub time: String,
@@ -166,6 +169,7 @@ impl Default for AccountCheckin {
             principal: String::new(),
             international: false,
             observed_zone: None,
+            beijing_schedule: false,
             enabled: false,
             time: DEFAULT_CHECKIN_TIME.into(),
             revision: 0,
@@ -193,9 +197,15 @@ impl AccountCheckin {
             Some(chrono_tz::Asia::Shanghai)
         }
     }
-    // The UTC fallback partitions the local retry budget only. It never authorizes a schedule.
+    pub fn schedule_zone(&self) -> Option<chrono_tz::Tz> {
+        self.zone().or_else(|| {
+            (self.beijing_schedule && self.observed_zone.is_none())
+                .then_some(chrono_tz::Asia::Shanghai)
+        })
+    }
+    // UTC partitions the retry budget before the first valid observation.
     pub fn day(&self, now: i64) -> String {
-        date_in(self.zone().unwrap_or(chrono_tz::UTC), now)
+        date_in(self.schedule_zone().unwrap_or(chrono_tz::UTC), now)
     }
 
     pub(super) fn authentication_recovered(&mut self) {
@@ -214,9 +224,21 @@ impl AccountCheckin {
     pub fn matches(&self, account: &Account) -> bool {
         principal(account).as_deref() == Some(&self.principal)
             && international(account) == self.international
+            && (!self.beijing_schedule
+                || (account.provider_type == ProviderType::CodeBuddyOAuth
+                    && self.international
+                    && self.observed_zone.is_none()))
     }
 
     pub fn confirmed_today(&self, now: i64) -> bool {
+        if self.beijing_schedule {
+            // Suppress repeat submissions in this schedule day. Do not populate
+            // confirmed_day with a date the campaign did not establish.
+            return self
+                .last_result
+                .as_ref()
+                .is_some_and(|r| r.status.confirmed() && self.day(r.at_ms) == self.day(now));
+        }
         self.zone().is_some() && self.confirmed_day.as_deref() == Some(self.day(now).as_str())
     }
 
@@ -245,7 +267,7 @@ impl AccountCheckin {
                 }
             }
         }
-        let zone = self.zone()?;
+        let zone = self.schedule_zone()?;
         let date = if done {
             // A civil day may contain 23 or 25 hours.
             let next = zone
@@ -320,6 +342,7 @@ impl AccountCheckin {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckinView {
+    pub schedule_timezone: Option<String>,
     pub history: Vec<CheckinOutcome>,
     pub automatic_supported: bool,
     pub bound: bool,
@@ -354,7 +377,7 @@ impl CheckinView {
         let reason = unsupported_reason(account);
         let enabled = reason.is_none() && record.policy_enabled(bound);
         let pause_reason = reason
-            .or((enabled && record.zone().is_none()).then_some("unknown_timezone"))
+            .or((enabled && record.schedule_zone().is_none()).then_some("unknown_timezone"))
             .or((!enabled).then_some("disabled"))
             .or((!bound).then_some("unbound"))
             .or(account.needs_relogin.then_some("needs_relogin"));
@@ -389,12 +412,13 @@ impl CheckinView {
                 .map(|r| r.message.clone()),
             attempts_today: if today { record.attempts } else { 0 },
             time: record.time.clone(),
+            schedule_timezone: record.schedule_zone().map(|z| z.name().to_owned()),
             timezone: record
                 .zone()
                 .map(|z| z.name().to_string())
                 .unwrap_or_default(),
             history: record.history.iter().rev().take(20).cloned().collect(),
-            automatic_supported: reason.is_none() && record.zone().is_some(),
+            automatic_supported: reason.is_none() && record.schedule_zone().is_some(),
             bound,
             international: record.international,
             revision: record.revision,

@@ -3,6 +3,9 @@ use super::*;
 use crate::domain::accounts::{checkin, workbuddy_rewards::*};
 use std::collections::BTreeSet;
 
+const BUDDY_INFO_PATH: &str = "/activity/growth/buddy/info";
+const BUDDY_VISIBLE_PATH: &str = "/v2/activity/growth/buddy/visible";
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Failure {
     pub reason: &'static str,
@@ -70,6 +73,37 @@ fn eligible(v: &Value) -> bool {
         .iter()
         .all(|k| v.get(k).is_none_or(|x| amount(x) == Some(0.)))
 }
+// A proxy can return HTTP 404 with an application-level 403 or 429.
+// Only a plain route miss may leave the other source authoritative.
+fn missing_buddy_route(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return std::str::from_utf8(body).is_ok_and(|s| {
+            matches!(
+                s.trim(),
+                "" | "Not Found" | "404 page not found" | "Method Not Allowed"
+            )
+        });
+    };
+    value.as_object().is_some_and(|obj| {
+        obj.keys()
+            .all(|k| matches!(k.as_str(), "code" | "message" | "msg" | "data"))
+            && value
+                .get("code")
+                .is_none_or(|n| matches!(number(n), Some(404 | 405)))
+            && value["data"].is_null()
+            && ["message", "msg"].iter().all(|key| {
+                value.get(key).is_none_or(|v| {
+                    v.as_str().is_some_and(|s| {
+                        matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "not found" | "404 page not found" | "method not allowed"
+                        )
+                    })
+                })
+            })
+    })
+}
+
 fn data(status: StatusCode, body: &[u8]) -> Result<Value, Failure> {
     if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
         return Err(fail("unavailable"));
@@ -207,6 +241,15 @@ impl<'a> Client<'a> {
             crate::infra::http::read_response_body_limited(&mut res, MAX_RESPONSE_BODY_BYTES)
                 .await
                 .map_err(|_| fail("invalid_response"))?;
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) && matches!(path, BUDDY_INFO_PATH | BUDDY_VISIBLE_PATH)
+            && delay.is_none()
+            && missing_buddy_route(&bytes)
+        {
+            return Err(fail("status_unavailable"));
+        }
         data(status, &bytes).map_err(|mut e| {
             e.delay = e.delay.max(delay.unwrap_or_default());
             e
@@ -222,7 +265,7 @@ impl<'a> Client<'a> {
             ("energy", "/v2/activity/growth/energy"),
             ("streak", "/activity/growth/streak"),
             ("calendar", "/activity/growth/heatmap"),
-            ("buddy", "/activity/growth/buddy/info"),
+            ("buddy", BUDDY_INFO_PATH),
             ("travel", "/activity/growth/buddy/travel/status"),
             ("locations", "/activity/growth/buddy/travel/config"),
             ("draw", "/activity/growth/lottery/summary"),
@@ -249,19 +292,22 @@ impl<'a> Client<'a> {
             {
                 continue;
             }
-            match self.request(path, None).await {
-                Ok(v) => {
-                    if !project(&mut snap, name, &v) {
-                        snap.missing.push(name.into())
-                    }
-                }
+            let result = if name == "buddy" && (read.adoption || read.travel) {
+                self.read_buddy(&mut snap, path).await
+            } else {
+                self.request(path, None)
+                    .await
+                    .map(|v| project(&mut snap, name, &v))
+            };
+            match result {
+                Ok(true) => {}
                 Err(e)
                     if matches!(e.reason, "restricted" | "auth" | "rate_limited")
                         || e.delay > 0 =>
                 {
                     return Err(e)
                 }
-                Err(_) => snap.missing.push(name.into()),
+                Ok(false) | Err(_) => snap.missing.push(name.into()),
             }
         }
         if snap
@@ -273,6 +319,33 @@ impl<'a> Client<'a> {
             snap.event_chances = None;
         }
         Ok(snap)
+    }
+    async fn read_buddy(&self, snap: &mut Snapshot, path: &str) -> Result<bool, Failure> {
+        // Keep both reads on the account's fixed growth origin. Only a route
+        // miss may fall back to one source. A failed probe cannot grant rights.
+        let info = match self.request(path, None).await {
+            Ok(v) => Some(v),
+            Err(e) if e.reason == "status_unavailable" => None,
+            Err(e) => return Err(e),
+        };
+        let probe = info.as_ref().is_none_or(|v| {
+            v.get("buddy").is_none()
+                || (v["buddy"].is_null()
+                    && eligible(v)
+                    && v["can_adopt"] != false
+                    && v["agreement_accepted"] != false
+                    && (v.get("can_adopt").is_none() || v.get("agreement_accepted").is_none()))
+        });
+        let visible = if probe {
+            match self.request(BUDDY_VISIBLE_PATH, None).await {
+                Ok(v) => Some(v),
+                Err(e) if e.reason == "status_unavailable" => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        Ok(project_buddy(snap, info.as_ref(), visible.as_ref()))
     }
     pub async fn submit(&self, op: &Operation) -> Result<Award, Failure> {
         use Action::*;
@@ -447,7 +520,7 @@ fn tasks(v: &Value, school: bool) -> Option<Vec<Task>> {
                 Some("daily" | "repeat" | "weekly" | "limited")
             ) && cycle.is_none())
             || t.get("locked").is_some_and(|v| v.as_bool() != Some(false))
-            || t["task_type"] == "auto" && state == "not_accepted";
+            || key != "first_buddy" && t["task_type"] == "auto" && state == "not_accepted";
         out.push(Task {
             reviewed: reviewed_task(&key, school),
             prerequisites,
@@ -468,6 +541,57 @@ fn tasks(v: &Value, school: bool) -> Option<Vec<Task>> {
     Some(out)
 }
 
+fn project_buddy(s: &mut Snapshot, info: Option<&Value>, visible: Option<&Value>) -> bool {
+    // Keep missing fields distinct from explicit rejection or malformed data.
+    fn merge(dst: &mut Option<bool>, value: Option<bool>) -> bool {
+        let Some(value) = value else { return false };
+        if dst.is_some_and(|old| old != value) {
+            return false;
+        }
+        *dst = Some(value);
+        true
+    }
+    s.buddy = None;
+    s.agreement_accepted = None;
+    s.can_adopt = None;
+    let (mut present, mut agreement, mut allowed) = (None, None, None);
+    let mut restricted = false;
+    if visible.is_some_and(|v| !v["has_buddy"].is_boolean()) {
+        return false;
+    }
+    for v in [info, visible].into_iter().flatten() {
+        if let Some(b) = v.get("buddy") {
+            let found = match b {
+                Value::Null => Some(false),
+                Value::Object(obj) if !obj.is_empty() => Some(true),
+                _ => None,
+            };
+            if !merge(&mut present, found) {
+                return false;
+            }
+        }
+        for (field, dst) in [
+            ("has_buddy", &mut present),
+            ("agreement_accepted", &mut agreement),
+            ("can_adopt", &mut allowed),
+        ] {
+            if let Some(value) = v.get(field) {
+                if !merge(dst, value.as_bool()) {
+                    return false;
+                }
+            }
+        }
+        restricted |= !eligible(v) || v.get("buddy_visible").is_some_and(|x| x != true);
+        if v["requires_consent"] == true {
+            agreement = Some(false);
+        }
+    }
+    s.buddy = present;
+    s.agreement_accepted = agreement;
+    s.can_adopt = if restricted { Some(false) } else { allowed };
+    present.is_some()
+}
+
 fn project(s: &mut Snapshot, key: &str, v: &Value) -> bool {
     match key {
         "tasks" => {
@@ -481,25 +605,7 @@ fn project(s: &mut Snapshot, key: &str, v: &Value) -> bool {
             s.energy = number(&v["balance"]);
             s.energy.is_some()
         }
-        "buddy" => {
-            s.buddy = match v.get("buddy") {
-                Some(Value::Null) => Some(false),
-                Some(Value::Object(b)) if !b.is_empty() => Some(true),
-                _ => None,
-            }
-            .filter(|present| {
-                v.get("has_buddy")
-                    .is_none_or(|flag| flag.as_bool() == Some(*present))
-            });
-            s.agreement_accepted = v["agreement_accepted"].as_bool();
-            s.can_adopt = v["can_adopt"].as_bool().map(|allowed| {
-                allowed
-                    && s.buddy == Some(false)
-                    && eligible(v)
-                    && s.agreement_accepted == Some(true)
-            });
-            s.buddy.is_some()
-        }
+        "buddy" => project_buddy(s, Some(v), None),
         "travel" => {
             if !eligible(v) {
                 return false;
@@ -677,10 +783,10 @@ mod tests {
             "eventTasks",
             &json!({"activity_id":"B","in_period":true,"tasks":[]})
         ));
-        assert!(s.choices().is_empty());
+        assert!(s.choices(false).is_empty());
         s.tasks[2].state = "claimed".into();
         assert_eq!(
-            s.choices(),
+            s.choices(false),
             [Choice {
                 action: Action::Accept,
                 target: "chat_5".into()
@@ -712,7 +818,88 @@ mod tests {
     }
 
     #[test]
-    fn adoption_requires_a_real_completed_task_and_prior_agreement() {
+    fn adoption_task_state_alone_does_not_determine_buddy_presence() {
+        let mut s = Snapshot::default();
+        assert!(project(
+            &mut s,
+            "tasks",
+            &json!({"tasks":[
+                {"task_code":"first_buddy","accept_status":"claimed"},
+                {"task_code":"chat_5","accept_status":"not_accepted"}
+            ]})
+        ));
+        assert!(project(&mut s, "buddy", &json!({"buddy":null})));
+        assert!(s.choices(true).is_empty());
+        s.tasks[0].state = "not_accepted".into();
+        assert!(project(&mut s, "buddy", &json!({"buddy":{"id":1}})));
+        assert_eq!(
+            s.choices(false),
+            [Choice {
+                action: Action::Accept,
+                target: "chat_5".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn optional_buddy_route_must_be_a_plain_miss() {
+        assert!(missing_buddy_route(br#"{}"#));
+        assert!(missing_buddy_route(
+            br#"{"code":404,"message":"Not Found"}"#
+        ));
+        assert!(missing_buddy_route(b"404 page not found\n"));
+        for restriction in [
+            json!({"code":403}),
+            json!({"code":"429"}),
+            json!({"code":11140}),
+            json!({"code":404,"data":{"can_adopt":false}}),
+            json!({"message":"verification required"}),
+            json!({"requires_consent":true}),
+        ] {
+            assert!(!missing_buddy_route(restriction.to_string().as_bytes()));
+        }
+    }
+
+    #[test]
+    fn prior_consent_never_overrides_buddy_presence_or_restrictions() {
+        let mut s = Snapshot::default();
+        assert!(project(
+            &mut s,
+            "tasks",
+            &json!({"tasks":[{"task_code":"first_buddy","accept_status":"accepted"}]})
+        ));
+        let info = json!({"buddy": null});
+        for visible in [
+            json!({"has_buddy":true}),
+            json!({"has_buddy":"false"}),
+            json!({"buddy_visible":true}),
+            json!({"has_buddy":false,"buddy_visible":false}),
+            json!({"has_buddy":false,"agreement_accepted":false}),
+            json!({"has_buddy":false,"can_adopt":false}),
+            json!({"has_buddy":false,"can_adopt":null}),
+            json!({"has_buddy":false,"requires_captcha":true}),
+            json!({"has_buddy":false,"requires_consent":true}),
+            json!({"has_buddy":false,"fee":1}),
+        ] {
+            project_buddy(&mut s, Some(&info), Some(&visible));
+            assert!(s.choices(true).is_empty(), "{visible}");
+        }
+        assert!(project_buddy(
+            &mut s,
+            Some(&info),
+            Some(&json!({"has_buddy":false,"agreement_accepted":true}))
+        ));
+        assert_eq!(s.choices(false)[0].action, Action::Adopt);
+        assert!(!project_buddy(
+            &mut s,
+            Some(&json!({"buddy":null,"can_adopt":false})),
+            Some(&json!({"has_buddy":false,"can_adopt":true}))
+        ));
+        assert!(s.choices(true).is_empty());
+    }
+
+    #[test]
+    fn adoption_requires_an_open_first_buddy_task_and_prior_agreement() {
         let now = 1_800_000_000_000;
         let mut s = Snapshot {
             at: now,
@@ -728,13 +915,13 @@ mod tests {
             "buddy",
             &json!({"buddy":null,"can_adopt":true})
         ));
-        assert!(s.choices().is_empty());
+        assert!(s.choices(false).is_empty());
         assert!(project(
             &mut s,
             "buddy",
             &json!({"buddy":null,"can_adopt":true,"agreement_accepted":true})
         ));
-        assert_eq!(s.choices()[0].action, Action::Adopt);
+        assert_eq!(s.choices(false)[0].action, Action::Adopt);
         let mut a = Activities::default();
         a.observe(s);
         assert_eq!(a.adoption_status(now), AdoptionStatus::Ready);
@@ -777,7 +964,8 @@ mod tests {
                 .extend(invalid.as_object().unwrap().clone());
             let mut snapshot = a.snapshot.clone();
             project(&mut snapshot, "buddy", &v);
-            assert!(snapshot.choices().is_empty(), "{v}");
+            assert!(snapshot.choices(false).is_empty(), "{v}");
+            assert!(snapshot.choices(true).is_empty(), "{v}");
             if v["can_adopt"].is_null() {
                 let mut observed = Activities::default();
                 observed.observe(snapshot);
@@ -785,7 +973,7 @@ mod tests {
             }
         }
         for change in [
-            json!({"accept_status":"accepted","progress":{"current":1,"target":1}}),
+            json!({"accept_status":"unknown","progress":{"current":1,"target":1}}),
             json!({"accept_status":"claimed"}),
             json!({"locked":true}),
             json!({"prerequisite_met":false}),
@@ -799,7 +987,7 @@ mod tests {
                 .extend(change.as_object().unwrap().clone());
             let mut snapshot = a.snapshot.clone();
             assert!(project(&mut snapshot, "tasks", &json!({"tasks":[task]})));
-            assert!(snapshot.choices().is_empty(), "{task}");
+            assert!(snapshot.choices(false).is_empty(), "{task}");
         }
         let choice = a.automatic(now).unwrap();
         a.reserve(choice, "rejected".into(), true, now).unwrap();
@@ -840,7 +1028,7 @@ mod tests {
             "buddy",
             &json!({"buddy":null,"agreement_accepted":true,"can_adopt":true})
         ));
-        assert_eq!(s.choices()[0].action, Action::Adopt);
+        assert_eq!(s.choices(false)[0].action, Action::Adopt);
         a.observe(s);
         assert!(a.choices(now).is_empty());
         assert_eq!(a.adoption_status(now), AdoptionStatus::Adopted);
@@ -878,13 +1066,13 @@ mod tests {
         ));
         assert!(project(&mut s, "buddy", &json!({"buddy":{"id":1}})));
         assert!(project(&mut s, "travel", &json!({"state":"arrived"})));
-        assert!(s.choices().is_empty());
+        assert!(s.choices(false).is_empty());
         assert!(project(
             &mut s,
             "calendar",
             &json!({"cells":[{"date":yesterday,"score":0,"can_makeup":true}]})
         ));
-        assert_eq!(s.choices()[0].action, Action::Makeup);
+        assert_eq!(s.choices(false)[0].action, Action::Makeup);
     }
     #[test]
     fn workbuddy_rewards_selected_tasks_never_trigger_travel() {

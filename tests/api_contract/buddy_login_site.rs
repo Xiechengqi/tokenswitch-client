@@ -193,6 +193,7 @@ async fn buddy_login_site_round_trip_preserves_account_identity_runtime_and_lega
                 if account_site == CodeBuddySite::Intl {
                     assert_eq!(view["bound"], true);
                     assert_eq!(view["timezone"], "");
+                    assert_eq!(view.get("scheduleTimezone"), Some(&Value::Null));
                 }
                 let mut policy = identity;
                 policy["enabled"] = json!(true);

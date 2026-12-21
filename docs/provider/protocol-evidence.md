@@ -4536,3 +4536,13 @@ Qoder、Kiro、Amazon Q 和 Copilot 的模型探测经原生转发器，要求�
 Client 复用独立的账号策略与操作记录。仅在任务已达成、前置满足、明确无猫、已同意且允许领养时提交空对象。保留手动确认，自动模式需单独授权。无代同意、聊天上报、代做任务或通用领取回退。成功响应或结果未知时都由后续的宠物信息确认，期间禁止再次领养及派出。已确认有猫后自动关闭单次授权。
 
 `src/clients/oauth/codebuddy/activities.rs`、`src/state/account_checkin/tests.rs` 和 `WorkBuddyActivities.test.tsx` 的本地用例覆盖资格、撤销、延迟确认及后续旅行。线上资格字段、写入、奖励与到账均为 `live_pending`。
+
+## 2026-12-21 首次领养与国际签到调度更正
+
+以下结论更新上两节对首次任务、资格字段和 CodeBuddy 自动签到时区的要求。只读核对测试环境的脱敏缓存，未用真实账号申请领养、提交签到或核实奖励。
+
+- 国内 WorkBuddy 记录显示尚无猫，`first_buddy` 的标题为“领取一只 Buddy”，状态为 `not_accepted`，未锁定，协议和资格字段无可用值。要求先完成领养任务会导致循环等待。`wbkit@3cc1488120232d58ead8f108c9343e5aec97dcbb` 的 `lib/growth.mjs`、`lib/engine/constants.mjs` 和 `workbuddy2api-hub@3b7505eb8ddc5ba8b3a36e3e3ab8575a167aa560` 的 `backend/wb_tasks.py` 支持把首次领取视作领养动作。Client 不发送同意协议或模拟行为的请求。协议状态缺失时须本人明确确认已在官方端同意。没有明确资格字段时允许申请，任务锁、费用、验证要求和官方否决优先。
+- `WorkBuddy-Daily@c14303d334bbdc6342b0a30c961ddb2ee2fadc74` 的 `workbuddy_daily.py` 在 WorkBuddy 站点读取 `GET /v2/activity/growth/buddy/visible` 的 `has_buddy`。Client 仍使用固定成长源 `https://copilot.tencent.com`，优先查 `/activity/growth/buddy/info`，信息不足时在同一源补查上述候选路径。仅路由缺失时可使用另一份有效状态。冲突、鉴权失败、限流或异常均不得授权领养。候选路径是否在该源可用仍待验证。
+- 国际 CodeBuddy 记录显示绑定有效，查询结果为 `unconfirmed / not_checked_in`，时区为空。旧缓存不能区分原始字段缺失和格式错误。升级后重新查到明确签到状态且仅缺时区时，Client 可按北京时间调度。官方时区、官方业务日与本地调度分开存储。时区冲突或非法时禁止提交。来源变化时原策略关闭。每次提交前必查当天状态，结果不明时跨日仍只查询。此调整不改变国际 WorkBuddy 的时区要求。
+
+参考代码 `wbkit/lib/growth.mjs` 的 `adoptBuddy` 还会处理 `first_buddy task not completed` 拒绝。允许未接取的任务发起申请不保证获批。Client 遇到明确业务拒绝会暂停当日尝试，结果不明则只回查。证据限于缓存、只读参考和本地模拟测试。外部仓库不参与构建或运行。真实活动日切、资格与授权、候选路径、写入和奖励仍为 `live_pending`。

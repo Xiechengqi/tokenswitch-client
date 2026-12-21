@@ -91,6 +91,45 @@ const adoptionFixture = {
 };
 const adoptionSwitch = () => container.querySelector<HTMLButtonElement>('[role="switch"]')!;
 
+it("keeps prior consent unchecked on upgrade and saves a local confirmation without applying", async () => {
+  const policy = { ...adoptionFixture.policy, autoAdopt: true, adoptionAgreementConfirmed: false, destination: 8, collect: true };
+  const fixture = { ...adoptionFixture, policy, adoptionStatus: "confirmationRequired", choices: [],
+    snapshot: { ...adoptionFixture.snapshot, canAdopt: null,
+      tasks: [{ ...adoptionFixture.snapshot.tasks[0], state: "not_accepted" }] } };
+  await mount(fixture);
+  expect(card("travel").textContent).toContain(tr("adoptionConfirm"));
+  await click(card("travel"));
+  const confirmation = () => container.querySelector<HTMLButtonElement>('[role="checkbox"]')!;
+  expect(adoptionSwitch().getAttribute("aria-checked")).toBe("true");
+  expect(confirmation().getAttribute("aria-checked")).toBe("false");
+  expect(confirmation().getAttribute("aria-label")).toBe(tr("adoptionConfirmed"));
+  expect(container.textContent).toContain(tr("adoptionConfirmHint"));
+  expect(button(tr("adoptNow"))).toBeUndefined();
+  await click(confirmation());
+  expect(invoke).toHaveBeenCalledTimes(1);
+  const confirmed = { ...policy, adoptionAgreementConfirmed: true };
+  invoke.mockResolvedValue({ ...fixture, revision: 4, policy: confirmed, adoptionStatus: "canAttempt", choices: [adoptionChoice] });
+  await click(button(tr("save"))!);
+  expect(invoke).toHaveBeenLastCalledWith("auth_set_activity_policy", { ...scope, revision: 3, policy: confirmed });
+  expect(card("travel").textContent).toContain(tr("adoptionAttemptScheduled"));
+  expect(button(tr("adoptNow"))?.disabled).toBe(false);
+  await click(adoptionSwitch());
+  expect(confirmation().getAttribute("aria-checked")).toBe("false");
+  await click(button(tr("save"))!);
+  expect(invoke).toHaveBeenLastCalledWith("auth_set_activity_policy", { ...scope, revision: 4, policy: { ...policy, autoAdopt: false } });
+  expect(invoke).toHaveBeenCalledTimes(3);
+});
+
+it("does not offer a local confirmation when WorkBuddy requires official consent", async () => {
+  const policy = { ...adoptionFixture.policy, autoAdopt: true, adoptionAgreementConfirmed: false };
+  await mount({ ...adoptionFixture, policy, adoptionStatus: "agreementRequired", choices: [] });
+  await click(card("travel"));
+  expect(container.textContent).toContain(tr("adoptionAgreementHint"));
+  expect(container.querySelector('[role="checkbox"]')).toBeNull();
+  expect(button(tr("adoptNow"))).toBeUndefined();
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
 it("saves one-time adoption separately from trips, keeps the destination and can clear it", async () => {
   const policy = { ...adoptionFixture.policy, destination: 8, collect: true, repeat: true };
   await mount({ ...adoptionFixture, policy });

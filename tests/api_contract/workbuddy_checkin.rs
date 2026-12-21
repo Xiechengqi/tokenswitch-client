@@ -25,6 +25,7 @@ async fn checkin_rest_and_web_share_admin_auth_identity_and_policy_revision() {
     assert_eq!(initial["enabled"], false);
     assert_eq!(initial["time"], "09:00");
     assert_eq!(initial["timezone"], "Asia/Shanghai");
+    assert_eq!(initial["scheduleTimezone"], "Asia/Shanghai");
     let policy = json!({"accountId":"checkin-control-account","authIdentityGeneration":1,"revision":0,"enabled":true,"time":"10:45"});
     let response = app
         .clone()
@@ -120,6 +121,7 @@ async fn workbuddy_activities_are_local_admin_scoped_and_require_a_bound_generat
         (Method::POST,"/web-api/invoke/auth_refresh_activities",json!({"accountId":"reward-test","authIdentityGeneration":1}),Some(token.as_str()),StatusCode::BAD_REQUEST),
         (Method::POST,"/web-api/invoke/auth_set_activity_policy",json!({"accountId":"reward-test","authIdentityGeneration":1,"revision":0,"policy":{"draws":1}}),Some(token.as_str()),StatusCode::BAD_REQUEST),
         (Method::POST,"/web-api/invoke/auth_set_activity_policy",json!({"accountId":"reward-test","authIdentityGeneration":1,"revision":0,"policy":{"autoAdopt":true}}),Some(token.as_str()),StatusCode::BAD_REQUEST),
+        (Method::POST,"/web-api/invoke/auth_set_activity_policy",json!({"accountId":"reward-test","authIdentityGeneration":1,"revision":0,"policy":{"adoptionAgreementConfirmed":true}}),Some(token.as_str()),StatusCode::BAD_REQUEST),
         (Method::POST,"/web-api/invoke/auth_run_activity",json!({"accountId":"reward-test","authIdentityGeneration":1,"revision":0,"version":1,"operationId":"1234","choice":{"action":"draw","target":"growth","url":"https://untrusted.invalid"}}),Some(token.as_str()),StatusCode::BAD_REQUEST),
         (Method::GET,"/api/accounts/reward-test/workbuddy-activities/operations/missing?authIdentityGeneration=1",json!(null),Some(token.as_str()),StatusCode::NOT_FOUND),
     ] {
@@ -131,6 +133,7 @@ async fn workbuddy_activities_are_local_admin_scoped_and_require_a_bound_generat
             assert_eq!(data["choices"],json!([]));
             assert_eq!(data["policy"]["draws"],0);
             assert_eq!(data["policy"]["autoAdopt"],false);
+            assert_eq!(data["policy"]["adoptionAgreementConfirmed"],false);
             assert_eq!(data["adoptionStatus"],"unknown");
             assert!(!data.to_string().contains("must-not-escape"));
         }

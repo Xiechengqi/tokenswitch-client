@@ -121,8 +121,10 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
   const waiting = view.nextRetryAt != null && view.nextRetryAt > Date.now();
   const needsLogin = account.requiresReauthorization || reauthorize || revoked;
   const exhausted = (view.attemptsToday ?? 0) >= 6 && !view.todayCheckedIn;
-  // A timestamp can be displayed locally without assigning it to a campaign day.
-  let timeZone = view.timezone || (view.international ? undefined : "Asia/Shanghai");
+  // Older caches without a site clock have not established scheduling support.
+  const localClock = codeBuddy && !view.timezone && view.automaticSupported === true
+    && view.scheduleTimezone === "Asia/Shanghai";
+  let timeZone = view.timezone || (localClock || !view.international ? "Asia/Shanghai" : undefined);
   try { new Intl.DateTimeFormat(i18n.language, { timeZone }); } catch { timeZone = undefined; }
   const day = new Intl.DateTimeFormat("en-CA", { timeZone });
   const statusToday = !!timeZone && view.lastResult && day.format(view.lastResult.atMs) === day.format(Date.now());
@@ -138,10 +140,13 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
   }).format(at);
   const schedule = !view.enabled ? "disabled" : needsLogin ? "pausedAuth"
     : view.pauseReason === "unbound" ? "pausedBinding" : "scheduled";
+  const zoneLabel = localClock ? t("intlCheckin.localClock")
+    : view.international ? timeZone || t("buddyOps.unknown") : t("workBuddyCheckin.timezone");
   const scheduleLabel = view.international && schedule === "scheduled"
-    ? [view.time, view.timezone].join(" ") : t(`workBuddyCheckin.${schedule}`, { time: view.time });
-  const statusLabel = codeBuddy && shownStatus === "unconfirmed" && statusToday && view.lastResult?.message === "not_checked_in"
-    ? t("intlCheckin.unchecked") : t(`workBuddyCheckin.status.${shownStatus}`);
+    ? [view.time, zoneLabel].join(" ") : t(`workBuddyCheckin.${schedule}`, { time: view.time });
+  const unchecked = codeBuddy && shownStatus === "unconfirmed" && view.lastResult?.message === "not_checked_in";
+  const statusLabel = unchecked && statusToday ? t("intlCheckin.unchecked")
+    : unchecked && !timeZone ? t("intlCheckin.lastUnchecked") : t(`workBuddyCheckin.status.${shownStatus}`);
   if (!editable) return (
     <div className="text-xs" data-account-checkin={account.id}>
       <p role="status" className="text-muted-foreground">
@@ -153,17 +158,18 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
   );
 
   // Keep the draft and in-flight mutations above the collapsible content.
-  const summary = schedule === "scheduled" ? `${t("workBuddyCheckin.auto")} · ${scheduleLabel}` : scheduleLabel;
-  const hint = t(view.international ? "buddyOps.intl" : "workBuddyCheckin.hint");
+  const policyLabel = schedule === "scheduled" ? `${t("workBuddyCheckin.auto")} · ${scheduleLabel}` : scheduleLabel;
+  const summary = codeBuddy ? `${statusLabel} · ${policyLabel}` : policyLabel;
+  const hint = t(codeBuddy ? "intlCheckin.hint" : view.international ? "buddyOps.intl" : "workBuddyCheckin.hint");
   const cannotRun = busy || waiting || exhausted || view.todayCheckedIn || needsLogin || view.pauseReason === "unbound"
     || (view.international && !view.bound);
-  const verified = !!timeZone && (codeBuddy ? view.automaticSupported === true : view.automaticSupported !== false);
-  const blocked = codeBuddy && (!view.bound || needsLogin || !verified);
+  const canSchedule = !!timeZone && (codeBuddy ? view.automaticSupported === true : view.automaticSupported !== false);
+  const blocked = codeBuddy && (!view.bound || needsLogin || !canSchedule);
   const guidance = !view.bound ? "workBuddyCheckin.pausedBinding"
     : needsLogin ? "buddyAuth.required"
     : view.lastErrorCode === "verification_required" || view.lastErrorCode === "access_denied" ? "buddyOps.restricted"
     : view.lastErrorCode === "status_unavailable" ? "intlCheckin.unavailable"
-    : view.lastResult && !verified ? "intlCheckin.noZone" : "intlCheckin.probe";
+    : view.lastResult && !canSchedule && !unchecked ? "intlCheckin.noZone" : "intlCheckin.probe";
   const receipt = statusToday && view.international ? view.lastResult?.receipt : null;
   return (
     <ProviderAccountOpsCard summary={summary} wrapSummary>
@@ -188,10 +194,11 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
                   : "bg-muted text-muted-foreground")}>{statusLabel}</span>
             </div>
             <Switch id={`${id}-auto`} aria-describedby={`${id}-hint`} checked={view.enabled}
-              disabled={busy || !validTime || ((!verified || blocked) && !view.enabled)}
+              disabled={busy || !validTime || ((!canSchedule || blocked) && !view.enabled)}
               onCheckedChange={(enabled) => policy.mutate(enabled)} />
           </div>
           {codeBuddy && blocked && <p className="text-muted-foreground" role="status">{t(guidance)}</p>}
+          {localClock && !blocked && <p className="text-muted-foreground">{t("intlCheckin.localClockHint")}</p>}
           {codeBuddy && <p className="text-amber-800 dark:text-amber-300">{t("intlCheckin.risk")}</p>}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
@@ -199,9 +206,7 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
               <Input id={`${id}-time`} type="time" value={time} onChange={(event) => setDraft({
                 time: event.target.value, revision: draft?.revision ?? view.revision,
               })} disabled={busy || blocked} className="h-8 min-h-8 w-28 px-2 text-sm" />
-              <span className="text-muted-foreground">
-                {view.international ? timeZone || t("buddyOps.unknown") : t("workBuddyCheckin.timezone")}
-              </span>
+              <span className="text-muted-foreground">{zoneLabel}</span>
               {time !== view.time && <Button type="button" size="sm" disabled={busy || blocked || !validTime}
                 onClick={() => policy.mutate(view.enabled)}>{t("workBuddyCheckin.save")}</Button>}
             </div>

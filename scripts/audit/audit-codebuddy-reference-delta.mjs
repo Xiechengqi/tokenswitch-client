@@ -1169,7 +1169,8 @@ assert(cliCheckin?.id === "CODEBUDDY-INTL-CHECKIN-01" &&
   cliCheckin.origin === "authenticated_account_billing_origin" && cliCheckin.fallback === false &&
   cliCheckin.method === "POST" && cliCheckin.statusCandidate === "/v2/billing/meter/checkin-activity-status" &&
   cliCheckin.submitCandidate === "/v2/billing/meter/daily-checkin" && cliCheckin.requiresExplicitUnchecked === true &&
-  cliCheckin.requiresMatchingVerifiedTimezone === true && cliCheckin.unknownRecovery === "status_only" &&
+  cliCheckin.requiresMatchingScheduleSourceAndZone === true && cliCheckin.missingTimezoneSchedule === "Asia/Shanghai" &&
+  cliCheckin.invalidTimezoneFallback === false && cliCheckin.unknownRecovery === "status_only" &&
   cliCheckin.routerActions === false && cliCheckin.inferencePath === false && cliCheckin.growthActivities === false &&
   cliCheckin.evidenceState === "fixture_verified" && cliCheckin.liveState === "live_pending",
   "CodeBuddy international check-in boundaries or evidence changed");
@@ -1230,9 +1231,12 @@ assert(activities.site === "cn" && activities.timezone === "Asia/Shanghai" &&
   !activities.syntheticEvents && !activities.implicitConsent && activities.dailyDrawLimitPerSource === 20 &&
   activities.actions.map(({ action }) => action).join(",") === "adopt,accept,claim,depart,collect,makeup,redeem,draw,eventClaim,eventDraw" &&
   activities.actions[0].manualOnly === false && activities.actions[0].priorOfficialConsentRequired === true &&
-  activities.actions[0].automaticPolicy === "autoAdopt" && activities.actions[0].requiresCompletedTask === "first_buddy" &&
-  activities.actions[0].requiresExplicitEligibility === true && activities.actions[0].requiresAbsentBuddy === true &&
-  activities.actions[0].confirmation === "buddy_info" && activities.actions[0].disableOnAdoption === true &&
+  activities.actions[0].automaticPolicy === "autoAdopt" && activities.actions[0].task === "first_buddy" &&
+  activities.actions[0].allowedTaskStates.join(",") === "not_accepted,accepted,completed" &&
+  activities.actions[0].missingConsentStatusRequires === "adoptionAgreementConfirmed" &&
+  activities.actions[0].explicitDenialBlocks === true && activities.actions[0].missingEligibility === "allow_attempt" &&
+  activities.actions[0].requiresAbsentBuddy === true && activities.actions[0].confirmation === "buddy_info_or_has_buddy" &&
+  activities.actions[0].visibilityCandidate === "/v2/activity/growth/buddy/visible" && activities.actions[0].disableOnAdoption === true &&
   activities.actions.every((a) => a.defaultEnabled === false && a.liveRead === "live_pending" && a.liveWrite === "live_pending" &&
     a.awardReconciliation === (["accept", "depart", "makeup"].includes(a.action) ? "not_applicable" : "live_pending")),
   "WorkBuddy activity boundaries changed");

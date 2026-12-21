@@ -12,10 +12,11 @@ import { ActivityCard, ActivitySwitch, OpsHelp } from "./WorkBuddyOpsUi";
 
 type Action = "adopt" | "accept" | "claim" | "makeup" | "depart" | "collect" | "redeem" | "draw" | "eventClaim" | "eventDraw";
 type Choice = { action: Action; target: string };
-type AdoptionStatus = "unknown" | "taskRequired" | "agreementRequired" | "eligibilityRequired" | "ready" | "pending" | "rejected" | "adopted";
+type AdoptionStatus = "unknown" | "taskRequired" | "confirmationRequired" | "agreementRequired" | "eligibilityRequired"
+  | "canAttempt" | "ready" | "pending" | "rejected" | "adopted";
 type Policy = {
   daily: boolean; accept: string[]; claim: string[]; eventTasks: string[];
-  autoAdopt?: boolean; destination: number | null; collect: boolean; repeat: boolean;
+  autoAdopt?: boolean; adoptionAgreementConfirmed?: boolean; destination: number | null; collect: boolean; repeat: boolean;
   makeup: boolean; keepCards: number; tiers: string[];
   draws: number; keepChances: number; event: string | null; eventDraws: number; keepEventChances: number;
 };
@@ -103,8 +104,9 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
   const s = view.snapshot;
   const policy = draft?.policy ?? view.policy;
   const automatic = automation(policy);
-  const canClear = Object.values(automatic).some(Boolean) || !!policy.event || policy.repeat;
+  const canClear = Object.values(automatic).some(Boolean) || !!policy.event || policy.repeat || !!policy.adoptionAgreementConfirmed;
   const adoptionSupported = typeof view.policy.autoAdopt === "boolean";
+  const confirmationSupported = typeof view.policy.adoptionAgreementConfirmed === "boolean";
   // Activity dates use Beijing time (UTC+8), including yesterday’s makeup eligibility.
   const yesterday = new Date(s.at + (8 - 24) * 3_600_000).toISOString().slice(0, 10);
   const dateTime = new Intl.DateTimeFormat(i18n.language, {
@@ -241,8 +243,10 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
       case "pending": return tr("adoptionPending");
       case "rejected": return tr("adoptionRejected");
       case "taskRequired": return tr("adoptionTask");
+      case "confirmationRequired": return tr("adoptionConfirm");
       case "agreementRequired": return tr("adoptionAgreement");
       case "eligibilityRequired": return tr("adoptionEligibility");
+      case "canAttempt": return tr(view.policy.autoAdopt ? "adoptionAttemptScheduled" : "adoptionAttempt");
       case "ready": return tr(view.policy.autoAdopt ? "adoptionScheduled" : "adoptionReady");
       default: return s.buddy === false ? tr("adoptionUnknown") : unknown;
     }
@@ -288,8 +292,19 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
           <div className="space-y-1 border-b border-border pb-3">
             <ActivitySwitch label={tr("autoAdopt")} checked={!!policy.autoAdopt}
               disabled={locked || (adoption === "pending" && !view.policy.autoAdopt)}
-              onChange={(autoAdopt) => change({ autoAdopt })} />
+              onChange={(autoAdopt) => change({ autoAdopt, ...(!autoAdopt && confirmationSupported && { adoptionAgreementConfirmed: false }) })} />
             <p className="text-muted-foreground">{tr(adoption === "pending" ? "adoptionPendingHint" : "autoAdoptHint")}</p>
+            {adoption === "agreementRequired" && <p className="text-amber-800 dark:text-amber-300">{tr("adoptionAgreementHint")}</p>}
+            {confirmationSupported && adoption !== "pending" && (adoption === "confirmationRequired" || view.policy.adoptionAgreementConfirmed) && (
+              <div className="mt-2 space-y-1 rounded-md bg-muted/60 p-2.5">
+                <label className="flex cursor-pointer items-start gap-2 font-medium">
+                  <Checkbox className="mt-0.5" aria-label={tr("adoptionConfirmed")} checked={!!policy.adoptionAgreementConfirmed}
+                    disabled={locked} onCheckedChange={(checked) => change({ adoptionAgreementConfirmed: checked === true })} />
+                  {tr("adoptionConfirmed")}
+                </label>
+                <p className="text-muted-foreground">{tr("adoptionConfirmHint")}</p>
+              </div>
+            )}
           </div>
         )}
         {!adoptionSupported && s.buddy === false && !s.canAdopt && <p className="text-muted-foreground">{tr("adopt")}</p>}
@@ -365,6 +380,7 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
           <p className="mr-auto text-amber-800 dark:text-amber-300">{tr(staleDraft ? "changed" : "grantWarning")}</p>}
         {canClear && <Button type="button" size="sm" variant="ghost" disabled={locked} onClick={() => change({
           ...(adoptionSupported && { autoAdopt: false }),
+          ...(confirmationSupported && { adoptionAgreementConfirmed: false }),
           daily: false, makeup: false, accept: [], claim: [], collect: false, repeat: false, destination: null,
           eventTasks: [], tiers: [], draws: 0, eventDraws: 0, event: null,
         })}>{tr("disable")}</Button>}

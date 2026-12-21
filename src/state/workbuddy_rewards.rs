@@ -13,10 +13,11 @@ pub(super) fn pause_restored(store: &mut AccountStore, now: i64) -> bool {
     for r in store
         .buddy_checkins
         .values_mut()
-        .filter(|r| r.international && r.enabled)
+        .filter(|r| r.international && (r.enabled || r.beijing_schedule))
     {
         r.enabled = false;
         r.observed_zone = None;
+        r.beijing_schedule = false;
         r.revision = r.revision.saturating_add(1);
         changed = true;
     }
@@ -63,6 +64,7 @@ fn view(r: &Activities, bound: bool) -> Value {
     // The UI uses presence of the boolean to distinguish older servers.
     let mut policy = json!(r.policy);
     policy["autoAdopt"] = json!(r.policy.auto_adopt);
+    policy["adoptionAgreementConfirmed"] = json!(r.policy.adoption_agreement_confirmed);
     json!({"revision":r.revision,"version":r.version,"bound":bound,"snapshot":r.snapshot,"policy":policy,
         "adoptionStatus": r.adoption_status(now),
         "history":history,"choices":if bound{r.choices(now)}else{vec![]},"nextAt":if scheduled {r.next_at.max(r.retry_at)}else{0},"refreshDue":r.refresh_due,
@@ -146,7 +148,8 @@ impl ServerStateInner {
             let _refs = self.reference_mutations.lock().await;
             let bound = bindings(&*self.providers.read().await).contains(&(id, generation));
             anyhow::ensure!(
-                policy.valid() && (bound || !policy.active()),
+                policy.valid()
+                    && (bound || (!policy.active() && !policy.adoption_agreement_confirmed)),
                 CheckinControlError::Unsupported
             );
             return self
@@ -154,14 +157,23 @@ impl ServerStateInner {
                     let r = current(store, &fence)?;
                     anyhow::ensure!(revision == r.revision, CheckinControlError::Conflict);
                     anyhow::ensure!(
-                        !policy.auto_adopt || !r.adopted(),
+                        (!policy.auto_adopt && !policy.adoption_agreement_confirmed)
+                            || !r.adopted(),
                         CheckinControlError::Conflict
                     );
+                    if policy.adoption_agreement_confirmed && !r.policy.adoption_agreement_confirmed
+                    {
+                        anyhow::ensure!(
+                            r.adoption_status(now_ms_i64()) == AdoptionStatus::ConfirmationRequired,
+                            CheckinControlError::Conflict
+                        );
+                    }
                     if r.policy.destination != policy.destination {
                         r.departed = false;
                     }
                     anyhow::ensure!(
-                        r.last_error.as_deref() != Some("restored") || !policy.active(),
+                        r.last_error.as_deref() != Some("restored")
+                            || (!policy.active() && !policy.adoption_agreement_confirmed),
                         CheckinControlError::Conflict
                     );
                     r.policy = policy;
@@ -407,7 +419,7 @@ impl ServerStateInner {
                     .ok_or(CheckinControlError::Conflict)?;
                 match result {
                     // Even a successful POST is not proof that the account has a
-                    // buddy. Keep the reservation until buddy/info confirms it.
+                    // buddy. Keep the reservation until a read confirms it.
                     Ok(award) if op.action == Action::Adopt => {
                         entry.reason = "pending".into();
                         entry.award = Some(award);

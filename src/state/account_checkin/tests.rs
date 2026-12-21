@@ -10,6 +10,7 @@ const OLD_STATUS: &str = "/v2/billing/meter/checkin-status";
 const SUBMIT: &str = "/v2/billing/meter/daily-checkin";
 const FIRST_BUDDY: &str = "/activity/growth/buddy/first";
 const BUDDY_INFO: &str = "/activity/growth/buddy/info";
+const BUDDY_VISIBLE: &str = "/v2/activity/growth/buddy/visible";
 const GROWTH_TASKS: &str = "/v2/activity/growth/tasks";
 
 #[tokio::test]
@@ -1092,6 +1093,181 @@ async fn checkin_codebuddy_international_opt_in_submits_once_and_refreshes_real_
 }
 
 #[tokio::test]
+async fn checkin_codebuddy_missing_clock_is_schedule_only_and_rechecks_before_submit() {
+    let status = json!({"code":0,"data":{"today_checked_in":false}});
+    let (url, observed, task) = mock(
+        vec![
+            (STATUS, 200, status.clone()),
+            (STATUS, 200, status),
+            (SUBMIT, 200, json!({"code":0,"data":{"credit":25}})),
+        ],
+        false,
+    )
+    .await;
+    let a = codebuddy_account(&url);
+    let state = state_with(&a).await;
+    bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
+    let view = state
+        .check_account_checkin_status(a.id.clone(), 1)
+        .await
+        .unwrap();
+    assert!(view.automatic_supported && !view.enabled && !view.today_checked_in);
+    assert_eq!(view.timezone, "");
+    assert_eq!(view.schedule_timezone.as_deref(), Some("Asia/Shanghai"));
+    assert_eq!(view.last_result.unwrap().message, "not_checked_in");
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS]);
+    let saved = state
+        .set_account_checkin_policy(&a.id, 1, 0, true, "00:00")
+        .await
+        .unwrap();
+    assert!(saved.effective_enabled && saved.next_scheduled_at.is_some());
+    let mut store = AccountStore::load_or_default(&state.config_dir).unwrap();
+    assert!(store.buddy_checkins[&a.id].beijing_schedule);
+    crate::state::workbuddy_rewards::pause_restored(&mut store, now_ms_i64());
+    assert!(store.buddy_checkins[&a.id].schedule_zone().is_none());
+    // Avoid depending on the current minute or the account's scheduled jitter.
+    state
+        .mutate_accounts_immediate(|s| {
+            s.buddy_checkins.get_mut(&a.id).unwrap().next_retry_at = Some(1)
+        })
+        .await
+        .unwrap();
+    let done = state.execute_account_checkin(&a.id, 1, true).await.unwrap();
+    assert!(done.enabled && done.today_checked_in);
+    let saved = AccountStore::load_or_default(&state.config_dir).unwrap();
+    let r = &saved.buddy_checkins[&a.id];
+    assert!(r.observed_zone.is_none() && r.confirmed_day.is_none());
+    assert!(r.confirmed_today(now_ms_i64()) && !r.confirmed_today(now_ms_i64() + 86_400_000));
+    assert!(
+        state
+            .run_account_checkin(a.id, 1)
+            .await
+            .unwrap()
+            .today_checked_in
+    );
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS, STATUS, SUBMIT]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn checkin_codebuddy_clock_source_change_or_denial_stops_before_submission() {
+    let official = json!({"code":0,"data":{"todayCheckedIn":false,"timeZone":"Asia/Shanghai"}});
+    let local = json!({"code":0,"data":{"todayCheckedIn":false,"timeZone":null}});
+    for (before, after, supported) in [
+        (official.clone(), local.clone(), true),
+        (local.clone(), official, true),
+        (
+            local.clone(),
+            json!({"code":0,"data":{"todayCheckedIn":false,"eligible":false}}),
+            false,
+        ),
+        (
+            local.clone(),
+            json!({"code":0,"data":{"todayCheckedIn":false,"timeZone":"invalid"}}),
+            false,
+        ),
+        (
+            local,
+            json!({"code":0,"data":{"todayCheckedIn":false,"requiresCaptcha":true}}),
+            false,
+        ),
+    ] {
+        let (url, observed, task) =
+            mock(vec![(STATUS, 200, before), (STATUS, 200, after)], false).await;
+        let a = codebuddy_account(&url);
+        let state = state_with(&a).await;
+        bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
+        let initial = state.run_account_checkin(a.id.clone(), 1).await.unwrap();
+        assert!(initial.automatic_supported && !initial.enabled);
+        state
+            .set_account_checkin_policy(&a.id, 1, 0, true, "09:00")
+            .await
+            .unwrap();
+        let changed = state.run_account_checkin(a.id, 1).await.unwrap();
+        assert!(!changed.enabled && changed.revision == 2);
+        assert_eq!(changed.automatic_supported, supported);
+        assert_eq!(*observed.paths.lock().unwrap(), [STATUS, STATUS]);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn checkin_codebuddy_submission_restrictions_also_revoke_local_scheduling() {
+    let status = json!({"code":0,"data":{"today_checked_in":false}});
+    let (url, observed, task) = mock(
+        vec![
+            (STATUS, 200, status.clone()),
+            (STATUS, 200, status),
+            (SUBMIT, 200, json!({"code":400,"msg":"captcha required"})),
+        ],
+        false,
+    )
+    .await;
+    let a = codebuddy_account(&url);
+    let state = state_with(&a).await;
+    bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
+    state
+        .check_account_checkin_status(a.id.clone(), 1)
+        .await
+        .unwrap();
+    state
+        .set_account_checkin_policy(&a.id, 1, 0, true, "09:00")
+        .await
+        .unwrap();
+    let denied = state.run_account_checkin(a.id, 1).await.unwrap();
+    assert_eq!(
+        denied.last_error_code.as_deref(),
+        Some("verification_required")
+    );
+    assert!(!denied.automatic_supported && !denied.enabled && !denied.pending);
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS, STATUS, SUBMIT]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn checkin_codebuddy_local_midnight_does_not_replay_pending_submission() {
+    let status = json!({"code":0,"data":{"today_checked_in":false,"timezone":""}});
+    let (url, observed, task) = mock(
+        vec![
+            (STATUS, 200, status.clone()),
+            (STATUS, 200, status.clone()),
+            (SUBMIT, 200, json!({"code":0})),
+            (STATUS, 200, status),
+        ],
+        false,
+    )
+    .await;
+    let a = codebuddy_account(&url);
+    let state = state_with(&a).await;
+    bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
+    state
+        .check_account_checkin_status(a.id.clone(), 1)
+        .await
+        .unwrap();
+    assert!(
+        state
+            .run_account_checkin(a.id.clone(), 1)
+            .await
+            .unwrap()
+            .pending
+    );
+    state
+        .mutate_accounts_immediate(|s| {
+            let r = s.buddy_checkins.get_mut(&a.id).unwrap();
+            r.attempt_day = r.day(now_ms_i64() - 86_400_000);
+            r.next_retry_at = Some(1);
+        })
+        .await
+        .unwrap();
+    assert!(state.run_account_checkin(a.id, 1).await.unwrap().pending);
+    assert_eq!(
+        *observed.paths.lock().unwrap(),
+        [STATUS, STATUS, SUBMIT, STATUS]
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn checkin_codebuddy_rejects_unverified_status_and_never_falls_back() {
     for (http, status) in [
         (404, json!({})),
@@ -1103,7 +1279,15 @@ async fn checkin_codebuddy_rejects_unverified_status_and_never_falls_back() {
             200,
             json!({"code":0,"data":{"today_checked_in":false,"timezone":"UTC","canCheckIn":false}}),
         ),
-        (200, json!({"code":0,"data":{"today_checked_in":false}})),
+        (
+            200,
+            json!({"code":0,"data":{"today_checked_in":false,"timezone":0}}),
+        ),
+        (
+            200,
+            json!({"code":0,"data":{"today_checked_in":false,"timeZone":"","timezone":"UTC"}}),
+        ),
+        (200, json!({"code":0,"data":{}})),
         (
             200,
             json!({"code":0,"data":{"today_checked_in":false,"timezone":"invalid"}}),
@@ -1554,6 +1738,97 @@ fn no_buddy(agreed: bool, eligible: bool) -> Value {
 }
 
 #[tokio::test]
+async fn auto_adopt_first_buddy_is_the_task_and_requires_prior_consent() {
+    use crate::domain::accounts::workbuddy_rewards::Policy;
+    use crate::state::ActivityCommand::{Policy as SetPolicy, Tick};
+    let first = json!({"code":0,"data":{"tasks":[{"task_code":"first_buddy","accept_status":"not_accepted","task_type":"auto"}]}});
+    let absent = json!({"code":0,"data":{"buddy":null}});
+    let visible = json!({"code":0,"data":{"has_buddy":false,"buddy_visible":true}});
+    let (url, observed, task) = mock(
+        vec![
+            (GROWTH_TASKS, 200, first.clone()),
+            (BUDDY_INFO, 200, absent.clone()),
+            (BUDDY_VISIBLE, 200, visible.clone()),
+            (GROWTH_TASKS, 200, first.clone()),
+            (BUDDY_INFO, 200, absent.clone()),
+            (BUDDY_VISIBLE, 500, json!({})),
+            (GROWTH_TASKS, 200, first.clone()),
+            (BUDDY_INFO, 200, absent),
+            (BUDDY_VISIBLE, 404, json!({})),
+            (
+                FIRST_BUDDY,
+                200,
+                json!({"code":0,"data":{"buddy":{"id":1}}}),
+            ),
+            (GROWTH_TASKS, 200, first),
+            (BUDDY_INFO, 404, json!({})),
+            (
+                BUDDY_VISIBLE,
+                200,
+                json!({"code":0,"data":{"has_buddy":true}}),
+            ),
+        ],
+        false,
+    )
+    .await;
+    let mut a = account(&url);
+    a.raw.as_mut().unwrap()["testActivityOrigin"] = json!(url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    let run = |command| state.workbuddy_activity(a.id.clone(), 1, command);
+    let mut policy: Policy = serde_json::from_value(json!({"autoAdopt":true})).unwrap();
+    let initial = run(SetPolicy(0, policy.clone())).await.unwrap();
+    assert_eq!(initial["policy"]["adoptionAgreementConfirmed"], false);
+    policy.adoption_agreement_confirmed = true;
+    assert!(run(SetPolicy(1, policy.clone())).await.is_err());
+    let waiting = run(Tick).await.unwrap();
+    assert_eq!(waiting["adoptionStatus"], "confirmationRequired");
+    assert_eq!(waiting["choices"], json!([]));
+    assert_eq!(
+        *observed.paths.lock().unwrap(),
+        [GROWTH_TASKS, BUDDY_INFO, BUDDY_VISIBLE]
+    );
+    let saved = run(SetPolicy(1, policy)).await.unwrap();
+    assert_eq!(saved["adoptionStatus"], "canAttempt");
+    assert_eq!(
+        saved["choices"],
+        json!([{"action":"adopt","target":"first_buddy"}])
+    );
+    let failed = run(Tick).await.unwrap();
+    assert_eq!(failed["adoptionStatus"], "unknown");
+    assert_eq!(failed["history"], json!([]));
+    activity_due(&state, &a.id).await;
+    let pending = run(Tick).await.unwrap();
+    assert_eq!(pending["adoptionStatus"], "pending");
+    assert_eq!(pending["history"][0]["automatic"], true);
+    activity_due(&state, &a.id).await;
+    let done = run(Tick).await.unwrap();
+    assert_eq!(done["adoptionStatus"], "adopted");
+    assert_eq!(done["policy"]["autoAdopt"], false);
+    assert_eq!(done["policy"]["adoptionAgreementConfirmed"], false);
+    assert_eq!(done["history"][0]["outcome"], "reconciled");
+    assert_eq!(
+        *observed.paths.lock().unwrap(),
+        [
+            GROWTH_TASKS,
+            BUDDY_INFO,
+            BUDDY_VISIBLE,
+            GROWTH_TASKS,
+            BUDDY_INFO,
+            BUDDY_VISIBLE,
+            GROWTH_TASKS,
+            BUDDY_INFO,
+            BUDDY_VISIBLE,
+            FIRST_BUDDY,
+            GROWTH_TASKS,
+            BUDDY_INFO,
+            BUDDY_VISIBLE
+        ]
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn auto_adopt_waits_for_qualification_and_observation_before_departure() {
     use crate::domain::accounts::workbuddy_rewards::Policy;
     use crate::state::ActivityCommand::{Policy as SetPolicy, Read, Tick};
@@ -1622,7 +1897,7 @@ async fn auto_adopt_waits_for_qualification_and_observation_before_departure() {
     assert_eq!(run(Read(None)).await.unwrap()["policy"]["autoAdopt"], true);
     assert!(observed.paths.lock().unwrap().is_empty());
     for expected in [
-        "taskRequired",
+        "agreementRequired",
         "agreementRequired",
         "eligibilityRequired",
         "pending",

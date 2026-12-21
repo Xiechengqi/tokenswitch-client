@@ -34,6 +34,9 @@ pub(crate) struct Policy {
     // must allow a rollback even if this account has saved travel settings.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_adopt: bool,
+    // Personal confirmation of PRIOR consent in WorkBuddy. Never sent upstream.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub adoption_agreement_confirmed: bool,
     pub destination: Option<u32>,
     pub collect: bool,
     pub repeat: bool,
@@ -235,9 +238,10 @@ pub(crate) struct Activities {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum AdoptionStatus {
     Unknown,
-    TaskRequired,
+    ConfirmationRequired,
     AgreementRequired,
     EligibilityRequired,
+    CanAttempt,
     Ready,
     Pending,
     Rejected,
@@ -263,7 +267,7 @@ impl Snapshot {
             })
     }
 
-    fn adoption_status(&self) -> AdoptionStatus {
+    fn adoption_status(&self, personally_confirmed: bool) -> AdoptionStatus {
         use AdoptionStatus::*;
         match self.buddy {
             Some(true) => return Adopted,
@@ -273,24 +277,34 @@ impl Snapshot {
         let Some(task) = self.tasks.iter().find(|t| t.code == "first_buddy") else {
             return Unknown;
         };
-        match task.state.as_str() {
-            "not_accepted" | "accepted" => return TaskRequired,
-            "completed" => {}
-            _ => return Unknown,
+        // first_buddy is the adoption itself. It need not be accepted or
+        // completed first, and cannot go through ordinary task accept/claim.
+        if !matches!(
+            task.state.as_str(),
+            "not_accepted" | "accepted" | "completed"
+        ) {
+            return Unknown;
         }
-        match self.agreement_accepted {
-            Some(false) => AgreementRequired,
-            None => Unknown,
-            Some(true) if self.can_adopt.is_none() => Unknown,
-            Some(true) if self.can_adopt == Some(true) && self.available(task) => Ready,
-            Some(true) => EligibilityRequired,
+        if self.agreement_accepted == Some(false) {
+            return AgreementRequired;
+        }
+        if self.can_adopt == Some(false) || !self.available(task) {
+            return EligibilityRequired;
+        }
+        if self.agreement_accepted.is_none() && !personally_confirmed {
+            return ConfirmationRequired;
+        }
+        if self.can_adopt == Some(true) {
+            Ready
+        } else {
+            CanAttempt
         }
     }
 
     fn yesterday(&self) -> String {
         local_day(self.at.saturating_sub(86_400_000))
     }
-    pub fn choices(&self) -> Vec<Choice> {
+    pub fn choices(&self, personally_confirmed: bool) -> Vec<Choice> {
         use Action::*;
         let mut out = vec![];
         let mut add = |action, target: &str| {
@@ -299,13 +313,14 @@ impl Snapshot {
                 target: target.to_owned(),
             })
         };
-        if self.adoption_status() == AdoptionStatus::Ready {
+        if matches!(
+            self.adoption_status(personally_confirmed),
+            AdoptionStatus::Ready | AdoptionStatus::CanAttempt
+        ) {
             add(Adopt, "first_buddy");
         }
-        let waiting_for_buddy = self
-            .tasks
-            .iter()
-            .any(|p| p.code == "first_buddy" && p.state != "claimed");
+        let waiting_for_buddy =
+            self.buddy != Some(true) && self.tasks.iter().any(|p| p.code == "first_buddy");
         for t in &self.tasks {
             if waiting_for_buddy || t.code == "first_buddy" || !self.available(t) {
                 continue;
@@ -403,7 +418,8 @@ impl Activities {
                 return AdoptionStatus::Rejected;
             }
         }
-        self.snapshot.adoption_status()
+        self.snapshot
+            .adoption_status(self.policy.adoption_agreement_confirmed)
     }
 
     fn spent(&self, action: Action) -> u32 {
@@ -425,7 +441,7 @@ impl Activities {
         {
             return vec![];
         }
-        s.choices()
+        s.choices(self.policy.adoption_agreement_confirmed)
             .into_iter()
             .filter(|c| {
                 if c.action == Action::Adopt && self.adopted() {
@@ -533,8 +549,13 @@ impl Activities {
 
     pub fn observe(&mut self, s: Snapshot) {
         self.adopted = s.buddy == Some(true) || self.adopted();
-        if self.adopted && self.policy.auto_adopt {
+        if self.adopted && (self.policy.auto_adopt || self.policy.adoption_agreement_confirmed) {
             self.policy.auto_adopt = false;
+            self.policy.adoption_agreement_confirmed = false;
+            self.revision = self.revision.saturating_add(1);
+        } else if self.policy.adoption_agreement_confirmed && s.agreement_accepted.is_some() {
+            // Explicit upstream consent or refusal supersedes the local statement.
+            self.policy.adoption_agreement_confirmed = false;
             self.revision = self.revision.saturating_add(1);
         }
         let day = local_day(s.at);
