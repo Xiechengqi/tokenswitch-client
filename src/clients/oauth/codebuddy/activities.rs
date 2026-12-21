@@ -4,7 +4,15 @@ use crate::domain::accounts::{checkin, workbuddy_rewards::*};
 use std::collections::BTreeSet;
 
 const BUDDY_INFO_PATH: &str = "/activity/growth/buddy/info";
-const BUDDY_VISIBLE_PATH: &str = "/v2/activity/growth/buddy/visible";
+const BUDDY_LIST_PATH: &str = "/activity/growth/buddy/list";
+const BUDDY_AGREEMENT_PATH: &str = "/activity/growth/buddy/agreement";
+const BUDDY_VISIBLE_PATH: &str = "/activity/growth/buddy/visible";
+const LEGACY_VISIBLE_PATH: &str = "/v2/activity/growth/buddy/visible";
+const BUDDY_FIRST_PATH: &str = "/activity/growth/buddy/first";
+const TASKS_PATH: &str = "/v2/activity/growth/tasks";
+const GROWTH_ORIGIN: &str = "https://copilot.tencent.com";
+const WEB_ORIGIN: &str = "https://www.workbuddy.cn";
+const PORTAL_ORIGIN: &str = "https://www.codebuddy.cn";
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Failure {
@@ -159,6 +167,7 @@ fn data(status: StatusCode, body: &[u8]) -> Result<Value, Failure> {
 #[derive(Default)]
 pub(crate) struct ReadSet {
     pub adoption: bool,
+    pub compare_web: bool,
     pub tasks: bool,
     pub travel: bool,
     pub streak: bool,
@@ -196,6 +205,20 @@ impl<'a> Client<'a> {
         Ok(Self { http, account })
     }
     async fn request(&self, path: &str, body: Option<Value>) -> Result<Value, Failure> {
+        let site = if path.starts_with("/portal/") {
+            PORTAL_ORIGIN
+        } else {
+            GROWTH_ORIGIN
+        };
+        self.request_at(site, path, body).await
+    }
+
+    async fn request_at(
+        &self,
+        site: &'static str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, Failure> {
         let a = self.account;
         let profile = CodeBuddyAccountProfile::parse_for(a.provider_type, a.profile.as_ref())
             .map_err(|_| fail("unsupported"))?;
@@ -203,11 +226,16 @@ impl<'a> Client<'a> {
             .map_err(|_| fail("unsupported"))?
             .client_identity;
         let token = profile_access_token(a).map_err(|_| fail("auth"))?;
-        let site = if path.starts_with("/portal/") {
-            "https://www.codebuddy.cn"
+        // Web is a read-only comparison of the task list on explicit sync.
+        if site == WEB_ORIGIN && (path != TASKS_PATH || body.is_some()) {
+            return Err(fail("unsupported"));
+        }
+        let browser_origin = if site == WEB_ORIGIN {
+            WEB_ORIGIN
         } else {
-            "https://copilot.tencent.com"
+            PORTAL_ORIGIN
         };
+        let write = body.is_some();
         #[cfg(not(test))]
         let origin = site;
         #[cfg(test)]
@@ -224,8 +252,8 @@ impl<'a> Client<'a> {
         };
         let mut res =
             authenticated_request(identity, req, token, &profile.uid, None, &profile.domain)
-                .header("Origin", "https://www.codebuddy.cn")
-                .header("Referer", "https://www.codebuddy.cn/")
+                .header("Origin", browser_origin)
+                .header("Referer", format!("{browser_origin}/"))
                 .timeout(Duration::from_secs(8))
                 .send()
                 .await
@@ -244,13 +272,24 @@ impl<'a> Client<'a> {
         if matches!(
             status,
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-        ) && matches!(path, BUDDY_INFO_PATH | BUDDY_VISIBLE_PATH)
+        ) && !write
+            && matches!(
+                path,
+                BUDDY_INFO_PATH
+                    | BUDDY_LIST_PATH
+                    | BUDDY_AGREEMENT_PATH
+                    | BUDDY_VISIBLE_PATH
+                    | LEGACY_VISIBLE_PATH
+            )
             && delay.is_none()
             && missing_buddy_route(&bytes)
         {
             return Err(fail("status_unavailable"));
         }
         data(status, &bytes).map_err(|mut e| {
+            if write && path == BUDDY_FIRST_PATH && e.reason == "rejected" && !e.uncertain {
+                e.reason = adoption_rejection(&bytes);
+            }
             e.delay = e.delay.max(delay.unwrap_or_default());
             e
         })
@@ -261,7 +300,7 @@ impl<'a> Client<'a> {
             ..Default::default()
         };
         let mut pages = vec![
-            ("tasks", "/v2/activity/growth/tasks"),
+            ("tasks", TASKS_PATH),
             ("energy", "/v2/activity/growth/energy"),
             ("streak", "/activity/growth/streak"),
             ("calendar", "/activity/growth/heatmap"),
@@ -287,12 +326,14 @@ impl<'a> Client<'a> {
         for (name, path) in pages {
             // Travel may be unavailable before adoption. A full manual sync can
             // still fetch destinations so the first trip can be configured.
-            if snap.buddy != Some(true)
+            if (snap.buddy != Some(true) || snap.inactive_buddy)
                 && (name == "travel" || name == "locations" && read.adoption)
             {
                 continue;
             }
-            let result = if name == "buddy" && (read.adoption || read.travel) {
+            let result = if name == "buddy"
+                && (read.adoption || read.travel || snap.first_task().is_some())
+            {
                 self.read_buddy(&mut snap, path).await
             } else {
                 self.request(path, None)
@@ -318,35 +359,102 @@ impl<'a> Client<'a> {
             snap.event = None;
             snap.event_chances = None;
         }
+        if read.compare_web
+            && snap.buddy != Some(true)
+            && snap.first_task().is_some_and(|t| {
+                matches!(
+                    t.state.as_str(),
+                    "not_accepted" | "accepted" | "in_progress"
+                )
+            })
+        {
+            let web = self.request_at(WEB_ORIGIN, TASKS_PATH, None).await;
+            snap.web_task_state = Some(match web {
+                Ok(v) => tasks(&v, false)
+                    .and_then(|tasks| tasks.into_iter().find(|t| t.code == "first_buddy"))
+                    .map(|task| task.state)
+                    .unwrap_or_else(|| "unknown".into()),
+                Err(e) if e.delay > 0 || matches!(e.reason, "rate_limited" | "restricted") => {
+                    return Err(e)
+                }
+                Err(_) => "unavailable".into(),
+            });
+        }
         Ok(snap)
     }
+
+    async fn optional_buddy(&self, path: &str) -> Result<Option<Value>, Failure> {
+        match self.request(path, None).await {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.reason == "status_unavailable" => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn read_buddy(&self, snap: &mut Snapshot, path: &str) -> Result<bool, Failure> {
-        // Keep both reads on the account's fixed growth origin. Only a route
-        // miss may fall back to one source. A failed probe cannot grant rights.
-        let info = match self.request(path, None).await {
-            Ok(v) => Some(v),
-            Err(e) if e.reason == "status_unavailable" => None,
-            Err(e) => return Err(e),
-        };
-        let probe = info.as_ref().is_none_or(|v| {
-            v.get("buddy").is_none()
-                || (v["buddy"].is_null()
-                    && eligible(v)
-                    && v["can_adopt"] != false
-                    && v["agreement_accepted"] != false
-                    && (v.get("can_adopt").is_none() || v.get("agreement_accepted").is_none()))
-        });
-        let visible = if probe {
-            match self.request(BUDDY_VISIBLE_PATH, None).await {
-                Ok(v) => Some(v),
-                Err(e) if e.reason == "status_unavailable" => None,
-                Err(e) => return Err(e),
+        let info = self.optional_buddy(path).await?;
+        if info.as_ref().is_some_and(|v| v["buddy"].is_object()) {
+            return Ok(project_buddy(snap, info.as_ref(), None));
+        }
+        // An empty active slot may still have owned instances. Never infer
+        // eligibility from the desktop display switch or a trip ID.
+        let list = self.optional_buddy(BUDDY_LIST_PATH).await?;
+        let visible = if list.is_none() {
+            match self.optional_buddy(BUDDY_VISIBLE_PATH).await? {
+                Some(v) => Some(v),
+                None => self.optional_buddy(LEGACY_VISIBLE_PATH).await?,
             }
         } else {
             None
         };
-        Ok(project_buddy(snap, info.as_ref(), visible.as_ref()))
+        if !project_ownership(snap, info.as_ref(), list.as_ref(), visible.as_ref()) {
+            return Ok(false);
+        }
+        if snap.buddy == Some(false)
+            && snap.first_task().is_some_and(|t| t.state == "completed")
+            && snap.can_adopt != Some(false)
+        {
+            // Clear any legacy flag before the network await. A failed read
+            // must not leave an actionable fallback in a partial snapshot.
+            let prior = snap.agreement_accepted.take();
+            match self.optional_buddy(BUDDY_AGREEMENT_PATH).await? {
+                Some(v) => {
+                    let Some(agreed) = v["agreed"].as_bool() else {
+                        return Ok(false);
+                    };
+                    if prior.is_some_and(|old| old != agreed)
+                        || !eligible(&v)
+                        || v.get("can_adopt").is_some_and(|x| x != true)
+                    {
+                        return Ok(false);
+                    }
+                    snap.agreement_checked = true;
+                    snap.agreement_accepted = Some(agreed);
+                }
+                None => snap.agreement_accepted = prior,
+            }
+        }
+        Ok(true)
     }
+
+    pub async fn confirm_agreement(&self, op: &Operation) -> Result<(), Failure> {
+        if op.automatic
+            || op.action != Action::Adopt
+            || op.target != "first_buddy"
+            || op.reason != "agreement_pending"
+            || op.agreement_version.as_deref() != Some(FIRST_BUDDY_TERMS)
+        {
+            return Err(fail("invalid_target"));
+        }
+        let receipt = self
+            .request(BUDDY_AGREEMENT_PATH, Some(json!({"agree":true})))
+            .await?;
+        if receipt.get("agreed").is_some_and(|v| v != true) || !eligible(&receipt) {
+            return Err(fail("agreement_unverified"));
+        }
+        Ok(())
+    }
+
     pub async fn submit(&self, op: &Operation) -> Result<Award, Failure> {
         use Action::*;
         let t = &op.target;
@@ -354,7 +462,10 @@ impl<'a> Client<'a> {
             return Err(fail("invalid_target"));
         }
         let (path, body) = match op.action {
-            Adopt => ("/activity/growth/buddy/first".into(), json!({})),
+            Adopt if t == "first_buddy" && op.reason != "agreement_pending" => {
+                (BUDDY_FIRST_PATH.into(), json!({}))
+            }
+            Adopt => return Err(fail("invalid_target")),
             Accept => (
                 "/v2/activity/growth/tasks/accept".into(),
                 json!({"task_codes":[t]}),
@@ -391,6 +502,30 @@ impl<'a> Client<'a> {
         };
         let v = self.request(&path, Some(body)).await?;
         parse_receipt(op, &v)
+    }
+}
+
+// Only stable reason codes may escape the client. Never store upstream messages.
+fn adoption_rejection(body: &[u8]) -> &'static str {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return "rejected";
+    };
+    let message = v["msg"]
+        .as_str()
+        .or_else(|| v["message"].as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if message.contains("task not completed") || message.contains("任务未完成") {
+        "adoption_task_incomplete"
+    } else if message.contains("agreement") || message.contains("协议") {
+        "adoption_agreement_required"
+    } else if message.contains("already claimed")
+        || message.contains("already adopted")
+        || message.contains("已领取")
+    {
+        "adoption_already_claimed"
+    } else {
+        "rejected"
     }
 }
 
@@ -520,13 +655,29 @@ fn tasks(v: &Value, school: bool) -> Option<Vec<Task>> {
                 Some("daily" | "repeat" | "weekly" | "limited")
             ) && cycle.is_none())
             || t.get("locked").is_some_and(|v| v.as_bool() != Some(false))
-            || key != "first_buddy" && t["task_type"] == "auto" && state == "not_accepted";
+            || key != "first_buddy"
+                && matches!(t["task_type"].as_str(), Some("auto" | "beginner"))
+                && state == "not_accepted"
+            || key == "first_buddy"
+                && (t.get("has_reward").is_some_and(|v| v != true)
+                    || t.get("reward_buddy").is_some_and(|v| v != true));
         out.push(Task {
             reviewed: reviewed_task(&key, school),
             prerequisites,
             code: key,
             title: label(&t["title"]),
-            state: if matches!(state, "claimed" | "completed" | "not_accepted" | "accepted") {
+            task_type: code(&t["task_type"]).unwrap_or_default(),
+            description: label(if t["task_desc"].is_string() {
+                &t["task_desc"]
+            } else {
+                &t["description"]
+            }),
+            reward_energy: number(&t["reward_energy"]),
+            reward_buddy: t["reward_buddy"].as_bool(),
+            state: if matches!(
+                state,
+                "claimed" | "completed" | "not_accepted" | "accepted" | "in_progress"
+            ) {
                 state.into()
             } else {
                 "unknown".into()
@@ -542,6 +693,15 @@ fn tasks(v: &Value, school: bool) -> Option<Vec<Task>> {
 }
 
 fn project_buddy(s: &mut Snapshot, info: Option<&Value>, visible: Option<&Value>) -> bool {
+    project_ownership(s, info, None, visible)
+}
+
+fn project_ownership(
+    s: &mut Snapshot,
+    info: Option<&Value>,
+    list: Option<&Value>,
+    visible: Option<&Value>,
+) -> bool {
     // Keep missing fields distinct from explicit rejection or malformed data.
     fn merge(dst: &mut Option<bool>, value: Option<bool>) -> bool {
         let Some(value) = value else { return false };
@@ -553,15 +713,36 @@ fn project_buddy(s: &mut Snapshot, info: Option<&Value>, visible: Option<&Value>
     }
     s.buddy = None;
     s.agreement_accepted = None;
+    s.agreement_checked = false;
+    s.inactive_buddy = false;
     s.can_adopt = None;
     let (mut present, mut agreement, mut allowed) = (None, None, None);
     let mut restricted = false;
     if visible.is_some_and(|v| !v["has_buddy"].is_boolean()) {
         return false;
     }
-    for v in [info, visible].into_iter().flatten() {
+    let mut inactive = false;
+    if let Some(list) = list {
+        let Some(items) = list["buddies"].as_array() else {
+            return false;
+        };
+        if items
+            .iter()
+            .any(|v| v.as_object().is_none_or(|o| o.is_empty()))
+        {
+            return false;
+        }
+        present = Some(!items.is_empty());
+        inactive = !items.is_empty()
+            && !items
+                .iter()
+                .any(|v| v["current_buddy"] == true || v["current_buddy"] == 1);
+    }
+    for v in [info, list, visible].into_iter().flatten() {
         if let Some(b) = v.get("buddy") {
             let found = match b {
+                // A null active slot does not invalidate owned gallery entries.
+                Value::Null if list.is_some() && present == Some(true) => Some(true),
                 Value::Null => Some(false),
                 Value::Object(obj) if !obj.is_empty() => Some(true),
                 _ => None,
@@ -581,12 +762,13 @@ fn project_buddy(s: &mut Snapshot, info: Option<&Value>, visible: Option<&Value>
                 }
             }
         }
-        restricted |= !eligible(v) || v.get("buddy_visible").is_some_and(|x| x != true);
+        restricted |= !eligible(v);
         if v["requires_consent"] == true {
             agreement = Some(false);
         }
     }
     s.buddy = present;
+    s.inactive_buddy = inactive;
     s.agreement_accepted = agreement;
     s.can_adopt = if restricted { Some(false) } else { allowed };
     present.is_some()
@@ -638,14 +820,17 @@ fn project(s: &mut Snapshot, key: &str, v: &Value) -> bool {
             true
         }
         "streak" => {
-            if !eligible(v) || !eligible(&v["makeup_cards"]) {
+            if !eligible(v) || !eligible(&v["makeup_cards"]) || !eligible(&v["streak"]) {
                 return false;
             }
             s.streak = number(&v["streak"]["days"]);
+            if s.streak.is_none() {
+                return false;
+            }
             s.cards = number(&v["makeup_cards"]["balance"]);
             s.cycle = code(&v["streak"]["cycle_id"]).or_else(|| code(&v["cycle_id"]));
             let d = &v["redemption_status"];
-            for tier in ["7d", "14d", "28d"] {
+            for tier in STREAK_TIERS {
                 let flat = d.get(format!("tier_{tier}_status")).and_then(Value::as_str);
                 let listed = d["tiers"]
                     .as_array()
@@ -666,8 +851,10 @@ fn project(s: &mut Snapshot, key: &str, v: &Value) -> bool {
                 };
                 if status == "unlocked"
                     && (d["independent"] == true || d["mutually_exclusive"] == false)
-                    && d["mutually_exclusive"] != true
-                    && !listed.iter().any(|e| e["mutually_exclusive"] == true)
+                    && std::iter::once(d).chain(listed.iter().copied()).all(|v| {
+                        v.get("mutually_exclusive").is_none_or(|flag| flag == false)
+                            && v.get("independent").is_none_or(|flag| flag == true)
+                    })
                 {
                     s.independent_tiers.push(tier.into());
                 }
@@ -680,7 +867,7 @@ fn project(s: &mut Snapshot, key: &str, v: &Value) -> bool {
                     },
                 ));
             }
-            s.streak.is_some()
+            true
         }
         "calendar" => {
             let Some(cells) = v["cells"].as_array() else {
@@ -783,12 +970,13 @@ mod tests {
             "eventTasks",
             &json!({"activity_id":"B","in_period":true,"tasks":[]})
         ));
-        assert!(s.choices(false).is_empty());
+        assert!(s.choices().is_empty());
         s.tasks[2].state = "claimed".into();
         assert_eq!(
-            s.choices(false),
+            s.choices(),
             [Choice {
                 action: Action::Accept,
+                requires_agreement: false,
                 target: "chat_5".into()
             }]
         );
@@ -829,16 +1017,107 @@ mod tests {
             ]})
         ));
         assert!(project(&mut s, "buddy", &json!({"buddy":null})));
-        assert!(s.choices(true).is_empty());
+        assert!(s.choices().is_empty());
         s.tasks[0].state = "not_accepted".into();
         assert!(project(&mut s, "buddy", &json!({"buddy":{"id":1}})));
         assert_eq!(
-            s.choices(false),
+            s.choices(),
             [Choice {
                 action: Action::Accept,
+                requires_agreement: false,
                 target: "chat_5".into()
             }]
         );
+    }
+
+    #[test]
+    fn adoption_gallery_conflict_recovery_and_rejection_reasons() {
+        let mut s = Snapshot::default();
+        let info = json!({"buddy":null,"buddy_visible":false});
+        let empty = json!({"buddies":[]});
+        assert!(project_ownership(&mut s, Some(&info), Some(&empty), None));
+        assert_eq!(s.buddy, Some(false));
+        assert_eq!(s.can_adopt, None);
+        let owned = json!({"buddies":[{"instance_id":7}]});
+        assert!(project_ownership(&mut s, Some(&info), Some(&owned), None));
+        assert!(s.inactive_buddy && s.buddy == Some(true));
+        for invalid in [
+            json!({}),
+            json!({"buddies":[null]}),
+            json!({"buddies":[],"has_buddy":true}),
+        ] {
+            assert!(!project_ownership(
+                &mut s,
+                Some(&info),
+                Some(&invalid),
+                None
+            ));
+            assert!(s.buddy.is_none());
+        }
+        assert_eq!(
+            adoption_rejection(br#"{"msg":"first_buddy task not completed: private"}"#),
+            "adoption_task_incomplete"
+        );
+        assert_eq!(
+            adoption_rejection(br#"{"message":"missing agreement"}"#),
+            "adoption_agreement_required"
+        );
+        assert_eq!(adoption_rejection(br#"{"msg":"private"}"#), "rejected");
+        let now = 1_800_000_000_000;
+        let mut a = Activities::default();
+        s.at = now;
+        assert!(project_ownership(&mut s, Some(&info), Some(&empty), None));
+        assert!(project(
+            &mut s,
+            "tasks",
+            &json!({"tasks":[{"task_code":"first_buddy","accept_status":"completed"}]})
+        ));
+        s.agreement_checked = true;
+        s.agreement_accepted = Some(false);
+        a.observe(s.clone());
+        a.policy.auto_adopt = true;
+        let c = a.choices(now).pop().unwrap();
+        assert!(c.requires_agreement);
+        assert!(a.reserve(c.clone(), "auto".into(), true, now).is_none());
+        a.reserve(c, "manual".into(), false, now).unwrap();
+        let mut a: Activities = serde_json::from_value(json!(a)).unwrap();
+        a.observe(s.clone());
+        assert!(a.automatic(now).is_none());
+        assert_eq!(a.history[0].reason, "agreement_unverified");
+        s.tasks[0].state = "claimed".into();
+        a.observe(s);
+        assert_eq!(a.adoption_status(now), AdoptionStatus::InstanceMissing);
+        assert!(a.choices(now).is_empty());
+    }
+
+    #[test]
+    fn retired_consent_does_not_reset_or_authorize_a_saved_activity_policy() {
+        let now = 1_800_000_000_000;
+        let mut a: Activities = serde_json::from_value(json!({"revision":4, "policy":{
+            "autoAdopt":true,"adoptionAgreementConfirmed":true,"destination":8,"collect":true,
+            "daily":true,"makeup":true,"tiers":["7d"]
+        }}))
+        .unwrap();
+        // The account-store migration resets the entire policy if valid() is false.
+        assert!(a.policy.valid());
+        let mut s = Snapshot {
+            at: now,
+            ..Default::default()
+        };
+        assert!(project(
+            &mut s,
+            "tasks",
+            &json!({"tasks":[{"task_code":"first_buddy","accept_status":"completed"}]})
+        ));
+        assert!(project(&mut s, "buddy", &json!({"buddy":null})));
+        a.observe(s);
+        assert!(a.choices(now).is_empty());
+        assert!(a.automatic(now).is_none());
+        assert!(a.policy.auto_adopt && a.policy.collect && a.policy.makeup && a.policy.daily);
+        assert_eq!(a.policy.destination, Some(8));
+        assert_eq!(a.policy.tiers, ["7d"]);
+        assert!(!a.policy.adoption_agreement_confirmed);
+        assert_eq!(a.revision, 5);
     }
 
     #[test]
@@ -861,19 +1140,18 @@ mod tests {
     }
 
     #[test]
-    fn prior_consent_never_overrides_buddy_presence_or_restrictions() {
+    fn adoption_never_overrides_buddy_presence_or_restrictions() {
         let mut s = Snapshot::default();
         assert!(project(
             &mut s,
             "tasks",
-            &json!({"tasks":[{"task_code":"first_buddy","accept_status":"accepted"}]})
+            &json!({"tasks":[{"task_code":"first_buddy","accept_status":"completed"}]})
         ));
         let info = json!({"buddy": null});
         for visible in [
             json!({"has_buddy":true}),
             json!({"has_buddy":"false"}),
             json!({"buddy_visible":true}),
-            json!({"has_buddy":false,"buddy_visible":false}),
             json!({"has_buddy":false,"agreement_accepted":false}),
             json!({"has_buddy":false,"can_adopt":false}),
             json!({"has_buddy":false,"can_adopt":null}),
@@ -882,20 +1160,20 @@ mod tests {
             json!({"has_buddy":false,"fee":1}),
         ] {
             project_buddy(&mut s, Some(&info), Some(&visible));
-            assert!(s.choices(true).is_empty(), "{visible}");
+            assert!(s.choices().is_empty(), "{visible}");
         }
         assert!(project_buddy(
             &mut s,
             Some(&info),
-            Some(&json!({"has_buddy":false,"agreement_accepted":true}))
+            Some(&json!({"has_buddy":false,"buddy_visible":false,"agreement_accepted":true}))
         ));
-        assert_eq!(s.choices(false)[0].action, Action::Adopt);
+        assert_eq!(s.choices()[0].action, Action::Adopt);
         assert!(!project_buddy(
             &mut s,
             Some(&json!({"buddy":null,"can_adopt":false})),
             Some(&json!({"has_buddy":false,"can_adopt":true}))
         ));
-        assert!(s.choices(true).is_empty());
+        assert!(s.choices().is_empty());
     }
 
     #[test]
@@ -915,13 +1193,13 @@ mod tests {
             "buddy",
             &json!({"buddy":null,"can_adopt":true})
         ));
-        assert!(s.choices(false).is_empty());
+        assert!(s.choices().is_empty());
         assert!(project(
             &mut s,
             "buddy",
             &json!({"buddy":null,"can_adopt":true,"agreement_accepted":true})
         ));
-        assert_eq!(s.choices(false)[0].action, Action::Adopt);
+        assert_eq!(s.choices()[0].action, Action::Adopt);
         let mut a = Activities::default();
         a.observe(s);
         assert_eq!(a.adoption_status(now), AdoptionStatus::Ready);
@@ -964,8 +1242,7 @@ mod tests {
                 .extend(invalid.as_object().unwrap().clone());
             let mut snapshot = a.snapshot.clone();
             project(&mut snapshot, "buddy", &v);
-            assert!(snapshot.choices(false).is_empty(), "{v}");
-            assert!(snapshot.choices(true).is_empty(), "{v}");
+            assert!(snapshot.choices().is_empty(), "{v}");
             if v["can_adopt"].is_null() {
                 let mut observed = Activities::default();
                 observed.observe(snapshot);
@@ -975,6 +1252,10 @@ mod tests {
         for change in [
             json!({"accept_status":"unknown","progress":{"current":1,"target":1}}),
             json!({"accept_status":"claimed"}),
+            json!({"accept_status":"not_accepted","task_type":"auto","progress":{"current":1,"target":1}}),
+            json!({"accept_status":"accepted"}),
+            json!({"accept_status":"in_progress","task_type":"beginner"}),
+            json!({"reward_buddy":false}),
             json!({"locked":true}),
             json!({"prerequisite_met":false}),
             json!({"prerequisites":["chat_5"]}),
@@ -987,7 +1268,7 @@ mod tests {
                 .extend(change.as_object().unwrap().clone());
             let mut snapshot = a.snapshot.clone();
             assert!(project(&mut snapshot, "tasks", &json!({"tasks":[task]})));
-            assert!(snapshot.choices(false).is_empty(), "{task}");
+            assert!(snapshot.choices().is_empty(), "{task}");
         }
         let choice = a.automatic(now).unwrap();
         a.reserve(choice, "rejected".into(), true, now).unwrap();
@@ -1028,7 +1309,7 @@ mod tests {
             "buddy",
             &json!({"buddy":null,"agreement_accepted":true,"can_adopt":true})
         ));
-        assert_eq!(s.choices(false)[0].action, Action::Adopt);
+        assert_eq!(s.choices()[0].action, Action::Adopt);
         a.observe(s);
         assert!(a.choices(now).is_empty());
         assert_eq!(a.adoption_status(now), AdoptionStatus::Adopted);
@@ -1048,6 +1329,55 @@ mod tests {
         assert!(data(StatusCode::OK, br#"{"code":"0","data":{}}"#).is_ok());
     }
     #[test]
+    fn streak_automation_respects_card_reserve_cycle_and_conflicting_tier_flags() {
+        let now = 1_800_000_000_000;
+        let mut a = Activities::default();
+        a.policy.daily = true;
+        a.policy.makeup = true;
+        a.policy.keep_cards = 1;
+        a.policy.tiers = vec!["7d".into(), "14d".into(), "28d".into()];
+        let yesterday = checkin::local_day(now - 86_400_000);
+        let mut s = Snapshot {
+            at: now,
+            ..Default::default()
+        };
+        assert!(project(
+            &mut s,
+            "streak",
+            &json!({
+                "streak":{"days":14,"cycle_id":"cycle1"}, "makeup_cards":{"balance":2},
+                "redemption_status":{"independent":true,"tiers":[
+                    {"tier":"7d","status":"unlocked","independent":false},
+                    {"tier":"14d","status":"unlocked"},
+                    {"tier":"28d","status":"locked"}
+                ]}
+            })
+        ));
+        assert!(project(
+            &mut s,
+            "calendar",
+            &json!({"cells":[{"date":yesterday,"score":0,"can_makeup":true}]})
+        ));
+        assert_eq!(s.independent_tiers, ["14d"]);
+        a.observe(s);
+        assert_eq!(a.automatic(now).unwrap().action, Action::Makeup);
+        a.snapshot.cards = Some(1);
+        assert_eq!(
+            a.automatic(now).unwrap(),
+            Choice {
+                action: Action::Redeem,
+                requires_agreement: false,
+                target: "14d".into()
+            }
+        );
+        a.snapshot.cycle = None;
+        assert!(a.automatic(now).is_none());
+        a.snapshot.cards = Some(3);
+        a.snapshot.makeup_dates.clear();
+        assert!(a.automatic(now).is_none());
+    }
+
+    #[test]
     fn workbuddy_rewards_require_facts_before_consumption() {
         let mut s = Snapshot {
             at: 1_800_000_000_000,
@@ -1066,13 +1396,13 @@ mod tests {
         ));
         assert!(project(&mut s, "buddy", &json!({"buddy":{"id":1}})));
         assert!(project(&mut s, "travel", &json!({"state":"arrived"})));
-        assert!(s.choices(false).is_empty());
+        assert!(s.choices().is_empty());
         assert!(project(
             &mut s,
             "calendar",
             &json!({"cells":[{"date":yesterday,"score":0,"can_makeup":true}]})
         ));
-        assert_eq!(s.choices(false)[0].action, Action::Makeup);
+        assert_eq!(s.choices()[0].action, Action::Makeup);
     }
     #[test]
     fn workbuddy_rewards_selected_tasks_never_trigger_travel() {

@@ -43,6 +43,8 @@ export function CodeBuddyCheckinGuide({ account, catalogError, embedded = false 
       product, accountId, undefined, undefined, generation,
     )),
     retry: false,
+    // Scheduled check-ins refresh the server snapshot independently of this editor.
+    refetchInterval: embedded ? 30_000 : false,
     refetchOnWindowFocus: false,
   });
   const refreshing = useIsMutating({ mutationKey }) > 0;
@@ -82,9 +84,7 @@ export function CodeBuddyCheckinGuide({ account, catalogError, embedded = false 
     : undefined;
   const paid = quota?.buddyPlan?.paid;
   const plan = paid == null || paid === (planName !== "free") ? planName : undefined;
-  const packages = quota?.success ? quota.tiers.filter(tier =>
-    /^codebuddy_package_[1-9]\d*$/.test(tier.name) && (!tier.scope || tier.scope === "account")) : [];
-  const summary = packages.length ? buildBuddyQuotaSummary(packages, t, now, partial, "intl") : null;
+  const summary = quota?.success ? buildBuddyQuotaSummary(quota.tiers ?? [], t, now, partial) : null;
   const at = quota?.queriedAt;
   const link = i18n.language.startsWith("zh")
     ? "https://www.codebuddy.ai/docs/zh/ide/Account/check-in-credits"
@@ -153,7 +153,6 @@ export function CodeBuddyCheckinGuide({ account, catalogError, embedded = false 
           </div>
           <div role="status" aria-live="polite" className="max-h-28 overflow-y-auto tabular-nums" title={summary?.details}>
             {summary?.text || (query.isPending ? t("intlCheckin.loading") : t("subscription.workBuddyCreditsUnavailable"))}
-            {partial && <p>{t("subscription.quotaPartial")}</p>}
             {retry && <p>{t("subscription.retryAfter", { time: retry })}</p>}
           </div>
           {needsLogin ? <p className="text-amber-800 dark:text-amber-300">{t("buddyAuth.required")}</p>

@@ -27,7 +27,10 @@ if (contract.uiAutomationAllowed !== false) {
 
 const cliCheckin = contract.authCenter?.codeBuddyIntlCheckin;
 if (cliCheckin?.scope !== "codebuddy_oauth_intl_personal" ||
-    cliCheckin.capabilityFlag !== "buddy.checkinSupported" || cliCheckin.defaultEnabled !== false ||
+    cliCheckin.capabilityFlag !== "buddy.checkinSupported" || cliCheckin.defaultEnabled !== true ||
+    cliCheckin.defaultTime !== "09:00" || cliCheckin.preserveExplicitPolicy !== true ||
+    cliCheckin.initialAutomaticRead !== "status_only" || cliCheckin.showStatusOnlyButton !== false ||
+    cliCheckin.creditSummary !== "active_account_credits" ||
     cliCheckin.requiresActiveProviderBinding !== true || cliCheckin.requiresMatchingIdentityGeneration !== true ||
     cliCheckin.submitRequiresExplicitUnchecked !== true || cliCheckin.openMode !== "cache_only" ||
     cliCheckin.scheduleField !== "scheduleTimezone" || cliCheckin.missingTimezoneSchedule !== "Asia/Shanghai" ||
@@ -37,12 +40,19 @@ if (cliCheckin?.scope !== "codebuddy_oauth_intl_personal" ||
 }
 
 const activities = contract.authCenter?.workBuddyActivities;
+const streak = activities?.streakPreset;
+if (streak?.defaultEnabled !== true || streak.preserveExplicitPolicy !== true ||
+    streak.apply !== "default_on_binding_edits_require_save" || !streak.daily || !streak.makeup ||
+    !streak.preserveKeepCards || streak.tiers.join(",") !== "7d,14d,28d") {
+  fail("WorkBuddy streak defaults must preserve saved policies and the card reserve");
+}
 const adoption = activities?.firstAdoption;
 if (activities?.scope !== "workbuddy_oauth_cn_personal" || activities.requiresActiveProviderBinding !== true ||
     activities.adminOnly !== true || activities.readMode !== "cache_only" || activities.routerActions !== false ||
     activities.unknownRecovery !== "status_only" || adoption?.policy !== "autoAdopt" ||
     adoption.defaultEnabled !== false || adoption.status !== "adoptionStatus" ||
-    adoption.missingConsentStatusRequires !== "adoptionAgreementConfirmed" ||
+    adoption.taskState !== "completed" || adoption.missingConsentStatus !== "block" ||
+    adoption.personalConfirmation !== "first-buddy-cn-7a20b855" || adoption.manualConsentOnly !== true ||
     adoption.confirmationDefault !== false || adoption.missingEligibility !== "canAttempt" ||
     adoption.priorOfficialConsentRequired !== true || adoption.disableOnAdoption !== true) {
   fail("WorkBuddy first adoption requires explicit one-time authorization and prior official consent");

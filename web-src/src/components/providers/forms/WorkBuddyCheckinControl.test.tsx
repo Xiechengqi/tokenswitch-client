@@ -198,14 +198,14 @@ it.each([
   { bound: false, reason: null, hint: "workBuddyCheckin.pausedBinding" },
   { bound: true, reason: "status_unavailable", hint: "intlCheckin.unavailable" },
   { bound: true, reason: "verification_required", hint: "buddyOps.restricted" },
-] as const)("blocks CodeBuddy writes and explains the next step ($hint)", async ({ bound, reason, hint }) => {
+] as const)("blocks an unverified CodeBuddy schedule and explains the next step ($hint)", async ({ bound, reason, hint }) => {
   mocks.get.mockResolvedValue({ ...initial, international: true, bound, timezone: "", automaticSupported: false, lastErrorCode: reason });
   await mount(true, { ...a, provider: "codebuddy_oauth", buddy: { site: "intl", checkinSupported: true } });
   expect(container.textContent).toContain(i18n.t(hint));
   expect(container.querySelector<HTMLButtonElement>('[role="switch"]')?.disabled).toBe(true);
   const buttons = Array.from(container.querySelectorAll("button"));
-  expect(buttons.find(b => b.textContent === i18n.t("workBuddyCheckin.now"))!.disabled).toBe(true);
-  expect(buttons.find(b => b.textContent === i18n.t("buddyOps.checkStatus"))!.disabled).toBe(!bound);
+  expect(buttons.find(b => b.textContent === i18n.t("workBuddyCheckin.now"))!.disabled).toBe(!bound);
+  expect(buttons.find(b => b.textContent === i18n.t("buddyOps.checkStatus"))).toBeUndefined();
   expect(mocks.set).not.toHaveBeenCalled();
   expect(mocks.run).not.toHaveBeenCalled();
   expect(mocks.activities).not.toHaveBeenCalled();

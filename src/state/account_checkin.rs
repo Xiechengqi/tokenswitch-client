@@ -32,7 +32,7 @@ fn is_bound(providers: &ProviderStore, account: &Account) -> bool {
     })
 }
 
-/// Domestic defaults and growth activities remain exclusive to WorkBuddy.
+/// Growth activities remain exclusive to WorkBuddy.
 pub(super) fn bindings(providers: &ProviderStore) -> BTreeSet<(&str, u64)> {
     enabled_bindings(providers)
         .filter_map(|(product, id, generation)| {
@@ -41,23 +41,44 @@ pub(super) fn bindings(providers: &ProviderStore) -> BTreeSet<(&str, u64)> {
         .collect()
 }
 
-fn missing_defaults(providers: &ProviderStore, store: &AccountStore) -> Vec<(String, String)> {
-    let bound = bindings(providers);
+fn missing_defaults(
+    providers: &ProviderStore,
+    store: &AccountStore,
+) -> Vec<(String, AccountCheckin, bool)> {
+    let bound: BTreeSet<_> = enabled_bindings(providers)
+        .map(|(p, id, g)| (p.as_str(), id, g))
+        .collect();
     store
         .accounts
         .iter()
         .filter_map(|a| {
-            if !bound.contains(&(a.id.as_str(), a.auth_identity_generation)) {
+            if !bound.contains(&(
+                a.provider_type.as_str(),
+                a.id.as_str(),
+                a.auth_identity_generation,
+            )) {
                 return None;
             }
-            if checkin::international(a) {
-                return None;
-            }
-            let principal = checkin::principal(a)?;
-            match store.buddy_checkins.get(&a.id) {
-                Some(r) if r.principal == principal && (r.enabled || r.revision > 0) => None,
-                _ => Some((a.id.clone(), principal)),
-            }
+            let initial = AccountCheckin {
+                principal: checkin::principal(a)?,
+                international: checkin::international(a),
+                ..Default::default()
+            };
+            let record = store
+                .buddy_checkins
+                .get(&a.id)
+                .filter(|r| r.matches(a))
+                .unwrap_or(&initial);
+            let needs_checkin = !record.enabled && record.policy_enabled(a, true);
+            // Daily billing check-in and the activity calendar have independent
+            // policies. A user can turn either one off without affecting the other.
+            let needs_streak = !initial.international
+                && a.provider_type == ProviderType::WorkBuddyOAuth
+                && store
+                    .workbuddy_activities
+                    .get(&a.id)
+                    .is_none_or(|r| r.principal != initial.principal || r.needs_streak_defaults());
+            (needs_checkin || needs_streak).then(|| (a.id.clone(), initial, needs_streak))
         })
         .collect()
 }
@@ -125,13 +146,20 @@ impl ServerStateInner {
             return Ok(());
         }
         self.mutate_accounts_immediate_under_reference_guard(|store| {
-            for (id, principal) in missing {
+            for (id, initial, needs_streak) in missing {
+                if needs_streak {
+                    let activities = store.workbuddy_activities.entry(id.clone()).or_default();
+                    if activities.principal != initial.principal {
+                        *activities = Default::default();
+                        activities.principal.clone_from(&initial.principal);
+                    }
+                    activities.apply_streak_defaults();
+                }
                 let record = store.buddy_checkins.entry(id).or_default();
-                if record.principal != principal {
-                    *record = AccountCheckin {
-                        principal,
-                        ..Default::default()
-                    };
+                if record.principal != initial.principal
+                    || record.international != initial.international
+                {
+                    *record = initial;
                 }
                 if record.revision == 0 {
                     record.enabled = true;
@@ -193,25 +221,25 @@ impl ServerStateInner {
             let principal = checkin::principal(&account).ok_or(CheckinControlError::Unsupported)?;
             let bound = bound_products.contains(&account.provider_type);
             let intl = checkin::international(&account);
+            let initial = AccountCheckin {
+                international: intl,
+                principal,
+                ..Default::default()
+            };
+            let current = store
+                .buddy_checkins
+                .get(id)
+                .filter(|r| r.matches(&account))
+                .unwrap_or(&initial);
             anyhow::ensure!(
-                !intl
-                    || !enabled
-                    || (bound
-                        && store
-                            .buddy_checkins
-                            .get(id)
-                            .is_some_and(|r| r.matches(&account) && r.schedule_zone().is_some())),
+                !intl || !enabled || (bound && current.can_schedule(&account)),
                 CheckinControlError::Unsupported
             );
+            anyhow::ensure!(current.revision == revision, CheckinControlError::Conflict);
             let record = store.buddy_checkins.entry(id.into()).or_default();
             if !record.matches(&account) {
-                *record = AccountCheckin {
-                    international: intl,
-                    principal,
-                    ..Default::default()
-                };
+                *record = initial;
             }
-            anyhow::ensure!(record.revision == revision, CheckinControlError::Conflict);
             record.enabled = enabled;
             record.time = time.into();
             record.revision = record.revision.saturating_add(1);
@@ -325,7 +353,7 @@ impl ServerStateInner {
             CheckinControlError::Unsupported
         );
         let now = now_ms_i64();
-        let (proceed, recovering, revision) = self
+        let run = self
             .try_mutate_accounts_immediate_under_reference_guard(|store| {
                 let account = fence.current(store)?.clone();
                 let record =
@@ -342,14 +370,12 @@ impl ServerStateInner {
                     !record.international || bound || (automatic && record.pending),
                     CheckinControlError::Unsupported
                 );
-                if bound && !record.international && record.revision == 0 {
-                    record.enabled = true;
-                }
+                record.enabled = record.policy_enabled(&account, bound);
                 if account.needs_relogin || record.confirmed_today(now) {
-                    return Ok((false, false, record.revision));
+                    return Ok(None);
                 }
                 if automatic && ((!bound && !record.pending) || !record.due(&account, now)) {
-                    return Ok((false, false, record.revision));
+                    return Ok(None);
                 }
                 // A crashed/uncertain submission must respect its persisted lease,
                 // including Retry-After, even for repeated manual clicks.
@@ -364,16 +390,20 @@ impl ServerStateInner {
                         || record.zone().is_none()
                         || record.attempt_day == record.day(now));
                 record.begin(now);
+                let status_only = status_only
+                    || (automatic
+                        && product == ProviderType::CodeBuddyOAuth
+                        && record.schedule_zone().is_none());
                 // A status-only request cannot leave a new POST to reconcile
                 // if the process exits during the read.
-                if product == ProviderType::CodeBuddyOAuth && status_only && !recovering {
+                if product == ProviderType::CodeBuddyOAuth && !recovering && status_only {
                     record.pending = false;
                 }
-                Ok((true, recovering, record.revision))
+                Ok(Some((recovering, record.revision, status_only)))
             })
             .await??;
         drop(references);
-        if proceed {
+        if let Some((recovering, revision, status_only)) = run {
             let account_ref = opaque_ref("account", id);
             let event = checkin_event(product, "started");
             tracing::info!(event, %account_ref, automatic, recovering);
@@ -460,10 +490,15 @@ impl ServerStateInner {
                         .get_mut(id)
                         .ok_or(CheckinControlError::Conflict)?;
                     if let Some(clock) = status_zone.filter(|_| record.international) {
-                        if !clock.matches(record) {
+                        let first_clock = product == ProviderType::CodeBuddyOAuth
+                            && record.schedule_zone().is_none()
+                            && clock.schedule_zone().is_some();
+                        let denied = product == ProviderType::CodeBuddyOAuth
+                            && clock.schedule_zone().is_none();
+                        if !clock.matches(record) || denied {
                             // Includes legacy confirmations stored against a UTC fallback.
                             record.confirmed_day = None;
-                            if record.enabled {
+                            if record.enabled && !first_clock {
                                 record.enabled = false;
                                 record.revision = record.revision.saturating_add(1);
                             }
@@ -585,11 +620,13 @@ impl ServerStateInner {
                     let record = accounts.buddy_checkins.get(&account.id);
                     let same_clock =
                         clock.schedule_zone().is_some() && record.is_some_and(|r| clock.matches(r));
+                    let manual_first =
+                        !automatic && record.is_some_and(|r| r.schedule_zone().is_none());
                     if account.provider_type == ProviderType::CodeBuddyOAuth
-                        && (!same_clock
+                        && ((!same_clock && !manual_first)
                             || record.is_some_and(|r| r.attempt_day != r.day(now_ms_i64())))
                     {
-                        // A first read, changed clock or new day can only observe.
+                        // A first automatic read, changed clock or new day can only observe.
                         return Ok((CheckinStatus::Unconfirmed, data));
                     }
                     let allowed = !self.is_shutting_down()
@@ -616,13 +653,9 @@ impl ServerStateInner {
             };
             if !recovering
                 && account.provider_type == ProviderType::CodeBuddyOAuth
-                && result.as_ref().is_err_and(|e| {
-                    matches!(e.status, CheckinStatus::Inactive | CheckinStatus::Error)
-                        || matches!(
-                            e.message,
-                            "invalid_timezone" | "invalid_today_status" | "missing_today_status"
-                        )
-                })
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.status.blocks_codebuddy_schedule(e.message))
             {
                 // Explicit restrictions on either endpoint revoke the schedule.
                 *status_zone = Some(CheckinClock::default());
@@ -830,7 +863,7 @@ pub fn spawn_account_checkin(state: ServerState) {
             if !state.credential_persistence_degraded() {
                 let _references = state.reference_mutations.lock().await;
                 if let Err(error) = state.ensure_checkin_defaults_under_reference_guard().await {
-                    tracing::warn!(%error, "WorkBuddy check-in defaults deferred");
+                    tracing::warn!(%error, "Buddy check-in defaults deferred");
                 }
             }
             let now = now_ms_i64();

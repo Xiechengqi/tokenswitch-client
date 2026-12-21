@@ -131,10 +131,14 @@ async fn workbuddy_activities_are_local_admin_scoped_and_require_a_bound_generat
             let data=json_body(response).await;
             assert_eq!(data["bound"],false);
             assert_eq!(data["choices"],json!([]));
+            assert_eq!(data["policy"]["daily"],false);
+            assert_eq!(data["policy"]["makeup"],false);
+            assert_eq!(data["policy"]["tiers"],json!([]));
             assert_eq!(data["policy"]["draws"],0);
             assert_eq!(data["policy"]["autoAdopt"],false);
             assert_eq!(data["policy"]["adoptionAgreementConfirmed"],false);
             assert_eq!(data["adoptionStatus"],"unknown");
+            assert_eq!(data["agreementVersion"],"first-buddy-cn-7a20b855");
             assert!(!data.to_string().contains("must-not-escape"));
         }
     }

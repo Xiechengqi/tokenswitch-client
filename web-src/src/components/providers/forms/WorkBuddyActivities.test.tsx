@@ -91,6 +91,88 @@ const adoptionFixture = {
 };
 const adoptionSwitch = () => container.querySelector<HTMLButtonElement>('[role="switch"]')!;
 
+const agreementVersion = "first-buddy-cn-7a20b855";
+const consentChoice = { ...adoptionChoice, requiresAgreement: true };
+const agreementView = {
+  ...adoptionFixture, agreementVersion, choices: [consentChoice], adoptionStatus: "agreementRequired",
+  policy: { ...adoptionFixture.policy, autoAdopt: true, adoptionAgreementConfirmed: false },
+};
+
+it("shows actual beginner progress, rewards and a read-only website discrepancy instead of ordinary acceptance", async () => {
+  await mount({ ...agreementView, adoptionStatus: "taskRequired", choices: [],
+    snapshot: { ...agreementView.snapshot, webTaskState: "completed",
+      tasks: [{ ...adoptionFixture.snapshot.tasks[0], taskType: "auto", state: "not_accepted", description: "Create a task",
+        current: 0, target: 1, credit: 300, rewardEnergy: 8, rewardBuddy: true }] } });
+  await click(card("tasks"));
+  expect(container.textContent).toContain(tr("adoptionTask"));
+  expect(container.textContent).toContain("Create a task");
+  expect(container.textContent).toContain("0/1");
+  expect(container.textContent).toContain("300 credits");
+  expect(container.textContent).toContain(tr("energy") + " 8");
+  expect(container.textContent).toContain("Buddy × 1");
+  expect(container.textContent).toContain(tr("completed"));
+  expect(container.textContent).not.toContain(tr("not_accepted"));
+  expect(container.querySelector("a")?.href).toBe("https://www.workbuddy.cn/profile/growth-center");
+  expect(container.querySelector('[role="checkbox"]')).toBeNull();
+  expect(button(tr("adoptNow"))).toBeUndefined();
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+it("requires a fresh personal confirmation for each agreement and never saves it in policy", async () => {
+  await mount(agreementView);
+  await click(card("tasks"));
+  await click(button(tr("reviewAndClaim"))!);
+  const checkbox = () => container.querySelector<HTMLButtonElement>('[role="checkbox"]')!;
+  expect(checkbox().getAttribute("aria-checked")).toBe("false");
+  expect(container.textContent).toContain(tr("termsAbuse"));
+  expect(button(tr("agreeAndClaim"))?.disabled).toBe(true);
+  await click(checkbox());
+  await click(card("tasks"));
+  await click(card("travel"));
+  await click(button(tr("reviewAndClaim"))!);
+  expect(checkbox().getAttribute("aria-checked")).toBe("false");
+  await click(checkbox());
+  expect(invoke).toHaveBeenCalledTimes(1);
+  await click(button(tr("agreeAndClaim"))!);
+  expect(invoke).toHaveBeenCalledTimes(2);
+  expect(invoke).toHaveBeenLastCalledWith("auth_run_activity", {
+    ...scope, operationId: expect.any(String), version: 7, revision: 3,
+    choice: consentChoice, agreementConfirmation: agreementVersion,
+  });
+});
+
+it("asks for a sync when a previously verified choice expires", async () => {
+  await mount({ ...agreementView, choices: [], snapshot: { ...agreementView.snapshot, agreementChecked: true } });
+  await click(card("travel"));
+  expect(container.textContent).toContain(tr("firstRefresh"));
+  expect(container.textContent).not.toContain(tr("adoptionAgreementHint"));
+  expect(button(tr("reviewAndClaim"))).toBeUndefined();
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+it("invalidates confirmation on task, account or terms changes", async () => {
+  await mount(agreementView);
+  await click(card("travel"));
+  await click(button(tr("reviewAndClaim"))!);
+  await click(container.querySelector<HTMLButtonElement>('[role="checkbox"]')!);
+  await act(async () => { client.setQueryData(["workbuddy-activities", scope], { ...agreementView, choices: [adoptionChoice] }); });
+  await settle();
+  expect(button(tr("agreeAndClaim"))?.disabled).toBe(true);
+  await act(async () => root.render(<QueryClientProvider client={client}>
+    <WorkBuddyActivities account={{ ...account, authIdentityGeneration: 5 }} />
+  </QueryClientProvider>));
+  await settle();
+  await settle();
+  expect(card("travel").getAttribute("aria-expanded")).toBe("false");
+  await click(card("travel"));
+  expect(button(tr("agreeAndClaim"))).toBeUndefined();
+  await act(async () => { client.setQueryData(["workbuddy-activities", { ...scope, authIdentityGeneration: 5 }],
+    { ...agreementView, agreementVersion: "unknown" }); });
+  await settle();
+  expect(button(tr("reviewAndClaim"))?.disabled).toBe(true);
+  expect(invoke.mock.calls.every(([command]) => command === "auth_get_activities")).toBe(true);
+});
+
 it("keeps prior consent unchecked on upgrade and saves a local confirmation without applying", async () => {
   const policy = { ...adoptionFixture.policy, autoAdopt: true, adoptionAgreementConfirmed: false, destination: 8, collect: true };
   const fixture = { ...adoptionFixture, policy, adoptionStatus: "confirmationRequired", choices: [],
@@ -192,6 +274,43 @@ it("retains manual adoption with explicit confirmation and no generic first task
   await click(button(tr("confirm"))!);
   expect(invoke).toHaveBeenLastCalledWith("auth_run_activity",
     expect.objectContaining({ ...scope, choice: adoptionChoice, revision: 3, version: 7 }));
+});
+
+it("shows the default streak options as active without a save or an upstream request", async () => {
+  const policy = { ...data.policy, daily: true, makeup: true, tiers: ["7d", "14d", "28d"] };
+  await mount({ ...data, policy, revision: 0, snapshot: { ...data.snapshot, at: 0 } });
+  expect(card("streakTitle").textContent).toContain(tr("auto"));
+  for (const key of ["tasks", "travel", "draw", "event"]) {
+    expect(card(key).textContent).not.toContain(tr("auto"));
+  }
+  await click(card("streakTitle"));
+  expect(button(tr("streakEnable"))).toBeUndefined();
+  expect(button(tr("save"))).toBeUndefined();
+  expect(container.querySelectorAll('[role="checkbox"][aria-checked="true"]')).toHaveLength(3);
+  expect(container.querySelectorAll('[role="switch"][aria-checked="true"]')).toHaveLength(2);
+  await click(button(tr("streakDisable"))!);
+  await click(button(tr("cancel"))!);
+  expect(button(tr("streakDisable"))).toBeDefined();
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("auth_get_activities", scope, expect.anything());
+});
+
+it("enables and clears all streak options as one draft without spending cards or changing travel", async () => {
+  const policy = { ...data.policy, keepCards: 2, collect: true, destination: 8 };
+  await mount({ ...data, policy });
+  await click(card("streakTitle"));
+  expect(container.textContent).toContain(tr("streakHint"));
+  await click(button(tr("streakEnable"))!);
+  expect(container.querySelectorAll('[role="checkbox"][aria-checked="true"]')).toHaveLength(3);
+  expect(container.querySelectorAll('[role="switch"][aria-checked="true"]')).toHaveLength(2);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  const updated = { ...policy, daily: true, makeup: true, tiers: ["7d", "14d", "28d"] };
+  invoke.mockResolvedValue({ ...data, revision: 4, policy: updated });
+  await click(button(tr("save"))!);
+  expect(invoke).toHaveBeenLastCalledWith("auth_set_activity_policy", { ...scope, revision: 3, policy: updated });
+  await click(button(tr("streakDisable"))!);
+  expect(invoke).toHaveBeenCalledTimes(2);
+  await click(button(tr("save"))!);
+  expect(invoke).toHaveBeenLastCalledWith("auth_set_activity_policy", { ...scope, revision: 4, policy });
 });
 
 it("keeps one revision and saves one complete policy across collapsed cards", async () => {

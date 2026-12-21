@@ -10,6 +10,38 @@ use serde_json::{json, Value};
 // an interrupted restore pauses automations before the next startup as well.
 pub(super) fn pause_restored(store: &mut AccountStore, now: i64) -> bool {
     let mut changed = false;
+    // A backup can predate either automation and lack a policy entirely.
+    // Install a disabled revision before startup reconciles active bindings.
+    for account in &store.accounts {
+        let Some(principal) = checkin::principal(account) else {
+            continue;
+        };
+        if account.provider_type == ProviderType::WorkBuddyOAuth {
+            if !checkin::international(account) {
+                store
+                    .workbuddy_activities
+                    .entry(account.id.clone())
+                    .or_insert_with(|| Activities {
+                        principal,
+                        ..Default::default()
+                    });
+            }
+            continue;
+        }
+        let record = store
+            .buddy_checkins
+            .entry(account.id.clone())
+            .or_insert_with(|| checkin::AccountCheckin {
+                principal,
+                international: true,
+                ..Default::default()
+            });
+        if record.revision == 0 && !record.enabled && !record.beijing_schedule {
+            record.revision = 1;
+            record.observed_zone = None;
+            changed = true;
+        }
+    }
     for r in store
         .buddy_checkins
         .values_mut()
@@ -45,6 +77,7 @@ pub(crate) enum ActivityCommand {
         revision: u64,
         version: u64,
         choice: Choice,
+        agreement_confirmation: Option<String>,
     },
     Tick,
 }
@@ -64,9 +97,9 @@ fn view(r: &Activities, bound: bool) -> Value {
     // The UI uses presence of the boolean to distinguish older servers.
     let mut policy = json!(r.policy);
     policy["autoAdopt"] = json!(r.policy.auto_adopt);
-    policy["adoptionAgreementConfirmed"] = json!(r.policy.adoption_agreement_confirmed);
+    policy["adoptionAgreementConfirmed"] = json!(false);
     json!({"revision":r.revision,"version":r.version,"bound":bound,"snapshot":r.snapshot,"policy":policy,
-        "adoptionStatus": r.adoption_status(now),
+        "adoptionStatus": r.adoption_status(now), "agreementVersion": FIRST_BUDDY_TERMS,
         "history":history,"choices":if bound{r.choices(now)}else{vec![]},"nextAt":if scheduled {r.next_at.max(r.retry_at)}else{0},"refreshDue":r.refresh_due,
         "retryAt":r.retry_at,"quotaPending":r.quota_pending,"lastError":r.last_error})
 }
@@ -149,7 +182,8 @@ impl ServerStateInner {
             let bound = bindings(&*self.providers.read().await).contains(&(id, generation));
             anyhow::ensure!(
                 policy.valid()
-                    && (bound || (!policy.active() && !policy.adoption_agreement_confirmed)),
+                    && !policy.adoption_agreement_confirmed
+                    && (bound || !policy.active()),
                 CheckinControlError::Unsupported
             );
             return self
@@ -157,23 +191,14 @@ impl ServerStateInner {
                     let r = current(store, &fence)?;
                     anyhow::ensure!(revision == r.revision, CheckinControlError::Conflict);
                     anyhow::ensure!(
-                        (!policy.auto_adopt && !policy.adoption_agreement_confirmed)
-                            || !r.adopted(),
+                        !policy.auto_adopt || !r.adopted(),
                         CheckinControlError::Conflict
                     );
-                    if policy.adoption_agreement_confirmed && !r.policy.adoption_agreement_confirmed
-                    {
-                        anyhow::ensure!(
-                            r.adoption_status(now_ms_i64()) == AdoptionStatus::ConfirmationRequired,
-                            CheckinControlError::Conflict
-                        );
-                    }
                     if r.policy.destination != policy.destination {
                         r.departed = false;
                     }
                     anyhow::ensure!(
-                        r.last_error.as_deref() != Some("restored")
-                            || (!policy.active() && !policy.adoption_agreement_confirmed),
+                        r.last_error.as_deref() != Some("restored") || !policy.active(),
                         CheckinControlError::Conflict
                     );
                     r.policy = policy;
@@ -205,15 +230,20 @@ impl ServerStateInner {
             version,
             revision,
             choice,
+            agreement_confirmation,
         } = &command
         {
             anyhow::ensure!(
-                uuid::Uuid::parse_str(request).is_ok(),
+                uuid::Uuid::parse_str(request).is_ok()
+                    && agreement_confirmation.as_deref()
+                        == choice.requires_agreement.then_some(FIRST_BUDDY_TERMS),
                 CheckinControlError::Conflict
             );
             if let Some(old) = before.history.iter().find(|o| o.id == *request) {
                 anyhow::ensure!(
-                    old.action == choice.action && old.target == choice.target,
+                    old.action == choice.action
+                        && old.target == choice.target
+                        && old.agreement_version == *agreement_confirmation,
                     CheckinControlError::Conflict
                 );
                 let mut result = view(&before, bound);
@@ -252,6 +282,7 @@ impl ServerStateInner {
         let mut read = match &command {
             ActivityCommand::Refresh(event) => ReadSet {
                 adoption: false,
+                compare_web: true,
                 tasks: true,
                 streak: true,
                 draw: true,
@@ -260,6 +291,7 @@ impl ServerStateInner {
             },
             ActivityCommand::Tick if bound => ReadSet {
                 adoption: p.auto_adopt,
+                compare_web: false,
                 tasks: !p.accept.is_empty() || !p.claim.is_empty(),
                 streak: p.daily || p.makeup || !p.tiers.is_empty(),
                 draw: p.draws > 0,
@@ -378,13 +410,16 @@ impl ServerStateInner {
             .await??;
         drop(refs);
         anyhow::ensure!(!stale, CheckinControlError::Conflict);
-        let Some(op) = reservation else {
+        let Some(mut op) = reservation else {
             return Ok(view(&r, bound));
         };
-        let allowed = {
+        let at = op.at;
+        let allowed = async |version: u64| -> bool {
             let providers = self.providers.read().await;
             let accounts = self.accounts.read().await;
-            let a = fence.current(&accounts)?;
+            let Ok(a) = fence.current(&accounts) else {
+                return false;
+            };
             !self.is_shutting_down()
                 && !self.credential_persistence_degraded()
                 && !a.needs_relogin
@@ -393,21 +428,63 @@ impl ServerStateInner {
                 && accounts
                     .workbuddy_activities
                     .get(id)
-                    .is_some_and(|v| v.revision == r.revision && v.version == r.version)
-                && checkin::local_day(now_ms_i64()) == checkin::local_day(op.at)
+                    .is_some_and(|v| v.revision == r.revision && v.version == version)
+                && checkin::local_day(now_ms_i64()) == checkin::local_day(at)
         };
-        let result = if allowed {
-            Client::new(&account)
-                .map_err(|_| CheckinControlError::Unavailable)?
-                .submit(&op)
-                .await
-        } else {
-            Err(Failure {
-                reason: "cancelled",
-                uncertain: false,
-                delay: 0,
-            })
-        };
+        let client = Client::new(&account).map_err(|_| CheckinControlError::Unavailable)?;
+        let result = async {
+            if !allowed(r.version).await {
+                return Err(not_submitted("cancelled"));
+            }
+            if op.agreement_version.is_some() {
+                // Only the explicitly confirmed manual reservation can sign.
+                client.confirm_agreement(&op).await?;
+                let read = ReadSet {
+                    adoption: true,
+                    ..Default::default()
+                };
+                let verified =
+                    tokio::time::timeout(Duration::from_secs(45), client.read(now_ms_i64(), &read))
+                        .await
+                        .map_err(|_| not_submitted("agreement_unverified"))??;
+                if !verified.agreement_checked
+                    || verified.agreement_accepted != Some(true)
+                    || !verified
+                        .choices()
+                        .iter()
+                        .any(|c| c.action == Action::Adopt && !c.requires_agreement)
+                {
+                    return Err(not_submitted("agreement_unverified"));
+                }
+                // Persist the dispatch boundary. Before this, a crash can only
+                // have affected consent. After this, recovery must never replay /first.
+                let version = self
+                    .try_mutate_accounts_immediate(|store| {
+                        let active = current(store, &fence)?;
+                        anyhow::ensure!(
+                            active.revision == r.revision && active.version == r.version,
+                            CheckinControlError::Conflict
+                        );
+                        let entry = active
+                            .history
+                            .iter_mut()
+                            .find(|v| v.id == op.id && v.reason == "agreement_pending")
+                            .ok_or(CheckinControlError::Conflict)?;
+                        entry.reason = "uncertain".into();
+                        active.version += 1;
+                        Ok::<_, anyhow::Error>(active.version)
+                    })
+                    .await
+                    .and_then(|v| v)
+                    .map_err(|_| not_submitted("cancelled"))?;
+                op.reason = "uncertain".into();
+                if !allowed(version).await {
+                    return Err(not_submitted("cancelled"));
+                }
+            }
+            client.submit(&op).await
+        }
+        .await;
         let finished = now_ms_i64();
         let record = self
             .try_mutate_accounts_immediate(|store| {
@@ -455,7 +532,15 @@ impl ServerStateInner {
                             r.quota_attempts = 0;
                         }
                     }
-                    Err(e) => {
+                    Err(mut e) => {
+                        if entry.reason == "agreement_pending" {
+                            // No adoption was sent. An uncertain signature can
+                            // only be checked, never replayed by the scheduler.
+                            e.uncertain = false;
+                            if !matches!(e.reason, "auth" | "restricted" | "rate_limited" | "cancelled") {
+                                e.reason = "agreement_unverified";
+                            }
+                        }
                         entry.outcome = if e.uncertain {
                             Outcome::Pending
                         } else {
@@ -525,6 +610,14 @@ impl ServerStateInner {
         self.refresh_account_runtime_metadata_if_changed(&account, &updated)
             .await?;
         Ok(())
+    }
+}
+
+fn not_submitted(reason: &'static str) -> Failure {
+    Failure {
+        reason,
+        uncertain: false,
+        delay: 0,
     }
 }
 

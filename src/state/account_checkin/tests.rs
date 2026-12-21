@@ -10,7 +10,8 @@ const OLD_STATUS: &str = "/v2/billing/meter/checkin-status";
 const SUBMIT: &str = "/v2/billing/meter/daily-checkin";
 const FIRST_BUDDY: &str = "/activity/growth/buddy/first";
 const BUDDY_INFO: &str = "/activity/growth/buddy/info";
-const BUDDY_VISIBLE: &str = "/v2/activity/growth/buddy/visible";
+const BUDDY_LIST: &str = "/activity/growth/buddy/list";
+const AGREEMENT: &str = "/activity/growth/buddy/agreement";
 const GROWTH_TASKS: &str = "/v2/activity/growth/tasks";
 
 #[tokio::test]
@@ -88,12 +89,14 @@ type MockReplyQueues = BTreeMap<String, VecDeque<(u16, Value)>>;
 struct Mock {
     replies: Arc<Mutex<MockReplyQueues>>,
     paths: Arc<Mutex<Vec<String>>>,
+    writes: Arc<Mutex<Vec<String>>>,
     pause: Option<Arc<(Notify, Notify)>>,
 }
 
 async fn mock_handler(
     State(mock): State<Mock>,
     uri: Uri,
+    method: axum::http::Method,
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
@@ -102,6 +105,15 @@ async fn mock_handler(
         "Bearer fixture-checkin" | "Bearer fixture-rotated"
     ));
     let path = uri.path().to_string();
+    if method == axum::http::Method::POST {
+        mock.writes.lock().unwrap().push(path.clone());
+        if path == AGREEMENT {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"agree":true})
+            );
+        }
+    }
     if [STATUS, OLD_STATUS, SUBMIT, FIRST_BUDDY].contains(&path.as_str()) {
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({}));
         let origin = match headers["x-domain"].to_str().unwrap() {
@@ -155,6 +167,7 @@ async fn mock(
     let mock = Mock {
         replies: Arc::new(Mutex::new(queues)),
         paths: Default::default(),
+        writes: Default::default(),
         pause: paused.then(|| Arc::new((Notify::new(), Notify::new()))),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -325,6 +338,7 @@ async fn checkin_worker_migrates_legacy_bindings_without_browser_or_network_when
     state
         .mutate_accounts_immediate(|s| {
             s.buddy_checkins.clear();
+            s.workbuddy_activities.clear();
             s.mark_native_refresh_failure_with_relogin_hint(
                 &a.id,
                 "revoked".into(),
@@ -352,6 +366,9 @@ async fn checkin_worker_migrates_legacy_bindings_without_browser_or_network_when
     assert_eq!(snapshot.buddy_checkins.len(), 1);
     assert!(snapshot.buddy_checkins[&a.id].enabled);
     assert_eq!(snapshot.buddy_checkins[&a.id].attempts, 0);
+    let policy = &snapshot.workbuddy_activities[&a.id].policy;
+    assert!(policy.daily && policy.makeup);
+    assert_eq!(policy.tiers, ["7d", "14d", "28d"]);
     assert!(observed.paths.lock().unwrap().is_empty());
     task.abort();
 }
@@ -997,7 +1014,136 @@ async fn checkin_codebuddy_international_requires_own_saved_binding() {
 }
 
 #[tokio::test]
-async fn checkin_codebuddy_international_opt_in_submits_once_and_refreshes_real_quota() {
+async fn codebuddy_default_preserves_receipts_explicit_off_and_restored_accounts() {
+    let (url, observed, task) = mock(
+        vec![(
+            STATUS,
+            200,
+            json!({"code":0,"data":{"todayCheckedIn":true}}),
+        )],
+        false,
+    )
+    .await;
+    let a = codebuddy_account(&url);
+    let state = state_with(&a).await;
+    bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
+    let mut backup = state.accounts_snapshot().await;
+    backup.buddy_checkins.clear();
+    assert!(crate::state::workbuddy_rewards::pause_restored(
+        &mut backup,
+        now_ms_i64()
+    ));
+    assert!(!backup.buddy_checkins[&a.id].policy_enabled(&a, true));
+
+    let checked = state.execute_account_checkin(&a.id, 1, true).await.unwrap();
+    assert!(checked.enabled && checked.today_checked_in);
+    // A legacy read-only record has revision zero. Binding another surface
+    // should enable the default without resetting attempts or today's receipt.
+    state
+        .mutate_accounts_immediate(|s| s.buddy_checkins.get_mut(&a.id).unwrap().enabled = false)
+        .await
+        .unwrap();
+    bind_product(&state, AppKind::Codex, "codebuddy_oauth").await;
+    let migrated = state.execute_account_checkin(&a.id, 1, true).await.unwrap();
+    assert!(migrated.today_checked_in && migrated.enabled);
+    assert_eq!(migrated.last_confirmed_at, checked.last_confirmed_at);
+    assert_eq!(migrated.attempts_today, 1);
+    state
+        .set_account_checkin_policy(&a.id, 1, 0, false, "14:10")
+        .await
+        .unwrap();
+    state
+        .mutate_providers_immediate(|providers| providers.providers.clear())
+        .await
+        .unwrap();
+    bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
+    let saved = AccountStore::load_or_default(&state.config_dir).unwrap();
+    let record = &saved.buddy_checkins[&a.id];
+    assert!(!record.policy_enabled(&a, true));
+    assert_eq!(record.time, "14:10");
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn codebuddy_first_manual_checkin_rechecks_status_while_automatic_is_off() {
+    let (url, observed, task) = mock(
+        vec![
+            (
+                STATUS,
+                200,
+                json!({"code":0,"data":{"todayCheckedIn":false}}),
+            ),
+            (SUBMIT, 200, json!({"code":0,"data":{"credit":25}})),
+        ],
+        false,
+    )
+    .await;
+    let a = codebuddy_account(&url);
+    let state = state_with(&a).await;
+    bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
+    state
+        .set_account_checkin_policy(&a.id, 1, 0, false, "12:34")
+        .await
+        .unwrap();
+    assert!(
+        !state
+            .execute_account_checkin(&a.id, 1, true)
+            .await
+            .unwrap()
+            .enabled
+    );
+    assert!(observed.paths.lock().unwrap().is_empty());
+    let checked = state.run_account_checkin(a.id, 1).await.unwrap();
+    assert!(!checked.enabled && checked.today_checked_in);
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS, SUBMIT]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn codebuddy_default_discovery_cannot_undo_a_concurrent_disable() {
+    let (url, observed, task) = mock(
+        vec![(
+            STATUS,
+            200,
+            json!({"code":0,"data":{"todayCheckedIn":false,"timeZone":"UTC"}}),
+        )],
+        true,
+    )
+    .await;
+    let a = codebuddy_account(&url);
+    let state = state_with(&a).await;
+    bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
+    state
+        .set_account_checkin_policy(&a.id, 1, 0, true, "00:00")
+        .await
+        .unwrap();
+    let running = tokio::spawn({
+        let state = state.clone();
+        let id = a.id.clone();
+        async move { state.execute_account_checkin(&id, 1, true).await }
+    });
+    let pause = observed.pause.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), pause.0.notified())
+        .await
+        .unwrap();
+    let saved = state
+        .set_account_checkin_policy(&a.id, 1, 1, false, "12:34")
+        .await
+        .unwrap();
+    assert!(!saved.pending);
+    pause.1.notify_one();
+    let done = running.await.unwrap().unwrap();
+    assert!(!done.enabled && done.revision == 2);
+    assert_eq!(done.time, "12:34");
+    assert_eq!(done.timezone, "UTC");
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn checkin_codebuddy_international_default_discovers_clock_submits_once_and_refreshes_real_quota(
+) {
     use crate::domain::codebuddy::{
         CODEBUDDY_RESOURCE_FREE_PACKAGES_PATH, CODEBUDDY_RESOURCE_PAID_PACKAGES_PATH,
         CODEBUDDY_RESOURCE_PATH, CODEBUDDY_RESOURCE_SUMMARY_PATH,
@@ -1025,11 +1171,16 @@ async fn checkin_codebuddy_international_opt_in_submits_once_and_refreshes_real_
     bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
     bind_product(&state, AppKind::Codex, "codebuddy_oauth").await;
     let before = state.account_checkin_view(&a.id, 1).await.unwrap();
-    assert!(before.bound && before.international && !before.enabled && !before.automatic_supported);
-    assert!(state
-        .set_account_checkin_policy(&a.id, 1, 0, true, "00:00")
-        .await
-        .is_err());
+    assert!(before.bound && before.international && before.enabled && before.automatic_supported);
+    assert_eq!(before.time, "09:00");
+    assert!(before.effective_enabled && before.schedule_timezone.is_none());
+    assert!(before.next_scheduled_at.unwrap() <= now_ms_i64());
+    assert!(
+        AccountStore::load_or_default(&state.config_dir)
+            .unwrap()
+            .buddy_checkins[&a.id]
+            .enabled
+    );
     assert!(state
         .workbuddy_activity(
             a.id.clone(),
@@ -1039,11 +1190,10 @@ async fn checkin_codebuddy_international_opt_in_submits_once_and_refreshes_real_
         .await
         .is_err());
     assert!(observed.paths.lock().unwrap().is_empty());
-    let verified = state
-        .check_account_checkin_status(a.id.clone(), 1)
-        .await
-        .unwrap();
-    assert!(verified.automatic_supported && !verified.enabled);
+    let verified = state.execute_account_checkin(&a.id, 1, true).await.unwrap();
+    assert!(verified.automatic_supported && verified.enabled);
+    assert_eq!(verified.revision, 0);
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS]);
     assert_eq!(verified.timezone, zone);
     let enabled = state
         .set_account_checkin_policy(&a.id, 1, 0, true, "00:00")
@@ -1107,11 +1257,8 @@ async fn checkin_codebuddy_missing_clock_is_schedule_only_and_rechecks_before_su
     let a = codebuddy_account(&url);
     let state = state_with(&a).await;
     bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
-    let view = state
-        .check_account_checkin_status(a.id.clone(), 1)
-        .await
-        .unwrap();
-    assert!(view.automatic_supported && !view.enabled && !view.today_checked_in);
+    let view = state.execute_account_checkin(&a.id, 1, true).await.unwrap();
+    assert!(view.automatic_supported && view.enabled && !view.today_checked_in);
     assert_eq!(view.timezone, "");
     assert_eq!(view.schedule_timezone.as_deref(), Some("Asia/Shanghai"));
     assert_eq!(view.last_result.unwrap().message, "not_checked_in");
@@ -1177,8 +1324,8 @@ async fn checkin_codebuddy_clock_source_change_or_denial_stops_before_submission
         let a = codebuddy_account(&url);
         let state = state_with(&a).await;
         bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
-        let initial = state.run_account_checkin(a.id.clone(), 1).await.unwrap();
-        assert!(initial.automatic_supported && !initial.enabled);
+        let initial = state.execute_account_checkin(&a.id, 1, true).await.unwrap();
+        assert!(initial.automatic_supported && initial.enabled);
         state
             .set_account_checkin_policy(&a.id, 1, 0, true, "09:00")
             .await
@@ -1611,6 +1758,131 @@ async fn checkin_international_requires_status_and_never_inherits_cn_defaults() 
 }
 
 #[tokio::test]
+async fn workbuddy_streak_defaults_run_without_an_editor_and_recheck_after_makeup() {
+    use crate::state::ActivityCommand;
+    let streak = "/activity/growth/streak";
+    let calendar = "/activity/growth/heatmap";
+    let makeup = "/activity/growth/makeup-cards/use";
+    let redeem = "/activity/growth/redeem";
+    let yesterday = checkin::local_day(now_ms_i64() - 86_400_000);
+    let progress = |cards| {
+        json!({"code":0,"data":{
+            "streak":{"days":7,"cycle_id":"current"}, "makeup_cards":{"balance":cards},
+            "redemption_status":{"independent":true,"tier_7d_status":"unlocked"}
+        }})
+    };
+    let days = |score| {
+        json!({"code":0,"data":{"cells":[
+            {"date":yesterday,"score":score,"can_makeup":true}
+        ]}})
+    };
+    let (url, observed, task) = mock(
+        vec![
+            (streak, 200, progress(1)),
+            (calendar, 200, days(0)),
+            (
+                makeup,
+                200,
+                json!({"code":0,"data":{"target_date":yesterday,"success":true}}),
+            ),
+            (streak, 200, progress(0)),
+            (calendar, 200, days(1)),
+            (
+                redeem,
+                200,
+                json!({"code":0,"data":{"tier":"7d","credit":5}}),
+            ),
+        ],
+        false,
+    )
+    .await;
+    let mut a = account(&url);
+    a.raw.as_mut().unwrap()["testActivityOrigin"] = json!(url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    bind(&state, AppKind::Codex).await;
+    let store = AccountStore::load_or_default(&state.config_dir).unwrap();
+    assert_eq!(store.workbuddy_activities.len(), 1);
+    let record = &store.workbuddy_activities[&a.id];
+    assert!(record.policy.daily && record.policy.makeup && record.policy.valid());
+    assert_eq!(record.policy.tiers, ["7d", "14d", "28d"]);
+    assert_eq!(record.revision, 0);
+    assert!(observed.paths.lock().unwrap().is_empty());
+    let tick = || state.workbuddy_activity(a.id.clone(), 1, ActivityCommand::Tick);
+    let first = tick().await.unwrap();
+    assert_eq!(first["operation"]["action"], "makeup");
+    assert_eq!(first["operation"]["automatic"], true);
+    assert_eq!(first["operation"]["target"], yesterday);
+    activity_due(&state, &a.id).await;
+    let second = tick().await.unwrap();
+    assert_eq!(second["operation"]["action"], "redeem");
+    assert_eq!(second["operation"]["target"], "7d");
+    assert_eq!(
+        *observed.paths.lock().unwrap(),
+        [streak, calendar, makeup, streak, calendar, redeem]
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn workbuddy_streak_defaults_preserve_opt_out_history_and_restore_pause() {
+    use crate::domain::accounts::workbuddy_rewards::Policy;
+    use crate::state::ActivityCommand;
+    let (url, observed, task) = mock(vec![], false).await;
+    let a = account(&url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    state
+        .set_account_checkin_policy(&a.id, 1, 0, false, "10:20")
+        .await
+        .unwrap();
+    // Pre-upgrade manual sync with no explicitly saved activity policy.
+    state
+        .mutate_accounts_immediate(|store| {
+            let r = store.workbuddy_activities.get_mut(&a.id).unwrap();
+            r.policy = Policy::default();
+            r.snapshot.cards = Some(3);
+            r.version = 4;
+            r.retry_at = 123;
+        })
+        .await
+        .unwrap();
+    bind(&state, AppKind::Codex).await;
+    let run = |cmd| state.workbuddy_activity(a.id.clone(), 1, cmd);
+    let migrated = run(ActivityCommand::Read(None)).await.unwrap();
+    assert_eq!(migrated["policy"]["tiers"], json!(["7d", "14d", "28d"]));
+    assert_eq!(migrated["snapshot"]["cards"], 3);
+    assert_eq!(migrated["version"], 4);
+    assert_eq!(migrated["retryAt"], 123);
+    assert!(!state.account_checkin_view(&a.id, 1).await.unwrap().enabled);
+    let off = Policy {
+        keep_cards: 2,
+        ..Default::default()
+    };
+    run(ActivityCommand::Policy(0, off)).await.unwrap();
+    state
+        .mutate_providers_immediate(|p| p.providers.clear())
+        .await
+        .unwrap();
+    bind(&state, AppKind::Claude).await;
+    assert!(run(ActivityCommand::Tick).await.unwrap().is_null());
+    let mut store = AccountStore::load_or_default(&state.config_dir).unwrap();
+    let r = &store.workbuddy_activities[&a.id];
+    assert_eq!(r.revision, 1);
+    assert!(!r.policy.active());
+    assert_eq!(r.policy.keep_cards, 2);
+    store.workbuddy_activities.clear();
+    assert!(crate::state::workbuddy_rewards::pause_restored(
+        &mut store,
+        now_ms_i64()
+    ));
+    let restored = &store.workbuddy_activities[&a.id];
+    assert!(!restored.policy.active() && !restored.needs_streak_defaults());
+    assert!(observed.paths.lock().unwrap().is_empty());
+    task.abort();
+}
+
+#[tokio::test]
 async fn workbuddy_activity_rechecks_and_deduplicates() {
     use crate::domain::accounts::workbuddy_rewards::*;
     use crate::state::ActivityCommand;
@@ -1646,7 +1918,9 @@ async fn workbuddy_activity_rechecks_and_deduplicates() {
                     id: id.clone(),
                     version: refresh["version"].as_u64().unwrap(),
                     revision: 0,
+                    agreement_confirmation: None,
                     choice: Choice {
+                        requires_agreement: false,
                         action: Action::Claim,
                         target: "chat_5".into(),
                     },
@@ -1737,35 +2011,55 @@ fn no_buddy(agreed: bool, eligible: bool) -> Value {
     json!({"code":0,"data":{"buddy":null,"agreement_accepted":agreed,"can_adopt":eligible}})
 }
 
+fn empty_gallery() -> (&'static str, u16, Value) {
+    (BUDDY_LIST, 200, json!({"code":0,"data":{"buddies":[]}}))
+}
+
+fn agreement(agreed: bool) -> (&'static str, u16, Value) {
+    (AGREEMENT, 200, json!({"code":0,"data":{"agreed":agreed}}))
+}
+
 #[tokio::test]
-async fn auto_adopt_first_buddy_is_the_task_and_requires_prior_consent() {
+async fn auto_adopt_new_account_needs_real_completion_and_official_consent() {
     use crate::domain::accounts::workbuddy_rewards::Policy;
     use crate::state::ActivityCommand::{Policy as SetPolicy, Tick};
-    let first = json!({"code":0,"data":{"tasks":[{"task_code":"first_buddy","accept_status":"not_accepted","task_type":"auto"}]}});
-    let absent = json!({"code":0,"data":{"buddy":null}});
-    let visible = json!({"code":0,"data":{"has_buddy":false,"buddy_visible":true}});
+    let absent = (
+        BUDDY_INFO,
+        200,
+        json!({"code":0,"data":{"buddy":null,"buddy_visible":false}}),
+    );
+    let first = json!({"code":0,"data":{"tasks":[{"task_code":"first_buddy","accept_status":"not_accepted","task_type":"auto","task_desc":"New task","progress":{"current":0,"target":1},"reward_buddy":true,"reward_credit":300,"reward_energy":8}]}});
     let (url, observed, task) = mock(
         vec![
-            (GROWTH_TASKS, 200, first.clone()),
-            (BUDDY_INFO, 200, absent.clone()),
-            (BUDDY_VISIBLE, 200, visible.clone()),
-            (GROWTH_TASKS, 200, first.clone()),
-            (BUDDY_INFO, 200, absent.clone()),
-            (BUDDY_VISIBLE, 500, json!({})),
-            (GROWTH_TASKS, 200, first.clone()),
-            (BUDDY_INFO, 200, absent),
-            (BUDDY_VISIBLE, 404, json!({})),
+            (GROWTH_TASKS, 200, first),
+            absent.clone(),
+            empty_gallery(),
+            (GROWTH_TASKS, 200, first_task("in_progress")),
+            absent.clone(),
+            empty_gallery(),
+            (GROWTH_TASKS, 200, first_task("completed")),
+            absent.clone(),
+            empty_gallery(),
+            (AGREEMENT, 500, json!({})),
+            (GROWTH_TASKS, 200, first_task("completed")),
+            absent.clone(),
+            empty_gallery(),
+            agreement(false),
+            (GROWTH_TASKS, 200, first_task("completed")),
+            absent.clone(),
+            empty_gallery(),
+            agreement(true),
             (
                 FIRST_BUDDY,
                 200,
                 json!({"code":0,"data":{"buddy":{"id":1}}}),
             ),
-            (GROWTH_TASKS, 200, first),
-            (BUDDY_INFO, 404, json!({})),
+            (GROWTH_TASKS, 200, first_task("claimed")),
+            absent,
             (
-                BUDDY_VISIBLE,
+                BUDDY_LIST,
                 200,
-                json!({"code":0,"data":{"has_buddy":true}}),
+                json!({"code":0,"data":{"buddies":[{"instance_id":1}]}}),
             ),
         ],
         false,
@@ -1776,56 +2070,196 @@ async fn auto_adopt_first_buddy_is_the_task_and_requires_prior_consent() {
     let state = state_with(&a).await;
     bind(&state, AppKind::Claude).await;
     let run = |command| state.workbuddy_activity(a.id.clone(), 1, command);
-    let mut policy: Policy = serde_json::from_value(json!({"autoAdopt":true})).unwrap();
-    let initial = run(SetPolicy(0, policy.clone())).await.unwrap();
-    assert_eq!(initial["policy"]["adoptionAgreementConfirmed"], false);
-    policy.adoption_agreement_confirmed = true;
-    assert!(run(SetPolicy(1, policy.clone())).await.is_err());
-    let waiting = run(Tick).await.unwrap();
-    assert_eq!(waiting["adoptionStatus"], "confirmationRequired");
-    assert_eq!(waiting["choices"], json!([]));
-    assert_eq!(
-        *observed.paths.lock().unwrap(),
-        [GROWTH_TASKS, BUDDY_INFO, BUDDY_VISIBLE]
-    );
-    let saved = run(SetPolicy(1, policy)).await.unwrap();
-    assert_eq!(saved["adoptionStatus"], "canAttempt");
-    assert_eq!(
-        saved["choices"],
-        json!([{"action":"adopt","target":"first_buddy"}])
-    );
-    let failed = run(Tick).await.unwrap();
-    assert_eq!(failed["adoptionStatus"], "unknown");
-    assert_eq!(failed["history"], json!([]));
-    activity_due(&state, &a.id).await;
-    let pending = run(Tick).await.unwrap();
-    assert_eq!(pending["adoptionStatus"], "pending");
-    assert_eq!(pending["history"][0]["automatic"], true);
-    activity_due(&state, &a.id).await;
-    let done = run(Tick).await.unwrap();
-    assert_eq!(done["adoptionStatus"], "adopted");
-    assert_eq!(done["policy"]["autoAdopt"], false);
-    assert_eq!(done["policy"]["adoptionAgreementConfirmed"], false);
-    assert_eq!(done["history"][0]["outcome"], "reconciled");
-    assert_eq!(
-        *observed.paths.lock().unwrap(),
-        [
-            GROWTH_TASKS,
-            BUDDY_INFO,
-            BUDDY_VISIBLE,
-            GROWTH_TASKS,
-            BUDDY_INFO,
-            BUDDY_VISIBLE,
-            GROWTH_TASKS,
-            BUDDY_INFO,
-            BUDDY_VISIBLE,
-            FIRST_BUDDY,
-            GROWTH_TASKS,
-            BUDDY_INFO,
-            BUDDY_VISIBLE
-        ]
-    );
+    let policy = Policy {
+        auto_adopt: true,
+        ..Default::default()
+    };
+    run(SetPolicy(0, policy.clone())).await.unwrap();
+    assert!(run(SetPolicy(
+        1,
+        Policy {
+            adoption_agreement_confirmed: true,
+            ..policy
+        }
+    ))
+    .await
+    .is_err());
+    for (step, expected) in [
+        "taskRequired",
+        "taskRequired",
+        "agreementUnknown",
+        "agreementRequired",
+        "pending",
+        "adopted",
+    ]
+    .iter()
+    .enumerate()
+    {
+        activity_due(&state, &a.id).await;
+        let view = run(Tick).await.unwrap();
+        assert_eq!(view["adoptionStatus"], *expected, "{view}");
+        if step == 0 {
+            let task = &view["snapshot"]["tasks"][0];
+            assert_eq!(task["taskType"], "auto");
+            assert_eq!(task["description"], "New task");
+            assert_eq!(task["current"], 0);
+            assert_eq!(task["rewardEnergy"], 8);
+            assert_eq!(task["rewardBuddy"], true);
+        }
+        if step == 1 {
+            assert_eq!(view["snapshot"]["tasks"][0]["state"], "in_progress");
+        }
+        if step < 4 {
+            assert!(observed.writes.lock().unwrap().is_empty());
+        }
+        if step == 3 {
+            assert_eq!(view["choices"][0]["requiresAgreement"], true);
+        }
+        if step == 5 {
+            assert_eq!(view["policy"]["autoAdopt"], false);
+            assert_eq!(view["history"][0]["outcome"], "reconciled");
+            assert_eq!(view["history"][0]["award"]["credit"], Value::Null);
+        }
+    }
+    assert_eq!(*observed.writes.lock().unwrap(), [FIRST_BUDDY]);
     task.abort();
+}
+
+#[tokio::test]
+async fn adoption_web_comparison_is_read_only_and_cannot_override_incomplete_tasks() {
+    use crate::state::ActivityCommand::Refresh;
+    let (url, observed, task) = mock(
+        vec![
+            (GROWTH_TASKS, 200, first_task("not_accepted")),
+            (BUDDY_INFO, 200, json!({"code":0,"data":{"buddy":null}})),
+            (BUDDY_LIST, 404, json!({"code":404})),
+            ("/activity/growth/buddy/visible", 404, json!({"code":404})),
+            (
+                "/v2/activity/growth/buddy/visible",
+                200,
+                json!({"code":0,"data":{"has_buddy":false,"buddy_visible":false}}),
+            ),
+            (GROWTH_TASKS, 200, first_task("completed")),
+        ],
+        false,
+    )
+    .await;
+    let mut a = account(&url);
+    a.raw.as_mut().unwrap()["testActivityOrigin"] = json!(url);
+    let state = state_with(&a).await;
+    bind(&state, AppKind::Claude).await;
+    let view = state
+        .workbuddy_activity(a.id.clone(), 1, Refresh(false))
+        .await
+        .unwrap();
+    assert_eq!(view["snapshot"]["webTaskState"], "completed");
+    assert_eq!(view["adoptionStatus"], "taskRequired");
+    assert_eq!(view["snapshot"]["tasks"][0]["state"], "not_accepted");
+    assert_eq!(view["snapshot"]["buddy"], false);
+    assert!(observed.writes.lock().unwrap().is_empty());
+    assert_eq!(view["choices"], json!([]));
+    task.abort();
+}
+
+#[tokio::test]
+async fn manual_adoption_confirms_only_once_and_rechecks_before_claim() {
+    use crate::domain::accounts::workbuddy_rewards::{Choice, Policy, FIRST_BUDDY_TERMS};
+    use crate::state::ActivityCommand::{Perform, Policy as SetPolicy, Tick};
+    for after in ["agreed", "unsigned", "owned", "lost", "task_changed"] {
+        let absent = (BUDDY_INFO, 200, json!({"code":0,"data":{"buddy":null}}));
+        let completed = (GROWTH_TASKS, 200, first_task("completed"));
+        let mut replies = vec![
+            completed.clone(),
+            absent.clone(),
+            empty_gallery(),
+            agreement(false),
+            completed.clone(),
+            absent.clone(),
+            empty_gallery(),
+            agreement(false),
+            if after == "lost" {
+                (AGREEMENT, 502, json!({}))
+            } else {
+                (AGREEMENT, 200, json!({"code":0,"data":{}}))
+            },
+            if after == "task_changed" {
+                (GROWTH_TASKS, 200, first_task("not_accepted"))
+            } else {
+                completed
+            },
+            absent.clone(),
+            if after == "owned" {
+                (
+                    BUDDY_LIST,
+                    200,
+                    json!({"code":0,"data":{"buddies":[{"instance_id":1}]}}),
+                )
+            } else {
+                empty_gallery()
+            },
+            agreement(after != "unsigned"),
+        ];
+        if after == "agreed" {
+            replies.extend([
+                (
+                    FIRST_BUDDY,
+                    200,
+                    json!({"code":0,"data":{"buddy":{"id":1},"credit":300}}),
+                ),
+                (GROWTH_TASKS, 200, first_task("claimed")),
+                (BUDDY_INFO, 200, json!({"code":0,"data":{"buddy":{"id":1}}})),
+            ]);
+        }
+        let (url, observed, task) = mock(replies, false).await;
+        let mut a = account(&url);
+        a.raw.as_mut().unwrap()["testActivityOrigin"] = json!(url);
+        let state = state_with(&a).await;
+        bind(&state, AppKind::Claude).await;
+        let run = |command| state.workbuddy_activity(a.id.clone(), 1, command);
+        run(SetPolicy(
+            0,
+            Policy {
+                auto_adopt: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let view = run(Tick).await.unwrap();
+        assert!(observed.writes.lock().unwrap().is_empty());
+        let choice: Choice = serde_json::from_value(view["choices"][0].clone()).unwrap();
+        assert!(choice.requires_agreement);
+        let id = uuid::Uuid::new_v4().to_string();
+        let send = |ver: Option<&str>| Perform {
+            id: id.clone(),
+            revision: 1,
+            version: view["version"].as_u64().unwrap(),
+            choice: choice.clone(),
+            agreement_confirmation: ver.map(str::to_string),
+        };
+        for invalid in [None, Some("old")] {
+            assert!(run(send(invalid)).await.is_err());
+        }
+        assert!(observed.writes.lock().unwrap().is_empty());
+        for _ in 0..2 {
+            let result = run(send(Some(FIRST_BUDDY_TERMS))).await.unwrap();
+            assert_eq!(result["operation"]["automatic"], false);
+            assert_eq!(result["operation"]["agreementVersion"], FIRST_BUDDY_TERMS);
+            if after == "agreed" {
+                assert_eq!(result["operation"]["outcome"], "pending");
+            } else {
+                assert_eq!(result["operation"]["reason"], "agreement_unverified");
+            }
+        }
+        if after == "agreed" {
+            activity_due(&state, &a.id).await;
+            assert_eq!(run(Tick).await.unwrap()["adoptionStatus"], "adopted");
+            assert_eq!(*observed.writes.lock().unwrap(), [AGREEMENT, FIRST_BUDDY]);
+        } else {
+            assert_eq!(*observed.writes.lock().unwrap(), [AGREEMENT]);
+        }
+        task.abort();
+    }
 }
 
 #[tokio::test]
@@ -1843,12 +2277,18 @@ async fn auto_adopt_waits_for_qualification_and_observation_before_departure() {
         vec![
             (GROWTH_TASKS, 200, first_task("accepted")),
             (BUDDY_INFO, 200, no_buddy(false, false)),
+            empty_gallery(),
             (GROWTH_TASKS, 200, first_task("completed")),
             (BUDDY_INFO, 200, no_buddy(false, true)),
+            empty_gallery(),
+            agreement(false),
             (GROWTH_TASKS, 200, first_task("completed")),
             (BUDDY_INFO, 200, no_buddy(true, false)),
+            empty_gallery(),
             (GROWTH_TASKS, 200, first_task("completed")),
             (BUDDY_INFO, 200, no_buddy(true, true)),
+            empty_gallery(),
+            agreement(true),
             (
                 FIRST_BUDDY,
                 200,
@@ -1856,6 +2296,8 @@ async fn auto_adopt_waits_for_qualification_and_observation_before_departure() {
             ),
             (GROWTH_TASKS, 200, first_task("completed")),
             (BUDDY_INFO, 200, no_buddy(true, true)),
+            empty_gallery(),
+            agreement(true),
             (GROWTH_TASKS, 200, first_task("claimed")),
             (BUDDY_INFO, 200, buddy.clone()),
             (travel, 200, idle.clone()),
@@ -1897,7 +2339,7 @@ async fn auto_adopt_waits_for_qualification_and_observation_before_departure() {
     assert_eq!(run(Read(None)).await.unwrap()["policy"]["autoAdopt"], true);
     assert!(observed.paths.lock().unwrap().is_empty());
     for expected in [
-        "agreementRequired",
+        "taskRequired",
         "agreementRequired",
         "eligibilityRequired",
         "pending",
@@ -1965,9 +2407,13 @@ async fn auto_adopt_alone_recovers_unknown_result_read_only_after_disabling() {
         vec![
             (GROWTH_TASKS, 200, first_task("completed")),
             (BUDDY_INFO, 200, no_buddy(true, true)),
+            empty_gallery(),
+            agreement(true),
             (FIRST_BUDDY, 502, json!({"code":502})),
             (GROWTH_TASKS, 200, first_task("completed")),
             (BUDDY_INFO, 200, no_buddy(true, true)),
+            empty_gallery(),
+            agreement(true),
             (GROWTH_TASKS, 200, first_task("claimed")),
             (BUDDY_INFO, 200, json!({"code":0,"data":{"buddy":{"id":1}}})),
         ],
@@ -2012,9 +2458,13 @@ async fn auto_adopt_alone_recovers_unknown_result_read_only_after_disabling() {
         [
             GROWTH_TASKS,
             BUDDY_INFO,
+            BUDDY_LIST,
+            AGREEMENT,
             FIRST_BUDDY,
             GROWTH_TASKS,
             BUDDY_INFO,
+            BUDDY_LIST,
+            AGREEMENT,
             GROWTH_TASKS,
             BUDDY_INFO
         ]
@@ -2030,6 +2480,8 @@ async fn auto_adopt_revoked_during_read_prevents_dispatch() {
         vec![
             (GROWTH_TASKS, 200, first_task("completed")),
             (BUDDY_INFO, 200, no_buddy(true, true)),
+            empty_gallery(),
+            agreement(true),
         ],
         true,
     )
@@ -2059,7 +2511,10 @@ async fn auto_adopt_revoked_during_read_prevents_dispatch() {
         pause.1.notify_one();
     });
     assert!(read.is_err());
-    assert_eq!(*observed.paths.lock().unwrap(), [GROWTH_TASKS, BUDDY_INFO]);
+    assert_eq!(
+        *observed.paths.lock().unwrap(),
+        [GROWTH_TASKS, BUDDY_INFO, BUDDY_LIST, AGREEMENT]
+    );
     assert_eq!(
         run(ActivityCommand::Read(None)).await.unwrap()["history"],
         json!([])

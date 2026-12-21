@@ -112,6 +112,13 @@ pub enum CheckinStatus {
 }
 
 impl CheckinStatus {
+    pub fn blocks_codebuddy_schedule(self, message: &str) -> bool {
+        matches!(self, Self::Inactive | Self::Error)
+            || matches!(
+                message,
+                "invalid_timezone" | "invalid_today_status" | "missing_today_status"
+            )
+    }
     pub fn confirmed(self) -> bool {
         matches!(self, Self::Success | Self::Already)
     }
@@ -242,10 +249,28 @@ impl AccountCheckin {
         self.zone().is_some() && self.confirmed_day.as_deref() == Some(self.day(now).as_str())
     }
 
-    /// Only policy writes increment revision. Legacy manual receipts have
-    /// revision zero and must keep their confirmation and retry budget.
-    pub fn policy_enabled(&self, bound: bool) -> bool {
-        self.enabled || (!self.international && bound && self.revision == 0)
+    // CodeBuddy learns its schedule from a background status read. A denial
+    // or a malformed response still needs a successful recheck before opt-in.
+    pub fn can_schedule(&self, account: &Account) -> bool {
+        self.schedule_zone().is_some()
+            || (account.provider_type == ProviderType::CodeBuddyOAuth
+                && self.international
+                && self.observed_zone.is_none()
+                && !self
+                    .last_result
+                    .as_ref()
+                    .is_some_and(|last| last.status.blocks_codebuddy_schedule(&last.message)))
+    }
+
+    // Revision zero includes old manual receipts. Preserve their history and
+    // retry budget, and never override an explicit off or a restore fence.
+    pub fn policy_enabled(&self, account: &Account, bound: bool) -> bool {
+        self.enabled
+            || (bound
+                && self.revision == 0
+                && (!self.international
+                    || (account.provider_type == ProviderType::CodeBuddyOAuth
+                        && self.can_schedule(account))))
     }
 
     // The API and worker use the same clock, attempt budget and recovery lease.
@@ -266,6 +291,14 @@ impl AccountCheckin {
                     return Some(at);
                 }
             }
+        }
+        // Discover the campaign clock without waiting for an editor session.
+        // This is a read only. A later worker pass applies the configured time.
+        if account.provider_type == ProviderType::CodeBuddyOAuth && self.schedule_zone().is_none() {
+            if today && self.attempts >= CHECKIN_DAILY_ATTEMPTS {
+                return None;
+            }
+            return Some(retry.unwrap_or_default().max(now));
         }
         let zone = self.schedule_zone()?;
         let date = if done {
@@ -375,9 +408,10 @@ impl CheckinView {
         };
         let record = record.filter(|r| r.matches(account)).unwrap_or(&default);
         let reason = unsupported_reason(account);
-        let enabled = reason.is_none() && record.policy_enabled(bound);
+        let enabled = reason.is_none() && record.policy_enabled(account, bound);
+        let automatic_supported = reason.is_none() && record.can_schedule(account);
         let pause_reason = reason
-            .or((enabled && record.schedule_zone().is_none()).then_some("unknown_timezone"))
+            .or((enabled && !automatic_supported).then_some("unknown_timezone"))
             .or((!enabled).then_some("disabled"))
             .or((!bound).then_some("unbound"))
             .or(account.needs_relogin.then_some("needs_relogin"));
@@ -418,7 +452,7 @@ impl CheckinView {
                 .map(|z| z.name().to_string())
                 .unwrap_or_default(),
             history: record.history.iter().rev().take(20).cloned().collect(),
-            automatic_supported: reason.is_none() && record.schedule_zone().is_some(),
+            automatic_supported,
             bound,
             international: record.international,
             revision: record.revision,

@@ -269,7 +269,8 @@ export function ProviderBundleCard({
                 {t("buddyAuth.reauthorize")}
               </button>
             )}
-            {buddy?.provider === "workbuddy_oauth" && buddy.buddy?.site === "cn" && (
+            {((buddy?.provider === "workbuddy_oauth" && buddy.buddy?.site === "cn")
+              || (buddy?.provider === "codebuddy_oauth" && buddy.buddy?.site === "intl" && buddy.buddy.checkinSupported)) && (
               <BuddyCheckinControl account={buddy} />
             )}
             {compactModelSummary ? (

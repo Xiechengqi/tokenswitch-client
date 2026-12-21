@@ -121,7 +121,9 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
   const waiting = view.nextRetryAt != null && view.nextRetryAt > Date.now();
   const needsLogin = account.requiresReauthorization || reauthorize || revoked;
   const exhausted = (view.attemptsToday ?? 0) >= 6 && !view.todayCheckedIn;
-  // Older caches without a site clock have not established scheduling support.
+  // Discovery belongs to the worker. Never assume Beijing time before the
+  // server confirms an eligible status without a campaign clock.
+  const discovering = codeBuddy && !view.timezone && !view.scheduleTimezone && view.automaticSupported === true;
   const localClock = codeBuddy && !view.timezone && view.automaticSupported === true
     && view.scheduleTimezone === "Asia/Shanghai";
   let timeZone = view.timezone || (localClock || !view.international ? "Asia/Shanghai" : undefined);
@@ -140,7 +142,7 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
   }).format(at);
   const schedule = !view.enabled ? "disabled" : needsLogin ? "pausedAuth"
     : view.pauseReason === "unbound" ? "pausedBinding" : "scheduled";
-  const zoneLabel = localClock ? t("intlCheckin.localClock")
+  const zoneLabel = discovering ? t("intlCheckin.clockPending") : localClock ? t("intlCheckin.localClock")
     : view.international ? timeZone || t("buddyOps.unknown") : t("workBuddyCheckin.timezone");
   const scheduleLabel = view.international && schedule === "scheduled"
     ? [view.time, zoneLabel].join(" ") : t(`workBuddyCheckin.${schedule}`, { time: view.time });
@@ -163,13 +165,13 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
   const hint = t(codeBuddy ? "intlCheckin.hint" : view.international ? "buddyOps.intl" : "workBuddyCheckin.hint");
   const cannotRun = busy || waiting || exhausted || view.todayCheckedIn || needsLogin || view.pauseReason === "unbound"
     || (view.international && !view.bound);
-  const canSchedule = !!timeZone && (codeBuddy ? view.automaticSupported === true : view.automaticSupported !== false);
+  const canSchedule = discovering || (!!timeZone && (codeBuddy ? view.automaticSupported === true : view.automaticSupported !== false));
   const blocked = codeBuddy && (!view.bound || needsLogin || !canSchedule);
   const guidance = !view.bound ? "workBuddyCheckin.pausedBinding"
     : needsLogin ? "buddyAuth.required"
     : view.lastErrorCode === "verification_required" || view.lastErrorCode === "access_denied" ? "buddyOps.restricted"
     : view.lastErrorCode === "status_unavailable" ? "intlCheckin.unavailable"
-    : view.lastResult && !canSchedule && !unchecked ? "intlCheckin.noZone" : "intlCheckin.probe";
+    : "intlCheckin.noZone";
   const receipt = statusToday && view.international ? view.lastResult?.receipt : null;
   return (
     <ProviderAccountOpsCard summary={summary} wrapSummary>
@@ -198,6 +200,7 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
               onCheckedChange={(enabled) => policy.mutate(enabled)} />
           </div>
           {codeBuddy && blocked && <p className="text-muted-foreground" role="status">{t(guidance)}</p>}
+          {discovering && !blocked && view.enabled && <p className="text-muted-foreground">{t("intlCheckin.discover")}</p>}
           {localClock && !blocked && <p className="text-muted-foreground">{t("intlCheckin.localClockHint")}</p>}
           {codeBuddy && <p className="text-amber-800 dark:text-amber-300">{t("intlCheckin.risk")}</p>}
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -211,15 +214,15 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
                 onClick={() => policy.mutate(view.enabled)}>{t("workBuddyCheckin.save")}</Button>}
             </div>
             <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-              {view.international && <Button type="button" size="sm" variant="outline" disabled={cannotRun}
+              {view.international && !codeBuddy && <Button type="button" size="sm" variant="outline" disabled={cannotRun}
                 onClick={() => run.mutate(true)}>{t("buddyOps.checkStatus")}</Button>}
-              <Button type="button" size="sm" variant="outline" disabled={cannotRun || blocked || undated || (view.international && view.pending)}
+              <Button type="button" size="sm" variant="outline" disabled={cannotRun || (!codeBuddy && undated) || (view.international && view.pending)}
                 onClick={() => run.mutate(false)}>{t("workBuddyCheckin.now")}</Button>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border pt-2 tabular-nums text-muted-foreground empty:hidden">
             {schedule !== "scheduled" && <span>{scheduleLabel}</span>}
-            {view.effectiveEnabled && view.nextScheduledAt != null && !needsLogin && (
+            {view.effectiveEnabled && view.nextScheduledAt != null && !needsLogin && !discovering && (
               <span className="inline-flex items-center gap-1.5">
                 <Clock3 className="size-3.5 shrink-0" aria-hidden />
                 {view.nextScheduledAt <= Date.now() ? t("workBuddyCheckin.due")

@@ -243,17 +243,14 @@ describe("Buddy provider check-in entry", () => {
     } finally { await view.close(); }
   });
 
-  it("requires a fresh check for an old empty clock and separates today's result from the CodeBuddy policy", async () => {
+  it("lets CodeBuddy opt out during background clock discovery without a manual status button", async () => {
     mocks.accounts = [{ ...account("codebuddy_oauth", "intl"), buddy: {
       site: "intl", checkinGuide: true, checkinSupported: true,
     } }];
-    const cached = { ...initialCheckin, international: true, bound: true, automaticSupported: false, timezone: "",
-      enabled: false, effectiveEnabled: false, attemptsToday: 4,
-      lastResult: { status: "unconfirmed", atMs: Date.now(), message: "not_checked_in" } };
-    const local = { ...cached, attemptsToday: 5, automaticSupported: true, scheduleTimezone: "Asia/Shanghai" };
+    const cached = { ...initialCheckin, international: true, bound: true, automaticSupported: true,
+      timezone: "", scheduleTimezone: null };
     mocks.getCheckin.mockResolvedValue(cached);
-    mocks.runCheckin.mockResolvedValue(local);
-    mocks.setCheckinPolicy.mockResolvedValue({ ...local, enabled: true, effectiveEnabled: true, revision: 1 });
+    mocks.setCheckinPolicy.mockResolvedValue({ ...cached, enabled: false, effectiveEnabled: false, revision: 1 });
     mocks.cachedQuota.mockResolvedValue(null);
     const view = await mount(fixture("codebuddy_oauth", "intl"));
     try {
@@ -261,41 +258,40 @@ describe("Buddy provider check-in entry", () => {
       await act(async () => ops.click());
       const content = document.getElementById(ops.getAttribute("aria-controls")!)!;
       const toggle = content.querySelector<HTMLButtonElement>('[role="switch"]')!;
-      expect(toggle.disabled).toBe(true);
-      expect(content.textContent).toContain(i18n.t("intlCheckin.lastUnchecked"));
-      expect(content.textContent).toContain(i18n.t("intlCheckin.probe"));
-      const check = Array.from(content.querySelectorAll("button")).find(b => b.textContent === i18n.t("buddyOps.checkStatus"))!;
-      await act(async () => check.click());
-      await vi.waitFor(() => expect(toggle.disabled).toBe(false));
-      expect(toggle.getAttribute("aria-checked")).toBe("false");
-      expect(content.textContent).toContain(i18n.t("intlCheckin.unchecked"));
-      expect(content.textContent).toContain(i18n.t("workBuddyCheckin.disabled"));
-      expect(content.textContent).toContain(i18n.t("intlCheckin.localClock"));
-      expect(content.textContent).toContain(i18n.t("intlCheckin.localClockHint"));
+      expect(toggle.disabled).toBe(false);
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      expect(content.querySelector<HTMLInputElement>('input[type="time"]')?.value).toBe("09:00");
+      expect(content.textContent).not.toContain(i18n.t("buddyOps.checkStatus"));
+      expect(content.textContent).toContain(i18n.t("intlCheckin.clockPending"));
+      expect(content.textContent).toContain(i18n.t("intlCheckin.discover"));
       expect(mocks.setCheckinPolicy).not.toHaveBeenCalled();
       await act(async () => toggle.click());
-      await vi.waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
-      await act(async () => ops.click());
-      expect(ops.textContent).toContain(i18n.t("intlCheckin.unchecked"));
-      expect(ops.textContent).toContain(i18n.t("intlCheckin.localClock"));
-      expect(mocks.setCheckinPolicy).toHaveBeenCalledExactlyOnceWith("buddy-account", 1, 0, true, "09:00");
-      expect(mocks.runCheckin).toHaveBeenCalledExactlyOnceWith("buddy-account", 1, true);
+      await vi.waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
+      expect(content.textContent).toContain(i18n.t("workBuddyCheckin.disabled"));
+      expect(mocks.setCheckinPolicy).toHaveBeenCalledExactlyOnceWith("buddy-account", 1, 0, false, "09:00");
+      expect(mocks.runCheckin).not.toHaveBeenCalled();
     } finally { await view.close(); }
   });
 
-  it("checks CodeBuddy status before enabling the schedule and keeps account credits in the same card", async () => {
+  it.each(["Asia/Tokyo", ""])("separates CodeBuddy status from its schedule and accepts a single manual run (zone %s)", async (timezone) => {
     const eligible = { ...account("codebuddy_oauth", "intl"), buddy: {
       site: "intl" as const, checkinGuide: true, checkinSupported: true,
     } };
     mocks.accounts = [eligible, { ...eligible, id: "other" }];
-    const unverified = { ...initialCheckin, international: true, bound: true, automaticSupported: false,
-      timezone: "", enabled: false, effectiveEnabled: false };
-    const verified = { ...unverified, automaticSupported: true, timezone: "Asia/Tokyo",
+    const verified = { ...initialCheckin, international: true, bound: true, automaticSupported: true,
+      timezone, scheduleTimezone: timezone || "Asia/Shanghai", enabled: false, effectiveEnabled: false,
       lastResult: { status: "unconfirmed", atMs: Date.now(), message: "not_checked_in" } };
     const enabled = { ...verified, enabled: true, effectiveEnabled: true, revision: 1, time: "10:25" };
-    mocks.cachedQuota.mockResolvedValue(null);
-    mocks.getCheckin.mockResolvedValue(unverified);
-    mocks.runCheckin.mockResolvedValueOnce(verified).mockResolvedValueOnce({
+    const cached = (limits: number[]) => ({
+      authProvider: "codebuddy_oauth", accountId: "buddy-account", authIdentityGeneration: 1,
+      quota: { success: true, tiers: limits.map((limit, i) => ({
+        name: "codebuddy_package_" + (i + 1), label: "Grant " + (i + 1),
+        used: i === 0 ? 3 : 0, limit, unit: "credits",
+      })) },
+    });
+    mocks.cachedQuota.mockResolvedValueOnce(cached([100, 50])).mockResolvedValue(cached([100, 50, 25]));
+    mocks.getCheckin.mockResolvedValue(verified);
+    mocks.runCheckin.mockResolvedValueOnce({
       ...enabled, todayCheckedIn: true,
       lastResult: { status: "success", atMs: Date.now(), message: "checked_in", receipt: { source: "submit", credit: 25 } },
     });
@@ -308,19 +304,21 @@ describe("Buddy provider check-in entry", () => {
       const content = document.getElementById(ops.getAttribute("aria-controls")!)!;
       const button = (key: string) => Array.from(content.querySelectorAll("button")).find(b => b.textContent === i18n.t(key))!;
       const toggle = content.querySelector<HTMLButtonElement>('[role="switch"]')!;
-      expect(toggle.disabled).toBe(true);
-      expect(button("workBuddyCheckin.now").disabled).toBe(true);
-      expect(content.textContent).toContain(i18n.t("intlCheckin.probe"));
+      expect(toggle.disabled).toBe(false);
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      expect(button("workBuddyCheckin.now").disabled).toBe(false);
+      expect(button("buddyOps.checkStatus")).toBeUndefined();
+      expect(content.textContent).toContain(i18n.t("workBuddyCheckin.disabled"));
       expect(content.textContent).toContain(i18n.t("intlCheckin.risk"));
       expect(content.textContent).toContain(i18n.t("intlCheckin.desktop"));
       expect(content.textContent).not.toContain(i18n.t("buddyOps.title"));
       expect(content.querySelectorAll("table")).toHaveLength(1);
+      await vi.waitFor(() => expect(content.textContent).toContain("3/150 credits"));
+      expect(content.textContent).not.toContain("Grant 1");
       expect(mocks.runCheckin).not.toHaveBeenCalled();
-      await act(async () => button("buddyOps.checkStatus").click());
-      await vi.waitFor(() => expect(toggle.disabled).toBe(false));
-      expect(mocks.runCheckin).toHaveBeenCalledExactlyOnceWith("buddy-account", 1, true);
       expect(mocks.setCheckinPolicy).not.toHaveBeenCalled();
-      expect(content.textContent).toContain("Asia/Tokyo");
+      expect(content.textContent).toContain(timezone || i18n.t("intlCheckin.localClock"));
+      if (!timezone) expect(content.textContent).toContain(i18n.t("intlCheckin.localClockHint"));
       expect(content.textContent).toContain(i18n.t("intlCheckin.unchecked"));
       const time = content.querySelector<HTMLInputElement>('input[type="time"]')!;
       await act(async () => {
@@ -330,10 +328,12 @@ describe("Buddy provider check-in entry", () => {
       await act(async () => toggle.click());
       await vi.waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
       expect(mocks.setCheckinPolicy).toHaveBeenCalledExactlyOnceWith("buddy-account", 1, 0, true, "10:25");
-      expect(mocks.runCheckin).toHaveBeenCalledTimes(1);
+      expect(mocks.runCheckin).not.toHaveBeenCalled();
       await act(async () => button("workBuddyCheckin.now").click());
       await vi.waitFor(() => expect(content.textContent).toContain("25 credits"));
-      expect(mocks.runCheckin).toHaveBeenLastCalledWith("buddy-account", 1);
+      await vi.waitFor(() => expect(content.textContent).toContain("3/175 credits"));
+      expect(mocks.cachedQuota).toHaveBeenCalledTimes(2);
+      expect(mocks.runCheckin).toHaveBeenCalledExactlyOnceWith("buddy-account", 1);
       expect(button("workBuddyCheckin.now").disabled).toBe(true);
       expect(mocks.refreshQuota).not.toHaveBeenCalled();
       expect(mocks.upsert).not.toHaveBeenCalled();
@@ -379,8 +379,9 @@ describe("Buddy provider check-in entry", () => {
       const button = content.querySelector<HTMLButtonElement>("button")!;
       expect(button.textContent).toContain(i18n.t("intlCheckin.refresh"));
       await act(async () => button.click());
-      await vi.waitFor(() => expect(content.textContent).toContain("International Bonus 1/75 credits"));
-      expect(content.textContent).toContain("International Bonus 0/75 credits");
+      await vi.waitFor(() => expect(content.textContent).toContain("1/150 credits"));
+      expect(content.textContent).not.toContain("International Bonus");
+      expect(content.textContent).not.toContain("1/75 credits");
       expect(button.disabled).toBe(false);
       expect(content.querySelector('tr[aria-current="true"] th')?.textContent).toBe("Pro+");
       expect(mocks.refreshQuota).toHaveBeenCalledExactlyOnceWith("codebuddy_oauth", "buddy-account", "codebuddy_oauth",

@@ -3,6 +3,11 @@ use super::checkin::local_day;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+// Identifies the first-reward terms shown in the confirmation UI. A policy
+// update or a choice echoed without the separate confirmation cannot sign.
+pub(crate) const FIRST_BUDDY_TERMS: &str = "first-buddy-cn-7a20b855";
+pub(crate) const STREAK_TIERS: [&str; 3] = ["7d", "14d", "28d"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Action {
@@ -34,7 +39,7 @@ pub(crate) struct Policy {
     // must allow a rollback even if this account has saved travel settings.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_adopt: bool,
-    // Personal confirmation of PRIOR consent in WorkBuddy. Never sent upstream.
+    // Read old stores only. A local declaration is no longer evidence of consent.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub adoption_agreement_confirmed: bool,
     pub destination: Option<u32>,
@@ -120,7 +125,7 @@ impl Policy {
             && self
                 .tiers
                 .iter()
-                .all(|v| matches!(v.as_str(), "7d" | "14d" | "28d"))
+                .all(|v| STREAK_TIERS.contains(&v.as_str()))
             && (self.event.is_some() || (self.event_draws == 0 && self.event_tasks.is_empty()))
     }
     pub fn active(&self) -> bool {
@@ -144,6 +149,10 @@ pub(crate) struct Task {
     pub code: String,
     pub title: String,
     pub state: String,
+    pub task_type: String,
+    pub description: String,
+    pub reward_buddy: Option<bool>,
+    pub reward_energy: Option<u32>,
     pub current: Option<u32>,
     pub target: Option<u32>,
     pub locked: bool,
@@ -169,6 +178,11 @@ pub(crate) struct Snapshot {
     pub days: Vec<(String, u32)>,
     pub makeup_dates: Vec<String>,
     pub agreement_accepted: Option<bool>,
+    // Only a direct, well-formed agreement query can offer in-app signing.
+    pub agreement_checked: bool,
+    // Optional comparison on explicit refresh only. Never a write authority.
+    pub web_task_state: Option<String>,
+    pub inactive_buddy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub can_adopt: Option<bool>,
     pub buddy: Option<bool>,
@@ -210,6 +224,8 @@ pub(crate) struct Operation {
     pub outcome: Outcome,
     pub award: Option<Award>,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreement_version: Option<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -238,7 +254,9 @@ pub(crate) struct Activities {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum AdoptionStatus {
     Unknown,
-    ConfirmationRequired,
+    TaskRequired,
+    AgreementUnknown,
+    InstanceMissing,
     AgreementRequired,
     EligibilityRequired,
     CanAttempt,
@@ -253,6 +271,8 @@ pub(crate) enum AdoptionStatus {
 pub(crate) struct Choice {
     pub action: Action,
     pub target: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_agreement: bool,
 }
 
 impl Snapshot {
@@ -267,56 +287,58 @@ impl Snapshot {
             })
     }
 
-    fn adoption_status(&self, personally_confirmed: bool) -> AdoptionStatus {
+    pub fn first_task(&self) -> Option<&Task> {
+        self.tasks.iter().find(|t| t.code == "first_buddy")
+    }
+
+    fn adoption_status(&self) -> AdoptionStatus {
         use AdoptionStatus::*;
         match self.buddy {
             Some(true) => return Adopted,
             None => return Unknown,
             Some(false) => {}
         }
-        let Some(task) = self.tasks.iter().find(|t| t.code == "first_buddy") else {
+        let Some(task) = self.first_task() else {
             return Unknown;
         };
-        // first_buddy is the adoption itself. It need not be accepted or
-        // completed first, and cannot go through ordinary task accept/claim.
-        if !matches!(
-            task.state.as_str(),
-            "not_accepted" | "accepted" | "completed"
-        ) {
-            return Unknown;
+        match task.state.as_str() {
+            "not_accepted" | "accepted" | "in_progress" => return TaskRequired,
+            "claimed" => return InstanceMissing,
+            "completed" => {}
+            _ => return Unknown,
         }
-        if self.agreement_accepted == Some(false) {
-            return AgreementRequired;
-        }
-        if self.can_adopt == Some(false) || !self.available(task) {
+        if self.can_adopt == Some(false)
+            || !self.available(task)
+            || task.reward_buddy == Some(false)
+        {
             return EligibilityRequired;
         }
-        if self.agreement_accepted.is_none() && !personally_confirmed {
-            return ConfirmationRequired;
-        }
-        if self.can_adopt == Some(true) {
-            Ready
-        } else {
-            CanAttempt
+        match self.agreement_accepted {
+            None => AgreementUnknown,
+            Some(false) => AgreementRequired,
+            Some(true) if self.can_adopt == Some(true) => Ready,
+            Some(true) => CanAttempt,
         }
     }
 
     fn yesterday(&self) -> String {
         local_day(self.at.saturating_sub(86_400_000))
     }
-    pub fn choices(&self, personally_confirmed: bool) -> Vec<Choice> {
+    pub fn choices(&self) -> Vec<Choice> {
         use Action::*;
         let mut out = vec![];
+        let adoption = self.adoption_status();
         let mut add = |action, target: &str| {
             out.push(Choice {
                 action,
                 target: target.to_owned(),
+                requires_agreement: action == Adopt
+                    && adoption == AdoptionStatus::AgreementRequired,
             })
         };
-        if matches!(
-            self.adoption_status(personally_confirmed),
-            AdoptionStatus::Ready | AdoptionStatus::CanAttempt
-        ) {
+        if matches!(adoption, AdoptionStatus::Ready | AdoptionStatus::CanAttempt)
+            || (adoption == AdoptionStatus::AgreementRequired && self.agreement_checked)
+        {
             add(Adopt, "first_buddy");
         }
         let waiting_for_buddy =
@@ -332,7 +354,7 @@ impl Snapshot {
                 add(Claim, &t.code)
             }
         }
-        if self.buddy == Some(true) {
+        if self.buddy == Some(true) && !self.inactive_buddy {
             match self.travel.as_deref() {
                 Some("idle") if self.limited == Some(false) => {
                     for (id, _) in &self.locations {
@@ -392,6 +414,25 @@ impl Snapshot {
 }
 
 impl Activities {
+    // A read or a manual operation can create a record without saving a
+    // policy. A saved policy (including clearing every option) always wins.
+    pub fn needs_streak_defaults(&self) -> bool {
+        self.revision == 0
+            && !self.policy.daily
+            && !self.policy.makeup
+            && self.policy.tiers.is_empty()
+    }
+
+    // Keep Policy::default() inert for explicit clears, restore and partial
+    // API inputs. Apply these defaults only to a saved, active CN binding.
+    pub fn apply_streak_defaults(&mut self) {
+        if self.needs_streak_defaults() {
+            self.policy.daily = true;
+            self.policy.makeup = true;
+            self.policy.tiers = STREAK_TIERS.map(str::to_owned).into();
+        }
+    }
+
     pub fn adopted(&self) -> bool {
         self.adopted
             || self.snapshot.buddy == Some(true)
@@ -405,6 +446,9 @@ impl Activities {
         if self.adopted() {
             return AdoptionStatus::Adopted;
         }
+        if self.snapshot.adoption_status() == AdoptionStatus::InstanceMissing {
+            return AdoptionStatus::InstanceMissing;
+        }
         if let Some(op) = self
             .history
             .iter()
@@ -414,12 +458,14 @@ impl Activities {
             if op.outcome == Outcome::Pending {
                 return AdoptionStatus::Pending;
             }
-            if op.outcome == Outcome::Rejected && local_day(op.at) == local_day(now) {
+            if op.outcome == Outcome::Rejected
+                && op.reason != "agreement_unverified"
+                && local_day(op.at) == local_day(now)
+            {
                 return AdoptionStatus::Rejected;
             }
         }
-        self.snapshot
-            .adoption_status(self.policy.adoption_agreement_confirmed)
+        self.snapshot.adoption_status()
     }
 
     fn spent(&self, action: Action) -> u32 {
@@ -441,7 +487,7 @@ impl Activities {
         {
             return vec![];
         }
-        s.choices(self.policy.adoption_agreement_confirmed)
+        s.choices()
             .into_iter()
             .filter(|c| {
                 if c.action == Action::Adopt && self.adopted() {
@@ -476,7 +522,8 @@ impl Activities {
                         && op.scope == scope
                         && op.target == c.target
                         && if op.outcome == Outcome::Rejected {
-                            local_day(op.at) == local_day(now)
+                            op.reason != "agreement_unverified"
+                                && local_day(op.at) == local_day(now)
                         } else if c.action.draw() {
                             op.at >= s.at
                         } else if c.action == Action::Depart {
@@ -492,7 +539,7 @@ impl Activities {
         let p = &self.policy;
         let s = &self.snapshot;
         self.choices(now).into_iter().find(|c| match c.action {
-            Action::Adopt => p.auto_adopt,
+            Action::Adopt => p.auto_adopt && !c.requires_agreement,
             Action::Accept => p.accept.contains(&c.target),
             Action::Claim => p.claim.contains(&c.target),
             Action::Depart => {
@@ -553,8 +600,8 @@ impl Activities {
             self.policy.auto_adopt = false;
             self.policy.adoption_agreement_confirmed = false;
             self.revision = self.revision.saturating_add(1);
-        } else if self.policy.adoption_agreement_confirmed && s.agreement_accepted.is_some() {
-            // Explicit upstream consent or refusal supersedes the local statement.
+        } else if self.policy.adoption_agreement_confirmed {
+            // Drop pre-upgrade declarations without sending them upstream.
             self.policy.adoption_agreement_confirmed = false;
             self.revision = self.revision.saturating_add(1);
         }
@@ -582,6 +629,16 @@ impl Activities {
             .iter_mut()
             .filter(|op| op.outcome == Outcome::Pending)
         {
+            // A crash before the adoption dispatch fence cannot have submitted
+            // /first. Read back consent without ever replaying the agreement.
+            if op.action == Action::Adopt
+                && op.reason == "agreement_pending"
+                && s.buddy != Some(true)
+            {
+                op.outcome = Outcome::Rejected;
+                op.reason = "agreement_unverified".into();
+                continue;
+            }
             let matched = match op.action {
                 Action::Accept | Action::Claim | Action::EventClaim => {
                     let event = op.action == Action::EventClaim;
@@ -704,7 +761,13 @@ impl Activities {
             at: now,
             automatic,
             outcome: Outcome::Pending,
-            reason: "uncertain".into(),
+            reason: if c.requires_agreement {
+                "agreement_pending"
+            } else {
+                "uncertain"
+            }
+            .into(),
+            agreement_version: c.requires_agreement.then(|| FIRST_BUDDY_TERMS.into()),
             award: None,
         };
         self.history.push(op.clone());

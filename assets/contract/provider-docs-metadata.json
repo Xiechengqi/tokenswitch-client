@@ -391,7 +391,8 @@
       "features": [
         "Claude/Codex Surface 共用 `special.codebuddy_oauth` driver。",
         "目录默认档、固定模型、工具、reasoning、图片与 usage 经 Buddy runtime 转换。",
-        "国内/国际站点、套餐、资源包和官方用量分别建模。"
+        "国内/国际站点、套餐、资源包和官方用量分别建模。供应商列表和账号运维按同一账号汇总有效积分。",
+        "国际站个人账号首次有效绑定后默认每天 09:00 签到。后台先核实官方状态和时区，保留已保存的关闭设置和自定义时间。"
       ],
       "implementation": [
         "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
@@ -442,12 +443,14 @@
       "category": "workbuddy",
       "status": "Experimental / fixture_verified",
       "order": 90,
-      "summary": "WorkBuddy 是独立产品，不与 CodeBuddy 混同。覆盖国内/国际站 OAuth、目录、推理、套餐、资源包和中国站个人账号可选每日签到。",
+      "summary": "WorkBuddy 覆盖国内和国际站 OAuth、目录、推理、套餐、资源包及个人账号签到。中国站个人账号另有成长与奖励活动。",
       "short": "WorkBuddy 双站 OAuth 与资源包反代。",
       "features": [
         "Claude/Codex 请求经 Buddy runtime 转换，保留目录默认档、工具和 reasoning。",
         "原生双站 OAuth、旋转刷新、企业身份和目录 origin 分开建模。",
-        "中国站个人账号每日签到默认关闭，由账号控制面持有，推理路径不执行。"
+        "中国站个人账号首次有效绑定后默认每天北京时间 09:00 签到。国际站个人账号默认关闭，须核实活动时区才能开启。",
+        "中国站个人账号有效绑定后默认开启日历同步、昨日补签和 7、14、28 天自动兑换。后台按官方资格及保留卡数执行，已保存的活动策略优先。",
+        "首次领取 Buddy 需要新手任务已完成且官方已确认本人同意协议。自动领养默认关闭。本人可在账号运维查看并确认协议，后台不会自动签署。"
       ],
       "implementation": [
         "Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。",
@@ -457,7 +460,7 @@
       ],
       "principles": [
         "目录 origin 与 OAuth origin 不混用；企业身份校验必须走正确站点。",
-        "签到只是可选账号控制面能力，不改变官方用量、分享额度或推理冷却。",
+        "签到与活动由账号控制面管理，推理请求不会触发。官方用量、分享额度和推理冷却独立计算。",
         "完整分页失败不能覆盖汇总用量；积分失效与周期重置分开。"
       ],
       "references": [

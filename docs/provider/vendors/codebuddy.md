@@ -26,7 +26,8 @@ CodeBuddy 是独立 ProviderType，覆盖国内与国际站。实现固定 CLI �
 
 - Claude/Codex Surface 共用 `special.codebuddy_oauth` driver。
 - 目录默认档、固定模型、工具、reasoning、图片与 usage 经 Buddy runtime 转换。
-- 国内/国际站点、套餐、资源包和官方用量分别建模。
+- 国内/国际站点、套餐、资源包和官方用量分别建模。供应商列表和账号运维按同一账号汇总有效积分。
+- 国际站个人账号首次有效绑定后默认每天 09:00 签到。后台先核实官方状态和时区，保留已保存的关闭设置和自定义时间。
 
 ## 请求路径
 

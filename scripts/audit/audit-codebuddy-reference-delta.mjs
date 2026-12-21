@@ -1165,11 +1165,13 @@ assert(workbuddyImage?.referenceContract === "assets/contract/codebuddy-referenc
 const cliCheckin = contract.codeBuddyInternationalCheckinExtension;
 assert(cliCheckin?.id === "CODEBUDDY-INTL-CHECKIN-01" &&
   cliCheckin.providerType === "codebuddy_oauth" && cliCheckin.site === "intl" && cliCheckin.account === "personal" &&
-  cliCheckin.adminOnly === true && cliCheckin.requiresActiveProviderBinding === true && cliCheckin.defaultEnabled === false &&
+  cliCheckin.adminOnly === true && cliCheckin.requiresActiveProviderBinding === true && cliCheckin.defaultEnabled === true &&
+  cliCheckin.defaultTime === "09:00" && cliCheckin.preserveExplicitPolicy === true &&
+  cliCheckin.initialAutomaticRead === "status_only" && cliCheckin.manualFirstCheckin === "verify_before_submit" &&
   cliCheckin.origin === "authenticated_account_billing_origin" && cliCheckin.fallback === false &&
   cliCheckin.method === "POST" && cliCheckin.statusCandidate === "/v2/billing/meter/checkin-activity-status" &&
   cliCheckin.submitCandidate === "/v2/billing/meter/daily-checkin" && cliCheckin.requiresExplicitUnchecked === true &&
-  cliCheckin.requiresMatchingScheduleSourceAndZone === true && cliCheckin.missingTimezoneSchedule === "Asia/Shanghai" &&
+  cliCheckin.requiresMatchingEstablishedScheduleSourceAndZone === true && cliCheckin.missingTimezoneSchedule === "Asia/Shanghai" &&
   cliCheckin.invalidTimezoneFallback === false && cliCheckin.unknownRecovery === "status_only" &&
   cliCheckin.routerActions === false && cliCheckin.inferencePath === false && cliCheckin.growthActivities === false &&
   cliCheckin.evidenceState === "fixture_verified" && cliCheckin.liveState === "live_pending",
@@ -1217,27 +1219,38 @@ const { dailyCheckinExtension: checkinPolicy, internationalCheckinExtension: int
   JSON.parse(fs.readFileSync(path.join(repoRoot, "assets/contract/workbuddy-protocol.json"), "utf8"));
 for (const extension of [intl, activities]) {
   assert(extension?.providerType === "workbuddy_oauth" && extension.account === "personal" &&
-    extension.requiresActiveProviderBinding === true && extension.defaultEnabled === false &&
+    extension.requiresActiveProviderBinding === true &&
     extension.evidenceState === "fixture_verified" && extension.liveState === "live_pending" &&
     extension.unknownRecovery === "status_only", "WorkBuddy maintenance eligibility or evidence changed");
 }
-assert(intl.site === "intl" && intl.origin === "https://www.workbuddy.ai" && intl.fallback === false &&
+assert(intl.defaultEnabled === false && intl.site === "intl" && intl.origin === "https://www.workbuddy.ai" && intl.fallback === false &&
   intl.statusCandidate === "/v2/billing/meter/checkin-activity-status" &&
   intl.submit === "/v2/billing/meter/daily-checkin" && intl.requiresExplicitUnchecked === true &&
   intl.automaticRequires === "verified_site_timezone_and_explicit_policy", "WorkBuddy Intl site policy changed");
+const streak = activities.streakDefaults;
+assert(streak?.daily === true && streak.makeup === true && streak.tiers.join(",") === "7d,14d,28d" &&
+  streak.preserveExplicitPolicy === true && streak.pauseOnRestore === true, "WorkBuddy streak defaults changed");
 assert(activities.site === "cn" && activities.timezone === "Asia/Shanghai" &&
-  activities.origins.join(",") === "https://copilot.tencent.com,https://www.codebuddy.cn" &&
+  activities.origins.join(",") === "https://copilot.tencent.com,https://www.codebuddy.cn,https://www.workbuddy.cn" &&
+  activities.manualTaskComparison === "GET https://www.workbuddy.cn/v2/activity/growth/tasks" &&
   activities.adminOnly && !activities.routerActions && !activities.inferencePath &&
   !activities.syntheticEvents && !activities.implicitConsent && activities.dailyDrawLimitPerSource === 20 &&
   activities.actions.map(({ action }) => action).join(",") === "adopt,accept,claim,depart,collect,makeup,redeem,draw,eventClaim,eventDraw" &&
   activities.actions[0].manualOnly === false && activities.actions[0].priorOfficialConsentRequired === true &&
   activities.actions[0].automaticPolicy === "autoAdopt" && activities.actions[0].task === "first_buddy" &&
-  activities.actions[0].allowedTaskStates.join(",") === "not_accepted,accepted,completed" &&
-  activities.actions[0].missingConsentStatusRequires === "adoptionAgreementConfirmed" &&
+  activities.actions[0].allowedTaskStates.join(",") === "completed" &&
+  activities.actions[0].missingConsentStatus === "block" && activities.actions[0].displayControlsEligibility === false &&
+  activities.actions[0].agreementPath === "/activity/growth/buddy/agreement" &&
+  activities.actions[0].agreementConfirmation === "first-buddy-cn-7a20b855" &&
+  activities.actions[0].agreementWrite === "explicit_manual_only" && activities.actions[0].agreementReadbackRequiredAfterWrite === true &&
+  activities.actions[0].ownershipList === "/activity/growth/buddy/list" &&
+  activities.actions[0].adoptionPost === "https://copilot.tencent.com/activity/growth/buddy/first" &&
   activities.actions[0].explicitDenialBlocks === true && activities.actions[0].missingEligibility === "allow_attempt" &&
-  activities.actions[0].requiresAbsentBuddy === true && activities.actions[0].confirmation === "buddy_info_or_has_buddy" &&
-  activities.actions[0].visibilityCandidate === "/v2/activity/growth/buddy/visible" && activities.actions[0].disableOnAdoption === true &&
-  activities.actions.every((a) => a.defaultEnabled === false && a.liveRead === "live_pending" && a.liveWrite === "live_pending" &&
+  activities.actions[0].requiresAbsentBuddy === true && activities.actions[0].confirmation === "buddy_info_or_owned_list_or_has_buddy" &&
+  activities.actions[0].visibilityCandidate === "/activity/growth/buddy/visible" &&
+  activities.actions[0].legacyVisibilityCandidate === "/v2/activity/growth/buddy/visible" && activities.actions[0].disableOnAdoption === true &&
+  activities.actions.every((a) => a.defaultEnabled === ["makeup", "redeem"].includes(a.action) &&
+    a.liveRead === "live_pending" && a.liveWrite === "live_pending" &&
     a.awardReconciliation === (["accept", "depart", "makeup"].includes(a.action) ? "not_applicable" : "live_pending")),
   "WorkBuddy activity boundaries changed");
 assert(checkinPolicy?.referenceContract === "assets/contract/codebuddy-reference-delta.json#workBuddyCheckinExtension" &&

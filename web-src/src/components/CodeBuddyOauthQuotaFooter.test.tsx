@@ -57,8 +57,7 @@ describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s quota", (prod
     const view = await render(product, inline);
     try {
       const text = view.container.textContent!;
-      const usage = product === "workbuddy_oauth" ? "Used" : "Base credits";
-      expect(text).toContain(`${usage} 0.5/500 credits · Next expiry 20d12h · Official usage (account): today 0.45 · this month 0.45 credits`);
+      expect(text).toContain("Used 0.5/500 credits · Next expiry 20d12h · Official usage (account): today 0.45 · this month 0.45 credits");
       expect(view.container.querySelector("button")?.parentElement?.textContent).toContain("Official usage (account)");
       expect(text.match(/0\.5\/500 credits/g)).toHaveLength(1);
       expect(text).not.toMatch(/Resource packages:|%|cycle ends|expires|7 days|requests|collected|2026-|UTC|including other shares/);
@@ -77,19 +76,11 @@ describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s quota", (prod
     const view = await render(product, inline);
     try {
       const help = view.container.querySelector("span[title]")!.getAttribute("title")!;
-      if (product === "workbuddy_oauth") {
-        expect(view.container.textContent).toBe("已用 291.97/1700 credits · 最近到期 28d4h · 官方用量（账号）：今日 0.45 · 本月 0.45 credits");
-        expect(help).toContain("剩余 1408.03 credits");
-        expect(help.match(/最近到期/g)).toHaveLength(1);
-        expect(help).toContain(new Date("2026-12-02T04:00:00Z").toLocaleString());
-        expect(help).not.toMatch(/CodeBuddy|500\/500|周期重置|100 credits/);
-        return;
-      }
-      expect(view.container.textContent).toContain("注册积分奖励 291.97/1500 credits · 签到 0/200 credits · 基础积分 500/500 credits · 最近到期 28d4h · 官方用量（账号）：今日 0.45 · 本月 0.45 credits");
-      expect(help).toContain("已用 / 总额");
-      expect(help.match(/CodeBuddy个人版国内运营裂变包/g)).toHaveLength(2);
-      expect(help).toContain("剩余 1208.03 credits");
-      expect(help).toContain("周期重置：");
+      expect(view.container.textContent).toBe("已用 291.97/1700 credits · 最近到期 28d4h · 官方用量（账号）：今日 0.45 · 本月 0.45 credits");
+      expect(help).toContain("剩余 1408.03 credits");
+      expect(help.match(/最近到期/g)).toHaveLength(1);
+      expect(help).toContain(new Date("2026-12-02T04:00:00Z").toLocaleString());
+      expect(help).not.toMatch(/CodeBuddy|500\/500|周期重置|100 credits/);
     } finally { await view.close(); }
   });
 
@@ -159,8 +150,7 @@ describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s quota", (prod
     mocks.quota!.tiers[0].expiresAt = "2026-11-24T12:00:00Z";
     const view = await render(product);
     try {
-      const label = product === "workbuddy_oauth" ? "已用" : "基础积分";
-      expect(view.container.textContent).toContain(`${label} 0.5/500 credits · 最近到期 20d12h · 官方用量（账号）：今日 0.45 · 本月 0.45 credits`);
+      expect(view.container.textContent).toContain("已用 0.5/500 credits · 最近到期 20d12h · 官方用量（账号）：今日 0.45 · 本月 0.45 credits");
       expect(view.container.textContent).not.toMatch(/资源包：|采集|请求数|7 日|周期结束|2026-|132 次/);
     } finally { await view.close(); }
   });

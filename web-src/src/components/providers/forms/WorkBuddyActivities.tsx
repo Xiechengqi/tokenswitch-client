@@ -11,21 +11,25 @@ import { cn } from "@/lib/utils";
 import { ActivityCard, ActivitySwitch, OpsHelp } from "./WorkBuddyOpsUi";
 
 type Action = "adopt" | "accept" | "claim" | "makeup" | "depart" | "collect" | "redeem" | "draw" | "eventClaim" | "eventDraw";
-type Choice = { action: Action; target: string };
+type Choice = { action: Action; target: string; requiresAgreement?: boolean };
+const firstBuddyTerms = "first-buddy-cn-7a20b855";
+const growthCenter = "https://www.workbuddy.cn/profile/growth-center";
 type AdoptionStatus = "unknown" | "taskRequired" | "confirmationRequired" | "agreementRequired" | "eligibilityRequired"
-  | "canAttempt" | "ready" | "pending" | "rejected" | "adopted";
+  | "agreementUnknown" | "instanceMissing" | "canAttempt" | "ready" | "pending" | "rejected" | "adopted";
 type Policy = {
   daily: boolean; accept: string[]; claim: string[]; eventTasks: string[];
   autoAdopt?: boolean; adoptionAgreementConfirmed?: boolean; destination: number | null; collect: boolean; repeat: boolean;
   makeup: boolean; keepCards: number; tiers: string[];
   draws: number; keepChances: number; event: string | null; eventDraws: number; keepEventChances: number;
 };
-type Task = { code: string; title: string; state: string; current: number | null; target: number | null; locked: boolean; reviewed: boolean; prerequisites: string[]; credit: number | null };
+type Task = { code: string; title: string; state: string; current: number | null; target: number | null; locked: boolean; reviewed: boolean; prerequisites: string[]; credit: number | null;
+  taskType?: string; description?: string; rewardBuddy?: boolean | null; rewardEnergy?: number | null };
 type View = {
   bound: boolean; refreshDue: boolean; revision: number; version: number; nextAt: number; retryAt: number; quotaPending: boolean;
   policy: Policy; lastError: string | null; choices: Choice[];
-  adoptionStatus?: AdoptionStatus;
+  adoptionStatus?: AdoptionStatus; agreementVersion?: string;
   snapshot: {
+    webTaskState?: string | null; inactiveBuddy?: boolean; agreementChecked?: boolean;
     at: number; missing: string[]; tasks: Task[]; eventTasks: Task[]; event: string | null;
     energy: number | null; streak: number | null; cards: number | null; cycle: string | null;
     tiers: [string, string][]; independentTiers: string[]; days: [string, number][]; canAdopt?: boolean; buddy: boolean | null;
@@ -36,6 +40,7 @@ type View = {
     award: { credit: number | null; prize: string | null; balance: number | null; cards: number | null; energy: number | null; chances: number | null } | null })[];
 };
 type Activity = "tasks" | "travel" | "streak" | "draw" | "event";
+const streakTiers = ["7d", "14d", "28d"];
 const activityFor: Record<Action, Activity> = {
   accept: "tasks", claim: "tasks",
   adopt: "travel", depart: "travel", collect: "travel",
@@ -45,7 +50,7 @@ const activityFor: Record<Action, Activity> = {
 
 function automation(policy: Policy): Record<Activity, boolean> {
   return {
-    tasks: policy.accept.length + policy.claim.length > 0,
+    tasks: !!policy.autoAdopt || policy.accept.length + policy.claim.length > 0,
     travel: !!policy.autoAdopt || policy.destination != null || policy.collect,
     streak: policy.daily || policy.makeup || policy.tiers.length > 0,
     draw: policy.draws > 0,
@@ -62,9 +67,13 @@ function operationId() {
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
 }
-const actionKey = (c: Choice) => c.action + "/" + c.target;
+const actionKey = (c: Choice) => c.action + "/" + c.target + (c.requiresAgreement ? "/agreement" : "");
 
 export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }) {
+  return <AccountActivities key={JSON.stringify([account.id, account.authIdentityGeneration])} account={account} />;
+}
+
+function AccountActivities({ account }: { account: ManagedAuthAccount }) {
   const { t, i18n } = useTranslation();
   const tr = (k: string) => t("buddyOps." + k, { defaultValue: t("buddyOps.unknown") });
   const title = (action: Action) => tr(action === "adopt" ? "adoptNow" : action);
@@ -72,7 +81,9 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
   const scope = { accountId: account.id, authIdentityGeneration: account.authIdentityGeneration };
   const key = ["workbuddy-activities", scope];
   const [draft, setDraft] = useState<{ revision: number; policy: Policy }>();
-  const [confirm, setConfirm] = useState<{ version: number; revision: number; choice: Choice; operationId: string }>();
+  const [confirm, setConfirm] = useState<{
+    activity: Activity; version: number; revision: number; choice: Choice; operationId: string; agreementConfirmation?: string;
+  }>();
   const query = useQuery({
     queryKey: key, queryFn: ({ signal }) => invokeCommand<View>("auth_get_activities", scope, { signal }),
     refetchInterval: 30_000, retry: false, gcTime: 0,
@@ -104,9 +115,10 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
   const s = view.snapshot;
   const policy = draft?.policy ?? view.policy;
   const automatic = automation(policy);
+  const allStreak = policy.daily && policy.makeup && streakTiers.every((tier) => policy.tiers.includes(tier));
   const canClear = Object.values(automatic).some(Boolean) || !!policy.event || policy.repeat || !!policy.adoptionAgreementConfirmed;
   const adoptionSupported = typeof view.policy.autoAdopt === "boolean";
-  const confirmationSupported = typeof view.policy.adoptionAgreementConfirmed === "boolean";
+  const legacyConfirmation = !view.agreementVersion && typeof view.policy.adoptionAgreementConfirmed === "boolean";
   // Activity dates use Beijing time (UTC+8), including yesterday’s makeup eligibility.
   const yesterday = new Date(s.at + (8 - 24) * 3_600_000).toISOString().slice(0, 10);
   const dateTime = new Intl.DateTimeFormat(i18n.language, {
@@ -151,7 +163,31 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
   );
   const tasks = (items: Task[], event = false) => (
     <div className="divide-y divide-border">
-      {items.map((task) => (
+      {items.map((task) => !event && task.code === "first_buddy" && view.agreementVersion ? (
+        <div key={task.code} className="space-y-2 py-2 first:pt-0 last:pb-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-medium">{task.title || tr("firstTitle")}</p>
+            <span className="rounded-md bg-muted px-2 py-1 text-xs">{tripSummary()}</span>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="break-words text-muted-foreground">{task.description || tr("firstGoal")}</span>
+            {(task.current != null || task.target != null) && <span className="tabular-nums">
+              {task.current ?? "—"}/{task.target ?? "—"}
+            </span>}
+          </div>
+          {task.target != null && task.target > 0 && task.current != null &&
+            <progress className="block h-1.5 w-full overflow-hidden rounded-full accent-primary"
+              aria-label={task.title || tr("firstTitle")} max={task.target} value={task.current} />}
+          {(task.credit != null || task.rewardEnergy != null || task.rewardBuddy) &&
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              {tr("firstRewards")}
+              {task.credit != null && <span>{task.credit} credits</span>}
+              {task.rewardEnergy != null && <span>{tr("energy")} {task.rewardEnergy}</span>}
+              {task.rewardBuddy && <span className="inline-flex items-center gap-1"><Cat className="size-3.5" aria-hidden /> Buddy × 1</span>}
+            </div>}
+          {firstHint()}
+        </div>
+      ) : (
         <div key={task.code} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2 first:pt-0 last:pb-0">
           <div className="min-w-0">
             <p className="font-medium">{task.title || task.code}</p>
@@ -178,7 +214,8 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
     </div>
   );
 
-  const actionLabel = ({ action, target }: Choice) => {
+  const actionLabel = ({ action, target, requiresAgreement }: Choice) => {
+    if (action === "adopt" && requiresAgreement) return tr("reviewAndClaim");
     if (action === "draw") return tr("drawOnce");
     if (action === "adopt" || action === "collect") return title(action);
     const targetName = action === "depart" ? s.locations.find(([id]) => String(id) === target)?.[1]
@@ -190,20 +227,46 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
   // Only the server's choices may be submitted. Keep the selected snapshot and
   // policy revision together so a background update cannot change the action.
   const actions = (activity: Activity) => {
-    const choices = view.choices.filter((c) => activityFor[c.action] === activity);
-    const selected = confirm && activityFor[confirm.choice.action] === activity ? confirm : null;
+    const choices = view.choices.filter((c) => activityFor[c.action] === activity
+      || (activity === "tasks" && c.action === "adopt" && !!view.agreementVersion));
+    const selected = confirm?.activity === activity ? confirm : null;
     if (!choices.length && !selected) return null;
+    const signing = selected?.choice.requiresAgreement === true;
     const stale = selected && (selected.version !== view.version || selected.revision !== view.revision
+      || (signing && view.agreementVersion !== firstBuddyTerms)
       || !choices.some((c) => actionKey(c) === actionKey(selected.choice)));
+    const submit = () => {
+      if (!selected || stale || (signing && selected.agreementConfirmation !== firstBuddyTerms)) return;
+      const { operationId, version, revision, choice, agreementConfirmation } = selected;
+      mutation.mutate({ command: "auth_run_activity", fields: { operationId, version, revision, choice,
+        ...(signing && { agreementConfirmation }) } });
+    };
     return (
       <div className="space-y-2 border-t border-border pt-3">
         {selected ? <>
           <p className="font-medium">{actionLabel(selected.choice)}</p>
-          <p className="text-muted-foreground">{tr(stale ? "changed" : "confirmHint")}</p>
+          {stale ? <p className="text-amber-800 dark:text-amber-300">{tr("changed")}</p>
+            : signing ? (
+              <div className="space-y-2 rounded-md border bg-muted/40 p-3">
+                <p className="break-words font-medium">{tr("firstTerms")} · {account.login || account.displayName || account.id}</p>
+                <ol className="list-decimal space-y-1 pl-4 text-muted-foreground">
+                  {["termsAccount", "termsReward", "termsStatus", "termsAbuse"].map((k) => <li key={k}>{tr(k)}</li>)}
+                </ol>
+                <a className="inline-block text-primary underline underline-offset-2" href={growthCenter}
+                  target="_blank" rel="noopener noreferrer">{tr("officialGrowth")}</a>
+                <label className="flex cursor-pointer items-start gap-2 font-medium">
+                  <Checkbox className="mt-0.5" aria-label={tr("agreeFirstTerms")}
+                    checked={selected.agreementConfirmation === firstBuddyTerms} disabled={disabled}
+                    onCheckedChange={(checked) => setConfirm({ ...selected,
+                      agreementConfirmation: checked === true ? firstBuddyTerms : undefined })} />
+                  {tr("agreeFirstTerms")}
+                </label>
+              </div>
+            ) : <p className="text-muted-foreground">{tr(selected.choice.action === "adopt" ? "firstConfirm" : "confirmHint")}</p>}
           <div className="flex flex-wrap gap-2">
-            <Button type="button" size="sm" disabled={disabled || !!draft || !!stale}
-              onClick={() => mutation.mutate({ command: "auth_run_activity", fields: selected })}>
-              {tr("confirm")}
+            <Button type="button" size="sm" disabled={disabled || !!draft || !!stale || (signing && !selected.agreementConfirmation)}
+              onClick={submit}>
+              {tr(signing ? "agreeAndClaim" : "confirm")}
             </Button>
             <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setConfirm(undefined)}>
               {tr("cancel")}
@@ -212,8 +275,9 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
         </> : (
           <div className="flex flex-wrap gap-2">
             {choices.map((c) => <Button key={actionKey(c)} type="button" size="sm" variant="outline"
-              className="h-auto min-h-8 max-w-full whitespace-normal" disabled={disabled || !!draft}
-              onClick={() => setConfirm({ version: view.version, revision: view.revision, choice: c, operationId: operationId() })}>
+              className="h-auto min-h-8 max-w-full whitespace-normal"
+              disabled={disabled || !!draft || !!confirm || (c.requiresAgreement && view.agreementVersion !== firstBuddyTerms)}
+              onClick={() => setConfirm({ activity, version: view.version, revision: view.revision, choice: c, operationId: operationId() })}>
               {actionLabel(c)}
             </Button>)}
           </div>
@@ -224,7 +288,7 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
   const card = (activity: Activity) => ({
     automatic: automatic[activity],
     onClose: () => {
-      if (confirm && activityFor[confirm.choice.action] === activity) setConfirm(undefined);
+      if (confirm?.activity === activity) setConfirm(undefined);
     },
   });
 
@@ -239,10 +303,12 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
       return !s.at ? unknown : s.buddy === false ? tr(s.canAdopt ? "adoptNow" : "notAdopted") : s.travel ? tr(s.travel) : unknown;
     }
     switch (adoption) {
-      case "adopted": return s.at && s.buddy && s.travel ? <>{tr("adopted")} · {tr(s.travel)}</> : tr("adopted");
+      case "adopted": return s.inactiveBuddy ? tr("buddyInactive") : s.at && s.buddy && s.travel ? <>{tr("adopted")} · {tr(s.travel)}</> : tr("adopted");
       case "pending": return tr("adoptionPending");
       case "rejected": return tr("adoptionRejected");
       case "taskRequired": return tr("adoptionTask");
+      case "agreementUnknown": return tr("agreementUnknown");
+      case "instanceMissing": return tr("instanceMissing");
       case "confirmationRequired": return tr("adoptionConfirm");
       case "agreementRequired": return tr("adoptionAgreement");
       case "eligibilityRequired": return tr("adoptionEligibility");
@@ -250,6 +316,32 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
       case "ready": return tr(view.policy.autoAdopt ? "adoptionScheduled" : "adoptionReady");
       default: return s.buddy === false ? tr("adoptionUnknown") : unknown;
     }
+  };
+  const first = s.tasks.find((task) => task.code === "first_buddy");
+  const firstHint = () => {
+    const knownTerms = view.agreementVersion === firstBuddyTerms;
+    const canSign = knownTerms && view.choices.some((c) => c.requiresAgreement);
+    const refreshNeeded = knownTerms && !view.choices.some((c) => c.action === "adopt")
+      && (adoption === "ready" || adoption === "canAttempt" || (adoption === "agreementRequired" && s.agreementChecked));
+    const webStatus = s.webTaskState;
+    const mismatch = webStatus && webStatus !== first?.state && !["unknown", "unavailable"].includes(webStatus);
+    const needsAccept = first?.state === "not_accepted" && first.taskType === "single";
+    const hint = refreshNeeded ? "firstRefresh"
+      : adoption === "taskRequired" ? (needsAccept ? "firstSingle" : "firstUse")
+      : adoption === "agreementRequired" ? (canSign ? "firstCheck" : "adoptionAgreementHint")
+      : adoption === "agreementUnknown" || adoption === "instanceMissing" || s.inactiveBuddy ? "firstVerify"
+      : undefined;
+    if (!hint && !mismatch) return null;
+    return (
+      <div className="space-y-1 text-muted-foreground">
+        {mismatch && <p className="text-amber-800 dark:text-amber-300">
+          {t("buddyOps.firstMismatch", { status: tr(webStatus) })}
+        </p>}
+        {hint && <p>{tr(hint)}</p>}
+        {!refreshNeeded && (!canSign || mismatch) && <a className="inline-block text-primary underline underline-offset-2"
+          href={growthCenter} target="_blank" rel="noopener noreferrer">{tr("officialGrowth")}</a>}
+      </div>
+    );
   };
   const drawSummary = (chances: number | null) => s.at && chances != null ? t("buddyOps.remaining", { amount: chances }) : unknown;
 
@@ -292,10 +384,10 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
           <div className="space-y-1 border-b border-border pb-3">
             <ActivitySwitch label={tr("autoAdopt")} checked={!!policy.autoAdopt}
               disabled={locked || (adoption === "pending" && !view.policy.autoAdopt)}
-              onChange={(autoAdopt) => change({ autoAdopt, ...(!autoAdopt && confirmationSupported && { adoptionAgreementConfirmed: false }) })} />
+              onChange={(autoAdopt) => change({ autoAdopt, ...(!autoAdopt && legacyConfirmation && { adoptionAgreementConfirmed: false }) })} />
             <p className="text-muted-foreground">{tr(adoption === "pending" ? "adoptionPendingHint" : "autoAdoptHint")}</p>
-            {adoption === "agreementRequired" && <p className="text-amber-800 dark:text-amber-300">{tr("adoptionAgreementHint")}</p>}
-            {confirmationSupported && adoption !== "pending" && (adoption === "confirmationRequired" || view.policy.adoptionAgreementConfirmed) && (
+            {firstHint()}
+            {legacyConfirmation && adoption !== "pending" && (adoption === "confirmationRequired" || view.policy.adoptionAgreementConfirmed) && (
               <div className="mt-2 space-y-1 rounded-md bg-muted/60 p-2.5">
                 <label className="flex cursor-pointer items-start gap-2 font-medium">
                   <Checkbox className="mt-0.5" aria-label={tr("adoptionConfirmed")} checked={!!policy.adoptionAgreementConfirmed}
@@ -307,6 +399,7 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
             )}
           </div>
         )}
+        {s.inactiveBuddy && firstHint()}
         {!adoptionSupported && s.buddy === false && !s.canAdopt && <p className="text-muted-foreground">{tr("adopt")}</p>}
         {s.limited && <p className="text-muted-foreground">{tr("limited")}</p>}
         {s.arrival != null && <p>{tr("arrival")} {when(s.arrival)}</p>}
@@ -329,15 +422,22 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
         summary={!s.at || (s.streak == null && s.cards == null) ? unknown : <>
           {t("buddyOps.streakDays", { amount: s.streak ?? "—" })} · {tr("cards")} {s.cards ?? "—"}
         </>}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="min-w-0 flex-1 basis-52 text-muted-foreground">{tr("streakHint")}</p>
+          <Button type="button" size="sm" variant="outline" disabled={locked}
+            onClick={() => change({ daily: !allStreak, makeup: !allStreak, tiers: allStreak ? [] : [...streakTiers] })}>
+            {tr(allStreak ? "streakDisable" : "streakEnable")}
+          </Button>
+        </div>
         {toggle("daily")}
         {toggle("makeup")}
         {number("keepCards")}
-        {s.tiers.length > 0 && <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-border pt-2">
-          {s.tiers.map(([tier, status]) => <div key={tier} className="flex items-center gap-2">
+        <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-border pt-2">
+          {streakTiers.map((tier) => <div key={tier} className="flex items-center gap-2">
             {select("tiers", tier, tr("redeemAuto") + " " + tier)}
-            <span className="text-muted-foreground">{tr(status)}</span>
+            <span className="text-muted-foreground">{tr(s.tiers.find(([name]) => name === tier)?.[1] ?? "unknown")}</span>
           </div>)}
-        </div>}
+        </div>
         {!s.cycle && <p className="text-muted-foreground">{tr("noCycle")}</p>}
         {s.tiers.some(([tier, state]) => state === "unlocked" && !s.independentTiers.includes(tier)) &&
           <p className="text-muted-foreground">{tr("noIndependence")}</p>}
@@ -380,7 +480,7 @@ export function WorkBuddyActivities({ account }: { account: ManagedAuthAccount }
           <p className="mr-auto text-amber-800 dark:text-amber-300">{tr(staleDraft ? "changed" : "grantWarning")}</p>}
         {canClear && <Button type="button" size="sm" variant="ghost" disabled={locked} onClick={() => change({
           ...(adoptionSupported && { autoAdopt: false }),
-          ...(confirmationSupported && { adoptionAgreementConfirmed: false }),
+          ...(legacyConfirmation && { adoptionAgreementConfirmed: false }),
           daily: false, makeup: false, accept: [], claim: [], collect: false, repeat: false, destination: null,
           eventTasks: [], tiers: [], draws: 0, eventDraws: 0, event: null,
         })}>{tr("disable")}</Button>}

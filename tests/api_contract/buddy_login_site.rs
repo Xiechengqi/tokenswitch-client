@@ -45,11 +45,15 @@ async fn buddy_login_site_round_trip_preserves_account_identity_runtime_and_lega
             assert_eq!(created.status(), StatusCode::OK);
             let initial = json_body(created).await;
             assert!(initial.get("buddyLoginSite").is_none());
-            // Only the first saved China personal WorkBuddy binding creates
-            // account maintenance. Later login preference edits are inert.
+            // Maintenance follows the saved identity, never the preference
+            // for the next login.
             let accounts_bound = serde_json::to_value(state.accounts_snapshot().await).unwrap();
             let mut unchanged = accounts_bound.clone();
-            if product == ProviderType::WorkBuddyOAuth && account_site == CodeBuddySite::Cn {
+            if matches!(
+                (product, account_site),
+                (ProviderType::WorkBuddyOAuth, CodeBuddySite::Cn)
+                    | (ProviderType::CodeBuddyOAuth, CodeBuddySite::Intl)
+            ) {
                 let checkins = unchanged
                     .as_object_mut()
                     .unwrap()
@@ -61,6 +65,40 @@ async fn buddy_login_site_round_trip_preserves_account_identity_runtime_and_lega
                 assert_eq!(record["time"], "09:00");
                 assert_eq!(record["revision"], 0);
                 assert_eq!(record["attempts"], 0);
+            }
+            if product == ProviderType::WorkBuddyOAuth && account_site == CodeBuddySite::Cn {
+                let activities = unchanged
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("workbuddyActivities")
+                    .unwrap();
+                assert_eq!(activities.as_object().unwrap().len(), 1);
+                let record = &activities["buddy-site-account"];
+                assert_eq!(record["revision"], 0);
+                let view = app
+                    .clone()
+                    .oneshot(json_request(
+                        Method::POST,
+                        "/web-api/invoke/auth_get_activities",
+                        json!({"accountId":"buddy-site-account", "authIdentityGeneration":1}),
+                        Some(&token),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(view.status(), StatusCode::OK);
+                let view = json_body(view).await;
+                assert_eq!(view["bound"], true);
+                for policy in [&record["policy"], &view["policy"]] {
+                    assert_eq!(policy["daily"], true);
+                    assert_eq!(policy["makeup"], true);
+                    assert_eq!(policy["tiers"], json!(["7d", "14d", "28d"]));
+                    assert_eq!(policy["keepCards"], 0);
+                    assert_eq!(policy["draws"], 0);
+                    assert_eq!(policy["eventDraws"], 0);
+                    assert_eq!(policy["collect"], false);
+                }
+                assert_eq!(view["policy"]["autoAdopt"], false);
+                assert_eq!(view["history"], json!([]));
             }
             assert_eq!(unchanged, accounts_before);
             let mut revision = initial["revision"].as_u64().unwrap();
@@ -172,6 +210,11 @@ async fn buddy_login_site_round_trip_preserves_account_identity_runtime_and_lega
                 expected["checkinSupported"] = json!(true);
             }
             assert_eq!(projected[0]["buddy"], expected);
+            assert_eq!(
+                serde_json::to_value(state.accounts_snapshot().await).unwrap(),
+                accounts_bound
+            );
+            let mut expected_accounts = accounts_bound;
             if product == ProviderType::CodeBuddyOAuth {
                 let identity =
                     json!({"accountId":"buddy-site-account", "authIdentityGeneration":1});
@@ -188,18 +231,23 @@ async fn buddy_login_site_round_trip_preserves_account_identity_runtime_and_lega
                 assert_eq!(response.status(), StatusCode::OK);
                 let view = json_body(response).await;
                 assert_eq!(view["supported"], account_site == CodeBuddySite::Intl);
-                assert_eq!(view["enabled"], false);
-                assert_eq!(view["automaticSupported"], false);
+                assert_eq!(view["enabled"], account_site == CodeBuddySite::Intl);
+                assert_eq!(
+                    view["automaticSupported"],
+                    account_site == CodeBuddySite::Intl
+                );
                 if account_site == CodeBuddySite::Intl {
                     assert_eq!(view["bound"], true);
+                    assert_eq!(view["time"], "09:00");
+                    assert_eq!(view["effectiveEnabled"], true);
                     assert_eq!(view["timezone"], "");
                     assert_eq!(view.get("scheduleTimezone"), Some(&Value::Null));
                 }
                 let mut policy = identity;
-                policy["enabled"] = json!(true);
-                policy["time"] = json!("09:00");
+                policy["enabled"] = json!(false);
+                policy["time"] = json!("10:25");
                 policy["revision"] = json!(0);
-                let rejected = app
+                let saved = app
                     .clone()
                     .oneshot(json_request(
                         Method::POST,
@@ -209,7 +257,19 @@ async fn buddy_login_site_round_trip_preserves_account_identity_runtime_and_lega
                     ))
                     .await
                     .unwrap();
-                assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+                if account_site == CodeBuddySite::Intl {
+                    assert_eq!(saved.status(), StatusCode::OK);
+                    let saved = json_body(saved).await;
+                    assert_eq!(saved["enabled"], false);
+                    assert_eq!(saved["time"], "10:25");
+                    assert_eq!(saved["revision"], 1);
+                    let record = &mut expected_accounts["buddyCheckins"]["buddy-site-account"];
+                    record["enabled"] = json!(false);
+                    record["time"] = json!("10:25");
+                    record["revision"] = json!(1);
+                } else {
+                    assert_eq!(saved.status(), StatusCode::BAD_REQUEST);
+                }
             }
             for secret in [
                 "buddy-site-private-access",
@@ -221,7 +281,7 @@ async fn buddy_login_site_round_trip_preserves_account_identity_runtime_and_lega
             }
             assert_eq!(
                 serde_json::to_value(state.accounts_snapshot().await).unwrap(),
-                accounts_bound
+                expected_accounts
             );
             // Load the persisted Provider store independently of the live view.
             let persisted =

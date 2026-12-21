@@ -6341,6 +6341,8 @@ pub(in crate::api) struct ActivityRunRequest {
     revision: u64,
     version: u64,
     choice: ActivityChoice,
+    #[serde(default)]
+    agreement_confirmation: Option<String>,
 }
 
 async fn activity_control(
@@ -6434,6 +6436,7 @@ pub(in crate::api) async fn activity_run(
             revision: input.revision,
             version: input.version,
             choice: input.choice,
+            agreement_confirmation: input.agreement_confirmation,
         },
     )
     .await

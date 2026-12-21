@@ -23,7 +23,11 @@
       "capabilityFlag": "buddy.checkinSupported",
       "requiresActiveProviderBinding": true,
       "requiresMatchingIdentityGeneration": true,
-      "defaultEnabled": false,
+      "defaultEnabled": true,
+      "preserveExplicitPolicy": true,
+      "initialAutomaticRead": "status_only",
+      "showStatusOnlyButton": false,
+      "creditSummary": "active_account_credits",
       "defaultTime": "09:00",
       "submitRequiresExplicitUnchecked": true,
       "scheduleField": "scheduleTimezone",
@@ -50,17 +54,28 @@
     },
     "workBuddyActivities": {
       "scope": "workbuddy_oauth_cn_personal",
+      "streakPreset": {
+        "defaultEnabled": true,
+        "preserveExplicitPolicy": true,
+        "apply": "default_on_binding_edits_require_save",
+        "daily": true,
+        "makeup": true,
+        "preserveKeepCards": true,
+        "tiers": ["7d", "14d", "28d"]
+      },
       "firstAdoption": {
         "policy": "autoAdopt",
         "defaultEnabled": false,
         "status": "adoptionStatus",
         "priorOfficialConsentRequired": true,
-        "missingConsentStatusRequires": "adoptionAgreementConfirmed",
+        "taskState": "completed",
+        "missingConsentStatus": "block",
+        "personalConfirmation": "first-buddy-cn-7a20b855",
+        "manualConsentOnly": true,
         "confirmationDefault": false,
         "missingEligibility": "canAttempt",
         "disableOnAdoption": true
       },
-      "defaultEnabled": false,
       "adminOnly": true,
       "requiresActiveProviderBinding": true,
       "readMode": "cache_only",
@@ -592,7 +607,7 @@
       "implemented": true,
       "feature": "accounts",
       "endpoint": "GET /api/accounts/:id/checkin",
-      "notes": "Cached WorkBuddy state only. CodeBuddy international benefit guidance uses the managed account display flag and quota snapshot."
+      "notes": "Cached check-in state for WorkBuddy and eligible international CodeBuddy accounts. Opening account operations does not dispatch a check-in."
     },
     {
       "name": "auth_set_checkin_policy",
@@ -601,7 +616,7 @@
       "implemented": true,
       "feature": "accounts",
       "endpoint": "PUT /api/accounts/:id/checkin",
-      "notes": "Admin-only, account identity generation and policy revision required; CN default on with a saved binding. Intl opt-in after status and timezone verification."
+      "notes": "Admin-only with account generation and policy revision. Active WorkBuddy CN and CodeBuddy international personal bindings default on. Explicit policies take priority. International WorkBuddy schedules require opt-in."
     },
     {
       "name": "auth_checkin",
