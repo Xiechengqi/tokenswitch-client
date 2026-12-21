@@ -73,6 +73,12 @@
     "seats": "貸出中 {{count}} 席"
   },
   "connection": {
+    "visibilityPublic": "公開",
+    "visibilityPrivate": "非公開",
+    "baseUrl": "API ベース URL",
+    "config": "クライアント設定",
+    "route": "リクエスト経路",
+    "modelCount": "{{count}} 件のモデル",
     "zenSavedProbe": "上流のモデル、画像、ツールの診断には、プロバイダーのヘルスチェックで {{app}} のテストモデルを保存してください。Share テストで一時的に選択したモデルは診断には使用されません。",
     "zenChoose": "今回のテスト用モデルを選択",
     "zenTestHint": "選択は今回のテストにのみ適用されます。開始すると実際にリクエストが送信され、利用枠を消費することがあります。Zen の無料モデルでは外部からのアクセスが制限される場合があります。",

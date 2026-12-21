@@ -73,6 +73,12 @@
     "seats": "已出租 {{count}} 個座位"
   },
   "connection": {
+    "visibilityPublic": "公開",
+    "visibilityPrivate": "私有",
+    "baseUrl": "API 位址",
+    "config": "用戶端設定",
+    "route": "測試鏈路",
+    "modelCount": "{{count}} 個模型",
     "zenSavedProbe": "上游診斷使用已儲存的模型。請在供應商的健康檢查中為 {{app}} 儲存測試模型，再測試模型、圖片或工具。Share 臨時選擇不會用於上游診斷。",
     "zenChoose": "選擇本次測試模型",
     "zenTestHint": "僅本次測試使用所選模型，不變更透傳設定。點擊開始後會發送真實請求，可能消耗額度。Zen 免費模型可能限制外部呼叫。",

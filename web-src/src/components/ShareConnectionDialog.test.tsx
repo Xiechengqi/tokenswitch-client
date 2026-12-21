@@ -128,7 +128,7 @@ it("never requests a key on mount and clears it when changing apps", async () =>
   expect(
     JSON.stringify(client.getQueryData(["share", "connect-info", share.id, share.configRevision])),
   ).not.toContain("example-secret");
-  await act(async () => button("claude").click());
+  await act(async () => button("Claude").click());
   expect(document.body.textContent).not.toContain("example-secret");
   await act(async () => button("Copy Share link").click());
   expect(copy).toHaveBeenCalledWith(shareLink(info));
@@ -144,14 +144,14 @@ it("isolates diagnostics, secrets and model results across app switches", async 
   await act(async () => button(i18n.t("connection.start")).click());
   expect(JSON.parse(auth.send.mock.calls[1][1].body)).toMatchObject({ action: "test", app: "codex" });
   expect(document.body.textContent).toContain("HTTP 200");
-  await act(async () => button("claude").click());
+  await act(async () => button("Claude").click());
   expect(document.body.textContent).not.toContain("HTTP 200");
   auth.send.mockResolvedValueOnce(
     Response.json({ apps: [{ app: "claude", state: "ready", models: [{ id: "example-model" }] }] }),
   );
   await act(async () => button(i18n.t("connection.models")).click());
   expect(document.body.textContent).toContain("example-model");
-  await act(async () => button("codex").click());
+  await act(async () => button("Codex").click());
   expect(document.body.textContent).not.toContain("example-model");
   expect(document.body.textContent).not.toContain("visible-only");
 });

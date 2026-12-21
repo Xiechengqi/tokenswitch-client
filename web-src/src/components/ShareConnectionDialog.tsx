@@ -2,7 +2,29 @@ import type { ReactNode } from "react";
 import type { ProviderBundleView } from "@/lib/api/providers";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Copy, Eye, EyeOff, Share2, X } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  Globe,
+  Info,
+  Loader2,
+  Lock,
+  Play,
+  Plug,
+  RefreshCw,
+  Search,
+  Share2,
+  ShieldCheck,
+  X,
+  XCircle,
+} from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -10,11 +32,14 @@ import {
   DialogClose,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { ClaudeIcon, CodexIcon, GeminiIcon } from "@/components/BrandIcons";
 import { copyText } from "@/lib/clipboard";
+import { cn } from "@/lib/utils";
 import { useShareConnectInfoQuery } from "@/lib/query/share";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import { useIsTenant } from "@/lib/workspaceScope";
@@ -30,6 +55,17 @@ import {
 } from "@/lib/shareConnection";
 
 type Task = "show" | "copy" | "shell" | "curl" | "test" | "models" | "refresh";
+
+const APP_ICONS: Record<string, typeof ClaudeIcon> = {
+  claude: ClaudeIcon,
+  codex: CodexIcon,
+  gemini: GeminiIcon,
+};
+
+function AppIcon({ app, className }: { app: string; className?: string }) {
+  const Icon = APP_ICONS[app];
+  return Icon ? <Icon size={14} className={className} /> : null;
+}
 
 export function ShareConnectionDialog({
   share,
@@ -49,7 +85,12 @@ export function ShareConnectionDialog({
   const query = useShareConnectInfoQuery(share.id, enabled, share.configRevision);
   const info = query.data;
   const [selected, setSelected] = useState<string>();
+  const content = useRef<HTMLDivElement>(null);
   const snippet = info?.snippets.find((s) => s.app === selected) ?? info?.snippets[0];
+  const unavailable =
+    !enabled ||
+    query.isError ||
+    (info && (info.shareId !== share.id || info.subdomain !== share.subdomain || !snippet));
   return (
     <Dialog
       open
@@ -57,12 +98,44 @@ export function ShareConnectionDialog({
         if (!open) close();
       }}
     >
-      <DialogContent className="w-[calc(100%-1rem)] max-w-xl rounded-lg">
-        <DialogHeader className="relative pr-14">
-          <DialogTitle className="break-all">
-            {bundle?.name ?? t("connection.connect")} · {share.subdomain}
-          </DialogTitle>
-          <DialogDescription>
+      <DialogContent
+        ref={content}
+        className="w-[calc(100%-1rem)] max-w-[640px] overflow-hidden rounded-xl focus:outline-none"
+        // Land on the dialog itself so no control shows a focus ring on open.
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          content.current?.focus();
+        }}
+      >
+        <DialogHeader className="relative space-y-0 border-b-0 bg-transparent px-5 pb-4 pt-5 text-left sm:px-6 sm:text-left">
+          <div className="flex min-w-0 items-start gap-3 pr-9">
+            <div className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/60 text-muted-foreground">
+              <Plug className="size-5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <DialogTitle className="truncate text-base">
+                {bundle?.name ?? t("connection.connect")}
+              </DialogTitle>
+              <div className="mt-1 flex min-w-0 flex-wrap items-center gap-2">
+                <code className="min-w-0 break-all font-mono text-xs text-muted-foreground">
+                  {share.subdomain}
+                </code>
+                <span
+                  className={cn(
+                    "inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                    share.freeAccess
+                      ? "border-success/30 bg-success/10 text-success"
+                      : "border-border bg-muted text-muted-foreground",
+                  )}
+                  title={t(share.freeAccess ? "connection.public" : "connection.private")}
+                >
+                  {share.freeAccess ? <Globe className="size-3" /> : <Lock className="size-3" />}
+                  {t(share.freeAccess ? "connection.visibilityPublic" : "connection.visibilityPrivate")}
+                </span>
+              </div>
+            </div>
+          </div>
+          <DialogDescription className="sr-only">
             {t(share.freeAccess ? "connection.public" : "connection.private")}
           </DialogDescription>
           <DialogClose asChild>
@@ -70,55 +143,110 @@ export function ShareConnectionDialog({
               type="button"
               size="icon"
               variant="ghost"
-              className="absolute right-2 top-2"
+              className="absolute right-3 top-3 size-8 text-muted-foreground hover:text-foreground"
               aria-label={t("common.close")}
             >
               <X className="size-4" />
             </Button>
           </DialogClose>
-        </DialogHeader>
-        <div className="min-w-0 space-y-4 overflow-y-auto p-5 text-sm">
-          {!enabled ||
-          query.isError ||
-          (info && (info.shareId !== share.id || info.subdomain !== share.subdomain || !snippet)) ? (
-            <>
-              <p role="alert">{t("connection.unavailable")}</p>
-              {diagnostics}
-            </>
-          ) : !info || !snippet ? (
-            t("common.loading")
-          ) : (
-            <>
-              {info.snippets.length > 1 && (
-                <div className="flex flex-wrap gap-2">
-                  {info.snippets.map((s) => (
-                    <Button
+          {!unavailable && info && snippet && info.snippets.length > 0 && (
+            <div className="pt-4">
+              <div
+                role="group"
+                aria-label="App"
+                className="inline-flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1"
+              >
+                {info.snippets.map((s) => {
+                  const active = snippet.app === s.app;
+                  return (
+                    <button
                       key={s.app}
-                      size="sm"
-                      variant={snippet.app === s.app ? "secondary" : "outline"}
-                      aria-pressed={snippet.app === s.app}
+                      type="button"
+                      aria-pressed={active}
+                      disabled={info.snippets.length === 1}
                       onClick={() => setSelected(s.app)}
+                      className={cn(
+                        "inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default",
+                        active
+                          ? "bg-background text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
                     >
-                      {s.app}
-                    </Button>
-                  ))}
-                </div>
-              )}
-              <ConnectionPanel
-                key={JSON.stringify([share.id, share.configRevision, info.subdomain, snippet.app, bundle?.revision])}
-                bundle={bundle}
-                diagnostics={diagnostics}
-                diagnose={diagnose}
-                info={info}
-                snippet={snippet}
-                close={close}
-              />
-            </>
+                      <AppIcon app={s.app} />
+                      {s.title}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           )}
-        </div>
+        </DialogHeader>
+        {unavailable ? (
+          <div className="min-w-0 space-y-4 overflow-y-auto border-t border-border px-5 py-5 text-sm sm:px-6">
+            <Callout tone="danger" icon={AlertTriangle} role="alert">
+              {t("connection.unavailable")}
+            </Callout>
+            {diagnostics}
+          </div>
+        ) : !info || !snippet ? (
+          <div
+            role="status"
+            className="flex items-center justify-center gap-2 border-t border-border px-6 py-12 text-sm text-muted-foreground"
+          >
+            <Loader2 className="size-4 animate-spin" />
+            {t("common.loading")}
+          </div>
+        ) : (
+          <ConnectionPanel
+            key={JSON.stringify([share.id, share.configRevision, info.subdomain, snippet.app, bundle?.revision])}
+            bundle={bundle}
+            diagnostics={diagnostics}
+            diagnose={diagnose}
+            info={info}
+            snippet={snippet}
+            close={close}
+          />
+        )}
       </DialogContent>
     </Dialog>
   );
+}
+
+function Callout({
+  tone,
+  icon: Icon,
+  role,
+  children,
+}: {
+  tone: "info" | "warning" | "danger";
+  icon: typeof Info;
+  role?: "alert" | "status";
+  children: ReactNode;
+}) {
+  return (
+    <div
+      role={role}
+      className={cn(
+        "flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-xs leading-relaxed",
+        tone === "info" && "border-border bg-muted/50 text-muted-foreground",
+        tone === "warning" && "border-warning/30 bg-warning/10 text-foreground",
+        tone === "danger" && "border-danger/30 bg-danger/10 text-foreground",
+      )}
+    >
+      <Icon
+        className={cn(
+          "mt-0.5 size-3.5 shrink-0",
+          tone === "warning" && "text-warning",
+          tone === "danger" && "text-danger",
+        )}
+      />
+      <div className="min-w-0 flex-1">{children}</div>
+    </div>
+  );
+}
+
+function FieldLabel({ children }: { children: ReactNode }) {
+  return <div className="mb-1.5 text-xs font-medium text-muted-foreground">{children}</div>;
 }
 
 function ConnectionPanel({
@@ -141,6 +269,7 @@ function ConnectionPanel({
   const [key, setKey] = useState("");
   const [shareScoped, setShareScoped] = useState(false);
   const [error, setError] = useState("");
+  const [copied, setCopied] = useState<string>();
   const [test, setTest] = useState<ConnectionResult>();
   const [catalog, setCatalog] = useState<NonNullable<ConnectionResult["apps"]>[number]>();
   const [tab, setTab] = useState<"setup" | "test" | "models">(diagnose ? "test" : "setup");
@@ -209,9 +338,15 @@ function ConnectionPanel({
       window.removeEventListener("blur", hide);
     };
   }, [key]);
-  async function copy(text: string) {
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(undefined), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  async function copy(text: string, id: string) {
     try {
       await copyText(text);
+      setCopied(id);
       toast.success(t("connection.copied"));
     } catch {
       setError(t("connection.copyFailed"));
@@ -249,8 +384,8 @@ function ConnectionPanel({
       else if (!data.apiToken) setError(t("connection.unavailable"));
       else if (next === "show") setKey(data.apiToken);
       else if (next === "shell" || next === "curl")
-        await copy(configuration(info, snippet, data.apiToken)[next]);
-      else await copy(data.apiToken);
+        await copy(configuration(info, snippet, data.apiToken)[next], next);
+      else await copy(data.apiToken, "key");
     } catch (error) {
       if (controller.signal.aborted) return;
       const status = error instanceof ConnectionActionError ? error.status : undefined;
@@ -266,151 +401,236 @@ function ConnectionPanel({
     }
   }
 
-  const copyButton = (label: string, action: () => void) => (
+  const copyButton = (id: string, label: string, action: () => void, className?: string) => (
     <Button
       size="icon"
       variant="ghost"
-      className="shrink-0"
+      className={cn("size-8 shrink-0 text-muted-foreground hover:text-foreground", className)}
       title={label}
       aria-label={label}
       disabled={busy}
       onClick={action}
     >
-      <Copy className="size-4" />
+      {copied === id ? <Check className="size-4 text-success" /> : <Copy className="size-4" />}
     </Button>
   );
+  const baseField = (
+    <div>
+      <FieldLabel>
+        {t("connection.baseUrl")} · {snippet.title}
+      </FieldLabel>
+      <div className="flex min-h-10 items-center gap-1 rounded-lg border border-border bg-muted/40 py-1 pl-3 pr-1">
+        <code className="min-w-0 flex-1 break-all font-mono text-[13px]">{config.base}</code>
+        {copyButton("base", t("common.copy") + " API URL", () => void copy(config.base, "base"))}
+      </div>
+    </div>
+  );
+  const shareLinkButton = (
+    <Button
+      size="sm"
+      variant="ghost"
+      className="text-muted-foreground hover:text-foreground"
+      onClick={() => void copy(shareLink(info), "link")}
+    >
+      {copied === "link" ? <Check className="size-4 text-success" /> : <Share2 className="size-4" />}
+      {t("connection.link")}
+    </Button>
+  );
+
+  if (!remote)
+    return (
+      <>
+        <div className="min-w-0 flex-1 space-y-4 overflow-y-auto border-t border-border px-5 py-5 text-sm sm:px-6">
+          {error && (
+            <Callout tone="danger" icon={AlertTriangle} role="alert">
+              {error}
+            </Callout>
+          )}
+          {baseField}
+          <Callout tone="info" icon={Info}>
+            {t(tenant ? "connection.tenant" : "connection.remote")}
+          </Callout>
+          {diagnostics}
+        </div>
+        <DialogFooter className="flex-row items-center justify-between gap-2 px-5 py-3 sm:justify-between sm:px-6">
+          {shareLinkButton}
+          <Button asChild size="sm">
+            <a href={shareLink(info)} target="_blank" rel="noopener noreferrer">
+              Router · {t("connection.connect")}
+              <ExternalLink className="size-3.5" />
+            </a>
+          </Button>
+        </DialogFooter>
+      </>
+    );
+
+  const tabs = [
+    { id: "setup", label: t("connection.setup") },
+    { id: "models", label: t("connection.models") },
+    { id: "test", label: t("bundleActions.diagnostics") },
+  ] as const;
+  const formats = (["shell", "toml", "curl"] as const).filter((f) => config[f]);
+  const formatLabel = (f: (typeof formats)[number]) =>
+    f === "shell" ? t("connection.shell") : f === "toml" ? "config.toml" : "cURL";
   return (
     <>
-      {remote && (
-        <div className="flex flex-wrap gap-1 border-t pt-3">
-          {(["setup", "models", "test"] as const).map((item) => (
-            <Button
-              key={item}
-              size="sm"
-              variant={item === tab ? "secondary" : "ghost"}
-              aria-pressed={tab === item}
+      <div role="tablist" className="flex gap-5 border-b border-border px-5 sm:px-6">
+        {tabs.map((item) => {
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              aria-pressed={active}
               disabled={busy}
-              onClick={() => selectTab(item)}
+              onClick={() => selectTab(item.id)}
+              className={cn(
+                "relative -mb-px border-b-2 py-2.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-60",
+                active
+                  ? "border-primary text-foreground"
+                  : "border-transparent text-muted-foreground hover:text-foreground",
+              )}
             >
-              {t(item === "test" ? "bundleActions.diagnostics" : "connection." + item)}
-            </Button>
-          ))}
-        </div>
-      )}
-      {(!remote || tab === "setup") && (
-        <>
-          <div>
-            <strong>API Base URL · {snippet.title}</strong>
-            <div className="flex items-center gap-1 rounded-lg bg-muted/50 pl-3">
-              <code className="min-w-0 flex-1 break-all">{config.base}</code>
-              {copyButton(t("common.copy") + " API URL", () => void copy(config.base))}
-            </div>
-          </div>
-          <div className="flex justify-end">
-            <Button size="sm" variant="outline" onClick={() => void copy(shareLink(info))}>
-              <Share2 className="size-4" />
-              {t("connection.link")}
-            </Button>
-          </div>
-        </>
-      )}
-      {remote ? (
-        <>
-          {tab === "setup" && (
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+      <div className="min-w-0 flex-1 space-y-5 overflow-y-auto px-5 py-5 text-sm sm:px-6">
+        {error && (
+          <Callout tone="danger" icon={AlertTriangle} role="alert">
+            {error}
+          </Callout>
+        )}
+        {tab === "setup" && (
+          <>
+            {baseField}
             <div>
-              <strong>{t("connection.myKey")}</strong>
-              <div className="flex items-center rounded-lg bg-muted/50 pl-3">
-                <code className="min-w-0 flex-1 break-all">{key || "••••••••••••••••"}</code>
+              <FieldLabel>{t("connection.myKey")}</FieldLabel>
+              <div className="flex min-h-10 items-center gap-0.5 rounded-lg border border-border bg-muted/40 py-1 pl-3 pr-1">
+                <code
+                  className={cn(
+                    "min-w-0 flex-1 break-all font-mono text-[13px]",
+                    !key && "tracking-widest text-muted-foreground",
+                  )}
+                >
+                  {key || "••••••••••••••••"}
+                </code>
                 <Button
                   size="icon"
                   variant="ghost"
+                  className="size-8 shrink-0 text-muted-foreground hover:text-foreground"
                   disabled={busy}
                   aria-label={t(key ? "connection.hide" : "connection.show")}
+                  title={t(key ? "connection.hide" : "connection.show")}
                   onClick={() => (key ? setKey("") : void run("show"))}
                 >
                   {key ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
                 </Button>
-                {copyButton(t("common.copy") + " API Key", () => void run("copy"))}
+                {copyButton("key", t("common.copy") + " API Key", () => void run("copy"))}
               </div>
-              <p className="mt-1 text-xs text-muted-foreground">{t(shareScoped ? "connection.shareSecret" : "connection.secret")}</p>
+              <p className="mt-1.5 flex items-start gap-1.5 text-xs text-muted-foreground">
+                <ShieldCheck className="mt-px size-3.5 shrink-0" />
+                {t(shareScoped ? "connection.shareSecret" : "connection.secret")}
+              </p>
             </div>
-          )}
-          {error && (
-            <p role="alert" className="text-destructive">
-              {error}
-            </p>
-          )}
-          {tab === "setup" && (
-            <>
-              <div className="flex flex-wrap gap-1">
-                {(["shell", "toml", "curl"] as const).map(
-                  (f) =>
-                    config[f] && (
-                      <Button
+            <div>
+              <FieldLabel>{t("connection.config")}</FieldLabel>
+              <div className="overflow-hidden rounded-lg border border-border">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/50 py-1 pl-1 pr-1.5">
+                  <div className="flex flex-wrap gap-0.5">
+                    {formats.map((f) => (
+                      <button
                         key={f}
-                        size="sm"
-                        variant={format === f ? "secondary" : "ghost"}
+                        type="button"
                         aria-pressed={format === f}
                         onClick={() => setFormat(f)}
+                        className={cn(
+                          "h-7 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                          format === f
+                            ? "bg-background text-foreground shadow-sm"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
                       >
-                        {f === "shell" ? t("connection.shell") : f === "toml" ? "config.toml" : "cURL"}
-                      </Button>
-                    ),
-                )}
-              </div>
-              {format === "toml" && config.toml && (
-                <div>
-                  <div className="flex items-center justify-between">
-                    ~/.codex/config.toml{" "}
-                    {copyButton(t("common.copy") + " TOML", () => void copy(config.toml!))}
+                        {formatLabel(f)}
+                      </button>
+                    ))}
                   </div>
-                  <pre className="whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 text-xs">
-                    {config.toml}
-                  </pre>
+                  {format === "toml" ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="ml-auto h-7 px-2 text-xs"
+                      aria-label={t("common.copy") + " TOML"}
+                      onClick={() => void copy(config.toml!, "toml")}
+                    >
+                      {copied === "toml" ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
+                      {t("common.copy")}
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="ml-auto h-7 px-2 text-xs"
+                      disabled={busy}
+                      onClick={() => void run(format)}
+                    >
+                      {copied === format ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
+                      {t("connection.withKey")}
+                    </Button>
+                  )}
                 </div>
-              )}
-              {(["shell", "curl"] as const).map(
-                (item) =>
-                  format === item && (
-                    <div key={item}>
-                      <div className="flex items-center justify-between">
-                        {item === "shell" ? t("connection.shell") : "curl · /v1/models"}
-                        <Button variant="outline" size="sm" disabled={busy} onClick={() => void run(item)}>
-                          {t("connection.withKey")}
-                        </Button>
-                      </div>
-                      <pre className="mt-2 whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 text-xs">
-                        {config[item]}
-                      </pre>
-                    </div>
-                  ),
-              )}
-              <Button
-                variant="outline"
-                disabled={busy}
-                title={charge}
-                onClick={() => {
-                  selectTab("test");
-                  if (!manualZen) void run("test");
-                }}
-              >
-                {t("connection.test")}
-              </Button>
-              <p className="text-xs text-muted-foreground">{charge}</p>
-            </>
-          )}
-          {tab === "test" && (
-            <div className="space-y-2">
-              <strong>Share · {t("connection.test")}</strong>
-              <p>Router → Client → {bundle?.name ?? info.subdomain}</p>
-              <p>{charge}</p>
-              {manualZen && (
-                <div className="grid min-w-0 gap-2">
-                  {choices === undefined ? <p role="status">{t("common.loading")}</p> : choices.length ? (
-                    <label className="grid gap-1">
-                      {t("providerBundle.testModel")}
+                {format === "toml" && (
+                  <div className="border-b border-border/60 bg-muted/20 px-3 py-1.5 font-mono text-[11px] text-muted-foreground">
+                    ~/.codex/config.toml
+                  </div>
+                )}
+                {format === "curl" && (
+                  <div className="border-b border-border/60 bg-muted/20 px-3 py-1.5 font-mono text-[11px] text-muted-foreground">
+                    GET /v1/models
+                  </div>
+                )}
+                <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all bg-muted/20 px-3 py-3 font-mono text-[12px] leading-relaxed">
+                  {format === "toml" ? config.toml : config[format]}
+                </pre>
+              </div>
+            </div>
+          </>
+        )}
+        {tab === "test" && (
+          <div className="space-y-4">
+            <div>
+              <FieldLabel>{t("connection.route")}</FieldLabel>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {["Router", "Client", bundle?.name ?? info.subdomain].map((node, index) => (
+                  <span key={index} className="contents">
+                    {index > 0 && <ArrowRight className="size-3.5 text-muted-foreground" />}
+                    <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2 py-1 text-xs font-medium">
+                      {index === 2 && <AppIcon app={snippet.app} />}
+                      <span className="truncate">{node}</span>
+                    </span>
+                  </span>
+                ))}
+              </div>
+            </div>
+            <Callout tone="warning" icon={AlertTriangle}>
+              {charge}
+            </Callout>
+            {manualZen && (
+              <div className="min-w-0">
+                {choices === undefined ? (
+                  <p role="status" className="flex items-center gap-2 text-muted-foreground">
+                    <Loader2 className="size-4 animate-spin" />
+                    {t("common.loading")}
+                  </p>
+                ) : choices.length ? (
+                  <label className="block">
+                    <FieldLabel>{t("providerBundle.testModel")}</FieldLabel>
+                    <div className="flex min-w-0 gap-2">
                       <select
-                        className="h-9 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm"
+                        className="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-2 font-mono text-[13px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                         value={choiceId}
                         disabled={busy}
                         onChange={(event) => { setChoiceId(event.target.value); setError(""); setTest(undefined); }}
@@ -418,73 +638,161 @@ function ConnectionPanel({
                         <option value="" disabled>{t("connection.zenChoose")}</option>
                         {choices.map(({ id, probe }) => <option key={id} value={id}>{probe.requestedModel}</option>)}
                       </select>
-                    </label>
-                  ) : (
-                    <p role="alert">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        className="size-9 shrink-0"
+                        disabled={busy || !choices}
+                        aria-label={t("connection.refresh")}
+                        title={t("connection.refresh")}
+                        onClick={() => setReload((n) => n + 1)}
+                      >
+                        <RefreshCw className="size-4" />
+                      </Button>
+                    </div>
+                  </label>
+                ) : (
+                  <div className="space-y-2">
+                    <Callout tone="danger" icon={AlertTriangle} role="alert">
                       {t(listError && listError !== 409 ? "connection.unavailable" : "connection.zenUnavailable")}
                       {listError && " · HTTP " + listError}
-                    </p>
-                  )}
-                  <Button variant="outline" size="sm" disabled={busy || !choices}
-                    onClick={() => setReload((n) => n + 1)}>{t("connection.refresh")}</Button>
+                    </Callout>
+                    <Button variant="outline" size="sm" disabled={busy}
+                      onClick={() => setReload((n) => n + 1)}>
+                      <RefreshCw className="size-4" />
+                      {t("connection.refresh")}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+            <Button disabled={busy || (manualZen && !choice)} onClick={() => void run("test")}>
+              {busy ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
+              {busy ? t("common.loading") : t("connection.start")}
+            </Button>
+            {test && (
+              <div
+                role="status"
+                className={cn(
+                  "flex items-start gap-3 rounded-lg border p-3",
+                  test.success ? "border-success/30 bg-success/10" : "border-danger/30 bg-danger/10",
+                )}
+              >
+                {test.success ? (
+                  <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-success" />
+                ) : (
+                  <XCircle className="mt-0.5 size-5 shrink-0 text-danger" />
+                )}
+                <div className="min-w-0 space-y-1">
+                  <p className="font-medium">{t(test.success ? "connection.ok" : "connection.failed")}</p>
+                  <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-xs text-muted-foreground">
+                    {!!test.status && <span>HTTP {test.status}</span>}
+                    {test.durationMs !== undefined && <span>{test.durationMs} ms</span>}
+                    {test.failure && <span className="break-all">{test.failure}</span>}
+                  </div>
                 </div>
-              )}
-              <Button variant="outline" disabled={busy || (manualZen && !choice)} onClick={() => void run("test")}>
-                {busy ? t("common.loading") : t("connection.start")}
+              </div>
+            )}
+            {diagnostics && (
+              <details open={diagnose} className="group rounded-lg border border-border">
+                <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2.5 text-sm font-medium [&::-webkit-details-marker]:hidden">
+                  <ChevronRight className="size-4 text-muted-foreground transition-transform group-open:rotate-90" />
+                  {t("bundleActions.upstream")}
+                </summary>
+                <div className="border-t border-border p-3">{diagnostics}</div>
+              </details>
+            )}
+          </div>
+        )}
+        {tab === "models" && (
+          <div className="space-y-3">
+            {policy?.mode === "single" && (
+              <Callout tone="info" icon={Info}>
+                <span className="break-all">
+                  {t("providerBundle.modelSingle")} → <code className="font-mono">{policy.upstreamModel}</code>
+                </span>
+              </Callout>
+            )}
+            <div className="flex gap-2">
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  aria-label={t("bundleActions.search")}
+                  placeholder={t("bundleActions.search")}
+                  className="h-9 pl-8"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                />
+              </div>
+              <Button
+                variant="outline"
+                className="h-9 shrink-0"
+                disabled={busy}
+                onClick={() => void run("refresh")}
+              >
+                <RefreshCw className={cn("size-4", busy && "animate-spin")} />
+                <span className="hidden sm:inline">{t("connection.refresh")}</span>
               </Button>
-              {test && (
-                <p role="status">
-                  {t(test.success ? "connection.ok" : "connection.failed")} · {test.durationMs} ms{" "}
-                  {test.status && "· HTTP " + test.status} {test.failure}
-                </p>
-              )}
-              {diagnostics && (
-                <details open={diagnose} className="border-t pt-3">
-                  <summary className="cursor-pointer font-medium">{t("bundleActions.upstream")}</summary>
-                  {diagnostics}
-                </details>
-              )}
             </div>
-          )}
-          {tab === "models" && (
-            <div className="space-y-2">
-              {policy?.mode === "single" && (
-                <p className="break-all">
-                  {t("providerBundle.modelSingle")} → {policy.upstreamModel}
-                </p>
-              )}
-              <Input
-                aria-label={t("bundleActions.search")}
-                placeholder={t("bundleActions.search")}
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-              />
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void run("refresh")}>
-                {t("connection.refresh")}
-              </Button>
-              {catalog?.state === "stale" && <p>{t("connection.stale")}</p>}
-              {!!catalog?.models.length && !models?.length && <p>{t("bundleActions.noMatch")}</p>}
-              {models?.map(({ id }) => (
-                <div key={id} className="flex items-center justify-between gap-2 border-b">
-                  <code className="break-all">{id}</code>
-                  {copyButton(t("common.copy") + " " + id, () => void copy(id))}
-                </div>
-              ))}
-              {!catalog?.models.length && <p>{t(busy ? "common.loading" : "connection.empty")}</p>}
-            </div>
-          )}
-        </>
-      ) : (
-        <div className="space-y-2">
-          {diagnostics}
-          <p>{t(tenant ? "connection.tenant" : "connection.remote")}</p>
-          <Button asChild variant="outline">
-            <a href={shareLink(info)} target="_blank" rel="noopener noreferrer">
-              Router · {t("connection.connect")}
-            </a>
+            {catalog?.state === "stale" && (
+              <Callout tone="warning" icon={AlertTriangle}>
+                {t("connection.stale")}
+              </Callout>
+            )}
+            {!!catalog?.models.length && (
+              <div className="text-xs text-muted-foreground">
+                {t("connection.modelCount", { count: models?.length ?? 0 })}
+              </div>
+            )}
+            {!!catalog?.models.length && !models?.length && (
+              <p className="py-6 text-center text-muted-foreground">{t("bundleActions.noMatch")}</p>
+            )}
+            {!!models?.length && (
+              <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
+                {models.map(({ id }) => (
+                  <li
+                    key={id}
+                    className="group flex items-center justify-between gap-2 py-1 pl-3 pr-1 hover:bg-muted/40"
+                  >
+                    <code className="min-w-0 break-all font-mono text-[13px]">{id}</code>
+                    {copyButton(
+                      "model:" + id,
+                      t("common.copy") + " " + id,
+                      () => void copy(id, "model:" + id),
+                      "opacity-60 group-hover:opacity-100 focus-visible:opacity-100",
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {!catalog?.models.length && (
+              <p className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
+                {busy && <Loader2 className="size-4 animate-spin" />}
+                {t(busy ? "common.loading" : "connection.empty")}
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+      <DialogFooter className="flex-row items-center justify-between gap-2 px-5 py-3 sm:justify-between sm:px-6">
+        {shareLinkButton}
+        {tab === "setup" && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            title={charge}
+            onClick={() => {
+              selectTab("test");
+              if (!manualZen) void run("test");
+            }}
+          >
+            <Play className="size-3.5" />
+            {t("connection.test")}
           </Button>
-        </div>
-      )}
+        )}
+      </DialogFooter>
     </>
   );
 }

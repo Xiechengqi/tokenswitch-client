@@ -73,6 +73,12 @@
     "seats": "已出租 {{count}} 个车位"
   },
   "connection": {
+    "visibilityPublic": "公开",
+    "visibilityPrivate": "私有",
+    "baseUrl": "API 地址",
+    "config": "客户端配置",
+    "route": "测试链路",
+    "modelCount": "{{count}} 个模型",
     "zenSavedProbe": "上游诊断使用已保存的模型。请在供应商的健康检查中为 {{app}} 保存测试模型，再测试模型、图片或工具。Share 临时选择不会用于上游诊断。",
     "zenChoose": "选择本次测试模型",
     "zenTestHint": "仅本次测试使用所选模型，不更改透传设置。点击开始后会发送真实请求，可能消耗额度。Zen 免费模型可能限制外部调用。",

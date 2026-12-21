@@ -73,6 +73,13 @@
     "seats": "{{count}} rented seats"
   },
   "connection": {
+    "visibilityPublic": "Public",
+    "visibilityPrivate": "Private",
+    "baseUrl": "API base URL",
+    "config": "Client configuration",
+    "route": "Request path",
+    "modelCount_one": "{{count}} model",
+    "modelCount_other": "{{count}} models",
     "zenSavedProbe": "To test the upstream model, images or tools, save a test model for {{app}} in the provider’s health checks. These diagnostics use the saved model. A one-time Share selection applies only to the Share test.",
     "zenChoose": "Choose a model for this test",
     "zenTestHint": "The selection applies to this test only. Starting it sends a real request and may use quota. Zen may restrict external access to free models.",
