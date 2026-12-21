@@ -55,6 +55,13 @@ import {
 } from "@/lib/shareConnection";
 
 type Task = "show" | "copy" | "shell" | "curl" | "test" | "models" | "refresh";
+type App = Snippet["app"];
+/** Upstream diagnostics, optionally scoped to the App currently shown in the dialog. */
+export type ConnectionDiagnostics = ReactNode | ((app?: App) => ReactNode);
+
+function renderDiagnostics(diagnostics: ConnectionDiagnostics | undefined, app?: App) {
+  return typeof diagnostics === "function" ? diagnostics(app) : diagnostics;
+}
 
 const APP_ICONS: Record<string, typeof ClaudeIcon> = {
   claude: ClaudeIcon,
@@ -76,7 +83,7 @@ export function ShareConnectionDialog({
 }: {
   share: ShareRecord;
   bundle?: ProviderBundleView;
-  diagnostics?: ReactNode;
+  diagnostics?: ConnectionDiagnostics;
   diagnose?: boolean;
   close: () => void;
 }) {
@@ -186,7 +193,7 @@ export function ShareConnectionDialog({
             <Callout tone="danger" icon={AlertTriangle} role="alert">
               {t("connection.unavailable")}
             </Callout>
-            {diagnostics}
+            {renderDiagnostics(diagnostics)}
           </div>
         ) : !info || !snippet ? (
           <div
@@ -259,7 +266,7 @@ function ConnectionPanel({
 }: {
   info: ConnectInfo;
   bundle?: ProviderBundleView;
-  diagnostics?: ReactNode;
+  diagnostics?: ConnectionDiagnostics;
   diagnose?: boolean;
   snippet: Snippet;
   close: () => void;
@@ -292,6 +299,7 @@ function ConnectionPanel({
   const tenant = useIsTenant();
   const remote = isRemoteWebMode() && !tenant;
   const config = configuration(info, snippet);
+  const upstream = renderDiagnostics(diagnostics, snippet.app);
   useEffect(() => {
     const changed = (event: StorageEvent) => {
       if (!event.key || event.key === "tokenswitch_router_auth_v2") close();
@@ -450,7 +458,7 @@ function ConnectionPanel({
           <Callout tone="info" icon={Info}>
             {t(tenant ? "connection.tenant" : "connection.remote")}
           </Callout>
-          {diagnostics}
+          {upstream}
         </div>
         <DialogFooter className="flex-row items-center justify-between gap-2 px-5 py-3 sm:justify-between sm:px-6">
           {shareLinkButton}
@@ -694,13 +702,17 @@ function ConnectionPanel({
                 </div>
               </div>
             )}
-            {diagnostics && (
+            {upstream && (
               <details open={diagnose} className="group rounded-lg border border-border">
                 <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2.5 text-sm font-medium [&::-webkit-details-marker]:hidden">
                   <ChevronRight className="size-4 text-muted-foreground transition-transform group-open:rotate-90" />
                   {t("bundleActions.upstream")}
+                  <span className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2 py-0.5 text-xs font-normal text-muted-foreground">
+                    <AppIcon app={snippet.app} />
+                    {t("upstreamChecks.scope")}
+                  </span>
                 </summary>
-                <div className="border-t border-border p-3">{diagnostics}</div>
+                <div className="border-t border-border p-3">{upstream}</div>
               </details>
             )}
           </div>

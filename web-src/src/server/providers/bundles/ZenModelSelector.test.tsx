@@ -76,7 +76,7 @@ function savedBundle(type = "opencode_zen") {
 }
 
 function checkButton(container: HTMLElement, label: string) {
-  return Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.startsWith(label + " · "))!;
+  return Array.from(container.querySelectorAll("button")).find((b) => b.getAttribute("aria-label")?.startsWith(label + " · "))!;
 }
 
 it("keeps the network check and explains missing saved probes separately from Share tests", async () => {
@@ -86,21 +86,21 @@ it("keeps the network check and explains missing saved probes separately from Sh
   const view = await mount({ saved });
   try {
     expect(view.container.textContent).toContain(i18n.t("connection.zenSavedProbe", { app: "Codex" }));
-    expect(checkButton(view.container, i18n.t("bundleActions.model"))).toBeUndefined();
-    expect(checkButton(view.container, i18n.t("zenModels.toolProbe"))).toBeUndefined();
-    expect(checkButton(view.container, i18n.t("zenModels.imageProbe"))).toBeUndefined();
-    expect(checkButton(view.container, i18n.t("bundleActions.network"))).toBeDefined();
+    expect(checkButton(view.container, i18n.t("upstreamChecks.modelTitle"))).toBeUndefined();
+    expect(checkButton(view.container, i18n.t("upstreamChecks.toolsTitle"))).toBeUndefined();
+    expect(checkButton(view.container, i18n.t("upstreamChecks.imagesTitle"))).toBeUndefined();
+    expect(checkButton(view.container, i18n.t("upstreamChecks.networkTitle"))).toBeDefined();
     expect(mocks.test).not.toHaveBeenCalled();
     codex.runtime!.testModel = "big-pickle";
     await view.render({ saved });
-    expect(checkButton(view.container, i18n.t("bundleActions.model"))).toBeDefined();
+    expect(checkButton(view.container, i18n.t("upstreamChecks.modelTitle"))).toBeDefined();
   } finally { await view.close(); }
 });
 
 it.each([
-  ["bundleActions.model", undefined, 200],
-  ["zenModels.imageProbe", "images", 200],
-  ["zenModels.toolProbe", "tools", 429],
+  ["upstreamChecks.modelTitle", undefined, 200],
+  ["upstreamChecks.imagesTitle", "images", 200],
+  ["upstreamChecks.toolsTitle", "tools", 429],
 ] as const)("reloads Zen observations without a forced upstream refresh after %s", async (label, kind, httpStatus) => {
   const view = await mount({ initial: "big-pickle", saved: savedBundle() });
   try {
@@ -117,17 +117,17 @@ it("does not refresh Zen for connectivity checks, empty results, other families 
   const view = await mount({ saved: savedBundle() });
   try {
     mocks.network.mockResolvedValue({ success: true });
-    await act(async () => checkButton(view.container, i18n.t("bundleActions.network")).click());
+    await act(async () => checkButton(view.container, i18n.t("upstreamChecks.networkTitle")).click());
     mocks.test.mockResolvedValueOnce(null).mockResolvedValue({ success: true });
-    await act(async () => checkButton(view.container, i18n.t("zenModels.toolProbe")).click());
+    await act(async () => checkButton(view.container, i18n.t("upstreamChecks.toolsTitle")).click());
     await view.render({ saved: savedBundle("openai_api_key") });
-    await act(async () => checkButton(view.container, i18n.t("bundleActions.model")).click());
+    await act(async () => checkButton(view.container, i18n.t("upstreamChecks.modelTitle")).click());
     await view.render({ saved: savedBundle() });
     let finish!: () => void;
     mocks.test.mockImplementationOnce(() => new Promise((resolve) => {
       finish = () => resolve({ success: true });
     }));
-    await act(async () => checkButton(view.container, i18n.t("zenModels.imageProbe")).click());
+    await act(async () => checkButton(view.container, i18n.t("upstreamChecks.imagesTitle")).click());
     await view.render({});
     expect(mocks.test.mock.lastCall?.[3].aborted).toBe(true);
     await act(async () => finish());

@@ -72,6 +72,21 @@
     "automatic": "自动生成",
     "seats": "已出租 {{count}} 个车位"
   },
+  "upstreamChecks": {
+    "intro": "由本机 Client 使用已保存的供应商配置直接请求上游，不经过 Router 和 Share。与 Share 测试对照，可判断故障出在上游还是转发链路。",
+    "dirty": "使用上次保存的配置，本次未保存的修改不参与测试。",
+    "scope": "Client → 上游",
+    "run": "运行",
+    "unsupported": "{{app}} 接口暂不支持上游诊断。",
+    "networkTitle": "网络连通性",
+    "networkDesc": "只确认能连到上游地址并收到 HTTP 响应，不验证 Key、额度和模型。不消耗额度。",
+    "modelTitle": "模型调用",
+    "modelDesc": "用测试模型发起一次真实请求，验证 Key、额度和模型是否可用。可能消耗额度，结果会更新 Share 卡片的实时健康状态。",
+    "imagesTitle": "图片输入",
+    "imagesDesc": "发送两张合成色卡。成功后 10 分钟内允许此模型接收内嵌 PNG 和工具结果图片。可能消耗额度。",
+    "toolsTitle": "工具往返",
+    "toolsDesc": "验证工具调用及结果回传，最多发送两次模型请求。可能消耗额度。"
+  },
   "connection": {
     "visibilityPublic": "公开",
     "visibilityPrivate": "私有",

@@ -72,6 +72,21 @@
     "automatic": "Generated automatically",
     "seats": "{{count}} rented seats"
   },
+  "upstreamChecks": {
+    "intro": "This Client calls the upstream directly with the saved provider configuration, bypassing Router and the Share. Compare it with the Share test to tell upstream faults from forwarding faults.",
+    "dirty": "Uses the last saved configuration. Unsaved changes are not tested.",
+    "scope": "Client → upstream",
+    "run": "Run",
+    "unsupported": "Upstream diagnostics are not available for {{app}}.",
+    "networkTitle": "Network reachability",
+    "networkDesc": "Confirms the upstream address returns an HTTP response. Does not check the key, quota or model. Uses no quota.",
+    "modelTitle": "Model call",
+    "modelDesc": "Sends one real request with the test model to check the key, quota and model. May use quota. The result updates the Share card's live health status.",
+    "imagesTitle": "Image input",
+    "imagesDesc": "Sends two synthetic color swatches. On success, this model accepts inline PNG and tool-result images for 10 minutes. May use quota.",
+    "toolsTitle": "Tool round trip",
+    "toolsDesc": "Checks a tool call and its returned result, sending at most two model requests. May use quota."
+  },
   "connection": {
     "visibilityPublic": "Public",
     "visibilityPrivate": "Private",

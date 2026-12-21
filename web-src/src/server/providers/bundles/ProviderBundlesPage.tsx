@@ -1,4 +1,5 @@
 import { SavedChecks } from "./SavedChecks";
+import type { CoreProviderApp } from "@/server/providerRegistry";
 import { Dialog,DialogContent,DialogTitle,DialogHeader,DialogDescription,DialogClose } from "@/components/ui/dialog";
 import { ShareConnectionDialog } from "@/components/ShareConnectionDialog";
 import { canConnect } from "@/lib/shareConnection";
@@ -119,9 +120,11 @@ export function ProviderBundlesPage({
   );
   const active = bundles.find((item) => item.id === dialog?.id);
   const connection = active && shareForBundle(sharesQuery.data, active.id);
-  const checks = active && (
-    <SavedChecks key={active.id + ":" + active.revision} bundle={active} dirty={false} />
-  );
+  const upstreamChecks = (app?: CoreProviderApp) =>
+    active && (
+      <SavedChecks key={active.id + ":" + active.revision} bundle={active} dirty={false} app={app} />
+    );
+  const checks = upstreamChecks();
   const [awaitingBundle, setAwaitingBundle] = useState<string>();
   const accountsQuery = useManagedAccountsQuery();
   const [editing, setEditing] = useState<BundleEditorRequest | null>(null);
@@ -496,7 +499,7 @@ export function ProviderBundlesPage({
             key={active.id + ":" + active.revision + ":" + connection.id}
             share={connection}
             bundle={active}
-            diagnostics={checks}
+            diagnostics={upstreamChecks}
             diagnose={dialog?.diagnose}
             close={() => setDialog(undefined)}
           />

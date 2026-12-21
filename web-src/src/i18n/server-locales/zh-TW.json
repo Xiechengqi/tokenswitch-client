@@ -72,6 +72,21 @@
     "automatic": "自動產生",
     "seats": "已出租 {{count}} 個座位"
   },
+  "upstreamChecks": {
+    "intro": "由本機 Client 使用已儲存的供應商設定直接請求上游，不經過 Router 和 Share。與 Share 測試對照，可判斷故障出在上游還是轉發鏈路。",
+    "dirty": "使用上次儲存的設定，本次未儲存的修改不參與測試。",
+    "scope": "Client → 上游",
+    "run": "執行",
+    "unsupported": "{{app}} 介面暫不支援上游診斷。",
+    "networkTitle": "網路連通性",
+    "networkDesc": "只確認能連到上游位址並收到 HTTP 回應，不驗證 Key、額度和模型。不消耗額度。",
+    "modelTitle": "模型呼叫",
+    "modelDesc": "用測試模型發起一次真實請求，驗證 Key、額度和模型是否可用。可能消耗額度，結果會更新 Share 卡片的即時健康狀態。",
+    "imagesTitle": "圖片輸入",
+    "imagesDesc": "傳送兩張合成色卡。成功後 10 分鐘內允許此模型接收內嵌 PNG 和工具結果圖片。可能消耗額度。",
+    "toolsTitle": "工具往返",
+    "toolsDesc": "驗證工具呼叫及結果回傳，最多傳送兩次模型請求。可能消耗額度。"
+  },
   "connection": {
     "visibilityPublic": "公開",
     "visibilityPrivate": "私有",
