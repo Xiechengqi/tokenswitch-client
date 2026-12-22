@@ -104,16 +104,18 @@ pub(crate) fn signed_share_request(
     headers
 }
 
+/// Use the same API routes and ingress middleware for HTTP and WebSocket fixtures.
+pub(crate) fn fixture_app_router(state: &crate::state::ServerState) -> axum::Router {
+    crate::api::app_router(state.clone())
+}
+
 pub(crate) async fn send_fixture_request(
     state: &crate::state::ServerState,
     request: axum::http::Request<axum::body::Body>,
 ) -> axum::response::Response {
     use tower::ServiceExt;
 
-    crate::api::app_router(state.clone())
-        .oneshot(request)
-        .await
-        .unwrap()
+    fixture_app_router(state).oneshot(request).await.unwrap()
 }
 
 pub(crate) async fn record_share_router_capabilities(
