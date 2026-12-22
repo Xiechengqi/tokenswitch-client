@@ -1097,6 +1097,19 @@ impl Default for ResponsesSseInspector {
 }
 
 impl ResponsesSseInspector {
+    /// An image arrives as one Base64 field, often split over many HTTP reads.
+    /// Allow its encoded size in addition to the normal event metadata. The
+    /// transport still applies the process event ceiling and the forwarder
+    /// accounts for retained bytes against the request's memory budget.
+    pub(super) fn with_image_output(mut self) -> Self {
+        debug_assert!(!self.started);
+        self.transport = ResponsesTransportDecoder::new(
+            MAX_SEMANTIC_PENDING_BYTES + super::codex_hosted_images::MAX_ENCODED_IMAGE_OUTPUT_BYTES,
+            MAX_SEMANTIC_EVENT_BYTES,
+        );
+        self
+    }
+
     pub(super) fn set_timing(&mut self, timing: Option<super::request_timing::ForwardTiming>) {
         self.timing = timing;
     }
@@ -2427,6 +2440,26 @@ mod tests {
                 .unwrap(),
             vec![SemanticObservation::SuccessTerminal]
         );
+    }
+
+    #[test]
+    fn codex_image_output_accepts_a_fragmented_sse_line_without_raising_text_limits() {
+        let data = format!(
+            "data: {{\"type\":\"response.output_item.done\",\"item\":{{\"type\":\"image_generation_call\",\"result\":\"{}\"}}}}",
+            "A".repeat(MAX_SEMANTIC_PENDING_BYTES)
+        );
+        let mut text = ResponsesSseInspector::default();
+        assert!(text.push(data.as_bytes()).unwrap_err().is_capacity());
+
+        let mut images = ResponsesSseInspector::default().with_image_output();
+        for chunk in data.as_bytes().chunks(16 * 1024) {
+            assert!(images.push_normalized(chunk).unwrap().normalized.is_empty());
+        }
+        assert_eq!(images.retained_transport_bytes(), data.len());
+        let batch = images.push_normalized(b"\r\n\r\n").unwrap();
+        assert!(batch.normalized.len() > MAX_SEMANTIC_PENDING_BYTES);
+        assert_eq!(images.retained_transport_bytes(), 0);
+        assert!(images.finish().unwrap_err().is_missing_terminal());
     }
 
     #[test]

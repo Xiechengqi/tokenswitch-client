@@ -305,7 +305,8 @@ OpenAI OAuth 上游最终会删除不支持的 `previous_response_id`。Share �
 - `response.completed` 若显式携带 `response.status`，其值必须为 `completed`；`incomplete`、其他状态及非字符串值均为矛盾终态，在 JSON/SSE 语义提交前按协议错误拒绝。缺少 status 的既有兼容响应仍按完成事件处理；直接分类器也不会把显式矛盾状态判成成功。
 - 同一已解码上游批次内，终态后最多接受一个可选 `[DONE]`；重复结束标记会在转发或非流聚合前判为协议错误，不把两个 `[DONE]` 都传给下游。流式转发在确认终态后主动结束并取消上游 body，因此此检查不宣称观察到随后才到达的批次，也不要求上游必须发送 `[DONE]`。官方 OpenAI Docs 的 [Responses streaming 指南](https://developers.openai.com/api/docs/guides/streaming-responses) 以 `response.completed` 作为成功完成事件；`[DONE]` 是此处的兼容性尾标记，不是成功依据。
 - 同一已解码上游批次内，`response.completed` 等首个终态之后若又出现完成、失败、不完整或错误帧，流式检查和非流聚合均按本地协议错误失败；不会把先成功后失败的矛盾批次记为成功。普通后置 JSON 与单个可选 `[DONE]` 仍沿用既有处理。流式转发可能在首批终态后取消上游 body，因此此门槛只承诺已解码批次内的一致性，不声称能观察后续网络批次；离线反例也不能证明真实订阅账号权益。
-- 首事件 timeout 是每次实际上游尝试从发送请求之前开始的一次绝对预算，HTTP headers、lifecycle 和 liveness 都不重置；首个业务/终态事件之后才切换到 business-idle 预算。OAuth refresh 属于请求准备，使用独立 30 秒有界 singleflight，不消耗首事件预算；原账号首次 401 强刷后重放时会为这次新尝试创建一份完整的新预算，但仍不得更换账号或 Provider。SSE 未完成事件和完整事件分别受 2 MiB 与 128 MiB 上限约束，Dedicated Images 继续使用自身更严格的累计上限。
+- 首事件 timeout 是每次实际上游尝试从发送请求之前开始的一次绝对预算，HTTP headers、lifecycle 和 liveness 都不重置。首个业务或终态事件之后才切换到 business-idle 预算。OAuth refresh 属于请求准备，使用独立 30 秒有界 singleflight，不消耗首事件预算。原账号首次 401 强刷后重放时会为这次新尝试创建一份完整的新预算，但仍不得更换账号或 Provider。
+- 普通 Responses SSE 未收完的事件最多缓冲 2 MiB，完整事件上限为 128 MiB。Codex 对话生图在接收原生图片响应或兼容生图驱动的 HTTP 响应时，额外允许缓冲 32 MiB 图片经 Base64 编码后的数据。缓冲仍受进程事件上限和请求内存预算约束。兼容对话生图单张图片解码后最多 20 MiB。专用 Images 接口沿用独立的累计上限。
 - 普通文本 SSE 只在首个业务或终态事件已经提交后启动 `: keepalive`，默认 15 秒；首包前不发 comment。心跳有独立下游时钟，不推进上游 first-event/idle deadline，因而不会把真实上游静默伪装成健康流。`TOKENSWITCH_CODEX_RESPONSES_KEEPALIVE_MS=0` 可关闭，非零值限制为 5 到 60 秒。
 - `TOKENSWITCH_CODEX_RESPONSES_SSE_NORMALIZER_ENABLED=0` 仅用于事故回滚，默认必须开启。`TOKENSWITCH_OUTBOUND_HTTP2_KEEPALIVE_ENABLED=1` 可实验性启用活动 HTTP/2 连接的协议级 PING，默认关闭；interval/timeout 默认 45/20 秒并分别限制为 10..300 秒与 5..60 秒。它不替代 Responses 业务首事件、idle 和 terminal 判定。
 - Images generation/edit 使用固定 Codex bridge、身份头和 body 上限；401 重放后仍返回原始上游错误 body，不用另一个账号掩盖错误。
@@ -436,6 +437,8 @@ Codex CLI 0.177.4 使用自定义 Share 密钥访问 Astra 或 Sol 时可能走 
 4. Responses 客户端收到标准图片输出和文本提示，Chat Completions 通过图片字段接收。CLI 的本地保存行为取决于版本。兼容生图可由本人通过 Router 的 Share 图片记录下载原图。临时文件按 Share、调用者、请求编号隔离，最长保留 1 小时。与现有临时图片共用 128 项、256 MiB 的容量上限，可能提前淘汰。下载不触发新推理或扣费。
 
 在 Router 的「Share → 连接 → 对话生图（自动）」里选择「Codex CLI · Responses Lite」，填入实际的聊天模型和推理强度。点击测试并确认后才会计费。打开「图片」查看本次请求的实际协议、执行方式、对话模型和驱动。测试成功表示该次 HTTP 调用收到了完整图片，WebSocket 需单独验证。
+
+对话返回 HTTP 200 时，仍需核对 `image_generation_call.status` 和 Share 图片记录。兼容生图失败时，按请求编号查看 Client 日志。驱动响应聚合失败的计数见 `tokenswitch_responses_sse_transport_total{surface="codex_chat_image"}`，其中 `aggregate_too_large` 表示超出事件或聚合容量，`memory_capacity` 表示请求内存不足，`missing_terminal` 表示未收到终态。这些计数按进程汇总。缺少有效回执时可能已按保守估算扣除 Share 额度，重试前请先核对用量。
 
 设 `TOKENSWITCH_CODEX_CHAT_IMAGE_BRIDGE=0` 可关闭兼容路径，原生路径保持原有验证条件。设 `TOKENSWITCH_CODEX_CHAT_IMAGE_STORAGE=0` 可关闭临时副本写入和读取。两项均在 Client 生效。
 

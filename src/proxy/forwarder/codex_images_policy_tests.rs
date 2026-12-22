@@ -18,13 +18,14 @@ async fn codex_images_policy_upstream(
     status: StatusCode,
     payload: String,
 ) -> CodexImagesPolicyUpstream {
-    codex_images_policy_upstream_rejecting_token(status, payload, None).await
+    codex_images_policy_fixture(status, payload, None, None).await
 }
 
-async fn codex_images_policy_upstream_rejecting_token(
+async fn codex_images_policy_fixture(
     status: StatusCode,
     payload: String,
     rejected_token: Option<String>,
+    driver_response: Option<Bytes>,
 ) -> CodexImagesPolicyUpstream {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -35,6 +36,7 @@ async fn codex_images_policy_upstream_rejecting_token(
             let shared = shared.clone();
             let payload = payload.clone();
             let rejected_token = rejected_token.clone();
+            let driver_response = driver_response.clone();
             async move {
                 let rejected = rejected_token.as_deref().is_some_and(|token| {
                     headers
@@ -42,7 +44,8 @@ async fn codex_images_policy_upstream_rejecting_token(
                         .and_then(|value| value.to_str().ok())
                         == Some(token)
                 });
-                let payload = if payload == "bridge_fixture" && !shared.lock().unwrap().is_empty() {
+                let is_driver = payload == "bridge_fixture" && !shared.lock().unwrap().is_empty();
+                let payload = if is_driver {
                     codex_images_policy_response()
                 } else if payload == "bridge_fixture" {
                     let model = serde_json::from_slice::<Value>(&body).unwrap()["model"]
@@ -62,6 +65,20 @@ async fn codex_images_policy_upstream_rejecting_token(
                     return Response::builder()
                         .status(StatusCode::UNAUTHORIZED)
                         .body(Body::from("unauthorized"))
+                        .unwrap();
+                }
+                if let Some(bytes) = driver_response.filter(|_| is_driver) {
+                    let frames = futures_util::stream::unfold(bytes, |mut rest| async move {
+                        if rest.is_empty() {
+                            return None;
+                        }
+                        let frame = rest.split_to(rest.len().min(16 * 1024));
+                        Some((Ok::<_, std::convert::Infallible>(frame), rest))
+                    });
+                    return Response::builder()
+                        .status(status)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(frames))
                         .unwrap();
                 }
                 Response::builder()
@@ -356,10 +373,11 @@ async fn codex_images_policy_direct_401_refreshes_once_without_changing_path_or_
         json!({"type":"image_generation.completed",
         "b64_json":CODEX_IMAGES_POLICY_PNG,"output_format":"png"})
     );
-    let upstream = codex_images_policy_upstream_rejecting_token(
+    let upstream = codex_images_policy_fixture(
         StatusCode::OK,
         payload,
         Some(format!("Bearer {name}-access-token")),
+        None,
     )
     .await;
     let (state, mut execution) = codex_bridge_test_context(name, upstream.endpoint.clone()).await;
@@ -1918,6 +1936,111 @@ async fn codex_chat_bridge_lite_executes_one_paid_stage_without_exposing_private
         assert!(captures[1].body.get("max_tool_calls").is_none());
         upstream.task.abort();
     }
+}
+
+#[tokio::test]
+async fn codex_chat_bridge_lite_accepts_fragmented_large_image_and_settles_once() {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+
+    // A valid 1024x1024 PNG whose Base64 spans the text decoder's 2 MiB cutoff.
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(
+        &mut png,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    )
+    .write_image(
+        &vec![255; 1024 * 1024 * 2],
+        1024,
+        1024,
+        image::ExtendedColorType::La8,
+    )
+    .unwrap();
+    let encoded = STANDARD.encode(&png);
+    assert!(encoded.len() > 2 * 1024 * 1024);
+    let item = json!({"type":"image_generation_call","id":"ig_large","status":"completed",
+        "output_format":"png","result":encoded});
+    let driver = [
+        json!({"type":"response.created","response":{"id":"resp_large","status":"in_progress"}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":{"id":"resp_large","status":"completed",
+            "output":[item],"usage":{"input_tokens":3,"output_tokens":5,"total_tokens":8}}}),
+    ]
+    .into_iter()
+    .map(|event| format!("data: {event}\n\n"))
+    .collect::<String>();
+    let upstream = codex_images_policy_fixture(
+        StatusCode::OK,
+        "bridge_fixture".into(),
+        None,
+        Some(Bytes::from(driver)),
+    )
+    .await;
+    let state = codex_hosted_image_share(
+        "bridge-large",
+        upstream.endpoint.clone(),
+        HostedImageAccess::AutoInject,
+    )
+    .await;
+    let body = json!({"model":"gpt-6.3-astra","reasoning":{"effort":"max"},"stream":true,
+        "input":[{"role":"user","content":"draw a blue moon"}]});
+    let response = codex_hosted_image_request(&state, "/v1/responses", body, true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let wire = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    let wire = std::str::from_utf8(&wire).unwrap();
+    let log = state.usage.read().await.logs.last().unwrap().clone();
+    let summary = log.resolved_image_summary().unwrap();
+    assert_eq!(summary.status, "completed", "{summary:?}");
+    assert_eq!(summary.output_count, Some(1));
+    assert!(wire.contains(&encoded));
+    assert!(!wire.contains("tokenswitch_generate_image"));
+    let synced = crate::state::share_request_log_entry(&state, &log)
+        .await
+        .unwrap();
+    assert_eq!(synced.image_summary.unwrap().download_available, Some(true));
+    let path = format!("/v1/images/files/chat-{}", log.request_id);
+    let mut download = axum::http::Request::get(&path);
+    download.headers_mut().unwrap().extend(signed_share_request(
+        "codex-image-fixture-control",
+        "codex-image-fixture",
+        "hosted-image-share",
+        "hosted-image",
+        "image-owner@example.test",
+        "GET",
+        &path,
+        b"",
+    ));
+    let file = send_fixture_request(&state, download.body(Body::empty()).unwrap()).await;
+    assert_eq!(file.status(), StatusCode::OK);
+    let data = axum::body::to_bytes(file.into_body(), png.len())
+        .await
+        .unwrap();
+    assert!(data.as_ref() == png.as_slice());
+    let report = state
+        .value_quota_breakdown("hosted-image-share", "image-owner@example.test")
+        .await
+        .unwrap();
+    // Astra has 12 text tokens. Sol has 8 text tokens and one image.
+    let rows = report["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (model, amount) in [
+        ("gpt-6.3-astra", "12000000"),
+        ("gpt-6.2-sol", "180008000000"),
+    ] {
+        let row = rows.iter().find(|row| row["model"] == model).unwrap();
+        assert_eq!(row["attempts"], 1);
+        assert_eq!(row["confirmedPicos"], amount);
+        assert_eq!(row["conservativePicos"], "0");
+    }
+    assert_eq!(report["status"]["usedPicos"], "180020000000");
+    let captures = upstream.captures.lock().unwrap();
+    assert_eq!(captures.len(), 2);
+    assert_eq!(captures[0].body["model"], "gpt-6.3-astra");
+    assert_eq!(captures[1].body["model"], "gpt-6.2-sol");
+    upstream.task.abort();
 }
 
 // Opt-in offline smoke test. The CLI is given a clean home and a fake API

@@ -397,9 +397,17 @@ impl Bridge {
             None,
             None,
             memory,
+            ResponsesSseInspector::default().with_image_output(),
         )
         .await
-        .map_err(|_| ProxyError::bad_gateway("Incomplete image stage"))?;
+        .map_err(|failure| {
+            // Only record bounded failure classes, never provider bodies or image data.
+            crate::metrics::record_responses_sse_transport(
+                "codex_chat_image",
+                failure.stream_status,
+            );
+            failure.error
+        })?;
         child.stream_status = Some(agg.stream_status.into());
         let doc = &agg.response;
         let mut observer = value_pricing::ResourceUsageObserver::default();

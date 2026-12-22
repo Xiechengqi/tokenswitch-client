@@ -5469,6 +5469,13 @@ async fn forward_with_attempt_inner(
         {
             let timeout = execution.request_timeout();
             let first = execution.stream_first_byte_timeout();
+            // Native Chat Completions with an image tool uses this buffered
+            // Responses path even when no image heartbeat is needed.
+            let inspector = if codex_hosted_image_scope.is_some() {
+                ResponsesSseInspector::default().with_image_output()
+            } else {
+                ResponsesSseInspector::default()
+            };
             let result = if !request_context.is_health_check && openai_drain::enabled() {
                 let memory = attempt_context.request_memory().cloned();
                 let (response, result, leases) = Box::pin(openai_drain::Buffered::run(
@@ -5489,6 +5496,7 @@ async fn forward_with_attempt_inner(
                             stream_first_event_deadline,
                             first,
                             memory.as_ref(),
+                            inspector,
                         )
                         .await;
                         (upstream, result)
@@ -5518,6 +5526,7 @@ async fn forward_with_attempt_inner(
                     stream_first_event_deadline,
                     first,
                     attempt_context.request_memory(),
+                    inspector,
                 )
                 .await
             };
@@ -5872,10 +5881,15 @@ async fn forward_with_attempt_inner(
                 ResponsesEventVisibility::Unfiltered
             };
             let mut responses_semantics = inspect_responses_semantics.then(|| {
-                ResponsesSseInspector::with_repeat_guard_and_visibility(
+                let inspector = ResponsesSseInspector::with_repeat_guard_and_visibility(
                     stored.provider_type == ProviderType::GrokOAuth,
                     responses_event_visibility,
-                )
+                );
+                if responses_image_transport && execution.driver_is("oauth.openai_codex") {
+                    inspector.with_image_output()
+                } else {
+                    inspector
+                }
             });
             if let Some(inspector) = &mut responses_semantics {
                 inspector.client_video = client_video.take();
@@ -33309,6 +33323,7 @@ fn responses_image_json_heartbeat_response(args: ResponsesImageJsonHeartbeatArgs
             first_event_deadline,
             first_event_timeout,
             request_memory.as_ref(),
+            ResponsesSseInspector::default().with_image_output(),
         );
         tokio::pin!(aggregation);
         let mut keepalive = tokio::time::interval_at(
@@ -33777,10 +33792,10 @@ async fn aggregate_openai_responses_upstream(
     mut first_event_deadline: Option<tokio::time::Instant>,
     first_event_timeout: Option<Duration>,
     request_memory: Option<&RequestMemoryBudget>,
+    mut semantics: ResponsesSseInspector,
 ) -> Result<BudgetedOpenAiResponsesAggregation, OpenAiResponsesAggregationFailure> {
     let overall_deadline = tokio::time::Instant::now() + timeout;
     let mut aggregator = ResponsesSseAggregator::new();
-    let mut semantics = ResponsesSseInspector::default();
     semantics.check_empty = true;
     semantics.set_timing(request_memory.and_then(RequestMemoryBudget::timing));
     let mut usage = StreamUsageAccumulator::new(InputTokenSemantics::Inclusive);
@@ -58352,7 +58367,11 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
 
     #[tokio::test]
     async fn codex_images_liveness_does_not_extend_business_idle_timeout() {
-        let upstream = spawn_test_streaming_codex_images_upstream(
+        // The fixture logs usage after receiving headers. Start the upstream
+        // timers only once the client is ready to read the first image event.
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let upstream = spawn_test_codex_images_protocol_upstream(
+            Some("text/event-stream"),
             vec![
                 (
                     Duration::ZERO,
@@ -58374,6 +58393,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
                 ),
             ],
             false,
+            Some(release.clone()),
         )
         .await;
         let (state, execution) = codex_bridge_test_context(
@@ -58398,6 +58418,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         .await;
         let mut body = Body::from_stream(codex_images_response_stream(args)).into_data_stream();
         assert_eq!(body.next().await.unwrap().unwrap(), b": connected\n\n"[..]);
+        release.notify_one();
 
         let failure = tokio::time::timeout(Duration::from_millis(500), body.next())
             .await

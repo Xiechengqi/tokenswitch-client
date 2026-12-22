@@ -67,6 +67,7 @@ impl PendingSseEvent {
 #[derive(Debug)]
 pub(crate) struct SseEventDecoder {
     pending: Vec<u8>,
+    scan_from: usize,
     event: PendingSseEvent,
     max_pending_bytes: usize,
     max_event_bytes: usize,
@@ -81,6 +82,7 @@ impl SseEventDecoder {
         let max_pending_bytes = max_pending_bytes.max(1);
         Self {
             pending: Vec::new(),
+            scan_from: 0,
             event: PendingSseEvent::default(),
             max_pending_bytes,
             max_event_bytes: max_event_bytes.max(max_pending_bytes),
@@ -105,9 +107,12 @@ impl SseEventDecoder {
         // A CR on an empty line already dispatches the event. If an LF arrives
         // later it has no fields to dispatch. Keep waiting on nonempty lines so
         // a split CRLF still counts both bytes toward the event limit.
-        while let Some((line_end, delimiter_len)) =
-            next_line_boundary(&self.pending, finish || self.pending.as_slice() == b"\r")
-        {
+        while let Some((offset, delimiter_len)) = next_line_boundary(
+            &self.pending[self.scan_from..],
+            finish || self.pending.as_slice() == b"\r",
+        ) {
+            let line_end = self.scan_from + offset;
+            self.scan_from = 0;
             let line = self.pending[..line_end].to_vec();
             self.pending.drain(..line_end + delimiter_len);
             self.process_line(&line, delimiter_len, &mut events)?;
@@ -115,11 +120,18 @@ impl SseEventDecoder {
 
         if finish && !self.pending.is_empty() {
             let line = std::mem::take(&mut self.pending);
+            self.scan_from = 0;
             // Treat an EOF-terminated line as if it had the minimum one-byte
             // line ending so the complete-event bound is identical whether
             // or not the producer wrote a trailing newline.
             self.process_line(&line, 1, &mut events)?;
         }
+        // Resume at the new bytes of a fragmented line. A trailing CR may
+        // still be the first half of CRLF, so inspect it again next time.
+        self.scan_from = self
+            .pending
+            .len()
+            .saturating_sub(usize::from(self.pending.last() == Some(&b'\r')));
         if finish {
             self.dispatch(&mut events);
         } else {
@@ -420,6 +432,17 @@ mod tests {
         assert!(!events[1].has_data);
         assert_eq!(events[1].id.as_deref(), Some("1"));
         assert_eq!(events[1].retry, None);
+    }
+
+    #[test]
+    fn invalid_unterminated_line_does_not_leave_a_stale_cursor() {
+        let mut decoder = SseEventDecoder::new(64);
+        assert!(decoder.push(b"data: \xff").unwrap().is_empty());
+        assert!(matches!(
+            decoder.finish(),
+            Err(SseDecodeError::InvalidUtf8(_))
+        ));
+        assert!(decoder.finish().unwrap().is_empty());
     }
 
     #[test]
