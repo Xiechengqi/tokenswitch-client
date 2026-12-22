@@ -55,6 +55,8 @@ def main():
         env = os.environ.copy()
         env.pop("TOKENSWITCH_OUTBOUND_PROXY", None)
         env["TOKENSWITCH_PROCESS_MEMORY_BUDGET_MB"] = "0"
+        # The signed Share fixture needs the capability ledger in its temporary DB.
+        env["TOKENSWITCH_CLIENT_SQLITE_AUTHORITY"] = "1"
         env.update(TOKENSWITCH_CODEX_PROBE_INPUT_DIR=directory,
                    TOKENSWITCH_CODEX_PROBE_OUTPUT=str(output),
                    TOKENSWITCH_CODEX_PROBE_SAMPLES=str(args.samples))

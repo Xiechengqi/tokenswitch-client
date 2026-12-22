@@ -649,7 +649,18 @@ export type ProviderCredentialPatch =
 export type ProviderCredentialPatches = Record<string, ProviderCredentialPatch>;
 
 export type CodexProbeMode = "images" | "images-bridge" | "chat";
+export interface CodexImageHistory {
+  requestId: string;
+  time: number;
+  http: number;
+  mode: CodexProbeMode;
+  model?: string;
+  imageModel?: string;
+  status: string;
+}
+type ImageVerification = { state?: "supported" | "unsupported" | "unknown" | null; remainingMs?: number | null };
 export interface CodexImageModels {
+  verification?: Record<string, { http: ImageVerification; ws: ImageVerification }>;
   models: string[];
   preferred?: string | null;
 }
@@ -678,6 +689,9 @@ export interface CodexImageTest {
 }
 
 export const providersApi = {
+  codexImageHistory(providerId: string, expectedRevision?: number): Promise<{ history: CodexImageHistory[] }> {
+    return invokeCommand("get_codex_image_models", { providerId, expectedRevision, historyOnly: true }, { cache: "no-store" });
+  },
   codexImageModels(providerId: string, expectedRevision: number | undefined, forceRefresh: boolean, signal: AbortSignal): Promise<CodexImageModels> {
     return invokeCommand("get_codex_image_models", { providerId, expectedRevision, forceRefresh }, { cache: "no-store", signal });
   },

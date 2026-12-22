@@ -3873,9 +3873,9 @@ async fn forward_with_attempt_inner(
             }
             refresh_execution_managed_account_if_needed(&state, &execution).await?;
             let accounts = accounts_snapshot_for_execution_auth(&state, &execution).await?;
-            if execution.driver_is("oauth.openai_codex")
-                && state.share_uses_codex_tool_billing(&request_context).await
-            {
+            let billed_codex_tools = execution.driver_is("oauth.openai_codex")
+                && state.share_uses_codex_tool_billing(&request_context).await;
+            if billed_codex_tools {
                 adapter_request.body = codex_billed_tool_body(&adapter_request.body)?;
             }
             if execution.driver_is("oauth.openai_codex")
@@ -3884,8 +3884,16 @@ async fn forward_with_attempt_inner(
                     ProxyRoute::CodexResponses | ProxyRoute::CodexChatCompletions
                 )
             {
-                let auto = route == ProxyRoute::CodexChatCompletions
-                    && value_metering
+                let test = attempt_context.provider_test
+                    || request_context
+                        .request_id
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("req_image_test_"));
+                let auto = value_metering
+                    && (billed_codex_tools || test)
+                    && client_video.is_none()
+                    && !codex_request_intent.parent_present
+                    && !codex_previous_response_context_injected
                     && codex_chat_images(&execution.plan) == CodexChatImageMode::Auto
                     && codex_image_tool_strip_policy(&stored) != CodexImageToolStripPolicy::Always;
                 if auto
@@ -3913,36 +3921,40 @@ async fn forward_with_attempt_inner(
                         now,
                     )?;
                     let explicit = super::codex_hosted_images::requested(&image_body);
-                    if auto && !codex_responses_lite && codex_hosted_image_scope.is_none() {
-                        codex_hosted_image_scope = super::codex_hosted_images::auto_inject(
+                    if auto && !explicit && !codex_responses_lite && !codex_responses_lite_requested
+                    {
+                        match super::codex_hosted_images::auto_inject(
                             &state,
                             &execution,
                             &accounts,
                             &request_context,
                             &mut image_body,
-                            now,
+                            CodexImageOperation::HostedHttp,
                         )
-                        .await;
-                        if codex_hosted_image_scope.is_some() {
-                            adapter_request.body = super::codex_hosted_images::encode(&image_body)?;
+                        .await
+                        {
+                            Ok((scope, _)) => {
+                                codex_hosted_image_scope = Some(scope);
+                                adapter_request.body =
+                                    super::codex_hosted_images::encode(&image_body)?;
+                            }
+                            Err(reason) if test => {
+                                request_context.image_summary =
+                                    Some(ImageSummary::skipped_test(&image_body, reason));
+                            }
+                            Err(_) => {}
                         }
                     }
                     if explicit || codex_hosted_image_scope.is_some() {
-                        request_context.image_summary = ImageSummary::request(
-                            &image_body,
-                            "http",
-                            !explicit,
-                            attempt_context.provider_test
-                                || request_context
-                                    .request_id
-                                    .as_deref()
-                                    .is_some_and(|s| s.starts_with("req_image_test_")),
-                        );
+                        request_context.image_summary =
+                            ImageSummary::request(&image_body, "http", !explicit, test);
                     }
                 }
             }
-            if route == ProxyRoute::CodexChatCompletions
-                && execution.driver_is("oauth.openai_codex")
+            if matches!(
+                route,
+                ProxyRoute::CodexChatCompletions | ProxyRoute::CodexResponses
+            ) && execution.driver_is("oauth.openai_codex")
                 && request_context.share_id.is_some()
                 && request_context
                     .request_id
@@ -3953,6 +3965,7 @@ async fn forward_with_attempt_inner(
                     match request_context
                         .image_summary
                         .as_ref()
+                        .filter(|s| s.reason.is_none())
                         .map(|s| s.trigger.as_str())
                     {
                         Some("auto") => "auto",
@@ -4800,6 +4813,10 @@ async fn forward_with_attempt_inner(
         }
 
         if codex_image_tool_strip_policy(&stored) == CodexImageToolStripPolicy::OnError
+            && !request_context
+                .image_summary
+                .as_ref()
+                .is_some_and(|m| m.trigger == "auto" || m.is_test)
             && execution.driver_is("oauth.openai_codex")
             && matches!(
                 route,
@@ -14398,6 +14415,8 @@ struct ResponsesWebsocketUsageTurn {
     inherited_invalid_control: Option<String>,
     inherited_operations: Vec<crate::domain::sharing::capabilities::ShareOperation>,
     codex_hosted_image_scope: Option<CodexImageScope>,
+    auto_image_patch: Option<super::codex_hosted_images::AutoImagePatch>,
+    auto_image_eligible: bool,
 }
 
 struct WebsocketGenerationFacts {
@@ -14602,7 +14621,13 @@ impl ResponsesWebsocketUsageTurn {
             });
         let sent_model = model.actual_model.clone().or_else(|| model.model.clone());
         let parent_request_id = request_context.request_id.clone();
-        let turn_id = new_audit_correlation_id("turn");
+        // Share exports accept only req_* IDs or UUIDs. A turn is a distinct
+        // inference and must never reuse the handshake request ID.
+        let turn_id = new_audit_correlation_id(if request_context.share_id.is_some() {
+            "req_turn"
+        } else {
+            "turn"
+        });
         request_context.request_id = Some(turn_id.clone());
         request_context.started_at_ms = Some(current_time_ms());
         begin_share_quota_usage(state, stored.app, &mut request_context).await?;
@@ -14720,6 +14745,8 @@ impl ResponsesWebsocketUsageTurn {
             inherited_invalid_control: None,
             inherited_operations: Vec::new(),
             codex_hosted_image_scope: None,
+            auto_image_patch: None,
+            auto_image_eligible: false,
         })
     }
 
@@ -14733,6 +14760,11 @@ impl ResponsesWebsocketUsageTurn {
             self.request_context.operation,
             "ws",
         );
+        if self.auto_image_patch.is_some() {
+            if let Some(summary) = facts.image_summary.as_mut() {
+                summary.trigger = "auto".into();
+            }
+        }
         if self.stored.provider_type == ProviderType::Codex {
             facts.service_tier = openai_key::tier(body);
             facts.resources = crate::domain::usage::value_pricing::public_response_plan(
@@ -14785,7 +14817,9 @@ impl ResponsesWebsocketUsageTurn {
             .checked_add(1)
             .ok_or_else(|| ProxyError::bad_gateway("monetary attempt identity exhausted"))?;
         self.request_context.attempt_count = Some(self.generation_count);
-        if self.stored.provider_type == ProviderType::CodexOAuth && facts.image_summary.is_some() {
+        if self.stored.provider_type == ProviderType::CodexOAuth
+            && (facts.image_summary.is_some() || self.request_context.image_summary.is_some())
+        {
             self.request_context.image_summary = facts.image_summary.clone();
             self.state
                 .update_usage_log(&self.request_id, |log| {
@@ -15482,6 +15516,7 @@ async fn bridge_responses_websocket_inner(
     let mut capability_session_operations = std::collections::BTreeSet::new();
     let mut capability_session_invalid_control = None;
     let mut session_hosted_tools = false;
+    let mut session_image_controls = false;
     let mut codex_session_model = single_upstream_model.clone();
     let mut active_attempt = ForwardAttemptContext {
         timing: timing_slot.clone(),
@@ -15939,6 +15974,10 @@ async fn bridge_responses_websocket_inner(
                         if let Some(raw) = websocket_message_payload(&message) {
                             if let Ok(frame) = serde_json::from_slice::<Value>(raw) {
                                 if let Some(session) = frame.get("session").filter(|_| frame["type"] == "session.update") {
+                                    session_image_controls |= [
+                                        "tools", "tool_choice", "reasoning", "reasoning_effort",
+                                        "max_tool_calls", "parallel_tool_calls",
+                                    ].iter().any(|key| session.get(key).is_some());
                                     let ops = crate::domain::sharing::capability_intent::operations(session, InferenceOperation::Responses);
                                     if matches!(mode, ResponsesWebsocketMode::Codex) && ops.iter().any(crate::domain::usage::value_pricing::codex_tools::billed_operation) {
                                         if state.share_uses_codex_tool_billing(&request_context).await {
@@ -16109,7 +16148,7 @@ async fn bridge_responses_websocket_inner(
                             } else {
                                 None
                             };
-                            let effective_response_body = responses_websocket_http_body(&message)?;
+                            let mut effective_response_body = responses_websocket_http_body(&message)?;
                             if matches!(mode,ResponsesWebsocketMode::OpenAiKey{..}){
                                 if let Err(error)=openai_key::validate_target(&effective_response_body,true,&execution.stored){
                                     if let Some(timing)=timing_slot.get(){timing.finish(TimingResult::Failed);}
@@ -16121,6 +16160,31 @@ async fn bridge_responses_websocket_inner(
                                 stream_idle_timeout=timeouts.idle;
                             }
                             let accounts = state.accounts_snapshot().await;
+                            let auto_image_eligible = billed_turn
+                                && !session_image_controls
+                                && !intent.parent_present
+                                && capability_session_operations.is_empty()
+                                && !original_response_body.as_ref().is_some_and(codex_responses_lite_requested_value)
+                                && !codex_responses_lite_requested_value(&effective_response_body)
+                                && codex_chat_images(&execution.plan) == CodexChatImageMode::Auto
+                                && codex_image_tool_strip_policy(&execution.stored) != CodexImageToolStripPolicy::Always;
+                            let mut auto_image_patch = None;
+                            if auto_image_eligible {
+                                let mut context = request_context.clone();
+                                // The per-turn quota context is initialized only after finalizing
+                                // the frame. Preview the same app binding without starting a turn.
+                                context.quota_app = Some(execution.stored.app);
+                                if let Some(policy) = policy_metadata.clone() {
+                                    apply_codex_policy_metadata(&mut context, policy);
+                                }
+                                if let Ok((_, patch)) = super::codex_hosted_images::auto_inject(
+                                    state, &execution, &accounts, &context,
+                                    &mut effective_response_body, CodexImageOperation::HostedWebSocket,
+                                ).await {
+                                    message = codex_image_tool_frame(message, &effective_response_body)?;
+                                    auto_image_patch = Some(patch);
+                                }
+                            }
                             let image_scope = matches!(mode, ResponsesWebsocketMode::Codex).then(|| {
                                 super::codex_hosted_images::scope(
                                     &execution, &accounts, &effective_response_body, CodexImageOperation::HostedWebSocket,
@@ -16236,6 +16300,8 @@ async fn bridge_responses_websocket_inner(
                             } else {effective_response_body});
                             if let Some(turn) = active_usage_turn.as_mut() {
                                 turn.codex_hosted_image_scope = image_scope;
+                                turn.auto_image_patch = auto_image_patch;
+                                turn.auto_image_eligible = auto_image_eligible;
                             }
                             active_attempt = ForwardAttemptContext { timing: timing_slot.clone(), ..Default::default() };
                             let Some((request_memory, raw_memory)) = incoming_turn_memory.take() else {
@@ -18880,6 +18946,10 @@ fn run_codex_websocket_http_fallback<'a>(
                 intent,
                 client_headers,
                 bounded,
+                active_usage_turn
+                    .as_ref()
+                    .filter(|t| t.auto_image_eligible)
+                    .map(|t| (&t.request_context, t.auto_image_patch.as_ref())),
             )
             .await
             .and_then(|target| {
@@ -20020,6 +20090,7 @@ async fn prepare_codex_http_fallback_target(
         intent,
         &[],
         false,
+        None,
     )
     .await
 }
@@ -20034,7 +20105,19 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
     intent: &super::codex_request_policy::CodexRequestIntent,
     client_headers: &[(String, String)],
     bounded: bool,
+    auto_turn: Option<(
+        &UsageLogContext,
+        Option<&super::codex_hosted_images::AutoImagePatch>,
+    )>,
 ) -> Result<PreparedCodexHttpFallbackTarget, ProxyError> {
+    let mut original;
+    let response_body = if let Some((_, Some(patch))) = auto_turn {
+        original = response_body.clone();
+        patch.restore(&mut original);
+        &original
+    } else {
+        response_body
+    };
     let stored = execution.runtime_stored_view();
     let grok = execution.driver_is("oauth.grok_responses");
     if openai_key::enabled(execution) {
@@ -20188,14 +20271,35 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
             crate::metrics::record_codex_metadata_decision(body_decision.as_str());
             crate::metrics::record_codex_metadata_decision(header_decision.as_str());
         }
+        let mut body: Value = serde_json::from_slice(&adapter_request.body).map_err(|error| {
+            ProxyError::bad_gateway(format!("invalid finalized Codex fallback body: {error}"))
+        })?;
+        let mut auto = false;
+        if let Some((context, _)) = auto_turn.filter(|_| bounded && !responses_lite) {
+            let mut context = context.clone();
+            if let Some(policy) = codex_policy.clone() {
+                apply_codex_policy_metadata(&mut context, policy);
+            }
+            if super::codex_hosted_images::auto_inject(
+                state,
+                execution,
+                &accounts,
+                &context,
+                &mut body,
+                CodexImageOperation::HostedHttp,
+            )
+            .await
+            .is_ok()
+            {
+                adapter_request.body = super::codex_hosted_images::encode(&body)?;
+                auto = true;
+            }
+        }
         super::codex_http::finalize_routing_hint(
             &mut headers,
             &adapter_request.body,
             super::codex_http::routing_hint_enabled(&execution.plan.driver_options),
         );
-        let body: Value = serde_json::from_slice(&adapter_request.body).map_err(|error| {
-            ProxyError::bad_gateway(format!("invalid finalized Codex fallback body: {error}"))
-        })?;
         let scope = super::codex_hosted_images::scope(
             execution,
             &accounts,
@@ -20207,12 +20311,17 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
             &accounts,
             super::codex_hosted_images::now_ms(),
         )?;
-        let facts = WebsocketGenerationFacts::from_body(
+        let mut facts = WebsocketGenerationFacts::from_body(
             &body,
             adapter_request.body.len(),
             InferenceOperation::Responses,
             "http",
         );
+        if auto {
+            if let Some(summary) = facts.image_summary.as_mut() {
+                summary.trigger = "auto".into();
+            }
+        }
         (scope, Some(facts))
     } else {
         (None, None)
@@ -34214,7 +34323,29 @@ fn codex_billed_tool_body(bytes: &Bytes) -> Result<Bytes, ProxyError> {
         .map_err(|e| ProxyError::bad_request(e.to_string()))
 }
 
+fn codex_image_tool_frame(
+    message: TungsteniteMessage,
+    body: &Value,
+) -> Result<TungsteniteMessage, ProxyError> {
+    codex_update_tool_frame(message, |target| {
+        for key in ["tools", "max_tool_calls", "parallel_tool_calls"] {
+            target[key] = body[key].clone();
+        }
+        true
+    })
+}
+
 fn codex_billed_tool_frame(message: TungsteniteMessage) -> Result<TungsteniteMessage, ProxyError> {
+    codex_update_tool_frame(
+        message,
+        crate::domain::usage::value_pricing::codex_tools::set_defaults,
+    )
+}
+
+fn codex_update_tool_frame(
+    message: TungsteniteMessage,
+    update: impl FnOnce(&mut Value) -> bool,
+) -> Result<TungsteniteMessage, ProxyError> {
     let binary = matches!(message, TungsteniteMessage::Binary(_));
     let mut frame: Value = serde_json::from_slice(match &message {
         TungsteniteMessage::Text(s) => s.as_bytes(),
@@ -34227,7 +34358,7 @@ fn codex_billed_tool_frame(message: TungsteniteMessage) -> Result<TungsteniteMes
     } else {
         &mut frame
     };
-    if !crate::domain::usage::value_pricing::codex_tools::set_defaults(target) {
+    if !update(target) {
         return Ok(message);
     }
     if binary {

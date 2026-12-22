@@ -224,6 +224,20 @@ impl SqliteUsageHistory {
                 }
             }
         }
+        if selection.image_history {
+            // Coarse candidate filter before LIMIT. Only the domain resolver
+            // decides whether a record contains an actual image operation.
+            conditions.push(r#"(json_extract(payload_json,'$.imageCount')>0
+                OR json_extract(payload_json,'$.valueResources.codexReceipt.imageCalled')=1
+                OR json_extract(payload_json,'$.valueResources.codexReceipt.imageUsageReported')=1
+                OR json_extract(payload_json,'$.valueResources.codexReceipt.imageResult') IS NOT NULL
+                OR json_extract(payload_json,'$.valueResources.codexReceipt.imageTokens[0]')>0
+                OR json_extract(payload_json,'$.valueResources.codexReceipt.imageTokens[1]')>0
+                OR json_extract(payload_json,'$.valueResources.quantities."image.output"')>0)"#.into());
+        }
+        if selection.local_image_tests {
+            conditions.push("share_id IS NULL AND json_extract(payload_json,'$.imageSummary.isTest')=1".into());
+        }
         if selection.pending_router_sync {
             conditions.push("router_last_synced_at_ms IS NULL AND share_id IS NOT NULL AND is_health_check=0 AND record_kind='user_inference' AND data_source='router_share' AND ((length(request_id) BETWEEN 8 AND 80 AND substr(request_id,1,4)='req_' AND request_id NOT GLOB '*[^A-Za-z0-9_-]*') OR (length(request_id)=36 AND substr(request_id,9,1)='-' AND substr(request_id,14,1)='-' AND substr(request_id,19,1)='-' AND substr(request_id,24,1)='-' AND length(replace(request_id,'-',''))=32 AND request_id NOT GLOB '*[^0-9a-fA-F-]*'))".into());
         }

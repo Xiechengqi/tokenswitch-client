@@ -20,6 +20,8 @@ pub(crate) struct UsageSelection {
     pub health_fingerprint: Option<String>,
     pub requested_model: Option<String>,
     pub data_source_prefix: Option<String>,
+    pub local_image_tests: bool,
+    pub image_history: bool,
     pub pending_router_sync: bool,
     pub retry_before_ms: Option<u128>,
     pub exact_probe_identity: bool,
@@ -68,6 +70,13 @@ impl UsageSelection {
                     .as_deref()
                     .is_some_and(|source| source.starts_with(prefix))
             })
+            && (!self.image_history || log.has_observed_image())
+            && (!self.local_image_tests
+                || (log.share_id.is_none()
+                    && log
+                        .image_summary
+                        .as_ref()
+                        .is_some_and(|image| image.is_test)))
             && (!self.pending_router_sync
                 || (log.router_last_synced_at_ms.is_none()
                     && log.is_user_inference()

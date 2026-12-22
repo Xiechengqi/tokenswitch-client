@@ -283,7 +283,7 @@ it("rejects unsafe Router origins and discards private query strings", () => {
   );
 });
 
-it("withholds confirmation on negative evidence and expires a successful Share link", async () => {
+it("withholds confirmation on denial and expires automatic access without changing the selected Share", async () => {
   vi.useFakeTimers();
   fetchSpy
     .mockResolvedValueOnce(response(menu))
@@ -312,8 +312,10 @@ it("withholds confirmation on negative evidence and expires a successful Share l
   await act(async () => {
     vi.advanceTimersByTime(21000);
   });
-  expect(container.querySelector("a[target='_blank']")).toBeNull();
-  expect(button("probeRun")).toBeDefined();
+  const link = container.querySelector<HTMLAnchorElement>("a[target='_blank']")!;
+  expect(new URL(link.href).searchParams.get("imageTest")).toBe("explicit");
+  expect(container.querySelector<HTMLOptionElement>(".image-tests option[value=auto]")?.disabled).toBe(true);
+  expect(button("probeRun")).toBeUndefined();
 });
 
 it("keeps a successful preview while comparing modes and clears it on a draft change", async () => {
@@ -397,5 +399,39 @@ it("binds an explicit 2.6 diagnostic to the chosen image model and invalidates i
   expect(button("probeRun")).toBeDefined();
   await select("gpt-image-2.6-sunburst");
   expect(button("probeRun")).toBeUndefined();
+  expect(fetchSpy).toHaveBeenCalledTimes(1);
+});
+
+it("offers a Share confirmation before charging locally and never leaks the diagnostic ticket", async () => {
+  fetchSpy.mockResolvedValueOnce(response({
+    ...guarded, mode:"images-bridge", routerUrl:"https://router.test/private?key=hidden", ticket:"private-ticket",
+  }));
+  await render({id:"saved"});
+  await click("check");
+  const link = () => new URL(container.querySelector<HTMLAnchorElement>("a[target='_blank']")!.href);
+  expect(link().searchParams.get("imageTest")).toBe("generate");
+  expect(link().searchParams.get("imageTransport")).toBe("images-bridge");
+  expect(link().searchParams.has("chatModel")).toBe(false);
+  expect(link().toString()).not.toContain("private");
+  expect(button("probeRun")).toBeUndefined();
+  const changeTarget = async (option:string) => act(async () => {
+    const select = container.querySelector<HTMLOptionElement>('.image-tests option[value="'+option+'"]')!.parentElement as HTMLSelectElement;
+    select.value = option;
+    select.dispatchEvent(new Event("change",{bubbles:true}));
+  });
+  await changeTarget("edit");
+  expect(link().searchParams.get("imageTest")).toBe("edit");
+  await changeTarget("local");
+  expect(button("probeRun")).toBeDefined();
+  expect(container.textContent).toContain(t("localNote"));
+  expect(fetchSpy).toHaveBeenCalledTimes(1);
+});
+
+it("loads local history only on demand without issuing a test", async () => {
+  fetchSpy.mockResolvedValueOnce(response({history:[{requestId:"req_local",time:1,http:200,mode:"chat",status:"completed",imageModel:"gpt-image-2"}]}));
+  await render({id:"saved"});
+  await click("history");
+  checkRequest(0,{historyOnly:true},"get_codex_image_models");
+  expect(container.textContent).toContain("req_local");
   expect(fetchSpy).toHaveBeenCalledTimes(1);
 });

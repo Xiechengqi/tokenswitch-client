@@ -641,3 +641,62 @@ fn verified_watermark_keeps_sqlite_overflow_and_integrity_checks() -> anyhow::Re
     assert!(validate_payload_digests(&c).is_err());
     Ok(())
 }
+
+#[test]
+fn codex_image_history_selects_local_and_signed_rows_before_paging() {
+    use crate::domain::usage::{
+        image::ImageSummary, store::InferenceOperation, value_pricing::ResourceUsageObserver,
+    };
+    let mut c = Connection::open_in_memory().unwrap();
+    schema::initialize_schema(&c).unwrap();
+    let mut real = record("req_shared", 1, 100);
+    real.provider_type = ProviderType::CodexOAuth;
+    real.operation = InferenceOperation::Responses;
+    let mut observer = ResourceUsageObserver::default();
+    observer.observe(&serde_json::json!({"type":"response.image_generation_call.in_progress"}));
+    real.value_resources = observer.usage();
+    let mut local = record("req_local", 0, 105);
+    local.share_id = None;
+    local.data_source = None;
+    local.image_summary = Some(Box::new(ImageSummary {
+        is_test: true,
+        ..Default::default()
+    }));
+    let tx = c.transaction().unwrap();
+    for log in [real, local, record("req_text_only", 2, 110)] {
+        upsert_usage_row(&tx, &log).unwrap();
+    }
+    tx.commit().unwrap();
+    let history = reader(Arc::new(Mutex::new(c)));
+    for (selection, expected) in [
+        (
+            UsageSelection {
+                share_id: Some("share".into()),
+                is_health_check: Some(false),
+                data_source: Some("router_share".into()),
+                after_export_sequence: Some(0),
+                limit: Some(1),
+                image_history: true,
+                ..Default::default()
+            },
+            "req_shared",
+        ),
+        (
+            UsageSelection {
+                local_image_tests: true,
+                limit: Some(1),
+                ..Default::default()
+            },
+            "req_local",
+        ),
+    ] {
+        let mut ids = Vec::new();
+        history
+            .visit(&selection, &mut |log| {
+                ids.push(log.request_id.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ids, [expected]);
+    }
+}

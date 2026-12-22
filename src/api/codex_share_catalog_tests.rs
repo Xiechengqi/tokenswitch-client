@@ -748,6 +748,18 @@ async fn codex_image_tunnel_requires_admin_and_one_confirmation_per_generation()
     let result = invoke(args.clone(), StatusCode::OK).await;
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["width"], 1);
+    let history = invoke(
+        json!({"providerId":PROVIDER,"expectedRevision":1,"historyOnly":true}),
+        StatusCode::OK,
+    )
+    .await;
+    let rows = history["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{history}");
+    assert_eq!(rows[0]["requestId"], result["requestId"]);
+    assert_eq!(rows[0]["mode"], "images");
+    assert_eq!(rows[0]["status"], "completed");
+    assert!(history.get("models").is_none());
+    assert!(!history.to_string().contains("iVBOR"));
     invoke(args, StatusCode::CONFLICT).await;
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     server.abort();

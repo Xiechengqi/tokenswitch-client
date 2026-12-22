@@ -76,6 +76,8 @@ pub(in crate::api) struct CodexImageModelsInput {
     expected_revision: Option<u64>,
     #[serde(default)]
     force_refresh: bool,
+    #[serde(default)]
+    history_only: bool,
 }
 
 async fn image_test_execution(
@@ -105,6 +107,41 @@ pub(in crate::api) async fn get_codex_image_models(
 ) -> Result<Value, ApiError> {
     let execution =
         image_test_execution(state, &input.provider_id, input.expected_revision).await?;
+    if input.history_only {
+        let provider_id = input.provider_id;
+        return state
+            .query_usage(move |usage| {
+                let logs = usage.select_logs(&crate::domain::usage::history::UsageSelection {
+                    app: Some(AppKind::Codex),
+                    provider_id: Some(provider_id),
+                    local_image_tests: true,
+                    limit: Some(10),
+                    ..Default::default()
+                })?;
+                let history = logs
+                    .into_iter()
+                    .filter(|log| {
+                        log.provider_type == ProviderType::CodexOAuth && log.share_id.is_none()
+                    })
+                    .filter_map(|log| {
+                        let image = log.resolved_image_summary().filter(|s| s.is_test)?;
+                        let mode = if image.entry == "chat" {
+                            "chat"
+                        } else {
+                            image.transport.as_str()
+                        };
+                        Some(json!({
+                            "requestId": log.request_id, "time": log.created_at_ms,
+                            "http": log.status_code, "mode": mode, "model": image.driver_model,
+                            "imageModel": image.image_model, "status": image.status
+                        }))
+                    })
+                    .collect::<Vec<_>>();
+                Ok(json!({"history": history}))
+            })
+            .await
+            .map_err(|_| ApiError::internal("image_test_history_unavailable"));
+    }
     let models = Box::pin(proxy::codex_image_models(
         state,
         &execution,
@@ -192,7 +229,7 @@ pub(in crate::api) async fn run_codex_image_test(
     ))
     .await
     .map_err(ApiError::proxy)?;
-    if target.mode == "chat" {
+    {
         let origin = state
             .config_snapshot()
             .await
@@ -1354,7 +1391,8 @@ pub(in crate::api) async fn test_provider_inner(
             "testPrompt must be non-empty, trimmed, and at most 1000 characters",
         ));
     }
-    let model = crate::domain::providers::runtime::zen_fixed_test_model(stored)
+    let model = crate::domain::providers::runtime::openai_fixed_probe(stored)
+        .or_else(|| crate::domain::providers::runtime::zen_fixed_test_model(stored))
         .or_else(|| crate::domain::providers::runtime::buddy_fixed_test_model(stored))
         .or_else(|| {
             query
@@ -5948,6 +5986,9 @@ pub(in crate::api) fn provider_test_model(
     override_model: Option<&str>,
     defaults: Option<&crate::domain::providers::runtime::ProviderHealthCheckConfig>,
 ) -> String {
+    if let Some(model) = crate::domain::providers::runtime::openai_fixed_probe(stored) {
+        return model;
+    }
     if stored.provider_type == ProviderType::DevinOAuth {
         return override_model
             .map(str::trim)
@@ -6064,11 +6105,7 @@ pub(in crate::api) fn provider_test_model(
                 .map(str::to_string)
         })
         .or_else(|| extract_codex_model_from_settings(&stored.provider.settings_config))
-        .unwrap_or_else(|| match app {
-            AppKind::Claude => defaults.test_models.claude.clone(),
-            AppKind::Codex => defaults.test_models.codex.clone(),
-            AppKind::Gemini => defaults.test_models.gemini.clone(),
-        });
+        .unwrap_or_else(|| defaults.test_models.for_provider(stored).to_owned());
 
     if stored.provider_type == ProviderType::CodexOAuth && app == AppKind::Codex {
         normalize_codex_oauth_test_model(&resolved)
@@ -6098,7 +6135,7 @@ fn extract_codex_model_from_settings(settings: &serde_json::Value) -> Option<Str
 fn normalize_codex_oauth_test_model(model: &str) -> String {
     let trimmed = model.trim();
     if trimmed.is_empty() {
-        return "gpt-5.6-luna@low".to_string();
+        return "gpt-6.2-sol@low".to_string();
     }
     if trimmed.contains('@') || trimmed.contains('#') {
         return trimmed.to_string();
@@ -11136,7 +11173,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_oauth_test_model_defaults_to_luna() {
+    fn codex_oauth_test_model_defaults_to_sol() {
         let stored = StoredProvider {
             app: AppKind::Codex,
             provider: Provider {
@@ -11154,7 +11191,7 @@ mod tests {
 
         assert_eq!(
             provider_test_model(AppKind::Codex, &stored, None, None),
-            "gpt-5.6-luna@low"
+            "gpt-6.2-sol@low"
         );
     }
 

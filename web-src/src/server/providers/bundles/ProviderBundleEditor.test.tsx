@@ -207,7 +207,7 @@ describe("Provider editor disclosures", () => {
       expect(images.getAttribute("aria-checked")).toBe(String(imageOption ?? true));
       if (imageOption === false) await act(async () => images.click());
       const chat = content.querySelector<HTMLSelectElement>('select[id$="-chat-mode"]')!;
-      expect(chat.value).toBe(imageOption === false ? "disabled" : "explicit");
+      expect(chat.value).toBe(imageOption === false ? "disabled" : "auto");
       const tier = content.querySelector<HTMLSelectElement>('select[id$="-tier"]')!;
       expect(tier.value).toBe("standard");
       expect(document.getElementById(tier.getAttribute("aria-describedby")!)?.textContent)

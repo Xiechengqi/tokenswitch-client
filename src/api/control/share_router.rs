@@ -52,6 +52,7 @@ pub(crate) async fn share_router_request_logs(
         .clamp(1, SHARE_ROUTER_REQUEST_LOGS_LIMIT);
     let after_sequence = query.after_sequence.unwrap_or_default();
     let selected_share = share_id.clone();
+    let image_history = query.image_history;
     let (matching, has_more) = state
         .query_usage(move |usage| {
             let mut selected =
@@ -59,7 +60,8 @@ pub(crate) async fn share_router_request_logs(
                     share_id: Some(selected_share),
                     is_health_check: Some(false),
                     data_source: Some("router_share".into()),
-                    include_expired: true,
+                    include_expired: !image_history,
+                    image_history,
                     after_export_sequence: Some(after_sequence),
                     limit: Some(limit.saturating_add(1)),
                     ..Default::default()
@@ -70,17 +72,42 @@ pub(crate) async fn share_router_request_logs(
         })
         .await
         .map_err(ApiError::internal)?;
+    let scanned_sequence = matching
+        .last()
+        .map(|log| log.router_export_sequence)
+        .unwrap_or(after_sequence);
     let mut logs = Vec::new();
     for log in matching.into_iter().take(limit) {
-        if let Some(entry) = crate::state::share_request_log_entry(&state, &log).await {
+        if image_history
+            && (log.provider_type != crate::domain::providers::model::ProviderType::CodexOAuth
+                || log.usage_state == crate::domain::usage::store::UsageState::Pending
+                || !log.has_observed_image())
+        {
+            continue;
+        }
+        if let Some(mut entry) = crate::state::share_request_log_entry(&state, &log).await {
+            if image_history {
+                // The signed query opts into the new schema even if the last
+                // heartbeat predates a Router upgrade.
+                entry.image_summary = log
+                    .resolved_image_summary()
+                    .filter(|image| image.entry == "chat");
+                if entry.image_summary.is_none() {
+                    continue;
+                }
+            }
             logs.push(entry);
         }
     }
-    let next_sequence = logs
-        .last()
-        .map(|log| log.export_sequence)
-        .unwrap_or(after_sequence);
+    let next_sequence = if image_history {
+        scanned_sequence
+    } else {
+        logs.last()
+            .map(|log| log.export_sequence)
+            .unwrap_or(after_sequence)
+    };
     Ok(Json(ShareRouterRequestLogsResponse {
+        image_history: image_history.then_some(true),
         share_id: Some(share_id),
         logs,
         next_sequence,
@@ -596,11 +623,15 @@ pub(crate) struct ShareRouterRequestLogsQuery {
     limit: Option<usize>,
     #[serde(default)]
     after_sequence: Option<u64>,
+    #[serde(default)]
+    image_history: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ShareRouterRequestLogsResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_history: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     share_id: Option<String>,
     logs: Vec<ShareRequestLogEntry>,

@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import {
   providersApi,
+  type CodexImageHistory,
   type CodexImageModels,
   type CodexImageTest,
   type CodexProbeMode,
@@ -92,8 +93,11 @@ export function shareImageTestUrl(
   share: string,
   provider: string,
   model: string,
+  action: "auto" | "explicit" | "generate" | "edit" = "auto",
+  transport?: "images" | "images-bridge",
 ) {
-  if (!router || !share || !provider || !model) return;
+  const chat = action === "explicit" || action === "auto";
+  if (!router || !share || !provider || (chat ? !model : !transport)) return;
   try {
     const url = new URL(router);
     if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return;
@@ -103,9 +107,9 @@ export function shareImageTestUrl(
       focusKind: "share",
       focusId: share,
       action: "connect",
-      imageTest: "auto",
+      imageTest: action,
       imageProvider: provider,
-      chatModel: model,
+      ...(chat ? { chatModel: model } : { imageTransport: transport! }),
     }).toString();
     return target.href;
   } catch {
@@ -259,6 +263,9 @@ function Probe({
   const { t } = useTranslation();
   const chat = mode === "chat";
   const [menu, setMenu] = useState<CodexImageModels>();
+  const [catalogTime, setCatalogTime] = useState(0);
+  const [local, setLocal] = useState(false);
+  const [shareAction, setShareAction] = useState<"generate" | "edit" | "auto" | "explicit">(chat ? "explicit" : "generate");
   const [selectedImage, setSelectedImage] = useState("gpt-image-2");
   const [selected, setSelected] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -285,6 +292,18 @@ function Probe({
     shareId &&
     shareImageTestUrl(result?.routerUrl, shareId, providerId, chatModel);
 
+  const shareUrl = result?.active && result.ok === undefined && shareId && selectedImage === "gpt-image-2"
+    ? shareImageTestUrl(result.routerUrl, shareId, providerId, chatModel, shareAction, chat ? undefined : mode)
+    : undefined;
+  const onShare = !!shareUrl && !local;
+  const verification = selectedImage === "gpt-image-2" ? menu?.verification?.[chatModel] : undefined;
+  const verificationText = (surface: "http" | "ws") => {
+    const entry = verification?.[surface];
+    const remaining = catalogTime + (entry?.remainingMs ?? 0) - now;
+    if (remaining <= 0 || !entry?.state) return t("codexOauth.evidence_unknown");
+    return t("codexOauth.evidence_" + entry.state) + " · " + duration(remaining);
+  };
+
   // Keep a completed image in this editor only. A pending confirmation
   // never survives leaving its mode, even if the user immediately returns.
   useEffect(() => {
@@ -302,7 +321,11 @@ function Probe({
     providersApi
       .codexImageModels(providerId, revision, refresh > 0, controller.signal)
       .then((data) => {
-        if (!controller.signal.aborted) setMenu(data);
+        if (!controller.signal.aborted) {
+          setMenu(data);
+          setCatalogTime(Date.now());
+          setNow(Date.now());
+        }
       })
       .catch((error) => {
         if (!controller.signal.aborted) setCatalogError(errorKey(error, "codexOauth.catalogFailed"));
@@ -310,7 +333,7 @@ function Probe({
     return () => controller.abort();
   }, [active, chat, providerId, revision, refresh, menu, catalogError]);
 
-  const counting = active && (busy || now < ticketEnd || now < evidenceEnd);
+  const counting = active && (busy || now < ticketEnd || now < evidenceEnd || !!verification && now < catalogTime + Math.max(verification.http.remainingMs ?? 0, verification.ws.remainingMs ?? 0));
   useEffect(() => {
     if (!counting) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -322,7 +345,7 @@ function Probe({
     setResult(undefined);
   }
   async function run(ticket?: string) {
-    if (running.current || (chat && !listed)) return;
+    if (running.current || (chat && !listed) || (ticket && onShare)) return;
     const start = Date.now();
     if (ticket && (ticket !== result?.ticket || start >= ticketEnd)) {
       setNow(start);
@@ -344,6 +367,13 @@ function Probe({
       if (data.mode !== mode || (chat && data.model !== chatModel) || data.imageModel !== selectedImage) {
         setFailure("codexOauth.changed");
         return;
+      }
+      if (chat && selectedImage === "gpt-image-2" && menu?.verification?.[chatModel]) {
+        const entry = menu.verification[chatModel];
+        const remainingMs = data.evidenceRemainingMs ? data.evidenceRemainingMs + Date.now() - catalogTime : 0;
+        setMenu({ ...menu, verification: { ...menu.verification, [chatModel]: {
+          ...entry, http: { state: data.evidence, remainingMs },
+        } } });
       }
       setResult(data);
       setReceived(Date.now());
@@ -419,7 +449,9 @@ function Probe({
               )}
               {menu?.models.map((m) => (
                 <option key={m} value={m}>
-                  {m}
+                  {m}{selectedImage === "gpt-image-2" && menu?.verification?.[m]?.http.state === "supported" &&
+                    catalogTime + (menu.verification[m].http.remainingMs ?? 0) > now
+                    ? " · " + t("codexOauth.evidence_supported") : ""}
                 </option>
               ))}
             </select>
@@ -439,6 +471,12 @@ function Probe({
             <RefreshCw className={cn("mr-1.5 size-4", waiting && "animate-spin")} />
             {t("codexOauth.refresh")}
           </Button>
+        </div>
+      )}
+      {chat && verification && !hasResult && !result && (
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
+          <span>HTTP · {verificationText("http")}</span>
+          {values.codexWebsocketEnabled && <span>WebSocket · {verificationText("ws")}</span>}
         </div>
       )}
       <label className="image-field min-w-0">
@@ -505,8 +543,31 @@ function Probe({
                 <CheckCircle2 className="size-4" />
                 {t("codexOauth.ready")}
               </p>
+              {shareUrl && (
+                <div className="flex flex-wrap gap-3">
+                  <label className="image-field min-w-0 flex-1">
+                    <span>{t("codexOauth.target")}</span>
+                    <select value={local ? "local" : "share"} onChange={e => setLocal(e.target.value === "local")}>
+                      <option value="share">{t("codexOauth.shareRun")}</option>
+                      <option value="local">{t("codexOauth.localRun")}</option>
+                    </select>
+                  </label>
+                  {onShare && <label className="image-field min-w-0 flex-1">
+                    <span>{t("codexOauth.testAction")}</span>
+                    <select value={shareAction} onChange={e => setShareAction(e.target.value as typeof shareAction)}>
+                      {chat ? <>
+                        <option value="explicit">{t("codexOauth.explicitTest")}</option>
+                        {auto && <option disabled={!supported} value="auto">{t("codexOauth.chatImageAutoInject")}</option>}
+                      </> : <>
+                        <option value="generate">{t("codexOauth.generate")}</option>
+                        <option value="edit">{t("codexOauth.edit")}</option>
+                      </>}
+                    </select>
+                  </label>}
+                </div>
+              )}
               <p className="rounded-md bg-amber-50 p-3 text-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
-                {t("codexOauth.probeCost")}
+                {onShare ? t("codexOauth.shareCost") : <>{t("codexOauth.localNote")} {t("codexOauth.probeCost")}</>}
               </p>
             </>
           )}
@@ -522,7 +583,7 @@ function Probe({
               " · " + t("codexOauth.remaining", { time: duration(evidenceEnd - now) })}
           </p>
           {auto && <p>{t(supported ? "codexOauth.sharePending" : "codexOauth.autoPending")}</p>}
-          {handoff ? (
+          {handoff && !onShare ? (
             <a
               className="inline-flex items-center gap-1 font-medium text-blue-700 dark:text-blue-300 underline underline-offset-2"
               href={handoff}
@@ -533,7 +594,7 @@ function Probe({
               <ExternalLink className="size-3.5" />
             </a>
           ) : (
-            auto && supported && <p>{t("codexOauth.noShare")}</p>
+            auto && supported && !shareId && <p>{t("codexOauth.noShare")}</p>
           )}
         </div>
       )}
@@ -547,9 +608,17 @@ function Probe({
               <span className="text-xs tabular-nums text-muted-foreground">
                 {t("codexOauth.confirmTime", { time: duration(ticketEnd - now) })}
               </span>
-              <Button type="button" onClick={() => void run(result?.ticket)}>
-                {t("codexOauth.probeRun")}
-              </Button>
+              {onShare && shareUrl && shareAction === "auto" && !supported ? (
+                <span role="status">{t("codexOauth.autoPending")}</span>
+              ) : onShare && shareUrl ? (
+                <Button asChild><a href={shareUrl} target="_blank" rel="noopener noreferrer">
+                  {t("codexOauth.openShare")}<ExternalLink className="ml-1 size-4" />
+                </a></Button>
+              ) : (
+                <Button type="button" onClick={() => void run(result?.ticket)}>
+                  {t("codexOauth.probeRun")}
+                </Button>
+              )}
             </>
           ) : (
             <>
@@ -574,6 +643,36 @@ function Probe({
       )}
     </div>
   );
+}
+
+function LocalHistory({provider, revision}: {provider: string; revision?: number}) {
+  const { t } = useTranslation();
+  const [history,setHistory] = useState<CodexImageHistory[]>();
+  const [failed,setFailed] = useState(false);
+  const [loading,setLoading] = useState(false);
+  async function load() {
+    if (loading) return;
+    setLoading(true);
+    setFailed(false);
+    try { setHistory((await providersApi.codexImageHistory(provider,revision)).history ?? []); }
+    catch { setFailed(true); }
+    finally { setLoading(false); }
+  }
+  return <div className="border-t border-border px-4 py-2 text-xs">
+    <Button type="button" variant="ghost" size="sm" disabled={loading} onClick={() => void load()}>
+      {t("codexOauth.history")}<RefreshCw className={cn("ml-2 size-3",loading && "animate-spin")} />
+    </Button>
+    {failed && <p role="alert">{t("codexOauth.checkFailed")}</p>}
+    {history && !failed && <div className="space-y-2 py-2">
+      <p className="text-muted-foreground">{t("codexOauth.localNote")}</p>
+      {!history.length && <p>{t("codexOauth.noHistory")}</p>}
+      {history.map(row => <div key={row.requestId} className="break-all rounded-md bg-muted/50 p-2">
+        <p>{new Date(row.time).toLocaleString()} · {t(modes[row.mode].label)} · HTTP {row.http} · {t("codexOauth.status_" + row.status)}</p>
+        <p>{[row.model,row.imageModel].filter(Boolean).join(" → ")}</p>
+        <code className="text-muted-foreground">{row.requestId}</code>
+      </div>)}
+    </div>}
+  </div>;
 }
 
 export function CodexImageTests(props: ProbeProps) {
@@ -641,6 +740,7 @@ export function CodexImageTests(props: ProbeProps) {
           </p>
         )}
       </div>
+      {providerId && !dirty && <LocalHistory provider={providerId} revision={props.revision} />}
     </section>
   );
 }

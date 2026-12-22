@@ -331,9 +331,9 @@ OpenAI OAuth 上游最终会删除不支持的 `previous_response_id`。Share �
 
 ### Images 兼容与资源边界
 
-供应商分别控制 API 接口生图与对话生图。API 的 `codexImagesApiEnabled` 默认开启，控制 Share 的 `POST /v1/images/generations`、`POST /v1/images/edits` 和不带 `/v1` 的别名。对话的 `codexChatImageMode` 可设为 `disabled`、`explicit`（默认）或 `auto`。任一入口开启都不会给用户自动授予 `image.generate` 或 `image.edit`。旧 Share 没有工具授权时两个操作都拒绝。
+供应商分别控制 API 接口生图与对话生图。API 的 `codexImagesApiEnabled` 默认开启，控制 Share 的 `POST /v1/images/generations`、`POST /v1/images/edits` 和不带 `/v1` 的别名。对话的 `codexChatImageMode` 可设为 `disabled`、`explicit` 或 `auto`（默认）。任一入口开启都不会给用户自动授予 `image.generate` 或 `image.edit`。旧 Share 没有工具授权时两个操作都拒绝。
 
-未填写新字段时，API 沿用 `codexImageGenerationEnabled`。对话先尊重旧总开关的显式关闭，否则按 `codexChatImageAutoInject` 决定自动或仅客户端声明。独立修改任一入口不影响另一入口。Responses WebSocket 仍有独立开关。
+未填写新字段时，API 沿用 `codexImageGenerationEnabled`。对话优先使用已保存的新模式。没有新模式时，旧总开关明确关闭的仍关闭，旧 `codexChatImageAutoInject=false` 的仍只接受显式声明，其余默认自动。读取默认值不回写配置。独立修改任一入口不影响另一入口。Responses WebSocket 仍有独立开关。
 
 `codexImageTransport` 只影响 API。
 
@@ -393,13 +393,16 @@ Cloudflare 524 是否消失、Worker 是否实际 flush 小 chunk、订阅账号
 
 ### 生图测试与计费
 
+- OpenAI OAuth 和 OpenAI API Key 的透传测试默认用 `gpt-6.2-sol`。Codex 应用的健康检查默认带 `@low`，Claude 应用的 OpenAI OAuth 使用纯模型 ID。已保存的供应商测试模型和管理员自定义的全局默认值继续生效。全局值等于旧出厂默认值时按新默认值处理。固定上游配置优先。其他供应商沿用原有默认值。
 - 编辑页将 API 接口生图和对话生图分开设置。生图测试区提供兼容、直接、显式对话三种测试。预检只使用已保存的供应商。切换测试方式或为本次对话选模不会更改供应商配置。
-- 进入对话测试时，页面通过 `POST /web-api/invoke/get_codex_image_models` 提交 `providerId`、`expectedRevision` 和 `forceRefresh`。目录与转发请求共用账号、工作区、凭证代次和客户端版本对应的缓存。缓存失效或手动刷新时会访问账号目录，不发送生图请求。列表只显示当前模型策略允许的可见文本模型。固定模型锁定，透传模式优先选用 `gpt-6.2-sol`。首选模型不可用时须手选可用模型或调整供应商配置。目录不可用时可刷新后再试。
+- 进入对话测试时，页面通过 `POST /web-api/invoke/get_codex_image_models` 提交 `providerId`、`expectedRevision` 和 `forceRefresh`。目录与转发请求共用账号、工作区、凭证代次和客户端版本对应的缓存。缓存失效或手动刷新时会访问账号目录，不发送生图请求。列表只显示当前模型策略允许的可见文本模型。固定模型锁定，透传模式优先选用去掉推理后缀的实际测试模型。列表分别显示当前账号在 HTTP 和 WebSocket 上生成 `gpt-image-2` 的验证状态和剩余时间。首选模型不可用时须手选可用模型或调整供应商配置。目录不可用时可刷新后再试。
 - 本机与 Router 隧道统一使用 `POST /web-api/invoke/test_codex_image`。预检提交 `providerId`、`expectedRevision` 和 `mode`（`images`、`images-bridge`、`chat`）。对话再传纯模型 ID `chatModel`，不沿用健康检查的 `@low` 等后缀，也不指定推理强度。预检在本地核对账号绑定、配置、目录和近期记录。确认时原样重发并附上有效期 120 秒的单次 `ticket`。服务端重新验证绑定、配置、所选模型及当前目录。旧本机管理接口 `POST /api/providers/:id/codex-image-test` 共用校验逻辑。
-- 确认生成会消耗订阅额度，不使用 Share 授权或余额。请求 1 张中等质量的 1024 × 1024 图片，实际尺寸以完整解码后的结果为准。可放大、下载或在请求详情中复制请求编号。预检通过只表示本地条件满足。对话测试显式要求调用工具，近期记录的剩余时间取自已保存的结果。
+- 已绑定且同步的 Share 优先提供“通过 Share”入口。预检和打开 Router 都不会生成图片。API 测试只可跳转到当前启用的直连或兼容方式，可选生成或编辑。对话测试可选显式调用，已验证的模型还可测试自动模式。Router 重新核对当前 Share、供应商、模型策略和启用的入口，确认后才按当前登录用户的授权及额度发起测试。测试会出现在 Share 的图片记录里。
+- 可以改选“仅本地诊断”。未绑定可用 Share、非当前 API 传输、仅限诊断的图片型号只提供本地诊断。传入 `historyOnly: true` 调用 `get_codex_image_models` 可查看该供应商最近 10 条本地生图测试摘要，不请求账号目录。记录不包含图片或提示词，不归入任意 Share。
+- 本地确认生成会消耗订阅额度，不使用 Share 授权或余额。请求 1 张中等质量的 1024 × 1024 图片，实际尺寸以完整解码后的结果为准。可放大、下载或在请求详情中复制请求编号。预检通过只表示本地条件满足。对话测试显式要求调用工具，近期记录的剩余时间取自已保存的结果。
 - 编辑页的显式对话测试通过 Chat Completions 指定 `image_generation`，关闭并行调用，省略可能被订阅端拒绝的 `max_tool_calls`。请在请求详情查看 HTTP 状态、请求编号和可识别的错误码、参数名。HTTP 400 表示请求被拒，只有成功响应中未找到完整图片时才提示 `missing_final_image`。测试不会因参数被拒而自动重发。
-- 开启聊天自动生图后，相同账号、工作区和模型仍有有效成功记录，且 Share 已启用并同步时，可跳转至 Router 对应 Share 的自动生图测试。链接只携带定位信息和模型 ID。Router 核对当前用户和供应商绑定，单独确认后才会调用付费接口。也可在 Share 分别测试生成、编辑或显式对话。各项均走本人令牌、正常权限、额度、计费和日志。模型仅回复文字仍可能消耗文本额度。HTTP 200 或部分图不足以通过测试。
-- 美元计价使用 `image.output/codex-v1/<入口>/gpt-image-2/1024x1024/medium`。编辑另核验 `image.output/codex-v1/<入口>/gpt-image-2/reference/{high|low}/{plain|mask}`。直接入口在图片模型下配价，兼容和对话入口在实际文本模型下配价并计文本用量。仅允许一张中等质量的 1024 × 1024 输出和可测量的单张参考图。默认规格由 Client 校验调用上限。手工定价须按安装实例与运行配置核实价格绑定。Share 计价预检显示当前驱动或测试模型的覆盖范围。透传模式的测试模型会去掉推理档位后缀，实际准入重新核验本次请求。
+- Share 自动测试不强制出图。仅回复文字仍可能消耗文本额度，HTTP 200 或部分图片不足以通过测试。测试记录会区分模型未使用工具与自动添加被跳过。普通对话只声明工具且没有实际调用时不会进入图片视图。
+- 美元计价使用 `image.output/codex-v1/<入口>/gpt-image-2/1024x1024/medium`。编辑另核验 `image.output/codex-v1/<入口>/gpt-image-2/reference/{high|low}/{plain|mask}`。直接入口在图片模型下配价，兼容和对话入口在实际文本模型下配价并计文本用量。仅允许一张中等质量的 1024 × 1024 输出和可测量的单张参考图。默认规格由 Client 校验调用上限。手工定价须按安装实例与运行配置核实价格绑定。Share 计价预检优先展示当前驱动和测试模型，也列出有精确价格的其他透传模型，每个应用每项操作最多 16 条。透传模式的测试模型会去掉推理档位后缀，实际准入重新核验本次请求。
 - 个人 Share 的美元额度使用 Router 已激活的 v2 价目。Router 推荐生成图片每张 0.20 美元，编辑另计每张参考图 0.10 美元，网页搜索每次 0.03 美元。兼容生图、对话生图和搜索还计实际文本用量。这些金额仅用于内部额度折算，管理员可调整。单次请求开始时有可用余额即可，结算最多扣至 0，超出部分由分享方承担，余额用尽后拒绝新请求。
 - Share 编辑页的「媒体生成与工具」仍须逐人开启。默认价仅适用于已定价的入口和模型。新 Router 在签名快照中同时发布精确正价和同路径 `codex-bounded-v1` 标记。Client 核实请求限制后可使用该价，旧 Client 仍需手工核实。手工精确价格优先，0 表示禁用，正价需 `codex-verified-v1` 绑定标记。已有手工 OAuth 价格的安装需管理员主动启用默认价。
 - 网页搜索在 HTTP 和 WebSocket 上分别按出站 `web_search` 计价。单轮只支持一种可计费托管工具，搜索最多 2 次。文件搜索需将明细中的用户范围和计费绑定标识交给 Router 管理员，给该用户、执行模型、通道及一个已有向量索引配置正价。新增索引的建议价为每次 0.01 美元，存储费由分享方承担。美元额度下不支持无法核实容器计费时段的供应商代码执行。
@@ -409,7 +412,12 @@ Cloudflare 524 是否消失、Worker 是否实际 flush 小 chunk、订阅账号
 
 Codex OAuth 的 Chat Completions 兼容入口接受显式 `image_generation` 声明。流通过 `choices[].delta.images` 发送预览和最终图，普通 JSON 通过 `choices[].message.images` 返回最终图。这两种扩展字段需要客户端支持。流按输出项稳定编号，预览与最终图相同时只发送一次图片数据，完成计数由上游结果和 usage 决定。
 
-选择 `codexChatImageMode=auto` 后，只有 Chat Completions 请求在 Share 生图权限、已启用的 USD 额度计价和该模型的近期账号证据齐备时才会自动声明 `action=generate` 的图片工具。遇到限制性的工具选择、续接或显式推理等级，沿用客户端声明。权限证据按 workspace、凭证代次、模型、操作和传输隔离，30 分钟后过期。缺少证据的显式请求由上游判断，套餐标签仅供展示。最终请求中的图片工具，包括原生 Responses 的 `additional_tools`，在发送前统一校验权限和额度。
+在 `codexChatImageMode=auto` 下，Client 可为 Chat Completions、HTTP Responses 及原生 Responses WebSocket 的独立 `response.create` 添加可选的 `image_generation` 工具。对话透传请求使用调用方模型，固定上游请求使用映射后的模型，两者均不读取 API 的兼容生图驱动。自动添加只允许生成一张，不强制模型调用，也不自动添加编辑能力。
+
+- 需要本人 Share 的生图授权、启用美元限额的个人授权、已协商的托管工具计价和当前实际模型、档位、传输的有效价格。账户验证要求账号、工作区、凭证代次、传输、实际文本模型、图片模型、生成动作和推理强度一致，成功记录有效 30 分钟。无推理后缀的显式测试不会为其他推理强度或 WebSocket 建立验证记录。
+- 没有有效证据、遇到限制性工具选择、其他收费工具、续接、压缩或冲突的会话设置时，跳过自动添加，保留调用方原有的工具和限制。显式声明仍按原有权限、账号拒绝记录和价格校验执行。包含 `additional_tools` 的原生请求同样接受校验。自动添加和付费生图测试不会因移除图片工具而重发。
+- WebSocket 回退到 HTTP 时先撤销自动添加的工具和限制，再按 HTTP 的证据与价格重新判断。每个 Share 轮次使用独立的 `req_turn_…` 请求 ID，回退沿用原轮次。
+- 当声明摘要缺失时，只有可信的上游图片调用、图片用量回执或实际输出元数据才可补出对话图片摘要。仅有输入图片、普通函数名或提示词不会生成记录。Share 所有者可在 Router 图片页补查保留期内的记录，仅更新已有请求的摘要，不恢复原图，不影响原请求的用量和结算。
 
 最终使用 Responses Lite 或管理员设为始终移除图片工具时，强制生图会返回请求级错误，并提示专用 Images 入口。原生 WebSocket、HTTP 和 WS→HTTP fallback 都在发出生成请求前检查强制选择。
 

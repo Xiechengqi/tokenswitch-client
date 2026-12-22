@@ -224,11 +224,11 @@ pub fn codex_chat_images(plan: &ProviderRuntimePlan) -> super::model::CodexChatI
         None if plan
             .driver_options
             .get("codexChatImageAutoInject")
-            .is_some_and(|v| v == true) =>
+            .is_some_and(|v| v != true) =>
         {
-            Auto
+            Explicit
         }
-        None => Explicit,
+        None => Auto,
     }
 }
 

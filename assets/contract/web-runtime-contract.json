@@ -2158,7 +2158,7 @@
       "implemented": true,
       "feature": "providers",
       "endpoint": "POST /web-api/invoke/get_codex_image_models",
-      "notes": "List visible chat models permitted for a saved Codex image test."
+      "notes": "List permitted Codex image test models with HTTP and WebSocket evidence, or return up to ten local diagnostic summaries with historyOnly."
     },
     {
       "name": "test_codex_image",

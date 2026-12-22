@@ -9,7 +9,7 @@ use crate::domain::accounts::store::AccountStore;
 use crate::domain::providers::share_operations::{CodexImageOperation, CodexImageScope};
 use crate::domain::sharing::capability_intent::declared_tools;
 use crate::domain::usage::store::UsageLogContext;
-use crate::domain::usage::value_pricing::resource_request_plan;
+use crate::domain::usage::value_pricing::codex_tools;
 use crate::state::ServerState;
 
 use super::provider_ops::ProviderExecution;
@@ -147,7 +147,12 @@ pub(super) async fn record(
 }
 
 pub(super) fn observed_output(value: &Value) -> bool {
-    let completed_image = |item: &Value| is_result(item) && completed_result(item).is_some();
+    let completed_image = |item: &Value| {
+        is_result(item)
+            && completed_result(item).is_some_and(|data| {
+                image_mime(data, item.get("output_format").and_then(Value::as_str)).is_ok()
+            })
+    };
     if value["type"] == "response.output_item.done" {
         return value.get("item").is_some_and(completed_image);
     }
@@ -159,76 +164,137 @@ pub(super) fn observed_output(value: &Value) -> bool {
         .is_some_and(|items| items.iter().any(completed_image))
 }
 
+/// Retain only the controls changed by automatic injection. A pre-send WS
+/// fallback must assess the original request against the HTTP tariff/evidence.
+#[derive(Debug, Clone)]
+pub(super) struct AutoImagePatch {
+    had_tools: bool,
+    had_parallel: bool,
+    limit: Option<Value>,
+}
+
+impl AutoImagePatch {
+    pub(super) fn restore(&self, body: &mut Value) {
+        if let Some(obj) = body.as_object_mut() {
+            if self.had_tools {
+                if let Some(tools) = obj.get_mut("tools").and_then(Value::as_array_mut) {
+                    tools.pop();
+                }
+            } else {
+                obj.remove("tools");
+            }
+            if !self.had_parallel {
+                obj.remove("parallel_tool_calls");
+            }
+            if let Some(value) = &self.limit {
+                obj.insert("max_tool_calls".into(), value.clone());
+            } else {
+                obj.remove("max_tool_calls");
+            }
+        }
+    }
+}
+
+/// No reservation or retry. Only change the outgoing tool list after checking
+/// the actual driver, account, grant, transport and bounded billing shape.
 pub(super) async fn auto_inject(
     state: &ServerState,
     execution: &ProviderExecution,
     accounts: &AccountStore,
     context: &UsageLogContext,
     body: &mut Value,
-    now: i64,
-) -> Option<CodexImageScope> {
-    let model = body.get("model")?.as_str()?;
+    operation: CodexImageOperation,
+) -> Result<(CodexImageScope, AutoImagePatch), &'static str> {
+    let surface = match operation {
+        CodexImageOperation::HostedHttp => "http",
+        CodexImageOperation::HostedWebSocket => "ws",
+        _ => return Err("unsupported_transport"),
+    };
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or("unsupported_model")?;
     if body
         .get("tool_choice")
-        .is_some_and(|choice| choice.as_str() != Some("auto"))
-        || body.get("previous_response_id").is_some()
-        || super::codex_compaction::body_has_compaction_trigger(body)
-        || super::codex_request_policy::extract_intent(body)
-            .requested_reasoning_effort
-            .is_some()
-        || has_image_tool(body)
-        || super::codex_models::manifest_contains_model(&execution.runtime_stored_view(), model)
-            == Some(false)
+        .is_some_and(|v| v.as_str() != Some("auto"))
+        || body
+            .get("max_tool_calls")
+            .is_some_and(|v| v.as_u64().is_none_or(|n| n == 0))
+        || body.get("tools").is_some_and(|v| !v.is_array())
     {
-        return None;
+        return Err("tool_choice_restricted");
     }
-    let bounded = state.share_uses_codex_tool_billing(context).await;
+    if body.get("previous_response_id").is_some()
+        || super::codex_compaction::body_has_compaction_trigger(body)
+        || body["generate"] == false
+    {
+        return Err("continuation");
+    }
+    if has_image_tool(body) || codex_tools::inspect(body, context.operation).is_some() {
+        return Err("tool_conflict");
+    }
+    if super::codex_models::manifest_contains_model(&execution.runtime_stored_view(), model)
+        == Some(false)
+    {
+        return Err("unsupported_model");
+    }
+    let effort = super::codex_request_policy::extract_intent(body).requested_reasoning_effort;
     let scope = CodexImageScope::new(
         &execution.plan,
         accounts,
-        CodexImageOperation::HostedHttp,
+        operation,
         &[
             model,
-            if bounded { "gpt-image-2" } else { "" },
+            crate::domain::usage::image::SUBSCRIPTION_DEFAULT,
             "generate",
-            "",
+            effort.as_deref().unwrap_or_default(),
         ],
-    )?;
-    if scope.observed(accounts, now) != Some(Observation::Supported) {
-        return None;
+    )
+    .ok_or("missing_evidence")?;
+    match scope.observed(accounts, now_ms()) {
+        Some(Observation::Supported) => (),
+        Some(Observation::Unsupported) => return Err("unsupported_model"),
+        _ if effort.is_some() => return Err("incompatible_reasoning"),
+        _ => return Err("missing_evidence"),
+    }
+    if !state.share_uses_codex_tool_billing(context).await {
+        return Err("missing_value_quota");
     }
     let model = model.to_owned();
-    let tools = body.get_mut("tools")?.as_array_mut()?;
-    tools.push(json!({"type":"image_generation","action":"generate","output_format":"png"}));
-    let old_limit = body.get("max_tool_calls").cloned();
-    let mut plan = if bounded {
-        crate::domain::usage::value_pricing::codex_tools::set_defaults(body);
-        crate::domain::usage::value_pricing::codex_tools::request_plan(
-            body,
-            context.operation,
-            "http",
-        )
-    } else {
-        resource_request_plan(body, context.operation)
+    let patch = AutoImagePatch {
+        had_tools: body.get("tools").is_some(),
+        had_parallel: body.get("parallel_tool_calls").is_some(),
+        limit: body.get("max_tool_calls").cloned(),
     };
+    let obj = body.as_object_mut().ok_or("unsupported_model")?;
+    obj.entry("parallel_tool_calls")
+        .or_insert(Value::Bool(false));
+    obj.entry("tools")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or("tool_choice_restricted")?
+        .push(json!({"type":"image_generation","action":"generate","output_format":"png"}));
+    codex_tools::set_defaults(body);
+    let mut plan = codex_tools::request_plan(body, context.operation, surface);
     plan.binding_fingerprint =
         Some(crate::domain::sharing::capability_intent::binding_fingerprint(&execution.plan));
-    if state.codex_chat_image_priced(context, &model, &plan).await {
-        body.as_object_mut()?
-            .entry("parallel_tool_calls")
-            .or_insert(Value::Bool(false));
-        Some(scope)
+    let result = if plan
+        .codex_tools
+        .as_ref()
+        .is_none_or(|t| t.blocked.is_some())
+        || plan.invalid_reason.is_some()
+    {
+        Err("tool_conflict")
     } else {
-        if bounded {
-            if let Some(old) = old_limit {
-                body["max_tool_calls"] = old;
-            } else {
-                body.as_object_mut()?.remove("max_tool_calls");
-            }
-        }
-        body.get_mut("tools")?.as_array_mut()?.pop();
-        None
+        state
+            .check_codex_chat_image_price(context, &model, &plan)
+            .await
+    };
+    if let Err(reason) = result {
+        patch.restore(body);
+        return Err(reason);
     }
+    Ok((scope, patch))
 }
 
 pub(super) fn encode(body: &Value) -> Result<Bytes, ProxyError> {

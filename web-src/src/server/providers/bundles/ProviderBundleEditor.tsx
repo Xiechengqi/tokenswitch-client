@@ -937,6 +937,7 @@ function ActiveProviderBundleEditor({
             />
 
             <ProviderFeaturesSection
+              globalProbe={healthCheckConfig?.testModels.codex}
               state={state}
               providerId={savedBundle?.surfaces.codex?.provider.id}
               revision={savedBundle?.surfaces.codex?.revision}

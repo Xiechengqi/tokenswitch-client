@@ -25,6 +25,7 @@ interface CodexFeatureOptionsProps {
   dirty?: boolean;
   shareId?: string;
   fixedModel?: string;
+  probeModel?: string;
   driverModels?: string[];
   values: CodexFeatureOptionValues;
   onChange: <K extends CodexFeatureOptionKey>(key: K, value: CodexFeatureOptionValues[K]) => void;
@@ -77,6 +78,7 @@ export function CodexFeatureOptions({
   onChange,
   providerId,
   fixedModel,
+  probeModel,
   driverModels,
   dirty,
   revision,
@@ -223,6 +225,9 @@ export function CodexFeatureOptions({
               </select>
             </label>
             <p id={idPrefix + "-chat-note"} className="text-xs leading-5 text-muted-foreground">
+              {values.codexChatImageMode !== "disabled" && <span className="block break-words font-medium text-foreground">
+                {t(fixedModel ? "codexOauth.chatFixed" : "codexOauth.chatThrough", { model: fixedModel || probeModel || "gpt-6.2-sol" })}
+              </span>}
               {t(
                 values.codexChatImageMode === "auto"
                   ? "codexOauth.chatAutoNote"

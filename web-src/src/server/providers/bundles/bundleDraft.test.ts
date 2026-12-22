@@ -200,6 +200,24 @@ function openAiOAuthBundle(
 }
 
 describe("Provider Bundle drafts", () => {
+  it.each(["family.openai_oauth", "family.openai_api_key"])("keeps scoped %s probe defaults out of saved overrides", family => {
+    const draft = createProviderBundleDraft(familyById(family)!);
+    draft.modelPolicyScope = "global";
+    draft.modelPolicy = "passthrough";
+    draft.testApp = "codex";
+    expect(bundleProbeModel(draft, "codex", "gpt-5.6-luna@low").effectiveModel).toBe("gpt-6.2-sol@low");
+    if (family === "family.openai_oauth") expect(bundleProbeModel(draft, "claude").effectiveModel).toBe("gpt-6.2-sol");
+    expect(toProviderBundleWriteDraft(draft).testModel).toBeUndefined();
+    expect(bundleProbeModel(draft, "codex", "other@high").effectiveModel).toBe("other@high");
+    draft.testModel = "gpt-5.6-luna@low";
+    expect(bundleProbeModel(draft, "codex").effectiveModel).toBe("gpt-5.6-luna@low");
+    draft.surfaceTestModels.codex = "surface";
+    expect(bundleProbeModel(draft, "codex").effectiveModel).toBe("surface");
+    draft.modelPolicy = "single";
+    draft.upstreamModel = "fixed";
+    expect(bundleProbeModel(draft, "codex").effectiveModel).toBe("fixed");
+  });
+
   it("round-trips Codex image options with an absent legacy auto-injection switch", () => {
     const legacy = toProviderBundleWriteDraft(editProviderBundleDraft(openAiOAuthBundle()));
     expect(legacy.surfaces.every(surface => surface.driverOptions?.codexImageTransport === undefined)).toBe(true);

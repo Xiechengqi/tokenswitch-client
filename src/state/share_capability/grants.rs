@@ -218,6 +218,41 @@ fn codex_billing_coverage(
         .filter(|(_, model)| !model.resources.is_empty())
         .collect();
     models.sort_by_key(|(name, _)| !preferred.contains(name));
+    // Include additional priced passthrough drivers without expanding the
+    // permission response to the full price book. Keep the probe first.
+    if is_image && fixed.is_none() && policy.chat != "disabled" {
+        let filter = runtime.model_policy.request_filter();
+        for (name, model) in &models {
+            if *name == &preferred[0]
+                || name.len() > 256
+                || name.starts_with("gpt-image-")
+                || filter.is_some_and(|f| !f.allows(name))
+                || !model.resources.keys().any(|key| {
+                    key.starts_with("image.output/codex-v1/http/")
+                        || (websocket && key.starts_with("image.output/codex-v1/ws/"))
+                })
+            {
+                continue;
+            }
+            let rows = image_price_checks(
+                websocket,
+                &policy,
+                name,
+                op,
+                &result.binding,
+                Some(snapshot),
+            );
+            let chat = rows
+                .into_iter()
+                .filter(|row| matches!(row.surface, "http" | "ws") && row.status == "ready")
+                .collect::<Vec<_>>();
+            // Router validates at most 16 image prices per app (32 route names).
+            if result.image_prices.len() + chat.len() > 16 {
+                break;
+            }
+            result.image_prices.extend(chat);
+        }
+    }
     let prefix = format!("{}/codex-v1/", op.resource());
     let mut priced = false;
     for (name, model) in models {

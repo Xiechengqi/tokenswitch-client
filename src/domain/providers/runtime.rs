@@ -309,6 +309,28 @@ impl ProviderTestModelDefaults {
         }
     }
 
+    /// Preserve explicit administrative defaults. Factory defaults predate
+    /// profile-specific probes and are also present in persisted settings.
+    pub(crate) fn for_provider(&self, stored: &StoredProvider) -> &str {
+        let app = stored.app;
+        let configured = self.for_app(app);
+        if (stored.provider_type == ProviderType::CodexOAuth
+            || stored
+                .resource
+                .profile_id
+                .as_ref()
+                .is_some_and(|p| p.as_str() == "codex.openai_api_key"))
+            && configured == Self::default().for_app(app)
+        {
+            return match app {
+                AppKind::Codex => "gpt-6.2-sol@low",
+                AppKind::Claude => "gpt-6.2-sol",
+                _ => configured,
+            };
+        }
+        configured
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         for (app, model) in [
             (AppKind::Claude, self.claude.as_str()),
@@ -580,7 +602,8 @@ pub struct ProviderRuntimePlan {
 impl ProviderRuntimePlan {
     pub fn health_probe_model(&self) -> Option<&str> {
         if let RuntimeModelPolicy::Single { upstream_model } = &self.model_policy {
-            if matches!(&self.auth_ref, RuntimeAuthRef::ManagedAccount {expected_provider_type, ..}
+            if self.profile_id.as_str() == "codex.openai_api_key"
+                || matches!(&self.auth_ref, RuntimeAuthRef::ManagedAccount {expected_provider_type, ..}
                 if !expected_provider_type.is_retired() && *expected_provider_type != ProviderType::DeepSeekAccount)
             {
                 return Some(upstream_model);
@@ -1397,6 +1420,23 @@ pub fn validate_custom_user_agent(value: &str) -> anyhow::Result<String> {
     Ok(value.to_string())
 }
 
+pub(crate) fn openai_fixed_probe(stored: &StoredProvider) -> Option<String> {
+    let profile = stored
+        .resource
+        .profile_id
+        .as_ref()
+        .and_then(|id| profile_by_id(id.as_str()));
+    if stored.provider_type != ProviderType::CodexOAuth
+        && profile.is_none_or(|p| p.profile_id.as_str() != "codex.openai_api_key")
+    {
+        return None;
+    }
+    match runtime_model_policy(stored, profile).ok()? {
+        RuntimeModelPolicy::Single { upstream_model } => Some(upstream_model),
+        _ => None,
+    }
+}
+
 pub(crate) fn runtime_test_model(
     stored: &StoredProvider,
     profiled: bool,
@@ -1465,7 +1505,7 @@ pub(crate) fn runtime_test_model(
             {
                 Some("auto".to_string())
             } else {
-                Some(defaults.test_models.for_app(stored.app).to_string())
+                Some(defaults.test_models.for_provider(stored).to_string())
             }
         })?;
     if stored.app == AppKind::Codex && stored.provider_type == ProviderType::CodexOAuth {
@@ -2152,6 +2192,45 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn openai_probe_defaults_are_scoped_and_overridable() {
+        for (profile, kind) in [
+            ("codex.openai_oauth", ProviderType::CodexOAuth),
+            ("codex.openai_api_key", ProviderType::Codex),
+        ] {
+            let mut stored = provider(profile, kind);
+            let mut defaults = ProviderRuntimeDefaults::default();
+            assert_eq!(
+                runtime_test_model(&stored, true, &defaults).as_deref(),
+                Some("gpt-6.2-sol@low")
+            );
+            defaults.test_models.codex = "custom@high".into();
+            assert_eq!(
+                runtime_test_model(&stored, true, &defaults).as_deref(),
+                Some("custom@high")
+            );
+            stored.provider.settings_config["testModel"] = json!("gpt-5.6-luna@low");
+            assert_eq!(
+                runtime_test_model(&stored, true, &defaults).as_deref(),
+                Some("gpt-5.6-luna@low")
+            );
+            stored.provider.settings_config["modelMapping"] =
+                json!({"mode":"single","upstreamModel":"fixed-model"});
+            assert_eq!(openai_fixed_probe(&stored).as_deref(), Some("fixed-model"));
+        }
+        let mut claude = provider("claude.openai_oauth", ProviderType::CodexOAuth);
+        claude.app = AppKind::Claude;
+        assert_eq!(
+            runtime_test_model(&claude, true, &Default::default()).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        let other = provider("codex.openrouter", ProviderType::OpenRouter);
+        assert_eq!(
+            runtime_test_model(&other, true, &Default::default()).as_deref(),
+            Some("gpt-5.6-luna@low")
+        );
     }
 
     #[test]

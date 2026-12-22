@@ -967,7 +967,7 @@ fn install_codex_hosted_image_tariff(
     use crate::domain::usage::value_pricing::codex_tools::{billing_binding, verification_key};
     let resources = &mut snapshot.models.get_mut("gpt-6.2-sol").unwrap().resources;
     let binding = billing_binding(&scope.installation_id, fingerprint);
-    for surface in ["http", "images-bridge"] {
+    for surface in ["http", "ws", "images-bridge"] {
         for (suffix, price) in [
             ("1024x1024/medium", "180000000000"),
             ("reference/high/plain", "19992000000"),
@@ -1021,8 +1021,30 @@ async fn codex_hosted_image_auto_injection_uses_fresh_evidence_and_share_tariff(
             1
         );
     }
+    let native = json!({"model":"gpt-6.2-sol","input":"draw a circle","stream":false});
+    let response = codex_hosted_image_request(&state, "/v1/responses", native, false).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let log = state.usage.read().await.logs.last().unwrap().clone();
+    let summary = log.resolved_image_summary().unwrap();
+    assert_eq!(summary.trigger, "auto");
+    assert_eq!(summary.entry, "chat");
+    assert_eq!(summary.transport, "http");
+    assert_eq!(summary.status, "completed");
+    assert_eq!(summary.output_count, Some(1));
+    assert_eq!(log.attempt_count, 1);
     let captures = upstream.captures.lock().unwrap();
-    assert_eq!(captures.len(), 2);
+    assert_eq!(captures.len(), 3);
+    assert_eq!(captures[2].body["tools"], captures[1].body["tools"]);
+    assert_eq!(captures[2].body["max_tool_calls"], 1);
     assert_eq!(
         captures[1].body["tools"],
         json!([{"type":"image_generation","action":"generate","output_format":"png","model":"gpt-image-2","size":"1024x1024","quality":"medium"}])
@@ -1139,7 +1161,7 @@ async fn codex_image_probe_is_offline_until_run_and_pins_the_selected_mode() {
         let before = execution.plan.driver_options.clone();
         super::super::codex_models::update_manifest_models(
             &execution.runtime_stored_view(),
-            br#"{"models":[{"slug":"gpt-6.2-sol"}]}"#,
+            br#"{"models":[{"slug":"gpt-6.2-sol"},{"slug":"gpt-5.6-luna"}]}"#,
         );
         let info = Box::pin(codex_image_probe(
             state.clone(),
@@ -1166,7 +1188,7 @@ async fn codex_image_probe_is_offline_until_run_and_pins_the_selected_mode() {
         assert_eq!(result["specMismatch"], true);
         assert_eq!(result["format"], "png");
         if mode == "chat" {
-            assert_eq!(info["model"], "gpt-6.2-sol");
+            assert_eq!(info["model"], "gpt-5.6-luna");
             assert_eq!(result["evidence"], "supported");
             assert!(matches!(
                 result["evidenceRemainingMs"].as_i64(),
@@ -1307,6 +1329,15 @@ async fn codex_image_entry_switches_are_independent_and_legacy_opt_out_is_preser
     let (_, mut execution) =
         codex_bridge_test_context("codex-image-modes", "http://127.0.0.1:1".into()).await;
     let plan = std::sync::Arc::make_mut(&mut execution.plan);
+    let original = plan.driver_options.clone();
+    assert_eq!(codex_chat_images(plan), CodexChatImageMode::Auto);
+    assert_eq!(plan.driver_options, original);
+    plan.driver_options
+        .insert("codexChatImageAutoInject".into(), json!(false));
+    assert_eq!(codex_chat_images(plan), CodexChatImageMode::Explicit);
+    plan.driver_options
+        .insert("codexChatImageAutoInject".into(), json!(true));
+    assert_eq!(codex_chat_images(plan), CodexChatImageMode::Auto);
     plan.driver_options
         .insert("codexImageGenerationEnabled".into(), json!(false));
     assert!(!codex_images_api(plan));
@@ -1394,4 +1425,207 @@ async fn codex_image_chat_selection_cannot_override_policy_or_stale_catalog() {
     .await
     .unwrap_err();
     assert_eq!(err.message, "image_test_model_missing");
+}
+
+#[tokio::test]
+async fn codex_hosted_image_auto_scope_and_rollback_are_transport_specific() {
+    use super::super::codex_hosted_images::{auto_inject, record};
+    let name = "hosted-image-ws";
+    let state = codex_hosted_image_share(
+        name,
+        "http://127.0.0.1:1".into(),
+        HostedImageAccess::AutoInject,
+    )
+    .await;
+    let providers = state.providers_snapshot().await;
+    let stored = providers
+        .providers
+        .iter()
+        .find(|s| s.provider.id == format!("{name}-provider"))
+        .unwrap()
+        .clone();
+    let plan = providers
+        .runtime_plan(AppKind::Codex, &stored.provider.id)
+        .unwrap();
+    let execution = ProviderExecution {
+        stored,
+        plan,
+        quota_source_fence: None,
+        codex_quota_target: None,
+        grok_wire: None,
+    };
+    let accounts = state.accounts_snapshot().await;
+    let mut context = UsageLogContext {
+        operation: InferenceOperation::Responses,
+        quota_app: Some(AppKind::Codex),
+        share_id: Some("hosted-image-share".into()),
+        user_email: Some("image-owner@example.test".into()),
+        ..Default::default()
+    };
+    let ws = CodexImageOperation::HostedWebSocket;
+    let http = CodexImageOperation::HostedHttp;
+    let base = json!({"model":"gpt-6.2-sol","input":"test","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"max_tool_calls":4});
+    let mut body = base.clone();
+    let scope = CodexImageScope::new(
+        &execution.plan,
+        &accounts,
+        ws,
+        &["gpt-6.2-sol", "gpt-image-2", "generate", ""],
+    )
+    .unwrap();
+    record(&state, Some(scope.clone()), ImageObservation::Supported).await;
+    let accounts = state.accounts_snapshot().await;
+    assert!(scope
+        .observed(
+            &accounts,
+            super::super::codex_hosted_images::now_ms() + 1_800_001
+        )
+        .is_none());
+    assert!(matches!(
+        auto_inject(&state, &execution, &accounts, &context, &mut body, http).await,
+        Err("missing_evidence")
+    ));
+    assert_eq!(body, base);
+    let (_, patch) = auto_inject(&state, &execution, &accounts, &context, &mut body, ws)
+        .await
+        .unwrap();
+    assert_eq!(body["max_tool_calls"], 1);
+    assert_eq!(body["tools"][0], base["tools"][0]);
+    assert_eq!(body["tools"][1]["model"], "gpt-image-2");
+    for frame in [
+        TungsteniteMessage::Text(
+            json!({"type":"response.create","response":base,"event_id":"keep"}).to_string(),
+        ),
+        TungsteniteMessage::Binary(
+            serde_json::to_vec(
+                &json!({"type":"response.create","model":"gpt-6.2-sol","input":"test"}),
+            )
+            .unwrap(),
+        ),
+    ] {
+        let binary = matches!(frame, TungsteniteMessage::Binary(_));
+        let result = codex_image_tool_frame(frame, &body).unwrap();
+        assert_eq!(matches!(result, TungsteniteMessage::Binary(_)), binary);
+        assert_eq!(responses_websocket_http_body(&result).unwrap(), body);
+    }
+    // A WS-only proof must not silently enable or charge an HTTP image call.
+    let intent = super::super::codex_request_policy::extract_intent(&base);
+    for verified in [false, true] {
+        if verified {
+            let scope = CodexImageScope::new(
+                &execution.plan,
+                &accounts,
+                http,
+                &["gpt-6.2-sol", "gpt-image-2", "generate", ""],
+            )
+            .unwrap();
+            record(&state, Some(scope), ImageObservation::Supported).await;
+        }
+        let prepared = prepare_codex_http_fallback_target_with_client_headers(
+            &state,
+            &execution,
+            &body,
+            None,
+            None,
+            &intent,
+            &[],
+            true,
+            Some((&context, Some(&patch))),
+        )
+        .await
+        .unwrap();
+        let wire: Value = serde_json::from_slice(&prepared.body).unwrap();
+        assert_eq!(
+            super::super::codex_hosted_images::requested(&wire),
+            verified
+        );
+        assert_eq!(prepared.codex_hosted_image_scope.is_some(), verified);
+        let summary = prepared.codex_generation_facts.unwrap().image_summary;
+        assert_eq!(summary.is_some(), verified);
+        if let Some(summary) = summary {
+            assert_eq!(
+                (summary.transport.as_str(), summary.trigger.as_str()),
+                ("http", "auto")
+            );
+        }
+    }
+    patch.restore(&mut body);
+    assert_eq!(body, base);
+    for (key, value) in [
+        ("tool_choice", json!("none")),
+        ("previous_response_id", json!("resp_x")),
+        ("tools", json!([{"type":"web_search"}])),
+        ("tools", json!([{"type":"image_generation"}])),
+        (
+            "tools",
+            json!([{"type":"function","name":"image_gen.imagegen"}]),
+        ),
+        ("reasoning", json!({"effort":"low"})),
+        ("model", json!("other")),
+        ("input", json!([{"type":"input_file","file_id":"file_x"}])),
+    ] {
+        let mut candidate = base.clone();
+        candidate[key] = value;
+        let original = candidate.clone();
+        assert!(
+            auto_inject(&state, &execution, &accounts, &context, &mut candidate, ws)
+                .await
+                .is_err()
+        );
+        assert_eq!(candidate, original);
+    }
+    context.user_email = Some("unsigned@example.test".into());
+    assert!(
+        auto_inject(&state, &execution, &accounts, &context, &mut body, ws)
+            .await
+            .is_err()
+    );
+    assert_eq!(body, base);
+}
+
+#[test]
+fn codex_image_history_requires_a_receipt_and_deduplicates_outputs() {
+    use crate::domain::usage::{store::UsageLog, value_pricing::ResourceUsageObserver};
+    let mut log = UsageLog::new(
+        AppKind::Codex,
+        "p".into(),
+        "p".into(),
+        ProviderType::CodexOAuth,
+        200,
+        1,
+        Default::default(),
+        Default::default(),
+    );
+    log.operation = InferenceOperation::Responses;
+    assert!(!super::super::codex_hosted_images::observed_output(
+        &json!({"type":"response.output_item.done","item":{"type":"image_generation_call","status":"completed","result":"invalid"}})
+    ));
+    let mut observer = ResourceUsageObserver::default();
+    observer.observe(
+        &json!({"type":"response.completed","response":{"status":"completed","output":[
+        {"type":"function_call","name":"image_gen.imagegen","id":"f"},
+        {"type":"message","content":[{"type":"input_image","image_url":"private"}]}]}}),
+    );
+    log.value_resources = observer.usage();
+    assert!(log.resolved_image_summary().is_none());
+    observer.observe(&json!({"type":"response.image_generation_call.partial_image","partial_image_b64":CODEX_IMAGES_POLICY_PNG}));
+    log.value_resources = observer.usage();
+    assert_eq!(log.resolved_image_summary().unwrap().status, "unknown");
+    let item = json!({"type":"image_generation_call","status":"completed","id":"same","result":CODEX_IMAGES_POLICY_PNG});
+    observer.observe(&json!({"type":"response.output_item.done","item":item}));
+    observer.observe(
+        &json!({"type":"response.completed","response":{"status":"completed","output":[item]}}),
+    );
+    log.value_resources = observer.usage();
+    let image = log.resolved_image_summary().unwrap();
+    assert_eq!(image.trigger, "observed");
+    assert_eq!(image.output_count, Some(1));
+    assert_eq!(image.status, "completed");
+    assert!(!serde_json::to_string(&image)
+        .unwrap()
+        .contains(CODEX_IMAGES_POLICY_PNG));
+    log.stream_status = Some("client_cancelled".into());
+    assert_eq!(log.resolved_image_summary().unwrap().status, "cancelled");
+    log.provider_type = ProviderType::Codex;
+    assert!(log.resolved_image_summary().is_none());
 }

@@ -2253,17 +2253,17 @@ impl ServerStateInner {
     }
     /// Optional hosted images use the same current grant and capability checks
     /// as admission. This preview cannot reserve or spend quota.
-    pub(crate) async fn codex_chat_image_priced(
+    pub(crate) async fn check_codex_chat_image_price(
         &self,
         context: &UsageLogContext,
         model: &str,
         plan: &crate::domain::usage::value_pricing::ResourcePlan,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         let (Some(share_id), Some(email)) = (&context.share_id, &context.user_email) else {
-            return false;
+            return Err("missing_permission");
         };
         if context.is_health_check {
-            return false;
+            return Err("missing_permission");
         }
         let config = self.config_snapshot().await;
         let scope = {
@@ -2271,7 +2271,7 @@ impl ServerStateInner {
             let accounts = self.accounts.read().await;
             let shares = self.shares.read().await;
             let Some(share) = shares.get(share_id) else {
-                return false;
+                return Err("missing_permission");
             };
             let Some(grant) = share
                 .user_grants
@@ -2282,7 +2282,7 @@ impl ServerStateInner {
                         && grant.value_metering.is_some()
                 })
             else {
-                return false;
+                return Err("missing_value_quota");
             };
             if (share.grant_capabilities.is_none() && share.capability_policy.is_none())
                 || self
@@ -2299,27 +2299,27 @@ impl ServerStateInner {
                     )
                     .is_err()
             {
-                return false;
+                return Err("missing_permission");
             }
             grant_scope(&config, share_id, email, grant)
         };
         let Ok(scope) = scope else {
-            return false;
+            return Err("missing_price");
         };
         let config_dir = self.config_dir.clone();
         let model = model.to_owned();
         let mut plan = plan.clone();
-        if self.share_uses_codex_tool_billing(context).await
-            && (!self.codex_tools_negotiated(&config).await
-                || crate::domain::usage::value_pricing::codex_tools::activate(
-                    &mut plan,
-                    share_id,
-                    email,
-                    &scope.installation_id,
-                )
-                .is_err())
+        if !self.share_uses_codex_tool_billing(context).await
+            || !self.codex_tools_negotiated(&config).await
+            || crate::domain::usage::value_pricing::codex_tools::activate(
+                &mut plan,
+                share_id,
+                email,
+                &scope.installation_id,
+            )
+            .is_err()
         {
-            return false;
+            return Err("missing_price");
         }
         let tier = crate::domain::usage::value_pricing::canonical_service_tier(
             context.effective_service_tier.as_deref(),
@@ -2331,24 +2331,20 @@ impl ServerStateInner {
                 return false;
             };
             use crate::domain::usage::value_pricing::{codex_tools, price_resources};
-            let price = if plan.codex_tool_billing {
-                snapshot
-                    .models
-                    .get(snapshot.exact_aliases.get(&model).unwrap_or(&model))
-                    .map(|price| &**price)
-            } else {
-                snapshot.model(&model).ok()
-            };
+            let price = snapshot
+                .models
+                .get(snapshot.exact_aliases.get(&model).unwrap_or(&model));
             snapshot.schema_version == 2
                 && price.is_some_and(|price| {
                     price.supports_tier(tier)
                         && price_resources(&price.resources, &plan.quantities).is_ok()
-                        && (!plan.codex_tool_billing
-                            || codex_tools::verified_plan(&price.resources, &plan))
+                        && codex_tools::verified_plan(&price.resources, &plan)
                 })
         })
         .await
         .unwrap_or(false)
+        .then_some(())
+        .ok_or("missing_price")
     }
 
     /// Re-read current authorization and persist unit-independent admission

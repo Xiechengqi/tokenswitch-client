@@ -34,6 +34,8 @@ pub struct ImageSummary {
     pub height: Option<u32>,
     pub bytes: Option<u64>,
     pub is_test: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub spec_mismatch: bool,
     pub upstream_request_id: Option<String>,
     pub subscription_credits: Option<String>,
@@ -96,6 +98,20 @@ fn word(s: &Value) -> Option<String> {
 }
 
 impl ImageSummary {
+    pub fn skipped_test(body: &Value, reason: &str) -> Box<Self> {
+        Box::new(Self {
+            entry: "chat".into(),
+            transport: "http".into(),
+            trigger: "auto".into(),
+            action: "generate".into(),
+            driver_model: word(&body["model"]),
+            is_test: true,
+            reason: Some(reason.to_owned()),
+            status: "unused".into(),
+            ..Self::default()
+        })
+    }
+
     pub fn request(body: &Value, transport: &str, auto: bool, test: bool) -> Option<Box<Self>> {
         let direct = transport == "images";
         let api = direct || transport == "images-bridge";
@@ -163,12 +179,55 @@ impl ImageSummary {
 }
 
 impl UsageLog {
+    pub(crate) fn has_observed_image(&self) -> bool {
+        self.image_count.is_some_and(|n| n > 0) && self.image_bytes.is_some_and(|n| n > 0)
+            || self.value_resources.as_ref().is_some_and(|r| {
+                r.quantities.get("image.output").is_some_and(|n| *n > 0)
+                    || r.codex_receipt.as_ref().is_some_and(|r| {
+                        r.image_called || r.has_image_usage() || r.image_result.is_some()
+                    })
+            })
+    }
     pub fn resolved_image_summary(&self) -> Option<ImageSummary> {
-        let mut m = self.image_summary.as_deref()?.clone();
+        use super::store::InferenceOperation;
         let receipt = self
             .value_resources
             .as_ref()
             .and_then(|r| r.codex_receipt.as_ref());
+        let observed = self.has_observed_image();
+        // A receipt can outlive the original declaration (old Clients, or
+        // upstream-hosted tools). Never infer this from a prompt or input image.
+        let mut m = self.image_summary.as_deref().cloned().or_else(|| {
+            (observed
+                && !self.is_health_check
+                && self.provider_type == crate::domain::providers::model::ProviderType::CodexOAuth
+                && matches!(
+                    self.operation,
+                    InferenceOperation::Responses
+                        | InferenceOperation::ChatCompletions
+                        | InferenceOperation::Messages
+                ))
+            .then(|| ImageSummary {
+                entry: "chat".into(),
+                transport: if self.request_id.starts_with("turn_")
+                    || self.request_id.starts_with("req_turn_")
+                {
+                    "ws"
+                } else {
+                    "http"
+                }
+                .into(),
+                trigger: "observed".into(),
+                action: "auto".into(),
+                driver_model: self
+                    .actual_model
+                    .as_ref()
+                    .or(self.model.as_ref())
+                    .and_then(|id| word(&Value::String(id.clone()))),
+                is_test: self.request_id.starts_with("req_image_test_"),
+                ..Default::default()
+            })
+        })?;
         let pending =
             self.outcome == UsageOutcome::Pending || self.usage_state == UsageState::Pending;
         let interrupted = matches!(
@@ -184,16 +243,12 @@ impl UsageLog {
                 self.stream_status.as_deref(),
                 Some("failed" | "error" | "upstream_error" | "protocol_error" | "incomplete")
             );
-        let called = m.entry == "api"
-            || receipt.is_some_and(|r| r.image_called || r.has_image_usage())
-            || self
-                .value_resources
-                .as_ref()
-                .is_some_and(|r| r.quantities.get("image.output").copied().unwrap_or(0) > 0);
+        let called = m.entry == "api" || observed;
         let complete = receipt.is_some_and(|r| r.inventory_complete);
         let image = receipt.and_then(|r| r.image_result.as_ref());
         m.output_count = self
             .image_count
+            .filter(|n| *n > 0)
             .or_else(|| image.map(|i| i.count))
             .or_else(|| (complete && !called).then_some(0));
         m.width = self.image_width.or_else(|| image.and_then(|i| i.width));
@@ -225,13 +280,13 @@ impl UsageLog {
             }
         } else if interrupted {
             "cancelled"
-        } else if failed && (called || m.trigger == "explicit") {
+        } else if failed && (called || m.is_test || m.trigger == "explicit") {
             "failed"
         } else if m.output_count.unwrap_or(0) > 0 {
             "completed"
         } else if called {
             "unknown"
-        } else if complete {
+        } else if complete || m.is_test {
             "unused"
         } else {
             "declared"

@@ -177,11 +177,15 @@ export function bundleProbeModel(
     "trae_raw_chat", "trae_raw_chat_intl", "kiro_oauth", "amazon_q_oauth", "github_copilot", "opencode_zen",
   ].includes(providerType);
   const policy = surface && effectiveSurfacePolicy(draft, surface);
-  const followsFixed = profile?.credentialPolicy.mode === "managed_account" && providerType !== "devin_oauth"
+  const openai = providerType === "codex_oauth" || surface?.profileId === "codex.openai_api_key";
+  const inheritsFactory = !globalDefault || globalDefault === (app === "codex" ? "gpt-5.6-luna@low" : "claude-haiku-4-5-20251001");
+  const inheritedDefault = openai && inheritsFactory
+    ? (app === "codex" ? "gpt-6.2-sol@low" : "gpt-6.2-sol") : globalDefault;
+  const followsFixed = openai || profile?.credentialPolicy.mode === "managed_account" && providerType !== "devin_oauth"
     || providerType === "opencode_zen";
   const fixedModel = followsFixed && policy?.modelPolicy === "single"
     ? policy.upstreamModel.trim() || undefined : undefined;
-  const defaultModel = profile?.defaultTestModel ?? (buddy ? "auto" : explicitTestModel ? undefined : globalDefault);
+  const defaultModel = profile?.defaultTestModel ?? (buddy ? "auto" : explicitTestModel ? undefined : inheritedDefault);
   const testOverride = app === draft.testApp ? draft.testModel.trim() : "";
   const inheritedModel = fixedModel || testOverride || defaultModel;
   return {

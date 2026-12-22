@@ -229,7 +229,21 @@ impl SyntheticResponse {
     fn new(body: &Value, stats: &UpstreamStats, bytes: usize) -> Self {
         let index = stats.requests.fetch_add(1, Ordering::Relaxed);
         stats.request_bytes.fetch_add(bytes, Ordering::Relaxed);
-        let mode = body.get("input").and_then(Value::as_str).unwrap_or("");
+        // Both transports can normalize the synthetic prompt to a Responses message.
+        let input = &body.get("response").unwrap_or(body)["input"];
+        let mode = input
+            .as_str()
+            .or_else(|| {
+                let message = input
+                    .as_array()?
+                    .iter()
+                    .rev()
+                    .find(|m| m["role"] == "user")?;
+                message["content"]
+                    .as_str()
+                    .or_else(|| message["content"][0]["text"].as_str())
+            })
+            .unwrap_or("");
         let (chunks, size, pause_ms) = match mode {
             "probe:cancel" => (4096, 1024, 1),
             "probe:slow" => (128, 64 * 1024, 0),
@@ -554,7 +568,7 @@ fn signed_headers(method: &str, body: &[u8]) -> HeaderMap {
         target_lane_id: "probe-installation".into(),
         public_host: "probe--client.router.test".into(),
         share_id: Some(SHARE.into()),
-        request_id: format!("probe-{}", SEQUENCE.fetch_add(1, Ordering::Relaxed)),
+        request_id: format!("req_probe_{}", SEQUENCE.fetch_add(1, Ordering::Relaxed)),
         user_email: Some("owner@example.com".into()),
         user_role: None,
         user_country: None,
@@ -617,6 +631,9 @@ async fn http_request(
         }
     }
     assert!(total > 0);
+    if slow {
+        assert!(total >= 8 * 1024 * 1024, "missing slow-reader workload");
+    }
     (first.unwrap(), started.elapsed().as_secs_f64())
 }
 
@@ -638,6 +655,7 @@ async fn websocket_request(
         .await
         .unwrap();
     let mut first = None;
+    let mut delta_bytes = 0;
     while let Some(message) = socket.next().await {
         let message = message.unwrap();
         let ClientMessage::Text(text) = message else {
@@ -655,6 +673,7 @@ async fn websocket_request(
         );
         if kind == "response.output_text.delta" {
             first.get_or_insert_with(|| started.elapsed().as_secs_f64());
+            delta_bytes += event["delta"].as_str().unwrap().len();
         }
         if cancel {
             if let Some(first) = first {
@@ -678,6 +697,9 @@ async fn websocket_request(
         if kind == "response.completed" {
             assert_eq!(event["response"]["usage"]["total_tokens"], 16);
             let elapsed = started.elapsed().as_secs_f64();
+            if slow {
+                assert_eq!(delta_bytes, 8 * 1024 * 1024, "missing slow-reader workload");
+            }
             socket.close(None).await.unwrap();
             return (first.unwrap(), elapsed);
         }

@@ -4,8 +4,7 @@ use super::*;
 use crate::clients::openai_account::{self as api, Admin, Window};
 use crate::domain::providers::{
     openai_account::{generation, Signals, PROFILE},
-    registry::profile_by_id,
-    runtime::{ProviderRuntimePlan, RuntimeModelPolicy},
+    runtime::{split_probe_model_modifier, ProviderRuntimePlan, RuntimeModelPolicy},
 };
 use crate::domain::usage::query::openai_account::LocalUsage;
 use serde_json::json;
@@ -205,13 +204,7 @@ fn secret(store: &ProviderStore, request: &Command) -> Result<Zeroizing<String>>
 }
 
 fn model(plan: &ProviderRuntimePlan) -> String {
-    match &plan.model_policy {
-        RuntimeModelPolicy::Single { upstream_model } => upstream_model.clone(),
-        RuntimeModelPolicy::Passthrough { .. } => profile_by_id(PROFILE)
-            .and_then(|p| p.default_upstream_model.clone())
-            .or_else(|| plan.test_model.clone())
-            .unwrap_or_default(),
-    }
+    split_probe_model_modifier(plan.health_probe_model().unwrap_or_default()).0
 }
 
 fn choices(values: &[Value]) -> Vec<String> {

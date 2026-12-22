@@ -12,6 +12,7 @@ import {
 } from "@/server/providers/CodexFeatureOptions";
 import { GrokFeatureOptions, type GrokFeatureOptionKey } from "@/server/providers/GrokFeatureOptions";
 import { useProviderDraft } from "./useProviderDraft";
+import { bundleProbeModel } from "./bundleDraft";
 import { ConfigCard } from "./ConfigCard";
 
 export function ProviderFeaturesSection({
@@ -19,12 +20,14 @@ export function ProviderFeaturesSection({
   providerId,
   revision,
   driverModels,
+  globalProbe,
   codexDriverOptions,
   grokDriverOptions,
 }: {
   providerId?: string;
   revision?: number;
   driverModels?: string[];
+  globalProbe?: string;
   state: ReturnType<typeof useProviderDraft>;
   codexDriverOptions: boolean;
   grokDriverOptions: boolean;
@@ -77,7 +80,7 @@ export function ProviderFeaturesSection({
   const codexImages = !!primary && (primary.codexImagesApiEnabled ?? primary.codexImageGenerationEnabled ?? true);
   const codexWebsocket = options.some((o) => o.codexWebsocketEnabled !== false);
   const chatMode = primary?.codexChatImageMode ?? (!primary || primary.codexImageGenerationEnabled === false
-    ? "disabled" : primary.codexChatImageAutoInject ? "auto" : "explicit");
+    ? "disabled" : primary.codexChatImageAutoInject === false ? "explicit" : "auto");
   const serviceTier = options.find((o) => o.codexServiceTier)?.codexServiceTier ??
     (options.some((o) => o.codexFastMode) ? "priority" : "standard");
   const enabledFeatureCount = [
@@ -144,6 +147,7 @@ export function ProviderFeaturesSection({
                 providerId={codex ? providerId : undefined}
                 revision={revision}
                 driverModels={driverModels}
+                probeModel={bundleProbeModel(draft, "codex", globalProbe).effectiveModel?.split(/[@#]/)[0]}
                 dirty={state.providerDirty}
                 shareId={shareId}
                 fixedModel={policy?.modelPolicy === "single" ? policy.upstreamModel : undefined}

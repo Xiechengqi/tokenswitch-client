@@ -992,6 +992,7 @@ struct NegotiatedShareCapabilities {
     cache_creation_ttl: bool,
     service_terminal: bool,
     image_summary: bool,
+    image_history: bool,
     share_termination: bool,
     provider_identity: bool,
     gemini_ingress: bool,
@@ -21379,6 +21380,10 @@ impl ServerStateInner {
                         value_quotas: capability.value_quotas(),
                         cache_creation_ttl: capability.cache_creation_ttl(),
                         image_summary: capability.capabilities.iter().any(|v| v == "codexImagesV1"),
+                        image_history: capability
+                            .capabilities
+                            .iter()
+                            .any(|v| v == "codexImageHistoryV1"),
                         service_terminal: capability
                             .capabilities
                             .iter()
@@ -26193,9 +26198,18 @@ pub(crate) async fn share_request_log_entry(
     };
     Some(ShareRequestLogEntry {
         service_terminal,
-        image_summary: capabilities
-            .filter(|c| c.image_summary)
-            .and_then(|_| log.resolved_image_summary()),
+        // The Router reserializes the DTO when verifying a signed batch.
+        // Unknown fields would change the signed bytes on an older Router.
+        image_summary: capabilities.filter(|c| c.image_summary).and_then(|c| {
+            let mut summary = log.resolved_image_summary()?;
+            if !c.image_history {
+                if summary.trigger == "observed" {
+                    return None;
+                }
+                summary.reason = None;
+            }
+            Some(summary)
+        }),
         started_at_ms: i64::try_from(log.started_at_ms).ok(),
         quota_attribution: log.quota_attribution.clone(),
         export_sequence: log.router_export_sequence,
@@ -39033,6 +39047,55 @@ mod tests {
             .unwrap()
             .service_terminal
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_image_history_preserves_legacy_signed_log_shape() {
+        use crate::domain::usage::{image::ImageSummary, store::InferenceOperation};
+        let state = test_state();
+        configure_registered_test_router(&state, "http://127.0.0.1:9", "img-install").await;
+        state
+            .mutate_shares_immediate(|shares| {
+                shares
+                    .upsert(router_sync_share_input("img-share", "provider"))
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        let mut log = UsageLog::new(
+            AppKind::Codex,
+            "provider".into(),
+            "Provider".into(),
+            ProviderType::CodexOAuth,
+            200,
+            1,
+            Default::default(),
+            Default::default(),
+        );
+        log.share_id = Some("img-share".into());
+        log.operation = InferenceOperation::Responses;
+        for extended in [false, true] {
+            let mut caps = vec!["codexImagesV1"];
+            if extended {
+                caps.push("codexImageHistoryV1");
+            }
+            crate::test_support::record_share_router_capabilities(&state, 14, &caps).await;
+            log.image_summary = Some(ImageSummary::skipped_test(
+                &serde_json::json!({"model":"gpt-6.2-sol"}),
+                "missing_evidence",
+            ));
+            log.image_count = None;
+            log.image_bytes = None;
+            let entry = share_request_log_entry(&state, &log).await.unwrap();
+            let image = serde_json::to_value(entry.image_summary.unwrap()).unwrap();
+            assert_eq!(image["trigger"], "auto");
+            assert_eq!(image.get("reason").is_some(), extended);
+            log.image_summary = None;
+            log.image_count = Some(1);
+            log.image_bytes = Some(100);
+            let entry = share_request_log_entry(&state, &log).await.unwrap();
+            assert_eq!(entry.image_summary.is_some(), extended);
+        }
     }
 
     #[tokio::test]

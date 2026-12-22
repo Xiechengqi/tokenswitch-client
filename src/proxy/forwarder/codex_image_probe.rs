@@ -13,9 +13,14 @@ fn codex_probe_chat_model<'a>(
             }
             upstream_model.as_str()
         }
-        RuntimeModelPolicy::Passthrough { .. } => {
-            selected.unwrap_or(crate::domain::providers::model::DEFAULT_CODEX_IMAGE_RESPONSES_MODEL)
-        }
+        RuntimeModelPolicy::Passthrough { .. } => selected
+            .or_else(|| {
+                execution
+                    .plan
+                    .health_probe_model()
+                    .map(|spec| spec.split(['@', '#']).next().unwrap_or_default().trim())
+            })
+            .unwrap_or(crate::domain::providers::model::DEFAULT_CODEX_IMAGE_RESPONSES_MODEL),
     };
     if model.is_empty()
         || model.len() > 128
@@ -152,11 +157,39 @@ pub(crate) async fn codex_image_models(
     ensure_codex_catalog_account(execution, &accounts)?;
     let preferred = codex_probe_chat_model(execution, None).ok();
     refresh_codex_manifest(state, execution, force).await?;
-    ensure_codex_catalog_account(execution, &state.accounts_snapshot().await)?;
+    let accounts = state.accounts_snapshot().await;
+    ensure_codex_catalog_account(execution, &accounts)?;
     let mut models = super::codex_models::image_chat_models(&execution.runtime_stored_view())
         .ok_or_else(|| ProxyError::bad_gateway("image_test_catalog_unavailable"))?;
     models.retain(|m| codex_probe_chat_model(execution, Some(m)).is_ok());
-    Ok(json!({"models":models, "preferred":preferred}))
+    let now = super::codex_hosted_images::now_ms();
+    let mut verification = std::collections::BTreeMap::new();
+    for model in &models {
+        let status = |operation| {
+            let scope = CodexImageScope::new(
+                &execution.plan,
+                &accounts,
+                operation,
+                &[
+                    model.as_str(),
+                    CODEX_IMAGES_DEFAULT_TOOL_MODEL,
+                    "generate",
+                    "",
+                ],
+            );
+            let remaining = scope.as_ref().and_then(|s| s.remaining_ms(&accounts, now));
+            let state = scope.and_then(|s| s.observed(&accounts, now));
+            json!({"state": state, "remainingMs": remaining})
+        };
+        verification.insert(
+            model.as_str(),
+            json!({
+                "http": status(CodexImageOperation::HostedHttp),
+                "ws": status(CodexImageOperation::HostedWebSocket)
+            }),
+        );
+    }
+    Ok(json!({"models":models, "preferred":preferred, "verification": verification}))
 }
 
 // A provider diagnostic pins its saved account and model policy. No Share,
