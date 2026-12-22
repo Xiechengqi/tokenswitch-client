@@ -26,7 +26,7 @@ USD 结算后的最高用量镜像到 entitlement；正常结算、无日志终�
 
 上述免费预算隔离针对 trial 阶段发起的请求，包括转正式后才返回的 trial 结果。普通 paid 请求的取消／中断沿用既有付费额度统计规则，不因一次取消触发试用回收。
 
-精确 request receipts 保留 35 天，覆盖 Usage 的 32 天明细／修订窗口；之后最终结果压缩进分 entitlement／phase 的 lifetime 总计，永久 trial 累计不减，普通最长 30 天／自然月窗口不受影响。pending receipt 不删除。最近／未完成 receipts 超过每 Share 1,000,000 条时拒绝新的 market admission，不能丢历史腾位置。额度索引与 receipts 随 Share 持久化，存储锁按 state 域方法统一获取；与 workspace rebind 共用事务门，先 workspace、后 usage、后 shares，避免反向锁等待。
+精确 request receipts 保留 38 天，覆盖 Usage 的 32 天明细／修订窗口；之后最终结果压缩进分 entitlement／phase 的 lifetime 总计，永久 trial 累计不减，普通最长 30 天／自然月窗口不受影响。pending receipt 不删除。最近／未完成 receipts 超过每 Share 1,000,000 条时拒绝新的 market admission，不能丢历史腾位置。额度索引与 receipts 随 Share 持久化，存储锁按 state 域方法统一获取；与 workspace rebind 共用事务门，先 workspace、后 usage、后 shares，避免反向锁等待。
 
 ## Router 转付费确认
 
@@ -37,3 +37,13 @@ Router 先预留资金，再下发 paid phase；Server 原子应用 policy 和 p
 单元测试覆盖跨 quota 周期不重置、阶段切换与迟到用量隔离、跨 entitlement scope 消耗、重启未知用量隔离、receipt 压缩与 lifetime 保留，以及动态用量不改变静态 descriptor 指纹。需与 Router 的冻结报价、保留资金、仅一次扣款及安全释放测试共同执行。真实上游调用、生产部署与真实付款不属于本地测试结论。
 
 2026-11-02 扩展已补充金额预算／跨合同原子预占、较低结算与压缩后高水位恢复、冻结条款及能力声明用例；按约定仅编译测试代码，不运行测试，不做截图或浏览器／UI 自动化，未部署。
+
+## 付费账月与可选加量
+
+Router 心跳声明 `marketRentalV2`，Client 还需确认一次性试用能力和 SQLite 终止用量归档可用，才会为该安装发布 `billingMonth`。能力变化触发 Share 描述重新同步。新合同使用 `rentalV2`，旧合同省略新增字段。已有新版授权的 Share 在能力缺失时会报告升级要求，防止丢弃用量后降级同步。
+
+账月按正式生效的 UTC 毫秒起算，短月取月末同一时刻，后续月份按原日期恢复。试用转正时保留原始美元计量起点，另以正式阶段起点和新计量代次区分付费用量。Token 请求按授权和阶段统计，防止同一邮箱上次租用的消费影响新租约。
+
+`managedGrant.addon` 只允许用于策略一致的已生效付费授权。按请求开始时间、请求 ID 有序重放消费，日、周或付费账月先用基础额度，再按购买顺序使用包。包的生效时刻及以前的请求不追溯分配。包仅在本付费账月内有效。美元准入在同一 SQLite 事务中读取已结算尝试和待结算预占。最长账月加上首周已过去的部分最多 38 天，因此完整请求保留 38 天。
+
+`marketEntitlements[id].addons` 同步每个包的实际生效时间、用量和结算标志。只有账期已结束、证据完整且无不确定消费时才报告最终结算。普通用量变化不推进静态配置版本。[退租回执](market-termination.md) 将基础额度消费按窗口封顶。钱包扣款、退款和卖家收入均由 Router 处理。

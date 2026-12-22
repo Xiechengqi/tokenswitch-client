@@ -67,6 +67,7 @@ impl ShareUserUsage {
                 current_bucket_tokens(&self.calendar_month, utc_calendar_month_start_ms(now_ms))
             }
             ShareTokenPeriod::SevenDays
+            | ShareTokenPeriod::BillingMonth
             | ShareTokenPeriod::ThirtyDays
             | ShareTokenPeriod::AccountReset => 0,
         }
@@ -139,7 +140,9 @@ impl ShareUserUsage {
                 };
                 self.anchored = None;
             }
-            period @ (ShareTokenPeriod::SevenDays | ShareTokenPeriod::ThirtyDays) => {
+            period @ (ShareTokenPeriod::SevenDays
+            | ShareTokenPeriod::BillingMonth
+            | ShareTokenPeriod::ThirtyDays) => {
                 let window = token_period_window(policy, now_ms)?;
                 self.anchored = Some(ShareAnchoredUsageBucket {
                     period,
@@ -2199,11 +2202,10 @@ impl ShareStore {
                     concurrency: None,
                 });
             }
-            if grant
-                .policy
-                .token_limit
-                .is_some_and(|limit| effective_grant_tokens_for_policy(grant, now_ms) >= limit)
-            {
+            if grant.policy.token_limit.is_some_and(|limit| {
+                effective_grant_tokens_for_policy(grant, now_ms) >= limit
+                    && !super::allowances::has_tokens(share, grant, now_ms)
+            }) {
                 return Err(ShareInvocationRejection {
                     reason: ShareRejectReason::UserExhausted,
                     message: "This user's Share token quota has been exhausted.".to_string(),
@@ -4900,6 +4902,25 @@ fn validate_managed_grant_operation(
             "managed grant shareSequence must be positive".to_string(),
         ));
     }
+    if operation.addon.is_some()
+        && (!operation.rental_v2
+            || operation.market_phase != Some(super::router_contract::ShareMarketPhase::Paid)
+            || operation.action != ShareManagedGrantAction::Upsert)
+    {
+        return Err(SharePatchError::Invalid(
+            "invalid market add-on operation".into(),
+        ));
+    }
+    if operation
+        .policy
+        .as_ref()
+        .is_some_and(|p| p.token_period == ShareTokenPeriod::BillingMonth)
+        && (!operation.rental_v2 || operation.market_phase.is_none())
+    {
+        return Err(SharePatchError::Invalid(
+            "billing month requires a versioned rental".into(),
+        ));
+    }
     match operation.action {
         ShareManagedGrantAction::Upsert => {
             let policy = operation.policy.as_ref().ok_or_else(|| {
@@ -5111,7 +5132,12 @@ fn apply_managed_grant_operation(
                     .into();
             }
             if policy.token_period.requires_anchor() && policy.token_period_anchor_at_ms.is_none() {
-                policy.token_period_anchor_at_ms = Some(now.div_euclid(60_000) * 60_000);
+                policy.token_period_anchor_at_ms =
+                    Some(if policy.token_period == ShareTokenPeriod::BillingMonth {
+                        now
+                    } else {
+                        now.div_euclid(60_000) * 60_000
+                    });
             }
             // `valueQuota` (exclusive with `tokenLimit`, checked above) is
             // allowed in every market phase: a trial keeps its one-time Token
@@ -5150,6 +5176,8 @@ fn apply_managed_grant_operation(
                     .market_entitlements
                     .entry(operation.entitlement_id.clone())
                     .or_insert_with(|| ShareMarketEntitlement {
+                        rental_v2: operation.rental_v2,
+                        addons: vec![],
                         trial_scope_id: operation.trial_scope_id.clone().unwrap_or_default(),
                         trial_token_allowance: operation.trial_token_allowance,
                         email: email.clone(),
@@ -5169,6 +5197,36 @@ fn apply_managed_grant_operation(
                             .clone(),
                         trial_value_used_picos: "0".into(),
                     });
+                if state.rental_v2 != operation.rental_v2 {
+                    return Err(SharePatchError::Invalid("Market protocol mismatch".into()));
+                }
+                if let Some(pack) = &operation.addon {
+                    if !state.active
+                        || !state.rental_v2
+                        || phase != ShareMarketPhase::Paid
+                        || state.phase != phase
+                        || previous
+                            .as_ref()
+                            .is_none_or(|g| !g.active || g.policy != policy)
+                    {
+                        return Err(SharePatchError::Invalid(
+                            "Market add-on requires an unchanged paid seat".into(),
+                        ));
+                    }
+                    super::allowances::apply(&mut state.addons, pack, &policy, now)
+                        .map_err(SharePatchError::Invalid)?;
+                }
+                if state.phase != phase
+                    && state.rental_v2
+                    && policy.value_quota.is_some()
+                    && share.market_requests.values().any(|r| {
+                        r.entitlement_id == operation.entitlement_id && r.started_at_ms >= now
+                    })
+                {
+                    return Err(SharePatchError::Invalid(
+                        "Market trial requests must precede the paid phase".into(),
+                    ));
+                }
                 if state.phase != phase {
                     state.applied_at_ms = now;
                 }
@@ -5288,6 +5346,15 @@ fn normalize_user_grants(
         {
             return Err(SharePatchError::Invalid(
                 "user limits must be positive or unlimited".to_string(),
+            ));
+        }
+        if incoming_grant.policy.token_period == ShareTokenPeriod::BillingMonth
+            && !existing
+                .get(&email)
+                .is_some_and(|g| g.active && g.manager == ShareGrantManager::RouterShareMarket)
+        {
+            return Err(SharePatchError::Invalid(
+                "billing month requires a market rental".into(),
             ));
         }
         validate_user_policy(&incoming_grant.policy, now as i64)
@@ -5498,6 +5565,8 @@ mod tests {
         email: &str,
     ) -> ShareManagedGrantOperation {
         ShareManagedGrantOperation {
+            rental_v2: false,
+            addon: None,
             termination: None,
             operation_id: operation_id.to_string(),
             entitlement_id: entitlement_id.to_string(),
@@ -6946,6 +7015,66 @@ mod tests {
             .applied_router_control_operations
             .contains_key("operation-sequence-b-1"));
         assert_eq!(store.applied_router_control_operations.len(), 2);
+    }
+
+    #[test]
+    fn paid_packs_survive_store_roundtrip_without_replacing_the_base_grant() {
+        use crate::domain::sharing::router_contract::{ShareAllowance, ShareMarketPhase};
+        let mut store = ShareStore::default();
+        let original = store.upsert(codex_share_input("pack-share")).unwrap();
+        let mut op = managed_operation(
+            "grant-pack",
+            "pack-id",
+            original.config_revision,
+            ShareManagedGrantAction::Upsert,
+            "buyer@example.com",
+        );
+        op.rental_v2 = true;
+        op.market_phase = Some(ShareMarketPhase::Paid);
+        op.trial_scope_id = Some("scope".into());
+        op.policy.as_mut().unwrap().token_period = ShareTokenPeriod::BillingMonth;
+        let original = store
+            .apply_settings_patch(
+                "pack-share",
+                ShareSettingsPatch {
+                    managed_grant: Some(op.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let policy = original.user_grants["buyer@example.com"].policy.clone();
+        let anchor = policy.token_period_anchor_at_ms.unwrap();
+        let (_, end) =
+            crate::domain::sharing::token_period::billing_window(anchor, anchor).unwrap();
+        op.operation_id = "first-pack".into();
+        op.share_sequence += 1;
+        op.expected_config_revision = original.config_revision;
+        op.policy = Some(policy.clone());
+        op.addon = Some(ShareAllowance {
+            id: "purchase-1".into(),
+            base: "10000".into(),
+            period: ShareTokenPeriod::BillingMonth,
+            unit: "tokens".into(),
+            amount: "500".into(),
+            period_start_ms: anchor,
+            end_ms: end,
+            applied_ms: 0,
+            used: "0".into(),
+            settled: false,
+        });
+        let patch = ShareSettingsPatch {
+            managed_grant: Some(op),
+            ..Default::default()
+        };
+        store
+            .apply_settings_patch("pack-share", patch.clone())
+            .unwrap();
+        let after = store.apply_settings_patch("pack-share", patch).unwrap();
+        let saved: Share = serde_json::from_value(serde_json::to_value(&after).unwrap()).unwrap();
+        assert_eq!(saved.user_grants["buyer@example.com"].policy, policy);
+        let packs = &saved.market_entitlements["pack-id"].addons;
+        assert_eq!(packs.len(), 1);
+        assert!(packs[0].applied_ms >= anchor);
     }
 
     #[test]

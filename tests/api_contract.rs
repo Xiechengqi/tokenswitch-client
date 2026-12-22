@@ -1499,6 +1499,8 @@ async fn ordinary_share_settings_entrypoint_rejects_managed_grants() {
             &share.id,
             ShareSettingsPatch {
                 managed_grant: Some(ShareManagedGrantOperation {
+                    rental_v2: false,
+                    addon: None,
                     operation_id: "forged-managed-operation".to_string(),
                     entitlement_id: "forged-entitlement".to_string(),
                     share_sequence: 1,

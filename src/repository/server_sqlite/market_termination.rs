@@ -300,6 +300,19 @@ fn receipt_in(
         let entry = windows.entry(key).or_default();
         *entry = entry.checked_add(amount).context("Market usage overflow")?;
     }
+    // Paid packs settle separately. The base contract can only earn
+    // its own allowance, even on the last request crossing the cap.
+    if op.rental_v2 {
+        let base = match &fence.policy.value_quota {
+            Some(q) => Some(q.limit_picos()?),
+            None => fence.policy.token_limit.map(i128::from),
+        };
+        if let Some(cap) = base {
+            for amount in windows.values_mut() {
+                *amount = (*amount).min(cap);
+            }
+        }
+    }
     let receipt = TerminationReceipt {
         termination_id: fence.termination_id.clone(),
         entitlement_id: op.entitlement_id.clone(),
@@ -330,3 +343,95 @@ fn receipt_in(
 
 #[cfg(test)]
 mod tests;
+
+use crate::domain::sharing::{
+    allowances,
+    router_contract::{ShareAllowance, ShareDescriptor},
+};
+
+// Read the immutable request identity and the priced attempts from one
+// SQLite snapshot. A missing final receipt never authorizes settlement.
+pub(super) fn available_in(
+    c: &Connection,
+    share: &str,
+    id: &str,
+    packs: &mut [ShareAllowance],
+    now: i64,
+) -> anyhow::Result<(i128, bool)> {
+    let pack = &packs[0];
+    let from = allowances::window_start(pack, pack.period_start_ms);
+    let mut q=c.prepare("SELECT request_id,email,started_at_ms,tokens,final_state,no_value_execution FROM market_settlement_requests
+        WHERE share_id=?1 AND entitlement_id=?2 AND phase='\"paid\"' AND started_at_ms>=?3 AND started_at_ms<?4 ORDER BY started_at_ms,request_id")?;
+    let rows = q
+        .query_map(params![share, id, from, pack.end_ms], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut ready = pack.end_ms <= now;
+    let mut usage = Vec::with_capacity(rows.len());
+    let prices = if pack.unit == "picos" {
+        let requests = rows
+            .iter()
+            .map(
+                |(request_id, email, ..)| super::value_quota::SettledRequest {
+                    request_id,
+                    email,
+                    share_id: share,
+                    entitlement_id: Some(id),
+                },
+            )
+            .collect::<Vec<_>>();
+        Some(super::value_quota::settled_request_picos_in(c, &requests)?)
+    } else {
+        None
+    };
+    for (request, email, at, tokens, state, no_execution) in rows {
+        let _ = email;
+        ready &= state == "final";
+        let amount = if let Some(prices) = &prices {
+            if !no_execution && !prices.contains_key(&request) {
+                ready = false;
+            }
+            if ready {
+                ready=!c.query_row("SELECT EXISTS(SELECT 1 FROM value_quota_attempts WHERE request_id=?1 AND metering_status NOT IN ('observed','conservative'))",[&request],|r|r.get::<_,bool>(0))?;
+            }
+            prices.get(&request).copied().unwrap_or_default()
+        } else {
+            tokens.parse()?
+        };
+        usage.push((at, amount));
+    }
+    Ok((allowances::allocate(packs, usage.into_iter())?, ready))
+}
+
+pub(crate) fn project_addons(dir: &Path, d: &mut ShareDescriptor) -> anyhow::Result<()> {
+    if !d.market_entitlements.values().any(|e| !e.addons.is_empty()) {
+        return Ok(());
+    }
+    let mut db = open_database(&database_path(dir), false)?;
+    let tx = db.transaction()?;
+    let now = crate::infra::time::now_ms() as i64;
+    for (id, e) in &mut d.market_entitlements {
+        let mut packs = e.addons.as_mut_slice();
+        while !packs.is_empty() {
+            let n = packs
+                .iter()
+                .take_while(|p| p.end_ms == packs[0].end_ms)
+                .count();
+            let (group, rest) = packs.split_at_mut(n);
+            let (_, ready) = available_in(&tx, &d.share_id, id, group, now)?;
+            for p in group {
+                p.settled = ready && !e.usage_uncertain;
+            }
+            packs = rest;
+        }
+    }
+    Ok(())
+}

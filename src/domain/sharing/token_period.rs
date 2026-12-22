@@ -13,7 +13,10 @@ pub struct TokenPeriodWindow {
 
 impl ShareTokenPeriod {
     pub fn requires_anchor(self) -> bool {
-        matches!(self, Self::SevenDays | Self::ThirtyDays)
+        matches!(
+            self,
+            Self::SevenDays | Self::ThirtyDays | Self::BillingMonth
+        )
     }
 
     fn duration_ms(self) -> Option<i64> {
@@ -46,7 +49,9 @@ pub fn validate_user_policy(policy: &ShareUserPolicy, now_ms: i64) -> Result<(),
         (true, Some(anchor)) if anchor < 0 => {
             Err("tokenPeriodAnchorAtMs must be a non-negative UTC timestamp".into())
         }
-        (true, Some(anchor)) if anchor % MINUTE_MS != 0 => {
+        (true, Some(anchor))
+            if policy.token_period != ShareTokenPeriod::BillingMonth && anchor % MINUTE_MS != 0 =>
+        {
             Err("tokenPeriodAnchorAtMs must use minute precision".into())
         }
         (true, Some(anchor)) if anchor > now_ms => {
@@ -123,6 +128,16 @@ pub fn token_period_window(
                 .timestamp_millis();
             calendar_start(start, end)
         }
+        ShareTokenPeriod::BillingMonth => {
+            let (a, b) = billing_window(
+                policy
+                    .token_period_anchor_at_ms
+                    .ok_or("missing billing anchor")?,
+                now_ms,
+            )
+            .ok_or("invalid billing window")?;
+            calendar_start(a, b)
+        }
         period @ (ShareTokenPeriod::SevenDays | ShareTokenPeriod::ThirtyDays) => {
             let anchor = policy
                 .token_period_anchor_at_ms
@@ -145,6 +160,49 @@ pub fn token_period_window(
             )
         }
     })
+}
+
+/// Half-open UTC paid month. Always count from the original activation day.
+pub(crate) fn billing_window(anchor: i64, now: i64) -> Option<(i64, i64)> {
+    use chrono::Datelike;
+    let origin = chrono::DateTime::<Utc>::from_timestamp_millis(anchor)?;
+    let at = chrono::DateTime::<Utc>::from_timestamp_millis(now)?;
+    let months = (at.year() - origin.year()) * 12 + at.month() as i32 - origin.month() as i32;
+    let boundary = |n: i32| {
+        if n < 0 {
+            origin.checked_sub_months(chrono::Months::new(n.unsigned_abs()))
+        } else {
+            origin.checked_add_months(chrono::Months::new(n as u32))
+        }
+    };
+    let i = if boundary(months)? > at {
+        months - 1
+    } else {
+        months
+    };
+    Some((
+        boundary(i)?.timestamp_millis(),
+        boundary(i + 1)?.timestamp_millis(),
+    ))
+}
+
+#[cfg(test)]
+mod billing_month_tests {
+    use super::*;
+    #[test]
+    fn short_month_preserves_original_day_and_millisecond() {
+        let ms = |s: &str| {
+            s.parse::<chrono::DateTime<Utc>>()
+                .unwrap()
+                .timestamp_millis()
+        };
+        let a = ms("2028-01-31T17:19:43.982Z");
+        let b = ms("2028-02-29T17:19:43.982Z");
+        let d = ms("2028-03-31T17:19:43.982Z");
+        assert_eq!(billing_window(a, b - 1), Some((a, b)));
+        assert_eq!(billing_window(a, b), Some((b, d)));
+        assert_eq!(billing_window(a, d - 1), Some((b, d)));
+    }
 }
 
 #[cfg(test)]

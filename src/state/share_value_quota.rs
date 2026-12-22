@@ -81,6 +81,7 @@ fn period_label(period: ShareTokenPeriod) -> &'static str {
         ShareTokenPeriod::SevenDays => "SevenDays",
         ShareTokenPeriod::CalendarMonth => "CalendarMonth",
         ShareTokenPeriod::ThirtyDays => "ThirtyDays",
+        ShareTokenPeriod::BillingMonth => "BillingMonth",
         ShareTokenPeriod::AccountReset => "AccountReset",
     }
 }
@@ -121,7 +122,11 @@ fn window(grant: &ShareUserGrant, now: i64) -> anyhow::Result<ledger::Window> {
         ),
         starts_at_ms: period.starts_at_ms.unwrap_or(0),
         ends_at_ms: period.ends_at_ms,
-        metered_from_ms: binding.value_metered_from_ms,
+        metered_from_ms: if grant.manager == ShareGrantManager::RouterShareMarket {
+            binding.value_metered_from_ms.max(binding.effective_from_ms)
+        } else {
+            binding.value_metered_from_ms
+        },
     })
 }
 /// USD metering is ready only when every App the Share can serve runs a
@@ -1496,7 +1501,25 @@ impl ServerStateInner {
                         capable,
                         verified_surface,
                     ) {
-                        Ok(grant_changed) => changed |= grant_changed,
+                        Ok(grant_changed) => {
+                            changed |= grant_changed;
+                            if let Some(start) = grant
+                                .entitlement_id
+                                .as_ref()
+                                .and_then(|id| share.market_entitlements.get(id))
+                                .filter(|e| e.rental_v2)
+                                .and_then(|e| e.paid_started_at_ms)
+                            {
+                                if let Some(binding) = &mut grant.value_metering {
+                                    if binding.effective_from_ms < start {
+                                        binding.effective_from_ms = start;
+                                        binding.quota_policy_epoch =
+                                            crate::domain::sharing::quota_cycle::opaque_id();
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
                         Err(error) if managed_edit => return Err(error),
                         Err(error) => {
                             *grant = original;
@@ -2584,7 +2607,7 @@ impl ServerStateInner {
         let Some(email) = &context.user_email else {
             return Ok(None);
         };
-        let (free_access, grant, trial) = {
+        let (free_access, grant, trial, packs, versioned) = {
             let shares = self.shares.read().await;
             let share = shares.get(share_id).context("VALUE_QUOTA_SHARE_REVOKED")?;
             if !share.enabled
@@ -2639,6 +2662,7 @@ impl ServerStateInner {
                         .and_then(|id| share.market_requests.get(id))
                         .is_none_or(|receipt| {
                             receipt.entitlement_id != id
+                                || receipt.phase != share.market_entitlements[id].phase
                                 || !receipt.email.eq_ignore_ascii_case(email)
                         })
                 {
@@ -2678,7 +2702,36 @@ impl ServerStateInner {
                     }
                 }
             }
-            (share.free_access, grant, trial)
+            let packs = grant
+                .as_ref()
+                .and_then(|g| g.entitlement_id.as_ref())
+                .and_then(|id| share.market_entitlements.get(id))
+                .filter(|e| e.active)
+                .map(|e| {
+                    e.addons
+                        .iter()
+                        .filter(|p| p.unit == "picos" && p.end_ms > now_ms_i64())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            // The pre-forward check must use the same entitlement and
+            // phase as Share admission. Email history mixes successive leases.
+            let versioned = grant
+                .as_ref()
+                .and_then(|g| g.entitlement_id.as_ref())
+                .is_some_and(|id| share.market_entitlements.contains_key(id));
+            if let Some(g) = grant.as_ref().filter(|_| versioned) {
+                let at = now_ms_i64();
+                if g.policy.token_limit.is_some_and(|limit| {
+                    crate::domain::sharing::shares::effective_grant_tokens_for_policy(g, at)
+                        >= limit
+                        && !crate::domain::sharing::allowances::has_tokens(share, g, at)
+                }) {
+                    return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Exhausted).into());
+                }
+            }
+            (share.free_access, grant, trial, packs, versioned)
         };
         let grant = if let Some(grant) = grant.filter(|grant| grant.active) {
             grant
@@ -2704,7 +2757,7 @@ impl ServerStateInner {
                 ValueQuotaRejection::new(ValueQuotaRejectionKind::AuthorizationRevoked).into(),
             );
         }
-        if let Some(limit) = grant.policy.token_limit {
+        if let Some(limit) = grant.policy.token_limit.filter(|_| !versioned) {
             let view = crate::domain::sharing::shares::quota_view_from_history(
                 &usage, share_id, email, &grant, now,
             )
@@ -2889,6 +2942,14 @@ impl ServerStateInner {
                         &config_dir,
                         &admission,
                         verified_surface,
+                    );
+                }
+                if !packs.is_empty() {
+                    return ledger::admit_with_addons(
+                        &config_dir,
+                        &admission,
+                        trial.as_ref(),
+                        packs,
                     );
                 }
                 match trial.as_ref() {
@@ -3426,6 +3487,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn paid_value_scope_starts_at_activation_but_keeps_the_original_metering_origin() {
+        let mut g = ShareUserGrant {
+            active: true,
+            manager: ShareGrantManager::RouterShareMarket,
+            policy: usd_policy(ShareTokenPeriod::Day),
+            value_metering: Some(binding(5 * DAY + 123)),
+            ..Default::default()
+        };
+        let w = window(&g, 5 * DAY + 124).unwrap();
+        assert_eq!(w.starts_at_ms, 5 * DAY);
+        assert_eq!(w.metered_from_ms, 5 * DAY + 123);
+        assert_eq!(g.value_metering.as_ref().unwrap().value_metered_from_ms, 0);
+        g.manager = Default::default();
+        assert_eq!(window(&g, 5 * DAY + 124).unwrap().metered_from_ms, 0);
+    }
     #[test]
     fn natural_period_activation_is_immediate_only_for_a_proven_empty_window() {
         let now = 20 * DAY + 5_000;

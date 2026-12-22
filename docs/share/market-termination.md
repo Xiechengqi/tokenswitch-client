@@ -8,7 +8,7 @@ Router heartbeat 独立声明 `shareTerminationV1`。Server 缓存须绑定 Rout
 
 SQLite schema v4 增加 `market_settlement_requests`、`market_settlement_receipts`、`market_settlement_ack_outbox` 和真实 `market_settlement_since_ms`。只有 SQLite authority **committed** 时，权威 Share 读取和普通 Share 同步才发布 `terminationArchiveSinceMs`；旧 Router 必须省略该字段。该字段参与静态指纹，升级后的普通 Share 同样会重新同步。保留旧迁移 checksum，v4 的 SQL 也有独立 checksum；未知更高版本拒绝，不允许旧 binary 降级写入。
 
-请求归档独立于 Share receipt 的 35 天压缩、`usage_records` 的展示保留期及用户历史记录。Share 提交／引用图提交都会在同一 SQLite 事务中归档请求身份、entitlement、邮箱、trial／paid、开始时间、Token 数和修订。更高修订先重开 pending 状态；之后仅相同修订且身份和数量一致的 Usage 事务可以确认最终状态。pending、interrupted、parse error 和成功但缺 usage 都不能证明最终零消费。
+请求归档独立于 Share receipt 的 38 天压缩、`usage_records` 的展示保留期及用户历史记录。Share 提交／引用图提交都会在同一 SQLite 事务中归档请求身份、entitlement、邮箱、trial／paid、开始时间、Token 数和修订。更高修订先重开 pending 状态；之后仅相同修订且身份和数量一致的 Usage 事务可以确认最终状态。pending、interrupted、parse error 和成功但缺 usage 都不能证明最终零消费。
 
 升级或崩溃后可从已经持久化的、身份和修订完全匹配的 Usage row 恢复终态，不能仅凭 `revision > 0` 认定已完成，不能从不存在的展示日志推导零值。
 

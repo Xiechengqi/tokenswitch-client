@@ -1573,6 +1573,14 @@ pub(crate) fn admit_with_market_trial(
     input: &Admission<'_>,
     trial: Option<&MarketTrialBudget>,
 ) -> anyhow::Result<Admitted> {
+    admit_with_addons(config_dir, input, trial, Vec::new())
+}
+pub(crate) fn admit_with_addons(
+    config_dir: &Path,
+    input: &Admission<'_>,
+    trial: Option<&MarketTrialBudget>,
+    mut packs: Vec<crate::domain::sharing::router_contract::ShareAllowance>,
+) -> anyhow::Result<Admitted> {
     assert_committed(config_dir)?;
     if input.enforce && restore_fence_blocks(config_dir, input.scope, input.window)? {
         return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Blocked).into());
@@ -1596,7 +1604,19 @@ pub(crate) fn admit_with_market_trial(
         ..input.clone()
     };
     evidence::record_admission(&tx, &frozen, true)?;
-    let result = admit_with_trial_in_tx(&tx, &frozen, trial)?;
+    let now = crate::infra::time::now_ms() as i64;
+    packs.retain(|p| p.applied_ms < input.started_at_ms && p.end_ms > now);
+    let extra = if packs.is_empty() {
+        0
+    } else {
+        let id = input
+            .scope
+            .entitlement_id
+            .as_deref()
+            .context("missing paid entitlement")?;
+        super::market_termination::available_in(&tx, &input.scope.share_id, id, &mut packs, now)?.0
+    };
+    let result = admit_with_allowance_in_tx(&tx, &frozen, trial, true, extra)?;
     tx.commit()?;
     Ok(result)
 }
@@ -1618,6 +1638,15 @@ fn admit_versioned_in_tx(
     a: &Admission<'_>,
     trial: Option<&MarketTrialBudget>,
     evidence_only: bool,
+) -> anyhow::Result<Admitted> {
+    admit_with_allowance_in_tx(tx, a, trial, evidence_only, 0)
+}
+fn admit_with_allowance_in_tx(
+    tx: &Transaction<'_>,
+    a: &Admission<'_>,
+    trial: Option<&MarketTrialBudget>,
+    evidence_only: bool,
+    extra: i128,
 ) -> anyhow::Result<Admitted> {
     // Zero-quantity dimensions executed nothing: they never reach pricing,
     // the v2 policy check or the stored plan (live, shadow and history alike).
@@ -1921,7 +1950,13 @@ fn admit_versioned_in_tx(
         }
         let spent = unsigned_decimal(&current.used_picos)?;
         let pending = unsigned_decimal(&current.pending_risk_picos)?;
-        let limit = a.quota.limit_picos()?;
+        let mut limit = a.quota.limit_picos()?;
+        if extra > 0 {
+            limit = limit
+                .max(spent)
+                .checked_add(extra)
+                .context("add-on overflow")?;
+        }
         if spent >= limit {
             return Err(ValueQuotaRejection {
                 kind: ValueQuotaRejectionKind::Exhausted,

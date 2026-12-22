@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 
 // Keep exact revisions longer than the 32-day Usage detail/revision window.
 // Older final receipts fold into lifetime totals; trial counters never expire.
-pub const RECEIPT_RETENTION_MS: i64 = 35 * 86_400_000;
+// A 31-day add-on can start on the last day of a UTC week. Replay
+// also needs paid requests from the preceding part of that first week.
+pub const RECEIPT_RETENTION_MS: i64 = 38 * 86_400_000;
 pub const MAX_MARKET_REQUESTS: usize = 1_000_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

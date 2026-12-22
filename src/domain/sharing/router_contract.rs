@@ -237,9 +237,30 @@ pub enum ShareManagedGrantAction {
     Revoke,
 }
 
+/// Frozen allowance and Client-measured consumption. Amounts are unsigned
+/// decimal tokens or pico-USD and the time interval is half open.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShareAllowance {
+    pub base: String,
+    pub period: ShareTokenPeriod,
+    pub id: String,
+    pub unit: String,
+    pub amount: String,
+    pub period_start_ms: i64,
+    pub end_ms: i64,
+    pub applied_ms: i64,
+    pub used: String,
+    pub settled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShareManagedGrantOperation {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rental_v2: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addon: Option<ShareAllowance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<super::market_termination_contract::TerminationFence>,
     pub operation_id: String,
@@ -286,6 +307,10 @@ pub enum ShareMarketPhase {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShareMarketEntitlement {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rental_v2: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addons: Vec<ShareAllowance>,
     pub trial_scope_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial_token_allowance: Option<u64>,
@@ -333,6 +358,7 @@ pub enum ShareTokenPeriod {
     SevenDays,
     CalendarMonth,
     ThirtyDays,
+    BillingMonth,
     AccountReset,
 }
 
@@ -1595,6 +1621,14 @@ fn static_descriptor_projection(
     ] {
         object.remove(field);
     }
+    // Publish the new offer once even on an otherwise idle Share. Other
+    // supported periods remain dynamic for compatibility with older peers.
+    if descriptor
+        .supported_user_token_periods
+        .contains(&ShareTokenPeriod::BillingMonth)
+    {
+        object.insert("marketRentalV2".into(), Value::Bool(true));
+    }
     if let Some(provider) = object.get_mut("upstreamProvider") {
         strip_dynamic_provider_projection(provider, false);
     }
@@ -1635,6 +1669,12 @@ fn static_descriptor_projection(
         .and_then(Value::as_object_mut)
     {
         for state in states.values_mut().filter_map(Value::as_object_mut) {
+            if let Some(packs) = state.get_mut("addons").and_then(Value::as_array_mut) {
+                for pack in packs.iter_mut().filter_map(Value::as_object_mut) {
+                    pack.remove("used");
+                    pack.remove("settled");
+                }
+            }
             state.remove("trialTokensUsed");
             state.remove("trialValueUsedPicos");
             state.remove("usageUncertain");
@@ -2946,10 +2986,20 @@ mod tests {
             static_descriptor_fingerprint(&display_descriptor, &display_providers).unwrap()
         );
 
+        let mut upgraded = descriptor.clone();
+        upgraded
+            .supported_user_token_periods
+            .push(ShareTokenPeriod::BillingMonth);
+        assert_ne!(
+            baseline,
+            static_descriptor_fingerprint(&upgraded, &providers).unwrap()
+        );
         let mut market = descriptor.clone();
         market.market_entitlements.insert(
             "one-time".into(),
             ShareMarketEntitlement {
+                rental_v2: false,
+                addons: vec![],
                 trial_scope_id: "scope".into(),
                 trial_token_allowance: Some(100),
                 email: "renter@example.com".into(),

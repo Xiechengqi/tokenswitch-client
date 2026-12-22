@@ -988,6 +988,7 @@ struct QuotaPresentationCapabilities {
 struct NegotiatedShareCapabilities {
     account_reset: bool,
     market_trials: bool,
+    rental_v2: bool,
     value_quotas: bool,
     cache_creation_ttl: bool,
     service_terminal: bool,
@@ -21377,6 +21378,11 @@ impl ServerStateInner {
                     NegotiatedShareCapabilities {
                         account_reset: capability.account_reset(),
                         market_trials: capability.market_trials(),
+                        rental_v2: capability.market_trials()
+                            && capability
+                                .capabilities
+                                .iter()
+                                .any(|v| v == "marketRentalV2"),
                         value_quotas: capability.value_quotas(),
                         cache_creation_ttl: capability.cache_creation_ttl(),
                         image_summary: capability.capabilities.iter().any(|v| v == "codexImagesV1"),
@@ -21596,6 +21602,22 @@ impl ServerStateInner {
             .as_ref()
             .is_some_and(|(base, installation, observed, supported)| {
                 supported.market_trials
+                    && observed.elapsed() < Duration::from_secs(300)
+                    && config.router_api_base() == Some(base.as_str())
+                    && config
+                        .registered_router_identity()
+                        .is_some_and(|identity| identity.installation_id == *installation)
+            })
+    }
+
+    pub async fn router_supports_rental_v2(&self) -> bool {
+        let config = self.config_snapshot().await;
+        self.router_quota_capability
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|(base, installation, observed, supported)| {
+                supported.rental_v2
                     && observed.elapsed() < Duration::from_secs(300)
                     && config.router_api_base() == Some(base.as_str())
                     && config
@@ -24052,6 +24074,17 @@ pub(crate) async fn authoritative_share_descriptor(
         state
             .project_router_provider_identity(&mut descriptor)
             .await;
+        let rental_v2 = state.router_supports_rental_v2().await
+            && descriptor.termination_archive_since_ms.is_some();
+        anyhow::ensure!(
+            rental_v2 || !share.market_entitlements.values().any(|e| e.rental_v2),
+            "MARKET_RENTAL_ROUTER_UPGRADE_REQUIRED"
+        );
+        if rental_v2 {
+            descriptor
+                .supported_user_token_periods
+                .push(crate::domain::sharing::router_contract::ShareTokenPeriod::BillingMonth);
+        }
         let fingerprint = static_descriptor_fingerprint(&descriptor, &providers)?;
         let account_reset_supported = state.router_supports_account_reset().await;
         // A revoked grant still serializes its period, which a Router without
@@ -24061,6 +24094,12 @@ pub(crate) async fn authoritative_share_descriptor(
             "ACCOUNT_RESET_ROUTER_UPGRADE_REQUIRED"
         );
         apply_account_reset_descriptor_projection(&mut descriptor, &share, account_reset_supported);
+        if rental_v2 {
+            crate::repository::server_sqlite::market_termination::project_addons(
+                &state.config_dir,
+                &mut descriptor,
+            )?;
+        }
         if state.router_supports_market_trials().await {
             descriptor.contract_version = descriptor
                 .contract_version
@@ -25576,6 +25615,7 @@ fn build_router_share_upsert_ops_with_policy<'a>(
         let accounts = state.accounts.read().await.clone();
         let config = state.config_snapshot().await;
         let account_reset_supported = state.router_supports_account_reset().await;
+        let rental_v2 = state.router_supports_rental_v2().await;
         let market_trial_supported = state.router_supports_market_trials().await;
         let value_supported = state.router_supports_value_quotas().await;
         let resources_supported = state.resource_value_router_negotiated().await;
@@ -25637,6 +25677,10 @@ fn build_router_share_upsert_ops_with_policy<'a>(
                         .any(|g| g.quota_conversion_id.is_some())
                 {
                     "QUOTA_CONVERSION_ROUTER_UPGRADE_REQUIRED"
+                } else if (!rental_v2 || termination_archive_since_ms.is_none())
+                    && share.market_entitlements.values().any(|e| e.rental_v2)
+                {
+                    "MARKET_RENTAL_ROUTER_UPGRADE_REQUIRED"
                 } else if !market_trial_supported && !share.market_entitlements.is_empty() {
                     "MARKET_TRIAL_ROUTER_UPGRADE_REQUIRED"
                 } else if !value_supported
@@ -25716,6 +25760,11 @@ fn build_router_share_upsert_ops_with_policy<'a>(
                         project_gemini_ingress(&mut descriptor, gemini_ingress_supported);
                         project_configured_support(&mut descriptor, configured_support_supported);
                         project_share_quota_capabilities(&mut descriptor, quota_presentation);
+                        if rental_v2 && descriptor.termination_archive_since_ms.is_some() {
+                            descriptor.supported_user_token_periods.push(
+                                crate::domain::sharing::router_contract::ShareTokenPeriod::BillingMonth,
+                            );
+                        }
                         let fingerprint = static_descriptor_fingerprint(&descriptor, &providers)?;
                         // v8 read-only capabilities also describe ordinary users, so
                         // a ready source can offer an explicit migration. These
@@ -25725,6 +25774,11 @@ fn build_router_share_upsert_ops_with_policy<'a>(
                             share,
                             account_reset_supported,
                         );
+                        if rental_v2 && descriptor.termination_archive_since_ms.is_some() {
+                            crate::repository::server_sqlite::market_termination::project_addons(
+                                &state.config_dir, &mut descriptor,
+                            )?;
+                        }
                         if market_trial_supported {
                             descriptor.contract_version = descriptor.contract_version.max(
                         crate::domain::sharing::router_contract::MARKET_TRIAL_CONTRACT_VERSION,
@@ -38822,6 +38876,8 @@ mod tests {
                 share.market_entitlements.insert(
                     "usd-trial".into(),
                     ShareMarketEntitlement {
+                        rental_v2: false,
+                        addons: vec![],
                         trial_scope_id: "usd-scope".into(),
                         trial_token_allowance: None,
                         email: "renter@example.com".into(),
@@ -39294,6 +39350,8 @@ mod tests {
                 share.market_entitlements.insert(
                     "trial-state-entitlement".into(),
                     ShareMarketEntitlement {
+                        rental_v2: false,
+                        addons: vec![],
                         trial_scope_id: "trial-state-scope".into(),
                         trial_token_allowance: Some(100),
                         email: "renter@example.com".into(),
