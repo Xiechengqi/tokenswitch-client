@@ -1942,6 +1942,7 @@
         "scope": "Share 与用户范围标识",
         "details": "查看明细",
         "price": "缺少该工具的精确价格",
+        "recheckHint": "新价格生效后，系统会自动重新检查。",
         "verification": "尚未核实该入口的执行上限",
         "binding": "Codex 计费绑定标识"
       },

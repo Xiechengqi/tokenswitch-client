@@ -42,11 +42,11 @@ it("reads the shared v14 grant preview and rejects a different subject", () => {
   expect(contract.reviewRequest.grantCapabilityEdits["bob@example.com"].operations).toEqual([]);
 });
 
-function Fixture({ initial = [], usd = false }: { initial?: ShareOperation[]; usd?: boolean }) {
+function Fixture({ initial = [], usd = false, pricing }: { initial?: ShareOperation[]; usd?: boolean; pricing?: string }) {
   const [operations, setOperations] = useState(initial);
   const [reconfirm, setReconfirm] = useState<ShareOperation[]>([]);
   return <GrantCapabilityFields shareId="share" revision={7} email="alice@example.com" operations={operations} reconfirm={reconfirm}
-    quota={usd ? "usd" : "tokens"} onChange={setOperations} onReconfirm={operation => setReconfirm([operation])} />;
+    activePricingRevision={pricing} quota={usd ? "usd" : "tokens"} onChange={setOperations} onReconfirm={operation => setReconfirm([operation])} />;
 }
 
 async function render(initial?: ShareOperation[]) {
@@ -96,6 +96,68 @@ it("allows removing saved permissions when the candidate lookup is unreachable",
   expect(container.textContent).toContain("Available operations could not be confirmed.");
 });
 
+function imagePreview(ready: boolean) {
+  return reply((["image.generate", "image.edit"] as const).map(operation => ({
+    operation, available: true, selected: false, needsReconfirm: false, usdAvailable: ready,
+    codexBilling: ["claude", "codex"].map(app => ({
+      app, binding: "a".repeat(64), routes: [], status: ready ? "ready" : "price", boundedDefaults: ready,
+    })),
+  })));
+}
+
+async function renderPricing(pricing: string, usd = true) {
+  await act(async () => root.render(<Fixture usd={usd} pricing={pricing} />));
+  await act(async () => vi.advanceTimersByTimeAsync(200));
+}
+
+it("rechecks USD image permissions on tariff activation without a Share edit or an automatic grant", async () => {
+  mock.preview.mockResolvedValueOnce(imagePreview(false)).mockResolvedValueOnce(imagePreview(true)).mockResolvedValue(imagePreview(false));
+  const switches = () => [...container.querySelectorAll<HTMLButtonElement>('button[role="switch"]')];
+  await renderPricing("old");
+  expect(switches().map(s => s.disabled)).toEqual([true, true]);
+  await renderPricing("old");
+  expect(mock.preview).toHaveBeenCalledTimes(1);
+  await renderPricing("new");
+  expect(mock.preview).toHaveBeenCalledTimes(2);
+  expect(switches().map(s => s.disabled)).toEqual([false, false]);
+  expect(switches().map(s => s.getAttribute("aria-checked"))).toEqual(["false", "false"]);
+  await act(async () => switches()[0].click());
+  await renderPricing("withdrawn");
+  expect(switches()[0].getAttribute("aria-checked")).toBe("true");
+  expect(switches().map(s => s.disabled)).toEqual([false, true]);
+  await act(async () => switches()[0].click());
+  expect(switches()[0].disabled).toBe(true);
+});
+
+it("ignores an out-of-order response after a price change", async () => {
+  let finishOld!: (result: GrantPreview) => void;
+  mock.preview.mockReturnValueOnce(new Promise<GrantPreview>(resolve => { finishOld = resolve; }))
+    .mockResolvedValueOnce(imagePreview(false));
+  await renderPricing("old");
+  await renderPricing("withdrawn");
+  expect(mock.preview.mock.calls[0][2].aborted).toBe(true);
+  await act(async () => finishOld(imagePreview(true)));
+  expect(container.querySelector<HTMLButtonElement>('button[role="switch"]')!.disabled).toBe(true);
+  expect(container.textContent).not.toContain("Default rates verified");
+});
+
+it("refreshes when switching to USD and allows a manual check without closing the draft", async () => {
+  mock.preview.mockResolvedValue(imagePreview(false));
+  await renderPricing("first", false);
+  await renderPricing("second", false);
+  expect(mock.preview).toHaveBeenCalledTimes(1);
+  await renderPricing("second");
+  expect(mock.preview).toHaveBeenCalledTimes(2);
+  const check = [...container.querySelectorAll("button")].find(button => button.textContent === "Check again");
+  expect(check).toBeTruthy();
+  mock.preview.mockResolvedValue(imagePreview(true));
+  await act(async () => check!.click());
+  await act(async () => vi.advanceTimersByTimeAsync(200));
+  expect(mock.preview).toHaveBeenCalledTimes(3);
+  expect(container.textContent).toContain("Default rates verified");
+  expect(container.textContent).not.toContain("Check again");
+});
+
 it("keeps priced grants opt-in and explains unavailable USD file and container access", async () => {
   const entry = { app: "codex", binding: "a".repeat(64), routes: [] };
   const row = { available: true, selected: false, needsReconfirm: false };
@@ -116,6 +178,7 @@ it("keeps priced grants opt-in and explains unavailable USD file and container a
   expect(container.textContent).toContain("Default rates verified");
   expect(container.textContent).toContain("authorize an existing index");
   expect(container.textContent).toContain("container billing period");
+  expect(container.textContent).not.toContain("Check again");
   expect(container.querySelector("details")?.open).toBe(false);
   expect(container.textContent).toContain("c".repeat(32));
   data.rows[1].codexBilling![0].storeScope = "bad";

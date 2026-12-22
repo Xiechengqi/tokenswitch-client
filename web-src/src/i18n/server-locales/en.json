@@ -1942,6 +1942,7 @@
         "scope": "Share and user scope ID",
         "details": "Details",
         "price": "An exact tool price is missing",
+        "recheckHint": "Prices are checked again automatically when new rates take effect.",
         "verification": "The execution limit has not been verified",
         "binding": "Codex billing binding ID"
       },

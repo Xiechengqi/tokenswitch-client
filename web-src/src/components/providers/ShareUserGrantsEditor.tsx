@@ -1390,6 +1390,7 @@ export function ShareUserGrantsEditor({
                 {singleUsdPolicies ? <ShareValuePreviewLine state={singlePreview} calibrations={{[editedEmail]:{amount: draft.quotaUnit === "usdEquivalent" ? draft.consumedValue : draft.consumedTokens, reason: draft.valueReason}}} /> : null}
               </div>
               {grantCapabilities && <GrantCapabilityFields shareId={shareId} revision={configRevision}
+                activePricingRevision={readiness.preview?.activePricingRevision}
                 email={draft.email.trim().toLowerCase()} operations={draft.allowedOperations ?? []} reconfirm={draft.reconfirmOperations ?? []}
                 quota={draft.quotaUnit === "usdEquivalent" ? "usd" : draft.tokenLimit.trim() || shareTokenLimit >= 0 ? "tokens" : "unlimited"}
                 disabled={disabled || applying}

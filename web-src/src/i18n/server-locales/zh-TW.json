@@ -1937,6 +1937,7 @@
         "scope": "Share 與使用者範圍識別碼",
         "details": "檢視明細",
         "price": "缺少此工具的精確價格",
+        "recheckHint": "新價格生效後，系統會自動重新檢查。",
         "verification": "尚未核實此入口的執行上限",
         "binding": "Codex 計費綁定識別碼"
       },

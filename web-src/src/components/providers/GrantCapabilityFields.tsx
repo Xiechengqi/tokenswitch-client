@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { shareApi } from "@/lib/api/share";
 import type { ShareOperation } from "@/lib/share-capabilities";
 import { grantMediaOperationLabel, type GrantPreview } from "@/lib/grant-capability-preview";
+import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { useCurrentLogin } from "./shareValueHooks";
@@ -10,6 +11,7 @@ import { useCurrentLogin } from "./shareValueHooks";
 interface Props {
   shareId?: string;
   revision?: number;
+  activePricingRevision?: string | null;
   email: string;
   operations: ShareOperation[];
   reconfirm: ShareOperation[];
@@ -19,11 +21,15 @@ interface Props {
   onReconfirm: (operation: ShareOperation) => void;
 }
 
-export function GrantCapabilityFields({ shareId, revision, email, operations, reconfirm, quota, disabled, onChange, onReconfirm }: Props) {
+export function GrantCapabilityFields({ shareId, revision, activePricingRevision, email, operations, reconfirm, quota, disabled, onChange, onReconfirm }: Props) {
   const { t } = useTranslation();
   const login = useCurrentLogin();
   const id = useId();
-  const key = shareId && revision != null && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? JSON.stringify([login, shareId, revision, email]) : null;
+  // The quota readiness poll sees a newly active tariff without a Share edit.
+  const pricingKey = quota === "usd" ? activePricingRevision ?? "" : null;
+  const key = shareId && revision != null && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+    ? JSON.stringify([login, shareId, revision, email, pricingKey])
+    : null;
   const [response, setResponse] = useState<{ key: string; preview?: GrantPreview }>();
   const [retry, setRetry] = useState(0);
   useEffect(() => {
@@ -49,6 +55,10 @@ export function GrantCapabilityFields({ shareId, revision, email, operations, re
     .map(operation => ({ operation, selected: true, available: false, needsReconfirm: false, usdAvailable: undefined, codexBilling: undefined }))];
   if (preview?.ready && !preview.unavailable && !rows.length && !operations.length) return null;
   const unavailable = !!result && (!preview?.ready || preview.unavailable);
+  const recheck = () => { setResponse(undefined); setRetry(value => value + 1); };
+  const needsPricingCheck = quota === "usd" && reportedRows.some(row => row.codexBilling?.some(
+    entry => !entry.storeScope && (entry.status === "price" || entry.status === "verification"),
+  ));
 
   return (
     <fieldset className="min-w-0 space-y-2 border-t border-border pt-3 sm:col-span-2">
@@ -57,10 +67,18 @@ export function GrantCapabilityFields({ shareId, revision, email, operations, re
       {unavailable && (
         <p role="status" className="text-xs">
           {t("share.grantMedia.unavailable", "Available operations could not be confirmed.")}{" "}
-          <button type="button" className="underline" onClick={() => { setResponse(undefined); setRetry(value => value + 1); }}>
+          <button type="button" className="underline" onClick={recheck}>
             {t("common.retry", "Retry")}
           </button>
         </p>
+      )}
+      {!unavailable && needsPricingCheck && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {activePricingRevision && <span>{t("share.grantMedia.billing.recheckHint")}</span>}
+          <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={recheck}>
+            {t("share.userLimit.valueQuota.readiness.retry")}
+          </Button>
+        </div>
       )}
       {rows.map(row => {
         const available = (quota === "usd" ? row.usdAvailable : undefined) ?? row.available;
