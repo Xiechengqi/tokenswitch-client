@@ -19,7 +19,7 @@ const sha = (value) => createHash("sha256").update(value).digest("hex");
 const assetDir = "docs/assets/compatibility";
 const start = "<!-- BEGIN GENERATED AGENT COMPATIBILITY -->";
 const end = "<!-- END GENERATED AGENT COMPATIBILITY -->";
-const docs = "https://github.com/Xiechengqi/tokenswitch-client/blob/main/docs/provider";
+const validator = "https://validator.tokenswitch.org/";
 const siteNames = { cn: "中国站", intl: "国际站" };
 // Some Registry families already encode the region in their identity, even
 // when their product labels are identical (for example, both Bailian plans).
@@ -102,37 +102,29 @@ function iconFile(key) {
   return [key + ".svg", Buffer.from(svg.replaceAll("currentColor", "#75849a"))];
 }
 
-function cell(label) {
-  return label.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll("|", "&#124;").replace(/[\r\n]/g, " ");
-}
-
 export function readmeAssets(data) {
   const { rows, columns } = matrix(data);
   const files = new Map();
   const icons = {};
-  function image(key, size, alt = "") {
+  // Keep the offline icon export independent of the live Validator image.
+  const keys = new Set([
+    ...(rows.length ? ["supported"] : []),
+    ...columns.map((c) => c.key === "gemini-cli" ? "gemini" : c.key),
+    ...rows.map((r) => r.icon),
+  ]);
+  for (const key of keys) {
     const [name, bytes] = iconFile(key);
     files.set(`${assetDir}/${name}`, bytes);
     icons[name] = sha(bytes);
-    return `<img src="${assetDir}/${name}" width="${size}" height="${size}" alt="${alt}">`;
   }
-  const line = (cells) => "| " + cells.join(" | ") + " |";
-  const lines = [start, "", "## 供应商与 Agent 客户端兼容性", ""];
-  if (rows.length) {
-    const check = image("supported", 18, "✅");
-    lines.push(line(["供应商", ...columns.map((c) =>
-      image(c.key === "gemini-cli" ? "gemini" : c.key, 22) + "<br>" + cell(c.displayName))]));
-    lines.push(line([":---", ...columns.map(() => ":---:")]));
-    for (const row of rows) {
-      lines.push(line([image(row.icon, 20) + "&nbsp;**" + cell(row.label) + "**",
-        ...columns.map((c) => row.clients.has(c.key) ? check : "")]));
-    }
-    lines.push("", "勾选表示已通过兼容性审核，依据包括请求重放、受控测试或真实环境测试。空白表示尚未确认完整支持。", "");
-  } else {
-    lines.push("暂无通过兼容性审核的组合。", "");
-  }
-  lines.push(`[查看版本、模型和验证范围](${docs}/coverage.md#agent-client-compatibility) · [全部供应商](${docs}/vendors/README.md)`, "", end);
-  const block = lines.join("\n");
+
+  const block = [
+    start,
+    "## Agent 兼容性实测",
+    `[![TokenSwitch Validator 实测矩阵](${validator}embed/matrix.svg?theme=auto)](${validator})`,
+    `[查看最新测试结果](${validator}) · 图中结果对应实测环境、模型和客户端版本。`,
+    end,
+  ].join("\n\n");
   const manifest = { catalogVersion: data.catalogVersion, presentationVersion: presentation.catalogVersion, blockSha256: sha(block), icons };
   files.set(`${assetDir}/manifest.json`, JSON.stringify(manifest, null, 2) + "\n");
   return { files, block };

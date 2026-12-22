@@ -107,9 +107,9 @@ node scripts/generate-readme-compatibility.mjs --export-router "$TOKENSWITCH_ROU
 node scripts/generate-readme-compatibility.mjs --check --export-router "$TOKENSWITCH_ROUTER_CHECKOUT"
 ```
 
-该命令一次更新两端的公开目录、中文 README 中标记的兼容性区块和 `docs/assets/compatibility/` 下的图标与校验清单。省略 `--export-router` 时只处理 Client。若供应商展示目录有变动，先按 [供应商展示目录说明](presentation.md) 同步。Router CI 根据本仓库的公开目录和清单检查表格及图片，跨仓校验则从审核合同重新生成两个仓库的预期内容。
+该命令一次更新两端的公开目录、中文 README 中标记的兼容性区块和 `docs/assets/compatibility/` 下的图标与校验清单。省略 `--export-router` 时只处理 Client。若供应商展示目录有变动，先按 [供应商展示目录说明](presentation.md) 同步。Router CI 根据本仓库的公开目录和清单检查 Validator 展示区块及本地图标，跨仓校验则从审核合同重新生成两个仓库的预期内容。
 
-README 仅展示至少有一个 ✅ 的行和列。先按当前可创建的供应商类型、站点、接口与协议取最新适用记录，再汇总每个 Agent。全部适用结论为 `supported` 且至少一条超出本地模拟验证才打勾。限定站点或同品牌不同凭据的记录在行名中区分。存在最低部署版本限制时，通用表格保守留空。不同版本、能力与验证方式见 [详细记录](coverage.md#agent-client-compatibility)。
+两端中文 README 只嵌入 [TokenSwitch Validator](https://validator.tokenswitch.org/) 的实测矩阵。生成与校验过程无需联网。审核目录和本地图标仍独立导出，版本、能力与验证方式见 [详细记录](coverage.md#agent-client-compatibility)。
 
 公开目录分别为 Client 的 `assets/generated/agent-client-compatibility.json` 和 Router 的 `frontend/lib/generated/agent-client-compatibility.json`。两端均从本地投影加载，目录校验和覆盖候选协议、Registry 的身份对应和审核记录。Router 的 Share 编辑、查看、市场卡片和租用确认使用同一套规则。模型限制依据最近已发布的策略显示，Share 接口开关立即反映当前草稿。租用确认只在当前列表与报价接口匹配时读取展示数据，兼容性不会写入报价。
 

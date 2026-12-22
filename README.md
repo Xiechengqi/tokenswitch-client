@@ -67,24 +67,13 @@ cargo run -- --host 0.0.0.0 --port 15721
 
 完整矩阵见 [Provider coverage](docs/provider/coverage.md) 和 [回归矩阵](docs/provider/regression-matrix.md)。
 
-## Agent 兼容性实测
-
-[![TokenSwitch Validator 供应商与 Agent 客户端兼容性实测矩阵](https://validator.tokenswitch.org/embed/matrix.svg?theme=auto)](https://validator.tokenswitch.org/)
-
-[查看最新测试结果](https://validator.tokenswitch.org/) · 图中结果对应实测环境、模型和客户端版本。下表汇总项目已审核的兼容性记录。
-
 <!-- BEGIN GENERATED AGENT COMPATIBILITY -->
 
-## 供应商与 Agent 客户端兼容性
+## Agent 兼容性实测
 
-| 供应商 | <img src="docs/assets/compatibility/claude-code.svg" width="22" height="22" alt=""><br>Claude Code | <img src="docs/assets/compatibility/codex.svg" width="22" height="22" alt=""><br>Codex | <img src="docs/assets/compatibility/workbuddy.svg" width="22" height="22" alt=""><br>WorkBuddy | <img src="docs/assets/compatibility/codebuddy.svg" width="22" height="22" alt=""><br>CodeBuddy Code |
-| :--- | :---: | :---: | :---: | :---: |
-| <img src="docs/assets/compatibility/devin.svg" width="20" height="20" alt="">&nbsp;**Devin** | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> |  | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> |
-| <img src="docs/assets/compatibility/workbuddy.svg" width="20" height="20" alt="">&nbsp;**WorkBuddy（中国站）** | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> | <img src="docs/assets/compatibility/supported.svg" width="18" height="18" alt="✅"> |  |  |
+[![TokenSwitch Validator 实测矩阵](https://validator.tokenswitch.org/embed/matrix.svg?theme=auto)](https://validator.tokenswitch.org/)
 
-勾选表示已通过兼容性审核，依据包括请求重放、受控测试或真实环境测试。空白表示尚未确认完整支持。
-
-[查看版本、模型和验证范围](https://github.com/Xiechengqi/tokenswitch-client/blob/main/docs/provider/coverage.md#agent-client-compatibility) · [全部供应商](https://github.com/Xiechengqi/tokenswitch-client/blob/main/docs/provider/vendors/README.md)
+[查看最新测试结果](https://validator.tokenswitch.org/) · 图中结果对应实测环境、模型和客户端版本。
 
 <!-- END GENERATED AGENT COMPATIBILITY -->
 

@@ -13,7 +13,7 @@ const sample = catalog.entries.find((e) => e.familyId === "family.devin_oauth" &
 const data = (...entries) => ({ ...catalog, entries: entries.sort(compareReviews) });
 const row = (patch = {}) => ({ ...sample, ...patch });
 
-test("the committed Chinese README and the local images are generated from the audited catalog", () => {
+test("the README embeds one Validator matrix and preserves the offline icon export", () => {
   const { block, files } = readmeAssets(catalog);
   const text = read("README.md").toString();
   assert.equal(replaceBlock(text, block), text);
@@ -21,7 +21,10 @@ test("the committed Chinese README and the local images are generated from the a
   const { rows, columns } = matrix(catalog);
   assert(rows.every((r) => r.clients.size > 0));
   assert(columns.every((c) => rows.some((r) => r.clients.has(c.key))));
-  assert.equal(block.split("\n").filter((l) => l.startsWith("|")).length, rows.length ? rows.length + 2 : 0);
+  assert.equal(text.split("https://validator.tokenswitch.org/embed/matrix.svg?theme=auto").length, 2);
+  assert.equal(text.split("## Agent 兼容性实测").length, 2);
+  assert.doesNotMatch(text, /^## 供应商与 Agent 客户端兼容性|下表汇总项目已审核/m);
+  assert.equal(block, readmeAssets(data()).block);
 });
 
 test("site-limited support stays on that site, with empty cells and no empty axes", () => {
@@ -35,7 +38,7 @@ test("site-limited support stays on that site, with empty cells and no empty axe
   const { rows, columns } = matrix(scenario);
   assert.deepEqual(rows.map((r) => r.label), ["Devin", "WorkBuddy（中国站）"]);
   assert.deepEqual(columns.map((c) => c.key), ["codex", "codebuddy"]);
-  assert.match(readmeAssets(scenario).block, /中国站）\*\* \| <img [^>]*alt="✅"> \|  \|/);
+  assert.deepEqual([...rows[1].clients], ["codex"]);
   assert.equal(matrix(data(row({ site: "intl", familyId: "family.workbuddy_oauth" }))).rows[0].label, "WorkBuddy（国际站）");
 });
 
@@ -54,7 +57,7 @@ test("an older success cannot override a newer regression, a gated review or mix
 });
 
 test("all creatable families can be displayed together with distinct credential or regional scopes", () => {
-  // Synthetic successes only. The actual README uses the reviewed contract.
+  // Synthetic successes exercise the offline catalog independently of the live SVG.
   const all = data(...catalog.surfaces.map((s) => {
     const protocol = Object.keys(catalog.protocols).find((p) => catalog.protocols[p] === s.app);
     const client = catalog.families.find((c) => c.protocols.includes(protocol)).key;
@@ -62,17 +65,21 @@ test("all creatable families can be displayed together with distinct credential 
   }));
   const { rows } = matrix(all);
   assert.equal(rows.length, new Set(catalog.surfaces.map((s) => s.familyId)).size);
-  const { block } = readmeAssets(all);
-  assert.match(block, /百炼（中国站）/);
-  assert.match(block, /百炼（国际站）/);
-  assert.doesNotMatch(block, /Cursor|历史混合供应商|未识别供应商/);
+  const labels = rows.map((r) => r.label).join("\n");
+  assert.match(labels, /百炼（中国站）/);
+  assert.match(labels, /百炼（国际站）/);
+  assert.doesNotMatch(labels, /Cursor|历史混合供应商|未识别供应商/);
 });
 
 test("every current Agent can gain a column with its local logo, and shared logos are deduplicated", () => {
   const all = data(...catalog.families.map((f) => row({ client: f.key })), row({ familyId: "family.workbuddy_oauth", site: "cn" }));
-  const { files, block } = readmeAssets(all);
-  assert.equal(block.match(/<br>/g).length, catalog.families.length);
-  assert.equal(block.match(/workbuddy\.svg/g).length, 2);
+  const { files } = readmeAssets(all);
+  const { columns } = matrix(all);
+  assert.equal(columns.length, catalog.families.length);
+  for (const { key } of columns) {
+    const icon = key === "gemini-cli" ? "gemini" : key;
+    assert([...files.keys()].some((name) => name.endsWith("/" + icon + ".svg") || name.endsWith("/" + icon + ".png")));
+  }
   assert.equal([...files.keys()].filter((name) => name.endsWith("workbuddy.svg")).length, 1);
   assert.throws(() => matrix({ ...all, families: [...all.families, all.families[0]] }), /duplicate Agent/);
 });
